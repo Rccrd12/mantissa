@@ -627,6 +627,12 @@ struct Engine {
     bool prof = false;
     double t_wait = 0, t_lane = 0, t_copy = 0, t_route = 0;
     long prof_tokens = 0;
+    // (a prompt's long batches: the fill threads' copies out of the map and their waits for the GPU, summed over the
+    // threads; the ring loop's waits for a fill; the GPU's time on the grouped experts, from events)
+    std::atomic<long long> fill_ns{0}, fillwait_ns{0};
+    double t_ready = 0, t_gpu_moe = 0, t_moe_wall = 0;
+    long long g_bytes = 0;
+    cudaEvent_t pe0 = nullptr, pe1 = nullptr;
 
     const strata::TensorInfo* T(const std::string& name, bool required = true) {
         const strata::TensorInfo* t = g->find(name);
@@ -1159,6 +1165,12 @@ struct Engine {
             std::fprintf(stderr, "nemochonk: per token: GPU waits %.1f ms, routing %.2f ms, CPU lane %.1f ms, copies %.1f ms\n",
                          1e3 * t_wait / prof_tokens, 1e3 * t_route / prof_tokens, 1e3 * t_lane / prof_tokens,
                          1e3 * t_copy / prof_tokens);
+        if (prof && t_moe_wall > 0)
+            std::fprintf(stderr, "nemochonk: grouped experts per token: wall %.2f ms, GPU %.2f ms, fill copies %.2f ms "
+                         "(thread-summed, %.2f GB/s), fill waits for the GPU %.2f ms, ring waits for a fill %.2f ms\n",
+                         1e3 * t_moe_wall / prof_tokens, 1e3 * t_gpu_moe / prof_tokens, 1e-6 * fill_ns / prof_tokens,
+                         fill_ns > 0 ? g_bytes / (fill_ns * 1e-9) / n_fill / 1e9 * n_fill : 0.0,
+                         1e-6 * fillwait_ns / prof_tokens, 1e3 * t_ready / prof_tokens);
         if (prof && lane_calls > 0)
             std::fprintf(stderr, "nemochonk: CPU lane per call (%ld): quantize %.3f, up %.3f, relu2 %.3f, down %.3f, sum %.3f ms\n",
                          lane_calls, 1e3 * lane_ph[0] / lane_calls, 1e3 * lane_ph[1] / lane_calls, 1e3 * lane_ph[2] / lane_calls,
@@ -1643,6 +1655,10 @@ struct Engine {
     // logits differ from token at a time by roundings
     void moe_grouped(Layer& l, int li, int T) {
         const double tm = prof ? now_s() : 0;
+        if (prof) {
+            if (!pe0) { CK(cudaEventCreate(&pe0)); CK(cudaEventCreate(&pe1)); }
+            CK(cudaEventRecord(pe0, s));
+        }
         std::vector<std::vector<std::pair<int, float>>> by(n_expert);
         std::vector<float> prob(n_expert), sel(n_expert);
         std::vector<int> ord(n_expert);
@@ -1720,21 +1736,30 @@ struct Engine {
                 fillers.emplace_back([&, f] {
                     for (int i = f; i < nc; i += n_fill) {
                         const int b = i % n_bounce, e = copied[i].first;
+                        const auto f0 = std::chrono::steady_clock::now();
                         if (i >= n_bounce) {
                             while (issued.load(std::memory_order_acquire) <= i - n_bounce) std::this_thread::yield();
                             CK(cudaEventSynchronize(bounce_ev[b]));
                         }
+                        const auto f1 = std::chrono::steady_clock::now();
                         uint8_t* h = bounce + (size_t) b * slot_bytes;
                         std::memcpy(h, l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
                         std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
                         ready[i].store(1, std::memory_order_release);
+                        if (prof) {
+                            const auto f2 = std::chrono::steady_clock::now();
+                            fillwait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(f1 - f0).count();
+                            fill_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(f2 - f1).count();
+                        }
                     }
                 });
         for (int i = 0; i < nc; ++i) {
             const int e = copied[i].first;
             uint8_t* d = ring + (size_t) (i % n_ring) * slot_bytes;
             if (bounce) {
+                const double tr = prof ? now_s() : 0;
                 while (!ready[i].load(std::memory_order_acquire)) std::this_thread::yield();
+                if (prof) { t_ready += now_s() - tr; g_bytes += (long long) (l.up_bytes + l.dn_bytes); }
                 const int b = i % n_bounce;
                 CK(cudaMemcpyAsync(d, bounce + (size_t) b * slot_bytes, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s));
                 CK(cudaEventRecord(bounce_ev[b], s));
@@ -1764,6 +1789,14 @@ struct Engine {
                 ++misses;
                 copy_in(sl, li, c.first);
             }
+        }
+        if (prof) {
+            CK(cudaEventRecord(pe1, s));
+            CK(cudaEventSynchronize(pe1));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, pe0, pe1));
+            t_gpu_moe += ms * 1e-3;
+            t_moe_wall += now_s() - tm;
         }
     }
 
@@ -2213,6 +2246,12 @@ int main(int argc, char** argv) {
             e.prefill(toks.data(), (int) toks.size(), 0);
         }
         const double t1 = now_s();
+        if (e.prof && toks.size() > 64) {
+            std::fprintf(stderr, "nemochonk: the prompt's profile (%zu tokens, %.1f tok/s):\n", toks.size(), toks.size() / (t1 - t0));
+            e.report();
+        }
+        e.t_ready = e.t_gpu_moe = e.t_moe_wall = 0;
+        e.fill_ns = 0; e.fillwait_ns = 0; e.g_bytes = 0;
         e.t_wait = e.t_lane = e.t_copy = e.t_route = 0;   // (the profile: the generated tokens only)
         e.prof_tokens = 0;
         e.lane_calls = 0;
