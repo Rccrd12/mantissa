@@ -319,9 +319,14 @@ class Answer extends Component {
     patchHtml(body, html);
     body.classList.toggle("is-streaming", streaming && !!m.text);
     // as Lumo: "Writing · 698 tokens · 44 tok/s" under the answer being written
-    const ls = streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
-    line.hidden = !ls;
-    if (ls && line._t !== ls) { line._t = ls; line.lastChild.innerHTML = numsHtml(ls); }
+    // (and "Reading · 76%" while it reads the results of a tool it called in the text)
+    const rd = streaming && !m.error && m.text && live.state === "reading" ? live : null;
+    const ls = rd ? `${rd.prompt_total ? `${fmt(100 * (rd.prompt_read || 0) / rd.prompt_total)}%` : ""}`
+      : streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
+    line.hidden = ls == null;
+    const word = rd ? "Reading" : "Writing";
+    if (line._w !== word) { line._w = word; line.querySelector(".reply-speed__word").textContent = word; }
+    if (ls != null && line._t !== ls) { line._t = ls; line.lastChild.innerHTML = rd ? esc(ls) : numsHtml(ls); }
     const acts = this.acts;
     // (a stop stays in sight - on the reasoning's capsule when there is one -, and so does the tool rounds' limit; the
     //  numbers go on the bar, their details on hover)
