@@ -6211,6 +6211,12 @@ class ToolHub:
         self.offline, self.origin = offline, origin     # the offline library (serve/zim.py), its links on this server
         self.settings = mcp.settings if mcp is not None else {"max_rounds": 8}
 
+    def read_only(self, name) -> bool:
+        """The web search and the offline library only read; an MCP tool says so itself (serve/agent.py's permissions)."""
+        if name in websearch.NAMES or name in zim.NAMES:
+            return True
+        return self.mcp is not None and self.mcp.read_only(name)
+
     def routes(self):
         return self.mcp.routes() if self.mcp is not None else {}
 

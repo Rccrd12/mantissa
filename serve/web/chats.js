@@ -1151,7 +1151,7 @@ export async function regenerate() {
 // an answer before the last written again: what came after it goes, once the user says so
 export async function regenerateAt(m) {
   const c = S.current, ms = c.messages, i = ms.indexOf(m);
-  if (S.busy || S.reload || i < 0) return;
+  if (S.busy || S.reload || S.compacting || i < 0) return;
   if (ms.slice(i + 1).some((x) => x.role === "user")) {
     const n = ms.slice(i + 1).length;
     if (!await confirmDialog("Write this answer again?", `<p>The ${n} message${n > 1 ? "s" : ""} after it will be removed. ` +
