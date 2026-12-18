@@ -26,6 +26,8 @@ words ("prompt is too long: N tokens > M maximum"), which Claude Code answers by
 false` on Chat Completions, or Anthropic's `disable_parallel_tool_use`, ends the answer at the first call, as on
 Responses. [HARNESSES.md](docs/HARNESSES.md).
 
+**pip install works in the sandbox for commands.** With Python 3.12.4 or newer every pip install failed with "Permission denied": Python makes its temporary folders private to the user, and the sandbox couldn't write in them. After three commands in a row the sandbox refuses, the model stops trying and tells you what failed.
+
 **A scanned PDF attaches before the model has loaded.** With a model that reads images but was not loaded yet, its pages
 were refused as if the model read none; they now attach as pictures, as they do once it has loaded.
 
