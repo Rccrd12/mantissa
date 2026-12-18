@@ -42,6 +42,48 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+// NEMO_RAM_FREE: the mapped file's pages the GPU already holds leave the RAM first.  Windows gives each page the memory
+// priority of the thread that brings it in, and hands the lowest ones to others first; a page taken out of the working
+// set (VirtualUnlock on a page that isn't locked) goes to the standby list, still cached but the next to go.  So the
+// dense weights are read at load, and an expert copied into the GPU's cache, at very low priority and dropped after:
+// the RAM they held keeps the experts the CPU lane reads.  (SetProcessInformation / SetThreadInformation looked up at
+// run time: information class 0 is the memory priority for both, 1 very low, 5 normal)
+namespace ramfree {
+#if defined(_WIN32)
+using SetInfo = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+inline SetInfo fn(const char* name) {
+    return (SetInfo) (void*) GetProcAddress(GetModuleHandleA("kernel32.dll"), name);
+}
+#endif
+inline void process_priority(bool low) {
+#if defined(_WIN32)
+    static const SetInfo f = fn("SetProcessInformation");
+    ULONG mp = low ? 1 : 5;
+    if (f) f(GetCurrentProcess(), 0, &mp, sizeof mp);
+#else
+    (void) low;
+#endif
+}
+inline void thread_priority(bool low) {
+#if defined(_WIN32)
+    static const SetInfo f = fn("SetThreadInformation");
+    ULONG mp = low ? 1 : 5;
+    if (f) f(GetCurrentThread(), 0, &mp, sizeof mp);
+#else
+    (void) low;
+#endif
+}
+inline void drop(const void* p, size_t n) {
+    if (p == nullptr || n == 0) return;
+#if defined(_WIN32)
+    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095, b = ((uintptr_t) p + n + 4095) & ~(uintptr_t) 4095;
+    VirtualUnlock((void*) a, b - a);   // (fails with ERROR_NOT_LOCKED, having taken the pages out all the same)
+#else
+    (void) p;
+#endif
+}
+}  // namespace ramfree
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1300,6 +1342,7 @@ struct Engine {
         if (t.type == 0) std::memcpy(h.data(), p, n * 4);
         else if (t.type == 1) strata::dequantize_f16(p, h.data(), n);
         else die(t.name + ": " + t.type_name() + ", F32 or F16 expected");
+        if (ram_free) ramfree::drop(p, t.type == 0 ? n * 4 : n * 2);
         return h;
     }
     DW upload_w(const std::string& name, int n_in, int n_out) {
@@ -1325,6 +1368,7 @@ struct Engine {
         void* d = nullptr;
         CK(cudaMalloc(&d, bytes));
         CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
+        if (ram_free) ramfree::drop(g->tensor_data(*t), strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1]);
         vram_weights += bytes;
         w.p = d;
         return w;
@@ -1334,6 +1378,7 @@ struct Engine {
     // Q8_0 unless NEMO_DENSE_Q_HEAD=1.  Off by default: it changes the model's numbers.
     int dense_q = 0;
     bool dense_q_head = false;
+    bool ram_free = true;   // NEMO_RAM_FREE (see ramfree)
     static std::vector<uint8_t> requant_q8_0(const uint8_t* q8, size_t nb, int bits) {
         const size_t ob = bits == 4 ? 18 : 22;
         std::vector<uint8_t> out(nb * ob);
@@ -1474,6 +1519,8 @@ struct Engine {
         dense_q = env_int("NEMO_DENSE_Q", 0, 0, 8);
         if (dense_q != 0 && dense_q != 4 && dense_q != 5) die("NEMO_DENSE_Q: 4 or 5");
         dense_q_head = env_on("NEMO_DENSE_Q_HEAD", false);
+        ram_free = env_on("NEMO_RAM_FREE", true);
+        if (ram_free) { ramfree::process_priority(true); ramfree::thread_priority(true); }
         g = std::make_unique<Gguf>(path);
         const strata::MetaValue* arch = g->get("general.architecture");
         if (!arch || arch->s != "nemochonk") die(path + ": architecture " + (arch ? arch->s : "?") + ", not nemochonk");
@@ -1806,6 +1853,7 @@ struct Engine {
                      "%d experts cached (%.2f GB), context %d, loaded in %.1f s\n",
                      n_layer, n_mqa, n_moe, vram_weights / 1e9, n_slots, (double) n_slots * slot_bytes / 1e9, max_ctx,
                      now_s() - t0);
+        if (ram_free) { ramfree::process_priority(false); ramfree::thread_priority(false); }
         freq.assign((size_t) L.size() * n_expert, 0);
         // NEMO_ARENA_GB=G: up to G GB of the experts copied out of the mapped file into the process's own memory, whole
         // layers from the first.  The CPU lane reads them there: a mapped file's pages leave the working set and each
@@ -2225,6 +2273,7 @@ struct Engine {
         adm_buf_busy.assign(n_adm, 0);
         adm_async = true;
         std::thread([this] {
+            if (ram_free) ramfree::thread_priority(true);   // (what it copies to the GPU, the RAM's first to go)
             for (;;) {
                 AdmJob* j;
                 {
@@ -2240,8 +2289,12 @@ struct Engine {
                     std::memcpy(h + l.up_bytes, tier.dn(j->ts), l.dn_bytes);
                     tier.unpin(j->ts);
                 } else {
-                    std::memcpy(h, l.host_up + (size_t) j->e * l.up_bytes, l.up_bytes);
-                    std::memcpy(h + l.up_bytes, l.host_dn + (size_t) j->e * l.dn_bytes, l.dn_bytes);
+                    const uint8_t* up = l.host_up + (size_t) j->e * l.up_bytes;
+                    const uint8_t* dn = l.host_dn + (size_t) j->e * l.dn_bytes;
+                    if (ram_free) { ramfree::drop(up, l.up_bytes); ramfree::drop(dn, l.dn_bytes); }   // (read again low)
+                    std::memcpy(h, up, l.up_bytes);
+                    std::memcpy(h + l.up_bytes, dn, l.dn_bytes);
+                    if (ram_free) { ramfree::drop(up, l.up_bytes); ramfree::drop(dn, l.dn_bytes); }
                 }
                 CK(cudaStreamWaitEvent(s2, j->ready, 0));
                 CK(cudaMemcpyAsync(slots + (size_t) j->sl * slot_bytes, h, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s2));
