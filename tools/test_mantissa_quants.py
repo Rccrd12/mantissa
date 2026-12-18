@@ -106,6 +106,7 @@ class MistralConfig(unittest.TestCase):
         for exe in ("C:\\M\\build\\mantissa-nemochonk.exe", "build/mantissa-nemochonk"):
             cfg = {"exe": exe, "installer": {"as_set_up": {"context": 65536}}}
             self.assertIsNone(Q.config_key(cfg))
+            self.assertIsNone(Q.config_label(cfg))   # (not "Qwen4-35B-A3B": the page names it by its model_name)
         self.assertEqual(Q.config_key({"exe": "build/mantissa", "installer": {}}), Q.QWEN4.lower())
 
 

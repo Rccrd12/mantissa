@@ -464,12 +464,17 @@ def moe_label(key: str | None) -> str | None:
     return None
 
 
+def _nemochonk(cfg: dict) -> bool:
+    """A config of mantissa-nemochonk, Mistral 5 Nano's engine."""
+    return Path(str(cfg.get("exe", "")).replace("\\", "/")).name.startswith("mantissa-nemochonk")
+
+
 def config_key(cfg: dict) -> str | None:
     """The setup's key of a config's files, from its installer record; None for a config the setup did not write."""
     inst = cfg.get("installer")
     if not isinstance(inst, dict):
         return None
-    if Path(str(cfg.get("exe", "")).replace("\\", "/")).name.startswith("mantissa-nemochonk"):
+    if _nemochonk(cfg):
         # (Mistral 5 Nano's engine, which the setup doesn't install: a record the Models page wrote on a save is not a
         # Qwen4 quant, and the page names its GGUF's own)
         return inst.get("quant")
@@ -482,6 +487,8 @@ def config_label(cfg: dict) -> str | None:
     """What a config runs, as users see it ("Qwen4-35B-A3B · unsloth UD-Q4_K_S"), or None for a config the setup did
     not write."""
     if not isinstance(cfg.get("installer"), dict):
+        return None
+    if _nemochonk(cfg):    # (Mistral 5 Nano: not a Qwen4 quant, so its own name, the config's model_name, as the page writes it)
         return None
     fam, key = family_of(cfg), config_key(cfg)
     if fam == "moe":                                    # (its own name, from the setup)
