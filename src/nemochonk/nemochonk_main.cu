@@ -1804,9 +1804,10 @@ struct Engine {
         }
     }
 
-    // the RAM tier: as much of the free RAM as NEMO_TIER_MARGIN_GB (default 3) leaves, or NEMO_TIER_GB; NEMO_TIER=0 off
+    // the RAM tier (NEMO_TIER=1, off by default: on the laptop it held ~10 GB where Windows' file cache held ~15, and
+    // its reads came at ~500 MB/s): as much of the free RAM as NEMO_TIER_MARGIN_GB (default 3) leaves, or NEMO_TIER_GB
     void tier_init() {
-        if (!env_on("NEMO_TIER", true) || tier_files.empty()) return;
+        if (!env_on("NEMO_TIER", false) || tier_files.empty()) return;
         double avail_gb = 0;
 #if defined(_WIN32)
         MEMORYSTATUSEX ms{};
@@ -1834,11 +1835,11 @@ struct Engine {
         }
         const double t0 = now_s();
         if (!tier.init((size_t) (gb * 1073741824.0), tier_files, std::move(li), n_expert, env_int("NEMO_TIER_IO", 16, 1, 64),
-                       (size_t) env_int("NEMO_TIER_CHUNK_KB", 128, 4, 1 << 16) * 1024)) {
+                       (size_t) env_int("NEMO_TIER_CHUNK_KB", 4096, 4, 1 << 16) * 1024)) {
             std::fprintf(stderr, "nemochonk: RAM tier off, %.1f GB could not be set aside\n", gb);
             return;
         }
-        tier_guess_n = env_int("NEMO_TIER_GUESS", n_used, 0, 64);
+        tier_guess_n = env_int("NEMO_TIER_GUESS", 0, 0, 64);
         std::fprintf(stderr, "nemochonk: RAM tier %.2f GB, %d experts, of %.1f GB free, reads of %zu KB, %d guessed a layer "
                      "ahead, in %.2f s\n", tier.bytes() / 1073741824.0, tier.slots(), avail_gb, tier.chunk() / 1024,
                      tier_guess_n, now_s() - t0);
@@ -1867,9 +1868,99 @@ struct Engine {
         const int k = std::min(tier_guess_n, n_expert);
         std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), [&](int a, int b) { return sel[a] > sel[b]; });
         std::vector<int> ups, dns;
-        for (int i = 0; i < k; ++i)
-            if (m.no_cache || find_slot(nx, ord[i]) < 0) tier.want(nx, ord[i], ExpertTier::Soon, ups, dns);
+        for (int i = 0; i < k; ++i)   // (a look at the GPU's cache that doesn't touch its order: find_slot would)
+            if (m.no_cache || slot_of.find(nx << 16 | ord[i]) == slot_of.end())
+                tier.want(nx, ord[i], ExpertTier::Soon, ups, dns);
         tier.submit(ups, dns, ExpertTier::Soon);
+    }
+
+    // NEMO_DISK_BENCH=1: what the SSD gives for the experts' bytes, then exit - random unbuffered reads of each size at
+    // each number of reads at once (MB/s, mean and p95 latency), and the mapped file's 4 KB faults for comparison
+    void disk_bench() {
+        std::vector<std::pair<uint64_t, uint64_t>> rg;   // [start, end) of each layer's up and down experts
+        std::vector<std::pair<const uint8_t*, size_t>> mrg;
+        for (const Layer& l : L)
+            if (l.ffn == Ffn::Moe && l.tier_file == 0) {
+                rg.emplace_back(l.up_foff, l.up_foff + (uint64_t) n_expert * l.up_bytes);
+                rg.emplace_back(l.dn_foff, l.dn_foff + (uint64_t) n_expert * l.dn_bytes);
+                mrg.emplace_back(l.host_up, (size_t) n_expert * l.up_bytes);
+                mrg.emplace_back(l.host_dn, (size_t) n_expert * l.dn_bytes);
+            }
+        if (rg.empty()) die("disk bench: no experts in the first file");
+        const std::string path = tier_files[0];
+        auto run = [&](size_t sz, int qd, bool mapped_reads) {
+            std::atomic<bool> stop{false};
+            std::vector<std::vector<double>> lat(qd);
+            std::vector<long long> got(qd, 0);
+            std::vector<std::thread> th;
+            for (int q = 0; q < qd; ++q)
+                th.emplace_back([&, q] {
+                    std::mt19937_64 r(1234 + q * 7919 + sz);
+#if defined(_WIN32)
+                    HANDLE h = mapped_reads ? INVALID_HANDLE_VALUE
+                                            : CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+                    uint8_t* buf = (uint8_t*) VirtualAlloc(nullptr, sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+                    int h = mapped_reads ? -1 : ::open(path.c_str(), O_RDONLY
+#if defined(O_DIRECT)
+                                                                     | O_DIRECT
+#endif
+                    );
+                    uint8_t* buf = (uint8_t*) aligned_alloc(4096, sz);
+#endif
+                    volatile uint8_t sink = 0;
+                    while (!stop.load(std::memory_order_relaxed)) {
+                        const size_t k = r() % rg.size();
+                        const auto t0 = std::chrono::steady_clock::now();
+                        if (mapped_reads) {
+                            const auto& [p0, n] = mrg[k];
+                            const size_t o = (r() % ((n - sz) / 4096)) * 4096;
+                            for (size_t i = 0; i < sz; i += 4096) sink ^= p0[o + i];
+                        } else {
+                            const auto [a, b] = rg[k];
+                            const uint64_t a0 = (a + 4095) / 4096 * 4096, span = (b - a0 - sz) / 4096;
+                            const uint64_t o = a0 + (r() % span) * 4096;
+#if defined(_WIN32)
+                            OVERLAPPED ov{};
+                            ov.Offset = (DWORD) o;
+                            ov.OffsetHigh = (DWORD) (o >> 32);
+                            DWORD n = 0;
+                            if (!ReadFile(h, buf, (DWORD) sz, &n, &ov)) break;
+#else
+                            if (::pread(h, buf, sz, (off_t) o) <= 0) break;
+#endif
+                        }
+                        lat[q].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                        got[q] += (long long) sz;
+                    }
+#if defined(_WIN32)
+                    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+                    VirtualFree(buf, 0, MEM_RELEASE);
+#else
+                    if (h >= 0) ::close(h);
+                    std::free(buf);
+#endif
+                    (void) sink;
+                });
+            const double t0 = now_s();
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            stop = true;
+            for (auto& t : th) t.join();
+            const double dt = now_s() - t0;
+            std::vector<double> all;
+            long long b = 0;
+            for (int q = 0; q < qd; ++q) { all.insert(all.end(), lat[q].begin(), lat[q].end()); b += got[q]; }
+            std::sort(all.begin(), all.end());
+            double mean = 0;
+            for (double x : all) mean += x;
+            mean = all.empty() ? 0 : mean / all.size();
+            std::fprintf(stderr, "disk bench: %-8s %5zu KB x %2d at once: %7.0f MB/s, %6zu reads, mean %.2f ms, p95 %.2f ms\n",
+                         mapped_reads ? "mapped" : "direct", sz / 1024, qd, b / 1048576.0 / dt, all.size(), mean,
+                         all.empty() ? 0.0 : all[all.size() * 95 / 100]);
+        };
+        for (size_t sz : {(size_t) 128 << 10, (size_t) 832 << 10, (size_t) 4 << 20})
+            for (int qd : {1, 4, 16, 32}) run(sz, qd, false);
+        for (int qd : {1, 12}) run((size_t) 832 << 10, qd, true);
     }
     // after a prompt: the free slots of the tier filled with the experts picked most so far, in the background
     void tier_warm() {
@@ -3331,6 +3422,10 @@ int main(int argc, char** argv) {
     e.cpu_lane = cpu_lane;
     e.mtp_path = mtp_file;
     e.load(model, cache_gb);
+    if (const char* v = std::getenv("NEMO_DISK_BENCH"); v != nullptr && v[0] == '1') {
+        e.disk_bench();
+        return 0;
+    }
     e.ckpt_init();
     if (eos.empty()) {
         if (const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id")) eos.push_back((int) v->num());
