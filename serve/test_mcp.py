@@ -598,6 +598,8 @@ class Picked(unittest.TestCase):
         (self.d / "tool.json").write_text(json.dumps({"name": "easy", "description": "Disk info.", "entry": "t.py",
                                                       "params": [{"name": "tool", "type": "string", "required": False}]}),
                                           encoding="utf-8")
+        s = self.hub({"command": str(self.d / "t.py")})          # the script alone: its tool.json still describes it
+        self.assertEqual([t["name"] for t in s.tools], ["easy"])
         s = self.hub({"command": str(self.d)})                   # the folder, as Riccardo first tried
         self.assertEqual(s.status, "ready", s.error)
         self.assertEqual([t["name"] for t in s.tools], ["easy"])

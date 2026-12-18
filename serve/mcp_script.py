@@ -116,6 +116,18 @@ def entry_in(folder: Path) -> Path:
     raise PlanError("This folder has no script or program to start. Choose the file that starts the server.")
 
 
+def described_by(script: Path) -> Path | None:
+    """The tool.json beside a script that names it as its entry (a tool of Lumo's), if there is one."""
+    meta = script.parent / "tool.json"
+    if script.name.lower() == "tool.json" or not meta.is_file():
+        return None
+    try:
+        entry = json.loads(meta.read_text(encoding="utf-8-sig")).get("entry")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return meta if isinstance(entry, str) and entry.replace("\\", "/").split("/")[-1] == script.name else None
+
+
 def plan(command: str, args: list, cwd: str | None, path_env: str | None = None) -> tuple[list[str], str | None]:
     """What to start for a server's command and arguments -> (argv, working folder).  A command that is a program on
     the PATH or a path to one is started as it is."""
@@ -133,6 +145,9 @@ def plan(command: str, args: list, cwd: str | None, path_env: str | None = None)
         p = entry_in(p)
     p = p.resolve()
     here = cwd or str(p.parent)
+    meta = described_by(p)
+    if meta is not None:                                 # a script of Lumo's picked on its own: its tool.json says how
+        p = meta
     if p.name.lower() == "tool.json" or (p.suffix.lower() in SCRIPTS and not is_mcp_server(p)):
         return [sys.executable, str(Path(__file__).resolve()), str(p), *args], here
     if p.suffix.lower() in SCRIPTS:
@@ -255,6 +270,13 @@ def describe(target: Path) -> dict:
 def run_tool(tool: dict, arguments: dict) -> dict:
     """One call: the script with the arguments as JSON in LUMO_TOOL_INPUT and on its stdin; what it prints back."""
     entry = tool["entry"]
+    if set(arguments) == {"input"} and isinstance(arguments["input"], str):   # the plain script's one input: a JSON
+        try:                                                                 # object given as text goes as the object
+            obj = json.loads(arguments["input"])
+            if isinstance(obj, dict):
+                arguments = obj
+        except ValueError:
+            pass
     if not entry.is_file():
         return {"content": [{"type": "text", "text": f"{entry} doesn't exist any more."}], "isError": True}
     data = json.dumps(arguments, ensure_ascii=False)
