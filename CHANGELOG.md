@@ -127,6 +127,12 @@ this release.
 **Files dragged from Explorer attach to the chat in the app.** The window's own drop handler took them before the
 page, so a drop in Mantissa's window did nothing; the chat's drop, which already worked in the browser, now gets them.
 
+**Attachments are tidy in the chat.** A scanned PDF is one card, "Documento.pdf · 2 pages", in the message box and in
+the sent message, and one × removes all its pages. A sent message's pictures are a grid of thumbnails, eight at most
+with "+N" for the rest, and a click opens them full screen with ← → between them. A file the server reads shows its
+card with "Reading…" at once, Send waits for it, and the same file dropped again is not attached twice. Without
+poppler a PDF is read in memory, with no temporary copy on disk.
+
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
 the other is more than 5% faster than both runs: on RTX 30 cards (sm_86) DFlash 2's block can cost more than it saves.
