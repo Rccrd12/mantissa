@@ -4697,6 +4697,58 @@ def qwen_decode_rate(cfg: dict, ids: list, extra: list, log, more: tuple = (), n
     return sum(int(f[1]) for f in done) / ms * 1000.0 if ms > 0 else None
 
 
+def routing_trace(cfg: dict, arm: str) -> tuple:
+    """(the engine's flags, the file) that record what the calibration's answers route, for profile_from_routing - or
+    ([], None) where the pack's expert profile stays as it is: Qwen4-35B-A3B's, or a config without one.  Only another
+    model of the Qwen4 engine takes it: its profile is make_profile.py's order with no traces (every expert in turn),
+    and on Qwen3.8-Flash-Next, larger than the RAM, the first start then filled the VRAM with experts the answers barely
+    used - 16-27% of them found there against 50% with a ranked profile, the rest waited on the SSD (12 tok/s on the 8
+    GB laptop, 2.0.4)."""
+    args = [str(x) for x in cfg.get("args") or []]
+    if "--expert-profile" not in args[:-1]:
+        return [], None
+    shape = profile_shape(Path(args[args.index("--expert-profile") + 1]))   # (the model's layers and experts)
+    if shape is None or shape == (Q.QWEN4_SHAPE["layers"], Q.QWEN4_SHAPE["experts"]):
+        return [], None
+    path = ROOT / f"mantissa-routing-{arm}.bin"
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return [], None
+    return ["--dump-routing", str(path)], path
+
+
+def profile_from_routing(cfg: dict, traces: list) -> bool:
+    """The pack's expert profile ranked by what the calibration's answers routed (tools/make_profile.py: those pairs
+    most used first, then every other one), so the first start fills the VRAM and the RAM tier with experts the model
+    uses.  Run after the calibration, so both of its arms start from the same profile.  The traces are removed.  True
+    when the profile was written."""
+    traces = [t for t in traces if t is not None]
+    try:
+        have = [t for t in traces if t.exists() and t.stat().st_size > 0]
+        args = [str(x) for x in cfg.get("args") or []]
+        out = Path(args[args.index("--expert-profile") + 1]) if "--expert-profile" in args[:-1] else None
+        shape = profile_shape(out) if out is not None else None
+        if not have or shape is None:
+            return False
+        tmp = out.with_name(out.name + ".new")
+        r = subprocess.run([sys.executable, str(ROOT / "tools" / "make_profile.py"), *map(str, have), "--out", str(tmp),
+                            "--n-layer", str(shape[0]), "--n-expert", str(shape[1])], capture_output=True, text=True)
+        if r.returncode != 0 or profile_shape(tmp) != shape:
+            tmp.unlink(missing_ok=True)
+            return False
+        os.replace(tmp, out)                           # (a new file: a pack linked with another one is not written through)
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        for t in traces:
+            try:
+                t.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
     """The DFlash 2 drafter against the MTP drafter on this PC: the same answers (BENCH_TOPICS: two code questions and
     one in prose, greedy, 256 tokens each after a 96-token warm-up) decoded with each, the engine's own decode rate over
@@ -4724,12 +4776,16 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
                  lambda what: f"{('with DFlash 2', 'with the MTP drafter')[which[0]]}: {what}")
     with open(ROOT / "mantissa-dflash2-calibration.log", "w", encoding="utf-8") as log:
         try:
-            df = qwen_decode_rate(dict(cfg, args=args), prompts[0], [], log, tuple(prompts[1:]), 256, 96, now)
+            dump0, trace0 = routing_trace(cfg, "dflash2")
+            df = qwen_decode_rate(dict(cfg, args=args), prompts[0], dump0, log, tuple(prompts[1:]), 256, 96, now)
             which[0] = 1
-            mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], [], log,
+            dump1, trace1 = routing_trace(cfg, "mtp")
+            mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], dump1, log,
                                    tuple(prompts[1:]), 256, 96, now)
         finally:
             S.progress(None)
+    if profile_from_routing(cfg, [trace0, trace1]):    # (after both: each drafter measured from the same profile)
+        say("  The expert profile: ranked by what these answers used.")
     if df is None or mtp is None:
         warn("the DFlash 2 drafter could not be measured (mantissa-dflash2-calibration.log says why): the config "
              "keeps it")
@@ -4783,11 +4839,15 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
     now = phases(2 * 3, lambda what: f"{('without drafting', 'with the MTP drafter')[which[0]]}: {what}")
     with open(ROOT / "mantissa-mtp-calibration.log", "w", encoding="utf-8") as log:
         try:
-            off = qwen_decode_rate(dict(cfg, args=args), ids, ["--mtp-max-t", "1"], log, now=now)
+            dump0, trace0 = routing_trace(cfg, "off")
+            off = qwen_decode_rate(dict(cfg, args=args), ids, ["--mtp-max-t", "1"] + dump0, log, now=now)
             which[0] = 1
-            on = qwen_decode_rate(dict(cfg, args=args), ids, [], log, now=now)
+            dump1, trace1 = routing_trace(cfg, "on")
+            on = qwen_decode_rate(dict(cfg, args=args), ids, dump1, log, now=now)
         finally:
             S.progress(None)
+    if profile_from_routing(cfg, [trace0, trace1]):    # (after both: with and without drafts from the same profile)
+        say("  The expert profile: ranked by what these answers used.")
     if off is None or on is None:
         warn("the drafter could not be measured (mantissa-mtp-calibration.log says why): decoding without it")
         return None
