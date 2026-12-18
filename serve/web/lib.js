@@ -125,7 +125,7 @@ export function headers(json = false) {
   if (json) h["Content-Type"] = "application/json";
   return h;
 }
-// another device whose sign-in ended (Settings > Use on your phone: signed out from elsewhere, the PIN changed): the
+// another device whose sign-in ended (Settings > Use on other devices: signed out from elsewhere, the PIN changed): the
 // server's 401 says sign_in, and the page goes back to the sign-in page (an API-key 401 on this PC says nothing of it)
 export async function signInAgain(r) {
   if (r.status !== 401) return false;

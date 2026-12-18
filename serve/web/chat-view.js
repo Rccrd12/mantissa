@@ -412,11 +412,14 @@ class Answer extends Component {
     if (!streaming && this.clock) { clearInterval(this.clock); this.clock = null; }
     if (streaming && S.busy.chat) autoPreview(S.busy.chat.id, m);   // (a page made: the Preview opens on it)
     const live = (S.metrics && S.metrics.live) || {};
+    // reading the prompt, or a tool's results: what the last poll said, unless a token came after it was sent - the
+    // poll is a second old at most, and "Reading the results" stayed over the first lines of the next round
+    const reading = streaming && live.state === "reading" && !(m._tokAt > S.metricsAt);
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
                  m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show, previewOpen() ? S.preview.path : "",
                  m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, modeOf(),
                  (m.tools || []).map((t) => `${t.ask ? (t.ask.sent || "a") : ""}${t.stuck ? "s" : ""}${Object.keys(t.put || {}).length}`).join(),
-                 streaming ? `${Math.floor(performance.now() / 250)}${live.prompt_read}` : ""].join("|");
+                 streaming ? `${Math.floor(performance.now() / 250)}${live.prompt_read}${reading ? "r" : ""}` : ""].join("|");
     if (!force && sig === this.sig) return;
     this.sig = sig;
     // the reasoning: a card while it thinks, then a capsule that opens to its trace (trace.js)
@@ -425,7 +428,7 @@ class Answer extends Component {
     const state = paintTrace(this.det, m, {
       streaming, show: P.show, level: lv && lv.id !== "none" ? lv : null,
       live: tok && {tokens: tok.n, rate: tok.rate, secs: m._th0 ? (performance.now() - m._th0) / 1000 : null},
-      reading: streaming && live.state === "reading" ? {tokens: live.prompt_total || live.prompt_tokens,
+      reading: reading ? {tokens: live.prompt_total || live.prompt_tokens,
         pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null,
       // (a message sent with the model unloaded waits for its load: that, not the prompt, is what it waits for)
       loading: streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null});
@@ -451,7 +454,7 @@ class Answer extends Component {
     body.classList.toggle("is-streaming", streaming && !!m.text && m._late == null);   // (no caret while it thinks)
     // "Writing · 698 tokens · 44 tok/sec" under the answer being written (the speed right now; the mean once done)
     // (and "Reading · 76%" while it reads the results of a tool it called in the text)
-    const rd = streaming && !m.error && m.text && live.state === "reading" ? live : null;
+    const rd = !m.error && m.text && reading ? live : null;
     const ls = rd ? `${rd.prompt_total ? `${fmt(100 * (rd.prompt_read || 0) / rd.prompt_total)}%` : ""}`
       : streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
     line.hidden = ls == null;

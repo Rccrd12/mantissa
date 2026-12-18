@@ -188,6 +188,21 @@ class WorkspaceTest(unittest.TestCase):
         self.assertFalse(folder.exists() and any(folder.iterdir()))
         self.assertEqual(sp.of("c1").manifest(), [])
 
+    def test_a_copy_changed_in_its_answer_goes_when_it_is_written_again(self):
+        # copied in and changed by the same answer: written again, the copy goes, so the next one isn't "game (2).html"
+        src = Path(self.tmp.name) / "pc" / "game.html"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text("dmg:16", encoding="utf-8")
+        sp = self.spaces
+        sp.call("c3", W.COPY, {"path": str(src)}, True, "a1")
+        self.assertTrue(sp.call("c3", W.EDIT, {"path": "game.html", "old": "16", "new": "15"}, True, "a1")["ok"])
+        sp.rewind("c3", ["a1"])
+        folder = sp.of("c3").dir
+        self.assertFalse(folder.exists() and any(folder.iterdir()))
+        self.assertEqual(sp.of("c3").manifest(), [])
+        r = sp.call("c3", W.COPY, {"path": str(src)}, True, "a2")
+        self.assertIn("to game.html", r["text"])
+
     def test_a_command_is_undone_too(self):
         from unittest import mock
         from serve import sandbox

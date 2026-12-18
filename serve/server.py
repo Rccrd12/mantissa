@@ -59,11 +59,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import gpu_map, loop_guard, model_api, model_pull, models, usage  # noqa: E402
-from serve import access, attach  # noqa: E402  (access: Settings > Use on your phone)
+from serve import access, attach  # noqa: E402  (access: Settings > Use on other devices)
 from serve import workspace  # noqa: E402  (the web app chats' folders of copies)
 from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
-from serve import chat_sync  # noqa: E402  (Settings > Use on your phone's Same chats everywhere)
+from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
@@ -74,7 +74,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             unmark_literals, LiteralMemo,
                             INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter,
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
-                            Gemma4Rewriter)
+                            Gemma4Rewriter, MS_EOS, MS_THINK_END)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
 from serve import zim  # noqa: E402  (the web app's offline library: ZIM files, an extra off until files are added)
@@ -524,9 +524,21 @@ class ContextOverflow(ValueError):
     context overflow and answer by compacting the conversation (#432)."""
     code = "context_length_exceeded"
 
+    def __init__(self, message: str, tokens: int | None = None, limit: int | None = None):
+        super().__init__(message)
+        self.tokens, self.limit = tokens, limit     # what the request needs and the context holds, in tokens
 
-def error_body(e: Exception, kind: str = "invalid_request_error") -> dict:
-    """An error response's body: OpenAI's shape, with the exception's `code` when it has one (ContextOverflow)."""
+
+def error_body(e: Exception, kind: str = "invalid_request_error", anthropic: bool = False) -> dict:
+    """An error response's body: OpenAI's shape, with the exception's `code` when it has one (ContextOverflow).
+    anthropic (/v1/messages): Anthropic's shape, and a context overflow in Anthropic's own words, "prompt is too long:
+    N tokens > M maximum" - the words Claude Code reads as a full context, and answers by compacting the conversation
+    (with any other text it stopped at the error)."""
+    if anthropic:
+        err = {"type": kind, "message": str(e)}
+        if isinstance(e, ContextOverflow) and e.tokens and e.limit:
+            err = {**err, "message": f"prompt is too long: {e.tokens} tokens > {e.limit} maximum", "code": e.code}
+        return {"type": "error", "error": err}
     err = {"type": kind, "message": str(e)}
     if getattr(e, "code", None):
         err["code"] = e.code
@@ -2764,7 +2776,7 @@ class Service:
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.api_key_from = None                       # where it came from: "command line", "config" or "page"
-        self.access = access.Access()                  # who else may come in (Settings > Use on your phone)
+        self.access = access.Access()                  # who else may come in (Settings > Use on other devices)
         self.chats = chat_sync.ChatSync(ROOT)            # the chats shared between this PC and the phone (main: beside the configs)
         self.host_from = None                          # "--host": the command line fixed the address, the page can't
         self.httpd = None                              # the listening server (rebind() replaces it)
@@ -2838,14 +2850,17 @@ class Service:
                             _special_ids("<|content_model_end_sampling|>") +
                             # Gemma 4: its turn's end, its end of text, and <|tool_response> - written after its calls,
                             # where the results go in
-                            _special_ids(G4_TURN_END) + _special_ids(G4_EOS) + _special_ids(G4_RESPONSE))
+                            _special_ids(G4_TURN_END) + _special_ids(G4_EOS) + _special_ids(G4_RESPONSE) +
+                            # Mistral 5 Nano: its end of text
+                            _special_ids(MS_EOS))
         # a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just the
         # same: the text stops there.  Only markers that are special tokens in this vocabulary count.
         self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>") if _special_ids(s)]
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows
         self.think_budget = 0
-        end = _special_ids("</think>") or _special_ids(G4_CHANNEL_END)   # (Gemma 4's thinking ends at <channel|>)
+        end = _special_ids("</think>") or _special_ids(G4_CHANNEL_END) or _special_ids(MS_THINK_END)
+        # (Gemma 4's thinking ends at <channel|>, Mistral's at [/THINK])
         self.think_end_id = end[0] if end else None
         # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a tokenizer
         # that names its "eos" ends there only; otherwise the engine ends at every turn-end token of its vocabulary,
@@ -2854,6 +2869,12 @@ class Service:
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
+
+    def images_on(self) -> bool:
+        """Whether this model reads pictures: its vision encoder is running, or it is not loaded yet and its config
+        has one (--start-unloaded: the encoder starts with the model, which a request with pictures loads).  A
+        scanned PDF sent before the first load is pictures, as it is after it."""
+        return self.vision is not None or (self.standby is not None and self.standby_images)
 
     def cjk_supported(self) -> bool:
         """Whether "block_cjk" works here: an engine that applies a logit bias (INFO logit_bias=1) and a vocabulary."""
@@ -3574,7 +3595,7 @@ class Service:
             except OSError as e:
                 print(f"[mantissa] could not change the port in {script.name}: {e}", flush=True)
 
-    # -------------------------------------------------------------- Settings > Use on your phone (serve/access.py)
+    # -------------------------------------------------------------- Settings > Use on other devices (serve/access.py)
     def access_info(self, who, session=None) -> dict:
         """The page's state: the mode, where the server listens, the addresses a phone can use (this PC's LAN ones, its
         Tailscale address and name, an https address `tailscale serve` already proxies here), the signed-in devices.  The
@@ -4948,13 +4969,13 @@ class Service:
             if room < 1:
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
                                       f"({len(ids)} tokens) leaves no room to answer in the context; the prompt is "
-                                      "never truncated")
+                                      "never truncated", len(ids) + 1, len(ids) + room)
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
-                                      "are never truncated")
+                                      "are never truncated", len(ids) + max_new, len(ids) + room)
             max_new = room                  # a shorter completion beats a 400 (llama.cpp's way); room >= 1 here
         thinking = kwargs.get("enable_thinking", True) is not False
         if thinking and self.think_end_id is not None:
@@ -4965,10 +4986,12 @@ class Service:
                 given["_think_resume"] = resume
         return ids, thinking, max_new
 
-    def chat_prompt(self, req: dict):
+    def chat_prompt(self, req: dict, api: str = "openai"):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
-        level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req, inkling=getattr(self.template, "inkling", False))
+        level included), for measuring its prompt without running it.  api "anthropic": the request is Anthropic's
+        (/v1/messages/count_tokens)."""
+        to_messages = anthropic_to_messages if api == "anthropic" else openai_to_messages
+        messages, tools, kw = to_messages(req, inkling=getattr(self.template, "inkling", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         own = {t.get("name") for t in tools or []}
         if req.get("strata_mcp") is True and self.mcp is not None:
@@ -5019,7 +5042,7 @@ class Service:
         text = self.tok.decode(ids)
         return {"content": text, "prompt": text}
 
-    def count_tokens(self, req: dict) -> dict:
+    def count_tokens(self, req: dict, api: str = "openai") -> dict:
         """POST /api/tokens: how many tokens this chat request's prompt takes - the same template, thinking level,
         tools and tokenizer as prepare(), with nothing run (no image encoder: a picture or a video counts as its
         marker, so the count is approximate then).  The web app's context meter.  {"text": ...} alone: that text's
@@ -5028,7 +5051,7 @@ class Service:
             # a file's text alone (the page asks before it attaches a big one: is it over the context?), its special
             # tokens' text read as text - as the file goes into the prompt
             return {"tokens": len(self.tok.encode(req["text"], parse_special=False)), "max_context": self.engine.max_context}
-        messages, tools, kw = self.chat_prompt(req)
+        messages, tools, kw = self.chat_prompt(req, api)
         media = media_of(messages)
         return {"tokens": len(self.render_ids(messages, tools, kw)), "images": len(media),
                 "approximate": bool(media), "max_context": self.engine.max_context}
@@ -5583,13 +5606,18 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         responses = (sampling or {}).get("_responses") is True
-        single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
+        # one call at most: parallel_tool_calls false (Responses, Chat Completions), or Anthropic's tool_choice
+        # {"disable_parallel_tool_use": true} - the answer ends at the first complete call
+        tc = (sampling or {}).get("tool_choice")
+        single_tool = (sampling or {}).get("parallel_tool_calls") is False or (
+            isinstance(tc, dict) and tc.get("disable_parallel_tool_use") is True)
         def new_parser(in_thinking=None):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, inkling=getattr(self.template, "inkling", False),
                                 gemma4=getattr(self.template, "gemma4", False),
+                                mistral=getattr(self.template, "mistral", False),
                                 strict_tools=responses, single_tool=single_tool)
         parser = new_parser()
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
@@ -7699,7 +7727,7 @@ def make_handler(svc: Service):
                 self._json(401, {"error": {"type": "authentication_error", "message": f"wrong {what}"}, "left": n})
 
         def _access_post(self, path):
-            """Settings > Use on your phone.  The protection, the address and the key change only on this PC: a phone
+            """Settings > Use on other devices.  The protection, the address and the key change only on this PC: a phone
             signed in with a PIN must not be able to turn the protection off or lock the owner out.  Any signed-in
             device may sign the others out."""
             body = self._body()
@@ -8202,9 +8230,9 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._zim_page()
             elif path in ("/api/sync", "/api/sync/chat"):
-                self._sync_get(path)          # (Settings > Use on your phone's Same chats everywhere: serve/chat_sync.py)
+                self._sync_get(path)          # (Settings > Use on other devices's Same chats everywhere: serve/chat_sync.py)
             elif path == "/api/access":
-                # Settings > Use on your phone: this PC, or a device signed in (or with the key) - not one let in by "none"
+                # Settings > Use on other devices: this PC, or a device signed in (or with the key) - not one let in by "none"
                 if self.who.cls != "loopback" and not self.session and not self._key_ok():
                     self._json(403, {"error": {"type": "permission_error", "message": "sign in to see this"}})
                 elif self._authorized():
@@ -8310,7 +8338,14 @@ def make_handler(svc: Service):
                 print(f"[mantissa] request failed mid-answer: {message}", file=sys.stderr, flush=True)
                 self.close_connection = True
                 return
-            self._json(code, {"error": {"type": kind, "message": message}})
+            if self._anthropic_route():
+                self._json(code, {"type": "error", "error": {"type": kind, "message": message}})
+            else:
+                self._json(code, {"error": {"type": kind, "message": message}})
+
+        def _anthropic_route(self) -> bool:
+            """The request is Anthropic's Messages API: its errors go in Anthropic's shape."""
+            return self.path.split("?")[0].rstrip("/") in ("/v1/messages", "/v1/messages/count_tokens")
 
         def do_POST(self):
             TURN.clear() if TURN_TRACE else None
@@ -8446,11 +8481,20 @@ def make_handler(svc: Service):
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                if path == "/v1/messages/count_tokens":
+                    # Anthropic's token count (Claude Code's /context, and the size of what it attaches): the prompt
+                    # as /v1/messages would render it, nothing run.  Without it Claude Code guesses, or counts with a
+                    # whole request
+                    check_messages(req, nonempty=True)
+                    attach.expand_request(req, "anthropic", want_images=svc.vision is not None,
+                                          text_limit=text_file_limit(svc.engine.max_context))
+                    self._json(200, {"input_tokens": svc.count_tokens(req, api="anthropic")["tokens"]})
+                    return
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
                     # file parts (OpenAI file / Responses input_file / Anthropic document): their text, or a
                     # scanned PDF's pages as pictures, before anything reads the messages (serve/attach.py)
                     attach.expand_request(req, {"/v1/responses": "responses", "/v1/messages": "anthropic"}.get(
-                        path, "openai"), want_images=svc.vision is not None,
+                        path, "openai"), want_images=svc.images_on(),
                         text_limit=text_file_limit(svc.engine.max_context))
                 if path == "/v1/chat/completions":
                     self._openai(req)
@@ -8468,7 +8512,7 @@ def make_handler(svc: Service):
                 if self.answer_started:
                     self._fail(400, "invalid_request_error", str(e))
                 else:
-                    self._json(400, error_body(e))
+                    self._json(400, error_body(e, anthropic=self._anthropic_route()))
             except EngineFault as e:                         # (#827: not streamed - a status SDKs do not retry)
                 if self.answer_started:
                     self._fail(503, "server_error", died_text(e))
@@ -8695,7 +8739,7 @@ def make_handler(svc: Service):
                                                                                  "application/pdf" else "file")
             # the same text-file cap health advertises (the page's own limit), and the same images flag: a model
             # without vision gets a clear error instead of pictures its request would drop
-            self._json(200, attach.extract(name, raw, want_images=svc.vision is not None,
+            self._json(200, attach.extract(name, raw, want_images=svc.images_on(),
                                            text_limit=text_file_limit(svc.engine.max_context)))
 
         def _sse(self):
@@ -8831,7 +8875,7 @@ def make_handler(svc: Service):
             commands = False
             if use_files:
                 # the chat's folder of copies (serve/workspace.py); copying from this PC: this PC always, another device
-                # as Settings > Use on your phone says
+                # as Settings > Use on other devices says
                 may_copy = self.who is None or self.who.cls == "loopback" or svc.files_from_afar()
                 files = [t for t in workspace.tools() if t["name"] not in own and t["name"] not in {x["name"] for x in extra}
                          and (may_copy or t["name"] not in workspace.FROM_PC)
@@ -9153,7 +9197,7 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
 
 
 def rebind(svc: Service, host: str):
-    """Settings > Use on your phone: listen on `host` instead, same port, without a restart - the model stays loaded and
+    """Settings > Use on other devices: listen on `host` instead, same port, without a restart - the model stays loaded and
     answers being written go on (their connections are not the listening socket).  Where the system lets both listen at
     once (Windows: a wildcard beside a specific address) the new socket comes first; else (Linux) the old one closes and,
     SO_REUSEADDR letting the port be bound again at once, the new one takes it - or, failing that, the old address comes
@@ -9183,7 +9227,7 @@ SIGN_IN_FILES = {"/api/login", "/api/logout", "/web/login.js", "/web/login.css",
                  "/web/mantissa.css", "/web/sprite.svg", "/web/manifest.webmanifest", "/web/icon-32.png",
                  "/web/icon-180.png", "/web/icon-192.png", "/web/icon-512.png"}
 NOT_HERE = {"none": "Mantissa takes requests from the internet only with a password or the API key "
-                    "(Settings > Use on your phone, on the PC it runs on)",
+                    "(Settings > Use on other devices, on the PC it runs on)",
             "pin": "a PIN works only at home or over Tailscale: from the internet Mantissa needs a password or the API key",
             "password": "", "apikey": ""}
 ACCESS_NAMES = {"none": "no protection (home and Tailscale only)", "pin": "a PIN (home and Tailscale only)",
@@ -9760,7 +9804,7 @@ def main() -> int:
     open_transcript(cfg)
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
-    # Settings > Use on your phone keeps its choices beside the configs (one file for every model); its listen switch wins
+    # Settings > Use on other devices keeps its choices beside the configs (one file for every model); its listen switch wins
     # over the config's "host", the command line's --host over both
     remote = access.Access(Path(a.config).resolve().with_name(access.FILE) if a.config else None)
     # Settings > Tools' search service and its key, beside them too
@@ -10013,8 +10057,8 @@ def main() -> int:
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
-    # (not loaded yet: the page opens on the Models page, where the model is chosen and loaded)
-    page = f"http://{here}:{a.port}/" + ("#models" if svc.standby is not None else "")
+    # (the chat, loaded or not: the first message loads the model, and the Models page is one click away)
+    page = f"http://{here}:{a.port}/"
     svc.app_quit = lambda: request_stop(stop, "Mantissa's window was closed")
     app_note(url=page, pid=os.getpid())                 # (Mantissa for Windows: its window shows the page now)
     if os.environ.get("MANTISSA_APP_READY"):
@@ -10032,10 +10076,10 @@ def main() -> int:
         if not ips:
             print("       from other devices: http://<this PC's IP address>:" + str(a.port) + "/", flush=True)
         mode = remote.mode(svc.api_key)
-        print(f"       other devices need: {ACCESS_NAMES[mode]} (Settings > Use on your phone)", flush=True)
+        print(f"       other devices need: {ACCESS_NAMES[mode]} (Settings > Use on other devices)", flush=True)
         if mode == "none":
             print("       WARNING: no protection - anyone on your network can use this model. Choose a PIN, a password "
-                  "or the API key in Settings > Use on your phone", flush=True)
+                  "or the API key in Settings > Use on other devices", flush=True)
         if os.name == "nt":
             print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "
                   "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Mantissa " + str(a.port) + "\" "

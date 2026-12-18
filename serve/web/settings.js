@@ -1,9 +1,9 @@
 // serve/web/settings.js - the Settings dialog, its pages in five groups: General (Appearance; Chat defaults:
 // the running model - its context size, also on the Models page's Engine settings, and the port - sampling, thinking,
 // shared with other apps; Global instructions), Integrations (Connect your tools: the OpenAI and Anthropic base URLs, the
-// model's name, the API key and the examples on one page, as in v1.1.52; Use on your phone: other devices, their sign-in
+// model's name, the API key and the examples on one page, as in v1.1.52; Use on other devices: other devices, their sign-in
 // and a QR code per address; MCP tools), Usage (the tokens the models read and wrote, their speed, the last 30
-// days), Privacy (Data) and About (updates).  A change applies at once; the two that restart the model (the
+// days), Privacy (Data) and About (Help: what to do when something goes wrong, help.js; updates).  A change applies at once; the two that restart the model (the
 // context size, the port) ask first.  The look ("Strumento"): two rounded panels on the ground - the list of pages, each
 // with its state on the right (the theme, Custom, the servers, the answers counted, the version), and the open page, its
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
@@ -23,17 +23,19 @@ import {TurboButton} from "./turbo.js";
 import {previewAuto, setPreviewAuto} from "./preview.js";
 import {CtxSlider, Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {qrSvg} from "./qr.js";
+import {Help} from "./help.js";
 
 const GROUPS = [
   {label: "General", items: [{id: "general", label: "Appearance", icon: "settings"},
                              {id: "chat", label: "Chat defaults", icon: "gauge"},
                              {id: "instr", label: "Global instructions", icon: "edit"}]},
   {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
-                                  {id: "phone", label: "Use on your phone", icon: "phone"},
+                                  {id: "phone", label: "Use on other devices", icon: "phone"},
                                   {id: "tools", label: "Tools", icon: "tool"}]},
   {label: "Usage", items: [{id: "usage", label: "Usage", icon: "activity"}]},
   {label: "Privacy", items: [{id: "data", label: "Data and privacy", icon: "disk"}]},
-  {label: "About", items: [{id: "about", label: "About and updates", icon: "info"}]},
+  {label: "About", items: [{id: "help", label: "Help", icon: "help"},
+                           {id: "about", label: "About and updates", icon: "info"}]},
 ];
 const PAGES = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.id, i]));
 // other names a link or a hash may say: the Model page before the groups (its context size and port are on Chat
@@ -52,6 +54,7 @@ const FIND = {
          "offline library zim kiwix wikipedia",
   usage: "usage tokens read written cache speed tok/s answers chats days activity models reset",
   data: "data privacy clear delete chats browser",
+  help: "help troubleshooting problem slow speed crash memory out of memory load language chinese stutter lag bug report issue",
   about: "about version updates troubleshooting report log gpu cpu ram hardware setup again check folder",
 };
 const matches = (id, q) => {
@@ -97,10 +100,11 @@ const INTRO = {
   chat: () => `How ${modelName(S.health.model)} answers. Each model has its own.`,
   instr: () => "Every new chat starts with these. Change one chat's from its ⋯ menu.",
   connect: () => "Use Mantissa from any OpenAI- or Anthropic-compatible app.",
-  phone: () => "Open Mantissa on your phone, at home or away. No cloud in between.",
+  phone: () => "Open Mantissa on your phone or another computer, at home or away. No cloud in between.",
   tools: () => "Tools the model can use in this page's chat.",
   usage: () => "What your models read and wrote, and how fast.",
   data: () => "Your chats and files stay in this browser. The server keeps none.",
+  help: () => "Fixes for the usual problems, and how to tell us when none works.",
   about: () => "Version, hardware and a report for when something breaks.",
 };
 
@@ -649,7 +653,7 @@ function Connect() {
 
 // In the background (Mantissa for Windows' window, serve/server.py set_app_option): the window's close hides it and the
 // server keeps serving phones and apps, quit from the icon by the clock; Start with Windows starts it hidden.  Other
-// devices reach it only through Use on your phone (its switch and its protection): the address shows once that is on.
+// devices reach it only through Use on other devices (its switch and its protection): the address shows once that is on.
 function Background() {
   const [a, setA] = useState(null), [busy, setBusy] = useState(false);
   useEffect(() => { api("api/app").then(setA, () => setA(null)); if (!S.access) loadAccess(); }, []);
@@ -679,13 +683,13 @@ function Background() {
       <${Switch} on=${!!a.autostart} label="Start with Windows" disabled=${busy || !local} onChange=${(on) => set("autostart", on)}/><//>` : null}
     ${lan ? html`<div class="addr"><span>From other devices</span><code>${lan.url}v1</code>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy the address for other devices" title="Copy" onClick=${() => copyText(`${lan.url}v1`)}><${Icon} name="copy" sm/></button></div>`
-      : html`<${Row} icon="wifi" label="Other devices" sub="Turn on Use on your phone to reach it from your Wi-Fi.">
-      <button type="button" class="btn btn--secondary btn--sm" onClick=${toPhone}>Use on your phone</button><//>`}
+      : html`<${Row} icon="wifi" label="Other devices" sub="Turn on Use on other devices to reach it from your Wi-Fi.">
+      <button type="button" class="btn btn--secondary btn--sm" onClick=${toPhone}>Use on other devices</button><//>`}
     ${open ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
-      <span>Anyone on your network can use Mantissa. Choose a protection in Use on your phone.</span></div></div>` : null}<//>`;
+      <span>Anyone on your network can use Mantissa. Choose a protection in Use on other devices.</span></div></div>` : null}<//>`;
 }
 
-// ------------------------------------------------------------------ Use on your phone (serve/access.py): whether other
+// ------------------------------------------------------------------ Use on other devices (serve/access.py): whether other
 // devices reach Mantissa (the server listens on every interface, or on this PC only), what they sign in with, a QR code
 // for each address a phone can open (at home: this PC's LAN addresses; anywhere: Tailscale's, its https one first), and
 // the steps for Tailscale and the Home screen.  The protection and the address change only on the PC itself (a phone
@@ -788,7 +792,7 @@ function Phone() {
 
     <${Group} cap="Chats">
       <${Row} icon="chat" label="Same chats everywhere"
-        sub=${a.sync ? "Your phone shows the chats of this PC, and the other way round." : "Shows this PC's chats on your phone, and the phone's here."}>
+        sub=${a.sync ? "Your other devices show the chats of this PC, and the other way round." : "Shows this PC's chats on your other devices, and theirs here."}>
         <${Switch} on=${!!a.sync} label="Same chats everywhere" disabled=${!local || busy} onChange=${shareChats}/><//>
       ${a.sync && a.mode === "none" ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
         <span>Phones can't see the chats without a protection. Choose one below.</span></div></div>` : null}<//>
@@ -827,7 +831,7 @@ function Phone() {
     <${Group} cap="Files on this PC">
       <${Row} icon="folder" label="Let other devices use this PC's files" cls=${a.mode === "none" ? "set-row--off" : ""}
         sub=${a.mode === "none" ? "Needs a PIN, a password or the API key." :
-          a.files.on ? "Chats on your phone can copy them and write changes back." : "Only chats on this PC can copy them."}>
+          a.files.on ? "Chats on other devices can copy them and write changes back." : "Only chats on this PC can copy them."}>
         <${Switch} on=${a.files.on && a.mode !== "none"} label="Let other devices use this PC's files"
           disabled=${!local || busy || a.mode === "none"}
           onChange=${(on) => run(() => api("api/access/files", {method: "POST", body: {on}}))}/><//><//>
@@ -1097,7 +1101,7 @@ function About() {
 
 // ------------------------------------------------------------------ the dialog
 const BODIES = {general: General, chat: ChatDefaults, instr: Instructions, connect: Connect, phone: Phone,
-                tools: Tools, usage: Usage, data: Data, about: About};
+                tools: Tools, usage: Usage, data: Data, help: Help, about: About};
 export function SettingsDialog() {
   const box = useRef(null), panel = useRef(null), body = useRef(null);
   const want = OLD_IDS[S.settings] || S.settings;

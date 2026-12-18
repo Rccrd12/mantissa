@@ -7,13 +7,14 @@ export const S = {
   // what the server says
   health: {model: "mantissa", images: false, max_context: 0, version: null, api_key: false, mcp_tools: false},
   metrics: null,            // GET /metrics, every second
+  metricsAt: 0,             // when that poll was sent (performance.now())
   conn: "connecting",       // "ok", "connecting", "down" (three failed polls), "key" (an API key is needed)
   mcp: {servers: [], tools: 0},
   ctxInfo: null,            // GET /api/context
   portInfo: null,           // GET /api/port
   websearch: null,          // GET /api/websearch: Settings > Tools' search service and which keys are saved
   zim: null,                // GET /api/zim: Settings > Tools' offline library, its .zim files
-  access: null,             // GET /api/access: Settings > Use on your phone
+  access: null,             // GET /api/access: Settings > Use on other devices
   thinkBudget: null,        // GET /api/thinking-budget: {budget, supported, saved}
   update: null,             // GET /api/update
   updateWatch: null,        // {to, down, st}: an update in progress (st: the Windows app's download, GET /api/update's state)

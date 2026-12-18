@@ -1,4 +1,4 @@
-// serve/web/qr.js - a QR code for an address, made in the page (Settings > Use on your phone): no network, no library.
+// serve/web/qr.js - a QR code for an address, made in the page (Settings > Use on other devices): no network, no library.
 // Byte mode, error correction M (a code still reads with ~15% of it smudged or under a glare), versions 1-10 (up to 213
 // bytes: any address Mantissa shows), the mask with the lowest penalty (ISO/IEC 18004 §7.8.3).  The same modules as
 // Kazuhiko Arase's qrcode-generator for every version and mask, each code decoded with zxing-cpp (tools/test_qr.mjs).
