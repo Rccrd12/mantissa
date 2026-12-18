@@ -23,11 +23,11 @@ On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
 
 | GGUF | Prompt, 4K / 16K tokens | Answer, code |
 |---|---|---|
-| `IQ2_XXS`, 29 GB | 270-300 / 260-309 tok/s | 17.4 tok/s |
+| `IQ2_XXS`, 29 GB | 270-300 / 260-309 tok/s | 19.6 tok/s, 17.4 with the dense layers in Q8_0 |
 | `IQ2_S`, 28.8 GB | 66-72 tok/s at 663 tokens | 24-26 tok/s on a short chat |
 | `MXFP4_MOE`, 53.4 GB | 10-12 tok/s at 663 tokens | 7 tok/s, 13 after a short prompt |
 
-On the same code prompt, 300 tokens greedy, three runs each, interleaved: Mantissa 17.4 tok/s, llama.cpp 14.0 (`-ngl 99 -ot exps=CPU -t 12`). The experts don't all fit in 32 GB of RAM, so the answer's speed depends on how many Windows' file cache holds: the same build gave 9-18 tok/s from run to run, and 24-25 on a text that repeats. llama.cpp read the 4K prompt at 232 tok/s by default, 415 with `-ub 2048` and the experts of 40 layers on the CPU; at 16K, 317.
+On the same code prompt, 300 tokens greedy, three runs each, interleaved: Mantissa 17.4 tok/s with the GGUF's Q8_0 dense layers, llama.cpp 14.0 (`-ngl 99 -ot exps=CPU -t 12`). The experts don't all fit in 32 GB of RAM, so the answer's speed depends on how many Windows' file cache holds: the same build gave 9-18 tok/s from run to run, and 24-25 on a text that repeats. llama.cpp read the 4K prompt at 232 tok/s by default, 415 with `-ub 2048` and the experts of 40 layers on the CPU; at 16K, 317.
 
 `IQ2_S` fits in RAM; `MXFP4_MOE` doesn't, and the experts left out are read from the SSD. AtomicChat's `IQ2_S` loses too much: on the same 760-token text its perplexity is 17.3 in llama.cpp PR 35028 and 17.4 in Mantissa, against 3.6 and 3.5 for `MXFP4_MOE`, and in chat its thinking falls into loops. Use `MXFP4_MOE` for answers you need, and check a new quant with `llama-perplexity` before trusting it.
 
@@ -41,7 +41,7 @@ How it runs: the experts the GPU's cache holds run there, the others on the CPU 
 
 The GGUFs leave out the model's MTP head, which guesses the next three tokens. `tools/nemochonk_mtp_gguf.py` makes it a GGUF of its own from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`), and `--mtp FILE` loads it.
 
-With it the answer is the same, and 72% of the guesses are kept, 3.2 tokens a step; on the laptop above it is no faster, because the tokens a step checks pick their own experts and the CPU computes most of them. It is off unless `--mtp` is given.
+With it 72% of the guesses are kept, 3.2 tokens a step. On `IQ2_XXS` two guesses a step, `NEMO_MTP_DRAFT=2`, were 9% faster on the laptop and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
 
 ## Settings
 
@@ -53,6 +53,7 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_GUESS`: the next layer's experts a generated token asks of the file cache ahead, 10 by default, 0 for none.
 - `NEMO_TIER=1`: the lane's experts in a cache of the engine's own, read straight from the SSD, instead of Windows' file cache; on the laptop it held less and was slower.
 - `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.
+- `NEMO_DENSE_Q=5`: the dense layers on the GPU in Q5_0 instead of Q8_0, which leaves room for twice the experts: 19.6 tok/s against 16.8 on the laptop, perplexity 1.2-1.6% higher on code and technical prose. The config sets it; `4` loses about 9%.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none; `NEMO_CKPT_EVERY` the generated tokens between two, 128 by default.
