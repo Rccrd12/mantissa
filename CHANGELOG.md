@@ -7,7 +7,284 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## 2.0.2 (not released yet)
+## 2.1.0 (2026-12-18)
+
+**Mantissa opens on the chat.** With the model not loaded yet it opened on the Models page; the first message loads
+the model, as Load does.
+
+**A scanned PDF attaches before the model has loaded.** With a model that reads images but was not loaded yet, its pages
+were refused as if the model read none; they now attach as pictures, as they do once it has loaded.
+
+**A model without images reads a scanned PDF's text.** Its pages are read by the OCR Windows already has, up to 20, and
+attached as text with a note that names and numbers may be misread; elsewhere by tesseract when it is installed. Without
+an OCR the message says to choose a model that reads images.
+
+**The model works on copies of your files.** Each chat has a folder of its own: the model copies a file
+or a folder of this PC into it, then reads, searches and changes the copies, never the originals. Under the answer each
+changed copy shows its differences and **Write it over the original**, which is the only way a change reaches your file.
+To see what a folder holds, the model lists it by name, sizes and dates, without copying anything; it copies only the
+files it needs to read or change.
+Keys, passwords, browser profiles, network paths and Mantissa's own folder are never copied. A chat on another device
+copies only with Settings › Use on your phone › Files on this PC on, and a PIN, a password or the API key set. The folder
+goes with its chat.
+
+**The model runs commands, after your click.** On Windows, when it needs to run a script or a program, the chat
+shows the command and asks: Deny, Allow, or Allow for this chat. It runs in a sandbox that sees only the chat's folder
+of copies, without the internet unless the command needs it, and that one is asked every time: pip install, npm install, a
+download or a git clone always count as needing it. The files it makes
+show under the answer like the others. A command has no short time limit: while it runs its card shows Stop. It may use
+the RAM free when it starts, less 2 GB kept for Windows and the model.
+
+**Each chat has its permissions: Chat, Ask or Run.** The word left of Thinking, or **+** › Permissions, sets them for
+the chat. Chat reads your files and makes a plan, never edits or runs anything; Ask, the default, works freely on the
+copies and offline commands, and asks before a command uses the internet or an MCP tool acts outside the copies; Run
+never asks. In every mode a copy reaches your file only when you put it back. On one row the word gives its place to
+the text once the text reaches it.
+
+**The model keeps a plan.** On a longer task it writes its steps with `update_plan`, shown at the top of its answer and
+ticked off as it goes; a plan made in Chat starts with **Start with Ask** or **Start with Run**. Mantissa also puts a
+turn right once when the model writes a tool call as text, says it changed a file without doing it, announces a step
+and stops, or says nothing after its tools; a line in the answer says so. When it makes the same call three times with
+the same result, it is told, and the chat offers to stop it. At the tool rounds' limit, **Continue** takes it on.
+
+**Putting copies back is safer.** The original is saved first, with the date, beside the chat's folder; one edited
+since the copy was made is not overwritten without asking. Two changed copies or more show **Review and put back…**:
+tick them, see their changes, write them in one go.
+
+**A Preview beside the chat.** A page or a game the model makes opens live in a panel on the right, and reloads
+when its files change; pictures, SVG and Markdown show there too, and a Python script runs on **Run**, in the sandbox,
+with its output and the pictures it made above its code. Open it from a file's card under the answer, from the panel
+button at the top of the chat, or from a code block's Preview. A page runs in a sandbox of its own, cut off from
+Mantissa's pages and its API; the globe in its bar turns off what it loads from the web. Drag its edge to make it wider.
+It opens by itself when the model makes a page or a picture, unless you closed it in that chat (Settings › General
+turns that off), and goes full screen inside Mantissa from its bar. The file's card it shows is marked, a page's card
+has a play mark, and on this PC a card shows its folder. The model writes games and apps with a window as web pages,
+so they play in the Preview; a Python window still opens on the PC itself. **Run** is a terminal: what the script
+prints shows as it comes, prompts included, and a line typed at the bottom goes to its input, so a game that asks for
+a number plays there. Closing the panel stops it.
+
+**An answer written again takes its files back.** Regenerate, or an earlier message edited, undoes what the answers
+removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A copy the answer took in and then changed goes
+too, so the next answer's copy keeps its name instead of becoming `game (2).html`. A fork gets its own copy of the
+folder, as it was at the message it starts from. Show in folder selects the file in Explorer even when its name has a
+space, instead of opening Documents.
+
+**Delete removes one message.** Under every message, yours too, with Undo; the last answer's files go with it.
+A command that ran and ended with a code other than 0, like a failing test, shows that code instead of a red Error.
+When the model reads a tool's result again before going on, the answer shows how far it has read, not only the sidebar.
+It says Reading only while it reads: Thinking or Writing as soon as the first token of the next round shows.
+An answer with tools counts the tokens and the speed of all its rounds, not only of the last one.
+When the model thinks again after it has written, its thought shows under the text as it comes, instead of a bare Writing.
+
+**Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
+the formulas, one for the cards and one for the files: off, the model gets no file tools and no commands.
+
+**Cards in the answers.** The chat draws cards: checklists you tick, quizzes, bar and line charts, steps,
+side-by-side comparisons, a calculator with sliders, plots and timelines, beside the tips and warnings it already drew.
+The model learns them from the chat's own instructions (```mantissa-quiz and the like) and uses them unasked, in the user's language; a block it gets wrong stays as code.
+
+**VRAM, RAM and SSD under the model's card.** The sidebar's card shows the memory in use under the context:
+Mantissa's VRAM with other programs' hatched, the RAM, and, only while experts are read from the SSD, how many GB of
+experts live there alone.
+
+**A sandbox for the commands models will run (Windows).** `mantissa-sandbox.exe` runs one command in an
+AppContainer: the chat's folder only, no internet unless allowed, none of the server's keys, stopped with everything it
+started. `serve/sandbox.py` is the server's side.
+
+**Long chats compact.** Compact the chat (a chat's ⋯ menu, or the model menu) has the model sum up the
+conversation; from the next question on it reads that summary in place of the messages it stands for, which stay on
+screen above a "Chat compacted" line that opens the summary. With the context over 80% full after an answer, the chat
+compacts by itself as soon as that answer ends, a question typed meanwhile going once it is done, and before the next
+question when it could not then (Settings › Chat defaults › Compact by itself, on). The system message
+stays first and unchanged, so its cached prefix holds.
+
+**The local model can search the web.** Settings › Tools › Let the model search the web (off by default, also
+in the + menu) gives the chat's model `web_search` and `web_fetch` (serve/websearch.py, standard library only). A search
+goes to Bing with Bing News next to it, Wikipedia when neither answers; a Bing answer that ignored the question is asked
+again once. The top pages are read from the PC running Mantissa (public addresses only, never this machine or the home
+network, redirects included), cut into passages, ranked against the question (BM25), and the model gets only the best
+ones with their links, so a small context goes a long way. Only the web app asks for these tools. Under the switch,, a
+search service with your own key (Tavily, Brave Search or Exa) can be asked first, the free search standing in when it
+gives nothing, a refused key or no credits left included, and the model is told so. The key stays on the server, in
+web-search.json beside the run config (owner-only on Linux); GET /api/websearch says only which keys are saved. `web_fetch` also reads a public API's JSON
+or plain-text answer as it is (a forecast's numbers in one call), says when a page builds its text with JavaScript so the
+model moves to another source, and cuts a long answer at 15,000 characters saying how much is left out.
+
+**An offline library: ZIM files, an extra.** Settings › Tools › Offline library takes .zim files already on the PC
+(Kiwix's Wikipedia, Stack Overflow, documentation...), by their path or from those found in Downloads, Documents and
+Kiwix's folder; they are read where they are through python-libzim (its full-text index, or the titles'), nothing
+extracted or copied (serve/zim.py, the list in zim.json beside the run config). With the web search off the model gets
+`offline_search` and `offline_read`: the best articles' passages, ranked as the web's pages, each named by its source,
+"Wikipedia (ZIM)", with a link to the article on Mantissa's own page (`/zim/...`, shown with none of its scripts). With
+the web search on, the library answers `web_search` when the web can't be reached, and the model is told so. A switch
+in the + menu turns it off. Files are added only from the PC itself. libzim is GPL-3.0, so Mantissa's builds don't
+carry it: the Offline library's Install downloads it from PyPI on the user's click (pip in a setup's .venv; on Windows
+the pinned wheel, its SHA-256 checked, into python/Lib/site-packages).
+
+**Messages typed while an answer runs go at its next step.** Enter (or Send) puts the message over the box,
+"At the next step": after the tool round that is running, the model reads it with the last result (`POST
+/v1/strata/mail`, the request's `strata_mail`), and the chat shows it there, the answer going on under it. When no step
+comes (no tools on, or the answer ends first) it goes as soon as the answer ends. Edit puts it back in the box, × drops
+it, Stop puts every one back. A reload mid-answer takes the answer up with its parts.
+
+**The same chats on the phone and on the PC.** Settings › Use on your phone › **Same chats everywhere** (off by
+default, turned on only on the PC) keeps a copy of every chat on the PC: a phone signed in shows the chats of the PC's
+window, a chat started on the phone shows on the PC, and a chat deleted on one goes from the other. The folders come
+along. Only this PC and devices signed in with the PIN, the password or the API key see them, never one let in with
+no protection; incognito chats are never shared. Turning it off deletes the PC's copy: each device keeps its own.
+
+**Mantissa can keep running when its window closes.** Settings › Connect your tools › In the background: with
+**Keep running in the background** on, closing the window hides it and the server keeps answering phones and apps
+through the API; an icon by the clock opens the window again or quits Mantissa. **Start with Windows** then starts it
+hidden at sign-in, the model loaded by the first request. A loaded model keeps its VRAM and RAM while hidden. Other
+devices still reach it only through Settings › Use on your phone, with its protection. Needs the new Mantissa.exe of
+this release.
+
+**Files dragged from Explorer attach to the chat in the app.** The window's own drop handler took them before the
+page, so a drop in Mantissa's window did nothing; the chat's drop, which already worked in the browser, now gets them.
+
+**Attachments are tidy in the chat.** A scanned PDF is one card, "Documento.pdf · 2 pages", in the message box and in
+the sent message, and one × removes all its pages. A sent message's pictures are a grid of thumbnails, eight at most
+with "+N" for the rest, and a click opens them full screen with ← → between them. A file the server reads shows its
+card with "Reading…" at once, Send waits for it, and the same file dropped again is not attached twice. Without
+poppler a PDF is read in memory, with no temporary copy on disk.
+
+**Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
+drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
+the other is more than 5% faster than both runs: on RTX 30 cards (sm_86) DFlash 2's block can cost more than it saves.
+The knobs are then measured with the drafter kept. Undo this tuning and Reset to defaults put the drafter before back.
+The setup's own speed calibration is unchanged.
+
+**Tune for this PC no longer tunes the draft floor while DFlash 2 drafts alone.** `--spec-min-p` is read by the MTP
+drafter only, so with DFlash 2 alone every value was the same speed and a winner was noise. It is still measured with
+the MTP drafter and with Auto.
+
+**Less noise between rounds.** A value and the default now take turns prompt by prompt (the default first on one
+prompt, the value first on the next) instead of all of one's prompts and then all of the other's, so a GPU clock that
+drifts or an expert cache that has just learned the prompt favours neither side.
+
+**The speed under an answer being written is the speed right now.** It covers the last 5 seconds, also with several
+answers running at once, where it was the mean since the first token; its tooltip says so. The figure under a finished
+answer is its average: "Average speed" in its details.
+
+**DFlash 2 no longer stays stuck on its longest window after a slow minute.** The engine prices each window size by
+its rounds and only re-measured sizes longer than the one it picked, so a few slow rounds at 3-4 tokens could keep 8
+tokens a round for the rest of the session even when only a quarter of them held (an RTX 5070 Laptop: 47-52 tok/s
+against 60-80). A smaller size whose figure is stale is now tried again too, one round every 256.
+
+**"session state allocation failed" says what it needed.** The engine's line now gives the VRAM the session needed for
+the context and the VRAM free, and what to lower. The failure in the logs came from 2.0.2 reloading an 8 GB card at a
+1M-token context with every KV cell in VRAM; since 2.0.3 that context streams its KV from RAM and starts.
+
+**A new chat no longer reads its system prompt again.** The start every new chat shares, its system prompt with the
+tools and the thinking level, is read once and kept in RAM by the Qwen engine, and every new chat goes on from it,
+whatever conversation ran in between. The app's own start is also read while the model loads, so the first chat finds
+it ready. Another system prompt, other tools or another thinking level is another start, kept beside it (four at most,
+1 GB of RAM: `--keep-prefix-gb`, `MANTISSA_KEEP_PREFIX_GB`).
+
+**Incognito chats.** The button left of a chat's ⋯ menu keeps the chat out of the list and out of the browser's
+storage: opening another chat, a new one or reloading the page deletes it. Click it again and the chat is saved like
+any other. Only a new chat can be made incognito. Its answers are not written to the server's disk either (no answer file for the page to come back to, no
+line in transcript.log), and one read to its end is dropped from memory at once.
+
+**A right-click menu of Mantissa's own.** In place of the browser's, it offers what fits where you click: Cut, Copy,
+Paste and Select all in a text box; Copy and Quote in the message on selected text; Open and Copy on a link; Copy and
+Save on a picture; Open the file and Show in folder on a file the model made; Copy, Download, Wrap long lines and Preview on
+a code block; Copy, Edit and Regenerate on a message; Try again on an error; a chat's, a folder's or a model's own items; New chat, Search chats, the sidebar, Settings and Reload elsewhere.
+Shift + right click still opens the browser's menu.
+
+**Settings › Usage replaces Usage and savings.** No more API prices and dollars: the page shows the tokens the models
+read, how much of it from the cache, and wrote, the answers, the average writing and reading speed, the time spent
+working, the last 30 days and each model's share and speed. The sidebar's Saved line is gone. The count is kept in
+`token-usage.json` beside the configs (`MANTISSA_USAGE_PATH` names another file); the tokens of `token-savings.json`
+carry over once, speeds start counting now.
+
+**Chats are named by the model.** After the first answer the model gives the chat a short title in the language of the
+conversation, in place of the first words of the question.
+
+**Deleting a chat's last message deletes the chat.** It leaves the sidebar with Undo, instead of staying there empty
+and coming back with its message at the next load.
+
+**"Loading the model · 40%" in the chat.** A message sent while the model is not loaded shows the load's progress, from
+the last load's time, instead of "Reading the prompt".
+
+**Thinking › Hide leaves only the head.** The hidden thinking no longer keeps an empty box under it, and Hide and Show
+take every click while the model thinks.
+
+**The report's "draft switch" line is whole.** On Windows the engine and the server now append to the log through
+handles that write at its end, so one line no longer cuts into another.
+
+**Qwen3.8-Flash-Next starts with the experts it uses in VRAM.** The setup ranks another Qwen4-engine model's expert
+profile by the experts its answers route to, instead of every expert in turn; the guide's table now gives the first
+pass of each question, beside llama.cpp's.
+
+**K-quant files share the misses with the PCIe link.** When the CPU reads experts faster than the link, the link still
+takes its share of the missed experts instead of none: Qwen4 35B UD-Q4_K_XL on an 8 GB RTX 5070 Laptop decodes 79.6
+tok/s instead of 69.0 (`tools/ab_engine.py`, 5 prompts).
+
+**The Models page shows Mistral's and Gemma's logos.** A hand-written config of a GGUF shows the quant from the file's
+name and counts only its own files in its size.
+
+**Help in the app.** Settings › Help brings [Didn't work as expected?](docs/TROUBLESHOOTING.md) into the app, shorter:
+what looks wrong on this PC right now (the RAM almost full, experts kept off the GPU by Windows' page file, a hot GPU,
+drafting off, the model not loaded or never tuned), the six usual problems, each cause in a sentence with the button
+that fixes it (Engine settings, Tune for this PC, Context size, the block on Chinese characters...), only the causes
+that apply to this PC's system, RAM and models, and the report and GitHub's forms for when none helps. `#help` opens it.
+
+## 2.0.4 (2026-12-16)
+
+**Qwen4 K-quant models: Q6_K experts computed several tokens at once on AVX-2 CPUs.** The multi-token AVX-2 CPU expert path now handles `Q6_K` rows (used in `UD-Q4_K_XL` and other K-quant mixes) alongside the other i-quant and K-quant formats, reading each expert weight once per verify window instead of once per token.
+
+**Downloads from chat save straight to Downloads and say so.** Clicking the download button on a code block or generated file in Mantissa for Windows saves the file directly into your Downloads folder and shows a toast with **Show in folder**, instead of failing silently or opening a browser popup.
+
+**Copy report is self-sufficient and keeps private details out.** The report replaces your user folder and PC name with placeholders (`%LOCALAPPDATA%`, `%USERPROFILE%`, `~`), masks API keys and tokens, collapses repeated engine log lines, and includes drafting mode, expert tier counts, recent answer speeds, CPU expert read throughput (GB/s), decode timing breakdown, and the full expert cache policy line.
+
+**Qwen3.8-Flash-Next from Hugging Face runs as its own model on the Qwen4 engine.** Setting up `Qwen3.8-Flash-Next` from Hugging Face or a local GGUF gives it its own name, row, config (`mantissa-qwen3.8-flash-next.json`) and MTP drafter without overwriting `Qwen4-35B-A3B`. The Models page shows its readable quant label immediately after setup and closes/clears the Add a model panel once setup finishes.
+
+**Tune for this PC runs live over the Models page, shows every step and ETA, and can be cancelled or undone.** Clicking **Tune for this PC** unloads the model temporarily and opens a live progress overlay right over the Models page (keeping your sidebar and chats visible behind it): every step is listed from second 0 with per-step remaining time and finish estimates, live baseline vs. best `tok/s`, no artificial timeout cutoff, and a **Cancel tuning** button that stops cleanly leaving your previous settings untouched. When tuning finishes, the model reloads automatically and the Models page shows its full result: speed before and after, what changed, each value tried, and **Undo this tuning** / **Reset to defaults**.
+
+**Code blocks keep line numbers aligned and the Writing spinner smooth.** Long code blocks in chat answers keep their line numbers lined up through the end of the block, and the **Writing** spinner in the code-block header keeps its animation phase synchronized while tokens stream.
+
+## 2.0.3 (2026-12-15)
+
+**A context over 128K set from the app works again on 8 GB cards.** Changing the context size in Settings or on the Models
+page now places the KV cache as the setup does at that size: past what fits, the latest 20K tokens stay in VRAM and the
+rest goes to RAM, and the expert cache keeps its VRAM. Before, the KV stayed all in VRAM at any size: 1M did not start,
+and 256K left the expert cache 1,209 slots instead of 2,238. On an RTX 5070 Laptop 8 GB (GSQ-RCO IQ3_XXS, NVFP4 KV,
+temperature 0): 256K decodes chat, code and Italian prose at 72 / 109 / 70 tok/s against 66 / 106 / 69 before and
+65 / 109 / 67 at 128K; 1M at 66 / 110 / 65. The KV format you chose is kept.
+## 2.0.2 (2026-12-15)
+
+**Qwen4 decodes faster after a long prompt with DFlash 2.** The drafter's attention reads each key once for every
+row and head that shares it, and its context is committed inside the verify window as soon as its last input is
+ready, as Basalt does, instead of after it. On an RTX 5070 Laptop 8 GB (GSQ-RCO IQ3_XXS), 3 starts each: 95.0 tok/s
+after a 2.5K-token prompt instead of 89.6 (+6%), 96.5 after 6.7K instead of 89.1 (+8%), chat and code even. The
+answers are the same. [SETTINGS.md](docs/SETTINGS.md#for-developers-the-qwen4-engines-internals).
+
+**Prompts read faster on Qwen4.** The prompt path's dense projections run on int8 tensor cores, its buffers take
+about 255 KB a token instead of 450, so `--prefill auto` reads in bigger chunks (up to 16384, on a 256-token grid), its
+attention reads two neighbouring queries at once, and its GDN convolution normalises q and k itself. On an RTX 5070
+Laptop 8 GB, a 21K-token prompt reads at about 3,000 tok/s instead of 2,420 (+24%) and a 6K one at about 2,640 instead
+of 2,110 (+25%); at 1M tokens of context the chunk goes from 2,048 to 3,328 tokens. Answers can differ by a rounding,
+with the same quality: against llama.cpp the mean KLD is 0.0309 against 0.0311 before, the same top-1; `MANTISSA_PF_DENSE_MMQ=0` keeps the projections of
+before, `MANTISSA_PROMPT_ATTN_PAIR=0` one query at a time. [SETTINGS.md](docs/SETTINGS.md#for-developers-the-qwen4-engines-internals).
+
+**Qwen4 drafts with DFlash 2 by default.** Where both drafters are on the PC, the setup now picks DFlash 2 alone
+instead of Drafting Auto: warm on the 8 GB laptop, Auto fell up to 10% behind the faster drafter alone on code and its
+mean was under DFlash 2's, as each switch of drafter costs about a round. Code at 115 tok/s instead of 100, the mean of
+chat, math and code at 109.5 instead of 105.3 ([the Qwen4 guide](docs/models/qwen4-35b-a3b.md#drafting)). The MTP
+layer stays loaded, so the Models page still offers Auto.
+
+**Big MoE models on small cards: the experts read in tiers, room left for the drafter.** A Strata pack whose
+`experts.bin` the RAM cannot hold no longer loads all of it: Qwen3.8's 33 GiB of experts went into 18 GiB of free RAM
+and the PC paged. Such a pack now reads its experts from the GGUF like any other, the VRAM first, then a RAM tier,
+then the SSD. The expert cache leaves room for the drafter's head and the prompt's late buffers, where Qwen3.8 with
+DFlash 2 ran out of memory on its third prompt on an 8 GB card. DFlash 2 also takes `--draft-conf` (a window cut where
+its drafts' chance of all holding falls low), `--dflash2-weights q4` (half the drafter's VRAM) and reads the layer
+each drafter was trained on (`--dflash2-tap`, Qwen3.8's drafter the target layer's output); the engine reports
+Mantissa's own version. Reading the next layer's experts ahead of its routing made decode slower on the laptop
+(Qwen3.8, 16.3 tok/s instead of 25.1), so it is off; `MANTISSA_EXPERT_PREFETCH=1` turns it on.
+[SETTINGS.md](docs/SETTINGS.md).
 
 **The setup window shows where it looks for the model, and you can stop it.** Mantissa for Windows' setup no longer
 searches every drive by itself: it looks in the usual places (Mantissa's models folder, Hugging Face's cache, LM
@@ -27,12 +304,6 @@ measured by Mantissa. A dense model is refused. `ollama pull hf.co/ORG/NAME:QUAN
 [MODELS.md](docs/MODELS.md#another-model).
 
 **A new version says what changed, in the page's top right corner.** The note that a release is out is now a card there, beside the header's menu: the release's main changes, a link to all of them, Later and Update now. Later folds it into an Update button in the same place, and while Mantissa updates the card shows the download and the restart. The list is the release notes' opening sentence, or their `## Highlights` list when they have one (`serve/update.py`, `highlights`).
-
-**Help in the app.** Settings › Help brings [Didn't work as expected?](docs/TROUBLESHOOTING.md) into the app, shorter:
-what looks wrong on this PC right now (the RAM almost full, experts kept off the GPU by Windows' page file, a hot GPU,
-drafting off, the model not loaded or never tuned), the six usual problems, each cause in a sentence with the button
-that fixes it (Engine settings, Tune for this PC, Context size, the block on Chinese characters...), only the causes
-that apply to this PC's system, RAM and models, and the report and GitHub's forms for when none helps. `#help` opens it.
 
 **Qwen4-35B-A3B on cards from 16 GB: prompts read 15-20% faster.** The setup now gives every card `--prefill auto`,
 the largest prompt chunk the expert cache can lend, as it already did up to 12 GB; from 16 GB it wrote chunks of 2048.
@@ -99,6 +370,17 @@ read alone on an A100: 22.6 us instead of 37.3 at one token a window, 38.1 inste
 24 GB card (UD-IQ4_XS, the same client): 129 tok/s on mixed prompts instead of 111 and 193 on code instead of 163,
 with Drafting on; 97 instead of 88 without a drafter. `MANTISSA_HC_DOWN_QS=0 MANTISSA_HC_UP_PF=0
 MANTISSA_HC_NORM_REG=0`: the kernels of before. [SETTINGS.md](docs/SETTINGS.md).
+
+**Coding agents on Mantissa: Claude Code, OpenCode, Codex CLI and Qwen Code tried, and a page for each.** All four ran
+whole agent turns against the server, two tool calls at once included, and `serve/test_harnesses.py` replays their
+requests on every push. What they showed: a tool parameter that takes a string or null (Pydantic's optional field, as
+MCP servers write it) got `"42"` or `"true"` decoded into a number or a boolean, which the agent's schema check refused;
+now it stays text, as do `["string", "null"]` and enums of strings, while Python's `True` and single-quoted objects are
+read where the schema asks for them. A prompt over the context on `/v1/messages` is refused in Anthropic's shape and
+words ("prompt is too long: N tokens > M maximum"), which Claude Code answers by compacting the conversation;
+`/v1/messages/count_tokens` counts with the model's tokenizer (Claude Code's `/context`); and `parallel_tool_calls:
+false` on Chat Completions, or Anthropic's `disable_parallel_tool_use`, ends the answer at the first call, as on
+Responses. [HARNESSES.md](docs/HARNESSES.md).
 
 ## 2.0.1 (2026-12-10)
 

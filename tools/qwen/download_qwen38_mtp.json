@@ -1,0 +1,16 @@
+{
+ "_": "Qwen3.8-Flash-Next's MTP (NextN) layer as unsloth publishes it beside its quants, a GGUF of the layer alone (blk.48: embedding 2560, 512 experts of 640, 4 hyper-connections) in Q8_0. Quants of the model that carry no NextN block of their own (ISTA-DASLab's GSQ-RCO) draft with it: tools/mtp_from_gguf.py builds the MTP drafter from it, as from Qwen4-35B-A3B's (download_qwen4_mtp.json). The same file for every quant, so it lives in one folder of the models folder. \"revision\" is the commit the file was checked at (the one Mantissa's Qwen3.8 setup pinned before 2026-12-04); its sha256 is the Hugging Face API's LFS oid, and the copy measured on the 8 GB laptop on 2026-12-11 has the same. Not named download_qwen4_35b*.json: those are the quants.",
+ "name": "Qwen3.8-Flash-Next-MTP",
+ "model": "Qwen3.8-Flash-Next",
+ "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+ "revision": "d96201194f103c906994f283f504209dc8d2a10c",
+ "folder": "",
+ "license": "Qwen Community License 1.0 (as Mantissa's Qwen3.8 setup recorded it before 2026-12-04)",
+ "about": "the MTP layer of Qwen3.8-Flash-Next, Q8_0",
+ "files": {
+  "mtp-Qwen3.8-Flash-Next-Q8_0.gguf": [
+   4137429120,
+   "58a47d6a216307e9b97172d5bfdc3436a8994b632f5e436b9bb6edf8951da8d1"
+  ]
+ }
+}

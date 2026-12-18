@@ -19,3 +19,14 @@ export class Msg {
 export function onLanguageChange(_listener: (lang: string) => void): () => void {
   return () => {};
 }
+// (the cards': English plurals, and the language for numbers and dates)
+export function tn(one: string, other: string, count: number, vars?: Vars): string {
+  return t(count === 1 ? one : other, { ...vars, count });
+}
+export function language(): string {
+  return "en";
+}
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+export function dayMonth(month: number, day: number): string {
+  return `${MONTHS[month] ?? ""} ${day}`;
+}

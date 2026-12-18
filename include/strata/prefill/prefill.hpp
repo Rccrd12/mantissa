@@ -70,6 +70,10 @@ public:
     static void set_pinned_share(double share);
     static double pinned_share();
 
+    /// The chunks `run` reads `n` tokens in with buffers for `chunk` (one stage): `chunk`, or a smaller equal cut
+    /// (21,070 tokens at 10,496 as 3 x 7,024).  The buffers a request lends need only hold this.
+    static int64_t equal_cut(int64_t n, int64_t chunk);
+
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
 

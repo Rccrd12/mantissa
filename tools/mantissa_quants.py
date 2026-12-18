@@ -157,6 +157,15 @@ QWEN4_MANIFESTS = Path(__file__).resolve().parent / "qwen"
 QWEN4_LOCAL_PREFIX = "qwen4-35b-local-"
 QWEN4_EXTERNAL: set = set()
 QWEN4_FOLDERS: dict = {}
+# Another model of the Qwen4 engine's architecture (qwen4exp) added the same way: Qwen3.8-Flash-Next, 48 layers of 512
+# experts.  Its own model on the Models page - its config (config_stem), its served name (qwen_model_id), its drafter
+# (QWEN_MTP_MANIFESTS) - and never a quant of Qwen4-35B-A3B: Qwen4's drafters and image encoder are sized for Qwen4.
+# What tells them apart is the file's shape (QWEN4_SHAPE); its manifest's "model" names it, its quants by their keys
+QWEN4_NAME, QWEN4_ID = "Qwen4-35B-A3B", "qwen4-35b-a3b"
+QWEN4_SHAPE = {"layers": 40, "experts": 256}       # (40 decoder layers, 256 routed experts)
+QWEN4_MODELS: dict = {}
+# its MTP layer where the model's files have none (tools/qwen/<manifest>: a GGUF of the layer alone), by model
+QWEN_MTP_MANIFESTS = {"Qwen3.8-Flash-Next": "download_qwen38_mtp.json"}
 
 
 def slug(text: str) -> str:
@@ -203,6 +212,25 @@ def repo_slug(repo: str) -> str:
     return slug(f"{org}-{repo_model(repo)}" if org else repo_model(repo))
 
 
+def qwen_model_of(c: dict) -> str:
+    """The model a qwen4exp file is, from hf_quant's check of its header: QWEN4_NAME for Qwen4-35B-A3B's shape (or a
+    header that does not say), else its own base name (general.basename: "Qwen3.8-Flash-Next")."""
+    if all(c.get(k) in (None, n) for k, n in QWEN4_SHAPE.items()):
+        return QWEN4_NAME
+    return str(c.get("basename") or c.get("name") or f"qwen4exp {c.get('layers')}x{c.get('experts')}")
+
+
+def qwen_model(key: str | None) -> str:
+    """The model a Qwen quant's key is of (its manifest's "model"): QWEN4_NAME unless another."""
+    return QWEN4_MODELS.get(str(key or "").lower(), QWEN4_NAME)
+
+
+def qwen_model_id(key: str | None) -> str:
+    """The name a Qwen quant's model is served under (a config's model_name): qwen4-35b-a3b, qwen3.8-flash-next."""
+    model = qwen_model(key)
+    return QWEN4_ID if model == QWEN4_NAME else slug(model)
+
+
 def qwen4_hf_key(quant: str, repo: str | None = None) -> str:
     """The setup's key for a file read from Hugging Face: another of unsloth's, qwen4-35b-hf-ud-q6_k; another
     repository's, qwen4-35b-hf-synthetic0x-heretic-iq4_xs."""
@@ -245,6 +273,13 @@ def qwen4_hf_register(folder=None) -> list:
             OTHERS[("qwen", key)] = f"{maker} {m.get('variant') or ''} {quant}".replace("  ", " ")
             if m.get("name"):
                 QWEN4_FOLDERS[key] = str(m["name"])
+            if m.get("model") and m["model"] != QWEN4_NAME:   # (another model: its quant named without it)
+                QWEN4_MODELS[key] = str(m["model"])
+                rest = str(m.get("variant") or "")
+                rest = rest[len(m["model"]):].strip("-_ ") if rest.lower().startswith(str(m["model"]).lower()) else rest
+                OTHERS[("qwen", key)] = f"{maker} {rest} {quant}".replace("  ", " ")
+            else:
+                QWEN4_MODELS.pop(key, None)
         else:
             OTHERS[("qwen", key)] = f"unsloth {quant}"
     QWEN4_NOT_RECOMMENDED = QWEN4_NOT_RECOMMENDED | {f[1] for f in found}
@@ -271,6 +306,39 @@ QWEN4_MTP_SPEC_BEFORE = 2
 # structured output 98.9 / 98.9 - its gain on code kept, chat and prose back to the 1-draft windows' speed
 QWEN4_MTP_MIN_P = 0.3
 MTP_SOURCE = "source.json"     # in <pack>/mtp: the file the drafter was built from (tools/mtp_from_gguf.py's input)
+
+# Qwen4-35B-A3B's KV cache: where it goes for a context (the setup's mantissa.qwen4_kv, and the dashboard's Context size
+# through serve/models.kv_for_context - so a context changed there gets the KV placement a setup at that size would).
+# KV bytes a context token: 10 sparse-attention layers (every 4th of 40) x K and V (2 heads x 256) in INT8 with an FP16
+# scale a 64 values, and the indexer's pooled keys
+QWEN4_KV_BYTES = 10 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
+QWEN4_KV_VRAM = 0.03                               # (the share of the VRAM the resident KV cells may take)
+# KV bytes a context token in 4 bits (--kv q4_0: K and V rotated, a Q4_0 block of 18 bytes a 32 values; the indexer's
+# keys as before). --kv nvfp4 takes the same: an E4M3 scale byte a 16 values instead of an FP16 scale a 32
+QWEN4_KV_4BIT = ("q4_0", "nvfp4")
+QWEN4_KV_Q4_BYTES = 10 * (2 * 2 * 256 // 32 * 18 + 128)
+# (the share of the VRAM a 4-bit KV cache all in VRAM may take: 128K on 8 GB.  Measured there at 120K against INT8
+# streamed: decode the same (52.5/49.4 vs 52.0/49.4 tok/s), prompts 9-13% slower (fewer expert slots), the RAM left
+# free >= 1 GB instead of 18-75 MB, needle-in-a-haystack 12/12 both with needles at 5-95% of the context)
+QWEN4_KV_Q4_VRAM = 0.12
+
+
+def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
+    """Qwen4-35B-A3B: the KV cells a sparse-attention layer keeps in VRAM (--kv-resident; the rest streamed from pinned
+    RAM) - the most whose cache takes at most QWEN4_KV_VRAM of the VRAM, in steps of 4096 (8 GB: 20480, measured: 64K
+    at 16K's decode rate), or None when the whole context fits that."""
+    cells = int(QWEN4_KV_VRAM * vram * 2**30 / QWEN4_KV_BYTES) // 4096 * 4096
+    return max(cells, 4096) if ctx > cells else None
+
+
+def qwen4_kv_window(kv: str, ctx: int, vram: float) -> int | None:
+    """The --kv-resident cells for a context in a KV format already chosen, or None to keep all of it in VRAM: a 4-bit
+    cache stays in VRAM while it fits QWEN4_KV_Q4_VRAM of it (8 GB: up to 128K), any other while qwen4_kv_resident
+    says so.  (2.0.2's dashboard kept the setup's all-in-VRAM flags at any context: on 8 GB, 256K in NVFP4 left the
+    expert cache 1390 slots instead of 128K's 2213 - 63 tok/s instead of 89 - and 1M did not start.)"""
+    if kv in QWEN4_KV_4BIT and ctx * QWEN4_KV_Q4_BYTES <= QWEN4_KV_Q4_VRAM * vram * 2**30:
+        return None
+    return qwen4_kv_resident(ctx, vram)
 
 
 def mtp_source(mtp_dir) -> dict:
@@ -335,7 +403,7 @@ def full_name(family: str, key: str | None) -> str | None:
 def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
     """The files as users see them, the model's name first: "Qwen4-35B-A3B · unsloth UD-Q4_K_S", with gb "... (21
     GB)"; no key: the model."""
-    name = SHOWN.get(family, family)
+    name = qwen_model(key) if family == "qwen" and key else SHOWN.get(family, family)
     what = (tier(family, key) or OTHERS.get((family, key)) or source_label(key) or
             (f"unsloth {key}" if family == "gemma4" and key else key))
     return (name + SEP + what if what else name) + (f" ({gb:.0f} GB)" if gb else "")
@@ -343,8 +411,8 @@ def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
 
 def config_stem(family: str, key: str | None) -> str | None:
     """A model's config name (mantissa-qwen4-35b), or None where the config keeps the name it was given."""
-    if family == "qwen":
-        return "mantissa-qwen4-35b"
+    if family == "qwen":                               # (another model of the Qwen4 engine: a config of its own)
+        return "mantissa-qwen4-35b" if qwen_model(key) == QWEN4_NAME else f"mantissa-{qwen_model_id(key)}"
     return f"mantissa-{setup_id(family, key)}" if setup_id(family, key) else None
 
 
@@ -401,6 +469,10 @@ def config_key(cfg: dict) -> str | None:
     inst = cfg.get("installer")
     if not isinstance(inst, dict):
         return None
+    if Path(str(cfg.get("exe", "")).replace("\\", "/")).name.startswith("mantissa-nemochonk"):
+        # (Mistral 5 Nano's engine, which the setup doesn't install: a record the Models page wrote on a save is not a
+        # Qwen4 quant, and the page names its GGUF's own)
+        return inst.get("quant")
     if family_of(cfg) == "qwen":   # (its keys are lower case: a hand-edited key is the same files and the same name)
         return str(inst.get("qwen_quant") or QWEN4).lower()
     return inst.get("quant")
@@ -416,6 +488,11 @@ def config_label(cfg: dict) -> str | None:
         inst = cfg.get("installer") or {}
         name = str(inst.get("shown") or cfg.get("model_name") or SHOWN["moe"])
         what = moe_label(key)
+        return name + (SEP + what if what else "")
+    if fam == "qwen":                                   # (another model on the Qwen4 engine: its own name)
+        inst = cfg.get("installer") or {}
+        name = str(inst.get("shown") or qwen_model(key))
+        what = tier(fam, key) or OTHERS.get((fam, key)) or source_label(key) or key
         return name + (SEP + what if what else "")
     if fam == "ik2" and "mini" in str(cfg.get("model_name") or "").lower():   # (Inkling 2 Mini, not Inkling 2)
         what = tier(fam, key) or OTHERS.get((fam, key)) or source_label(key) or key

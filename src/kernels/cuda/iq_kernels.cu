@@ -782,6 +782,21 @@ __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w
     }
 }
 
+// mmvq_kernel for several matrices at once, one column each (blockIdx.y a matrix: its weights at w.p[y], its column
+// x + y * x_stride blocks, its output y + y * n_out): each matrix's rows the same sums as mmvq_kernel gives them
+struct MvPtrs { const uint8_t* p[16]; };
+template<int TY>
+__global__ void __launch_bounds__(128) mmvq_experts_kernel(MvPtrs w, size_t row_bytes, const block_q8_1* __restrict__ x,
+                                                           int x_stride, float* __restrict__ y, int n_in, int n_out) {
+    STRATA_PDL_ENTRY();
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= n_out) return;
+    const int e = blockIdx.y, lane = threadIdx.x;
+    const int nb = n_in / Fmt<TY>::qk;
+    const float s = row_dot<TY>(w.p[e] + (size_t) row * row_bytes, x + (size_t) e * x_stride, nb, lane);
+    if (lane == 0) y[(size_t) e * n_out + row] = s;
+}
+
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 
@@ -1634,6 +1649,27 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
         default: std::fprintf(stderr, "iq_mmvq: type %d is not supported\n", t); std::exit(1);
     }
     check("iq_mmvq");
+}
+
+bool iq_mmvq_experts(int t, const void* const* w, int n, const void* x_q8_1, int x_stride_blocks, float* y, int n_in,
+                     int n_out, void* stream) {
+    if (n <= 0) return true;
+    if (n > 16) return false;
+    MvPtrs P{};
+    for (int i = 0; i < n; ++i) P.p[i] = (const uint8_t*) w[i];
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n), block(32, 4);
+    const size_t rb = iq_row_bytes(t, n_in);
+    cudaStream_t s = (cudaStream_t) stream;
+    const auto* X = (const block_q8_1*) x_q8_1;
+    switch (t) {
+#define MVE(T) case T: strata::kernels::pdl::launch(mmvq_experts_kernel<T>, grid, block, 0, s, P, rb, X, x_stride_blocks, y, n_in, n_out); break;
+        MVE(16) MVE(17) MVE(18) MVE(19) MVE(20) MVE(21) MVE(22) MVE(23) MVE(29) MVE(10) MVE(39) MVE(42) MVE(13)
+        MVE(2) MVE(3) MVE(6) MVE(7) MVE(8)
+#undef MVE
+        default: return false;
+    }
+    check("iq_mmvq_experts");
+    return true;
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {

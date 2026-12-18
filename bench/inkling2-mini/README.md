@@ -127,6 +127,30 @@ Before #17 (`9df04d6`); the runs with #17 are in the table under [What #17 chang
 
 With `IK2_BALLAST_MIB=4096` only 2.84 GiB was left, below the cache's minimum, and the engine didn't start.
 
+### 2026-12-12: llama.cpp b13171 and Unsloth Studio's b13099
+
+The same laptop, file, prompts and method as above, driver 621.47, 128K, no drafter, the median of 3 runs (min–max), in tok/s. Mantissa's rows of that day are [above](#2026-12-12-mantissa-202-dev-on-the-laptop).
+
+| Engine and settings | 53-token prompt: read / decode | 5,500: read / decode | 37K: read / decode | VRAM, peak |
+|---|---:|---:|---:|---:|
+| llama.cpp b13171 (`88405c1af`, official release), `-ub 1024`, looped layers 6–8 on the GPU | 51 / 19.6 (19.0–19.6) | 564 (560–575) / 19.4 (19.2–19.4) | 530 (528–536) / 17.9 (17.0–18.1) | 7,238 MiB |
+| Unsloth Studio's llama.cpp b13099 (`9a903c6eb`), the flags Studio launches, drafter off | 23 / 10.8 (10.6–11.1) | 294 (291–351) / 8.4 (8.0–8.9) | 381 (360–385) / 5.3 (5.2–5.4) | 5,526 MiB |
+
+* The 2026-12-02 best settings, `-ub 2048` with looped layers 6–9 on the GPU, don't start on b13171: its prompt buffer at `-ub 2048` is 2,721 MiB, and every count of looped layers from 10 down to 1 ran out of memory. At `-ub 1024` 3 layers fit and 4 didn't; at `-ub 512` 4 layers fit and read the 5,500-token prompt at 397 tok/s, decode 19.4. `-ub 1536` wasn't tried.
+* Studio's run was launched directly with the flags of section 1, not through Studio, which may also add its drafter and `--moe-cache-mib auto`.
+
+```bash
+# b13171, Q4, 128K: experts of looped layers 6..8 on the GPU
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -c 131072 --batch-size 2048 --ubatch-size 1024 \
+  --gpu-layers 99 --fit off --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+  --load-mode none --no-mmproj-auto -t 12 --parallel 1 --no-context-shift \
+  -ot "token_embd.weight=CPU,blk.(0|1|2|3|4|5|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23).ffn_.*_exps.weight=CPU"
+
+# Studio's b13099, its automatic flags, no drafter
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -c 131072 --flash-attn on --ubatch-size 2048 \
+  --fit on --fit-ctx 131072 --fit-target 1024 --ctx-checkpoints 10 --parallel 1 --no-context-shift --no-mmproj-auto
+```
+
 ### llama.cpp commands
 
 The best settings found for 8 GB keep the looped layers' experts on the GPU (as many as fit) and move `token_embd` and the other layers' experts to the CPU:
@@ -163,32 +187,21 @@ If you find a faster llama.cpp command for an 8 GB card, open an issue with it a
 
 The 2026-12-01 version of this section compared against the Unsloth Studio profile the owner used day to day. It had `--no-op-offload`, which makes llama.cpp do the CPU-side experts' prompt work on the CPU, and small batches (`-b 512 -ub 128`), so it read the 37K prompt in 10 min 20 s (Q3, 60 tok/s) and 4 min 17 s (Q4, 145 tok/s): a measure of that profile, not of llama.cpp, which with the settings above reads it in 38.5 and 42.1 s. That run also gave mantissa-ik2 59 s (632 tok/s) for the 37K prompt at a 64K context; `main` now takes 33–37 s at 128K (48.5 s before #17). Its other Studio numbers (automatic settings at 64K: 9.6 tok/s with the drafter, 12.3–12.6 without; the LRU cache forced on: 4–5 tok/s) were at a different context and aren't comparable with the table above.
 
-## 2. NVIDIA L4 on Colab: four engines
+## 2. NVIDIA L4 on Colab: three engines
 
-Same machine as below (NVIDIA L4, 12 vCPU / 6 cores, AVX-512, CUDA 13.0), a 5,500-token prompt, 512 tokens generated, a 131,072-token context, no drafter. Smaller cards: an outside process holds the rest of the VRAM, the same amount for every engine; "4 cores" pins the run to 4 CPU cores. The first four engines load the same file, Unsloth's current `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`, 17.6 GB). Prompt / decode in tok/s:
+Same machine as below (NVIDIA L4, 12 vCPU / 6 cores, AVX-512, CUDA 13.0), a 5,500-token prompt, 512 tokens generated, a 131,072-token context, no drafter. Smaller cards: an outside process holds the rest of the VRAM, the same amount for every engine; "4 cores" pins the run to 4 CPU cores. The three engines load the same file, Unsloth's current `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`, 17.6 GB). Prompt / decode in tok/s:
 
-| Card | mantissa-ik2, plug and play | Original maya-inkling-mini | llama.cpp, default `llama-server` | Strata, same GGUF |
-|---|---:|---:|---:|---:|
-| 24 GB (whole card) | 1,423.6 / **47.27** (every expert in VRAM) | 1,732.4 / **46.70** (every expert in VRAM) | 633.1 / **34.11** | 958 / **32.8** |
-| 16 GB | 1,043.5 / **41.75** | 649.3 / **6.98** | 132.6 / **9.68** | 620 / **28.7** |
-| 12 GB | 701.3 / **35.66** | 677.8 / **11.37** | 111.1 / **3.49** | 409 / **22.3** |
-| 8 GB | 708.1 / **24.49** | 675.4 / **11.42** | out of memory at start (7.0 GiB compute buffer) | 250 / **14.2** |
-| 8 GB, 4 cores | 757.2 / **20.10** | 678.3 / **6.56** | out of memory at start | 250 / **12.4** |
-| 6 GB | 200.6 / **16.95** | 678.4 / **5.91** | out of memory at start (KV cache) | 209 / **9.5** |
-| 4 GB | (not run) | 679 / **5.8** | | |
+| Card | mantissa-ik2, plug and play | Original maya-inkling-mini | llama.cpp, default `llama-server` |
+|---|---:|---:|---:|
+| 24 GB (whole card) | 1,423.6 / **47.27** (every expert in VRAM) | 1,732.4 / **46.70** (every expert in VRAM) | 633.1 / **34.11** |
+| 16 GB | 1,043.5 / **41.75** | 649.3 / **6.98** | 132.6 / **9.68** |
+| 12 GB | 701.3 / **35.66** | 677.8 / **11.37** | 111.1 / **3.49** |
+| 8 GB | 708.1 / **24.49** | 675.4 / **11.42** | out of memory at start (7.0 GiB compute buffer) |
+| 8 GB, 4 cores | 757.2 / **20.10** | 678.3 / **6.56** | out of memory at start |
+| 6 GB | 200.6 / **16.95** | 678.4 / **5.91** | out of memory at start (KV cache) |
+| 4 GB | (not run) | 679 / **5.8** | |
 
-And Strata with its own pack for each card size (a different quantization: SQ-20 19.4 GB, SQ-15 14.3 GB, SQ-10 10.5 GB), launched as it comes, with its own tuning and drafting choices:
-
-| Card | Pack | Prompt / decode |
-|---|---|---:|
-| 24 GB | SQ-20 | 1,022 / **32.9** |
-| 16 GB | SQ-15 | 1,031 / **32.0** |
-| 12 GB | SQ-10 | 1,060 / **35.7** |
-| 8 GB | SQ-10 | 728 / **24.8** |
-| 8 GB, 4 cores | SQ-10 | 726 / **24.8** |
-| 6 GB | SQ-10 | 464 / **17.0** |
-
-Versions: mantissa-ik2 `3e72683` (#9's branch), the original `262540e` (Maya v1.1.84), llama.cpp `92f76e5` (master), Strata's Inkling 2 Mini engine 0.1.71 (CUDA). The two Mantissa engines ran from the command line (`--tokens`, `--gen`); llama.cpp and Strata through their OpenAI-compatible chat endpoint, which adds a little overhead to theirs. llama.cpp ran with no settings beyond the model and the context, as a new user would start it; tuned expert offload (`-ot`, `--n-cpu-moe`) is not measured here.
+Versions: mantissa-ik2 `3e72683` (#9's branch), the original `262540e` (Maya v1.1.84), llama.cpp `92f76e5` (master). The two Inkling engines ran from the command line (`--tokens`, `--gen`); llama.cpp through its OpenAI-compatible chat endpoint, which adds a little overhead to it. llama.cpp ran with no settings beyond the model and the context, as a new user would start it; tuned expert offload (`-ot`, `--n-cpu-moe`) is not measured here.
 
 After this run, the prompt fixes merged into `main` with #9 (`--chunk 4096` where every expert fits in VRAM, the lent chunk taken from the pool that can lend the most, the cache following the GPU's memory off Windows too) changed mantissa-ik2's rows:
 

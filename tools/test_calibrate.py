@@ -36,7 +36,9 @@ class FakeEngine:
 
     def generate(self, ids, max_new, sampling, cancel):
         tune = sampling.get("strata_tune") or {}
-        rate = self.speed(tune.get("pcie_frac", 0.55), tune.get("spec_min_p", self.info["spec_min_p"]), self.workers)
+        # (the run config's own --pcie-frac where the request says none: the thread step runs with what was kept)
+        rate = self.speed(tune.get("pcie_frac", float(CAL.arg_value(self.args, "--pcie-frac") or 0.55)),
+                          tune.get("spec_min_p", self.info["spec_min_p"]), self.workers)
         if self.prompt_speed:
             rate *= self.prompt_speed(ids[0])
         if self.noise:
@@ -114,6 +116,32 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(res["settings"], {})
         self.assertEqual(res["report"]["out_of_time"], "sweep")
         self.assertEqual(len(starts), 1)
+
+    def test_report_says_before_and_after(self):
+        # the Models page's result: the speed before (the defaults) and after, and each value tried against the defaults
+        def speed(f, p, w):
+            return 50.0 * (1.2 if abs(f - 0.35) < 1e-6 else 1.0)
+        res, _ = self.run_with(speed)
+        rep = res["report"]
+        self.assertEqual(res["settings"], {"--pcie-frac": "0.35"})
+        self.assertAlmostEqual(rep["gain"], 1.2, places=2)
+        self.assertAlmostEqual(rep["tok_s"], 60.0, delta=0.2)
+        self.assertAlmostEqual(rep["default_tok_s"], 50.0, delta=0.2)
+        self.assertIn({"what": "PCIe share 0.35", "gain": 1.2}, rep["tried"])
+        self.assertTrue(any(x["what"].startswith("CPU workers ") for x in rep["tried"]))
+        self.assertEqual((rep["confirm"]["what"], rep["confirm"]["kept"]), ("PCIe share 0.35", True))
+
+    def test_report_when_the_defaults_stay(self):
+        res, _ = self.run_with(lambda f, p, w: 50.0)
+        rep = res["report"]
+        self.assertEqual((res["settings"], rep["gain"]), ({}, 1.0))
+        self.assertEqual(rep["tok_s"], rep["default_tok_s"])
+        self.assertAlmostEqual(rep["tok_s"], 50.0, delta=0.2)
+
+    def test_at_defaults(self):
+        self.assertTrue(CAL.at_defaults(CAL.apply(BASE, {})))
+        self.assertFalse(CAL.at_defaults(CAL.apply(BASE, {"--pcie-frac": "0.35"})))
+        self.assertEqual(CAL.tuning_of(CAL.apply(BASE, {"--pcie-frac": "0.35"}))["--pcie-frac"], "0.35")
 
     def test_old_calibration_is_the_baseline_reset(self):
         # a config tuned earlier: the measurement starts from the product defaults, not from those values
@@ -272,6 +300,65 @@ class SetupIntegration(unittest.TestCase):
         other = dict(written, args=CAL.with_arg(written["args"], "--max-context", "131072"))
         self.assertIsNone(self.S.saved_calibration(other))
 
+    def test_calibrate_config_keeps_its_result_in_the_config(self):
+        # an earlier tuning's PCIe share, put back to the default by this one: said as a change
+        cfg_path = Path(self.tmp.name) / "qwen4-35b.json"
+        cfg_path.write_text(json.dumps({"exe": "x", "args": CAL.apply(BASE, {"--pcie-frac": "0.35"}),
+                                        "model_name": "qwen4-35b-a3b"}))
+        CAL.run = lambda c, say=print, start_engine=None: {
+            "settings": {}, "family": "qwen",
+            "report": {"tok_s": 77.4, "default_tok_s": 77.4, "gain": 1.0, "tried": [{"what": "PCIe share 0.35", "gain": 1.105}],
+                       "confirm": {"what": "PCIe share 0.35, draft floor 0.7", "rounds": [1.073, 1.078, 0.996], "kept": False}}}
+        self.assertTrue(self.S.calibrate_config(cfg_path))
+        t = json.loads(cfg_path.read_text())["installer"]["tuned"]
+        self.assertEqual((t["tok_s"], t["default_tok_s"], t["settings"]), (77.4, 77.4, {}))
+        self.assertEqual(t["changed"], [{"flag": "--pcie-frac", "label": "PCIe share", "from": "0.35", "to": None}])
+        self.assertFalse(t["confirm"]["kept"])
+        self.assertIsInstance(t["time"], int)
+        # Reset to defaults forgets it for this PC
+        written = json.loads(cfg_path.read_text())
+        self.assertIsNotNone(self.S.saved_calibration(written))
+        self.assertTrue(self.S.forget_calibration(written))
+        self.assertIsNone(self.S.saved_calibration(written))
+        self.assertFalse(self.S.forget_calibration(written))
+        self.S.remember_calibration(written, {"--pcie-frac": "0.35"})                  # (Undo this tuning)
+        self.assertEqual(self.S.saved_calibration(written)["settings"], {"--pcie-frac": "0.35"})
+
+    def test_calibrate_config_switches_the_drafter(self):
+        # the Models page's tuning found the MTP drafter faster: Drafting switched as the page does, said as a change,
+        # and the drafter alternative read from the config
+        d = Path(self.tmp.name)
+        (d / "pack" / "mtp").mkdir(parents=True)
+        (d / "pack" / "mtp" / "dense.txt").write_text("x")
+        (d / "df").mkdir()
+        args = ["--pack", str(d / "pack"), "--spec", "8", "--max-context", "8192", "--mtp", str(d / "pack" / "mtp"),
+                "--dflash2", str(d / "df"), "--spec-min-p", "0.5"]
+        cfg_path = d / "mantissa-qwen4-35b.json"
+        cfg_path.write_text(json.dumps({"exe": "x", "args": args, "model_name": "qwen4-35b-a3b", "gpu": [0]}))
+        alt = CAL.drafter_alternative(json.loads(cfg_path.read_text()))
+        self.assertEqual((alt["current"], alt["other"]), ("dflash2", "mtp"))
+        self.assertNotIn("--dflash2", alt["args"])
+        seen = {}
+
+        def fake_run(c, say=print, start_engine=None, **kw):
+            seen.update(kw)
+            return {"settings": {}, "family": "qwen", "draft": "mtp",
+                    "report": {"tok_s": 60.0, "default_tok_s": 50.0, "gain": 1.2,
+                               "drafter": {"current": "dflash2", "other": "mtp", "gain": 1.2, "kept": True}}}
+        CAL.run = fake_run
+        self.assertTrue(self.S.calibrate_config(cfg_path, drafters=True))
+        self.assertTrue(seen.get("drafters"))
+        written = json.loads(cfg_path.read_text())
+        self.assertNotIn("--dflash2", written["args"])
+        self.assertEqual(written["dflash2_off"][:2], ["--dflash2", str(d / "df")])
+        t = written["installer"]["tuned"]
+        self.assertEqual(t["changed"][0], {"flag": "drafting", "label": "Drafting", "from": "dflash2", "to": "mtp"})
+        self.assertTrue(t["drafter"]["kept"])
+        # the server's Undo sees it as still undoable
+        sys.path.insert(0, str(ROOT / "serve"))
+        from serve import server as SV
+        self.assertTrue(SV.can_undo_tuning(written))
+
     def test_failed_calibration_keeps_defaults(self):
         cfg_path = Path(self.tmp.name) / "qwen4-35b.json"
         cfg_path.write_text(json.dumps({"exe": "x", "args": list(BASE), "model_name": "m"}))
@@ -281,6 +368,7 @@ class SetupIntegration(unittest.TestCase):
         CAL.run = boom
         self.assertFalse(self.S.calibrate_config(cfg_path))
         self.assertEqual(json.loads(cfg_path.read_text())["args"], BASE)
+        self.assertIn("exited", json.loads(cfg_path.read_text())["installer"]["tuned"]["failed"])   # (said on the page)
         self.assertIsNone(self.S.saved_calibration({"args": BASE, "model_name": "m"}))
 
 
@@ -324,6 +412,189 @@ class SetupStep(unittest.TestCase):
         self.M.pc_tuning(self.a(), self.cfg_path)
         self.assertEqual(self.calls, [])
         self.assertEqual(CAL.arg_value(json.loads(self.cfg_path.read_text())["args"], "--pcie-frac"), "0.35")
+
+
+class Drafter(unittest.TestCase):
+    """2.0.5: DFlash 2 against the MTP drafter (a restart each), no draft floor while DFlash 2 drafts alone, and the
+    default and a candidate alternating prompt by prompt."""
+
+    DF = BASE[:2] + ["--spec", "8", "--spec-min-p", "0.5", "--max-context", "8192", "--mtp", "m", "--dflash2", "d"]
+    MTP = BASE[:2] + ["--spec", "3", "--spec-min-p", "0.5", "--max-context", "8192", "--mtp", "m"]
+
+    def run_drafter(self, df_speed, mtp_speed, noise=None, knob=None):
+        starts = []
+
+        def speed_of(args):
+            fast = df_speed if "--dflash2" in args else mtp_speed
+            return lambda f, p, w: fast * ((knob or (lambda f, p: 1.0))(f, p))
+        res = CAL.measure(self.DF, [[1], [2], [3]],
+                          lambda a: FakeEngine(a, speed_of(a), 6, starts, noise),
+                          say=lambda *_: None, drafter={"current": "dflash2", "other": "mtp", "args": self.MTP})
+        return res, starts
+
+    def test_no_draft_floor_with_dflash2_alone(self):
+        self.assertEqual([k.key for k in CAL.plan_for("qwen", {}, self.DF).knobs], ["pcie_frac"])
+        self.assertEqual([k.key for k in CAL.plan_for("qwen", {}, self.DF + ["--draft-switch"]).knobs],
+                         ["pcie_frac", "spec_min_p"])
+        self.assertEqual([k.key for k in CAL.plan_for("qwen", {}, self.MTP).knobs], ["pcie_frac", "spec_min_p"])
+        self.assertEqual([k.key for k in CAL.plan_for("qwen", {}, self.MTP + ["--mtp-max-t", "1"]).knobs],
+                         ["pcie_frac"])
+        # measured: the floor is not tried, even where it would look faster (DFlash 2 never reads it)
+        res, _ = self.run_drafter(60.0, 40.0, knob=lambda f, p: 1.2 if abs(p - 0.7) < 1e-6 else 1.0)
+        self.assertNotIn("--spec-min-p", res["settings"])
+        self.assertFalse(any("floor" in x["what"] for x in res["report"]["tried"]))
+
+    def test_mtp_kept_when_faster(self):
+        # an RTX 30 card where DFlash 2's block costs more than it saves: the MTP drafter 20% faster
+        res, starts = self.run_drafter(50.0, 60.0)
+        self.assertEqual(res["draft"], "mtp")
+        self.assertTrue(res["report"]["drafter"]["kept"])
+        self.assertAlmostEqual(res["report"]["gain"], 1.2, places=2)
+        self.assertAlmostEqual(res["report"]["default_tok_s"], 50.0, delta=0.3)
+        # DFlash 2, MTP, DFlash 2 again, then MTP for the knobs (which now include the draft floor)
+        self.assertEqual(["--dflash2" in a for a in starts[:4]], [True, False, True, False])
+        self.assertIn("spec_min_p", res["report"]["default"])
+        self.assertIn({"what": "Drafting MTP", "gain": 1.2}, res["report"]["tried"])
+
+    def test_current_drafter_stays_when_close(self):
+        res, starts = self.run_drafter(60.0, 61.5)       # 2.5%: under DRAFT_MARGIN
+        self.assertIsNone(res["draft"])
+        self.assertFalse(res["report"]["drafter"]["kept"])
+        self.assertEqual(["--dflash2" in a for a in starts[:3]], [True, False, True])
+
+    def test_noise_does_not_switch_drafters(self):
+        import random
+        switched = 0
+        for seed in range(40):
+            res, _ = self.run_drafter(50.0, 50.0, noise=random.Random(seed))
+            switched += res["draft"] is not None
+        self.assertLessEqual(switched, 2)
+
+    def test_drafter_that_does_not_start(self):
+        starts = []
+
+        def start(a):
+            if "--dflash2" not in a:
+                raise RuntimeError("the engine exited before it was ready")
+            return FakeEngine(a, lambda f, p, w: 50.0, 6, starts)
+        res = CAL.measure(self.DF, [[1], [2], [3]], start, say=lambda *_: None,
+                          drafter={"current": "dflash2", "other": "mtp", "args": self.MTP})
+        self.assertIsNone(res["draft"])
+        self.assertIn("exited", res["report"]["drafter"]["error"])
+
+    def test_pairs_alternate_prompt_by_prompt(self):
+        order = []
+
+        class Eng:
+            info, last, proc = {}, {}, None
+
+            def generate(self, ids, max_new, sampling, cancel):
+                order.append((ids[0], (sampling.get("strata_tune") or {}).get("x", 0)))
+                self.last = {"decode_ms": 1000.0}
+                yield from [1] * 20
+        s = CAL.Session(Eng(), [[1], [2], [3]])
+        s.rates_pair({"x": 0}, {"x": 1})
+        self.assertEqual(order, [(1, 0), (1, 1), (2, 1), (2, 0), (3, 0), (3, 1)])
+
+    def test_steps_show_the_drafter(self):
+        self.assertIn("drafter", [x["id"] for x in CAL.initial_steps("qwen", drafter=True)])
+        self.assertNotIn("drafter", [x["id"] for x in CAL.initial_steps("qwen")])
+
+
+class LiveTuningTests(unittest.TestCase):
+    """Live progress snapshots, unlimited budget, safe Cancel, and tools/tune_web.py."""
+
+    def test_progress_plan_eta_and_unlimited_budget(self):
+        snaps = []
+        t = [0.0]
+
+        def clock():
+            t[0] += 5.0
+            return t[0]
+
+        res = CAL.measure(
+            BASE, [[1], [2], [3]],
+            lambda a: FakeEngine(a, lambda f, p, w: 60.0 if abs(f - 0.35) < 1e-6 else 50.0, 6),
+            say=lambda *_: None, budget_s=None, clock=clock, on_progress=snaps.append,
+        )
+        self.assertEqual(res["settings"].get("--pcie-frac"), "0.35")
+        self.assertNotIn("out_of_time", res["report"])
+        self.assertGreater(len(snaps), 10)
+        # Complete step list shown upfront once engine loads
+        step_ids = [s["id"] for s in snaps[-1]["steps"]]
+        self.assertEqual(step_ids, ["prep", "baseline", "knob_pcie_frac", "knob_spec_min_p", "confirm", "threads", "save"])
+        # Dynamic ETA produced during running steps and baseline/best speeds populated
+        self.assertTrue(any(s["eta_s"] is not None and s["eta_s"] > 0 for s in snaps if s["phase"] == "running"))
+        self.assertTrue(any(st.get("rem_s") and st.get("ends_in_s") for s in snaps for st in s["steps"] if st["state"] == "run"))
+        self.assertTrue(any(st.get("ends_in_s") for s in snaps for st in s["steps"] if st["state"] == "wait"))
+        self.assertAlmostEqual(snaps[-1]["baseline_tok_s"], 50.0, delta=0.5)
+        self.assertAlmostEqual(snaps[-1]["best_tok_s"], 60.0, delta=0.5)
+
+    def test_cancel_stops_cleanly_and_leaves_config_untouched(self):
+        import threading
+        cancel = threading.Event()
+        calls = [0]
+
+        def speed(f, p, w):
+            calls[0] += 1
+            if calls[0] >= 4:
+                cancel.set()
+            return 50.0
+
+        with self.assertRaises(CAL.Cancelled):
+            CAL.measure(BASE, [[1], [2], [3]], lambda a: FakeEngine(a, speed, 6),
+                        say=lambda *_: None, budget_s=None, cancel=cancel)
+        # Through setup.calibrate_config: previous config stays 100% untouched
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "mantissa-qwen4-35b.json"
+            orig = json.dumps({"exe": "x", "args": CAL.apply(BASE, {"--pcie-frac": "0.35"}),
+                               "model_name": "qwen4-35b-a3b"}, indent=1)
+            cfg_path.write_text(orig, encoding="utf-8")
+            import setup as S
+            saved_run = CAL.run
+            try:
+                def raise_cancel(*a, **k):
+                    raise CAL.Cancelled()
+                CAL.run = raise_cancel
+                self.assertFalse(S.calibrate_config(cfg_path, cancel=cancel, budget_s=None))
+            finally:
+                CAL.run = saved_run
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), orig)
+
+    def test_tune_web_server_and_cancel(self):
+        import urllib.request
+        import tune_web
+        with tempfile.TemporaryDirectory() as td:
+            ready = Path(td) / "ready.json"
+            board = tune_web.TuneBoard("Qwen3.8-Flash-Next", "ISTA-DASLab GSQ-RCO IQ2_XS")
+            srv = tune_web.TuneServer(board, ready_path=str(ready), app_token="secret-app-token-123456")
+            url = srv.start()
+            try:
+                note = json.loads(ready.read_text(encoding="utf-8"))
+                self.assertEqual((note["state"], note["url"]), ("setup", url))
+                base, tok = url.split("/?t=")
+                # HTML page loads
+                html_txt = urllib.request.urlopen(url, timeout=5).read().decode("utf-8")
+                self.assertIn("Cancel tuning", html_txt)
+                # /api/state requires token and returns initial snapshot
+                req = urllib.request.Request(f"{base}/api/state?rev=-1", headers={"X-Tune-Token": tok})
+                snap = json.loads(urllib.request.urlopen(req, timeout=5).read())
+                self.assertEqual((snap["model"], snap["phase"]), ("Qwen3.8-Flash-Next", "running"))
+                # POST /api/cancel sets board.cancel
+                creq = urllib.request.Request(f"{base}/api/cancel", method="POST", data=b"{}",
+                                              headers={"X-Tune-Token": tok, "Content-Type": "application/json"})
+                out = json.loads(urllib.request.urlopen(creq, timeout=5).read())
+                self.assertTrue(out["cancelling"])
+                self.assertTrue(board.cancel.is_set())
+                # POST /api/app/quit sets app_quit
+                qreq = urllib.request.Request(f"{base}/api/app/quit", method="POST", data=b"{}",
+                                              headers={"X-Mantissa-App": "secret-app-token-123456",
+                                                       "Content-Type": "application/json"})
+                qout = json.loads(urllib.request.urlopen(qreq, timeout=5).read())
+                self.assertTrue(qout["stopping"])
+                self.assertTrue(board.app_quit.is_set())
+            finally:
+                srv.stop()
 
 
 if __name__ == "__main__":

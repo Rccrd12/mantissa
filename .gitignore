@@ -27,6 +27,7 @@ td.log
 /.venv/
 /.venv-ui/
 /.ui-dev-webview/
+/mcp.json
 /build/
 /third_party/llama.cpp/
 /models/
@@ -39,7 +40,10 @@ td.log
 /mantissa-*.json
 /mantissa-*.json.prev
 /.mantissa-switch.json
+/.mantissa-app-options.json
+/chats-sync/
 /token-savings.json*
+/token-usage.json*
 /vision-memory.json
 /answers/
 /run-mantissa-*.sh

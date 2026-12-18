@@ -183,6 +183,7 @@ def verdict(rep: dict, fetched: int) -> dict:
     q = rep.get("qwen4exp") or {}
     problems += [f"the Qwen4 engine refuses it: {r}" for r in q.get("refused", [])]
     return {"ok": not problems, "problems": problems, "architecture": rep["architecture"], "name": rep["name"],
+            "basename": rep.get("basename"),
             "ple_file": rep.get("ple_file"), "named_types": rep.get("named_types", {}),
             "engine": rep["engine"], "experts_gib": round(rep["bytes"].get("experts", 0) / GIB, 1),
             "types": rep["types"], "types_dense": rep.get("types_dense", {}),

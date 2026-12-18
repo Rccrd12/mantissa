@@ -3,17 +3,21 @@
 // in chats.js.
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {inlineSprite, isPhone} from "./lib.js";
-import {S, applyScheme, applyTheme, closeDialog, emit, useStore} from "./state.js";
-import {announceUpdate, loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
+import {S, applyScheme, applyTheme, closeDialog, emit, toast, useStore} from "./state.js";
+import {announceUpdate, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
+import {startSync} from "./sync.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {UpdateCard} from "./update-card.js";
-import {SavedSheet, SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
+import {ContextMenuHost} from "./context-menu.js";
+import {SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
 import {ChatPage} from "./chat-view.js";
 import {loadTurbo} from "./turbo.js";
+import {installTips} from "./tip.js";
 import {SettingsDialog} from "./settings.js";
 import {MonitorPage} from "./monitor.js";
+import {PreviewPane, previewOpen} from "./preview.js";
 import {ModelsPage} from "./models.js";
 
 applyTheme();
@@ -32,12 +36,13 @@ function App() {
   return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}`}>
     ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : null}
     ${phone ? null : page}
+    ${S.view === "chat" && previewOpen() ? html`<${PreviewPane}/>` : null}
     ${S.settings ? html`<${SettingsDialog}/>` : null}
     ${S.search ? html`<${SearchDialog}/>` : null}
-    ${S.savedSheet && phone ? html`<${SavedSheet}/>` : null}
     <${UpdateCard}/>
     <${DialogHost}/>
     <${Toasts}/>
+    <${ContextMenuHost}/>
   </div>`;
 }
 
@@ -97,7 +102,7 @@ document.addEventListener("keydown", (e) => {
 
 // a phone turned into a tablet (or a window resized past the breakpoint) gets the other layout
 let wasPhone = isPhone();
-addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; S.savedSheet = false; emit(); } });
+addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; emit(); } });
 
 // the address: #monitor, #models, #settings, #help, #about
 function route() {
@@ -114,12 +119,17 @@ addEventListener("hashchange", route);
 // ------------------------------------------------------------------ start
 const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... starts a chat (a shortcut)
 if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
+// the app always opens on the home: a #models, #monitor or #settings the window kept from the last time (a model
+// switch restarts the server and the page with its address) is dropped, so a model not loaded yet no longer opens Models
+if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 S.current = newChatObj();
 await inlineSprite();
 render(html`<${App}/>`, document.getElementById("app"));
+installTips();
 route();
 whenHealth(() => updateCtxMeter());
-loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); return loadHealth(); }).then(loadMcp).then(() => {
+loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); startSync(); return loadHealth(); }).then(loadMcp).then(() => {
+  loadZim();                                       // (the offline library, when the server has one)
   loadTurbo();                                     // (the Turbo button: on or off)
   loadUpdate().then((u) => announceUpdate(u));      // (Settings' dot, and the update card in the corner, when a new version is out)
   resumePending(true);
@@ -131,3 +141,10 @@ loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); ret
 });
 poll();
 window.mantissa = {S, chatView};   // for a look from the browser's console
+// Mantissa for Windows' window (packaging/windows/app) calls this once a file the page saved is in Downloads: said here,
+// in place of WebView2's own bubble.  `show`: the window's own link for Show in folder, which it runs, not loads.
+window.mantissaApp = {
+  downloaded(name, show) {
+    toast("success", "Saved to Downloads", name, 6000, {label: "Show in folder", run: () => { location.href = show; }});
+  },
+};

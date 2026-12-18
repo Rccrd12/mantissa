@@ -155,7 +155,7 @@ class Setup(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         (self.d / "tools" / "qwen").mkdir(parents=True)
         shutil.copy(mantissa.QWEN_UNSLOTH[Q.QWEN4][1], self.d / "tools" / "qwen")
-        for table in (Q.QWEN4_QUANTS, Q.OTHERS, Q.QWEN4_MAKERS, Q.QWEN4_FOLDERS, mantissa.QWEN_UNSLOTH):
+        for table in (Q.QWEN4_QUANTS, Q.OTHERS, Q.QWEN4_MAKERS, Q.QWEN4_FOLDERS, Q.QWEN4_MODELS, mantissa.QWEN_UNSLOTH):
             self.addCleanup(lambda t=table, c=dict(table): (t.clear(), t.update(c)))
         ext, nr, qq = set(Q.QWEN4_EXTERNAL), Q.QWEN4_NOT_RECOMMENDED, mantissa.QWEN_QUANTS
         self.addCleanup(lambda: (Q.QWEN4_EXTERNAL.clear(), Q.QWEN4_EXTERNAL.update(ext)))
@@ -198,6 +198,41 @@ class Setup(unittest.TestCase):
             t.pop(key if t is Q.QWEN4_QUANTS else ("qwen", key))
         self.assertEqual(Q.qwen4_hf_register(path.parent), [key])
         self.assertEqual(Q.OTHERS[("qwen", key)], "synthetic0x Heretic IQ4_XS")
+
+    def test_another_model_of_the_engine_is_its_own_model(self):
+        """Qwen3.8-Flash-Next from ISTA-DASLab's repository: the same architecture as Qwen4-35B-A3B, another model (48
+        layers of 512 experts) - its manifest says so, and the setup gives it a config, a name, an expert profile and
+        no image encoder of its own, never Qwen4's."""
+        repo, name = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS.gguf"
+        hf = fake_hf({"layers": 48, "experts": 512, "basename": "Qwen3.8-Flash-Next", "context_trained": 262144})
+        hf.tree = lambda r, sha, opener=None: [{"path": name, "size": 68000, "sha256": "f" * 64}]
+        made = hf.manifest
+        hf.manifest = lambda r, quant, revision="main", opener=None, look=True: {
+            **made(r, "IQ4_XS"), "files": {name: [68000, "f" * 64]},
+            "check": {**made(r, "IQ4_XS")["check"], "ple_file": name}}
+        with patch.dict(sys.modules, {"hf_quant": hf}):
+            key = mantissa.qwen_external(repo, "IQ2_XS")
+        self.assertEqual(key, "qwen4-35b-hf-ista-daslab-qwen3.8-flash-next-gsq-rco-iq2_xs")
+        man = json.loads((self.d / "tools" / "qwen" / Q.qwen4_manifest_name(key)).read_text())
+        self.assertEqual((man["model"], man["name"], man["vision"], man["shape"], man["context_trained"]),
+                         ("Qwen3.8-Flash-Next", "ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS", None,
+                          {"layers": 48, "experts": 512}, 262144))
+        self.assertEqual((Q.qwen_model(key), Q.qwen_model_id(key), Q.config_stem("qwen", key)),
+                         ("Qwen3.8-Flash-Next", "qwen3.8-flash-next", "mantissa-qwen3.8-flash-next"))
+        self.assertEqual(Q.OTHERS[("qwen", key)], "ISTA-DASLab GSQ-RCO IQ2_XS")   # (its quant, the model's name apart)
+        self.assertEqual(mantissa.QWEN_UNSLOTH[key][0::2], ("ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS",
+                                                            "qwen3.8-flash-next"))
+        self.assertEqual(mantissa.profile_dims(key), (48, 512))
+        self.assertEqual(mantissa.profile_dims(Q.QWEN4), (40, 256))
+        self.assertEqual((Q.config_stem("qwen", Q.QWEN4), Q.qwen_model_id(Q.QWEN4)),
+                         ("mantissa-qwen4-35b", "qwen4-35b-a3b"))
+        # set up before as a quant of Qwen4 (2.0.3): the same key keeps its folder, the files there
+        Q.QWEN4_FOLDERS[key] = "Qwen4-35B-A3B-ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS"
+        with patch.dict(sys.modules, {"hf_quant": hf}):
+            mantissa.qwen_external(repo, "IQ2_XS")
+        self.assertEqual(mantissa.QWEN_UNSLOTH[key][0], "Qwen4-35B-A3B-ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS")
+        self.assertEqual(Q.qwen_model_of({"layers": 40, "experts": 256, "basename": "Qwen4-35B-A3B"}), Q.QWEN4_NAME)
+        self.assertEqual(Q.qwen_model_of({}), Q.QWEN4_NAME)                # (a header that does not say: as before)
 
     def test_another_repository_asks_its_quant(self):
         asked = []
@@ -247,7 +282,7 @@ class Setup(unittest.TestCase):
         man = json.loads((self.d / "tools" / "qwen" / "download_qwen4_35b_local-mymix-q4_k_m.json").read_text())
         self.assertEqual(man["files"], {f.name: [len(body), hashlib.sha256(body).hexdigest()]})
         self.assertEqual((man["local"], man["ngram"], man["quant"]), (str(folder.resolve()), f.name, "MyMix-Q4_K_M"))
-        self.assertEqual(Q.shown("qwen", key), "Qwen4-35B-A3B · local MyMix-Q4_K_M")
+        self.assertEqual(Q.shown("qwen", key), "tiny qwen4exp · local MyMix-Q4_K_M")
         # used where it is: the pack beside it, its sha256 not read again
         a = types.SimpleNamespace(model_dir=None)
         self.assertEqual(mantissa.qwen_dir(a, self.d / "models", {}, key), folder.resolve())

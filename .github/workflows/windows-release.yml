@@ -307,13 +307,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
           $exe = "packaging\windows\app\target\release\Mantissa.exe"
           Write-Host "Mantissa.exe: $([math]::Round((Get-Item $exe).Length / 1MB, 1)) MiB"
+      - name: mantissa-sandbox.exe, the sandbox for the models' commands (packaging/windows/sandbox)
+        run: |
+          cargo build --release --locked --manifest-path packaging/windows/sandbox/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
       - name: Package Mantissa for Windows
         run: |
           $gemma4 = @()
           if ("$env:SHIP_GEMMA4" -eq "true") { $gemma4 = @("--gemma4", "compiled/app-engine/mantissa-gemma4.exe") }
           python packaging/windows/package_app.py --app packaging/windows/app/target/release/Mantissa.exe `
             --engine compiled/app-engine/mantissa.exe --ik2 compiled/app-engine/mantissa-ik2.exe @gemma4 `
-            --vision compiled/app-vision/mantissa-vision.exe --cuda "$env:RUNNER_TEMP\cuda" --llama third_party/llama.cpp `
+            --vision compiled/app-vision/mantissa-vision.exe `
+            --sandbox packaging/windows/sandbox/target/release/mantissa-sandbox.exe --cuda "$env:RUNNER_TEMP\cuda" --llama third_party/llama.cpp `
             --archs "$env:APP_ARCH_LIST" --ptx "$env:APP_PTX" --version "${{ steps.name.outputs.version }}" --out dist
           if ($LASTEXITCODE -ne 0) { throw "package_app.py failed" }
       - name: Smoke test the folder
@@ -322,6 +327,8 @@ jobs:
           $env:PATH = "$PWD\$d\build;$env:PATH"   # (as START-MANTISSA.bat sets it)
           $out = & "$d\build\mantissa.exe" --help 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { throw "mantissa.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
+          $out = & "$d\build\mantissa-sandbox.exe" check 2>&1 | Out-String
+          if ($out -notmatch '"available":true') { throw "mantissa-sandbox.exe can't make its sandbox: $out" }
           $out = & "$d\build\mantissa-ik2.exe" --help 2>&1 | Out-String
           if ($out -notmatch "unknown argument") { throw "mantissa-ik2.exe did not start (a missing DLL?) $out" }
           if ("$env:SHIP_GEMMA4" -eq "true") {

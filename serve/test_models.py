@@ -6,6 +6,7 @@ engine, no GPU.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
@@ -19,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import models as M  # noqa: E402
+import mantissa_quants  # noqa: E402  (tools/, on the path once serve.models is imported)
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 import serve.server as SV  # noqa: E402
@@ -179,6 +181,23 @@ class Settings(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 M.apply(cfg, bad)
 
+    def test_hand_written_gguf_config(self):
+        # a config written by hand for a GGUF in Downloads, beside other models: its quant from the file's name, its size
+        # its own GGUF's parts alone (a model of 29 GB shown as 82 was the whole folder)
+        dl = self.d / "Downloads"
+        dl.mkdir()
+        (dl / "Other-Model-Q4_K_M.gguf").write_bytes(b"o" * 5000)
+        (dl / "Nano-IQ2_S.gguf").write_bytes(b"a" * 300)
+        for i in (1, 2):
+            (dl / f"Nano-MXFP4_MOE-0000{i}-of-00002.gguf").write_bytes(b"b" * 200)
+        for name, gguf in (("mantissa-nano-iq2.json", "Nano-IQ2_S.gguf"),
+                           ("mantissa-nano.json", "Nano-MXFP4_MOE-00001-of-00002.gguf")):
+            (self.d / name).write_text(json.dumps({"exe": "/b/mantissa-nemochonk", "model_name": "nano",
+                                                   "args": ["--model", str(dl / gguf), "--max-context", "8192"]}))
+        with mock.patch.object(M, "machine_gpus", return_value=[]):
+            got = {m["file"]: (m["quant"], m["size"]) for m in M.listing(self.d, None)["models"]}
+        self.assertEqual(got, {"mantissa-nano-iq2.json": ("IQ2_S", 300), "mantissa-nano.json": ("MXFP4_MOE", 400)})
+
     def test_ik2_images_off_and_on(self):
         cfg = M.read(ik2_cfg(self.d))
         off = M.apply(cfg, {"images": False})
@@ -196,7 +215,7 @@ class Settings(unittest.TestCase):
         self.assertEqual([m["file"] for m in out["models"]], [ik.name, q.name])   # (the most recently used first)
         qm, im = out["models"][1], out["models"][0]
         self.assertEqual((qm["running"], qm["quant"], qm["family"]), (True, "unsloth UD-Q4_K_S", "qwen"))
-        self.assertEqual((im["running"], im["quant"], im["family"], im["size"]), (False, "ik2", "ik2", 1000))
+        self.assertEqual((im["running"], im["quant"], im["family"], im["size"]), (False, "UD-Q4_K_XL", "ik2", 1000))
         self.assertEqual(qm["key"], "qwen4-35b")              # (the setup's key: the page matches the catalog's quants by it)
         self.assertEqual((qm["contexts"], im["contexts"]), (M.QWEN_CONTEXTS, M.CONTEXTS))
         self.assertEqual([x["index"] for x in out["gpus"]], [0, 1])               # (GPU 1: named by a config only)
@@ -220,6 +239,40 @@ class Settings(unittest.TestCase):
                 self.assertEqual(M.describe(ik, None)["context_range"]["max"], 1048576)
         tc.assert_called_once_with(str((self.d / "Inkling-2").resolve()))
         M._trained.clear()
+
+    def test_kv_placed_for_the_context(self):
+        """A new context places Qwen4's KV as a setup at that size would: an 8 GB card keeps NVFP4 all in VRAM up to
+        128K and streams it past that (2.0.2 kept --kv-streaming off at any size: 256K shrank the expert cache, 1M did
+        not start); INT8 streams past ~20K.  The KV format is kept."""
+        cfg = M.read(qwen_cfg(self.d, gpu=[0]))
+        card = [{"index": 0, "vram_gb": 8.0}]
+        fp4 = M.set_flag(cfg["args"], "--kv", "nvfp4") + ["--kv-streaming", "off"]
+        for ctx, window in ((65536, None), (131072, None), (262144, "20480"), (1048576, "20480")):
+            with self.subTest(ctx=ctx):
+                a = M.kv_for_context(cfg, fp4, ctx, card)
+                self.assertEqual((M.flag(a, "--kv"), M.flag(a, "--kv-resident"), M.flag(a, "--kv-streaming")),
+                                 ("nvfp4", window, None if window else "off"))
+        back = M.kv_for_context(cfg, M.kv_for_context(cfg, fp4, 262144, card), 65536, card)   # (and back again)
+        self.assertEqual((M.flag(back, "--kv-resident"), M.flag(back, "--kv-streaming")), (None, "off"))
+        self.assertEqual(M.flag(M.kv_for_context(cfg, cfg["args"], 65536, card), "--kv-resident"), "20480")   # (INT8)
+        self.assertEqual(M.flag(M.kv_for_context(cfg, fp4, 262144, [{"index": 0, "vram_gb": 16.0}]), "--kv-streaming"),
+                         "off")                                                  # (16 GB: 256K fits)
+        # left as they are: a layer split, --kv k8v4, a card nvidia-smi does not list, another model
+        same = [(M.read(qwen_cfg(self.d, name="split.json")), fp4, card),
+                (cfg, M.set_flag(fp4, "--kv", "k8v4"), card), (cfg, fp4, []),
+                (M.read(ik2_cfg(self.d)), ["--model", "m", "--max-context", "262144"], card)]
+        for c, args, gpus in same:
+            with self.subTest(args=args, gpus=gpus):
+                self.assertEqual(M.kv_for_context(c, args, 1048576, gpus), args)
+        # the Models page: a new size places it, a change of something else leaves the flags as they are
+        cfg["args"] = fp4
+        with mock.patch.object(M, "machine_gpus", return_value=card):
+            big = M.apply(cfg, {"context": 262144})
+            self.assertEqual(M.flag(big["args"], "--kv-resident"), "20480")
+            self.assertNotIn("--kv-streaming", big["args"])
+            hand = M.set_flag(big["args"], "--kv-resident", 32768)           # (a window set by hand, kept)
+            self.assertEqual(M.flag(M.apply(dict(big, args=hand), {"reserve_mib": 700})["args"], "--kv-resident"),
+                             "32768")
 
     def test_the_qwen_models_label(self):
         """The Qwen4 config's quant shows as unsloth's UD-Q4_K_S beside the model's name; the label the server reports
@@ -353,34 +406,164 @@ class Page(Served):
         s, b = self.req("POST", "/api/models/switch", {"file": self.other.name})
         self.assertEqual(s, 400)                                              # (already starting again)
 
-    def test_tune_restarts_into_the_tuning(self):
-        """Tune for this PC: only the running model, only where Mantissa starts again by itself; then the server ends
-        with RESTART_EXIT and leaves mantissa.py the note "tune" (it measures, then starts the same config)."""
-        s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
-        self.assertEqual(s, 400)                                              # (this server can't restart by itself)
-        self.assertIn("setup", b["error"]["message"])
-        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
+    def test_tune_runs_live_in_process_and_cancels(self):
+        """Tune for this PC runs in-process over the Models page: only the running model, reports live status with
+        pre-populated steps from second 0, returns 503 on /v1/* while tuning, refuses a second tune, and cancels cleanly."""
+        import threading
+        import setup as SU
         s, b = self.req("POST", "/api/models/tune", {"file": self.other.name})
         self.assertEqual(s, 400)                                              # (not the model running)
-        with mock.patch.object(SV.os, "_exit") as ex, mock.patch.object(self.svc, "close_for_restart"):
+
+        entered = threading.Event()
+        def fake_cancel_cal(p, on_progress=None, cancel=None, budget_s="default", drafters=False):
+            self.assertIsNone(budget_s)
+            self.assertTrue(drafters)                                         # (the page's tuning compares drafters)
+            if on_progress:
+                on_progress({"phase": "running", "step_index": 2, "step_count": 7, "frac": 0.2, "eta_s": 120})
+            entered.set()
+            assert cancel is not None
+            cancel.wait(5.0)
+            return False
+
+        with mock.patch.object(SU, "calibrate_config", side_effect=fake_cancel_cal):
             s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
+            self.assertEqual((s, b["live"], b["restarts"]), (202, True, False))
+            self.assertEqual(len(b["tuning"]["steps"]), 7)                    # (all Qwen steps shown from second 0)
+            self.assertTrue(entered.wait(5.0))
+            s2, st = self.req("GET", "/api/models/tune/status")
+            self.assertEqual((s2, st["phase"], st["step_index"]), (200, "running", 2))
+            s3, _ = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
+            self.assertEqual(s3, 400)                                         # (already tuning)
+            s4, e4 = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(s4, 503)
+            self.assertIn("tuning", e4["error"]["message"].lower())
+            s5, c5 = self.req("POST", "/api/models/tune/cancel", {})
+            self.assertEqual((s5, c5["cancelling"]), (200, True))
+            for _ in range(50):
+                _, st = self.req("GET", "/api/models/tune/status")
+                if st["phase"] == "cancelled":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(st["phase"], "cancelled")
+
+        # A completed run transitions cleanly to phase="done"
+        with mock.patch.object(SU, "calibrate_config", return_value=True):
+            s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
+            self.assertEqual((s, b["live"]), (202, True))
+            for _ in range(50):
+                _, st = self.req("GET", "/api/models/tune/status")
+                if st["phase"] == "done":
+                    break
+                time.sleep(0.05)
+            self.assertEqual((st["phase"], st["frac"]), ("done", 1.0))
+
+    def test_the_last_tuning_is_listed(self):
+        import threading
+        import setup as SU
+        with mock.patch.object(SU, "saved_calibration", return_value={"settings": {"--pool-workers": "5"},
+                                                                      "tok_s": 62.0, "date": "2026-12-09"}):
+            s, b = self.req("GET", "/api/models")
+        self.assertEqual((s, b["tuned"]["date"]), (200, "2026-12-09"))
+
+    def test_the_tuning_in_the_config_is_listed(self):
+        """The config's own record of its last tuning (setup.calibrate_config) comes first, with whether the config runs
+        the defaults for what a tuning sets."""
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] += ["--pcie-frac", "0.35"]
+        cfg.setdefault("installer", {})["tuned"] = {"date": "2026-12-15", "time": 1, "settings": {"--pcie-frac": "0.35"},
+                                                    "tok_s": 82.1, "default_tok_s": 76.0, "gain": 1.08}
+        self.cfg.write_text(json.dumps(cfg))
+        s, b = self.req("GET", "/api/models")
+        self.assertEqual((s, b["tuned"]["tok_s"], b["tuned"]["at_defaults"]), (200, 82.1, False))
+        self.assertIn({"flag": "--pcie-frac", "label": "PCIe share", "value": "0.35"}, b["tuned"]["current"])
+
+    def test_reset_tuning(self):
+        """Reset to defaults: what a tuning sets back to the product defaults, its record dropped and forgotten for this
+        PC; the running model starts again with them where Mantissa can restart by itself."""
+        import threading
+        import setup as SU
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] += ["--pcie-frac", "0.35", "--pool-workers", "5"]
+        cfg.setdefault("installer", {})["tuned"] = {"date": "2026-12-15", "time": 1, "settings": {"--pcie-frac": "0.35"}}
+        self.cfg.write_text(json.dumps(cfg))
+        with mock.patch.object(SU, "forget_calibration", return_value=True) as forget:
+            s, b = self.req("POST", "/api/models/tune-reset", {"file": self.cfg.name})
+        self.assertEqual((s, b["changed"], b["restarts"]), (200, True, False))   # (this server can't restart by itself)
+        forget.assert_called_once()
+        after = json.loads(self.cfg.read_text())
+        self.assertNotIn("--pcie-frac", after["args"])
+        self.assertNotIn("--pool-workers", after["args"])
+        self.assertEqual(M.flag(after["args"], "--spec-min-p"), "0.5")
+        self.assertNotIn("tuned", after["installer"])
+        self.assertTrue((self.d / (self.cfg.name + ".prev")).is_file())         # (the one before kept beside it)
+        with mock.patch.object(SU, "forget_calibration", return_value=False):
+            s, b = self.req("POST", "/api/models/tune-reset", {"file": self.cfg.name})
+        self.assertEqual((s, b["changed"]), (200, False))                        # (already the defaults)
+        # the running model, on a server that restarts by itself: Mantissa starts again with them
+        self.cfg.write_text(json.dumps(cfg))
+        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
+        with mock.patch.object(SU, "forget_calibration", return_value=True), \
+                mock.patch.object(SV.os, "_exit") as ex, mock.patch.object(self.svc, "close_for_restart"):
+            s, b = self.req("POST", "/api/models/tune-reset", {"file": self.cfg.name})
             for _ in range(50):
                 if ex.called:
                     break
                 time.sleep(0.05)
         self.assertEqual((s, b["restarts"]), (202, True))
         ex.assert_called_once_with(SV.RESTART_EXIT)
-        note = json.loads((self.d / M.SWITCH_FILE).read_text())
-        self.assertEqual((note["why"], Path(note["config"]).name), ("tune", self.cfg.name))
-        s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
-        self.assertEqual(s, 400)                                              # (already starting again)
+        self.assertEqual(json.loads((self.d / M.SWITCH_FILE).read_text())["why"], "settings")
 
-    def test_the_last_tuning_is_listed(self):
+    def test_undo_tuning(self):
+        """Undo this tuning: what the last tuning changed goes back as it was before it (an earlier tuning's PCIe share
+        it did not confirm), remembered so for this PC; not once the settings changed since."""
+        import threading
         import setup as SU
-        with mock.patch.object(SU, "saved_calibration", return_value={"settings": {"--pool-workers": "5"},
-                                                                      "tok_s": 62.0, "date": "2026-12-09"}):
-            s, b = self.req("GET", "/api/models")
-        self.assertEqual((s, b["tuned"]["date"]), (200, "2026-12-09"))
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] += ["--spec-min-p", "0.5"]
+        cfg.setdefault("installer", {})["tuned"] = {
+            "date": "2026-12-15", "time": 1, "settings": {},
+            "changed": [{"flag": "--pcie-frac", "label": "PCIe share", "from": "0.35", "to": None}]}
+        self.cfg.write_text(json.dumps(cfg))
+        s, b = self.req("GET", "/api/models")
+        self.assertTrue(b["tuned"]["can_undo"])
+        with mock.patch.object(SU, "remember_calibration") as remember:
+            s, b = self.req("POST", "/api/models/tune-undo", {"file": self.cfg.name})
+        self.assertEqual((s, b["changed"], b["restarts"]), (200, True, False))
+        self.assertEqual(remember.call_args[0][1], {"--pcie-frac": "0.35"})
+        after = json.loads(self.cfg.read_text())
+        self.assertEqual(M.flag(after["args"], "--pcie-frac"), "0.35")
+        self.assertNotIn("tuned", after["installer"])
+        s, b = self.req("POST", "/api/models/tune-undo", {"file": self.cfg.name})
+        self.assertEqual(s, 400)                                              # (nothing left to undo)
+        # a PCIe share set by hand since the tuning: not undone over it
+        cfg["args"] += ["--pcie-frac", "0.75"]
+        self.cfg.write_text(json.dumps(cfg))
+        s, b = self.req("GET", "/api/models")
+        self.assertFalse(b["tuned"]["can_undo"])
+        s, b = self.req("POST", "/api/models/tune-undo", {"file": self.cfg.name})
+        self.assertEqual(s, 400)
+
+    def test_undo_a_drafter_switch(self):
+        """A tuning that switched Drafting from DFlash 2 to MTP: listed as not the defaults, undone back to DFlash 2."""
+        import setup as SU
+        df = self.d / "Qwen4-35B-A3B-Dflash2"
+        df.mkdir(exist_ok=True)
+        cfg = json.loads(self.cfg.read_text())
+        cfg["gpu"] = [0]
+        cfg["dflash2_off"] = ["--dflash2", str(df)]
+        cfg.setdefault("installer", {})["tuned"] = {
+            "date": "2026-12-16", "time": 1, "settings": {},
+            "changed": [{"flag": "drafting", "label": "Drafting", "from": "dflash2", "to": "mtp"}]}
+        self.cfg.write_text(json.dumps(cfg))
+        s, b = self.req("GET", "/api/models")
+        self.assertEqual((b["tuned"]["can_undo"], b["tuned"]["at_defaults"]), (True, False))
+        with mock.patch.object(SU, "remember_calibration"):
+            s, b = self.req("POST", "/api/models/tune-undo", {"file": self.cfg.name})
+        self.assertEqual((s, b["changed"]), (200, True))
+        after = json.loads(self.cfg.read_text())
+        self.assertEqual(M.flag(after["args"], "--dflash2"), str(df))
+        self.assertEqual(M.settings_of(after)["draft"], "dflash2")
+        self.assertNotIn("tuned", after["installer"])
 
     def test_switch_writes_the_models_own_defaults(self):
         """A switch to a config without its model's sampling and level (an older setup's), or with another model's,
@@ -881,6 +1064,61 @@ class Quants(Served):
         s, b = self.req("GET", "/api/models")                      # (IQ4_XS is the config's now: not listed twice)
         self.assertEqual(b["quants"], [])
 
+    def flash_next(self, model="Qwen3.8-Flash-Next"):
+        """Add a model's Qwen3.8-Flash-Next IQ2_XS here: its manifest (model: what the setup wrote) in tools/qwen, as
+        the setup writes it from another process, its folder by the manifest's name, its pack built."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from test_gguf_inspect import header, qwen4exp
+        key, name = "qwen4-35b-hf-ista-daslab-qwen3.8-flash-next-gsq-rco-iq2_xs", \
+            "Qwen4-35B-A3B-ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS"
+        meta, t = qwen4exp(n_layers=48, n_embd=2560, n_ff=640, ne=512)
+        meta.update({"general.basename": "Qwen3.8-Flash-Next", "qwen4exp.context_length": 131072})
+        first = header(meta, t)
+        names = [f"Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-0000{i}-of-00002.gguf" for i in (1, 2)]
+        (self.d / "tools" / "qwen" / f"download_qwen4_35b_{key[len('qwen4-35b-'):]}.json").write_text(json.dumps(
+            {"key": key, "external": True, "publisher": "ISTA-DASLab", "variant": "Qwen3.8-Flash-Next-GSQ-RCO",
+             "name": name, "model": model, "quant": "IQ2_XS", "ngram": names[1],
+             "files": {names[0]: [len(first), "a" * 64], names[1]: [1500, "b" * 64]}}))
+        folder = self.models / name
+        folder.mkdir(parents=True)
+        (folder / names[0]).write_bytes(first)
+        (folder / names[1]).write_bytes(b"n" * 1500)
+        stamp(folder, names)
+        self.addCleanup(lambda: [d.pop(key, None) for d in (mantissa_quants.QWEN4_QUANTS, mantissa_quants.QWEN4_FOLDERS,
+                                                            mantissa_quants.QWEN4_MODELS)])
+        return key, folder, names
+
+    def test_another_model_of_the_qwen4_engine_is_a_model_of_its_own(self):
+        """Qwen3.8-Flash-Next added from Hugging Face: listed under its own name, not as a quant of Qwen4 - the Qwen4
+        config can't switch to it (Qwen4's drafters are sized for Qwen4); its own config can."""
+        key, folder, names = self.flash_next()
+        q = next(x for x in M.downloaded_quants(self.d) if x["id"] == key)
+        self.assertEqual((q["model"], q["shown"], q["quant"], q["ready"], q["can_switch"], q["folder"]),
+                         ("qwen3.8-flash-next", "Qwen3.8-Flash-Next", "ISTA-DASLab GSQ-RCO IQ2_XS", True, False,
+                          str(folder)))
+        s, b = self.req("POST", "/api/models/switch", {"quant": key})
+        self.assertEqual(s, 400)
+        self.assertIn("no config of this model", b["error"]["message"])
+        self.assertEqual(M.flag(json.loads(self.cfg.read_text())["args"], "--dflash2"), str(self.df))   # (untouched)
+        own = json.loads(self.cfg.read_text())                          # (its own config, as the setup writes it)
+        own.update(model_name="qwen3.8-flash-next", log=str(self.d / "flash.log"),
+                   args=M.set_flag(own["args"], "--native", folder / names[0]))
+        own["installer"] = {**own["installer"], "qwen_quant": "x", "shown": "Qwen3.8-Flash-Next"}
+        (self.d / "mantissa-qwen3.8-flash-next.json").write_text(json.dumps(own))
+        q = next(x for x in M.downloaded_quants(self.d) if x["id"] == key)
+        self.assertTrue(q["can_switch"])
+        s, b = self.req("GET", "/api/models")
+        mine = next(m for m in b["models"] if m["file"] == "mantissa-qwen3.8-flash-next.json")
+        self.assertEqual((mine["shown"], max(mine["contexts"])), ("Qwen3.8-Flash-Next", 131072))   # (its header's)
+
+    def test_one_set_up_as_a_qwen4_quant_before_is_said_to_be_set_up_again(self):
+        """2.0.3 set Qwen3.8-Flash-Next up as a quant of Qwen4 (its manifest says Qwen4-35B-A3B, its pack has Qwen4's
+        drafter): its header says what it is, and it is not offered as a switch until it is set up again."""
+        key, folder, _ = self.flash_next(model="Qwen4-35B-A3B")
+        q = next(x for x in M.downloaded_quants(self.d) if x["id"] == key)
+        self.assertEqual((q["model"], q["ready"], q["can_switch"]), ("qwen3.8-flash-next", False, False))
+        self.assertIn("set it up again", q["why"])
+
     def test_dflash2_switched_off_and_on_again(self):
         cfg = json.loads(self.cfg.read_text())
         off = M.apply(cfg, {"draft": "mtp"})
@@ -945,6 +1183,38 @@ class Quants(Served):
         self.assertNotIn("auto", M.choices(cfg)["draft"])
         with self.assertRaisesRegex(ValueError, "DFlash 2"):
             M.apply(cfg, {"draft": "auto"})
+
+    def test_quant_label_reads_manifest_written_after_start(self):
+        """A Qwen model added by the setup subprocess writes its manifest into tools/qwen after the server started:
+        listing() and quant_label() register it immediately instead of showing the raw qwen4-35b-hf-... key."""
+        key = "qwen4-35b-hf-testorg-qwen3.8-flash-next-gsq-rco-iq2_xs"
+        qdir = self.d / "tools" / "qwen"
+        qdir.mkdir(parents=True, exist_ok=True)
+        man = qdir / f"download_qwen4_35b_{key[len('qwen4-35b-'):]}.json"
+        man.write_text(json.dumps({
+            "key": key, "external": True, "publisher": "TestOrg",
+            "variant": "Qwen3.8-Flash-Next-GSQ-RCO", "name": "TestOrg-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS",
+            "model": "Qwen3.8-Flash-Next", "quant": "IQ2_XS",
+            "files": {"a.gguf": [1000, "00"]}, "ngram": "a.gguf",
+        }), encoding="utf-8")
+        p = qwen_cfg(self.d, name="mantissa-qwen3.8-flash-next.json", model_name="qwen3.8-flash-next")
+        cfg = json.loads(p.read_text())
+        cfg["installer"].update(qwen_quant=key, shown="Qwen3.8-Flash-Next")
+        p.write_text(json.dumps(cfg, indent=1))
+        try:
+            with mock.patch.object(M, "machine_gpus", return_value=[]):
+                found = next(m for m in M.listing(self.d, None)["models"] if m["file"] == p.name)
+            self.assertEqual(found["quant"], "TestOrg GSQ-RCO IQ2_XS")
+            self.assertEqual(found["shown"], "Qwen3.8-Flash-Next")
+            self.assertEqual(mantissa_quants.shown("qwen", key), "Qwen3.8-Flash-Next · TestOrg GSQ-RCO IQ2_XS")
+            self.assertEqual(mantissa_quants.config_label(cfg), "Qwen3.8-Flash-Next · TestOrg GSQ-RCO IQ2_XS")
+        finally:
+            mantissa_quants.QWEN4_QUANTS.pop(key, None)
+            mantissa_quants.QWEN4_EXTERNAL.discard(key)
+            mantissa_quants.QWEN4_MAKERS.pop(key, None)
+            mantissa_quants.QWEN4_FOLDERS.pop(key, None)
+            mantissa_quants.QWEN4_MODELS.pop(key, None)
+            mantissa_quants.OTHERS.pop(("qwen", key), None)
 
 
 if __name__ == "__main__":

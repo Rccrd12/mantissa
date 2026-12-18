@@ -157,6 +157,9 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     if (commit_ev_) cudaEventDestroy(commit_ev_);
+    if (tap_cs_) { cudaStreamSynchronize(tap_cs_); cudaStreamDestroy(tap_cs_); }
+    if (ev_tap_fork_) cudaEventDestroy(ev_tap_fork_);
+    if (ev_tap_join_) cudaEventDestroy(ev_tap_join_);
     if (cs_) cudaStreamDestroy(cs_);
     if (side_) { cudaStreamSynchronize(side_); cudaStreamDestroy(side_); }
     for (int i = 0; i < 2; ++i) {
@@ -424,9 +427,11 @@ static bool ple_overlap() {
     return on;
 }
 
-// MANTISSA_EXPERT_PREFETCH=0: no read-ahead of the next layer's experts (set_prefetch)
+// MANTISSA_EXPERT_PREFETCH=1: read the next layer's experts ahead (set_prefetch).  Off by default: on Qwen3.8-Flash-Next
+// with DFlash 2 on an 8 GB laptop only 19-41% of the guesses were routed, the extra SSD reads doubled the jobs' waits
+// for experts and decode fell ~35% (25.1 -> 16.3 tok/s, two interleaved pairs)
 static bool expert_prefetch_enabled() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_EXPERT_PREFETCH"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_EXPERT_PREFETCH"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
 }
 
@@ -451,6 +456,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     groups_[T] = G;
+    // the drafter's commit of the window's rows inside this graph (set_dflash2_commit), forked after the last tap
+    int64_t tap_last = -1;
+    for (int x : df_targets_) tap_last = std::max<int64_t>(tap_last, (int64_t) x + 1);
+    static const bool early_on = [] { const char* v = std::getenv("MANTISSA_DFLASH2_EARLY"); return v == nullptr || std::atoi(v) != 0; }();
+    const bool tap_fork = early_on && tapc_fn_ != nullptr && tap_cs_ != nullptr && df_taps_ != nullptr && G == 1 &&
+                          lb_ == 0 && le_ == g.n_layers && tap_last >= 1 && tap_last < le_;
+    bool tap_forked = false;
+    tapc_graph_[ar ? 1 : 0][T] = false;
 
     // ---- the window's inputs, from mapped staging
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
@@ -571,6 +584,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 if ((int64_t) df_targets_[k] + 1 == l)
                     cudaMemcpy2DAsync(df_taps_ + (size_t) tb * df_ld_ + k * N, (size_t) df_ld_ * 4, mixed_ + tb * N,
                                       (size_t) N * 4, (size_t) N * 4, (size_t) n, cudaMemcpyDeviceToDevice, cs);
+        if (tap_fork && !tap_forked && l == tap_last) {   // every tap of the window is in: the drafter commits beside
+            cudaEventRecord(ev_tap_fork_, cs);
+            cudaStreamWaitEvent(tap_cs_, ev_tap_fork_, 0);
+            if (!tapc_fn_(tapc_ctx_, T, pos_, tap_cs_, err)) return false;
+            cudaEventRecord(ev_tap_join_, tap_cs_);
+            tap_forked = true;
+        }
         float* xm = mixed_ + tb * N;
         try {
             if (!is_qsa_layer(g, l)) {
@@ -985,6 +1005,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
     }
     stamp(g.n_layers, 1, 0);
+    if (tap_forked) {   // (the drafter's commit joins the window: the window's end waits for it)
+        cudaStreamWaitEvent(cs, ev_tap_join_, 0);
+        tapc_graph_[ar ? 1 : 0][T] = true;
+    }
     return true;
 }
 
@@ -1027,6 +1051,25 @@ void Verifier::set_no_pcie(bool on) {
             cudaGraphExecDestroy(e);
             e = nullptr;
         }
+}
+
+void Verifier::set_dflash2_commit(TapCommitFn fn, void* ctx) {
+    tapc_fn_ = nullptr;
+    tapc_ctx_ = ctx;
+    if (fn == nullptr) return;
+    const OnDevice on(device_);
+    if (tap_cs_ == nullptr) {   // (outside any capture: the window's graph only forks onto it)
+        const bool ok = cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&ev_tap_fork_, cudaEventDisableTiming) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&ev_tap_join_, cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            (void) cudaGetLastError();
+            if (tap_cs_ != nullptr) cudaStreamDestroy(tap_cs_);
+            tap_cs_ = nullptr;
+            return;
+        }
+    }
+    tapc_fn_ = fn;
 }
 
 bool Verifier::capture(int T, bool ar, std::string& err) {
@@ -1200,6 +1243,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     // every expert in VRAM (the engine's table, read now): the window that never rings the host
     const bool ar = all_resident_now();
+    tapc_last_ = false;
     if (!capture(T, ar, err) || !capture_commit(err)) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
@@ -1394,6 +1438,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     VDBG("window done\n");
+    tapc_last_ = tapc_graph_[ar ? 1 : 0][T];
     ++windows;
     progress_at("decode");
     progress_beat();

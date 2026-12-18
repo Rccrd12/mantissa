@@ -117,6 +117,37 @@ def gpus_of(cfg: dict) -> list:
     return []
 
 
+def is_qwen4(cfg: dict) -> bool:
+    """A Qwen4-35B-A3B config (any of its quants): the model mantissa_quants' KV sizes are for."""
+    inst = cfg.get("installer") or {}
+    if family(cfg) != "qwen":
+        return False
+    if cfg.get("model_name"):                          # (another model of the Qwen4 engine: its own name)
+        return str(cfg["model_name"]).startswith("qwen4-")
+    return str(inst.get("qwen_quant") or "").startswith("qwen4-")
+
+
+def kv_for_context(cfg: dict, args: list, ctx: int, gpus: list | None = None) -> list:
+    """`args` with Qwen4's KV placement for an `ctx`-token context, as a setup at that size places it
+    (mantissa_quants.qwen4_kv_window): all in VRAM (--kv-streaming off) while it fits, else the latest cells in VRAM
+    and the rest streamed from pinned RAM (--kv-resident), so the expert cache keeps its VRAM.  The KV format stays the
+    one chosen.  Unchanged for another model, a layer split (KV streaming runs on one GPU), --kv k8v4 (not streamed)
+    and a GPU whose VRAM nvidia-smi does not give.  gpus: machine_gpus()'s list (asked when None)."""
+    args = [str(a) for a in args]
+    sel = gpus_of(cfg) or [0]
+    kv = flag(args, "--kv", "fp16")
+    if not is_qwen4(cfg) or len(set(sel)) > 1 or kv == "k8v4":
+        return args
+    vram = next((g.get("vram_gb") for g in (machine_gpus() if gpus is None else gpus) if g.get("index") == sel[0]), None)
+    if not vram:
+        return args
+    window = mantissa_quants.qwen4_kv_window(kv, int(ctx), float(vram))
+    args = drop_flag(args, "--kv-resident")
+    if window:
+        return drop_flag(args, "--kv-streaming") + ["--kv-resident", str(window)]
+    return set_flag(args, "--kv-streaming", "off")
+
+
 def pack_of(cfg: dict) -> Path | None:
     """The folder a config's model is in: Qwen's --pack, Inkling's and Gemma 4's --model GGUF's folder."""
     args = cfg.get("args") or []
@@ -148,12 +179,13 @@ _trained: dict = {}
 
 def trained_context_of(cfg: dict) -> int | None:
     """A config's model's trained context, as the server reads it when it runs that config (Inkling: its GGUF's header
-    beside --model; Qwen4-35B-A3B's, QWEN_TRAINED_CONTEXT: its pack does not say); kept once found (a header read is
-    not free)."""
-    if family(cfg) == "qwen":
+    beside --model; Qwen4-35B-A3B's, QWEN_TRAINED_CONTEXT: its pack does not say; another model of the Qwen4 engine:
+    its GGUF's header beside --native); kept once found (a header read is not free)."""
+    qwen = family(cfg) == "qwen"
+    if qwen and is_qwen4(cfg):
         return QWEN_TRAINED_CONTEXT
-    m = flag(cfg.get("args") or [], "--model")
-    if not m or engine(cfg) not in ("ik2", "gemma4"):
+    m = flag(cfg.get("args") or [], "--native" if qwen else "--model")
+    if not m or not (qwen or engine(cfg) in ("ik2", "gemma4")):
         return None
     key, read_it = ("gguf", str(Path(m).resolve().parent)), trained_context
     if key not in _trained:
@@ -384,6 +416,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         if kv not in QWEN_KV:
             raise ValueError("KV cache: " + ", ".join(f.upper() for f in QWEN_KV))
         args = set_flag(args, "--kv", kv) if kv != "fp16" or "--kv" in args else args
+        before = settings_of(cfg)                       # (a new size, KV format or GPU: the KV placed for it)
+        if any(s.get(k) != before.get(k) for k in ("context", "kv", "gpus")):
+            args = kv_for_context(out, args, _int(s.get("context")))
         ram = _num(s, "ram_gb", 0, 4096, "Experts in RAM (GB)")
         env2 = dict(out.get("env") or {})
         if ram is None:
@@ -490,10 +525,15 @@ def model_folder(cfg: dict) -> Path | None:
 
 
 def folder_size(cfg: dict) -> int | None:
-    """The model's files: its folder's (the GGUF shards beside the pack) and the pack's, one level each."""
+    """The model's files: its folder's (the GGUF shards beside the pack) and the pack's, one level each; a --model GGUF's
+    own parts, drafter and image encoder, never the rest of the folder it sits in (Downloads, beside other models)."""
     folder, pack = model_folder(cfg), pack_of(cfg)
     if folder is None:
         return None
+    gguf = flag(cfg.get("args") or [], "--model") if not flag(cfg.get("args") or [], "--pack") else None
+    if gguf:
+        files = gguf_parts(Path(gguf)) + [p for p in (drafter_of(cfg), *vision_files(cfg)) if p is not None]
+        return sum(_size(p) for p in dict.fromkeys(files)) or None
     total = 0
     for d in dict.fromkeys((folder, pack)):
         try:
@@ -506,13 +546,38 @@ def folder_size(cfg: dict) -> int | None:
     return total or None
 
 
+# a quant's name in a GGUF's file name: NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf -> IQ2_S, ...-MXFP4_MOE-00001-of-00002.gguf
+# -> MXFP4_MOE, Inkling-2-Mini-UD-Q4_K_XL.gguf -> UD-Q4_K_XL
+GGUF_QUANT = re.compile(r"[-_.]((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|MXFP4(?:_MOE)?|NVFP4|BF16|F16|F32))$", re.I)
+
+
+def gguf_quant(gguf) -> str | None:
+    stem = re.sub(r"(?i)(-\d{5}-of-\d{5})?\.gguf$", "", Path(str(gguf)).name)
+    m = GGUF_QUANT.search(stem)
+    return m.group(1).upper() if m else None
+
+
+def gguf_parts(p: Path) -> list:
+    """A GGUF and, for a split one, every part of it."""
+    part = GGUF_PART.match(p.name)
+    if not part:
+        return [p]
+    n = int(part.group(3))
+    return [p.with_name(f"{part.group(1)}-{i:05d}-of-{part.group(3)}.gguf") for i in range(1, n + 1)]
+
+
 def quant_label(cfg: dict, path: Path) -> str:
     """The files a config runs, as shown after the model's name (the setup's names, mantissa_quants); else its installer
     key, or the config's own name for one the setup did not write."""
     fam, key = family(cfg), mantissa_quants.config_key(cfg)
     what = mantissa_quants.tier(fam, key) or mantissa_quants.OTHERS.get((fam, key)) or OTHER_QUANTS.get((fam, str(key).lower()))
+    if fam == "qwen" and not what and key:
+        qwen_register(path.parent)
+        what = mantissa_quants.OTHERS.get((fam, key))
     if fam == "moe":
         what = mantissa_quants.moe_label(key)
+    if not what and not key and not flag(cfg.get("args") or [], "--pack"):   # (a config written by hand: its GGUF's quant)
+        what = gguf_quant(flag(cfg.get("args") or [], "--model") or "")
     return str(what or key or mantissa_names.bare_config_name(path.stem))
 
 
@@ -543,13 +608,13 @@ def describe(path: Path, running: str | None) -> dict:
     setup = dict(inst.get("as_set_up") or cur)
     setup["env"] = shown_env(setup.get("env"))
     return {"file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
-            "shown": inst.get("shown") if family(cfg) == "moe" else None,   # (another MoE model: its own name)
+            "shown": inst.get("shown") if family(cfg) in ("moe", "qwen") else None,   # (another model: its own name)
             "quant": quant_label(cfg, path), "key": mantissa_quants.config_key(cfg), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(folder) if folder else None,
             "size": folder_size(cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
-            "contexts": QWEN_CONTEXTS if family(cfg) == "qwen" else CONTEXTS,
+            "contexts": [c for c in QWEN_CONTEXTS if c <= (rng["trained"] or c)] if family(cfg) == "qwen" else CONTEXTS,
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
 
@@ -575,6 +640,7 @@ def machine_gpus(backend: str = "cuda") -> list:
 
 
 def listing(root: Path, running: str | None) -> dict:
+    qwen_register(root)
     models = [describe(p, running) for p in config_paths(root)]
     backend = next((m["backend"] for m in models if m["running"]), models[0]["backend"] if models else "cuda")
     gpus = machine_gpus(backend)
@@ -971,7 +1037,7 @@ def delete_plan(root: Path, path: Path) -> dict:
 
 def delete(root: Path, path: Path, files: bool = False) -> dict:
     """The config at `path` off the list: it, its start scripts, the settings kept beside it (.prev,
-    .shared-settings.json); with `files`, delete_plan's files first (a file that cannot be deleted keeps the config,
+    .shared-settings.json, the chats' start); with `files`, delete_plan's files first (a file that cannot be deleted keeps the config,
     and says which).  {"deleted", "freed" (bytes), "drafter_users" (always [] now: a drafter another model drafts with
     stays)}."""
     path = Path(path)
@@ -1001,7 +1067,8 @@ def delete(root: Path, path: Path, files: bool = False) -> dict:
         if errors:
             raise OSError("could not delete " + "; ".join(errors) + " - the model stays on the list")
     for p in (path, path.with_name(f"run-{path.stem}.sh"), path.with_name(f"run-{path.stem}.bat"),
-              path.with_name(path.name + ".prev"), path.with_name(path.stem + ".shared-settings.json")):
+              path.with_name(path.name + ".prev"), path.with_name(path.stem + ".shared-settings.json"),
+              path.with_name("." + path.stem + ".chat-start.json")):
         try:
             p.unlink()
         except FileNotFoundError:
@@ -1061,8 +1128,42 @@ def qwen_manifest(root: Path, key: str) -> dict:
 
 
 def qwen_quant_folder(key: str) -> str:
-    """The folder the setup downloads a quant into (mantissa.py's QWEN_UNSLOTH)."""
-    return f"Qwen4-35B-A3B-{mantissa_quants.QWEN4_QUANTS[key]}"
+    """The folder the setup downloads a quant into (mantissa.py's QWEN_UNSLOTH): anyone else's by its manifest's name
+    (Qwen4-35B-A3B-ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS), unsloth's Qwen4-35B-A3B-<quant>."""
+    return mantissa_quants.QWEN4_FOLDERS.get(key) or f"Qwen4-35B-A3B-{mantissa_quants.QWEN4_QUANTS[key]}"
+
+
+def qwen_register(root: Path) -> None:
+    """The manifests Add a model wrote in tools/qwen since the server started (another process: the setup) added to
+    the quants it knows."""
+    folder = Path(root) / "tools" / "qwen"
+    if folder.is_dir():
+        mantissa_quants.qwen4_hf_register(folder)
+
+
+_header_model: dict = {}
+
+
+def header_model(gguf: Path) -> str | None:
+    """The model a qwen4exp GGUF is (mantissa_quants.qwen_model_of on its header: Qwen4-35B-A3B, Qwen3.8-Flash-Next),
+    or None when its header can't be read; kept by the file's size and time (a header read is not free)."""
+    try:
+        st = gguf.stat()
+    except OSError:
+        return None
+    key = (str(gguf), st.st_size, st.st_mtime_ns)
+    if key not in _header_model:
+        try:
+            from gguf_reader import GGUFFile           # (tools/, on the path above)
+            md = GGUFFile(gguf).metadata
+        except Exception:  # noqa: BLE001 - a header it can't read: not said
+            return None
+        a = lambda k: md.get(f"qwen4exp.{k}")          # noqa: E731
+        blocks = a("block_count")
+        _header_model[key] = mantissa_quants.qwen_model_of({
+            "layers": blocks - int(a("nextn_predict_layers") or 0) if isinstance(blocks, int) else None,
+            "experts": a("expert_count"), "basename": md.get("general.basename"), "name": md.get("general.name")})
+    return _header_model[key]
 
 
 def _qwen_files_whole(folder: Path, man: dict) -> bool:
@@ -1098,9 +1199,11 @@ def downloaded_quants(root: Path) -> list:
     """Qwen4's quants downloaded whole in the models folders that the Qwen config does not run now: [{"id" (the setup's
     key), "model", "quant" (as the page shows it), "folder", "bytes", "ready" (its pack is built for these files: a
     switch needs no setup), "why" (else what is missing)}], the config's models folder first."""
+    qwen_register(root)
     qwen = [read(p) for p in config_paths(root)]
     qwen = [c for c in qwen if family(c) == "qwen"]
     used = {_res(model_folder(c)) for c in qwen}
+    served = {c.get("model_name") or mantissa_quants.QWEN4_ID for c in qwen}
     out, seen = [], set()
     for d in models_dirs(root):
         for key in mantissa_quants.QWEN4_QUANTS:
@@ -1110,10 +1213,19 @@ def downloaded_quants(root: Path) -> list:
                 continue
             seen.add(key)
             ready = _qwen_pack_ready(folder, man)
-            out.append({"id": key, "model": "qwen4-35b-a3b", "quant": mantissa_quants.OTHERS.get(("qwen", key), key),
+            why = None if ready else "its pack is not built yet: set it up from Add a model"
+            model, said = mantissa_quants.qwen_model(key), man.get("model") or mantissa_quants.QWEN4_NAME
+            if key in mantissa_quants.QWEN4_EXTERNAL and said == mantissa_quants.QWEN4_NAME:
+                # (set up before 2.0.4 as a quant of Qwen4 whatever model it was: its header says which, and it is set
+                #  up again as that model - its pack's drafter and profile were Qwen4's)
+                seen_as = header_model(folder / next(iter(man["files"])))
+                if seen_as and seen_as != model:
+                    model, ready, why = seen_as, False, "set it up again from Add a model"
+            mid = mantissa_quants.QWEN4_ID if model == mantissa_quants.QWEN4_NAME else mantissa_quants.slug(model)
+            out.append({"id": key, "model": mid, "shown": None if model == mantissa_quants.QWEN4_NAME else model,
+                        "quant": mantissa_quants.OTHERS.get(("qwen", key), key),
                         "folder": str(folder), "bytes": sum(v[0] for v in man["files"].values()), "ready": ready,
-                        "why": None if ready else "its pack is not built yet: set it up from Add a model",
-                        "can_switch": ready and bool(qwen)})
+                        "why": why, "can_switch": ready and mid in served})
     return out
 
 

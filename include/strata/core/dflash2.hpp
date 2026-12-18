@@ -84,6 +84,13 @@ public:
 
     /// Context: tap rows [row0, row0 + n) are positions pos .. pos + n - 1, holding `toks` (host, may be null).
     bool commit(int row0, int n, int64_t pos, const int32_t* toks, cudaStream_t s, std::string& err);
+    /// commit()'s device work for tap rows [0, n) at positions *pos_dev .. *pos_dev + n - 1 (device memory), queued on
+    /// `s` - inside the verify window's graph, beside its last layers and its head (Verifier::set_dflash2_commit, as
+    /// Basalt's early commit).  Rows the window then rejects hold positions the next block overwrites before it reads
+    /// them (its own rows); book() records the rows kept.  The same kernels as commit(), so the same keys and values.
+    bool record_commit(int n, const int32_t* pos_dev, cudaStream_t s, std::string& err);
+    /// commit()'s host side alone: positions pos .. pos + n - 1 hold `toks` (their keys and values are in the ring).
+    void book(int n, int64_t pos, const int32_t* toks);
     /// A conversation goes on from position `keep` (a server request: its first `keep` tokens, `toks`, are the
     /// session's already): the ring's positions before it stay in use back to the last one whose cell holds another
     /// position or another token; the drafts attend nothing older.
@@ -124,6 +131,8 @@ private:
     std::vector<int> prof_stage_;
     bool profiled_ = false;
     void note_one(int32_t t, cudaStream_t s);
+    /// commit()'s kernels: tap rows [row0, row0 + n) at positions pos (+ *pos_dev when given) onwards
+    void enqueue_commit(int row0, int n, int64_t pos, const int32_t* pos_dev, cudaStream_t s);
     /// y[T][m.rows] = x[T][m.K] m^T, 8 rows at a time (a Q8_0 m: x quantized to q8_1 in xq_ first; a BF16 m: x as is).
     void gemm(const Mat& m, const float* x, float* y, int T, cudaStream_t s) const;
 

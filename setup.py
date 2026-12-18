@@ -759,32 +759,94 @@ def hardware_key(cfg: dict) -> str:
                      cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"])
 
 
-def calibrate_config(cfg_path: Path) -> bool:
+def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="default", drafters: bool = False) -> bool:
     """Measure the engine's hardware-dependent settings on this PC (tools/calibrate.py), write them into the run
-    config and remember them per PC and model in the settings file, so an update or a reinstall keeps them."""
+    config and remember them per PC and model in the settings file, so an update or a reinstall keeps them.  The
+    config keeps what this tuning found (installer.tuned: the speed before and after, what was tried and changed, or
+    why it did not finish), for the Models page.  When `cancel` is set, nothing is written to the config and False is
+    returned.  `budget_s=None` runs every step without a time cutoff (the live tuning screen).  `drafters` (the Models
+    page's Tune for this PC): Qwen4's other drafter measured too, and switched to when it is faster here (the setup
+    measures the drafters in its own speed calibration)."""
     sys.path.insert(0, str(ROOT / "tools"))
     import calibrate as CAL
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     say()
     say("  Tuning Mantissa for this PC: the output speed is measured with a few engine settings (the CPU threads, and")
-    say("  for some models the CPU lane, the PCIe share or the drafter). About 5 minutes; the PC is busy meanwhile.")
+    say("  for some models the CPU lane, the PCIe share or the drafter). The PC is busy meanwhile.")
+    when = {"date": time.strftime("%Y-%m-%d"), "time": round(time.time())}
+    kw = {}
+    if on_progress is not None:
+        kw["on_progress"] = on_progress
+    if cancel is not None:
+        kw["cancel"] = cancel
+    if budget_s != "default":
+        kw["budget_s"] = budget_s
+    if drafters:
+        kw["drafters"] = True
     try:
-        res = CAL.run(cfg, say=say)
+        res = CAL.run(cfg, say=say, **kw)
+    except CAL.Cancelled:
+        say("  Tuning cancelled: your previous settings stay untouched.")
+        return False
     except Exception as e:                             # never stops an install: the defaults stay
         warn(f"the tuning did not finish ({e}): the default settings stay")
+        cfg.setdefault("installer", {})["tuned"] = {**when, "failed": str(e)[:300]}
+        try:
+            cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        except OSError:
+            pass
         return False
-    cfg["args"] = CAL.apply(cfg["args"], res["settings"], res.get("family", "qwen"))
+    family = res.get("family", "qwen")
+    before = CAL.tuning_of(cfg["args"], family)
+    draft_change = []
+    if res.get("draft"):                               # (the other drafter was faster: Drafting switched as the page does)
+        from serve import models as M
+        was = M.settings_of(cfg).get("draft")
+        cfg = M.apply(cfg, {"draft": res["draft"]})
+        draft_change = [{"flag": CAL.DRAFT_KEY, "label": "Drafting", "from": was, "to": res["draft"]}]
+    cfg["args"] = CAL.apply(cfg["args"], res["settings"], family)
+    after = CAL.tuning_of(cfg["args"], family)
+    rep = res.get("report") or {}
+    cfg.setdefault("installer", {})["tuned"] = {
+        **when, "settings": res["settings"], "tok_s": rep.get("tok_s"), "default_tok_s": rep.get("default_tok_s"),
+        "gain": rep.get("gain"), "tried": rep.get("tried") or [], "confirm": rep.get("confirm"),
+        "out_of_time": bool(rep.get("out_of_time")), "seconds": rep.get("seconds"), "family": family,
+        # what this tuning changed in the config: an earlier tuning's or the user's values put back to the defaults too
+        "changed": draft_change + [{"flag": f, "label": CAL.LABELS.get(f, f), "from": before[f], "to": after[f]}
+                                   for f in after if before[f] != after[f]],
+        "drafter": rep.get("drafter")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     st = load_settings()
-    st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": res["settings"], "tok_s": res["report"].get("tok_s"),
-                                                           "date": time.strftime("%Y-%m-%d")}
+    st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": res["settings"], "tok_s": rep.get("tok_s"),
+                                                           "date": when["date"]}
     save_settings(st)
-    if res["settings"]:
-        ok("tuned for this PC: " + ", ".join(f"{k} {v}" for k, v in res["settings"].items())
-           + (f" ({res['report']['tok_s']} tok/s)" if res["report"].get("tok_s") else ""))
+    said = [f"{k} {v}" for k, v in res["settings"].items()]
+    if res.get("draft"):
+        said.insert(0, f"drafting {CAL.DRAFT_NAMES.get(res['draft'], res['draft'])}")
+    if said:
+        ok("tuned for this PC: " + ", ".join(said)
+           + (f" ({rep['tok_s']} tok/s)" if rep.get("tok_s") else ""))
     else:
         ok("tuned for this PC: the default settings are already the fastest here"
-           + (f" ({res['report']['tok_s']} tok/s)" if res["report"].get("tok_s") else ""))
+           + (f" ({rep['tok_s']} tok/s)" if rep.get("tok_s") else ""))
+    return True
+
+
+def remember_calibration(cfg: dict, settings: dict) -> None:
+    """The Models page's Undo this tuning: the settings put back remembered for this PC and model, as a tuning's are."""
+    st = load_settings()
+    st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": dict(settings), "tok_s": None,
+                                                           "date": time.strftime("%Y-%m-%d")}
+    save_settings(st)
+
+
+def forget_calibration(cfg: dict) -> bool:
+    """The Models page's Reset to defaults: this PC and model's tuning forgotten, so a later setup does not apply it
+    again.  True when there was one."""
+    st = load_settings()
+    if st.get("calibration", {}).pop(hardware_key(cfg), None) is None:
+        return False
+    save_settings(st)
     return True
 
 

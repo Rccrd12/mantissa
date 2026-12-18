@@ -21,6 +21,10 @@ void iq256_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const 
 /// See iq512_set_q5k_fused.
 void iq256_set_q5k_fused(bool fused) noexcept;
 
+// whether the K-quant rows run as AVX-VNNI (k_vnni(): the CPU has it, MANTISSA_NO_AVXVNNI_K not set) - for the
+// engine's start-up line
+bool iq256_k_vnni() noexcept;
+
 /// Decode-step rows for IQ1_M, IQ2_XS, IQ3_XXS and IQ3_S with cheaper decoding; iq256_rows' arguments and exactness.
 bool iq256_rows1_supported(int ggml_type) noexcept;
 void iq256_rows1(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,

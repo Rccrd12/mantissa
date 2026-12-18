@@ -254,6 +254,16 @@ class Access:
             self.data["listen"] = "all" if on else "local"
             self._save()
 
+    def files(self) -> bool:
+        """Files on this PC: whether a chat on another device may copy this PC's files into its folder (on until the
+        page turns it off; it takes effect only with a PIN, a password or the API key: Service.files_from_afar)."""
+        return self.data.get("files") is not False
+
+    def set_files(self, on: bool):
+        with self.lock:
+            self.data["files"] = bool(on)
+            self._save()
+
     def api_key(self) -> str:
         return str(self.data.get("api_key") or "")
 

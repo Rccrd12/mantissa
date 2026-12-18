@@ -11,8 +11,15 @@ Most settings are a click away, and each one says what it does on screen:
 | --- | --- |
 | **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded |
 | **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
-| **Settings** › Chat defaults | the thinking level and the thinking budget, and the sampling |
+| **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question) |
 | **Settings** › Help | nothing to change: what looks wrong on this PC now, and for each usual problem the button that fixes it ([the long version](TROUBLESHOOTING.md)) |
+| A chat's **+** › Permissions, or the word left of Thinking | what the model's tools may do in that chat: **Chat** reads and makes a plan, changes nothing; **Ask** (the default) works freely on the copies and asks before a command uses the internet or an MCP tool acts; **Run** never asks. A copy goes back over your file only on your click, in every mode. An app that sends no `strata_permissions` keeps MCP tools as before, with no card |
+| **Settings** › Use on your phone | other devices on your Wi-Fi or Tailscale, their PIN, password or API key, and **Files on this PC**: whether a chat on another device may copy this PC's files into its folder (on, but only with a PIN, a password or the API key) |
+| **Settings** › Tools, or the **+** menu | **Let the model search the web** (off): the web app's model gets `web_search` and `web_fetch`. The question goes to Bing (with Bing News; Wikipedia when neither answers), the top pages are read from the PC running Mantissa, only public addresses, and the model gets their best passages with their links. Other apps never get these tools |
+| **Settings** › Tools › under **Let the model search the web** | **Free**, **Tavily**, **Brave Search** or **Exa** (Free): with a service and its API key saved, searches go there first and the free search is the last resort. The key is kept by the server in `web-search.json` beside the run config and never sent back to a page |
+| **Settings** › Tools › **Offline library** | **Install** first downloads the ZIM reader, libzim (GPL-3.0, so not in Mantissa's builds), from PyPI. Then .zim files already on the PC (Kiwix: Wikipedia, Stack Overflow, documentation), added by their path or from those found in Downloads, Documents and Kiwix's folder, only on the PC itself. Read in place through libzim, in `zim.json` beside the run config. **Let the model search ZIM files** (on, also in the **+** menu): with the web search off the model gets `offline_search` and `offline_read`, the sources named as "Wikipedia (ZIM)" with a link to the article on Mantissa's page; with the web search on, the library answers when the web can't be reached |
+| The message box while an answer is written | **Enter** puts the message "At the next step": the model reads it after the tool round running, or it goes as soon as the answer ends when no step comes. Edit or × on its row takes it back; Stop puts it back in the box |
+| A chat's **⋯** menu, or the model menu over it | **Compact the chat**: the model continues from a summary of the messages so far, which stay on screen |
 
 ## Contents
 
@@ -45,7 +52,7 @@ What the setup writes into the config's `"args"`, and why:
 
 | Flag | Default | What it does |
 | --- | --- | --- |
-| `--max-context N` | by the VRAM | the context; the setup offers 16K to 256K and recommends 32K up to 6 GB of VRAM, 64K for 8-12 GB, 128K from 16 GB. Past 3% of the VRAM (20K tokens on an 8 GB card) the KV cache goes 4-bit and stays all in VRAM (`--kv q4_0 --kv-streaming off`, `--kv nvfp4` on the RTX 50 series) while that takes at most 12% of the VRAM (128K on 8 GB); a longer context keeps INT8 and streams the cells past 3% from pinned RAM (`--kv-resident`) |
+| `--max-context N` | by the VRAM | the context; the setup offers 16K to 256K and recommends 32K up to 6 GB of VRAM, 64K for 8-12 GB, 128K from 16 GB. Past 3% of the VRAM (20K tokens on an 8 GB card) the KV cache goes 4-bit and stays all in VRAM (`--kv q4_0 --kv-streaming off`, `--kv nvfp4` on the RTX 50 series) while that takes at most 12% of the VRAM (128K on 8 GB); a longer context keeps INT8 and streams the cells past 3% from pinned RAM (`--kv-resident`). A context changed later in the app is placed by the same rule, in the KV format the config has |
 | `--kv int8` | int8 | the KV cache in INT8 with an FP16 scale every 64 values: the attention runs as fast as with FP16 and leaves half that VRAM to experts |
 | `--kv q4_0` | past 20K on 8 GB | the KV cache in 4 bits after a Hadamard rotation, all in VRAM. Measured on the 8 GB laptop at 120K against INT8 streamed: the same decode speed, prompts 9-13% slower (fewer expert slots), over 1 GB of RAM left free instead of under 100 MB, and the same needle-in-a-haystack score (12/12, needles at 5-95% of the context) |
 | `--kv nvfp4` | the 4 bits on RTX 50 | the KV cache in NVFP4, the 4-bit format Qwen4 was trained for (vLLM serves it with `--kv-cache-dtype nvfp4`): every value an E2M1 code, an E4M3 scale every 16 values, no rotation; the same VRAM as `q4_0` and the same streaming. The GPU's FP4 instructions on the RTX 50 series (an engine built with CUDA 13), the same bits in software on the other cards. Where the setup goes 4-bit it writes `nvfp4` on the RTX 50 series, `q4_0` on the others. Measured on the 8 GB laptop at 32-128K against `q4_0`: needle-in-a-haystack 9/9 both, Italian errors 10.1 vs 9.4 per 1,000 words (within the noise), prompts 0-2% faster, decode the same. `MANTISSA_KV_NVFP4_ROTATE=1` adds `q4_0`'s rotation |
@@ -60,7 +67,7 @@ What the setup writes into the config's `"args"`, and why:
 | `--dflash2-tap output` (with `--dflash2 DIR`) | auto | what the drafter reads of each target layer: the layer's output, as Qwen3.8's drafter was trained, or `block-input`, the next layer's input, as Qwen4's was. `auto` picks by the drafter. Only the drafts change, the answer is the same |
 | `--dflash2-weights q4` (with `--dflash2 DIR`) | q8 | the drafter's projections rounded to Q4_0 instead of Q8_0: about half their VRAM, which goes to the expert cache on a small card. Only the drafts can change, the answer is the same |
 | `--draft-switch` (with `--dflash2 DIR`, `--spec 8`) | off: DFlash 2 drafts alone (Drafting Auto on the Models page turns it on) | both drafters loaded, and each round drafted by the one that has been committing more tokens a millisecond on the text being written: the MTP on prose, chat and code, DFlash 2 where most of its block of 8 holds (structured output: JSON, tables). The other drafter is tried for a few rounds now and then (less often after trials that change nothing), and DFlash 2 at once after 4 rounds where every MTP draft held; the drafter changes only when a trial shows a clear lead. Both follow every committed token, so a switch costs nothing to catch up. The MTP's windows are 3 rows unless `--mtp-max-t` says. The answer is the same. Both drafters take ~0.47 GB more VRAM than one (on 8 GB, 2190 experts in the GPU's cache instead of 2590) |
-| `--prefill auto` | `auto` | `auto`: prompts read in the largest chunk the expert cache can lend its buffers (8192 down to 256; 4096 on 8 GB), so a small card's first prompt does not run out of memory; on 8 GB an 8192-token prompt read 27-31% faster than in chunks of 2048, and from 16 GB prompts read 15-20% faster, the same decode. A number: chunks of that many tokens |
+| `--prefill auto` | `auto` | `auto`: prompts read in the largest chunk the expert cache can lend its buffers (16384 down to 256, in steps of 256; about 10,500 on 8 GB with Qwen4 35B IQ3_XXS, where 2,048 at 1M tokens of context became 3,328; a prompt longer than the chunk is read in equal parts and lends only their buffers), so a small card's first prompt does not run out of memory; on 8 GB an 8192-token prompt read 27-31% faster than in chunks of 2048, and from 16 GB prompts read 15-20% faster, the same decode. A number: chunks of that many tokens |
 | `--experts-from-gguf auto` | auto | the experts read straight from the GGUF into RAM (18 GiB, which a 32 GB PC holds whole) |
 | `MANTISSA_SPILL` (environment; the Models page's **Low memory**) | 0 | `1`: the experts in RAM give their pages back when the free RAM falls under `MANTISSA_SPILL_LOW_GB` (default max(4, 10% of the RAM)), also while the model is idle: the ones the GPU's cache holds first, then the least used, read from the model file if routed and read back in, the most used first, once the free RAM is 1.25 GiB over that floor (until it is 1 GiB over it). With it on, a single GPU under Windows registers 20% of the RAM with CUDA instead of 40% (`MANTISSA_PIN_LIMIT_GB` still decides), since registered experts can't be given back. For a PC used for other things while the model is loaded: with every expert locked, a loaded model left the 32 GB laptop 3.3 GB free and Windows paged the user's programs out, so the PC stuttered |
 | `--ple-io direct --ple-inflight 256` | on | the per-layer n-gram table (the second GGUF shard) read row by row, unbuffered, 256 rows in flight |
@@ -93,14 +100,26 @@ Mantissa closes the model, measures and starts again with it; `--tune-pc` withou
 `--no-tune-pc` never; or by hand: `python tools/calibrate.py <config>.json`, with the server stopped, because it needs the
 GPU) measures the decode speed with a few values of the settings that depend on the PC:
 - **Qwen4:** `--pcie-frac` (the share of the experts missing from VRAM that go over PCIe instead of to the CPU),
-  `--spec-min-p` (how sure the drafter must be to extend a window) and `--pool-workers` (the CPU threads that compute
-  experts).
+  `--spec-min-p` (how sure the MTP drafter must be to extend a window; not measured while DFlash 2 drafts alone, which
+  does not read it) and `--pool-workers` (the CPU threads that compute experts). From the Models page it also compares
+  the drafters: DFlash 2 (or Auto) against the MTP drafter, or the other way round. Each drafter runs in an engine start
+  of its own, the current one before and after the other, and Drafting switches only when the other is faster than both
+  runs by more than 5%. On RTX 30 cards DFlash 2's block can cost more than it saves. Undo this tuning and Reset to
+  defaults put the drafter before back.
 - **Gemma 4:** the CPU lane on or off (`--cpu-threads 0`), `--mtp-min-p` and the lane's threads.
 - **Inkling:** `--threads`.
 
-Each value is measured beside the default, prompt by prompt. A value is kept only when it beats the default in every
+Each value is measured beside the default, prompt by prompt, the two taking turns at going first. A value is kept only when it beats the default in every
 check, by more than 3%, and the gain is not noise. It takes about 5 minutes and stops at 8. The setup writes what it
 keeps into the config, and applies it again when the setup runs again on the same PC and model.
+
+When a tuning from the Models page ends, the page shows its result once: the speed with what was kept against the
+defaults' (both measured side by side in the same engine, since two starts of the engine can differ by 10% on a laptop),
+what changed in the config (a value an earlier tuning kept and this one did not confirm goes back to the default), each
+value tried and the final check. **See result** in the Engine settings' Tune for this PC row, or the row's Tune for this
+PC button, shows it again. **Undo this tuning** in it puts back what the tuning changed, as it was before it (an
+earlier tuning's value it did not confirm, for instance), while nothing was set by hand since. **Reset to defaults** there puts every setting a tuning sets back to the product default and
+forgets the tuning for this PC (the setup no longer applies it again); the running model restarts with them.
 
 ### Several conversations at once
 
@@ -118,6 +137,22 @@ copy took.
 
 Not with a layer split across two GPUs. `tools/park_check.py` checks that a conversation comes back as it left: the same
 answer with it on and off, and only the new text read.
+
+### The system prompt of new chats
+
+Every new chat opens with the same start: its system prompt, the tools and the thinking level. The server finds it,
+and the Qwen engine keeps it in RAM once read, so every new chat goes on from it instead of reading it again, whatever
+conversation ran in between. The app's chat start is saved next to the model's config (`.<config>.chat-start.json`) and
+read while the model loads. Another system prompt, other tools or another thinking level is another start; the engine
+keeps four, the least recently used leaving first.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MANTISSA_KEEP_PREFIX_GB` (environment) or `--keep-prefix-gb X` | 1 | the RAM the kept starts may take. `0`: off |
+
+Qwen4 writes the thinking level in the first line of the system prompt, so changing it in the middle of a chat reads
+the whole chat again: every later token depends on that line. Switching back finds the chat set aside, when it was
+long enough to be.
 
 ## Inkling 2 Mini
 
@@ -286,6 +321,17 @@ at once: on the laptop (JSON, IQ3_XXS) 38.9 -> 36.3 ms a window; more blocks tak
 (`MANTISSA_PCIE_SIDE=0`: the copy after the VRAM experts, as before); the same bits. Elsewhere it stays off (without the tensor cores, at
 0.55: JSON +4.8%, conversation -6%); `MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
 
+**The drafter beside the verify.** On the 8 GB laptop (Qwen4 35B GSQ-RCO IQ3_XXS, DFlash 2) the drafter took 9-16%
+of a verify window, after the verify. Its window attention now runs a block for each run of 64 keys, read once for
+all the query rows and heads that share it, instead of a block for each row and head that read every key again: 4.4
+-> 3.4 ms of drafter a window; the same sums to float rounding (the `dflash2_attn_parity` test checks it against a CPU
+reference; `MANTISSA_DFLASH2_ATTN=0`: the kernel of before). The drafter's context is committed inside the window's
+graph, on a stream of its own, as soon as its last tap is written (layer 36 of 40), as Basalt does, instead of after
+the window, and the host then only books the rows that hold: commit and emit 0.72 -> 0.23 ms a window
+(`MANTISSA_DFLASH2_EARLY=0`: after the window). Both together, 3 starts of 3 runs each, chat 65 / 2.5K / 6.7K and code:
+72.2 / 95.0 / 96.5 / 113.1 tok/s against 70.3 / 89.6 / 89.1 / 114.2 without them; every start with them beat every
+start without them at 2.5K and 6.7K, and the two overlap at 65 and on code. The answer is the same.
+
 **A card that holds every expert: the window without the host.** In a decode window each of the 40 layers stops at
 its router, hands the routed experts to the host, and waits for the host's plan of where each one runs (VRAM, PCIe or
 the CPU), even on a card where all of them are in VRAM and the CPU has nothing to compute. When the residency table
@@ -359,6 +405,38 @@ it replaced on the card by `pf_hc_gdn_parity`:
   pipelined kernel, `MANTISSA_GDN_PIPELINE=0` the columns kernel of before, `MANTISSA_GDN_NORM_WARP=0` the block norm.
 * The first chunk's PLE rows are read from the SSD while layer 0 runs, not before it: the same rows.
   `MANTISSA_PLE_BESIDE=0` reads them first, as before.
+
+**Reading a prompt: the dense projections on int8 tensor cores, and fewer bytes a token.** The GDN qkv, gate and
+output projections and the QSA q and output projections of a prompt chunk run on llama.cpp's MMQ kernels (MIT) from the
+GGUF's own blocks: the chunk's 16-bit rows quantized once to q8_1, a product per weight. The keys and values (BF16) and
+the shared expert keep cuBLAS, and the hyper-connection products too (on MMQ they were 78 ms slower at 21K). Like the
+decode window's tensor cores above, the logits move by a rounding, not further from llama.cpp: against it with an F16
+K / V cache, Mantissa with its NVFP4 cache, the mean KLD is 0.0309 against 0.0311 with the FP16 projections, the same
+top-1 (92.95 against 92.98 %), the prompt-read part 0.024-0.040 a text against 0.023-0.040 (`tools/kld_vs_llama.py
+--kv config`; with a q4_0 cache, 0.0285 against 0.0271). `MANTISSA_PF_DENSE_MMQ=0` keeps
+the FP16 projections, which give the bits of before. The chunk's buffers take about 255 KB a token instead of 450:
+where Strata's fused kernels read every streamed chunk's experts, MMQ's q8_1 rows and FP32 intermediate are sized only
+for a chunk under 2,048 tokens (`MANTISSA_PREFILL_FUSED_BUFS=0` sizes them for every chunk), the FP16 layer (IQ1_M)
+gathers one expert's rows at a time, and the hyper-connection read's intermediate sits in the region the halves share.
+`--prefill auto` then picks the largest chunk on a 256-token grid up to 16384 (`MANTISSA_PREFILL_GRID=0`: only 8192,
+6144, 4096 and their halves; `MANTISSA_PREFILL_AUTO_MAX=n` a lower cap). On the RTX 5070 Laptop (Qwen4 35B IQ3_XXS, 8 GB)
+a 21,075-token prompt reads at 2,810-2,860 tok/s instead of 2,410-2,430 and a 6,152-token one at 2,410-2,460 instead of
+2,110. Read in 2 chunks instead of 3 (`MANTISSA_PREFILL_LEND_PCT=93`) the 21K prompt was no faster: the expert products
+saved 61 ms and the hyper-connection write lost 80.
+
+**Reading a prompt: two queries a block in the attention.** With 8 query heads a KV head (Qwen4 35B-A3B) the NVFP4
+prompt attention filled 8 of its tensor-core products' 16 rows; it now takes two neighbouring queries a block over the
+union of their selected cells, which they mostly share, so all 16 rows are in use and a shared cell is read and decoded
+once. Every query still sees exactly its own cells; only the order of its sums changes. On the RTX 5070 Laptop the
+21,075-token prompt's attention went from 1,133 to 785 ms; against llama.cpp with an F16 K / V cache, with Mantissa's
+NVFP4 cache, the prompt-read KLD is the same or lower on every text (long: 0.0246 against 0.0247).
+`MANTISSA_PROMPT_ATTN_PAIR=0` keeps one query a block. `MANTISSA_PROMPT_ATTN_HILO=0`, off by default, drops the low half
+of q and p: one product instead of two, at FP16 rounding. `qsa_prompt_attn_parity` checks the pairs with
+`QSA_PARITY_HEADS=16`.
+
+**Reading a prompt: the GDN convolution normalises q and k itself.** The q/k L2 norm runs in the convolution's kernel,
+so the chunk's q and k are not read and written a second time: the same bits, 231 to 179 ms at 21K on the laptop.
+`MANTISSA_GDN_CONV_L2=0` keeps the two kernels; `pf_hc_gdn_parity` checks both.
 
 `MANTISSA_PREFILL_TIMING=1` prints the GPU time of each phase per prompt, with Strata's names (`STRATA_PREFILL_TIMING`),
 the hyper-connection read in its parts and its write on a line of their own.

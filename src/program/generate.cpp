@@ -27,6 +27,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -93,6 +94,7 @@
 #include <cmath>
 #include <limits>
 #include <cctype>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -105,6 +107,28 @@
 #include <vector>
 
 namespace {
+// A long line to stderr in one write.  stderr is unbuffered, and on Windows, redirected to the run's log, fprintf
+// writes it a piece at a time (each piece of text, each number): the server writes its own lines to the same log, and
+// one landing between two pieces broke the line in two - a report's "draft switch" line ended inside another.
+#if defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void err_line(const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    const size_t len = std::min((size_t) n, sizeof buf - 1);
+    std::fflush(stderr);
+#if defined(_WIN32)
+    (void) _write(_fileno(stderr), buf, (unsigned) len);
+#else
+    (void) !write(fileno(stderr), buf, len);
+#endif
+}
+
 // perf-review D-4: the lent slots are refilled with queued copies and one wait; MANTISSA_REFILL_BLOCKING=1 waits on each
 bool refill_blocking() {
     static const bool v = std::getenv("MANTISSA_REFILL_BLOCKING") != nullptr;
@@ -265,7 +289,7 @@ struct Options {
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line
     /// Plan v0.3 P5: batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
-    /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk
+    /// `--prefill auto`: the largest chunk (up to 16384) whose buffers the expert cache can lend.  Every expert a chunk
     /// routes to is streamed once per chunk, so a bigger chunk streams fewer bytes per token (the "ubatch" effect).
     bool prefill_auto = false;
     std::string prefill_arg;           ///< `--prefill` as given
@@ -357,6 +381,12 @@ struct Options {
     bool park_gb_set = false;   ///< --park-gb given (else MANTISSA_PARK_GB, else the default)
     /// --serve: a conversation is set aside only when the request would overwrite at least N of its tokens
     int64_t park_min = 1024;
+    /// --serve: RAM for the kept starts of new chats (MANTISSA_KEEP_PREFIX_GB; 0 = off).  A request's keep=K says
+    /// its first K tokens are the start every new chat of that client shares - the system prompt with the tools.
+    /// Read once, their KV cells and running state stay in host RAM, and every later prompt that starts with them
+    /// gets them back in a copy instead of reading them again, whatever conversation the session held meanwhile.
+    double keep_prefix_gb = 1.0;
+    bool keep_prefix_gb_set = false;   ///< --keep-prefix-gb given (else MANTISSA_KEEP_PREFIX_GB, else the default)
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
@@ -464,6 +494,8 @@ void usage() {
                  "                       MANTISSA_PARK_GB; 0 = off): they come back without reading them again\n"
                  "  --park-min N         --serve: set a conversation aside only when a request would overwrite N or\n"
                  "                       more of its tokens (default 1024)\n"
+                 "  --keep-prefix-gb X   --serve: RAM for the system prompts kept for new chats (default 1,\n"
+                 "                       MANTISSA_KEEP_PREFIX_GB; 0 = off): a request's keep=K marks its first K tokens\n"
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, 0 = off)\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
@@ -490,7 +522,7 @@ void usage() {
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
-                 "                       the largest chunk up to 8192 whose buffers the expert cache can lend\n"
+                 "                       the largest chunk up to 16384 whose buffers the expert cache can lend\n"
                  "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"
                  "  --sync-every-layer   debug: synchronise after every layer\n"
                  "  --ple-gguf PATH      the n-gram/PLE shard.  WITHOUT IT LAYER 1's PLE IS SILENTLY SKIPPED,\n"
@@ -625,6 +657,12 @@ bool pcie_rule_onoff() {
     static const bool v = [] { const char* e = std::getenv("MANTISSA_PCIE_RULE"); return !(e != nullptr && std::strcmp(e, "balance") == 0); }();
     return v;
 }
+// The on/off rule's off state with the CPU faster than the link: the balance share rather than none (PcieAuto::step).
+// MANTISSA_PCIE_SPLIT=0: none, as 2.0.4.
+bool pcie_split_on() {
+    static const bool v = [] { const char* e = std::getenv("MANTISSA_PCIE_SPLIT"); return !(e != nullptr && *e != '\0' && std::atoi(e) == 0); }();
+    return v;
+}
 double pcie_frac_for_gbps(double gbps, double base) {
     if (gbps <= 0.0) return base;
     if (pcie_rule_onoff()) return gbps >= 20.0 ? base : gbps < 4.0 ? 0.0 : std::min(base, std::max(0.05, base * (gbps / 26.0)));
@@ -649,6 +687,7 @@ struct PcieAuto {
     bool active = false, on = false;
     double frac = 0.0, link = 0.0, ms0 = 0.0;
     double best = 0.0;   ///< the CPU's fastest period without the share: what it can do when nothing else holds it back
+    double split = 0.0;  ///< off, with the CPU the faster: the share the link still takes (0: none)
     int64_t b0 = 0;
     int windows = 0, agree = 0, changes = 0, updates = 0;
     /// `start_on`: the share from the first window (the policy still measures, and drops it if the CPU is the faster).
@@ -657,7 +696,7 @@ struct PcieAuto {
         on = use && start_on;
         frac = f;
         link = gbps;
-        best = 0.0;
+        best = split = 0.0;
         agree = changes = updates = 0;
         mark(pool);
     }
@@ -716,15 +755,32 @@ struct PcieAuto {
         const bool want = on ? cpu < 1.3 * link : best < 1.15 * link;
         agree = want != on ? agree + 1 : 0;
         const bool change = agree >= 2;
+        bool moved = false;
+        if (change) {
+            on = want;
+            agree = 0;
+            if (++changes >= 4) active = false;
+            moved = true;
+        }
+        // Off because the CPU is the faster: the link still takes the balance share of the misses, which the CPU and
+        // the GPU then compute side by side, instead of none.  Measured on the 8 GB laptop (RTX 5070 Laptop, Core Ultra 9
+        // 285H), Qwen4 35B UD-Q4_K_XL, tools/ab_engine.py, 4 runs each: 69.0 tok/s at 0 (58.8-76.6), 79.6 with the split
+        // at 0.25 (78.7-80.3); llama.cpp's llama-bench on the same file 21-30 tok/s.  A pack whose CPU reads under the
+        // link (IQ3_XXS) keeps the on/off rule's share as before: balance's 0.65-0.75 there measured 74-85 against 88-98.
+        // MANTISSA_PCIE_SPLIT=0: none, as before.
+        const double s = !on && pcie_split_on() && best >= 1.15 * link ? balance(link, best) : 0.0;
+        if (std::fabs(s - split) >= 0.025) {
+            split = s;
+            moved = true;
+        }
         std::fprintf(stderr, "mantissa generate: the CPU's expert rows %.1f GB/s (best %.1f), the link %.1f GB/s: pcie_frac %.2f%s\n",
-                     cpu, best, link, change ? (want ? frac : 0.0) : (on ? frac : 0.0),
+                     cpu, best, link, share(),
                      change ? "" : want != on ? " (once more to change)" : "");
-        if (!change) return 0;
-        on = want;
-        agree = 0;
-        if (++changes >= 4) active = false;
-        return on ? 1 : -1;
+        if (!moved) return 0;
+        return share() > 0.0 ? 1 : -1;
     }
+    /// The share of the misses the link takes now: the on/off rule's when on, the split when off (0: none).
+    double share() const { return on ? frac : split; }
 };
 
 /// Whether decoding starts with the PCIe share on (PcieAuto::start's start_on): the RAM tier holds part of the experts.
@@ -799,6 +855,21 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
 void drive_prefetch(void* user, int64_t layer, const int32_t* ids, int64_t n) {
     Drive* t = (Drive*) user;
     if (t->d.src != nullptr) t->d.src->prefetch(layer, ids, n);
+}
+
+/// The DFlash 2 drafter's commit of a window's rows, recorded in the window's graph (Verifier::set_dflash2_commit).
+bool df_tap_commit(void* ctx, int n, const int32_t* pos_dev, cudaStream_t s, std::string& err) {
+    return ((strata::core::Dflash2Drafter*) ctx)->record_commit(n, pos_dev, s, err);
+}
+/// The kept rows [0, n) of the window at `pos` join the drafter's context: booked when the window's graph committed
+/// them already, committed on `s` otherwise.
+bool df_keep(strata::core::Dflash2Drafter& df, const strata::core::Verifier& ver, int n, int64_t pos, const int32_t* toks,
+             cudaStream_t s, std::string& err) {
+    if (ver.taps_committed()) {
+        df.book(n, pos, toks);
+        return true;
+    }
+    return df.commit(0, n, pos, toks, s, err);
 }
 
 /// Plan v0.3 P6: the pool for a verify window.
@@ -1837,6 +1908,10 @@ int main(int argc, char** argv) {
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--park-gb") { o.park_gb = std::max(0.0, std::atof(next("--park-gb"))); o.park_gb_set = true; }
         else if (a == "--park-min") o.park_min = std::max(0LL, std::atoll(next("--park-min")));
+        else if (a == "--keep-prefix-gb") {
+            o.keep_prefix_gb = std::max(0.0, std::atof(next("--keep-prefix-gb")));
+            o.keep_prefix_gb_set = true;
+        }
         else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(next("--short-read")));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
@@ -2304,8 +2379,15 @@ int main(int argc, char** argv) {
     if (!native_pack) strata::kernels::cpu::cpu_require_expert_support();
     else if (!strata::kernels::cpu::cpu_avx512_ok())
         std::fprintf(stderr, "mantissa generate: this CPU has no AVX-512: the expert kernels run on %s "
-                             "(multi-token for the i-quant gate/up rows)\n",
+                             "(multi-token for the i-quant and K-quant rows)\n",
                      std::getenv("MANTISSA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu vec_dot (MANTISSA_NO_IQ256 set)");
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
+    // the CPU's instruction sets the expert rows use, for a report (serve/server.py's REPORT_FACTS)
+    if (native_pack)
+        std::fprintf(stderr, "mantissa generate: CPU expert kernels: AVX-2 %s, AVX-512 %s, AVX-VNNI %s\n",
+                     strata::kernels::cpu::cpu_avx2_ok() ? "yes" : "no", strata::kernels::cpu::cpu_avx512_ok() ? "yes" : "no",
+                     strata::kernels::cpu::iq256_k_vnni() ? "yes" : "no");
+#endif
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -2465,8 +2547,18 @@ int main(int argc, char** argv) {
     }
 
     void* sbuf = nullptr;
-    if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K)) != cudaSuccess) {
-        std::fprintf(stderr, "mantissa generate: session state allocation failed\n");
+    const uint64_t sbytes = strata::core::session_bytes(g, o.max_context, K);
+    if (cudaMalloc(&sbuf, sbytes) != cudaSuccess) {
+        // say what it needed and what was free: 2.0.2 reloaded an 8 GB card at a 1M-token context with every KV cell in
+        // VRAM and this line alone said why it did not start.  Past the KV cells (which --kv-resident streams), the
+        // session holds each attention layer's pooled indexer keys and the RoPE table for every cell of the context.
+        cudaGetLastError();
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        std::fprintf(stderr, "mantissa generate: session state allocation failed: %.0f MiB for a %lld-token context, "
+                             "%.0f MiB of VRAM free - lower --max-context%s\n",
+                     (double) sbytes / 1048576.0, (long long) o.max_context, (double) free_b / 1048576.0,
+                     o.kv_resident > 0 ? "" : ", or stream the KV cache from RAM with --kv-resident");
         return 1;
     }
     strata::core::SessionState ss;
@@ -4249,12 +4341,18 @@ int main(int argc, char** argv) {
                                      : (uint64_t) (xcache.slots() - first) *
                                            (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
     };
+    // A request's chunk: its tokens rounded up to 256 when they fit in one, else the equal cut the prompt path will
+    // read them in (Prefill::equal_cut) rounded up to 256.  21K tokens are read as 3 x 7,024 at any chunk from 7,024
+    // to 10,534, and a bigger chunk's slots only took resident experts away: on the 8 GB laptop 10,496 borrowed 2,356
+    // slots and read 21K at 2,748 tok/s, 8,192 borrowed 1,972 and read it at 2,828.
     auto request_chunk = [](int64_t tokens, int64_t max_chunk) -> int64_t {
         if (tokens <= 0 || max_chunk <= 0) return 0;
-        const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255
-                                    ? tokens
-                                    : ((tokens + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
+        const auto up256 = [](int64_t t) {
+            return t > std::numeric_limits<int64_t>::max() - 255 ? t : ((t + 255) / 256) * 256;
+        };
+        const int64_t rounded = up256(tokens);
+        if (rounded <= max_chunk) return rounded;
+        return std::min(max_chunk, up256(strata::prefill::Prefill::equal_cut(tokens, max_chunk)));
     };
     // The prompt path's chunk and the slots it borrows for its buffers: the requested chunk halved until it fits,
     // or with --prefill auto the largest of kAutoChunks whose buffers take at most kAutoLendPct % of the slots (a
@@ -4267,7 +4365,14 @@ int main(int argc, char** argv) {
     // streams in four times as often as at 2048.  Keeping 39, it lends 257 for chunks of 1024: 784-817 tok/s.
     const auto lend_keep = [&]() -> int64_t { return std::min<int64_t>(128, std::max<int64_t>(16, xcache.slots() / 8)); };
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
-        static constexpr int64_t kAutoChunks[] = {8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256};
+        static constexpr int64_t kAutoChunks[] = {16384, 12288, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256};
+        // The largest auto chunk: 16384 (each chunk streams every expert it routes to once, so fewer chunks copy less;
+        // a 21K-token prompt in 2 chunks instead of 3).  MANTISSA_PREFILL_AUTO_MAX: a lower one (8192: as before).
+        static const int64_t kAutoMax = [] {
+            const char* v = std::getenv("MANTISSA_PREFILL_AUTO_MAX");
+            const int64_t m = v ? (int64_t) std::atoll(v) : 16384;
+            return std::max<int64_t>(256, std::min<int64_t>(16384, m)) / 256 * 256;
+        }();
         // at 8192-token chunks nearly every expert streams anyway, so a lent slot costs little: 90% when the
         // copies are DMA from pinned RAM (Q2_0 8192 + a 384-slot ring: 1283 tok/s), 85% when host copies are the
         // limit (lending more only streams more through them).  MANTISSA_PREFILL_LEND_PCT overrides (tuning).
@@ -4278,9 +4383,26 @@ int main(int argc, char** argv) {
         }();
         auto slots_for = lend_slots;
         if (o.prefill_auto) {
-            for (const int64_t c : kAutoChunks) {
-                const int64_t k = slots_for(c);
-                if (k + lend_keep() <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) { chunk = c; return k; }
+            const auto fits = [&](int64_t c, int64_t& k) {
+                k = slots_for(c);
+                return k + lend_keep() <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots();
+            };
+            // The largest chunk on a 256-token grid between two of kAutoChunks (Basalt sizes its chunk the same way):
+            // the list alone fell from 6144 to 4096 on the 8 GB laptop once #137 left room for the drafter (2,622
+            // slots, not 2,924), and 21K-token prompts read 4.6% slower.  MANTISSA_PREFILL_GRID=0: the list (the A/B).
+            static const bool grid = [] { const char* v = std::getenv("MANTISSA_PREFILL_GRID"); return v == nullptr || v[0] != '0'; }();
+            for (size_t i = 0; i < sizeof kAutoChunks / sizeof kAutoChunks[0]; ++i) {
+                const int64_t c = kAutoChunks[i];
+                int64_t k = 0;
+                if (c > kAutoMax || !fits(c, k)) continue;
+                if (grid && i > 0) {   // c fits and the one above does not: the grid steps between them, from the top
+                    for (int64_t t = std::min(kAutoChunks[i - 1], kAutoMax + 256) - 256; t > c; t -= 256) {
+                        int64_t kt = 0;
+                        if (fits(t, kt)) { chunk = t; return kt; }
+                    }
+                }
+                chunk = c;
+                return k;
             }
             return 0;
         }
@@ -4475,6 +4597,7 @@ int main(int argc, char** argv) {
         if (from_gguf && n_stages == 1) ver.set_prefetch(&drive_prefetch);   // (the pool's user is &drive)
         if (s_df) {   // the windows and the prompt chunks write the block drafter's taps
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
+            ver.set_dflash2_commit(&df_tap_commit, &dflash2);
             sp.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
                                 dflash2.config().targets, dflash2.tap_output());
         }
@@ -4527,6 +4650,24 @@ int main(int argc, char** argv) {
         if (park_cap > 0)
             std::fprintf(stderr, "mantissa serve: up to %.1f GiB of RAM for conversations set aside while another one runs\n",
                          (double) park_cap / 1073741824.0);
+        // ---- the kept starts of new chats (keep=K, --keep-prefix-gb): the system prompt with the tools that every
+        // new chat of a client opens with, read once and kept in host RAM as a ParkedConv of its own (its cells, its
+        // running state).  A conversation cache checkpoint holds it only while the session's cells do, and another
+        // client's request, or a new chat of the same one, writes over them; a kept start outlives that, and a prompt
+        // that opens with it gets it back in a copy.  At most four, the least recently used one leaving first: the
+        // app's chat at each thinking level (Qwen4 writes it in the system prompt's first line) and an agent.  Another
+        // system prompt, other tools or another thinking level is another start; a model change is another engine.
+        // Off with a layer split and without the conversation cache.
+        std::vector<ParkedConv> kept;
+        uint64_t kept_clock = 0;
+        constexpr size_t kKeptMax = 4;
+        const uint64_t kept_cap = [&]() -> uint64_t {
+            double gb = o.keep_prefix_gb;
+            if (const char* e = std::getenv("MANTISSA_KEEP_PREFIX_GB"); e != nullptr && *e != 0 && !o.keep_prefix_gb_set)
+                gb = std::max(0.0, std::atof(e));
+            if (!stages.empty() || o.prompt_cache <= 0 || o.turn_token < 0) return 0;
+            return (uint64_t) (gb * 1073741824.0);
+        }();
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
         Clock::time_point pp_t0 = Clock::now();
@@ -4926,6 +5067,7 @@ int main(int argc, char** argv) {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
             std::printf("INFO logit_bias=1\n");   // (v2.0.0: logit_bias= and bias_after= on GEN / GENI)
+            if (kept_cap > 0) std::printf("INFO keep_prefix=1\n");   // (v2.1.0: keep= on GEN / GENI)
             std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f engine=" STRATA_VERSION "\n",
@@ -5181,6 +5323,9 @@ int main(int argc, char** argv) {
             // tokens the answer starts (the next token is ID, the template's </think>)
             int64_t req_think_budget = 0, req_think_end = -1;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+            // (v2.1.0) keep=K: the prompt's first K tokens are the start every new chat of this client shares (the
+            // system prompt with the tools), to keep in RAM once read (kept, --keep-prefix-gb)
+            int64_t req_keep = 0;
             // (v2.0.0) logit_bias=ID:B,ID:B,... (OpenAI's: B in -100..100, -100 bans the token) and bias_after=ID: the
             // bias starts after that token is written - the template's </think>, so a ban keeps out of the answer
             // only and the reasoning stays as the model writes it (the Chat settings' "Block CJK characters")
@@ -5203,6 +5348,7 @@ int main(int argc, char** argv) {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "keep") req_keep = std::max(0LL, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -5377,6 +5523,7 @@ int main(int argc, char** argv) {
                     live_ok = false;
                     checks.clear();
                     parked.clear();
+                    kept.clear();
                     cvec_cached = want;
                 }
                 strata::kernels::cvec_set_enabled(want);
@@ -5503,6 +5650,60 @@ int main(int argc, char** argv) {
                                              "from %lld copied; %zu set aside)\n", live.size(),
                                      std::chrono::duration<double, std::milli>(Clock::now() - pt0).count(),
                                      (long long) keep_at, parked.size());
+                    }
+                }
+            }
+            // ---- a kept start of new chats (keep=K): a prompt that opens with one further than the session and its
+            // checkpoints reach gets it back - the cells past what the arena already shares with it copied, its
+            // running state restored - instead of reading it again.  The session then holds just that start, and
+            // the request goes on from it as from the live session.
+            if (kept_cap > 0 && !kept.empty()) {
+                int64_t here = live_ok && starts_with(live, live_imgs) ? (int64_t) live.size() : 0;
+                for (const ConvCheckpoint& c : checks)
+                    if ((int64_t) c.ids.size() > here && starts_with(c.ids, c.imgs)) here = (int64_t) c.ids.size();
+                int best = -1;
+                for (size_t i = 0; i < kept.size(); ++i)
+                    if ((int64_t) kept[i].state.ids.size() > here && starts_with(kept[i].state.ids, kept[i].state.imgs) &&
+                        (best < 0 || kept[i].state.ids.size() > kept[(size_t) best].state.ids.size()))
+                        best = (int) i;
+                if (best >= 0) {
+                    ParkedConv& kp = kept[(size_t) best];
+                    const Clock::time_point kt0 = Clock::now();
+                    // the tokens whose cells the arena holds for sure (as the parked conversations' return counts them)
+                    std::vector<int32_t> arena = live_ok ? live : std::vector<int32_t>{};
+                    if (!live_ok)
+                        for (const ConvCheckpoint& c : checks) if (c.ids.size() > arena.size()) arena = c.ids;
+                    int64_t from = 0;
+                    while (from < (int64_t) std::min(arena.size(), kp.state.ids.size()) &&
+                           arena[(size_t) from] == kp.state.ids[(size_t) from]) ++from;
+                    std::string kerr;
+                    bool ok = true;
+                    for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
+                        ok = park_load_layer(ss.qsa_states[i], park_qs, from, kp.layers[(size_t) i], main_cs, kerr);
+                    if (ok && s_mtp) ok = park_load_layer(mtp.kv_state(), park_qs, from, kp.mtp, main_cs, kerr);
+                    if (ok && !checkpoint_restore(kp.state, ss, g)) { ok = false; kerr = "restoring its running state failed"; }
+                    if (!ok) {
+                        // the arena is in between: this request reads its prompt from the start, and the start is
+                        // kept again when it reads past it
+                        cudaGetLastError();
+                        std::fprintf(stderr, "mantissa serve: bringing the kept start of new chats back from RAM failed "
+                                             "(%s); reading it again\n", kerr.c_str());
+                        live_ok = false;
+                        checks.clear();
+                        kept.erase(kept.begin() + best);
+                    } else {
+                        // the checkpoints past the cells kept are another conversation's
+                        checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
+                                         return (int64_t) c.ids.size() > from;
+                                     }), checks.end());
+                        live = kp.state.ids;
+                        live_imgs = kp.state.imgs;
+                        live_ok = true;
+                        kp.used = ++kept_clock;
+                        std::fprintf(stderr, "mantissa serve: the kept start of new chats (%zu tokens) back from RAM in "
+                                             "%.0f ms (cells from %lld copied)\n", live.size(),
+                                     std::chrono::duration<double, std::milli>(Clock::now() - kt0).count(),
+                                     (long long) from);
                     }
                 }
             }
@@ -5642,7 +5843,7 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     if (!ver.commit(T, e) || (s_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)) ||
-                        (s_df && !dflash2.commit(0, T, q, win.data(), ver.stream(), e)))
+                        (s_df && !df_keep(dflash2, ver, T, q, win.data(), ver.stream(), e)))
                         return false;
                     q += T;
                 }
@@ -5790,6 +5991,16 @@ int main(int argc, char** argv) {
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }
+            // keep=K, the start new chats share, not kept yet: read up to it in a part of its own, whatever its size
+            // (a system prompt of 50 tokens read in the decode windows takes ~0.5 s of every new chat), and keep it
+            int64_t keep_at = -1;
+            if (kept_cap > 0 && req_keep > read_from && req_keep < n - 1 && (turn_at < 0 || req_keep <= turn_at) &&
+                std::none_of(kept.begin(), kept.end(), [&](const ParkedConv& k) {
+                    return (int64_t) k.state.ids.size() == req_keep && starts_with(k.state.ids, k.state.imgs);
+                })) {
+                keep_at = req_keep;
+                root_at = keep_at;
+            }
             int64_t at = read_from;
             bool read_failed = false;
             for (const int64_t to : {reread_to, root_at, turn_at, n - 1}) {
@@ -5844,6 +6055,50 @@ int main(int argc, char** argv) {
                     std::printf("ERR saving a conversation checkpoint failed\n");
                     std::fflush(stdout);
                     continue;   // the conversation is fine, only its checkpoint is lost: the next request runs
+                }
+                if (to == keep_at) {
+                    // the start new chats share, kept: its cells and the running state the checkpoint above holds
+                    const Clock::time_point kt0 = Clock::now();
+                    ParkedConv kp;
+                    kp.state.ids.assign(cur.begin(), cur.begin() + to);
+                    kp.state.imgs = imgs_below(req_imgs, to);
+                    bool ok = false;
+                    for (const ConvCheckpoint& c : checks)
+                        if ((int64_t) c.ids.size() == to) {
+                            kp.state.gdn = c.gdn;
+                            kp.state.ple = c.ple;
+                            kp.state.tails = c.tails;
+                            ok = true;
+                        }
+                    ok = ok && cudaDeviceSynchronize() == cudaSuccess;
+                    kp.layers.resize((size_t) g.n_qsa_layers());
+                    for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
+                        ok = park_save_layer(ss.qsa_states[i], park_qs, to, true, kp.layers[(size_t) i]);
+                    if (ok && s_mtp) ok = park_save_layer(mtp.kv_state(), park_qs, to, false, kp.mtp);
+                    const uint64_t need = kp.bytes();
+                    if (!ok) {
+                        cudaGetLastError();
+                        std::fprintf(stderr, "mantissa serve: keeping the start of new chats (%lld tokens) failed; it "
+                                             "is read again\n", (long long) to);
+                    } else if (need > kept_cap) {
+                        std::fprintf(stderr, "mantissa serve: the start of new chats (%lld tokens, %.0f MiB) is larger "
+                                             "than the RAM for it (--keep-prefix-gb)\n", (long long) to,
+                                     need / 1048576.0);
+                    } else {
+                        uint64_t total = need;
+                        for (const ParkedConv& k : kept) total += k.bytes();
+                        while ((total > kept_cap || kept.size() >= kKeptMax) && !kept.empty()) {
+                            auto old = std::min_element(kept.begin(), kept.end(),
+                                                        [](const ParkedConv& a, const ParkedConv& b) { return a.used < b.used; });
+                            total -= old->bytes();
+                            kept.erase(old);
+                        }
+                        kp.used = ++kept_clock;
+                        kept.push_back(std::move(kp));
+                        std::fprintf(stderr, "mantissa serve: the start of new chats kept in RAM: %lld tokens (%.0f MiB in "
+                                             "%.0f ms; %zu kept)\n", (long long) to, need / 1048576.0,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - kt0).count(), kept.size());
+                    }
                 }
             }
             if (read_failed) {
@@ -6084,7 +6339,7 @@ int main(int argc, char** argv) {
                 Clock::time_point tc1 = tc0;
                 if (s_df) {
                     if (df_now && !from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
-                    bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                    bool ok = df_keep(dflash2, ver, a + 1, p, window.data(), ver.stream(), err);
                     tc1 = Clock::now();
                     if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                     if (!ok) {
@@ -6208,8 +6463,8 @@ int main(int argc, char** argv) {
                                         a + 1, !from_sfx && !cold && T > 1 ? rms : 0.0, a == T - 1);
                     if (req_pcie_frac == o.pcie_frac)   // (a request that sets its own share is not measured)
                         if (const int c = pcie_auto.step(pool); c != 0) {   // (the requests after it start so too)
-                            o.pcie_frac = req_pcie_frac = c > 0 ? pcie_auto.frac : 0.0;
-                            drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.frac * 256.0 + 0.5))) : 0;
+                            o.pcie_frac = req_pcie_frac = c > 0 ? pcie_auto.share() : 0.0;
+                            drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.share() * 256.0 + 0.5))) : 0;
                             ver.set_no_pcie(c < 0);
                             for (int st = 0; st < split_drive.n; ++st) split_drive.pcie_num[st] = drive.d.pcie_num;
                         }
@@ -6264,7 +6519,7 @@ int main(int argc, char** argv) {
                 df_now = df_next;
             }
             if (s_both && dswitch.rounds(strata::spec::DraftSwitch::kMtp) + dswitch.rounds(strata::spec::DraftSwitch::kDflash2) > 0)
-                std::fprintf(stderr, "mantissa serve: draft switch: MTP %lld rounds (%.1f tokens, %.3f tok/ms), DFlash 2 %lld "
+                err_line("mantissa serve: draft switch: MTP %lld rounds (%.1f tokens, %.3f tok/ms), DFlash 2 %lld "
                                      "(%.1f, %.3f tok/ms), %lld switches, drafting with %s at the end\n",
                              (long long) dswitch.rounds(strata::spec::DraftSwitch::kMtp),
                              dswitch.tokens(strata::spec::DraftSwitch::kMtp), dswitch.rate(strata::spec::DraftSwitch::kMtp),
@@ -6273,18 +6528,39 @@ int main(int argc, char** argv) {
                              dswitch.rate(strata::spec::DraftSwitch::kDflash2), (long long) dswitch.switches(),
                              dswitch.best() == strata::spec::DraftSwitch::kDflash2 ? "DFlash 2" : "the MTP");
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-            if (dec_timing && dec_windows > 0) {
+            // the first line every request (the counters run anyway; one line an answer): where a decode round's time
+            // goes - the verify (the GPU's wait for the CPU's experts, the pool's own time), the commit, the drafter -
+            // and the experts a layer-window computed on the CPU against those found in VRAM, for a report; the rest
+            // with MANTISSA_DECODE_TIMING
+            if (dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
+                // the CPU pool's effective read rate: the bytes of the experts it computed over the time it ran
+                // (an average expert's size: the layers' blobs differ in a native pack)
+                double cpu_gbps = 0;
+                {
+                    const auto& lay = strata::kernels::cpu::expert_layout();
+                    double blob = 0;
+                    if (lay.native && !lay.bytes.empty()) {
+                        for (const uint64_t b : lay.bytes) blob += (double) b;
+                        blob /= (double) lay.bytes.size();
+                    } else {
+                        blob = (double) lay.max_blob;
+                    }
+                    const double run_ms = d1.run - ds0.run;
+                    if (run_ms > 0) cpu_gbps = (double) (d1.misses - ds0.misses) * blob / (run_ms * 1e6);
+                }
                 std::fprintf(stderr, "mantissa decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
                                      "verify %.2f (GPU-reach wait %.2f + per-layer host %.2f [plan %.2f actq %.2f jobs %.2f "
                                      "CPU %.2f] + stage %.2f) + commit/emit %.2f + draft %.2f; per layer-window: CPU experts "
-                                     "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f\n",
+                                     "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; CPU expert reads %.1f GB/s\n",
                              (long long) dec_windows, dec_T / w, produced_n / w, decode_ms / w, dt_run / w,
                              (d1.wait - ds0.wait) / w, (d1.pool - ds0.pool) / w, (d1.plan - ds0.plan) / w,
                              (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                              (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
-                             (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L));
+                             (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
+                             cpu_gbps);
+                if (dec_timing) {
                 std::fprintf(stderr, "mantissa decode timing: plan %.2f = begin_layer %.2f + publish/fetch %.2f + the rest; "
                                      "jobs' blob waits %.2f; experts read from the file %.2f per window (%.2f into the RAM "
                                      "tier, %.2f outside the stagers); commit/emit %.2f = drafter context %.2f + its block "
@@ -6314,6 +6590,7 @@ int main(int argc, char** argv) {
                                  (long long) (arena_src.spill_events() - spill_ev0), (long long) arena_src.restored());
                 const std::string pr = ver.profile_report();
                 if (!pr.empty()) std::fprintf(stderr, "mantissa decode GPU stages (ms/window):%s\n", pr.c_str());
+                }
             }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
@@ -6912,6 +7189,7 @@ int main(int argc, char** argv) {
         bool df_now = use_df && !use_both;
         if (use_df) {
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
+            ver.set_dflash2_commit(&df_tap_commit, &dflash2);
             // the prompt's latest 768 tokens that the draft vocabulary lacks join the drafter's head
             const size_t n0 = o.tokens.size() > 768 ? o.tokens.size() - 768 : 0;
             std::vector<int32_t> recent;
@@ -7082,7 +7360,7 @@ int main(int argc, char** argv) {
                 drive.d.failed = false;
                 if (!ver.run(T, win.data(), p, &drive_pool_multi, &drive, outw.data(), err) || drive.d.failed ||
                     !ver.commit(T, err) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, p, err)) ||
-                    (use_df && !dflash2.commit(0, T, p, win.data(), ver.stream(), err)) || !dump_window(p, T)) {
+                    (use_df && !df_keep(dflash2, ver, T, p, win.data(), ver.stream(), err)) || !dump_window(p, T)) {
                     if (drive.d.failed && drive.d.fail) err = drive.d.fail;
                     std::fprintf(stderr, "mantissa generate: reading the prompt for --dump-logits: %s\n", err.c_str());
                     return 1;
@@ -7239,7 +7517,7 @@ int main(int argc, char** argv) {
             if (use_df) {
                 const Clock::time_point td = Clock::now();
                 if (df_prof) cudaEventRecord(df_ev[0], ver.stream());
-                bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                bool ok = df_keep(dflash2, ver, a + 1, p, window.data(), ver.stream(), err);
                 if (df_prof) cudaEventRecord(df_ev[1], ver.stream());
                 if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                 if (df_prof) cudaEventRecord(df_ev[2], ver.stream());
@@ -7335,7 +7613,7 @@ int main(int argc, char** argv) {
             df_now = df_next;
             if (timed_round)
                 if (const int c = pcie_auto.step(pool); c != 0) {   // (the next windows are captured again)
-                    drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.frac * 256.0 + 0.5))) : 0;
+                    drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.share() * 256.0 + 0.5))) : 0;
                     ver.set_no_pcie(c < 0);
                 }
             if (window_trace() && use_df && !use_both)

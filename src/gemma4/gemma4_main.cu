@@ -2234,7 +2234,9 @@ struct Engine {
         for (size_t li = 0; li < L.size(); ++li) {
             Layer& l = L[li];
             if (l.dense) continue;
-            l.cpu_ok = g4cpu::supported(l.gu_type) && g4cpu::supported(l.dn_type);
+            // (MXFP4 has a CPU kernel now, mantissa-nemochonk's; here its experts stay on the GPU as before, until the
+            // lane is measured on a model with them)
+            l.cpu_ok = g4cpu::supported(l.gu_type) && g4cpu::supported(l.dn_type) && l.gu_type != 39 && l.dn_type != 39;
             cpu_types |= l.cpu_ok;
             if (!l.cpu_ok) gpu_only += (gpu_only.empty() ? "" : ",") + std::to_string(li);
         }

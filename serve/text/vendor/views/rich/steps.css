@@ -1,0 +1,333 @@
+/* The ```lumo-steps card (views/rich/steps.ts): one step at a time, the
+   formula large in the middle, the one before it small above, a bar of
+   segments at the bottom. Every step is laid out in the same grid cell and
+   only the current one shows, so the card keeps its tallest step's height
+   while stepping and the chat doesn't jump under the pointer. A shorter
+   step sits in the middle of that height, the room left over shared above
+   and below it, not all of it left empty over the bar. */
+
+/* Drawn over the card's own border: the chat log clips what goes past it. */
+.rc-steps:focus-visible {
+  outline: 1px solid rgba(143, 199, 255, 0.45);
+  outline-offset: -1px;
+}
+
+/* The copy button: after the title, shown while the pointer is over the card,
+   as a formula's is in the chat. At rest it is only room on the top line, so
+   it covers nothing of the steps or the list. */
+.rc-steps-copy.md-copy {
+  flex: none;
+  border-radius: 7px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.rc-steps:hover .rc-steps-copy,
+.rc-steps-copy:focus-visible,
+.rc-steps-copy.done {
+  opacity: 1;
+}
+
+/* Every step in one cell, the current one shown. */
+.rc-steps-deck {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.rc-steps-deck > .rc-steps-stage {
+  grid-area: 1 / 1;
+  visibility: hidden;
+}
+
+.rc-steps-deck > .rc-steps-stage.on {
+  visibility: visible;
+}
+
+.rc-steps-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 14px 4px;
+  min-width: 0;
+}
+
+/* Where it comes from: the step before's formula, small and dim. As tall as
+   it needs: a fraction or a root is not cut at the top. */
+.rc-steps-prev {
+  min-height: 20px;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  font: 400 12.5px var(--font);
+  color: var(--dim-4);
+}
+
+/* Dimmed as a whole, not by its colour: a root's sign and bar are drawn in
+   the formula's own light grey (style.css), and stood out bright on the dim
+   formula. 0.36 of the light grey on the card is the dim grey of the text. */
+.rc-steps-prev math.mx {
+  color: var(--ink-2);
+  opacity: 0.36;
+}
+
+/* Room at the sides for the ink of an italic letter at either end, the V of
+   "= qV", which leans past its own box and the cut would clip. */
+.rc-steps-prev-tex {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 4px;
+  overflow: hidden;
+}
+
+.rc-steps-start {
+  font: 400 11px var(--font);
+  color: var(--dim-5);
+}
+
+.rc-steps-cur {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  min-height: 40px;
+  justify-content: center;
+}
+
+/* The formula, large; sideways scrolling when it is wider than the card.
+   6px each side, as the chat's (style.css): the last V of "= -eV" leans past
+   its own box, and the scroll would cut it. */
+.rc-steps-formula {
+  max-width: 100%;
+  padding: 0 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+
+/* Wider than the card: it fades at the edge it goes on past. */
+.rc-steps-formula.fade-end,
+.rc-steps-prev-tex.fade-end {
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+}
+
+.rc-steps-formula.fade-start {
+  mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
+}
+
+.rc-steps-formula.fade-start.fade-end {
+  mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+}
+
+.rc-steps-formula math.mx-display {
+  color: var(--ink-2);
+}
+
+/* The words under a formula, or a step in words alone. */
+.rc-steps-text {
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: center;
+  font: 400 12px/1.45 var(--font);
+  color: var(--dim);
+  user-select: text;
+}
+
+.chat-log .rc-steps-text .md-p,
+.chat-log .rc-steps-text .md-bullet {
+  font-size: 12px;
+}
+
+.rc-steps-text.only {
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.chat-log .rc-steps-text.only .md-p,
+.chat-log .rc-steps-text.only .md-bullet {
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.rc-steps-text .md-math .md-copy {
+  display: none;
+}
+
+.rc-steps-label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  margin-top: 2px;
+  font: 400 12px var(--font);
+  color: var(--dim);
+}
+
+.rc-steps-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* One line, cut short. */
+.rc-steps-line {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The bar: a segment per step, the ones behind half lit, the current one lit.
+   Each segment is a button a little taller than it looks, to be easy to hit. */
+/* 8px above the line and 10px below it, the segment's 5px each side included. */
+.rc-bar {
+  display: flex;
+  gap: 4px;
+  padding: 3px 12px 5px;
+}
+
+.rc-bar[hidden] {
+  display: none;
+}
+
+.rc-seg {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 13px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+}
+
+.rc-seg::before {
+  content: "";
+  flex: 1;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  transition: background 0.15s;
+}
+
+.rc-seg:hover::before {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.rc-seg.done::before {
+  background: rgba(143, 199, 255, 0.45);
+}
+
+.rc-seg.cur::before {
+  background: var(--rc-accent);
+  box-shadow: 0 0 6px rgba(143, 199, 255, 0.7);
+}
+
+/* Every step at once: a row each, the current one lit. Long lists scroll
+   inside the card, which never grows past a low island's room. */
+.rc-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+
+.rc-steps-row {
+  /* As tall as its formula: the list scrolls, its rows never squeeze. */
+  flex: none;
+  display: flex;
+  /* The number on the name's and the formula's line, also in a taller row. */
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  min-height: 26px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  text-align: start;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.rc-steps-row:hover {
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.rc-steps-row:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: -1px;
+}
+
+.rc-steps-row .rc-num {
+  background: rgba(255, 255, 255, 0.1);
+  color: #b0b5be;
+}
+
+.rc-steps-row.cur {
+  background: rgba(143, 199, 255, 0.07);
+}
+
+.rc-steps-row.cur .rc-num {
+  background: var(--rc-accent);
+  color: var(--card-flat);
+}
+
+.rc-steps-row-body {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.rc-steps-row-label {
+  flex: none;
+  width: 150px;
+  max-width: 40%;
+  min-width: 0;
+  font: 400 11.5px var(--font);
+  color: var(--dim-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-steps-row-what {
+  flex: 1 1 0;
+  min-width: 0;
+  /* Room for a fraction's or a subscript's ink, which the cut would clip. */
+  padding: 3px 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font: 400 12px var(--font);
+  color: #e8e9ec;
+}
+
+/* A formula, a size up (math.mx is 1.21em of it). */
+.rc-steps-row-what.tex {
+  font-size: 14px;
+}
+
+.rc-steps-row-what math.mx {
+  color: #e8e9ec;
+}

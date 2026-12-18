@@ -11,17 +11,16 @@ Back to the [README](../../README.md) · the other model: [Qwen4-35B-A3B](qwen4-
 - [How it fits in 8 GB](#how-it-fits-in-8-gb)
 - [Limits](#limits)
 
-<p align="center"><a href="#against-other-engines"><img src="../../assets/inkling2-mini-8gb-bench.svg" alt="Inkling 2 Mini UD-Q4_K_XL on an RTX 5070 Laptop 8 GB at a 128K context, decode after a 5,500-token prompt and reading that prompt: Mantissa 39.8 tok/s and 1,155 tok/s; llama.cpp b12858 with the best settings found 19.9 and 940 on UD-Q3_K_XL, 18.3 and 851 on UD-Q4_K_XL; the original maya-inkling-mini 14.1 and 812; Unsloth Studio with its automatic settings 7.0 and 228" width="860"></a></p>
+<p align="center"><a href="#against-other-engines"><img src="../../assets/inkling2-mini-8gb-bench.svg" alt="Inkling 2 Mini UD-Q4_K_XL on an RTX 5070 Laptop 8 GB at a 128K context, decode after a 5,500-token prompt and reading that prompt: Mantissa 39.8 tok/s and 1,155 tok/s; llama.cpp b13171 with the best settings that fit 19.4 and 564; the original maya-inkling-mini 14.1 and 812 on 2026-12-02; Unsloth Studio's llama.cpp with its automatic settings 8.4 and 294" width="860"></a></p>
 
 ## At a glance
 
 | Where | Result | Why |
 |---|---|---|
-| **8 GB laptop, decode** | UD-Q4_K_XL, 128K context: 34–44 tok/s. llama.cpp with the best expert offload found decodes 17–20 (UD-Q3_K_XL or UD-Q4_K_XL), Unsloth Studio's automatic settings 7–8 | The experts stay in RAM with a VRAM cache of the ones in use. The CPU computes the ones that miss instead of copying them over PCIe. A whole token is one CUDA graph |
-| **8 GB laptop, reading a long prompt** | UD-Q4_K_XL: a 37K-token prompt in 27 s, against 38.5 s and 42.1 s for tuned llama.cpp on UD-Q3_K_XL and UD-Q4_K_XL | Big lent chunks; the next layer's experts are copied while the GPU computes the current one |
-| **16 and 12 GB** (L4) | UD-Q4_K_XL: 42.2 and 37.0 tok/s, 1.5–1.7× Strata on the same file | The cache holds most of what the text uses, and the CPU computes the rest at the same time |
+| **8 GB laptop, decode** | UD-Q4_K_XL, 128K context: 34–44 tok/s. llama.cpp b13171 with the best expert offload that fits decodes 18–20, Unsloth Studio's automatic settings 5–11 | The experts stay in RAM with a VRAM cache of the ones in use. The CPU computes the ones that miss instead of copying them over PCIe. A whole token is one CUDA graph |
+| **8 GB laptop, reading a long prompt** | UD-Q4_K_XL: a 37K-token prompt in 27 s, against 1 min 10 s for tuned llama.cpp b13171 | Big lent chunks; the next layer's experts are copied while the GPU computes the current one |
+| **16 and 12 GB** (L4) | UD-Q4_K_XL: 42.2 and 37.0 tok/s | The cache holds most of what the text uses, and the CPU computes the rest at the same time |
 | **24 GB** | UD-Q4_K_XL: a tie with the original engine, 47.2 against 46.7 tok/s | Every expert fits in VRAM: the original engine's path |
-| **12, 8 and 6 GB against Strata's own packs** | Ties, 37.0 / 25.4 / 16.4 against 35.7 / 24.8 / 17.0 tok/s; with only 4 CPU cores Strata is faster, 24.8 against 20.8 | Strata's SQ-10 pack is a smaller quantization, 10.5 GB against 17.6, so less of it lives outside the card |
 | **4 and 6 GB** (L4) | UD-Q4_K_XL: 14.1 and 16.4 tok/s. Prompts at 893 tok/s on 6 GB, but 375 on 4 GB against the original engine's 679 | A small cache lends almost all of itself to the prompt; on 4 GB it is too small to lend big chunks |
 | **Setup** | The model and a context size are all it needs | At load it measures the free VRAM, the PCIe link and the CPU, picks the settings and prints them |
 
@@ -29,7 +28,7 @@ Measured on the laptop below, and on cards from 4 to 24 GB simulated on an L4 ([
 
 ## Why this exists
 
-Inkling 2 Mini is a 26B looped MoE: 14.7 GiB of experts, 128 per layer, 8 per token. On a card with 8 to 16 GB the usual answer is to push the experts to the CPU, and on an 8 GB laptop that means 17–22 tok/s in llama.cpp with the best expert offload found, and 7–8 with Unsloth Studio's automatic settings at 128K. The original engine had an 8 GB mode, but it needed a dozen hand-picked `IK2_*` settings, and the right ones depend on the card, the CPU, the PCIe link and what else is using the GPU.
+Inkling 2 Mini is a 26B looped MoE: 14.7 GiB of experts, 128 per layer, 8 per token. On a card with 8 to 16 GB the usual answer is to push the experts to the CPU, and on an 8 GB laptop that means 18–20 tok/s in llama.cpp with the best expert offload that fits, and 5–11 with Unsloth Studio's automatic settings at 128K. The original engine had an 8 GB mode, but it needed a dozen hand-picked `IK2_*` settings, and the right ones depend on the card, the CPU, the PCIe link and what else is using the GPU.
 
 Mantissa makes that path the default:
 
@@ -46,35 +45,33 @@ All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 50 W by defaul
 
 ### Against other engines
 
-Every engine on Unsloth's **UD-Q4_K_XL** on the laptop above, unless a row says otherwise: llama.cpp also ran UD-Q3_K_XL, its faster file. Mantissa was measured on 2026-12-12 (`86d3670`, driver 621.47, the median of 3 runs), the others on 2026-12-02 (driver 621.40). A 128K context, greedy, 512-token answers, a cold prompt every run, one engine at a time on an idle GPU. The prompts are 53 tokens, 5,500 tokens (`docs/SETTINGS.md`) and 37,000 tokens of real source code, the same tokens for every engine. Mantissa ran plug and play (`--model` and `--max-context` only). llama.cpp is the `llama-server` b12858 that ships with Unsloth Studio, run two ways: Studio's automatic settings, and the best settings found by hand for 8 GB, which keep the experts of as many looped layers on the GPU as fit, with `-b 2048 -ub 2048`, a q8_0 KV cache and flash attention ([the exact commands](../../bench/inkling2-mini/README.md#llamacpp-commands)).
+Every engine on Unsloth's **UD-Q4_K_XL** on the laptop above, on 2026-12-12 (driver 621.47, the median of 3 runs), with no drafter. A 128K context, greedy, 512-token answers, a cold prompt every run, one engine at a time on an idle GPU. The prompts are 53 tokens, 5,500 tokens (`docs/SETTINGS.md`) and 37,000 tokens of real source code, the same tokens for every engine. Mantissa (`86d3670`) ran plug and play (`--model` and `--max-context` only). llama.cpp b13171 ran with the best settings that fit in 8 GB: the experts of looped layers 6–8 on the GPU, `-b 2048 -ub 1024`, a q8_0 KV cache and flash attention. Unsloth Studio's own llama.cpp, b13099, ran with the flags Studio launches. The original engine was measured on 2026-12-02 and is no longer on the laptop ([the exact commands](../../bench/inkling2-mini/README.md#2026-12-12-llamacpp-b13171-and-unsloth-studios-b13099)).
 
 #### Reading prompts
 
 | Engine | 5,500 tokens | 37,000 tokens |
 |---|---:|---:|
 | **Mantissa 2.0.2 dev** | **1,155 tok/s** | **1,359 tok/s** (27 s) |
-| llama.cpp, best settings found, UD-Q3_K_XL | 940 tok/s | 962 tok/s (38.5 s) |
-| llama.cpp, best settings found | 851 tok/s | 880 tok/s (42.1 s) |
-| The original maya-inkling-mini, built on the same laptop | 812 tok/s | |
-| Unsloth Studio, its automatic settings | 228 tok/s | 297 tok/s (2 min 05 s) |
+| llama.cpp b13171, best settings that fit | 564 tok/s | 530 tok/s (1 min 10 s) |
+| The original maya-inkling-mini, 2026-12-02 | 812 tok/s | |
+| Unsloth Studio's llama.cpp b13099, its automatic settings | 294 tok/s | 381 tok/s (1 min 37 s) |
 
 #### Decoding speed
 
 | Engine | After a 53 / 5,500 / 37,000-token prompt |
 |---|---:|
 | **Mantissa 2.0.2 dev** | **44.2 / 39.8 / 34.2** |
-| llama.cpp, best settings found, UD-Q3_K_XL | 20.1 / 19.9 / 18.2 |
-| llama.cpp, best settings found | 17.1 / 18.3 / 16.6 |
-| The original maya-inkling-mini | – / 14.1 / – |
-| Unsloth Studio, its automatic settings | 7.4 / 7.0 / 3.2 |
+| llama.cpp b13171, best settings that fit | 19.6 / 19.4 / 17.9 |
+| The original maya-inkling-mini, 2026-12-02 | – / 14.1 / – |
+| Unsloth Studio's llama.cpp b13099, its automatic settings | 10.8 / 8.4 / 5.3 |
 
 What it says:
 
-* **Decode:** 1.9–2.6× llama.cpp's best settings at 128K, about 6× Unsloth Studio's automatic settings, and about 2.8× the original engine, which ran 59% of the expert picks on the CPU on this laptop.
-* **Reading prompts:** 1.2–1.5× tuned llama.cpp at 128K.
-* **With a 16K context** llama.cpp fits more experts on the card and gets closer: its best settings decode at 20–22 tok/s on UD-Q3_K_XL and UD-Q4_K_XL, and read the 5,500-token prompt at 906–1,004 tok/s, a tie. Mantissa wasn't run at 16K.
+* **Decode:** 1.9–2.3× llama.cpp's best settings at 128K, 4–6.5× Unsloth Studio's automatic settings, and about 2.8× the original engine, which ran 59% of the expert picks on the CPU on this laptop.
+* **Reading prompts:** 2.0–2.6× tuned llama.cpp at 128K. On 2026-12-02 llama.cpp b12858 read the two prompts at 851 and 880 tok/s with `-ub 2048`; b13171 asks 2.7 GB of VRAM for that prompt buffer and doesn't start with it even with one looped layer on the GPU, so it reads in steps of 1,024 tokens. Its decode is a little faster than b12858's 17.1 / 18.3 / 16.6.
+* **With a 16K context**, on 2026-12-02 with b12858, llama.cpp fit more experts on the card and got closer: its best settings decode at 20–22 tok/s on UD-Q3_K_XL and UD-Q4_K_XL, and read the 5,500-token prompt at 906–1,004 tok/s, a tie. Mantissa wasn't run at 16K.
 
-More rows, Unsloth Studio with its drafter off and llama.cpp's own LRU expert cache among them, are in the [bench notes](../../bench/inkling2-mini/README.md).
+The 2026-12-02 rows, UD-Q3_K_XL, Unsloth Studio with its drafter on and llama.cpp's own LRU expert cache among them, are in the [bench notes](../../bench/inkling2-mini/README.md).
 
 ### Drafting
 
@@ -102,28 +99,27 @@ The smaller cards here are simulated: the laptop or an L4 with part of its VRAM 
 
 The 8 and 4 GB rows are from 2026-12-12, the median of 3 runs; after a 53 and a 37,000-token prompt the 4 GB case decodes 27.1 and 21.7 tok/s and reads the long prompt at 501 tok/s. The 6 GB row is from an earlier build, whose prompt reading was slower. With 2.8 GiB free the engine doesn't start: the cache needs a floor next to the dense weights. More rows are in the [bench notes](../../bench/inkling2-mini/README.md#the-laptop-as-a-smaller-card).
 
-**Four engines on one card, from 24 GB down to 4 GB.** A Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), every engine with a 131K context, the same 5,500-token prompt and 512 tokens to write, with no drafter. Smaller cards were made by holding the rest of the VRAM, the same for every engine, and every engine started as a new user would start it: the original maya-inkling-mini with only `IK2_KV=fp8`, llama.cpp with only the model and the context. The first four columns load the same **UD-Q4_K_XL** file (17.6 GB); the last is [Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) with its own SQ pack for that card size, at its factory settings. Decode in tok/s:
+**Three engines on one card, from 24 GB down to 4 GB.** A Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), every engine with a 131K context, the same 5,500-token prompt and 512 tokens to write, with no drafter. Smaller cards were made by holding the rest of the VRAM, the same for every engine, and every engine started as a new user would start it: the original maya-inkling-mini with only `IK2_KV=fp8`, llama.cpp with only the model and the context. All three load the same **UD-Q4_K_XL** file (17.6 GB). Decode in tok/s:
 
-<p align="center"><img src="../../assets/inkling2-mini-l4-engines.svg" alt="Out of the box, decode speed on one NVIDIA L4 with VRAM held back to act as 24, 16, 12, 8 and 6 GB cards. Mantissa: 47.2, 42.2, 37.0, 25.4, 16.4 tok/s. Original maya-inkling-mini as it starts: 46.7, 7.0, 11.4, 11.4, 5.9. Plain llama-server: 34.1, 9.7, 3.5, then does not start. Strata on the same GGUF: 32.8, 28.7, 22.3, 14.2, 9.5. Strata with its own smaller packs: 32.9, 32.0, 35.7, 24.8, 17.0." width="860"></p>
+<p align="center"><img src="../../assets/inkling2-mini-l4-engines.svg" alt="Out of the box, decode speed on one NVIDIA L4 with VRAM held back to act as 24, 16, 12, 8 and 6 GB cards. Mantissa: 47.2, 42.2, 37.0, 25.4, 16.4 tok/s. Original maya-inkling-mini as it starts: 46.7, 7.0, 11.4, 11.4, 5.9. Plain llama-server: 34.1, 9.7, 3.5, then does not start." width="860"></p>
 
-| Free VRAM | **Mantissa** | Original maya-inkling-mini | llama.cpp, default `llama-server` | Strata, same GGUF | Strata, own SQ pack |
-|---|---:|---:|---:|---:|---:|
-| 24 GB (whole card) | **47.2** | 46.7 | 34.1 | 32.8 | 32.9 (SQ-20, 19.4 GB) |
-| 16 GB | **42.2** | 7.0 | 9.7 | 28.7 | 32.0 (SQ-15, 14.3 GB) |
-| 12 GB | **37.0** | 11.4 | 3.5 | 22.3 | 35.7 (SQ-10, 10.5 GB) |
-| 8 GB | **25.4** | 11.4 | doesn't start | 14.2 | 24.8 (SQ-10) |
-| 8 GB, 4 CPU cores | 20.8 | 6.6 | doesn't start | 12.4 | **24.8** (SQ-10) |
-| 6 GB | 16.4 | 5.9 | doesn't start | 9.5 | **17.0** (SQ-10) |
-| 4 GB | **14.1** | 5.8 | – | – | – |
+| Free VRAM | **Mantissa** | Original maya-inkling-mini | llama.cpp, default `llama-server` |
+|---|---:|---:|---:|
+| 24 GB (whole card) | **47.2** | 46.7 | 34.1 |
+| 16 GB | **42.2** | 7.0 | 9.7 |
+| 12 GB | **37.0** | 11.4 | 3.5 |
+| 8 GB | **25.4** | 11.4 | doesn't start |
+| 8 GB, 4 CPU cores | **20.8** | 6.6 | doesn't start |
+| 6 GB | **16.4** | 5.9 | doesn't start |
+| 4 GB | **14.1** | 5.8 | – |
 
 What it says:
 
-* **On the same file, out of the box, Mantissa is ahead from 16 GB down:** 1.4–1.8× Strata and 2–6× the original engine started without its 8 GB settings. At 24 GB it ties the original, since both keep every expert in VRAM.
-* **Strata's own SQ-10 pack ties it at 12, 8 and 6 GB,** and with only 4 CPU cores it is faster.
-* **Prompt reading is ahead down to 6 GB and behind at 4 GB:** 1,392–1,622 tok/s from 16 to 8 GB against 728–1,060 for Strata's packs, 893 at 6 GB, 375 at 4 GB against the original's 679.
+* **On the same file, out of the box, Mantissa is ahead from 16 GB down:** 2–6× the original engine started without its 8 GB settings, and llama.cpp's defaults don't start below 12 GB. At 24 GB it ties the original, since both keep every expert in VRAM.
+* **Prompt reading is ahead down to 6 GB and behind at 4 GB:** 1,392–1,622 tok/s from 16 to 8 GB, 893 at 6 GB, 375 at 4 GB against the original's 679.
 * **Differences under ~5% are ties.** llama.cpp's defaults don't fit a 131K context at 8 GB or less; tuned offload isn't measured on the L4.
 
-Mantissa's column is from 2026-12-02 with the [L4 notebook](../../bench/inkling2-mini/colab-l4-main-refresh.ipynb), the others from 2026-12-01. Strata ran through its chat API and the two Inkling engines from the command line, which costs Strata a little. The L4 is a 72 W server card on a 6-core VM, so real cards with the same VRAM and a desktop CPU should all do better. With about 7 GiB or more free, prompts are read in 8,192-token chunks, which can cost 3–9% of the decode in the 8, 12 and 16 GB rows, for prompts up to 55% faster. Full table with prompt speeds, versions and commits: [bench/inkling2-mini](../../bench/inkling2-mini/README.md#2-nvidia-l4-on-colab-four-engines). The [plug and play notebook](../../bench/inkling2-mini/colab-plug-and-play.ipynb) shows what the engine picks on each card size.
+Mantissa's column is from 2026-12-02 with the [L4 notebook](../../bench/inkling2-mini/colab-l4-main-refresh.ipynb), the others from 2026-12-01. The L4 is a 72 W server card on a 6-core VM, so real cards with the same VRAM and a desktop CPU should all do better. With about 7 GiB or more free, prompts are read in 8,192-token chunks, which can cost 3–9% of the decode in the 8, 12 and 16 GB rows, for prompts up to 55% faster. Full table with prompt speeds, versions and commits: [bench/inkling2-mini](../../bench/inkling2-mini/README.md#2-nvidia-l4-on-colab-three-engines). The [plug and play notebook](../../bench/inkling2-mini/colab-plug-and-play.ipynb) shows what the engine picks on each card size.
 
 **24 GB: the original engine's path.** All 3,072 experts, the dense weights and an FP8 KV cache fit on one 24 GB card, with up to 344K context. The original project measured on one RTX 3090 at 300 W, UD-Q4_K_XL:
 

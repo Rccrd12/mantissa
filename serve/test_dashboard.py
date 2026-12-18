@@ -188,6 +188,74 @@ class Dashboard(unittest.TestCase):
         self.assertIn("MANTISSA_KV_GB", text)   # (a config's settings under the names users see)
         self.assertNotIn("secret", text)
 
+    def test_report_says_where_the_time_goes(self):
+        """One paste is enough: the drafting on, the last answers' speeds, and the engine's start-up facts once each."""
+        import tempfile
+        log = Path(tempfile.mkdtemp()) / "engine.log"
+        log.write_text("\n".join(
+            ["mantissa generate: expert cache auto: 4.10 GiB free, 700 MiB reserved -> 2100 slots",
+             "mantissa generate: PCIe probe: 6.2 GB/s host->device (best of 3) -> pcie_frac 0.00 (default 0.55)",
+             "mantissa generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token)",
+             "mantissa generate: CPU expert kernels: AVX-2 yes, AVX-512 no, AVX-VNNI no",
+             "mantissa decode timing: 40 windows, avg T 8.00, 3.10 tokens/window, 61.20 ms/window = verify 50.10 "
+             "(GPU-reach wait 30.20 + per-layer host 9.90 [plan 1.00 actq 0.50 jobs 0.40 CPU 8.00] + stage 0.10) + "
+             "commit/emit 6.00 + draft 5.10; per layer-window: CPU experts 30.00 (40.00 entries), VRAM hits 9.00, PCIe 0.00; "
+             "CPU expert reads 14.2 GB/s"] +
+            ["mantissa verify: captured the 8-token window (upload no error, sync no error)"] * 50 +
+            ["mantissa serve: decode expert cache hit rate: 20.1% (10 hits / 50 lookups)",
+             "mantissa serve: decode expert cache hit rate: 22.4% (12 hits / 53 lookups)"]), encoding="utf-8")
+        old_log, old_hist = getattr(self.svc.engine, "log_path", None), list(self.svc.history)
+        self.svc.engine.log_path = str(log)
+        self.svc.history.append({"prompt_tokens": 2500, "reused": 0, "prefill_tok_s": 900.0, "output_tokens": 256,
+                                 "decode_tok_s": 49.6, "hit_rate": 0.21, "drafts_offered": 700, "drafts_accepted": 350,
+                                 "spec_off": False})
+        try:
+            _, _, b = self.req("GET", "/api/report")
+        finally:
+            if old_log is None:
+                del self.svc.engine.log_path
+            else:
+                self.svc.engine.log_path = old_log
+            self.svc.history.clear()
+            self.svc.history.extend(old_hist)
+        text = b.decode()
+        self.assertIn("Drafting: ", text)
+        self.assertIn("2500 / 0 / 900.0 -> 256 / 49.6 / 0.210 / 350 of 700", text)
+        self.assertIn("2100 slots", text)
+        self.assertIn("PCIe probe: 6.2 GB/s", text)
+        self.assertIn("no AVX-512", text)
+        self.assertIn("AVX-VNNI no", text)
+        self.assertIn("40 windows, avg T 8.00", text)
+        self.assertIn("CPU expert reads 14.2 GB/s", text)
+        self.assertIn("22.4%", text)
+        self.assertNotIn("20.1%", text)                 # (the same line again: only the latest)
+        facts = text.split("Engine facts")[1].split("\n\n")[0]
+        self.assertNotIn("captured the 8-token window", facts)
+
+    def test_report_names_no_user_and_shows_a_repeat_once(self):
+        """People paste the report in public: the user's folders as placeholders, the log's lines once each."""
+        home = str(Path.home())
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] = ["--pack", str(Path(home) / "models" / "q" / "pack"), "--api-key", "k3y"]
+        self.cfg.write_text(json.dumps(cfg))
+        log = Path(self.tmp.name) / "engine.log"
+        arena = "mantissa generate: expert arena: large pages refused (VirtualAlloc error 1450)"
+        log.write_text("\n".join(["mantissa verify: captured the 2-token window (upload no error, sync no error)",
+                                  arena] * 5 + [f"opened {home}/models/q/x.gguf: failed"]) + "\n")
+        self.engine.log_path = str(log)
+        try:
+            s, _, b = self.req("GET", "/api/report")
+        finally:
+            del self.engine.log_path
+        text = b.decode()
+        self.assertEqual(s, 200)
+        self.assertNotIn(home, text)
+        self.assertNotIn("k3y", text)
+        self.assertIn("models/q/pack", text)
+        self.assertIn(arena + "  (5 times)", text)
+        self.assertNotIn("captured the", text)
+        self.assertIn("/models/q/x.gguf: failed", text)
+
     def test_token_count_matches_the_prompt(self):
         msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hello there"},
                 {"role": "assistant", "content": "Hi! How can I help?"}, {"role": "user", "content": "count me"}]
@@ -362,10 +430,33 @@ class ContextCost(unittest.TestCase):
                 eng = SimpleNamespace(alive=lambda: alive, close=lambda: calls.append("close"),
                                       stop=lambda: calls.append("stop"), set_context=lambda n: calls.append(f"ctx {n}"),
                                       restart=lambda: calls.append("restart"))
-                Service._restart_with(SimpleNamespace(engine=eng, warm_up=lambda: calls.append("warm")), 65536)
-                self.assertEqual(calls, (["close"] if alive else []) + ["ctx 65536", "restart", "warm"])
+                Service._restart_with(SimpleNamespace(engine=eng, warm_up=lambda: calls.append("warm"),
+                                                      _fit_kv=lambda n: calls.append(f"kv {n}")), 65536)
+                self.assertEqual(calls, (["close"] if alive else []) + ["ctx 65536", "kv 65536", "restart", "warm"])
                 self.assertTrue(eng.ended)
         self.assertNotIn("timeout", __import__("inspect").signature(StrataEngine.stop).parameters)   # (one stop())
+
+    def test_a_reload_places_the_kv_for_the_new_size(self):
+        # Qwen4 on an 8 GB card at 1M: the next start streams its KV from RAM (2.0.2 kept --kv-streaming off, and the
+        # engine did not start), in the command and in the run config the next start reads
+        from types import SimpleNamespace
+        from unittest import mock
+        from serve import models as M
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "mantissa-qwen4-35b.json"
+            args = ["--pack", "p", "--max-context", "131072", "--kv", "nvfp4", "--kv-streaming", "off"]
+            p.write_text(json.dumps({"exe": "mantissa", "args": args, "gpu": [0], "model_name": "qwen4-35b-a3b",
+                                     "installer": {"family": "qwen", "qwen_quant": "qwen4-35b-gsq-iq3_xxs"}}))
+            eng = StrataEngine.__new__(StrataEngine)
+            eng.spawn = ("mantissa", list(args), None, None, None)
+            svc = SimpleNamespace(engine=eng, config_path=str(p))
+            with mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "vram_gb": 8.0}]):
+                eng.set_context(1048576)
+                Service._fit_kv(svc, 1048576)
+                Service._save_context(svc, 1048576)
+            want = ["--pack", "p", "--max-context", "1048576", "--kv", "nvfp4", "--kv-resident", "20480"]
+            self.assertEqual(eng.spawn[1], want)
+            self.assertEqual(json.loads(p.read_text())["args"], want)
 
 
 GB = 2**30
@@ -718,6 +809,39 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["day"], ["10 December", "2 March 2025", ""])
         self.assertEqual(got["lead"], "Mantissa 2.1.0: faster.")
 
+    def test_the_model_names_a_chat_from_its_start(self):
+        got = self.node("""
+const cn = await import(web + "/chat-names.js");
+const u = (text) => ({role: "user", text}), a = (text, x = {}) => ({role: "assistant", text, ...x});
+const out = {};
+out.clean = ["Build che fallisce con link.exe", '"Carbonara per 4 persone".', "«Mail a Giulia»", "**Title:** Trip to Lisbon",
+             "Titolo: Ricette veloci", "  # Weekend plans  ", "Viaggio in Italia 🇮🇹 ❤️",
+             "<think>The user asks about pasta.</think>\\n\\nPasta for four", "Sure!\\n\\nBudget for March\\n", "", "🍝🍝",
+             "Una conversazione molto lunga su come configurare la build del motore su Windows con link.exe"].map(cn.cleanTitle);
+out.none = cn.namingExchanges([u("Scrivi uno script python per un gioco")]);
+out.one = cn.namingExchanges([u("Scrivi uno script python per un gioco"), a("Ecco lo script.")]);
+out.short = cn.namingExchanges([u("ciao"), a("Ciao! Come posso aiutarti?")]);
+out.second = cn.namingExchanges([u("ciao"), a("Ciao!"), u("idee per il compleanno di Marta"), a("Ecco alcune idee.")]);
+out.failed = cn.namingExchanges([u("Scrivi uno script python per un gioco"), a("", {error: "HTTP 500"})]);
+out.late = cn.namingExchanges([u("uno due tre"), a("1"), u("quattro"), a("2"), u("cinque"), a("3")]);
+const long = "x".repeat(5000);
+out.prompt = cn.titlePrompt([["ciao", "Ciao!"], ["idee", long], ["third", "never sent"]]);
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["clean"], ["Build che fallisce con link.exe", "Carbonara per 4 persone", "Mail a Giulia",
+                                        "Trip to Lisbon", "Ricette veloci", "Weekend plans", "Viaggio in Italia",
+                                        "Pasta for four", "Budget for March", "", "",
+                                        "Una conversazione molto lunga su come configurare la build"])
+        self.assertIsNone(got["none"])
+        self.assertEqual(got["one"], [["Scrivi uno script python per un gioco", "Ecco lo script."]])
+        self.assertIsNone(got["short"])                    # (a word or two: the name waits for the second answer)
+        self.assertEqual(len(got["second"]), 2)
+        self.assertIsNone(got["failed"])
+        self.assertIsNone(got["late"])                     # (named at its start, never later)
+        self.assertIn("<user>\nciao\n</user>", got["prompt"])
+        self.assertNotIn("never sent", got["prompt"])
+        self.assertIn("x" * 800 + "…", got["prompt"])
+        self.assertNotIn("x" * 801, got["prompt"])
+
     def test_presets_are_each_models_published_sampling(self):
         # Qwen4: its card's two sets (thinking on, off) and Exact; Inkling: its own (Unsloth's) and Exact; the built-in
         # defaults before the server names any are the model's own, not another's
@@ -929,6 +1053,40 @@ console.log(JSON.stringify({ids: all.map((c) => c.id), taken: taken.map((c) => c
         self.assertEqual(got["a"]["messages"][0]["images"][0]["url"], "data:image/png;base64,AAAA")   # (its picture back)
         self.assertEqual(got["b"], "kept")                                    # (IndexedDB's is newer: it stays)
 
+    def test_an_incognito_chat_is_never_saved_and_goes_when_left(self):
+        # the header's incognito switch: the chat stays out of the list and out of IndexedDB; leaving it deletes it;
+        # turned off, it is saved like any other
+        got = self.node("""
+const ch = await import(web + "/chats.js");
+const lib = await import(web + "/lib.js");
+const puts = [];
+document.getElementById = () => null;
+lib.db.put = async (c) => { puts.push(c.id); };
+lib.db.del = async () => {};
+st.S.chats = [];
+const c = ch.newChatObj();
+st.S.current = c;
+await ch.setIncognito(c, true);
+c.messages.push({id: "u1", role: "user", text: "secret"});
+ch.saveChat(c);
+const out = {listed: st.S.chats.includes(c), puts: [...puts], newChatLeaves: null};
+await ch.setIncognito(c, false);
+out.savedOff = st.S.chats.includes(c) && puts.includes(c.id);
+await ch.setIncognito(c, true);
+out.startedStays = !c.incognito && st.S.chats.includes(c);              // a chat already started can't become one
+const d = ch.newChatObj();
+ch.openChat(d);
+await ch.setIncognito(d, true);
+d.messages.push({id: "u2", role: "user", text: "again"});
+ch.newChat();
+out.newChatLeaves = st.S.current !== d && d.messages.length === 0 && !st.S.current.incognito && !st.S.chats.includes(d);
+console.log(JSON.stringify(out));""")
+        self.assertFalse(got["listed"])
+        self.assertEqual(got["puts"], [])
+        self.assertTrue(got["savedOff"])
+        self.assertTrue(got["startedStays"])
+        self.assertTrue(got["newChatLeaves"])
+
     def test_experts_on_the_ssd_have_their_bytes_like_the_other_tiers(self):
         got = self.node("""
 const n = {vram_used: 300, ram_used: 500, vram_gb: 12.5, ram_gb: 20.25, disk_gb: 31.4};
@@ -968,6 +1126,7 @@ st.S.health = {model: "qwen4-35b-a3b"};
 out.levels = st.LEVELS.map((l) => l.id); out.dflt = st.DEFAULTS.thinking; out.titles = Object.keys(st.thinkTitles());
 out.key = st.prefsKey(); out.nearest = ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l));
 out.logo = lib.modelLogo("qwen4-35b-a3b");
+out.logos = ["inkling-2-mini", "mistral-5-nano", "gemma-4-26b-a4b", "other"].map((n) => lib.modelLogo(n));
 console.log(JSON.stringify(out));""")
         self.assertEqual((got["family"], got["ink"]), ("qwen4", "inkling"))
         self.assertEqual(got["levels"], ["none", "low", "high", "xhigh"])
@@ -975,6 +1134,11 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(sorted(got["titles"]), ["high", "low", "none", "xhigh"])
         self.assertEqual(got["nearest"], ["none", None, "low", "high", "high", "xhigh", "xhigh"])
         self.assertEqual(got["logo"]["src"], "web/logo-qwen.svg")
+        self.assertEqual(got["logos"], [None,                                           # (Inkling: no mark, the chip)
+                                        {"src": "web/logo-mistral.svg", "mono": False},
+                                        {"src": "web/logo-gemma.svg", "mono": False}, None])
+        for n in ("mistral", "gemma"):                                    # (each one there to be served)
+            self.assertTrue((Path(__file__).parent / "web" / f"logo-{n}.svg").is_file())
 
     def test_inkling_its_five_efforts(self):
         # Inkling 2 ("inkling-2"): Off and the efforts low / medium / high / xhigh, High its default; the fastest Turbo
@@ -1058,17 +1222,17 @@ console.log(JSON.stringify({
         import subprocess
         web = ROOT / "serve" / "web"
         md = (web / "md.js").read_text(encoding="utf-8")
-        self.assertIn('import {markdownHtml, setCodeBlock} from "./text.js";', md)
+        self.assertIn('import {hydrateCards, markdownHtml, setCodeBlock} from "./text.js";', md)
         built = (web / "text.js").read_text(encoding="utf-8")
         self.assertTrue(built.startswith("// Mantissa's text renderer"))
-        for name in ("markdownHtml", "setCodeBlock", "renderMath"):
+        for name in ("markdownHtml", "setCodeBlock", "renderMath", "hydrateCards"):
             self.assertRegex(built, rf"export \{{[^}}]*\b{name}\b")
         page = (web / "index.html").read_text(encoding="utf-8")
         sheets = re.findall(r'<link rel="stylesheet" href="web/([^"]+)">', page)
-        self.assertEqual(sheets[-2:], ["text.css", "mantissa.css"])
+        self.assertEqual(sheets[-3:], ["cards.css", "text.css", "mantissa.css"])   # (Lumo's cards, built with text.js)
+        self.assertTrue((web / "cards.css").read_text(encoding="utf-8").startswith("/* serve/web/cards.css"))
         self.assertTrue((web / "fonts" / "latinmodern-math.woff2").is_file())
         self.assertTrue((web / "fonts" / "GUST-FONT-LICENSE-latinmodern.txt").is_file())
-        self.assertTrue((ROOT / "serve" / "text" / "lumo" / "LICENSE").is_file())
         tests = sorted(str(p) for p in (ROOT / "serve" / "text" / "test").glob("*.test.mjs"))
         self.assertEqual(len(tests), 2)
         r = subprocess.run(["node", "--test", *tests], capture_output=True, encoding="utf-8", timeout=120)
