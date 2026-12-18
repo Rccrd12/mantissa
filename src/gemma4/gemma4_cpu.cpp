@@ -140,6 +140,50 @@ void quantize_blocks(const float* x, int b0, int b1, Q8& o) {
         o.sum[b] = s;
     }
 }
+void quantize_prepare(int n, Q8& o) {
+    const int nb = n / 32, nk = n / 256;
+    o.n = n;
+    o.q.resize((size_t) n);
+    o.d.resize(nb);
+    o.sum.resize(nb);
+    o.qsum.resize(nb);
+    o.qk.resize(nk ? (size_t) n : 0);
+    o.dk.resize(nk);
+    o.bsum.resize((size_t) nk * 8);
+#if defined(G4_HAVE_ROW4)
+    o.q8k.resize((size_t) nk * row4::kQ8K);
+#endif
+}
+void quantize_range(const float* x, int k0, int k1, Q8& o) {
+    o.x = x;
+    quantize_blocks(x, k0 * 8, k1 * 8, o);
+    for (int b = k0; b < k1; ++b) {
+        const float* v = x + b * 256;
+        float amax = 0.0f;
+        for (int i = 0; i < 256; ++i) amax = std::max(amax, std::fabs(v[i]));
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            int sj = 0;
+            for (int i = 0; i < 32; ++i) {
+                const int q = (int) std::lrintf(v[j * 32 + i] * id);
+                o.qk[(size_t) b * 256 + j * 32 + i] = (int8_t) q;
+                sj += q;
+            }
+            o.bsum[(size_t) b * 8 + j] = sj;
+        }
+        o.dk[b] = d;
+#if defined(G4_HAVE_ROW4)
+        uint8_t* blk = o.q8k.data() + (size_t) b * row4::kQ8K;
+        std::memcpy(blk, &o.dk[b], 4);
+        std::memcpy(blk + 4, o.qk.data() + (size_t) b * 256, 256);
+        for (int j = 0; j < 16; ++j) {
+            int16_t s16 = 0;
+            for (int i = 0; i < 16; ++i) s16 = (int16_t) (s16 + o.qk[(size_t) b * 256 + j * 16 + i]);
+            std::memcpy(blk + 260 + 2 * j, &s16, 2);
+        }
+#endif
+    }
+}
 void quantize(const float* x, int n, Q8& o) {
     const int nb = n / 32;
     o.n = n;
@@ -237,7 +281,7 @@ bool fast(int type) {
 #endif
 #if defined(__AVX2__)
     if (type == 2 || type == 3 || type == 6 || type == 7 || type == 8 || type == 12 || type == 13 || type == 14 ||
-        type == 20 || type == 23)
+        type == 20 || type == 23 || type == 39)
         return true;
 #if defined(G4_HAVE_ROW4)
     return row4_kernel(type) != nullptr;
@@ -251,6 +295,16 @@ bool fast(int type) {
 }
 
 // ---- the dequantizer path (any type strata can dequantize), and the scalar reference
+// MXFP4 (ggml's block_mxfp4, type 39): its E2M1 values doubled, as ggml's kvalues_mxfp4, and its E8M0 scale halved
+// to match (ggml_e8m0_to_fp32_half)
+static const int8_t kvalues_mxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+static inline float mxfp4_half_scale(uint8_t e) {
+    const uint32_t bits = e < 2 ? 0x00200000u << e : (uint32_t) (e - 1) << 23;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
 static int block_of(int type, int& bytes) {
     int e = 0;
     switch (type) {
@@ -267,6 +321,7 @@ static int block_of(int type, int& bytes) {
     case 13: e = 256; bytes = 176; break;
     case 14: e = 256; bytes = 210; break;
     case 23: e = 256; bytes = 136; break;
+    case 39: e = 32; bytes = 17; break;
     default: return 0;
     }
     return e;
@@ -296,6 +351,14 @@ static bool dequant_block(int type, const uint8_t* p, float* out, int e) {
     case 13: dequantize_q5_K(p, out); return true;
     case 14: dequantize_q6_K(p, out); return true;
     case 23: dequantize_iq4_xs(p, out); return true;
+    case 39: {   // MXFP4: an E8M0 scale, then 32 E2M1 codes (ggml's block_mxfp4: the low nibbles first)
+        const float d = mxfp4_half_scale(p[0]);
+        for (int j = 0; j < 16; ++j) {
+            out[j] = d * (float) kvalues_mxfp4[p[1 + j] & 0x0F];
+            out[j + 16] = d * (float) kvalues_mxfp4[p[1 + j] >> 4];
+        }
+        return true;
+    }
     case 3:
     case 7: {
         const float d = fp16_to_fp32(read_u16(p)), m = fp16_to_fp32(read_u16(p + 2));
@@ -513,6 +576,107 @@ static float row_iq4nl(const uint8_t* row, const Q8& x) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(h2f(p) * x.d[b]), _mm256_cvtepi32_ps(dot), acc);
     }
     return hsum(acc);
+}
+static float row_mxfp4(const uint8_t* row, const Q8& x) {
+    const int nb = x.n / 32;
+    const __m256i tab = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = row + (size_t) b * 17;
+        const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));
+        const __m256i dot = dot_s8s8(_mm256_shuffle_epi8(tab, nibbles32(p + 1)), q8);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(mxfp4_half_scale(p[0]) * x.d[b]), _mm256_cvtepi32_ps(dot), acc);
+    }
+    return hsum(acc);
+}
+// MXFP4 four rows at a time, the activation's block loaded once for them: the codes offset by +12 to be unsigned
+// (0 .. 24), their dot an unsigned-by-signed one (AVX-VNNI's dpbusd where the CPU has it, else maddubs + madd), and
+// 12 x the block's sum of q taken off once a row
+static float g_e8m0_half[256];
+static const bool g_e8m0_init = [] {
+    for (int e = 0; e < 256; ++e) g_e8m0_half[e] = mxfp4_half_scale((uint8_t) e);
+    return true;
+}();
+static const int8_t kvalues_mxfp4_u[16] = {12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0};
+#if defined(_MSC_VER) || (defined(__clang__) && __clang_major__ >= 12) || \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
+#define G4_MXFP4_VNNI 1
+#if defined(__GNUC__) || defined(__clang__)
+#define G4_VNNI_ATTR __attribute__((target("avx2,fma,f16c,avxvnni")))
+#else
+#define G4_VNNI_ATTR
+#endif
+#endif
+// (written out twice by the macro: once plain AVX2, once in a function of AVX-VNNI's instruction set - GCC / Clang: a
+// target attribute; MSVC: /arch:AVX2 compiles the intrinsic - run only where the CPU has it)
+#define G4_MXFP4_ROWS(NAME, ATTR, DOT)                                                                                  \
+    template <int NR>                                                                                                  \
+    ATTR static void NAME##_n(const uint8_t* const* w, const Q8& x, float* out) {                                      \
+        const int nb = x.n / 32;                                                                                       \
+        const __m256i tab = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_mxfp4_u));            \
+        const __m256i ones = _mm256_set1_epi16(1);                                                                     \
+        (void) ones;                                                                                                   \
+        __m256 acc[NR];                                                                                                \
+        float off[NR];                                                                                                 \
+        for (int j = 0; j < NR; ++j) { acc[j] = _mm256_setzero_ps(); off[j] = 0.0f; }                                  \
+        for (int b = 0; b < nb; ++b) {                                                                                 \
+            const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));                    \
+            const float dx = x.d[b], o12 = 12.0f * (float) x.qsum[b];                                                  \
+            for (int j = 0; j < NR; ++j) {                                                                             \
+                const uint8_t* p = w[j] + (size_t) b * 17;                                                             \
+                const __m128i t = _mm_loadu_si128((const __m128i*) (p + 1));                                           \
+                const __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(t, 4), t), _mm256_set1_epi8(0x0F)); \
+                const __m256i u = _mm256_shuffle_epi8(tab, nib);                                                       \
+                const __m256i dot = DOT;                                                                               \
+                const float d = g_e8m0_half[p[0]] * dx;                                                                \
+                acc[j] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dot), acc[j]);                          \
+                off[j] += d * o12;                                                                                     \
+            }                                                                                                          \
+        }                                                                                                              \
+        for (int j = 0; j < NR; ++j) {                                                                                 \
+            const __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc[j]), _mm256_extractf128_ps(acc[j], 1));             \
+            const __m128 h2 = _mm_add_ps(h, _mm_movehl_ps(h, h));                                                      \
+            out[j] = _mm_cvtss_f32(_mm_add_ss(h2, _mm_shuffle_ps(h2, h2, 1))) - off[j];                                \
+        }                                                                                                              \
+    }                                                                                                                  \
+    ATTR static void NAME(const uint8_t* W, size_t rb, int r0, int r1, const Q8& x, float* out) {                      \
+        int r = r0;                                                                                                    \
+        for (; r + 4 <= r1; r += 4) {                                                                                  \
+            const uint8_t* w[4] = {W + (size_t) r * rb, W + (size_t) (r + 1) * rb, W + (size_t) (r + 2) * rb,          \
+                                   W + (size_t) (r + 3) * rb};                                                         \
+            NAME##_n<4>(w, x, out + (r - r0));                                                                         \
+        }                                                                                                              \
+        for (; r < r1; ++r) {                                                                                          \
+            const uint8_t* w[1] = {W + (size_t) r * rb};                                                               \
+            NAME##_n<1>(w, x, out + (r - r0));                                                                         \
+        }                                                                                                              \
+    }
+G4_MXFP4_ROWS(mxfp4_rows_avx2, , _mm256_madd_epi16(_mm256_maddubs_epi16(u, q8), ones))
+#if defined(G4_MXFP4_VNNI)
+G4_MXFP4_ROWS(mxfp4_rows_vnni, G4_VNNI_ATTR, _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, q8))
+#endif
+static bool avxvnni_cpu() {
+#if defined(G4_MXFP4_VNNI)
+    if (const char* v = std::getenv("MANTISSA_NO_AVXVNNI_MXFP4"); v && std::atoi(v) != 0) return false;
+#ifdef _MSC_VER
+    int r[4];
+    __cpuidex(r, 7, 1);
+    return (r[0] >> 4) & 1;
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid_count(7, 1, &a, &b, &c, &d)) return false;
+    return (a >> 4) & 1;
+#endif
+#else
+    return false;
+#endif
+}
+static void mxfp4_rows(const uint8_t* W, size_t rb, int r0, int r1, const Q8& x, float* out) {
+#if defined(G4_MXFP4_VNNI)
+    static const bool vnni = avxvnni_cpu();
+    if (vnni) { mxfp4_rows_vnni(W, rb, r0, r1, x, out); return; }
+#endif
+    mxfp4_rows_avx2(W, rb, r0, r1, x, out);
 }
 static float row_iq4xs(const uint8_t* row, const Q8& x) {
     const int nsb = x.n / 256;
@@ -748,6 +912,7 @@ bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8
     case 14: f = row_q6k; break;
     case 20: f = row_iq4nl; break;
     case 23: f = row_iq4xs; break;
+    case 39: mxfp4_rows(W, row_bytes, r0, r1, x, out); return true;
     default: break;
     }
     if (f) {
@@ -839,6 +1004,30 @@ static std::vector<int> fast_cores() {
 #endif
     return out;
 }
+int perf_cores() {
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) return 0;
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
+        return 0;
+    int top = -1, n = 0, all = 0;
+    for (const char* p = buf.data(); p < buf.data() + len;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+        if (e->Relationship == RelationProcessorCore) {
+            const int eff = (int) e->Processor.EfficiencyClass;
+            ++all;
+            if (eff > top) { top = eff; n = 1; }
+            else if (eff == top) ++n;
+        }
+        p += e->Size;
+    }
+    return n < all ? n : 0;   // (one class of cores: not a hybrid CPU)
+#else
+    return 0;
+#endif
+}
 void Pool::pin_to(int k) {
 #if defined(_WIN32)
     if (k < (int) cores_.size()) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cores_[k]);
@@ -851,13 +1040,10 @@ Pool::Pool(int threads, bool pin) {
     for (int i = 1; i < threads; ++i) th_.emplace_back([this, i] { pin_to(i); work(); });
 }
 Pool::~Pool() {
-    {
-        std::lock_guard<std::mutex> l(m_);
-        stop_ = true;
-        gen_.fetch_add(1);
-        next_.store(batch_word(gen_.load(), 0));
-    }
-    cv_.notify_all();
+    stop_.store(true);
+    next_.store(batch_word(gen_.load() + 1, 0));
+    gen_.fetch_add(1, std::memory_order_release);
+    gen_.notify_all();
     for (auto& t : th_) t.join();
 }
 void Pool::work() {
@@ -878,16 +1064,17 @@ void Pool::work() {
                 if ((++spins & 255u) == 0 && std::chrono::steady_clock::now() - t0 >= lim) break;
             }
         }
+        // (asleep on the counter itself - WaitOnAddress / futex - not on a mutex and a condition: woken workers left
+        // the condition one at a time through the mutex, and the caller's wake took 40% of its time on the laptop)
         if (gen_.load(std::memory_order_acquire) == seen) {
-            std::unique_lock<std::mutex> l(m_);
             sleeping_.fetch_add(1);
-            cv_.wait(l, [&] { return gen_.load() != seen; });
+            gen_.wait(seen, std::memory_order_seq_cst);
             sleeping_.fetch_sub(1);
         }
         seen = gen_.load(std::memory_order_acquire);
-        if (stop_) return;
-        const std::function<void(int)>* f = f_;
-        const int n = n_;
+        if (stop_.load()) return;
+        const std::function<void(int)>* f = f_.load(std::memory_order_relaxed);
+        const int n = n_.load(std::memory_order_relaxed);
         // items carry the batch's number: a worker late from the last batch takes nothing from this one
         for (int i; (i = take(seen, n)) >= 0;) {
             (*f)(i);
@@ -904,17 +1091,15 @@ void Pool::run(int n, const std::function<void(int)>& f) {
         }
         return;
     }
-    unsigned g;
-    {
-        std::lock_guard<std::mutex> l(m_);
-        f_ = &f;
-        n_ = n;
-        done_.store(0);
-        g = gen_.load() + 1;
-        next_.store(batch_word(g, n));
-        gen_.store(g, std::memory_order_release);
-    }
-    if (sleeping_.load()) cv_.notify_all();
+    // (no lock: the batch is published by gen_'s release; a worker that goes to sleep after the load of sleeping_
+    // below finds gen_ already changed and doesn't wait)
+    f_.store(&f, std::memory_order_relaxed);
+    n_.store(n, std::memory_order_relaxed);
+    done_.store(0);
+    const unsigned g = gen_.load() + 1;
+    next_.store(batch_word(g, n));
+    gen_.store(g, std::memory_order_seq_cst);
+    if (sleeping_.load(std::memory_order_seq_cst)) gen_.notify_all();
     for (int i; (i = take(g, n)) >= 0;) {
         f(i);
         done_.fetch_add(1, std::memory_order_release);

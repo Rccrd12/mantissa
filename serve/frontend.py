@@ -89,6 +89,10 @@ class ChatTemplate:
         # and the result goes in its own turn.  No levels: on or off.  Gemma4Rewriter turns the output into what
         # OutputParser reads.
         self.gemma4 = "<|tool_call>call:" in self.source and "<|channel>thought" in self.source
+        # Mistral 5 Nano (the GGUF's template): [MODEL_SETTINGS]{"reasoning_effort": low | high | max}[/MODEL_SETTINGS]
+        # before the turns, low when told nothing; its thinking [THINK]...[/THINK] and its calls
+        # [TOOL_CALLS]NAME[ARGS]{...} are read by MistralRewriter.  No level turns thinking off
+        self.mistral = "[MODEL_SETTINGS]" in self.source and "[INST]" in self.source
         # the text that ends a tool call in this template's own form (the loop guard's block, _block_suffixes)
         self.call_end = G4_CALL_END if self.gemma4 else CALL_END
 
@@ -127,6 +131,15 @@ class ChatTemplate:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
             return self.template.render(messages=gemma4_messages(messages), tools=tools,
                                         add_generation_prompt=add_generation_prompt, enable_thinking=not off, **kwargs)
+        if self.mistral:
+            # the server's levels in its words: low, high, max; off and auto are its default, low
+            kwargs.pop("enable_thinking", None)
+            kwargs.pop("thinking_mode", None)
+            level = kwargs.pop("reasoning_effort", None)
+            if level in ("low", "high", "max"):
+                kwargs["reasoning_effort"] = level
+            # (rendered here, not by the GGUF's template: it drops the tools, so the model never saw them)
+            return mistral_render(messages, tools, kwargs.get("reasoning_effort") or "low")
         if self.qwen4_effort:
             # the server's levels in Qwen4's words (low / high / max -> low / high / xhigh; auto or none named: its
             # default, high); thinking off as enable_thinking=false alone, which its template writes as off
@@ -1154,6 +1167,100 @@ class InklingRewriter:
                 "".join(ARG_KEY + k + ARG_KEY_END + ARG_VAL + val(v) + ARG_VAL_END for k, v in args.items()) + CALL_END)
 
 
+# ------------------------------------------------------------------------------------------------ Mistral 5 Nano
+MS_THINK, MS_THINK_END = "[THINK]", "[/THINK]"               # the thinking: [THINK]...[/THINK]
+MS_CALLS, MS_ARGS = "[TOOL_CALLS]", "[ARGS]"                 # a call: [TOOL_CALLS]NAME[ARGS]{...}
+MS_BOS, MS_EOS = "<s>", "</s>"                               # its text's start, and where its turn ends
+
+
+class MistralRewriter(InklingRewriter):
+    """Mistral 5 Nano's output rewritten, as it streams, into what OutputParser reads - InklingRewriter's work with
+    Mistral's marks.  [THINK] opens the reasoning and [/THINK] closes it; a call is [TOOL_CALLS]NAME[ARGS]{JSON
+    arguments}, several calls one after the other, each read as InklingRewriter reads {"name": NAME, "args": {...}}
+    (whole at its end, or piece by piece once it is long).  The answer's end, </s>, ends a call still open."""
+
+    MARKS = (MS_THINK, MS_THINK_END, MS_CALLS, MS_ARGS, MS_EOS)
+
+    def _mark(self, m: str) -> str:
+        out = self._end_call() if self.mode == "call" else ""
+        if m == MS_THINK:
+            self.mode = "think"
+            if self.open:
+                return out
+            self.open = True
+            return out + THINK_AGAIN
+        if m == MS_THINK_END:
+            self.mode = "text"
+            return out + self._close()
+        if m == MS_CALLS:
+            self.mode, self.name = "name", ""
+            return out
+        if m == MS_ARGS:
+            name = self.name.strip()
+            self.mode, self.body = "call", ""
+            self._stream_reset()
+            return out + self._text('{"name": %s, "args": ' % json.dumps(name))
+        self.mode = "between"           # </s>
+        return out
+
+    def _end_call(self) -> str:
+        """The call's end: its arguments' object closed in the {"name", "args"} body InklingRewriter reads."""
+        out = self._text("}")
+        return out + super()._end_call()
+
+    def _text(self, s: str) -> str:
+        if self.mode == "between" and s.strip():      # (text after a call, with no mark: the answer's)
+            self.mode = "text"
+            return self._close() + s
+        return super()._text(s)
+
+
+def mistral_render(messages: list[dict], tools: list[dict] | None, effort: str = "low") -> str:
+    """Mistral 5 Nano's prompt as Mistral's own tokenizer (mistral-common) writes it.  The GGUF's template has no
+    tools and no tool turns, so it is not used: the tools go as [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS] just before
+    the last user message, a past call as the model writes it ([TOOL_CALLS]NAME[ARGS]{...}</s>) and a tool's result
+    as [TOOL_RESULTS]...[/TOOL_RESULTS] on its own, no [INST].  One system message at the start (the others joined to
+    it), a past answer without its thinking, text only."""
+    system, turns = [], []
+    for m in messages:
+        role, text = m.get("role"), m.get("content")
+        if not isinstance(text, str):
+            text = "".join(p.get("text", "") for p in text or [] if isinstance(p, dict))
+        if role in ("system", "developer"):
+            system.append(text)
+            continue
+        if role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                args = fn.get("arguments")
+                args = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
+                text += MS_CALLS + str(fn.get("name") or "") + MS_ARGS + args
+        elif role != "tool":
+            role = "user"
+        if turns and turns[-1]["role"] == role and role != "tool":   # (two turns of one side in a row: one turn)
+            turns[-1]["content"] += ("" if role == "assistant" else "\n\n") + text
+        else:
+            turns.append({"role": role, "content": text})
+    if effort not in ("low", "high", "max"):
+        effort = "low"
+    out = [MS_BOS]
+    if system:
+        out.append("[SYSTEM_PROMPT]" + "\n\n".join(system) + "[/SYSTEM_PROMPT]")
+    out.append('[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]')
+    specs = [t if "function" in t else {"type": "function", "function": t} for t in tools or []]
+    last_user = max((i for i, t in enumerate(turns) if t["role"] == "user"), default=-1)
+    for i, t in enumerate(turns):
+        if t["role"] == "user":
+            if i == last_user and specs:
+                out.append("[AVAILABLE_TOOLS]" + json.dumps(specs, ensure_ascii=False) + "[/AVAILABLE_TOOLS]")
+            out.append("[INST]" + t["content"] + "[/INST]")
+        elif t["role"] == "tool":
+            out.append("[TOOL_RESULTS]" + t["content"] + "[/TOOL_RESULTS]")
+        else:
+            out.append(t["content"] + MS_EOS)
+    return "".join(out)
+
+
 # ------------------------------------------------------------------------------------------------ Gemma 4
 G4_BOS = "<bos>"
 G4_CHANNEL, G4_CHANNEL_END = "<|channel>", "<channel|>"      # the thinking: <|channel>thought\n...<channel|>
@@ -1401,7 +1508,7 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  strict_tools: bool = False, single_tool: bool = False, token_only_end: bool = False,
-                 inkling: bool = False, gemma4: bool = False):
+                 inkling: bool = False, gemma4: bool = False, mistral: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token, so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1412,11 +1519,12 @@ class OutputParser:
         # Inkling 2's typed segments, rewritten into the keyed call form (InklingRewriter): it sends JSON values, so
         # the parser takes them without the tools' schemas
         # (Gemma 4's thinking channel and its own call notation the same way: Gemma4Rewriter)
-        self.rewriter = Gemma4Rewriter(thinking) if gemma4 else InklingRewriter(thinking) if inkling else None
+        self.rewriter = Gemma4Rewriter(thinking) if gemma4 else InklingRewriter(thinking) if inkling else \
+            MistralRewriter(thinking) if mistral else None
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
-        self.schemas = {} if inkling or gemma4 else {t.get("name"): t for t in tools or []}
+        self.schemas = {} if inkling or gemma4 or mistral else {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees

@@ -21,6 +21,10 @@ namespace g4cpu {
 /// Whether this CPU runs the AVX2 kernels (AVX2, FMA, F16C); without them the lane is off.
 bool available();
 
+/// A hybrid CPU's fastest cores (Windows: those of the highest EfficiencyClass, a Core Ultra's P-cores); 0 where all
+/// cores are alike or it can't be told.
+int perf_cores();
+
 /// The PC's RAM in bytes, 0 when it can't be read.
 uint64_t ram_bytes();
 
@@ -37,6 +41,10 @@ struct Q8 {
     int n = 0;
 };
 void quantize(const float* x, int n, Q8& out);
+/// quantize() in parts, n a multiple of 256: quantize_prepare(n) sizes out once, then quantize_range(x, k0, k1) fills
+/// the 256-blocks k0 .. k1 - 1 (all of them, from any threads, give quantize()'s bits)
+void quantize_prepare(int n, Q8& out);
+void quantize_range(const float* x, int k0, int k1, Q8& out);
 /// quantize()'s 32-blocks b0 .. b1 - 1 of x into out, sized by the caller (its q, d and sum): the same bits
 void quantize_blocks(const float* x, int b0, int b1, Q8& out);
 
@@ -93,17 +101,16 @@ private:
     std::vector<int> cores_;
     int take(unsigned g, int n);
     std::vector<std::thread> th_;
-    std::mutex m_;
-    std::condition_variable cv_;
-    const std::function<void(int)>* f_ = nullptr;
-    int n_ = 0;
+    // (atomic: a worker late from the last batch may read them as the next is set; take() then gives it nothing)
+    std::atomic<const std::function<void(int)>*> f_{nullptr};
+    std::atomic<int> n_{0};
     std::atomic<uint64_t> next_{0};   // the batch (24 bits) | its item count (20) | the next item (20)
     std::atomic<int> done_{0};
     std::atomic<unsigned> gen_{0};
     std::atomic<int> sleeping_{0};
     std::atomic<int> spin_us_{50};
     std::atomic<int> wait_us_{0};
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
 };
 
 }  // namespace g4cpu

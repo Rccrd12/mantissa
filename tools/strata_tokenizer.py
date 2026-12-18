@@ -143,6 +143,21 @@ FLINT_PATTERNS = (
     r"|\s+(?!\S)"
     r"|\s+",
 )
+# tekken-num3 (Mistral 5 Nano, NemoChonk) - LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 with ignore_merges: words split at case
+#   changes, numbers in right-aligned groups of 3, punctuation runs taking a trailing "/" or newlines.  This is the
+#   regex llama.cpp's comment quotes from the model's tokenizer.json; llama.cpp itself runs an adaptation of it
+#   (\p{Lu}... written as lookaheads) for its own regex engine
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+TEKKEN = ("tekken-num3",)
 QWEN2 = ("qwen2", "deepseek-r1-qwen")
 GLM4 = ("glm4", "glm5")
 DEEPSEEK3 = ("deepseek-v3",)
@@ -163,7 +178,7 @@ SPACE = "\u2581"
 SPM = ("gemma4",)
 
 
-KNOWN_PRE = ("qwen35", "qwen4") + O200K + SPM + QWEN2 + GLM4 + DEEPSEEK3 + FLINT
+KNOWN_PRE = ("qwen35", "qwen4") + O200K + SPM + QWEN2 + GLM4 + DEEPSEEK3 + FLINT + TEKKEN
 
 
 def pre_patterns(pre: str) -> tuple:
@@ -180,6 +195,8 @@ def pre_patterns(pre: str) -> tuple:
         return DEEPSEEK3_PATTERNS
     if pre in FLINT:
         return FLINT_PATTERNS
+    if pre in TEKKEN:
+        return (TEKKEN_NUM3_PATTERN,)
     return (QWEN35_PATTERN,)
 
 
@@ -198,7 +215,7 @@ class Tokenizer:
         # (src/llama-vocab.cpp, tokenizer_pre == "qwen4").  `gpt-4o` (Inkling 2's: its tokenizer.json's one Split with
         # GPT-4o's o200k regex - O200K_PATTERN - and no normalizer, its BPE with ignore_merges; also named "inkling":
         # O200K) the same
-        self.ignore_merges = pre in ("qwen4",) + O200K + GLM4
+        self.ignore_merges = pre in ("qwen4",) + O200K + GLM4 + TEKKEN
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -586,6 +603,8 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
                                "turn)" if tk.pre in DEEPSEEK3 else
                                ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_FLINT, its regexes in turn)"
                                if tk.pre in FLINT else
+                               ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3, the tokenizer.json "
+                               "regex its comment quotes)" if tk.pre in TEKKEN else
                                ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)" if tk.spm else
                                ".ref/llama.cpp src/llama-vocab.cpp (qwen4: LLAMA_VOCAB_PRE_TYPE_QWEN35 with "
                                "ignore_merges)" if tk.pre == "qwen4" else
