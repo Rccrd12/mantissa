@@ -105,10 +105,31 @@ class MistralTemplate(unittest.TestCase):
                 {"role": "assistant", "content": None,
                  "tool_calls": [{"function": {"name": "w", "arguments": {"c": 1}}}]},
                 {"role": "tool", "content": "sunny"}, {"role": "user", "content": "And so?"}]
-        self.assertEqual(self.t.render(msgs),
+        tools = [{"type": "function", "function": {"name": "w", "description": "Weather.", "parameters": {}}}]
+        self.assertEqual(self.t.render(msgs, tools=tools),
                          '<s>[SYSTEM_PROMPT]Late note.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "low"}'
                          '[/MODEL_SETTINGS][INST]Weather?[/INST][TOOL_CALLS]w[ARGS]{"c": 1}</s>'
-                         '[INST][TOOL_RESULTS]sunny[/TOOL_RESULTS]\n\nAnd so?[/INST]')
+                         '[TOOL_RESULTS]sunny[/TOOL_RESULTS]'
+                         '[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "w", "description": "Weather.", '
+                         '"parameters": {}}}][/AVAILABLE_TOOLS][INST]And so?[/INST]')
+
+    def test_tools_reach_the_prompt(self):
+        # (the GGUF's own template drops them: the model in the app saw none and only described what it would do)
+        msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "Do it"}]
+        bare = {"name": "workspace_copy", "description": "Copy a file.", "parameters": {"type": "object"}}
+        out = self.t.render(msgs, tools=[bare])
+        self.assertIn('[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "workspace_copy"', out)
+        self.assertTrue(out.endswith("[/AVAILABLE_TOOLS][INST]Do it[/INST]"))
+
+    def test_agent_loop_keeps_its_prefix(self):
+        # (a tool's result is not a user turn: the tools stay where they were, the engine goes on from its prompt)
+        tools = [{"name": "f", "parameters": {}}]
+        a = [{"role": "user", "content": "Go"}]
+        b = a + [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]},
+                 {"role": "tool", "content": "done"}]
+        ra, rb = self.t.render(a, tools=tools), self.t.render(b, tools=tools)
+        self.assertTrue(rb.startswith(ra))
+        self.assertTrue(rb.endswith('[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]done[/TOOL_RESULTS]'))
 
 
 if __name__ == "__main__":

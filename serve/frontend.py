@@ -137,10 +137,8 @@ class ChatTemplate:
             level = kwargs.pop("reasoning_effort", None)
             if level in ("low", "high", "max"):
                 kwargs["reasoning_effort"] = level
-            kwargs.setdefault("bos_token", MS_BOS)
-            kwargs.setdefault("eos_token", MS_EOS)
-            return self.template.render(messages=mistral_messages(messages), tools=tools,
-                                        add_generation_prompt=add_generation_prompt, **kwargs)
+            # (rendered here, not by the GGUF's template: it drops the tools, so the model never saw them)
+            return mistral_render(messages, tools, kwargs.get("reasoning_effort") or "low")
         if self.qwen4_effort:
             # the server's levels in Qwen4's words (low / high / max -> low / high / xhigh; auto or none named: its
             # default, high); thinking off as enable_thinking=false alone, which its template writes as off
@@ -1161,11 +1159,12 @@ class MistralRewriter(InklingRewriter):
         return super()._text(s)
 
 
-def mistral_messages(messages: list[dict]) -> list[dict]:
-    """The messages as Mistral 5 Nano's template takes them: text only, one system message at the start (the others
-    joined to it), a past answer without its thinking.  Its template has no tool turns: a tool call is written as the
-    model writes it ([TOOL_CALLS]NAME[ARGS]{...}) and a tool's result as the next user turn, so a conversation with
-    tools still renders."""
+def mistral_render(messages: list[dict], tools: list[dict] | None, effort: str = "low") -> str:
+    """Mistral 5 Nano's prompt as Mistral's own tokenizer (mistral-common) writes it.  The GGUF's template has no
+    tools and no tool turns, so it is not used: the tools go as [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS] just before
+    the last user message, a past call as the model writes it ([TOOL_CALLS]NAME[ARGS]{...}</s>) and a tool's result
+    as [TOOL_RESULTS]...[/TOOL_RESULTS] on its own, no [INST].  One system message at the start (the others joined to
+    it), a past answer without its thinking, text only."""
     system, turns = [], []
     for m in messages:
         role, text = m.get("role"), m.get("content")
@@ -1180,16 +1179,30 @@ def mistral_messages(messages: list[dict]) -> list[dict]:
                 args = fn.get("arguments")
                 args = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
                 text += MS_CALLS + str(fn.get("name") or "") + MS_ARGS + args
-            role = "assistant"
-        elif role == "tool":
-            text, role = "[TOOL_RESULTS]" + text + "[/TOOL_RESULTS]", "user"
-        else:
+        elif role != "tool":
             role = "user"
-        if turns and turns[-1]["role"] == role:        # (two turns of one side in a row: one turn)
+        if turns and turns[-1]["role"] == role and role != "tool":   # (two turns of one side in a row: one turn)
             turns[-1]["content"] += ("" if role == "assistant" else "\n\n") + text
         else:
             turns.append({"role": role, "content": text})
-    return ([{"role": "system", "content": "\n\n".join(system)}] if system else []) + turns
+    if effort not in ("low", "high", "max"):
+        effort = "low"
+    out = [MS_BOS]
+    if system:
+        out.append("[SYSTEM_PROMPT]" + "\n\n".join(system) + "[/SYSTEM_PROMPT]")
+    out.append('[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]')
+    specs = [t if "function" in t else {"type": "function", "function": t} for t in tools or []]
+    last_user = max((i for i, t in enumerate(turns) if t["role"] == "user"), default=-1)
+    for i, t in enumerate(turns):
+        if t["role"] == "user":
+            if i == last_user and specs:
+                out.append("[AVAILABLE_TOOLS]" + json.dumps(specs, ensure_ascii=False) + "[/AVAILABLE_TOOLS]")
+            out.append("[INST]" + t["content"] + "[/INST]")
+        elif t["role"] == "tool":
+            out.append("[TOOL_RESULTS]" + t["content"] + "[/TOOL_RESULTS]")
+        else:
+            out.append(t["content"] + MS_EOS)
+    return "".join(out)
 
 
 # ------------------------------------------------------------------------------------------------ Gemma 4

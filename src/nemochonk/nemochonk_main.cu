@@ -3553,8 +3553,16 @@ struct Engine {
     // edited last message) starts from the nearest one at or before where they part instead of position 0.  The KV
     // caches need nothing: they are written over from there.  NEMO_CKPT=0 turns them off, NEMO_CKPT_EVERY the gap in
     // generated tokens (default 128).
-    struct Ckpt { int pos = -1; float* buf = nullptr; };
+    // Beside them, prefix checkpoints: the state where a request parted from the one before it after a long shared
+    // start (a new chat after another: the same system prompt and tools, then another question), or where its last
+    // user message starts.  They outlive reset() and keep their tokens: good for a request that starts with them
+    // while the conversation the caches hold has them too.  Also where the tools start: Mistral's prompt has them just
+    // before the last user message, so the next turn parts there.  NEMO_CKPT_PREFIX: how many (default 4, 0 off).
+    struct Ckpt { int pos = -1; float* buf = nullptr; bool prefix = false; std::vector<int> toks; };
     std::vector<Ckpt> ckpts;
+    static constexpr int kPrefixLeast = 512;   // (a shared start this much past where the request starts: worth one)
+    int user_token = -1;                       // (the role token of a user message: Mistral's [INST])
+    int tools_token = -1;                      // ([AVAILABLE_TOOLS]: the tools go before the last user message)
     size_t ckpt_floats = 0;
     int ckpt_every = 128;
     void ckpt_init() {
@@ -3563,18 +3571,14 @@ struct Engine {
         if (const char* g = std::getenv("NEMO_CKPT_EVERY")) ckpt_every = std::max(16, std::atoi(g));
         for (int i = 0; i < n_layer; ++i)
             if (L[i].mixer == Mixer::Gdp) ckpt_floats += (size_t) H * DK * DV + (size_t) 3 * C;
-        if (n == 0 || ckpt_floats == 0) return;
-        ckpts.resize(n);
+        const char* pv = std::getenv("NEMO_CKPT_PREFIX");
+        const int np = pv != nullptr ? std::max(0, std::atoi(pv)) : 4;
+        if (n + np == 0 || ckpt_floats == 0) return;
+        ckpts.resize(n + np);
+        for (int i = n; i < n + np; ++i) ckpts[i].prefix = true;
         for (Ckpt& c : ckpts) CK(cudaMallocHost(&c.buf, ckpt_floats * 4));
     }
-    // the recurrence as it is now, after pos tokens (replacing the oldest checkpoint)
-    void ckpt_save(int p) {
-        if (ckpts.empty() || p <= 0) return;
-        Ckpt* c = &ckpts[0];
-        for (Ckpt& k : ckpts) {
-            if (k.pos == p) return;
-            if (k.pos < c->pos) c = &k;
-        }
+    void ckpt_write(Ckpt* c) {
         float* o = c->buf;
         for (int i = 0; i < n_layer; ++i) {
             Layer& l = L[i];
@@ -3585,13 +3589,45 @@ struct Engine {
             o += (size_t) 3 * C;
         }
         CK(cudaStreamSynchronize(s));
+    }
+    // the recurrence as it is now, after the p tokens toks[0 .. p), as a prefix checkpoint (replacing the oldest one)
+    void ckpt_save_prefix(const int* toks, int p) {
+        if (p <= 0) return;
+        Ckpt* c = nullptr;
+        for (Ckpt& k : ckpts) {
+            if (!k.prefix) continue;
+            if (k.pos == p && std::equal(k.toks.begin(), k.toks.end(), toks)) return;
+            if (c == nullptr || k.pos < c->pos) c = &k;
+        }
+        if (c == nullptr) return;
+        ckpt_write(c);
+        c->pos = p;
+        c->toks.assign(toks, toks + p);
+    }
+    // the recurrence as it is now, after pos tokens (replacing the oldest checkpoint)
+    void ckpt_save(int p) {
+        if (p <= 0) return;
+        Ckpt* c = nullptr;
+        for (Ckpt& k : ckpts) {
+            if (k.prefix) continue;
+            if (k.pos == p) return;
+            if (c == nullptr || k.pos < c->pos) c = &k;
+        }
+        if (c == nullptr) return;
+        ckpt_write(c);
         c->pos = p;
     }
-    // back to the latest checkpoint at or before position limit: its position, or 0 (nothing to go back to: reset)
-    int ckpt_restore(int limit) {
+    // back to the latest checkpoint at or before position limit: its position, or 0 (nothing to go back to: reset).
+    // toks: the request's tokens, for the prefix checkpoints (theirs must start it; the caches hold the conversation
+    // up to limit, which the request agrees with)
+    int ckpt_restore(int limit, const int* toks = nullptr, size_t n_toks = 0) {
         Ckpt* best = nullptr;
-        for (Ckpt& k : ckpts)
-            if (k.pos > 0 && k.pos <= limit && (best == nullptr || k.pos > best->pos)) best = &k;
+        for (Ckpt& k : ckpts) {
+            if (k.pos <= 0 || k.pos > limit || (best != nullptr && k.pos <= best->pos)) continue;
+            if (k.prefix && (toks == nullptr || (size_t) k.pos > n_toks || !std::equal(k.toks.begin(), k.toks.end(), toks)))
+                continue;
+            best = &k;
+        }
         if (best == nullptr || mtp) return 0;   // (the MTP head's pending rows aren't checkpointed)
         const float* o = best->buf;
         for (int i = 0; i < n_layer; ++i) {
@@ -3603,7 +3639,7 @@ struct Engine {
             o += (size_t) 3 * C;
         }
         CK(cudaStreamSynchronize(s));
-        for (Ckpt& k : ckpts) if (k.pos > best->pos) k.pos = -1;   // (another continuation's)
+        for (Ckpt& k : ckpts) if (!k.prefix && k.pos > best->pos) k.pos = -1;   // (another continuation's)
         pos = best->pos;
         return best->pos;
     }
@@ -3611,7 +3647,7 @@ struct Engine {
     // a new conversation: the recurrent states and the convolutions' history back to zero (the KV caches are written
     // over from position 0)
     void reset() {
-        for (Ckpt& k : ckpts) k.pos = -1;
+        for (Ckpt& k : ckpts) if (!k.prefix) k.pos = -1;   // (the prefix ones keep their tokens: still good if they match)
         for (Layer& l : L) {
             if (l.mixer != Mixer::Gdp) continue;
             CK(cudaMemsetAsync(l.conv_state, 0, (size_t) 3 * C * 4, s));
@@ -3699,6 +3735,14 @@ int main(int argc, char** argv) {
         return 0;
     }
     e.ckpt_init();
+    {   // (the prefix checkpoints' marks, by name: Mistral's [INST] and [AVAILABLE_TOOLS])
+        strata::MetaValue tv;
+        if (e.g->get_full("tokenizer.ggml.tokens", tv))
+            for (size_t i = 0; i < tv.items.size() && i < 4096; ++i) {
+                if (tv.items[i].s == "[INST]") e.user_token = (int) i;
+                if (tv.items[i].s == "[AVAILABLE_TOOLS]") e.tools_token = (int) i;
+            }
+    }
     if (eos.empty()) {
         if (const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id")) eos.push_back((int) v->num());
     }
@@ -4064,15 +4108,27 @@ int main(int argc, char** argv) {
             continue;
         }
         // the conversation so far, when the prompt goes on from it; else from the start
-        size_t from = 0;
-        if (!ctx_ids.empty() && ctx_ids.size() < ids.size() && std::equal(ctx_ids.begin(), ctx_ids.end(), ids.begin()))
+        size_t from = 0, same = 0;
+        while (same < ctx_ids.size() && same < ids.size() && ctx_ids[same] == ids[same]) ++same;
+        if (!ctx_ids.empty() && ctx_ids.size() < ids.size() && same == ctx_ids.size())
             from = ctx_ids.size();
         if (from == 0 && !ctx_ids.empty()) {   // (it parts from the conversation: back to a checkpoint before that)
-            size_t same = 0;
-            while (same < ctx_ids.size() && same < ids.size() && ctx_ids[same] == ids[same]) ++same;
-            from = (size_t) e.ckpt_restore((int) std::min(same, ids.size() - 1));
+            from = (size_t) e.ckpt_restore((int) std::min(same, ids.size() - 1), ids.data(), ids.size());
             ctx_ids.resize(from);
         }
+        // where this request parts from the last one after a long shared start, or else where its last user message
+        // starts: a prefix checkpoint there, so the next chat with the same system prompt and tools goes on from it
+        std::vector<size_t> splits;
+        if (same >= from + (size_t) Engine::kPrefixLeast && same < ids.size()) splits.push_back(same);
+        else if (e.user_token >= 0)
+            for (size_t q = ids.size(); q-- > from + (size_t) Engine::kPrefixLeast;)
+                if (ids[q] == e.user_token) { splits.push_back(q); break; }
+        if (e.tools_token >= 0)   // (the next turn's prompt parts where this one's tools start)
+            for (size_t q = ids.size(); q-- > from + (size_t) Engine::kPrefixLeast;)
+                if (ids[q] == e.tools_token) { splits.push_back(q); break; }
+        std::sort(splits.begin(), splits.end());
+        splits.erase(std::unique(splits.begin(), splits.end()), splits.end());
+        size_t si = 0;
         if (from == 0) {
             e.reset();
             ctx_ids.clear();
@@ -4081,11 +4137,14 @@ int main(int argc, char** argv) {
         bool cancelled = false;
         for (size_t p = from; p < ids.size();) {   // (in batches: step_batch)
             if (stop_flag) { cancelled = true; break; }
-            const int T = (int) std::min<size_t>((size_t) e.TMAX, ids.size() - p);
-            e.step_batch(ids.data() + p, T, (int) p, p + T == ids.size());
-            e.mtp_follow(ids.data() + p, T, (int) p);
+            size_t T = std::min<size_t>((size_t) e.TMAX, ids.size() - p);
+            while (si < splits.size() && splits[si] <= p) ++si;
+            if (si < splits.size() && splits[si] < p + T) T = splits[si] - p;   // (a batch ends at a split)
+            e.step_batch(ids.data() + p, (int) T, (int) p, p + T == ids.size());
+            e.mtp_follow(ids.data() + p, (int) T, (int) p);
             ctx_ids.insert(ctx_ids.end(), ids.begin() + p, ids.begin() + p + T);
             p += T;
+            if (si < splits.size() && p == splits[si] && !e.mtp) e.ckpt_save_prefix(ids.data(), (int) p);
             e.ckpt_save((int) p);
             const double ms = (now_s() - t0) * 1e3;
             std::printf("PP %zu %zu %.0f %.1f %zu\n", p, ids.size(), ms, (p - from) / (ms / 1e3), from);
