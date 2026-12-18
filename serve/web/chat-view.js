@@ -412,7 +412,10 @@ class Answer extends Component {
     const body = this.body;
     const thinking = state === "live" || state === "wait";
     // (while it thinks, its plan already shows: the steps it does there tick off as they go)
-    let html = !m.text && streaming && thinking ? planHtml(m, false) : answerHtml(m, streaming);
+    // (and a command or tool waiting for a click: asked while it thinks, its card must show then too, or the call
+    //  waits on a card nobody sees)
+    let html = !m.text && streaming && thinking ? planHtml(m, false) + (m.tools || []).map((t, k) => askHtml(t, k)).join("")
+      : answerHtml(m, streaming);
     // an answer stopped, or cut off, before its text says so - and an error goes under what was written, not over it
     if (m.stopped && !m.text && !m.error) {
       html += `<p class="answer__note">${m.reasoning ? "Stopped while thinking. Nothing was written." : "Stopped before it wrote anything."}</p>`;

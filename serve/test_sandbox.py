@@ -137,6 +137,8 @@ class Helper(unittest.TestCase):
         self.assertEqual((req["timeout_s"], req["processes"]), (30, SB.PROCESSES))
         self.assertGreaterEqual(req["memory_mb"], SB.MIN_MEMORY_MB)              # from the RAM free now
         self.assertEqual(Path(req["env"]["PYTHONPATH"]).name, ".libs")
+        # a bare pip install lands in .libs too, not in Python's read-only folders
+        self.assertEqual(req["env"]["PIP_TARGET"], req["env"]["PYTHONPATH"])
         self.assertFalse(SB.temp_for(self.folder).exists())                # emptied after
 
     def test_the_user_stops_it(self):
