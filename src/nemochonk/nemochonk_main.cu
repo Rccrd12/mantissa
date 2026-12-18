@@ -138,8 +138,11 @@ __device__ __forceinline__ float relu2(float x) {   // relu(16 tanh(x / 16))^2: 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
 // the wide residual's read: y = rms(sum_s w_s streams_s) * norm  (one block)
+// (blockIdx.y a token: its streams sst floats, its y yst floats after the one before)
 __global__ void k_hc_read(const float* __restrict__ streams, int S, int n, const float* __restrict__ w,
-                          const float* __restrict__ norm, float* __restrict__ y, float eps) {
+                          const float* __restrict__ norm, float* __restrict__ y, float eps, size_t sst, size_t yst) {
+    streams += blockIdx.y * sst;
+    y += blockIdx.y * yst;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         float v = 0.0f;
@@ -153,7 +156,9 @@ __global__ void k_hc_read(const float* __restrict__ streams, int S, int n, const
 
 // the wide residual's write: streams_s = sum_k mix_sk streams_k + w_s u   (mix row-major [S][S])
 __global__ void k_hc_write(float* __restrict__ streams, int S, int n, const float* __restrict__ mix,
-                           const float* __restrict__ w, const float* __restrict__ u) {
+                           const float* __restrict__ w, const float* __restrict__ u, size_t sst, size_t ust) {
+    streams += blockIdx.y * sst;
+    u += blockIdx.y * ust;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float old[4];
@@ -178,7 +183,9 @@ __global__ void k_rms_rows(const float* __restrict__ x, const float* __restrict_
 
 // layer norm with weight and bias (one block)
 __global__ void k_layernorm(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
-                            float* __restrict__ y, int n, float eps) {
+                            float* __restrict__ y, int n, float eps, size_t xst = 0, size_t yst = 0) {
+    x += blockIdx.y * xst;
+    y += blockIdx.y * yst;
     float s = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) s += x[i];
     const float mu = block_sum(s) / n;
@@ -234,6 +241,11 @@ __global__ void k_mul(float* o, const float* w, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) o[i] *= w[i];
 }
+// o[i] *= w[i % m]: k_mul on each of n / m rows
+__global__ void k_mul_rows(float* o, const float* w, int n, int m) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) o[i] *= w[i % m];
+}
 
 // y[r] = sum_i W[r][i] x[i], W f32 row-major [n_out][n_in]: a warp a row (the router, ffn_gate_inp, F32 in the GGUF)
 __global__ void k_mv_f32(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int n_in,
@@ -262,6 +274,30 @@ __global__ void k_conv_silu(const float* __restrict__ x, float* __restrict__ sta
     out[c] = silu(v);
 }
 
+// k_conv_silu for T tokens in order, a thread a channel: token t's input is q, k, v's rows t (nq | nk | nv wide), its
+// output row t of out (C wide).  The same operations as T launches of k_conv_silu
+__global__ void k_conv_silu_seq(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+                                int nq, int nk, float* __restrict__ state, const float* __restrict__ w,
+                                float* __restrict__ out, int C, int T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int nv = C - nq - nk;
+    float s0 = state[c], s1 = state[C + c], s2 = state[2 * C + c];
+    const float* wc = w + (size_t) c * 4;
+    for (int t = 0; t < T; ++t) {
+        const float xi = c < nq ? q[(size_t) t * nq + c] : c < nq + nk ? k[(size_t) t * nk + c - nq]
+                                                                       : v[(size_t) t * nv + c - nq - nk];
+        const float val = wc[0] * s0 + wc[1] * s1 + wc[2] * s2 + wc[3] * xi;
+        s0 = s1;
+        s1 = s2;
+        s2 = xi;
+        out[(size_t) t * C + c] = silu(val);
+    }
+    state[c] = s0;
+    state[C + c] = s1;
+    state[2 * C + c] = s2;
+}
+
 // The gated DeltaProduct's recurrence, a token, one block a head (H blocks, DK = 128 key dims, DV = 64 value dims,
 // R = 3 updates): the state S [DK][DV] decays by exp(g) once, then per update i: S += k_i (beta_i (v_i - S^T k_i))^T;
 // the output S^T q / sqrt(DK).  q and the k_i L2-normed here.  mixed: the convolution's output, [q: H DK | k: R H DK |
@@ -270,13 +306,17 @@ template <int DK, int DV, int R>
 __global__ void __launch_bounds__(256) k_gdp(const float* __restrict__ mixed, const float* __restrict__ alpha,
                                               const float* __restrict__ beta_lin, const float* __restrict__ dt_b,
                                               const float* __restrict__ a, float decay_min, float* __restrict__ state,
-                                              float* __restrict__ out, int H) {
+                                              float* __restrict__ out, int H, int T = 1, size_t mst = 0, size_t ast = 0,
+                                              size_t bst = 0, size_t ost = 0) {
+    // (T tokens in order, the state kept in shared memory between them: the same operations as T launches)
     const int h = blockIdx.x, tid = threadIdx.x;
     __shared__ float S[DK * DV];
     __shared__ float q[DK], kk[R][DK], vv[R][DV], delta[DV];
     __shared__ float scal[R + 1];
     float* Sg = state + (size_t) h * DK * DV;
     for (int i = tid; i < DK * DV; i += blockDim.x) S[i] = Sg[i];
+    for (int t = 0; t < T; ++t, mixed += mst, alpha += ast, beta_lin += bst, out += ost) {
+    __syncthreads();
     // q and k, L2-normed per head (llama.cpp's build_gdn_l2_norm: x / sqrt(sum x^2 + 1e-6))
     const float* qsrc = mixed + (size_t) h * DK;
     float ss = 0.0f;
@@ -321,6 +361,8 @@ __global__ void __launch_bounds__(256) k_gdp(const float* __restrict__ mixed, co
     o += __shfl_xor_sync(0xffffffffu, o, 1);
     o += __shfl_xor_sync(0xffffffffu, o, 2);
     if (part == 0) out[(size_t) h * DV + j] = o * rsqrtf((float) DK);
+    }
+    __syncthreads();
     for (int i = tid; i < DK * DV; i += blockDim.x) Sg[i] = S[i];
 }
 
@@ -330,8 +372,15 @@ __global__ void k_to_f16(const float* __restrict__ x, __half* __restrict__ y, in
 }
 
 // attention scores, MQA (one K head): sc[h][p] = q_h . K_p * scale, -inf where keep (when given) is 0
+// (blockIdx.y a token at n_pos + y: its q qst floats, keep kst bytes and sc sst floats after the one before; keep read
+// only past keep_from positions)
 __global__ void k_attn_scores(const float* __restrict__ q, const __half* __restrict__ K, const uint8_t* __restrict__ keep,
-                              float* __restrict__ sc, int H, int D, int n_pos, float scale) {
+                              float* __restrict__ sc, int H, int D, int n_pos, float scale, size_t qst = 0, size_t kst = 0,
+                              size_t sst = 0, int keep_from = 0) {
+    n_pos += blockIdx.y;
+    q += blockIdx.y * qst;
+    sc += blockIdx.y * sst;
+    keep = keep && n_pos > keep_from ? keep + blockIdx.y * kst : nullptr;
     const int p = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (p >= n_pos) return;
     const __half* kp = K + (size_t) p * D;
@@ -348,8 +397,11 @@ __global__ void k_attn_scores(const float* __restrict__ q, const __half* __restr
     }
 }
 // softmax over a head's scores and the weighted sum of V: one block a head, a thread a value dim (D <= blockDim.x)
-__global__ void k_attn_out(float* __restrict__ sc, const __half* __restrict__ V, float* __restrict__ out, int D, int n_pos) {
-    float* s = sc + (size_t) blockIdx.x * n_pos;
+__global__ void k_attn_out(float* __restrict__ sc, const __half* __restrict__ V, float* __restrict__ out, int D, int n_pos,
+                           size_t sst = 0, size_t ost = 0) {
+    n_pos += blockIdx.y;
+    out += blockIdx.y * ost;
+    float* s = sc + blockIdx.y * sst + (size_t) blockIdx.x * n_pos;
     float m = -INFINITY;
     for (int p = threadIdx.x; p < n_pos; p += blockDim.x) m = fmaxf(m, s[p]);
     m = block_max(m);
@@ -374,7 +426,12 @@ __global__ void k_attn_out(float* __restrict__ sc, const __half* __restrict__ V,
 
 // the lightning indexer's score of every key: sum_h relu(q_h . k_p) w_h (w prescaled)
 __global__ void k_idx_scores(const float* __restrict__ q, const __half* __restrict__ K, const float* __restrict__ w,
-                             float* __restrict__ sc, int H, int D, int n_pos) {
+                             float* __restrict__ sc, int H, int D, int n_pos, size_t qst = 0, size_t wst = 0,
+                             size_t sst = 0) {
+    n_pos += blockIdx.y;
+    q += blockIdx.y * qst;
+    w += blockIdx.y * wst;
+    sc += blockIdx.y * sst;
     const int p = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (p >= n_pos) return;
     const __half* kp = K + (size_t) p * D;
@@ -396,7 +453,13 @@ __device__ __forceinline__ uint32_t f_key(float f) {
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
-__global__ void k_topk_keep(const float* __restrict__ sc, int n, int k, uint8_t* __restrict__ keep) {
+// (blockIdx.x a token at n + x: its scores sst floats and keep kst bytes after the one before; nothing at k or fewer)
+__global__ void k_topk_keep(const float* __restrict__ sc, int n, int k, uint8_t* __restrict__ keep, size_t sst = 0,
+                            size_t kst = 0) {
+    n += blockIdx.x;
+    sc += blockIdx.x * sst;
+    keep += blockIdx.x * kst;
+    if (n <= k) return;
     __shared__ uint32_t hist[256];
     __shared__ uint32_t s_prefix, s_mask, s_need, s_base;
     if (threadIdx.x == 0) { s_prefix = 0; s_mask = 0; s_need = (uint32_t) k; }
@@ -619,6 +682,13 @@ struct Engine {
     // the GPU: a copy straight from the map was synchronous, about 5 GB/s)
     uint8_t* bounce = nullptr;
     int n_bounce = 0, n_fill = 4;
+    // a prompt's batch (gdp_batch, mqa_prompt): the convolution's output for conv_tok tokens; the attention's scratch
+    float* t_conv = nullptr;
+    int conv_tok = 0;
+    void* p_attn = nullptr;
+    size_t p_attn_bytes = 0;
+    bool mq_dense = true;   // NEMO_MMQ_DENSE=0: a prompt's dense products on native_mmvq
+    int mq_cols = 0;
     // an expert that mmq_min or more of a long batch's tokens picked: its two products on llama.cpp's MMQ kernels
     // (int8 tensor cores, the expert read once for all its tokens) rather than native_mmvq 8 tokens at a time.
     // NEMO_MMQ_MIN sets the threshold, 0 turns it off
@@ -730,7 +800,24 @@ struct Engine {
         k::native_mmvq(type, p, q8, yout, n_in, n_out, 1, s);
     }
     // T columns at once (xin [T][n_in] -> yout [T][n_out]), eight at a time: each column bitwise what mv gives it
-    void mvb(const DW& w, const float* xin, float* yout, int T) {
+    // (a prompt's batch, more than GROUP_FROM columns: on MMQ where it covers the type, unless mmq_ok is false)
+    void mvb(const DW& w, const float* xin, float* yout, int T, bool mmq_ok = true) {
+#if defined(NEMO_MMQ)
+        namespace mq = strata::prefill::mmq;
+        if (mmq_ok && T > GROUP_FROM && mmq_ctx && mq_dense && w.n_in <= mq_cols && w.n_in % 256 == 0 &&
+            mq::supported(w.type)) {
+            mq::quantize(xin, nullptr, mq_x, w.type, w.n_in, w.n_in, T, s);
+            mq::Product pr;
+            pr.w = w.p; pr.type = w.type; pr.w_rows = w.n_out; pr.w_cols = w.n_in;
+            pr.expert_bytes = mq::matrix_bytes(w.type, w.n_out, w.n_in);
+            pr.n = 1; pr.xq = mq_x; pr.bounds = mq_bnd + 2 * T; pr.ids = mq_ids;
+            pr.total_rows = T; pr.max_rows = T; pr.dst = yout; pr.ld_dst = w.n_out;
+            mmq_ctx->run(pr, s);
+            return;
+        }
+#else
+        (void) mmq_ok;
+#endif
         for (int c = 0; c < T; c += 8) {
             const int nc = std::min(8, T - c);
             k::native_quantize_q8_1(xin + (size_t) c * w.n_in, q8, w.n_in, nc, s);
@@ -992,6 +1079,12 @@ struct Engine {
             e_t4 = dalloc((size_t) n_used * latent);
             CK(cudaMalloc(&e_q3, k::native_q8_1_bytes(ffmax, 1) * n_used));
         }
+        if (TMAX > GROUP_FROM && !env_on("NEMO_PROMPT_SEQ", false)) {
+            conv_tok = (int) std::max<size_t>(1, std::min<size_t>(TMAX, (16u << 20) / ((size_t) C * 4)));
+            t_conv = dalloc((size_t) conv_tok * C);
+            p_attn_bytes = (size_t) 32 << 20;
+            CK(cudaMalloc(&p_attn, p_attn_bytes));
+        }
         if (TMAX > GROUP_FROM && n_moe > 0) {
             n_ring = 32;
             if (const char* v = std::getenv("NEMO_RING")) n_ring = std::max(1, std::atoi(v));
@@ -1019,11 +1112,17 @@ struct Engine {
             CK(cudaMallocHost(&h_gw, (size_t) TMAX * n_used * 4));
 #if defined(NEMO_MMQ)
             mmq_min = env_int("NEMO_MMQ_MIN", 16, 0, 1 << 20);
-            if (mmq_min > 0) {
+            mq_dense = env_on("NEMO_MMQ_DENSE", true);
+            if (mmq_min > 0 || mq_dense) {
                 namespace mq = strata::prefill::mmq;
                 mq::set_whole_tiles(true);   // (an expert's bits independent of the launch's other work)
                 mmq_ctx = std::make_unique<mq::Context>();
-                CK(cudaMalloc(&mq_x, mq::q8_bytes(TMAX, latent)));
+                mq_cols = latent;
+                for (const Layer& l : L)
+                    for (const DW* w : {&l.q, &l.k, &l.v, &l.alpha, &l.beta, &l.gate, &l.o, &l.iq_b, &l.ik, &l.iproj, &l.up,
+                                        &l.down, &l.lat_down, &l.lat_up, &l.sh_up, &l.sh_down})
+                        if (w->p) mq_cols = std::max(mq_cols, w->n_in);
+                CK(cudaMalloc(&mq_x, mq::q8_bytes(TMAX, mq_cols)));
                 CK(cudaMalloc(&mq_h, mq::q8_bytes(TMAX, ffmax)));
                 const int64_t nid = (int64_t) TMAX + mq::IDS_PAD;
                 CK(cudaMalloc(&mq_ids, (size_t) nid * 4));
@@ -1032,7 +1131,8 @@ struct Engine {
                 for (int r = 0; r <= TMAX; ++r) { bnd[2 * r] = 0; bnd[2 * r + 1] = r; }
                 CK(cudaMalloc(&mq_bnd, bnd.size() * 4));
                 CK(cudaMemcpy(mq_bnd, bnd.data(), bnd.size() * 4, cudaMemcpyHostToDevice));
-                std::fprintf(stderr, "nemochonk: a prompt's experts picked by %d tokens or more on MMQ\n", mmq_min);
+                std::fprintf(stderr, "nemochonk: a prompt's batches on MMQ: experts picked by %d tokens or more%s\n", mmq_min,
+                             mq_dense ? ", the dense products" : "");
             }
 #endif
         }
@@ -1452,6 +1552,24 @@ struct Engine {
         mvb(l.alpha, x_b, ba, T);
         mvb(l.beta, x_b, bb, T);
         mvb(l.gate, x_b, bg, T);
+        if (T > GROUP_FROM && t_conv) {
+            // a prompt's batch: the convolution and the recurrence over conv_tok tokens in one launch each, the state
+            // kept on chip between them, then the gate and the norm for all of them (the same operations, token by token)
+            for (int t0 = 0; t0 < T; t0 += conv_tok) {
+                const int n = std::min(conv_tok, T - t0);
+                k_conv_silu_seq<<<nblk(C), TB, 0, s>>>(bq + (size_t) t0 * nq, bk + (size_t) t0 * nk, bv + (size_t) t0 * nv,
+                                                       nq, nk, l.conv_state, l.conv_w, t_conv, C, n);
+                k_gdp<128, 64, 3><<<H, 256, 0, s>>>(t_conv, ba + (size_t) t0 * l.alpha.n_out, bb + (size_t) t0 * l.beta.n_out,
+                                                    l.dt_b, l.ssm_a, decay_min, l.state, bo + (size_t) t0 * H * DV, H, n,
+                                                    (size_t) C, (size_t) l.alpha.n_out, (size_t) l.beta.n_out,
+                                                    (size_t) H * DV);
+            }
+            k_mul_silu<<<nblk((long) T * H * DV), TB, 0, s>>>(bo, bg, T * H * DV);
+            k_rms_rows<<<H * T, 64, 0, s>>>(bo, nullptr, bo, DV, eps);
+            k_mul_rows<<<nblk((long) T * H * DV), TB, 0, s>>>(bo, l.ssm_norm, T * H * DV, H * DV);
+            mvb(l.o, bo, mix_b, T);
+            return;
+        }
         for (int t = 0; t < T; ++t) {
             CK(cudaMemcpyAsync(t1, bq + (size_t) t * nq, (size_t) nq * 4, cudaMemcpyDeviceToDevice, s));
             CK(cudaMemcpyAsync(t1 + nq, bk + (size_t) t * nk, (size_t) nk * 4, cudaMemcpyDeviceToDevice, s));
@@ -1480,6 +1598,10 @@ struct Engine {
         mvb(l.k, x_b, bk, T);
         mvb(l.v, x_b, bv, T);
         mvb(l.ik, x_b, ba, T);
+        if (T > GROUP_FROM && t_conv) {
+            mqa_prompt(l, T, p);
+            return;
+        }
         for (int t = 0; t < T; ++t) {
             k_to_f16<<<nblk(head), TB, 0, s>>>(bk + (size_t) t * head, l.Kc + (size_t) (p + t) * head, head);
             k_to_f16<<<nblk(head), TB, 0, s>>>(bv + (size_t) t * head, l.Vc + (size_t) (p + t) * head, head);
@@ -1494,6 +1616,46 @@ struct Engine {
             k_attn_scores<<<nblk((long) n_pos * 32), TB, 0, s>>>(bq + (size_t) t * nq, l.Kc, kp, scores, n_head, head,
                                                                   n_pos, 1.0f / std::sqrt((float) head));
             k_attn_out<<<n_head, TB, 0, s>>>(scores, l.Vc, bo + (size_t) t * nq, head, n_pos);
+        }
+        mvb(l.o, bo, mix_b, T);
+    }
+
+    // mqa_batch for a prompt's batch: the caches' rows written in one launch each, then the attention of up to tc
+    // tokens at once (each token a row of blocks; scores, indexer scores and keep side by side in p_attn).  Each token's
+    // operations are the ones mqa_batch's token loop gives it
+    void mqa_prompt(Layer& l, int T, int p) {
+        const int nq = n_head * head;
+        k_to_f16<<<nblk((long) T * head), TB, 0, s>>>(bk, l.Kc + (size_t) p * head, T * head);
+        k_to_f16<<<nblk((long) T * head), TB, 0, s>>>(bv, l.Vc + (size_t) p * head, T * head);
+        k_layernorm<<<dim3(1, T), 128, 0, s>>>(ba, l.ik_norm, l.ik_norm_b, bb, idx_dim, ln_eps, idx_dim, idx_dim);
+        k_to_f16<<<nblk((long) T * idx_dim), TB, 0, s>>>(bb, l.IKc + (size_t) p * idx_dim, T * idx_dim);
+        const float scale = 1.0f / std::sqrt((float) head), isc = 1.0f / std::sqrt((float) (idx_dim * idx_heads));
+        const int last = p + T;   // (the batch's last token reads this many positions)
+        const size_t per = (size_t) last * (n_head * 4 + 4 + 1);
+        const int tc = (int) std::max<size_t>(1, std::min<size_t>(T, p_attn_bytes / per));
+        for (int t0 = 0; t0 < T; t0 += tc) {
+            const int n = std::min(tc, T - t0), n0 = p + t0 + 1, nmax = n0 + n - 1;
+            float* sc = (float*) p_attn;
+            float* isc_b = sc + (size_t) n * n_head * nmax;
+            uint8_t* kp = (uint8_t*) (isc_b + (size_t) n * nmax);
+            const bool idx = nmax > idx_top_k;
+            if (idx) {
+                const float* xin = x_b + (size_t) t0 * E;
+                k_layernorm<<<dim3(1, n), TB, 0, s>>>(xin, l.iq_norm, l.iq_norm_b, bk, E, ln_eps, E, E);
+                mvb(l.iq_b, bk, bv, n, false);
+                mvb(l.iproj, xin, bg, n, false);
+                CK(cudaMemsetAsync(bb, 0, (size_t) n * idx_heads * 4, s));
+                k_axpy<<<nblk(n * idx_heads), TB, 0, s>>>(bb, bg, isc, n * idx_heads);
+                k_idx_scores<<<dim3(nblk((long) nmax * 32), n), TB, 0, s>>>(bv, l.IKc, bb, isc_b, idx_heads, idx_dim, n0,
+                                                                            (size_t) l.iq_b.n_out, (size_t) idx_heads,
+                                                                            (size_t) nmax);
+                k_topk_keep<<<n, 1024, 0, s>>>(isc_b, n0, idx_top_k, kp, (size_t) nmax, (size_t) nmax);
+            }
+            k_attn_scores<<<dim3(nblk((long) nmax * 32), n), TB, 0, s>>>(bq + (size_t) t0 * nq, l.Kc, idx ? kp : nullptr, sc,
+                                                                         n_head, head, n0, scale, (size_t) nq,
+                                                                         (size_t) nmax, (size_t) n_head * nmax, idx_top_k);
+            k_attn_out<<<dim3(n_head, n), TB, 0, s>>>(sc, l.Vc, bo + (size_t) t0 * nq, head, n0, (size_t) n_head * nmax,
+                                                      (size_t) nq);
         }
         mvb(l.o, bo, mix_b, T);
     }
@@ -1745,7 +1907,7 @@ struct Engine {
             const int* tk = g_tok + at[e];
 #if defined(NEMO_MMQ)
             namespace mq = strata::prefill::mmq;
-            if (mmq_ctx && n >= mmq_min && mq::supported(l.up_type) && mq::supported(l.dn_type)) {
+            if (mmq_ctx && mmq_min > 0 && n >= mmq_min && mq::supported(l.up_type) && mq::supported(l.dn_type)) {
                 mq::Product pr;
                 pr.n = 1; pr.bounds = mq_bnd + 2 * n; pr.ids = mq_ids; pr.total_rows = n; pr.max_rows = n;
                 mq::quantize(lat_b, tk, mq_x, l.up_type, latent, latent, n, s);
@@ -1883,20 +2045,16 @@ struct Engine {
     // a layer's work up to its experts: the mixer's reads, the mixer, its write, the ffn's read (and a dense ffn)
     void layer_front(int li, int T, int p) {
         Layer& l = L[li];
-        for (int t = 0; t < T; ++t) {
-            const float* st = streams_b + (size_t) t * n_stream * E;
-            k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_attn_read, l.attn_norm, x_b + (size_t) t * E, eps);
-            if (l.ffn == Ffn::Moe)
-                k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_moe_read, l.pre_exp_norm, sc_b + (size_t) t * E, eps);
-        }
+        // (each token a block row: the same operations as a launch a token)
+        const size_t sst = (size_t) n_stream * E;
+        k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_attn_read, l.attn_norm, x_b, eps, sst, E);
+        if (l.ffn == Ffn::Moe)
+            k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_moe_read, l.pre_exp_norm, sc_b, eps, sst, E);
         if (l.mixer == Mixer::Gdp) gdp_batch(l, T);
         else mqa_batch(l, T, p);
-        for (int t = 0; t < T; ++t) {
-            float* st = streams_b + (size_t) t * n_stream * E;
-            k_hc_write<<<nblk(E), TB, 0, s>>>(st, n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b + (size_t) t * E);
-            if (l.ffn != Ffn::None)
-                k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_ffn_read, l.ffn_norm, y_b + (size_t) t * E, eps);
-        }
+        k_hc_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b, sst, E);
+        if (l.ffn != Ffn::None)
+            k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_ffn_read, l.ffn_norm, y_b, eps, sst, E);
         if (l.ffn == Ffn::Dense) {
             mvb(l.up, y_b, bup, T);
             k_relu2<<<nblk((long) T * l.up.n_out), TB, 0, s>>>(bup, T * l.up.n_out);
@@ -1907,9 +2065,8 @@ struct Engine {
     void layer_back(int li, int T) {
         Layer& l = L[li];
         if (l.ffn == Ffn::None) return;
-        for (int t = 0; t < T; ++t)
-            k_hc_write<<<nblk(E), TB, 0, s>>>(streams_b + (size_t) t * n_stream * E, n_stream, E, l.hc_ffn_mix,
-                                              l.hc_ffn_write, f_b + (size_t) t * E);
+        k_hc_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_ffn_mix, l.hc_ffn_write, f_b,
+                                                   (size_t) n_stream * E, E);
     }
     // the work fn queues, captured into a CUDA graph the first time and replayed after (one launch for all of it)
     bool use_graphs = true;
@@ -1970,9 +2127,8 @@ struct Engine {
         pos = p + T;
         if (mtp) {
             // (every token's output, the MTP head's input; with all_logits, the logits of each, T <= GRAPH_T)
-            for (int t = 0; t < T; ++t)
-                k_hc_read<<<1, TB, 0, s>>>(streams_b + (size_t) t * n_stream * E, n_stream, E, hc_head_read, out_norm,
-                                           hid_b + (size_t) t * E, eps);
+            k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, hc_head_read, out_norm, hid_b, eps,
+                                                (size_t) n_stream * E, E);
             if (all_logits) {
                 if (T > GRAPH_T) die("all_logits past " + std::to_string(GRAPH_T) + " tokens");
                 mvb(head_w, hid_b, logits_all, T);
@@ -1986,7 +2142,7 @@ struct Engine {
         } else {
             if (!want_logits) return;
             k_hc_read<<<1, TB, 0, s>>>(streams_b + (size_t) (T - 1) * n_stream * E, n_stream, E, hc_head_read, out_norm, x,
-                                       eps);
+                                       eps, 0, 0);
             mv(head_w, x, logits);
         }
         CK(cudaMemcpyAsync(h_logits.data(), logits, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, s));
