@@ -688,17 +688,37 @@ export function deleteMessage(m) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
   ms.splice(i, 1);
   if (S.editIndex != null) cancelEdit();
-  saveChat(c);
+  // its last message gone, the chat goes too: off the sidebar and out of the database (a save skips an empty chat,
+  // so the copy there would bring it back at the next load), and a new chat takes its place
+  const emptied = !ms.length;
+  if (emptied) {
+    S.chats = S.chats.filter((x) => x !== c);
+    if (!dbBroken) db.del(c.id).catch(() => {});
+    if (dbBroken || hasFallback()) saveFallback();
+    openChat(newChatObj());
+    focusInput();
+  } else {
+    saveChat(c);
+  }
   emit();
   updateCtxMeter();
   let back = false;
-  toast("info", "Message deleted", "", 6000, {label: "Undo", run: () => {
+  toast("info", emptied ? "Chat deleted" : "Message deleted", "", 6000, {label: "Undo", run: () => {
     back = true;
     if (!c.messages.includes(m)) c.messages.splice(Math.min(i, c.messages.length), 0, m);
+    if (emptied) openChat(c);
     saveChat(c);
     emit();
     updateCtxMeter();
   }});
+  if (emptied) {
+    // once Undo is gone, its folder of copies goes as with Delete chat
+    setTimeout(() => {
+      if (back || c.messages.length || S.chats.includes(c)) return;
+      api("api/files/forget", {method: "POST", body: {chat: c.id}}).catch(() => {});
+    }, 6100);
+    return;
+  }
   if (m.role !== "assistant") return;
   setTimeout(async () => {
     if (back || c.messages.includes(m)) return;
