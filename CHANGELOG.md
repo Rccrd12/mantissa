@@ -12,6 +12,8 @@ repository's git history and on Project Maya's releases page.
 **Mantissa opens on the chat.** With the model not loaded yet it opened on the Models page; the first message loads
 the model, as Load does.
 
+**pip install works in the sandbox for commands.** With Python 3.12.4 or newer every pip install failed with "Permission denied": Python makes its temporary folders private to the user, and the sandbox couldn't write in them. After three commands in a row the sandbox refuses, the model stops trying and tells you what failed.
+
 **A scanned PDF attaches before the model has loaded.** With a model that reads images but was not loaded yet, its pages
 were refused as if the model read none; they now attach as pictures, as they do once it has loaded.
 

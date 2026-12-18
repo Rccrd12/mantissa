@@ -1113,6 +1113,7 @@ class Workspaces:
 # ------------------------------------------------------------------------------------------------ commands (sandbox.py)
 RUN = "run_command"                          # a command in the chat's folder, in the Windows sandbox
 ASK_WAIT_S = 600                             # how long a command waits for the user's click on its card
+REFUSED_MAX = 3                              # commands the sandbox refused in a row: the answer runs no more
 
 
 class _Asks:
@@ -1179,6 +1180,7 @@ class ChatTools:
         self.asks_tools = asks_tools               # (an app that sends no permissions: MCP tools run as they always did)
         self.commands = commands and self.workspaces is not None and bool(chat) and self.mode != "chat"
         self.call_id, self.asking = None, None   # the call running, and the card it waits on (run_with_mcp shows it)
+        self.refused = 0                           # commands in a row the sandbox refused something (REFUSED_MAX)
         rounds = int(hub.settings["max_rounds"]) if hub is not None else 0
         self.settings = {"max_rounds": max(rounds, MAX_ROUNDS) if self.files_on else rounds}
 
@@ -1245,6 +1247,10 @@ class ChatTools:
         except ValueError as e:
             return out(False, f"error: {e}")
         internet = internet or sandbox.needs_internet(command)   # (pip install and the like, even when not asked for)
+        if self.refused >= REFUSED_MAX:          # (a model tried pip install again and again, each with its card)
+            return out(False, f"error: the sandbox refused your last {self.refused} commands, so this one didn't run "
+                              "and no more will in this answer. Stop trying other ways: tell the user what failed "
+                              "and what they can do.")
         # Ask: a command in the sandbox runs without a card (the copies only, no internet); one that wants the internet
         # asks every time.  Run never asks.  (serve/agent.py)
         if internet and self.mode != "run":
@@ -1279,6 +1285,7 @@ class ChatTools:
             original = ws._original_of(rel)
             files.append([kind if original or kind == "created" else "created", rel, original])
         text = sandbox.for_model(ran)
+        self.refused = self.refused + 1 if ran.denied else 0
         print(f"[mantissa] command in the sandbox: {command[:120]}", flush=True)
         ran_out = ran.code not in (None, 0) and not ran.timed_out and not ran.stopped and ran.not_started is None
         return out(ran.ok, text, files, ran.code if ran_out else None)

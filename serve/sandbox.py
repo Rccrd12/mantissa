@@ -53,6 +53,9 @@ MODES = ("plan", "ask", "auto", "run")
 NOT_LISTED = {".libs", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", ".tmp"}
 MAX_SEEN = 5000                       # the most files looked at, before and after a command, to tell what it changed
 MAX_LISTED = 50                       # the most changed files listed for one command
+# first on the command's PYTHONPATH: its sitecustomize lets Python's private temporary folders (tempfile.mkdtemp, all
+# of pip's) open to the sandbox, or every pip install fails with "Permission denied"
+PYTHON_SHIM = Path(__file__).resolve().parent / "sandbox_python"
 
 
 @dataclass
@@ -283,9 +286,11 @@ def request_for(command: str, folder: Path, *, internet: bool = False, timeout_s
     """What mantissa-sandbox.exe is asked to run (its `run` request)."""
     first, read = runtimes() if os.name == "nt" else ([], [])
     libs = str((folder / ".libs").resolve())
+    read = read + [str(PYTHON_SHIM)]
     return {"command": command, "folder": str(folder.resolve()), "temp": str(temp_for(folder).resolve()), "read": read,
             # (a bare pip install goes to .libs too: Python's own folders are read-only in the sandbox)
-            "path_first": first, "env": {"PYTHONPATH": libs, "PIP_TARGET": libs, "PIP_DISABLE_PIP_VERSION_CHECK": "1"},
+            "path_first": first, "env": {"PYTHONPATH": os.pathsep.join((str(PYTHON_SHIM), libs)), "PIP_TARGET": libs,
+                                         "PIP_DISABLE_PIP_VERSION_CHECK": "1"},
             "internet": bool(internet), "timeout_s": int(timeout_s), "memory_mb": memory_for(),
             "processes": PROCESSES, "max_output": MAX_OUTPUT * 2}
 

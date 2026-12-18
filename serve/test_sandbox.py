@@ -136,10 +136,42 @@ class Helper(unittest.TestCase):
         self.assertFalse(req["internet"])
         self.assertEqual((req["timeout_s"], req["processes"]), (30, SB.PROCESSES))
         self.assertGreaterEqual(req["memory_mb"], SB.MIN_MEMORY_MB)              # from the RAM free now
-        self.assertEqual(Path(req["env"]["PYTHONPATH"]).name, ".libs")
+        shim, libs = req["env"]["PYTHONPATH"].split(os.pathsep)
+        self.assertEqual(Path(libs).name, ".libs")
+        # first, Python's private temporary folders made open to the sandbox (pip's), and readable there
+        self.assertEqual(Path(shim), SB.PYTHON_SHIM)
+        self.assertTrue((SB.PYTHON_SHIM / "sitecustomize.py").is_file())
+        self.assertIn(str(SB.PYTHON_SHIM), req["read"])
         # a bare pip install lands in .libs too, not in Python's read-only folders
-        self.assertEqual(req["env"]["PIP_TARGET"], req["env"]["PYTHONPATH"])
+        self.assertEqual(req["env"]["PIP_TARGET"], libs)
         self.assertFalse(SB.temp_for(self.folder).exists())                # emptied after
+
+    def test_python_folders_stay_open_to_the_sandbox(self):
+        """Python 3.12.4+ makes mkdtemp's folders private to the user on Windows, which an AppContainer isn't: pip
+        failed with Errno 13.  In the sandbox, sitecustomize asks for the folder's own access list instead, and the
+        user's own sitecustomize still runs."""
+        import subprocess
+        from unittest import mock
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("shim_try", SB.PYTHON_SHIM / "sitecustomize.py")
+        asked = []
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(os, "mkdir", lambda p, m=0o777, *, dir_fd=None:
+                                                                    asked.append(m)):
+            shim = importlib.util.module_from_spec(spec)
+            with mock.patch.object(shim, "_the_users_own", lambda: None, create=True):
+                spec.loader.exec_module(shim)
+            os.mkdir("x", 0o700)
+            os.mkdir("y", 0o755)
+            os.mkdir("z")
+        self.assertEqual(asked, [0o777, 0o755, 0o777])
+        own = self.root / "own"
+        own.mkdir()
+        (own / "sitecustomize.py").write_text("import builtins; builtins.USERS_OWN = 1\n")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(SB.PYTHON_SHIM), str(own))))
+        r = subprocess.run([sys.executable, "-c", "import builtins, os, tempfile; print(builtins.USERS_OWN, "
+                            "os.path.isdir(tempfile.mkdtemp(dir=%r)))" % str(self.root)],
+                           env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.split(), ["1", "True"], r.stderr)
 
     def test_the_user_stops_it(self):
         import threading

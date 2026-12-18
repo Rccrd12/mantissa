@@ -309,6 +309,32 @@ class WorkspaceTest(unittest.TestCase):
         self.assertIn(W.READ, chat.routes())
         self.assertFalse(chat.call(W.WRITE, {"path": "a.txt", "content": "x"})["ok"])
 
+    def test_commands_stop_after_the_sandbox_refuses_them(self):
+        """A model whose pip install the sandbox refused tried again and again, each with its card: after REFUSED_MAX
+        refused commands in a row the answer runs none, and asks nothing."""
+        from unittest import mock
+        from serve import sandbox
+        ran = []
+
+        def fake(command, folder, internet=False, **kw):
+            ran.append(command)
+            out = "ok" if command == "echo ok" else "ERROR: [Errno 13] Permission denied: 'x.whl.metadata'"
+            return sandbox.Ran(command=command, code=0 if out == "ok" else 1, output=out, internet=internet)
+        box = W.ChatTools(None, self.spaces, "c8", True, commands=True, mode="run")
+        with mock.patch.object(sandbox, "run", fake):
+            box.call(W.RUN, {"command": "pip install a"})
+            box.call(W.RUN, {"command": "echo ok"})                 # one that works starts the count again
+            for i in range(W.REFUSED_MAX):
+                self.assertIn("refused something", box.call(W.RUN, {"command": f"pip install b{i}"})["text"])
+            r = box.call(W.RUN, {"command": "pip install c"})
+            self.assertFalse(r["ok"])
+            self.assertIn("tell the user", r["text"])
+            self.assertIsNone(box.asking)
+        self.assertEqual(ran, ["pip install a", "echo ok"] + [f"pip install b{i}" for i in range(W.REFUSED_MAX)])
+        fresh = W.ChatTools(None, self.spaces, "c8", True, commands=True, mode="run")   # the next answer runs again
+        with mock.patch.object(sandbox, "run", fake):
+            self.assertTrue(fresh.call(W.RUN, {"command": "echo ok"})["ok"])
+
     def test_note(self):
         m = W.with_note([{"role": "user", "content": "hi"}], W.system_note(self.home))
         self.assertEqual(m[0]["role"], "system")
