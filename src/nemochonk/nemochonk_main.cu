@@ -1824,10 +1824,13 @@ struct Engine {
             }
 #endif
         }
-        // the expert cache: what --cache-gb asks, else the free VRAM less 0.75 GB
+        // the expert cache: what --cache-gb asks, else the free VRAM less a margin (NEMO_VRAM_MARGIN_GB, 0.75 GB by
+        // default: the desktop and other apps' share of the card, which Windows would otherwise page out)
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        size_t want = cache_gb >= 0 ? (size_t) (cache_gb * 1073741824.0) : (fr > (768ull << 20) ? fr - (768ull << 20) : (size_t) 0);
+        size_t margin = 768ull << 20;
+        if (const char* v = std::getenv("NEMO_VRAM_MARGIN_GB")) margin = (size_t) (std::max(0.25, std::atof(v)) * 1073741824.0);
+        size_t want = cache_gb >= 0 ? (size_t) (cache_gb * 1073741824.0) : (fr > margin ? fr - margin : (size_t) 0);
         want = std::min<size_t>(want, fr > (256ull << 20) ? fr - (256ull << 20) : (size_t) 0);
         n_slots = slot_bytes ? (int) (want / slot_bytes) : 0;
         if (n_slots < n_used) die("VRAM for " + std::to_string(n_slots) + " experts, a token needs " + std::to_string(n_used) +
