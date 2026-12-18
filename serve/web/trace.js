@@ -359,8 +359,10 @@ export function paintTrace(el, m, o) {
     const stats = [L.secs != null ? `<span>${fmt(L.secs, L.secs < 10 ? 1 : 0)} <small>s</small></span>` : "",
                    hide && L.tokens ? `<span>${ktok(L.tokens)} <small>tok</small></span>` : "",
                    hide && L.rate ? `<span>${fmt(L.rate, L.rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
-    h = `<span class="think-pulse" aria-hidden="true"></span><span class="think-head__title">Thinking</span>${levelHtml(o.level)}` +
-        `<span class="think-head__stats num">${stats}</span>` +
+    // (between two rounds it reads the tools' results again: say so here too, not only in the sidebar)
+    const rd = o.reading, rdPct = rd && rd.pct != null ? `<span>${fmt(rd.pct)} <small>%</small></span>` : "";
+    h = `<span class="think-pulse" aria-hidden="true"></span><span class="think-head__title">${rd ? "Reading" : "Thinking"}</span>${levelHtml(o.level)}` +
+        `<span class="think-head__stats num">${rd ? rdPct : stats}</span>` +
         `<button type="button" class="think-hide" data-think="hide" aria-expanded="${!hide}">${hide ? "Show" : "Hide"}</button>`;
     card.classList.toggle("is-hidden", hide);
   } else {
@@ -395,8 +397,14 @@ export function paintTrace(el, m, o) {
                html: `<div class="trace-row trace-sum" role="listitem"><span class="trace-node"><i></i></span><div class="trace-text num"></div></div>`});
     items.slice(from).forEach((x, i, shown) => {
       if (x[0] === "t") rows.push(toolRow(m, x[1]));
-      else rows.push(stepRow(`s${x[1]}`, i === shown.length - 1 ? "is-now" : "is-full", r.slice(x[1], x[2])));
+      else rows.push(stepRow(`s${x[1]}`, i === shown.length - 1 && !o.reading ? "is-now" : "is-full", r.slice(x[1], x[2])));
     });
+    if (o.reading) {
+      const rd = o.reading;
+      rows.push({key: "read", sig: "read", text: ["Reading the results", rd.tokens ? `${fmt(rd.tokens)} tok` : null,
+                                                  rd.pct != null ? `${fmt(rd.pct)}%` : null].filter(Boolean).join(" · "),
+                 html: `<div class="trace-row trace-read" role="listitem"><span class="trace-node"><span class="spin" aria-hidden="true"></span></span><div class="trace-text num"></div></div>`});
+    }
   } else {
     // the trace, folded: the first step, each tool call with the step before and after it, the last three steps; the runs
     // in between one row each ("… 142 steps · ≈18.4K tokens"), opened a slice at a time

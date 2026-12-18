@@ -5917,6 +5917,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     agent = getattr(hub, "agent", None)                  # the chat's plan and guards (serve/agent.py), web app only
     total, rounds, done = 0, 0, None
     hush = False                                         # a round the user doesn't see (the plan put right after it)
+    thought, clock = None, None                          # every round's reasoning tokens and timings, summed
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
@@ -5944,6 +5945,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                         continue
             yield kind, x
         total += done["completion_tokens"]
+        if done.get("reasoning_tokens") is not None:
+            thought = (thought or 0) + done["reasoning_tokens"]
+        clock = add_timings(clock, done.get("timings"))
         hush = False
         if (agent is not None and not calls and not own_calls and done["finish"] in ("stop", "length")
                 and not cancel.is_set()):
@@ -6043,7 +6047,32 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                                              cjk=svc._cjk_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
-    yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
+    # (the whole answer's counts, not its last round's: "Thought for 10 min" over 17 tools is not 183 tokens)
+    yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids),
+                   **({"reasoning_tokens": thought} if thought is not None else {}),
+                   **({"timings": clock} if clock else {})}
+
+
+def add_timings(a: dict | None, b: dict | None) -> dict | None:
+    """Two rounds' `timings` as one: tokens and milliseconds summed, the rates worked out again from the sums, so the
+    speed is over the time spent writing only, not the tools' time in between."""
+    if not b:
+        return a
+    if not a:
+        return dict(b)
+    out = dict(b)
+    for k in ("prompt_n", "prompt_ms", "predicted_n", "predicted_ms", "draft_n", "draft_n_accepted"):
+        if a.get(k) is not None or b.get(k) is not None:
+            out[k] = round((a.get(k) or 0) + (b.get(k) or 0), 1) if k.endswith("_ms") else (a.get(k) or 0) + (b.get(k) or 0)
+    out["cache_n"] = b.get("cache_n", a.get("cache_n"))
+    # (the engine's decoded count gives the rate, as in request_timings: rate x time back to tokens, then summed)
+    dec = sum((x.get("predicted_per_second") or 0) * (x.get("predicted_ms") or 0) / 1000 for x in (a, b))
+    pn, pms, dms = out.get("prompt_n") or 0, out.get("prompt_ms") or 0, out.get("predicted_ms") or 0
+    out["prompt_per_token_ms"] = round(pms / pn, 3) if pn else None
+    out["prompt_per_second"] = round(pn / (pms / 1000), 1) if pn and pms > 0 else None
+    out["predicted_per_token_ms"] = round(dms / dec, 3) if dec else None
+    out["predicted_per_second"] = round(dec / (dms / 1000), 1) if dec and dms > 0 else None
+    return out
 
 
 LANGUAGE_AGAIN = "\n\n(Keep writing to the user in the language of their last message.)"

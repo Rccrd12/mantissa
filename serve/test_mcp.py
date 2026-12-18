@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
-from serve.server import LANGUAGE_AGAIN, ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import LANGUAGE_AGAIN, ByteTokenizer, add_timings, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = str(ROOT / "serve" / "mcp_fake_server.py")
@@ -313,6 +313,29 @@ class ToolLoop(unittest.TestCase):
         self.assertIn("<function=fake__echo>\n<parameter=text>\nhello from the tool\n</parameter>", second)
         self.assertIn("<tool_response>\nhello from the tool" + LANGUAGE_AGAIN + "\n</tool_response>", second)
         self.assertEqual(cs[-1]["usage"]["prompt_tokens"], len(self.engine.prompts[1]))
+
+    def test_usage_counts_every_round(self):
+        # the answer's reasoning tokens are all its rounds', not the last one's
+        self.start(call_script("fake__echo", text="x").replace("</think>", "Ragiono a lungo.</think>", 1),
+                   "Ancora.</think>\n\nFatto.")
+        code, text = self.post({"strata_mcp": True})
+        self.assertEqual(code, 200, text)
+        usage = self.chunks(text)[-1]["usage"]
+        end = len("</think>")                      # (a byte a token, the closing tag counted with the thinking)
+        self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"],
+                         len("Ragiono a lungo.") + end + len("Ancora.") + end)
+
+    def test_timings_add_up(self):
+        a = {"cache_n": 0, "prompt_n": 100, "prompt_ms": 1000.0, "predicted_n": 50, "predicted_ms": 5000.0,
+             "predicted_per_second": 10.0}
+        b = {"cache_n": 90, "prompt_n": 20, "prompt_ms": 500.0, "predicted_n": 30, "predicted_ms": 1000.0,
+             "predicted_per_second": 30.0}
+        t = add_timings(add_timings(None, a), b)
+        self.assertEqual((t["prompt_n"], t["predicted_n"], t["cache_n"]), (120, 80, 90))
+        self.assertEqual((t["prompt_ms"], t["predicted_ms"]), (1500.0, 6000.0))
+        self.assertAlmostEqual(t["predicted_per_second"], 13.3)   # 80 tokens in 6 s of writing
+        self.assertAlmostEqual(t["prompt_per_second"], 80.0)
+        self.assertIs(add_timings(a, None), a)
 
     def test_non_stream(self):
         self.start(call_script("fake__add", a=2, b=3), "</think>\n\n5.")
