@@ -13,7 +13,7 @@ const num = (k, d) => Number(opt(k, d));
 const SCALE = num('--scale', 1.5), ALLOW_WAIT = num('--allow-wait-s', 1.2), END_S = num('--end-s', 150);
 const PREVIEW_S = num('--preview-s', 6), MON_S = num('--monitor-s', 0), CHANNEL = opt('--channel', 'msedge');
 const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf8').trim()
-  : 'Make expenses.csv with a month of sample expenses and a Python script that charts the total per category. Run it.';
+  : 'Make expenses.csv with a month of sample expenses, a Python script that prints the total per category, and a web page that charts them. Run the script.';
 
 (async () => {
   fs.mkdirSync(out, { recursive: true });
