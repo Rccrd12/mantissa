@@ -16,6 +16,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import ast
 import json
 import copy
 import re
@@ -88,6 +89,10 @@ class ChatTemplate:
         # and the result goes in its own turn.  No levels: on or off.  Gemma4Rewriter turns the output into what
         # OutputParser reads.
         self.gemma4 = "<|tool_call>call:" in self.source and "<|channel>thought" in self.source
+        # Mistral 5 Nano (the GGUF's template): [MODEL_SETTINGS]{"reasoning_effort": low | high | max}[/MODEL_SETTINGS]
+        # before the turns, low when told nothing; its thinking [THINK]...[/THINK] and its calls
+        # [TOOL_CALLS]NAME[ARGS]{...} are read by MistralRewriter.  No level turns thinking off
+        self.mistral = "[MODEL_SETTINGS]" in self.source and "[INST]" in self.source
         # the text that ends a tool call in this template's own form (the loop guard's block, _block_suffixes)
         self.call_end = G4_CALL_END if self.gemma4 else CALL_END
 
@@ -126,6 +131,15 @@ class ChatTemplate:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
             return self.template.render(messages=gemma4_messages(messages), tools=tools,
                                         add_generation_prompt=add_generation_prompt, enable_thinking=not off, **kwargs)
+        if self.mistral:
+            # the server's levels in its words: low, high, max; off and auto are its default, low
+            kwargs.pop("enable_thinking", None)
+            kwargs.pop("thinking_mode", None)
+            level = kwargs.pop("reasoning_effort", None)
+            if level in ("low", "high", "max"):
+                kwargs["reasoning_effort"] = level
+            # (rendered here, not by the GGUF's template: it drops the tools, so the model never saw them)
+            return mistral_render(messages, tools, kwargs.get("reasoning_effort") or "low")
         if self.qwen4_effort:
             # the server's levels in Qwen4's words (low / high / max -> low / high / xhigh; auto or none named: its
             # default, high); thinking off as enable_thinking=false alone, which its template writes as off
@@ -705,20 +719,81 @@ ARG_KEY, ARG_KEY_END = "<arg_key>", "</arg_key>"   # the keyed form: NAME<arg_ke
 ARG_VAL, ARG_VAL_END = "<arg_value>", "</arg_value>"
 
 
-def _declared_type(schema):
-    """A parameter schema's type for decoding: its plain "type"."""
-    return (schema or {}).get("type")
+def _schema_types(schema, root, depth: int = 0) -> set | None:
+    """The JSON types a parameter schema admits ("string", "number", "null"...), or None when it does not say (no type,
+    a $ref it cannot follow).  It reads what MCP servers and harnesses generate besides a plain "type": a list of
+    types, anyOf/oneOf/allOf (Pydantic's optional field is anyOf string or null), an enum or a const, and a local $ref
+    into the tool's own $defs (Pydantic's enums)."""
+    if not isinstance(schema, dict) or depth > 8:
+        return None
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        node = root
+        for part in ref.removeprefix("#/").split("/") if ref.startswith("#/") else [None]:
+            node = node.get(part) if isinstance(node, dict) and part is not None else None
+        return _schema_types(node, root, depth + 1)
+    t = schema.get("type")
+    if isinstance(t, str):
+        return {t}
+    if isinstance(t, list) and t and all(isinstance(x, str) for x in t):
+        return set(t)
+    for key in ("enum", "const"):
+        if key in schema:
+            values = schema[key] if key == "enum" and isinstance(schema[key], list) else [schema[key]]
+            kinds = {_JSON_TYPE.get(type(v)) for v in values}
+            return None if not values or None in kinds else kinds
+    for key in ("anyOf", "oneOf"):
+        if isinstance(schema.get(key), list) and schema[key]:
+            kinds = [_schema_types(s, root, depth + 1) for s in schema[key]]
+            return None if any(k is None for k in kinds) else set().union(*kinds)
+    if isinstance(schema.get("allOf"), list):
+        kinds = [k for k in (_schema_types(s, root, depth + 1) for s in schema["allOf"]) if k is not None]
+        return set.intersection(*kinds) if kinds else None
+    return None
+
+
+_JSON_TYPE = {str: "string", bool: "boolean", int: "integer", float: "number", list: "array", dict: "object",
+              type(None): "null"}
+
+
+def _declared_type(schema, root=None):
+    """A parameter schema's type for decoding: "string" when every value it admits besides null is a string (a plain
+    "type": "string", ["string", "null"], Pydantic's anyOf string or null, an enum of strings), else its "type" when it
+    has one, else what _schema_types reads (a set, or None).  A string's value is passed on as the model wrote it: "42"
+    or "true" stays text, as the tool's schema asks (decoded, the client's check refused the call)."""
+    kinds = _schema_types(schema, root if root is not None else schema)
+    if kinds and kinds - {"null"} == {"string"}:
+        return "string"
+    t = (schema or {}).get("type") if isinstance(schema, dict) else None
+    return t if isinstance(t, str) else kinds
 
 
 def _arg_value(value: str, declared) -> object:
     """A parameter's text as the client gets it: as written when the schema says string, else JSON-decoded when it
-    parses (numbers, booleans, objects, arrays), else as written."""
+    parses (numbers, booleans, objects, arrays), else as written.  Models write a few values Python's way: True/False
+    for a boolean, and an object or a list with single quotes, which JSON does not read; those are read when the schema
+    asks for that type (else the client's check refused the call)."""
     if declared == "string":
         return value
     try:
         return json.loads(value)
     except ValueError:
-        return value
+        pass
+    kinds = {declared} if isinstance(declared, str) else (declared or set())
+    s = value.strip()
+    if "boolean" in kinds and s in ("True", "False"):
+        return s == "True"
+    if kinds & {"object", "array"} and s[:1] in "{[" and s:
+        try:
+            v = ast.literal_eval(s)
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            return value
+        if isinstance(v, (dict, list)):
+            try:
+                return json.loads(json.dumps(v))      # (only what JSON can carry: a set or bytes stay text)
+            except (TypeError, ValueError):
+                return value
+    return value
 
 
 PARAM_END = "</parameter>"
@@ -769,7 +844,8 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     JSON-decoded when the tool's schema says the parameter is not a string (or, without a schema, when they parse as
     JSON objects/arrays/numbers/booleans)."""
     body = body.strip()
-    props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    params = (schema or {}).get("parameters") or {}
+    props = params.get("properties") or {}
     if not body.startswith(FUNC_START):
         name = call_name(body)
         rest = body[len(body.split("<", 1)[0]):]
@@ -789,7 +865,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             end = rest.find(ARG_VAL_END)
             value = rest[:end] if end >= 0 else rest
             rest = rest[end + len(ARG_VAL_END):] if end >= 0 else ""
-            args[key] = _arg_value(value, _declared_type(props.get(key)))
+            args[key] = _arg_value(value, _declared_type(props.get(key), params))
         return ToolCall(name=name, arguments=args)
     if ">" not in body:
         raise MalformedToolCall(body)
@@ -810,14 +886,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             value = value[1:]
         if value.endswith("\n"):
             value = value[:-1]
-        declared = _declared_type(props.get(pname))
-        if declared == "string":
-            args[pname] = value
-        else:
-            try:
-                args[pname] = json.loads(value)
-            except ValueError:
-                args[pname] = value
+        args[pname] = _arg_value(value, _declared_type(props.get(pname), params))
     return ToolCall(name=name, arguments=args)
 
 
@@ -1098,6 +1167,100 @@ class InklingRewriter:
                 "".join(ARG_KEY + k + ARG_KEY_END + ARG_VAL + val(v) + ARG_VAL_END for k, v in args.items()) + CALL_END)
 
 
+# ------------------------------------------------------------------------------------------------ Mistral 5 Nano
+MS_THINK, MS_THINK_END = "[THINK]", "[/THINK]"               # the thinking: [THINK]...[/THINK]
+MS_CALLS, MS_ARGS = "[TOOL_CALLS]", "[ARGS]"                 # a call: [TOOL_CALLS]NAME[ARGS]{...}
+MS_BOS, MS_EOS = "<s>", "</s>"                               # its text's start, and where its turn ends
+
+
+class MistralRewriter(InklingRewriter):
+    """Mistral 5 Nano's output rewritten, as it streams, into what OutputParser reads - InklingRewriter's work with
+    Mistral's marks.  [THINK] opens the reasoning and [/THINK] closes it; a call is [TOOL_CALLS]NAME[ARGS]{JSON
+    arguments}, several calls one after the other, each read as InklingRewriter reads {"name": NAME, "args": {...}}
+    (whole at its end, or piece by piece once it is long).  The answer's end, </s>, ends a call still open."""
+
+    MARKS = (MS_THINK, MS_THINK_END, MS_CALLS, MS_ARGS, MS_EOS)
+
+    def _mark(self, m: str) -> str:
+        out = self._end_call() if self.mode == "call" else ""
+        if m == MS_THINK:
+            self.mode = "think"
+            if self.open:
+                return out
+            self.open = True
+            return out + THINK_AGAIN
+        if m == MS_THINK_END:
+            self.mode = "text"
+            return out + self._close()
+        if m == MS_CALLS:
+            self.mode, self.name = "name", ""
+            return out
+        if m == MS_ARGS:
+            name = self.name.strip()
+            self.mode, self.body = "call", ""
+            self._stream_reset()
+            return out + self._text('{"name": %s, "args": ' % json.dumps(name))
+        self.mode = "between"           # </s>
+        return out
+
+    def _end_call(self) -> str:
+        """The call's end: its arguments' object closed in the {"name", "args"} body InklingRewriter reads."""
+        out = self._text("}")
+        return out + super()._end_call()
+
+    def _text(self, s: str) -> str:
+        if self.mode == "between" and s.strip():      # (text after a call, with no mark: the answer's)
+            self.mode = "text"
+            return self._close() + s
+        return super()._text(s)
+
+
+def mistral_render(messages: list[dict], tools: list[dict] | None, effort: str = "low") -> str:
+    """Mistral 5 Nano's prompt as Mistral's own tokenizer (mistral-common) writes it.  The GGUF's template has no
+    tools and no tool turns, so it is not used: the tools go as [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS] just before
+    the last user message, a past call as the model writes it ([TOOL_CALLS]NAME[ARGS]{...}</s>) and a tool's result
+    as [TOOL_RESULTS]...[/TOOL_RESULTS] on its own, no [INST].  One system message at the start (the others joined to
+    it), a past answer without its thinking, text only."""
+    system, turns = [], []
+    for m in messages:
+        role, text = m.get("role"), m.get("content")
+        if not isinstance(text, str):
+            text = "".join(p.get("text", "") for p in text or [] if isinstance(p, dict))
+        if role in ("system", "developer"):
+            system.append(text)
+            continue
+        if role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                args = fn.get("arguments")
+                args = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
+                text += MS_CALLS + str(fn.get("name") or "") + MS_ARGS + args
+        elif role != "tool":
+            role = "user"
+        if turns and turns[-1]["role"] == role and role != "tool":   # (two turns of one side in a row: one turn)
+            turns[-1]["content"] += ("" if role == "assistant" else "\n\n") + text
+        else:
+            turns.append({"role": role, "content": text})
+    if effort not in ("low", "high", "max"):
+        effort = "low"
+    out = [MS_BOS]
+    if system:
+        out.append("[SYSTEM_PROMPT]" + "\n\n".join(system) + "[/SYSTEM_PROMPT]")
+    out.append('[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]')
+    specs = [t if "function" in t else {"type": "function", "function": t} for t in tools or []]
+    last_user = max((i for i, t in enumerate(turns) if t["role"] == "user"), default=-1)
+    for i, t in enumerate(turns):
+        if t["role"] == "user":
+            if i == last_user and specs:
+                out.append("[AVAILABLE_TOOLS]" + json.dumps(specs, ensure_ascii=False) + "[/AVAILABLE_TOOLS]")
+            out.append("[INST]" + t["content"] + "[/INST]")
+        elif t["role"] == "tool":
+            out.append("[TOOL_RESULTS]" + t["content"] + "[/TOOL_RESULTS]")
+        else:
+            out.append(t["content"] + MS_EOS)
+    return "".join(out)
+
+
 # ------------------------------------------------------------------------------------------------ Gemma 4
 G4_BOS = "<bos>"
 G4_CHANNEL, G4_CHANNEL_END = "<|channel>", "<channel|>"      # the thinking: <|channel>thought\n...<channel|>
@@ -1345,7 +1508,7 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  strict_tools: bool = False, single_tool: bool = False, token_only_end: bool = False,
-                 inkling: bool = False, gemma4: bool = False):
+                 inkling: bool = False, gemma4: bool = False, mistral: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token, so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1356,11 +1519,12 @@ class OutputParser:
         # Inkling 2's typed segments, rewritten into the keyed call form (InklingRewriter): it sends JSON values, so
         # the parser takes them without the tools' schemas
         # (Gemma 4's thinking channel and its own call notation the same way: Gemma4Rewriter)
-        self.rewriter = Gemma4Rewriter(thinking) if gemma4 else InklingRewriter(thinking) if inkling else None
+        self.rewriter = Gemma4Rewriter(thinking) if gemma4 else InklingRewriter(thinking) if inkling else \
+            MistralRewriter(thinking) if mistral else None
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
-        self.schemas = {} if inkling or gemma4 else {t.get("name"): t for t in tools or []}
+        self.schemas = {} if inkling or gemma4 or mistral else {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
@@ -1420,14 +1584,15 @@ class OutputParser:
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.sparam = None           # the parameter whose value is being streamed
         self.keyed = False           # the call is in the keyed form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
         self.scan_final = False      # the scan sees the whole call body (its </tool_call> arrived): see param_end
 
     def _start_call(self, name: str, out: list, args) -> None:
         self.scall = ToolCall(name=name, arguments={})
-        props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-        self.sdeclared = {k: _declared_type(v) for k, v in props.items()}
+        params = (self.schemas.get(name) or {}).get("parameters") or {}
+        self.sdeclared = {k: _declared_type(v, params) for k, v in (params.get("properties") or {}).items()}
         out.append(Event("tool_start", call=self.scall))
         args("{")
 
@@ -1472,7 +1637,7 @@ class OutputParser:
                 v0 = len(after) - len(after.lstrip())
                 if not after[v0:].startswith(ARG_VAL):
                     return out
-                pname = stripped[len(ARG_KEY):k1].strip()
+                pname = self.sparam = stripped[len(ARG_KEY):k1].strip()
                 args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                 self.sfirst = False
                 self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
@@ -1490,7 +1655,7 @@ class OutputParser:
                     b = stripped.find(">")
                     if b < 0:
                         return out
-                    pname = stripped[11:b]
+                    pname = self.sparam = stripped[11:b]
                     args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                     self.sfirst = False
                     self.sp += b + 1
@@ -1559,10 +1724,7 @@ class OutputParser:
                         value = value[1:]
                     if value.endswith("\n"):
                         value = value[:-1]
-                try:
-                    v = json.loads(value)
-                except ValueError:
-                    v = value
+                v = _arg_value(value, self.sdeclared.get(self.sparam))
                 args(json.dumps(v, ensure_ascii=False))
                 self.sp += end + len(self.vend)
                 self.ss = "between"

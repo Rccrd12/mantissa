@@ -692,6 +692,21 @@ if(STRATA_ENABLE_CUDA)
     endif()
   endif()
 
+  # mantissa-nemochonk: Mistral 5 Nano (NemoChonk-Nano-95B-A7B, src/nemochonk/nemochonk_main.cu), on native_mmvq's
+  # kernels; ref/nemochonk.py is its specification
+  if(STRATA_ENABLE_CUDA)
+    # (its CPU lane: gemma4_cpu.cpp's kernels, with the AVX2 options and objects mantissa-gemma4's lines give that file)
+    add_executable(mantissa-nemochonk src/nemochonk/nemochonk_main.cu src/gemma4/gemma4_cpu.cpp)
+    if(TARGET gemma4_row4)
+      target_sources(mantissa-nemochonk PRIVATE $<TARGET_OBJECTS:gemma4_row4> $<TARGET_OBJECTS:gemma4_iq256>)
+    endif()
+    target_include_directories(mantissa-nemochonk PRIVATE include src/gemma4 ${_strata_gpu_include_directories})
+    target_link_libraries(mantissa-nemochonk PRIVATE strata_kernels ${_strata_gpu_runtime_target} Threads::Threads)
+    if(MSVC)
+      target_compile_options(mantissa-nemochonk PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+    endif()
+  endif()
+
   # ---- the attention building blocks (GQA, MLA) an engine puts together from a ModelSpec ----
   add_library(strata_blocks STATIC src/blocks/attn_blocks.cu)
   target_include_directories(strata_blocks PUBLIC include)
@@ -1228,6 +1243,11 @@ if(STRATA_NATIVE_EXPERTS)
     if(TARGET mantissa-gemma4)
       target_link_libraries(mantissa-gemma4 PRIVATE strata_mmq)
       target_compile_definitions(mantissa-gemma4 PRIVATE G4_MMQ=1)
+    endif()
+    # mantissa-nemochonk's prompt: an expert picked by many of a batch's tokens on the same MMQ kernels
+    if(TARGET mantissa-nemochonk)
+      target_link_libraries(mantissa-nemochonk PRIVATE strata_mmq)
+      target_compile_definitions(mantissa-nemochonk PRIVATE NEMO_MMQ=1)
     endif()
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1)
     target_link_libraries(strata_engine PUBLIC strata_mmq ${_strata_gpu_blas_target})

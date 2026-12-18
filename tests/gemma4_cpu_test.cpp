@@ -27,7 +27,8 @@ int main() {
                        {8, 32, 34, "Q8_0"}, {12, 256, 144, "Q4_K"}, {13, 256, 176, "Q5_K"}, {14, 256, 210, "Q6_K"},
                        {20, 32, 18, "IQ4_NL"}, {23, 256, 136, "IQ4_XS"}, {11, 256, 110, "Q3_K"},
                        {10, 256, 84, "Q2_K"}, {16, 256, 66, "IQ2_XXS"}, {17, 256, 74, "IQ2_XS"},
-                       {18, 256, 98, "IQ3_XXS"}, {21, 256, 110, "IQ3_S"}, {22, 256, 82, "IQ2_S"}};
+                       {18, 256, 98, "IQ3_XXS"}, {21, 256, 110, "IQ3_S"}, {22, 256, 82, "IQ2_S"},
+                       {39, 32, 17, "MXFP4"}};
     for (const T& t : types) {
         for (int n : {704, 2816}) {
             if (n % t.be) continue;
@@ -40,6 +41,7 @@ int main() {
                     uint8_t* p = W.data() + r * rb + (size_t) b * t.bb;
                     if (t.type == 14) put_h(p + 208, 0.001f * (1 + nd(rng) * 0.1f));
                     else if (t.type == 11) put_h(p + 108, 0.002f * (1 + nd(rng) * 0.1f));
+                    else if (t.type == 39) p[0] = (uint8_t) (118 + byte(rng) % 12);   // (E8M0: 2^-10 .. 2^1)
                     else if (t.type == 10) { put_h(p + 80, 0.002f * (1 + nd(rng) * 0.1f)); put_h(p + 82, 0.002f * nd(rng)); }
                     else {
                         put_h(p, 0.01f * nd(rng));

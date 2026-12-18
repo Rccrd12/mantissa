@@ -63,6 +63,7 @@ export const metricsUrl = (all, look) => "metrics" + ((q) => (q ? `?${q}` : ""))
   [all && "requests=all", !look && "hw=0"].filter(Boolean).join("&"));
 export async function poll() {
   try {
+    const asked = performance.now();
     const r = await fetch(metricsUrl(reqAll.on, looksAtHardware()), {headers: headers()});
     if (await signInAgain(r)) return;
     if (r.status === 401) {
@@ -70,6 +71,7 @@ export async function poll() {
       if (!keyWarned) { keyWarned = true; toast("warn", "API key needed", "Add it in Settings › Connect your tools.", 6000); }
     } else if (r.ok) {
       S.metrics = await r.json();
+      S.metricsAt = asked;      // (when it was asked: a token streamed after it says the prompt is read, whatever it says)
       S.conn = "ok";
       fails = 0;
       if (!healthAgain && healthBeforeLoad(S.health, S.metrics.live)) {   // (the model has loaded since: what it supports)

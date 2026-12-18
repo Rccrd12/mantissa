@@ -469,6 +469,10 @@ def config_key(cfg: dict) -> str | None:
     inst = cfg.get("installer")
     if not isinstance(inst, dict):
         return None
+    if Path(str(cfg.get("exe", "")).replace("\\", "/")).name.startswith("mantissa-nemochonk"):
+        # (Mistral 5 Nano's engine, which the setup doesn't install: a record the Models page wrote on a save is not a
+        # Qwen4 quant, and the page names its GGUF's own)
+        return inst.get("quant")
     if family_of(cfg) == "qwen":   # (its keys are lower case: a hand-edited key is the same files and the same name)
         return str(inst.get("qwen_quant") or QWEN4).lower()
     return inst.get("quant")

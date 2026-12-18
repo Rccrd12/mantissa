@@ -782,7 +782,9 @@ class Workspace:
         import subprocess
         import sys
         if os.name == "nt":
-            subprocess.Popen(["explorer", f"/select,{full}"])
+            # one string, as Explorer reads it: a list quotes the whole "/select,..." when the path has a space, and
+            # Explorer, not understanding it, opens Documents instead
+            subprocess.Popen(f'explorer /select,"{full}"')
         elif sys.platform == "darwin":
             subprocess.Popen(["open", "-R", str(full)])
         else:
@@ -954,8 +956,10 @@ class Journal:
         needs nothing (it goes when the answer is undone).  budget: the most bytes kept, for a command's files."""
         self.begin()
         kept, n = self.meta["kept"], 0
+        existed = set(self.meta.get("existed") or [])
         for rel in rels:
-            if rel in kept:
+            # (a file this answer made, a copy it took in, needs nothing either: kept, an undo would bring it back)
+            if rel in kept or rel not in existed:
                 continue
             full = self.ws.dir.joinpath(*rel.split("/"))
             if not full.is_file() or _is_link(full):
@@ -988,6 +992,8 @@ class Journal:
                     if _rel(base + (n,)) not in existed:
                         (Path(at) / n).unlink(missing_ok=True)
         for rel, name in (self.meta.get("kept") or {}).items():
+            if rel not in existed:                   # (made by the answer, then changed: it goes, as it came)
+                continue
             src = self.home / name
             to = top.joinpath(*rel.split("/"))
             if src.is_file():

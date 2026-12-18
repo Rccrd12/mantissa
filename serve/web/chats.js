@@ -904,6 +904,7 @@ export async function answer(resumeJob = null, watch = false) {
         if (d.reasoning_content || d.content) {               // (the line under the answer being written: its tokens so far)
           m._n = (m._n || 0) + 1;
           const now = performance.now();
+          m._tokAt = now;                                     // (the last token: past the prompt, whatever /metrics said)
           if (!m._t0) m._t0 = now;
           // (and the last few seconds of it, for the live speed: the oldest sample past the window stays as its start)
           const w = m._w || (m._w = []);
@@ -1002,7 +1003,7 @@ export async function answer(resumeJob = null, watch = false) {
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const secs = firstAt ? (performance.now() - firstAt) / 1000 : 0;
   m.meta = answerMeta(m, n, secs);
-  delete m._n; delete m._nr; delete m._t0; delete m._w; delete m._th0; delete m._late;
+  delete m._n; delete m._nr; delete m._t0; delete m._w; delete m._th0; delete m._late; delete m._tokAt;
   m.speed = n ? speedOf(m, n, secs, usage, !resumeJob) : undefined;
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
   else {
@@ -1355,6 +1356,11 @@ async function readViaServer(f, mark) {
     return;
   }
   attached({kind: "file", name: f.name, text: j.text, ...mark});
+  // a scan for a model that reads no pictures: its text came from the system's OCR (serve/ocr.py)
+  if (j.ocr) {
+    toast("info", `${what} read from the scan`, `${f.name}${j.note ? `, ${j.note}` : ""}: names and numbers may be misread.`, 9000);
+    return;
+  }
   if (j.format !== "text file" || j.truncated)
     toast(j.truncated ? "warn" : "success", `${what} attached`, `${f.name}: ${fmt(j.text.length)} characters${j.pages ? ` from ${j.pages} pages` : ""}` +
       (j.truncated ? " - the rest is over the limit for this model's context." : "."), 8000);

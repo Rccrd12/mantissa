@@ -9,6 +9,16 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.1.0 (2026-12-18)
 
+**Mantissa opens on the chat.** With the model not loaded yet it opened on the Models page; the first message loads
+the model, as Load does.
+
+**A scanned PDF attaches before the model has loaded.** With a model that reads images but was not loaded yet, its pages
+were refused as if the model read none; they now attach as pictures, as they do once it has loaded.
+
+**A model without images reads a scanned PDF's text.** Its pages are read by the OCR Windows already has, up to 20, and
+attached as text with a note that names and numbers may be misread; elsewhere by tesseract when it is installed. Without
+an OCR the message says to choose a model that reads images.
+
 **The model works on copies of your files.** Each chat has a folder of its own: the model copies a file
 or a folder of this PC into it, then reads, searches and changes the copies, never the originals. Under the answer each
 changed copy shows its differences and **Write it over the original**, which is the only way a change reaches your file.
@@ -54,12 +64,15 @@ prints shows as it comes, prompts included, and a line typed at the bottom goes 
 a number plays there. Closing the panel stops it.
 
 **An answer written again takes its files back.** Regenerate, or an earlier message edited, undoes what the answers
-removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A fork gets its own
-copy of the folder, as it was at the message it starts from.
+removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A copy the answer took in and then changed goes
+too, so the next answer's copy keeps its name instead of becoming `game (2).html`. A fork gets its own copy of the
+folder, as it was at the message it starts from. Show in folder selects the file in Explorer even when its name has a
+space, instead of opening Documents.
 
 **Delete removes one message.** Under every message, yours too, with Undo; the last answer's files go with it.
 A command that ran and ended with a code other than 0, like a failing test, shows that code instead of a red Error.
 When the model reads a tool's result again before going on, the answer shows how far it has read, not only the sidebar.
+It says Reading only while it reads: Thinking or Writing as soon as the first token of the next round shows.
 An answer with tools counts the tokens and the speed of all its rounds, not only of the last one.
 When the model thinks again after it has written, its thought shows under the text as it comes, instead of a bare Writing.
 
@@ -356,6 +369,17 @@ read alone on an A100: 22.6 us instead of 37.3 at one token a window, 38.1 inste
 24 GB card (UD-IQ4_XS, the same client): 129 tok/s on mixed prompts instead of 111 and 193 on code instead of 163,
 with Drafting on; 97 instead of 88 without a drafter. `MANTISSA_HC_DOWN_QS=0 MANTISSA_HC_UP_PF=0
 MANTISSA_HC_NORM_REG=0`: the kernels of before. [SETTINGS.md](docs/SETTINGS.md).
+
+**Coding agents on Mantissa: Claude Code, OpenCode, Codex CLI and Qwen Code tried, and a page for each.** All four ran
+whole agent turns against the server, two tool calls at once included, and `serve/test_harnesses.py` replays their
+requests on every push. What they showed: a tool parameter that takes a string or null (Pydantic's optional field, as
+MCP servers write it) got `"42"` or `"true"` decoded into a number or a boolean, which the agent's schema check refused;
+now it stays text, as do `["string", "null"]` and enums of strings, while Python's `True` and single-quoted objects are
+read where the schema asks for them. A prompt over the context on `/v1/messages` is refused in Anthropic's shape and
+words ("prompt is too long: N tokens > M maximum"), which Claude Code answers by compacting the conversation;
+`/v1/messages/count_tokens` counts with the model's tokenizer (Claude Code's `/context`); and `parallel_tool_calls:
+false` on Chat Completions, or Anthropic's `disable_parallel_tool_use`, ends the answer at the first call, as on
+Responses. [HARNESSES.md](docs/HARNESSES.md).
 
 ## 2.0.1 (2026-12-10)
 

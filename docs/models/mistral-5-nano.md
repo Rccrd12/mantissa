@@ -1,0 +1,63 @@
+# Mistral 5 Nano on Mantissa: a first run
+
+`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_XXS`, `IQ2_S` or `MXFP4_MOE`. Text only.
+
+Back to the [README](../../README.md) · the other models: [other-models.md](other-models.md)
+
+## What it is
+
+40 layers held in three residual streams: 32 gated DeltaProduct layers, a recurrent state in place of a KV cache, and 8 attention layers with one KV head and a lightning indexer that reads only 2,048 past positions once the context is longer. 28 layers route each token to 10 of 512 experts that work in a 768-wide latent space. The GGUF's tokenizer is Mistral's Tekken (`tekken-num3`).
+
+The engine follows `ref/nemochonk.py`, a reference forward pass held to llama.cpp PR 35028 on a tiny random model (`tests/nemochonk_ref_test.py`).
+
+## Run it
+
+1. Build `mantissa-nemochonk` as in [CONTRIBUTING.md](../../CONTRIBUTING.md): `cmake --build build --target mantissa-nemochonk`.
+2. Download `IQ2_XXS` (29 GB, AtomicChat's calibrated quant) from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`; the config below runs it. Both parts of `MXFP4_MOE` (53.4 GB) keep the original expert weights but run three times slower; `IQ2_S` (28.8 GB) answers much worse.
+3. Write the tokenizer: `python tools/strata_tokenizer.py --gguf models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf --out mistral5-nano`.
+4. Copy [mantissa-mistral5-nano.json](../mistral5-nano/mantissa-mistral5-nano.json) to Mantissa's folder, and the model appears on the Models page.
+
+## What to expect
+
+On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
+
+| GGUF | Prompt, 4K / 16K / 32K / 64K tokens | Answer, code |
+|---|---|---|
+| `IQ2_XXS`, 29 GB | 291 / 345 / 350 / 324 tok/s | 19.6 tok/s, 17.4 with the dense layers in Q8_0 |
+| `IQ2_S`, 28.8 GB | 66-72 tok/s at 663 tokens | 24-26 tok/s on a short chat |
+| `MXFP4_MOE`, 53.4 GB | 10-12 tok/s at 663 tokens | 7 tok/s, 13 after a short prompt |
+
+On the same code prompt, 300 tokens greedy, three runs each, interleaved: Mantissa 17.4 tok/s with the GGUF's Q8_0 dense layers, llama.cpp 14.0 (`-ngl 99 -ot exps=CPU -t 12`). The experts don't all fit in 32 GB of RAM, so the answer's speed depends on how many Windows' file cache holds: the same build gave 9-18 tok/s from run to run, and 24-25 on a text that repeats. llama.cpp read the 4K prompt at 232 tok/s by default, 415 with `-ub 2048` and the experts of 40 layers on the CPU; at 16K, 317.
+
+At long contexts, 120 tokens greedy: the answer comes at 24.3 tok/s at 4K, 21.9 at 16K, 24.2 at 32K and 23.3 at 64K; llama.cpp gives 331 / 22.0 tok/s at 32K and 363 / 24.4 at 64K. At 32K and 64K neither finds the first file of a long text again, so the config stops at 32K.
+
+`IQ2_S` fits in RAM; `MXFP4_MOE` doesn't, and the experts left out are read from the SSD. AtomicChat's `IQ2_S` loses too much: on the same 760-token text its perplexity is 17.3 in llama.cpp PR 35028 and 17.4 in Mantissa, against 3.6 and 3.5 for `MXFP4_MOE`, and in chat its thinking falls into loops. Use `MXFP4_MOE` for answers you need, and check a new quant with `llama-perplexity` before trusting it.
+
+How it runs: the experts the GPU's cache holds run there, the others on the CPU from RAM (the CPU lane), and the cache keeps the most picked. The prompt goes in batches of 256 tokens, each expert run once for all the tokens that picked it. A generated token's fixed work is replayed from CUDA graphs.
+
+- The thinking has three levels, low, high and max, and can't be turned off; low is the default.
+- The GGUF's chat template has no tools: a conversation with tool calls still runs, but the model isn't told which tools exist.
+- The recurrent state can't go back, so the engine keeps 8 checkpoints of it: a prompt that leaves the conversation a little way back, as when the loop guard drops repeats, restarts from the nearest one, under half a second instead of 25 s at 2,000 tokens. A changed message far back still restarts from the beginning.
+
+## MTP
+
+The GGUFs leave out the model's MTP head, which guesses the next three tokens. `tools/nemochonk_mtp_gguf.py` makes it a GGUF of its own from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`), and `--mtp FILE` loads it.
+
+With it 72% of the guesses are kept, 3.2 tokens a step. On `IQ2_XXS` two guesses a step, `NEMO_MTP_DRAFT=2`, were 9% faster on the laptop and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
+
+## Settings
+
+The engine reads a few environment variables, through the config's `env`:
+
+- `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; 12 was best for `IQ2_XXS` on the laptop, 8 for `IQ2_S`.
+- `NEMO_BATCH`: a prompt's batch, 256 by default; 2048 read prompts fastest on the laptop.
+- `NEMO_CPU_PIN=1`: each lane thread tied to one core; off by default, because a thread whose core Windows gave to something else held up the whole layer.
+- `NEMO_GUESS`: the next layer's experts a generated token asks of the file cache ahead, 10 by default, 0 for none.
+- `NEMO_TIER=1`: the lane's experts in a cache of the engine's own, read straight from the SSD, instead of Windows' file cache; on the laptop it held less and was slower.
+- `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.
+- `NEMO_DENSE_Q=5`: the dense layers on the GPU in Q5_0 instead of Q8_0, which leaves room for twice the experts: 19.6 tok/s against 16.8 on the laptop, perplexity 1.2-1.6% higher on code and technical prose. The config sets it; `4` loses about 9%.
+- `NEMO_RAM_FREE=1`: the weights the GPU holds leave Windows' file cache first; on the laptop 15% fewer SSD reads, no faster.
+- `NEMO_ATTN_IDX=0`: attention over every past position instead of only the 2,048 the indexer keeps; slower past 16K, 201 tok/s reading a 64K prompt against 324.
+- `NEMO_PROFILE=1`: where a token's time goes, in the log.
+- `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3.
+- `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none; `NEMO_CKPT_EVERY` the generated tokens between two, 128 by default.
