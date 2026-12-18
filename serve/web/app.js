@@ -115,6 +115,9 @@ addEventListener("hashchange", route);
 // ------------------------------------------------------------------ start
 const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... starts a chat (a shortcut)
 if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
+// the app always opens on the home: a #models, #monitor or #settings the window kept from the last time (a model
+// switch restarts the server and the page with its address) is dropped, so a model not loaded yet no longer opens Models
+if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 S.current = newChatObj();
 await inlineSprite();
 render(html`<${App}/>`, document.getElementById("app"));
