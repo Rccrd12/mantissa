@@ -43,6 +43,7 @@ td.log
 /.mantissa-app-options.json
 /chats-sync/
 /token-savings.json*
+/token-usage.json*
 /vision-memory.json
 /answers/
 /run-mantissa-*.sh

@@ -2,17 +2,16 @@
 // the running model - its context size, also on the Models page's Engine settings, and the port - sampling, thinking,
 // shared with other apps; Global instructions), Integrations (Connect your tools: the OpenAI and Anthropic base URLs, the
 // model's name, the API key and the examples on one page, as in v1.1.52; Use on your phone: other devices, their sign-in
-// and a QR code per address; MCP tools), Usage (the API prices the sidebar's
-// Saved counts with), Privacy (Data) and About (updates).  A change applies at once; the two that restart the model (the
+// and a QR code per address; MCP tools), Usage (the tokens the models read and wrote, their speed, the last 30
+// days), Privacy (Data) and About (updates).  A change applies at once; the two that restart the model (the
 // context size, the port) ask first.  The look ("Strumento"): two rounded panels on the ground - the list of pages, each
-// with its state on the right (the theme, Custom, the servers, the dollars saved, the version), and the open page, its
+// with its state on the right (the theme, Custom, the servers, the answers counted, the version), and the open page, its
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
 import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
         resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
-import {usd} from "./sidebar.js";
 import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
         reloadWhenBack, speculationText,
         budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
@@ -32,14 +31,14 @@ const GROUPS = [
   {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
                                   {id: "phone", label: "Use on your phone", icon: "phone"},
                                   {id: "tools", label: "Tools", icon: "tool"}]},
-  {label: "Usage", items: [{id: "savings", label: "Usage and savings", icon: "dollar"}]},
+  {label: "Usage", items: [{id: "usage", label: "Usage", icon: "activity"}]},
   {label: "Privacy", items: [{id: "data", label: "Data and privacy", icon: "disk"}]},
   {label: "About", items: [{id: "about", label: "About and updates", icon: "info"}]},
 ];
 const PAGES = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.id, i]));
 // other names a link or a hash may say: the Model page before the groups (its context size and port are on Chat
 // defaults now), and the revamp's API pages (one page again: Connect your tools)
-const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthropic: "connect"};
+const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthropic: "connect", savings: "usage"};
 // what the search box finds a page by, besides its name: the settings on it
 const FIND = {
   general: "theme dark light system look colours show thinking keyboard shortcuts keys",
@@ -51,7 +50,7 @@ const FIND = {
          "files folder copies",
   tools: "mcp servers tools web search internet browse fetch pages search service api key tavily brave exa " +
          "offline library zim kiwix wikipedia",
-  savings: "usage savings prices dollars cost api start over",
+  usage: "usage tokens read written cache speed tok/s answers chats days activity models reset",
   data: "data privacy clear delete chats browser",
   about: "about version updates troubleshooting report log gpu cpu ram hardware setup again check folder",
 };
@@ -82,9 +81,9 @@ function navState(id) {
     if (zimOn()) return "Offline";
     return P.mcp === false ? "Off" : n ? `${n} server${n === 1 ? "" : "s"}` : "";
   }
-  if (id === "savings") {
-    const v = S.metrics && S.metrics.savings ? S.metrics.savings.usd : null;
-    return v == null ? "" : v >= 10 ? `$${fmt(Math.round(v))}` : usd(v);
+  if (id === "usage") {
+    const n = S.metrics && S.metrics.usage ? S.metrics.usage.tokens : 0;
+    return n ? bigfmt(n) : "";
   }
   if (id === "phone") return phoneState();
   if (id === "data") { const n = S.chats.length; return `${fmt(n)} chat${n === 1 ? "" : "s"}`; }
@@ -100,7 +99,7 @@ const INTRO = {
   connect: () => "Use Mantissa from any OpenAI- or Anthropic-compatible app.",
   phone: () => "Open Mantissa on your phone, at home or away. No cloud in between.",
   tools: () => "Tools the model can use in this page's chat.",
-  savings: () => "What the same tokens would cost on each model's API.",
+  usage: () => "What your models read and wrote, and how fast.",
   data: () => "Your chats and files stay in this browser. The server keeps none.",
   about: () => "Version, hardware and a report for when something breaks.",
 };
@@ -866,82 +865,85 @@ function Data() {
       <button type="button" class="btn btn--danger btn--sm" onClick=${clearBrowser}>Clear</button><//><//>`;
 }
 
-// ------------------------------------------------------------------ Savings: the API prices the sidebar's Saved counts with
-// (serve/savings.py: built-in prices per model, or the ones set here; the file keeps tokens, so a change counts every total
-// again)
-const PRICE_FIELDS = [["input", "Input"], ["cached", "Cached input"], ["output", "Output"]];
-const priceShow = (k, v) => (v == null ? "" : Number.isInteger(Math.round(v * 1e6) / 1e4) ? v.toFixed(2) : String(v));   // ($0.50)
-const priceText = (x) => Object.fromEntries(["input", "cached", "output"].map((k) => [k, priceShow(k, x[k])]));
-const priceNum = (v) => { v = String(v).replace(",", "."); return /^\s*(\d+\.?\d*|\.\d+)\s*$/.test(v) ? Number(v) : NaN; };
-function PriceCard({p, onSaved}) {
-  const [d, setD] = useState(priceText(p));
-  useEffect(() => setD(priceText(p)), [JSON.stringify(p)]);
-  const def = p.default;
-  const keys = PRICE_FIELDS.map(([k]) => k);
-  const bad = keys.filter((k) => Number.isNaN(priceNum(d[k])));
-  const now = priceText(p), dirty = keys.some((k) => d[k].trim() !== now[k]);
-  const none = p.input == null && !dirty;
-  const save = async (price) => {
-    try {
-      onSaved(await api("api/savings/prices", {method: "POST", body: {model: p.model, price}}));
-      toast("success", "Prices saved", "Every total is counted again.");
-    } catch (e) { toast("error", "Not saved", e.message, 6000); }
-  };
-  const id = `price-${p.model.replace(/[^a-z0-9]/gi, "-")}`;
-  return html`<section class="price" aria-label=${`${modelName(p.model)}'s prices`}>
-    <div class="price__head"><${ModelLogo} model=${p.model} size=${36}/>
-      <span><b>${modelName(p.model)}</b><span>${p.custom ? "Your prices" + (def ? ` (built in: ${def.api}'s)` : "")
-        : def ? `${def.api}'s prices, built in (Oct 2026)` : "No API price yet"}</span></span>
-      ${p.running ? html`<span class="badge badge--ok"><i class="badge__dot"></i>Running</span>` : null}</div>
-    <div class="price__grid">
-      ${PRICE_FIELDS.map(([k, label]) => html`<label class="field" for=${`${id}-${k}`}><span class="field__label">${label}</span>
-        <span class="price__in"><span class="price__cur" aria-hidden="true">$</span><input id=${`${id}-${k}`} class=${`input set-num${bad.includes(k) && d[k] !== "" ? " is-bad" : ""}`}
-          inputmode="decimal" value=${d[k]} placeholder=${def ? priceShow(k, def[k]) : "0.00"} onInput=${(e) => setD({...d, [k]: e.target.value})}
-          onKeyDown=${(e) => { if (e.key === "Enter" && dirty && !bad.length) save(Object.fromEntries(keys.map((x) => [x, priceNum(d[x])]))); }}/>
-          <span class="price__unit" aria-hidden="true">/ 1M</span></span></label>`)}
-    </div>
-    ${none ? html`<p class="price__none"><${Icon} name="info" sm/>No API price yet. Add one to count savings.</p>` : null}
-    ${dirty || (p.custom && def) ? html`<div class="price__foot">
-      ${p.custom && def ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => save(null)}>Use the built-in prices</button>` : null}
-      ${dirty ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => setD(now)}>Cancel</button>
-      <button type="button" class="btn btn--primary btn--sm" disabled=${bad.length > 0}
-        onClick=${() => save(Object.fromEntries(keys.map((k) => [k, priceNum(d[k])])))}>Save</button>` : null}
-    </div>` : null}
-  </section>`;
-}
-// a count of tokens as the summary says it: 770M, 4.2M, 610K
+// ------------------------------------------------------------------ Usage: what the models read and wrote
+// (serve/usage.py counts every request's tokens and the engine's clock, per model and per day, across starts)
+// a count of tokens as the page says it: 770M, 4.2M, 610K
 const bigfmt = (n) => (n >= 1e9 ? `${fmt(n / 1e9, n < 1e10 ? 1 : 0)}B` : n >= 1e6 ? `${fmt(n / 1e6, n < 1e7 ? 1 : 0)}M`
   : n >= 1e3 ? `${fmt(n / 1e3, n < 1e4 ? 1 : 0)}K` : fmt(n));
-// a model's tokens: what it read (the part of it from the cache) and what it wrote
-function tokenLine(t) {
-  if (!t || !(t.input + t.cached + t.output)) return "nothing counted yet";
-  const read = t.input + t.cached;
-  return `read ${bigfmt(read)}${t.cached ? `, ${bigfmt(t.cached)} of it cached` : ""} · wrote ${bigfmt(t.output)}`;
+const rate = (v) => (v == null ? "–" : fmt(v, v < 100 ? 1 : 0));
+// a time as a tile says it: 3h 32m, 12m, 40s (the units small)
+const busy = (s) => {
+  const m = Math.round((s || 0) / 60), u = (x) => html`<small>${x}</small>`;
+  return m < 1 ? html`${fmt(Math.round(s || 0))}${u("s")}` : m < 60 ? html`${m}${u("min")}`
+    : html`${fmt(Math.floor(m / 60))}${u("h")} ${m % 60}${u("min")}`;
+};
+const shortDay = (iso, o = {month: "short", day: "numeric"}) => new Date(`${iso}T12:00:00`).toLocaleDateString([], o);
+const plural = (n, one, many) => `${fmt(n)} ${n === 1 ? one : many}`;
+
+const Tile = ({k, dot, n, unit, sub}) => html`<div class="use-tile">
+  <span class="use-tile__k">${dot ? html`<i class=${dot}></i>` : null}${k}</span>
+  <b class="use-tile__n">${n}${unit ? html`<small>${unit}</small>` : null}</b>
+  ${sub ? html`<span class="use-tile__s">${sub}</span>` : null}</div>`;
+
+// the last 30 days, a bar per day by the answers given; the day under the pointer (or the keyboard) is named above
+function Days({days}) {
+  const [on, setOn] = useState(null);
+  const max = Math.max(1, ...days.map((d) => d.requests));
+  const d = on == null ? null : days[on];
+  const say = (x) => `${shortDay(x.date)}: ${plural(x.requests, "answer", "answers")}, read ${bigfmt(x.read)}, wrote ${bigfmt(x.wrote)}`;
+  return html`<section class="set-sec"><div class="set-cap-row"><span class="set-cap">Last 30 days</span>
+      <span class="set-cap-note use-day" aria-live="polite">${d
+        ? html`${shortDay(d.date, {weekday: "short", month: "short", day: "numeric"})} · <b>${plural(d.requests, "answer", "answers")}</b> · read ${bigfmt(d.read)} · wrote ${bigfmt(d.wrote)}`
+        : "Answers per day."}</span></div>
+    <div class="set-group use-days">
+      <div class="use-bars" onPointerLeave=${() => setOn(null)}>
+        ${days.map((x, i) => html`<button type="button" key=${x.date} class=${`use-bar${x.requests ? "" : " is-zero"}${on === i ? " is-on" : ""}`}
+          aria-label=${say(x)} onPointerEnter=${() => setOn(i)} onFocus=${() => setOn(i)} onBlur=${() => setOn(null)}>
+          <i style=${`height:${Math.max(4, (100 * x.requests) / max)}%`}></i></button>`)}
+      </div>
+      <div class="use-axis" aria-hidden="true"><span>${shortDay(days[0].date)}</span><span>${shortDay(days[Math.floor(days.length / 2)].date)}</span><span>Today</span></div>
+    </div></section>`;
 }
-function Savings() {
+
+function Usage() {
   const [r, setR] = useState(null), [err, setErr] = useState("");
-  useEffect(() => { api("api/savings").then(setR).catch((e) => setErr(e.message)); }, []);
+  const answers = S.metrics && S.metrics.usage ? S.metrics.usage.requests : null;
+  useEffect(() => { api("api/usage").then(setR).catch((e) => setErr(e.message)); }, [answers]);
   const reset = async () => {
-    if (!await confirmDialog("Start over from $0?", "<p>Every count goes back to zero. Prices stay. This can't be undone.</p>", "Start over", true)) return;
-    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", ""); }
+    if (!await confirmDialog("Reset the count?", "<p>Every count goes back to zero. This can't be undone.</p>", "Reset", true)) return;
+    try { setR(await api("api/usage/reset", {method: "POST", body: {}})); toast("success", "Count reset"); }
     catch (e) { toast("error", "Not reset", e.message, 6000); }
   };
-  const since = r && r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) : "";
-  const models = (r && r.models) || [];
-  return html`${err ? html`<p class="set-note">${err}</p>` : !r ? html`<p class="set-note">Reading the prices…</p>`
-      : !(r.price_list || []).length ? html`<p class="set-note">Nothing to count: no model is running.</p>`
-      : html`<section class="set-sec"><div class=${`set-group hero${models.length ? "" : " hero--one"}`}>
-          <div class="hero__total"><span class="hero__k">Saved, compared with the API</span><b class="num">${usd(r.usd)}</b>
-            <span class="hero__s">${since ? `since ${since}, ` : ""}at each model's API prices</span></div>
-          ${models.length ? html`<div class="hero__models">${models.map((m) => html`<div class="hero__m" key=${m.key}>
-            <${ModelLogo} model=${m.model} size=${28}/><span class="hero__mt"><b>${modelName(m.model)}</b><span class="num">${tokenLine(m.tokens)}</span></span>
-            <b class=${`num${m.usd == null ? " is-dim" : ""}`}>${m.usd == null ? "no API price" : usd(m.usd)}</b></div>`)}</div>` : null}
-        </div></section>
-        <section class="set-sec"><div class="set-cap-row"><span class="set-cap">Prices</span>
-          <span class="set-cap-note">Dollars per 1M tokens.</span></div>
-          <div class="prices">${r.price_list.map((p) => html`<${PriceCard} key=${p.model} p=${p} onSaved=${setR}/>`)}</div></section>
-        <${Group}><${Row} icon="refresh" label="Start over from $0" sub="Resets the count. Prices stay.">
-          <button type="button" class="btn btn--danger btn--sm" onClick=${reset}>Start over</button><//><//>`}`;
+  if (err) return html`<p class="set-note">${err}</p>`;
+  if (!r) return html`<p class="set-note">Reading the count…</p>`;
+  if (!r.total) return html`<p class="set-note">Nothing to count: no model is running.</p>`;
+  const t = r.total, read = t.input + t.cached;
+  const since = r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric", year: "numeric"}) : "";
+  const chats = S.chats.length;
+  const models = r.models.filter((m) => m.requests || m.running);
+  return html`
+    <section class="set-sec"><div class="set-cap-row"><span class="set-cap">Overview</span>
+        ${since ? html`<span class="set-cap-note">Since ${since}.</span>` : null}</div>
+      <div class="set-group use-tiles">
+        <${Tile} k="Read" dot="is-read" n=${bigfmt(read)} unit="tokens"
+          sub=${t.cached ? `${fmt((100 * t.cached) / read)}% from the cache` : "None from the cache yet"}/>
+        <${Tile} k="Written" dot="is-wrote" n=${bigfmt(t.output)} unit="tokens"
+          sub=${t.requests ? `About ${bigfmt(Math.round(t.output / t.requests))} per answer` : ""}/>
+        <${Tile} k="Answers" n=${fmt(t.requests)} sub=${`${plural(chats, "chat", "chats")} in this browser`}/>
+        <${Tile} k="Writing speed" n=${rate(t.decode_tok_s)} unit="tok/s" sub="On average"/>
+        <${Tile} k="Reading speed" n=${rate(t.prefill_tok_s)} unit="tok/s" sub="New prompt tokens"/>
+        <${Tile} k="Time working" n=${busy(t.busy_s)} sub=${r.active_days ? `On ${plural(r.active_days, "day", "days")}` : ""}/>
+      </div></section>
+    ${t.requests ? html`<${Days} days=${r.days}/>` : html`<p class="set-note">Nothing counted yet. Answers show up here as they finish.</p>`}
+    ${models.length ? html`<${Group} cap="By model">${models.map((m) => html`<div class="set-row use-model" key=${m.key}>
+        <${ModelLogo} model=${m.model} size=${32}/>
+        <span class="set-row__text"><span class="set-row__label">${modelName(m.model)}${m.quant ? ` · ${m.quant}` : ""}</span>
+          <span class="set-row__sub">${m.requests ? `${plural(m.requests, "answer", "answers")} · read ${bigfmt(m.input + m.cached)} · wrote ${bigfmt(m.output)}` : "Nothing yet."}</span></span>
+        ${m.decode_tok_s != null ? html`<span class="set-row__ctl use-speed"><b>${rate(m.decode_tok_s)} tok/s</b>
+          <span>${m.prefill_tok_s != null ? `reads at ${rate(m.prefill_tok_s)}` : "writing"}</span></span>` : null}
+      </div>`)}<//>` : null}
+    <${Group}><${Row} icon="refresh" label="Reset the count" sub="Every count goes back to zero.">
+      <button type="button" class="btn btn--danger btn--sm" onClick=${reset}>Reset</button><//><//>`;
 }
 
 // ------------------------------------------------------------------ About and updates
@@ -1083,7 +1085,7 @@ function About() {
 
 // ------------------------------------------------------------------ the dialog
 const BODIES = {general: General, chat: ChatDefaults, instr: Instructions, connect: Connect, phone: Phone,
-                tools: Tools, savings: Savings, data: Data, about: About};
+                tools: Tools, usage: Usage, data: Data, about: About};
 export function SettingsDialog() {
   const box = useRef(null), panel = useRef(null), body = useRef(null);
   const want = OLD_IDS[S.settings] || S.settings;

@@ -12,7 +12,7 @@ import {setIncognito} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, planHtml, secondsText, stuckHtml, toolHtml,
         traceClick} from "./trace.js";
-import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
+import {ChatMenuItems, openSettings, setSide, showView, status} from "./sidebar.js";
 import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";

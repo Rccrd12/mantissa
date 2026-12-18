@@ -1,5 +1,5 @@
 /* Mantissa UI - the Settings dialog ("Strumento"): two rounded panels on the darker ground, as the app itself - the list
-   of pages on the left (each with its state on the right: the theme, Custom, the servers, the dollars saved, the
+   of pages on the left (each with its state on the right: the theme, Custom, the servers, the answers counted, the
    version), the open page on the right, its title fixed above it and the page in inset groups of rows below.  The page
    picked: a fill and a coral icon, never an outline.  On a phone: the whole screen, the list of pages
    first, each page with a way back; the notch and the home bar keep their room (env(safe-area-inset-*)).
@@ -102,9 +102,9 @@
 .set-block { display: flex; flex-direction: column; gap: 12px; padding: 16px 0; }
 .set-group .set-block > .set-block, .set-group .set-block > label.field { padding: 0; }
 /* fields sit on the cards: the inset fill (darker in dark, white in light) and the instrument's border */
-.set-group .input, .price .input { background: var(--st-inset); border-color: var(--mt-ctl-bd, var(--st-line-strong));
+.set-group .input { background: var(--st-inset); border-color: var(--mt-ctl-bd, var(--st-line-strong));
                                    box-shadow: var(--mt-ctl-hi, none); border-radius: var(--mt-r-ctl, 8px); }
-.set-group .input:focus, .price .input:focus { border-color: var(--st-focus); box-shadow: 0 0 0 3px var(--st-accent-tint); }
+.set-group .input:focus { border-color: var(--st-focus); box-shadow: 0 0 0 3px var(--st-accent-tint); }
 .set-num { font-family: var(--st-font-mono); font-size: var(--st-fs-md); font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
 .set-row .input--num { width: 96px; }
 .field__label { display: flex; align-items: center; }
@@ -334,41 +334,38 @@
 .report { margin: 0 0 16px; max-height: 360px; overflow: auto; padding: 12px 14px; border-radius: var(--mt-r-ctl, 8px); background: var(--st-code-bg);
           color: var(--st-code-ink); font-family: var(--st-font-mono); font-size: var(--st-fs-xs); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-/* ---------------------------------------------------------------- Usage and savings */
-/* the total, and each model's share of it */
-.hero { display: grid; grid-template-columns: 300px minmax(0, 1fr); padding: 0; }
-.hero--one { grid-template-columns: minmax(0, 1fr); }
-.hero > * + * { box-shadow: inset 1px 0 0 var(--st-hair) !important; }
-.hero__total { display: flex; flex-direction: column; gap: 2px; padding: 22px 24px; }
-.hero__k { font-size: 12.5px; font-weight: 700; color: var(--st-ink-muted); }
-.hero__total > b { margin-top: 4px; font-family: var(--st-font-mono); font-size: 36px; font-weight: 700; letter-spacing: -.04em; line-height: 1.15; color: var(--st-ink); }
-.hero__s { font-size: 12.5px; color: var(--st-ink-muted); }
-.hero__models { display: flex; flex-direction: column; justify-content: center; padding: 6px 22px; min-width: 0; }
-.hero__m { display: flex; align-items: center; gap: 12px; padding: 14px 0; }
-.hero__m + .hero__m { box-shadow: inset 0 1px 0 var(--st-hair); }
-.hero__m .model-logo { border-radius: var(--mt-r-ctl, 8px); background: var(--st-fill-hover); }
-.hero__mt { flex: 1; display: flex; flex-direction: column; min-width: 0; line-height: 1.4; }
-.hero__mt b { font-size: 14px; font-weight: 700; }
-.hero__mt span { font-size: 12.5px; color: var(--st-ink-muted); }
-.hero__m > b { flex: none; font-family: var(--st-font-mono); font-size: 14px; font-weight: 700; }
-.hero__m > b.is-dim { font-family: inherit; font-size: 12.5px; font-weight: 600; color: var(--st-ink-muted); }
-/* each model's API prices */
-.prices { display: flex; flex-direction: column; gap: 12px; }
-.price { display: flex; flex-direction: column; gap: 14px; padding: 16px 20px 18px; border-radius: var(--mt-r-card, 12px); background: var(--st-card); }
-.price__head { display: flex; align-items: center; gap: 12px; }
-.price__head .model-logo { border-radius: var(--mt-r-ctl, 8px); background: var(--st-fill-hover); flex: none; }
-.price__head > span:nth-child(2) { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.4; }
-.price__head b { font-size: 14.5px; font-weight: 700; }
-.price__head span span { font-size: 12.5px; color: var(--st-ink-muted); }
-.price__grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-.price__grid .field__label { font-size: 13px; font-weight: 600; color: var(--st-ink-soft); }
-.price__in { position: relative; display: flex; align-items: center; }
-.price__cur, .price__unit { position: absolute; font-size: 13px; font-weight: 600; color: var(--st-ink-muted); pointer-events: none; }
-.price__cur { left: 12px; }
-.price__unit { right: 12px; font-size: 11.5px; }
-.price__in .input { height: 40px; width: 100%; min-width: 0; padding: 0 48px 0 26px; text-align: left; }
-.price__none { display: flex; align-items: center; gap: 7px; margin: -4px 0 0; font-size: 12.5px; color: var(--st-ink-muted); }
-.price__foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+/* ---------------------------------------------------------------- Usage */
+/* the figures: six tiles in a card, three across, a hairline between them */
+.use-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 0; }
+.use-tile { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 18px 22px 20px; }
+.use-tile:not(:nth-child(3n + 1)) { box-shadow: inset 1px 0 0 var(--st-hair) !important; }
+.use-tile:nth-child(n + 4) { box-shadow: inset 0 1px 0 var(--st-hair) !important; }
+.use-tile:nth-child(n + 5) { box-shadow: inset 1px 0 0 var(--st-hair), inset 0 1px 0 var(--st-hair) !important; }
+.use-tile__k { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 700; color: var(--st-ink-muted); }
+.use-tile__k i { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.use-tile__k i.is-read { background: var(--st-info); }
+.use-tile__k i.is-wrote { background: var(--st-accent); }
+.use-tile__n { margin-top: 4px; font-family: var(--st-font-mono); font-size: 28px; font-weight: 700; letter-spacing: -.04em; line-height: 1.15;
+               color: var(--st-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.use-tile__n small { margin: 0 2px 0 4px; font-family: var(--st-font); font-size: 13px; font-weight: 600; letter-spacing: 0; color: var(--st-ink-muted); }
+.use-tile__s { font-size: 12.5px; color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* the last 30 days: a bar per day, the day under the pointer named on the caption's right */
+.use-days { padding: 18px 20px 12px; }
+.use-bars { display: flex; align-items: flex-end; gap: 2px; height: 112px; }
+.use-bar { flex: 1; min-width: 0; height: 100%; display: flex; align-items: flex-end; padding: 0; border: 0; background: none; cursor: default; }
+.use-bar > i { display: block; width: 100%; border-radius: 4px 4px 0 0; background: var(--st-accent); opacity: .85; }
+.use-bar.is-zero > i { height: 2px !important; border-radius: 1px; background: var(--st-fill-hover); opacity: 1; }
+.use-bar:hover > i, .use-bar:focus-visible > i, .use-bar.is-on > i { opacity: 1; background: var(--st-accent-hover); }
+.use-bar:focus-visible { outline: none; }
+.use-axis { display: flex; justify-content: space-between; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--st-hair);
+            font-size: 11.5px; color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
+.use-day { font-variant-numeric: tabular-nums; }
+.use-day b { color: var(--st-ink-soft); font-weight: 600; }
+/* each model: its tokens under its name, its writing speed on the right */
+.use-model .model-logo { border-radius: var(--mt-r-ctl, 8px); background: var(--st-fill-hover); flex: none; }
+.use-speed.set-row__ctl { flex-direction: column; align-items: flex-end; gap: 1px; line-height: 1.3; }
+.use-speed b { font-family: var(--st-font-mono); font-size: 14px; font-weight: 700; color: var(--st-ink); white-space: nowrap; }
+.use-speed span { font-size: 12px; color: var(--st-ink-muted); white-space: nowrap; }
 
 /* ---------------------------------------------------------------- Use on your phone */
 /* the protection: the four choices across the group, the field for a new PIN or password and its button beside it */
@@ -427,8 +424,8 @@
   .set-phead { padding-left: 22px; }
   .set-slider { grid-template-columns: minmax(0, 1fr) 64px 28px; gap: 8px 14px; }
   .set-slider__text { grid-column: 1 / -1; }
-  .hero { grid-template-columns: minmax(0, 1fr); }
-  .hero > * + * { box-shadow: inset 0 1px 0 var(--st-hair) !important; }
+  .use-tile { padding: 16px 18px 18px; }
+  .use-tile__n { font-size: 24px; }
   .tprev__row { grid-template-columns: auto minmax(0, 1fr); }
   .tprev__when { grid-column: 1 / -1; padding-top: 8px; margin-bottom: -6px; }
 }
@@ -501,12 +498,16 @@
   .addr span { grid-column: 1 / -1; }
   .facts__row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .input--key { width: 100%; }
-  .hero { grid-template-columns: minmax(0, 1fr); }
-  .hero > * + * { box-shadow: inset 0 1px 0 var(--st-hair) !important; }
-  .hero__total { padding: 18px 4px 16px; }
-  .hero__models { padding: 0; }
-  .price { padding: 16px; }
-  .price__grid { grid-template-columns: minmax(0, 1fr); }
+  .use-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .use-tile { padding: 14px 16px 16px; }
+  .use-tile:nth-child(n) { box-shadow: none !important; }
+  .use-tile:nth-child(2n) { box-shadow: inset 1px 0 0 var(--st-hair) !important; }
+  .use-tile:nth-child(n + 3) { box-shadow: inset 0 1px 0 var(--st-hair) !important; }
+  .use-tile:nth-child(2n + 4) { box-shadow: inset 1px 0 0 var(--st-hair), inset 0 1px 0 var(--st-hair) !important; }
+  .use-tile__n { font-size: 22px; }
+  .use-tile__s { white-space: normal; }
+  .use-speed.set-row__ctl { align-items: flex-start; }
+  .use-days { padding: 14px 14px 10px; }
   .set-cap-row { flex-wrap: wrap; }
   .qr-card { flex-direction: column; align-items: stretch; gap: 14px; }
   .qr-card__code { align-self: center; width: 176px; height: 176px; }
