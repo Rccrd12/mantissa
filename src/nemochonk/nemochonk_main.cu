@@ -248,8 +248,11 @@ __global__ void k_mul_rows(float* o, const float* w, int n, int m) {
 }
 
 // y[r] = sum_i W[r][i] x[i], W f32 row-major [n_out][n_in]: a warp a row (the router, ffn_gate_inp, F32 in the GGUF)
+// (blockIdx.y a token: its x n_in floats, its y n_out floats after the one before)
 __global__ void k_mv_f32(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int n_in,
                          int n_out) {
+    x += (size_t) blockIdx.y * n_in;
+    y += (size_t) blockIdx.y * n_out;
     const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= n_out) return;
     const float* w = W + (size_t) row * n_in;
@@ -685,6 +688,67 @@ struct Engine {
     // a prompt's batch (gdp_batch, mqa_prompt): the convolution's output for conv_tok tokens; the attention's scratch
     float* t_conv = nullptr;
     int conv_tok = 0;
+    // a prompt's batch: the next pf_ahead MoE layers' experts read ahead from the file into RAM by a thread of their
+    // own (PrefetchVirtualMemory, madvise), while the GPU works on this one: the prompt reads every expert, more than
+    // the RAM holds, and a copy that faults them in one page at a time read the SSD at ~0.5 GB/s.  NEMO_PREFETCH=0: off
+    int pf_ahead = 2;
+    bool more_batches = false;
+    std::mutex pf_m;
+    std::condition_variable pf_cv;
+    std::deque<int> pf_q;
+    bool pf_thread = false;
+    void prefetch_range(const void* p, size_t n) {
+        if (!p || !n) return;
+#if defined(_WIN32)
+        struct Range { void* p; size_t n; };   // (WIN32_MEMORY_RANGE_ENTRY's layout)
+        using Fn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, Range*, ULONG);
+        static const Fn fn = (Fn) (void*) GetProcAddress(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory");
+        if (fn) {
+            Range r{(void*) p, n};
+            fn(GetCurrentProcess(), 1, &r, 0);
+            return;
+        }
+        volatile uint8_t sink = 0;
+        for (size_t o = 0; o < n; o += 4096) sink ^= ((const volatile uint8_t*) p)[o];
+#else
+        const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095;
+        madvise((void*) a, n + ((uintptr_t) p - a), MADV_WILLNEED);
+#endif
+    }
+    void prefetch_ahead(int li) {
+        if (pf_ahead <= 0) return;
+        if (!pf_thread) {
+            pf_thread = true;
+            std::thread([this] {
+                for (;;) {
+                    int j;
+                    {
+                        std::unique_lock<std::mutex> lk(pf_m);
+                        pf_cv.wait(lk, [&] { return !pf_q.empty(); });
+                        j = pf_q.front();
+                        pf_q.pop_front();
+                    }
+                    const Layer& m = L[j];
+                    prefetch_range(m.host_up, (size_t) n_expert * m.up_bytes);
+                    prefetch_range(m.host_dn, (size_t) n_expert * m.dn_bytes);
+                }
+            }).detach();
+        }
+        const int nl = (int) L.size() - (mtp_li >= 0 ? 1 : 0);
+        std::vector<int> next;
+        for (int j = li + 1, k = 0; k < 2 * nl && (int) next.size() < pf_ahead; ++j, ++k) {
+            if (j >= nl) {
+                if (!more_batches) break;
+                j = -1;
+                continue;
+            }
+            if (L[j].ffn == Ffn::Moe && L[j].host_up && !L[j].no_cache) next.push_back(j);
+        }
+        std::lock_guard<std::mutex> lk(pf_m);
+        for (int j : next)
+            if (std::find(pf_q.begin(), pf_q.end(), j) == pf_q.end()) pf_q.push_back(j);
+        pf_cv.notify_one();
+    }
     void* p_attn = nullptr;
     size_t p_attn_bytes = 0;
     bool mq_dense = true;   // NEMO_MMQ_DENSE=0: a prompt's dense products on native_mmvq
@@ -1045,14 +1109,20 @@ struct Engine {
         CK(cudaMallocHost(&h_acc_b, (size_t) TMAX * std::max(latent, 1) * 4));
         pick_rank.assign((size_t) TMAX * n_expert, 0);
         {
-            int nmax = 0;   // the widest projection's output
-            for (const Layer& l : L)
-                for (const DW* w : {&l.q, &l.k, &l.v, &l.alpha, &l.beta, &l.gate, &l.ik, &l.up, &l.down, &l.o})
-                    nmax = std::max(nmax, w->n_out);
-            for (const Layer& l : L) nmax = std::max(nmax, l.n_ff_exp);
-            nmax = std::max({nmax, E, n_head * head, H * DV, n_expert, idx_dim});
+            // each buffer as wide as the widest row written into it (a batch of 2048 with every one as wide as the
+            // widest projection took ~0.8 GB the expert cache then lacked)
+            int wq = std::max({n_expert, n_head * head}), wk = std::max(E, head), wv = head, wa = idx_dim, wb = idx_dim,
+                wg = idx_heads, wo = std::max(H * DV, n_head * head), wu = E;
+            for (const Layer& l : L) {
+                wq = std::max(wq, l.q.n_out); wk = std::max(wk, l.k.n_out); wv = std::max({wv, l.v.n_out, l.iq_b.n_out});
+                wa = std::max({wa, l.alpha.n_out, l.ik.n_out}); wb = std::max({wb, l.beta.n_out, idx_heads});
+                wg = std::max({wg, l.gate.n_out, l.iproj.n_out});
+                wu = std::max({wu, l.up.n_out, l.sh_up.n_out, l.n_ff_exp, l.lat_up.n_out});
+            }
             x_b = dalloc((size_t) TMAX * E); mix_b = dalloc((size_t) TMAX * E);
-            for (float** b : {&bq, &bk, &bv, &ba, &bb, &bg, &bo, &bup}) *b = dalloc((size_t) TMAX * nmax);
+            const int w8[8] = {wq, wk, wv, wa, wb, wg, wo, wu};
+            float** b8[8] = {&bq, &bk, &bv, &ba, &bb, &bg, &bo, &bup};
+            for (int i = 0; i < 8; ++i) *b8[i] = dalloc((size_t) TMAX * w8[i]);
         }
         CK(cudaMalloc(&q8, k::native_q8_1_bytes((std::max(wide, E) + 255) / 256 * 256, 8)));
         // the attention caches
@@ -1080,6 +1150,7 @@ struct Engine {
             CK(cudaMalloc(&e_q3, k::native_q8_1_bytes(ffmax, 1) * n_used));
         }
         if (TMAX > GROUP_FROM && !env_on("NEMO_PROMPT_SEQ", false)) {
+            pf_ahead = env_int("NEMO_PREFETCH", 2, 0, 16);
             conv_tok = (int) std::max<size_t>(1, std::min<size_t>(TMAX, (16u << 20) / ((size_t) C * 4)));
             t_conv = dalloc((size_t) conv_tok * C);
             p_attn_bytes = (size_t) 32 << 20;
@@ -1694,9 +1765,7 @@ struct Engine {
     // (A) alone: no wait, so a generated token's (T = 1) goes into a layer's CUDA graph
     void moe_pre(int li, int T) {
         Layer& l = L[li];
-        for (int t = 0; t < T; ++t)
-            k_mv_f32<<<nblk((long) n_expert * 32), TB, 0, s>>>(l.router, sc_b + (size_t) t * E, bq + (size_t) t * n_expert,
-                                                               E, n_expert);
+        k_mv_f32<<<dim3(nblk((long) n_expert * 32), T), TB, 0, s>>>(l.router, sc_b, bq, E, n_expert);
         CK(cudaMemcpyAsync(h_router_b, bq, (size_t) T * n_expert * 4, cudaMemcpyDeviceToHost, s));
         mvb(l.lat_down, sc_b, lat_b, T);
         if (lane) CK(cudaMemcpyAsync(h_lat_b, lat_b, (size_t) T * latent * 4, cudaMemcpyDeviceToHost, s));
@@ -1849,6 +1918,7 @@ struct Engine {
     // logits differ from token at a time by roundings
     void moe_grouped(Layer& l, int li, int T) {
         const double tm = prof ? now_s() : 0;
+        prefetch_ahead(li);
         if (prof) {
             if (!pe0) { CK(cudaEventCreate(&pe0)); CK(cudaEventCreate(&pe1)); }
             CK(cudaEventRecord(pe0, s));
@@ -2273,6 +2343,7 @@ struct Engine {
     void prefill(const int* toks, int n, int p) {
         for (int i = 0; i < n; i += TMAX) {
             const int T = std::min(TMAX, n - i);
+            more_batches = i + T < n;
             step_batch(toks + i, T, p + i, i + T == n);
             mtp_follow(toks + i, T, p + i);
         }
