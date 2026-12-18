@@ -687,7 +687,8 @@ struct Engine {
     int n_bounce = 0, n_fill = 4;
     // a prompt's batch (gdp_batch, mqa_prompt): the convolution's output for conv_tok tokens; the attention's scratch
     float* t_conv = nullptr;
-    int conv_tok = 0;
+    int conv_tok = 0, pch = 256;
+    bool prompt_chunked = false;
     // a prompt's batch: the next pf_ahead MoE layers' experts read ahead from the file into RAM by a thread of their
     // own (PrefetchVirtualMemory, madvise), while the GPU works on this one: the prompt reads every expert, more than
     // the RAM holds, and a copy that faults them in one page at a time read the SSD at ~0.5 GB/s.  NEMO_PREFETCH=0: off
@@ -1111,7 +1112,12 @@ struct Engine {
         {
             // each buffer as wide as the widest row written into it (a batch of 2048 with every one as wide as the
             // widest projection took ~0.8 GB the expert cache then lacked)
-            int wq = std::max({n_expert, n_head * head}), wk = std::max(E, head), wv = head, wa = idx_dim, wb = idx_dim,
+            // (a prompt's batch goes through the mixers PCH tokens at a time: their buffers need that many rows; the
+            // router's and the ffn's, bq and bup, a whole batch)
+            prompt_chunked = TMAX > GROUP_FROM && !env_on("NEMO_PROMPT_SEQ", false);
+            pch = env_int("NEMO_PCH", 256, GROUP_FROM + 1, 4096);
+            const int rows = prompt_chunked ? std::min(TMAX, pch) : TMAX;
+            int wq = n_head * head, wk = std::max(E, head), wv = head, wa = idx_dim, wb = idx_dim,
                 wg = idx_heads, wo = std::max(H * DV, n_head * head), wu = E;
             for (const Layer& l : L) {
                 wq = std::max(wq, l.q.n_out); wk = std::max(wk, l.k.n_out); wv = std::max({wv, l.v.n_out, l.iq_b.n_out});
@@ -1122,7 +1128,9 @@ struct Engine {
             x_b = dalloc((size_t) TMAX * E); mix_b = dalloc((size_t) TMAX * E);
             const int w8[8] = {wq, wk, wv, wa, wb, wg, wo, wu};
             float** b8[8] = {&bq, &bk, &bv, &ba, &bb, &bg, &bo, &bup};
-            for (int i = 0; i < 8; ++i) *b8[i] = dalloc((size_t) TMAX * w8[i]);
+            for (int i = 0; i < 8; ++i)
+                *b8[i] = dalloc(i == 0 ? std::max((size_t) TMAX * n_expert, (size_t) rows * wq)
+                                       : (size_t) (i == 7 ? TMAX : rows) * w8[i]);
         }
         CK(cudaMalloc(&q8, k::native_q8_1_bytes((std::max(wide, E) + 255) / 256 * 256, 8)));
         // the attention caches
@@ -1149,7 +1157,7 @@ struct Engine {
             e_t4 = dalloc((size_t) n_used * latent);
             CK(cudaMalloc(&e_q3, k::native_q8_1_bytes(ffmax, 1) * n_used));
         }
-        if (TMAX > GROUP_FROM && !env_on("NEMO_PROMPT_SEQ", false)) {
+        if (prompt_chunked) {
             pf_ahead = env_int("NEMO_PREFETCH", 2, 0, 16);
             conv_tok = (int) std::max<size_t>(1, std::min<size_t>(TMAX, (16u << 20) / ((size_t) C * 4)));
             t_conv = dalloc((size_t) conv_tok * C);
@@ -1616,14 +1624,27 @@ struct Engine {
 
     // gdp for T tokens: the projections batched (mvb), the convolution and the recurrence token after token
     void gdp_batch(Layer& l, int T) {
-        const int nq = l.q.n_out, nk = l.k.n_out, nv = l.v.n_out;   // (t1's layout: q | k | v, as gdp's)
+        if (T > GROUP_FROM && t_conv) {   // (a prompt's batch: PCH tokens at a time, the projections' rows that many)
+            for (int c = 0; c < T; c += pch) gdp_prompt(l, std::min(pch, T - c), x_b + (size_t) c * E, mix_b + (size_t) c * E);
+            return;
+        }
         mvb(l.q, x_b, bq, T);
         mvb(l.k, x_b, bk, T);
         mvb(l.v, x_b, bv, T);
         mvb(l.alpha, x_b, ba, T);
         mvb(l.beta, x_b, bb, T);
         mvb(l.gate, x_b, bg, T);
-        if (T > GROUP_FROM && t_conv) {
+        gdp_tokens(l, T);   // (t1's layout: q | k | v, as gdp's)
+    }
+    void gdp_prompt(Layer& l, int T, const float* xb, float* mixo) {
+        const int nq = l.q.n_out, nk = l.k.n_out, nv = l.v.n_out;
+        mvb(l.q, xb, bq, T);
+        mvb(l.k, xb, bk, T);
+        mvb(l.v, xb, bv, T);
+        mvb(l.alpha, xb, ba, T);
+        mvb(l.beta, xb, bb, T);
+        mvb(l.gate, xb, bg, T);
+        {
             // a prompt's batch: the convolution and the recurrence over conv_tok tokens in one launch each, the state
             // kept on chip between them, then the gate and the norm for all of them (the same operations, token by token)
             for (int t0 = 0; t0 < T; t0 += conv_tok) {
@@ -1638,9 +1659,11 @@ struct Engine {
             k_mul_silu<<<nblk((long) T * H * DV), TB, 0, s>>>(bo, bg, T * H * DV);
             k_rms_rows<<<H * T, 64, 0, s>>>(bo, nullptr, bo, DV, eps);
             k_mul_rows<<<nblk((long) T * H * DV), TB, 0, s>>>(bo, l.ssm_norm, T * H * DV, H * DV);
-            mvb(l.o, bo, mix_b, T);
-            return;
+            mvb(l.o, bo, mixo, T);
         }
+    }
+    void gdp_tokens(Layer& l, int T) {
+        const int nq = l.q.n_out, nk = l.k.n_out, nv = l.v.n_out;
         for (int t = 0; t < T; ++t) {
             CK(cudaMemcpyAsync(t1, bq + (size_t) t * nq, (size_t) nq * 4, cudaMemcpyDeviceToDevice, s));
             CK(cudaMemcpyAsync(t1 + nq, bk + (size_t) t * nk, (size_t) nk * 4, cudaMemcpyDeviceToDevice, s));
@@ -1665,14 +1688,22 @@ struct Engine {
     // attention over the positions up to its own
     void mqa_batch(Layer& l, int T, int p) {
         const int nq = n_head * head;
+        if (T > GROUP_FROM && t_conv) {   // (a prompt's batch: PCH tokens at a time, each reading the ones before)
+            for (int c = 0; c < T; c += pch) {
+                const int n = std::min(pch, T - c);
+                const float* xb = x_b + (size_t) c * E;
+                mvb(l.q, xb, bq, n);
+                mvb(l.k, xb, bk, n);
+                mvb(l.v, xb, bv, n);
+                mvb(l.ik, xb, ba, n);
+                mqa_prompt(l, n, p + c, xb, mix_b + (size_t) c * E);
+            }
+            return;
+        }
         mvb(l.q, x_b, bq, T);
         mvb(l.k, x_b, bk, T);
         mvb(l.v, x_b, bv, T);
         mvb(l.ik, x_b, ba, T);
-        if (T > GROUP_FROM && t_conv) {
-            mqa_prompt(l, T, p);
-            return;
-        }
         for (int t = 0; t < T; ++t) {
             k_to_f16<<<nblk(head), TB, 0, s>>>(bk + (size_t) t * head, l.Kc + (size_t) (p + t) * head, head);
             k_to_f16<<<nblk(head), TB, 0, s>>>(bv + (size_t) t * head, l.Vc + (size_t) (p + t) * head, head);
@@ -1694,7 +1725,7 @@ struct Engine {
     // mqa_batch for a prompt's batch: the caches' rows written in one launch each, then the attention of up to tc
     // tokens at once (each token a row of blocks; scores, indexer scores and keep side by side in p_attn).  Each token's
     // operations are the ones mqa_batch's token loop gives it
-    void mqa_prompt(Layer& l, int T, int p) {
+    void mqa_prompt(Layer& l, int T, int p, const float* xb, float* mixo) {
         const int nq = n_head * head;
         k_to_f16<<<nblk((long) T * head), TB, 0, s>>>(bk, l.Kc + (size_t) p * head, T * head);
         k_to_f16<<<nblk((long) T * head), TB, 0, s>>>(bv, l.Vc + (size_t) p * head, T * head);
@@ -1711,7 +1742,7 @@ struct Engine {
             uint8_t* kp = (uint8_t*) (isc_b + (size_t) n * nmax);
             const bool idx = nmax > idx_top_k;
             if (idx) {
-                const float* xin = x_b + (size_t) t0 * E;
+                const float* xin = xb + (size_t) t0 * E;
                 k_layernorm<<<dim3(1, n), TB, 0, s>>>(xin, l.iq_norm, l.iq_norm_b, bk, E, ln_eps, E, E);
                 mvb(l.iq_b, bk, bv, n, false);
                 mvb(l.iproj, xin, bg, n, false);
@@ -1728,7 +1759,7 @@ struct Engine {
             k_attn_out<<<dim3(n_head, n), TB, 0, s>>>(sc, l.Vc, bo + (size_t) t0 * nq, head, n0, (size_t) n_head * nmax,
                                                       (size_t) nq);
         }
-        mvb(l.o, bo, mix_b, T);
+        mvb(l.o, bo, mixo, T);
     }
 
     // past top_k positions: the lightning indexer's choice of the positions a query reads (keep, on the GPU)
