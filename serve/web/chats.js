@@ -1333,11 +1333,6 @@ async function readViaServer(f, mark) {
     return;
   }
   attached({kind: "file", name: f.name, text: j.text, ...mark});
-  // a scan for a model that reads no pictures: its text came from the system's OCR (serve/ocr.py)
-  if (j.ocr) {
-    toast("info", `${what} read from the scan`, `${f.name}${j.note ? `, ${j.note}` : ""}: names and numbers may be misread.`, 9000);
-    return;
-  }
   if (j.format !== "text file" || j.truncated)
     toast(j.truncated ? "warn" : "success", `${what} attached`, `${f.name}: ${fmt(j.text.length)} characters${j.pages ? ` from ${j.pages} pages` : ""}` +
       (j.truncated ? " - the rest is over the limit for this model's context." : "."), 8000);

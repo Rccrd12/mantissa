@@ -23,11 +23,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from serve import ocr, pdf_text
+from serve import pdf_text
 
 TEXT_FLOOR = 200          # less than this many characters after stripping and the "text" is page furniture: the
                           # PDF is treated as scanned and its pages go to pictures instead
-OCR_PAGES = 20            # a scanned PDF's pages read by OCR for a model without pictures (text costs far less)
 MAX_PAGES = 6             # a scanned PDF's pages per attachment: every one costs the sender's vision_max_tokens
 DPI = 100                 # (pdftoppm's own default: enough for the encoders, and a page is ~1 MB of PNG at it)
 TIMEOUT_S = 30            # one PDF is never worth holding the request worker longer than this
@@ -83,18 +82,17 @@ def _text_of(pdftotext: str, pdf: Path, cap: int) -> str | None:
         out.unlink(missing_ok=True)
 
 
-def _pictures(pdftoppm: str, pdf: Path, most: int = MAX_PAGES) -> list[bytes] | None:
-    """The first `most` pages as PNG bytes, in page order; None when pdftoppm cannot render the file."""
+def _pictures(pdftoppm: str, pdf: Path) -> list[bytes] | None:
+    """The first MAX_PAGES pages as PNG bytes, in page order; None when pdftoppm cannot render the file."""
     base = pdf.with_name("page")
     # -l caps the work: pdftoppm numbers its output by the page's width (page-1.png, page-01.png at ten or more),
     # so the files are ordered by the number in their name, not by the name itself
     try:
-        r = _run(pdftoppm, ["-png", "-r", str(DPI if most <= MAX_PAGES else 150), "-f", "1", "-l", str(most), str(pdf),
-                            str(base)])
+        r = _run(pdftoppm, ["-png", "-r", str(DPI), "-f", "1", "-l", str(MAX_PAGES), str(pdf), str(base)])
         if r is None or r.returncode != 0:
             return None
         pages = sorted(pdf.parent.glob("page-*.png"), key=lambda p: int(p.stem.rsplit("-", 1)[1]))
-        return [p.read_bytes() for p in pages[:most]]
+        return [p.read_bytes() for p in pages[:MAX_PAGES]]
     except (OSError, ValueError):
         return None
 
@@ -118,29 +116,6 @@ def _as_pictures(pages: list[tuple[str, bytes]], total: int | None) -> dict:
                       for i, (mime, p) in enumerate(pages)]}
     if total and total > len(pages):
         out["note"] = f"the first {len(pages)} of {total} pages"
-    return out
-
-
-def _by_ocr(pdf: Path | None, data: bytes, pdftoppm: str | None, total: int | None, text_limit: int) -> dict | None:
-    """A scanned PDF's text read from its pages by the system's OCR (serve/ocr.py), for a model that reads no
-    pictures; None when there is no OCR here or it read nothing."""
-    if not ocr.available():
-        return None
-    pics = [("image/png", p) for p in (_pictures(pdftoppm, pdf, OCR_PAGES) or [])] if pdftoppm and pdf else []
-    if not pics:
-        try:
-            pics = pdf_text.page_pictures(data, OCR_PAGES)
-        except pdf_text.PdfError:
-            return None
-    texts = ocr.read(pics)
-    body = "\n\n".join(t for t in (texts or []) if t).strip()
-    if len(body) < 20:
-        return None
-    total = page_count(pdf) or total
-    out = _as_text(body, total, text_limit)
-    out["ocr"] = True
-    if total and total > len(pics) and "note" not in out:
-        out["note"] = f"the first {len(pics)} of {total} pages"
     return out
 
 
@@ -172,20 +147,16 @@ def _extract_into(pdf: Path | None, data: bytes, *, want_images: bool, text_limi
                 problem = str(e)
         if pics:
             return _as_pictures(pics, page_count(pdf) or total)
-    if not want_images and problem is None:
-        read = _by_ocr(pdf, data, pdftoppm, total, text_limit)
-        if read:
-            return read
     if body:
         return _as_text(body, page_count(pdf) or total, text_limit)
     if problem:
         return {"error": {"message": problem}}
     if not want_images and text_only:
-        return {"error": {"message": f"this PDF has no text layer, it is a scan, and {text_only} reads text only: "
-                                     "choose a model that reads images in Models, or attach the document's text"}}
+        return {"error": {"message": f"this PDF is a scan, and {text_only} reads text only: choose a model that "
+                                     "reads images in Models"}}
     if not want_images:
-        return {"error": {"message": "this PDF has no text layer, it is a scan, and this model runs without images: "
-                                     "turn them on in Models › Engine settings, or choose a model that reads images"}}
+        return {"error": {"message": "this PDF is a scan, and this model reads no images: turn them on in Models › "
+                                     "Engine settings, or choose a model that reads them"}}
     return {"error": {"message": "nothing readable came out of this PDF" +
                                  (f" - {NEED_POPPLER}" if pdftotext is None or pdftoppm is None else "")}}
 
