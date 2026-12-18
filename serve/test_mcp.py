@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
+from serve import mcp_script  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,7 +93,7 @@ class Client(unittest.TestCase):
         self.assertEqual(echo["function"]["parameters"]["properties"]["text"]["type"], "string")
 
     def test_a_server_that_fails_is_left_out(self):
-        for name, why in (("broken", "missing configuration"), ("missing", "could not start")):
+        for name, why in (("broken", "missing configuration"), ("missing", "isn't installed on this PC")):
             with self.subTest(name=name):
                 s = self.hub.servers[name]
                 self.assertEqual(s.status, "failed")
@@ -528,6 +529,90 @@ class AppEdits(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+# ------------------------------------------------------------------------------------------------ files picked
+class Picked(unittest.TestCase):
+    """A file or folder given as the command: a server script runs with its interpreter, a plain script or Lumo's
+    tool.json becomes one tool (serve/mcp_script.py), and what can't start says so plainly."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.d = Path(self.dir.name)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def hub(self, cfg):
+        hub = McpHub({"x": cfg}, {"timeout_s": 10})
+        hub.start(wait=True)
+        self.addCleanup(hub.close)
+        return hub.servers["x"]
+
+    def test_a_server_script_and_its_folder(self):
+        srv = self.d / "srv"
+        srv.mkdir()
+        (srv / "server.py").write_text("# from mcp.server import FastMCP\n" + Path(FAKE).read_text(encoding="utf-8"),
+                                       encoding="utf-8")
+        (srv / "helper.py").write_text("x = 1\n", encoding="utf-8")
+        for given in (srv / "server.py", srv):
+            with self.subTest(given=given.name):
+                argv, cwd = mcp_script.plan(str(given), [], None)
+                self.assertEqual(argv[-1], str((srv / "server.py").resolve()))
+                self.assertEqual(cwd, str(srv.resolve()))
+
+    def test_a_folder_with_several_scripts_asks(self):
+        for n in ("a.py", "b.py"):
+            (self.d / n).write_text("print(1)\n", encoding="utf-8")
+        with self.assertRaises(mcp_script.PlanError) as ctx:
+            mcp_script.plan(str(self.d), [], None)
+        self.assertIn("several scripts", str(ctx.exception))
+
+    def test_lumo_tool_json(self):
+        (self.d / "t.py").write_text(
+            "import json, os, sys\nargs = json.loads(os.environ['LUMO_TOOL_INPUT'])\n"
+            "print('disk', args.get('tool', '-'))\nsys.exit(3 if args.get('tool') == 'bad' else 0)\n", encoding="utf-8")
+        (self.d / "tool.json").write_text(json.dumps({"name": "easy", "description": "Disk info.", "entry": "t.py",
+                                                      "params": [{"name": "tool", "type": "string", "required": False}]}),
+                                          encoding="utf-8")
+        s = self.hub({"command": str(self.d)})                   # the folder, as Riccardo first tried
+        self.assertEqual(s.status, "ready", s.error)
+        self.assertEqual([t["name"] for t in s.tools], ["easy"])
+        self.assertIn("tool", s.tools[0]["inputSchema"]["properties"])
+        r = s.call("easy", {"tool": "apps"}, 10)
+        self.assertEqual(mcp_script_text(r), "disk apps")
+        self.assertFalse(r.get("isError"))
+        self.assertTrue(s.call("easy", {"tool": "bad"}, 10)["isError"])
+
+    def test_a_plain_script(self):
+        (self.d / "hello.py").write_text('"""Says hello."""\nimport json, sys\n'
+                                         'print("hello", json.load(sys.stdin)["input"])\n', encoding="utf-8")
+        s = self.hub({"command": str(self.d / "hello.py")})
+        self.assertEqual(s.status, "ready", s.error)
+        self.assertEqual((s.tools[0]["name"], s.tools[0]["description"]), ("hello", "Says hello."))
+        self.assertEqual(mcp_script_text(s.call("hello", {"input": "you"}, 10)), "hello you")
+
+    def test_plain_errors(self):
+        (self.d / "notes.txt").write_text("x", encoding="utf-8")
+        for command, want in ((str(self.d / "nope.py"), "doesn't exist"), ("no-such-program-xyz", "isn't installed"),
+                              (str(self.d / "notes.txt"), "not a program")):
+            with self.subTest(command=command):
+                s = self.hub({"command": command})
+                self.assertEqual(s.status, "failed")
+                self.assertIn(want, s.error)
+                self.assertNotIn("WinError", s.error)
+        self.assertIn("isn't a program Windows can start",
+                      mcp_script.friendly("C:\\x\\a.py", OSError(8, "Exec format error")))
+
+    def test_a_missing_python_package_is_named(self):
+        (self.d / "srv.py").write_text("import nosuchpkg_xyz\n", encoding="utf-8")
+        s = self.hub({"command": sys.executable, "args": [str(self.d / "srv.py")]})
+        self.assertEqual(s.status, "failed")
+        self.assertIn("pip install nosuchpkg_xyz", s.error)
+
+
+def mcp_script_text(result):
+    return "\n".join(b.get("text", "") for b in result.get("content") or [])
 
 
 class NoServers(unittest.TestCase):

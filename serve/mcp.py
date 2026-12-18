@@ -25,7 +25,6 @@ import collections
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -33,6 +32,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+try:
+    from serve import mcp_script
+except ImportError:                                      # (run as `python serve/mcp.py`)
+    import mcp_script  # type: ignore[no-redef]
 
 PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0}
@@ -98,19 +102,24 @@ class StdioTransport:
         env = dict(os.environ)
         env.update({str(k): str(v) for k, v in (self.cfg.get("env") or {}).items()})
         command = str(self.cfg["command"])
-        # On Windows `npx`, `uvx` and friends are .cmd files that CreateProcess finds only with their extension
-        exe = shutil.which(command, path=env.get("PATH")) or command
+        # a program on the PATH (on Windows `npx`, `uvx` and friends are .cmd files found only with their extension),
+        # or a file or folder the user picked: a .py runs with Python, a .js with node, a plain script or Lumo's
+        # tool.json as one tool (serve/mcp_script.py)
+        try:
+            argv, cwd = mcp_script.plan(command, [str(a) for a in self.cfg.get("args") or []], self.cfg.get("cwd"),
+                                        env.get("PATH"))
+        except (mcp_script.PlanError, OSError) as e:
+            raise McpError(str(e)) from None
         extra = {}
         if os.name == "nt":
             extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
             extra["start_new_session"] = True           # its own process group, so close() ends its children too
         try:
-            self.proc = subprocess.Popen([exe, *[str(a) for a in self.cfg.get("args") or []]], stdin=subprocess.PIPE,
-                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.cfg.get("cwd") or None,
-                                         env=env, **extra)
+            self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         cwd=cwd or None, env=env, **extra)
         except OSError as e:
-            raise McpError(f"could not start {command!r}: {e}") from None
+            raise McpError(mcp_script.friendly(argv[0], e)) from None
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._read_stderr, daemon=True).start()
 
@@ -161,6 +170,10 @@ class StdioTransport:
         if not self.stderr:
             return ""
         lines = list(self.stderr)
+        missing = next((m for x in lines for m in [re.search(r"No module named '([\w.]+)'", x)] if m), None)
+        if missing:                                      # a Python server whose packages aren't in that Python
+            pkg = missing.group(1).split(".")[0]
+            return f": it needs the Python package {pkg}. Install it with: pip install {pkg}"
         line = next((x for x in lines if re.search(r"\berror\b", x, re.I) and "complete log" not in x), lines[-1])
         return f": {line[:300]}"
 
@@ -457,7 +470,7 @@ class McpServer:
         except McpError as e:
             self.status, self.error, self.tools = "failed", str(e), []
             t.close()
-            print(f"[mantissa] MCP server {self.name!r} did not start: {e}. Its tools are left out; the chat works "
+            print(f"[mantissa] MCP server {self.name!r} did not start: {str(e).rstrip('.')}. Its tools are left out; the chat works "
                   "without them.", flush=True)
             return False
 

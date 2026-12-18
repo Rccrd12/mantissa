@@ -293,6 +293,7 @@
 .mcp-form__row { display: flex; gap: 10px; }
 .mcp-form__name { flex: 0 0 150px; min-width: 0; height: 34px; }
 .mcp-form__what { flex: 1; min-width: 0; height: 34px; font-family: var(--st-font-mono); font-size: 13px; }
+.mcp-form__pick { flex: none; height: 34px; }
 .mcp-form__vars { min-height: 0; font-family: var(--st-font-mono); font-size: 13px; }
 .mcp-form__foot { display: flex; align-items: center; gap: 6px; }
 .mcp-form__hint { flex: 1; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
