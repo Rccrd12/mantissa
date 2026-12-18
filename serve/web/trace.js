@@ -32,7 +32,10 @@ function preview(t) {
   return t.result != null ? t.result : a == null ? "" : JSON.stringify(a);
 }
 export function toolHtml(t, k) {
-  const [tone, label] = t.state === "exited" ? ["warn", `exit ${t.exit}`] : STATE[t.state] || ["", t.state];
+  // (a call waiting for the user's click on its card says so, not Running)
+  const waits = t.state === "running" && t.ask && !t.ask.running && !t.ask.sent;
+  const [tone, label] = t.state === "exited" ? ["warn", `exit ${t.exit}`] : waits ? ["warn", "Waiting for you"]
+    : STATE[t.state] || ["", t.state];
   const args = t.arguments == null ? "" : JSON.stringify(t.arguments, null, 2);
   let body = "";
   if (t.open) {

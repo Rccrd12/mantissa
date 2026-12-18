@@ -281,8 +281,10 @@ def temp_for(folder: Path) -> Path:
 def request_for(command: str, folder: Path, *, internet: bool = False, timeout_s: int = DEFAULT_TIMEOUT) -> dict:
     """What mantissa-sandbox.exe is asked to run (its `run` request)."""
     first, read = runtimes() if os.name == "nt" else ([], [])
+    libs = str((folder / ".libs").resolve())
     return {"command": command, "folder": str(folder.resolve()), "temp": str(temp_for(folder).resolve()), "read": read,
-            "path_first": first, "env": {"PYTHONPATH": str((folder / ".libs").resolve())},
+            # (a bare pip install goes to .libs too: Python's own folders are read-only in the sandbox)
+            "path_first": first, "env": {"PYTHONPATH": libs, "PIP_TARGET": libs, "PIP_DISABLE_PIP_VERSION_CHECK": "1"},
             "internet": bool(internet), "timeout_s": int(timeout_s), "memory_mb": memory_for(),
             "processes": PROCESSES, "max_output": MAX_OUTPUT * 2}
 
@@ -387,8 +389,8 @@ def tool_spec(timeout_s: int = DEFAULT_TIMEOUT, internet_allowed: bool = True) -
     else:
         net = " It has no internet."
     about = ("Runs a command in your own folder, with cmd.exe, in Mantissa's sandbox: it sees and changes only that "
-             f"folder.{net} Python and Node work when the user has them; install Python packages with pip install "
-             "--target .libs (.libs is on PYTHONPATH). dir, vol, where /r and the NUL device don't work there: list files "
+             f"folder.{net} Python and Node work when the user has them; pip install puts Python packages in "
+             ".libs, which is on PYTHONPATH. dir, vol, where /r and the NUL device don't work there: list files "
              "with for %f in (*) do @echo %f, and send unwanted output to a file. "
              + (f"It is stopped after {timeout_s} s. " if timeout_s < DEFAULT_TIMEOUT else
                 "It may run long; the user can stop it. ") + "You get its exit code and what it printed.")
