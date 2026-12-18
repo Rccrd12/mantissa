@@ -674,6 +674,16 @@ struct Engine {
     // slot and run on the GPU for all those tokens (a copy costs about what the CPU lane takes for one token)
     uint8_t* stage = nullptr;
     int n_stage = 0, stage_min = 3;
+    // a generated token's split (T = 1): while the CPU lane computes its experts, split_pct percent of them (at most
+    // n_split) go to the GPU instead, which waits on the lane otherwise: a thread of their own copies each from the
+    // mapped file into a pinned buffer, then over PCIe, and runs it on stream s2.  NEMO_SPLIT=0: off
+    int split_pct = 0, n_split = 0;
+    cudaStream_t s2 = nullptr;
+    cudaEvent_t ev_split = nullptr;
+    uint8_t *split_d = nullptr, *split_h = nullptr, *split_q = nullptr, *split_q3 = nullptr;
+    float *split_t3 = nullptr, *split_t4 = nullptr, *split_acc = nullptr;
+    long split_experts = 0;
+    double t_split_join = 0;
     // a long batch (more than GROUP_FROM tokens: a prompt): each expert run once on the GPU for all its tokens, the
     // ones the cache doesn't hold copied through a ring of slots; those only a token or two picked go to the CPU lane
     static constexpr int GROUP_FROM = 16;
@@ -778,7 +788,7 @@ struct Engine {
     // (a prompt's long batches: the fill threads' copies out of the map and their waits for the GPU, summed over the
     // threads; the ring loop's waits for a fill; the GPU's time on the grouped experts, from events)
     std::atomic<long long> fill_ns{0}, fillwait_ns{0};
-    double t_ready = 0, t_gpu_moe = 0, t_moe_wall = 0;
+    double t_ready = 0, t_gpu_moe = 0, t_moe_wall = 0, t_step = 0, t_head = 0;
     long long g_bytes = 0;
     cudaEvent_t pe0 = nullptr, pe1 = nullptr;
 
@@ -1150,6 +1160,21 @@ struct Engine {
         if (const char* v = std::getenv("NEMO_STAGE")) n_stage = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("NEMO_STAGE_MIN")) stage_min = std::max(2, std::atoi(v));
         if (n_stage > 0) CK(cudaMalloc(&stage, (size_t) n_stage * slot_bytes));
+        split_pct = env_int("NEMO_SPLIT", 40, 0, 100);
+        if (split_pct > 0 && n_moe > 0) {
+            int ffmax = 0;
+            for (const Layer& l : L) ffmax = std::max(ffmax, l.n_ff_exp);
+            n_split = env_int("NEMO_SPLIT_MAX", 4, 1, 16);
+            CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+            CK(cudaEventCreateWithFlags(&ev_split, cudaEventDisableTiming));
+            CK(cudaMalloc(&split_d, (size_t) n_split * slot_bytes));
+            CK(cudaMallocHost(&split_h, (size_t) n_split * slot_bytes));
+            CK(cudaMalloc(&split_q, k::native_q8_1_bytes((latent + 255) / 256 * 256, 1)));
+            CK(cudaMalloc(&split_q3, k::native_q8_1_bytes(ffmax, 1) * n_split));
+            split_t3 = dalloc((size_t) n_split * ffmax);
+            split_t4 = dalloc((size_t) n_split * latent);
+            split_acc = dalloc(latent);
+        }
         if (n_moe > 0) {
             int ffmax = 0;
             for (const Layer& l : L) ffmax = std::max(ffmax, l.n_ff_exp);
@@ -1376,6 +1401,10 @@ struct Engine {
             std::fprintf(stderr, "nemochonk: per token: GPU waits %.1f ms, routing %.2f ms, CPU lane %.1f ms, copies %.1f ms\n",
                          1e3 * t_wait / prof_tokens, 1e3 * t_route / prof_tokens, 1e3 * t_lane / prof_tokens,
                          1e3 * t_copy / prof_tokens);
+        if (prof && prof_tokens > 0)
+            std::fprintf(stderr, "nemochonk: per token: step %.2f ms, of which the output head %.2f ms; %ld experts split to the "
+                         "GPU, waits for the split %.2f ms\n", 1e3 * t_step / prof_tokens, 1e3 * t_head / prof_tokens,
+                         split_experts, 1e3 * t_split_join / prof_tokens);
         if (prof && t_moe_wall > 0)
             std::fprintf(stderr, "nemochonk: grouped experts per token: wall %.2f ms, GPU %.2f ms, fill copies %.2f ms "
                          "(thread-summed, %.2f GB/s), fill waits for the GPU %.2f ms, ring waits for a fill %.2f ms\n",
@@ -1923,6 +1952,44 @@ struct Engine {
             }
             k_combine<<<nblk(latent), TB, 0, s>>>(ac, e_t4, wk, ng, latent);
         }
+        // a generated token: part of the lane's experts to the GPU, on a thread and a stream of their own
+        std::vector<std::pair<int, float>> split;   // (expert, weight)
+        std::thread split_th;
+        if (T == 1 && n_split > 0 && !cpu.empty() && !l.no_cache) {
+            const int j = std::min(n_split, (int) ((cpu.size() * split_pct + 50) / 100));
+            for (int k = 0; k < j; ++k) {
+                split.emplace_back(cpu.back().first, cpu.back().second[0].second);
+                cpu.pop_back();
+            }
+            if (!split.empty())
+                split_th = std::thread([&] {
+                    const int F = l.n_ff_exp, ng = (int) split.size();
+                    const size_t cb3 = k::native_q8_1_bytes(F, 1);
+                    k::native_quantize_q8_1(lat_b, split_q, latent, 1, s2);
+                    Wk wk{};
+                    for (int g = 0; g < ng; ++g) {
+                        const int e = split[g].first;
+                        uint8_t* h = split_h + (size_t) g * slot_bytes;
+                        uint8_t* d = split_d + (size_t) g * slot_bytes;
+                        std::memcpy(h, l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
+                        std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+                        CK(cudaMemcpyAsync(d, h, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s2));
+                        k::native_mmvq(l.up_type, d, split_q, split_t3 + (size_t) g * F, latent, F, 1, s2);
+                        k_relu2<<<nblk(F), TB, 0, s2>>>(split_t3 + (size_t) g * F, F);
+                        k::native_quantize_q8_1(split_t3 + (size_t) g * F, split_q3 + g * cb3, F, 1, s2);
+                        k::native_mmvq(l.dn_type, d + l.up_bytes, split_q3 + g * cb3, split_t4 + (size_t) g * latent, F,
+                                       latent, 1, s2);
+                        wk.w[g] = split[g].second;
+                    }
+                    k_combine<<<nblk(latent), TB, 0, s2>>>(split_acc, split_t4, wk, ng, latent);
+                    CK(cudaEventRecord(ev_split, s2));
+                });
+        }
+        if (!split.empty() && cpu.empty()) {
+            const double tj = prof ? now_s() : 0;
+            split_th.join();
+            if (prof) t_split_join += now_s() - tj;
+        }
         if (!cpu.empty()) {
             // (the GPU runs the cached ones meanwhile: everything above is queued)
             const double tl = prof ? now_s() : 0;
@@ -1931,6 +1998,11 @@ struct Engine {
             if (prof) t_lane += now_s() - tl;
             CK(cudaMemcpyAsync(dcpu_b, h_acc_b, (size_t) T * latent * 4, cudaMemcpyHostToDevice, s));
             k_add<<<nblk((long) T * latent), TB, 0, s>>>(acc_b, dcpu_b, T * latent);
+            if (split_th.joinable()) {
+                const double tj = prof ? now_s() : 0;
+                split_th.join();
+                if (prof) t_split_join += now_s() - tj;
+            }
             // some of them into the cache, for the tokens after
             for (const auto& c : cpu) {
                 if (l.no_cache) break;
@@ -1938,6 +2010,17 @@ struct Engine {
                 if (sl < 0) continue;
                 ++misses;
                 copy_in(sl, li, c.first);
+            }
+        }
+        if (!split.empty()) {
+            CK(cudaStreamWaitEvent(s, ev_split, 0));
+            k_add<<<nblk(latent), TB, 0, s>>>(acc_b, split_acc, latent);
+            split_experts += (long) split.size();
+            for (int g = 0; g < (int) split.size(); ++g) {   // (into the cache from the GPU's copy)
+                const int sl = admit_slot(li, split[g].first);
+                if (sl < 0) continue;
+                ++misses;
+                copy_in(sl, li, split[g].first, split_d + (size_t) g * slot_bytes);
             }
         }
         if (post) moe_post(li, T);
@@ -2194,6 +2277,11 @@ struct Engine {
         if (p + T > max_ctx) die("past --max-context");
         admit_left = admit_max * T;   // (a batch takes in as many as its tokens one by one would)
         prof_tokens += T;
+        const double ts0 = prof ? now_s() : 0;
+        struct StepTime {
+            Engine* e; double t0;
+            ~StepTime() { if (e->prof) e->t_step += now_s() - t0; }
+        } step_time{this, ts0};
         {
             std::vector<float> rows((size_t) T * n_stream * E);
             for (int t = 0; t < T; ++t) {
@@ -2226,6 +2314,11 @@ struct Engine {
             layer_back(li, T);
         }
         pos = p + T;
+        const double th0 = prof ? now_s() : 0;
+        struct HeadTime {
+            Engine* e; double t0;
+            ~HeadTime() { if (e->prof) e->t_head += now_s() - t0; }
+        } head_time{this, th0};
         if (mtp) {
             // (every token's output, the MTP head's input; with all_logits, the logits of each, T <= GRAPH_T)
             k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, hc_head_read, out_norm, hid_b, eps,
@@ -2561,7 +2654,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "nemochonk: the prompt's profile (%zu tokens, %.1f tok/s):\n", toks.size(), toks.size() / (t1 - t0));
             e.report();
         }
-        e.t_ready = e.t_gpu_moe = e.t_moe_wall = 0;
+        e.t_ready = e.t_gpu_moe = e.t_moe_wall = e.t_step = e.t_head = e.t_split_join = 0;
+        e.split_experts = 0;
         e.fill_ns = 0; e.fillwait_ns = 0; e.g_bytes = 0;
         e.t_wait = e.t_lane = e.t_copy = e.t_route = 0;   // (the profile: the generated tokens only)
         e.prof_tokens = 0;
