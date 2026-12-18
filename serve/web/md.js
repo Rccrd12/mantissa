@@ -1,8 +1,8 @@
-// serve/web/md.js - an answer's Markdown as HTML (Lumo's renderer, text.js: built from text, never from markup), its code
+// serve/web/md.js - an answer's Markdown as HTML (text.js: built from text, never from markup), its code
 // blocks with a small local syntax highlighter (no library), and the buttons of code blocks and formulas.  Streaming answers are patched in place (patchHtml).
 import {SPRITE, esc, download} from "./lib.js";
-import {copyText, openDialog} from "./state.js";
-import {markdownHtml, setCodeBlock} from "./text.js";
+import {S, copyText, emit} from "./state.js";
+import {hydrateCards, markdownHtml, setCodeBlock} from "./text.js";
 
 const ico = (name) => `<svg class="st-icon st-icon--sm" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
 
@@ -105,8 +105,8 @@ export function codeBlock(lang, code, complete = true) {
     `<span class="code__actions">${actions}</span></div><div class="code__body"><span class="code__gut" aria-hidden="true">${gut}</span>` +
     `<pre><code>${highlight(code, l)}</code></pre></div></div>`;
 }
-// An answer's Markdown and its TeX (as MathML), drawn by Lumo's renderer (text.js, built from serve/text): every block,
-// formula and table as Lumo draws them, the code blocks this file's own (codeBlock: highlighting and its buttons).
+// An answer's Markdown and its TeX (as MathML), drawn by text.js (built from serve/text): every block,
+// formula and table, the code blocks this file's own (codeBlock: highlighting and its buttons).
 // `streaming`: the text is still being written, its last line may be cut short.
 // (a fence left open is "being written" only while the answer streams: one cut off by a stop or an error is complete)
 let drawing = false;
@@ -115,25 +115,27 @@ setCodeBlock((lang, code, complete) => {
   tpl.innerHTML = codeBlock(lang, code, complete || !drawing);
   return tpl.content.firstElementChild;
 });
-export function markdown(text, streaming = false) {
+// `scope`: the answer (and its part), so the same card in two answers keeps its own state
+export function markdown(text, streaming = false, scope = "") {
   drawing = streaming;
-  try { return markdownHtml(text, streaming); } finally { drawing = false; }
+  try { return markdownHtml(text, streaming, scope); } finally { drawing = false; }
 }
 // While a long answer streams, the part before its last blank line (outside a code block) is rendered once and kept;
 // only the tail is rendered again each frame (a 14K-token answer stays smooth).
-export function streamingMarkdown(m) {
+export function streamingMarkdown(m, scope = "") {
   const t = m.text;
-  if (t.length < 6000) return markdown(t, true);
+  if (t.length < 6000) return markdown(t, true, scope);
   const c = m._md || (Object.defineProperty(m, "_md", {value: {upto: 0, html: ""}, enumerable: false, writable: true}), m._md);
   let cut = t.lastIndexOf("\n\n", t.length - 3);
   while (cut > c.upto && ((t.slice(0, cut).match(/(^|\n)```/g) || []).length % 2)) cut = t.lastIndexOf("\n\n", cut - 1);
-  if (cut > c.upto) { c.html += markdown(t.slice(c.upto, cut)); c.upto = cut; }
-  return c.html + markdown(t.slice(c.upto), true);
+  if (cut > c.upto) { c.html += markdown(t.slice(c.upto, cut), false, `${scope}.${c.upto}`); c.upto = cut; }
+  return c.html + markdown(t.slice(c.upto), true, `${scope}.${c.upto}`);
 }
 
 // an answer's new HTML into its element with the fewest DOM changes (it repaints up to every frame while it streams):
 // a block that is the same stays as it is - no flash, a selection and a code block's wrap kept - and the code block still
-// being written keeps its frame, buttons and scroll box, its code alone replaced
+// being written keeps its frame, buttons and scroll box, its code alone replaced; and a card in an answer (a quiz, a
+// chart: Lumo's, text.js), drawn live in place of its slot, stays as long as its slot is the same
 export function patchHtml(el, html) {
   const tpl = document.createElement("template");
   tpl.innerHTML = html;
@@ -143,11 +145,13 @@ export function patchHtml(el, html) {
     if (!a) el.appendChild(b);
     else if (a.nodeType === 3 && b.nodeType === 3) { if (a.data !== b.data) a.data = b.data; }
     else if (a.nodeType === 1 && b.nodeType === 1 && a.isEqualNode(b)) { /* the same */ }
+    else if (a.nodeType === 1 && b.nodeType === 1 && a.dataset.rich && a.dataset.rich === b.dataset.rich) { /* the card */ }
     else if (a.nodeType === 1 && b.nodeType === 1 && a.matches(".code") && b.matches(".code") &&
              a.dataset.lang === b.dataset.lang) patchCode(a, b);
     else el.replaceChild(b, a);
   });
   for (let i = cur.length - 1; i >= next.length; i--) cur[i].remove();
+  hydrateCards(el);
 }
 // a code block that grew: the new code (and its line numbers) into the block, which stays scrolled to its end while it
 // is written (unless its reader scrolled it up); its head swapped only when it changes (the line count, then the buttons
@@ -218,17 +222,9 @@ export function onCodeClick(e) {
     download(ext === "Dockerfile" ? ext : `mantissa-code.${ext}`, code);
   } else if (b.hasAttribute("data-code-preview")) previewHtml(code);
 }
-// an HTML answer in a sandboxed frame: scripts run, but cut off from this page (no same-origin, no storage)
+// an HTML answer in the Preview beside the chat (preview.js): a sandboxed frame, cut off from this page (no same-origin,
+// no storage)
 export function previewHtml(code) {
-  const wrap = document.createElement("div");
-  wrap.className = "preview";
-  wrap.innerHTML = `<p class="muted small">Runs in a sandbox, cut off from this page. Scripts it loads from the web (a
-    three.js CDN, say) come from the internet.</p>`;
-  const f = document.createElement("iframe");
-  f.className = "preview__frame";
-  f.setAttribute("sandbox", "allow-scripts allow-pointer-lock allow-modals");
-  f.setAttribute("title", "Preview");
-  f.srcdoc = code;
-  wrap.appendChild(f);
-  openDialog({title: "Preview", node: wrap, wide: true});
+  S.preview = {chat: S.current && S.current.id, code, at: Date.now()};
+  emit();
 }

@@ -181,6 +181,23 @@ class Settings(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 M.apply(cfg, bad)
 
+    def test_hand_written_gguf_config(self):
+        # a config written by hand for a GGUF in Downloads, beside other models: its quant from the file's name, its size
+        # its own GGUF's parts alone (a model of 29 GB shown as 82 was the whole folder)
+        dl = self.d / "Downloads"
+        dl.mkdir()
+        (dl / "Other-Model-Q4_K_M.gguf").write_bytes(b"o" * 5000)
+        (dl / "Nano-IQ2_S.gguf").write_bytes(b"a" * 300)
+        for i in (1, 2):
+            (dl / f"Nano-MXFP4_MOE-0000{i}-of-00002.gguf").write_bytes(b"b" * 200)
+        for name, gguf in (("mantissa-nano-iq2.json", "Nano-IQ2_S.gguf"),
+                           ("mantissa-nano.json", "Nano-MXFP4_MOE-00001-of-00002.gguf")):
+            (self.d / name).write_text(json.dumps({"exe": "/b/mantissa-nemochonk", "model_name": "nano",
+                                                   "args": ["--model", str(dl / gguf), "--max-context", "8192"]}))
+        with mock.patch.object(M, "machine_gpus", return_value=[]):
+            got = {m["file"]: (m["quant"], m["size"]) for m in M.listing(self.d, None)["models"]}
+        self.assertEqual(got, {"mantissa-nano-iq2.json": ("IQ2_S", 300), "mantissa-nano.json": ("MXFP4_MOE", 400)})
+
     def test_ik2_images_off_and_on(self):
         cfg = M.read(ik2_cfg(self.d))
         off = M.apply(cfg, {"images": False})
@@ -198,7 +215,7 @@ class Settings(unittest.TestCase):
         self.assertEqual([m["file"] for m in out["models"]], [ik.name, q.name])   # (the most recently used first)
         qm, im = out["models"][1], out["models"][0]
         self.assertEqual((qm["running"], qm["quant"], qm["family"]), (True, "unsloth UD-Q4_K_S", "qwen"))
-        self.assertEqual((im["running"], im["quant"], im["family"], im["size"]), (False, "ik2", "ik2", 1000))
+        self.assertEqual((im["running"], im["quant"], im["family"], im["size"]), (False, "UD-Q4_K_XL", "ik2", 1000))
         self.assertEqual(qm["key"], "qwen4-35b")              # (the setup's key: the page matches the catalog's quants by it)
         self.assertEqual((qm["contexts"], im["contexts"]), (M.QWEN_CONTEXTS, M.CONTEXTS))
         self.assertEqual([x["index"] for x in out["gpus"]], [0, 1])               # (GPU 1: named by a config only)

@@ -11,7 +11,14 @@ Most settings are a click away, and each one says what it does on screen:
 | --- | --- |
 | **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded |
 | **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
-| **Settings** › Chat defaults | the thinking level and the thinking budget, and the sampling |
+| **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question) |
+| A chat's **+** › Permissions, or the word left of Thinking | what the model's tools may do in that chat: **Chat** reads and makes a plan, changes nothing; **Ask** (the default) works freely on the copies and asks before a command uses the internet or an MCP tool acts; **Run** never asks. A copy goes back over your file only on your click, in every mode. An app that sends no `strata_permissions` keeps MCP tools as before, with no card |
+| **Settings** › Use on your phone | other devices on your Wi-Fi or Tailscale, their PIN, password or API key, and **Files on this PC**: whether a chat on another device may copy this PC's files into its folder (on, but only with a PIN, a password or the API key) |
+| **Settings** › Tools, or the **+** menu | **Let the model search the web** (off): the web app's model gets `web_search` and `web_fetch`. The question goes to Bing (with Bing News; Wikipedia when neither answers), the top pages are read from the PC running Mantissa, only public addresses, and the model gets their best passages with their links. Other apps never get these tools |
+| **Settings** › Tools › under **Let the model search the web** | **Free**, **Tavily**, **Brave Search** or **Exa** (Free): with a service and its API key saved, searches go there first and the free search is the last resort. The key is kept by the server in `web-search.json` beside the run config and never sent back to a page |
+| **Settings** › Tools › **Offline library** | **Install** first downloads the ZIM reader, libzim (GPL-3.0, so not in Mantissa's builds), from PyPI. Then .zim files already on the PC (Kiwix: Wikipedia, Stack Overflow, documentation), added by their path or from those found in Downloads, Documents and Kiwix's folder, only on the PC itself. Read in place through libzim, in `zim.json` beside the run config. **Let the model search ZIM files** (on, also in the **+** menu): with the web search off the model gets `offline_search` and `offline_read`, the sources named as "Wikipedia (ZIM)" with a link to the article on Mantissa's page; with the web search on, the library answers when the web can't be reached |
+| The message box while an answer is written | **Enter** puts the message "At the next step": the model reads it after the tool round running, or it goes as soon as the answer ends when no step comes. Edit or × on its row takes it back; Stop puts it back in the box |
+| A chat's **⋯** menu, or the model menu over it | **Compact the chat**: the model continues from a summary of the messages so far, which stay on screen |
 
 ## Contents
 
@@ -129,6 +136,22 @@ copy took.
 
 Not with a layer split across two GPUs. `tools/park_check.py` checks that a conversation comes back as it left: the same
 answer with it on and off, and only the new text read.
+
+### The system prompt of new chats
+
+Every new chat opens with the same start: its system prompt, the tools and the thinking level. The server finds it,
+and the Qwen engine keeps it in RAM once read, so every new chat goes on from it instead of reading it again, whatever
+conversation ran in between. The app's chat start is saved next to the model's config (`.<config>.chat-start.json`) and
+read while the model loads. Another system prompt, other tools or another thinking level is another start; the engine
+keeps four, the least recently used leaving first.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MANTISSA_KEEP_PREFIX_GB` (environment) or `--keep-prefix-gb X` | 1 | the RAM the kept starts may take. `0`: off |
+
+Qwen4 writes the thinking level in the first line of the system prompt, so changing it in the middle of a chat reads
+the whole chat again: every later token depends on that line. Switching back finds the chat set aside, when it was
+long enough to be.
 
 ## Inkling 2 Mini
 

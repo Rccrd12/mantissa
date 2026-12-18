@@ -18,10 +18,11 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import mcp_script  # noqa: E402
 from serve import mcp_fake_server as fake  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import LANGUAGE_AGAIN, ByteTokenizer, add_timings, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = str(ROOT / "serve" / "mcp_fake_server.py")
@@ -92,7 +93,7 @@ class Client(unittest.TestCase):
         self.assertEqual(echo["function"]["parameters"]["properties"]["text"]["type"], "string")
 
     def test_a_server_that_fails_is_left_out(self):
-        for name, why in (("broken", "missing configuration"), ("missing", "could not start")):
+        for name, why in (("broken", "missing configuration"), ("missing", "isn't installed on this PC")):
             with self.subTest(name=name):
                 s = self.hub.servers[name]
                 self.assertEqual(s.status, "failed")
@@ -226,7 +227,8 @@ class Config(unittest.TestCase):
             hub = hub_from_config({"mcp_servers": {"a": {"command": "old"}},
                                    "mcpServers": {"c": stdio(), "off": {"command": "x", "disabled": True}},
                                    "mcp": {"timeout_s": 5, "max_result_chars": 100, "max_rounds": 3}}, path)
-            self.assertEqual(sorted(hub.servers), ["a", "b", "c"])
+            self.assertEqual(sorted(hub.servers), ["a", "b", "c", "off"])   # "disabled": listed, not started
+            self.assertEqual(hub.servers["off"].status, "off")
             self.assertEqual(hub.servers["a"].cfg["command"], sys.executable)   # the file wins a name clash
             self.assertEqual(hub.servers["b"].kind, "http")
             self.assertEqual((hub.settings["timeout_s"], hub.settings["max_result_chars"], hub.settings["max_rounds"]),
@@ -311,8 +313,31 @@ class ToolLoop(unittest.TestCase):
         self.assertIn('"name": "fake__echo"', first)                 # the MCP tools are in the prompt
         self.assertNotIn("broken__", first)                          # the server that failed is left out
         self.assertIn("<function=fake__echo>\n<parameter=text>\nhello from the tool\n</parameter>", second)
-        self.assertIn("<tool_response>\nhello from the tool\n</tool_response>", second)
+        self.assertIn("<tool_response>\nhello from the tool" + LANGUAGE_AGAIN + "\n</tool_response>", second)
         self.assertEqual(cs[-1]["usage"]["prompt_tokens"], len(self.engine.prompts[1]))
+
+    def test_usage_counts_every_round(self):
+        # the answer's reasoning tokens are all its rounds', not the last one's
+        self.start(call_script("fake__echo", text="x").replace("</think>", "Ragiono a lungo.</think>", 1),
+                   "Ancora.</think>\n\nFatto.")
+        code, text = self.post({"strata_mcp": True})
+        self.assertEqual(code, 200, text)
+        usage = self.chunks(text)[-1]["usage"]
+        end = len("</think>")                      # (a byte a token, the closing tag counted with the thinking)
+        self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"],
+                         len("Ragiono a lungo.") + end + len("Ancora.") + end)
+
+    def test_timings_add_up(self):
+        a = {"cache_n": 0, "prompt_n": 100, "prompt_ms": 1000.0, "predicted_n": 50, "predicted_ms": 5000.0,
+             "predicted_per_second": 10.0}
+        b = {"cache_n": 90, "prompt_n": 20, "prompt_ms": 500.0, "predicted_n": 30, "predicted_ms": 1000.0,
+             "predicted_per_second": 30.0}
+        t = add_timings(add_timings(None, a), b)
+        self.assertEqual((t["prompt_n"], t["predicted_n"], t["cache_n"]), (120, 80, 90))
+        self.assertEqual((t["prompt_ms"], t["predicted_ms"]), (1500.0, 6000.0))
+        self.assertAlmostEqual(t["predicted_per_second"], 13.3)   # 80 tokens in 6 s of writing
+        self.assertAlmostEqual(t["prompt_per_second"], 80.0)
+        self.assertIs(add_timings(a, None), a)
 
     def test_non_stream(self):
         self.start(call_script("fake__add", a=2, b=3), "</think>\n\n5.")
@@ -354,7 +379,7 @@ class ToolLoop(unittest.TestCase):
         code, text = self.post({"strata_mcp": True})
         mcp = [c["strata_mcp"] for c in self.chunks(text) if "strata_mcp" in c]
         self.assertEqual((mcp[-1]["ok"], mcp[-1]["text"]), (False, "error: it failed on purpose"))
-        self.assertIn("<tool_response>\nerror: it failed on purpose\n</tool_response>", self.engine.prompt_text(1))
+        self.assertIn("<tool_response>\nerror: it failed on purpose" + LANGUAGE_AGAIN + "\n</tool_response>", self.engine.prompt_text(1))
         self.assertEqual(self.chunks(text)[-1]["choices"][0]["finish_reason"], "stop")
 
     def test_truncated_for_the_model(self):
@@ -425,6 +450,194 @@ class ToolLoop(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError):
             urllib.request.urlopen(self.base + "/mcp", timeout=10)
         self.svc.api_key = ""
+
+
+# ------------------------------------------------------------------------------------------------ Settings > Tools
+class AppEdits(unittest.TestCase):
+    """Servers added, changed, turned off and removed in the app: kept in its file, the run config's left as they are."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "mcp.json")
+        self.hub = hub_from_config({"mcpServers": {"cfg": stdio()}}, None, self.path)
+        self.hub.start(wait=True)
+
+    def tearDown(self):
+        self.hub.close()
+        self.dir.cleanup()
+
+    def saved(self):
+        return json.loads(Path(self.path).read_text(encoding="utf-8"))["mcpServers"]
+
+    def test_add_edit_remove(self):
+        self.hub.put("mine", stdio(env={"TOKEN": "secret"}))
+        self.hub.wait(None)
+        self.assertEqual(self.hub.servers["mine"].status, "ready")
+        self.assertEqual(self.saved()["mine"]["env"], {"TOKEN": "secret"})
+        self.assertIn("mine__echo", self.hub.routes())
+        with self.assertRaises(ValueError):
+            self.hub.put("mine", stdio())                       # the name is taken
+        with self.assertRaises(ValueError):
+            self.hub.put("x", {"command": ""})
+        st = {s["name"]: s for s in self.hub.status()["servers"]}
+        self.assertEqual(st["mine"]["config"]["env"], {"TOKEN": None})       # not for others than this PC
+        self.assertEqual(st["mine"]["source"], "app")
+        self.assertEqual(st["cfg"]["source"], "config")
+        self.hub.put("renamed", stdio(), old="mine")
+        self.hub.wait(None)
+        self.assertEqual(sorted(self.saved()), ["renamed"])
+        self.assertNotIn("mine", self.hub.servers)
+        self.hub.remove("renamed")
+        self.assertEqual(self.saved(), {})
+        with self.assertRaises(ValueError):
+            self.hub.remove("cfg")                              # in the run config: off, not removed
+
+    def test_switches(self):
+        self.hub.set_tool("cfg", "echo", False)
+        self.assertNotIn("cfg__echo", self.hub.routes())
+        self.assertIn("cfg__add", self.hub.routes())
+        self.assertEqual(self.saved()["cfg"]["disabledTools"], ["echo"])    # the run config's, copied to the app's
+        self.hub.set_enabled("cfg", False)
+        time.sleep(0.5)
+        self.assertEqual(self.hub.servers["cfg"].status, "off")
+        self.assertEqual(self.hub.routes(), {})
+        self.hub.set_enabled("cfg", True)
+        self.hub.wait(None)
+        self.assertEqual(self.hub.servers["cfg"].status, "ready")
+        self.assertNotIn("cfg__echo", self.hub.routes())
+        self.hub.remove("cfg")                                  # back to the run config's entry
+        self.hub.wait(None)
+        self.assertEqual(self.hub.servers["cfg"].source, "config")
+        self.assertIn("cfg__echo", self.hub.routes())
+        again = hub_from_config({}, None, self.path)            # the file is read at the next start
+        self.assertEqual(list(again.servers), [])
+
+    def test_import(self):
+        names = self.hub.import_json(json.dumps({"mcpServers": {"a": stdio(), "b": {"url": "http://127.0.0.1:9/mcp"}}}))
+        self.assertEqual(names, ["a", "b"])
+        self.assertEqual(self.hub.import_json(json.dumps(stdio()), "one"), ["one"])
+        for bad in ("{", "[]", json.dumps(stdio()), json.dumps({"x": {"url": "ftp://a"}})):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.hub.import_json(bad)
+        self.hub.wait(None)
+        self.assertEqual(sorted(self.saved()), ["a", "b", "one"])
+        again = hub_from_config({}, None, self.path)
+        self.assertEqual(sorted(again.servers), ["a", "b", "one"])
+
+    def test_over_http(self):
+        tok = ByteTokenizer()
+        svc = Service(ScriptedEngine(tok, ["</think>\n\nhi"]), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.mcp = self.hub
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def post(body, ctype="application/json"):
+            req = urllib.request.Request(base + "/api/mcp", data=json.dumps(body).encode(), headers={"Content-Type": ctype})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read() or b"{}")
+        try:
+            code, st = post({"add": True, "name": "web", "entry": stdio(env={"K": "v"})})
+            self.assertEqual(code, 200, st)
+            self.assertEqual({s["name"]: s for s in st["servers"]}["web"]["config"]["env"], {"K": "v"})   # this PC
+            self.assertEqual(post({"add": True, "name": "", "entry": stdio()})[0], 400)
+            self.assertEqual(post({"remove": "web"}, "text/plain")[0], 415)
+            self.assertEqual(post({"tool": "cfg", "name": "echo", "on": False})[0], 200)
+            self.assertEqual(post({"restart": "cfg"})[0], 200)
+            code, st = post({"remove": "web"})
+            self.assertEqual([s["name"] for s in st["servers"]], ["cfg"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+# ------------------------------------------------------------------------------------------------ files picked
+class Picked(unittest.TestCase):
+    """A file or folder given as the command: a server script runs with its interpreter, a plain script or Lumo's
+    tool.json becomes one tool (serve/mcp_script.py), and what can't start says so plainly."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.d = Path(self.dir.name)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def hub(self, cfg):
+        hub = McpHub({"x": cfg}, {"timeout_s": 10})
+        hub.start(wait=True)
+        self.addCleanup(hub.close)
+        return hub.servers["x"]
+
+    def test_a_server_script_and_its_folder(self):
+        srv = self.d / "srv"
+        srv.mkdir()
+        (srv / "server.py").write_text("# from mcp.server import FastMCP\n" + Path(FAKE).read_text(encoding="utf-8"),
+                                       encoding="utf-8")
+        (srv / "helper.py").write_text("x = 1\n", encoding="utf-8")
+        for given in (srv / "server.py", srv):
+            with self.subTest(given=given.name):
+                argv, cwd = mcp_script.plan(str(given), [], None)
+                self.assertEqual(argv[-1], str((srv / "server.py").resolve()))
+                self.assertEqual(cwd, str(srv.resolve()))
+
+    def test_a_folder_with_several_scripts_asks(self):
+        for n in ("a.py", "b.py"):
+            (self.d / n).write_text("print(1)\n", encoding="utf-8")
+        with self.assertRaises(mcp_script.PlanError) as ctx:
+            mcp_script.plan(str(self.d), [], None)
+        self.assertIn("several scripts", str(ctx.exception))
+
+    def test_lumo_tool_json(self):
+        (self.d / "t.py").write_text(
+            "import json, os, sys\nargs = json.loads(os.environ['LUMO_TOOL_INPUT'])\n"
+            "print('disk', args.get('tool', '-'))\nsys.exit(3 if args.get('tool') == 'bad' else 0)\n", encoding="utf-8")
+        (self.d / "tool.json").write_text(json.dumps({"name": "easy", "description": "Disk info.", "entry": "t.py",
+                                                      "params": [{"name": "tool", "type": "string", "required": False}]}),
+                                          encoding="utf-8")
+        s = self.hub({"command": str(self.d / "t.py")})          # the script alone: its tool.json still describes it
+        self.assertEqual([t["name"] for t in s.tools], ["easy"])
+        s = self.hub({"command": str(self.d)})                   # the folder, as Riccardo first tried
+        self.assertEqual(s.status, "ready", s.error)
+        self.assertEqual([t["name"] for t in s.tools], ["easy"])
+        self.assertIn("tool", s.tools[0]["inputSchema"]["properties"])
+        r = s.call("easy", {"tool": "apps"}, 10)
+        self.assertEqual(mcp_script_text(r), "disk apps")
+        self.assertFalse(r.get("isError"))
+        self.assertTrue(s.call("easy", {"tool": "bad"}, 10)["isError"])
+
+    def test_a_plain_script(self):
+        (self.d / "hello.py").write_text('"""Says hello."""\nimport json, sys\n'
+                                         'print("hello", json.load(sys.stdin)["input"])\n', encoding="utf-8")
+        s = self.hub({"command": str(self.d / "hello.py")})
+        self.assertEqual(s.status, "ready", s.error)
+        self.assertEqual((s.tools[0]["name"], s.tools[0]["description"]), ("hello", "Says hello."))
+        self.assertEqual(mcp_script_text(s.call("hello", {"input": "you"}, 10)), "hello you")
+
+    def test_plain_errors(self):
+        (self.d / "notes.txt").write_text("x", encoding="utf-8")
+        for command, want in ((str(self.d / "nope.py"), "doesn't exist"), ("no-such-program-xyz", "isn't installed"),
+                              (str(self.d / "notes.txt"), "not a program")):
+            with self.subTest(command=command):
+                s = self.hub({"command": command})
+                self.assertEqual(s.status, "failed")
+                self.assertIn(want, s.error)
+                self.assertNotIn("WinError", s.error)
+        self.assertIn("isn't a program Windows can start",
+                      mcp_script.friendly("C:\\x\\a.py", OSError(8, "Exec format error")))
+
+    def test_a_missing_python_package_is_named(self):
+        (self.d / "srv.py").write_text("import nosuchpkg_xyz\n", encoding="utf-8")
+        s = self.hub({"command": sys.executable, "args": [str(self.d / "srv.py")]})
+        self.assertEqual(s.status, "failed")
+        self.assertIn("pip install nosuchpkg_xyz", s.error)
+
+
+def mcp_script_text(result):
+    return "\n".join(b.get("text", "") for b in result.get("content") or [])
 
 
 class NoServers(unittest.TestCase):

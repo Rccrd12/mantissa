@@ -11,6 +11,8 @@ export const S = {
   mcp: {servers: [], tools: 0},
   ctxInfo: null,            // GET /api/context
   portInfo: null,           // GET /api/port
+  websearch: null,          // GET /api/websearch: Settings > Tools' search service and which keys are saved
+  zim: null,                // GET /api/zim: Settings > Tools' offline library, its .zim files
   access: null,             // GET /api/access: Settings > Use on your phone
   thinkBudget: null,        // GET /api/thinking-budget: {budget, supported, saved}
   update: null,             // GET /api/update
@@ -23,7 +25,6 @@ export const S = {
   view: "chat",             // "chat", "monitor" or "models"
   sideOpen: store.get("side-open", true),   // the sidebar on a wide screen
   drawer: false,            // the chats drawer on a phone
-  savedSheet: false,        // the phone's Saved sheet (what the API would have charged)
   settings: null,           // the Settings dialog's open section, or null
   search: false,            // the search dialog
   dialog: null,             // a confirmation or a question
@@ -32,6 +33,8 @@ export const S = {
   // the chats (chats.js)
   chats: [], current: null, folders: store.get("folders", []), folderOpen: store.get("folders-open", {}),
   busy: null, editIndex: null, attachments: [], draft: "", hint: "",
+  queue: {},                // chat id -> messages typed while it answered, waiting over the box (chats.js enqueue)
+  compacting: null,         // {chat, auto, controller}: a chat being summed up (chats.js compactChat)
   ctx: {tokens: null, approx: false, why: ""},
 };
 
@@ -146,7 +149,7 @@ export function setScheme(c) {
 // (the sampling: each model's own as its developer publishes it - SAMPLING_DEFAULTS, set by setFamily - until the
 // server's run config names its own: loadHealth)
 export const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true,
-                         mcp: true, system: "", sys_default: false, block_cjk: false,
+                         mcp: true, system: "", sys_default: false, block_cjk: false, auto_compact: true, web_search: false, zim: true,
                          repetition_penalty: "", frequency_penalty: "", presence_penalty: ""};
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];
 // Qwen4-35B-A3B (Qwen4's template): Off and its own three, low / high (its default) / xhigh - the server writes them so

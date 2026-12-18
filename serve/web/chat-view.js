@@ -2,17 +2,22 @@
 // (an answer is painted in place while it streams), the message box with its thinking speedometer, and a new chat's
 // greeting: the box with the model that answers it on top, and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {SPRITE, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
-import {mcpOn} from "./server.js";
-import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
-        regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
+import {SPRITE, api, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
+import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, openDialog, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
+import {mcpOn, webOn, zimReady} from "./server.js";
+import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
+        regenerate, regenerateAt, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter, RATE_WINDOW_MS,
+        MODES, modeOf, openPlan, sendNow, setMode} from "./chats.js";
+import {setIncognito} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
-import {errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
-import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
+import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, planHtml, secondsText, stuckHtml, toolHtml,
+        traceClick} from "./trace.js";
+import {ChatMenuItems, openSettings, setSide, showView, status} from "./sidebar.js";
+import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
+import {PictureGrid, Viewer, docOf, groups, openViewer} from "./attachments.js";
 
 // ------------------------------------------------------------------ the header
 function MeterRing({c}) {
@@ -62,9 +67,20 @@ function ModelMenu({open, close, anchor}) {
       <div class="stat-tile"><small>Images</small><b>${h.images ? "On" : "Off"}</b></div>
     </div>
     ${row("layers", "Context size", h.max_context ? ctxfmt(h.max_context) : "–", go("model"))}
+    ${canCompact() ? row("compact", "Compact the chat", "", () => { close(); compactChat(); }) : null}
     ${row("sliders", "Sampling", preset ? PRESET_NAMES[preset] : "Custom", go("chat"))}
     ${row("swap", "Switch model", MS.data && MS.data.models.length ? `${MS.data.models.length} set up` : "", () => { close(); showView("models"); })}
   <//>`;
+}
+
+// the incognito switch, left of the ⋯ menu: on, the chat is not saved and goes when it is left
+// (only a new chat can become one: a chat already started stays saved)
+function IncognitoBtn({cls}) {
+  const on = !!S.current.incognito;
+  if (!on && S.current.messages.length) return null;
+  return html`<button type="button" class=${`${cls} incognito-btn${on ? " is-on" : ""}`} aria-pressed=${String(on)}
+    aria-label="Incognito chat" title=${on ? "Incognito. Click to save this chat." : "Incognito: don't save this chat"}
+    onClick=${() => setIncognito()}><${Icon} name="incognito"/></button>`;
 }
 
 // (empty: a new chat - the message box says which model answers, so no model button up here).  The model and its context
@@ -78,7 +94,8 @@ function Header({empty}) {
       <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
       ${empty ? html`<span></span>` : html`<button type="button" ref=${mBtn} class="model-btn model-btn--phone" aria-haspopup="menu" aria-expanded=${String(model)}
         onClick=${() => setModel(!model)}>${name}<${Icon} name="chevron" sm/></button>`}
-      <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button>
+      <span class="chat-head__right"><${IncognitoBtn} cls="glass-btn"/>
+        <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></span>
       ${empty ? null : html`<${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>`}
     </header>`;
   }
@@ -97,6 +114,9 @@ function Header({empty}) {
       </span>`}
     </div>
     <div class="chat-head__right">
+      ${empty ? null : html`<button type="button" class="icon-btn" aria-label="Preview" title="Preview" aria-pressed=${String(previewOpen())}
+        onClick=${togglePreview}><${Icon} name="panel-right"/></button>`}
+      <${IncognitoBtn} cls="icon-btn"/>
       <span class="anchor">
         <button type="button" ref=${oBtn} class="icon-btn" aria-label="Chat options" title="Chat options" aria-haspopup="menu"
           aria-expanded=${String(opts)} onClick=${() => setOpts(!opts)}><${Icon} name="ellipsis"/></button>
@@ -109,35 +129,76 @@ function Header({empty}) {
 }
 
 // ------------------------------------------------------------------ messages
+// A question drawn as Markdown and TeX once sent, as Lumo does, with what would make a card in an answer kept as the text
+// it was: a task list stays bullets, an image line text (never fetched), an alert a quote, a ```mantissa-… block code.
+// An invisible mark goes before what the cards look for, outside code blocks, and leaves the drawn text after.
+const NOT_A_CARD = "\u2060";
+export function plainQuestion(text) {
+  let fence = 0;
+  return text.replace(/\r\n?/g, "\n").split("\n").map((line) => {
+    const mark = /^([ \t]*)(`{3,})(.*)$/.exec(line);
+    if (mark && !fence) { fence = mark[2].length; return `${mark[1]}${mark[2]}${NOT_A_CARD}${mark[3]}`; }
+    if (mark && mark[2].length >= fence && !mark[3].trim()) { fence = 0; return line; }
+    if (fence) return line;
+    return line.replace(/^(\s*)(?=!\[)/, `$1${NOT_A_CARD}`).replace(/^(\s*>\s*)(?=\[!)/, `$1${NOT_A_CARD}`)
+      .replace(/^(\s*)(?=(?:\*\*)?\[!)/, `$1${NOT_A_CARD}`).replace(/^(\s*[-*+][ \t]+)(?=\[[ xX]\])/, `$1${NOT_A_CARD}`);
+  }).join("\n");
+}
+const questionHtml = (m) => {
+  if (m._qh && m._qh.text === m.text) return m._qh.html;
+  const html = markdown(plainQuestion(m.text), false, `q${m.id}`).split(NOT_A_CARD).join("");
+  Object.defineProperty(m, "_qh", {value: {text: m.text, html}, enumerable: false, writable: true, configurable: true});
+  return html;
+};
 function UserMsg({m, i}) {
   const [copied, setCopied] = useState(false);
   const copy = () => { copyText(m.text, true); setCopied(true); setTimeout(() => setCopied(false), 1500); };
   return html`<div class="you" data-id=${m.id}>
-    ${(m.files || []).length || (m.images || []).length ? html`<div class="you__files">
-      ${(m.files || []).map((f) => html`<span class="chip"><${Icon} name="attach" sm/>${f.name}</span>`)}
-      ${(m.images || []).map((im) => im.url ? (im.kind === "video" ? html`<video src=${im.url} controls preload="metadata" aria-label=${im.name || "video"}></video>`
-                                                                     : html`<img src=${im.url} alt=${im.name || "picture"}/>`)
-                                            : html`<span class="chip"><${Icon} name="image" sm/>${im.name || "picture"}</span>`)}</div>` : null}
-    ${m.text ? html`<div class="you__bubble">${m.text}</div>` : null}
+    ${(m.files || []).length || (m.images || []).length ? html`<${SentFiles} m=${m}/>` : null}
+    ${m.text ? html`<div class="you__bubble prose you__md" dangerouslySetInnerHTML=${{__html: questionHtml(m)}}></div>` : null}
     <div class="you__actions"><span class="you__time">${m.time ? timeStr(m.time) : ""}</span>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit and send again" title="Edit" onClick=${() => editMessage(i)}><${Icon} name="edit" sm/></button>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy" title="Copy" onClick=${copy}><${Icon} name=${copied ? "check" : "copy"} sm/></button>
+      <button type="button" class="icon-btn icon-btn--sm" aria-label="Delete this message" title="Delete" hidden=${!!(S.busy && S.busy.chat === S.current)} onClick=${() => deleteMessage(m)}><${Icon} name="trash" sm/></button>
     </div></div>`;
 }
 
 // the answer's text with the tool blocks it called while writing it, where it called them (those it called while it
 // thought are in its reasoning's trace: trace.js)
 function answerHtml(m, streaming) {
-  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t));
-  if (!tools.length) return streaming ? streamingMarkdown(m) : markdown(m.text || "");
+  // the copies its tools changed, under it, wherever the calls were made (serve/workspace.py)
+  // (the files it made once the answer is done, all of them when its "+N" was clicked)
+  const shown = previewOpen() && S.preview.path ? S.preview.path : null;
+  const copies = (streaming ? "" : madeHtml(m, madeAll.has(m), shown, !remote)) + (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
+  const asks = (m.tools || []).map((t, k) => askHtml(t, k)).join("");   // (a command waiting for a click, last)
+  // (in Chat, the last answer's plan not started yet: Start with Ask, Start with Run)
+  const c = S.current, last = c.messages[c.messages.length - 1] === m;
+  const start = !streaming && last && !S.busy && modeOf(c) === "chat" && openPlan(c) === m.plan &&
+    (m.plan || []).every((s) => s.status === "pending");
+  const limit = !streaming && last && !S.busy && m.limit && !m.error
+    ? `<div class="ask ask--limit"><div class="ask__foot"><span class="ask__note">It stopped after ${m.limit} rounds of tools.</span>` +
+      `<button type="button" class="btn btn--sm btn--secondary" data-a="limit-go">Continue</button></div></div>` : "";
+  // (two copies or more changed, not put back yet: one review for all of them)
+  const left = streaming ? [] : copiesLeft(m);
+  const review = left.length > 1 ? `<div class="review-bar"><span>${left.length} copies changed. Your files stay as they are until you put them back.</span>` +
+    `<button type="button" class="btn btn--sm btn--secondary" data-a="review">Review and put back…</button></div>` : "";
+  return planHtml(m, start) + answerText(m, streaming) + (copies ? `<div class="copies">${review}${copies}</div>` : "") + asks +
+    stuckHtml(m, streaming) + limit;
+}
+function answerText(m, streaming) {
+  // (the plan's own calls are its card, not rows; the server's notes sit where they were made, among the tools)
+  const items = [...(m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t) && !t.plan),
+                 ...(m.notes || []).map((n) => [n, -1])].sort((a, b) => (a[0].at || 0) - (b[0].at || 0));
+  const scope = `a${m.id || m.time || ""}`;   // (the answer's cards keep their own state: md.js markdown)
+  if (!items.length) return streaming ? streamingMarkdown(m, scope) : markdown(m.text || "", false, scope);
   let out = "", pos = 0;
-  for (const [t, k] of tools) {
+  for (const [t, k] of items) {
     const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
-    if (at > pos) out += markdown(m.text.slice(pos, at));
+    if (at > pos) out += markdown(m.text.slice(pos, at), false, `${scope}.${pos}`);
     pos = at;
-    out += `<div class="tool-solo">${toolHtml(t, k)}</div>`;
+    out += k < 0 ? noteHtml(t) : `<div class="tool-solo">${toolHtml(t, k)}</div>`;
   }
-  return out + markdown(m.text.slice(pos), streaming);
+  return out + markdown(m.text.slice(pos), streaming, `${scope}.${pos}`);
 }
 // the numbers of the parts of an answer being written, "<b>698</b> tokens · <b>44</b> tok/s": the figures in mono, the
 // units a tone lower
@@ -145,6 +206,91 @@ const numsHtml = (text) => text.split(" · ").map((p) => {
   const x = /^([\d.,\s]+[KM]?)\s+(.*)$/.exec(p);
   return x ? `<span class="nu"><b>${esc(x[1])}</b> ${esc(x[2])}</span>` : `<span class="nu">${esc(p)}</span>`;
 }).join(`<i class="sep" aria-hidden="true"></i>`);
+
+// the copies an answer changed and that aren't back over their originals yet: [tool, its index, copy, original]
+function copiesLeft(m) {
+  const seen = new Map();
+  (m.tools || []).forEach((t, k) => {
+    for (const [kind, copy, original] of t.files || []) {
+      if (kind === "edited" && original && !(t.put || {})[copy]) seen.set(copy, [t, k, copy, original]);
+    }
+  });
+  for (const t of m.tools || []) for (const c of Object.keys(t.put || {})) seen.delete(c);
+  return [...seen.values()];
+}
+// a copy over its original (the server saves the original first); one changed since the copy was made: asked first
+async function putBack(chat, copy) {
+  let r = await api("api/files/put_back", {method: "POST", body: {chat: chat.id, path: copy}});
+  if (r.conflict) {
+    const yes = await confirmDialog("The original changed", `<p>${esc(r.original)} was edited after the copy was made. ` +
+      "Writing the copy over it loses those edits; the original is saved first.</p>", "Write it anyway", true);
+    if (!yes) return null;
+    r = await api("api/files/put_back", {method: "POST", body: {chat: chat.id, path: copy, force: true}});
+  }
+  return r;
+}
+// every copy an answer changed, in one dialog: a box each, its changes on a click, then the ones ticked put back
+async function openReview(m, repaint) {
+  const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+  const left = copiesLeft(m);
+  if (!chat || !left.length) return;
+  const node = document.createElement("div");
+  node.className = "review";
+  node.innerHTML = `<p class="review__intro">Tick the copies to write over your files. Each original is saved first.</p>` +
+    left.map(([, , copy, original], i) => `<div class="review__row" data-i="${i}"><label class="review__pick">` +
+      `<input type="checkbox" checked><span class="review__name" title="${esc(original)}">${esc(copy)}</span></label>` +
+      `<button type="button" class="btn btn--sm btn--ghost" data-a="diff">Show changes</button>` +
+      `<pre class="tool__pre copy__diff" hidden></pre></div>`).join("");
+  node.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-a=diff]");
+    if (!b) return;
+    const row = b.closest(".review__row"), pre = row.querySelector("pre"), [, , copy] = left[+row.dataset.i];
+    if (!pre.hidden) { pre.hidden = true; b.textContent = "Show changes"; return; }
+    if (!pre.dataset.done) {
+      try {
+        const d = await api("api/files/diff", {method: "POST", body: {chat: chat.id, path: copy}});
+        pre.innerHTML = (d.lines || []).map((l) => {
+          const c = l[0] === "+" ? "add" : l[0] === "-" ? "del" : "";
+          return `<span class="copy__line${c ? ` copy__line--${c}` : ""}">${esc(l === "…" ? "…" : l.slice(1)) || " "}</span>`;
+        }).join("") || "No changes.";
+      } catch (err) { pre.textContent = err.message; }
+      pre.dataset.done = "1";
+    }
+    pre.hidden = false;
+    b.textContent = "Hide changes";
+  });
+  const run = async () => {
+    const picked = [...node.querySelectorAll(".review__row")].filter((r) => r.querySelector("input").checked).map((r) => left[+r.dataset.i]);
+    let n = 0;
+    for (const [t, , copy] of picked) {
+      try {
+        const r = await putBack(chat, copy);
+        if (!r) continue;
+        t.put = {...(t.put || {}), [copy]: true};
+        n++;
+      } catch (err) { toast("error", `${copy} not written`, err.message); }
+    }
+    if (n) toast("success", n === 1 ? "1 file written" : `${n} files written`);
+    saveChat(chat);
+    repaint();
+  };
+  openDialog({title: "Review and put back", node, wide: true,
+              actions: [{label: "Cancel"}, {label: "Put back the ticked ones", primary: true, run}]});
+}
+
+// A file the model made in the chat's folder, opened from its card: in the Preview beside the chat (preview.js), where
+// a page runs, a picture shows and a script runs on a click
+const madeAll = new WeakSet();     // the answers whose every file is shown
+function openMade(m, name) {
+  const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+  if (chat) openPreview(chat.id, name);
+}
+async function revealMade(m, name) {
+  const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+  if (!chat) return;
+  try { await api("api/files/reveal", {method: "POST", body: {chat: chat.id, path: name}}); }
+  catch (e) { toast("error", "Can't open the folder", e.message); }
+}
 
 // An answer: painted in place (it repaints up to every frame while it streams), not re-rendered by the page
 class Answer extends Component {
@@ -165,10 +311,69 @@ class Answer extends Component {
       const b = e.target.closest("[data-a]");
       if (!b) return;
       const m = this.props.m;
+      if (b.dataset.a === "copy-diff" || b.dataset.a === "copy-put") { this.onCopy(b); return; }
+      if (b.dataset.a === "made-open") { openMade(m, b.dataset.made); return; }
+      if (b.dataset.a === "made-reveal") { revealMade(m, b.dataset.made); return; }
+      if (b.dataset.a.startsWith("ask-")) { this.onAsk(b); return; }
+      if (b.dataset.a === "plan-ask" || b.dataset.a === "plan-run") {   // the plan written in Chat, started
+        setMode(b.dataset.a.slice(5));
+        sendNow("Go ahead with the plan.");
+        return;
+      }
+      if (b.dataset.a === "limit-go") { sendNow("Continue."); return; }
+      if (b.dataset.a === "review") { openReview(m, this.paint); return; }
+      if (b.dataset.a === "stuck-go") { m.stuckSeen = true; this.paint(); return; }
+      if (b.dataset.a === "stuck-hint") { m.stuckSeen = true; stopAnswer(); focusInput(); return; }
+      if (b.dataset.a === "made-more") { if (madeAll.has(m)) madeAll.delete(m); else madeAll.add(m); this.paint(); return; }
       if (b.dataset.a === "copy-error") copyText(m.error || "", true);
       else if (b.dataset.a === "retry") { if (m.lost && m.pending && m.job) resumePending(true); else regenerate(); }
     };
-    // the answer's numbers on its bar, as Lumo: hovered or focused, their details open above them, or below when the
+    // a command's card: the user's answer to the server, which runs it (or tells the model it may not)
+    this.onAsk = async (b) => {
+      const m = this.props.m, t = m.tools && m.tools[+b.closest("[data-tool]").dataset.tool];
+      const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+      if (!t || !t.ask || !chat || t.ask.sent) return;
+      const answer = b.dataset.a.slice(4);
+      t.ask.sent = answer;
+      this.paint();
+      try { await api("api/files/answer", {method: "POST", body: {chat: chat.id, path: t.id, answer}}); }
+      catch (e) { t.ask.sent = null; this.paint(); toast("error", "Not sent", e.message); }
+    };
+    // a copy the model changed in the chat's folder: its differences, and the copy written over its original (a click)
+    this.onCopy = async (b) => {
+      const box = b.closest("[data-copy]"), m = this.props.m;
+      const t = m.tools && m.tools[+box.dataset.tool], copy = box.dataset.copy;
+      // (the open chat first: an incognito one is in no list)
+      const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+      if (!t) return;
+      t.diffs = t.diffs || {};
+      if (!chat) { t.diffs[copy] = {open: true, error: "This chat isn't open any more: open it again to see its copies."}; this.paint(); return; }
+      if (b.dataset.a === "copy-diff") {
+        const d = t.diffs[copy];
+        if (d && d.lines) { d.open = !d.open; this.paint(); return; }
+        try {
+          t.diffs[copy] = {...await api("api/files/diff", {method: "POST", body: {chat: chat.id, path: copy}}), open: true};
+        } catch (e) {
+          t.diffs[copy] = {open: true, error: e.message};
+        }
+        this.paint();
+        return;
+      }
+      b.disabled = true;
+      try {
+        const r = await putBack(chat, copy);
+        if (!r) { b.disabled = false; return; }
+        t.put = {...(t.put || {}), [copy]: true};
+        if (t.diffs[copy]) t.diffs[copy] = {...t.diffs[copy], open: false, lines: null};
+        toast("success", "Written over the original", r.original);
+        saveChat(chat);
+      } catch (e) {
+        toast("error", "Not written", e.message);
+      }
+      b.disabled = false;
+      this.paint();
+    };
+    // the answer's numbers on its bar: hovered or focused, their details open above them, or below when the
     // chat has no room above
     this.place = () => {
       const el = this.speedEl, pop = el && el.querySelector(".speed-details"), sc = chatView.el;
@@ -205,9 +410,12 @@ class Answer extends Component {
     // (while it streams, its clock ticks on between tokens: a tool running, the prompt being read)
     if (streaming && !this.clock) this.clock = setInterval(() => this.paint(), 500);
     if (!streaming && this.clock) { clearInterval(this.clock); this.clock = null; }
+    if (streaming && S.busy.chat) autoPreview(S.busy.chat.id, m);   // (a page made: the Preview opens on it)
     const live = (S.metrics && S.metrics.live) || {};
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
-                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show,
+                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show, previewOpen() ? S.preview.path : "",
+                 m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, modeOf(),
+                 (m.tools || []).map((t) => `${t.ask ? (t.ask.sent || "a") : ""}${t.stuck ? "s" : ""}${Object.keys(t.put || {}).length}`).join(),
                  streaming ? `${Math.floor(performance.now() / 250)}${live.prompt_read}` : ""].join("|");
     if (!force && sig === this.sig) return;
     this.sig = sig;
@@ -218,21 +426,38 @@ class Answer extends Component {
       streaming, show: P.show, level: lv && lv.id !== "none" ? lv : null,
       live: tok && {tokens: tok.n, rate: tok.rate, secs: m._th0 ? (performance.now() - m._th0) / 1000 : null},
       reading: streaming && live.state === "reading" ? {tokens: live.prompt_total || live.prompt_tokens,
-        pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null});
+        pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null,
+      // (a message sent with the model unloaded waits for its load: that, not the prompt, is what it waits for)
+      loading: streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null});
     const body = this.body;
     const thinking = state === "live" || state === "wait";
-    let html = !m.text && streaming && thinking ? "" : answerHtml(m, streaming);
+    // (while it thinks, its plan already shows: the steps it does there tick off as they go)
+    // (and a command or tool waiting for a click: asked while it thinks, its card must show then too, or the call
+    //  waits on a card nobody sees)
+    let html = !m.text && streaming && thinking ? planHtml(m, false) + (m.tools || []).map((t, k) => askHtml(t, k)).join("")
+      : answerHtml(m, streaming);
     // an answer stopped, or cut off, before its text says so - and an error goes under what was written, not over it
+    // (thinking again after it has written, between two tool rounds: its last lines under the text, as they come)
+    if (streaming && m.text && m._late != null && !m.error) {
+      const t = (m.reasoning || "").slice(m._late).trimStart();
+      html += `<div class="late-think" aria-live="off"><div class="late-think__head"><span class="think-pulse" aria-hidden="true"></span>Thinking</div>` +
+              `<div class="late-think__text">${esc(t.length > 900 ? t.slice(-900) : t)}</div></div>`;
+    }
     if (m.stopped && !m.text && !m.error) {
       html += `<p class="answer__note">${m.reasoning ? "Stopped while thinking. Nothing was written." : "Stopped before it wrote anything."}</p>`;
     }
     if (m.error) html += errorHtml(m, last && !S.busy);
     patchHtml(body, html);
-    body.classList.toggle("is-streaming", streaming && !!m.text);
-    // as Lumo: "Writing · 698 tokens · 44 tok/s" under the answer being written
-    const ls = streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
-    line.hidden = !ls;
-    if (ls && line._t !== ls) { line._t = ls; line.lastChild.innerHTML = numsHtml(ls); }
+    body.classList.toggle("is-streaming", streaming && !!m.text && m._late == null);   // (no caret while it thinks)
+    // "Writing · 698 tokens · 44 tok/sec" under the answer being written (the speed right now; the mean once done)
+    // (and "Reading · 76%" while it reads the results of a tool it called in the text)
+    const rd = streaming && !m.error && m.text && live.state === "reading" ? live : null;
+    const ls = rd ? `${rd.prompt_total ? `${fmt(100 * (rd.prompt_read || 0) / rd.prompt_total)}%` : ""}`
+      : streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
+    line.hidden = ls == null;
+    const word = rd ? "Reading" : m._late != null ? "Thinking" : "Writing";
+    if (line._w !== word) { line._w = word; line.querySelector(".reply-speed__word").textContent = word; }
+    if (ls != null && line._t !== ls) { line._t = ls; line.lastChild.innerHTML = rd ? esc(ls) : numsHtml(ls); }
     const acts = this.acts;
     // (a stop stays in sight - on the reasoning's capsule when there is one -, and so does the tool rounds' limit; the
     //  numbers go on the bar, their details on hover)
@@ -243,7 +468,7 @@ class Answer extends Component {
     const key = sp ? JSON.stringify(sp) : "";
     if (sp && el.dataset.key !== key) {
       el.dataset.key = key;
-      // as Lumo: "2 min ago · 6,911 tokens · 56 tok/sec", plain text after the buttons (the age kept current by tickAges)
+      // "2 min ago · 6,911 tokens · 56 tok/sec", plain text after the buttons (the age kept current by tickAges)
       el.firstChild.innerHTML = `${m.time ? `<span class="msg-speed-ago" data-t="${m.time}">${esc(agoText(m.time))}</span> · ` : ""}${esc(sp.text)}`;
       el.lastChild.replaceChildren(...sp.rows.map((r) => {
         if (!r) { const d = document.createElement("div"); d.className = "speed-rule"; return d; }
@@ -256,18 +481,22 @@ class Answer extends Component {
       }));
     }
     acts.querySelector("[data-a=copy]").hidden = streaming || !m.text;
-    // (the last answer only, when nothing runs - and not under an error, which has its own Try again)
-    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !last || !!m.error;
+    // (when nothing runs, and not under an error, which has its own Try again; an earlier answer asks first)
+    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !!m.error;
+    acts.querySelector("[data-a=fork]").hidden = streaming || !!S.busy;
+    acts.querySelector("[data-a=delete]").hidden = streaming || !!S.busy;
     acts.hidden = streaming;
   }
   render() {
     return html`<article class="answer" data-id=${this.props.m.id}>
       <div class="think" hidden ref=${(e) => { this.det = e; }} onClick=${this.onThink}></div>
       <div class="answer__body prose" ref=${(e) => { this.body = e; }} onClick=${this.onBody}></div>
-      <div class="reply-speed live" hidden ref=${(e) => { this.liveEl = e; }}><span class="spin" aria-hidden="true"></span><span class="reply-speed__word">Writing</span><span class="reply-speed__nums num"></span></div>
+      <div class="reply-speed live" hidden title="Speed over the last few seconds. The average shows when the answer is done." ref=${(e) => { this.liveEl = e; }}><span class="spin" aria-hidden="true"></span><span class="reply-speed__word">Writing</span><span class="reply-speed__nums num"></span></div>
       <div class="answer__actions" ref=${(e) => { this.acts = e; }}>
         <button type="button" class="icon-btn icon-btn--sm" data-a="copy" aria-label="Copy the answer" title="Copy" onClick=${this.copy}><${Icon} name="copy" sm/></button>
-        <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${regenerate}><${Icon} name="refresh" sm/></button>
+        <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${() => regenerateAt(this.props.m)}><${Icon} name="refresh" sm/></button>
+        <button type="button" class="icon-btn icon-btn--sm" data-a="fork" aria-label="A new chat with the messages up to here" title="Fork" onClick=${() => forkChat(this.props.m)}><${Icon} name="fork" sm/></button>
+        <button type="button" class="icon-btn icon-btn--sm" data-a="delete" aria-label="Delete this message" title="Delete" onClick=${() => deleteMessage(this.props.m)}><${Icon} name="trash" sm/></button>
         <span class="msg-speed num" tabIndex="0" hidden ref=${(e) => { this.speedEl = e; }} onMouseEnter=${this.place} onFocus=${this.place}><span
           class="msg-speed-text"></span><div class="speed-details" role="tooltip"></div></span>
         <span class="answer__meta"></span></div>
@@ -275,10 +504,10 @@ class Answer extends Component {
   }
 }
 
-// ------------------------------------------------------------------ an answer's tokens and speed, as Lumo shows them
-// (the thousands always grouped, as Lumo: "5,120 tokens" - toLocaleString leaves a 4-digit figure ungrouped in Italian)
+// ------------------------------------------------------------------ an answer's tokens and speed
+// (the thousands always grouped: "5,120 tokens" - toLocaleString leaves a 4-digit figure ungrouped in Italian)
 const tokensText = (n) => `${Math.round(n).toLocaleString(undefined, {useGrouping: "always"})} tokens`;
-// how long ago an answer was written, as Lumo's bar says it: "now", "2 min ago", "1 h ago", then the day and time
+// how long ago an answer was written: "now", "2 min ago", "1 h ago", then the day and time
 function agoText(t) {
   const s = (Date.now() - t) / 1000;
   if (s < 60) return "now";
@@ -293,29 +522,41 @@ setInterval(() => {
     if (e.textContent !== t) e.textContent = t;
   }
 }, 20000);
-// "44 tok/sec" (Lumo's unit; a decimal under 10), or null while it would mean nothing (under half a second, a single token)
+// "44 tok/sec" (a decimal under 10), or null while it would mean nothing (under half a second, a single token)
 function rateText(sp) {
   const r = sp.rate || (sp.secs >= 0.5 && sp.tokens >= 2 ? sp.tokens / sp.secs : null);
   return r ? `${fmt(r, r < 10 ? 1 : 0)} tok/sec` : null;
 }
+// the answer being written: how fast right now, not its mean so far - the engine's live rate when it is the one answer
+// running, else the stream's tokens over its last few seconds (chats.js keeps them in m._w); null under half a second
+// of samples or a single token. The whole answer's mean is the bar's figure once it is done.
+function liveRate(m, one, live) {
+  if (one && live.tok_s) return live.tok_s;
+  const w = m._w;
+  if (!w || w.length < 2) return null;
+  const [t0, n0] = w[0], [t1, n1] = w[w.length - 1], now = performance.now();
+  // (a pause, a tool running: the window runs on to now, so the figure falls instead of holding its last value, and
+  //  goes once nothing has been written for the whole window)
+  if (now - t1 > RATE_WINDOW_MS) return null;
+  const secs = (Math.max(t1, Math.min(now, t0 + RATE_WINDOW_MS)) - t0) / 1000;
+  return secs >= 0.5 && n1 - n0 >= 1 ? (n1 - n0) / secs : null;
+}
 // the answer being written: its tokens so far (the engine's count when it is the one answer running, else the stream's)
-// and how fast - the engine's live rate, else the tokens over the time since the first; null before the first token
+// and how fast right now; null before the first token
 function liveSpeed(m) {
   const live = (S.metrics && S.metrics.live) || {}, one = live.state === "generating" && (live.active || 1) === 1;
   const n = one && live.generated ? Math.max(live.generated, m._n || 0) : m._n;
   if (!n) return null;
-  const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
-  const rate = rateText({tokens: n, secs, rate: one ? live.tok_s : null});
-  return rate ? `${tokensText(n)} · ${rate}` : tokensText(n);
+  const r = liveRate(m, one, live);
+  return r ? `${tokensText(n)} · ${fmt(r, r < 10 ? 1 : 0)} tok/sec` : tokensText(n);
 }
 // the reasoning being written: its tokens so far (the engine's count while it is the one answer running and nothing
-// else is written yet, else the stream's) and how fast - for the live card
+// else is written yet, else the stream's) and how fast right now - for the live card
 function thinkTokens(m) {
   const live = (S.metrics && S.metrics.live) || {}, one = live.state === "generating" && (live.active || 1) === 1;
   const n = one && live.generated && !m.text ? Math.max(live.generated, m._nr || 0) : m._nr;
   if (!n) return null;
-  const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
-  return {n, rate: secs >= 0.5 && n >= 2 ? (one && live.tok_s) || n / secs : null};
+  return {n, rate: liveRate(m, one, live)};
 }
 // what the bar shows ("698 tokens · 44 tok/sec") and the rows of its details: the reasoning and the answer, the speed;
 // then the question read and the whole turn's time, under a rule. An answer saved before keeps its old line.
@@ -332,7 +573,7 @@ export function speedView(m) {
     const rd = parts.map((t) => /^read ([\d.,\s]+) new prompt tokens in ([\d.,]+) s/i.exec(t)).find(Boolean);
     const tokens = num(n[1]), rateT = r ? `${r[1]} tok/sec` : null;
     const rows = [["Answer", tokensText(tokens)]];
-    if (rateT) rows.push(["Speed", rateT]);
+    if (rateT) rows.push(["Average speed", rateT]);
     if (rd) rows.push(null, ["Reading the question", `${tokensText(num(rd[1]))} · ${rd[2]} s`]);    // (null: the rule)
     return {text: rateT ? `${tokensText(tokens)} · ${rateT}` : tokensText(tokens), rows};
   }
@@ -340,7 +581,7 @@ export function speedView(m) {
   const read = sp.promptSecs > 0 ? (sp.promptTokens != null ? `${tokensText(sp.promptTokens)} · ${secondsText(sp.promptSecs)}`
                                                               : secondsText(sp.promptSecs)) : null;
   const first = [reasoning > 0 ? ["Reasoning", tokensText(reasoning)] : null, ["Answer", tokensText(sp.tokens - reasoning)],
-                 rate ? ["Speed", rate] : null];
+                 rate ? ["Average speed", rate] : null];
   const second = [read ? ["Reading the question", read] : null,
                   sp.totalSecs > 0 ? ["Total time", secondsText(sp.totalSecs)] : null];
   const rule = second.some(Boolean) ? [0] : [];
@@ -363,9 +604,25 @@ function Thread() {
     const f = painters.get(m);
     if (f) f();
   };
+  const cp = S.current.compact, run = S.compacting && S.compacting.chat === S.current ? S.compacting : null;
   return html`<div class="thread" onClick=${click}>
-    ${ms.map((m, i) => m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
-                                          : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`)}
+    ${ms.map((m, i) => [m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
+                                           : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`,
+                        cp && cp.upto === i + 1 ? html`<${CompactMark} key=${`compact-${m.id}`} cp=${cp}/>` : null])}
+    ${run ? html`<div class="compact-run" role="status"><span class="spin" aria-hidden="true"></span>${run.auto != null
+      ? `Context at ${run.auto}%: compacting the chat${run.ended && !run.then ? "" : " before answering"}…` : "Compacting the chat…"}</div>` : null}
+  </div>`;
+}
+// the line after the messages a summary stands for: what was said stays on screen, the model goes
+// on from the summary, which opens under the line on a click
+function CompactMark({cp}) {
+  const [open, setOpen] = useState(false);
+  return html`<div class="compact-mark">
+    <div class="compact-mark__line"><span class="compact-mark__rule"></span>
+      <button type="button" class="compact-mark__label" aria-expanded=${String(open)} title="Show the summary the model continues from"
+        onClick=${() => setOpen(!open)}><${Icon} name="compact" sm/><span>Chat compacted</span><${Icon} name="chevron" sm cls=${open ? "is-open" : ""}/></button>
+      <span class="compact-mark__rule"></span></div>
+    ${open ? html`<div class="compact-mark__summary">${cp.summary}</div>` : null}
   </div>`;
 }
 
@@ -426,10 +683,67 @@ function ThinkPanel({open, close, anchor, box}) {
   </div>`;
 }
 
+// the chat's permissions: what its tools may do before they ask (serve/agent.py); a copy goes back only on a click
+const MODE_INFO = {
+  chat: {name: "Chat", title: "Reads and plans", hint: "It reads your files and makes a plan, never edits or runs."},
+  ask: {name: "Ask", title: "Asks before leaving the copies", hint: "The internet and MCP tools that act wait for your click."},
+  run: {name: "Run", title: "Never asks", hint: "It may send what it read to a website."},
+};
+function ModeItems({after}) {
+  const now = modeOf();
+  return html`${MODES.map((id) => html`<button type="button" role="menuitemradio" aria-checked=${String(id === now)}
+      class=${`menu__item mode-item mode-item--${id}`} onClick=${() => { setMode(id); if (after) after(); }}>
+      <span class="mode-item__word">${MODE_INFO[id].name}</span>
+      <span class="menu__label">${MODE_INFO[id].title}<span class="menu__hint">${MODE_INFO[id].hint}</span></span>
+      ${id === now ? html`<${Icon} name="check" sm cls="menu__check"/>` : null}</button>`)}
+    <p class="mode-foot">Your files change only when you put them back.</p>`;
+}
+function ModeMenu({open, close, anchor}) {
+  return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Permissions" align="left" width=${330} cls="mode-menu" prefer="up">
+    <${ModeItems} after=${close}/>
+  <//>`;
+}
+
+// the permissions' list, beside their row in the + menu (on its right, or its left where there is no room)
+function ModeFlyout({row, close}) {
+  const ref = useRef(null);
+  const [pos, setPos] = useState(null);
+  useLayoutEffect(() => {
+    const place = () => {
+      if (!row.current || !ref.current) return;
+      const r = row.current.getBoundingClientRect(), w = ref.current.offsetWidth, h = ref.current.offsetHeight;
+      const right = r.right + 10 + w <= innerWidth - 8;
+      setPos({left: right ? r.right + 10 : Math.max(8, r.left - w - 10), top: Math.max(8, Math.min(r.top - 6, innerHeight - h - 8))});
+    };
+    place();
+    addEventListener("resize", place);
+    return () => removeEventListener("resize", place);
+  }, []);
+  return html`<div ref=${ref} class="menu mode-fly" role="group" aria-label="Permissions"
+    style=${pos ? `left:${pos.left}px;top:${pos.top}px` : "left:0;top:0;visibility:hidden"}><${ModeItems} after=${close}/></div>`;
+}
+
 function PlusMenu({open, close, anchor, pickFiles}) {
   const servers = (S.mcp.servers || []).length;
+  const [perm, setPerm] = useState(false);
+  const permRow = useRef(null);
+  useEffect(() => { if (!open) setPerm(false); }, [open]);
   return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Add" align="left" width=${270} cls="plus-menu" prefer="up">
     <${MenuItem} icon="attach" label="Select file" onClick=${() => { close(); pickFiles(); }}/>
+    ${S.health.web_search ? html`<${MenuSep}/>
+      <button type="button" role="menuitemcheckbox" aria-checked=${String(!!P.web_search)} class="menu__item"
+        onClick=${() => { savePrefs({web_search: !P.web_search}); updateCtxMeter(); }}>
+        <${Icon} name="globe" sm/><span class="menu__label">Web search<span class="menu__hint">Bing and Wikipedia, read from ${here("this machine", "your PC")}</span></span>
+        <span class="switch switch--sm" aria-hidden="true" data-on=${String(!!P.web_search)}><span class="switch__knob"></span></span></button>` : null}
+    ${zimReady() ? html`${S.health.web_search ? null : html`<${MenuSep}/>`}<button type="button" role="menuitemcheckbox" aria-checked=${String(P.zim !== false)} class="menu__item"
+        onClick=${() => { savePrefs({zim: P.zim === false}); updateCtxMeter(); }}>
+        <${Icon} name="book" sm/><span class="menu__label">Offline library<span class="menu__hint">${P.web_search ? "when the web can't be reached" : "ZIM files on " + here("this machine", "your PC")}</span></span>
+        <span class="switch switch--sm" aria-hidden="true" data-on=${String(P.zim !== false)}><span class="switch__knob"></span></span></button>` : null}
+    <${MenuSep}/>
+    <button type="button" ref=${permRow} role="menuitem" class=${`menu__item${perm ? " is-open" : ""}`} aria-haspopup="true" aria-expanded=${String(perm)}
+      onClick=${() => setPerm(!perm)} onKeyDown=${(e) => { if (e.key === "ArrowRight") { e.preventDefault(); setPerm(true); } }}>
+      <${Icon} name="shield" sm/><span class="menu__label">Permissions</span><span class="menu__sub">${MODE_INFO[modeOf()].name}</span><${Icon} name="chevron-right" sm/></button>
+    ${perm ? html`<${ModeFlyout} row=${permRow} close=${close}/>` : null}
     ${servers ? html`<${MenuSep}/>
       <button type="button" role="menuitemcheckbox" aria-checked=${String(P.mcp !== false)} class="menu__item"
         onClick=${() => savePrefs({mcp: P.mcp === false})}>
@@ -450,25 +764,56 @@ function attachInfo(a) {
   if (a.kind === "file") {
     const size = new TextEncoder().encode(a.text || "").length, lines = (a.text || "").split("\n").filter((l) => l.trim()).length;
     const text = TEXT_EXT.test(ext.toLowerCase());
-    i = {badge: (ext || "txt").toUpperCase(), meta: [text ? bytes(size) : `${bytes(size)} of text`,
+    i = {size, badge: (ext || "txt").toUpperCase(), meta: [text ? bytes(size) : `${bytes(size)} of text`,
                                                     /^(csv|tsv)$/i.test(ext) && lines ? `${fmt(lines)} rows` : null].filter(Boolean).join(" · ")};
   } else {
     const m = /^data:([^;,]+)[^,]*,/.exec(a.url || ""), size = m ? Math.floor(((a.url.length - m[0].length) * 3) / 4) : 0;
     const type = m ? m[1].split("/")[1].replace(/^(x-|vnd\.).*/, "").replace("jpeg", "jpg").replace("svg+xml", "svg").toUpperCase() : "";
-    i = {badge: type || (a.kind === "video" ? "VIDEO" : "IMAGE"), meta: [type || null, size ? bytes(size) : null].filter(Boolean).join(" · ") || (a.kind === "video" ? "Video" : "Picture")};
+    i = {size, badge: type || (a.kind === "video" ? "VIDEO" : "IMAGE"), meta: [type || null, size ? bytes(size) : null].filter(Boolean).join(" · ") || (a.kind === "video" ? "Video" : "Picture")};
   }
   attInfo.set(a, i);
   return i;
 }
-function FileCard({a, i}) {
-  const info = attachInfo(a);
-  return html`<span class="file-card">
-    ${a.kind === "image" && a.url ? html`<img class="file-card__thumb" src=${a.url} alt=""/>`
-      : a.kind === "video" ? html`<span class="file-card__badge"><${Icon} name="image" sm/></span>`
+// pages: a scanned PDF's pictures, one card for all of them (attachments.js); i: what the × removes (none in a sent
+// message); a card with pictures opens them in the viewer
+function FileCard({a, i, pages}) {
+  const info = attachInfo(a), name = pages ? docOf(a) : a.name;
+  const meta = pages ? `${pages.length} page${pages.length > 1 ? "s" : ""} · ${bytes(pages.reduce((n, p) => n + attachInfo(p).size, 0))}` : info.meta;
+  const pics = pages || (a.url && a.kind !== "file" ? [a] : null);
+  const open = pics && pics.some((p) => p.url) ? () => openViewer(pics) : null;
+  return html`<span class=${`file-card${open ? " file-card--open" : ""}`}>
+    ${a.kind === "image" && a.url ? html`<img class="file-card__thumb" src=${a.url} alt="" decoding="async"/>`
+      : a.kind === "video" || a.kind === "image" ? html`<span class="file-card__badge"><${Icon} name="image" sm/></span>`
       : html`<span class="file-card__badge">${info.badge.slice(0, 4)}</span>`}
-    <span class="file-card__text"><b title=${a.name}>${a.name}</b><small class="num">${info.meta}</small></span>
-    <button type="button" class="file-card__x" aria-label=${`Remove ${a.name}`} title="Remove" onClick=${() => removeAttachment(i)}><${Icon} name="close" sm/></button>
+    <span class="file-card__text"><b title=${name}>${name}</b><small class="num">${pages && !pages.some((p) => p.url) ? "Scanned PDF" : meta}</small></span>
+    ${open ? html`<button type="button" class="file-card__open" aria-label=${`Open ${name}`} title="Open" onClick=${open}></button>` : null}
+    ${i != null ? html`<button type="button" class="file-card__x" aria-label=${`Remove ${name}`} title="Remove" onClick=${() => removeAttachment(i)}><${Icon} name="close" sm/></button>` : null}
   </span>`;
+}
+// a file being read by the server (a PDF, a Word file): its card waits there, so a slow one is not dropped again
+function ReadingCard({r}) {
+  return html`<span class="file-card is-reading" role="status">
+    <span class="file-card__badge"><span class="spin" aria-hidden="true"></span></span>
+    <span class="file-card__text"><b title=${r.name}>${r.name}</b><small>Reading…</small></span>
+  </span>`;
+}
+// the composer's cards: a PDF's pages as one, the files being read after them
+function ComposerFiles() {
+  return html`<div class="composer__files">
+    ${groups(S.attachments).map((g) => g.doc ? html`<${FileCard} a=${g.items[0].a} i=${g.items.map((x) => x.i)} pages=${g.items.map((x) => x.a)}/>`
+                                             : html`<${FileCard} a=${g.items[0].a} i=${g.items[0].i}/>`)}
+    ${(S.reading || []).map((r) => html`<${ReadingCard} r=${r}/>`)}
+  </div>`;
+}
+// a sent message's attachments: its files and PDFs as cards, its pictures and videos as a grid that opens the viewer
+function SentFiles({m}) {
+  const cards = [...(m.files || []).map((a) => ({a})), ...groups(m.images).filter((g) => g.doc || !g.items[0].a.url)
+    .map((g) => (g.doc ? {a: g.items[0].a, pages: g.items.map((x) => x.a)} : {a: g.items[0].a}))];
+  const pics = (m.images || []).filter((a) => a.url && !docOf(a));
+  return html`<div class="you__files">
+    ${cards.length ? html`<div class="you__cards">${cards.map((c) => html`<${FileCard} a=${c.a} pages=${c.pages}/>`)}</div>` : null}
+    <${PictureGrid} items=${pics}/>
+  </div>`;
 }
 
 // a new chat's box has the model on top of it, one object: who answers (its state, context, images, the last answer's
@@ -484,7 +829,7 @@ function ModelStrip() {
         ${h.max_context || tok || h.model ? html`<span class="cstrip__facts num">
           ${h.max_context ? html`<span class="cstrip__fact"><b>${ctxfmt(h.max_context)}</b><span class="cstrip__wide"> context</span></span>` : null}
           ${h.model ? html`<span class="cstrip__fact cstrip__wide">Images <b>${h.images ? "on" : "off"}</b></span>` : null}
-          ${tok ? html`<span class="cstrip__fact" title="The last answer's speed"><b>${fmt(tok, tok < 10 ? 1 : 0)}</b> tok/s</span>` : null}
+          ${tok ? html`<span class="cstrip__fact" title="The last answer's average speed"><b>${fmt(tok, tok < 10 ? 1 : 0)}</b> tok/s</span>` : null}
         </span>` : null}</span>
     </span>
     <button type="button" class="cstrip__switch" onClick=${() => showView("models")} aria-label="Switch model">
@@ -494,23 +839,35 @@ function ModelStrip() {
 
 // strip: a new chat's box (the model on top, the text over its buttons)
 function Composer({strip}) {
-  const ta = useRef(null), box = useRef(null), file = useRef(null), plusBtn = useRef(null), thinkBtn = useRef(null);
+  const ta = useRef(null), box = useRef(null), file = useRef(null), plusBtn = useRef(null), thinkBtn = useRef(null), modeBtn = useRef(null);
   const [tall, setTall] = useState(false), [plus, setPlus] = useState(false), [think, setThink] = useState(false);
-  const compactW = useRef(0);
+  const [modes, setModes] = useState(false), [hideWord, setHideWord] = useState(false);
+  const compactW = useRef(0), wordW = useRef(0);
   const text = S.draft;
-  const mine = S.busy && S.busy.chat === S.current;
-  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload;
+  const mine = (S.busy && S.busy.chat === S.current) || (S.compacting && S.compacting.chat === S.current);
+  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload && !S.compacting && !(S.reading || []).length;
+  // (while this chat answers, a text in the box waits for the answer's next step: Send queues it, Esc still stops)
+  const canQueue = !!(S.busy && S.busy.chat === S.current && !S.busy.stopping && text.trim() && !S.attachments.length && S.editIndex == null);
+  // (compacting this chat: a question typed meanwhile goes once it is done)
+  const canAfter = !!(!S.busy && S.compacting && S.compacting.chat === S.current && !S.compacting.then
+                      && (text.trim() || S.attachments.length) && S.editIndex == null);
+  const queue = queueOf();
   useLayoutEffect(() => {
     const t = ta.current;
     if (!t) return;
-    if (!tall) compactW.current = t.clientWidth - 8;
+    // (the permissions' word, on one row: the text takes its place once it reaches it - compactW is the field beside it)
+    if (modeBtn.current && !hideWord) wordW.current = modeBtn.current.offsetWidth + 8;
+    if (!tall) compactW.current = t.clientWidth - 8 - (hideWord ? wordW.current : 0);
+    const w = text ? textWidth(text, t) : 0;
     // (tall: files, a second line, a text wider than the field - or a field too narrow for its placeholder)
-    const need = !!strip || S.attachments.length > 0 || text.includes("\n") ||
-      (!!text && textWidth(text, t) > compactW.current) || compactW.current < 120;
+    const need = !!strip || S.attachments.length > 0 || (S.reading || []).length > 0 || text.includes("\n") ||
+      w > compactW.current + wordW.current || compactW.current < 120;
     if (need !== tall) { setTall(need); return; }
+    const hide = !tall && w > compactW.current;
+    if (hide !== hideWord) { setHideWord(hide); return; }
     t.style.height = "auto";
     t.style.height = `${Math.min(t.scrollHeight, Math.round(innerHeight * 0.4))}px`;
-  }, [text, S.attachments.length, tall, strip]);   // (not on every repaint: the chat below must not jump while it streams)
+  }, [text, S.attachments.length, (S.reading || []).length, tall, strip, hideWord]);   // (not on every repaint: the chat below must not jump while it streams)
   const keydown = (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !coarse()) { e.preventDefault(); send(); }
   };
@@ -521,11 +878,18 @@ function Composer({strip}) {
   };
   const level = thinkingOf(), lv = LEVELS.find((l) => l.id === level) || LEVELS[0];
   return html`<div class="composer-wrap">
+    ${queue.length ? html`<div class="queue" role="list" aria-label="Messages waiting">${queue.map((q) => html`<div key=${q.id} class="queue__row" role="listitem"
+        title="Enters at the next step, or as soon as this answer ends">
+        <span class="queue__label"><${Icon} name="clock" sm/>At the next step</span>
+        <span class="queue__text">${q.text}</span>
+        <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit" title="Edit" onClick=${() => unqueue(S.current, q, true)}><${Icon} name="edit" sm/></button>
+        <button type="button" class="icon-btn icon-btn--sm" aria-label="Remove" title="Remove" onClick=${() => unqueue(S.current, q, false)}><${Icon} name="close" sm/></button>
+      </div>`)}</div>` : null}
     ${S.editIndex != null ? html`<div class="edit-bar"><${Icon} name="edit" sm/><span>Editing: sending replaces the answers after it.</span>
       <button type="button" class="btn btn--secondary btn--sm" onClick=${() => cancelEdit()}>Cancel</button></div>` : null}
     <form ref=${box} class=${`composer${tall ? " is-tall" : ""}${strip ? " has-strip" : ""}`} onSubmit=${(e) => { e.preventDefault(); send(); }}>
       ${strip ? html`<${ModelStrip}/>` : null}
-      ${S.attachments.length ? html`<div class="composer__files">${S.attachments.map((a, i) => html`<${FileCard} a=${a} i=${i}/>`)}</div>` : null}
+      ${S.attachments.length || (S.reading || []).length ? html`<${ComposerFiles}/>` : null}
       <span class="anchor composer__plus">
         <button type="button" ref=${plusBtn} class="composer__btn" aria-label="Add files, images and tools" title="Add files, images and tools"
           aria-haspopup="menu" aria-expanded=${String(plus)} onClick=${() => setPlus(!plus)}><${Icon} name="plus"/></button>
@@ -535,12 +899,20 @@ function Composer({strip}) {
       <textarea id="composer-input" ref=${ta} class="composer__input" rows="1" placeholder="Ask anything" aria-label="Ask anything"
         value=${text} onInput=${(e) => { S.draft = e.target.value; emit(); updateCtxMeter(); }} onKeyDown=${keydown} onPaste=${paste}></textarea>
       <div class="composer__tools">
+        <span class=${`anchor mode-anchor${hideWord ? " is-hidden" : ""}`}>
+          <button type="button" ref=${modeBtn} class=${`mode-word mode-word--${modeOf()}`} aria-haspopup="menu" aria-expanded=${String(modes)}
+            aria-label=${`Permissions: ${MODE_INFO[modeOf()].name}. Change them`} title=${MODE_INFO[modeOf()].title}
+            onClick=${() => setModes(!modes)}>${MODE_INFO[modeOf()].name}</button>
+          <${ModeMenu} open=${modes} close=${() => setModes(false)} anchor=${modeBtn}/>
+        </span>
         <button type="button" ref=${thinkBtn} class=${`think-chip${think ? " is-open" : ""}`} aria-haspopup="dialog" aria-expanded=${String(think)}
           aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
           <${Gauge} level=${level}/><span class="think-chip__word">Thinking</span><b>${lv.name}</b></button>
-        ${mine ? html`<button type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
+        ${canQueue ? html`<button key="queue" type="submit" class="send" aria-label="Send at the next step" title="Send at the next step (Enter)"><${Icon} name="arrow-up"/></button>`
+          : canAfter ? html`<button key="after" type="submit" class="send" aria-label="Send once compacted" title="Send once compacted (Enter)"><${Icon} name="arrow-up"/></button>`
+          : mine ? html`<button key="stop" type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>`
-               : html`<button type="submit" class="send" aria-label="Send" title="Send (Enter)" disabled=${!canSend}><${Icon} name="arrow-up"/></button>`}
+               : html`<button key="send" type="submit" class="send" aria-label="Send" title="Send (Enter)" disabled=${!canSend}><${Icon} name="arrow-up"/></button>`}
       </div>
       <${ThinkPanel} open=${think} close=${() => setThink(false)} anchor=${thinkBtn} box=${box}/>
     </form>
@@ -550,7 +922,9 @@ function Composer({strip}) {
 function note() {
   if (S.hint) return S.hint;
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
+  if (S.current.incognito) return "Incognito chat. It's deleted when you leave it.";
   const mcp = S.health.mcp_tools && mcpOn();
+  if (webOn()) return remote ? "Runs on your PC. The model can search the web." : "Runs on this machine. The model can search the web.";
   if (remote) return mcp ? "Runs on your PC. MCP tools can reach the web." : "Runs on your PC.";
   return mcp ? "Runs on this machine. Only MCP tools can reach the web." : "Runs on this machine. Nothing leaves it.";
 }
@@ -649,6 +1023,7 @@ export function ChatPage() {
     ${empty && !phone ? html`<p class="composer-note composer-note--foot">${note()}</p>` : html`<div class="chat__dock">
       ${jump && !empty ? html`<button type="button" class="jump" onClick=${() => scrollDown(true)} aria-label="Scroll to the latest">
         <${Icon} name="arrow-down" sm/></button>` : null}<${Composer} strip=${empty}/></div>`}
+    <${Viewer}/>
     ${drop ? html`<div class="drop" aria-hidden="true"><${Icon} name="attach" lg/><span>Drop files${S.health.images ? " or images" : ""} to attach them</span></div>` : null}
   </main>`;
 }

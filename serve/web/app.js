@@ -4,16 +4,20 @@
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {inlineSprite, isPhone} from "./lib.js";
 import {S, applyScheme, applyTheme, closeDialog, emit, toast, useStore} from "./state.js";
-import {announceUpdate, loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
+import {announceUpdate, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
+import {startSync} from "./sync.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {UpdateCard} from "./update-card.js";
-import {SavedSheet, SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
+import {ContextMenuHost} from "./context-menu.js";
+import {SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
 import {ChatPage} from "./chat-view.js";
 import {loadTurbo} from "./turbo.js";
+import {installTips} from "./tip.js";
 import {SettingsDialog} from "./settings.js";
 import {MonitorPage} from "./monitor.js";
+import {PreviewPane, previewOpen} from "./preview.js";
 import {ModelsPage} from "./models.js";
 
 applyTheme();
@@ -31,12 +35,13 @@ function App() {
   return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}`}>
     ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : null}
     ${phone ? null : page}
+    ${S.view === "chat" && previewOpen() ? html`<${PreviewPane}/>` : null}
     ${S.settings ? html`<${SettingsDialog}/>` : null}
     ${S.search ? html`<${SearchDialog}/>` : null}
-    ${S.savedSheet && phone ? html`<${SavedSheet}/>` : null}
     <${UpdateCard}/>
     <${DialogHost}/>
     <${Toasts}/>
+    <${ContextMenuHost}/>
   </div>`;
 }
 
@@ -96,7 +101,7 @@ document.addEventListener("keydown", (e) => {
 
 // a phone turned into a tablet (or a window resized past the breakpoint) gets the other layout
 let wasPhone = isPhone();
-addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; S.savedSheet = false; emit(); } });
+addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; emit(); } });
 
 // the address: #monitor, #models, #settings, #about
 function route() {
@@ -113,9 +118,11 @@ if (startQuestion) history.replaceState(null, "", location.pathname + location.h
 S.current = newChatObj();
 await inlineSprite();
 render(html`<${App}/>`, document.getElementById("app"));
+installTips();
 route();
 whenHealth(() => updateCtxMeter());
-loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); return loadHealth(); }).then(loadMcp).then(() => {
+loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); startSync(); return loadHealth(); }).then(loadMcp).then(() => {
+  loadZim();                                       // (the offline library, when the server has one)
   loadTurbo();                                     // (the Turbo button: on or off)
   loadUpdate().then((u) => announceUpdate(u));      // (Settings' dot, and the update card in the corner, when a new version is out)
   resumePending(true);

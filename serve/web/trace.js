@@ -32,20 +32,24 @@ function preview(t) {
   return t.result != null ? t.result : a == null ? "" : JSON.stringify(a);
 }
 export function toolHtml(t, k) {
-  const [tone, label] = STATE[t.state] || ["", t.state];
+  // (a call waiting for the user's click on its card says so, not Running)
+  const waits = t.state === "running" && t.ask && !t.ask.running && !t.ask.sent;
+  const [tone, label] = t.state === "exited" ? ["warn", `exit ${t.exit}`] : waits ? ["warn", "Waiting for you"]
+    : STATE[t.state] || ["", t.state];
   const args = t.arguments == null ? "" : JSON.stringify(t.arguments, null, 2);
   let body = "";
   if (t.open) {
     body = `<div class="tool__col"><div class="tool__label">Arguments</div><pre class="tool__pre">${esc(args || "(being written)")}</pre></div>`;
     if (t.result != null) {
-      body += `<div class="tool__col"><div class="tool__label">${t.ok ? "Result" : "Error"}${t.chars ? ` · ${fmt(t.chars)} characters` : ""}` +
+      body += `<div class="tool__col"><div class="tool__label">${t.ok || t.state === "exited" ? "Result" : "Error"}${t.chars ? ` · ${fmt(t.chars)} characters` : ""}` +
               `${t.truncated ? ", cut for the model" : ""}</div><pre class="tool__pre">${esc(t.result)}</pre></div>`;
     }
   }
   const ms = t.ms != null && t.state !== "skipped" ? `${fmt(t.ms / 1000, t.ms < 10000 ? 2 : 1)} s` : "";
   const st = tone === "run" ? `<span class="spin" aria-hidden="true"></span>${label}` :
     tone === "ok" ? `${ico("check")}<span class="num">${ms || "Done"}</span>` :
-    tone === "err" ? `${ico("error")}${label}${ms ? ` <span class="num">${ms}</span>` : ""}` : label;
+    tone === "err" ? `${ico("error")}${label}${ms ? ` <span class="num">${ms}</span>` : ""}` :
+    t.state === "exited" ? `<span class="num">${label}${ms ? ` · ${ms}` : ""}</span>` : label;
   return `<details class="tool" data-tool="${k}" data-state="${esc(t.state)}"${t.open ? " open" : ""}>` +
     `<summary><span class="tool__name" title="${esc(t.name || "")}">${esc(t.tool || t.name || "tool")}</span>` +
     (t.server ? `<span class="tool__server">${esc(t.server)}</span>` : "") +
@@ -53,6 +57,137 @@ export function toolHtml(t, k) {
     `<span class="tool__st tool__st--${tone}">${st}</span>${ico("chevron", "chev")}</summary>` +
     `<div class="tool__body">${body}</div></details>`;
 }
+// A copy the call changed in the chat's folder (serve/workspace.py): its name, its differences from the original on
+// a click, and "Write it over the original" - nothing on this PC changes until that click.
+export function copiesHtml(t, k) {
+  const files = (t.files || []).filter((f) => f[0] === "edited" && f[2]);
+  if (!files.length) return "";
+  return files.map(([, copy, original]) => {
+    const d = (t.diffs || {})[copy], done = (t.put || {})[copy];
+    const lines = d && d.lines ? d.lines.map((l) => {
+      const c = l[0] === "+" ? "add" : l[0] === "-" ? "del" : "";
+      return `<span class="copy__line${c ? ` copy__line--${c}` : ""}">${esc(l === "…" ? "…" : l.slice(1)) || " "}</span>`;
+    }).join("") : "";
+    return `<div class="copy" data-tool="${k}" data-copy="${esc(copy)}">` +
+      `<div class="copy__head">${ico("edit")}<span class="copy__name" title="${esc(original)}">${esc(copy)}</span>` +
+      `<span class="copy__note">${done ? "Written over the original" : "A copy, changed"}</span>` +
+      `<button type="button" class="btn btn--sm btn--ghost" data-a="copy-diff">${d && d.open ? "Hide changes" : "Show changes"}</button>` +
+      (done ? "" : `<button type="button" class="btn btn--sm" data-a="copy-put" title="${esc(original)}">Write it over the original</button>`) +
+      `</div>` + (d && d.open ? (d.error ? `<div class="copy__err">${esc(d.error)}</div>` :
+        `<pre class="tool__pre copy__diff">${lines || "No changes."}</pre>`) : "") + `</div>`;
+  }).join("");
+}
+// The files the model made in the chat's folder (new, not copies of this PC's): one card each, its name and its type,
+// once however often it was written, and gone again if it was deleted
+const FILE_ICON = `<svg class="made__svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v5h6"/></svg>`;
+// (side by side; past MADE_SHOWN, the first few and a "+N" that shows them all)
+const MADE_SHOWN = 3;
+// a page (it runs in the Preview): a small play mark on its icon
+const PLAY_MARK = `<span class="made__play" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg></span>`;
+const FOLDER_ICON = `<svg class="made__svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`;
+// shown: the file the Preview shows (its card marked); near: on this PC, where a card also offers Show in folder
+export function madeHtml(m, all = false, shown = null, near = false) {
+  const made = new Map();
+  for (const t of m.tools || []) for (const [kind, name, original] of t.files || []) {
+    if (kind === "created" || (kind === "edited" && !original && made.has(name))) made.set(name, true);
+    else if (kind === "deleted") made.delete(name);
+  }
+  const names = [...made.keys()], cut = !all && names.length > MADE_SHOWN + 1 ? MADE_SHOWN : names.length;
+  if (!names.length) return "";
+  const cards = names.slice(0, cut).map((name) => {
+    const base = name.split(/[\\/]/).pop(), dot = base.lastIndexOf(".");
+    const type = dot > 0 ? base.slice(dot + 1).toUpperCase() : "File";
+    const page = /^html?$/i.test(type), on = shown === name;
+    return `<span class="made-card"><button type="button" class="made${on ? " is-shown" : ""}" data-a="made-open" data-made="${esc(name)}"` +
+      ` title="${page ? "Run" : "Open"} ${esc(name)} in the Preview"${on ? ` aria-current="true"` : ""}>` +
+      `<span class="made__ico">${FILE_ICON}${page ? PLAY_MARK : ""}</span>` +
+      `<span class="made__text"><span class="made__name">${esc(base)}</span><span class="made__type">${esc(type)}</span></span></button>` +
+      (near ? `<button type="button" class="made__act" data-a="made-reveal" data-made="${esc(name)}" title="Show in folder" aria-label="Show ${esc(base)} in its folder">${FOLDER_ICON}</button>` : "") +
+      `</span>`;
+  }).join("");
+  const more = names.length > MADE_SHOWN + 1 ? `<button type="button" class="made made--more" data-a="made-more" aria-expanded="${cut < names.length ? "false" : "true"}">` +
+    `<span class="made__text"><span class="made__name">${cut < names.length ? `+${names.length - cut}` : "Fewer"}</span>` +
+    `<span class="made__type">${cut < names.length ? "more files" : `${names.length} files`}</span></span></button>` : "";
+  // (opened, a long list scrolls in three rows' height instead of pushing the chat down)
+  return `<div class="made-row${cut === names.length && names.length > 9 ? " is-long" : ""}">${cards}${more}</div>`;
+}
+// A command the model wants to run in the chat's folder, in the sandbox: what it is for, the command, and the user's
+// answer (once, for this chat, no) - nothing runs before a click
+export function askHtml(t, k) {
+  const a = t.ask;
+  if (!a || t.state !== "running") return "";
+  if (a.tool) return toolAskHtml(t, k);
+  const sent = a.sent ? `<span class="ask__sent">${a.sent === "deny" ? "Not allowed" : a.sent === "stop" ? "Stopping" : "Allowed"}</span>` : "";
+  const buttons = a.running ? `<span class="ask__sent">Running</span><button type="button" class="btn btn--sm btn--secondary" data-a="ask-stop">Stop</button>`
+    : `<button type="button" class="btn btn--sm btn--ghost" data-a="ask-deny">Deny</button>` +
+      (a.internet ? "" : `<button type="button" class="btn btn--sm btn--secondary" data-a="ask-chat">Allow for this chat</button>`) +
+      `<button type="button" class="btn btn--sm btn--primary" data-a="ask-once">Allow</button>`;
+  return `<div class="ask" data-tool="${k}" role="group" aria-label="${a.running ? "A running command" : "A command to allow"}">` +
+    `<div class="ask__head">${ico("tool")}<span class="ask__title">${esc(a.reason || "Run a command")}</span>` +
+    (a.internet ? `<span class="ask__net">${ico("globe")}Internet</span>` : "") + `</div>` +
+    `<pre class="tool__pre ask__cmd">${esc(a.command)}</pre>` +
+    `<div class="ask__foot"><span class="ask__note">${a.internet ? "Runs in the sandbox, in this chat's folder, with the internet."
+      : "Runs in the sandbox: it sees only this chat's folder."}</span>` +
+    (sent || buttons) + `</div></div>`;
+}
+// An MCP tool that acts outside the chat's folder, with this PC's rights (Ask): its name, server and arguments, and the
+// user's answer - it runs only after a click
+function toolAskHtml(t, k) {
+  const a = t.ask, args = Object.entries(a.arguments || {});
+  const sent = a.sent ? `<span class="ask__sent">${a.sent === "deny" ? "Not allowed" : "Allowed"}</span>` : "";
+  const buttons = `<button type="button" class="btn btn--sm btn--ghost" data-a="ask-deny">Deny</button>` +
+    `<button type="button" class="btn btn--sm btn--secondary" data-a="ask-chat">Allow for this chat</button>` +
+    `<button type="button" class="btn btn--sm btn--primary" data-a="ask-once">Allow</button>`;
+  return `<div class="ask" data-tool="${k}" role="group" aria-label="A tool to allow">` +
+    `<div class="ask__head">${ico("tool")}<span class="ask__title">${esc(a.tool)}</span>` +
+    (a.server ? `<span class="tool__server">${esc(a.server)}</span>` : "") + `</div>` +
+    (args.length ? `<pre class="tool__pre ask__cmd">${esc(args.map(([n, v]) => `${n}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n"))}</pre>` : "") +
+    `<div class="ask__foot"><span class="ask__note">It acts outside this chat's copies, as you.</span>` +
+    (sent || buttons) + `</div></div>`;
+}
+
+// The plan the model keeps (update_plan, serve/agent.py), at the top of its answer: its steps, done, under way, to do.
+// In Chat, once it is written and nothing is done yet, the buttons that start it.
+export function planHtml(m, start) {
+  const plan = m.plan;
+  if (!plan || !plan.length) return "";
+  const done = plan.filter((s) => s.status === "completed").length;
+  // (a plan that came only once everything was done: what it did, not steps to follow)
+  if (m.planLate && done === plan.length) {
+    return `<div class="plan plan--done" role="group" aria-label="What it did"><div class="plan__head"><b>What it did</b>` +
+      `<span class="num">${plan.length} steps</span></div><ol class="plan__steps">${plan.map((s) =>
+        `<li class="plan__step"><span class="plan__mark" aria-hidden="true"></span><span>${esc(s.step)}</span></li>`).join("")}</ol></div>`;
+  }
+  const steps = plan.map((s) => `<li class="plan__step plan__step--${s.status === "completed" ? "done" : s.status === "in_progress" ? "now" : "todo"}">` +
+    `<span class="plan__mark" aria-hidden="true"></span><span>${esc(s.step)}</span></li>`).join("");
+  return `<div class="plan" role="group" aria-label="Plan">` +
+    `<div class="plan__head"><b>Plan</b><span class="num">${done} of ${plan.length} done</span>` +
+    `<span class="plan__bar" aria-hidden="true"><i style="width:${Math.round((100 * done) / plan.length)}%"></i></span></div>` +
+    `<ol class="plan__steps">${steps}</ol>` +
+    (start ? `<div class="plan__foot"><button type="button" class="btn btn--sm btn--primary" data-a="plan-ask">Start with Ask</button>` +
+      `<button type="button" class="btn btn--sm btn--secondary" data-a="plan-run">Start with Run</button></div>` : "") + `</div>`;
+}
+// A turn the server put right (serve/agent.py: a tool call written as text, "done" with nothing done, a stop half way,
+// nothing said after the tools): one quiet line where it happened
+const NOTES = {
+  written: "It wrote a tool call as text, so Mantissa asked it to make the call.",
+  said_done: "It said it was done without doing it, so Mantissa sent it back.",
+  stopped: "It stopped before doing what it said, so Mantissa asked it to go on.",
+  silent: "It wrote nothing after its tools, so Mantissa asked it to answer.",
+};
+export const noteHtml = (n) => NOTES[n.kind] ? `<p class="guard-note">${ico("refresh")}<span>${esc(NOTES[n.kind])}</span></p>` : "";
+// the same call with the same result three times: the model was told; the user can let it go on or stop it
+export function stuckHtml(m, streaming) {
+  const t = (m.tools || []).find((x) => x.stuck);
+  if (!t || !streaming || m.stuckSeen) return "";
+  return `<div class="ask ask--stuck" role="group" aria-label="It is repeating itself">` +
+    `<div class="ask__head">${ico("refresh")}<span class="ask__title">It's repeating the same step</span>` +
+    `<span class="tool__server">${esc(t.tool || t.name || "")}</span></div>` +
+    `<div class="ask__foot"><span class="ask__note">Stop it and tell it what to try, or let it go on.</span>` +
+    `<button type="button" class="btn btn--sm btn--ghost" data-a="stuck-go">Let it go on</button>` +
+    `<button type="button" class="btn btn--sm btn--primary" data-a="stuck-hint">Stop and give a hint</button></div></div>`;
+}
+
 // a tool call made while the model thought (before any of the answer's text) sits in the trace; one made once the answer
 // had started stays in the text, where it was made - and so does every call of a model that does not think
 export const inTrace = (m, t) => !!m.reasoning && !(t.at > 0);
@@ -101,7 +236,7 @@ function itemsOf(m) {
   let a = c.from;
   while (a < r.length && /\s/.test(r[a])) a++;
   if (a < r.length) steps.push([a, r.length, true]);
-  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => inTrace(m, t));
+  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => inTrace(m, t) && !t.plan);   // (the plan: its card)
   const out = [];
   let ti = 0;
   for (const s of steps) {
@@ -180,7 +315,7 @@ export const RUN_SLICE = 40;          // a folded run opens this many steps at a
 const LIVE_CHARS = 6000;              // the live card keeps about this much of the reasoning to scroll back to
 
 // el: the answer's .think box.  o: {streaming, level ({id, name} or null), live ({tokens, rate, secs} while it thinks),
-// reading ({tokens, pct} while the prompt is read), show (P.show: the live card's steps shown by default)}.
+// reading ({tokens, pct} while the prompt is read), loading ({pct} while the model loads for it), show (P.show: the live card's steps shown by default)}.
 // Returns the state it drew: "", "wait", "live", "cap" or "open".
 export function paintTrace(el, m, o) {
   const v = viewOf(m), hasTools = (m.tools || []).some((t) => inTrace(m, t));
@@ -201,61 +336,77 @@ export function paintTrace(el, m, o) {
   el.dataset.state = state;
   if (!state) return state;
   const cap = el.firstChild, card = el.lastChild, head = card.firstChild, rail = card.lastChild;
-  const ran = (m.tools || []).filter((t) => inTrace(m, t) && (t.state === "done" || t.state === "error")).length;
+  const ran = (m.tools || []).filter((t) => inTrace(m, t) && (t.state === "done" || t.state === "error" || t.state === "exited")).length;
   // (the reasoning's tokens: the engine's count once the answer is done, the stream's while it is written)
   const rtok = m.speed && m.speed.reasoning != null ? m.speed.reasoning : o.streaming && m._nr ? m._nr : null;
 
   if (state === "wait" || state === "cap") {
-    let h;
+    let h, title, nums;
     if (state === "wait") {
-      const r = o.reading, nums = r && r.tokens ? `${fmt(r.tokens)} tok${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
-      h = `<span class="spin" aria-hidden="true"></span><span class="think-cap__title">Reading the prompt</span>` +
-          (nums ? `<span class="think-cap__nums num">${nums}</span>` : "");
+      const r = o.reading, l = o.loading;
+      title = l ? "Loading the model" : "Reading the prompt";
+      nums = l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
+        : r && r.tokens ? `${fmt(r.tokens)} tok${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
+      // (one shell while it waits, its words and numbers patched in place: drawn again at every percent, the spinner
+      //  started its turn over each time)
+      h = `<span class="spin" aria-hidden="true"></span><span class="think-cap__title"></span><span class="think-cap__nums num"></span>`;
     } else {
       const secs = m.thinkSecs != null ? secondsText(m.thinkSecs) : null;
-      const title = m.stopped && !m.text ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts";
-      const nums = [rtok ? `${ktok(rtok)} tokens` : null, ran ? `${ran} tool${ran > 1 ? "s" : ""}` : null].filter(Boolean).join(" · ");
-      h = ico(m.stopped && !m.text ? "stop" : "thinking", "think-cap__ico") + `<span class="think-cap__title">${esc(title)}</span>` +
-          barHtml(m) + (nums ? `<span class="think-cap__nums num">${nums}</span>` : "") + ico("chevron", "chev");
+      title = m.stopped && !m.text ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts";
+      nums = [rtok ? `${ktok(rtok)} tokens` : null, ran ? `${ran} tool${ran > 1 ? "s" : ""}` : null].filter(Boolean).join(" · ");
+      h = ico(m.stopped && !m.text ? "stop" : "thinking", "think-cap__ico") + `<span class="think-cap__title"></span>` +
+          barHtml(m) + `<span class="think-cap__nums num"></span>` + ico("chevron", "chev");
     }
     if (cap._h !== h) { cap._h = h; cap.innerHTML = h; }
+    const t = cap.querySelector(".think-cap__title"), n = cap.querySelector(".think-cap__nums");
+    if (t.textContent !== title) t.textContent = title;
+    if (n.textContent !== nums) n.textContent = nums;
+    n.hidden = !nums;
     cap.classList.toggle("is-wait", state === "wait");
     cap.classList.toggle("is-stopped", state === "cap" && !!m.stopped && !m.text);
     cap.disabled = state === "wait";
     cap.setAttribute("aria-expanded", "false");
-    cap.setAttribute("aria-label", state === "wait" ? "Reading the prompt" : `${cap.textContent.trim()}. Show the reasoning`);
+    cap.setAttribute("aria-label", state === "wait" ? (o.loading ? "Loading the model" : "Reading the prompt")
+      : `${cap.textContent.trim()}. Show the reasoning`);
     return state;
   }
 
   // the card: live, or open after the fact
   const items = itemsOf(m), r = m.reasoning;
-  let h;
+  let h, stats;
   if (state === "live") {
     const L = o.live || {}, hide = v.hide != null ? v.hide : !o.show;
-    const stats = [L.secs != null ? `<span>${fmt(L.secs, L.secs < 10 ? 1 : 0)} <small>s</small></span>` : "",
+    stats = [L.secs != null ? `<span>${fmt(L.secs, L.secs < 10 ? 1 : 0)} <small>s</small></span>` : "",
                    hide && L.tokens ? `<span>${ktok(L.tokens)} <small>tok</small></span>` : "",
-                   hide && L.rate ? `<span>${fmt(L.rate, L.rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
-    h = `<span class="think-pulse" aria-hidden="true"></span><span class="think-head__title">Thinking</span>${levelHtml(o.level)}` +
-        `<span class="think-head__stats num">${stats}</span>` +
+                   hide && L.rate ? `<span title="Speed over the last few seconds">${fmt(L.rate, L.rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
+    // (between two rounds it reads the tools' results again: say so here too, not only in the sidebar)
+    const rd = o.reading;
+    if (rd) stats = rd.pct != null ? `<span>${fmt(rd.pct)} <small>%</small></span>` : "";
+    h = `<span class="think-pulse" aria-hidden="true"></span><span class="think-head__title">${rd ? "Reading" : "Thinking"}</span>${levelHtml(o.level)}` +
+        `<span class="think-head__stats num"></span>` +
         `<button type="button" class="think-hide" data-think="hide" aria-expanded="${!hide}">${hide ? "Show" : "Hide"}</button>`;
     card.classList.toggle("is-hidden", hide);
   } else {
     const secs = m.thinkSecs != null ? secondsText(m.thinkSecs) : null;
     const rate = m.speed && m.speed.rate;
-    const stats = [rtok ? `<span>${fmt(rtok)} <small>tok</small></span>` : "",
-                   rate ? `<span>${fmt(rate, rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
+    stats = [rtok ? `<span>${fmt(rtok)} <small>tok</small></span>` : "",
+                   rate ? `<span title="The answer's average speed">${fmt(rate, rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
     h = `<button type="button" class="think-head__btn" data-think="close" aria-expanded="true">` +
         ico(m.stopped && !m.text ? "stop" : "thinking", "think-cap__ico") +
         `<span class="think-head__title">${esc(m.stopped && !m.text ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts")}</span>` +
-        barHtml(m) + `<span class="think-head__stats num">${stats}</span>${levelHtml(o.level)}${ico("chevron", "chev")}</button>`;
+        barHtml(m) + `<span class="think-head__stats num"></span>${levelHtml(o.level)}${ico("chevron", "chev")}</button>`;
     card.classList.remove("is-hidden");
   }
+  // the head is drawn again only when what it says changes, its clock and counts patched in place: drawn again every
+  // tick, its Hide / Show button was a new one between the press and the release, and the click went nowhere
   if (head._h !== h) {
     const had = document.activeElement && head.contains(document.activeElement) ? document.activeElement.dataset.think : null;
     head._h = h;
+    head._stats = null;
     head.innerHTML = h;
     if (had) { const b = head.querySelector(`[data-think="${had}"]`); if (b) b.focus({preventScroll: true}); }
   }
+  if (head._stats !== stats) { head._stats = stats; head.querySelector(".think-head__stats").innerHTML = stats; }
   card.classList.toggle("is-live", state === "live");
   if (card.classList.contains("is-hidden")) { sync(rail, []); return state; }
 
@@ -271,8 +422,14 @@ export function paintTrace(el, m, o) {
                html: `<div class="trace-row trace-sum" role="listitem"><span class="trace-node"><i></i></span><div class="trace-text num"></div></div>`});
     items.slice(from).forEach((x, i, shown) => {
       if (x[0] === "t") rows.push(toolRow(m, x[1]));
-      else rows.push(stepRow(`s${x[1]}`, i === shown.length - 1 ? "is-now" : "is-full", r.slice(x[1], x[2])));
+      else rows.push(stepRow(`s${x[1]}`, i === shown.length - 1 && !o.reading ? "is-now" : "is-full", r.slice(x[1], x[2])));
     });
+    if (o.reading) {
+      const rd = o.reading;
+      rows.push({key: "read", sig: "read", text: ["Reading the results", rd.tokens ? `${fmt(rd.tokens)} tok` : null,
+                                                  rd.pct != null ? `${fmt(rd.pct)}%` : null].filter(Boolean).join(" · "),
+                 html: `<div class="trace-row trace-read" role="listitem"><span class="trace-node"><span class="spin" aria-hidden="true"></span></span><div class="trace-text num"></div></div>`});
+    }
   } else {
     // the trace, folded: the first step, each tool call with the step before and after it, the last three steps; the runs
     // in between one row each ("… 142 steps · ≈18.4K tokens"), opened a slice at a time

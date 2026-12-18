@@ -53,13 +53,17 @@ import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import gpu_map, loop_guard, model_api, model_pull, models, savings  # noqa: E402
+from serve import gpu_map, loop_guard, model_api, model_pull, models, usage  # noqa: E402
 from serve import access, attach  # noqa: E402  (access: Settings > Use on your phone)
+from serve import workspace  # noqa: E402  (the web app chats' folders of copies)
+from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
+from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
+from serve import chat_sync  # noqa: E402  (Settings > Use on your phone's Same chats everywhere)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
@@ -72,9 +76,13 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
                             Gemma4Rewriter)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
+from serve import zim  # noqa: E402  (the web app's offline library: ZIM files, an extra off until files are added)
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
+from serve.mcp import McpHub, settings_from  # noqa: E402  (Settings > Tools: servers added in the app)
+from serve import mcp_script  # noqa: E402  (a server picked as a file: how to start it, the Open dialog)
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
@@ -144,6 +152,11 @@ REPORT_FACTS = re.compile(
     r"\d+ MiB of VRAM free|decode expert cache hit rate|draft switch|CPU expert kernels|\d+ windows, avg T)")
 
 
+# a log line with another line inside it (this server's "[mantissa] ...", or the engine's own "mantissa ...: " again
+# past its start): written while another writer wrote, with its end lost or elsewhere - not a fact a report can give
+BROKEN_LINE = re.compile(r".(?:\[mantissa\] |mantissa(?: generate| serve| decode timing| verify)?: )")
+
+
 def report_facts(lines, most=40) -> list:
     """The REPORT_FACTS lines of an engine log, each once - lines that differ only in their numbers are one, the
     latest kept - in the order of their latest place."""
@@ -151,6 +164,8 @@ def report_facts(lines, most=40) -> list:
     for i, ln in enumerate(lines):
         if REPORT_FACTS.search(ln):
             text = ln.strip()
+            if BROKEN_LINE.search(text):
+                continue                                # (another writer's line inside it: its own end is lost)
             if text.endswith("; policy is"):
                 # (the engine prints the GPU-rounding note between "; policy is" and its indented policy line)
                 for nxt in lines[i + 1:i + 6]:
@@ -197,6 +212,10 @@ QUEUE_WEDGED_S = 120.0
 QUEUE_WARN_S = 60.0
 # A request that arrives while the engine starts (a load, a context reload) waits this long for it, then gets the 503.
 START_WAIT_S = 600.0
+# A load's estimate before any load was timed here (Service.expected_load_s): the CUDA start and the warm-up, then the
+# model's file read at a common NVMe SSD's pace with the RAM locked for the GPU
+LOAD_FIXED_S = 15.0
+LOAD_GB_S = 1.0
 
 
 # ------------------------------------------------------------------------------------------------ engines
@@ -882,6 +901,9 @@ ENGINE_STALL_S = _stall_seconds()
 # Service.warm_up: the short answer an engine gives once it has loaded, before the first request (as --bench's own
 # warm-up), long enough for the decode windows of every size the drafter asks for to come up
 WARM_UP_QUESTION = "Say hello in five languages."
+# StrataEngine.note_start: the starts of new chats (system prompt and tools) the server knows, for keep=K - the engine
+# keeps four in RAM; as many here, so a start that comes back after a third is still asked for
+KEEP_STARTS = 4
 WARM_UP_TOKENS = 48
 # A request whose OWN lines stop (T / PP / DONE / ERR for its rid) is not slow, it is lost: the engine is working on
 # other requests, so the engine-wide stall check above never fires, and this one waited for a line that no longer came
@@ -1014,7 +1036,7 @@ class StrataEngine:
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
-        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
+        self.log = open_log(log, encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0
         if log:
@@ -1497,6 +1519,25 @@ class StrataEngine:
         n = logprobs_asked(sampling)
         return f" logprobs={n}" if n is not None else ""
 
+    def note_start(self, start: list[int]) -> None:
+        """A start new chats share (Service.chat_start: the system prompt with the tools, as ids): the prompts that
+        open with it ask the engine to keep it (keep_key).  The latest few, the most recent first."""
+        starts = [s for s in getattr(self, "_starts", None) or [] if s != start]
+        self._starts = [list(start)] + starts[:KEEP_STARTS - 1]
+
+    def keep_key(self, ids) -> str:
+        """`keep=K`: the prompt's first K tokens are a start new chats share (note_start), which the engine keeps in
+        RAM once read and puts back for every later prompt that opens with it (--keep-prefix-gb).  "" for an engine
+        that does not keep them (INFO keep_prefix=1) or a prompt that opens with none."""
+        if (getattr(self, "info", None) or {}).get("keep_prefix") != 1:
+            return ""
+        best = 0
+        for s in getattr(self, "_starts", None) or []:
+            k = len(s)
+            if best < k < len(ids) - 1 and list(ids[:k]) == s:
+                best = k
+        return f" keep={best}" if best else ""
+
     @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
@@ -1516,8 +1557,8 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        keys = self.sampling_keys(sampling or {}) + self.keep_key(ids)
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
             with self._pipe_lock():
@@ -2717,12 +2758,14 @@ class Service:
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
+        self.start_path = None                        # the app's chats' start, for the warm-up (remember_start)
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.api_key_from = None                       # where it came from: "command line", "config" or "page"
         self.access = access.Access()                  # who else may come in (Settings > Use on your phone)
+        self.chats = chat_sync.ChatSync(ROOT)            # the chats shared between this PC and the phone (main: beside the configs)
         self.host_from = None                          # "--host": the command line fixed the address, the page can't
         self.httpd = None                              # the listening server (rebind() replaces it)
         self.response_limits = limits_from_env()
@@ -2751,8 +2794,10 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
+        self.workspaces = None                           # serve/workspace.py's Workspaces: the chats' folders of copies
+        self.previews = preview.Previews()               # serve/preview.py: the Preview's keys and running scripts
         self.config_path = None                          # the run config (a context change is saved into it)
-        self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
+        self.usage = None                                # serve/usage.py's Ledger: the tokens served, per model and day
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
         self.model_label = None                          # what runs, as users see it: "Qwen4 35B-A3B"
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
@@ -2903,6 +2948,112 @@ class Service:
         prompt, plain = unmark_literals(prompt, self.literals)
         return self.tok.encode(prompt + suffix, parse_special=True, plain=plain)
 
+    def chat_start(self, messages, tools, kwargs) -> list[int]:
+        """THE START EVERY NEW CHAT SHARES, as ids: the leading system messages with the tools and the thinking level,
+        rendered up to the turn that follows them (Qwen's <|im_start|>) - a chat's first message renders it the same
+        whatever it says.  [] when the template has no such turn token or nothing comes before the first turn.
+        Remembered by what it is made of (a few), so a request renders it once."""
+        turn = self._turn_token()
+        if turn is None:
+            return []
+        lead, kwargs = self._lead(messages), {k: v for k, v in kwargs.items() if not k.startswith("_")}
+        key = json.dumps([lead, tools, kwargs], sort_keys=True, default=str)
+        memo = self.__dict__.setdefault("_start_memo", collections.OrderedDict())
+        hit = memo.get(key)
+        if hit is not None:
+            memo.move_to_end(key)
+            return hit
+        a = self._render_plain(lead + [{"role": "user", "content": "A"}], tools, kwargs)
+        b = self._render_plain(lead + [{"role": "user", "content": "B"}], tools, kwargs)
+        c = 0
+        while c < min(len(a), len(b)) and a[c] == b[c]:
+            c += 1
+        k = next((i for i in range(c - 1, 0, -1) if a[i] == turn), 0)   # the first message's turn opens at k
+        hit = a[:k]
+        memo[key] = hit
+        while len(memo) > 16:
+            memo.popitem(last=False)
+        return hit
+
+    @staticmethod
+    def _lead(messages) -> list[dict]:
+        """The leading system (and developer) messages."""
+        lead = []
+        for m in messages:
+            if not isinstance(m, dict) or m.get("role") not in ("system", "developer"):
+                break
+            lead.append(m)
+        return lead
+
+    def _turn_token(self) -> int | None:
+        """The token that opens a chat turn (<|im_start|>, the engine's --turn-token), or None."""
+        if "_turn_id" not in self.__dict__:
+            t = None
+            try:
+                if "<|im_start|>" in self.literals:
+                    ids = self.tok.encode("<|im_start|>", parse_special=True)
+                    t = ids[0] if len(ids) == 1 else None
+            except Exception:  # noqa: BLE001 - a tokenizer without it: no start is kept
+                t = None
+            self._turn_id = t
+        return self._turn_id
+
+    def _render_plain(self, messages, tools, kwargs) -> list[int]:
+        """render_ids without the prompt memo (its increments follow the requests' prompts, not these)."""
+        marked, marked_tools, changed = mark_literals(messages, tools, self.literals)
+        prompt = self.template.render(marked, tools=marked_tools, **kwargs)
+        if not changed:
+            return self.tok.encode(prompt, parse_special=True)
+        prompt, plain = unmark_literals(prompt, self.literals)
+        return self.tok.encode(prompt, parse_special=True, plain=plain)
+
+    def _note_start(self, messages, tools, kwargs, ids) -> dict | None:
+        """The prompt's start new chats share, told to an engine that keeps it in RAM (StrataEngine.note_start,
+        keep=K): its next new chat gets it back instead of reading the system prompt again.  What it is made of
+        (remember_start) when there is one; None otherwise - and never a failed request."""
+        eng = self.engine
+        if not isinstance(eng, StrataEngine) or (getattr(eng, "info", None) or {}).get("keep_prefix") != 1:
+            return None
+        try:
+            start = self.chat_start(messages, tools, kwargs)
+            if not start or len(start) >= len(ids) - 1 or list(ids[:len(start)]) != start:
+                return None
+            eng.note_start(start)
+            return {"system": self._lead(messages), "tools": tools, "tokens": len(start),
+                    "kwargs": {k: v for k, v in kwargs.items() if not k.startswith("_")}}
+        except Exception as e:  # noqa: BLE001
+            print(f"[mantissa] the chats' start was not kept ({type(e).__name__}: {e})", flush=True)
+            return None
+
+    def remember_start(self, start: dict | None) -> None:
+        """The start of the app's own chats (the page's request: its system prompt, its tools, its thinking level),
+        kept next to the config, so the warm-up reads it when the model loads and the first new chat finds it ready.
+        Written when it changes; a new system prompt, other tools or another thinking level replaces it."""
+        if not start or not self.start_path:
+            return
+        entry = {"model": self.model, "system": start["system"], "tools": start["tools"], "kwargs": start["kwargs"]}
+        if entry == getattr(self, "_start_saved", None):
+            return
+        try:
+            Path(self.start_path).write_text(json.dumps(entry, ensure_ascii=False, indent=1, default=str),
+                                             encoding="utf-8")
+            self._start_saved = entry
+        except (OSError, TypeError, ValueError) as e:
+            print(f"[mantissa] could not save the chats' start: {e}", flush=True)
+
+    def saved_start(self) -> dict | None:
+        """remember_start's entry for this model, or None."""
+        if getattr(self, "_start_saved", None) is None and self.start_path:
+            try:
+                d = json.loads(Path(self.start_path).read_text(encoding="utf-8"))
+                if isinstance(d, dict) and isinstance(d.get("system"), list) and isinstance(d.get("kwargs"), dict) \
+                        and (d.get("tools") is None or isinstance(d.get("tools"), list)):
+                    self._start_saved = d
+            except (OSError, ValueError):
+                pass
+        d = getattr(self, "_start_saved", None)
+        return d if d and d.get("model") == self.model else None
+
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
         self.shared = clean_shared_defaults(defaults)
@@ -2944,16 +3095,19 @@ class Service:
         --cuda-loading lazy), the decode windows' CUDA graphs captured the first time each window size comes up and the
         sampler's first run - Qwen4's first 256-token answer measured 50-53 tok/s against 54-55 once warm.  Paid here,
         as part of the load (main, ensure_engine, a context reload), the user's first answer starts warm.  The answer is thrown away and counts
-        nowhere (not in the Monitor's requests, the savings or the transcript).  MANTISSA_WARMUP=0: off.  False when
+        nowhere (not in the Monitor's requests, the usage count or the transcript).  MANTISSA_WARMUP=0: off.  False when
         it did not run or failed (the server goes on either way)."""
         if os.environ.get("MANTISSA_WARMUP", "1").strip().lower() in ("0", "off", "no", "false"):
             return False
         if not isinstance(self.engine, StrataEngine) or not self.engine.alive():
             return False                                 # (--start-unloaded: it warms up when it loads, ensure_engine)
         t0 = time.time()
+        # the app's chats' start (remember_start): read here, kept by the engine, so the first new chat goes on from it
+        start = self.saved_start()
+        kw = dict(start["kwargs"]) if start else {"enable_thinking": False}
         try:
-            ids, _, _ = self.prepare([{"role": "user", "content": WARM_UP_QUESTION}], None,
-                                     {"enable_thinking": False}, guard=False)
+            ids, _, _ = self.prepare([*(start["system"] if start else []), {"role": "user", "content": WARM_UP_QUESTION}],
+                                     start.get("tools") if start else None, kw, guard=False)
             sampling = {k: v for k, v in {**self.sampling_defaults, **self.shared}.items()
                         if k in ("temperature", "top_p", "top_k", "min_p")}
             n = 0
@@ -2963,8 +3117,10 @@ class Service:
         except Exception as e:  # noqa: BLE001 - a warm-up that failed is only a slower first answer
             print(f"[mantissa] warm-up skipped: {type(e).__name__}: {e}", flush=True)
             return False
+        kept = (kw.get("_start") or {}).get("tokens") if start else None
         print(f"[mantissa] warm-up: one short answer ({len(ids)} + {n} tokens in {time.time() - t0:.1f} s), so the "
-              "first one starts at full speed", flush=True)
+              "first one starts at full speed" + (f"; the chats' system prompt ({kept} tokens) is ready for every new "
+                                                  "chat" if kept else ""), flush=True)
         return True
 
     def check_arch(self):
@@ -3012,6 +3168,7 @@ class Service:
         with self._engine_start:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
+            self._load_t0 = time.time()                  # (the chat's "Loading the model · 40%": load_progress)
             if self.arch_refused:                        # (the model failed its first-load check)
                 raise arch_check.ArchRefused(self.arch_refused)
             if self.standby is not None:                 # --start-unloaded: the first load (it starts the engine)
@@ -3040,7 +3197,52 @@ class Service:
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
+            self._loaded_in(time.time() - self._load_t0)
             print("[mantissa] the engine is running again", flush=True)
+
+    def _load_file(self) -> Path | None:
+        """Where the last load's seconds are kept beside the run config (not a *.json: never taken for a config)."""
+        return Path(str(self.config_path) + ".load-seconds") if self.config_path else None
+
+    def _loaded_in(self, secs: float) -> None:
+        """A load took `secs`: the next one's estimate, kept across starts - Mantissa for Windows starts unloaded, and
+        the first message of every start loads the model."""
+        self.engine.load_s = round(secs, 1)
+        f = self._load_file()
+        if f is not None:
+            try:
+                f.write_text(f"{secs:.1f}\n", encoding="utf-8")
+            except OSError:
+                pass
+
+    def expected_load_s(self) -> float | None:
+        """How long a load takes here: the last one (this start's, else the one kept beside the config), else a guess
+        from the model's size - reading it from the disk is most of the load."""
+        s = getattr(self.engine, "load_s", None)
+        if s:
+            return float(s)
+        f = self._load_file()
+        if f is not None:
+            try:
+                v = float(f.read_text(encoding="utf-8").strip())
+                if v > 0:
+                    return v
+            except (OSError, ValueError):
+                pass
+        try:
+            gb = os.path.getsize(getattr(self.engine, "model_path", "")) / 1e9
+        except (OSError, TypeError):
+            return None
+        return LOAD_FIXED_S + gb / LOAD_GB_S
+
+    def load_progress(self) -> int | None:
+        """The load running now, in percent of the expected time (expected_load_s), at most 99 until it is done; None
+        when nothing loads or no estimate is possible."""
+        t0 = getattr(self, "_load_t0", None)
+        if t0 is None or not self.loading():
+            return None
+        exp = self.expected_load_s()
+        return min(99, int(100 * (time.time() - t0) / exp)) if exp else None
 
     def unload(self, idle_for: float | None = None) -> str:
         """End the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, a context
@@ -3224,7 +3426,7 @@ class Service:
             t0 = time.time()
             try:
                 self._restart_with(n)
-                self.engine.load_s = round(time.time() - t0, 1)
+                self._loaded_in(time.time() - t0)
             except Exception as e:  # noqa: BLE001 - any failed start: put the old context back
                 err = f"the engine did not start with a {n}-token context ({e})"
                 print(f"[mantissa] {err}; starting it again with {old} ...", flush=True)
@@ -3382,6 +3584,7 @@ class Service:
         everywhere = host not in ("127.0.0.1", "localhost", "::1")
         return {"mode": self.access.mode(self.api_key), "chosen": self.access.chosen(),
                 "secret": {m: self.access.has_secret(m) for m in ("pin", "password")},
+                "sync": self.chats.on(),                      # (Same chats everywhere: serve/chat_sync.py)
                 "local": local, "client": who.cls, "https": who.https, "signed_in": bool(session),
                 "listen": {"all": everywhere, "want": self.access.listen(), "host": host, "port": port, "fixed": self.host_from,
                            "saved": self.access.path is not None,
@@ -3390,7 +3593,13 @@ class Service:
                 "sessions": self.access.sessions(),
                 "lan": [dict(a, url=f"http://{a['ip']}:{port}/") for a in access.lan_addresses()] if port else [],
                 "tailscale": access.tailscale_info(port) if port else None,
+                "files": {"on": self.access.files(), "usable": self.files_from_afar()},
                 "os": "windows" if os.name == "nt" else "mac" if sys.platform == "darwin" else "linux"}
+
+    def files_from_afar(self) -> bool:
+        """Whether a chat on another device may copy this PC's files into its folder: the switch on, and the server
+        protected by a PIN, a password or the API key (with none, anyone on the Wi-Fi could read them)."""
+        return self.access.files() and self.access.mode(self.api_key) != "none"
 
     def set_access_mode(self, mode, secret=None, keep=None) -> dict:
         """The protection: none, a PIN, a password or the API key (made here when the server has none).  Every
@@ -4067,8 +4276,78 @@ class Service:
         """Settings > About's This PC, in Mantissa for Windows' window (Mantissa.exe: MANTISSA_APP, its note): whether
         the setup can run again from there, and whether Mantissa's folder can be opened (Windows)."""
         window = os.environ.get("MANTISSA_APP") == "1" and bool(os.environ.get("MANTISSA_APP_READY"))
+        opts = self.app_options()
         return {"window": window, "setup": window and bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE")),
-                "folder": os.name == "nt", "path": str(self.models_root())}
+                "folder": os.name == "nt", "path": str(self.models_root()),
+                # (Settings > Connect your tools' In the background: Mantissa.exe 2.1.0+ says it reads them)
+                "background": bool(opts.get("background")) if window else None,
+                "background_ok": window and os.environ.get("MANTISSA_APP_BACKGROUND") == "1",
+                "autostart": self.autostart() if window else None}
+
+    def app_options(self) -> dict:
+        """APP_OPTIONS beside the configs: what Mantissa.exe reads when its window closes ({"background": true}: it
+        hides in the notification area and Mantissa keeps serving phones and apps)."""
+        try:
+            v = json.loads((self.models_root() / APP_OPTIONS).read_text(encoding="utf-8"))
+            return v if isinstance(v, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _app_exe(self):
+        """Mantissa.exe, for Start with Windows: the one that started this Mantissa (MANTISSA_APP_EXE), else the
+        installed folder's own."""
+        exe = os.environ.get("MANTISSA_APP_EXE") or str(self.models_root() / "Mantissa.exe")
+        return exe if os.name == "nt" and Path(exe).is_file() else None
+
+    def autostart(self):
+        """Whether Windows starts Mantissa.exe --background at sign-in (HKCU's Run key, no admin); None where it can't."""
+        if not self._app_exe():
+            return None
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as k:
+                winreg.QueryValueEx(k, AUTOSTART_NAME)
+            return True
+        except OSError:
+            return False
+
+    def set_app_option(self, what: str, on: bool) -> dict:
+        """Settings > Connect your tools' In the background: keep serving once the window closes, and start with
+        Windows (hidden, the model loaded by the first request).  Start with Windows goes with the first: turning
+        that off turns it off too."""
+        if not self.app_info()["window"]:
+            raise ValueError("only in Mantissa's window: started by hand, Mantissa runs until its console closes")
+        if what == "background":
+            opts = self.app_options()
+            opts["background"] = on
+            tmp = self.models_root() / (APP_OPTIONS + ".tmp")
+            tmp.write_text(json.dumps(opts), encoding="utf-8")
+            os.replace(tmp, self.models_root() / APP_OPTIONS)
+            if not on and self.autostart():
+                self._set_autostart(False)
+        elif what == "autostart":
+            if on and not self.app_options().get("background"):
+                raise ValueError("turn on Keep running in the background first")
+            self._set_autostart(on)
+        else:
+            raise ValueError(f"unknown option {what}")
+        print(f"[mantissa] {'keeps running when its window closes' if what == 'background' else 'starts with Windows'}:"
+              f" {'on' if on else 'off'}", flush=True)
+        return self.app_info()
+
+    def _set_autostart(self, on: bool) -> None:
+        exe = self._app_exe()
+        if not exe:
+            raise ValueError("only for the installed Mantissa for Windows")
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as k:
+            if on:
+                winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, f'"{exe}" --background')
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass
 
     def setup_again(self) -> dict:
         """Settings > About's Set up again (what the Start menu's "Mantissa - set up again" did): the server ends with
@@ -4308,6 +4587,7 @@ class Service:
             state = "unloaded" if self.unloaded else "idle"
         live = {"state": state, "queued": s.get("queued", 0), "active": active,   # (answering at once: --parallel)
                 "loading": self.loading(),          # (the model being loaded now: the Models page's Load, or a request)
+                "load_pct": self.load_progress(),   # (that load's progress, estimated from the last one's time)
                 "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
                 "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
@@ -4351,7 +4631,7 @@ class Service:
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": self.storage(),
-                "savings": self.savings.summary() if self.savings is not None else None}
+                "usage": self.usage.summary() if self.usage is not None else None}
 
     def _gpu_map(self, cards):
         """What fills each GPU (serve/gpu_map.py): the engine's VRAM lines and NVML's cards, with the engine's and the
@@ -4508,7 +4788,7 @@ class Service:
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._collapse(messages) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
-        kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_start")}
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
@@ -4546,6 +4826,7 @@ class Service:
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        given["_start"] = self._note_start(messages, tools, kwargs, ids)
         self.embeddings.path = None
         media = media_of(messages)
         if media:
@@ -4689,9 +4970,25 @@ class Service:
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, inkling=getattr(self.template, "inkling", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
+        own = {t.get("name") for t in tools or []}
         if req.get("strata_mcp") is True and self.mcp is not None:
-            own = {t.get("name") for t in tools or []}
             tools = (tools or []) + self.mcp.template_tools(exclude=own) or None
+        if web_asked(req):
+            tools = (tools or []) + web_tools(exclude=own | {t.get("name") for t in tools or []}) or None
+        mode = agent.mode_of(req.get("strata_permissions"))
+        if req.get("strata_files") is True and self.workspaces is not None and req.get("strata_chat"):
+            own = {t.get("name") for t in tools or []}
+            tools = (tools or []) + [t for t in workspace.tools() if t["name"] not in own
+                                     and not (mode == "chat" and t["name"] in workspace.CHANGES)]
+            if workspace.commands_on() and workspace.RUN not in own and mode != "chat":
+                tools.append(workspace.command_tool())
+            messages = workspace.with_note(messages, workspace.system_note())
+        if zim_asked(req):
+            tools = (tools or []) + zim_tools(req, exclude=own | {t.get("name") for t in tools or []}) or None
+        if req.get("strata_chat") and tools and agent.PLAN not in {t.get("name") for t in tools}:
+            tools = tools + [agent.plan_tool()]
+            if agent.MODE_NOTES.get(mode):
+                messages = workspace.with_note(messages, agent.MODE_NOTES[mode])
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
             kw = {**kw, **effort_kwargs(self.default_effort)}
         return messages, tools, kw
@@ -5252,8 +5549,9 @@ class Service:
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  With a
-        transcript (serve/transcript.py) the model's text goes there too, token by token, as it is written."""
-        if TRANSCRIPT is None:
+        transcript (serve/transcript.py) the model's text goes there too, token by token, as it is written - not an
+        incognito chat's (the web app's `strata_private`)."""
+        if TRANSCRIPT is None or (sampling or {}).get("_private"):
             yield from self._run(ids, thinking, tools, max_new, sampling, cancel)
             return
         turn = TRANSCRIPT.turn(api=(sampling or {}).get("_api"), prompt_tokens=len(ids), thinking=bool(thinking),
@@ -5489,7 +5787,7 @@ class Service:
                     yield "event", ev
                 # A call goes out whole at its end (InklingRewriter, the tags' parsers): a long one - a whole file the
                 # model writes into write_file - keeps the stream silent while the engine writes it, 12 minutes for
-                # 26K tokens, and a client with a stream-idle timeout (Lumo's: a minute once the answer flows) took
+                # 26K tokens, and a client with a stream-idle timeout (a minute once the answer flows, in one app) took
                 # the answer for hung and gave it up.  So while the tokens come and nothing goes out, a keep-alive
                 # every queue_ping_seconds(), as a request waiting in the queue has (#483).
                 quiet_every, last_out = queue_ping_seconds(), time.monotonic()
@@ -5731,7 +6029,7 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-            book = None                                 # (the savings' count: after the lock, it writes a file)
+            book = None                                 # (the usage count: after the lock, it writes a file)
             with self.status_lock:
                 self.cancels.discard(cancel)
                 self.current_requests.discard(stat)
@@ -5772,7 +6070,8 @@ class Service:
                     t["prompt_tokens"] += len(ids)
                     t["reused"] += last.get("reused") or 0
                     t["output_tokens"] += n
-                    book = (len(ids), last.get("reused") or 0, n)
+                    book = (len(ids), last.get("reused") or 0, n, last.get("prompt_ms"), last.get("decode_ms"),
+                            last.get("generated"))
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
                     fresh = getattr(self.engine, "last", None)
@@ -5798,8 +6097,8 @@ class Service:
                     hold[1] = False
                     self.active -= 1
                 self.status["busy"] = self.active > 0
-            if book is not None and self.savings is not None:
-                self.savings.add(*book)
+            if book is not None and self.usage is not None:
+                self.usage.add(*book)
         was = parser.state
         for ev in with_lp(parser.finish(), was):
             yield "event", ev
@@ -5866,7 +6165,7 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
     """One compact line per request while diagnosing blank/empty turns. Set MANTISSA_DEBUG=1 to enable."""
-    if not os.environ.get("MANTISSA_DEBUG"):
+    if not os.environ.get("MANTISSA_DEBUG") or req.get("_private"):   # (an incognito chat: not even its first words)
         return
     last = messages[-1] if messages else {}
     body = last.get("content")
@@ -5880,8 +6179,139 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
+def web_asked(req: dict) -> bool:
+    """The web app's web search (`strata_web`: true, or {"lang": the page's language})."""
+    w = req.get("strata_web")
+    return w is True or isinstance(w, dict)
+
+
+def web_tools(exclude=()) -> list[dict]:
+    """web_search and web_fetch in the chat template's form; a request's own tool of the same name wins."""
+    return [t for t in websearch.TOOLS if t["name"] not in exclude]
+
+
+def zim_asked(req: dict) -> bool:
+    """The web app's offline library (`strata_zim`: true), when it has a file Mantissa can read."""
+    return req.get("strata_zim") is True and zim.library.usable()
+
+
+def zim_tools(req: dict, exclude=()) -> list[dict]:
+    """offline_search and offline_read, only with the web search off: with it on, the library answers web_search when
+    the web can't be reached (ToolHub.call)."""
+    if not zim_asked(req) or web_asked(req):
+        return []
+    return [t for t in zim.tools() if t["name"] not in exclude]
+
+
+class ToolHub:
+    """What run_with_mcp runs a call with: the MCP servers' tools (serve/mcp.py's McpHub, or None) and the web search's
+    (serve/websearch.py) when the request asked for it."""
+
+    def __init__(self, mcp, web: bool, lang: str = "en", offline: bool = False, origin: str = ""):
+        self.mcp, self.web, self.lang = mcp, web, lang
+        self.offline, self.origin = offline, origin     # the offline library (serve/zim.py), its links on this server
+        self.settings = mcp.settings if mcp is not None else {"max_rounds": 8}
+
+    def read_only(self, name) -> bool:
+        """The web search and the offline library only read; an MCP tool says so itself (serve/agent.py's permissions)."""
+        if name in websearch.NAMES or name in zim.NAMES:
+            return True
+        return self.mcp is not None and self.mcp.read_only(name)
+
+    def routes(self):
+        return self.mcp.routes() if self.mcp is not None else {}
+
+    def call(self, name, arguments, cancel=None) -> dict:
+        if self.offline and name in zim.NAMES and not self.web:
+            return zim.call(name, arguments, self.origin, cancel)
+        if self.web and name in websearch.NAMES:
+            args = arguments if isinstance(arguments, dict) else {}
+            if self.offline and name == websearch.FETCH and zim.is_link(str(args.get("url") or "")):
+                return zim.call(zim.READ, args, self.origin, cancel)          # (a link the library gave)
+            out = websearch.call(name, arguments, self.lang, cancel)
+            if self.offline and name == websearch.SEARCH and not out["ok"] and str(args.get("query") or "").strip():
+                # the web can't be reached: the offline library answers instead
+                off = zim.call(zim.SEARCH, args, self.origin, cancel)
+                if off["ok"]:
+                    why = out["text"].removeprefix("error: ").split(" Tell the user")[0]
+                    text = zim.fallback_note(why, off["text"])
+                    return {**off, "tool": name, "text": text, "chars": len(text), "ms": out["ms"] + off["ms"]}
+            return out
+        if self.mcp is None:
+            return {"server": None, "tool": name, "ok": False, "text": f"error: there is no tool named {name!r}",
+                    "chars": 0, "truncated": False, "ms": 0}
+        return self.mcp.call(name, arguments, cancel)
+
+
+# Messages typed while an answer runs ("at the next step"): the web app sends a key with its
+# request (`strata_mail`) and POSTs each message to /v1/strata/mail; at the end of the next tool round they go to the
+# model after the last tool's result, wrapped as MAIL_TAG says, and the stream says which went (`"mail"` event).  Those
+# still waiting when the answer ends are the page's to send as its next question.
+MAIL_TAG = ("<user-messages>\nWhile you were working, the user sent a new message. Read it now and take it into "
+            "account before continuing:\n\n{body}\n</user-messages>")
+MAIL_MAX = 20                         # messages a mailbox holds
+MAIL_CHARS = 100_000                  # the longest message
+
+
+def mail_block(texts) -> str:
+    """The messages as the model reads them after a tool's result (the web app writes the same: chats.js mailBlock)."""
+    return MAIL_TAG.format(body="\n\n".join(texts))
+
+
+class Mailbox:
+    """One answer's messages waiting for its next step (MAILBOXES[key] while the answer runs)."""
+
+    def __init__(self, key: str):
+        self.key, self.lock, self.pending, self.open = key, threading.Lock(), [], True
+
+    def add(self, qid: str, text: str) -> bool:
+        with self.lock:
+            if not self.open or len(self.pending) >= MAIL_MAX or any(q == qid for q, _ in self.pending):
+                return False
+            self.pending.append((qid, text))
+            return True
+
+    def take(self, qid: str) -> bool:
+        """Taken back (the page's Edit or Cancel) if it has not gone to the model yet."""
+        with self.lock:
+            for i, (q, _) in enumerate(self.pending):
+                if q == qid:
+                    del self.pending[i]
+                    return True
+            return False
+
+    def drain(self) -> list:
+        with self.lock:
+            out, self.pending = self.pending, []
+            return out
+
+    def close(self) -> None:
+        with self.lock:
+            self.open, self.pending = False, []
+        with MAIL_LOCK:
+            if MAILBOXES.get(self.key) is self:
+                del MAILBOXES[self.key]
+
+
+MAILBOXES: dict[str, Mailbox] = {}
+MAIL_LOCK = threading.Lock()
+
+
+def mailbox_for(req: dict) -> Mailbox | None:
+    """The mailbox of a web-app request with tools (its `strata_mail` key), registered until its answer ends."""
+    key = req.get("strata_mail")
+    if not isinstance(key, str) or not 8 <= len(key) <= 64:
+        return None
+    box = Mailbox(key)
+    with MAIL_LOCK:
+        while len(MAILBOXES) >= 64:                      # (answers that never started: their boxes go, oldest first)
+            del MAILBOXES[next(iter(MAILBOXES))]
+        MAILBOXES[key] = box
+    return box
+
+
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                 mcp_names):
+                 mcp_names, mail: Mailbox | None = None):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
@@ -5889,9 +6319,23 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
     `mcp_names`: the MCP tools this request offered; any other call is one of the request's own tools and ends the
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
-    could not reach the model before the client's)."""
+    could not reach the model before the client's).
+
+    `mail`: the messages the user sent meanwhile go to the model after a round's last result (Mailbox)."""
+    try:
+        yield from _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
+                              mcp_names, mail)
+    finally:
+        if mail is not None:
+            mail.close()
+
+
+def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel, mcp_names, mail):
     max_rounds = int(hub.settings["max_rounds"])
+    agent = getattr(hub, "agent", None)                  # the chat's plan and guards (serve/agent.py), web app only
     total, rounds, done = 0, 0, None
+    hush = False                                         # a round the user doesn't see (the plan put right after it)
+    thought, clock = None, None                          # every round's reasoning tokens and timings, summed
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
@@ -5911,10 +6355,35 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     own_calls += 1
                 elif ev.kind == "content":
                     text.append(ev.text)
+                    if hush:
+                        continue
                 elif ev.kind == "reasoning":
                     reasoning.append(ev.text)
+                    if hush:
+                        continue
             yield kind, x
         total += done["completion_tokens"]
+        if done.get("reasoning_tokens") is not None:
+            thought = (thought or 0) + done["reasoning_tokens"]
+        clock = add_timings(clock, done.get("timings"))
+        hush = False
+        if (agent is not None and not calls and not own_calls and done["finish"] in ("stop", "length")
+                and not cancel.is_set()):
+            fix = agent.after_answer("".join(text), cut=done["finish"] == "length")
+            if fix is not None:
+                kind_, note, keep = fix
+                yield "mcp", {"event": "guard", "kind": kind_, "keep": keep}
+                print(f"[mantissa] agent: {kind_} - the model is sent back once", flush=True)
+                messages.append({"role": "assistant", "content": "".join(text).strip(),
+                                 **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {})})
+                messages.append({"role": "user", "content": note})
+                hush = kind_ == "plan"
+                kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
+                sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
+                                                     cjk=svc._cjk_on(sampling))
+                sampling = {**(sampling or {}), "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
+                continue
         run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
         if run_them and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
@@ -5939,13 +6408,21 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     box["r"] = hub.call(c.name, c.arguments, cancel)
                 except McpCancelled:
                     box["cancelled"] = True
+            if callable(getattr(hub, "begin", None)):
+                hub.begin(c.id)                          # (a command's card is answered by its call's id)
             worker = threading.Thread(target=work, daemon=True)
             worker.start()
+            asked = None
             try:
                 while worker.is_alive():
-                    worker.join(1.0)
+                    worker.join(0.5 if callable(getattr(hub, "begin", None)) else 1.0)
                     if worker.is_alive():
-                        yield "ping", None
+                        ask = getattr(hub, "asking", None)
+                        if ask and ask is not asked:     # a command waiting for the user's click: its card
+                            asked = ask
+                            yield "mcp", {"event": "ask", "id": c.id, **ask}
+                        else:
+                            yield "ping", None
             except GeneratorExit:
                 cancel.set()                             # the client is gone: stop the tool too
                 raise
@@ -5955,24 +6432,72 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             print(f"[mantissa] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
                   f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
             results.append(r["text"])
-            yield "mcp", {"event": "result", "id": c.id, **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
+            yield "mcp", {"event": "result", "id": c.id, **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")},
+                          **({"files": r["files"]} if r.get("files") else {}),   # the copies it touched (serve/workspace.py)
+                          **({"exit": r["exit"]} if r.get("exit") is not None else {}),   # a command's exit code
+                          **({"plan": r["plan"]} if r.get("plan") else {})}      # update_plan's steps (serve/agent.py)
+            if agent is not None and agent.repeat(c.name, c.arguments, r["text"]):
+                results[-1] = f"{results[-1]}\n\n{agent.stuck_note()}"
+                yield "mcp", {"event": "stuck", "id": c.id, "name": c.name}
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
+        if agent is not None:
+            note = agent.after_round("".join(text), [(c.name, c.arguments) for c in calls], results)
+            if note:
+                results[-1] = f"{results[-1]}\n\n{note}"
+                if agent.plan and "list" in agent.fixed and not getattr(agent, "_list_shown", False):
+                    agent._list_shown = True             # a list in the answer, shown as the plan
+                    yield "mcp", {"event": "plan", "plan": agent.plan}
+        sent = mail.drain() if mail is not None else []
+        if sent:                                         # the user's messages, read with the last result
+            results[-1] = f"{results[-1]}\n\n{mail_block([t for _, t in sent])}"
+            yield "mcp", {"event": "mail", "after": calls[-1].id, "items": [{"id": q, "text": t} for q, t in sent]}
         messages.append({"role": "assistant", "content": "".join(text).strip(),
                          **({"reasoning_content": "".join(reasoning).strip()}
                             if reasoning else {}),
                          "tool_calls": [{"id": c.id, "function": {"name": c.name, "arguments": c.arguments}}
                                         for c in calls]})
+        # after a round of results, mostly English, the reply's language again: a model forgets it there (the rule
+        # is only at the top of the prompt); at the end of the last result, so what came before stays cached
+        results = results[:-1] + [results[-1] + LANGUAGE_AGAIN] if results else results
         messages += [{"role": "tool", "tool_call_id": c.id, "content": r} for c, r in zip(calls, results)]
         # a required tool call applies to the first answer only: after the tools ran, the model answers freely
-        kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
+        kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked", "_start")}
         sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
         ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
                                              cjk=svc._cjk_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
-    yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
+    # (the whole answer's counts, not its last round's: "Thought for 10 min" over 17 tools is not 183 tokens)
+    yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids),
+                   **({"reasoning_tokens": thought} if thought is not None else {}),
+                   **({"timings": clock} if clock else {})}
+
+
+def add_timings(a: dict | None, b: dict | None) -> dict | None:
+    """Two rounds' `timings` as one: tokens and milliseconds summed, the rates worked out again from the sums, so the
+    speed is over the time spent writing only, not the tools' time in between."""
+    if not b:
+        return a
+    if not a:
+        return dict(b)
+    out = dict(b)
+    for k in ("prompt_n", "prompt_ms", "predicted_n", "predicted_ms", "draft_n", "draft_n_accepted"):
+        if a.get(k) is not None or b.get(k) is not None:
+            out[k] = round((a.get(k) or 0) + (b.get(k) or 0), 1) if k.endswith("_ms") else (a.get(k) or 0) + (b.get(k) or 0)
+    out["cache_n"] = b.get("cache_n", a.get("cache_n"))
+    # (the engine's decoded count gives the rate, as in request_timings: rate x time back to tokens, then summed)
+    dec = sum((x.get("predicted_per_second") or 0) * (x.get("predicted_ms") or 0) / 1000 for x in (a, b))
+    pn, pms, dms = out.get("prompt_n") or 0, out.get("prompt_ms") or 0, out.get("predicted_ms") or 0
+    out["prompt_per_token_ms"] = round(pms / pn, 3) if pn else None
+    out["prompt_per_second"] = round(pn / (pms / 1000), 1) if pn and pms > 0 else None
+    out["predicted_per_token_ms"] = round(dms / dec, 3) if dec else None
+    out["predicted_per_second"] = round(dec / (dms / 1000), 1) if dec and dms > 0 else None
+    return out
+
+
+LANGUAGE_AGAIN = "\n\n(Keep writing to the user in the language of their last message.)"
 
 
 # ------------------------------------------------------------------------------------------------ OpenAI
@@ -6138,13 +6663,14 @@ class StreamJob:
     cancels it - a dropped connection, or nobody reading it for hours, does not: it runs to its end, and the page
     takes the whole of it up whenever it comes back (JOBS keeps it for a day after it ends)."""
 
-    def __init__(self, jid: str, chunks, cancel: threading.Event):
-        self.id, self.cancel = jid, cancel
+    def __init__(self, jid: str, chunks, cancel: threading.Event, private: bool = False):
+        self.id, self.cancel, self.private = jid, cancel, private
         self.items: list = []
         self.done, self.ended = False, None
         self.readers = 0
         self.cv = threading.Condition()
-        self.log, self.flushed = job_file(jid), time.time()   # its chunks on disk too: a restart keeps the answer
+        # its chunks on disk too: a restart keeps the answer (an incognito chat's: in RAM only, PRIVATE_KEEP_S)
+        self.log, self.flushed = (None if private else job_file(jid)), time.time()
         threading.Thread(target=self._run, args=(chunks,), daemon=True, name="strata-job").start()
 
     @classmethod
@@ -6153,7 +6679,7 @@ class StreamJob:
         job = cls.__new__(cls)
         job.id, job.cancel, job.items = jid, threading.Event(), items
         job.done, job.ended, job.readers, job.cv = True, ended, 0, threading.Condition()
-        job.log = None
+        job.log, job.private = None, False
         return job
 
     def reader(self, on: bool):
@@ -6212,6 +6738,7 @@ JOBS_LOCK = threading.Lock()
 
 JOB_KEEP_S = 86400   # a finished web-app answer stays this long for a page that comes back to it (a phone, next day)
 JOB_KEEP_N = 32      # and at most this many finished ones (the oldest go first; a running one is never dropped)
+PRIVATE_KEEP_S = 600  # an incognito chat's answer: forgotten once read to its end, else this long after it ends
 
 
 JOBS_DIR: Path | None = None   # the answers' files (answers/ beside the config); None: in RAM only
@@ -6288,7 +6815,8 @@ def jobs_put(job: StreamJob) -> None:
     never cancelled here: only the page's Stop ends one early."""
     with JOBS_LOCK:
         now = time.time()
-        for k in [k for k, j in JOBS.items() if j.done and now - (j.ended or now) > JOB_KEEP_S]:
+        for k in [k for k, j in JOBS.items()
+                  if j.done and now - (j.ended or now) > (PRIVATE_KEEP_S if getattr(j, "private", False) else JOB_KEEP_S)]:
             _jobs_forget(k)
         done = sorted((j for j in JOBS.values() if j.done), key=lambda j: j.ended or now)
         while done and len(done) >= JOB_KEEP_N:
@@ -6975,6 +7503,85 @@ def make_handler(svc: Service):
                 return
             self._json(200, out)
 
+        def _sync_who(self) -> bool:
+            """Same chats everywhere: this PC, a device signed in, or one with the API key - never one let in by "no
+            protection" (anyone on the Wi-Fi would read the chats)."""
+            if self.who is not None and self.who.cls != "loopback" and not self.session and not self._key_ok():
+                self._json(403, {"error": {"type": "permission_error", "message": "sign in to see the chats"}})
+                return False
+            return self._authorized()
+
+        def _sync_get(self, path: str):
+            if not self._sync_who():
+                return
+            try:
+                if path == "/api/sync":
+                    out = svc.chats.index()
+                    out["local"] = self.who is not None and self.who.cls == "loopback"
+                    self._json(200, out)
+                    return
+                cid = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
+                c = svc.chats.get(cid)
+                if c is None:
+                    self._json(404, {"error": {"type": "not_found_error", "message": "no such chat"}})
+                else:
+                    self._json(200, {"chat": c})
+            except PermissionError as e:
+                self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+
+        def _sync_post(self, path: str):
+            body = self._body()
+            if not self._own_page("chats are shared"):
+                return
+            if not self._sync_who():
+                return
+            if path == "/api/sync/setting" and (self.who is None or self.who.cls != "loopback"):
+                self._json(403, {"error": {"type": "permission_error", "message": "change this on the PC Mantissa runs on"}})
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                if path == "/api/sync/setting":
+                    if not isinstance(req.get("on"), bool):
+                        raise ValueError('send {"on": true} or {"on": false}')
+                    out = svc.chats.set_on(req["on"])
+                    print(f"[mantissa] same chats everywhere: {'on' if req['on'] else 'off'}", flush=True)
+                elif path == "/api/sync/chat":
+                    out = svc.chats.put(req.get("chat"), force=req.get("force") is True)
+                elif path == "/api/sync/delete":
+                    out = svc.chats.delete(req.get("id"), req.get("at"))
+                else:
+                    out = svc.chats.set_folders(req.get("folders"), req.get("at"))
+            except PermissionError as e:
+                self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
+        def _app_option(self, what: str):
+            """POST /api/app/background, /api/app/autostart {"on": bool}: Settings > Connect your tools' In the
+            background (svc.set_app_option) - from this PC and Mantissa's own page only."""
+            body = self._body()
+            if not self._own_page("this can be changed"):
+                return
+            if self.who is None or self.who.cls != "loopback":
+                self._json(403, {"error": {"type": "forbidden", "message": "only on the PC Mantissa runs on"}})
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict) or not isinstance(req.get("on"), bool):
+                    raise ValueError('send {"on": true} or {"on": false}')
+                out = svc.set_app_option(what, req["on"])
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
         def _gate(self, path: str) -> bool:
             """This PC goes on (to the API key checks of before); another device goes on signed in (the cookie), with the
             API key, or - with no protection chosen - from home or Tailscale.  Else only the sign-in page and its files:
@@ -7113,12 +7720,219 @@ def make_handler(svc: Service):
                     out = svc.set_listen(req["on"], restart=req.get("restart") is True)
                 elif path == "/api/access/key":
                     out = svc.regenerate_key(keep=self.session)
+                elif path == "/api/access/files":
+                    if not isinstance(req.get("on"), bool):
+                        raise ValueError('send {"on": true} or {"on": false}')
+                    svc.access.set_files(req["on"])
+                    out = {"on": svc.access.files(), "usable": svc.files_from_afar()}
                 else:
                     out = {"signed_out": svc.access.drop_sessions(self.session)}
             except (TypeError, ValueError, OSError) as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(200, out)
+
+        def _files_post(self, path):
+            """A chat's folder of copies (serve/workspace.py): a copy's differences from its original, the copy written
+            over the original (the user's click), the folder gone with its chat.  An original on this PC is read or
+            written only for the devices that may copy from it."""
+            body = self._body()
+            if not self._own_page("copies can be used"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                chat = req.get("chat") if isinstance(req, dict) else None
+                if not isinstance(chat, str) or not chat or svc.workspaces is None:
+                    raise ValueError('send {"chat": ..., "path": ...}')
+                if path == "/api/files/forget":
+                    svc.workspaces.forget(chat)
+                    svc.previews.forget(chat)
+                    out = {"ok": True}
+                elif path == "/api/files/rewind":                # answers removed: what they changed undone
+                    turns = req.get("turns")
+                    if not isinstance(turns, list):
+                        raise ValueError('send {"chat": ..., "turns": [the answers\' ids]}')
+                    orphans = req.get("orphans") if isinstance(req.get("orphans"), list) else []
+                    out = {"undone": svc.workspaces.rewind(chat, turns, orphans)}
+                elif path == "/api/files/list":                  # the Preview's list: pages, pictures, scripts
+                    out = {"files": preview.previewable(svc.workspaces.of(chat))}
+                elif path == "/api/files/run_stop":              # the Preview's Stop
+                    out = {"ok": preview.stop_script(svc.previews, chat)}
+                elif path in ("/api/files/run_read", "/api/files/run_type") and not (
+                        self.who is None or self.who.cls == "loopback" or svc.files_from_afar()):
+                    self._json(403, {"error": {"type": "permission_error",
+                                               "message": "this device can't reach the PC's files"}})
+                    return
+                elif path == "/api/files/run_read":              # what the script printed since `after` (waits a little)
+                    after = req.get("after")
+                    out = preview.read_script(svc.previews, chat, after if isinstance(after, int) else 0)
+                elif path == "/api/files/run_type":              # a line the user typed, to the script
+                    text = req.get("text")
+                    if not isinstance(text, str) or len(text) > 4000 or "\n" in text or "\r" in text:
+                        raise ValueError('send {"chat": ..., "text": one line}')
+                    out = {"ok": preview.type_script(svc.previews, chat, text)}
+                elif path == "/api/files/fork":                  # a fork's folder: the chat's, at the fork
+                    to, keep = req.get("to"), req.get("keep")
+                    if not isinstance(to, str) or not to or not isinstance(keep, dict):
+                        raise ValueError('send {"chat": ..., "to": the fork, "keep": {id: the fork\'s id}}')
+                    out = svc.workspaces.fork(chat, to, keep)
+                else:
+                    if not isinstance(req.get("path"), str):
+                        raise ValueError('send {"chat": ..., "path": ...}')
+                    near = self.who is None or self.who.cls == "loopback"
+                    if path == "/api/files/open":                # a file in the chat's folder, to see (any device)
+                        self._json(200, svc.workspaces.of(chat).content(req["path"]))
+                        return
+                    if path == "/api/files/preview":             # the Preview's address for a file (any device)
+                        ws = svc.workspaces.of(chat)
+                        rel = req["path"]
+                        preview.file_for(ws, rel)
+                        key = svc.previews.key_for(chat, req.get("web") is True)
+                        self._json(200, {"url": f"preview/{key}/" + "/".join(quote(p) for p in ws.inside(rel)[1]),
+                                         "root": f"preview/{key}/", "stamp": preview.stamp(ws, rel)})
+                        return
+                    if path == "/api/files/stamp":               # changes when the previewed files do: reload
+                        self._json(200, {"stamp": preview.stamp(svc.workspaces.of(chat), req["path"])})
+                        return
+                    if path == "/api/files/reveal":              # the file in File Explorer: this PC only
+                        if not near:
+                            raise ValueError("only this PC can open its folders")
+                        svc.workspaces.of(chat).reveal(req["path"])
+                        self._json(200, {"ok": True})
+                        return
+                    if path == "/api/files/launch":              # the file in its program: this PC only, never run
+                        if not near:
+                            raise ValueError("only this PC can open its files")
+                        svc.workspaces.of(chat).launch(req["path"])
+                        self._json(200, {"ok": True})
+                        return
+                    if not (self.who is None or self.who.cls == "loopback" or svc.files_from_afar()):
+                        self._json(403, {"error": {"type": "permission_error",
+                                                   "message": "this device can't reach the PC's files"}})
+                        return
+                    ws = svc.workspaces.of(chat)
+                    if path == "/api/files/answer":          # a command's card: once, for this chat, or no
+                        answer = req.get("answer")
+                        if answer not in ("once", "chat", "deny", "stop"):
+                            raise ValueError('send {"chat", "path": the call id, "answer": "once" | "chat" | "deny" | "stop"}')
+                        out = {"ok": workspace.ASKS.answer(chat, req["path"], answer)}
+                    elif path == "/api/files/diff":
+                        out = ws.diff(req["path"])
+                    elif path == "/api/files/run":           # the Preview's Run: the script in the sandbox (a click)
+                        out = preview.run_script(svc.previews, ws, chat, req["path"])
+                        print(f"[mantissa] a script run from the Preview: {req['path'][:120]}", flush=True)
+                    else:
+                        out = ws.put_back(req["path"], force=req.get("force") is True)
+                        if not out.get("conflict"):
+                            print(f"[mantissa] a copy written over {out['original']}", flush=True)
+            except workspace.WorkspaceError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
+        def _preview_get(self):
+            """A file of a chat's folder for the Preview (serve/preview.py): its random key in the address, every page
+            sandboxed by its policy, so it reaches neither Mantissa's pages nor its API."""
+            raw = self.path.split("?")[0].split("#")[0]
+            parts = raw.split("/", 3)                  # "", "preview", the key, the path in the folder
+            key, rel = parts[2], unquote(parts[3] if len(parts) > 3 else "")
+            who = svc.previews.chat_of(key)
+            try:
+                if who is None or svc.workspaces is None:
+                    raise workspace.WorkspaceError("this preview has ended: open it again from the chat")
+                chat, web = who
+                full, ctype = preview.file_for(svc.workspaces.of(chat), rel)
+                body = full.read_bytes()
+            except (workspace.WorkspaceError, OSError) as e:
+                body = str(e).encode()
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'self'")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Security-Policy", preview.csp(self.headers.get("Host", ""), key, web))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _websearch_post(self):
+            """Settings > Tools: choose the search service ({"service": "tavily"}, "" for the free search), save its key
+            ({"key": "..."}) or remove it ({"remove": true}).  The answer says which keys are saved, never one."""
+            body = self._body()
+            if not self._own_page("the search service can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                out = websearch.services.set(req.get("service"), req.get("key"), req.get("remove") is True)
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
+        def _zim_post(self):
+            """Settings > Tools' offline library: install libzim ({"install": true}), add a .zim file ({"add":
+            "C:\\...\\wikipedia.zim"}) or remove one ({"remove": its id}).  Only from this PC: the path is one on it."""
+            body = self._body()
+            if not self._own_page("the offline library can be changed"):
+                return
+            if self.who.cls != "loopback":
+                self._json(403, {"error": {"type": "permission_error", "message": "add files on the PC itself"}})
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                if req.get("install") is True:            # libzim, downloaded on the user's click
+                    zim.install()
+                    zim.library.reopen()
+                    out = zim.library.state()
+                else:
+                    out = zim.library.add(req["add"]) if "add" in req else zim.library.remove(req.get("remove"))
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
+        def _zim_page(self):
+            """GET /zim/<file>/<article>: the article from the file, in a sandbox where none of its scripts run."""
+            rest = unquote(self.path.split("?")[0][len("/zim/"):])
+            id_, _, item = rest.partition("/")
+            try:
+                status, kind, body = zim.entry_for(id_, item)
+            except Exception as e:
+                status, kind, body = 500, "text/plain", f"The file could not be read: {e}".encode()
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", kind)
+                kind = "text/plain"
+            self.send_header("Content-Type", kind + ("; charset=utf-8" if kind.startswith("text/") and "charset" not in kind else ""))
+            self.send_header("Content-Security-Policy", zim.PAGE_CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _origin(self) -> str:
+            """This server's address as the page that asked sees it (its Origin, when it is this server), for the
+            offline library's links."""
+            host = self.headers.get("Host", "")
+            origin = self.headers.get("Origin", "")
+            if origin and origin.split("://", 1)[-1] == host and re.fullmatch(r"https?://[\w.\-\[\]:]+", origin):
+                return origin
+            return f"http://{host}" if re.fullmatch(r"[\w.\-\[\]:]+", host) else ""
 
         def _response_owner(self):
             if not svc.api_key:
@@ -7235,6 +8049,9 @@ def make_handler(svc: Service):
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            if path.startswith("/preview/"):          # the Preview's pages: their key is their way in, no sign-in
+                self._preview_get()
+                return
             if not self._gate(path):
                 return
             if path == "/api/login":
@@ -7298,8 +8115,10 @@ def make_handler(svc: Service):
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35);
                     # `?hw=0`: the asker shows no hardware numbers, so the GPU is not read for it (Telemetry.quiet)
                     q = parse_qs(urlsplit(self.path).query)
-                    self._json(200, svc.metrics(all_requests="requests=all" in self.path,
-                                                look=q.get("hw", [""])[-1] != "0"))
+                    out = svc.metrics(all_requests="requests=all" in self.path, look=q.get("hw", [""])[-1] != "0")
+                    if self.who is None or self.who.cls == "loopback" or self.session or self._key_ok():
+                        out["chats_rev"] = svc.chats.rev()   # (Same chats everywhere: a change, and the page pulls)
+                    self._json(200, out)
                 return
             if path == "/metrics/prometheus":
                 if self._authorized():
@@ -7317,7 +8136,8 @@ def make_handler(svc: Service):
             if path == "/mcp":
                 # the MCP servers, their state and tools (the web app's switch and Monitor card)
                 if self._authorized():
-                    self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
+                    local = self.who is not None and self.who.cls == "loopback"
+                    self._json(200, svc.mcp.status(secrets=local) if svc.mcp else {"servers": [], "tools": 0})
                 return
             if path == "":
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
@@ -7345,6 +8165,9 @@ def make_handler(svc: Service):
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities)
                                  "videos": isinstance(svc.vision, Vision),
                                  "version": MANTISSA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
+                                 "web_search": True,       # (the web app's web search: strata_web)
+                                 # its offline library (strata_zim): libzim installed, or Settings can install it
+                                 "zim": zim.available() or zim.installable(),
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
@@ -7366,6 +8189,20 @@ def make_handler(svc: Service):
                 # Settings > About's This PC: the setup again and Mantissa's folder, in Mantissa for Windows' window
                 if self._authorized():
                     self._json(200, svc.app_info())
+            elif path == "/api/websearch":
+                # Settings > Tools' search service: which one, and which keys are saved (never a key itself)
+                if self._authorized():
+                    self._json(200, websearch.services.state())
+            elif path == "/api/zim":
+                # Settings > Tools' offline library: its files, and those found on this PC not in it yet
+                if self._authorized():
+                    self._json(200, zim.library.state())
+            elif path.startswith("/zim/"):
+                # an article of the offline library, the link its search gave (serve/zim.py)
+                if self._authorized():
+                    self._zim_page()
+            elif path in ("/api/sync", "/api/sync/chat"):
+                self._sync_get(path)          # (Settings > Use on your phone's Same chats everywhere: serve/chat_sync.py)
             elif path == "/api/access":
                 # Settings > Use on your phone: this PC, or a device signed in (or with the key) - not one let in by "none"
                 if self.who.cls != "loopback" and not self.session and not self._key_ok():
@@ -7383,10 +8220,11 @@ def make_handler(svc: Service):
             elif path == "/api/models/tune/status":
                 if self._authorized():
                     self._json(200, svc.tune_snapshot() or {"phase": "idle"})
-            elif path == "/api/savings":
-                # the sidebar's Saved: what the model's own API would have charged for the same tokens, per model
+            elif path == "/api/usage":
+                # Settings > Usage: the tokens served, each model's speeds, the last 30 days
                 if self._authorized():
-                    self._json(200, svc.savings.report() if svc.savings is not None else {"usd": None, "models": []})
+                    self._json(200, svc.usage.report() if svc.usage is not None else {"total": None, "models": [],
+                                                                                        "days": []})
             elif path == "/api/update":
                 # About > Updates: the latest release (GitHub, cached six hours; ?force=1 asks now) and whether this
                 # folder can update itself
@@ -7490,8 +8328,21 @@ def make_handler(svc: Service):
             if not self._authorized() or self._foreign_page():
                 return
             try:
-                if path in ("/api/access", "/api/access/listen", "/api/access/key", "/api/access/signout"):
+                if path in ("/api/access", "/api/access/listen", "/api/access/key", "/api/access/signout",
+                            "/api/access/files"):
                     self._access_post(path)
+                    return
+                if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal", "/api/files/answer",
+                            "/api/files/launch", "/api/files/rewind", "/api/files/fork", "/api/files/preview",
+                            "/api/files/stamp", "/api/files/list", "/api/files/run", "/api/files/run_stop",
+                            "/api/files/run_read", "/api/files/run_type"):
+                    self._files_post(path)
+                    return
+                if path == "/api/websearch":
+                    self._websearch_post()
+                    return
+                if path == "/api/zim":
+                    self._zim_post()
                     return
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
@@ -7511,14 +8362,26 @@ def make_handler(svc: Service):
                 if path == "/v1/strata/cancel":
                     self._job_cancel()
                     return
+                if path == "/v1/strata/mail":
+                    self._mail()
+                    return
                 if path == "/api/context":
                     self._context()
                     return
                 if path == "/api/port":
                     self._port()
                     return
+                if path == "/api/mcp":                  # Settings > Tools: the MCP servers (serve/mcp.py)
+                    self._mcp_post()
+                    return
                 if path in ("/api/app/setup", "/api/app/folder"):
                     self._app_action(path.rsplit("/", 1)[1])
+                    return
+                if path in ("/api/sync/setting", "/api/sync/chat", "/api/sync/delete", "/api/sync/folders"):
+                    self._sync_post(path)
+                    return
+                if path in ("/api/app/background", "/api/app/autostart"):
+                    self._app_option(path.rsplit("/", 1)[1])
                     return
                 if path == "/api/thinking-budget":
                     body = self._body()
@@ -7543,34 +8406,16 @@ def make_handler(svc: Service):
                             "/api/models/inspect", "/api/models/add"):
                     self._models("tune-cancel" if path == "/api/models/tune/cancel" else path.rsplit("/", 1)[1])
                     return
-                if path == "/api/savings/reset":
+                if path == "/api/usage/reset":
                     # it clears every model's count: the app's own page only
                     self._body()
-                    if not self._own_page("the savings can be reset"):
+                    if not self._own_page("the usage count can be reset"):
                         return
-                    if svc.savings is None:
+                    if svc.usage is None:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": "nothing is counted here"}})
                         return
-                    svc.savings.reset()
-                    self._json(200, svc.savings.report())
-                    return
-                if path == "/api/savings/prices":
-                    # Settings > Savings: a model's API prices ({"model", "price": {input, cached, output} or null:
-                    # the built-in ones}); every total is counted again with them - the app's own page only
-                    body = self._body()
-                    if not self._own_page("the prices can be changed"):
-                        return
-                    try:
-                        req = json.loads(body or b"{}")
-                        if svc.savings is None:
-                            raise ValueError("nothing is counted here")
-                        if not isinstance(req, dict):
-                            raise ValueError("the request body must be a JSON object")
-                        svc.savings.set_price(req.get("model"), req.get("price"))
-                    except (TypeError, ValueError) as e:
-                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
-                        return
-                    self._json(200, svc.savings.report())
+                    svc.usage.reset()
+                    self._json(200, svc.usage.report())
                     return
                 raw_ = self._body()
                 turn_mark("body")
@@ -7673,6 +8518,52 @@ def make_handler(svc: Service):
                 self._json(403, {"error": {"message": f"{what} only from Mantissa's own page"}})
                 return False
             return True
+
+        def _mcp_post(self):
+            """POST /api/mcp, Settings > Tools: {"add": {name, entry}}, {"edit": old name, name, entry},
+            {"import": JSON text, name}, {"remove": name}, {"enable": name, on}, {"tool": name, tool, on},
+            {"restart": name} -> GET /mcp's answer.  Adding or changing a server starts a program on this PC with the
+            user's rights, so only this PC may do that; turning servers and tools on or off is open to the app."""
+            body = self._body()
+            if not self._own_page("MCP servers can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                local = self.who is not None and self.who.cls == "loopback"
+                if svc.mcp is None:
+                    svc.mcp = McpHub({})
+                hub = svc.mcp
+                if any(k in req for k in ("add", "edit", "import", "remove", "pick")):
+                    if not local:
+                        self._json(403, {"error": {"message": "MCP servers are added and changed on the PC "
+                                                              "Mantissa runs on"}})
+                        return
+                    if hub.app_path is None:
+                        raise ValueError("this Mantissa has no run config to keep MCP servers next to")
+                if "pick" in req:                       # Choose a file: this PC's Open dialog, then the form fills
+                    path = mcp_script.pick_file()
+                    self._json(200, {"picked": {"path": path, "name": mcp_script.suggested_name(path)} if path else None})
+                    return
+                if "add" in req or "edit" in req:
+                    hub.put(req.get("name"), dict(req.get("entry") or {}), old=req.get("edit"))
+                elif "import" in req:
+                    hub.import_json(str(req["import"]), str(req.get("name") or ""))
+                elif "remove" in req:
+                    hub.remove(str(req["remove"]))
+                elif "enable" in req:
+                    hub.set_enabled(str(req["enable"]), bool(req.get("on")))
+                elif "tool" in req:
+                    hub.set_tool(str(req["tool"]), str(req.get("name") or ""), bool(req.get("on")))
+                elif "restart" in req:
+                    hub.restart(str(req["restart"]))
+                else:
+                    raise ValueError("nothing to do")
+            except (TypeError, ValueError, OSError, subprocess.SubprocessError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, hub.status(secrets=local))
 
         def _context(self):
             # It reloads the model for every client, so only the app's own page may ask for it
@@ -7916,23 +8807,72 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
+            req["_private"] = req.get("strata_private") is True   # an incognito chat: no transcript, no answer file
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
             messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            use_web = web_asked(req)                                             # its web search (serve/websearch.py)
+            chat = req.get("strata_chat") if isinstance(req.get("strata_chat"), str) else None
+            use_files = req.get("strata_files") is True and svc.workspaces is not None and bool(chat)
             own = {t.get("name") for t in tools or []}
-            if use_mcp:
-                if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
+            extra = []
+            if use_mcp or use_files:
+                if not self._own_page("tools can be used"):       # tools run with the user's rights on this PC
                     return
+            mode = agent.mode_of(req.get("strata_permissions"))   # the chat's permissions (serve/agent.py)
+            if use_mcp:
                 svc.mcp.wait(10)                                  # servers still starting (only right after start)
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
-                use_mcp = bool(extra)
-                tools = (tools or []) + extra or None
+                if mode == "chat":                                # Chat: only the MCP tools that say they only read
+                    extra = [t for t in extra if svc.mcp.read_only(t["name"])]
+            may_copy = False
+            commands = False
+            if use_files:
+                # the chat's folder of copies (serve/workspace.py); copying from this PC: this PC always, another device
+                # as Settings > Use on your phone says
+                may_copy = self.who is None or self.who.cls == "loopback" or svc.files_from_afar()
+                files = [t for t in workspace.tools() if t["name"] not in own and t["name"] not in {x["name"] for x in extra}
+                         and (may_copy or t["name"] not in workspace.FROM_PC)
+                         and not (mode == "chat" and t["name"] in workspace.CHANGES)]
+                # commands in the chat's folder, in the Windows sandbox (serve/sandbox.py): where it works, from this PC
+                commands = (may_copy and workspace.commands_on() and workspace.RUN not in own and mode != "chat")
+                if commands:
+                    files.append(workspace.command_tool())
+                extra = extra + files
+                note = workspace.system_note() if may_copy else workspace.FAR_NOTE
+                messages = workspace.with_note(messages, note)
+            if use_web:
+                if not self._own_page("the web search can be used"):
+                    return
+                extra += web_tools(exclude=own | {t["name"] for t in extra})
+            use_zim = zim_asked(req)                                             # its offline library (serve/zim.py)
+            if use_zim:
+                if not self._own_page("the offline library can be used"):
+                    return
+                extra += zim_tools(req, exclude=own | {t["name"] for t in extra})
+            helper = None
+            if chat and extra and agent.PLAN not in own:          # the web app's chat: the plan and the guards
+                extra = extra + [agent.plan_tool()]
+                if agent.MODE_NOTES.get(mode):
+                    messages = workspace.with_note(messages, agent.MODE_NOTES[mode])
+                plan = agent.plan_from_input({"plan": req.get("strata_plan")}) if req.get("strata_plan") else None
+                query = next((m.get("content") for m in reversed(messages) if m.get("role") == "user"), "")
+                query = query if isinstance(query, str) else " ".join(
+                    p.get("text", "") for p in query if isinstance(p, dict)) if isinstance(query, list) else ""
+                if plan and any(st["status"] != "completed" for st in plan) and messages and messages[-1].get("role") == "user" \
+                        and isinstance(messages[-1].get("content"), str):
+                    messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + agent.turn_note(plan)}]
+                helper = agent.Agent(mode, query, plan, [t["name"] for t in extra])
+            use_mcp = bool(extra)
+            tools = (tools or []) + extra or None
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
                                                  cjk=svc._cjk_on(req))
             turn_mark("prepared")
+            if req["_api"] == "web":
+                svc.remember_start(kw.get("_start"))           # (the warm-up reads it when the model loads)
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
@@ -7941,8 +8881,14 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
-            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None
+            hub = ToolHub(svc.mcp if req.get("strata_mcp") is True else None, use_web,
+                          websearch.lang_of(req.get("strata_web")), use_zim, self._origin())
+            box = workspace.ChatTools(hub, svc.workspaces if use_files else None, chat, may_copy,
+                                      commands=use_files and commands, mode=mode, agent=helper,
+                                      asks_tools="strata_permissions" in req,
+                                      turn=req.get("strata_turn") if isinstance(req.get("strata_turn"), str) else None)
+            run = run_with_mcp(svc, box, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                               {t["name"] for t in extra}, mailbox_for(req)) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
@@ -7959,7 +8905,8 @@ def make_handler(svc: Service):
                     return
                 first = next(chunks)
                 job = StreamJob(first["id"], itertools.chain(
-                    [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel)
+                    [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel,
+                    private=req["_private"])
                 jobs_put(job)
                 self._sse()
                 self._stream_job(job, 0)
@@ -7998,6 +8945,9 @@ def make_handler(svc: Service):
                     if done and n >= len(job.items):
                         self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
+                        if job.private:                  # an incognito chat's answer: read to its end, gone
+                            with JOBS_LOCK:
+                                _jobs_forget(job.id)
                         return
             except OSError:
                 return
@@ -8030,6 +8980,37 @@ def make_handler(svc: Service):
             if job is not None:
                 job.cancel.set()
             self._json(200, {"cancelled": job is not None})
+
+        def _mail(self):
+            """A message typed while an answer runs, for its next step ({mail, id, text}), or taken back ({mail, id,
+            take: true}).  404: that answer has no step left to take it (it ended, or runs no tools)."""
+            body = self._body()
+            if not self._own_page("messages can be queued"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                key, qid = req.get("mail"), req.get("id")
+                if not isinstance(key, str) or not isinstance(qid, str) or not qid:
+                    raise ValueError("send mail and id")
+            except (ValueError, AttributeError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            with MAIL_LOCK:
+                box = MAILBOXES.get(key)
+            if box is None:
+                self._json(404, {"error": {"message": "that answer takes no more messages"}})
+                return
+            if req.get("take") is True:
+                self._json(200, {"taken": box.take(qid)})
+                return
+            text = req.get("text")
+            if not isinstance(text, str) or not text.strip() or len(text) > MAIL_CHARS:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": "send the message as text"}})
+                return
+            if not box.add(qid, text.strip()):
+                self._json(404, {"error": {"message": "that answer takes no more messages"}})
+                return
+            self._json(200, {"queued": True})
 
         def _anthropic(self, req):
             req = svc.with_shared(req, "anthropic")
@@ -8376,6 +9357,9 @@ def stop_watchdog() -> None:
 
 
 APP_NOTE_PID = [None]
+APP_OPTIONS = ".mantissa-app-options.json"      # (packaging/windows/app reads it when its window closes)
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "Mantissa"
 
 
 def app_note(**note) -> None:
@@ -8573,6 +9557,33 @@ def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     threading.Thread(target=orphan, name="parent-pid", daemon=True).start()
 
 
+def open_log(path: str, **kw):
+    """`path` opened to append text to, as open(path, "a") - on Windows with an append-only handle, so that every write
+    lands whole at the end of the file.  The engine's stderr, this server's own lines (tee_server_log) and the image
+    encoder's all go to the run's log, each through a handle of its own: with a plain "a" handle each writer moves to
+    the end and writes there, and two at once overwrote each other - a "draft switch" line in a report ended in the
+    middle of another line, its end lost.  An append-only handle has the system put each write at the end."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            FILE_APPEND_DATA, SYNCHRONIZE, SHARE_ALL, OPEN_ALWAYS, NORMAL = 0x4, 0x100000, 0x7, 4, 0x80
+            h = k32.CreateFileW(str(path), FILE_APPEND_DATA | SYNCHRONIZE, SHARE_ALL, None, OPEN_ALWAYS, NORMAL, None)
+            if h is not None and h != wintypes.HANDLE(-1).value:
+                try:
+                    return open(msvcrt.open_osfhandle(h, os.O_WRONLY | os.O_APPEND), "a", **kw)
+                except Exception:  # noqa: BLE001 - the handle closed; the plain way below
+                    k32.CloseHandle(wintypes.HANDLE(h))
+        except Exception:  # noqa: BLE001 - no ctypes or no handle: the plain way
+            pass
+    return open(path, "a", **kw)
+
+
 class ServerLogTee:
     """stdout as it was, and the same text appended to the run's log (where the engine already writes its own lines).
     This server only printed to the terminal, so a run whose window was closed - or that was started by a script - left
@@ -8636,7 +9647,7 @@ def tee_server_log(path: str) -> None:
     if not path or isinstance(sys.stdout, ServerLogTee):
         return
     try:
-        handle = open(path, "a", encoding="utf-8", buffering=1)
+        handle = open_log(path, encoding="utf-8", buffering=1)
     except OSError as e:
         print(f"[mantissa] this server's lines cannot also go to {path} ({e}): they stay on this terminal", flush=True)
         return
@@ -8752,6 +9763,10 @@ def main() -> int:
     # Settings > Use on your phone keeps its choices beside the configs (one file for every model); its listen switch wins
     # over the config's "host", the command line's --host over both
     remote = access.Access(Path(a.config).resolve().with_name(access.FILE) if a.config else None)
+    # Settings > Tools' search service and its key, beside them too
+    websearch.services = websearch.Services(Path(a.config).resolve().with_name(websearch.SERVICE_FILE) if a.config else None)
+    # Settings > Tools' offline library (the .zim files added), beside them too
+    zim.library = zim.Library(Path(a.config).resolve().with_name(zim.FILE) if a.config else None)
     host_from = "--host" if a.host else None
     if not a.host and remote.listen() is not None:
         a.host = "0.0.0.0" if remote.listen() else "127.0.0.1"
@@ -8774,7 +9789,12 @@ def main() -> int:
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
         tok = ST.Tokenizer.from_dir(tpath)              # with the model's own pre-tokenizer (#27)
-    hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
+    # before the minutes of loading: a bad entry stops here.  The servers added in Settings > Tools are kept in
+    # mcp.json next to the run config (every model's config is in that folder: they share them), else in Mantissa's
+    mcp_app = str(Path(a.config).resolve().with_name("mcp.json") if a.config else ROOT / "mcp.json")
+    hub = hub_from_config(cfg, a.mcp_config, mcp_app)
+    if hub is None:
+        hub = McpHub({}, settings_from(cfg))
     # the model's own chat template (exported with its tokenizer), else the original model's.  Read before the load:
     # the config's reasoning_effort is checked here, not after the minutes of loading (#807)
     template = ChatTemplate(chat_template_path(tpath))
@@ -8806,7 +9826,7 @@ def main() -> int:
         if vcfg and is_gemma4_engine(cfg):
             vcfg = gemma4_vision_cap(cfg, vcfg)
         vcap = (vcfg or {}).get("max_tokens")           # (the config's own cap - the GPU's measured one aside)
-        vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
+        vlog = (open_log(cfg["log"], encoding="utf-8") if cfg.get("log") else None) if vcfg else None
         venv = dict(env)
         if vcfg and vcfg.get("gpu") and gpu_list(cfg):
             venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
@@ -8936,6 +9956,12 @@ def main() -> int:
     svc.api_key_from = ("command line" if a.api_key else "config" if cfg.get("api_key") else
                         "page" if remote.api_key() else None)
     svc.access, svc.host_from = remote, host_from
+    svc.chats = chat_sync.ChatSync(Path(a.config).resolve().parent if a.config else ROOT)
+    # the web app chats' folders of copies, beside the run configs; Mantissa's own folder is never copied from
+    here = Path(a.config).resolve().parent if a.config else None
+    svc.workspaces = workspace.Workspaces((here or Path(tempfile.gettempdir()) / "mantissa") / "workspaces",
+                                          private=(here, Path(__file__).resolve().parent.parent) if here else
+                                          (Path(__file__).resolve().parent.parent,))
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:
@@ -8947,8 +9973,8 @@ def main() -> int:
     svc.model_label = mantissa_quants.config_label(cfg)     # (configs of every release: by their installer record)
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
-        p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
-        svc.savings = savings.Ledger(savings.ledger_path(p), p.name, svc.model, models.quant_label(cfg, p))
+        p = Path(svc.config_path)                        # the tokens it serves (Settings > Usage)
+        svc.usage = usage.Ledger(usage.ledger_path(p), p.name, svc.model, models.quant_label(cfg, p))
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
@@ -8963,6 +9989,8 @@ def main() -> int:
         svc.trained_context = models.QWEN_TRAINED_CONTEXT   # (1M natively; the engine tested up to 256K: "untested")
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
+        # (a dot first: the configs are mantissa-*.json, and a file of that name beside them was taken for one)
+        svc.start_path = str(Path(a.config).with_name("." + Path(a.config).stem + ".chat-start.json"))
         try:
             svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
             if svc.shared:
@@ -8970,13 +9998,13 @@ def main() -> int:
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
         except (OSError, ValueError):
             svc.shared = {}
-    if hub is not None:
-        import atexit
-        svc.mcp = hub
+    svc.mcp = hub
+    if hub.servers:
         print(f"[mantissa] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
               f"chat: {', '.join(hub.servers)}", flush=True)
-        hub.start()
-        atexit.register(hub.close)                      # the servers Strata started end with it
+    hub.start()
+    import atexit                                       # (main imports it again below: a local name here)
+    atexit.register(hub.close)                          # the servers Mantissa started end with it (and the app's later)
     try:
         svc.check_arch()                                # (a MoE the engine was not checked on: before the port opens)
     except arch_check.ArchRefused as e:

@@ -87,15 +87,18 @@ const closes = (open: string, close: string) => close[0] === open[0] && close.le
  */
 const LOOSE_CARDS = /^[ \t]*(?:\*\*|`)?lumo-cards(?:\*\*|`)?(?:[ \t]+(.*?))?[ \t]*$/;
 /**
- * A line of a chart left without its fence name (```, ```plot), as small
- * local models write it: only these keys, with a curve and an x range.
+ * A line of a chart left without its fence name (```, ```plot, ```text), as
+ * small local models write it: only a lumo-plot's keys, sliders included.
  */
-const LOOSE_PLOT_LINE = /^[ \t]*(formula|y|x|yrange|region)[ \t]*:/i;
-function loosePlot(lang: string, code: string[]): boolean {
-  if (lang !== "" && lang.toLowerCase() !== "plot") return false;
+const LOOSE_PLOT_LINE = /^[ \t]*(formula|tex|equation|y|x|xrange|domain|yrange|region|input|slider|param|parameter|scale)[ \t]*:/i;
+/** The names a code block holding a chart is written with, when not lumo-plot. */
+const LOOSE_PLOT_LANGS = new Set(["", "plot", "graph", "lumo-graph", "text", "txt", "plaintext"]);
+/** Whether the lines are a chart's and nothing else: a curve, an x range, and only its keys. */
+function plotLines(code: string[]): boolean {
   const keys = code.filter((l) => l.trim()).map((l) => LOOSE_PLOT_LINE.exec(l)?.[1].toLowerCase());
-  return keys.length > 0 && keys.every(Boolean) && keys.includes("y") && keys.includes("x");
+  return keys.length > 0 && keys.every(Boolean) && keys.includes("y") && keys.some((k) => k === "x" || k === "xrange" || k === "domain");
 }
+const loosePlot = (lang: string, code: string[]) => LOOSE_PLOT_LANGS.has(lang.toLowerCase()) && plotLines(code);
 /** A line that goes on a list: blank, indented, or an item. */
 const LIST_LINE = /^(?:[ \t]*$|[ \t]|[-*+•][ \t])/;
 /**
@@ -249,7 +252,10 @@ export function parseMarkdown(input: string, partial = false): Block[] {
         }
         body.push(lines[i]);
       }
-      blocks.push({ kind: "rich", type: rich[2], title: rich[3].trim(), body: body.join("\n"), open: !closed });
+      // A chart of a function (y:, x:, input:) under ```lumo-chart, the data
+      // chart's name, is the plot it was meant to be.
+      const type = rich[2] === "chart" && plotLines(body) ? "plot" : rich[2];
+      blocks.push({ kind: "rich", type, title: rich[3].trim(), body: body.join("\n"), open: !closed });
       i++;
       continue;
     }

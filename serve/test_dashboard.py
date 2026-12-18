@@ -809,6 +809,39 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["day"], ["10 December", "2 March 2025", ""])
         self.assertEqual(got["lead"], "Mantissa 2.1.0: faster.")
 
+    def test_the_model_names_a_chat_from_its_start(self):
+        got = self.node("""
+const cn = await import(web + "/chat-names.js");
+const u = (text) => ({role: "user", text}), a = (text, x = {}) => ({role: "assistant", text, ...x});
+const out = {};
+out.clean = ["Build che fallisce con link.exe", '"Carbonara per 4 persone".', "«Mail a Giulia»", "**Title:** Trip to Lisbon",
+             "Titolo: Ricette veloci", "  # Weekend plans  ", "Viaggio in Italia 🇮🇹 ❤️",
+             "<think>The user asks about pasta.</think>\\n\\nPasta for four", "Sure!\\n\\nBudget for March\\n", "", "🍝🍝",
+             "Una conversazione molto lunga su come configurare la build del motore su Windows con link.exe"].map(cn.cleanTitle);
+out.none = cn.namingExchanges([u("Scrivi uno script python per un gioco")]);
+out.one = cn.namingExchanges([u("Scrivi uno script python per un gioco"), a("Ecco lo script.")]);
+out.short = cn.namingExchanges([u("ciao"), a("Ciao! Come posso aiutarti?")]);
+out.second = cn.namingExchanges([u("ciao"), a("Ciao!"), u("idee per il compleanno di Marta"), a("Ecco alcune idee.")]);
+out.failed = cn.namingExchanges([u("Scrivi uno script python per un gioco"), a("", {error: "HTTP 500"})]);
+out.late = cn.namingExchanges([u("uno due tre"), a("1"), u("quattro"), a("2"), u("cinque"), a("3")]);
+const long = "x".repeat(5000);
+out.prompt = cn.titlePrompt([["ciao", "Ciao!"], ["idee", long], ["third", "never sent"]]);
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["clean"], ["Build che fallisce con link.exe", "Carbonara per 4 persone", "Mail a Giulia",
+                                        "Trip to Lisbon", "Ricette veloci", "Weekend plans", "Viaggio in Italia",
+                                        "Pasta for four", "Budget for March", "", "",
+                                        "Una conversazione molto lunga su come configurare la build"])
+        self.assertIsNone(got["none"])
+        self.assertEqual(got["one"], [["Scrivi uno script python per un gioco", "Ecco lo script."]])
+        self.assertIsNone(got["short"])                    # (a word or two: the name waits for the second answer)
+        self.assertEqual(len(got["second"]), 2)
+        self.assertIsNone(got["failed"])
+        self.assertIsNone(got["late"])                     # (named at its start, never later)
+        self.assertIn("<user>\nciao\n</user>", got["prompt"])
+        self.assertNotIn("never sent", got["prompt"])
+        self.assertIn("x" * 800 + "…", got["prompt"])
+        self.assertNotIn("x" * 801, got["prompt"])
+
     def test_presets_are_each_models_published_sampling(self):
         # Qwen4: its card's two sets (thinking on, off) and Exact; Inkling: its own (Unsloth's) and Exact; the built-in
         # defaults before the server names any are the model's own, not another's
@@ -1020,6 +1053,40 @@ console.log(JSON.stringify({ids: all.map((c) => c.id), taken: taken.map((c) => c
         self.assertEqual(got["a"]["messages"][0]["images"][0]["url"], "data:image/png;base64,AAAA")   # (its picture back)
         self.assertEqual(got["b"], "kept")                                    # (IndexedDB's is newer: it stays)
 
+    def test_an_incognito_chat_is_never_saved_and_goes_when_left(self):
+        # the header's incognito switch: the chat stays out of the list and out of IndexedDB; leaving it deletes it;
+        # turned off, it is saved like any other
+        got = self.node("""
+const ch = await import(web + "/chats.js");
+const lib = await import(web + "/lib.js");
+const puts = [];
+document.getElementById = () => null;
+lib.db.put = async (c) => { puts.push(c.id); };
+lib.db.del = async () => {};
+st.S.chats = [];
+const c = ch.newChatObj();
+st.S.current = c;
+await ch.setIncognito(c, true);
+c.messages.push({id: "u1", role: "user", text: "secret"});
+ch.saveChat(c);
+const out = {listed: st.S.chats.includes(c), puts: [...puts], newChatLeaves: null};
+await ch.setIncognito(c, false);
+out.savedOff = st.S.chats.includes(c) && puts.includes(c.id);
+await ch.setIncognito(c, true);
+out.startedStays = !c.incognito && st.S.chats.includes(c);              // a chat already started can't become one
+const d = ch.newChatObj();
+ch.openChat(d);
+await ch.setIncognito(d, true);
+d.messages.push({id: "u2", role: "user", text: "again"});
+ch.newChat();
+out.newChatLeaves = st.S.current !== d && d.messages.length === 0 && !st.S.current.incognito && !st.S.chats.includes(d);
+console.log(JSON.stringify(out));""")
+        self.assertFalse(got["listed"])
+        self.assertEqual(got["puts"], [])
+        self.assertTrue(got["savedOff"])
+        self.assertTrue(got["startedStays"])
+        self.assertTrue(got["newChatLeaves"])
+
     def test_experts_on_the_ssd_have_their_bytes_like_the_other_tiers(self):
         got = self.node("""
 const n = {vram_used: 300, ram_used: 500, vram_gb: 12.5, ram_gb: 20.25, disk_gb: 31.4};
@@ -1059,6 +1126,7 @@ st.S.health = {model: "qwen4-35b-a3b"};
 out.levels = st.LEVELS.map((l) => l.id); out.dflt = st.DEFAULTS.thinking; out.titles = Object.keys(st.thinkTitles());
 out.key = st.prefsKey(); out.nearest = ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l));
 out.logo = lib.modelLogo("qwen4-35b-a3b");
+out.logos = ["inkling-2-mini", "mistral-5-nano", "gemma-4-26b-a4b", "other"].map((n) => lib.modelLogo(n));
 console.log(JSON.stringify(out));""")
         self.assertEqual((got["family"], got["ink"]), ("qwen4", "inkling"))
         self.assertEqual(got["levels"], ["none", "low", "high", "xhigh"])
@@ -1066,6 +1134,11 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(sorted(got["titles"]), ["high", "low", "none", "xhigh"])
         self.assertEqual(got["nearest"], ["none", None, "low", "high", "high", "xhigh", "xhigh"])
         self.assertEqual(got["logo"]["src"], "web/logo-qwen.svg")
+        self.assertEqual(got["logos"], [None,                                           # (Inkling: no mark, the chip)
+                                        {"src": "web/logo-mistral.svg", "mono": False},
+                                        {"src": "web/logo-gemma.svg", "mono": False}, None])
+        for n in ("mistral", "gemma"):                                    # (each one there to be served)
+            self.assertTrue((Path(__file__).parent / "web" / f"logo-{n}.svg").is_file())
 
     def test_inkling_its_five_efforts(self):
         # Inkling 2 ("inkling-2"): Off and the efforts low / medium / high / xhigh, High its default; the fastest Turbo
@@ -1106,17 +1179,17 @@ console.log(JSON.stringify(out));""")
         import subprocess
         web = ROOT / "serve" / "web"
         md = (web / "md.js").read_text(encoding="utf-8")
-        self.assertIn('import {markdownHtml, setCodeBlock} from "./text.js";', md)
+        self.assertIn('import {hydrateCards, markdownHtml, setCodeBlock} from "./text.js";', md)
         built = (web / "text.js").read_text(encoding="utf-8")
         self.assertTrue(built.startswith("// Mantissa's text renderer"))
-        for name in ("markdownHtml", "setCodeBlock", "renderMath"):
+        for name in ("markdownHtml", "setCodeBlock", "renderMath", "hydrateCards"):
             self.assertRegex(built, rf"export \{{[^}}]*\b{name}\b")
         page = (web / "index.html").read_text(encoding="utf-8")
         sheets = re.findall(r'<link rel="stylesheet" href="web/([^"]+)">', page)
-        self.assertEqual(sheets[-2:], ["text.css", "mantissa.css"])
+        self.assertEqual(sheets[-3:], ["cards.css", "text.css", "mantissa.css"])   # (Lumo's cards, built with text.js)
+        self.assertTrue((web / "cards.css").read_text(encoding="utf-8").startswith("/* serve/web/cards.css"))
         self.assertTrue((web / "fonts" / "latinmodern-math.woff2").is_file())
         self.assertTrue((web / "fonts" / "GUST-FONT-LICENSE-latinmodern.txt").is_file())
-        self.assertTrue((ROOT / "serve" / "text" / "lumo" / "LICENSE").is_file())
         tests = sorted(str(p) for p in (ROOT / "serve" / "text" / "test").glob("*.test.mjs"))
         self.assertEqual(len(tests), 2)
         r = subprocess.run(["node", "--test", *tests], capture_output=True, encoding="utf-8", timeout=120)

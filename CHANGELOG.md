@@ -7,7 +7,134 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## 2.0.5 (unreleased)
+## 2.1.0 (2026-12-18)
+
+**The model works on copies of your files.** Each chat has a folder of its own: the model copies a file
+or a folder of this PC into it, then reads, searches and changes the copies, never the originals. Under the answer each
+changed copy shows its differences and **Write it over the original**, which is the only way a change reaches your file.
+To see what a folder holds, the model lists it by name, sizes and dates, without copying anything; it copies only the
+files it needs to read or change.
+Keys, passwords, browser profiles, network paths and Mantissa's own folder are never copied. A chat on another device
+copies only with Settings › Use on your phone › Files on this PC on, and a PIN, a password or the API key set. The folder
+goes with its chat.
+
+**The model runs commands, after your click.** On Windows, when it needs to run a script or a program, the chat
+shows the command and asks: Deny, Allow, or Allow for this chat. It runs in a sandbox that sees only the chat's folder
+of copies, without the internet unless the command needs it, and that one is asked every time: pip install, npm install, a
+download or a git clone always count as needing it. The files it makes
+show under the answer like the others. A command has no short time limit: while it runs its card shows Stop. It may use
+the RAM free when it starts, less 2 GB kept for Windows and the model.
+
+**Each chat has its permissions: Chat, Ask or Run.** The word left of Thinking, or **+** › Permissions, sets them for
+the chat. Chat reads your files and makes a plan, never edits or runs anything; Ask, the default, works freely on the
+copies and offline commands, and asks before a command uses the internet or an MCP tool acts outside the copies; Run
+never asks. In every mode a copy reaches your file only when you put it back. On one row the word gives its place to
+the text once the text reaches it.
+
+**The model keeps a plan.** On a longer task it writes its steps with `update_plan`, shown at the top of its answer and
+ticked off as it goes; a plan made in Chat starts with **Start with Ask** or **Start with Run**. Mantissa also puts a
+turn right once when the model writes a tool call as text, says it changed a file without doing it, announces a step
+and stops, or says nothing after its tools; a line in the answer says so. When it makes the same call three times with
+the same result, it is told, and the chat offers to stop it. At the tool rounds' limit, **Continue** takes it on.
+
+**Putting copies back is safer.** The original is saved first, with the date, beside the chat's folder; one edited
+since the copy was made is not overwritten without asking. Two changed copies or more show **Review and put back…**:
+tick them, see their changes, write them in one go.
+
+**A Preview beside the chat.** A page or a game the model makes opens live in a panel on the right, and reloads
+when its files change; pictures, SVG and Markdown show there too, and a Python script runs on **Run**, in the sandbox,
+with its output and the pictures it made above its code. Open it from a file's card under the answer, from the panel
+button at the top of the chat, or from a code block's Preview. A page runs in a sandbox of its own, cut off from
+Mantissa's pages and its API; the globe in its bar turns off what it loads from the web. Drag its edge to make it wider.
+It opens by itself when the model makes a page or a picture, unless you closed it in that chat (Settings › General
+turns that off), and goes full screen inside Mantissa from its bar. The file's card it shows is marked, a page's card
+has a play mark, and on this PC a card shows its folder. The model writes games and apps with a window as web pages,
+so they play in the Preview; a Python window still opens on the PC itself. **Run** is a terminal: what the script
+prints shows as it comes, prompts included, and a line typed at the bottom goes to its input, so a game that asks for
+a number plays there. Closing the panel stops it.
+
+**An answer written again takes its files back.** Regenerate, or an earlier message edited, undoes what the answers
+removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A fork gets its own
+copy of the folder, as it was at the message it starts from.
+
+**Delete removes one message.** Under every message, yours too, with Undo; the last answer's files go with it.
+A command that ran and ended with a code other than 0, like a failing test, shows that code instead of a red Error.
+When the model reads a tool's result again before going on, the answer shows how far it has read, not only the sidebar.
+An answer with tools counts the tokens and the speed of all its rounds, not only of the last one.
+When the model thinks again after it has written, its thought shows under the text as it comes, instead of a bare Writing.
+
+**Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
+the formulas, one for the cards and one for the files: off, the model gets no file tools and no commands.
+
+**Cards in the answers.** The chat draws cards: checklists you tick, quizzes, bar and line charts, steps,
+side-by-side comparisons, a calculator with sliders, plots and timelines, beside the tips and warnings it already drew.
+The model learns them from the chat's own instructions (```mantissa-quiz and the like) and uses them unasked, in the user's language; a block it gets wrong stays as code.
+
+**VRAM, RAM and SSD under the model's card.** The sidebar's card shows the memory in use under the context:
+Mantissa's VRAM with other programs' hatched, the RAM, and, only while experts are read from the SSD, how many GB of
+experts live there alone.
+
+**A sandbox for the commands models will run (Windows).** `mantissa-sandbox.exe` runs one command in an
+AppContainer: the chat's folder only, no internet unless allowed, none of the server's keys, stopped with everything it
+started. `serve/sandbox.py` is the server's side.
+
+**Long chats compact.** Compact the chat (a chat's ⋯ menu, or the model menu) has the model sum up the
+conversation; from the next question on it reads that summary in place of the messages it stands for, which stay on
+screen above a "Chat compacted" line that opens the summary. With the context over 80% full after an answer, the chat
+compacts by itself as soon as that answer ends, a question typed meanwhile going once it is done, and before the next
+question when it could not then (Settings › Chat defaults › Compact by itself, on). The system message
+stays first and unchanged, so its cached prefix holds.
+
+**The local model can search the web.** Settings › Tools › Let the model search the web (off by default, also
+in the + menu) gives the chat's model `web_search` and `web_fetch` (serve/websearch.py, standard library only). A search
+goes to Bing with Bing News next to it, Wikipedia when neither answers; a Bing answer that ignored the question is asked
+again once. The top pages are read from the PC running Mantissa (public addresses only, never this machine or the home
+network, redirects included), cut into passages, ranked against the question (BM25), and the model gets only the best
+ones with their links, so a small context goes a long way. Only the web app asks for these tools. Under the switch,, a
+search service with your own key (Tavily, Brave Search or Exa) can be asked first, the free search standing in when it
+gives nothing, a refused key or no credits left included, and the model is told so. The key stays on the server, in
+web-search.json beside the run config (owner-only on Linux); GET /api/websearch says only which keys are saved. `web_fetch` also reads a public API's JSON
+or plain-text answer as it is (a forecast's numbers in one call), says when a page builds its text with JavaScript so the
+model moves to another source, and cuts a long answer at 15,000 characters saying how much is left out.
+
+**An offline library: ZIM files, an extra.** Settings › Tools › Offline library takes .zim files already on the PC
+(Kiwix's Wikipedia, Stack Overflow, documentation...), by their path or from those found in Downloads, Documents and
+Kiwix's folder; they are read where they are through python-libzim (its full-text index, or the titles'), nothing
+extracted or copied (serve/zim.py, the list in zim.json beside the run config). With the web search off the model gets
+`offline_search` and `offline_read`: the best articles' passages, ranked as the web's pages, each named by its source,
+"Wikipedia (ZIM)", with a link to the article on Mantissa's own page (`/zim/...`, shown with none of its scripts). With
+the web search on, the library answers `web_search` when the web can't be reached, and the model is told so. A switch
+in the + menu turns it off. Files are added only from the PC itself. libzim is GPL-3.0, so Mantissa's builds don't
+carry it: the Offline library's Install downloads it from PyPI on the user's click (pip in a setup's .venv; on Windows
+the pinned wheel, its SHA-256 checked, into python/Lib/site-packages).
+
+**Messages typed while an answer runs go at its next step.** Enter (or Send) puts the message over the box,
+"At the next step": after the tool round that is running, the model reads it with the last result (`POST
+/v1/strata/mail`, the request's `strata_mail`), and the chat shows it there, the answer going on under it. When no step
+comes (no tools on, or the answer ends first) it goes as soon as the answer ends. Edit puts it back in the box, × drops
+it, Stop puts every one back. A reload mid-answer takes the answer up with its parts.
+
+**The same chats on the phone and on the PC.** Settings › Use on your phone › **Same chats everywhere** (off by
+default, turned on only on the PC) keeps a copy of every chat on the PC: a phone signed in shows the chats of the PC's
+window, a chat started on the phone shows on the PC, and a chat deleted on one goes from the other. The folders come
+along. Only this PC and devices signed in with the PIN, the password or the API key see them, never one let in with
+no protection; incognito chats are never shared. Turning it off deletes the PC's copy: each device keeps its own.
+
+**Mantissa can keep running when its window closes.** Settings › Connect your tools › In the background: with
+**Keep running in the background** on, closing the window hides it and the server keeps answering phones and apps
+through the API; an icon by the clock opens the window again or quits Mantissa. **Start with Windows** then starts it
+hidden at sign-in, the model loaded by the first request. A loaded model keeps its VRAM and RAM while hidden. Other
+devices still reach it only through Settings › Use on your phone, with its protection. Needs the new Mantissa.exe of
+this release.
+
+**Files dragged from Explorer attach to the chat in the app.** The window's own drop handler took them before the
+page, so a drop in Mantissa's window did nothing; the chat's drop, which already worked in the browser, now gets them.
+
+**Attachments are tidy in the chat.** A scanned PDF is one card, "Documento.pdf · 2 pages", in the message box and in
+the sent message, and one × removes all its pages. A sent message's pictures are a grid of thumbnails, eight at most
+with "+N" for the rest, and a click opens them full screen with ← → between them. A file the server reads shows its
+card with "Reading…" at once, Send waits for it, and the same file dropped again is not attached twice. Without
+poppler a PDF is read in memory, with no temporary copy on disk.
 
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
@@ -23,9 +150,67 @@ the MTP drafter and with Auto.
 prompt, the value first on the next) instead of all of one's prompts and then all of the other's, so a GPU clock that
 drifts or an expert cache that has just learned the prompt favours neither side.
 
+**The speed under an answer being written is the speed right now.** It covers the last 5 seconds, also with several
+answers running at once, where it was the mean since the first token; its tooltip says so. The figure under a finished
+answer is its average: "Average speed" in its details.
+
+**DFlash 2 no longer stays stuck on its longest window after a slow minute.** The engine prices each window size by
+its rounds and only re-measured sizes longer than the one it picked, so a few slow rounds at 3-4 tokens could keep 8
+tokens a round for the rest of the session even when only a quarter of them held (an RTX 5070 Laptop: 47-52 tok/s
+against 60-80). A smaller size whose figure is stale is now tried again too, one round every 256.
+
 **"session state allocation failed" says what it needed.** The engine's line now gives the VRAM the session needed for
 the context and the VRAM free, and what to lower. The failure in the logs came from 2.0.2 reloading an 8 GB card at a
 1M-token context with every KV cell in VRAM; since 2.0.3 that context streams its KV from RAM and starts.
+
+**A new chat no longer reads its system prompt again.** The start every new chat shares, its system prompt with the
+tools and the thinking level, is read once and kept in RAM by the Qwen engine, and every new chat goes on from it,
+whatever conversation ran in between. The app's own start is also read while the model loads, so the first chat finds
+it ready. Another system prompt, other tools or another thinking level is another start, kept beside it (four at most,
+1 GB of RAM: `--keep-prefix-gb`, `MANTISSA_KEEP_PREFIX_GB`).
+
+**Incognito chats.** The button left of a chat's ⋯ menu keeps the chat out of the list and out of the browser's
+storage: opening another chat, a new one or reloading the page deletes it. Click it again and the chat is saved like
+any other. Only a new chat can be made incognito. Its answers are not written to the server's disk either (no answer file for the page to come back to, no
+line in transcript.log), and one read to its end is dropped from memory at once.
+
+**A right-click menu of Mantissa's own.** In place of the browser's, it offers what fits where you click: Cut, Copy,
+Paste and Select all in a text box; Copy and Quote in the message on selected text; Open and Copy on a link; Copy and
+Save on a picture; Open the file and Show in folder on a file the model made; Copy, Download, Wrap long lines and Preview on
+a code block; Copy, Edit and Regenerate on a message; Try again on an error; a chat's, a folder's or a model's own items; New chat, Search chats, the sidebar, Settings and Reload elsewhere.
+Shift + right click still opens the browser's menu.
+
+**Settings › Usage replaces Usage and savings.** No more API prices and dollars: the page shows the tokens the models
+read, how much of it from the cache, and wrote, the answers, the average writing and reading speed, the time spent
+working, the last 30 days and each model's share and speed. The sidebar's Saved line is gone. The count is kept in
+`token-usage.json` beside the configs (`MANTISSA_USAGE_PATH` names another file); the tokens of `token-savings.json`
+carry over once, speeds start counting now.
+
+**Chats are named by the model.** After the first answer the model gives the chat a short title in the language of the
+conversation, in place of the first words of the question.
+
+**Deleting a chat's last message deletes the chat.** It leaves the sidebar with Undo, instead of staying there empty
+and coming back with its message at the next load.
+
+**"Loading the model · 40%" in the chat.** A message sent while the model is not loaded shows the load's progress, from
+the last load's time, instead of "Reading the prompt".
+
+**Thinking › Hide leaves only the head.** The hidden thinking no longer keeps an empty box under it, and Hide and Show
+take every click while the model thinks.
+
+**The report's "draft switch" line is whole.** On Windows the engine and the server now append to the log through
+handles that write at its end, so one line no longer cuts into another.
+
+**Qwen3.8-Flash-Next starts with the experts it uses in VRAM.** The setup ranks another Qwen4-engine model's expert
+profile by the experts its answers route to, instead of every expert in turn; the guide's table now gives the first
+pass of each question, beside llama.cpp's.
+
+**K-quant files share the misses with the PCIe link.** When the CPU reads experts faster than the link, the link still
+takes its share of the missed experts instead of none: Qwen4 35B UD-Q4_K_XL on an 8 GB RTX 5070 Laptop decodes 79.6
+tok/s instead of 69.0 (`tools/ab_engine.py`, 5 prompts).
+
+**The Models page shows Mistral's and Gemma's logos.** A hand-written config of a GGUF shows the quant from the file's
+name and counts only its own files in its size.
 
 ## 2.0.4 (2026-12-16)
 

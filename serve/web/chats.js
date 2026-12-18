@@ -1,13 +1,19 @@
 // serve/web/chats.js - the chats (kept in this browser), their folders and pins, and the chat itself: sending, an answer
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
+import {CARDS_NOTE} from "./cards-note.js";
+import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
-import {cjkCounts, mcpOn} from "./server.js";
+import {cjkCounts, mcpOn, webOn, zimOn} from "./server.js";
+import {syncChat, syncDelete, syncFolders} from "./sync.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
-function saveFolders() { store.set("folders", S.folders); store.set("folders-open", S.folderOpen); }
+function saveFolders(changed = true) {
+  store.set("folders", S.folders); store.set("folders-open", S.folderOpen);
+  if (changed) syncFolders();                   // (Same chats everywhere: the list to the PC; open or closed stays here)
+}
 export const titleOf = (msgs) => {
   const u = msgs.find((m) => m.role === "user" && (m.text || (m.files || []).length));
   const t = u ? (u.text || (u.files || []).map((f) => f.name).join(", ")) : "";
@@ -36,6 +42,25 @@ export function setThinking(level) {
   emit();
   updateCtxMeter();
 }
+// the chat's permissions (the box's word left of Thinking): chat reads and plans, ask asks before anything leaves the
+// copies (the internet, an MCP tool that acts), run never asks - putting a copy back is always the user's click
+export const MODES = ["chat", "ask", "run"];
+export const modeOf = (c = S.current) => (c && MODES.includes(c.mode) ? c.mode : "ask");
+export function setMode(mode, c = S.current) {
+  c.mode = mode;
+  if (c.messages.length) persist(c);
+  emit();
+  updateCtxMeter();
+}
+// the plan still open in this chat: the last answer's, while one of its steps isn't done (serve/agent.py)
+export function openPlan(c) {
+  for (let i = c.messages.length - 1; i >= 0; i--) {
+    const m = c.messages[i];
+    if (m.role !== "assistant" || !m.plan) continue;
+    return m.plan.some((s) => s.status !== "completed") ? m.plan : null;
+  }
+  return null;
+}
 const slim = (c) => ({...c, messages: c.messages.map((m) => ({...m, images: (m.images || []).map((i) => ({name: i.name}))}))});
 const FALLBACK = "mantissa.chats-fallback";
 function saveFallback() {
@@ -43,9 +68,11 @@ function saveFallback() {
   catch (e) { /* full: the newest chats only next time */ }
 }
 const hasFallback = () => { try { return localStorage.getItem(FALLBACK) !== null; } catch (e) { return false; } };
-export async function persist(c = S.current) {
-  if (!c || !c.messages.length) return;
+export async function persist(c = S.current, force = false) {
+  if (!c || !c.messages.length || c.incognito) return;     // (incognito: in this page only, never saved)
   if (!S.chats.includes(c)) S.chats.unshift(c);
+  c.edited = Date.now();                          // (any change saved: Same chats everywhere keeps the newer copy)
+  syncChat(c, force);
   const plain = JSON.parse(JSON.stringify(c));    // no transient fields (the streaming cache is not enumerable)
   if (!dbBroken) {
     try { await db.put(plain); return; }
@@ -111,8 +138,11 @@ export async function loadChats() {
   for (const c of chats) for (const m of c.messages) if (!m.id) m.id = uid();
   chats.sort((a, b) => b.updated - a.updated);
   S.chats = chats;
-  const want = store.get("current-chat", null);
-  S.current = chats.find((c) => c.id === want) || chats[0] || newChatObj();
+  // the app opens on the home, a new chat; the chat open before only when its answer was cut off by a reload and is
+  // taken back up (resumePending)
+  const was = chats.find((c) => c.id === store.get("current-chat", null));
+  const last = was && was.messages[was.messages.length - 1];
+  S.current = last && last.role === "assistant" && last.pending && last.job && !last.lost ? was : newChatObj();
   emit();
 }
 export const chatById = (id) => S.chats.find((c) => c.id === id);
@@ -120,45 +150,75 @@ export const chatById = (id) => S.chats.find((c) => c.id === id);
 // an answer being written goes on in its own chat while another one is open (and shows again when its chat is)
 export function openChat(c) {
   if (S.current === c) { S.view = "chat"; S.drawer = false; emit(); focusInput(); return; }
+  leaveIncognito(S.current);
   S.current = c;
   store.set("current-chat", c.id);
-  if (c.folder && !S.folderOpen[c.folder]) { S.folderOpen = {...S.folderOpen, [c.folder]: true}; saveFolders(); }
+  if (c.folder && !S.folderOpen[c.folder]) { S.folderOpen = {...S.folderOpen, [c.folder]: true}; saveFolders(false); }
   cancelEdit();
   S.view = "chat";
   S.drawer = false;
   S.ctx = {tokens: null, approx: false, why: ""};
   emit();
   scrollDown(true);
+  if (!(S.busy && S.busy.chat === c)) queueToBox(c);
   updateCtxMeter();
   resumePending(true);
 }
 export function newChat() {
   const c = S.current;
-  if (c && !c.messages.length && c.system === defaultSystem()) {
+  if (c && !c.messages.length && c.system === defaultSystem() && !c.incognito) {
     S.view = "chat"; S.drawer = false; emit(); focusInput(); return;
   }
   openChat(newChatObj());
   focusInput();
 }
+// a chat out of the list and out of this browser's storage
+async function unsave(c) {
+  S.chats = S.chats.filter((x) => x !== c);
+  syncDelete(c);
+  try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
+  api("api/files/forget", {method: "POST", body: {chat: c.id}}).catch(() => {});   // its folder of copies goes too
+  if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
+}
 export async function deleteChat(c) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
-  S.chats = S.chats.filter((x) => x !== c);
-  try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
-  if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
-  if (S.current === c) openChat(S.chats[0] || newChatObj());
+  await unsave(c);
+  if (S.current === c) openChat(newChatObj());     // (the home, a new chat: not another chat)
   focusInput();
   emit();
   toast("info", "Chat deleted", chatTitle(c), 6000, {label: "Undo", run: () => {
     S.chats.push(c);
     S.chats.sort((a, b) => b.updated - a.updated);
-    persist(c);
+    persist(c, true);                             // (force: the PC has it deleted, at an earlier time)
     emit();
   }});
+}
+// Incognito: a chat kept in this page only - out of the list, never saved, its answers not written to the server's
+// disk (strata_private).  Leaving it deletes it: another chat, a new one, a reload.  Turned off, it is saved like any
+// other.  Only a new chat can become one: a chat already started stays saved.
+export async function setIncognito(c = S.current, on = !c.incognito) {
+  if (on) {
+    if (c.messages.length) return;
+    c.incognito = true;
+    toast("info", "Incognito chat", "It's deleted when you leave it.");
+  } else {
+    delete c.incognito;
+    if (c.messages.length) { saveChat(c); store.set("current-chat", c.id); toast("success", "Chat saved"); }
+    else toast("info", "Incognito off");
+  }
+  emit();
+}
+// the open chat, left: an incognito one goes, with the answer it may be writing
+function leaveIncognito(c) {
+  if (!c || !c.incognito) return;
+  if (S.busy && S.busy.chat === c) stopAnswer();
+  c.messages = [];
 }
 export async function renameChat(c) {
   const v = await promptDialog({title: "Rename this chat", label: "Name", value: chatTitle(c), okLabel: "Rename"});
   if (v == null || !v.trim()) return;
   c.title = v.trim().slice(0, 80);
+  c.named = "user";                               // (the model no longer names it)
   persist(c);
   emit();
 }
@@ -194,13 +254,13 @@ export async function newFolder(c = null) {
 export function moveToFolder(c, id) {
   c.folder = id || undefined;
   if (id) S.folderOpen = {...S.folderOpen, [id]: true};
-  saveFolders();
+  saveFolders(false);
   persist(c);
   emit();
 }
 export function toggleFolder(id) {
   S.folderOpen = {...S.folderOpen, [id]: !S.folderOpen[id]};
-  saveFolders();
+  saveFolders(false);
   emit();
 }
 export async function renameFolder(f) {
@@ -235,19 +295,55 @@ export function userText(m) {
   const files = (m.files || []).filter((f) => f.text != null);
   return [m.text, ...files.map(fileBlock)].filter((s) => s).join("\n\n");
 }
-// How to write math, as Lumo asks every model that answers in its chat (src-tauri/src/chat.rs, math_note): the page draws
+// How to write math: the page draws
 // standard TeX as MathML (text.js), and a model told nothing writes its formulas as plain text (lim(x→0) (e^x − 1)/x²).
 // It ends every chat's system message, after the user's own instructions; the API's own clients never get it.
 export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX commands only: never macros defined in the " +
   "user's own files, even when quoting them.";
+// (and how to write the cards the page draws: cards-note.js)
+// Mantissa's own notes after the chat's instructions, as Settings › Global instructions turns them on: how to write
+// math, the tools' notes (they come with their tools), how to draw the cards
+function builtInNotes(tools) {
+  const on = P.notes !== false;
+  return [on && P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null]
+    .filter(Boolean);
+}
+// With the web search on (Settings › Tools), how to use it (the same
+// words as serve/websearch.py NOTE): after the math note, so the chat's own instructions still come first.
+export const WEB_NOTE = "Web search: web_search searches the web and gives you the best passages of the top pages with " +
+  "their links; web_fetch reads a page. Search whenever the answer depends on current or specific facts, instead of " +
+  "guessing, and search again with other words when the first results don't answer. Base the answer on what you found " +
+  "and cite the pages you used as Markdown links. If the user shows a link or a web address and the answer depends on " +
+  "it, open it with web_fetch before concluding.";
+// With the offline library on and the web search off, how to use it (serve/zim.py NOTE has the same words); with the web
+// search on, the library answers web_search when the web can't be reached, and says so itself
+export const ZIM_NOTE = "Offline library: offline_search searches the ZIM files on the user's computer, such as an " +
+  "offline Wikipedia, and gives you the best passages of the best articles with their links; offline_read reads an " +
+  "article. Search whenever the answer depends on specific facts, instead of guessing, and search again with other " +
+  "words when the first results don't answer. Base the answer on what you found and cite the articles you used as " +
+  "Markdown links named as the results name their source, such as [Wikipedia (ZIM)](link).";
 export function systemText(chat) {
   const own = (chat.system || "").trim();
-  return own ? `${own}\n\n${MATH_NOTE}` : MATH_NOTE;
+  const notes = builtInNotes(webOn() ? [WEB_NOTE] : zimOn() ? [ZIM_NOTE] : []).join("\n\n");
+  return [own, notes].filter(Boolean).join("\n\n");
 }
+// what asks the server for the web search: the page's language, which the pages are asked in
+const webField = () => ({lang: navigator.language || "en"});
 // `light`: pictures as placeholders (the context meter's count needs only where they are)
 export function apiMessages(chat, msgs = chat.messages, light = false) {
   const out = [{role: "system", content: systemText(chat)}];
-  for (const m of msgs) {
+  const from = summedUp(chat, msgs);
+  if (from) out.push(...summaryTurns(chat.compact.summary));
+  const rest = msgs.slice(from);
+  for (let k = 0; k < rest.length; k++) {
+    const m = rest[k], prev = out[out.length - 1];
+    if (m.role === "user" && m.mail && prev && prev.role === "tool") {
+      // typed while the answer ran, read by the model after a tool's result (server.py run_with_mcp): as it read them
+      const texts = [m.text];
+      while (k + 1 < rest.length && rest[k + 1].role === "user" && rest[k + 1].mail === m.mail) texts.push(rest[++k].text);
+      prev.content = `${prev.content}\n\n${mailBlock(texts)}`;
+      continue;
+    }
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m);
@@ -265,6 +361,7 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
 // A model whose template keeps past thinking (the server's `history_thinking`: Qwen3.x) gets each answer's reasoning back
 // too, as `reasoning_content` - the conversation then reads exactly as the model wrote it, so the next message goes on
 // from where the engine is instead of reading the whole answer again (and it is the template's own default rendering).
+const LANGUAGE_AGAIN = "\n\n(Keep writing to the user in the language of their last message.)";   // server.py's
 function assistantMessages(m) {
   const reasoning = S.health && S.health.history_thinking && m.reasoning ? m.reasoning : "";
   const think = (s) => s.trim() ? {reasoning_content: s} : {};
@@ -280,7 +377,8 @@ function assistantMessages(m) {
     const rat = Math.min(Math.max(rpos, calls[0].rat || 0), reasoning.length);
     out.push({role: "assistant", content: m.text.slice(pos, at).trim(), ...think(reasoning.slice(rpos, rat)),
               tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))});
-    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.result});
+    // (the round's last result ends with the reminder the server gave the model there: the prompt stays as it was read)
+    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.result + (t === calls[calls.length - 1] ? LANGUAGE_AGAIN : "")});
     pos = at;
     rpos = rat;
   }
@@ -288,6 +386,209 @@ function assistantMessages(m) {
   if (rest) out.push({role: "assistant", content: rest, ...think(reasoning.slice(rpos))});
   return out;
 }
+
+// ------------------------------------------------------------------ messages typed while an answer runs
+// Typed while the chat answers, a message waits over the box, "At the next step" (always: no separate queue).  With
+// tools on (MCP, the web search) it goes to the server at once (/v1/strata/mail) and enters at the answer's next step:
+// after the tool round that is running, the model reads it with the last result (MAIL, the server's words exactly).
+// When no step comes (no tools, or the answer ends first), it goes as soon as the answer ends.  Edit puts it back in the box, × drops it, Stop puts every one back in the box.
+const MAIL = "<user-messages>\nWhile you were working, the user sent a new message. Read it now and take it into account " +
+  "before continuing:\n\n{body}\n</user-messages>";
+export const mailBlock = (texts) => MAIL.replace("{body}", texts.join("\n\n"));
+const mailKey = () => (globalThis.crypto && crypto.randomUUID ? crypto.randomUUID() : uid() + uid());
+export const queueOf = (c = S.current) => (c && S.queue[c.id]) || [];
+const setQueue = (c, list) => { if (list.length) S.queue[c.id] = list; else delete S.queue[c.id]; emit(); };
+// the text in the box, queued for the answer being written in the open chat
+export async function enqueue() {
+  const c = S.current, b = S.busy, text = S.draft.trim();
+  if (!b || b.chat !== c || !text || S.attachments.length) return;
+  const item = {id: uid(), text, midTurn: !!b.mail};
+  setQueue(c, [...queueOf(c), item]);
+  S.draft = "";
+  emit();
+  updateCtxMeter();
+  focusInput();
+  if (!item.midTurn) return;
+  try { await api("v1/strata/mail", {method: "POST", body: {mail: b.mail, id: item.id, text}}); }
+  catch (e) { item.midTurn = false; emit(); }        // (no step left, or an older server: when the answer ends)
+}
+// one queued message taken back: into the box (Edit), or dropped (×).  One already read by the model stays.
+export async function unqueue(c, item, toBox) {
+  const b = S.busy;
+  if (item.midTurn && b && b.chat === c && b.mail) {
+    try {
+      const r = await api("v1/strata/mail", {method: "POST", body: {mail: b.mail, id: item.id, take: true}});
+      if (!r.taken) return;
+    } catch (e) { /* the answer ended meanwhile: the message is still the page's */ }
+  }
+  if (!queueOf(c).includes(item)) return;
+  setQueue(c, queueOf(c).filter((x) => x !== item));
+  if (toBox && c === S.current) {
+    S.draft = S.draft.trim() ? `${item.text}\n${S.draft}` : item.text;
+    emit();
+    updateCtxMeter();
+    focusInput();
+  }
+}
+// every queued message of chat `c` back in its box (Stop, an error): nothing is sent
+function queueToBox(c) {
+  const list = queueOf(c);
+  if (!list.length || c !== S.current) return;
+  setQueue(c, []);
+  S.draft = [...list.map((x) => x.text), S.draft.trim()].filter(Boolean).join("\n");
+  emit();
+}
+// an answer that left the context nearly full: the chat is compacted at once, while the reader reads, so the next
+// question goes without waiting (what is typed meanwhile is sent once it is done)
+function afterAnswer(c) {
+  if (P.auto_compact === false || S.busy || S.compacting) return;
+  const pct = lastAnswerPct(c);
+  if (pct != null && pct >= AUTO_COMPACT_PCT) compactChat(c, pct, true);
+}
+// the answer ended: what still waits is the next question (or, typed in the box meanwhile, goes back into it)
+function sendQueued(c) {
+  const list = queueOf(c);
+  if (!list.length || c !== S.current) return;
+  setQueue(c, []);
+  const text = list.map((x) => x.text).join("\n\n");
+  if (S.draft.trim() || S.attachments.length || S.editIndex != null) { S.draft = `${text}\n${S.draft}`; emit(); return; }
+  S.draft = text;
+  setTimeout(send, 0);
+}
+
+// ------------------------------------------------------------------ compaction
+// The chat's model sums up the conversation, and from the next question on it is sent the summary in place of the
+// messages it sums up (chat.compact = {upto, summary}: the first `upto` messages).  What was said stays on screen.  The
+// system message stays first and the same, so its cached prefix holds.  Auto: before a question, once the last answer
+// left the context AUTO_COMPACT_PCT full (Chat defaults › Compact by itself, on by default).
+export const AUTO_COMPACT_PCT = 80;
+const COMPACT_SYSTEM = "You sum up a conversation between a user and an AI assistant so that the assistant can " +
+  "continue it from the summary alone. Keep what matters to go on: the user's goal and requests, decisions made, facts, " +
+  "names, numbers, file names and paths, code that is still being worked on, and what was left to do. Leave out " +
+  "greetings and anything already settled that won't come up again. Write in the conversation's language, as short " +
+  "plain paragraphs or a list, with no preface.";
+const SUMMARY_LEAD = "Summary of our conversation so far, written when it was compacted:\n\n";
+const SUMMARY_ACK = "Understood. I'll continue from this summary.";
+const COMPACT_MAX = 200000;                    // the longest transcript summed up, in characters (its end is kept)
+const summaryTurns = (summary) => [{role: "user", content: SUMMARY_LEAD + summary}, {role: "assistant", content: SUMMARY_ACK}];
+// how many of `msgs` (the chat's messages, or the first of them) the chat's summary stands for: 0 without one, or when
+// `msgs` stops before its end (an edit before it)
+function summedUp(chat, msgs) {
+  const cp = chat.compact;
+  if (!cp || !cp.summary || !(cp.upto > 0) || cp.upto > msgs.length) return 0;
+  return msgs[cp.upto - 1] === chat.messages[cp.upto - 1] ? cp.upto : 0;
+}
+// an edit or a regenerate that took back messages the summary stands for: the summary goes with them
+function dropStaleCompact(c) {
+  if (c.compact && c.compact.upto > c.messages.length) delete c.compact;
+}
+// the messages a compaction would sum up now: up to the last answer that ended (never one being written), when that
+// is past the last summary - else 0
+function compactUpto(c) {
+  const ms = c.messages;
+  let upto = ms.length;
+  while (upto && (ms[upto - 1].role !== "assistant" || ms[upto - 1].pending)) upto--;
+  return upto > ((c.compact && c.compact.upto) || 0) ? upto : 0;
+}
+// the conversation as text to sum up: the summary so far, then the messages after it
+function transcript(c, upto) {
+  const from = summedUp(c, c.messages.slice(0, upto)), out = [];
+  if (from) out.push(`User: ${SUMMARY_LEAD}${c.compact.summary}`, `Assistant: ${SUMMARY_ACK}`);
+  for (const m of c.messages.slice(from, upto)) {
+    if (m.role === "user") {
+      const n = (m.images || []).length;
+      out.push(`User: ${userText(m)}${n ? `\n[${n} picture${n > 1 ? "s" : ""} attached]` : ""}`);
+    } else if (!m.error && m.text) out.push(`Assistant: ${m.text}`);
+  }
+  return out.join("\n\n");
+}
+const historyChars = (c, compact = c.compact) => JSON.stringify(apiMessages({...c, compact}, c.messages, true)).length;
+// how full the context was after the chat's last answer (%), when that answer came after the last summary - else null
+function lastAnswerPct(c) {
+  const max = S.health.max_context, ms = c.messages, i = ms.length - 1, m = ms[i];
+  if (!max || !m || m.role !== "assistant" || !m.usage || m.usage.prompt == null) return null;
+  if (c.compact && c.compact.upto > i) return null;          // (its numbers are from before the summary)
+  return Math.round((100 * (m.usage.prompt + (m.usage.completion || 0))) / max);
+}
+// the summary, streamed (thinking off: a summary needs none, and a small context has no room for it)
+async function summarize(text, signal) {
+  const max = S.health.max_context || 32768;
+  const room = Math.max(512, Math.min(4096, Math.floor(max / 4)));
+  const fit = Math.max(4000, Math.min(COMPACT_MAX, Math.floor((max - room - 600) * 2.5)));   // (about 2.5 characters a token)
+  if (text.length > fit) text = text.slice(text.length - fit);
+  const body = {model: S.health.model, stream: true, reasoning_effort: "none", max_tokens: room,
+                messages: [{role: "system", content: COMPACT_SYSTEM},
+                           {role: "user", content: `Here is the conversation:\n\n${text}\n\nWrite the summary now.`}]};
+  const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body), signal});
+  if (!r.ok) {
+    let msg = `HTTP ${r.status}`;
+    try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+    throw new Error(msg);
+  }
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = "", out = "";
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, {stream: true});
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") continue;
+      let j;
+      try { j = JSON.parse(data); } catch (e) { continue; }
+      if (j.error) throw new Error(j.error.message || "the engine reported an error");
+      const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+      if (d.content) out += d.content;
+    }
+  }
+  // (a template that writes its thinking as text even when told not to think: only what comes after it)
+  const end = out.lastIndexOf("</think>");
+  return (end >= 0 ? out.slice(end + 8) : out).trim();
+}
+// Compact chat `c` (the open one by default).  `auto`: by itself before a question, with the context this full (%).
+// -> whether it was compacted
+export async function compactChat(c = S.current, auto = null, ended = false) {
+  if (S.compacting || (S.busy && S.busy.chat === c)) return false;
+  const upto = compactUpto(c);
+  if (!upto) {
+    if (auto == null) toast("info", "Nothing new to compact");
+    return false;
+  }
+  const controller = new AbortController(), last = c.messages[upto - 1];
+  S.compacting = {chat: c, auto, ended, controller};
+  emit();
+  // (after the repaint that adds the row, or it stays under the box)
+  if (c === S.current) requestAnimationFrame(() => scrollDown(true));
+  let done = false;
+  try {
+    const summary = await summarize(transcript(c, upto), controller.signal);
+    if (!summary) throw new Error("The model gave no summary. Try again.");
+    if (c.messages[upto - 1] !== last) throw new Error("The chat changed while it was being summed up. Compact it again.");
+    const next = {upto, summary, time: Date.now()};
+    // measured on what goes to the model: a summary longer than the messages it replaces is not kept
+    if (historyChars(c, next) >= historyChars(c)) throw new Error("Its summary would be longer than the messages it replaces.");
+    c.compact = next;
+    saveChat(c);
+    done = true;
+    toast("success", auto == null ? "Chat compacted" : "Chat compacted by itself", "The model continues from its summary.");
+  } catch (e) {
+    if (e.name !== "AbortError") {
+      toast("error", "The chat was not compacted", e instanceof TypeError ? "Can't reach Mantissa. Is it running?" : e.message || String(e), 6000);
+    }
+  }
+  const then = S.compacting.then;
+  S.compacting = null;
+  emit();
+  if (c === S.current) updateCtxMeter();
+  // (a question sent while it compacted after an answer: now it goes; after Stop it stays in the box)
+  if (then && done && c === S.current && auto != null) setTimeout(send, 0);
+  return done;
+}
+export const canCompact = (c = S.current) => !!c && !S.busy && !S.compacting && compactUpto(c) > 0;
 
 // ------------------------------------------------------------------ the context meter
 // How much of the model's context this chat takes: while an answer is written, the request's own prompt tokens plus the
@@ -321,6 +622,10 @@ export function updateCtxMeter() {
     const c = S.current;
     const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
     if (mcpOn()) body.strata_mcp = true;
+    if (webOn()) body.strata_web = webField();
+    if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
+    if (zimOn()) body.strata_zim = true;
+    body.strata_permissions = modeOf(c);
     const key = JSON.stringify(body);
     if (key === ctxKey && S.ctx.tokens != null) return;
     const seq = ++ctxSeq;
@@ -364,17 +669,44 @@ export const focusInput = () => setTimeout(() => { const t = document.getElement
 
 // ------------------------------------------------------------------ an answer, streamed
 const TOOL_ROUND_SEP = "\n\n";
+// the live speed's window: the last 5 s, as the engine's own live rate (RATE_WINDOW_S in serve/server.py)
+export const RATE_WINDOW_MS = 5000;
 // a tool event from the stream (the `strata_mcp` field of a chunk)
 function onTool(m, x) {
   if (x.event === "limit") { m.limit = x.max_rounds; return; }
+  if (x.event === "plan") { m.plan = x.plan; return; }    // a list in the answer, taken as its plan
+  if (x.event === "guard") {                     // a turn put right by the server: a line where it happened
+    if (x.kind === "plan") return;               // (its check of the plan: unseen)
+    if (!x.keep) m.text = m.text.slice(0, m._afterTools || 0);   // (a call written as text: not shown)
+    if (m.text.trim()) m.text = m.text.trimEnd() + TOOL_ROUND_SEP;   // (what it writes next: a paragraph of its own)
+    m.notes = [...(m.notes || []), {kind: x.kind, at: m.text.length}];
+    return;
+  }
   m.tools = m.tools || [];
   let t = m.tools.find((y) => y.id === x.id);
   if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
+  delete m._late;                                  // (the thought under the text led to this call: its card takes over)
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
+    t._s = performance.now();                      // (the tool's time is not the model's: liveSecs leaves it out)
+  } else if (x.event === "stuck") {              // the same call, the same result, three times
+    t.stuck = true;
+  } else if (x.event === "ask") {                // a command or an MCP tool waiting for the user's click (serve/workspace.py)
+    t.ask = x.tool ? {tool: x.tool, server: x.server, arguments: x.arguments || {}}
+      : {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running};
   } else if (x.event === "result") {
-    Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
-                      state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
+    delete t.ask;
+    if (t._s) t._e = performance.now();
+    // (a command that ran and ended with a code other than 0: "exit 1", not an error - a failed test is a step)
+    Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms, exit: x.exit,
+                      state: x.skipped ? "skipped" : x.ok ? "done" : x.exit != null ? "exited" : "error"});
+    if (x.files) t.files = x.files;                // the copies it touched: [kind, copy, original]
+    if (x.plan) {                                  // update_plan: the plan's card, not a tool row
+      if (!m.plan) m.planLate = x.plan.every((s) => s.status === "completed");   // (first sent with all done)
+      m.plan = x.plan;
+      t.plan = true;
+    }
+    m._afterTools = m.text.length;
   }
 }
 function answerMeta(m, n, secs) {
@@ -389,13 +721,13 @@ function answerMeta(m, n, secs) {
     }
   }
   if (m.stopped) parts.push("stopped");
-  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
+  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error" || t.state === "exited").length;
   if (ran) parts.push(`${ran} tool call${ran > 1 ? "s" : ""}`);
   if (m.limit) parts.push(`stopped at the limit of ${m.limit} tool rounds (mcp.max_rounds)`);
   const s = parts.join(" · ");   // ("Stopped", not "stopped", when nothing comes before it: a stop has no usage)
   return s && s[0].toUpperCase() + s.slice(1);
 }
-// the answer's numbers for its bar, as Lumo keeps them: the tokens (and of them the reasoning), how fast, the question
+// the answer's numbers for its bar: the tokens (and of them the reasoning), how fast, the question
 // read (its new tokens and how long) and the whole turn's time, its tools included - only what is known
 function speedOf(m, n, secs, usage, whole) {
   const t = m.timings || {}, why = (usage && usage.completion_tokens_details) || {};
@@ -423,9 +755,18 @@ export async function answer(resumeJob = null) {
   let blank = null;                                // (resumed: what was written so far, replaced once the server sends it)
   if (resumeJob) {
     m = messages[messages.length - 1];
-    blank = () => Object.assign(m, {text: "", reasoning: "", tools: []});
+    // (an answer that took messages at a step is in parts: the server sends it again from its start, so it is taken up
+    //  from its first part - the rest comes back with it)
+    const head = messages.find((x) => x.role === "assistant" && x.job === resumeJob) || m;
+    blank = () => {
+      const at = messages.indexOf(head);
+      if (at >= 0 && at < messages.length - 1) messages.splice(at + 1);
+      m = head;
+      if (S.busy) S.busy.msg = head;
+      Object.assign(head, {text: "", reasoning: "", tools: [], pending: true});
+    };
     Object.assign(m, {error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
-                      stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _th0: undefined});
+                      stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _w: undefined, _th0: undefined});
   } else {
     // (level: the thinking level it was asked with, for its reasoning's card)
     m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now(), level: thinkingOf(chat)};
@@ -453,9 +794,20 @@ export async function answer(resumeJob = null) {
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
+    if (webOn()) body.strata_web = webField();     // and search the web (serve/websearch.py)
+    if (zimOn()) body.strata_zim = true;           // and the offline library (serve/zim.py)
+    if (body.strata_mcp || body.strata_web || body.strata_zim) S.busy.mail = body.strata_mail = mailKey();   // (messages at the next step)
+    // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
+    // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
+    // (strata_turn: what this answer changes there is undone if it's written again)
+    if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id, strata_turn: m.id});
+    body.strata_permissions = modeOf(chat);        // what its tools may do without asking (serve/agent.py)
+    const plan = openPlan({messages: messages.slice(0, -1)});
+    if (plan) body.strata_plan = plan;             // the plan it is working through, carried to this turn
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
+    if (chat.incognito) body.strata_private = true;   // nothing of it on the server's disk: no answer file, no transcript
   }
   let firstAt = null, thinkStart = null, usage = null, pending = false, lastPaint = 0, jobId = resumeJob, nRecv = 0, finished = false;
   let ended = false;                               // a repaint queued while streaming must not land after the end
@@ -478,6 +830,25 @@ export async function answer(resumeJob = null) {
     const n = m.text.length + m.reasoning.length;
     const gap = n > 40000 ? 400 : n > 12000 ? 250 : n > 3000 ? 150 : 100;
     setTimeout(() => requestAnimationFrame(paint), Math.max(0, gap - (performance.now() - lastPaint)));
+  };
+  // messages the model read at this step (the server's "mail" event): this part of the answer ends here, they follow it
+  // in the chat, and the answer goes on in a new part under them
+  const split = (x) => {
+    const batch = uid(), ids = new Set((x.items || []).map((it) => it.id));
+    if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+    thinkStart = null;
+    const next = {id: uid(), role: "assistant", text: "", reasoning: "", time: m.time, level: m.level, cont: true,
+                  job: m.job, pending: m.pending};
+    delete m.pending; delete m._n; delete m._nr; delete m._t0; delete m._th0;
+    if (m._md) m._md = null;
+    for (const it of x.items || []) messages.push({id: uid(), role: "user", text: it.text, time: Date.now(), mail: batch});
+    messages.push(next);
+    m = next;
+    S.busy.msg = next;
+    setQueue(chat, queueOf(chat).filter((q) => !ids.has(q.id)));
+    saveChat(chat);
+    emit();
+    scrollDown();
   };
   const consume = async (r) => {
     const reader = r.body.getReader(), dec = new TextDecoder();
@@ -511,24 +882,33 @@ export async function answer(resumeJob = null) {
         if (j.usage) usage = j.usage;
         if (j.strata_stopped) m.stopped = true;               // (stopped on the server: a switch or an unload)
         if (j.timings) m.timings = j.timings;
+        if (j.strata_mcp && j.strata_mcp.event === "mail") { split(j.strata_mcp); continue; }
         if (j.strata_mcp) { onTool(m, j.strata_mcp); emit(); }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content || d.content) {               // (the line under the answer being written: its tokens so far)
           m._n = (m._n || 0) + 1;
-          if (!m._t0) m._t0 = performance.now();
+          const now = performance.now();
+          if (!m._t0) m._t0 = now;
+          // (and the last few seconds of it, for the live speed: the oldest sample past the window stays as its start)
+          const w = m._w || (m._w = []);
+          w.push([now, m._n]);
+          while (w.length > 2 && w[1][0] <= now - RATE_WINDOW_MS) w.shift();
         }
         if (d.reasoning_content) {
           if (!firstAt) firstAt = performance.now();
           if (!thinkStart) m._th0 = thinkStart = performance.now();      // (the reasoning's card: its clock)
           m._nr = (m._nr || 0) + 1;                                      // (and its tokens so far)
           if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += TOOL_ROUND_SEP;
+          // (thinking again after it has written: where this thought starts, shown under the text until it writes)
+          if (m.text && m._late == null) m._late = m.reasoning.length;
           m.reasoning += d.reasoning_content;
         }
         if (d.content) {
           if (!firstAt) firstAt = performance.now();
           if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
           if (lastTool && m.text && lastTool.at === m.text.length) m.text += TOOL_ROUND_SEP;
+          delete m._late;
           m.text += d.content;
         }
         schedule();
@@ -607,10 +987,13 @@ export async function answer(resumeJob = null) {
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const secs = firstAt ? (performance.now() - firstAt) / 1000 : 0;
   m.meta = answerMeta(m, n, secs);
-  delete m._n; delete m._nr; delete m._t0; delete m._th0;
+  delete m._n; delete m._nr; delete m._t0; delete m._w; delete m._th0; delete m._late;
   m.speed = n ? speedOf(m, n, secs, usage, !resumeJob) : undefined;
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
-  else { delete m.pending; delete m.job; delete m.lost; }
+  else {
+    delete m.pending; delete m.job; delete m.lost;
+    for (const x of messages) if (x.job && x.job === jobId && x !== m) delete x.job;   // (an answer in parts)
+  }
   if (m._md) m._md = null;
   ended = true;
   S.busy = null;
@@ -618,7 +1001,35 @@ export async function answer(resumeJob = null) {
   emit();
   // (after the page has drawn the answer's bar - copy, regenerate, its numbers - so the chat follows it down to them)
   if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(); }
+  // what was typed meanwhile and did not go at a step: the next question - or back in the box after a stop or an error
+  if (m.stopped || m.error || keep) queueToBox(chat);
+  else if (queueOf(chat).length) sendQueued(chat);
+  else afterAnswer(chat);
   resumePending();                                 // the open chat's answer cut off by a reload, now that none runs
+  if (!m.error && !m.stopped && !keep) nameByModel(chat);
+}
+
+// ------------------------------------------------------------------ the chat's name
+// Once its first answer is in, the model names the chat in a few words (serve/web/chat-names.js; Settings > Global
+// instructions > Chat names, on by default): unless it has a name already, from the model or from the user, or is incognito.
+const naming = new Set(), namingTries = new Map();
+function nameByModel(c) {
+  if (P.chat_names === false || c.named || c.incognito || naming.has(c.id) || S.reload) return;
+  if (c.title && c.title !== titleOf(c.messages)) return;    // (renamed before the model named chats: the user's)
+  const tries = namingTries.get(c.id) || 0;
+  if (tries >= TRIES) return;
+  const exchanges = namingExchanges(c.messages);
+  if (!exchanges) return;
+  naming.add(c.id);
+  namingTries.set(c.id, tries + 1);
+  askTitle(S.health.model, exchanges).then((title) => {
+    // renamed by the user meanwhile, deleted, or made incognito: that stands
+    if (!title || c.named || c.incognito || !chatById(c.id)) return;
+    c.title = title;
+    c.named = "model";
+    persist(c);
+    emit();
+  }, () => { /* no name: the chat keeps the start of its first question */ }).finally(() => naming.delete(c.id));
 }
 // after a reload: an answer the page was streaming when it went away is taken back up from the server; one whose
 // connection was given up on (lost) only when the reader comes back - a reload, its chat opened, the page shown again
@@ -631,11 +1042,25 @@ if (typeof globalThis.addEventListener === "function")              // the netwo
   globalThis.addEventListener("online", () => resumePending(true));
 
 export async function send() {
-  const text = S.draft.trim();
+  if (S.busy && S.busy.chat === S.current && S.editIndex == null) { if (!S.busy.stopping) enqueue(); return; }
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
-  if ((!text && !S.attachments.length) || S.busy) return;
+  if ((S.reading || []).length) { toast("info", "Still reading a file", "Send it once its card is ready."); return; }
+  if (S.compacting && S.compacting.chat === S.current && S.editIndex == null) {
+    if (S.draft.trim() || S.attachments.length) { S.compacting.then = true; emit(); }   // (sent once it is compacted)
+    return;
+  }
+  if ((!S.draft.trim() && !S.attachments.length) || S.busy || S.compacting) return;
   const c = S.current;
-  if (S.editIndex != null) c.messages.splice(S.editIndex);       // the edited message and every answer after it
+  // nearly full: the chat is compacted first, the question waiting in the box
+  const pct = P.auto_compact !== false && S.editIndex == null ? lastAnswerPct(c) : null;
+  if (pct != null && pct >= AUTO_COMPACT_PCT) {
+    await compactChat(c, pct);
+    if (S.current !== c || S.busy || S.compacting || (!S.draft.trim() && !S.attachments.length)) return;
+  }
+  const text = S.draft.trim();
+  let gone = [];
+  if (S.editIndex != null) gone = c.messages.splice(S.editIndex);   // the edited message and every answer after it
+  dropStaleCompact(c);
   c.messages.push({id: uid(), role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
                    files: S.attachments.filter((a) => a.kind === "file"), time: Date.now()});
   S.editIndex = null;
@@ -643,19 +1068,125 @@ export async function send() {
   S.draft = "";
   S.view = "chat";
   saveChat(c);
-  store.set("current-chat", c.id);
+  if (!c.incognito) store.set("current-chat", c.id);
   focusInput();
+  if (gone.length) await rewindFiles(c, gone);     // (the folder as it was before those answers)
   await answer();
 }
-export function regenerate() {
-  const ms = S.current.messages;
-  if (S.busy || S.reload) return;
-  while (ms.length && ms[ms.length - 1].role === "assistant") ms.pop();
-  if (!ms.length) return;
+// a message of the app's own, sent as the user's (Start the plan, Continue): what they were typing stays in the box
+export function sendNow(text) {
+  if (S.busy || S.reload || S.editIndex != null) return;
+  const draft = S.draft, files = S.attachments;
+  S.draft = text;
+  S.attachments = [];
+  send();                                          // (it takes the box's text before its first await)
+  S.draft = draft;
+  S.attachments = files;
+  emit();
+}
+// answers taken out of a chat: the files they made in its folder go, the ones they changed come back
+// (orphans: answers deleted on their own, whose changes stay until an answer before them is undone)
+export async function rewindFiles(c, gone) {
+  const turns = gone.filter((x) => x.role === "assistant").map((x) => x.id);
+  if (!turns.length) return;
+  try { await api("api/files/rewind", {method: "POST", body: {chat: c.id, turns, orphans: c.orphans || []}}); } catch (e) { /* no folder */ }
+}
+// one message out of the chat, the user's or an answer, with Undo; the last answer's files go with it once Undo is gone,
+// an earlier one's stay, as the answers after it built on them
+export function deleteMessage(m) {
+  const c = S.current, ms = c.messages, i = ms.indexOf(m);
+  if (i < 0) return;
+  if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  ms.splice(i, 1);
+  if (S.editIndex != null) cancelEdit();
+  // its last message gone, the chat goes too: off the sidebar and out of the database (a save skips an empty chat,
+  // so the copy there would bring it back at the next load), and a new chat takes its place
+  const emptied = !ms.length;
+  if (emptied) {
+    S.chats = S.chats.filter((x) => x !== c);
+    if (!dbBroken) db.del(c.id).catch(() => {});
+    if (dbBroken || hasFallback()) saveFallback();
+    openChat(newChatObj());
+    focusInput();
+  } else {
+    saveChat(c);
+  }
+  emit();
+  updateCtxMeter();
+  let back = false;
+  toast("info", emptied ? "Chat deleted" : "Message deleted", "", 6000, {label: "Undo", run: () => {
+    back = true;
+    if (!c.messages.includes(m)) c.messages.splice(Math.min(i, c.messages.length), 0, m);
+    if (emptied) openChat(c);
+    saveChat(c);
+    emit();
+    updateCtxMeter();
+  }});
+  if (emptied) {
+    // once Undo is gone, its folder of copies goes as with Delete chat
+    setTimeout(() => {
+      if (back || c.messages.length || S.chats.includes(c)) return;
+      api("api/files/forget", {method: "POST", body: {chat: c.id}}).catch(() => {});
+    }, 6100);
+    return;
+  }
+  if (m.role !== "assistant") return;
+  setTimeout(async () => {
+    if (back || c.messages.includes(m)) return;
+    if (c.messages.slice(i).some((x) => x.role === "assistant")) {
+      c.orphans = [...(c.orphans || []), m.id].slice(-60);
+      saveChat(c);
+    } else {
+      await rewindFiles(c, [m]);
+    }
+  }, 6100);
+}
+export async function regenerate() {
+  const c = S.current, ms = c.messages;
+  if (S.busy || S.reload || S.compacting) return;
+  const gone = [];
+  while (ms.length && ms[ms.length - 1].role === "assistant") gone.push(ms.pop());
+  if (!ms.length) { ms.push(...gone.reverse()); return; }
+  dropStaleCompact(c);
+  await rewindFiles(c, gone);
+  if (S.current !== c || S.busy) return;
   answer();
 }
+// an answer before the last written again: what came after it goes, once the user says so
+export async function regenerateAt(m) {
+  const c = S.current, ms = c.messages, i = ms.indexOf(m);
+  if (S.busy || S.reload || S.compacting || i < 0) return;
+  if (ms.slice(i + 1).some((x) => x.role === "user")) {
+    const n = ms.slice(i + 1).length;
+    if (!await confirmDialog("Write this answer again?", `<p>The ${n} message${n > 1 ? "s" : ""} after it will be removed. ` +
+                             "Fork the chat first to keep them.</p>", "Write again", true)) return;
+    if (S.current !== c || S.busy) return;
+  }
+  await rewindFiles(c, ms.splice(i + 1));
+  regenerate();
+}
+// a new chat with this one up to the answer: its own copy of the messages, the same instructions and thinking
+export async function forkChat(m) {
+  const c = S.current, i = c.messages.indexOf(m);
+  if (i < 0) return;
+  const keep = {};
+  const messages = c.messages.slice(0, i + 1).map((x) => {
+    const y = {...x, id: uid()};
+    keep[x.id] = y.id;
+    for (const k of Object.keys(y)) if (k.startsWith("_") || k === "pending" || k === "job" || k === "lost") delete y[k];
+    return y;
+  });
+  const f = {...newChatObj(), title: `${chatTitle(c)} · fork`, named: "fork", messages, system: c.system, thinking: c.thinking,
+             thinkingFor: c.thinkingFor, ...(c.folder ? {folder: c.folder} : {})};
+  // its folder: the chat's files as they were after this answer
+  try { await api("api/files/fork", {method: "POST", body: {chat: c.id, to: f.id, keep}}); } catch (e) { /* no folder */ }
+  S.chats.unshift(f);
+  persist(f);
+  openChat(f);
+  toast("info", "Chat forked", chatTitle(f));
+}
 export function editMessage(i) {
-  if (S.busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (S.busy || S.compacting) { toast("warn", "Still writing", "Stop the answer first."); return; }
   const m = S.current.messages[i];
   S.editIndex = i;
   S.draft = m.text || "";
@@ -673,8 +1204,11 @@ export function cancelEdit(clear = true) {
   updateCtxMeter();
 }
 export function stopAnswer() {
+  if (S.compacting) S.compacting.controller.abort();
   const b = S.busy;
   if (!b) return;
+  b.stopping = true;                               // (the box's Send does not queue for it any more)
+  queueToBox(b.chat);
   // the server runs a dropped answer on, so Stop says so explicitly (then the stream ends with it)
   if (b.job) fetch("v1/strata/cancel", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.job})}).catch(() => {});
   b.controller.abort();
@@ -695,14 +1229,24 @@ function isTextFile(f) {
 const ATTACH_MAX = 64 * 1048576;   // the server's cap (attach.MAX_BYTES in serve/attach.py), checked here before the read
 const VIDEO_MAX = 100 * 1048576;   // a video goes in the request as a data URL: the server's request cap is 256 MB
 const attached = (a) => { S.attachments = [...S.attachments, a]; emit(); updateCtxMeter(); };
+// the same file twice (dropped again, picked again while it was being read) is attached once: src is its name, size and
+// date, kept on what it became (a PDF's pages each carry it)
+const srcOf = (f) => (f && f.name && f.size != null ? `${f.name}|${f.size}|${f.lastModified || 0}` : null);
+function already(f) {
+  const src = srcOf(f);
+  if (!src || !(S.attachments.some((a) => a.src === src) || (S.reading || []).some((r) => r.src === src))) return false;
+  toast("info", "Already attached", f.name);
+  return true;
+}
 function asDataUrl(f, kind) {
-  const r = new FileReader();
-  r.onload = () => attached({kind, name: f.name || `pasted ${kind}`, url: r.result});
+  const r = new FileReader(), src = srcOf(f);
+  r.onload = () => attached({kind, name: f.name || `pasted ${kind}`, url: r.result, ...(src ? {src} : {})});
   r.onerror = () => toast("error", "The file could not be read", `${f.name}: ${r.error ? r.error.message : "the browser could not open it"}.`);
   r.readAsDataURL(f);
 }
 export function addFiles(files) {
   for (const f of files) {
+    if (already(f)) continue;
     if (f.type.startsWith("image/")) {
       if (!S.health.images) { toast("warn", "Images are off", "Turn them on in Models › Engine settings."); continue; }
       if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
@@ -730,7 +1274,7 @@ export function addFiles(files) {
       if (text.includes("\u0000") || text.includes("\ufffd")) { addViaServer(f); return; }
       // past the size the context surely holds (about 4 bytes a token), its tokens are counted before it is attached
       if (f.size > textLimit()) { attachIfFits(f, text); return; }
-      attached({kind: "file", name: f.name, text});
+      attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})});
     };
     r.readAsText(f);
   }
@@ -744,7 +1288,7 @@ async function attachIfFits(f, text) {
   let tokens = null;
   try { tokens = (await api("api/tokens", {method: "POST", body: {text}})).tokens; } catch { /* below */ }
   if (typeof tokens !== "number" || !max) {
-    attached({kind: "file", name: f.name, text});
+    attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})});
     toast("warn", "Attached, not counted", `${f.name} (${sizeLabel(f.size)}): its tokens could not be counted - about ` +
       `${fmt(Math.round(text.length / 4))} by its size${max ? `, for a ${ctxfmt(max)}-token context` : ""}. If it does not fit, the answer says so.`, 9000);
     return;
@@ -755,13 +1299,21 @@ async function attachIfFits(f, text) {
       "Use a larger context or part of the file.", 10000);
     return;
   }
-  attached({kind: "file", name: f.name, text});
+  attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})});
   toast("info", "Attached", `${f.name}: ${fmt(tokens)} tokens of the ${ctxfmt(max)}-token context.`, 6000);
 }
 // one file read by the server: its text arrives as an ordinary text part, a scanned PDF's pages as pictures for the
 // vision path like any attached image; the toast says what came of it, and anything unreadable says why
 export async function addViaServer(f) {
   if (f.size > ATTACH_MAX) { toast("warn", "File too large", `${f.name} is over ${sizeLabel(ATTACH_MAX)}.`); return; }
+  if (already(f)) return;
+  // its card shows at once and waits there (chat-view.js), and Send waits for it
+  const src = srcOf(f), reading = {src, name: f.name || "file"}, mark = src ? {src} : {};
+  S.reading = [...(S.reading || []), reading];
+  emit();
+  try { await readViaServer(f, mark); } finally { S.reading = (S.reading || []).filter((r) => r !== reading); emit(); }
+}
+async function readViaServer(f, mark) {
   let j;
   try {
     const r = await fetch("attach", {method: "POST", headers: {...headers(), "Content-Type": "application/octet-stream",
@@ -772,18 +1324,22 @@ export async function addViaServer(f) {
   if (!j || j.error) { toast("error", `Not attached: ${f.name}`, (j && j.error && j.error.message) || "the server did not say why", 9000); return; }
   const what = j.format || "File";
   if (j.kind === "images") {
-    for (const [k, im] of (j.images || []).entries()) attached({kind: "image", name: `${f.name} · page ${k + 1}`, url: im.data});
+    S.attachments = [...S.attachments, ...(j.images || []).map((im, k) => ({kind: "image", name: `${f.name} · page ${k + 1}`, url: im.data, ...mark}))];
+    emit();
+    updateCtxMeter();
     toast("info", `${what} attached as pictures`, `${f.name}: ${j.pages} page${j.pages > 1 ? "s" : ""}` +
       (j.note ? ` (${j.note})` : "") + ". It has no text layer; dense pages read better as text than as pictures.", 9000);
     return;
   }
-  attached({kind: "file", name: f.name, text: j.text});
+  attached({kind: "file", name: f.name, text: j.text, ...mark});
   if (j.format !== "text file" || j.truncated)
     toast(j.truncated ? "warn" : "success", `${what} attached`, `${f.name}: ${fmt(j.text.length)} characters${j.pages ? ` from ${j.pages} pages` : ""}` +
       (j.truncated ? " - the rest is over the limit for this model's context." : "."), 8000);
 }
+// i: one attachment's index, or a PDF's pages' indexes (its card's ×)
 export function removeAttachment(i) {
-  S.attachments = S.attachments.filter((_, k) => k !== i);
+  const gone = new Set([].concat(i));
+  S.attachments = S.attachments.filter((_, k) => !gone.has(k));
   emit();
   updateCtxMeter();
 }

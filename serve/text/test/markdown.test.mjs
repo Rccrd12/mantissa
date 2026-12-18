@@ -387,8 +387,8 @@ test("a task list is a checklist; a list mixing task and plain items stays a lis
   ]);
   const root = dom.root();
   renderMarkdown(root, "- [ ] a\n- [x] b");
-  assert.ok(root.querySelector(".md-tasks"));
-  assert.equal(root.find(".md-task").length, 2);
+  // (Mantissa: the checklist card's slot, the card itself put in it once the HTML is in the page - hydrateCards)
+  assert.equal(root.find(".rc-slot").length, 1);
 });
 
 test("a rich block's name written as an alert's: alone it is not shown, with quote lines it is the block", async () => {
@@ -405,7 +405,7 @@ test("a rich block's name written as an alert's: alone it is not shown, with quo
   const root = dom.root();
   renderMarkdown(root, answer);
   assert.equal(root.find(".md-quote").length, 0);
-  assert.equal(root.find(".md-tasks").length, 1);
+  assert.equal(root.find(".rc-slot").length, 1);
   assert.doesNotMatch(root.textContent, /lumo-checklist/);
   // Without the >, or in bold, alone on its line: not shown either.
   assert.deepEqual(parseMarkdown("[!lumo-checklist]\n\nText"), [{ kind: "paragraph", text: "Text" }]);
@@ -572,4 +572,24 @@ test("a code span closes on a run of its own length: a longer run inside is part
   assert.deepEqual(code("`open only"), []);
   const nodes = parseInline("`a``b` and `x *y* z`");
   assert.ok(!nodes.some((n) => n.kind === "italic" || n.kind === "em"), "the * inside code is no emphasis");
+});
+
+test("Mantissa's blocks are named mantissa-…, and Lumo's names still read", () => {
+  assert.deepEqual(parseMarkdown("```mantissa-checklist Release\n- [ ] a\n```"), [
+    { kind: "rich", type: "checklist", title: "Release", body: "- [ ] a", open: false },
+  ]);
+  assert.equal(parseMarkdown("```lumo-quiz Q\n? a\n+ b\n- c\n```")[0].type, "quiz");
+});
+
+test("cards models slip on: an output named as a difference, two curves on one y: line, a chart of a function", () => {
+  const calc = "```mantissa-calc Interesse\ninput: C | capitale | 100..100000 | 10000 | €\ninput: r | tasso | 0..0.15 | 0.04\n" +
+    "output: M | montante | C*(1+r) | €\noutput: M-C | interessi | C*(1+r)-C | €\n```";
+  let root = dom.root();
+  renderMarkdown(root, calc);
+  assert.equal(root.find(".rc-slot").length, 1);
+  root = dom.root();
+  renderMarkdown(root, "```mantissa-plot Scarica\ny: V0*exp(-x/tau), 2\nx: 0..10\ninput: V0 | tensione | 1..12 | 5\ninput: tau | costante | 0.5..5 | 2\n```");
+  assert.equal(root.find(".rc-slot").length, 1);
+  assert.equal(parseMarkdown("```mantissa-chart Seno\ny: sin(x)\nx: 0..6\n```")[0].type, "plot");
+  assert.equal(parseMarkdown("```plot\ny: x**2\nxrange: -2..2\ninput: a | a | 0..1 | 1\n```")[0].type, "plot");
 });

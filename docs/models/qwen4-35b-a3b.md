@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Mantissa: the full guide
 
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine from a GGUF as it is: [unsloth's](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), ISTA-DASLab's GSQ-RCO, or a fine-tune. It is made for one 8 GB GPU with 16–32 GB of RAM. With the setup's choice on 8 GB, **GSQ-RCO IQ3_XXS**, and DFlash 2, its default drafter, Mantissa writes code at 113 tok/s on an 8 GB laptop GPU and decodes chat at 72–97 tok/s. On the same file Strata 0.2.29 with DFlash 2 and its experts in RAM decodes 76–108, Unsloth Studio 30–31 and llama.cpp 28.
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine from a GGUF as it is: [unsloth's](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), ISTA-DASLab's GSQ-RCO, or a fine-tune. It is made for one 8 GB GPU with 16–32 GB of RAM. With the setup's choice on 8 GB, **GSQ-RCO IQ3_XXS**, and DFlash 2, its default drafter, Mantissa writes code at 113 tok/s on an 8 GB laptop GPU and decodes chat at 72–97 tok/s. On the same file llama.cpp decodes 28.
 
 Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkling-2-mini.md) · every flag: [SETTINGS.md](../SETTINGS.md#qwen4-35b-a3b) · the setup in detail: [SETUP.md](../SETUP.md)
 
@@ -11,14 +11,14 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 - [How it fits in 8 GB](#how-it-fits-in-8-gb)
 - [Limits](#limits)
 
-<p align="center"><a href="#against-other-engines"><img src="../../assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.2 decodes at 96.5 tok/s with DFlash 2, Strata 0.2.29 at 91.7 with DFlash 2 and its experts in RAM, Unsloth Studio at 30.3 and llama.cpp b13171 at 27.5; they read that prompt at 2,573, 2,310, 536 and 1,275 tok/s"></a></p>
+<p align="center"><a href="#against-llamacpp"><img src="../../assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, both engines on the same file: after a 6,700-token prompt Mantissa 2.0.2 decodes at 96.5 tok/s with DFlash 2 and llama.cpp b13171 at 27.5; they read that prompt at 2,573 and 1,275 tok/s"></a></p>
 
 ## At a glance
 
 | Where | Result | Why |
 |---|---|---|
-| **8 GB laptop, decode** | GSQ-RCO IQ3_XXS, DFlash 2: 113 tok/s writing code, 72–97 on chat, 178 on structured output (JSON). On the same file Strata 0.2.29 decodes 76–108 with DFlash 2 and its experts in RAM, Unsloth Studio 30–31 and llama.cpp 28 | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes tokens, and the model checks every one |
-| **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 2,100 / 2,573 / 2,957 tok/s on 2.5K / 6.7K / 21K tokens, about 2× llama.cpp's speed and 11–19% faster than Strata | The prompt's experts run in Strata's fused int8 kernels, its dense projections on int8 tensor cores, in big chunks |
+| **8 GB laptop, decode** | GSQ-RCO IQ3_XXS, DFlash 2: 113 tok/s writing code, 72–97 on chat, 178 on structured output (JSON). On the same file llama.cpp decodes 28 | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes tokens, and the model checks every one |
+| **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 2,100 / 2,573 / 2,957 tok/s on 2.5K / 6.7K / 21K tokens, about 2× llama.cpp's speed | The prompt's experts run in fused int8 kernels, its dense projections on int8 tensor cores, in big chunks |
 | **8 GB laptop, a 128K context** | UD-IQ4_XS, DFlash 2: 50–54 tok/s after a 120K–126K-token prompt, with no out-of-memory. A needle at 120K is found | The KV cache past a window kept in VRAM streams from RAM, and its RAM copy only grows as the conversation does |
 | **16 GB of RAM** | GSQ-RCO IQ3_XXS: 41 tok/s in a conversation with 4 GiB of experts in RAM, 58 with 6 GiB. 1M tokens of context fit | The RAM keeps a cache of the experts the conversation uses and reads the others from the SSD |
 | **Quality** | GSQ-RCO IQ3_XXS: a KL divergence of 0.0271 nats from llama.cpp with a full-precision (F16) KV cache, against 0.0257 for llama.cpp's own 4-bit cache on the same file | The model is computed as the GGUF holds it |
@@ -28,13 +28,13 @@ Measured on the laptop below, and on cards from 6 to 96 GB simulated on a cloud 
 
 ## Why this exists
 
-Qwen4-35B-A3B is a 35B mixture of experts: 40 layers of 256 experts, 8 per token, 11.3 GiB of experts in GSQ-RCO IQ3_XXS. On an 8 GB card the usual answer is to push the experts to the CPU, and on the 8 GB laptop that means 30 tok/s with Unsloth Studio's automatic settings on the same file, and 28 with llama.cpp tuned by hand.
+Qwen4-35B-A3B is a 35B mixture of experts: 40 layers of 256 experts, 8 per token, 11.3 GiB of experts in GSQ-RCO IQ3_XXS. On an 8 GB card the usual answer is to push the experts to the CPU, and on the 8 GB laptop that means 28 tok/s with llama.cpp tuned by hand on the same file.
 
 Mantissa is built for that card:
 
 * **Two drafters.** DFlash 2 drafts by default. The MTP drafter from Qwen's updated layer stays installed, so Drafting Auto on the Models page can take turns between them by the text. The model checks every drafted token.
 * **The expert cache follows the conversation.** The experts the text uses most move into VRAM as it goes, and the CPU computes the ones that miss.
-* **Prompts in Strata's fused int8 kernels,** in chunks of equal size: up to 29% faster than before 2.0.1.
+* **Prompts in fused int8 kernels,** in chunks of equal size: up to 29% faster than before 2.0.1.
 * **Long contexts on a small card.** The KV cache is 4-bit and all in VRAM up to 128K on 8 GB, and streams from RAM beyond, up to 1M.
 * **16 GB of RAM works.** The RAM keeps a cache of the experts and reads the others from the SSD.
 * **Any GGUF of the model.** Unsloth's, ISTA-DASLab's or a fine-tune, its header checked before the download.
@@ -42,15 +42,13 @@ Mantissa is built for that card:
 
 ## Benchmarks
 
-All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 50 W by default and up to 75 W with Dynamic Boost), Core Ultra 9 285H, 32 GB of RAM, Windows 11, CUDA 13.5. On this laptop runs vary by 10–20% with the temperature of the GPU and of the CPU and with what Windows is doing, so the arms of every comparison below ran interleaved where they could. Mantissa's numbers in [Against other engines](#against-other-engines) and [Drafting](#drafting) are from warm starts, as the app runs: the server answers a short question at load, and the expert cache starts from the experts the last runs used.
+All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 50 W by default and up to 75 W with Dynamic Boost), Core Ultra 9 285H, 32 GB of RAM, Windows 11, CUDA 13.5. On this laptop runs vary by 10–20% with the temperature of the GPU and of the CPU and with what Windows is doing, so the arms of every comparison below ran interleaved where they could. Mantissa's numbers in [Against llama.cpp](#against-llamacpp) and [Drafting](#drafting) are from warm starts, as the app runs: the server answers a short question at load, and the expert cache starts from the experts the last runs used.
 
-### Against other engines
+### Against llama.cpp
 
-Every engine on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, on the laptop above. A 64K context, everything through each engine's OpenAI-compatible server and measured the same way by the client: 256 greedy tokens, thinking off, prompts of 65, 2,535, 6,668 and 21,052 tokens and a 70-token code prompt, each starting with a line of its own so no engine answers from a prompt cache. One engine at a time on the GPU; medians, in tok/s.
+Both engines on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, on the laptop above. A 64K context, everything through each engine's OpenAI-compatible server and measured the same way by the client: 256 greedy tokens, thinking off, prompts of 65, 2,535, 6,668 and 21,052 tokens and a 70-token code prompt, each starting with a line of its own so neither engine answers from a prompt cache. One engine at a time on the GPU; medians, in tok/s.
 
 * **Mantissa 2.0.2** with the setup's config: DFlash 2, its default drafter, and the NVFP4 KV cache the setup writes on RTX 50 cards, through the app's server, every start warm: one start to prime it, then 3 starts of 3 runs each, medians of the 9 ([`bench/engines_warm.py`](../../bench/engines_warm.py)). The decode was measured on 2026-12-13 with the code of the release (`5dbac48`, its two decode switches on, as 2.0.2 ships them), the prompt reading the same afternoon with `af8a3afa`, before that change, which changes only the decode.
-* **Strata 0.2.29**, its Qwen engine 0.1.77, the latest one it offers, measured on 2026-12-13 in the same session as Mantissa's prompt reading, the same way: our GGUF brought in as Strata's own custom build, DFlash 2 set in its run config, RadixArk's drafter as Strata downloads it. Its expert arena held every expert in RAM on two of the three starts; Strata uses it only when 7 GiB of RAM stay free beside it, about 18 GiB in all. The table gives those two starts, 6 runs; the third start, without the arena, is below.
-* **Unsloth Studio** 2026.12.3 with its automatic settings, on 2026-12-09.
 * **llama.cpp b13171** as llama-server with the settings found fastest on this laptop: `-fa on -b 4096 -ub 4096 --fit on -np 1 --jinja`, without a drafter, its fastest ([below](#llamacpp-with-qwen4s-mtp-drafter)). Measured on 2026-12-12, interleaved with Mantissa.
 
 #### Reading prompts
@@ -58,38 +56,20 @@ Every engine on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, on the laptop 
 | Engine | 2,535 tokens | 6,668 | 21,052 |
 |---|---:|---:|---:|
 | Mantissa 2.0.2 | **2,100** | **2,573** | **2,957** |
-| Strata 0.2.29, engine 0.1.77, experts in RAM | 1,766 | 2,310 | 2,607 |
 | llama.cpp b13171 | 1,002 | 1,275 | 1,429 |
-| Unsloth Studio | 500 | 536 | 498 |
 
 #### Decoding speed
 
 | Engine | After a 65 / 2,535 / 6,668-token prompt | Writing code |
 |---|---:|---:|
-| **Mantissa 2.0.2**, DFlash 2 | 72.2 / 95.0 / **96.5** | **113.1** |
-| Strata 0.2.29, DFlash 2, experts in RAM | **75.9** / **96.0** / 91.7 | 107.6 |
-| Strata 0.2.29, DFlash 2, experts from the files | 63.2 / 80.4 / 77.9 | 88.6 |
-| Unsloth Studio, its automatic settings | 30.6 / 29.8 / 30.3 | 30.2 |
+| **Mantissa 2.0.2**, DFlash 2 | **72.2** / **95.0** / **96.5** | **113.1** |
 | llama.cpp b13171, tuned settings | 28.0 / 27.9 / 27.5 | 28.3 |
 
 What it says:
 
-* **Decode:** against Strata with its experts in RAM, both drafting with DFlash 2, Mantissa is 5% faster after the 6,668-token prompt and on code, level after 2,535 tokens and 5% slower after the short prompt; against Strata reading its experts from the files it is 1.1–1.3× faster. 2.4–3.7× Unsloth Studio, 2.6–4.0× llama.cpp.
-* **Reading prompts:** Mantissa reads 11–19% faster than Strata, 2.0–2.1× faster than llama.cpp and 4.2–5.9× faster than Unsloth Studio. 2.0.2's prompt path reads in bigger chunks, with its dense projections on int8 tensor cores ([CHANGELOG.md](../../CHANGELOG.md)).
+* **Decode:** Mantissa with DFlash 2 decodes 2.6–4.0× as fast as llama.cpp.
+* **Reading prompts:** Mantissa reads 2.0–2.1× faster than llama.cpp. 2.0.2's prompt path reads in bigger chunks, with its dense projections on int8 tensor cores ([CHANGELOG.md](../../CHANGELOG.md)).
 * **The laptop's state moves these numbers.** On 2026-12-15 the release build measured 61.4 / 84.5 / 86.6 and 106.5 on code, reading 2,007 / 2,404 / 2,743, with its CPU at 83–86 °C and throttling 45–52% of the time, against 77–79 °C and 8–24% on 2026-12-13.
-
-#### Strata 0.2.29 with its drafters
-
-Strata 0.2.29 (engine 0.1.77, as 0.2.28) drafts on Qwen4-35B-A3B with its MTP drafter or with DFlash 2. Measured on 2026-12-10 on the same laptop, file, client and prompts, the two arms interleaved, 3 cycles, medians, in tok/s:
-
-| Arm | Decode after 65 / 2,535 / 6,668 tokens | Writing code | Reading 2,535 / 6,668 / 21,052 |
-|---|---:|---:|---:|
-| Strata 0.2.29, `"drafting": "dflash2"` | 65.5 / 84.2 / 76.7 | 83.8 | 994 / 1,751 / 1,956 |
-| Strata 0.2.29, `"drafting": "mtp"` | 64.0 / 67.8 / 64.0 | 69.1 | 1,019 / 1,755 / 1,895 |
-
-* Strata's drafting was set in its run config for this file (a GGUF of Mantissa's, brought in as Strata's own custom build), and its MTP drafter built from Qwen's layer of 2026-12-07 with Strata's `tools/gsq_mtp_patch.py`. Its DFlash 2 is RadixArk's drafter, downloaded by Strata (0.79 GB).
-* On this run Strata read prompts with its experts read from the model files: its setup asked for 18.3 GiB of RAM for them, and 15.6–17.0 GiB were available. Its prompt reading above is lower than with its experts in RAM for that reason; that run is in [Against other engines](#against-other-engines).
-* Mantissa ran interleaved with these arms that afternoon, but not every one of its starts was warm, so its row is in [Decoding speed](#decoding-speed), measured warm with DFlash 2 on 2026-12-13.
 
 #### llama.cpp with Qwen4's MTP drafter
 
@@ -119,7 +99,7 @@ The four Drafting settings of the Models page, Mantissa 2.0.2 dev (`86d3670`, ma
 | **Mean of the six** | **109.5** | 105.3 | 92.6 | 67.7 |
 | **Furthest behind the best** | 8.4% | 12.8% | 35% | |
 
-¹ Code as in [Against other engines](#against-other-engines): the code prompt after the three chat prompts on the same server, 3 starts of 3 runs, medians of 9, measured on 2026-12-12 in a run of its own with the settings interleaved. Its DFlash 2 is 114.8 there against 120.1 in that table, the spread between sessions on this laptop.
+¹ Code as in [Against llama.cpp](#against-llamacpp): the code prompt after the three chat prompts on the same server, 3 starts of 3 runs, medians of 9, measured on 2026-12-12 in a run of its own with the settings interleaved. Its DFlash 2 is 114.8 there against 120.1 in that table, the spread between sessions on this laptop.
 
 <p align="center"><img src="../../assets/qwen4-drafting-modes.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB, the four Drafting settings over six prompts, every start warm: mean decode 109.5 tok/s with DFlash 2, the default, 105.3 with Auto, 92.6 with the MTP drafter alone and 67.7 with drafting off; on its worst prompt DFlash 2 falls 8% behind the best drafter, on prose, Auto 13%, on code, and the MTP drafter 35%, on JSON"></p>
 
@@ -194,20 +174,6 @@ llama.cpp's best decode is its MTP arm on every card (without drafting: 92, 108,
 | 24 GB, UD-IQ4_XS | 12.7 / 13.8 / 37 / 40 | 2.3–3.3 / 1.5–2.0 / 11–39 | 3.8× |
 
 On a 24 GB PC take GSQ-RCO IQ3_XXS, as the setup does on a card under 10 GB: UD-IQ4_XS's 16.2 GiB of experts don't fit beside the system, and both engines then read them from the disk. On Colab the engine couldn't read the notebook's cgroup and took half the RAM as free; the 24 GB rows set `MANTISSA_EXPERT_RAM_GB=11` and `--experts-from-gguf on` for UD-IQ4_XS, the choice a 24 GB PC with 17 GiB free makes.
-
-**Strata on the same cards.** [Strata](https://github.com/Niko1221/Strata) 0.2.28 (engine 0.1.75.1, CUDA 13) ran the same UD-IQ4_XS, prepared by its own setup, with the settings that setup wrote (expert cache auto, 4,096-token prompt chunks, INT8 KV, `--spec 2` lookup drafting, MTP off: its setup doesn't download the draft layer for a GGUF), the context set to 64K (32K on 6 GB), the same client and prompts. Its setup warns that on Blackwell its engine is built but not yet run with this model. In tok/s, Mantissa / Strata:
-
-| Card | Decode, mixed prompts | Writing code | Reading 5.3K tokens |
-|---|---:|---:|---:|
-| 6 GB, a 32 GB PC's RAM | **110** / 81 (1.36×) | **174** / 90 | **3,171** / 1,613 |
-| 8 GB | 161 / 164 (0.98×) | **228** / 161 | 5,365 / **8,584** |
-| 12 GB | 190 / 192 (0.99×) | **267** / 186 | 6,890 / **10,441** |
-| 16 GB | 190 / **202** (0.94×) | **290** / 201 | 5,724 / **11,277** |
-| 24 GB | 193 / **235** (0.82×) | **298** / 246 | 5,795 / **12,174** |
-| 32 GB | 193 / **233** (0.83×) | **301** / 243 | 6,707 / **12,097** |
-| 96 GB (all of it) | 195 / **236** (0.83×) | **295** / 243 | 6,676 / **12,214** |
-
-On this machine Strata decodes mixed prompts level with Mantissa on 8–12 GB, 1–2% ahead, and faster from 16 GB, reads prompts 1.6–2× faster from 8 GB, and from 24 GB, with every expert in VRAM (21 GB in use), decodes as fast as llama.cpp with MTP and reads prompts faster than it. Mantissa stays ahead on code on every card (1.2–1.4×, DFlash 2) and on 6 GB. On the 8 GB laptop, Strata's latest engine and Mantissa 2.0.1 on the same GSQ-RCO IQ3_XXS are in [Against other engines](#against-other-engines).
 
 ## Quick start
 

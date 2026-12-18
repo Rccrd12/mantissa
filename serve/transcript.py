@@ -19,7 +19,7 @@ thinking, its text, a tool call).  Two requests at once (fair slices) interleave
 switch writes the section's header again with its request's number.
 
 Where: MANTISSA_TRANSCRIPT (or "transcript" in the config) = a path, or 0/off; by default transcript.log beside the
-config's "log" (Lumo: %LOCALAPPDATA%\\com.rccrd12.lumo\\maya\\transcript.log).  At the server's start the run before's
+config's "log".  At the server's start the run before's
 is kept as transcript.previous.log, and a file that grows past MANTISSA_TRANSCRIPT_MAX_MB (64) moves there too."""
 from __future__ import annotations
 

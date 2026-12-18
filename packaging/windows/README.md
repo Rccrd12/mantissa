@@ -17,11 +17,17 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   llama.cpp's `gguf-py`, `Mantissa.exe` (the app's window, `--app`), `START-MANTISSA.bat` (from
   `START-MANTISSA-APP.bat`), `mantissa_app.py`, `mantissa.ico` - and the same folder as `Mantissa-Windows-portable.zip`
   (an artifact of the workflow's run, not in the release).
+* `sandbox/`: `mantissa-sandbox.exe`, the Windows sandbox for the commands a model will run (taken from Lumo's
+  `sandbox.rs`): one command with cmd.exe in an AppContainer, the chat's folder only, no internet unless the request
+  allows it, none of the server's variables but where Windows and the programs are, a time, memory and process limit,
+  and a job that ends everything it started. `serve/sandbox.py` asks it (`check`, `run` with a JSON request on stdin);
+  `package_app.py --sandbox` puts it in `build/`. `.github/workflows/sandbox.yml` runs its tests and `smoke.py`, which
+  checks on a real Windows what a command can't do.
 * With `"prebuilt"` in `build/MANTISSA-BUILD.json`, `mantissa.py` (`prebuilt()`) asks for no CUDA toolkit, compiler or
   CMake: it checks that the GPU is one the engine was compiled for and the driver, and never compiles. The rest of the
   setup is the source's own: the context, the model found on the PC or downloaded after asking, the pack, the config.
 * `app/`: `Mantissa.exe`, the app's window - Tauri 2 on Microsoft Edge WebView2 (the WebView2 Runtime is part of
-  Windows 10 and 11), as Lumo is; the workflow builds it with `cargo build --release --locked`. The Start menu's
+  Windows 10 and 11); the workflow builds it with `cargo build --release --locked`. The Start menu's
   "Mantissa" runs it. Its window opens at once on its own page (`app/splash/`, embedded in the exe) and it runs
   `START-MANTISSA.bat` with no window (`CREATE_NO_WINDOW`: a console nobody sees, which Python, the engine, pip and
   curl share, so none of them opens one; its output in `mantissa-output.log`, the start before's in
@@ -37,7 +43,13 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   any other time (`setup.fail` leaves `{"state": "failed"}` in the note, or an exit code) puts the splash back with
   why, the end of `mantissa-output.log`, Try again and Open the log. Closing the window sends `POST /api/app/quit`
   with the secret (only from this PC; the server - or the setup - stops as on Ctrl+C) and the app ends with Mantissa;
-  while the model loads before the server listens Mantissa is ended at once (`taskkill /T`). A second start brings the window to the front (tauri-plugin-single-instance; while it
+  while the model loads before the server listens Mantissa is ended at once (`taskkill /T`). With Settings > Connect
+  your tools' Keep running in the background on (`.mantissa-app-options.json`, `{"background": true}`, written by the
+  server's `POST /api/app/background`) closing the window once the server's page shows only hides it: Mantissa keeps
+  serving phones and apps, and an icon by the clock (Tauri's `tray-icon`) opens the window again or quits Mantissa.
+  Start with Windows (`POST /api/app/autostart`) writes `"<Mantissa.exe>" --background` to HKCU's Run key (removed on
+  uninstall): the window starts hidden, with that icon. Mantissa.exe tells the server it can hide
+  (`MANTISSA_APP_BACKGROUND=1`, and where it is in `MANTISSA_APP_EXE`); an older one leaves the switch off. A second start brings the window to the front (tauri-plugin-single-instance; while it
   stops, Mantissa starts again after). Links to other sites open in the browser; the window's title is the page's;
   its place and size come back (`.mantissa-window.json`); the page's storage (its settings, the chats) is WebView2's
   in `%LOCALAPPDATA%\com.rccrd12.mantissa`, removed on uninstall. `Mantissa.exe --self-test <url>` (the workflow)

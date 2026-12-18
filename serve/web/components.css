@@ -165,6 +165,11 @@ a:hover { color: var(--st-ink); }
 .menu__sep { height: 1px; margin: 4px -5px; background: var(--mt-edge); flex: none; }
 .menu__heading { padding: 7px 9px 3px; font-size: 10.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--mt-ink-faint); }
 .menu .kbd { margin-left: auto; }
+/* the right-click menu (context-menu.js): at the pointer; the keyboard's item lit as a hover, the focus left in place */
+.ctx-menu { min-width: 220px; transform-origin: top left; }
+.ctx-menu.menu--up { transform-origin: bottom left; }
+.menu__item.is-active { background: var(--st-open); }
+.menu__item.is-active .st-icon { color: var(--st-ink); }
 
 /* ---------------------------------------------------------------- dialogs */
 .dialog-scrim { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 24px; background: var(--st-scrim);
@@ -340,3 +345,11 @@ a:hover { color: var(--st-ink); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
 }
+
+/* ---------------------------------------------------------------- tooltips (tip.js): every title, in the app's colours */
+.tip { position: fixed; z-index: 80; left: 0; top: 0; max-width: 280px; padding: 5px 10px; border-radius: var(--mt-r-ctl, 8px);
+       background: var(--st-surface); box-shadow: var(--st-shadow-pop); color: var(--st-ink-soft); font-size: var(--st-fs-xs);
+       line-height: 1.35; white-space: normal; overflow-wrap: anywhere; pointer-events: none;
+       opacity: 0; visibility: hidden; transform: translateY(-2px); transition: opacity .12s ease-out, transform .12s ease-out, visibility .12s; }
+.tip.is-on { opacity: 1; visibility: visible; transform: none; }
+@media (prefers-reduced-motion: reduce) { .tip { transition: none; transform: none; } }

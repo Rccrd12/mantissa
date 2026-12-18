@@ -61,7 +61,7 @@ class WarmUp(unittest.TestCase):
         self.assertTrue(line.startswith(f"GEN {WARM_UP_TOKENS} "), line)
         self.assertIn("temperature=0.7", line)                # (the sampled path, as the first real answer's)
         self.assertIn("top_k=20", line)
-        # nothing counted as a request: the Monitor, the savings and the history start at zero
+        # nothing counted as a request: the Monitor, the usage count and the history start at zero
         self.assertEqual(self.svc.totals["requests"], 0)
         self.assertEqual(len(self.svc.history), 0)
         # and the engine answers the next request as before
