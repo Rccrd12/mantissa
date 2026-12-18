@@ -81,7 +81,7 @@ class Mail(unittest.TestCase):
         self.assertEqual(ev[3]["items"], [{"id": "q1", "text": "also check the price"}, {"id": "q2", "text": "in euro"}])
         self.assertEqual(ev[3]["after"], ev[1]["id"])
         block = SRV.mail_block(["also check the price", "in euro"])
-        self.assertIn(f"<tool_response>\nresults\n\n{block}\n</tool_response>", self.engine.prompt_text(1))
+        self.assertIn(f"<tool_response>\nresults\n\n{block}{SRV.LANGUAGE_AGAIN}\n</tool_response>", self.engine.prompt_text(1))
         self.assertNotIn(KEY, SRV.MAILBOXES)                     # gone with its answer
         code, _ = self.post("/v1/strata/mail", {"mail": KEY, "id": "q3", "text": "late"})
         self.assertEqual(code, 404)                              # the page sends it as its next question

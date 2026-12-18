@@ -344,7 +344,8 @@ class ToolLoop(unittest.TestCase):
         self.assertEqual((ev[1]["server"], ev[1]["tool"], ev[2]["text"]), (None, "web_search", "Web results: one page"))
         self.assertIn('"name": "web_search"', self.engine.prompt_text(0))
         self.assertIn('"name": "web_fetch"', self.engine.prompt_text(0))
-        self.assertIn("<tool_response>\nWeb results: one page\n</tool_response>", self.engine.prompt_text(1))
+        from serve.server import LANGUAGE_AGAIN
+        self.assertIn(f"<tool_response>\nWeb results: one page{LANGUAGE_AGAIN}\n</tool_response>", self.engine.prompt_text(1))
 
     def test_requests_that_do_not_ask_get_no_web_tools(self):
         self.start("</think>\n\nhi")

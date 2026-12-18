@@ -320,7 +320,8 @@ class ServerLoop(unittest.TestCase):
         tok = ByteTokenizer()
         self.engine = ScriptedEngine(tok, [call_script(W.COPY, path=str(self.doc)),
                                            call_script(W.WRITE, path="notes.txt", content="beta"),
-                                           "</think>\n\nThe copy now says beta."])
+                                           "</think>\n\nThe copy now says beta."],
+                                     max_context=16384)   # (byte tokens: the tools' prompt is long)
         self.svc = Service(self.engine, tok, ChatTemplate(Path(__file__).resolve().parents[1] / "serve/chat_template.jinja"))
         self.svc.workspaces = W.Workspaces(base / "workspaces")
         self.httpd = serve(self.svc, port=0)

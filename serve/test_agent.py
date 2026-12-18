@@ -172,7 +172,7 @@ class ServerLoop(unittest.TestCase):
         from serve.test_mcp import ScriptedEngine
         self.tmp = tempfile.TemporaryDirectory()
         tok = ByteTokenizer()
-        self.engine = ScriptedEngine(tok, scripts)
+        self.engine = ScriptedEngine(tok, scripts, max_context=16384)   # (byte tokens: the tools' prompt is long)
         self.svc = Service(self.engine, tok, ChatTemplate(Path(__file__).resolve().parents[1] / "serve/chat_template.jinja"))
         self.svc.workspaces = W.Workspaces(Path(self.tmp.name) / "workspaces")
         self.httpd = serve(self.svc, port=0)
