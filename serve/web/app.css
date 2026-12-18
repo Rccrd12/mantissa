@@ -337,7 +337,8 @@
 .think-head__btn .chev { flex: none; color: var(--st-ink-muted); transform: rotate(180deg); }
 .think-head__btn .think-cap__ico { margin-right: -1px; }
 .think-card:not(.is-live) .think-head { border-bottom: 1px solid var(--st-line); }
-.think-card.is-hidden .trace { display: none; }
+/* (Hide: the head alone - the live card's fixed height below must not keep an empty box) */
+.think-card.is-hidden .trace, .think-card.is-live.is-hidden .trace { display: none; }
 
 /* the rail: a step a row, its node on a line that runs through them */
 .trace { display: flex; flex-direction: column; padding: 2px 18px 14px 14px; }

@@ -144,6 +144,11 @@ REPORT_FACTS = re.compile(
     r"\d+ MiB of VRAM free|decode expert cache hit rate|draft switch|CPU expert kernels|\d+ windows, avg T)")
 
 
+# a log line with another line inside it (this server's "[mantissa] ...", or the engine's own "mantissa ...: " again
+# past its start): written while another writer wrote, with its end lost or elsewhere - not a fact a report can give
+BROKEN_LINE = re.compile(r".(?:\[mantissa\] |mantissa(?: generate| serve| decode timing| verify)?: )")
+
+
 def report_facts(lines, most=40) -> list:
     """The REPORT_FACTS lines of an engine log, each once - lines that differ only in their numbers are one, the
     latest kept - in the order of their latest place."""
@@ -151,6 +156,8 @@ def report_facts(lines, most=40) -> list:
     for i, ln in enumerate(lines):
         if REPORT_FACTS.search(ln):
             text = ln.strip()
+            if BROKEN_LINE.search(text):
+                continue                                # (another writer's line inside it: its own end is lost)
             if text.endswith("; policy is"):
                 # (the engine prints the GPU-rounding note between "; policy is" and its indented policy line)
                 for nxt in lines[i + 1:i + 6]:
@@ -197,6 +204,10 @@ QUEUE_WEDGED_S = 120.0
 QUEUE_WARN_S = 60.0
 # A request that arrives while the engine starts (a load, a context reload) waits this long for it, then gets the 503.
 START_WAIT_S = 600.0
+# A load's estimate before any load was timed here (Service.expected_load_s): the CUDA start and the warm-up, then the
+# model's file read at a common NVMe SSD's pace with the RAM locked for the GPU
+LOAD_FIXED_S = 15.0
+LOAD_GB_S = 1.0
 
 
 # ------------------------------------------------------------------------------------------------ engines
@@ -1014,7 +1025,7 @@ class StrataEngine:
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
-        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
+        self.log = open_log(log, encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0
         if log:
@@ -3012,6 +3023,7 @@ class Service:
         with self._engine_start:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
+            self._load_t0 = time.time()                  # (the chat's "Loading the model · 40%": load_progress)
             if self.arch_refused:                        # (the model failed its first-load check)
                 raise arch_check.ArchRefused(self.arch_refused)
             if self.standby is not None:                 # --start-unloaded: the first load (it starts the engine)
@@ -3040,7 +3052,52 @@ class Service:
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
+            self._loaded_in(time.time() - self._load_t0)
             print("[mantissa] the engine is running again", flush=True)
+
+    def _load_file(self) -> Path | None:
+        """Where the last load's seconds are kept beside the run config (not a *.json: never taken for a config)."""
+        return Path(str(self.config_path) + ".load-seconds") if self.config_path else None
+
+    def _loaded_in(self, secs: float) -> None:
+        """A load took `secs`: the next one's estimate, kept across starts - Mantissa for Windows starts unloaded, and
+        the first message of every start loads the model."""
+        self.engine.load_s = round(secs, 1)
+        f = self._load_file()
+        if f is not None:
+            try:
+                f.write_text(f"{secs:.1f}\n", encoding="utf-8")
+            except OSError:
+                pass
+
+    def expected_load_s(self) -> float | None:
+        """How long a load takes here: the last one (this start's, else the one kept beside the config), else a guess
+        from the model's size - reading it from the disk is most of the load."""
+        s = getattr(self.engine, "load_s", None)
+        if s:
+            return float(s)
+        f = self._load_file()
+        if f is not None:
+            try:
+                v = float(f.read_text(encoding="utf-8").strip())
+                if v > 0:
+                    return v
+            except (OSError, ValueError):
+                pass
+        try:
+            gb = os.path.getsize(getattr(self.engine, "model_path", "")) / 1e9
+        except (OSError, TypeError):
+            return None
+        return LOAD_FIXED_S + gb / LOAD_GB_S
+
+    def load_progress(self) -> int | None:
+        """The load running now, in percent of the expected time (expected_load_s), at most 99 until it is done; None
+        when nothing loads or no estimate is possible."""
+        t0 = getattr(self, "_load_t0", None)
+        if t0 is None or not self.loading():
+            return None
+        exp = self.expected_load_s()
+        return min(99, int(100 * (time.time() - t0) / exp)) if exp else None
 
     def unload(self, idle_for: float | None = None) -> str:
         """End the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, a context
@@ -3224,7 +3281,7 @@ class Service:
             t0 = time.time()
             try:
                 self._restart_with(n)
-                self.engine.load_s = round(time.time() - t0, 1)
+                self._loaded_in(time.time() - t0)
             except Exception as e:  # noqa: BLE001 - any failed start: put the old context back
                 err = f"the engine did not start with a {n}-token context ({e})"
                 print(f"[mantissa] {err}; starting it again with {old} ...", flush=True)
@@ -4308,6 +4365,7 @@ class Service:
             state = "unloaded" if self.unloaded else "idle"
         live = {"state": state, "queued": s.get("queued", 0), "active": active,   # (answering at once: --parallel)
                 "loading": self.loading(),          # (the model being loaded now: the Models page's Load, or a request)
+                "load_pct": self.load_progress(),   # (that load's progress, estimated from the last one's time)
                 "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
                 "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
@@ -8573,6 +8631,33 @@ def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     threading.Thread(target=orphan, name="parent-pid", daemon=True).start()
 
 
+def open_log(path: str, **kw):
+    """`path` opened to append text to, as open(path, "a") - on Windows with an append-only handle, so that every write
+    lands whole at the end of the file.  The engine's stderr, this server's own lines (tee_server_log) and the image
+    encoder's all go to the run's log, each through a handle of its own: with a plain "a" handle each writer moves to
+    the end and writes there, and two at once overwrote each other - a "draft switch" line in a report ended in the
+    middle of another line, its end lost.  An append-only handle has the system put each write at the end."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            FILE_APPEND_DATA, SYNCHRONIZE, SHARE_ALL, OPEN_ALWAYS, NORMAL = 0x4, 0x100000, 0x7, 4, 0x80
+            h = k32.CreateFileW(str(path), FILE_APPEND_DATA | SYNCHRONIZE, SHARE_ALL, None, OPEN_ALWAYS, NORMAL, None)
+            if h is not None and h != wintypes.HANDLE(-1).value:
+                try:
+                    return open(msvcrt.open_osfhandle(h, os.O_WRONLY | os.O_APPEND), "a", **kw)
+                except Exception:  # noqa: BLE001 - the handle closed; the plain way below
+                    k32.CloseHandle(wintypes.HANDLE(h))
+        except Exception:  # noqa: BLE001 - no ctypes or no handle: the plain way
+            pass
+    return open(path, "a", **kw)
+
+
 class ServerLogTee:
     """stdout as it was, and the same text appended to the run's log (where the engine already writes its own lines).
     This server only printed to the terminal, so a run whose window was closed - or that was started by a script - left
@@ -8636,7 +8721,7 @@ def tee_server_log(path: str) -> None:
     if not path or isinstance(sys.stdout, ServerLogTee):
         return
     try:
-        handle = open(path, "a", encoding="utf-8", buffering=1)
+        handle = open_log(path, encoding="utf-8", buffering=1)
     except OSError as e:
         print(f"[mantissa] this server's lines cannot also go to {path} ({e}): they stay on this terminal", flush=True)
         return
@@ -8806,7 +8891,7 @@ def main() -> int:
         if vcfg and is_gemma4_engine(cfg):
             vcfg = gemma4_vision_cap(cfg, vcfg)
         vcap = (vcfg or {}).get("max_tokens")           # (the config's own cap - the GPU's measured one aside)
-        vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
+        vlog = (open_log(cfg["log"], encoding="utf-8") if cfg.get("log") else None) if vcfg else None
         venv = dict(env)
         if vcfg and vcfg.get("gpu") and gpu_list(cfg):
             venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only

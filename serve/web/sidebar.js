@@ -31,7 +31,10 @@ export function status(plain = false) {
     const fig = live.tok_s && !plain ? `${fmt(live.tok_s, 1)} tok/s` : "";
     return {tone: "accent", text: (fig ? `Writing · ${fig}` : "Writing") + many, word: "Writing", fig: fig + many};
   }
-  if (live.loading) return {tone: "info", text: "Loading the model", word: "Loading", fig: ""};
+  if (live.loading) {
+    const pct = live.load_pct != null && !plain ? `${live.load_pct}%` : "";
+    return {tone: "info", text: pct ? `Loading · ${pct}` : "Loading the model", word: "Loading", fig: pct};
+  }
   // (unloaded - Mantissa for Windows starts so, or the Models page's Unload: the first message loads it)
   if (live.state === "unloaded") return {tone: "muted", text: "Not loaded", word: "Not loaded", fig: ""};
   // (idle and connected: Ready, as the new chat's box and the model's menu say it - one word for one state)

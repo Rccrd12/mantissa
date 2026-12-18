@@ -218,7 +218,9 @@ class Answer extends Component {
       streaming, show: P.show, level: lv && lv.id !== "none" ? lv : null,
       live: tok && {tokens: tok.n, rate: tok.rate, secs: m._th0 ? (performance.now() - m._th0) / 1000 : null},
       reading: streaming && live.state === "reading" ? {tokens: live.prompt_total || live.prompt_tokens,
-        pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null});
+        pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null,
+      // (a message sent with the model unloaded waits for its load: that, not the prompt, is what it waits for)
+      loading: streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null});
     const body = this.body;
     const thinking = state === "live" || state === "wait";
     let html = !m.text && streaming && thinking ? "" : answerHtml(m, streaming);

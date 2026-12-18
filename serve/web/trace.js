@@ -180,7 +180,7 @@ export const RUN_SLICE = 40;          // a folded run opens this many steps at a
 const LIVE_CHARS = 6000;              // the live card keeps about this much of the reasoning to scroll back to
 
 // el: the answer's .think box.  o: {streaming, level ({id, name} or null), live ({tokens, rate, secs} while it thinks),
-// reading ({tokens, pct} while the prompt is read), show (P.show: the live card's steps shown by default)}.
+// reading ({tokens, pct} while the prompt is read), loading ({pct} while the model loads for it), show (P.show: the live card's steps shown by default)}.
 // Returns the state it drew: "", "wait", "live", "cap" or "open".
 export function paintTrace(el, m, o) {
   const v = viewOf(m), hasTools = (m.tools || []).some((t) => inTrace(m, t));
@@ -206,56 +206,69 @@ export function paintTrace(el, m, o) {
   const rtok = m.speed && m.speed.reasoning != null ? m.speed.reasoning : o.streaming && m._nr ? m._nr : null;
 
   if (state === "wait" || state === "cap") {
-    let h;
+    let h, title, nums;
     if (state === "wait") {
-      const r = o.reading, nums = r && r.tokens ? `${fmt(r.tokens)} tok${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
-      h = `<span class="spin" aria-hidden="true"></span><span class="think-cap__title">Reading the prompt</span>` +
-          (nums ? `<span class="think-cap__nums num">${nums}</span>` : "");
+      const r = o.reading, l = o.loading;
+      title = l ? "Loading the model" : "Reading the prompt";
+      nums = l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
+        : r && r.tokens ? `${fmt(r.tokens)} tok${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
+      // (one shell while it waits, its words and numbers patched in place: drawn again at every percent, the spinner
+      //  started its turn over each time)
+      h = `<span class="spin" aria-hidden="true"></span><span class="think-cap__title"></span><span class="think-cap__nums num"></span>`;
     } else {
       const secs = m.thinkSecs != null ? secondsText(m.thinkSecs) : null;
-      const title = m.stopped && !m.text ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts";
-      const nums = [rtok ? `${ktok(rtok)} tokens` : null, ran ? `${ran} tool${ran > 1 ? "s" : ""}` : null].filter(Boolean).join(" · ");
-      h = ico(m.stopped && !m.text ? "stop" : "thinking", "think-cap__ico") + `<span class="think-cap__title">${esc(title)}</span>` +
-          barHtml(m) + (nums ? `<span class="think-cap__nums num">${nums}</span>` : "") + ico("chevron", "chev");
+      title = m.stopped && !m.text ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts";
+      nums = [rtok ? `${ktok(rtok)} tokens` : null, ran ? `${ran} tool${ran > 1 ? "s" : ""}` : null].filter(Boolean).join(" · ");
+      h = ico(m.stopped && !m.text ? "stop" : "thinking", "think-cap__ico") + `<span class="think-cap__title"></span>` +
+          barHtml(m) + `<span class="think-cap__nums num"></span>` + ico("chevron", "chev");
     }
     if (cap._h !== h) { cap._h = h; cap.innerHTML = h; }
+    const t = cap.querySelector(".think-cap__title"), n = cap.querySelector(".think-cap__nums");
+    if (t.textContent !== title) t.textContent = title;
+    if (n.textContent !== nums) n.textContent = nums;
+    n.hidden = !nums;
     cap.classList.toggle("is-wait", state === "wait");
     cap.classList.toggle("is-stopped", state === "cap" && !!m.stopped && !m.text);
     cap.disabled = state === "wait";
     cap.setAttribute("aria-expanded", "false");
-    cap.setAttribute("aria-label", state === "wait" ? "Reading the prompt" : `${cap.textContent.trim()}. Show the reasoning`);
+    cap.setAttribute("aria-label", state === "wait" ? (o.loading ? "Loading the model" : "Reading the prompt")
+      : `${cap.textContent.trim()}. Show the reasoning`);
     return state;
   }
 
   // the card: live, or open after the fact
   const items = itemsOf(m), r = m.reasoning;
-  let h;
+  let h, stats;
   if (state === "live") {
     const L = o.live || {}, hide = v.hide != null ? v.hide : !o.show;
-    const stats = [L.secs != null ? `<span>${fmt(L.secs, L.secs < 10 ? 1 : 0)} <small>s</small></span>` : "",
+    stats = [L.secs != null ? `<span>${fmt(L.secs, L.secs < 10 ? 1 : 0)} <small>s</small></span>` : "",
                    hide && L.tokens ? `<span>${ktok(L.tokens)} <small>tok</small></span>` : "",
                    hide && L.rate ? `<span>${fmt(L.rate, L.rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
     h = `<span class="think-pulse" aria-hidden="true"></span><span class="think-head__title">Thinking</span>${levelHtml(o.level)}` +
-        `<span class="think-head__stats num">${stats}</span>` +
+        `<span class="think-head__stats num"></span>` +
         `<button type="button" class="think-hide" data-think="hide" aria-expanded="${!hide}">${hide ? "Show" : "Hide"}</button>`;
     card.classList.toggle("is-hidden", hide);
   } else {
     const secs = m.thinkSecs != null ? secondsText(m.thinkSecs) : null;
     const rate = m.speed && m.speed.rate;
-    const stats = [rtok ? `<span>${fmt(rtok)} <small>tok</small></span>` : "",
+    stats = [rtok ? `<span>${fmt(rtok)} <small>tok</small></span>` : "",
                    rate ? `<span>${fmt(rate, rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
     h = `<button type="button" class="think-head__btn" data-think="close" aria-expanded="true">` +
         ico(m.stopped && !m.text ? "stop" : "thinking", "think-cap__ico") +
         `<span class="think-head__title">${esc(m.stopped && !m.text ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts")}</span>` +
-        barHtml(m) + `<span class="think-head__stats num">${stats}</span>${levelHtml(o.level)}${ico("chevron", "chev")}</button>`;
+        barHtml(m) + `<span class="think-head__stats num"></span>${levelHtml(o.level)}${ico("chevron", "chev")}</button>`;
     card.classList.remove("is-hidden");
   }
+  // the head is drawn again only when what it says changes, its clock and counts patched in place: drawn again every
+  // tick, its Hide / Show button was a new one between the press and the release, and the click went nowhere
   if (head._h !== h) {
     const had = document.activeElement && head.contains(document.activeElement) ? document.activeElement.dataset.think : null;
     head._h = h;
+    head._stats = null;
     head.innerHTML = h;
     if (had) { const b = head.querySelector(`[data-think="${had}"]`); if (b) b.focus({preventScroll: true}); }
   }
+  if (head._stats !== stats) { head._stats = stats; head.querySelector(".think-head__stats").innerHTML = stats; }
   card.classList.toggle("is-live", state === "live");
   if (card.classList.contains("is-hidden")) { sync(rail, []); return state; }
 

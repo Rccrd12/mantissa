@@ -94,6 +94,7 @@
 #include <cmath>
 #include <limits>
 #include <cctype>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -106,6 +107,28 @@
 #include <vector>
 
 namespace {
+// A long line to stderr in one write.  stderr is unbuffered, and on Windows, redirected to the run's log, fprintf
+// writes it a piece at a time (each piece of text, each number): the server writes its own lines to the same log, and
+// one landing between two pieces broke the line in two - a report's "draft switch" line ended inside another.
+#if defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void err_line(const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    const size_t len = std::min((size_t) n, sizeof buf - 1);
+    std::fflush(stderr);
+#if defined(_WIN32)
+    (void) _write(_fileno(stderr), buf, (unsigned) len);
+#else
+    (void) !write(fileno(stderr), buf, len);
+#endif
+}
+
 // perf-review D-4: the lent slots are refilled with queued copies and one wait; MANTISSA_REFILL_BLOCKING=1 waits on each
 bool refill_blocking() {
     static const bool v = std::getenv("MANTISSA_REFILL_BLOCKING") != nullptr;
@@ -6328,7 +6351,7 @@ int main(int argc, char** argv) {
                 df_now = df_next;
             }
             if (s_both && dswitch.rounds(strata::spec::DraftSwitch::kMtp) + dswitch.rounds(strata::spec::DraftSwitch::kDflash2) > 0)
-                std::fprintf(stderr, "mantissa serve: draft switch: MTP %lld rounds (%.1f tokens, %.3f tok/ms), DFlash 2 %lld "
+                err_line("mantissa serve: draft switch: MTP %lld rounds (%.1f tokens, %.3f tok/ms), DFlash 2 %lld "
                                      "(%.1f, %.3f tok/ms), %lld switches, drafting with %s at the end\n",
                              (long long) dswitch.rounds(strata::spec::DraftSwitch::kMtp),
                              dswitch.tokens(strata::spec::DraftSwitch::kMtp), dswitch.rate(strata::spec::DraftSwitch::kMtp),
