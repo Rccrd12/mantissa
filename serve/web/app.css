@@ -218,6 +218,9 @@
 .chat, .mon { position: relative; flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; }
 .chat-head { height: 56px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 12px 0 14px; }
 .chat-head__left, .chat-head__right { display: flex; align-items: center; gap: 4px; min-width: 0; }
+/* incognito on: the accent, like a switch that is on (the chat is not saved) */
+.incognito-btn.is-on, .incognito-btn.is-on:hover { background: var(--st-accent-tint); color: var(--st-accent-text); }
+.chat-head--float .chat-head__right { gap: 8px; }
 .model-btn { display: flex; align-items: center; gap: 6px; height: 40px; padding: 0 10px; border: 0; border-radius: var(--st-r-row);
              background: transparent; color: var(--st-ink); font-size: 17px; font-weight: 600; white-space: nowrap; }
 .model-btn .st-icon { color: var(--st-ink-muted); }

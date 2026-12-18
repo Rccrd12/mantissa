@@ -117,6 +117,21 @@ class StreamJobFiles(StreamJobs.__bases__[0]):
         self.assertEqual(items, job.items)
         self.assertAlmostEqual(back.ended, job.ended, places=3)
 
+    def test_an_incognito_chat_s_answer_never_reaches_the_disk(self):
+        # strata_private (the web app's incognito chat): no answer file, so a restart brings nothing back; in RAM it
+        # goes PRIVATE_KEEP_S after its end (a page that read it to its end has it forgotten at once: _stream_job)
+        job = S.StreamJob("chatcmpl-inc", chunks(20), threading.Event(), private=True)
+        S.jobs_put(job)
+        self.assertTrue(StreamJobs.wait_done(self, job))
+        time.sleep(0.05)
+        self.assertEqual(list(self.dir.glob("*.jsonl")), [])
+        self.assertEqual(len(job.wait(0, 0)[0]), 20)
+        job.ended = time.time() - S.PRIVATE_KEEP_S - 1
+        S.jobs_put(S.StreamJob("chatcmpl-next", chunks(1), threading.Event()))
+        self.assertNotIn("chatcmpl-inc", S.JOBS)
+        self.assertEqual(self.restart(), 1)                      # (only the other answer)
+        self.assertNotIn("chatcmpl-inc", S.JOBS)
+
     def test_an_answer_cut_by_a_stop_comes_back_with_a_note(self):
         f = self.dir / "chatcmpl-cut.jsonl"
         f.write_text('{"id": "x", "i": 0}\n{"id": "x", "i": 1}\n{"id": "x", "i"', encoding="utf-8")   # torn last line

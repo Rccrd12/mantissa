@@ -5475,8 +5475,9 @@ class Service:
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  With a
-        transcript (serve/transcript.py) the model's text goes there too, token by token, as it is written."""
-        if TRANSCRIPT is None:
+        transcript (serve/transcript.py) the model's text goes there too, token by token, as it is written - not an
+        incognito chat's (the web app's `strata_private`)."""
+        if TRANSCRIPT is None or (sampling or {}).get("_private"):
             yield from self._run(ids, thinking, tools, max_new, sampling, cancel)
             return
         turn = TRANSCRIPT.turn(api=(sampling or {}).get("_api"), prompt_tokens=len(ids), thinking=bool(thinking),
@@ -6089,7 +6090,7 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
     """One compact line per request while diagnosing blank/empty turns. Set MANTISSA_DEBUG=1 to enable."""
-    if not os.environ.get("MANTISSA_DEBUG"):
+    if not os.environ.get("MANTISSA_DEBUG") or req.get("_private"):   # (an incognito chat: not even its first words)
         return
     last = messages[-1] if messages else {}
     body = last.get("content")
@@ -6552,13 +6553,14 @@ class StreamJob:
     cancels it - a dropped connection, or nobody reading it for hours, does not: it runs to its end, and the page
     takes the whole of it up whenever it comes back (JOBS keeps it for a day after it ends)."""
 
-    def __init__(self, jid: str, chunks, cancel: threading.Event):
-        self.id, self.cancel = jid, cancel
+    def __init__(self, jid: str, chunks, cancel: threading.Event, private: bool = False):
+        self.id, self.cancel, self.private = jid, cancel, private
         self.items: list = []
         self.done, self.ended = False, None
         self.readers = 0
         self.cv = threading.Condition()
-        self.log, self.flushed = job_file(jid), time.time()   # its chunks on disk too: a restart keeps the answer
+        # its chunks on disk too: a restart keeps the answer (an incognito chat's: in RAM only, PRIVATE_KEEP_S)
+        self.log, self.flushed = (None if private else job_file(jid)), time.time()
         threading.Thread(target=self._run, args=(chunks,), daemon=True, name="strata-job").start()
 
     @classmethod
@@ -6567,7 +6569,7 @@ class StreamJob:
         job = cls.__new__(cls)
         job.id, job.cancel, job.items = jid, threading.Event(), items
         job.done, job.ended, job.readers, job.cv = True, ended, 0, threading.Condition()
-        job.log = None
+        job.log, job.private = None, False
         return job
 
     def reader(self, on: bool):
@@ -6626,6 +6628,7 @@ JOBS_LOCK = threading.Lock()
 
 JOB_KEEP_S = 86400   # a finished web-app answer stays this long for a page that comes back to it (a phone, next day)
 JOB_KEEP_N = 32      # and at most this many finished ones (the oldest go first; a running one is never dropped)
+PRIVATE_KEEP_S = 600  # an incognito chat's answer: forgotten once read to its end, else this long after it ends
 
 
 JOBS_DIR: Path | None = None   # the answers' files (answers/ beside the config); None: in RAM only
@@ -6702,7 +6705,8 @@ def jobs_put(job: StreamJob) -> None:
     never cancelled here: only the page's Stop ends one early."""
     with JOBS_LOCK:
         now = time.time()
-        for k in [k for k, j in JOBS.items() if j.done and now - (j.ended or now) > JOB_KEEP_S]:
+        for k in [k for k, j in JOBS.items()
+                  if j.done and now - (j.ended or now) > (PRIVATE_KEEP_S if getattr(j, "private", False) else JOB_KEEP_S)]:
             _jobs_forget(k)
         done = sorted((j for j in JOBS.values() if j.done), key=lambda j: j.ended or now)
         while done and len(done) >= JOB_KEEP_N:
@@ -8617,6 +8621,7 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
+            req["_private"] = req.get("strata_private") is True   # an incognito chat: no transcript, no answer file
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
             messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False))
@@ -8714,7 +8719,8 @@ def make_handler(svc: Service):
                     return
                 first = next(chunks)
                 job = StreamJob(first["id"], itertools.chain(
-                    [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel)
+                    [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel,
+                    private=req["_private"])
                 jobs_put(job)
                 self._sse()
                 self._stream_job(job, 0)
@@ -8753,6 +8759,9 @@ def make_handler(svc: Service):
                     if done and n >= len(job.items):
                         self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
+                        if job.private:                  # an incognito chat's answer: read to its end, gone
+                            with JOBS_LOCK:
+                                _jobs_forget(job.id)
                         return
             except OSError:
                 return

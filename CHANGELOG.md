@@ -135,6 +135,11 @@ whatever conversation ran in between. The app's own start is also read while the
 it ready. Another system prompt, other tools or another thinking level is another start, kept beside it (four at most,
 1 GB of RAM: `--keep-prefix-gb`, `MANTISSA_KEEP_PREFIX_GB`).
 
+**Incognito chats.** The button left of a chat's ⋯ menu keeps the chat out of the list and out of the browser's
+storage: opening another chat, a new one or reloading the page deletes it. Click it again and the chat is saved like
+any other. Only a new chat can be made incognito. Its answers are not written to the server's disk either (no answer file for the page to come back to, no
+line in transcript.log), and one read to its end is dropped from memory at once.
+
 ## 2.0.4 (2026-12-16)
 
 **Qwen4 K-quant models: Q6_K experts computed several tokens at once on AVX-2 CPUs.** The multi-token AVX-2 CPU expert path now handles `Q6_K` rows (used in `UD-Q4_K_XL` and other K-quant mixes) alongside the other i-quant and K-quant formats, reading each expert weight once per verify window instead of once per token.

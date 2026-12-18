@@ -1053,6 +1053,40 @@ console.log(JSON.stringify({ids: all.map((c) => c.id), taken: taken.map((c) => c
         self.assertEqual(got["a"]["messages"][0]["images"][0]["url"], "data:image/png;base64,AAAA")   # (its picture back)
         self.assertEqual(got["b"], "kept")                                    # (IndexedDB's is newer: it stays)
 
+    def test_an_incognito_chat_is_never_saved_and_goes_when_left(self):
+        # the header's incognito switch: the chat stays out of the list and out of IndexedDB; leaving it deletes it;
+        # turned off, it is saved like any other
+        got = self.node("""
+const ch = await import(web + "/chats.js");
+const lib = await import(web + "/lib.js");
+const puts = [];
+document.getElementById = () => null;
+lib.db.put = async (c) => { puts.push(c.id); };
+lib.db.del = async () => {};
+st.S.chats = [];
+const c = ch.newChatObj();
+st.S.current = c;
+await ch.setIncognito(c, true);
+c.messages.push({id: "u1", role: "user", text: "secret"});
+ch.saveChat(c);
+const out = {listed: st.S.chats.includes(c), puts: [...puts], newChatLeaves: null};
+await ch.setIncognito(c, false);
+out.savedOff = st.S.chats.includes(c) && puts.includes(c.id);
+await ch.setIncognito(c, true);
+out.startedStays = !c.incognito && st.S.chats.includes(c);              // a chat already started can't become one
+const d = ch.newChatObj();
+ch.openChat(d);
+await ch.setIncognito(d, true);
+d.messages.push({id: "u2", role: "user", text: "again"});
+ch.newChat();
+out.newChatLeaves = st.S.current !== d && d.messages.length === 0 && !st.S.current.incognito && !st.S.chats.includes(d);
+console.log(JSON.stringify(out));""")
+        self.assertFalse(got["listed"])
+        self.assertEqual(got["puts"], [])
+        self.assertTrue(got["savedOff"])
+        self.assertTrue(got["startedStays"])
+        self.assertTrue(got["newChatLeaves"])
+
     def test_experts_on_the_ssd_have_their_bytes_like_the_other_tiers(self):
         got = self.node("""
 const n = {vram_used: 300, ram_used: 500, vram_gb: 12.5, ram_gb: 20.25, disk_gb: 31.4};

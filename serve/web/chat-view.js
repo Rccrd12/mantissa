@@ -8,6 +8,7 @@ import {mcpOn, webOn, zimReady} from "./server.js";
 import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
         regenerate, regenerateAt, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter,
         MODES, modeOf, openPlan, sendNow, setMode} from "./chats.js";
+import {setIncognito} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, planHtml, secondsText, stuckHtml, toolHtml,
         traceClick} from "./trace.js";
@@ -71,6 +72,16 @@ function ModelMenu({open, close, anchor}) {
   <//>`;
 }
 
+// the incognito switch, left of the ⋯ menu: on, the chat is not saved and goes when it is left
+// (only a new chat can become one: a chat already started stays saved)
+function IncognitoBtn({cls}) {
+  const on = !!S.current.incognito;
+  if (!on && S.current.messages.length) return null;
+  return html`<button type="button" class=${`${cls} incognito-btn${on ? " is-on" : ""}`} aria-pressed=${String(on)}
+    aria-label="Incognito chat" title=${on ? "Incognito. Click to save this chat." : "Incognito: don't save this chat"}
+    onClick=${() => setIncognito()}><${Icon} name="incognito"/></button>`;
+}
+
 // (empty: a new chat - the message box says which model answers, so no model button up here).  The model and its context
 // are one capsule: the context is the model's.
 function Header({empty}) {
@@ -82,7 +93,8 @@ function Header({empty}) {
       <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
       ${empty ? html`<span></span>` : html`<button type="button" ref=${mBtn} class="model-btn model-btn--phone" aria-haspopup="menu" aria-expanded=${String(model)}
         onClick=${() => setModel(!model)}>${name}<${Icon} name="chevron" sm/></button>`}
-      <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button>
+      <span class="chat-head__right"><${IncognitoBtn} cls="glass-btn"/>
+        <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></span>
       ${empty ? null : html`<${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>`}
     </header>`;
   }
@@ -103,6 +115,7 @@ function Header({empty}) {
     <div class="chat-head__right">
       ${empty ? null : html`<button type="button" class="icon-btn" aria-label="Preview" title="Preview" aria-pressed=${String(previewOpen())}
         onClick=${togglePreview}><${Icon} name="panel-right"/></button>`}
+      <${IncognitoBtn} cls="icon-btn"/>
       <span class="anchor">
         <button type="button" ref=${oBtn} class="icon-btn" aria-label="Chat options" title="Chat options" aria-haspopup="menu"
           aria-expanded=${String(opts)} onClick=${() => setOpts(!opts)}><${Icon} name="ellipsis"/></button>
@@ -867,6 +880,7 @@ function Composer({strip}) {
 function note() {
   if (S.hint) return S.hint;
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
+  if (S.current.incognito) return "Incognito chat. It's deleted when you leave it.";
   const mcp = S.health.mcp_tools && mcpOn();
   if (webOn()) return remote ? "Runs on your PC. The model can search the web." : "Runs on this machine. The model can search the web.";
   if (remote) return mcp ? "Runs on your PC. MCP tools can reach the web." : "Runs on your PC.";
