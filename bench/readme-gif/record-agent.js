@@ -13,7 +13,7 @@ const num = (k, d) => Number(opt(k, d));
 const SCALE = num('--scale', 1.5), ALLOW_WAIT = num('--allow-wait-s', 1.2), END_S = num('--end-s', 150);
 const PREVIEW_S = num('--preview-s', 6), MON_S = num('--monitor-s', 0), CHANNEL = opt('--channel', 'msedge');
 const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf8').trim()
-  : 'Make expenses.csv with a month of sample expenses, a Python script that prints the total per category, and a web page that charts them. Run the script.';
+  : 'Make expenses.csv with a month of sample expenses and a Python script that writes chart.html, a bar chart of the total per category. Run it.';
 
 (async () => {
   fs.mkdirSync(out, { recursive: true });
@@ -85,9 +85,13 @@ const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf
   await p.waitForTimeout(1500);
 
   // the script in the Preview, run there
+  const page = p.locator('button[data-a="made-open"][data-made$=".html"]').first();
   const py = p.locator('button[data-a="made-open"][data-made$=".py"]').first();
   if (PREVIEW_S > 0 && await p.locator('.pv').isVisible().catch(() => false)) {   // it opened by itself on a picture
     mark('preview open'); await p.waitForTimeout(PREVIEW_S * 1000);
+  } else if (PREVIEW_S > 0 && await page.isVisible().catch(() => false)) {        // the page the script made
+    await page.scrollIntoViewIfNeeded().catch(() => {});
+    await page.click(); mark('preview page'); await p.mouse.move(1270, 790); await p.waitForTimeout(PREVIEW_S * 1000);
   } else if (PREVIEW_S > 0 && await py.isVisible().catch(() => false)) {
     await py.scrollIntoViewIfNeeded().catch(() => {});
     await py.click(); mark('preview'); await p.waitForTimeout(1500);
