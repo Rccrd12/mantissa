@@ -7,6 +7,7 @@ export const S = {
   // what the server says
   health: {model: "mantissa", images: false, max_context: 0, version: null, api_key: false, mcp_tools: false},
   metrics: null,            // GET /metrics, every second
+  metricsAt: 0,             // when that poll was sent (performance.now())
   conn: "connecting",       // "ok", "connecting", "down" (three failed polls), "key" (an API key is needed)
   mcp: {servers: [], tools: 0},
   ctxInfo: null,            // GET /api/context
