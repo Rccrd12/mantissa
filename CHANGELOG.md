@@ -124,6 +124,9 @@ hidden at sign-in, the model loaded by the first request. A loaded model keeps i
 devices still reach it only through Settings › Use on your phone, with its protection. Needs the new Mantissa.exe of
 this release.
 
+**Files dragged from Explorer attach to the chat in the app.** The window's own drop handler took them before the
+page, so a drop in Mantissa's window did nothing; the chat's drop, which already worked in the browser, now gets them.
+
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
 the other is more than 5% faster than both runs: on RTX 30 cards (sm_86) DFlash 2's block can cost more than it saves.

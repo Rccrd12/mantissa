@@ -244,6 +244,9 @@ fn window(h: &AppHandle, test: bool) -> tauri::Result<WebviewWindow> {
             _ => PermissionResponse::Default,
         })
         .zoom_hotkeys_enabled(true)
+        // Files dragged in from Explorer: Tauri's own drop handler took them before the page, so the chat's drop
+        // (serve/web/chat-view.js) never saw them.  Without it WebView2 hands them to the page, like a browser.
+        .disable_drag_drop_handler()
         .on_document_title_changed(|w, title| {
             self_test_seen(&title);
             let t = title.trim();
