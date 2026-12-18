@@ -4,6 +4,20 @@
 [PR #179](https://github.com/Rccrd12/mantissa/pull/179) and the commits cited below. To run the model, see the short
 guide [models/mistral-5-nano.md](models/mistral-5-nano.md).*
 
+## At a glance
+
+`IQ2_XXS` (28.95 GB) on an RTX 5070 Laptop (8 GB) with 32 GB of RAM, against llama.cpp PR 35028 on the same file and
+machine. Greedy decoding; details and caveats in section 6.
+
+| | Mantissa | llama.cpp |
+|---|---|---|
+| Perplexity, 512-token text | 9.92 | 9.76 ± 1.63 |
+| Decode, code prompt, same dense weights, interleaved runs | 17.4 tok/s | 14.0 tok/s |
+| Decode, code prompt, shipped config (dense Q5_0) | 19.5-20.6 tok/s | not rerun |
+| Prefill, 4K / 16K / 32K / 64K tokens | 291 / 345 / 350 / 324 tok/s | 147-164 / 302-305 / 319-364 / 363 tok/s |
+| Decode after 4K / 16K / 32K / 64K, repeating prompt | 24.3 / 21.9 / 24.2 / 23.3 tok/s | 25.3 / 25.3 / 22.0 / 24.4 tok/s |
+| MTP, two drafts | +9% short prompt, -13% to -21% long context | not supported |
+
 ## Abstract
 
 Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) is a 95B-parameter mixture-of-experts model with 7B active
@@ -18,6 +32,25 @@ with the dense weights requantized to Q5_0; prompt processing is 80% faster at 4
 which loses on this hardware because each drafted token selects its own experts, and a custom RAM tier, which loses to
 the OS page cache on an SSD whose throughput depends on read size rather than queue depth. Finally, we list the
 measurement pitfalls that misled us, since they apply to anyone benchmarking a model larger than their RAM.
+
+## Contents
+
+1. [Introduction](#1-introduction)
+2. [Background: the model](#2-background-the-model)
+3. [Correctness](#3-correctness)
+4. [System design](#4-system-design)
+5. [Experimental setup](#5-experimental-setup)
+6. [Results](#6-results)
+7. [Where the time goes](#7-where-the-time-goes)
+8. [Negative results](#8-negative-results)
+9. [Benchmarking pitfalls](#9-benchmarking-pitfalls)
+10. [Limitations](#10-limitations)
+11. [Future work](#11-future-work)
+12. [Conclusion](#12-conclusion)
+- [Appendix A. Every llama.cpp run](#appendix-a-every-llamacpp-run)
+- [Appendix B. Timeline](#appendix-b-timeline)
+- [Appendix C. Engine settings](#appendix-c-engine-settings)
+- [Acknowledgements](#acknowledgements)
 
 ## 1. Introduction
 
@@ -104,7 +137,8 @@ not fit in RAM is paged in from the SSD by Windows.
 
 **Mantissa** puts the dense parts in VRAM too, but:
 
-- **requantizes them from Q8_0 to Q5_0 on load** (`NEMO_DENSE_Q=5`), from 4.6 to about 3 GB;
+- **requantizes them from Q8_0 to Q5_0 on load** (`NEMO_DENSE_Q=5`), from 4.59 to 3.34 GB (the output head stays
+  Q8_0 unless `NEMO_DENSE_Q_HEAD=1`);
 - turns all remaining VRAM into a **cache of frequently selected experts** (1,379 experts with Q5_0 dense weights,
   671 with Q8_0), admitted by selection frequency on a background thread (`NEMO_ADMIT_ASYNC`);
 - computes the experts the cache misses on the CPU (the **lane**) **concurrently** with the GPU, which computes the
@@ -161,7 +195,7 @@ one: **0.4 s instead of 25 s** on a 2,000-token chat (6301f85).
 | GPU | NVIDIA RTX 5070 Laptop, 8 GB |
 | SSD | SK hynix PC801 2 TB NVMe, software BitLocker (XTS-AES 128), NTFS |
 | OS | Windows, with the usual desktop apps open |
-| Baseline | llama.cpp PR 35028, commit 14e7c7a, `llama-completion` |
+| Baseline | llama.cpp PR 35028, commit 14e7c7a, `llama-completion` (`llama-bench` for the first day) |
 
 **Workloads.**
 - *Code prompt:* a short request for a program, 22-24 tokens in, 300 out, greedy. Every token selects different
@@ -450,7 +484,8 @@ latency is the bottleneck, and the benchmark prompt decides whether it shows up.
 
 ## Appendix A. Every llama.cpp run
 
-`llama-completion` from PR 35028, commit 14e7c7a, always `-m …IQ2_XXS.gguf -ngl 99 --temp 0`.
+PR 35028, commit 14e7c7a, always `-m …IQ2_XXS.gguf -ngl 99`. The first four rows are `llama-bench`; the others are
+`llama-completion` with `--temp 0`.
 
 | When | Options | Prompt | Prefill tok/s | Decode tok/s |
 |---|---|---|---|---|
