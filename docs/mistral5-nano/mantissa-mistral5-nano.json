@@ -1,6 +1,6 @@
 {
  "exe": "build/mantissa-nemochonk",
- "args": ["--model", "models/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf", "--max-context", "16384"],
+ "args": ["--model", "models/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf", "--max-context", "32768"],
  "env": {"NEMO_CPU_THREADS": "12", "NEMO_BATCH": "2048", "NEMO_DENSE_Q": "5"},
  "tokenizer": "mistral5-nano/tokenizer",
  "model_name": "mistral-5-nano",
