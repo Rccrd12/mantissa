@@ -1378,7 +1378,7 @@ struct Engine {
     // Q8_0 unless NEMO_DENSE_Q_HEAD=1.  Off by default: it changes the model's numbers.
     int dense_q = 0;
     bool dense_q_head = false;
-    bool ram_free = true;   // NEMO_RAM_FREE (see ramfree)
+    bool ram_free = false;   // NEMO_RAM_FREE=1 (see ramfree): off, on the laptop 15% fewer SSD reads but no faster
     static std::vector<uint8_t> requant_q8_0(const uint8_t* q8, size_t nb, int bits) {
         const size_t ob = bits == 4 ? 18 : 22;
         std::vector<uint8_t> out(nb * ob);
@@ -1519,7 +1519,7 @@ struct Engine {
         dense_q = env_int("NEMO_DENSE_Q", 0, 0, 8);
         if (dense_q != 0 && dense_q != 4 && dense_q != 5) die("NEMO_DENSE_Q: 4 or 5");
         dense_q_head = env_on("NEMO_DENSE_Q_HEAD", false);
-        ram_free = env_on("NEMO_RAM_FREE", true);
+        ram_free = env_on("NEMO_RAM_FREE", false);
         if (ram_free) { ramfree::process_priority(true); ramfree::thread_priority(true); }
         g = std::make_unique<Gguf>(path);
         const strata::MetaValue* arch = g->get("general.architecture");

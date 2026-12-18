@@ -56,6 +56,7 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_TIER=1`: the lane's experts in a cache of the engine's own, read straight from the SSD, instead of Windows' file cache; on the laptop it held less and was slower.
 - `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.
 - `NEMO_DENSE_Q=5`: the dense layers on the GPU in Q5_0 instead of Q8_0, which leaves room for twice the experts: 19.6 tok/s against 16.8 on the laptop, perplexity 1.2-1.6% higher on code and technical prose. The config sets it; `4` loses about 9%.
+- `NEMO_RAM_FREE=1`: the weights the GPU holds leave Windows' file cache first; on the laptop 15% fewer SSD reads, no faster.
 - `NEMO_ATTN_IDX=0`: attention over every past position instead of only the 2,048 the indexer keeps; slower past 16K, 201 tok/s reading a 64K prompt against 324.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3.
