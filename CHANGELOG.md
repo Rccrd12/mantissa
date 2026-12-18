@@ -29,9 +29,8 @@ Responses. [HARNESSES.md](docs/HARNESSES.md).
 **A scanned PDF attaches before the model has loaded.** With a model that reads images but was not loaded yet, its pages
 were refused as if the model read none; they now attach as pictures, as they do once it has loaded.
 
-**A model without images reads a scanned PDF's text.** Its pages are read by the OCR Windows already has, up to 20, and
-attached as text with a note that names and numbers may be misread; elsewhere by tesseract when it is installed. Without
-an OCR the message says to choose a model that reads images.
+**A model without images does not get a scanned PDF.** The PDF is not attached, and the message says to turn images on or
+to choose a model that reads them.
 
 **The model works on copies of your files.** Each chat has a folder of its own: the model copies a file
 or a folder of this PC into it, then reads, searches and changes the copies, never the originals. Under the answer each

@@ -18,7 +18,6 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import ocr    # noqa: E402
 from serve import pdf as pdfmod    # noqa: E402
 from serve.frontend import ChatTemplate    # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve    # noqa: E402
@@ -94,7 +93,7 @@ class Extract(unittest.TestCase):
 
     def test_scanned_pdf_without_images_says_so(self):
         r = pdfmod.extract(_pdf([b""]), want_images=False, text_limit=LIMIT)
-        self.assertIn("no text layer", r["error"]["message"])
+        self.assertIn("is a scan", r["error"]["message"])
 
     def test_not_a_pdf(self):
         r = pdfmod.extract(b"hello, not a PDF at all", want_images=True, text_limit=LIMIT)
@@ -134,55 +133,7 @@ class MissingPoppler(unittest.TestCase):
     def test_no_pictures_wanted_says_so(self):
         with mock.patch.object(shutil, "which", return_value=None):
             r = pdfmod.extract(_pdf([b""]), want_images=False, text_limit=LIMIT)
-        self.assertIn("no text layer", r["error"]["message"])
-
-
-class Ocr(unittest.TestCase):
-    """A scan sent to a model that reads no pictures: its pages' text by the system's OCR (serve/ocr.py), said as
-    such; without an OCR, an error that says what to do."""
-    PAGES = [("image/jpeg", b"\xff\xd8\xff page 1"), ("image/jpeg", b"\xff\xd8\xff page 2")]
-
-    def extract(self, **kw):
-        with mock.patch.object(shutil, "which", return_value=None), \
-                mock.patch.object(pdfmod.pdf_text, "page_pictures", return_value=self.PAGES):
-            return pdfmod.extract(_pdf([b"", b""]), want_images=False, text_limit=LIMIT, **kw)
-
-    def test_scan_read_by_ocr(self):
-        with mock.patch.object(ocr, "available", return_value=True), \
-                mock.patch.object(ocr, "read", return_value=["CARTA D'IDENTITA", "Comune di Roma"]) as read:
-            r = self.extract()
-        read.assert_called_once_with(self.PAGES)
-        self.assertEqual((r["kind"], r["ocr"], r["pages"]), ("text", True, 2))
-        self.assertEqual(r["text"], "CARTA D'IDENTITA\n\nComune di Roma")
-
-    def test_no_ocr_says_what_to_do(self):
-        with mock.patch.object(ocr, "available", return_value=False):
-            m = self.extract()["error"]["message"]
-            self.assertIn("choose a model that reads images", m)
-            m = self.extract(text_only="Model X")["error"]["message"]
-        self.assertIn("Model X reads text only", m)
-        self.assertIn("choose a model that reads images", m)
-
-    def test_ocr_that_reads_nothing_is_the_error(self):
-        with mock.patch.object(ocr, "available", return_value=True), mock.patch.object(ocr, "read", return_value=["", ""]):
-            self.assertIn("no text layer", self.extract()["error"]["message"])
-
-    def test_windows_ocr_pages_split(self):
-        out = "<<<mantissa-page>>>\r\nRiga uno\r\nRiga due\r\n<<<mantissa-page>>>\r\n<<<mantissa-page>>>\r\nFine\r\n"
-        done = mock.Mock(returncode=0, stdout=out.encode("utf-8"))
-        with mock.patch.object(ocr, "_powershell", return_value="powershell.exe"), \
-                mock.patch.object(shutil, "which", return_value=None), \
-                mock.patch.object(ocr.subprocess, "run", return_value=done) as run:
-            got = ocr.read(self.PAGES + [self.PAGES[0]])
-        self.assertEqual(got, ["Riga uno\nRiga due", "", "Fine"])
-        args = run.call_args[0][0]
-        self.assertEqual(args[args.index("-File") + 1][-7:], "ocr.ps1")
-        self.assertEqual(len(args) - args.index("-File") - 2, 3)          # one argument a page
-
-    def test_no_ocr_here(self):
-        with mock.patch.object(ocr, "_powershell", return_value=None), mock.patch.object(shutil, "which", return_value=None):
-            self.assertFalse(ocr.available())
-            self.assertIsNone(ocr.read(self.PAGES))
+        self.assertIn("is a scan", r["error"]["message"])
 
 
 class Route(unittest.TestCase):
@@ -229,7 +180,7 @@ class Route(unittest.TestCase):
     def test_scanned_pdf_errors_when_the_model_reads_no_pictures(self):
         s, j = self.post(_pdf([b""]))
         self.assertEqual(s, 200)                               # (the error is the result's, for the page to toast)
-        self.assertIn("no text layer", j["error"]["message"])
+        self.assertIn("is a scan", j["error"]["message"])
 
 
 if __name__ == "__main__":
