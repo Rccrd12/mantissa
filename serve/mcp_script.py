@@ -20,6 +20,7 @@ Standard library only: this file runs on its own as the server, with whichever P
 from __future__ import annotations
 
 import ast
+import base64
 import json
 import os
 import re
@@ -157,10 +158,24 @@ def friendly(command: str, e: OSError) -> str:
 
 # ------------------------------------------------------------------------------------------------ the file picker
 PS_PICK = r"""
+# sharp on a high-DPI screen (per-monitor), and Windows' own look, as every app's Open dialog
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class MantissaDpi {
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+'@
+try { if (-not [MantissaDpi]::SetProcessDpiAwarenessContext([IntPtr]-4)) { [void][MantissaDpi]::SetProcessDPIAware() } }
+catch { try { [void][MantissaDpi]::SetProcessDPIAware() } catch {} }
 Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
 $owner = New-Object System.Windows.Forms.Form -Property @{TopMost = $true; ShowInTaskbar = $false}
 $d = New-Object System.Windows.Forms.OpenFileDialog
 $d.Title = 'Choose the file that starts the MCP server'
+$d.AutoUpgradeEnabled = $true
+$d.InitialDirectory = [Environment]::GetFolderPath('MyDocuments')
 $d.Filter = 'Scripts and programs|*.py;*.pyw;*.js;*.mjs;*.cjs;*.ps1;*.exe;*.bat;*.cmd;tool.json;package.json|All files|*.*'
 if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
   [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -174,9 +189,14 @@ def pick_file() -> str | None:
     """This PC's own Open dialog, on top of every window: the path chosen, or None when it was closed."""
     if os.name == "nt":
         ps = shutil.which("powershell") or "powershell"
-        p = subprocess.run([ps, "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", PS_PICK],
-                           capture_output=True, timeout=900)
+        script = base64.b64encode(PS_PICK.encode("utf-16-le")).decode("ascii")   # (no quoting to get wrong)
+        p = subprocess.run([ps, "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-EncodedCommand", script],
+                           capture_output=True, timeout=900, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         out = p.stdout.decode("utf-8", "replace").strip()
+        if not out and p.returncode != 0:
+            err = p.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise PlanError(f"The file picker didn't open{': ' + err[0][:200] if err else ''}. Paste the file's path "
+                            "instead.")
         return out or None
     for argv in (["zenity", "--file-selection", "--title=Choose the file that starts the MCP server"],
                  ["kdialog", "--getopenfilename"]):
