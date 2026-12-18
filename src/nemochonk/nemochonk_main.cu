@@ -1553,6 +1553,7 @@ struct Engine {
         split_pct = env_int("NEMO_SPLIT", 0, 0, 100);
         multi_mv = env_on("NEMO_MULTI_MV", true);
         gen_pf = env_on("NEMO_GEN_PREFETCH", true);
+        tier_guess_n = env_int("NEMO_GUESS", n_used, 0, 64);   // (a generated token's next layer read ahead: 0 off)
         if (split_pct > 0 && n_moe > 0) {
             int ffmax = 0;
             for (const Layer& l : L) ffmax = std::max(ffmax, l.n_ff_exp);
@@ -1839,7 +1840,6 @@ struct Engine {
             std::fprintf(stderr, "nemochonk: RAM tier off, %.1f GB could not be set aside\n", gb);
             return;
         }
-        tier_guess_n = env_int("NEMO_TIER_GUESS", 0, 0, 64);
         std::fprintf(stderr, "nemochonk: RAM tier %.2f GB, %d experts, of %.1f GB free, reads of %zu KB, %d guessed a layer "
                      "ahead, in %.2f s\n", tier.bytes() / 1073741824.0, tier.slots(), avail_gb, tier.chunk() / 1024,
                      tier_guess_n, now_s() - t0);
@@ -1847,9 +1847,9 @@ struct Engine {
     // the layer whose experts a generated token's layer li guesses (the next one with experts), -1: none
     int tier_guess_n = 0;
     int guess_layer(int li, int T) const {
-        if (T != 1 || tier_guess_n <= 0 || !mapped || !tier.on() || li >= n_layer) return -1;
+        if (T != 1 || tier_guess_n <= 0 || !mapped || !lane || li >= n_layer) return -1;
         for (int j = li + 1; j < n_layer; ++j)
-            if (L[j].ffn == Ffn::Moe) return tier.has(j) ? j : -1;
+            if (L[j].ffn == Ffn::Moe) return L[j].no_cache ? -1 : tier.on() ? (tier.has(j) ? j : -1) : (gen_pf ? j : -1);
         return -1;
     }
     // the guess read ahead: the next layer's top picks by its router on this layer's input, those neither the GPU's
@@ -1868,10 +1868,19 @@ struct Engine {
         const int k = std::min(tier_guess_n, n_expert);
         std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), [&](int a, int b) { return sel[a] > sel[b]; });
         std::vector<int> ups, dns;
-        for (int i = 0; i < k; ++i)   // (a look at the GPU's cache that doesn't touch its order: find_slot would)
-            if (m.no_cache || slot_of.find(nx << 16 | ord[i]) == slot_of.end())
-                tier.want(nx, ord[i], ExpertTier::Soon, ups, dns);
-        tier.submit(ups, dns, ExpertTier::Soon);
+        std::vector<std::pair<const void*, size_t>> r;
+        for (int i = 0; i < k; ++i) {   // (a look at the GPU's cache that doesn't touch its order: find_slot would)
+            const int e = ord[i];
+            if (slot_of.find(nx << 16 | e) != slot_of.end()) continue;
+            if (tier.on()) {
+                tier.want(nx, e, ExpertTier::Soon, ups, dns);
+            } else {   // (without the tier: asked of the file cache, behind this layer's own)
+                r.emplace_back(m.host_up + (size_t) e * m.up_bytes, m.up_bytes);
+                r.emplace_back(m.host_dn + (size_t) e * m.dn_bytes, m.dn_bytes);
+            }
+        }
+        if (tier.on()) tier.submit(ups, dns, ExpertTier::Soon);
+        else if (!r.empty()) gen_prefetch(std::move(r));
     }
 
     // NEMO_DISK_BENCH=1: what the SSD gives for the experts' bytes, then exit - random unbuffered reads of each size at
@@ -2640,7 +2649,6 @@ struct Engine {
                 cpu.push_back({e, {{t, w}}});
             }
         }
-        if (T == 1) tier_guess(li);
         if (prof) t_route += now_s() - tm;
         if (gen_pf && lane && !cpu.empty() && !tier.has(li)) {
             std::vector<std::pair<const void*, size_t>> r;
@@ -2650,6 +2658,7 @@ struct Engine {
             }
             gen_prefetch(std::move(r));
         }
+        if (T == 1) tier_guess(li);
         // the experts several tokens picked: staged and run on the GPU (the most picked first)
         std::vector<std::vector<std::pair<int, float>>> gpu_staged(T);
         if (lane && n_stage > 0 && T > 1) {
