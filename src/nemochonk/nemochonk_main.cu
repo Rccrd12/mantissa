@@ -680,7 +680,8 @@ struct Engine {
     // mapped file into a pinned buffer, then over PCIe, and runs it on stream s2.  NEMO_SPLIT=0: off
     int split_pct = 0, n_split = 0;
     // a generated token's cached experts (T = 1): their up products in one MMQ launch over the slots, their down
-    // products in another, where native_mmvq took a launch for each (NEMO_GEN_MMQ=0: native_mmvq)
+    // products in another, where native_mmvq took a launch for each (NEMO_GEN_MMQ=1; off by default: the launch over
+    // every slot took ~177 us against ~4.5 us a native_mmvq launch, a tie in tok/s)
     bool slot_unit_ok = true, gen_mmq = false;
     int32_t *g1_bnd = nullptr, *h1_bnd = nullptr, *g1_zero = nullptr;
     long gen_mmq_layers = 0;
@@ -1266,7 +1267,7 @@ struct Engine {
         slot_key.assign(n_slots, -1);
         slot_used.assign(n_slots, 0);
 #if defined(NEMO_MMQ)
-        if (mmq_ctx && slot_unit_ok && env_on("NEMO_GEN_MMQ", true)) {
+        if (mmq_ctx && slot_unit_ok && env_on("NEMO_GEN_MMQ", false)) {
             gen_mmq = true;
             for (const Layer& l : L)
                 if (l.ffn == Ffn::Moe && !l.no_cache)
@@ -1407,6 +1408,7 @@ struct Engine {
                 pool->set_wait_us(std::atoi(v));
             lane = true;
             q_lat_b.resize(TMAX);
+            if (n_slots > 0 && env_on("NEMO_ADMIT_ASYNC", true)) adm_init();
             if (mtp && !g4cpu::fast(L[mtp_li].up_type)) die("the MTP head's experts have no CPU kernel");
             if (env_on("NEMO_LANE_BENCH", false)) lane_bench();
             if (const char* v = std::getenv("NEMO_LANE_BENCH2"); v != nullptr && std::atoi(v) > 0) lane_bench2(std::atoi(v));
@@ -1466,8 +1468,10 @@ struct Engine {
     // the slot a newly admitted expert goes into: a free one, else (lane: only when it is picked more often) the
     // least used; -1 for none
     int admit_slot(int li, int e) {
+        adm_poll();
         int victim = -1;
         for (int i = 0; i < n_slots; ++i) {
+            if (!adm_busy.empty() && adm_busy[i]) continue;
             if (slot_key[i] < 0) return i;
             if (victim < 0 || slot_used[i] < slot_used[victim]) victim = i;
         }
@@ -1477,12 +1481,116 @@ struct Engine {
         int lf = -1;
         uint32_t lfv = 0;
         for (int i = 0; i < n_slots; ++i) {
+            if (slot_key[i] < 0) continue;   // (a slot being filled)
             const uint32_t f = freq[(size_t) (slot_key[i] >> 16) * n_expert + (slot_key[i] & 0xFFFF)];
             if (lf < 0 || f < lfv || (f == lfv && slot_used[i] < slot_used[lf])) { lf = i; lfv = f; }
         }
         if (freq[(size_t) li * n_expert + e] <= lfv + 1) return -1;
         --admit_left;
         return lf;
+    }
+
+    // An admission from the mapped file without holding the host: the slot leaves the cache now, a thread of its own
+    // copies the expert into a pinned buffer and over PCIe on stream s2 (after the work queued on s so far, which may
+    // still read the slot's old expert), and the slot joins the cache once that copy is done (adm_poll: s waits for
+    // it).  A pageable cudaMemcpyAsync held the host ~0.5 ms an expert.  NEMO_ADMIT_ASYNC=0: copy_in's copies
+    struct AdmJob { int sl, li, e, buf; cudaEvent_t ready, done; std::atomic<int> state{0}; };   // 1 copied, 2 polled
+    bool adm_async = false;
+    int n_adm = 0;
+    uint8_t* adm_h = nullptr;
+    std::vector<std::unique_ptr<AdmJob>> adm_jobs;   // in flight, oldest first
+    std::vector<char> adm_busy, adm_buf_busy;
+    std::deque<AdmJob*> adm_q;
+    std::mutex adm_m;
+    std::condition_variable adm_cv;
+    std::vector<cudaEvent_t> adm_ev_free;
+    void adm_init() {
+        n_adm = env_int("NEMO_ADMIT_BUFS", 8, 1, 64);
+        if (!s2) CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+        CK(cudaMallocHost(&adm_h, (size_t) n_adm * slot_bytes));
+        adm_busy.assign(n_slots, 0);
+        adm_buf_busy.assign(n_adm, 0);
+        adm_async = true;
+        std::thread([this] {
+            for (;;) {
+                AdmJob* j;
+                {
+                    std::unique_lock<std::mutex> lk(adm_m);
+                    adm_cv.wait(lk, [&] { return !adm_q.empty(); });
+                    j = adm_q.front();
+                    adm_q.pop_front();
+                }
+                const Layer& l = L[j->li];
+                uint8_t* h = adm_h + (size_t) j->buf * slot_bytes;
+                std::memcpy(h, l.host_up + (size_t) j->e * l.up_bytes, l.up_bytes);
+                std::memcpy(h + l.up_bytes, l.host_dn + (size_t) j->e * l.dn_bytes, l.dn_bytes);
+                CK(cudaStreamWaitEvent(s2, j->ready, 0));
+                CK(cudaMemcpyAsync(slots + (size_t) j->sl * slot_bytes, h, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s2));
+                CK(cudaEventRecord(j->done, s2));
+                j->state.store(1, std::memory_order_release);
+            }
+        }).detach();
+    }
+    cudaEvent_t adm_event() {
+        if (adm_ev_free.empty()) {
+            cudaEvent_t ev;
+            CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            return ev;
+        }
+        cudaEvent_t ev = adm_ev_free.back();
+        adm_ev_free.pop_back();
+        return ev;
+    }
+    // the admissions the thread has queued on s2: s waits for each, the slot joins the cache; a pinned buffer is free
+    // again once its copy is done on the GPU
+    void adm_poll() {
+        if (!adm_async) return;
+        for (auto& j : adm_jobs) {
+            if (j->state.load(std::memory_order_acquire) != 1) continue;
+            CK(cudaStreamWaitEvent(s, j->done, 0));
+            const int key = j->li << 16 | j->e;
+            slot_key[j->sl] = key;
+            slot_used[j->sl] = ++tick;
+            slot_of[key] = j->sl;
+            adm_busy[j->sl] = 0;
+            j->state.store(2);
+        }
+        for (size_t k = 0; k < adm_jobs.size();) {
+            AdmJob* j = adm_jobs[k].get();
+            if (j->state.load() == 2 && cudaEventQuery(j->done) == cudaSuccess) {
+                adm_buf_busy[j->buf] = 0;
+                adm_ev_free.push_back(j->ready);
+                adm_ev_free.push_back(j->done);
+                adm_jobs.erase(adm_jobs.begin() + (long) k);
+            } else {
+                ++k;
+            }
+        }
+    }
+    void copy_in_host(int sl, int li, int e) {
+        if (!adm_async) { copy_in(sl, li, e); return; }
+        int buf = -1;
+        for (int b = 0; b < n_adm; ++b)
+            if (!adm_buf_busy[b]) { buf = b; break; }
+        if (buf < 0) return;   // (every buffer in flight: this one stays out)
+        const double t = prof ? now_s() : 0;
+        if (slot_key[sl] >= 0) slot_of.erase(slot_key[sl]);
+        slot_key[sl] = -1;
+        adm_busy[sl] = 1;
+        adm_buf_busy[buf] = 1;
+        auto j = std::make_unique<AdmJob>();
+        j->sl = sl; j->li = li; j->e = e; j->buf = buf;
+        j->ready = adm_event();
+        j->done = adm_event();
+        CK(cudaEventRecord(j->ready, s));
+        AdmJob* jp = j.get();
+        adm_jobs.push_back(std::move(j));
+        {
+            std::lock_guard<std::mutex> lk(adm_m);
+            adm_q.push_back(jp);
+        }
+        adm_cv.notify_one();
+        if (prof) t_copy += now_s() - t;
     }
 
     void copy_in(int sl, int li, int e, const uint8_t* dsrc = nullptr) {   // (dsrc: from the GPU, a ring slot)
@@ -2046,7 +2154,7 @@ struct Engine {
                 const int sl = admit_slot(li, c.first);
                 if (sl < 0) continue;
                 ++misses;
-                copy_in(sl, li, c.first);
+                copy_in_host(sl, li, c.first);
             }
         }
         if (!split.empty()) {
@@ -2255,7 +2363,7 @@ struct Engine {
                 const int sl = admit_slot(li, c.first);
                 if (sl < 0) continue;
                 ++misses;
-                copy_in(sl, li, c.first);
+                copy_in_host(sl, li, c.first);
             }
         }
         if (prof) {
