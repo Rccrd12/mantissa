@@ -64,8 +64,10 @@ prints shows as it comes, prompts included, and a line typed at the bottom goes 
 a number plays there. Closing the panel stops it.
 
 **An answer written again takes its files back.** Regenerate, or an earlier message edited, undoes what the answers
-removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A fork gets its own
-copy of the folder, as it was at the message it starts from.
+removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A copy the answer took in and then changed goes
+too, so the next answer's copy keeps its name instead of becoming `game (2).html`. A fork gets its own copy of the
+folder, as it was at the message it starts from. Show in folder selects the file in Explorer even when its name has a
+space, instead of opening Documents.
 
 **Delete removes one message.** Under every message, yours too, with Undo; the last answer's files go with it.
 A command that ran and ended with a code other than 0, like a failing test, shows that code instead of a red Error.
