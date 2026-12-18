@@ -1,0 +1,68 @@
+/* serve/web/preview.css - the Preview beside the chat (preview.js): a column on the right with its own bar, the frame or
+   the file under it; its left edge drags it wider.  On a phone it covers the page, as a sheet. */
+.pv { position: relative; flex: 0 1 auto; height: 100%; min-width: 320px; display: flex; flex-direction: column;
+      background: var(--st-bg); border-left: .5px solid var(--st-line); }
+.pv__grip { position: absolute; z-index: 2; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; touch-action: none; }
+.pv__grip::after { content: ""; position: absolute; left: 3px; top: 0; bottom: 0; width: 2px; background: transparent;
+                   transition: background var(--st-dur) var(--st-ease); }
+.pv__grip:hover::after, .pv__grip:focus-visible::after, .pv.is-drag .pv__grip::after { background: var(--st-accent); }
+.pv__grip:focus-visible { outline: none; }
+.pv.is-drag { user-select: none; }
+.pv.is-drag .pv__frame { pointer-events: none; }   /* (the frame would keep the pointer while the edge is dragged) */
+
+.pv__head { height: 56px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 10px 0 12px; }
+.pv__pick { min-width: 0; flex: 0 1 auto; }
+.pv__file { display: flex; align-items: center; gap: 7px; min-width: 0; max-width: 100%; height: 34px; padding: 0 10px; border: 0;
+            border-radius: var(--st-r-row); background: transparent; color: var(--st-ink); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+.pv__file:hover:not(:disabled), .pv__file[aria-expanded="true"] { background: var(--mt-quiet-hover); }
+.pv__file:disabled { cursor: default; }
+.pv__file .st-icon { flex: none; color: var(--st-ink-muted); }
+.pv__name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pv__menu { max-height: 60vh; overflow-y: auto; }
+.pv__acts { display: flex; align-items: center; gap: 2px; flex: none; }
+.pv__acts .btn { margin-right: 6px; }
+.pv__acts .icon-btn.is-on { color: var(--st-accent-text); }
+a.icon-btn { text-decoration: none; }
+
+.pv__body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--st-line); }
+/* a page keeps its own colours: white behind it, as a browser shows a page that sets none */
+.pv__frame { flex: 1; width: 100%; min-height: 0; border: 0; background: #fff; }
+.pv__pic { flex: 1; min-height: 0; display: grid; place-items: center; padding: 16px; overflow: auto;
+           background: repeating-conic-gradient(var(--st-surface) 0 25%, var(--st-bg) 0 50%) 0 0 / 20px 20px; }
+.pv__pic img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.pv__scroll { flex: 1; min-height: 0; overflow: auto; padding: 14px 16px 24px; }
+.pv__prose { max-width: 760px; margin: 0 auto; }
+.pv__code .code { margin: 0; }
+.pv__empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px;
+             color: var(--st-ink-muted); text-align: center; font-size: var(--st-fs-md); }
+.pv__empty p { margin: 0; max-width: 300px; }
+
+/* a script's run, above its code: how it ended, what it printed, the pictures it made */
+.pv__run { margin: 0 0 14px; padding: 12px 14px; border-radius: var(--mt-r-card, 12px); background: var(--st-surface); }
+.pv__run-head { display: flex; align-items: center; gap: 8px; font-size: var(--st-fs-sm); font-weight: 600; color: var(--st-ink); }
+.pv__run-note { margin: 8px 0 0; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.pv__dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--st-ink-muted); }
+.pv__dot.is-ok { background: var(--st-ok); }
+.pv__dot.is-bad { background: var(--st-danger); }
+.pv__dot.is-live { background: var(--st-accent); animation: pv-pulse 1.2s ease-in-out infinite; }
+@keyframes pv-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .pv__dot.is-live { animation: none; } }
+.pv__out { margin: 10px 0 0; max-height: 320px; overflow: auto; padding: 10px 12px; border-radius: var(--st-r-sm);
+           background: var(--st-code-bg); color: var(--st-code-ink); font: 12.5px/1.5 var(--st-font-mono); white-space: pre-wrap; word-break: break-word; }
+.pv__pics { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.pv__pics img { max-width: 100%; max-height: 360px; border-radius: var(--st-r-sm); background: #fff; }
+
+/* the chat keeps room to be read: the panel gives way first (down to its own least width) */
+.shell:has(> .pv) > .chat { min-width: 440px; }
+
+/* a wide screen: a panel of its own on the ground, as the chat; its edge is the gap between them */
+@media (min-width: 768px) {
+  .pv { border-left: 0; border-radius: var(--mt-panel-r); }
+  .pv__grip { left: calc(-1 * var(--mt-gap, 8px)); width: var(--mt-gap, 8px); }
+  .pv__grip::after { left: calc(50% - 1px); top: 18px; bottom: 18px; border-radius: 2px; }
+  .pv__head { height: 64px; padding: 0 12px 0 14px; }
+  .pv__body { border-radius: 0 0 var(--mt-panel-r) var(--mt-panel-r); overflow: hidden; }
+}
+
+/* a phone: over the page, the bar under the notch */
+.pv--sheet { position: fixed; inset: 0; z-index: 40; width: auto; min-width: 0; border-left: 0; padding-top: env(safe-area-inset-top); }

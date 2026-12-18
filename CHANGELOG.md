@@ -9,6 +9,50 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.5 (unreleased)
 
+**The model works on copies of your files.** Each chat has a folder of its own: the model copies a file
+or a folder of this PC into it, then reads, searches and changes the copies, never the originals. Under the answer each
+changed copy shows its differences and **Write it over the original**, which is the only way a change reaches your file.
+To see what a folder holds, the model lists it by name, sizes and dates, without copying anything; it copies only the
+files it needs to read or change.
+Keys, passwords, browser profiles, network paths and Mantissa's own folder are never copied. A chat on another device
+copies only with Settings › Use on your phone › Files on this PC on, and a PIN, a password or the API key set. The folder
+goes with its chat.
+
+**The model runs commands, after your click.** On Windows, when it needs to run a script or a program, the chat
+shows the command and asks: Deny, Allow, or Allow for this chat. It runs in a sandbox that sees only the chat's folder
+of copies, without the internet unless the command needs it, and that one is asked every time: pip install, npm install, a
+download or a git clone always count as needing it. The files it makes
+show under the answer like the others. A command has no short time limit: while it runs its card shows Stop. It may use
+the RAM free when it starts, less 2 GB kept for Windows and the model.
+
+**A Preview beside the chat.** A page or a game the model makes opens live in a panel on the right, and reloads
+when its files change; pictures, SVG and Markdown show there too, and a Python script runs on **Run**, in the sandbox,
+with its output and the pictures it made above its code. Open it from a file's card under the answer, from the panel
+button at the top of the chat, or from a code block's Preview. A page runs in a sandbox of its own, cut off from
+Mantissa's pages and its API; the globe in its bar turns off what it loads from the web. Drag its edge to make it wider.
+
+**An answer written again takes its files back.** Regenerate, or an earlier message edited, undoes what the answers
+removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A fork gets its own
+copy of the folder, as it was at the message it starts from.
+
+**Delete removes one message.** Under every message, yours too, with Undo; the last answer's files go with it.
+A command that ran and ended with a code other than 0, like a failing test, shows that code instead of a red Error.
+
+**Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
+the formulas, one for the cards and one for the files: off, the model gets no file tools and no commands.
+
+**Cards in the answers.** The chat draws cards: checklists you tick, quizzes, bar and line charts, steps,
+side-by-side comparisons, a calculator with sliders, plots and timelines, beside the tips and warnings it already drew.
+The model learns them from the chat's own instructions (```mantissa-quiz and the like) and uses them unasked, in the user's language; a block it gets wrong stays as code.
+
+**VRAM, RAM and SSD under the model's card.** The sidebar's card shows the memory in use under the context:
+Mantissa's VRAM with other programs' hatched, the RAM, and, only while experts are read from the SSD, how many GB of
+experts live there alone.
+
+**A sandbox for the commands models will run (Windows).** `mantissa-sandbox.exe` runs one command in an
+AppContainer: the chat's folder only, no internet unless allowed, none of the server's keys, stopped with everything it
+started. `serve/sandbox.py` is the server's side.
+
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
 the other is more than 5% faster than both runs: on RTX 30 cards (sm_86) DFlash 2's block can cost more than it saves.

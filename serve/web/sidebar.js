@@ -1,7 +1,7 @@
 // serve/web/sidebar.js - the sidebar (new chat, search, Models, Monitor, Settings; the chats: pinned, in folders, then by day;
 // the model's status and what it saved against its API), a chat's ⋯ menu, and the search dialog.
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
-import {MOD, api, ctxfmt, dayGroup, fmt, isPhone, modelName, relTime, store, tokfmt} from "./lib.js";
+import {GIB, MOD, api, ctxfmt, dayGroup, fmt, gb, isPhone, modelName, relTime, store, tokfmt} from "./lib.js";
 import {S, confirmDialog, emit, toast} from "./state.js";
 import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder} from "./chats.js";
@@ -285,11 +285,62 @@ function CtxBar() {
       <span>${fmt(c.pct, c.pct < 10 ? 1 : 0)}%</span></span></span>`;
 }
 
+// the memory under the context: VRAM (Mantissa's share, other programs' hatched), RAM, and the experts that live on the
+// SSD alone (only while some do) - all from /metrics, which the page reads anyway; off the Monitor, whose cards show them
+const pct = (a, b) => (b ? Math.max(0, Math.min(100, (100 * a) / b)) : 0);
+function MemRow({k, label, used, total, unit = "GB", tail = "", parts, tone = "", title}) {
+  const p = pct(used, total);
+  return html`<span class=${`status-card__meter mem${tone ? ` is-${tone}` : ""}`} data-k=${k} title=${title || undefined}>
+    <span class="status-card__bar" aria-hidden="true">${parts.map(([cls, n]) => n > 0
+      ? html`<i class=${cls} style=${`width:${pct(n, total)}%`}></i>` : null)}</span>
+    <span class="status-card__fig"><span>${label} <b>${fmt(used, 1)}</b> / ${fmt(total, total >= 10 ? 0 : 1)} ${unit}${tail}</span>
+      <span>${fmt(p, 0)}%</span></span></span>`;
+}
+export function memRows(m) {
+  if (!m) return [];
+  const hw = m.hardware || {}, eng = m.engine || {}, rows = [];
+  // VRAM: the GPU map's parts when the engine reports them (other programs told apart), else NVML's memory in use
+  const map = m.gpu_map || [];
+  if (map.length) {
+    const total = map.reduce((a, g) => a + (g.total || 0), 0);
+    const used = map.reduce((a, g) => a + Math.max(0, (g.total || 0) - (g.free || 0)), 0);
+    const other = Math.min(used, map.reduce((a, g) => a + ((g.parts || {}).other || 0), 0));
+    if (total > 0) rows.push({key: "vram", label: "VRAM", used: used / GIB, total: total / GIB,
+      parts: [["is-own", (used - other) / GIB], ["is-other", other / GIB]],
+      title: other >= 0.1 * GIB ? `${gb(other)} GB used by other programs` : ""});
+  } else if (hw.gpu_mem_total) {
+    rows.push({key: "vram", label: "VRAM", used: (hw.gpu_mem_used || 0) / GIB, total: hw.gpu_mem_total / GIB,
+               parts: [["is-own", (hw.gpu_mem_used || 0) / GIB]], title: ""});
+  }
+  if (hw.ram_total) {
+    const used = (hw.ram_used || 0) / GIB, total = hw.ram_total / GIB;
+    rows.push({key: "ram", label: "RAM", used, total, parts: [["is-ram", used]], tone: used / total > 0.9 ? "warn" : "",
+               title: eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""});
+  }
+  // the SSD: the experts' GB with no home in VRAM or RAM, over all of the model's experts
+  const n = (m.tiers && m.tiers.now) || {};
+  const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : 0);
+  const disk = num(n.disk_gb);
+  if (disk > 0) {
+    const all = num(n.vram_gb) + num(n.ram_gb) + disk;
+    const free = m.storage && m.storage.free;
+    rows.push({key: "ssd", label: "SSD", used: disk, total: all, tail: " of experts", parts: [["is-ssd", disk]],
+               title: `Experts read from the model file${free ? `. ${gb(free, 0)} GB free on its drive.` : "."}`});
+  }
+  return rows;
+}
+function MemBars() {
+  const rows = memRows(S.metrics);
+  if (!rows.length) return null;
+  return html`<span class="status-card__mem">${rows.map((r) => html`<${MemRow} key=${r.key} k=${r.key} ...${r}/>`)}</span>`;
+}
+
 function StatusCard() {
   const st = status(S.view === "monitor");
   // the model with its files when the setup wrote the config ("Qwen4 35B-A3B · UD-Q4_K_S": the server's model_label)
   const name = S.health.model_label || modelName(S.health.model);
   const bar = S.view === "monitor" ? null : html`<${CtxBar}/>`;   // (the Monitor's Context card shows it)
+  const mem = S.view === "monitor" ? null : html`<${MemBars}/>`;  // (and its hardware cards the memory)
   // (with the bar, the context's size is on it: the state line keeps the state and its figure)
   const fig = st.word ? (st.word === "Ready" && ctxMeter() && S.view !== "monitor" ? "" : st.fig) : "";
   return html`<div class="side__foot">
@@ -300,7 +351,7 @@ function StatusCard() {
           <span class=${`status status--${st.tone}`}><i class="status__dot"></i>${st.word
             ? html`<span class="status__word">${st.word}</span>${fig ? html`<span class="status__fig">${fig}</span>` : null}` : st.text}</span></span>
         <${Icon} name="chevron-right" sm/></span>
-      ${bar}
+      ${bar}${mem}
     </button></div>`;
 }
 

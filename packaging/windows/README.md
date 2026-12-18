@@ -17,6 +17,12 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   llama.cpp's `gguf-py`, `Mantissa.exe` (the app's window, `--app`), `START-MANTISSA.bat` (from
   `START-MANTISSA-APP.bat`), `mantissa_app.py`, `mantissa.ico` - and the same folder as `Mantissa-Windows-portable.zip`
   (an artifact of the workflow's run, not in the release).
+* `sandbox/`: `mantissa-sandbox.exe`, the Windows sandbox for the commands a model will run (taken from Lumo's
+  `sandbox.rs`): one command with cmd.exe in an AppContainer, the chat's folder only, no internet unless the request
+  allows it, none of the server's variables but where Windows and the programs are, a time, memory and process limit,
+  and a job that ends everything it started. `serve/sandbox.py` asks it (`check`, `run` with a JSON request on stdin);
+  `package_app.py --sandbox` puts it in `build/`. `.github/workflows/sandbox.yml` runs its tests and `smoke.py`, which
+  checks on a real Windows what a command can't do.
 * With `"prebuilt"` in `build/MANTISSA-BUILD.json`, `mantissa.py` (`prebuilt()`) asks for no CUDA toolkit, compiler or
   CMake: it checks that the GPU is one the engine was compiled for and the driver, and never compiles. The rest of the
   setup is the source's own: the context, the model found on the PC or downloaded after asking, the pack, the config.

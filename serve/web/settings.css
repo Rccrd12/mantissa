@@ -356,6 +356,7 @@
 .input.input--pin { font-family: var(--st-font-mono); letter-spacing: .3em; }
 .input.input--pin::placeholder { font-family: var(--st-font); letter-spacing: normal; }
 .set-row--key .set-row__ctl { gap: 4px; }
+.set-row--off > :not(.set-row__ctl) { opacity: .45; }   /* a setting that can't be used now: darker, its switch off */
 .phone-key { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: 6px; padding: 6px 10px;
              border-radius: var(--mt-r-chip, 7px); background: var(--st-inset); font-family: var(--st-font-mono); font-size: 12.5px; color: var(--st-ink-soft); }
 .set-foot-note code, .callout code, .phone-https code, .set-row__sub code { font-family: var(--st-font-mono); font-size: .92em; overflow-wrap: anywhere; }

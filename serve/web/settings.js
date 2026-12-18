@@ -43,9 +43,10 @@ const FIND = {
   general: "theme dark light system look colours show thinking keyboard shortcuts keys",
   chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
         "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget",
-  instr: "system prompt instructions new chats",
+  instr: "system prompt instructions new chats built-in formulas math cards",
   connect: "api openai anthropic base url address key claude code curl sdk examples",
-  phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve",
+  phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
+         "files folder copies",
   tools: "mcp servers tools",
   savings: "usage savings prices dollars cost api start over",
   data: "data privacy clear delete chats browser",
@@ -384,7 +385,23 @@ function Instructions() {
       }}></textarea></section>
     ${c && c.messages.length ? html`<${Group}><${Row} icon="chat" label="This chat"
         sub=${c.system && c.system.trim() ? `“${c.system.trim().slice(0, 90)}${c.system.trim().length > 90 ? "…" : ""}”` : "No instructions of its own."}>
-      <button type="button" class="btn btn--secondary btn--sm" onClick=${() => chatInstructions(c)}>Edit</button><//><//>` : null}`;
+      <button type="button" class="btn btn--secondary btn--sm" onClick=${() => chatInstructions(c)}>Edit</button><//><//>` : null}
+    <${Group} cap="Built in">
+    <${Row} icon="edit" label="Mantissa's instructions" sub="Added to every chat after yours.">
+      <${Switch} label="Mantissa's instructions" on=${P.notes !== false} onChange=${(v) => notes({notes: v})}/><//>
+    <${Row} icon="chat" label="Formulas" sub="How to write math so it renders.">
+      <${Switch} label="Formulas" on=${P.notes !== false && P.notes_math !== false} disabled=${P.notes === false}
+        onChange=${(v) => notes({notes_math: v})}/><//>
+    <${Row} icon="chat" label="Cards" sub="Quizzes, plots, steps and the other cards in answers.">
+      <${Switch} label="Cards" on=${P.notes !== false && P.notes_cards !== false} disabled=${P.notes === false}
+        onChange=${(v) => notes({notes_cards: v})}/><//>
+    <${Row} icon="folder" label="Files" sub="The model can read and change copies of your files.">
+      <${Switch} label="Files" on=${P.files !== false} onChange=${(v) => notes({files: v})}/><//><//>`;
+}
+// (the chat on screen counts them again at once: the context meter)
+function notes(patch) {
+  savePrefs(patch);
+  updateCtxMeter();
 }
 
 // ------------------------------------------------------------------ Tools (MCP)
@@ -562,6 +579,14 @@ function Phone() {
         sub=${a.sessions ? `${fmt(a.sessions)} device${a.sessions === 1 ? "" : "s"}, until the PIN, password or key changes.` : "None yet. Each device signs in once."}>
         <button type="button" class="btn btn--secondary btn--sm" disabled=${busy || !(a.sessions - (a.signed_in ? 1 : 0))} onClick=${signOut}>
           <${Icon} name="logout" sm/>Sign out ${a.signed_in ? "other devices" : "every device"}</button><//><//>
+
+    <${Group} cap="Files on this PC">
+      <${Row} icon="folder" label="Let other devices use this PC's files" cls=${a.mode === "none" ? "set-row--off" : ""}
+        sub=${a.mode === "none" ? "Needs a PIN, a password or the API key." :
+          a.files.on ? "Chats on your phone can copy them and write changes back." : "Only chats on this PC can copy them."}>
+        <${Switch} on=${a.files.on && a.mode !== "none"} label="Let other devices use this PC's files"
+          disabled=${!local || busy || a.mode === "none"}
+          onChange=${(on) => run(() => api("api/access/files", {method: "POST", body: {on}}))}/><//><//>
 
     <${Group} cap="Open it on your phone" cls=${cards.length ? "set-group--qr" : ""}
       note=${cards.length ? "Scan a code with the phone's camera. It must be on the same Wi-Fi or Tailscale." : null}>

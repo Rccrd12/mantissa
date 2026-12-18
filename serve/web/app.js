@@ -12,8 +12,10 @@ import {UpdateCard} from "./update-card.js";
 import {SavedSheet, SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
 import {ChatPage} from "./chat-view.js";
 import {loadTurbo} from "./turbo.js";
+import {installTips} from "./tip.js";
 import {SettingsDialog} from "./settings.js";
 import {MonitorPage} from "./monitor.js";
+import {PreviewPane, previewOpen} from "./preview.js";
 import {ModelsPage} from "./models.js";
 
 applyTheme();
@@ -31,6 +33,7 @@ function App() {
   return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}`}>
     ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : null}
     ${phone ? null : page}
+    ${S.view === "chat" && previewOpen() ? html`<${PreviewPane}/>` : null}
     ${S.settings ? html`<${SettingsDialog}/>` : null}
     ${S.search ? html`<${SearchDialog}/>` : null}
     ${S.savedSheet && phone ? html`<${SavedSheet}/>` : null}
@@ -113,6 +116,7 @@ if (startQuestion) history.replaceState(null, "", location.pathname + location.h
 S.current = newChatObj();
 await inlineSprite();
 render(html`<${App}/>`, document.getElementById("app"));
+installTips();
 route();
 whenHealth(() => updateCtxMeter());
 loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); return loadHealth(); }).then(loadMcp).then(() => {

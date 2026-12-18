@@ -1930,6 +1930,22 @@ class WebApp(unittest.TestCase):
         css = (ROOT / "serve/web/text.css").read_text(encoding="utf-8")
         self.assertIn('math.mx mtd[style*="text-align: right"]', css)
 
+    def test_page_teaches_the_cards_it_draws(self):
+        """The chat page draws Lumo's cards (text.js, cards.css) and tells its model how to write them, one example of
+        each, in its own system message after the math note; the server adds nothing for the API's own clients."""
+        page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
+        self.assertIn("P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null", page)
+        settings = (ROOT / "serve/web/settings.js").read_text(encoding="utf-8")
+        for k in ("notes", "notes_math", "notes_cards"):   # Settings › Global instructions turns them off
+            self.assertIn(f"notes({{{k}: v}})", settings)
+        note = (ROOT / "serve/web/cards-note.js").read_text(encoding="utf-8")
+        for fence in ("> [!TIP]", "```mantissa-checklist", "```mantissa-steps", "```mantissa-cards", "```mantissa-calc", "```mantissa-plot",
+                      "```mantissa-quiz", "```mantissa-chart", "```mantissa-timeline"):
+            self.assertIn(fence, note)
+        server = (ROOT / "serve/server.py").read_text(encoding="utf-8")
+        self.assertNotIn("mantissa-quiz", server)
+        self.assertNotIn("lumo", note)               # (the blocks are Mantissa's; Lumo's names still read: text.js)
+
     def test_text_file_limit_follows_the_context(self):
         """#635: /health tells the chat page how big a text file the context holds (about 4 bytes a token, 512 KB to
         16 MB); the page reads it instead of a fixed 512 KB."""

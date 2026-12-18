@@ -2,14 +2,15 @@
 // (an answer is painted in place while it streams), the message box with its thinking speedometer, and a new chat's
 // greeting: the box with the model that answers it on top, and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {SPRITE, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
+import {SPRITE, api, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
+import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
-        regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
+        regenerate, regenerateAt, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
-import {errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
+import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
+import {openPreview, previewOpen, togglePreview} from "./preview.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
@@ -97,6 +98,8 @@ function Header({empty}) {
       </span>`}
     </div>
     <div class="chat-head__right">
+      ${empty ? null : html`<button type="button" class="icon-btn" aria-label="Preview" title="Preview" aria-pressed=${String(previewOpen())}
+        onClick=${togglePreview}><${Icon} name="panel-right"/></button>`}
       <span class="anchor">
         <button type="button" ref=${oBtn} class="icon-btn" aria-label="Chat options" title="Chat options" aria-haspopup="menu"
           aria-expanded=${String(opts)} onClick=${() => setOpts(!opts)}><${Icon} name="ellipsis"/></button>
@@ -109,6 +112,27 @@ function Header({empty}) {
 }
 
 // ------------------------------------------------------------------ messages
+// A question drawn as Markdown and TeX once sent, as Lumo does, with what would make a card in an answer kept as the text
+// it was: a task list stays bullets, an image line text (never fetched), an alert a quote, a ```mantissa-… block code.
+// An invisible mark goes before what the cards look for, outside code blocks, and leaves the drawn text after.
+const NOT_A_CARD = "\u2060";
+export function plainQuestion(text) {
+  let fence = 0;
+  return text.replace(/\r\n?/g, "\n").split("\n").map((line) => {
+    const mark = /^([ \t]*)(`{3,})(.*)$/.exec(line);
+    if (mark && !fence) { fence = mark[2].length; return `${mark[1]}${mark[2]}${NOT_A_CARD}${mark[3]}`; }
+    if (mark && mark[2].length >= fence && !mark[3].trim()) { fence = 0; return line; }
+    if (fence) return line;
+    return line.replace(/^(\s*)(?=!\[)/, `$1${NOT_A_CARD}`).replace(/^(\s*>\s*)(?=\[!)/, `$1${NOT_A_CARD}`)
+      .replace(/^(\s*)(?=(?:\*\*)?\[!)/, `$1${NOT_A_CARD}`).replace(/^(\s*[-*+][ \t]+)(?=\[[ xX]\])/, `$1${NOT_A_CARD}`);
+  }).join("\n");
+}
+const questionHtml = (m) => {
+  if (m._qh && m._qh.text === m.text) return m._qh.html;
+  const html = markdown(plainQuestion(m.text), false, `q${m.id}`).split(NOT_A_CARD).join("");
+  Object.defineProperty(m, "_qh", {value: {text: m.text, html}, enumerable: false, writable: true, configurable: true});
+  return html;
+};
 function UserMsg({m, i}) {
   const [copied, setCopied] = useState(false);
   const copy = () => { copyText(m.text, true); setCopied(true); setTimeout(() => setCopied(false), 1500); };
@@ -118,26 +142,35 @@ function UserMsg({m, i}) {
       ${(m.images || []).map((im) => im.url ? (im.kind === "video" ? html`<video src=${im.url} controls preload="metadata" aria-label=${im.name || "video"}></video>`
                                                                      : html`<img src=${im.url} alt=${im.name || "picture"}/>`)
                                             : html`<span class="chip"><${Icon} name="image" sm/>${im.name || "picture"}</span>`)}</div>` : null}
-    ${m.text ? html`<div class="you__bubble">${m.text}</div>` : null}
+    ${m.text ? html`<div class="you__bubble prose you__md" dangerouslySetInnerHTML=${{__html: questionHtml(m)}}></div>` : null}
     <div class="you__actions"><span class="you__time">${m.time ? timeStr(m.time) : ""}</span>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit and send again" title="Edit" onClick=${() => editMessage(i)}><${Icon} name="edit" sm/></button>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy" title="Copy" onClick=${copy}><${Icon} name=${copied ? "check" : "copy"} sm/></button>
+      <button type="button" class="icon-btn icon-btn--sm" aria-label="Delete this message" title="Delete" hidden=${!!(S.busy && S.busy.chat === S.current)} onClick=${() => deleteMessage(m)}><${Icon} name="trash" sm/></button>
     </div></div>`;
 }
 
 // the answer's text with the tool blocks it called while writing it, where it called them (those it called while it
 // thought are in its reasoning's trace: trace.js)
 function answerHtml(m, streaming) {
+  // the copies its tools changed, under it, wherever the calls were made (serve/workspace.py)
+  // (the files it made once the answer is done, all of them when its "+N" was clicked)
+  const copies = (streaming ? "" : madeHtml(m, madeAll.has(m))) + (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
+  const asks = (m.tools || []).map((t, k) => askHtml(t, k)).join("");   // (a command waiting for a click, last)
+  return answerText(m, streaming) + (copies ? `<div class="copies">${copies}</div>` : "") + asks;
+}
+function answerText(m, streaming) {
   const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t));
-  if (!tools.length) return streaming ? streamingMarkdown(m) : markdown(m.text || "");
+  const scope = `a${m.id || m.time || ""}`;   // (the answer's cards keep their own state: md.js markdown)
+  if (!tools.length) return streaming ? streamingMarkdown(m, scope) : markdown(m.text || "", false, scope);
   let out = "", pos = 0;
   for (const [t, k] of tools) {
     const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
-    if (at > pos) out += markdown(m.text.slice(pos, at));
+    if (at > pos) out += markdown(m.text.slice(pos, at), false, `${scope}.${pos}`);
     pos = at;
     out += `<div class="tool-solo">${toolHtml(t, k)}</div>`;
   }
-  return out + markdown(m.text.slice(pos), streaming);
+  return out + markdown(m.text.slice(pos), streaming, `${scope}.${pos}`);
 }
 // the numbers of the parts of an answer being written, "<b>698</b> tokens · <b>44</b> tok/s": the figures in mono, the
 // units a tone lower
@@ -145,6 +178,14 @@ const numsHtml = (text) => text.split(" · ").map((p) => {
   const x = /^([\d.,\s]+[KM]?)\s+(.*)$/.exec(p);
   return x ? `<span class="nu"><b>${esc(x[1])}</b> ${esc(x[2])}</span>` : `<span class="nu">${esc(p)}</span>`;
 }).join(`<i class="sep" aria-hidden="true"></i>`);
+
+// A file the model made in the chat's folder, opened from its card: in the Preview beside the chat (preview.js), where
+// a page runs, a picture shows and a script runs on a click
+const madeAll = new WeakSet();     // the answers whose every file is shown
+function openMade(m, name) {
+  const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+  if (chat) openPreview(chat.id, name);
+}
 
 // An answer: painted in place (it repaints up to every frame while it streams), not re-rendered by the page
 class Answer extends Component {
@@ -165,8 +206,56 @@ class Answer extends Component {
       const b = e.target.closest("[data-a]");
       if (!b) return;
       const m = this.props.m;
+      if (b.dataset.a === "copy-diff" || b.dataset.a === "copy-put") { this.onCopy(b); return; }
+      if (b.dataset.a === "made-open") { openMade(m, b.dataset.made); return; }
+      if (b.dataset.a.startsWith("ask-")) { this.onAsk(b); return; }
+      if (b.dataset.a === "made-more") { if (madeAll.has(m)) madeAll.delete(m); else madeAll.add(m); this.paint(); return; }
       if (b.dataset.a === "copy-error") copyText(m.error || "", true);
       else if (b.dataset.a === "retry") { if (m.lost && m.pending && m.job) resumePending(true); else regenerate(); }
+    };
+    // a command's card: the user's answer to the server, which runs it (or tells the model it may not)
+    this.onAsk = async (b) => {
+      const m = this.props.m, t = m.tools && m.tools[+b.closest("[data-tool]").dataset.tool];
+      const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+      if (!t || !t.ask || !chat || t.ask.sent) return;
+      const answer = b.dataset.a.slice(4);
+      t.ask.sent = answer;
+      this.paint();
+      try { await api("api/files/answer", {method: "POST", body: {chat: chat.id, path: t.id, answer}}); }
+      catch (e) { t.ask.sent = null; this.paint(); toast("error", "Not sent", e.message); }
+    };
+    // a copy the model changed in the chat's folder: its differences, and the copy written over its original (a click)
+    this.onCopy = async (b) => {
+      const box = b.closest("[data-copy]"), m = this.props.m;
+      const t = m.tools && m.tools[+box.dataset.tool], copy = box.dataset.copy;
+      // (the open chat first: an incognito one is in no list)
+      const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+      if (!t) return;
+      t.diffs = t.diffs || {};
+      if (!chat) { t.diffs[copy] = {open: true, error: "This chat isn't open any more: open it again to see its copies."}; this.paint(); return; }
+      if (b.dataset.a === "copy-diff") {
+        const d = t.diffs[copy];
+        if (d && d.lines) { d.open = !d.open; this.paint(); return; }
+        try {
+          t.diffs[copy] = {...await api("api/files/diff", {method: "POST", body: {chat: chat.id, path: copy}}), open: true};
+        } catch (e) {
+          t.diffs[copy] = {open: true, error: e.message};
+        }
+        this.paint();
+        return;
+      }
+      b.disabled = true;
+      try {
+        const r = await api("api/files/put_back", {method: "POST", body: {chat: chat.id, path: copy}});
+        t.put = {...(t.put || {}), [copy]: true};
+        if (t.diffs[copy]) t.diffs[copy] = {...t.diffs[copy], open: false, lines: null};
+        toast("success", "Written over the original", r.original);
+        saveChat(chat);
+      } catch (e) {
+        toast("error", "Not written", e.message);
+      }
+      b.disabled = false;
+      this.paint();
     };
     // the answer's numbers on its bar, as Lumo: hovered or focused, their details open above them, or below when the
     // chat has no room above
@@ -258,8 +347,10 @@ class Answer extends Component {
       }));
     }
     acts.querySelector("[data-a=copy]").hidden = streaming || !m.text;
-    // (the last answer only, when nothing runs - and not under an error, which has its own Try again)
-    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !last || !!m.error;
+    // (when nothing runs, and not under an error, which has its own Try again; an earlier answer asks first)
+    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !!m.error;
+    acts.querySelector("[data-a=fork]").hidden = streaming || !!S.busy;
+    acts.querySelector("[data-a=delete]").hidden = streaming || !!S.busy;
     acts.hidden = streaming;
   }
   render() {
@@ -269,7 +360,9 @@ class Answer extends Component {
       <div class="reply-speed live" hidden ref=${(e) => { this.liveEl = e; }}><span class="spin" aria-hidden="true"></span><span class="reply-speed__word">Writing</span><span class="reply-speed__nums num"></span></div>
       <div class="answer__actions" ref=${(e) => { this.acts = e; }}>
         <button type="button" class="icon-btn icon-btn--sm" data-a="copy" aria-label="Copy the answer" title="Copy" onClick=${this.copy}><${Icon} name="copy" sm/></button>
-        <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${regenerate}><${Icon} name="refresh" sm/></button>
+        <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${() => regenerateAt(this.props.m)}><${Icon} name="refresh" sm/></button>
+        <button type="button" class="icon-btn icon-btn--sm" data-a="fork" aria-label="A new chat with the messages up to here" title="Fork" onClick=${() => forkChat(this.props.m)}><${Icon} name="fork" sm/></button>
+        <button type="button" class="icon-btn icon-btn--sm" data-a="delete" aria-label="Delete this message" title="Delete" onClick=${() => deleteMessage(this.props.m)}><${Icon} name="trash" sm/></button>
         <span class="msg-speed num" tabIndex="0" hidden ref=${(e) => { this.speedEl = e; }} onMouseEnter=${this.place} onFocus=${this.place}><span
           class="msg-speed-text"></span><div class="speed-details" role="tooltip"></div></span>
         <span class="answer__meta"></span></div>
@@ -302,11 +395,20 @@ function rateText(sp) {
 }
 // the answer being written: its tokens so far (the engine's count when it is the one answer running, else the stream's)
 // and how fast - the engine's live rate, else the tokens over the time since the first; null before the first token
+// the seconds the model has written for since its first token: the tools' own time left out, so a command that runs
+// for a minute doesn't pull the rate down
+function liveSecs(m) {
+  if (!m._t0) return 0;
+  const now = performance.now();
+  let idle = 0;
+  for (const t of m.tools || []) if (t._s && t._s >= m._t0) idle += (t._e || now) - t._s;
+  return Math.max(0, now - m._t0 - idle) / 1000;
+}
 function liveSpeed(m) {
   const live = (S.metrics && S.metrics.live) || {}, one = live.state === "generating" && (live.active || 1) === 1;
   const n = one && live.generated ? Math.max(live.generated, m._n || 0) : m._n;
   if (!n) return null;
-  const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
+  const secs = liveSecs(m);
   const rate = rateText({tokens: n, secs, rate: one ? live.tok_s : null});
   return rate ? `${tokensText(n)} · ${rate}` : tokensText(n);
 }
@@ -316,7 +418,7 @@ function thinkTokens(m) {
   const live = (S.metrics && S.metrics.live) || {}, one = live.state === "generating" && (live.active || 1) === 1;
   const n = one && live.generated && !m.text ? Math.max(live.generated, m._nr || 0) : m._nr;
   if (!n) return null;
-  const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
+  const secs = liveSecs(m);
   return {n, rate: secs >= 0.5 && n >= 2 ? (one && live.tok_s) || n / secs : null};
 }
 // what the bar shows ("698 tokens · 44 tok/sec") and the rows of its details: the reasoning and the answer, the speed;

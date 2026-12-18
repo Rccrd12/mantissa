@@ -32,26 +32,91 @@ function preview(t) {
   return t.result != null ? t.result : a == null ? "" : JSON.stringify(a);
 }
 export function toolHtml(t, k) {
-  const [tone, label] = STATE[t.state] || ["", t.state];
+  const [tone, label] = t.state === "exited" ? ["warn", `exit ${t.exit}`] : STATE[t.state] || ["", t.state];
   const args = t.arguments == null ? "" : JSON.stringify(t.arguments, null, 2);
   let body = "";
   if (t.open) {
     body = `<div class="tool__col"><div class="tool__label">Arguments</div><pre class="tool__pre">${esc(args || "(being written)")}</pre></div>`;
     if (t.result != null) {
-      body += `<div class="tool__col"><div class="tool__label">${t.ok ? "Result" : "Error"}${t.chars ? ` · ${fmt(t.chars)} characters` : ""}` +
+      body += `<div class="tool__col"><div class="tool__label">${t.ok || t.state === "exited" ? "Result" : "Error"}${t.chars ? ` · ${fmt(t.chars)} characters` : ""}` +
               `${t.truncated ? ", cut for the model" : ""}</div><pre class="tool__pre">${esc(t.result)}</pre></div>`;
     }
   }
   const ms = t.ms != null && t.state !== "skipped" ? `${fmt(t.ms / 1000, t.ms < 10000 ? 2 : 1)} s` : "";
   const st = tone === "run" ? `<span class="spin" aria-hidden="true"></span>${label}` :
     tone === "ok" ? `${ico("check")}<span class="num">${ms || "Done"}</span>` :
-    tone === "err" ? `${ico("error")}${label}${ms ? ` <span class="num">${ms}</span>` : ""}` : label;
+    tone === "err" ? `${ico("error")}${label}${ms ? ` <span class="num">${ms}</span>` : ""}` :
+    t.state === "exited" ? `<span class="num">${label}${ms ? ` · ${ms}` : ""}</span>` : label;
   return `<details class="tool" data-tool="${k}" data-state="${esc(t.state)}"${t.open ? " open" : ""}>` +
     `<summary><span class="tool__name" title="${esc(t.name || "")}">${esc(t.tool || t.name || "tool")}</span>` +
     (t.server ? `<span class="tool__server">${esc(t.server)}</span>` : "") +
     `<span class="tool__preview">${esc(preview(t).replace(/\s+/g, " ").slice(0, 200))}</span>` +
     `<span class="tool__st tool__st--${tone}">${st}</span>${ico("chevron", "chev")}</summary>` +
     `<div class="tool__body">${body}</div></details>`;
+}
+// A copy the call changed in the chat's folder (serve/workspace.py): its name, its differences from the original on
+// a click, and "Write it over the original" - nothing on this PC changes until that click.
+export function copiesHtml(t, k) {
+  const files = (t.files || []).filter((f) => f[0] === "edited" && f[2]);
+  if (!files.length) return "";
+  return files.map(([, copy, original]) => {
+    const d = (t.diffs || {})[copy], done = (t.put || {})[copy];
+    const lines = d && d.lines ? d.lines.map((l) => {
+      const c = l[0] === "+" ? "add" : l[0] === "-" ? "del" : "";
+      return `<span class="copy__line${c ? ` copy__line--${c}` : ""}">${esc(l === "…" ? "…" : l.slice(1)) || " "}</span>`;
+    }).join("") : "";
+    return `<div class="copy" data-tool="${k}" data-copy="${esc(copy)}">` +
+      `<div class="copy__head">${ico("edit")}<span class="copy__name" title="${esc(original)}">${esc(copy)}</span>` +
+      `<span class="copy__note">${done ? "Written over the original" : "A copy, changed"}</span>` +
+      `<button type="button" class="btn btn--sm btn--ghost" data-a="copy-diff">${d && d.open ? "Hide changes" : "Show changes"}</button>` +
+      (done ? "" : `<button type="button" class="btn btn--sm" data-a="copy-put" title="${esc(original)}">Write it over the original</button>`) +
+      `</div>` + (d && d.open ? (d.error ? `<div class="copy__err">${esc(d.error)}</div>` :
+        `<pre class="tool__pre copy__diff">${lines || "No changes."}</pre>`) : "") + `</div>`;
+  }).join("");
+}
+// The files the model made in the chat's folder (new, not copies of this PC's): one card each, its name and its type,
+// once however often it was written, and gone again if it was deleted
+const FILE_ICON = `<svg class="made__svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v5h6"/></svg>`;
+// (side by side; past MADE_SHOWN, the first few and a "+N" that shows them all)
+const MADE_SHOWN = 3;
+export function madeHtml(m, all = false) {
+  const made = new Map();
+  for (const t of m.tools || []) for (const [kind, name, original] of t.files || []) {
+    if (kind === "created" || (kind === "edited" && !original && made.has(name))) made.set(name, true);
+    else if (kind === "deleted") made.delete(name);
+  }
+  const names = [...made.keys()], cut = !all && names.length > MADE_SHOWN + 1 ? MADE_SHOWN : names.length;
+  if (!names.length) return "";
+  const cards = names.slice(0, cut).map((name) => {
+    const base = name.split(/[\\/]/).pop(), dot = base.lastIndexOf(".");
+    const type = dot > 0 ? base.slice(dot + 1).toUpperCase() : "File";
+    return `<button type="button" class="made" data-a="made-open" data-made="${esc(name)}" title="Open ${esc(name)}">` +
+      `<span class="made__ico">${FILE_ICON}</span>` +
+      `<span class="made__text"><span class="made__name">${esc(base)}</span><span class="made__type">${esc(type)}</span></span></button>`;
+  }).join("");
+  const more = names.length > MADE_SHOWN + 1 ? `<button type="button" class="made made--more" data-a="made-more" aria-expanded="${cut < names.length ? "false" : "true"}">` +
+    `<span class="made__text"><span class="made__name">${cut < names.length ? `+${names.length - cut}` : "Fewer"}</span>` +
+    `<span class="made__type">${cut < names.length ? "more files" : `${names.length} files`}</span></span></button>` : "";
+  // (opened, a long list scrolls in three rows' height instead of pushing the chat down)
+  return `<div class="made-row${cut === names.length && names.length > 9 ? " is-long" : ""}">${cards}${more}</div>`;
+}
+// A command the model wants to run in the chat's folder, in the sandbox: what it is for, the command, and the user's
+// answer (once, for this chat, no) - nothing runs before a click
+export function askHtml(t, k) {
+  const a = t.ask;
+  if (!a || t.state !== "running") return "";
+  const sent = a.sent ? `<span class="ask__sent">${a.sent === "deny" ? "Not allowed" : a.sent === "stop" ? "Stopping" : "Allowed"}</span>` : "";
+  const buttons = a.running ? `<span class="ask__sent">Running</span><button type="button" class="btn btn--sm btn--secondary" data-a="ask-stop">Stop</button>`
+    : `<button type="button" class="btn btn--sm btn--ghost" data-a="ask-deny">Deny</button>` +
+      (a.internet ? "" : `<button type="button" class="btn btn--sm btn--secondary" data-a="ask-chat">Allow for this chat</button>`) +
+      `<button type="button" class="btn btn--sm btn--primary" data-a="ask-once">Allow</button>`;
+  return `<div class="ask" data-tool="${k}" role="group" aria-label="${a.running ? "A running command" : "A command to allow"}">` +
+    `<div class="ask__head">${ico("tool")}<span class="ask__title">${esc(a.reason || "Run a command")}</span>` +
+    (a.internet ? `<span class="ask__net">${ico("globe")}Internet</span>` : "") + `</div>` +
+    `<pre class="tool__pre ask__cmd">${esc(a.command)}</pre>` +
+    `<div class="ask__foot"><span class="ask__note">${a.internet ? "Runs in the sandbox, in this chat's folder, with the internet."
+      : "Runs in the sandbox: it sees only this chat's folder."}</span>` +
+    (sent || buttons) + `</div></div>`;
 }
 // a tool call made while the model thought (before any of the answer's text) sits in the trace; one made once the answer
 // had started stays in the text, where it was made - and so does every call of a model that does not think
@@ -201,7 +266,7 @@ export function paintTrace(el, m, o) {
   el.dataset.state = state;
   if (!state) return state;
   const cap = el.firstChild, card = el.lastChild, head = card.firstChild, rail = card.lastChild;
-  const ran = (m.tools || []).filter((t) => inTrace(m, t) && (t.state === "done" || t.state === "error")).length;
+  const ran = (m.tools || []).filter((t) => inTrace(m, t) && (t.state === "done" || t.state === "error" || t.state === "exited")).length;
   // (the reasoning's tokens: the engine's count once the answer is done, the stream's while it is written)
   const rtok = m.speed && m.speed.reasoning != null ? m.speed.reasoning : o.streaming && m._nr ? m._nr : null;
 

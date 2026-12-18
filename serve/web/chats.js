@@ -1,6 +1,7 @@
 // serve/web/chats.js - the chats (kept in this browser), their folders and pins, and the chat itself: sending, an answer
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
+import {CARDS_NOTE} from "./cards-note.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {cjkCounts, mcpOn} from "./server.js";
@@ -144,6 +145,7 @@ export async function deleteChat(c) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
   S.chats = S.chats.filter((x) => x !== c);
   try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
+  api("api/files/forget", {method: "POST", body: {chat: c.id}}).catch(() => {});   // its folder of copies goes too
   if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
   if (S.current === c) openChat(S.chats[0] || newChatObj());
   focusInput();
@@ -240,9 +242,17 @@ export function userText(m) {
 // It ends every chat's system message, after the user's own instructions; the API's own clients never get it.
 export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX commands only: never macros defined in the " +
   "user's own files, even when quoting them.";
+// (and how to write the cards the page draws: cards-note.js)
+// Mantissa's own notes after the chat's instructions, as Settings › Global instructions turns them on: how to write
+// math, the tools' notes (they come with their tools), how to draw the cards
+function builtInNotes(tools) {
+  const on = P.notes !== false;
+  return [on && P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null]
+    .filter(Boolean);
+}
 export function systemText(chat) {
-  const own = (chat.system || "").trim();
-  return own ? `${own}\n\n${MATH_NOTE}` : MATH_NOTE;
+  const own = (chat.system || "").trim(), notes = builtInNotes([]).join("\n\n");
+  return [own, notes].filter(Boolean).join("\n\n");
 }
 // `light`: pictures as placeholders (the context meter's count needs only where they are)
 export function apiMessages(chat, msgs = chat.messages, light = false) {
@@ -265,6 +275,7 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
 // A model whose template keeps past thinking (the server's `history_thinking`: Qwen3.x) gets each answer's reasoning back
 // too, as `reasoning_content` - the conversation then reads exactly as the model wrote it, so the next message goes on
 // from where the engine is instead of reading the whole answer again (and it is the template's own default rendering).
+const LANGUAGE_AGAIN = "\n\n(Keep writing to the user in the language of their last message.)";   // server.py's
 function assistantMessages(m) {
   const reasoning = S.health && S.health.history_thinking && m.reasoning ? m.reasoning : "";
   const think = (s) => s.trim() ? {reasoning_content: s} : {};
@@ -280,7 +291,8 @@ function assistantMessages(m) {
     const rat = Math.min(Math.max(rpos, calls[0].rat || 0), reasoning.length);
     out.push({role: "assistant", content: m.text.slice(pos, at).trim(), ...think(reasoning.slice(rpos, rat)),
               tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))});
-    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.result});
+    // (the round's last result ends with the reminder the server gave the model there: the prompt stays as it was read)
+    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.result + (t === calls[calls.length - 1] ? LANGUAGE_AGAIN : "")});
     pos = at;
     rpos = rat;
   }
@@ -321,6 +333,7 @@ export function updateCtxMeter() {
     const c = S.current;
     const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
     if (mcpOn()) body.strata_mcp = true;
+    if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
     const key = JSON.stringify(body);
     if (key === ctxKey && S.ctx.tokens != null) return;
     const seq = ++ctxSeq;
@@ -372,9 +385,16 @@ function onTool(m, x) {
   if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
+    t._s = performance.now();                      // (the tool's time is not the model's: liveSecs leaves it out)
+  } else if (x.event === "ask") {                // a command waiting for the user's click (serve/workspace.py)
+    t.ask = {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running};
   } else if (x.event === "result") {
-    Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
-                      state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
+    delete t.ask;
+    if (t._s) t._e = performance.now();
+    // (a command that ran and ended with a code other than 0: "exit 1", not an error - a failed test is a step)
+    Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms, exit: x.exit,
+                      state: x.skipped ? "skipped" : x.ok ? "done" : x.exit != null ? "exited" : "error"});
+    if (x.files) t.files = x.files;                // the copies it touched: [kind, copy, original]
   }
 }
 function answerMeta(m, n, secs) {
@@ -389,7 +409,7 @@ function answerMeta(m, n, secs) {
     }
   }
   if (m.stopped) parts.push("stopped");
-  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
+  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error" || t.state === "exited").length;
   if (ran) parts.push(`${ran} tool call${ran > 1 ? "s" : ""}`);
   if (m.limit) parts.push(`stopped at the limit of ${m.limit} tool rounds (mcp.max_rounds)`);
   const s = parts.join(" · ");   // ("Stopped", not "stopped", when nothing comes before it: a stop has no usage)
@@ -453,6 +473,10 @@ export async function answer(resumeJob = null) {
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
+    // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
+    // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
+    // (strata_turn: what this answer changes there is undone if it's written again)
+    if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id, strata_turn: m.id});
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
@@ -635,7 +659,8 @@ export async function send() {
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
   if ((!text && !S.attachments.length) || S.busy) return;
   const c = S.current;
-  if (S.editIndex != null) c.messages.splice(S.editIndex);       // the edited message and every answer after it
+  let gone = [];
+  if (S.editIndex != null) gone = c.messages.splice(S.editIndex);   // the edited message and every answer after it
   c.messages.push({id: uid(), role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
                    files: S.attachments.filter((a) => a.kind === "file"), time: Date.now()});
   S.editIndex = null;
@@ -645,14 +670,88 @@ export async function send() {
   saveChat(c);
   store.set("current-chat", c.id);
   focusInput();
+  if (gone.length) await rewindFiles(c, gone);     // (the folder as it was before those answers)
   await answer();
 }
-export function regenerate() {
-  const ms = S.current.messages;
+// answers taken out of a chat: the files they made in its folder go, the ones they changed come back
+// (orphans: answers deleted on their own, whose changes stay until an answer before them is undone)
+export async function rewindFiles(c, gone) {
+  const turns = gone.filter((x) => x.role === "assistant").map((x) => x.id);
+  if (!turns.length) return;
+  try { await api("api/files/rewind", {method: "POST", body: {chat: c.id, turns, orphans: c.orphans || []}}); } catch (e) { /* no folder */ }
+}
+// one message out of the chat, the user's or an answer, with Undo; the last answer's files go with it once Undo is gone,
+// an earlier one's stay, as the answers after it built on them
+export function deleteMessage(m) {
+  const c = S.current, ms = c.messages, i = ms.indexOf(m);
+  if (i < 0) return;
+  if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  ms.splice(i, 1);
+  if (S.editIndex != null) cancelEdit();
+  saveChat(c);
+  emit();
+  updateCtxMeter();
+  let back = false;
+  toast("info", "Message deleted", "", 6000, {label: "Undo", run: () => {
+    back = true;
+    if (!c.messages.includes(m)) c.messages.splice(Math.min(i, c.messages.length), 0, m);
+    saveChat(c);
+    emit();
+    updateCtxMeter();
+  }});
+  if (m.role !== "assistant") return;
+  setTimeout(async () => {
+    if (back || c.messages.includes(m)) return;
+    if (c.messages.slice(i).some((x) => x.role === "assistant")) {
+      c.orphans = [...(c.orphans || []), m.id].slice(-60);
+      saveChat(c);
+    } else {
+      await rewindFiles(c, [m]);
+    }
+  }, 6100);
+}
+export async function regenerate() {
+  const c = S.current, ms = c.messages;
   if (S.busy || S.reload) return;
-  while (ms.length && ms[ms.length - 1].role === "assistant") ms.pop();
-  if (!ms.length) return;
+  const gone = [];
+  while (ms.length && ms[ms.length - 1].role === "assistant") gone.push(ms.pop());
+  if (!ms.length) { ms.push(...gone.reverse()); return; }
+  await rewindFiles(c, gone);
+  if (S.current !== c || S.busy) return;
   answer();
+}
+// an answer before the last written again: what came after it goes, once the user says so
+export async function regenerateAt(m) {
+  const c = S.current, ms = c.messages, i = ms.indexOf(m);
+  if (S.busy || S.reload || i < 0) return;
+  if (ms.slice(i + 1).some((x) => x.role === "user")) {
+    const n = ms.slice(i + 1).length;
+    if (!await confirmDialog("Write this answer again?", `<p>The ${n} message${n > 1 ? "s" : ""} after it will be removed. ` +
+                             "Fork the chat first to keep them.</p>", "Write again", true)) return;
+    if (S.current !== c || S.busy) return;
+  }
+  await rewindFiles(c, ms.splice(i + 1));
+  regenerate();
+}
+// a new chat with this one up to the answer: its own copy of the messages, the same instructions and thinking
+export async function forkChat(m) {
+  const c = S.current, i = c.messages.indexOf(m);
+  if (i < 0) return;
+  const keep = {};
+  const messages = c.messages.slice(0, i + 1).map((x) => {
+    const y = {...x, id: uid()};
+    keep[x.id] = y.id;
+    for (const k of Object.keys(y)) if (k.startsWith("_") || k === "pending" || k === "job" || k === "lost") delete y[k];
+    return y;
+  });
+  const f = {...newChatObj(), title: `${chatTitle(c)} · fork`, messages, system: c.system, thinking: c.thinking,
+             thinkingFor: c.thinkingFor, ...(c.folder ? {folder: c.folder} : {})};
+  // its folder: the chat's files as they were after this answer
+  try { await api("api/files/fork", {method: "POST", body: {chat: c.id, to: f.id, keep}}); } catch (e) { /* no folder */ }
+  S.chats.unshift(f);
+  persist(f);
+  openChat(f);
+  toast("info", "Chat forked", chatTitle(f));
 }
 export function editMessage(i) {
   if (S.busy) { toast("warn", "Still writing", "Stop the answer first."); return; }

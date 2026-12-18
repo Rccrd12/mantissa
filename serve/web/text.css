@@ -11,9 +11,10 @@
 
 /* ---------------------------------------------------------------- blocks */
 .prose > .md-p, .prose > .md-h, .prose > .md-item, .prose > .md-quote, .prose > .md-math, .prose > .md-table,
-.prose > .md-rows, .prose > .md-rule, .prose > .rc-callout, .prose > .md-tasks, .prose > .md-pre { margin: 0; }
+.prose > .md-rows, .prose > .md-rule, .prose > .rc-callout, .prose > .md-tasks, .prose > .md-pre, .prose > .rc-card { margin: 0; }
 .prose > * + .md-p, .prose > * + .md-quote, .prose > * + .md-math, .prose > * + .md-table, .prose > * + .md-rows,
 .prose > * + .rc-callout, .prose > * + .md-tasks, .prose > * + .md-item, .prose > * + .md-pre { margin-top: 12px; }
+.prose > * + .rc-card, .prose > .rc-card + * { margin-top: 14px; }
 .prose > .md-item + .md-item { margin-top: 6px; }
 .prose > * + .md-h { margin-top: 22px; }
 .prose > .md-h + * { margin-top: 8px; }
@@ -336,3 +337,83 @@ math.mx .mx-cancel.mx-sout {
 [data-theme="light"] math.mx .mx-underbrace {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M1 0.5 Q1 5 5.5 5 H10' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H4.5 Q9 5 9 0.5' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H5 Q9 5 10 9.2 Q11 5 15 5 H20' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em)), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em));
 }
+
+/* ---------------------------------------------------------------- the cards (cards.css: Lumo's, built with text.js)
+   Lumo's names for its colours and fonts, as the page's tokens (their text a size up: build.mjs) */
+.prose { --font: var(--st-font); --mono: var(--st-font-mono); --ink-2: var(--st-ink); --dim: var(--st-ink-muted);
+         --dim-2: var(--st-ink-muted); --dim-3: var(--st-ink-muted); --dim-4: var(--st-ink-muted);
+         --dim-5: var(--mt-ink-faint, var(--st-ink-muted)); --card: var(--st-surface); --card-flat: var(--st-card); --green: var(--st-ok);
+         --green-2: var(--st-ok); --red-text: var(--st-danger-text); --amber: var(--st-warn); }
+.prose .rc-card { border-color: var(--mt-edge, var(--st-line)); }
+/* a plot's canvas is drawn in Lumo's dark colours: on the code blocks' dark ground, in both themes */
+.prose .rc-plot-canvas { background: var(--st-code-bg); }
+.prose .rc-slot { min-height: 120px; }   /* (only until its card is drawn, at once) */
+
+/* ---------------------------------------------------------------- a plot (text.js: serve/text/mantissa/plot.ts)
+   Mantissa's own: the Monitor's look, the curves in the page's tokens, an SVG that stays sharp */
+.mt-plot { display: flex; flex-direction: column; gap: 14px; padding: 16px 18px 14px; border-radius: var(--st-r-lg);
+           background: var(--st-card); user-select: none; content-visibility: visible; }
+.mt-plot__head { display: flex; align-items: baseline; gap: 16px; min-width: 0; }
+.mt-plot__title { flex: 1; min-width: 0; font-size: var(--st-fs-md); font-weight: 650; color: var(--st-ink); line-height: 1.35; }
+.mt-plot__tex { flex: none; color: var(--st-ink-muted); font-size: 15px; }
+.mt-plot__box { position: relative; margin: 0 -4px; }
+.mt-plot__svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: pan-y; cursor: grab; }
+.mt-plot__grid line { stroke: var(--st-hair); stroke-width: 1; shape-rendering: crispEdges; }
+.mt-plot__grid line.is-axis { stroke: color-mix(in srgb, var(--st-ink) 42%, transparent); stroke-width: 1.5; shape-rendering: geometricPrecision; }
+.mt-plot__grid text { font-family: var(--st-font-mono); font-size: 11px; fill: var(--mt-ink-faint, var(--st-ink-muted));
+                      font-variant-numeric: tabular-nums; }
+.mt-plot__ny { text-anchor: end; dominant-baseline: middle; }
+.mt-plot__nx { text-anchor: middle; }
+.mt-plot__line { fill: none; stroke: var(--c); stroke-width: 2.25; stroke-linejoin: round; stroke-linecap: round; }
+.mt-plot__region { fill: var(--c); fill-opacity: .2; stroke: none; }
+.mt-plot__edge { fill: none; stroke: var(--c); stroke-width: 1.5; stroke-opacity: .85; stroke-linecap: round; }
+.mt-plot__dot { fill: var(--st-card); stroke: var(--c); stroke-width: 2; }
+.mt-plot__hair { stroke: var(--st-ink-muted); stroke-width: 1; stroke-dasharray: 3 3; opacity: .7; }
+.mt-plot__on { fill: var(--c); stroke: var(--st-card); stroke-width: 2.5; }
+.mt-plot__c0 { --c: var(--st-accent); } .mt-plot__c1 { --c: var(--st-info); } .mt-plot__c2 { --c: var(--st-ok); }
+.mt-plot__c3 { --c: var(--st-warn); } .mt-plot__c4 { --c: var(--st-danger); } .mt-plot__c5 { --c: var(--st-ink-soft); }
+.mt-plot__pill { position: absolute; top: 0; z-index: 2; display: flex; align-items: center; gap: 8px; padding: 5px 10px;
+                 border-radius: var(--st-r-pill); background: var(--st-surface); box-shadow: var(--st-shadow-soft);
+                 font-family: var(--st-font-mono); font-size: 11.5px; color: var(--st-ink); white-space: nowrap;
+                 font-variant-numeric: tabular-nums; pointer-events: none; }
+.mt-plot__pill b { font-family: var(--st-font); font-weight: 600; color: var(--st-ink-muted); margin-right: 2px; }
+.mt-plot__pill i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--c); margin-right: 5px; }
+.mt-plot__sep { width: 1px; height: 11px; background: var(--st-line-strong); }
+.mt-plot__legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-family: var(--st-font-mono); font-size: 12px; color: var(--st-ink-soft); }
+.mt-plot__key { display: inline-flex; align-items: center; gap: 7px; }
+.mt-plot__key i { width: 14px; height: 3px; border-radius: 2px; background: var(--c); }
+.mt-plot__inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px 24px;
+                   padding-top: 12px; border-top: 1px solid var(--st-hair); }
+.mt-plot__input { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.mt-plot__top { display: flex; align-items: baseline; gap: 10px; }
+.mt-plot__name { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; color: var(--st-ink-soft); font-size: var(--st-fs-sm); }
+.mt-plot__val { font-family: var(--st-font-mono); font-size: 12px; color: var(--st-ink); font-variant-numeric: tabular-nums; }
+.mt-plot__range { -webkit-appearance: none; appearance: none; width: 100%; height: 18px; margin: 0; background: transparent; cursor: pointer; }
+.mt-plot__range::-webkit-slider-runnable-track { height: 4px; border-radius: 2px;
+  background: linear-gradient(90deg, var(--st-accent) var(--p, 0%), var(--st-fill) var(--p, 0%)); }
+.mt-plot__range::-moz-range-track { height: 4px; border-radius: 2px; background: var(--st-fill); }
+.mt-plot__range::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--st-accent); }
+.mt-plot__range::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; margin-top: -6px; border-radius: 50%;
+  background: var(--st-ink); border: 0; box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-accent) 22%, transparent); }
+.mt-plot__range::-moz-range-thumb { width: 16px; height: 16px; border-radius: 50%; background: var(--st-ink); border: 0;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-accent) 22%, transparent); }
+.mt-plot__range:focus-visible { outline: none; }
+.mt-plot__range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-accent) 45%, transparent); }
+.mt-plot__box.is-dragging .mt-plot__svg { cursor: grabbing; }
+.mt-plot__svg:focus:not(:focus-visible) { outline: none; }
+.mt-plot__svg:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; border-radius: 6px; }
+.mt-plot__tools { position: absolute; top: 8px; right: 14px; display: flex; gap: 4px; opacity: 0; transition: opacity var(--st-dur); }
+.mt-plot__box:hover .mt-plot__tools, .mt-plot__tools:focus-within { opacity: 1; }
+.mt-plot__tool { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 1px solid var(--mt-edge, var(--st-line));
+                 border-radius: var(--st-r-sm); background: var(--st-surface); color: var(--st-ink-soft); cursor: pointer; }
+.mt-plot__tool:hover { color: var(--st-ink); background: var(--st-fill); }
+.mt-plot__tool svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.mt-plot__tool[hidden] { display: none; }
+.mt-plot__hint { position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%); padding: 6px 12px; border-radius: var(--st-r-pill);
+                 background: var(--st-surface); box-shadow: var(--st-shadow-soft); color: var(--st-ink-soft); font-size: var(--st-fs-xs);
+                 white-space: nowrap; pointer-events: none; }
+.mt-plot__hint[hidden] { display: none; }
+/* the quiz's score: the number in the ring's centre, out of how many under it */
+.prose .rc-quiz-ring > span { flex-direction: column; align-items: center; justify-content: center; padding: 0; line-height: 1; }
+.prose .rc-quiz-ring b { line-height: 1; }
+.prose .rc-quiz-ring i { margin-top: 1px; line-height: 1; }
