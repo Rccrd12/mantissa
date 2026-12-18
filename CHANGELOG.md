@@ -75,6 +75,31 @@ experts live there alone.
 AppContainer: the chat's folder only, no internet unless allowed, none of the server's keys, stopped with everything it
 started. `serve/sandbox.py` is the server's side.
 
+**Long chats compact.** Compact the chat (a chat's ⋯ menu, or the model menu) has the model sum up the
+conversation; from the next question on it reads that summary in place of the messages it stands for, which stay on
+screen above a "Chat compacted" line that opens the summary. With the context over 80% full after an answer, the chat
+compacts by itself as soon as that answer ends, a question typed meanwhile going once it is done, and before the next
+question when it could not then (Settings › Chat defaults › Compact by itself, on). The system message
+stays first and unchanged, so its cached prefix holds.
+
+**The local model can search the web.** Settings › Tools › Let the model search the web (off by default, also
+in the + menu) gives the chat's model `web_search` and `web_fetch` (serve/websearch.py, standard library only). A search
+goes to Bing with Bing News next to it, Wikipedia when neither answers; a Bing answer that ignored the question is asked
+again once. The top pages are read from the PC running Mantissa (public addresses only, never this machine or the home
+network, redirects included), cut into passages, ranked against the question (BM25), and the model gets only the best
+ones with their links, so a small context goes a long way. Only the web app asks for these tools. Under the switch,, a
+search service with your own key (Tavily, Brave Search or Exa) can be asked first, the free search standing in when it
+gives nothing, a refused key or no credits left included, and the model is told so. The key stays on the server, in
+web-search.json beside the run config (owner-only on Linux); GET /api/websearch says only which keys are saved. `web_fetch` also reads a public API's JSON
+or plain-text answer as it is (a forecast's numbers in one call), says when a page builds its text with JavaScript so the
+model moves to another source, and cuts a long answer at 15,000 characters saying how much is left out.
+
+**Messages typed while an answer runs go at its next step.** Enter (or Send) puts the message over the box,
+"At the next step": after the tool round that is running, the model reads it with the last result (`POST
+/v1/strata/mail`, the request's `strata_mail`), and the chat shows it there, the answer going on under it. When no step
+comes (no tools on, or the answer ends first) it goes as soon as the answer ends. Edit puts it back in the box, × drops
+it, Stop puts every one back. A reload mid-answer takes the answer up with its parts.
+
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
 the other is more than 5% faster than both runs: on RTX 30 cards (sm_86) DFlash 2's block can cost more than it saves.

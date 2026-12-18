@@ -4,7 +4,7 @@ import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./pre
 import {GIB, MOD, api, ctxfmt, dayGroup, fmt, gb, isPhone, modelName, relTime, store, tokfmt} from "./lib.js";
 import {S, confirmDialog, emit, toast} from "./state.js";
 import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
-        renameChat, renameFolder, deleteFolder, toggleFolder} from "./chats.js";
+        renameChat, renameFolder, deleteFolder, toggleFolder, canCompact, compactChat} from "./chats.js";
 import {Icon, Kbd, MantissaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab, useDismiss} from "./ui.js";
 
 export const showView = (v) => { S.view = v; S.drawer = false; emit(); };
@@ -58,6 +58,7 @@ export function ChatMenuItems({c, close}) {
     <${MenuSep}/>
     <${MenuItem} icon="edit" label="Rename" onClick=${run(() => renameChat(c))}/>
     <${MenuItem} icon="notebook-pen" label="Instructions" onClick=${run(() => chatInstructions(c))}/>
+    ${canCompact(c) ? html`<${MenuItem} icon="compact" label="Compact the chat" onClick=${run(() => compactChat(c))}/>` : null}
     <${MenuItem} icon="download" label="Export as Markdown" onClick=${run(() => exportChat(c))}/>
     <${MenuItem} icon="trash" label="Delete" danger onClick=${run(() => deleteChat(c))}/>`;
 }

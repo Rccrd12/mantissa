@@ -75,6 +75,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
                             Gemma4Rewriter)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
@@ -4894,9 +4895,11 @@ class Service:
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, inkling=getattr(self.template, "inkling", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
+        own = {t.get("name") for t in tools or []}
         if req.get("strata_mcp") is True and self.mcp is not None:
-            own = {t.get("name") for t in tools or []}
             tools = (tools or []) + self.mcp.template_tools(exclude=own) or None
+        if web_asked(req):
+            tools = (tools or []) + web_tools(exclude=own | {t.get("name") for t in tools or []}) or None
         mode = agent.mode_of(req.get("strata_permissions"))
         if req.get("strata_files") is True and self.workspaces is not None and req.get("strata_chat"):
             own = {t.get("name") for t in tools or []}
@@ -5706,7 +5709,7 @@ class Service:
                     yield "event", ev
                 # A call goes out whole at its end (InklingRewriter, the tags' parsers): a long one - a whole file the
                 # model writes into write_file - keeps the stream silent while the engine writes it, 12 minutes for
-                # 26K tokens, and a client with a stream-idle timeout (Lumo's: a minute once the answer flows) took
+                # 26K tokens, and a client with a stream-idle timeout (a minute once the answer flows, in one app) took
                 # the answer for hung and gave it up.  So while the tokens come and nothing goes out, a keep-alive
                 # every queue_ping_seconds(), as a request waiting in the queue has (#483).
                 quiet_every, last_out = queue_ping_seconds(), time.monotonic()
@@ -6097,8 +6100,106 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
+def web_asked(req: dict) -> bool:
+    """The web app's web search (`strata_web`: true, or {"lang": the page's language})."""
+    w = req.get("strata_web")
+    return w is True or isinstance(w, dict)
+
+
+def web_tools(exclude=()) -> list[dict]:
+    """web_search and web_fetch in the chat template's form; a request's own tool of the same name wins."""
+    return [t for t in websearch.TOOLS if t["name"] not in exclude]
+
+
+class ToolHub:
+    """What run_with_mcp runs a call with: the MCP servers' tools (serve/mcp.py's McpHub, or None) and the web search's
+    (serve/websearch.py) when the request asked for it."""
+
+    def __init__(self, mcp, web: bool, lang: str = "en"):
+        self.mcp, self.web, self.lang = mcp, web, lang
+        self.settings = mcp.settings if mcp is not None else {"max_rounds": 8}
+
+    def routes(self):
+        return self.mcp.routes() if self.mcp is not None else {}
+
+    def call(self, name, arguments, cancel=None) -> dict:
+        if self.web and name in websearch.NAMES:
+            return websearch.call(name, arguments, self.lang, cancel)
+        if self.mcp is None:
+            return {"server": None, "tool": name, "ok": False, "text": f"error: there is no tool named {name!r}",
+                    "chars": 0, "truncated": False, "ms": 0}
+        return self.mcp.call(name, arguments, cancel)
+
+
+# Messages typed while an answer runs ("at the next step"): the web app sends a key with its
+# request (`strata_mail`) and POSTs each message to /v1/strata/mail; at the end of the next tool round they go to the
+# model after the last tool's result, wrapped as MAIL_TAG says, and the stream says which went (`"mail"` event).  Those
+# still waiting when the answer ends are the page's to send as its next question.
+MAIL_TAG = ("<user-messages>\nWhile you were working, the user sent a new message. Read it now and take it into "
+            "account before continuing:\n\n{body}\n</user-messages>")
+MAIL_MAX = 20                         # messages a mailbox holds
+MAIL_CHARS = 100_000                  # the longest message
+
+
+def mail_block(texts) -> str:
+    """The messages as the model reads them after a tool's result (the web app writes the same: chats.js mailBlock)."""
+    return MAIL_TAG.format(body="\n\n".join(texts))
+
+
+class Mailbox:
+    """One answer's messages waiting for its next step (MAILBOXES[key] while the answer runs)."""
+
+    def __init__(self, key: str):
+        self.key, self.lock, self.pending, self.open = key, threading.Lock(), [], True
+
+    def add(self, qid: str, text: str) -> bool:
+        with self.lock:
+            if not self.open or len(self.pending) >= MAIL_MAX or any(q == qid for q, _ in self.pending):
+                return False
+            self.pending.append((qid, text))
+            return True
+
+    def take(self, qid: str) -> bool:
+        """Taken back (the page's Edit or Cancel) if it has not gone to the model yet."""
+        with self.lock:
+            for i, (q, _) in enumerate(self.pending):
+                if q == qid:
+                    del self.pending[i]
+                    return True
+            return False
+
+    def drain(self) -> list:
+        with self.lock:
+            out, self.pending = self.pending, []
+            return out
+
+    def close(self) -> None:
+        with self.lock:
+            self.open, self.pending = False, []
+        with MAIL_LOCK:
+            if MAILBOXES.get(self.key) is self:
+                del MAILBOXES[self.key]
+
+
+MAILBOXES: dict[str, Mailbox] = {}
+MAIL_LOCK = threading.Lock()
+
+
+def mailbox_for(req: dict) -> Mailbox | None:
+    """The mailbox of a web-app request with tools (its `strata_mail` key), registered until its answer ends."""
+    key = req.get("strata_mail")
+    if not isinstance(key, str) or not 8 <= len(key) <= 64:
+        return None
+    box = Mailbox(key)
+    with MAIL_LOCK:
+        while len(MAILBOXES) >= 64:                      # (answers that never started: their boxes go, oldest first)
+            del MAILBOXES[next(iter(MAILBOXES))]
+        MAILBOXES[key] = box
+    return box
+
+
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                 mcp_names):
+                 mcp_names, mail: Mailbox | None = None):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
@@ -6106,7 +6207,18 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
     `mcp_names`: the MCP tools this request offered; any other call is one of the request's own tools and ends the
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
-    could not reach the model before the client's)."""
+    could not reach the model before the client's).
+
+    `mail`: the messages the user sent meanwhile go to the model after a round's last result (Mailbox)."""
+    try:
+        yield from _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
+                              mcp_names, mail)
+    finally:
+        if mail is not None:
+            mail.close()
+
+
+def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel, mcp_names, mail):
     max_rounds = int(hub.settings["max_rounds"])
     agent = getattr(hub, "agent", None)                  # the chat's plan and guards (serve/agent.py), web app only
     total, rounds, done = 0, 0, None
@@ -6221,6 +6333,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 if agent.plan and "list" in agent.fixed and not getattr(agent, "_list_shown", False):
                     agent._list_shown = True             # a list in the answer, shown as the plan
                     yield "mcp", {"event": "plan", "plan": agent.plan}
+        sent = mail.drain() if mail is not None else []
+        if sent:                                         # the user's messages, read with the last result
+            results[-1] = f"{results[-1]}\n\n{mail_block([t for _, t in sent])}"
+            yield "mcp", {"event": "mail", "after": calls[-1].id, "items": [{"id": q, "text": t} for q, t in sent]}
         messages.append({"role": "assistant", "content": "".join(text).strip(),
                          **({"reasoning_content": "".join(reasoning).strip()}
                             if reasoning else {}),
@@ -7526,6 +7642,22 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(body)
 
+        def _websearch_post(self):
+            """Settings > Tools: choose the search service ({"service": "tavily"}, "" for the free search), save its key
+            ({"key": "..."}) or remove it ({"remove": true}).  The answer says which keys are saved, never one."""
+            body = self._body()
+            if not self._own_page("the search service can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                out = websearch.services.set(req.get("service"), req.get("key"), req.get("remove") is True)
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
         def _response_owner(self):
             if not svc.api_key:
                 return "public"
@@ -7755,6 +7887,7 @@ def make_handler(svc: Service):
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities)
                                  "videos": isinstance(svc.vision, Vision),
                                  "version": MANTISSA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
+                                 "web_search": True,       # (the web app's web search: strata_web)
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
@@ -7776,6 +7909,10 @@ def make_handler(svc: Service):
                 # Settings > About's This PC: the setup again and Mantissa's folder, in Mantissa for Windows' window
                 if self._authorized():
                     self._json(200, svc.app_info())
+            elif path == "/api/websearch":
+                # Settings > Tools' search service: which one, and which keys are saved (never a key itself)
+                if self._authorized():
+                    self._json(200, websearch.services.state())
             elif path == "/api/access":
                 # Settings > Use on your phone: this PC, or a device signed in (or with the key) - not one let in by "none"
                 if self.who.cls != "loopback" and not self.session and not self._key_ok():
@@ -7910,6 +8047,9 @@ def make_handler(svc: Service):
                             "/api/files/run_read", "/api/files/run_type"):
                     self._files_post(path)
                     return
+                if path == "/api/websearch":
+                    self._websearch_post()
+                    return
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
                     return
@@ -7927,6 +8067,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/v1/strata/cancel":
                     self._job_cancel()
+                    return
+                if path == "/v1/strata/mail":
+                    self._mail()
                     return
                 if path == "/api/context":
                     self._context()
@@ -8383,6 +8526,7 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            use_web = web_asked(req)                                             # its web search (serve/websearch.py)
             chat = req.get("strata_chat") if isinstance(req.get("strata_chat"), str) else None
             use_files = req.get("strata_files") is True and svc.workspaces is not None and bool(chat)
             own = {t.get("name") for t in tools or []}
@@ -8412,6 +8556,10 @@ def make_handler(svc: Service):
                 extra = extra + files
                 note = workspace.system_note() if may_copy else workspace.FAR_NOTE
                 messages = workspace.with_note(messages, note)
+            if use_web:
+                if not self._own_page("the web search can be used"):
+                    return
+                extra += web_tools(exclude=own | {t["name"] for t in extra})
             helper = None
             if chat and extra and agent.PLAN not in own:          # the web app's chat: the plan and the guards
                 extra = extra + [agent.plan_tool()]
@@ -8426,8 +8574,7 @@ def make_handler(svc: Service):
                     messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + agent.turn_note(plan)}]
                 helper = agent.Agent(mode, query, plan, [t["name"] for t in extra])
             use_mcp = bool(extra)
-            if use_mcp:
-                tools = (tools or []) + extra
+            tools = (tools or []) + extra or None
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
                                                  cjk=svc._cjk_on(req))
@@ -8442,12 +8589,14 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
-            box = workspace.ChatTools(svc.mcp, svc.workspaces if use_files else None, chat, may_copy,
+            hub = ToolHub(svc.mcp if req.get("strata_mcp") is True else None, use_web,
+                          websearch.lang_of(req.get("strata_web")))
+            box = workspace.ChatTools(hub, svc.workspaces if use_files else None, chat, may_copy,
                                       commands=use_files and commands, mode=mode, agent=helper,
                                       asks_tools="strata_permissions" in req,
                                       turn=req.get("strata_turn") if isinstance(req.get("strata_turn"), str) else None)
             run = run_with_mcp(svc, box, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None
+                               {t["name"] for t in extra}, mailbox_for(req)) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
@@ -8535,6 +8684,37 @@ def make_handler(svc: Service):
             if job is not None:
                 job.cancel.set()
             self._json(200, {"cancelled": job is not None})
+
+        def _mail(self):
+            """A message typed while an answer runs, for its next step ({mail, id, text}), or taken back ({mail, id,
+            take: true}).  404: that answer has no step left to take it (it ended, or runs no tools)."""
+            body = self._body()
+            if not self._own_page("messages can be queued"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                key, qid = req.get("mail"), req.get("id")
+                if not isinstance(key, str) or not isinstance(qid, str) or not qid:
+                    raise ValueError("send mail and id")
+            except (ValueError, AttributeError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            with MAIL_LOCK:
+                box = MAILBOXES.get(key)
+            if box is None:
+                self._json(404, {"error": {"message": "that answer takes no more messages"}})
+                return
+            if req.get("take") is True:
+                self._json(200, {"taken": box.take(qid)})
+                return
+            text = req.get("text")
+            if not isinstance(text, str) or not text.strip() or len(text) > MAIL_CHARS:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": "send the message as text"}})
+                return
+            if not box.add(qid, text.strip()):
+                self._json(404, {"error": {"message": "that answer takes no more messages"}})
+                return
+            self._json(200, {"queued": True})
 
         def _anthropic(self, req):
             req = svc.with_shared(req, "anthropic")
@@ -9284,6 +9464,8 @@ def main() -> int:
     # Settings > Use on your phone keeps its choices beside the configs (one file for every model); its listen switch wins
     # over the config's "host", the command line's --host over both
     remote = access.Access(Path(a.config).resolve().with_name(access.FILE) if a.config else None)
+    # Settings > Tools' search service and its key, beside them too
+    websearch.services = websearch.Services(Path(a.config).resolve().with_name(websearch.SERVICE_FILE) if a.config else None)
     host_from = "--host" if a.host else None
     if not a.host and remote.listen() is not None:
         a.host = "0.0.0.0" if remote.listen() else "127.0.0.1"

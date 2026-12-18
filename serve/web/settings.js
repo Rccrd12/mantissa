@@ -13,9 +13,9 @@ import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, remote
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
         resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
-import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
+import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch,
         reloadWhenBack, speculationText,
-        budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
+        budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared, webOn} from "./server.js";
 import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
@@ -30,7 +30,7 @@ const GROUPS = [
                              {id: "instr", label: "Global instructions", icon: "edit"}]},
   {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
                                   {id: "phone", label: "Use on your phone", icon: "phone"},
-                                  {id: "tools", label: "MCP tools", icon: "tool"}]},
+                                  {id: "tools", label: "Tools", icon: "tool"}]},
   {label: "Usage", items: [{id: "savings", label: "Usage and savings", icon: "dollar"}]},
   {label: "Privacy", items: [{id: "data", label: "Data and privacy", icon: "disk"}]},
   {label: "About", items: [{id: "about", label: "About and updates", icon: "info"}]},
@@ -43,12 +43,12 @@ const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthro
 const FIND = {
   general: "theme dark light system look colours show thinking keyboard shortcuts keys",
   chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
-        "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget",
+        "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats",
   instr: "system prompt instructions new chats built-in formulas math cards",
   connect: "api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
          "files folder copies",
-  tools: "mcp servers tools",
+  tools: "mcp servers tools web search internet browse fetch pages search service api key tavily brave exa",
   savings: "usage savings prices dollars cost api start over",
   data: "data privacy clear delete chats browser",
   about: "about version updates troubleshooting report log gpu cpu ram hardware setup again check folder",
@@ -76,6 +76,7 @@ function navState(id) {
   if (id === "instr") return P.sys_default && (P.system || "").trim() ? "Set" : "None";
   if (id === "tools") {
     const n = (S.mcp.servers || []).length;
+    if (webOn()) return "Web";
     return P.mcp === false ? "Off" : n ? `${n} server${n === 1 ? "" : "s"}` : "";
   }
   if (id === "savings") {
@@ -373,6 +374,10 @@ function ChatDefaults({flash}) {
     ${S.health && S.health.block_cjk ? html`<${Group} cap="Answers">
     <${Row} icon="chat" label="Block Chinese, Japanese and Korean characters" sub="Applies to answers, not to thinking.">
       <${Switch} label="Block Chinese, Japanese and Korean characters" on=${!!P.block_cjk} onChange=${(v) => set({block_cjk: v})}/><//><//>` : null}
+    <${Group} cap="Long chats">
+    <${Row} icon="compact" label="Compact by itself when the context is full" sub="Above 80%, the model continues from a summary of the chat.">
+      <${Switch} label="Compact by itself when the context is full" on=${P.auto_compact !== false}
+        onChange=${(v) => { savePrefs({auto_compact: v}); flash(); }}/><//><//>
     <${Group} cap="Other apps">
     <${Row} icon="swap" label="Use these for other apps too" sub=${sharedNow}>
       <${Switch} label="Use these for other apps too" on=${S.shared.on} onChange=${share}/><//><//>`;
@@ -417,7 +422,11 @@ function notes(patch) {
 function Tools() {
   const servers = S.mcp.servers || [];
   const ready = servers.filter((s) => s.status === "ready" || s.status === "stopped");
-  return html`<${Group}>
+  return html`${S.health.web_search ? html`<${Group} cap="Web search">
+    <${Row} icon="globe" label="Let the model search the web" sub=${`Searches Bing and Wikipedia, and reads the pages from ${here("this machine", "your PC")}.`}>
+      <${Switch} label="Let the model search the web" on=${!!P.web_search} onChange=${(v) => savePrefs({web_search: v})}/><//>
+    ${P.web_search && S.websearch ? html`<${SearchService}/>` : null}<//>` : null}
+    <${Group} cap=${S.health.web_search ? "MCP" : undefined}>
     <${Row} icon="tool" label="Let the model use MCP tools" sub=${`They run on ${here("this machine", "your PC")} with your rights, when the model calls them.`}>
       <${Switch} label="Let the model use MCP tools" on=${P.mcp !== false} onChange=${(v) => savePrefs({mcp: v})}/><//><//>
     <${McpServers} servers=${servers}/>`;
@@ -524,6 +533,34 @@ function McpForm({old, busy, onCancel, onSave}) {
       <button type="button" class="btn btn--ghost btn--sm" onClick=${onCancel}>Cancel</button>
       <button type="button" class="btn btn--primary btn--sm" disabled=${!ok || busy} onClick=${save}>${old ? "Save" : "Add"}</button>
     </div></div>`;
+}
+
+// the search service with the user's own key that the web search always asks first, the free search staying the last
+// resort; its key is kept by the server, in web-search.json
+const SERVICES = [{id: "", label: "Free"}, {id: "tavily", label: "Tavily"}, {id: "brave", label: "Brave Search"}, {id: "exa", label: "Exa"}];
+function SearchService() {
+  const w = S.websearch, [key, setKey] = useState(""), [busy, setBusy] = useState(false);
+  const name = (SERVICES.find((o) => o.id === w.service) || SERVICES[0]).label, saved = !!(w.service && w.saved[w.service]);
+  const post = async (body, done) => {
+    setBusy(true);
+    try { S.websearch = await api("api/websearch", {method: "POST", body}); emit(); if (done) done(); }
+    catch (e) { toast("error", "Not saved", e.message); }
+    setBusy(false);
+  };
+  return html`<div class="set-block">
+    <${Seg} options=${SERVICES} value=${w.service} label="Search service" cls="seg--fill" onChange=${(v) => { setKey(""); post({service: v}); }}/>
+    <p class="set-row__sub">${!w.service ? "Less reliable: at times it doesn't work or gives wrong results."
+      : saved ? `Searches go to ${name} first, the free search if it fails.` : `Add your ${name} key to use it.`}</p>
+    ${w.service ? html`<div class="phone-secret">
+      <input class="input input--key" type="password" autocomplete="off" spellcheck="false" aria-label=${`${name} API key`}
+        placeholder=${saved ? "Key saved" : "Enter an API key"} value=${key} onInput=${(e) => setKey(e.target.value)}
+        onKeyDown=${(e) => { if (e.key === "Enter" && key.trim()) post({key: key.trim()}, () => { setKey(""); toast("success", "Key saved"); }); }}/>
+      <button type="button" class="btn btn--primary btn--sm" disabled=${!key.trim() || busy}
+        onClick=${() => post({key: key.trim()}, () => { setKey(""); toast("success", "Key saved"); })}>Save</button>
+      ${saved ? html`<button type="button" class="btn btn--danger btn--sm" disabled=${busy}
+        onClick=${() => post({remove: true}, () => toast("success", "Key removed"))}>Remove</button>` : null}
+    </div>` : null}
+  </div>`;
 }
 
 // ------------------------------------------------------------------ Connect your tools (as in v1.1.52: both APIs' base URLs,
@@ -959,7 +996,7 @@ export function SettingsDialog() {
   const [q, setQ] = useState("");
   const [saved, flashSaved] = useSaved();
   useEffect(() => {
-    loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate(); loadAccess();
+    loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate(); loadAccess(); loadWebSearch();
     const ret = document.activeElement;
     // the keyboard starts on the dialog itself, not on the page picked: a ring there would only repeat its fill and
     // notch (Tab goes on to the search, then the pages)

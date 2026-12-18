@@ -170,6 +170,8 @@ export async function loadMcp() {
   if ((S.mcp.servers || []).some((s) => s.status === "starting")) mcpRetry = setTimeout(loadMcp, 3000);
 }
 export const mcpOn = () => P.mcp !== false && S.mcp.tools > 0;
+// the web search (Settings › Tools, off by default): a server that has it (serve/websearch.py)
+export const webOn = () => !!P.web_search && !!(S.health && S.health.web_search);
 
 // ------------------------------------------------------------------ the context size (a reload of the model)
 export const CTX_STOPS = [4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576];
@@ -302,6 +304,14 @@ export async function saveThinkBudget(text) {
 
 // ------------------------------------------------------------------ Use on your phone (serve/access.py)
 // the access state: the protection, where the server listens, the addresses a phone can use, Tailscale's state
+// Settings > Tools' search service: which one, and which keys are saved on the server (never a key itself)
+export async function loadWebSearch() {
+  try {
+    const r = await fetch("api/websearch", {headers: headers()});
+    S.websearch = r.ok ? await r.json() : null;
+  } catch (e) { S.websearch = null; }
+  emit();
+}
 export async function loadAccess() {
   try {
     const r = await fetch("api/access", {headers: headers()});

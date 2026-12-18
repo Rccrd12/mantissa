@@ -5,7 +5,7 @@ import {CARDS_NOTE} from "./cards-note.js";
 import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
-import {cjkCounts, mcpOn} from "./server.js";
+import {cjkCounts, mcpOn, webOn} from "./server.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -153,6 +153,7 @@ export function openChat(c) {
   S.ctx = {tokens: null, approx: false, why: ""};
   emit();
   scrollDown(true);
+  if (!(S.busy && S.busy.chat === c)) queueToBox(c);
   updateCtxMeter();
   resumePending(true);
 }
@@ -261,7 +262,7 @@ export function userText(m) {
   const files = (m.files || []).filter((f) => f.text != null);
   return [m.text, ...files.map(fileBlock)].filter((s) => s).join("\n\n");
 }
-// How to write math, as Lumo asks every model that answers in its chat (src-tauri/src/chat.rs, math_note): the page draws
+// How to write math: the page draws
 // standard TeX as MathML (text.js), and a model told nothing writes its formulas as plain text (lim(x→0) (e^x − 1)/x²).
 // It ends every chat's system message, after the user's own instructions; the API's own clients never get it.
 export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX commands only: never macros defined in the " +
@@ -274,14 +275,35 @@ function builtInNotes(tools) {
   return [on && P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null]
     .filter(Boolean);
 }
+// With the web search on (Settings › Tools), how to use it (the same
+// words as serve/websearch.py NOTE): after the math note, so the chat's own instructions still come first.
+export const WEB_NOTE = "Web search: web_search searches the web and gives you the best passages of the top pages with " +
+  "their links; web_fetch reads a page. Search whenever the answer depends on current or specific facts, instead of " +
+  "guessing, and search again with other words when the first results don't answer. Base the answer on what you found " +
+  "and cite the pages you used as Markdown links. If the user shows a link or a web address and the answer depends on " +
+  "it, open it with web_fetch before concluding.";
 export function systemText(chat) {
-  const own = (chat.system || "").trim(), notes = builtInNotes([]).join("\n\n");
+  const own = (chat.system || "").trim();
+  const notes = builtInNotes(webOn() ? [WEB_NOTE] : []).join("\n\n");
   return [own, notes].filter(Boolean).join("\n\n");
 }
+// what asks the server for the web search: the page's language, which the pages are asked in
+const webField = () => ({lang: navigator.language || "en"});
 // `light`: pictures as placeholders (the context meter's count needs only where they are)
 export function apiMessages(chat, msgs = chat.messages, light = false) {
   const out = [{role: "system", content: systemText(chat)}];
-  for (const m of msgs) {
+  const from = summedUp(chat, msgs);
+  if (from) out.push(...summaryTurns(chat.compact.summary));
+  const rest = msgs.slice(from);
+  for (let k = 0; k < rest.length; k++) {
+    const m = rest[k], prev = out[out.length - 1];
+    if (m.role === "user" && m.mail && prev && prev.role === "tool") {
+      // typed while the answer ran, read by the model after a tool's result (server.py run_with_mcp): as it read them
+      const texts = [m.text];
+      while (k + 1 < rest.length && rest[k + 1].role === "user" && rest[k + 1].mail === m.mail) texts.push(rest[++k].text);
+      prev.content = `${prev.content}\n\n${mailBlock(texts)}`;
+      continue;
+    }
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m);
@@ -325,6 +347,209 @@ function assistantMessages(m) {
   return out;
 }
 
+// ------------------------------------------------------------------ messages typed while an answer runs
+// Typed while the chat answers, a message waits over the box, "At the next step" (always: no separate queue).  With
+// tools on (MCP, the web search) it goes to the server at once (/v1/strata/mail) and enters at the answer's next step:
+// after the tool round that is running, the model reads it with the last result (MAIL, the server's words exactly).
+// When no step comes (no tools, or the answer ends first), it goes as soon as the answer ends.  Edit puts it back in the box, × drops it, Stop puts every one back in the box.
+const MAIL = "<user-messages>\nWhile you were working, the user sent a new message. Read it now and take it into account " +
+  "before continuing:\n\n{body}\n</user-messages>";
+export const mailBlock = (texts) => MAIL.replace("{body}", texts.join("\n\n"));
+const mailKey = () => (globalThis.crypto && crypto.randomUUID ? crypto.randomUUID() : uid() + uid());
+export const queueOf = (c = S.current) => (c && S.queue[c.id]) || [];
+const setQueue = (c, list) => { if (list.length) S.queue[c.id] = list; else delete S.queue[c.id]; emit(); };
+// the text in the box, queued for the answer being written in the open chat
+export async function enqueue() {
+  const c = S.current, b = S.busy, text = S.draft.trim();
+  if (!b || b.chat !== c || !text || S.attachments.length) return;
+  const item = {id: uid(), text, midTurn: !!b.mail};
+  setQueue(c, [...queueOf(c), item]);
+  S.draft = "";
+  emit();
+  updateCtxMeter();
+  focusInput();
+  if (!item.midTurn) return;
+  try { await api("v1/strata/mail", {method: "POST", body: {mail: b.mail, id: item.id, text}}); }
+  catch (e) { item.midTurn = false; emit(); }        // (no step left, or an older server: when the answer ends)
+}
+// one queued message taken back: into the box (Edit), or dropped (×).  One already read by the model stays.
+export async function unqueue(c, item, toBox) {
+  const b = S.busy;
+  if (item.midTurn && b && b.chat === c && b.mail) {
+    try {
+      const r = await api("v1/strata/mail", {method: "POST", body: {mail: b.mail, id: item.id, take: true}});
+      if (!r.taken) return;
+    } catch (e) { /* the answer ended meanwhile: the message is still the page's */ }
+  }
+  if (!queueOf(c).includes(item)) return;
+  setQueue(c, queueOf(c).filter((x) => x !== item));
+  if (toBox && c === S.current) {
+    S.draft = S.draft.trim() ? `${item.text}\n${S.draft}` : item.text;
+    emit();
+    updateCtxMeter();
+    focusInput();
+  }
+}
+// every queued message of chat `c` back in its box (Stop, an error): nothing is sent
+function queueToBox(c) {
+  const list = queueOf(c);
+  if (!list.length || c !== S.current) return;
+  setQueue(c, []);
+  S.draft = [...list.map((x) => x.text), S.draft.trim()].filter(Boolean).join("\n");
+  emit();
+}
+// an answer that left the context nearly full: the chat is compacted at once, while the reader reads, so the next
+// question goes without waiting (what is typed meanwhile is sent once it is done)
+function afterAnswer(c) {
+  if (P.auto_compact === false || S.busy || S.compacting) return;
+  const pct = lastAnswerPct(c);
+  if (pct != null && pct >= AUTO_COMPACT_PCT) compactChat(c, pct, true);
+}
+// the answer ended: what still waits is the next question (or, typed in the box meanwhile, goes back into it)
+function sendQueued(c) {
+  const list = queueOf(c);
+  if (!list.length || c !== S.current) return;
+  setQueue(c, []);
+  const text = list.map((x) => x.text).join("\n\n");
+  if (S.draft.trim() || S.attachments.length || S.editIndex != null) { S.draft = `${text}\n${S.draft}`; emit(); return; }
+  S.draft = text;
+  setTimeout(send, 0);
+}
+
+// ------------------------------------------------------------------ compaction
+// The chat's model sums up the conversation, and from the next question on it is sent the summary in place of the
+// messages it sums up (chat.compact = {upto, summary}: the first `upto` messages).  What was said stays on screen.  The
+// system message stays first and the same, so its cached prefix holds.  Auto: before a question, once the last answer
+// left the context AUTO_COMPACT_PCT full (Chat defaults › Compact by itself, on by default).
+export const AUTO_COMPACT_PCT = 80;
+const COMPACT_SYSTEM = "You sum up a conversation between a user and an AI assistant so that the assistant can " +
+  "continue it from the summary alone. Keep what matters to go on: the user's goal and requests, decisions made, facts, " +
+  "names, numbers, file names and paths, code that is still being worked on, and what was left to do. Leave out " +
+  "greetings and anything already settled that won't come up again. Write in the conversation's language, as short " +
+  "plain paragraphs or a list, with no preface.";
+const SUMMARY_LEAD = "Summary of our conversation so far, written when it was compacted:\n\n";
+const SUMMARY_ACK = "Understood. I'll continue from this summary.";
+const COMPACT_MAX = 200000;                    // the longest transcript summed up, in characters (its end is kept)
+const summaryTurns = (summary) => [{role: "user", content: SUMMARY_LEAD + summary}, {role: "assistant", content: SUMMARY_ACK}];
+// how many of `msgs` (the chat's messages, or the first of them) the chat's summary stands for: 0 without one, or when
+// `msgs` stops before its end (an edit before it)
+function summedUp(chat, msgs) {
+  const cp = chat.compact;
+  if (!cp || !cp.summary || !(cp.upto > 0) || cp.upto > msgs.length) return 0;
+  return msgs[cp.upto - 1] === chat.messages[cp.upto - 1] ? cp.upto : 0;
+}
+// an edit or a regenerate that took back messages the summary stands for: the summary goes with them
+function dropStaleCompact(c) {
+  if (c.compact && c.compact.upto > c.messages.length) delete c.compact;
+}
+// the messages a compaction would sum up now: up to the last answer that ended (never one being written), when that
+// is past the last summary - else 0
+function compactUpto(c) {
+  const ms = c.messages;
+  let upto = ms.length;
+  while (upto && (ms[upto - 1].role !== "assistant" || ms[upto - 1].pending)) upto--;
+  return upto > ((c.compact && c.compact.upto) || 0) ? upto : 0;
+}
+// the conversation as text to sum up: the summary so far, then the messages after it
+function transcript(c, upto) {
+  const from = summedUp(c, c.messages.slice(0, upto)), out = [];
+  if (from) out.push(`User: ${SUMMARY_LEAD}${c.compact.summary}`, `Assistant: ${SUMMARY_ACK}`);
+  for (const m of c.messages.slice(from, upto)) {
+    if (m.role === "user") {
+      const n = (m.images || []).length;
+      out.push(`User: ${userText(m)}${n ? `\n[${n} picture${n > 1 ? "s" : ""} attached]` : ""}`);
+    } else if (!m.error && m.text) out.push(`Assistant: ${m.text}`);
+  }
+  return out.join("\n\n");
+}
+const historyChars = (c, compact = c.compact) => JSON.stringify(apiMessages({...c, compact}, c.messages, true)).length;
+// how full the context was after the chat's last answer (%), when that answer came after the last summary - else null
+function lastAnswerPct(c) {
+  const max = S.health.max_context, ms = c.messages, i = ms.length - 1, m = ms[i];
+  if (!max || !m || m.role !== "assistant" || !m.usage || m.usage.prompt == null) return null;
+  if (c.compact && c.compact.upto > i) return null;          // (its numbers are from before the summary)
+  return Math.round((100 * (m.usage.prompt + (m.usage.completion || 0))) / max);
+}
+// the summary, streamed (thinking off: a summary needs none, and a small context has no room for it)
+async function summarize(text, signal) {
+  const max = S.health.max_context || 32768;
+  const room = Math.max(512, Math.min(4096, Math.floor(max / 4)));
+  const fit = Math.max(4000, Math.min(COMPACT_MAX, Math.floor((max - room - 600) * 2.5)));   // (about 2.5 characters a token)
+  if (text.length > fit) text = text.slice(text.length - fit);
+  const body = {model: S.health.model, stream: true, reasoning_effort: "none", max_tokens: room,
+                messages: [{role: "system", content: COMPACT_SYSTEM},
+                           {role: "user", content: `Here is the conversation:\n\n${text}\n\nWrite the summary now.`}]};
+  const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body), signal});
+  if (!r.ok) {
+    let msg = `HTTP ${r.status}`;
+    try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+    throw new Error(msg);
+  }
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = "", out = "";
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, {stream: true});
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") continue;
+      let j;
+      try { j = JSON.parse(data); } catch (e) { continue; }
+      if (j.error) throw new Error(j.error.message || "the engine reported an error");
+      const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+      if (d.content) out += d.content;
+    }
+  }
+  // (a template that writes its thinking as text even when told not to think: only what comes after it)
+  const end = out.lastIndexOf("</think>");
+  return (end >= 0 ? out.slice(end + 8) : out).trim();
+}
+// Compact chat `c` (the open one by default).  `auto`: by itself before a question, with the context this full (%).
+// -> whether it was compacted
+export async function compactChat(c = S.current, auto = null, ended = false) {
+  if (S.compacting || (S.busy && S.busy.chat === c)) return false;
+  const upto = compactUpto(c);
+  if (!upto) {
+    if (auto == null) toast("info", "Nothing new to compact");
+    return false;
+  }
+  const controller = new AbortController(), last = c.messages[upto - 1];
+  S.compacting = {chat: c, auto, ended, controller};
+  emit();
+  // (after the repaint that adds the row, or it stays under the box)
+  if (c === S.current) requestAnimationFrame(() => scrollDown(true));
+  let done = false;
+  try {
+    const summary = await summarize(transcript(c, upto), controller.signal);
+    if (!summary) throw new Error("The model gave no summary. Try again.");
+    if (c.messages[upto - 1] !== last) throw new Error("The chat changed while it was being summed up. Compact it again.");
+    const next = {upto, summary, time: Date.now()};
+    // measured on what goes to the model: a summary longer than the messages it replaces is not kept
+    if (historyChars(c, next) >= historyChars(c)) throw new Error("Its summary would be longer than the messages it replaces.");
+    c.compact = next;
+    saveChat(c);
+    done = true;
+    toast("success", auto == null ? "Chat compacted" : "Chat compacted by itself", "The model continues from its summary.");
+  } catch (e) {
+    if (e.name !== "AbortError") {
+      toast("error", "The chat was not compacted", e instanceof TypeError ? "Can't reach Mantissa. Is it running?" : e.message || String(e), 6000);
+    }
+  }
+  const then = S.compacting.then;
+  S.compacting = null;
+  emit();
+  if (c === S.current) updateCtxMeter();
+  // (a question sent while it compacted after an answer: now it goes; after Stop it stays in the box)
+  if (then && done && c === S.current && auto != null) setTimeout(send, 0);
+  return done;
+}
+export const canCompact = (c = S.current) => !!c && !S.busy && !S.compacting && compactUpto(c) > 0;
+
 // ------------------------------------------------------------------ the context meter
 // How much of the model's context this chat takes: while an answer is written, the request's own prompt tokens plus the
 // tokens written so far (the server's live count); otherwise the chat with what is being typed, counted by the server with
@@ -357,6 +582,7 @@ export function updateCtxMeter() {
     const c = S.current;
     const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
     if (mcpOn()) body.strata_mcp = true;
+    if (webOn()) body.strata_web = webField();
     if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
     body.strata_permissions = modeOf(c);
     const key = JSON.stringify(body);
@@ -457,7 +683,7 @@ function answerMeta(m, n, secs) {
   const s = parts.join(" · ");   // ("Stopped", not "stopped", when nothing comes before it: a stop has no usage)
   return s && s[0].toUpperCase() + s.slice(1);
 }
-// the answer's numbers for its bar, as Lumo keeps them: the tokens (and of them the reasoning), how fast, the question
+// the answer's numbers for its bar: the tokens (and of them the reasoning), how fast, the question
 // read (its new tokens and how long) and the whole turn's time, its tools included - only what is known
 function speedOf(m, n, secs, usage, whole) {
   const t = m.timings || {}, why = (usage && usage.completion_tokens_details) || {};
@@ -485,7 +711,16 @@ export async function answer(resumeJob = null) {
   let blank = null;                                // (resumed: what was written so far, replaced once the server sends it)
   if (resumeJob) {
     m = messages[messages.length - 1];
-    blank = () => Object.assign(m, {text: "", reasoning: "", tools: []});
+    // (an answer that took messages at a step is in parts: the server sends it again from its start, so it is taken up
+    //  from its first part - the rest comes back with it)
+    const head = messages.find((x) => x.role === "assistant" && x.job === resumeJob) || m;
+    blank = () => {
+      const at = messages.indexOf(head);
+      if (at >= 0 && at < messages.length - 1) messages.splice(at + 1);
+      m = head;
+      if (S.busy) S.busy.msg = head;
+      Object.assign(head, {text: "", reasoning: "", tools: [], pending: true});
+    };
     Object.assign(m, {error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _th0: undefined});
   } else {
@@ -515,6 +750,8 @@ export async function answer(resumeJob = null) {
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
+    if (webOn()) body.strata_web = webField();     // and search the web (serve/websearch.py)
+    if (body.strata_mcp || body.strata_web) S.busy.mail = body.strata_mail = mailKey();   // (messages at the next step)
     // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
     // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
     // (strata_turn: what this answer changes there is undone if it's written again)
@@ -548,6 +785,25 @@ export async function answer(resumeJob = null) {
     const gap = n > 40000 ? 400 : n > 12000 ? 250 : n > 3000 ? 150 : 100;
     setTimeout(() => requestAnimationFrame(paint), Math.max(0, gap - (performance.now() - lastPaint)));
   };
+  // messages the model read at this step (the server's "mail" event): this part of the answer ends here, they follow it
+  // in the chat, and the answer goes on in a new part under them
+  const split = (x) => {
+    const batch = uid(), ids = new Set((x.items || []).map((it) => it.id));
+    if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+    thinkStart = null;
+    const next = {id: uid(), role: "assistant", text: "", reasoning: "", time: m.time, level: m.level, cont: true,
+                  job: m.job, pending: m.pending};
+    delete m.pending; delete m._n; delete m._nr; delete m._t0; delete m._th0;
+    if (m._md) m._md = null;
+    for (const it of x.items || []) messages.push({id: uid(), role: "user", text: it.text, time: Date.now(), mail: batch});
+    messages.push(next);
+    m = next;
+    S.busy.msg = next;
+    setQueue(chat, queueOf(chat).filter((q) => !ids.has(q.id)));
+    saveChat(chat);
+    emit();
+    scrollDown();
+  };
   const consume = async (r) => {
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = "", idle = null;
@@ -580,6 +836,7 @@ export async function answer(resumeJob = null) {
         if (j.usage) usage = j.usage;
         if (j.strata_stopped) m.stopped = true;               // (stopped on the server: a switch or an unload)
         if (j.timings) m.timings = j.timings;
+        if (j.strata_mcp && j.strata_mcp.event === "mail") { split(j.strata_mcp); continue; }
         if (j.strata_mcp) { onTool(m, j.strata_mcp); emit(); }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
@@ -679,7 +936,10 @@ export async function answer(resumeJob = null) {
   delete m._n; delete m._nr; delete m._t0; delete m._th0;
   m.speed = n ? speedOf(m, n, secs, usage, !resumeJob) : undefined;
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
-  else { delete m.pending; delete m.job; delete m.lost; }
+  else {
+    delete m.pending; delete m.job; delete m.lost;
+    for (const x of messages) if (x.job && x.job === jobId && x !== m) delete x.job;   // (an answer in parts)
+  }
   if (m._md) m._md = null;
   ended = true;
   S.busy = null;
@@ -687,6 +947,10 @@ export async function answer(resumeJob = null) {
   emit();
   // (after the page has drawn the answer's bar - copy, regenerate, its numbers - so the chat follows it down to them)
   if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(); }
+  // what was typed meanwhile and did not go at a step: the next question - or back in the box after a stop or an error
+  if (m.stopped || m.error || keep) queueToBox(chat);
+  else if (queueOf(chat).length) sendQueued(chat);
+  else afterAnswer(chat);
   resumePending();                                 // the open chat's answer cut off by a reload, now that none runs
   if (!m.error && !m.stopped && !keep) nameByModel(chat);
 }
@@ -724,12 +988,24 @@ if (typeof globalThis.addEventListener === "function")              // the netwo
   globalThis.addEventListener("online", () => resumePending(true));
 
 export async function send() {
-  const text = S.draft.trim();
+  if (S.busy && S.busy.chat === S.current && S.editIndex == null) { if (!S.busy.stopping) enqueue(); return; }
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
-  if ((!text && !S.attachments.length) || S.busy) return;
+  if (S.compacting && S.compacting.chat === S.current && S.editIndex == null) {
+    if (S.draft.trim() || S.attachments.length) { S.compacting.then = true; emit(); }   // (sent once it is compacted)
+    return;
+  }
+  if ((!S.draft.trim() && !S.attachments.length) || S.busy || S.compacting) return;
   const c = S.current;
+  // nearly full: the chat is compacted first, the question waiting in the box
+  const pct = P.auto_compact !== false && S.editIndex == null ? lastAnswerPct(c) : null;
+  if (pct != null && pct >= AUTO_COMPACT_PCT) {
+    await compactChat(c, pct);
+    if (S.current !== c || S.busy || S.compacting || (!S.draft.trim() && !S.attachments.length)) return;
+  }
+  const text = S.draft.trim();
   let gone = [];
   if (S.editIndex != null) gone = c.messages.splice(S.editIndex);   // the edited message and every answer after it
+  dropStaleCompact(c);
   c.messages.push({id: uid(), role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
                    files: S.attachments.filter((a) => a.kind === "file"), time: Date.now()});
   S.editIndex = null;
@@ -812,10 +1088,11 @@ export function deleteMessage(m) {
 }
 export async function regenerate() {
   const c = S.current, ms = c.messages;
-  if (S.busy || S.reload) return;
+  if (S.busy || S.reload || S.compacting) return;
   const gone = [];
   while (ms.length && ms[ms.length - 1].role === "assistant") gone.push(ms.pop());
   if (!ms.length) { ms.push(...gone.reverse()); return; }
+  dropStaleCompact(c);
   await rewindFiles(c, gone);
   if (S.current !== c || S.busy) return;
   answer();
@@ -854,7 +1131,7 @@ export async function forkChat(m) {
   toast("info", "Chat forked", chatTitle(f));
 }
 export function editMessage(i) {
-  if (S.busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (S.busy || S.compacting) { toast("warn", "Still writing", "Stop the answer first."); return; }
   const m = S.current.messages[i];
   S.editIndex = i;
   S.draft = m.text || "";
@@ -872,8 +1149,11 @@ export function cancelEdit(clear = true) {
   updateCtxMeter();
 }
 export function stopAnswer() {
+  if (S.compacting) S.compacting.controller.abort();
   const b = S.busy;
   if (!b) return;
+  b.stopping = true;                               // (the box's Send does not queue for it any more)
+  queueToBox(b.chat);
   // the server runs a dropped answer on, so Stop says so explicitly (then the stream ends with it)
   if (b.job) fetch("v1/strata/cancel", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.job})}).catch(() => {});
   b.controller.abort();
