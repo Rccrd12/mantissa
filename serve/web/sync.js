@@ -1,7 +1,8 @@
-// serve/web/sync.js - Settings › Use on your phone's Same chats everywhere (serve/chat_sync.py): with it on, this page
-// sends the PC each chat it saves (chats.js persist, a second later) and each it deletes, and takes the chats another
-// browser changed, the deleted ones gone, and the folders: as soon as the metrics poll (server.js, every second, every
-// 5 s hidden) brings a new chats_rev, when the page shows again, and every 15 s besides.  Every request gives up after
+// serve/web/sync.js - Settings › Use on other devices's Same chats everywhere (serve/chat_sync.py): with it on, this page
+// sends the PC each chat it saves (chats.js persist, a third of a second later) and each it deletes, and takes the chats
+// another browser changed, the deleted ones gone, and the folders: as soon as the metrics poll (server.js, every second,
+// every 5 s hidden) brings a new chats_rev, when the page shows again, and every 15 s besides.  An answer another page
+// is writing shows here as it is written: chats.js follows its stream once its chat comes (onPulled).  Every request gives up after
 // 15 s, so a stalled one never stops the next pulls.  A chat's
 // time is `edited` (any change persist saved: a pin, a folder, a message) or else `updated`; the newer copy wins.
 // Incognito chats are never sent.  Off (the server says so), nothing is sent and nothing is asked again until it shows.
@@ -13,6 +14,10 @@ const LIMIT_MS = 15000;
 const timed = () => (typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(LIMIT_MS) : undefined);
 const call = (path, opts = {}) => api(path, {...opts, signal: timed()});
 const waiting = new Map();          // chat id -> its send's timer
+const SEND_MS = 300;                // (a burst of saves - a message sent, its answer started - goes as one)
+let pulled = () => {};
+// chats.js: told the ids of the chats another page changed, after each pull that brought some
+export const onPulled = (f) => { pulled = f; };
 const stamp = (c) => c.edited || c.updated || 0;
 const plain = (c) => JSON.parse(JSON.stringify(c));
 const quiet = () => {};
@@ -29,7 +34,7 @@ async function send(c, force = false) {
 export function syncChat(c, force = false) {
   if (!on || !shareable(c)) return;
   clearTimeout(waiting.get(c.id));
-  waiting.set(c.id, setTimeout(() => { waiting.delete(c.id); send(c, force); }, 1000));
+  waiting.set(c.id, setTimeout(() => { waiting.delete(c.id); send(c, force); }, SEND_MS));
 }
 
 export function syncDelete(c) {
@@ -57,6 +62,7 @@ async function pullNow() {
   on = !!ix.on;
   if (!on) return false;
   let changed = false;
+  const came = new Set();
   const here = new Map(S.chats.map((c) => [c.id, c]));
   const writing = (c) => S.busy && S.busy.chat === c;
   for (const [id, e] of Object.entries(ix.chats || {})) {
@@ -77,6 +83,7 @@ async function pullNow() {
       for (const k of Object.keys(now)) if (!(k in c)) delete now[k];
       Object.assign(now, c);
     } else S.chats.push(c);
+    came.add(id);
     changed = true;
   }
   // what this browser has that the PC doesn't, or older there
@@ -104,6 +111,7 @@ async function pullNow() {
     S.chats.sort((a, b) => b.updated - a.updated);
     emit();
   }
+  if (came.size) pulled(came);
   return true;
 }
 

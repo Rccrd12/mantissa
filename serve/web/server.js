@@ -305,7 +305,7 @@ export async function saveThinkBudget(text) {
   }
 }
 
-// ------------------------------------------------------------------ Use on your phone (serve/access.py)
+// ------------------------------------------------------------------ Use on other devices (serve/access.py)
 // the access state: the protection, where the server listens, the addresses a phone can use, Tailscale's state
 // Settings > Tools' search service: which one, and which keys are saved on the server (never a key itself)
 export async function loadWebSearch() {

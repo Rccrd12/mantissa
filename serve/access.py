@@ -1,4 +1,4 @@
-"""serve/access.py - who may use Mantissa from another device: the web app's Settings > Use on your phone.
+"""serve/access.py - who may use Mantissa from another device: the web app's Settings > Use on other devices.
 
 Every request is put in one of four classes by where it comes from: loopback (this PC), home (a private network: RFC 1918,
 link-local, IPv6 ULA), tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48) or public (anything else).  This PC needs nothing.
@@ -219,7 +219,7 @@ class Access:
                 self.data = d if isinstance(d, dict) else {}
             except (OSError, ValueError) as e:
                 print(f"[mantissa] {self.path.name} could not be read ({e}): every device but this PC is refused until "
-                      "Settings > Use on your phone sets the access again", flush=True)
+                      "Settings > Use on other devices sets the access again", flush=True)
                 self.data = {"mode": "apikey", "unreadable": True}    # (no key: nobody signs in - not "open")
         self._expire()
 

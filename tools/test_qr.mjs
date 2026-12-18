@@ -1,4 +1,4 @@
-// The QR codes of Settings > Use on your phone (serve/web/qr.js): byte mode, ECC M, versions 1-10.  The vectors are the
+// The QR codes of Settings > Use on other devices (serve/web/qr.js): byte mode, ECC M, versions 1-10.  The vectors are the
 // matrices Kazuhiko Arase's qrcode-generator makes for the same text, version and mask (every version and mask was
 // compared when qr.js was written, and each code decoded with zxing-cpp); here their SHA-256, so a change shows.
 //   node tools/test_qr.mjs

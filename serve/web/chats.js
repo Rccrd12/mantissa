@@ -6,7 +6,7 @@ import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {cjkCounts, mcpOn, webOn, zimOn} from "./server.js";
-import {syncChat, syncDelete, syncFolders} from "./sync.js";
+import {onPulled, pull, syncChat, syncDelete, syncFolders} from "./sync.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -748,8 +748,22 @@ const sleepOrVisible = (ms) => new Promise((ok) => {
 const setHint = (t) => { S.hint = t || ""; emit(); };
 
 const STALL_MS = 45000;
-// One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob)
-export async function answer(resumeJob = null) {
+// This page's own id (kept through a reload of this tab, not shared with another tab or device): an answer remembers
+// the page that asked for it (m.by), so another page that shows the same chat (Same chats everywhere) follows it.
+const PAGE = (() => {
+  try {
+    let id = sessionStorage.getItem("mantissa.page");
+    if (!id) { id = uid(); sessionStorage.setItem("mantissa.page", id); }
+    return id;
+  } catch (e) { return uid(); }
+})();
+// a page that follows an answer another page asked for saves it only when that page didn't, this long after its end
+const ADOPT_MS = 8000;
+
+// One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob).
+// watch: the answer of another page or device, shown here as it is written (Same chats everywhere): this page reads
+// the same stream, Stop stops it, but its own page saves it, names the chat and goes on from it.
+export async function answer(resumeJob = null, watch = false) {
   const chat = S.current, messages = chat.messages;
   let m;
   let blank = null;                                // (resumed: what was written so far, replaced once the server sends it)
@@ -769,13 +783,14 @@ export async function answer(resumeJob = null) {
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _w: undefined, _th0: undefined});
   } else {
     // (level: the thinking level it was asked with, for its reasoning's card)
-    m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now(), level: thinkingOf(chat)};
+    m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now(), level: thinkingOf(chat), by: PAGE};
     messages.push(m);
   }
   const controller = new AbortController();
-  S.busy = {controller, msg: m, chat, job: resumeJob || undefined};
+  S.busy = {controller, msg: m, chat, job: resumeJob || undefined, watch};
   emit();
   scrollDown(true);
+  const save = watch ? () => {} : saveChat;        // (followed: the page that asked saves it)
 
   let body = null;
   if (!resumeJob) {
@@ -846,7 +861,7 @@ export async function answer(resumeJob = null) {
     m = next;
     S.busy.msg = next;
     setQueue(chat, queueOf(chat).filter((q) => !ids.has(q.id)));
-    saveChat(chat);
+    save(chat);
     emit();
     scrollDown();
   };
@@ -920,7 +935,7 @@ export async function answer(resumeJob = null) {
   // coming back to it (or a reload) takes the answer up again
   const follow = async (gone) => {
     let t0 = Date.now();
-    setHint(resumeJob ? "Taking the answer back up…" : "Connection lost. Reconnecting…");
+    setHint(watch ? "" : resumeJob ? "Taking the answer back up…" : "Connection lost. Reconnecting…");
     for (;;) {
       if (controller.signal.aborted) throw new DOMException("stopped", "AbortError");
       try {
@@ -997,16 +1012,21 @@ export async function answer(resumeJob = null) {
   if (m._md) m._md = null;
   ended = true;
   S.busy = null;
-  saveChat(chat);
+  if (watch) {
+    // its own page saves it, and that copy comes here; if none comes (that page was closed), this one is kept
+    const shown = messages;
+    setTimeout(() => { if (chat.messages === shown && chatById(chat.id) === chat) saveChat(chat); }, ADOPT_MS);
+    pull();
+  } else saveChat(chat);
   emit();
   // (after the page has drawn the answer's bar - copy, regenerate, its numbers - so the chat follows it down to them)
   if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(); }
   // what was typed meanwhile and did not go at a step: the next question - or back in the box after a stop or an error
   if (m.stopped || m.error || keep) queueToBox(chat);
   else if (queueOf(chat).length) sendQueued(chat);
-  else afterAnswer(chat);
+  else if (!watch) afterAnswer(chat);
   resumePending();                                 // the open chat's answer cut off by a reload, now that none runs
-  if (!m.error && !m.stopped && !keep) nameByModel(chat);
+  if (!m.error && !m.stopped && !keep && !watch) nameByModel(chat);
 }
 
 // ------------------------------------------------------------------ the chat's name
@@ -1033,10 +1053,13 @@ function nameByModel(c) {
 }
 // after a reload: an answer the page was streaming when it went away is taken back up from the server; one whose
 // connection was given up on (lost) only when the reader comes back - a reload, its chat opened, the page shown again
+// An answer another page asked for (m.by: Same chats everywhere brought it here) is followed, not taken over.
 export function resumePending(again = false) {
   const ms = S.current.messages, m = ms[ms.length - 1];
-  if (!S.busy && m && m.role === "assistant" && m.pending && m.job && (again || !m.lost)) answer(m.job);
+  if (!S.busy && m && m.role === "assistant" && m.pending && m.job && (again || !m.lost)) answer(m.job, !!m.by && m.by !== PAGE);
 }
+// another page's change just came (sync.js): the open chat's new answer shows as it is written
+onPulled((ids) => { if (S.current && ids.has(S.current.id)) resumePending(true); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) resumePending(true); });
 if (typeof globalThis.addEventListener === "function")              // the network back (a phone off Wi-Fi a while)
   globalThis.addEventListener("online", () => resumePending(true));

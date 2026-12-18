@@ -1,8 +1,8 @@
-# Use Mantissa on your phone
+# Use Mantissa on other devices
 
 Mantissa is a web page, so a phone opens it like any site: at home on the same Wi-Fi, and away from home over
 [Tailscale](https://tailscale.com), which links your own devices privately (no port to open on the router, nothing on
-the public internet). Everything is set in the dashboard's **Settings > Use on your phone**, on the PC Mantissa runs on.
+the public internet). Everything is set in the dashboard's **Settings > Use on other devices**, on the PC Mantissa runs on.
 Back to the [README](../README.md).
 
 ## At home
@@ -71,10 +71,12 @@ another browser or app on the PC needs it as well (**Settings > Connect your too
 
 ## The same chats
 
-Each browser keeps its own chats. Turn on **Same chats everywhere** (Settings > Use on your phone > Chats, on the PC) and
+Each browser keeps its own chats. Turn on **Same chats everywhere** (Settings > Use on other devices > Chats, on the PC) and
 Mantissa keeps a copy of them on the PC, in `chats-sync` beside the model configs: the phone shows the PC's chats and
-the PC the phone's, within 15 seconds or as soon as the page comes back to the front; a chat deleted on one goes from
-the others, and the folders come along. The newest copy of a chat wins. Only this PC and devices signed in (a PIN, a
+the PC the phone's, within a second or two without reloading, and as soon as the page comes back to the front; a chat
+deleted on one goes from the others, and the folders come along. An answer being written shows live on every device
+that has its chat open: each one reads the same stream from the PC, Stop works from any of them, and the device that
+asked saves it (if that page was closed meanwhile, another one saves it). The newest copy of a chat wins. Only this PC and devices signed in (a PIN, a
 password or the API key) see them; with no protection the phone gets none. Incognito chats are never shared. Turning it
 off deletes the copy on the PC: every device keeps the chats it has.
 

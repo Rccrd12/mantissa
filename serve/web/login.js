@@ -3,7 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const WHAT = {pin: ["PIN", "Enter the PIN to use Mantissa on this device."],
               password: ["Password", "Enter the password to use Mantissa on this device."],
-              apikey: ["API key", "Enter Mantissa's API key. It's in Settings › Use on your phone, on the PC."]};
+              apikey: ["API key", "Enter Mantissa's API key. It's in Settings › Use on other devices, on the PC."]};
 let timer = null;
 
 function wait(s) {

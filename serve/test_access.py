@@ -1,4 +1,4 @@
-"""serve/test_access.py - Settings > Use on your phone (serve/access.py and the server's gate): where a request comes from
+"""serve/test_access.py - Settings > Use on other devices (serve/access.py and the server's gate): where a request comes from
 (a proxy on this PC is not this PC, a rebinding Host is not local), the sign-in with a PIN or a password and its cookie,
 the lockout, what the internet may never use (a PIN, no protection), the API key as before, no hash ever sent, and the
 listen switch moving the server without a restart.  Against the mock engine; another device is simulated as

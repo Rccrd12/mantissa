@@ -1,4 +1,4 @@
-"""Settings > Use on your phone's Same chats everywhere (serve/chat_sync.py): off by default, the newer copy of a chat
+"""Settings > Use on other devices's Same chats everywhere (serve/chat_sync.py): off by default, the newer copy of a chat
 kept, a deleted chat's time kept so other browsers delete it too, the folders' latest list, incognito never; and the
 server's /api/sync: turned on only from this PC, refused from another device not signed in."""
 from __future__ import annotations
