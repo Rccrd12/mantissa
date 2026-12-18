@@ -200,6 +200,14 @@ __global__ void k_relu2(float* x, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = relu2(x[i]);
 }
+// a generated token's router logits and latent into the host's mapped buffers (one launch where two copies took
+// ~87 us of the host each under WDDM)
+__global__ void k_to_host2(const float* __restrict__ a, float* __restrict__ ha, int na, const float* __restrict__ b,
+                           float* __restrict__ hb, int nb) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < na) ha[i] = a[i];
+    else if (i < na + nb) hb[i - na] = b[i - na];
+}
 __global__ void k_add(float* y, const float* x, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];
@@ -668,6 +676,8 @@ struct Engine {
     float *streams_b = nullptr, *sc_b = nullptr, *y_b = nullptr, *f_b = nullptr, *lat_b = nullptr, *acc_b = nullptr,
           *dcpu_b = nullptr;
     float *h_router_b = nullptr, *h_lat_b = nullptr, *h_acc_b = nullptr;
+    bool mapped = false;
+    float *m_router_b = nullptr, *m_lat_b = nullptr, *m_acc_b = nullptr;   // (their device addresses, when mapped)
     float *x_b = nullptr, *mix_b = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr, *ba = nullptr, *bb = nullptr,
           *bg = nullptr, *bo = nullptr, *bup = nullptr;   // (the batched projections' inputs and outputs)
     std::vector<int> pick_rank;   // [t][expert]: where the token's picks put it
@@ -701,7 +711,7 @@ struct Engine {
     // (the ring's copies go through pinned bounce buffers, filled from the mapped file by n_fill threads (4: 72 tok/s against 66 with 2 on a 663-token prompt) ahead of
     // the GPU: a copy straight from the map was synchronous, about 5 GB/s)
     uint8_t* bounce = nullptr;
-    int n_bounce = 0, n_fill = 4;
+    int n_bounce = 0, n_fill = 8;   // (8: 4K prompt 255-301 tok/s against 205-208 with 4, batch 2048)
     // a prompt's batch (gdp_batch, mqa_prompt): the convolution's output for conv_tok tokens; the attention's scratch
     float* t_conv = nullptr;
     int conv_tok = 0, pch = 256;
@@ -1130,9 +1140,17 @@ struct Engine {
         sc_b = dalloc((size_t) TMAX * E); y_b = dalloc((size_t) TMAX * E); f_b = dalloc((size_t) TMAX * E);
         lat_b = dalloc((size_t) TMAX * std::max(latent, 1)); acc_b = dalloc((size_t) TMAX * std::max(latent, 1));
         dcpu_b = dalloc((size_t) TMAX * std::max(latent, 1));
-        CK(cudaMallocHost(&h_router_b, (size_t) TMAX * n_expert * 4));
-        CK(cudaMallocHost(&h_lat_b, (size_t) TMAX * std::max(latent, 1) * 4));
-        CK(cudaMallocHost(&h_acc_b, (size_t) TMAX * std::max(latent, 1) * 4));
+        // (mapped: a generated token's kernels read and write them over PCIe, no copy call; NEMO_MAPPED=0: copies)
+        mapped = env_on("NEMO_MAPPED", true);
+        const unsigned hf = mapped ? cudaHostAllocMapped : cudaHostAllocDefault;
+        CK(cudaHostAlloc(&h_router_b, (size_t) TMAX * n_expert * 4, hf));
+        CK(cudaHostAlloc(&h_lat_b, (size_t) TMAX * std::max(latent, 1) * 4, hf));
+        CK(cudaHostAlloc(&h_acc_b, (size_t) TMAX * std::max(latent, 1) * 4, hf));
+        if (mapped) {
+            CK(cudaHostGetDevicePointer((void**) &m_router_b, h_router_b, 0));
+            CK(cudaHostGetDevicePointer((void**) &m_lat_b, h_lat_b, 0));
+            CK(cudaHostGetDevicePointer((void**) &m_acc_b, h_acc_b, 0));
+        }
         pick_rank.assign((size_t) TMAX * n_expert, 0);
         {
             // each buffer as wide as the widest row written into it (a batch of 2048 with every one as wide as the
@@ -1966,9 +1984,14 @@ struct Engine {
     void moe_pre(int li, int T) {
         Layer& l = L[li];
         k_mv_f32<<<dim3(nblk((long) n_expert * 32), T), TB, 0, s>>>(l.router, sc_b, bq, E, n_expert);
-        CK(cudaMemcpyAsync(h_router_b, bq, (size_t) T * n_expert * 4, cudaMemcpyDeviceToHost, s));
         mvb(l.lat_down, sc_b, lat_b, T);
-        if (lane) CK(cudaMemcpyAsync(h_lat_b, lat_b, (size_t) T * latent * 4, cudaMemcpyDeviceToHost, s));
+        if (mapped && T <= GRAPH_T) {
+            const int na = T * n_expert, nb = lane ? T * latent : 0;
+            k_to_host2<<<nblk(na + nb), TB, 0, s>>>(bq, m_router_b, na, lat_b, m_lat_b, nb);
+        } else {
+            CK(cudaMemcpyAsync(h_router_b, bq, (size_t) T * n_expert * 4, cudaMemcpyDeviceToHost, s));
+            if (lane) CK(cudaMemcpyAsync(h_lat_b, lat_b, (size_t) T * latent * 4, cudaMemcpyDeviceToHost, s));
+        }
         // the shared expert meanwhile
         mvb(l.sh_up, y_b, bup, T);
         k_relu2<<<nblk((long) T * l.n_ff_exp), TB, 0, s>>>(bup, T * l.n_ff_exp);
@@ -2141,8 +2164,12 @@ struct Engine {
             lane_experts(l, cpu, T);
             for (const auto& c : cpu) cpu_experts += (long) c.second.size();
             if (prof) t_lane += now_s() - tl;
-            CK(cudaMemcpyAsync(dcpu_b, h_acc_b, (size_t) T * latent * 4, cudaMemcpyHostToDevice, s));
-            k_add<<<nblk((long) T * latent), TB, 0, s>>>(acc_b, dcpu_b, T * latent);
+            if (mapped && T <= GRAPH_T) {
+                k_add<<<nblk((long) T * latent), TB, 0, s>>>(acc_b, m_acc_b, T * latent);
+            } else {
+                CK(cudaMemcpyAsync(dcpu_b, h_acc_b, (size_t) T * latent * 4, cudaMemcpyHostToDevice, s));
+                k_add<<<nblk((long) T * latent), TB, 0, s>>>(acc_b, dcpu_b, T * latent);
+            }
             if (split_th.joinable()) {
                 const double tj = prof ? now_s() : 0;
                 split_th.join();
