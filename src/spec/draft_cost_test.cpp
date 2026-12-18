@@ -5,7 +5,7 @@
 //      size;
 //   3. an outlier round (a stall, a cold read) moves neither the cost nor the window, a first round included;
 //   4. context bands keep their own costs, and a band with none starts from the nearest one;
-//   5. a size priced out in a slow stretch is measured again once it is stale, and taken back when it pays;
+//   5. a size priced out in a slow stretch is measured again once it is stale, and taken back when it pays (a smaller one as well as a larger);
 //   6. several windows in one step: the step's cost by its rows in all decides; a confident window takes more rows
 //      than a doubtful one; the rows in all stay within the limit; no window can move to a better step alone; the
 //      step is never worse than each request's share cut by the product of the confidences;
@@ -278,6 +278,25 @@ int main() {
                 if (i >= 100) { eights += w == 8; ++n; }
             }
             check(eights > 0.9 * n, "stalls of any size: the whole block that pays stays chosen");
+        }
+        {   // the laptop's DFlash 2 at a quarter of its drafts kept (IQ3_XXS): the CPU's slow minute priced 1-4 rows at
+            // three times their cost, then 8 rows... for good.  A smaller size gone stale is measured again, and wins
+            DraftPolicy k(16);
+            const std::vector<float> c6(7, 0.6f);
+            double q6[7];
+            k.chain(c6.data(), 7, q6);
+            const auto real = [](int r) { return 20.0 + 4.0 * r; };   // 3 rows 32 ms, 5 rows 40, 8 rows 52
+            teach(k, 1, 4, 8, [&](int r) { return 3.0 * real(r); });
+            teach(k, 5, 8, 8, real);
+            const int locked = k.window(q6, 7, 16);
+            check(locked >= 5, "the slow minute's figures: a longer window than pays");
+            int small = 0, n = 0;
+            for (int i = 0; i < 1000; ++i) {
+                const int w = k.window(q6, 7, 16);
+                k.observe_cost(w, real(w));
+                if (i >= 400) { small += w <= 4; ++n; }
+            }
+            check(small > 0.9 * n, "... measured again once stale: the shorter window that pays is taken back");
         }
         const std::vector<float> c60(5, 0.6f);
         double q60[5];

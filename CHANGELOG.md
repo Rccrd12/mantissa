@@ -151,6 +151,11 @@ drifts or an expert cache that has just learned the prompt favours neither side.
 answers running at once, where it was the mean since the first token; its tooltip says so. The figure under a finished
 answer is its average: "Average speed" in its details.
 
+**DFlash 2 no longer stays stuck on its longest window after a slow minute.** The engine prices each window size by
+its rounds and only re-measured sizes longer than the one it picked, so a few slow rounds at 3-4 tokens could keep 8
+tokens a round for the rest of the session even when only a quarter of them held (an RTX 5070 Laptop: 47-52 tok/s
+against 60-80). A smaller size whose figure is stale is now tried again too, one round every 256.
+
 **"session state allocation failed" says what it needed.** The engine's line now gives the VRAM the session needed for
 the context and the VRAM free, and what to lower. The failure in the logs came from 2.0.2 reloading an 8 GB card at a
 1M-token context with every KV cell in VRAM; since 2.0.3 that context streams its KV from RAM and starts.

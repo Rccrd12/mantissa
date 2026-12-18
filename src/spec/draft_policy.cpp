@@ -270,6 +270,16 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
             return;
         }
     }
+    // ... and a smaller size whose figure is stale is tried again too: its old figure only ever caps at the chosen
+    // size's (row_ms), so a size priced out in a slow stretch could look no cheaper than the plan and was never
+    // measured again (RTX 5070 Laptop, IQ3_XXS, DFlash 2: 3-4 rows priced at the CPU's slow minute, then 8 rows for
+    // every round after, 24% of the drafts kept, 47-52 tok/s against 60-80).  One round per size every kStale rounds.
+    for (int r = best_r - 1; r >= base; --r)
+        if (stale(r)) {
+            std::fill(rows, rows + n, 1);
+            for (int j = 0; j < r - base; ++j) ++rows[order[(size_t) j]];
+            return;
+        }
 }
 
 int DraftPolicy::window(const double* q, int n, int cap) const {
