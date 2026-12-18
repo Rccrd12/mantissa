@@ -19,6 +19,7 @@ import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport
 import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
+import {pull as pullChats} from "./sync.js";
 import {TurboButton} from "./turbo.js";
 import {previewAuto, setPreviewAuto} from "./preview.js";
 import {CtxSlider, Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
@@ -627,6 +628,7 @@ function Connect() {
       <input id="set-key" class="input input--key" type="password" autocomplete="off" placeholder="Not needed" value=${apikey}
         onInput=${(e) => { setKey(e.target.value); store.set("apikey", e.target.value.trim()); }}
         onChange=${() => toast("success", "API key saved", "Kept in this browser only.")}/><//><//>
+    <${Background}/>
     <${Group}><div class="set-block">
       <div class="tabs" role="tablist" aria-label="Examples">${Object.entries(examples).map(([id, [label]]) => html`
         <button type="button" role="tab" aria-selected=${String(tab === id)} class="tabs__tab" onClick=${() => setTab(id)}>${label}</button>`)}</div>
@@ -634,6 +636,43 @@ function Connect() {
     </div><//>`;
 }
 
+// In the background (Mantissa for Windows' window, serve/server.py set_app_option): the window's close hides it and the
+// server keeps serving phones and apps, quit from the icon by the clock; Start with Windows starts it hidden.  Other
+// devices reach it only through Use on your phone (its switch and its protection): the address shows once that is on.
+function Background() {
+  const [a, setA] = useState(null), [busy, setBusy] = useState(false);
+  useEffect(() => { api("api/app").then(setA, () => setA(null)); if (!S.access) loadAccess(); }, []);
+  if (!a || !a.window) return null;
+  const set = async (what, on) => {
+    setBusy(true);
+    try {
+      setA(await api(`api/app/${what}`, {method: "POST", body: {on}}));
+      toast("success", what === "background" ? (on ? "Keeps running in the background" : "Stops when the window closes")
+                                             : (on ? "Starts with Windows" : "No longer starts with Windows"), "");
+    } catch (e) { toast("error", "Not changed", e.message, 6000); }
+    setBusy(false);
+  };
+  const acc = S.access, lan = acc && acc.listen.all ? acc.lan[0] : null;
+  const open = !!(acc && acc.listen.all && acc.mode === "none"), local = !acc || acc.local;
+  const toPhone = () => { S.settings = "phone"; emit(); };
+  return html`<${Group} cap="In the background"
+      note=${a.background ? "A loaded model keeps its VRAM and RAM. Unload it on the Models page to free them." : null}>
+    <${Row} icon="moon" label="Keep running in the background"
+      sub=${!a.background_ok ? "Comes with the next Mantissa update."
+        : a.background ? "Closing the window hides it. Quit from the icon by the clock."
+        : "Phones and apps keep using it after you close the window."}>
+      <${Switch} on=${!!a.background} label="Keep running in the background" disabled=${busy || !a.background_ok || !local}
+        onChange=${(on) => set("background", on)}/><//>
+    ${a.background && a.autostart != null ? html`<${Row} icon="bolt" label="Start with Windows"
+      sub="Starts hidden and loads the model when something asks.">
+      <${Switch} on=${!!a.autostart} label="Start with Windows" disabled=${busy || !local} onChange=${(on) => set("autostart", on)}/><//>` : null}
+    ${lan ? html`<div class="addr"><span>From other devices</span><code>${lan.url}v1</code>
+      <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy the address for other devices" title="Copy" onClick=${() => copyText(`${lan.url}v1`)}><${Icon} name="copy" sm/></button></div>`
+      : html`<${Row} icon="wifi" label="Other devices" sub="Turn on Use on your phone to reach it from your Wi-Fi.">
+      <button type="button" class="btn btn--secondary btn--sm" onClick=${toPhone}>Use on your phone</button><//>`}
+    ${open ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
+      <span>Anyone on your network can use Mantissa. Choose a protection in Use on your phone.</span></div></div>` : null}<//>`;
+}
 
 // ------------------------------------------------------------------ Use on your phone (serve/access.py): whether other
 // devices reach Mantissa (the server listens on every interface, or on this PC only), what they sign in with, a QR code
@@ -710,6 +749,13 @@ function Phone() {
   };
   const signOut = () => run(() => api("api/access/signout", {method: "POST", body: {}}), (out) =>
     toast("success", out.signed_out ? `${out.signed_out} device${out.signed_out === 1 ? "" : "s"} signed out` : "No other device was signed in"));
+  const shareChats = async (on) => {
+    if (!on && !(await confirmDialog("Stop sharing the chats?", "<p>Each device keeps the chats it has now. The copy on this PC is deleted.</p>", "Stop sharing", true))) return;
+    run(() => api("api/sync/setting", {method: "POST", body: {on}}), () => {
+      pullChats();
+      toast("success", on ? "Chats shared" : "Chats no longer shared", on ? "Your phone shows them once it's open." : "");
+    });
+  };
   const okSecret = mode === "pin" ? /^\d{4,8}$/.test(secret) : secret.length >= 8;
   const cards = phoneAddresses(a);
   const pending = a.listen.want != null && a.listen.want !== a.listen.all;
@@ -728,6 +774,13 @@ function Phone() {
       ${pending ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
         <span>${a.listen.want ? "Other devices can reach it" : `${here("This PC", "Your PC")} only`} after a restart. ${a.listen.restarts ? `Restarting takes ${loadTime()}.` : "Start Mantissa again to apply it."}</span>
         ${a.listen.restarts && local ? html`<button type="button" class="btn btn--primary btn--sm" disabled=${busy} onClick=${() => listen(a.listen.want, true)}>Start again now</button>` : null}</div></div>` : null}<//>
+
+    <${Group} cap="Chats">
+      <${Row} icon="chat" label="Same chats everywhere"
+        sub=${a.sync ? "Your phone shows the chats of this PC, and the other way round." : "Shows this PC's chats on your phone, and the phone's here."}>
+        <${Switch} on=${!!a.sync} label="Same chats everywhere" disabled=${!local || busy} onChange=${shareChats}/><//>
+      ${a.sync && a.mode === "none" ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
+        <span>Phones can't see the chats without a protection. Choose one below.</span></div></div>` : null}<//>
 
     <${Group} cap="Protection" extra=${html`<span class="set-cap-note">${MODE_SAY[a.mode]}${a.mode === "pin" || a.mode === "password" ? (a.secret[a.mode] ? " · set" : " · not set") : ""}</span>`}
       note=${html`From the internet, only a password or the API key works.`}>

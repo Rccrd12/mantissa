@@ -80,6 +80,10 @@ Name: "{userdesktop}\Mantissa"; Filename: "{app}\Mantissa.exe"; WorkingDir: "{ap
 [Run]
 Filename: "{app}\Mantissa.exe"; WorkingDir: "{app}"; Description: "Start Mantissa now (the first start sets it up and asks before downloading the model)"; Flags: postinstall nowait skipifsilent
 
+[Registry]
+; Settings > Connect your tools' Start with Windows (serve/server.py writes it): gone with Mantissa
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Mantissa"; Flags: uninsdeletevalue dontcreatekey
+
 [UninstallDelete]
 ; what Mantissa wrote beside itself: the configs, their start scripts and logs, the reports, Python's caches
 Type: files; Name: "{app}\mantissa-*.json"
@@ -90,6 +94,8 @@ Type: files; Name: "{app}\mantissa-app.lock"
 Type: files; Name: "{app}\.mantissa-*.json"
 Type: files; Name: "{app}\.mantissa-*.tmp"
 Type: files; Name: "{app}\*.experts-learned.bin"
+; Settings > Use on your phone's Same chats everywhere: the chats shared with the phone
+Type: filesandordirs; Name: "{app}\chats-sync"
 ; Mantissa.exe's window: the page's storage (its settings, the chats) and WebView2's cache
 Type: filesandordirs; Name: "{localappdata}\com.rccrd12.mantissa"
 Type: filesandordirs; Name: "{app}\__pycache__"

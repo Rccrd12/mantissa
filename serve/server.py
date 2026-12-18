@@ -63,6 +63,7 @@ from serve import access, attach  # noqa: E402  (access: Settings > Use on your 
 from serve import workspace  # noqa: E402  (the web app chats' folders of copies)
 from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
+from serve import chat_sync  # noqa: E402  (Settings > Use on your phone's Same chats everywhere)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
@@ -2763,6 +2764,7 @@ class Service:
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.api_key_from = None                       # where it came from: "command line", "config" or "page"
         self.access = access.Access()                  # who else may come in (Settings > Use on your phone)
+        self.chats = chat_sync.ChatSync(ROOT)            # the chats shared between this PC and the phone (main: beside the configs)
         self.host_from = None                          # "--host": the command line fixed the address, the page can't
         self.httpd = None                              # the listening server (rebind() replaces it)
         self.response_limits = limits_from_env()
@@ -3581,6 +3583,7 @@ class Service:
         everywhere = host not in ("127.0.0.1", "localhost", "::1")
         return {"mode": self.access.mode(self.api_key), "chosen": self.access.chosen(),
                 "secret": {m: self.access.has_secret(m) for m in ("pin", "password")},
+                "sync": self.chats.on(),                      # (Same chats everywhere: serve/chat_sync.py)
                 "local": local, "client": who.cls, "https": who.https, "signed_in": bool(session),
                 "listen": {"all": everywhere, "want": self.access.listen(), "host": host, "port": port, "fixed": self.host_from,
                            "saved": self.access.path is not None,
@@ -4272,8 +4275,78 @@ class Service:
         """Settings > About's This PC, in Mantissa for Windows' window (Mantissa.exe: MANTISSA_APP, its note): whether
         the setup can run again from there, and whether Mantissa's folder can be opened (Windows)."""
         window = os.environ.get("MANTISSA_APP") == "1" and bool(os.environ.get("MANTISSA_APP_READY"))
+        opts = self.app_options()
         return {"window": window, "setup": window and bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE")),
-                "folder": os.name == "nt", "path": str(self.models_root())}
+                "folder": os.name == "nt", "path": str(self.models_root()),
+                # (Settings > Connect your tools' In the background: Mantissa.exe 2.0.5+ says it reads them)
+                "background": bool(opts.get("background")) if window else None,
+                "background_ok": window and os.environ.get("MANTISSA_APP_BACKGROUND") == "1",
+                "autostart": self.autostart() if window else None}
+
+    def app_options(self) -> dict:
+        """APP_OPTIONS beside the configs: what Mantissa.exe reads when its window closes ({"background": true}: it
+        hides in the notification area and Mantissa keeps serving phones and apps)."""
+        try:
+            v = json.loads((self.models_root() / APP_OPTIONS).read_text(encoding="utf-8"))
+            return v if isinstance(v, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _app_exe(self):
+        """Mantissa.exe, for Start with Windows: the one that started this Mantissa (MANTISSA_APP_EXE), else the
+        installed folder's own."""
+        exe = os.environ.get("MANTISSA_APP_EXE") or str(self.models_root() / "Mantissa.exe")
+        return exe if os.name == "nt" and Path(exe).is_file() else None
+
+    def autostart(self):
+        """Whether Windows starts Mantissa.exe --background at sign-in (HKCU's Run key, no admin); None where it can't."""
+        if not self._app_exe():
+            return None
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as k:
+                winreg.QueryValueEx(k, AUTOSTART_NAME)
+            return True
+        except OSError:
+            return False
+
+    def set_app_option(self, what: str, on: bool) -> dict:
+        """Settings > Connect your tools' In the background: keep serving once the window closes, and start with
+        Windows (hidden, the model loaded by the first request).  Start with Windows goes with the first: turning
+        that off turns it off too."""
+        if not self.app_info()["window"]:
+            raise ValueError("only in Mantissa's window: started by hand, Mantissa runs until its console closes")
+        if what == "background":
+            opts = self.app_options()
+            opts["background"] = on
+            tmp = self.models_root() / (APP_OPTIONS + ".tmp")
+            tmp.write_text(json.dumps(opts), encoding="utf-8")
+            os.replace(tmp, self.models_root() / APP_OPTIONS)
+            if not on and self.autostart():
+                self._set_autostart(False)
+        elif what == "autostart":
+            if on and not self.app_options().get("background"):
+                raise ValueError("turn on Keep running in the background first")
+            self._set_autostart(on)
+        else:
+            raise ValueError(f"unknown option {what}")
+        print(f"[mantissa] {'keeps running when its window closes' if what == 'background' else 'starts with Windows'}:"
+              f" {'on' if on else 'off'}", flush=True)
+        return self.app_info()
+
+    def _set_autostart(self, on: bool) -> None:
+        exe = self._app_exe()
+        if not exe:
+            raise ValueError("only for the installed Mantissa for Windows")
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as k:
+            if on:
+                winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, f'"{exe}" --background')
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass
 
     def setup_again(self) -> dict:
         """Settings > About's Set up again (what the Start menu's "Mantissa - set up again" did): the server ends with
@@ -7393,6 +7466,85 @@ def make_handler(svc: Service):
                 return
             self._json(200, out)
 
+        def _sync_who(self) -> bool:
+            """Same chats everywhere: this PC, a device signed in, or one with the API key - never one let in by "no
+            protection" (anyone on the Wi-Fi would read the chats)."""
+            if self.who is not None and self.who.cls != "loopback" and not self.session and not self._key_ok():
+                self._json(403, {"error": {"type": "permission_error", "message": "sign in to see the chats"}})
+                return False
+            return self._authorized()
+
+        def _sync_get(self, path: str):
+            if not self._sync_who():
+                return
+            try:
+                if path == "/api/sync":
+                    out = svc.chats.index()
+                    out["local"] = self.who is not None and self.who.cls == "loopback"
+                    self._json(200, out)
+                    return
+                cid = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
+                c = svc.chats.get(cid)
+                if c is None:
+                    self._json(404, {"error": {"type": "not_found_error", "message": "no such chat"}})
+                else:
+                    self._json(200, {"chat": c})
+            except PermissionError as e:
+                self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+
+        def _sync_post(self, path: str):
+            body = self._body()
+            if not self._own_page("chats are shared"):
+                return
+            if not self._sync_who():
+                return
+            if path == "/api/sync/setting" and (self.who is None or self.who.cls != "loopback"):
+                self._json(403, {"error": {"type": "permission_error", "message": "change this on the PC Mantissa runs on"}})
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                if path == "/api/sync/setting":
+                    if not isinstance(req.get("on"), bool):
+                        raise ValueError('send {"on": true} or {"on": false}')
+                    out = svc.chats.set_on(req["on"])
+                    print(f"[mantissa] same chats everywhere: {'on' if req['on'] else 'off'}", flush=True)
+                elif path == "/api/sync/chat":
+                    out = svc.chats.put(req.get("chat"), force=req.get("force") is True)
+                elif path == "/api/sync/delete":
+                    out = svc.chats.delete(req.get("id"), req.get("at"))
+                else:
+                    out = svc.chats.set_folders(req.get("folders"), req.get("at"))
+            except PermissionError as e:
+                self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
+        def _app_option(self, what: str):
+            """POST /api/app/background, /api/app/autostart {"on": bool}: Settings > Connect your tools' In the
+            background (svc.set_app_option) - from this PC and Mantissa's own page only."""
+            body = self._body()
+            if not self._own_page("this can be changed"):
+                return
+            if self.who is None or self.who.cls != "loopback":
+                self._json(403, {"error": {"type": "forbidden", "message": "only on the PC Mantissa runs on"}})
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict) or not isinstance(req.get("on"), bool):
+                    raise ValueError('send {"on": true} or {"on": false}')
+                out = svc.set_app_option(what, req["on"])
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
         def _gate(self, path: str) -> bool:
             """This PC goes on (to the API key checks of before); another device goes on signed in (the cookie), with the
             API key, or - with no protection chosen - from home or Tailscale.  Else only the sign-in page and its files:
@@ -7926,8 +8078,10 @@ def make_handler(svc: Service):
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35);
                     # `?hw=0`: the asker shows no hardware numbers, so the GPU is not read for it (Telemetry.quiet)
                     q = parse_qs(urlsplit(self.path).query)
-                    self._json(200, svc.metrics(all_requests="requests=all" in self.path,
-                                                look=q.get("hw", [""])[-1] != "0"))
+                    out = svc.metrics(all_requests="requests=all" in self.path, look=q.get("hw", [""])[-1] != "0")
+                    if self.who is None or self.who.cls == "loopback" or self.session or self._key_ok():
+                        out["chats_rev"] = svc.chats.rev()   # (Same chats everywhere: a change, and the page pulls)
+                    self._json(200, out)
                 return
             if path == "/metrics/prometheus":
                 if self._authorized():
@@ -8010,6 +8164,8 @@ def make_handler(svc: Service):
                 # an article of the offline library, the link its search gave (serve/zim.py)
                 if self._authorized():
                     self._zim_page()
+            elif path in ("/api/sync", "/api/sync/chat"):
+                self._sync_get(path)          # (Settings > Use on your phone's Same chats everywhere: serve/chat_sync.py)
             elif path == "/api/access":
                 # Settings > Use on your phone: this PC, or a device signed in (or with the key) - not one let in by "none"
                 if self.who.cls != "loopback" and not self.session and not self._key_ok():
@@ -8182,6 +8338,12 @@ def make_handler(svc: Service):
                     return
                 if path in ("/api/app/setup", "/api/app/folder"):
                     self._app_action(path.rsplit("/", 1)[1])
+                    return
+                if path in ("/api/sync/setting", "/api/sync/chat", "/api/sync/delete", "/api/sync/folders"):
+                    self._sync_post(path)
+                    return
+                if path in ("/api/app/background", "/api/app/autostart"):
+                    self._app_option(path.rsplit("/", 1)[1])
                     return
                 if path == "/api/thinking-budget":
                     body = self._body()
@@ -9171,6 +9333,9 @@ def stop_watchdog() -> None:
 
 
 APP_NOTE_PID = [None]
+APP_OPTIONS = ".mantissa-app-options.json"      # (packaging/windows/app reads it when its window closes)
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "Mantissa"
 
 
 def app_note(**note) -> None:
@@ -9767,6 +9932,7 @@ def main() -> int:
     svc.api_key_from = ("command line" if a.api_key else "config" if cfg.get("api_key") else
                         "page" if remote.api_key() else None)
     svc.access, svc.host_from = remote, host_from
+    svc.chats = chat_sync.ChatSync(Path(a.config).resolve().parent if a.config else ROOT)
     # the web app chats' folders of copies, beside the run configs; Mantissa's own folder is never copied from
     here = Path(a.config).resolve().parent if a.config else None
     svc.workspaces = workspace.Workspaces((here or Path(tempfile.gettempdir()) / "mantissa") / "workspaces",
