@@ -53,6 +53,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -678,6 +679,11 @@ struct Engine {
     // n_split) go to the GPU instead, which waits on the lane otherwise: a thread of their own copies each from the
     // mapped file into a pinned buffer, then over PCIe, and runs it on stream s2.  NEMO_SPLIT=0: off
     int split_pct = 0, n_split = 0;
+    // a generated token's cached experts (T = 1): their up products in one MMQ launch over the slots, their down
+    // products in another, where native_mmvq took a launch for each (NEMO_GEN_MMQ=0: native_mmvq)
+    bool slot_unit_ok = true, gen_mmq = false;
+    int32_t *g1_bnd = nullptr, *h1_bnd = nullptr, *g1_zero = nullptr;
+    long gen_mmq_layers = 0;
     cudaStream_t s2 = nullptr;
     cudaEvent_t ev_split = nullptr;
     uint8_t *split_d = nullptr, *split_h = nullptr, *split_q = nullptr, *split_q3 = nullptr;
@@ -1097,6 +1103,14 @@ struct Engine {
             slot_bytes = std::max(slot_bytes, (l.up_bytes + l.dn_bytes + 255) / 256 * 256);
         }
         if (n_mqa == 0) die("no attention layer");
+        {   // (slots a whole number of every expert type's 256-value blocks apart: MMQ's products over the slots)
+            size_t unit = 16;
+            for (const Layer& l : L)
+                if (l.ffn == Ffn::Moe && l.up_type >= 0)
+                    for (int ty : {l.up_type, l.dn_type}) unit = std::lcm(unit, strata::ggml_row_bytes(ty, 256));
+            if (unit <= (size_t) 1 << 16) slot_bytes = (slot_bytes + unit - 1) / unit * unit;
+            else slot_unit_ok = false;
+        }
         if (!mtp_path.empty()) load_mtp();
         // activations
         int wide = std::max({E, n_head * head, C, R * H * DK, n_vocab / 64});
@@ -1160,7 +1174,7 @@ struct Engine {
         if (const char* v = std::getenv("NEMO_STAGE")) n_stage = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("NEMO_STAGE_MIN")) stage_min = std::max(2, std::atoi(v));
         if (n_stage > 0) CK(cudaMalloc(&stage, (size_t) n_stage * slot_bytes));
-        split_pct = env_int("NEMO_SPLIT", 40, 0, 100);
+        split_pct = env_int("NEMO_SPLIT", 0, 0, 100);
         if (split_pct > 0 && n_moe > 0) {
             int ffmax = 0;
             for (const Layer& l : L) ffmax = std::max(ffmax, l.n_ff_exp);
@@ -1251,6 +1265,20 @@ struct Engine {
         CK(cudaMalloc(&slots, (size_t) n_slots * slot_bytes));
         slot_key.assign(n_slots, -1);
         slot_used.assign(n_slots, 0);
+#if defined(NEMO_MMQ)
+        if (mmq_ctx && slot_unit_ok && env_on("NEMO_GEN_MMQ", true)) {
+            gen_mmq = true;
+            for (const Layer& l : L)
+                if (l.ffn == Ffn::Moe && !l.no_cache)
+                    gen_mmq = gen_mmq && strata::prefill::mmq::supported(l.up_type) && strata::prefill::mmq::supported(l.dn_type);
+            if (gen_mmq) {
+                CK(cudaMalloc(&g1_bnd, (size_t) (n_slots + 1) * 4));
+                CK(cudaMallocHost(&h1_bnd, (size_t) (n_slots + 1) * 4));
+                CK(cudaMalloc(&g1_zero, (size_t) (n_used + strata::prefill::mmq::IDS_PAD) * 4));
+                CK(cudaMemset(g1_zero, 0, (size_t) (n_used + strata::prefill::mmq::IDS_PAD) * 4));
+            }
+        }
+#endif
         std::fprintf(stderr, "nemochonk: %d layers (%d attention, %d with experts), %.2f GB of weights on the GPU, "
                      "%d experts cached (%.2f GB), context %d, loaded in %.1f s\n",
                      n_layer, n_mqa, n_moe, vram_weights / 1e9, n_slots, (double) n_slots * slot_bytes / 1e9, max_ctx,
@@ -1372,7 +1400,9 @@ struct Engine {
             pool = std::make_unique<g4cpu::Pool>(threads, env_on("NEMO_CPU_PIN", true));
             // (how long an idle worker spins, or waits in umwait's light sleep, for the next phase before it sleeps:
             // a sleeping worker takes a while to wake, and a token has 3 phases in each of 28 layers)
-            if (const char* v = std::getenv("NEMO_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
+            // (2000 us: longer than a layer's gap, so the workers don't sleep between layers - 1000-3000 measured the
+            // lane ~3 ms a token faster than 50 on the 285H)
+            pool->set_spin_us(env_int("NEMO_POOL_SPIN_US", 2000, 0, 1 << 20));
             if (const char* v = std::getenv("NEMO_UMWAIT_US"); v && std::atoi(v) > 0 && g4cpu::has_umwait())
                 pool->set_wait_us(std::atoi(v));
             lane = true;
@@ -1405,6 +1435,8 @@ struct Engine {
             std::fprintf(stderr, "nemochonk: per token: step %.2f ms, of which the output head %.2f ms; %ld experts split to the "
                          "GPU, waits for the split %.2f ms\n", 1e3 * t_step / prof_tokens, 1e3 * t_head / prof_tokens,
                          split_experts, 1e3 * t_split_join / prof_tokens);
+        if (prof && gen_mmq_layers > 0)
+            std::fprintf(stderr, "nemochonk: %ld layers' cached experts on MMQ\n", gen_mmq_layers);
         if (prof && t_moe_wall > 0)
             std::fprintf(stderr, "nemochonk: grouped experts per token: wall %.2f ms, GPU %.2f ms, fill copies %.2f ms "
                          "(thread-summed, %.2f GB/s), fill waits for the GPU %.2f ms, ring waits for a fill %.2f ms\n",
@@ -1926,6 +1958,11 @@ struct Engine {
                 cpu.swap(rest);
             }
         }
+#if defined(NEMO_MMQ)
+        if (T == 1 && gen_mmq && gpu_staged[0].empty() && gpu[0].size() >= 2) {
+            gen_cached_mmq(l, gpu[0]);
+        } else
+#endif
         for (int t = 0; t < T; ++t) {
             float* lt = lat_b + (size_t) t * latent;
             float* ac = acc_b + (size_t) t * latent;
@@ -2025,6 +2062,38 @@ struct Engine {
         }
         if (post) moe_post(li, T);
     }
+
+#if defined(NEMO_MMQ)
+    // a generated token's cached experts on MMQ: the rows in slot order (an expert a row), the latent quantized once a
+    // row, the up product over all the slots in one launch (the slots no row names have none), relu2, the down product
+    // the same way, the rows summed with their weights in slot order
+    void gen_cached_mmq(const Layer& l, std::vector<std::pair<int, float>> g) {
+        namespace mq = strata::prefill::mmq;
+        std::sort(g.begin(), g.end());
+        const int R = (int) g.size(), F = l.n_ff_exp;
+        int r = 0;
+        for (int sl = 0, k = 0; sl <= n_slots; ++sl) {
+            h1_bnd[sl] = r;
+            if (k < R && g[k].first == sl) { ++r; ++k; }
+        }
+        CK(cudaMemcpyAsync(g1_bnd, h1_bnd, (size_t) (n_slots + 1) * 4, cudaMemcpyHostToDevice, s));
+        Wk wk{};
+        for (int k = 0; k < R; ++k) wk.w[k] = g[k].second;
+        mq::quantize(lat_b, g1_zero, mq_x, l.up_type, latent, latent, R, s);
+        mq::Product pr;
+        pr.n = n_slots; pr.bounds = g1_bnd; pr.ids = mq_ids; pr.total_rows = R; pr.max_rows = 1;
+        pr.w = slots; pr.type = l.up_type; pr.w_rows = F; pr.w_cols = latent; pr.expert_bytes = slot_bytes;
+        pr.xq = mq_x; pr.dst = e_t3; pr.ld_dst = F;
+        mmq_ctx->run(pr, s);
+        k_relu2<<<nblk((long) R * F), TB, 0, s>>>(e_t3, R * F);
+        mq::quantize(e_t3, nullptr, mq_h, l.dn_type, F, F, R, s);
+        pr.w = slots + l.up_bytes; pr.type = l.dn_type; pr.w_rows = latent; pr.w_cols = F;
+        pr.xq = mq_h; pr.dst = e_t4; pr.ld_dst = latent;
+        mmq_ctx->run(pr, s);
+        k_combine<<<nblk(latent), TB, 0, s>>>(acc_b, e_t4, wk, R, latent);
+        ++gen_mmq_layers;
+    }
+#endif
 
     // (B) for a long batch: the picks grouped by expert; each expert the GPU runs (cached, or copied into a ring
     // slot) takes all its tokens in one pass over its weights, 8 columns at a time; the experts picked by fewer than
