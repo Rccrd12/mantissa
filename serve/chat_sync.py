@@ -59,6 +59,14 @@ class ChatSync:
                 shutil.rmtree(self.dir, ignore_errors=True)   # (every browser keeps its own chats)
         return {"on": self.on()}
 
+    def rev(self) -> int:
+        """When the shared chats last changed (index.json's time, 0 when off): the page's metrics poll carries it, so a
+        browser pulls as soon as another one saved, instead of on its own timer."""
+        try:
+            return (self.dir / "index.json").stat().st_mtime_ns   # (off: the folder is gone)
+        except OSError:
+            return 0
+
     def _index(self) -> dict:
         ix = _read(self.dir / "index.json", {})
         if not isinstance(ix, dict):

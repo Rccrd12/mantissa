@@ -62,6 +62,16 @@ class Store(unittest.TestCase):
         ix = self.s.index()
         self.assertEqual((ix["folders"], ix["folders_at"]), ([{"id": "f1", "name": "A"}], 100))
 
+    def test_rev_moves_with_every_change(self):
+        self.assertEqual(self.s.rev(), 0)
+        self.s.set_on(True)
+        self.s.put(chat(at=1))
+        a = self.s.rev()
+        os.utime(self.tmp / "chats-sync" / "index.json", ns=(1, 1))   # (a coarse clock: the next write must move it)
+        self.s.put(chat(at=2))
+        self.assertNotEqual(self.s.rev(), 1)
+        self.assertGreater(a, 0)
+
     def test_off_deletes_the_copies(self):
         self.s.set_on(True)
         self.s.put(chat())
@@ -108,6 +118,7 @@ class Server(unittest.TestCase):
         self.assertEqual(self.call("/api/sync/chat?id=c1")[0], 404)
         self.assertTrue((self.tmp / "chats-sync" / "index.json").exists())   # (beside the config)
         self.assertTrue(self.call("/api/access")[1]["sync"])
+        self.assertGreater(self.call("/metrics?hw=0")[1]["chats_rev"], 0)   # (the page pulls when it moves)
 
     def test_another_device_not_signed_in_is_refused(self):
         self.call("/api/sync/setting", {"on": True})

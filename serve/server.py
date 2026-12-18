@@ -7450,8 +7450,10 @@ def make_handler(svc: Service):
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35);
                     # `?hw=0`: the asker shows no hardware numbers, so the GPU is not read for it (Telemetry.quiet)
                     q = parse_qs(urlsplit(self.path).query)
-                    self._json(200, svc.metrics(all_requests="requests=all" in self.path,
-                                                look=q.get("hw", [""])[-1] != "0"))
+                    out = svc.metrics(all_requests="requests=all" in self.path, look=q.get("hw", [""])[-1] != "0")
+                    if self.who is None or self.who.cls == "loopback" or self.session or self._key_ok():
+                        out["chats_rev"] = svc.chats.rev()   # (Same chats everywhere: a change, and the page pulls)
+                    self._json(200, out)
                 return
             if path == "/metrics/prometheus":
                 if self._authorized():
