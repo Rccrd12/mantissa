@@ -7419,6 +7419,19 @@ def make_handler(svc: Service):
                     out = {"files": preview.previewable(svc.workspaces.of(chat))}
                 elif path == "/api/files/run_stop":              # the Preview's Stop
                     out = {"ok": preview.stop_script(svc.previews, chat)}
+                elif path in ("/api/files/run_read", "/api/files/run_type") and not (
+                        self.who is None or self.who.cls == "loopback" or svc.files_from_afar()):
+                    self._json(403, {"error": {"type": "permission_error",
+                                               "message": "this device can't reach the PC's files"}})
+                    return
+                elif path == "/api/files/run_read":              # what the script printed since `after` (waits a little)
+                    after = req.get("after")
+                    out = preview.read_script(svc.previews, chat, after if isinstance(after, int) else 0)
+                elif path == "/api/files/run_type":              # a line the user typed, to the script
+                    text = req.get("text")
+                    if not isinstance(text, str) or len(text) > 4000 or "\n" in text or "\r" in text:
+                        raise ValueError('send {"chat": ..., "text": one line}')
+                    out = {"ok": preview.type_script(svc.previews, chat, text)}
                 elif path == "/api/files/fork":                  # a fork's folder: the chat's, at the fork
                     to, keep = req.get("to"), req.get("keep")
                     if not isinstance(to, str) or not to or not isinstance(keep, dict):
@@ -7893,7 +7906,8 @@ def make_handler(svc: Service):
                     return
                 if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal", "/api/files/answer",
                             "/api/files/launch", "/api/files/rewind", "/api/files/fork", "/api/files/preview",
-                            "/api/files/stamp", "/api/files/list", "/api/files/run", "/api/files/run_stop"):
+                            "/api/files/stamp", "/api/files/list", "/api/files/run", "/api/files/run_stop",
+                            "/api/files/run_read", "/api/files/run_type"):
                     self._files_post(path)
                     return
                 if path in ("/models/load", "/models/unload"):

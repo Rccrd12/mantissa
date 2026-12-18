@@ -89,6 +89,42 @@ class Sandbox(unittest.TestCase):
         self.assertTrue(ran.timed_out, ran)
         self.assertLess(time.monotonic() - t, 30)
 
+    def read_all(self, run, after=0, until=None):
+        text, done, t = "", None, time.monotonic()
+        while done is None and time.monotonic() - t < 60:
+            got = run.read(after, 2)
+            text, after, done = text + got["text"], got["next"], got["done"]
+            if until and until in text:
+                break
+        return text, after, done
+
+    def test_live_types_to_a_script(self):
+        folder = self.root / "chat-live"
+        folder.mkdir()
+        (folder / "ask.py").write_text('n = input("Your number: ")\nprint("twice", int(n) * 2)\n')
+        run = SB.live('python -u "ask.py"', folder, timeout_s=60)
+        text, at, done = self.read_all(run, until="Your number: ")
+        self.assertIsNone(done, done)
+        self.assertTrue(text.endswith("Your number: "), repr(text))     # a prompt with no line end shows
+        self.assertTrue(run.send("21"))
+        text, _, done = self.read_all(run, at)
+        print(f"\n  live -> {text!r} {done}", flush=True)
+        self.assertIn("twice 42", text)
+        self.assertEqual(done["code"], 0)
+
+    def test_live_stop(self):
+        folder = self.root / "chat-live-stop"
+        folder.mkdir()
+        (folder / "wait.py").write_text('print("waiting")\ninput()\n')
+        run = SB.live('python -u "wait.py"', folder, timeout_s=60)
+        text, at, _ = self.read_all(run, until="waiting")
+        self.assertIn("waiting", text)
+        t = time.monotonic()
+        self.assertTrue(run.stop())
+        _, _, done = self.read_all(run, at)
+        self.assertTrue(done["stopped"], done)
+        self.assertLess(time.monotonic() - t, 15)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

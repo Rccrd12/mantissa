@@ -20,6 +20,7 @@ import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
 import {TurboButton} from "./turbo.js";
+import {previewAuto, setPreviewAuto} from "./preview.js";
 import {CtxSlider, Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {qrSvg} from "./qr.js";
 
@@ -177,6 +178,9 @@ function General() {
     <${Row} icon="thinking" label="Show thinking as it's written" sub="Folds away when the answer starts.">
       <${Switch} label="Show thinking as it's written" on=${P.show} onChange=${(v) => savePrefs({show: v})}/><//>
     <${ThinkPreview} on=${P.show}/><//>
+    <${Group}>
+    <${Row} icon="panel-right" label="Open the Preview by itself" sub="When the model makes a page or a picture.">
+      <${Switch} label="Open the Preview by itself" on=${previewAuto()} onChange=${setPreviewAuto}/><//><//>
     ${isPhone() ? null   /* (a phone: Enter is a new line and there are no shortcuts to list) */
       : html`<${Group} cap="Keyboard shortcuts" cls="set-group--keys">
       ${SHORTCUTS.map(([h, rows]) => html`<div class="keys__col"><span class="keys__head">${h}</span>

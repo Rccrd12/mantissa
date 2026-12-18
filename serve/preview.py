@@ -52,7 +52,7 @@ OFFERED = PAGES | PICTURES | SCRIPTS | {"md", "js", "mjs", "css", "json", "txt",
 MAX_SERVE = workspace.MAX_FILE               # the biggest file served
 MAX_STAMP = 400                              # the most files looked at for a change
 MAX_OFFERED = 200
-RUN_TIMEOUT_S = 600                          # a script runs this long at most (Stop ends it before)
+RUN_TIMEOUT_S = 3600                         # a script runs this long at most (Stop ends it before)
 SANDBOX = "allow-scripts allow-modals allow-pointer-lock allow-forms allow-downloads"
 _HOST = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$|^\[[0-9A-Fa-f:.]+\](:\d{1,5})?$")
 
@@ -64,7 +64,7 @@ class Previews:
         self._keys: dict[str, tuple[str, bool]] = {}
         self._of: dict[tuple[str, bool], str] = {}
         self._lock = threading.Lock()
-        self.runs: dict[str, threading.Event] = {}      # a chat's script running: its Stop
+        self.runs: dict = {}                            # a chat's last script run (sandbox.Live)
 
     def key_for(self, chat: str, web: bool = False) -> str:
         with self._lock:
@@ -85,6 +85,9 @@ class Previews:
                 k = self._of.pop((chat, web), None)
                 if k:
                     self._keys.pop(k, None)
+            run = self.runs.pop(chat, None)
+        if run is not None:
+            run.stop()
 
 
 def ext_of(name: str) -> str:
@@ -175,30 +178,43 @@ def previewable(ws: workspace.Workspace) -> list[dict]:
 
 
 def run_script(previews: Previews, ws: workspace.Workspace, chat: str, rel: str, helper=None) -> dict:
-    """The user's Run: the script in the sandbox, in the chat's folder, with no internet.  Its output, how it ended,
-    and the files it made or changed (the pictures among them are shown)."""
+    """The user's Run: the script started in the sandbox, in the chat's folder, with no internet.  It runs on by itself:
+    read_script gives what it prints, type_script sends it what the user types, stop_script ends it."""
     from serve import sandbox
     full, parts = ws.inside(rel)
     if not full.is_file() or ext_of(full.name) not in SCRIPTS:
         raise workspace.WorkspaceError(f"{rel}: not a Python script in the chat's folder.")
-    if chat in previews.runs:
-        raise workspace.WorkspaceError("A script of this chat is already running.")
-    stop = threading.Event()
-    previews.runs[chat] = stop
-    try:
+    with previews._lock:
+        was = previews.runs.get(chat)
+        if was is not None and was.done is None:
+            raise workspace.WorkspaceError("A script of this chat is already running.")
         where = "\\".join(parts[:-1])
         command = (f'cd /d "{where}" && ' if where else "") + f'python -u "{parts[-1]}"'
-        ran = sandbox.run(command, ws.dir, internet=False, timeout_s=RUN_TIMEOUT_S, cancel=stop, helper=helper)
-    finally:
-        previews.runs.pop(chat, None)
-    made = [{"kind": k, "path": p.replace("\\", "/")} for k, p in ran.changed]
-    return {"code": ran.code, "output": ran.output[-200_000:], "ms": ran.ms, "timed_out": ran.timed_out,
-            "stopped": ran.stopped, "not_started": ran.not_started, "changed": made}
+        run = sandbox.live(command, ws.dir, timeout_s=RUN_TIMEOUT_S, helper=helper)
+        previews.runs[chat] = run
+    return {"ok": True, "done": _done(run.done)}
+
+
+def _done(done):
+    if done is None:
+        return None
+    return {**done, "changed": [{"kind": k, "path": p} for k, p in done["changed"]]}
+
+
+def read_script(previews: Previews, chat: str, after: int, wait: float = 10.0) -> dict:
+    """What the chat's script printed since `after`, waiting a little for more: {text, next, done}."""
+    run = previews.runs.get(chat)
+    if run is None:
+        return {"text": "", "next": 0, "done": None, "gone": True}
+    got = run.read(after, wait)
+    return {**got, "done": _done(got["done"])}
+
+
+def type_script(previews: Previews, chat: str, text: str) -> bool:
+    run = previews.runs.get(chat)
+    return run is not None and run.send(text)
 
 
 def stop_script(previews: Previews, chat: str) -> bool:
-    ev = previews.runs.get(chat)
-    if ev is None:
-        return False
-    ev.set()
-    return True
+    run = previews.runs.get(chat)
+    return run is not None and run.stop()

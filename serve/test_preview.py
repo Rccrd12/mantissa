@@ -16,7 +16,25 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import preview as PV  # noqa: E402
 from serve import workspace as W  # noqa: E402
-from serve.test_sandbox import FAKE  # noqa: E402
+
+# a stand-in for mantissa-sandbox.exe's `live`: the request on the first line, a prompt with no line end, the user's
+# line answered, a file made; "slow" waits to be stopped
+LIVE = """
+import json, sys, time
+from pathlib import Path
+req = json.loads(sys.stdin.readline())
+folder = Path(req["folder"])
+(folder.parent / "request.json").write_text(json.dumps(req))
+say = lambda **k: (sys.stdout.write(json.dumps(k) + "\\n"), sys.stdout.flush())
+if "slow" in req["command"]:
+    say(out="waiting")
+    time.sleep(30)
+say(out="Your name? ")
+name = sys.stdin.readline().strip()
+(folder / "out.png").write_bytes(b"png")
+say(out="Hi " + name + "\\n")
+say(done=True, code=0, ms=5, timed_out=False, not_started=None)
+"""
 
 
 class Parts(unittest.TestCase):
@@ -76,17 +94,47 @@ class Parts(unittest.TestCase):
 
     def test_a_run(self):
         fake = Path(self.tmp.name) / "fake_helper.py"
-        fake.write_text(FAKE)
+        fake.write_text(LIVE)
+        helper = [sys.executable, str(fake)]
         p = PV.Previews()
-        out = PV.run_script(p, self.ws, "c1", "plot.py", helper=[sys.executable, str(fake)])
-        self.assertEqual(out["code"], 0)
-        self.assertEqual(out["output"], "hi\n")
+        self.assertIsNone(PV.run_script(p, self.ws, "c1", "plot.py", helper=helper)["done"])
+        with self.assertRaises(W.WorkspaceError):                  # one at a time
+            PV.run_script(p, self.ws, "c1", "plot.py", helper=helper)
+        got = PV.read_script(p, "c1", 0)
+        self.assertEqual(got["text"], "Your name? ")                # a prompt with no line end shows
+        self.assertTrue(PV.type_script(p, "c1", "Ada"))
+        text, at, done = got["text"], got["next"], None
+        while done is None:
+            got = PV.read_script(p, "c1", at)
+            text, at, done = text + got["text"], got["next"], got["done"]
+        self.assertEqual(text, "Your name? Hi Ada\n")
+        self.assertEqual((done["code"], done["stopped"]), (0, False))
+        self.assertEqual(done["changed"], [{"kind": "created", "path": "out.png"}])
         req = json.loads((self.ws.dir.parent / "request.json").read_text())
         self.assertEqual(req["command"], 'python -u "plot.py"')
         self.assertFalse(req["internet"])
-        self.assertEqual(p.runs, {})
+        self.assertFalse(PV.type_script(p, "c1", "late"))
         with self.assertRaises(W.WorkspaceError):
-            PV.run_script(p, self.ws, "c1", "game/game.js", helper=[sys.executable, str(fake)])
+            PV.run_script(p, self.ws, "c1", "game/game.js", helper=helper)
+
+    def test_stop(self):
+        import time
+        fake = Path(self.tmp.name) / "fake_helper.py"
+        fake.write_text(LIVE)
+        (self.ws.dir / "slow.py").write_text("")
+        p = PV.Previews()
+        PV.run_script(p, self.ws, "c1", "slow.py", helper=[sys.executable, str(fake)])
+        self.assertEqual(PV.read_script(p, "c1", 0)["text"], "waiting")
+        t0 = time.monotonic()
+        self.assertTrue(PV.stop_script(p, "c1"))
+        done = PV.read_script(p, "c1", 1)["done"]
+        while done is None:
+            done = PV.read_script(p, "c1", 1)["done"]
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertTrue(done["stopped"])
+        self.assertIsNone(done["code"])
+        self.assertFalse(PV.stop_script(p, "c1"))
+        self.assertTrue(PV.read_script(p, "nobody", 0)["gone"])
 
 
 class Served(unittest.TestCase):

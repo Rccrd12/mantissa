@@ -46,6 +46,12 @@ when its files change; pictures, SVG and Markdown show there too, and a Python s
 with its output and the pictures it made above its code. Open it from a file's card under the answer, from the panel
 button at the top of the chat, or from a code block's Preview. A page runs in a sandbox of its own, cut off from
 Mantissa's pages and its API; the globe in its bar turns off what it loads from the web. Drag its edge to make it wider.
+It opens by itself when the model makes a page or a picture, unless you closed it in that chat (Settings › General
+turns that off), and goes full screen inside Mantissa from its bar. The file's card it shows is marked, a page's card
+has a play mark, and on this PC a card shows its folder. The model writes games and apps with a window as web pages,
+so they play in the Preview; a Python window still opens on the PC itself. **Run** is a terminal: what the script
+prints shows as it comes, prompts included, and a line typed at the bottom goes to its input, so a game that asks for
+a number plays there. Closing the panel stops it.
 
 **An answer written again takes its files back.** Regenerate, or an earlier message edited, undoes what the answers
 removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A fork gets its own

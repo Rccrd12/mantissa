@@ -12,7 +12,7 @@ import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, planHtml, secondsText, stuckHtml, toolHtml,
         traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
-import {openPreview, previewOpen, togglePreview} from "./preview.js";
+import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
@@ -157,7 +157,8 @@ function UserMsg({m, i}) {
 function answerHtml(m, streaming) {
   // the copies its tools changed, under it, wherever the calls were made (serve/workspace.py)
   // (the files it made once the answer is done, all of them when its "+N" was clicked)
-  const copies = (streaming ? "" : madeHtml(m, madeAll.has(m))) + (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
+  const shown = previewOpen() && S.preview.path ? S.preview.path : null;
+  const copies = (streaming ? "" : madeHtml(m, madeAll.has(m), shown, !remote)) + (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
   const asks = (m.tools || []).map((t, k) => askHtml(t, k)).join("");   // (a command waiting for a click, last)
   // (in Chat, the last answer's plan not started yet: Start with Ask, Start with Run)
   const c = S.current, last = c.messages[c.messages.length - 1] === m;
@@ -273,6 +274,12 @@ function openMade(m, name) {
   const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
   if (chat) openPreview(chat.id, name);
 }
+async function revealMade(m, name) {
+  const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+  if (!chat) return;
+  try { await api("api/files/reveal", {method: "POST", body: {chat: chat.id, path: name}}); }
+  catch (e) { toast("error", "Can't open the folder", e.message); }
+}
 
 // An answer: painted in place (it repaints up to every frame while it streams), not re-rendered by the page
 class Answer extends Component {
@@ -295,6 +302,7 @@ class Answer extends Component {
       const m = this.props.m;
       if (b.dataset.a === "copy-diff" || b.dataset.a === "copy-put") { this.onCopy(b); return; }
       if (b.dataset.a === "made-open") { openMade(m, b.dataset.made); return; }
+      if (b.dataset.a === "made-reveal") { revealMade(m, b.dataset.made); return; }
       if (b.dataset.a.startsWith("ask-")) { this.onAsk(b); return; }
       if (b.dataset.a === "plan-ask" || b.dataset.a === "plan-run") {   // the plan written in Chat, started
         setMode(b.dataset.a.slice(5));
@@ -391,9 +399,10 @@ class Answer extends Component {
     // (while it streams, its clock ticks on between tokens: a tool running, the prompt being read)
     if (streaming && !this.clock) this.clock = setInterval(() => this.paint(), 500);
     if (!streaming && this.clock) { clearInterval(this.clock); this.clock = null; }
+    if (streaming && S.busy.chat) autoPreview(S.busy.chat.id, m);   // (a page made: the Preview opens on it)
     const live = (S.metrics && S.metrics.live) || {};
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
-                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show,
+                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show, previewOpen() ? S.preview.path : "",
                  m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, modeOf(),
                  (m.tools || []).map((t) => `${t.ask ? (t.ask.sent || "a") : ""}${t.stuck ? "s" : ""}${Object.keys(t.put || {}).length}`).join(),
                  streaming ? `${Math.floor(performance.now() / 250)}${live.prompt_read}` : ""].join("|");

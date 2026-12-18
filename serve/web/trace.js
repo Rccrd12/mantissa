@@ -82,7 +82,11 @@ export function copiesHtml(t, k) {
 const FILE_ICON = `<svg class="made__svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v5h6"/></svg>`;
 // (side by side; past MADE_SHOWN, the first few and a "+N" that shows them all)
 const MADE_SHOWN = 3;
-export function madeHtml(m, all = false) {
+// a page (it runs in the Preview): a small play mark on its icon
+const PLAY_MARK = `<span class="made__play" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg></span>`;
+const FOLDER_ICON = `<svg class="made__svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`;
+// shown: the file the Preview shows (its card marked); near: on this PC, where a card also offers Show in folder
+export function madeHtml(m, all = false, shown = null, near = false) {
   const made = new Map();
   for (const t of m.tools || []) for (const [kind, name, original] of t.files || []) {
     if (kind === "created" || (kind === "edited" && !original && made.has(name))) made.set(name, true);
@@ -93,9 +97,13 @@ export function madeHtml(m, all = false) {
   const cards = names.slice(0, cut).map((name) => {
     const base = name.split(/[\\/]/).pop(), dot = base.lastIndexOf(".");
     const type = dot > 0 ? base.slice(dot + 1).toUpperCase() : "File";
-    return `<button type="button" class="made" data-a="made-open" data-made="${esc(name)}" title="Open ${esc(name)}">` +
-      `<span class="made__ico">${FILE_ICON}</span>` +
-      `<span class="made__text"><span class="made__name">${esc(base)}</span><span class="made__type">${esc(type)}</span></span></button>`;
+    const page = /^html?$/i.test(type), on = shown === name;
+    return `<span class="made-card"><button type="button" class="made${on ? " is-shown" : ""}" data-a="made-open" data-made="${esc(name)}"` +
+      ` title="${page ? "Run" : "Open"} ${esc(name)} in the Preview"${on ? ` aria-current="true"` : ""}>` +
+      `<span class="made__ico">${FILE_ICON}${page ? PLAY_MARK : ""}</span>` +
+      `<span class="made__text"><span class="made__name">${esc(base)}</span><span class="made__type">${esc(type)}</span></span></button>` +
+      (near ? `<button type="button" class="made__act" data-a="made-reveal" data-made="${esc(name)}" title="Show in folder" aria-label="Show ${esc(base)} in its folder">${FOLDER_ICON}</button>` : "") +
+      `</span>`;
   }).join("");
   const more = names.length > MADE_SHOWN + 1 ? `<button type="button" class="made made--more" data-a="made-more" aria-expanded="${cut < names.length ? "false" : "true"}">` +
     `<span class="made__text"><span class="made__name">${cut < names.length ? `+${names.length - cut}` : "Fewer"}</span>` +
