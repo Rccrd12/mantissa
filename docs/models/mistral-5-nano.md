@@ -2,7 +2,7 @@
 
 `mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_XXS`, `IQ2_S` or `MXFP4_MOE`. Text only.
 
-Back to the [README](../../README.md) · the other models: [other-models.md](other-models.md)
+Back to the [README](../../README.md) · the other models: [other-models.md](other-models.md) · the technical report, with every measurement: [MISTRAL5-NANO.md](../MISTRAL5-NANO.md)
 
 ## What it is
 

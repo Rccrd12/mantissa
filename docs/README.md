@@ -12,6 +12,7 @@ Every page in this folder, by what you want to do. Back to the [README](../READM
 
 - [bench/kld.md](../bench/kld.md): how close Qwen4-35B-A3B's output is to llama.cpp's with a full-precision cache.
 - [bench/drafting-modes.md](../bench/drafting-modes.md): the four Drafting settings measured on six prompts.
+- [MISTRAL5-NANO.md](MISTRAL5-NANO.md): technical report on Mistral 5 Nano with an 8 GB laptop GPU: the engine, every measurement against llama.cpp, negative results and benchmarking pitfalls.
 
 ## Start here
 
