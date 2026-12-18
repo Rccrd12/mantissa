@@ -383,6 +383,7 @@ function onTool(m, x) {
   m.tools = m.tools || [];
   let t = m.tools.find((y) => y.id === x.id);
   if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
+  delete m._late;                                  // (the thought under the text led to this call: its card takes over)
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
     t._s = performance.now();                      // (the tool's time is not the model's: liveSecs leaves it out)
@@ -547,12 +548,15 @@ export async function answer(resumeJob = null) {
           if (!thinkStart) m._th0 = thinkStart = performance.now();      // (the reasoning's card: its clock)
           m._nr = (m._nr || 0) + 1;                                      // (and its tokens so far)
           if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += TOOL_ROUND_SEP;
+          // (thinking again after it has written: where this thought starts, shown under the text until it writes)
+          if (m.text && m._late == null) m._late = m.reasoning.length;
           m.reasoning += d.reasoning_content;
         }
         if (d.content) {
           if (!firstAt) firstAt = performance.now();
           if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
           if (lastTool && m.text && lastTool.at === m.text.length) m.text += TOOL_ROUND_SEP;
+          delete m._late;
           m.text += d.content;
         }
         schedule();
@@ -631,7 +635,7 @@ export async function answer(resumeJob = null) {
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const secs = firstAt ? (performance.now() - firstAt) / 1000 : 0;
   m.meta = answerMeta(m, n, secs);
-  delete m._n; delete m._nr; delete m._t0; delete m._th0;
+  delete m._n; delete m._nr; delete m._t0; delete m._th0; delete m._late;
   m.speed = n ? speedOf(m, n, secs, usage, !resumeJob) : undefined;
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
   else { delete m.pending; delete m.job; delete m.lost; }

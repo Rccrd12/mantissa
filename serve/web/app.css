@@ -375,6 +375,13 @@
 .trace-sum .trace-node i { width: 9px; height: 9px; background: var(--st-card); box-shadow: inset 0 0 0 1.5px var(--st-ink-muted), 0 0 0 3px var(--st-card); }
 .trace-sum .trace-text { font-family: var(--st-font-mono); font-size: 12px; line-height: 1.7; padding: 3px 0 8px; color: var(--st-ink-muted); }
 .trace-sum[data-sig="sum"] .trace-text::before { content: "…  "; }
+/* thinking again after it has written: the thought's last lines under the text, the older ones fading out */
+.late-think { margin: 4px 0 12px; padding: 10px 14px 12px; border-radius: var(--mt-r-card, 12px); background: var(--st-card);
+              box-shadow: inset 0 0 0 1px var(--st-line); }
+.late-think__head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--st-ink-soft); }
+.late-think__text { display: flex; flex-direction: column-reverse; max-height: 5.1em; margin-top: 6px; overflow: hidden; font-size: 14px;
+                    line-height: 1.7; color: var(--st-ink-muted); white-space: pre-wrap; overflow-wrap: anywhere;
+                    -webkit-mask-image: linear-gradient(transparent, #000 45%); mask-image: linear-gradient(transparent, #000 45%); }
 .trace-read .trace-node { padding-top: 8px; }
 .trace-read .spin { color: var(--st-accent); background: var(--st-card); box-shadow: 0 0 0 3px var(--st-card); }
 .trace-read .trace-text { font-family: var(--st-font-mono); font-size: 12px; padding: 5px 0 8px; color: var(--st-ink-soft); }

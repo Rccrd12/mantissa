@@ -312,19 +312,25 @@ class Answer extends Component {
     const thinking = state === "live" || state === "wait";
     let html = !m.text && streaming && thinking ? "" : answerHtml(m, streaming);
     // an answer stopped, or cut off, before its text says so - and an error goes under what was written, not over it
+    // (thinking again after it has written, between two tool rounds: its last lines under the text, as they come)
+    if (streaming && m.text && m._late != null && !m.error) {
+      const t = (m.reasoning || "").slice(m._late).trimStart();
+      html += `<div class="late-think" aria-live="off"><div class="late-think__head"><span class="think-pulse" aria-hidden="true"></span>Thinking</div>` +
+              `<div class="late-think__text">${esc(t.length > 900 ? t.slice(-900) : t)}</div></div>`;
+    }
     if (m.stopped && !m.text && !m.error) {
       html += `<p class="answer__note">${m.reasoning ? "Stopped while thinking. Nothing was written." : "Stopped before it wrote anything."}</p>`;
     }
     if (m.error) html += errorHtml(m, last && !S.busy);
     patchHtml(body, html);
-    body.classList.toggle("is-streaming", streaming && !!m.text);
+    body.classList.toggle("is-streaming", streaming && !!m.text && m._late == null);   // (no caret while it thinks)
     // as Lumo: "Writing · 698 tokens · 44 tok/s" under the answer being written
     // (and "Reading · 76%" while it reads the results of a tool it called in the text)
     const rd = streaming && !m.error && m.text && live.state === "reading" ? live : null;
     const ls = rd ? `${rd.prompt_total ? `${fmt(100 * (rd.prompt_read || 0) / rd.prompt_total)}%` : ""}`
       : streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
     line.hidden = ls == null;
-    const word = rd ? "Reading" : "Writing";
+    const word = rd ? "Reading" : m._late != null ? "Thinking" : "Writing";
     if (line._w !== word) { line._w = word; line.querySelector(".reply-speed__word").textContent = word; }
     if (ls != null && line._t !== ls) { line._t = ls; line.lastChild.innerHTML = rd ? esc(ls) : numsHtml(ls); }
     const acts = this.acts;
