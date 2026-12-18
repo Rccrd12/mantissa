@@ -378,7 +378,7 @@ export function paintTrace(el, m, o) {
     const L = o.live || {}, hide = v.hide != null ? v.hide : !o.show;
     stats = [L.secs != null ? `<span>${fmt(L.secs, L.secs < 10 ? 1 : 0)} <small>s</small></span>` : "",
                    hide && L.tokens ? `<span>${ktok(L.tokens)} <small>tok</small></span>` : "",
-                   hide && L.rate ? `<span>${fmt(L.rate, L.rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
+                   hide && L.rate ? `<span title="Speed over the last few seconds">${fmt(L.rate, L.rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
     h = `<span class="think-pulse" aria-hidden="true"></span><span class="think-head__title">Thinking</span>${levelHtml(o.level)}` +
         `<span class="think-head__stats num"></span>` +
         `<button type="button" class="think-hide" data-think="hide" aria-expanded="${!hide}">${hide ? "Show" : "Hide"}</button>`;
@@ -387,7 +387,7 @@ export function paintTrace(el, m, o) {
     const secs = m.thinkSecs != null ? secondsText(m.thinkSecs) : null;
     const rate = m.speed && m.speed.rate;
     stats = [rtok ? `<span>${fmt(rtok)} <small>tok</small></span>` : "",
-                   rate ? `<span>${fmt(rate, rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
+                   rate ? `<span title="The answer's average speed">${fmt(rate, rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
     h = `<button type="button" class="think-head__btn" data-think="close" aria-expanded="true">` +
         ico(m.stopped && !m.text ? "stop" : "thinking", "think-cap__ico") +
         `<span class="think-head__title">${esc(m.stopped && !m.text ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts")}</span>` +
