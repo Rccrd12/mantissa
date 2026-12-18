@@ -70,6 +70,7 @@ copy of the folder, as it was at the message it starts from.
 **Delete removes one message.** Under every message, yours too, with Undo; the last answer's files go with it.
 A command that ran and ended with a code other than 0, like a failing test, shows that code instead of a red Error.
 When the model reads a tool's result again before going on, the answer shows how far it has read, not only the sidebar.
+It says Reading only while it reads: Thinking or Writing as soon as the first token of the next round shows.
 An answer with tools counts the tokens and the speed of all its rounds, not only of the last one.
 When the model thinks again after it has written, its thought shows under the text as it comes, instead of a bare Writing.
 

@@ -889,6 +889,7 @@ export async function answer(resumeJob = null) {
         if (d.reasoning_content || d.content) {               // (the line under the answer being written: its tokens so far)
           m._n = (m._n || 0) + 1;
           const now = performance.now();
+          m._tokAt = now;                                     // (the last token: past the prompt, whatever /metrics said)
           if (!m._t0) m._t0 = now;
           // (and the last few seconds of it, for the live speed: the oldest sample past the window stays as its start)
           const w = m._w || (m._w = []);
@@ -987,7 +988,7 @@ export async function answer(resumeJob = null) {
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const secs = firstAt ? (performance.now() - firstAt) / 1000 : 0;
   m.meta = answerMeta(m, n, secs);
-  delete m._n; delete m._nr; delete m._t0; delete m._w; delete m._th0; delete m._late;
+  delete m._n; delete m._nr; delete m._t0; delete m._w; delete m._th0; delete m._late; delete m._tokAt;
   m.speed = n ? speedOf(m, n, secs, usage, !resumeJob) : undefined;
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
   else {
