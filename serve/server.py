@@ -10019,8 +10019,8 @@ def main() -> int:
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
-    # (not loaded yet: the page opens on the Models page, where the model is chosen and loaded)
-    page = f"http://{here}:{a.port}/" + ("#models" if svc.standby is not None else "")
+    # (the chat, loaded or not: the first message loads the model, and the Models page is one click away)
+    page = f"http://{here}:{a.port}/"
     svc.app_quit = lambda: request_stop(stop, "Mantissa's window was closed")
     app_note(url=page, pid=os.getpid())                 # (Mantissa for Windows: its window shows the page now)
     if os.environ.get("MANTISSA_APP_READY"):

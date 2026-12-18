@@ -9,6 +9,9 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.1.1 (unreleased)
 
+**Mantissa opens on the chat.** With the model not loaded yet it opened on the Models page; the first message loads
+the model, as Load does.
+
 **A scanned PDF attaches before the model has loaded.** With a model that reads images but was not loaded yet, its pages
 were refused as if the model read none; they now attach as pictures, as they do once it has loaded.
 
