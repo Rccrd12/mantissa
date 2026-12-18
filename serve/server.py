@@ -4278,7 +4278,7 @@ class Service:
         opts = self.app_options()
         return {"window": window, "setup": window and bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE")),
                 "folder": os.name == "nt", "path": str(self.models_root()),
-                # (Settings > Connect your tools' In the background: Mantissa.exe 2.0.5+ says it reads them)
+                # (Settings > Connect your tools' In the background: Mantissa.exe 2.1.0+ says it reads them)
                 "background": bool(opts.get("background")) if window else None,
                 "background_ok": window and os.environ.get("MANTISSA_APP_BACKGROUND") == "1",
                 "autostart": self.autostart() if window else None}

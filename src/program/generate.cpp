@@ -5067,7 +5067,7 @@ int main(int argc, char** argv) {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
             std::printf("INFO logit_bias=1\n");   // (v2.0.0: logit_bias= and bias_after= on GEN / GENI)
-            if (kept_cap > 0) std::printf("INFO keep_prefix=1\n");   // (v2.0.5: keep= on GEN / GENI)
+            if (kept_cap > 0) std::printf("INFO keep_prefix=1\n");   // (v2.1.0: keep= on GEN / GENI)
             std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f engine=" STRATA_VERSION "\n",
@@ -5323,7 +5323,7 @@ int main(int argc, char** argv) {
             // tokens the answer starts (the next token is ID, the template's </think>)
             int64_t req_think_budget = 0, req_think_end = -1;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
-            // (v2.0.5) keep=K: the prompt's first K tokens are the start every new chat of this client shares (the
+            // (v2.1.0) keep=K: the prompt's first K tokens are the start every new chat of this client shares (the
             // system prompt with the tools), to keep in RAM once read (kept, --keep-prefix-gb)
             int64_t req_keep = 0;
             // (v2.0.0) logit_bias=ID:B,ID:B,... (OpenAI's: B in -100..100, -100 bans the token) and bias_after=ID: the
