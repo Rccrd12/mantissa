@@ -225,6 +225,12 @@ tok/s instead of 69.0 (`tools/ab_engine.py`, 5 prompts).
 **The Models page shows Mistral's and Gemma's logos.** A hand-written config of a GGUF shows the quant from the file's
 name and counts only its own files in its size.
 
+**Help in the app.** Settings › Help brings [Didn't work as expected?](docs/TROUBLESHOOTING.md) into the app, shorter:
+what looks wrong on this PC right now (the RAM almost full, experts kept off the GPU by Windows' page file, a hot GPU,
+drafting off, the model not loaded or never tuned), the six usual problems, each cause in a sentence with the button
+that fixes it (Engine settings, Tune for this PC, Context size, the block on Chinese characters...), only the causes
+that apply to this PC's system, RAM and models, and the report and GitHub's forms for when none helps. `#help` opens it.
+
 ## 2.0.4 (2026-12-16)
 
 **Qwen4 K-quant models: Q6_K experts computed several tokens at once on AVX-2 CPUs.** The multi-token AVX-2 CPU expert path now handles `Q6_K` rows (used in `UD-Q4_K_XL` and other K-quant mixes) alongside the other i-quant and K-quant formats, reading each expert weight once per verify window instead of once per token.

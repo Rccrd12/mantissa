@@ -3,7 +3,7 @@
 // shared with other apps; Global instructions), Integrations (Connect your tools: the OpenAI and Anthropic base URLs, the
 // model's name, the API key and the examples on one page, as in v1.1.52; Use on your phone: other devices, their sign-in
 // and a QR code per address; MCP tools), Usage (the tokens the models read and wrote, their speed, the last 30
-// days), Privacy (Data) and About (updates).  A change applies at once; the two that restart the model (the
+// days), Privacy (Data) and About (Help: what to do when something goes wrong, help.js; updates).  A change applies at once; the two that restart the model (the
 // context size, the port) ask first.  The look ("Strumento"): two rounded panels on the ground - the list of pages, each
 // with its state on the right (the theme, Custom, the servers, the answers counted, the version), and the open page, its
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
@@ -23,6 +23,7 @@ import {TurboButton} from "./turbo.js";
 import {previewAuto, setPreviewAuto} from "./preview.js";
 import {CtxSlider, Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {qrSvg} from "./qr.js";
+import {Help} from "./help.js";
 
 const GROUPS = [
   {label: "General", items: [{id: "general", label: "Appearance", icon: "settings"},
@@ -33,7 +34,8 @@ const GROUPS = [
                                   {id: "tools", label: "Tools", icon: "tool"}]},
   {label: "Usage", items: [{id: "usage", label: "Usage", icon: "activity"}]},
   {label: "Privacy", items: [{id: "data", label: "Data and privacy", icon: "disk"}]},
-  {label: "About", items: [{id: "about", label: "About and updates", icon: "info"}]},
+  {label: "About", items: [{id: "help", label: "Help", icon: "help"},
+                           {id: "about", label: "About and updates", icon: "info"}]},
 ];
 const PAGES = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.id, i]));
 // other names a link or a hash may say: the Model page before the groups (its context size and port are on Chat
@@ -52,6 +54,7 @@ const FIND = {
          "offline library zim kiwix wikipedia",
   usage: "usage tokens read written cache speed tok/s answers chats days activity models reset",
   data: "data privacy clear delete chats browser",
+  help: "help troubleshooting problem slow speed crash memory out of memory load language chinese stutter lag bug report issue",
   about: "about version updates troubleshooting report log gpu cpu ram hardware setup again check folder",
 };
 const matches = (id, q) => {
@@ -101,6 +104,7 @@ const INTRO = {
   tools: () => "Tools the model can use in this page's chat.",
   usage: () => "What your models read and wrote, and how fast.",
   data: () => "Your chats and files stay in this browser. The server keeps none.",
+  help: () => "Fixes for the usual problems, and how to tell us when none works.",
   about: () => "Version, hardware and a report for when something breaks.",
 };
 
@@ -1097,7 +1101,7 @@ function About() {
 
 // ------------------------------------------------------------------ the dialog
 const BODIES = {general: General, chat: ChatDefaults, instr: Instructions, connect: Connect, phone: Phone,
-                tools: Tools, usage: Usage, data: Data, about: About};
+                tools: Tools, usage: Usage, data: Data, help: Help, about: About};
 export function SettingsDialog() {
   const box = useRef(null), panel = useRef(null), body = useRef(null);
   const want = OLD_IDS[S.settings] || S.settings;
