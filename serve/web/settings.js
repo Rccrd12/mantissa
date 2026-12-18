@@ -521,17 +521,29 @@ function McpForm({old, busy, onCancel, onSave}) {
     onSave({...(old ? {edit: old.name} : {add: true}), name: name.trim(), entry}, name.trim());
   };
   const enter = (e) => { if (e.key === "Enter") save(); if (e.key === "Escape") { e.stopPropagation(); onCancel(); } };
+  // Choose a file: this PC's own Open dialog (the server opens it), then the name and the field fill themselves
+  const [picking, setPicking] = useState(false);
+  const pick = async () => {
+    setPicking(true);
+    try {
+      const r = await api("api/mcp", {method: "POST", body: {pick: true}});
+      if (r.picked) { setWhat(/\s/.test(r.picked.path) ? `"${r.picked.path}"` : r.picked.path); if (!name.trim()) setName(r.picked.name); }
+    } catch (e) { toast("error", "No file picker", e.message); }
+    setPicking(false);
+  };
   return html`<div class="mcp-form" ref=${box}>
     <div class="mcp-form__row">
       ${block ? null : html`<input class="input mcp-form__name" type="text" autocomplete="off" spellcheck=${false} aria-label="Name"
         placeholder="Name" value=${name} onInput=${(e) => setName(e.target.value)} onKeyDown=${enter}/>`}
       <input class="input mcp-form__what" type="text" autocomplete="off" spellcheck=${false} aria-label="Command, address or JSON"
-        placeholder="npx -y @modelcontextprotocol/server-filesystem C:\\Users\\you" value=${what}
-        onInput=${(e) => setWhat(e.target.value)} onKeyDown=${enter}/></div>
+        placeholder="C:\\Users\\you\\my-server\\server.py" value=${what}
+        onInput=${(e) => setWhat(e.target.value)} onKeyDown=${enter}/>
+      ${remote ? null : html`<button type="button" class="btn btn--secondary btn--sm mcp-form__pick" disabled=${picking} onClick=${pick}>
+        <${Icon} name="folder" sm/>${picking ? "Choosing…" : "Choose a file"}</button>`}</div>
     ${showVars ? html`<textarea class="input input--area mcp-form__vars" rows="2" spellcheck=${false} aria-label=${url ? "Headers" : "Environment variables"}
         placeholder=${url ? "Authorization: Bearer …" : "GITHUB_TOKEN=…"} value=${vars} onInput=${(e) => setVars(e.target.value)}></textarea>` : null}
     <div class="mcp-form__foot">
-      <span class="mcp-form__hint">${j === false ? "This JSON isn't valid yet." : "A command, a web address or the JSON from the server's page."}</span>
+      <span class="mcp-form__hint">${j === false ? "This JSON isn't valid yet." : "Choose the file that starts the server, or paste a command."}</span>
       ${showVars || j ? null : html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => setShowVars(true)}>${url ? "Headers" : "Variables"}</button>`}
       <button type="button" class="btn btn--ghost btn--sm" onClick=${onCancel}>Cancel</button>
       <button type="button" class="btn btn--primary btn--sm" disabled=${!ok || busy} onClick=${save}>${old ? "Save" : "Add"}</button>

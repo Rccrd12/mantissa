@@ -82,6 +82,7 @@ from serve.responses import (ResponseStore, input_items, input_page, normalize_r
                              new_response, response_collect, response_events)
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
 from serve.mcp import McpHub, settings_from  # noqa: E402  (Settings > Tools: servers added in the app)
+from serve import mcp_script  # noqa: E402  (a server picked as a file: how to start it, the Open dialog)
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
@@ -8534,13 +8535,17 @@ def make_handler(svc: Service):
                 if svc.mcp is None:
                     svc.mcp = McpHub({})
                 hub = svc.mcp
-                if any(k in req for k in ("add", "edit", "import", "remove")):
+                if any(k in req for k in ("add", "edit", "import", "remove", "pick")):
                     if not local:
                         self._json(403, {"error": {"message": "MCP servers are added and changed on the PC "
                                                               "Mantissa runs on"}})
                         return
                     if hub.app_path is None:
                         raise ValueError("this Mantissa has no run config to keep MCP servers next to")
+                if "pick" in req:                       # Choose a file: this PC's Open dialog, then the form fills
+                    path = mcp_script.pick_file()
+                    self._json(200, {"picked": {"path": path, "name": mcp_script.suggested_name(path)} if path else None})
+                    return
                 if "add" in req or "edit" in req:
                     hub.put(req.get("name"), dict(req.get("entry") or {}), old=req.get("edit"))
                 elif "import" in req:
@@ -8555,7 +8560,7 @@ def make_handler(svc: Service):
                     hub.restart(str(req["restart"]))
                 else:
                     raise ValueError("nothing to do")
-            except (TypeError, ValueError, OSError) as e:
+            except (TypeError, ValueError, OSError, subprocess.SubprocessError) as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(200, hub.status(secrets=local))
