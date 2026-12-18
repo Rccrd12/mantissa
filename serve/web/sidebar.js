@@ -69,7 +69,7 @@ function ChatRow({c, indent}) {
   const close = () => { setOpen(false); if (btn.current) btn.current.focus(); };   // (a dialog then returns here)
   const cur = c === S.current && S.view === "chat";
   const writing = S.busy && S.busy.chat === c;
-  return html`<div class=${`row${cur ? " is-current" : ""}${open ? " is-menu" : ""}`}>
+  return html`<div class=${`row${cur ? " is-current" : ""}${open ? " is-menu" : ""}`} data-chat=${c.id}>
     <button type="button" class=${`row__open${indent ? " row__open--in" : ""}`} title=${chatTitle(c)} aria-current=${cur ? "page" : undefined}
       onClick=${() => openChat(c)}>${chatTitle(c)}</button>
     ${writing ? html`<span class="row__end"><span class="row__live" title="An answer is being written" aria-label="Writing"></span></span>`
@@ -86,7 +86,7 @@ function FolderRow({f, n}) {
   const [open, setOpen] = useState(false);
   const btn = useRef(null);
   const expanded = !!S.folderOpen[f.id];
-  return html`<div class=${`row row--folder${open ? " is-menu" : ""}`}>
+  return html`<div class=${`row row--folder${open ? " is-menu" : ""}`} data-folder=${f.id}>
     <button type="button" class="row__open row__folder" aria-expanded=${String(expanded)} onClick=${() => toggleFolder(f.id)}>
       <${Icon} name="chevron" sm cls=${expanded ? "chev" : "chev is-closed"}/><${Icon} name="folder" sm/>
       <span class="row__name">${f.name}</span><span class="row__count">${n}</span></button>
