@@ -12,8 +12,9 @@ repository's git history and on Project Maya's releases page.
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page
 or wherever the window was last; the first message loads the model, as Load does.
 
-**Mistral 5 Nano, a first version.** Its own engine, `mantissa-nemochonk`, answers right but not fast yet, and is not
-in the Windows setup; its config and numbers are in [mistral-5-nano.md](docs/models/mistral-5-nano.md).
+**Mistral 5 Nano, a first version.** Its own engine, `mantissa-nemochonk`, answers right but not fast yet, and comes
+with the Windows setup; the model and its config are added by hand, as
+[mistral-5-nano.md](docs/models/mistral-5-nano.md) says.
 
 **Coding agents on Mantissa: Claude Code, OpenCode, Codex CLI and Qwen Code tried, and a page for each.** All four ran
 whole agent turns against the server, two tool calls at once included, and `serve/test_harnesses.py` replays their
