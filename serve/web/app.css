@@ -265,8 +265,23 @@
 .you { position: relative; align-self: flex-end; max-width: 75%; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
 .you__bubble { padding: 10px 16px; border-radius: var(--st-r-xl); background: var(--st-surface-2); font-size: var(--st-fs-chat); line-height: 1.6;
                white-space: pre-wrap; overflow-wrap: anywhere; }
-.you__files { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.you__files img, .you__files video { max-width: 220px; max-height: 220px; border-radius: var(--st-r-md); border: 1px solid var(--st-line); object-fit: cover; }
+/* a sent message's attachments: its files and PDFs as cards, its pictures as a grid of thumbnails (attachments.js) */
+.you__files { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 100%; }
+.you__cards { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 100%; }
+.pics { display: grid; grid-template-columns: repeat(var(--pics-cols, 4), 88px); grid-auto-rows: 88px; gap: 4px; justify-content: end; }
+@media (max-width: 767px) { .pics { grid-template-columns: repeat(var(--pics-cols, 4), 68px); grid-auto-rows: 68px; } }
+.pics--one { grid-template-columns: auto; grid-auto-rows: auto; }
+.pics__tile { position: relative; display: block; width: 100%; height: 100%; padding: 0; border: 0; border-radius: var(--st-r-sm); overflow: hidden;
+              background: var(--st-inset); box-shadow: inset 0 0 0 1px var(--st-hair); cursor: zoom-in; }
+.pics__tile img, .pics__tile video { display: block; width: 100%; height: 100%; object-fit: cover; }
+.pics--one .pics__tile { width: auto; height: auto; border-radius: var(--st-r-md); }
+.pics--one .pics__tile img, .pics--one .pics__tile video { width: auto; height: auto; max-width: min(260px, 100%); max-height: 260px; }
+.pics__tile:focus-visible { outline: 2px solid var(--st-accent); outline-offset: 2px; }
+.pics__more span { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0, 0, 0, .55); color: #fff;
+                   font-size: 18px; font-weight: 600; }
+.pics__play { position: absolute; left: 50%; top: 50%; width: 30px; height: 30px; margin: -15px 0 0 -15px; border-radius: 50%;
+              background: rgba(0, 0, 0, .55); }
+.pics__play::after { content: ""; position: absolute; left: 12px; top: 9px; border: 6px solid transparent; border-left: 9px solid #fff; border-right: 0; }
 .you__actions { position: absolute; top: 100%; right: 0; display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity var(--st-dur); }
 .you__actions .icon-btn--sm { width: 28px; height: 28px; }
 .you:last-child { margin-bottom: 24px; }
@@ -543,6 +558,31 @@
 .file-card__x { display: grid; place-items: center; flex: none; width: 28px; height: 28px; margin-left: 2px; padding: 0; border: 0;
                 border-radius: 7px; background: transparent; color: var(--st-ink-muted); }
 .file-card__x:hover { background: var(--mt-quiet-hover, var(--st-surface-3)); color: var(--st-ink); }
+/* a card with pictures (a PDF's pages, a picture) opens them: the whole card is the button, the × stays on top */
+.file-card--open { position: relative; }
+.file-card__open { position: absolute; inset: 0; padding: 0; border: 0; border-radius: inherit; background: transparent; cursor: zoom-in; }
+.file-card__open:hover { background: color-mix(in srgb, var(--st-ink) 4%, transparent); }
+.file-card__open:focus-visible { outline: 2px solid var(--st-accent); outline-offset: 2px; }
+.file-card--open .file-card__x { position: relative; z-index: 1; }
+.file-card.is-reading .file-card__text small { color: var(--st-ink-muted); }
+.file-card .spin { width: 15px; height: 15px; border-radius: 50%; border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
+                   border-top-color: currentColor; animation: spin .8s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .file-card .spin { animation-duration: 2.4s; } }
+/* the viewer: one picture at a time over the page, ← → between them */
+.viewer { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; background: rgba(8, 8, 10, .92); color: #fff; }
+.viewer__bar { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 0 10px 0 20px; flex: none; }
+.viewer__name { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.viewer__count { font-size: 13px; color: rgba(255, 255, 255, .7); }
+.viewer .icon-btn { color: #fff; }
+.viewer .icon-btn:hover { background: rgba(255, 255, 255, .12); }
+.viewer__stage { flex: 1; min-height: 0; display: grid; place-items: center; padding: 0 64px 24px; }
+.viewer__stage img, .viewer__stage video { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: var(--st-r-sm); }
+.viewer__nav { position: absolute; top: 50%; width: 44px; height: 44px; margin-top: -22px; display: grid; place-items: center; padding: 0;
+               border: 0; border-radius: 50%; background: rgba(255, 255, 255, .1); color: #fff; cursor: pointer; }
+.viewer__nav:hover { background: rgba(255, 255, 255, .2); }
+.viewer__nav--prev { left: 12px; transform: scaleX(-1); }
+.viewer__nav--next { right: 12px; }
+@media (max-width: 767px) { .viewer__stage { padding: 0 8px 16px; } .viewer__nav { top: auto; bottom: 16px; margin: 0; } }
 /* a new chat's box: the model on top of it - its logo in a tile, its name, Ready, its context, images, the last answer's
    speed - and Switch model, well inside the edge */
 .cstrip { grid-area: strip; display: flex; align-items: center; gap: 12px; min-height: 60px; margin: 0 calc(-1 * var(--cp)) 10px;

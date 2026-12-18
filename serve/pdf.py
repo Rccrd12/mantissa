@@ -45,10 +45,10 @@ def _run(tool: str, args: list[str]) -> subprocess.CompletedProcess | None:
         return None
 
 
-def page_count(pdf: Path) -> int | None:
+def page_count(pdf: Path | None) -> int | None:
     """The PDF's page count by pdfinfo, when poppler carries it and it says; None otherwise (never fatal: the
-    count only decorates the toast)."""
-    info = shutil.which("pdfinfo")
+    count only decorates the toast).  pdf None: no copy on disk (no poppler to read one)."""
+    info = shutil.which("pdfinfo") if pdf is not None else None
     if info is None:
         return None
     try:
@@ -119,7 +119,7 @@ def _as_pictures(pages: list[tuple[str, bytes]], total: int | None) -> dict:
     return out
 
 
-def _extract_into(pdf: Path, data: bytes, *, want_images: bool, text_limit: int, pdftotext: str | None,
+def _extract_into(pdf: Path | None, data: bytes, *, want_images: bool, text_limit: int, pdftotext: str | None,
                   pdftoppm: str | None, text_only: str | None = None) -> dict:
     """The route out of the tempdir that holds the PDF: text, pages or the error that says why neither came out.
     poppler first when it is there; serve/pdf_text.py where it is not, or where it read nothing.  text_only: the
@@ -170,6 +170,11 @@ def extract(data: bytes, *, want_images: bool, text_limit: int, text_only: str |
     if not data.lstrip()[:5] == b"%PDF-":
         return {"error": {"message": "this is not a PDF"}}
     pdftotext, pdftoppm = shutil.which("pdftotext"), shutil.which("pdftoppm")
+    if pdftotext is None and pdftoppm is None:
+        # no poppler (most Windows PCs): serve/pdf_text.py reads the bytes in memory, and no copy goes to disk for
+        # an antivirus to scan first
+        return _extract_into(None, data, want_images=want_images, text_limit=text_limit, pdftoppm=None,
+                             pdftotext=None, **({"text_only": text_only} if text_only else {}))
     with tempfile.TemporaryDirectory(prefix="mantissa-pdf-") as d:
         pdf = Path(d) / "in.pdf"
         try:

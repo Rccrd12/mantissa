@@ -633,6 +633,7 @@ if (typeof globalThis.addEventListener === "function")              // the netwo
 export async function send() {
   const text = S.draft.trim();
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
+  if ((S.reading || []).length) { toast("info", "Still reading a file", "Send it once its card is ready."); return; }
   if ((!text && !S.attachments.length) || S.busy) return;
   const c = S.current;
   if (S.editIndex != null) c.messages.splice(S.editIndex);       // the edited message and every answer after it
@@ -695,14 +696,24 @@ function isTextFile(f) {
 const ATTACH_MAX = 64 * 1048576;   // the server's cap (attach.MAX_BYTES in serve/attach.py), checked here before the read
 const VIDEO_MAX = 100 * 1048576;   // a video goes in the request as a data URL: the server's request cap is 256 MB
 const attached = (a) => { S.attachments = [...S.attachments, a]; emit(); updateCtxMeter(); };
+// the same file twice (dropped again, picked again while it was being read) is attached once: src is its name, size and
+// date, kept on what it became (a PDF's pages each carry it)
+const srcOf = (f) => (f && f.name && f.size != null ? `${f.name}|${f.size}|${f.lastModified || 0}` : null);
+function already(f) {
+  const src = srcOf(f);
+  if (!src || !(S.attachments.some((a) => a.src === src) || (S.reading || []).some((r) => r.src === src))) return false;
+  toast("info", "Already attached", f.name);
+  return true;
+}
 function asDataUrl(f, kind) {
-  const r = new FileReader();
-  r.onload = () => attached({kind, name: f.name || `pasted ${kind}`, url: r.result});
+  const r = new FileReader(), src = srcOf(f);
+  r.onload = () => attached({kind, name: f.name || `pasted ${kind}`, url: r.result, ...(src ? {src} : {})});
   r.onerror = () => toast("error", "The file could not be read", `${f.name}: ${r.error ? r.error.message : "the browser could not open it"}.`);
   r.readAsDataURL(f);
 }
 export function addFiles(files) {
   for (const f of files) {
+    if (already(f)) continue;
     if (f.type.startsWith("image/")) {
       if (!S.health.images) { toast("warn", "Images are off", "Turn them on in Models › Engine settings."); continue; }
       if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
@@ -730,7 +741,7 @@ export function addFiles(files) {
       if (text.includes("\u0000") || text.includes("\ufffd")) { addViaServer(f); return; }
       // past the size the context surely holds (about 4 bytes a token), its tokens are counted before it is attached
       if (f.size > textLimit()) { attachIfFits(f, text); return; }
-      attached({kind: "file", name: f.name, text});
+      attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})});
     };
     r.readAsText(f);
   }
@@ -744,7 +755,7 @@ async function attachIfFits(f, text) {
   let tokens = null;
   try { tokens = (await api("api/tokens", {method: "POST", body: {text}})).tokens; } catch { /* below */ }
   if (typeof tokens !== "number" || !max) {
-    attached({kind: "file", name: f.name, text});
+    attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})});
     toast("warn", "Attached, not counted", `${f.name} (${sizeLabel(f.size)}): its tokens could not be counted - about ` +
       `${fmt(Math.round(text.length / 4))} by its size${max ? `, for a ${ctxfmt(max)}-token context` : ""}. If it does not fit, the answer says so.`, 9000);
     return;
@@ -755,13 +766,21 @@ async function attachIfFits(f, text) {
       "Use a larger context or part of the file.", 10000);
     return;
   }
-  attached({kind: "file", name: f.name, text});
+  attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})});
   toast("info", "Attached", `${f.name}: ${fmt(tokens)} tokens of the ${ctxfmt(max)}-token context.`, 6000);
 }
 // one file read by the server: its text arrives as an ordinary text part, a scanned PDF's pages as pictures for the
 // vision path like any attached image; the toast says what came of it, and anything unreadable says why
 export async function addViaServer(f) {
   if (f.size > ATTACH_MAX) { toast("warn", "File too large", `${f.name} is over ${sizeLabel(ATTACH_MAX)}.`); return; }
+  if (already(f)) return;
+  // its card shows at once and waits there (chat-view.js), and Send waits for it
+  const src = srcOf(f), reading = {src, name: f.name || "file"}, mark = src ? {src} : {};
+  S.reading = [...(S.reading || []), reading];
+  emit();
+  try { await readViaServer(f, mark); } finally { S.reading = (S.reading || []).filter((r) => r !== reading); emit(); }
+}
+async function readViaServer(f, mark) {
   let j;
   try {
     const r = await fetch("attach", {method: "POST", headers: {...headers(), "Content-Type": "application/octet-stream",
@@ -772,18 +791,22 @@ export async function addViaServer(f) {
   if (!j || j.error) { toast("error", `Not attached: ${f.name}`, (j && j.error && j.error.message) || "the server did not say why", 9000); return; }
   const what = j.format || "File";
   if (j.kind === "images") {
-    for (const [k, im] of (j.images || []).entries()) attached({kind: "image", name: `${f.name} · page ${k + 1}`, url: im.data});
+    S.attachments = [...S.attachments, ...(j.images || []).map((im, k) => ({kind: "image", name: `${f.name} · page ${k + 1}`, url: im.data, ...mark}))];
+    emit();
+    updateCtxMeter();
     toast("info", `${what} attached as pictures`, `${f.name}: ${j.pages} page${j.pages > 1 ? "s" : ""}` +
       (j.note ? ` (${j.note})` : "") + ". It has no text layer; dense pages read better as text than as pictures.", 9000);
     return;
   }
-  attached({kind: "file", name: f.name, text: j.text});
+  attached({kind: "file", name: f.name, text: j.text, ...mark});
   if (j.format !== "text file" || j.truncated)
     toast(j.truncated ? "warn" : "success", `${what} attached`, `${f.name}: ${fmt(j.text.length)} characters${j.pages ? ` from ${j.pages} pages` : ""}` +
       (j.truncated ? " - the rest is over the limit for this model's context." : "."), 8000);
 }
+// i: one attachment's index, or a PDF's pages' indexes (its card's ×)
 export function removeAttachment(i) {
-  S.attachments = S.attachments.filter((_, k) => k !== i);
+  const gone = new Set([].concat(i));
+  S.attachments = S.attachments.filter((_, k) => !gone.has(k));
   emit();
   updateCtxMeter();
 }

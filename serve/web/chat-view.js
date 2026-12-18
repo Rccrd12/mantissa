@@ -13,6 +13,7 @@ import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sid
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
+import {PictureGrid, Viewer, docOf, groups, openViewer} from "./attachments.js";
 
 // ------------------------------------------------------------------ the header
 function MeterRing({c}) {
@@ -113,11 +114,7 @@ function UserMsg({m, i}) {
   const [copied, setCopied] = useState(false);
   const copy = () => { copyText(m.text, true); setCopied(true); setTimeout(() => setCopied(false), 1500); };
   return html`<div class="you" data-id=${m.id}>
-    ${(m.files || []).length || (m.images || []).length ? html`<div class="you__files">
-      ${(m.files || []).map((f) => html`<span class="chip"><${Icon} name="attach" sm/>${f.name}</span>`)}
-      ${(m.images || []).map((im) => im.url ? (im.kind === "video" ? html`<video src=${im.url} controls preload="metadata" aria-label=${im.name || "video"}></video>`
-                                                                     : html`<img src=${im.url} alt=${im.name || "picture"}/>`)
-                                            : html`<span class="chip"><${Icon} name="image" sm/>${im.name || "picture"}</span>`)}</div>` : null}
+    ${(m.files || []).length || (m.images || []).length ? html`<${SentFiles} m=${m}/>` : null}
     ${m.text ? html`<div class="you__bubble">${m.text}</div>` : null}
     <div class="you__actions"><span class="you__time">${m.time ? timeStr(m.time) : ""}</span>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit and send again" title="Edit" onClick=${() => editMessage(i)}><${Icon} name="edit" sm/></button>
@@ -450,25 +447,56 @@ function attachInfo(a) {
   if (a.kind === "file") {
     const size = new TextEncoder().encode(a.text || "").length, lines = (a.text || "").split("\n").filter((l) => l.trim()).length;
     const text = TEXT_EXT.test(ext.toLowerCase());
-    i = {badge: (ext || "txt").toUpperCase(), meta: [text ? bytes(size) : `${bytes(size)} of text`,
+    i = {size, badge: (ext || "txt").toUpperCase(), meta: [text ? bytes(size) : `${bytes(size)} of text`,
                                                     /^(csv|tsv)$/i.test(ext) && lines ? `${fmt(lines)} rows` : null].filter(Boolean).join(" · ")};
   } else {
     const m = /^data:([^;,]+)[^,]*,/.exec(a.url || ""), size = m ? Math.floor(((a.url.length - m[0].length) * 3) / 4) : 0;
     const type = m ? m[1].split("/")[1].replace(/^(x-|vnd\.).*/, "").replace("jpeg", "jpg").replace("svg+xml", "svg").toUpperCase() : "";
-    i = {badge: type || (a.kind === "video" ? "VIDEO" : "IMAGE"), meta: [type || null, size ? bytes(size) : null].filter(Boolean).join(" · ") || (a.kind === "video" ? "Video" : "Picture")};
+    i = {size, badge: type || (a.kind === "video" ? "VIDEO" : "IMAGE"), meta: [type || null, size ? bytes(size) : null].filter(Boolean).join(" · ") || (a.kind === "video" ? "Video" : "Picture")};
   }
   attInfo.set(a, i);
   return i;
 }
-function FileCard({a, i}) {
-  const info = attachInfo(a);
-  return html`<span class="file-card">
-    ${a.kind === "image" && a.url ? html`<img class="file-card__thumb" src=${a.url} alt=""/>`
-      : a.kind === "video" ? html`<span class="file-card__badge"><${Icon} name="image" sm/></span>`
+// pages: a scanned PDF's pictures, one card for all of them (attachments.js); i: what the × removes (none in a sent
+// message); a card with pictures opens them in the viewer
+function FileCard({a, i, pages}) {
+  const info = attachInfo(a), name = pages ? docOf(a) : a.name;
+  const meta = pages ? `${pages.length} page${pages.length > 1 ? "s" : ""} · ${bytes(pages.reduce((n, p) => n + attachInfo(p).size, 0))}` : info.meta;
+  const pics = pages || (a.url && a.kind !== "file" ? [a] : null);
+  const open = pics && pics.some((p) => p.url) ? () => openViewer(pics) : null;
+  return html`<span class=${`file-card${open ? " file-card--open" : ""}`}>
+    ${a.kind === "image" && a.url ? html`<img class="file-card__thumb" src=${a.url} alt="" decoding="async"/>`
+      : a.kind === "video" || a.kind === "image" ? html`<span class="file-card__badge"><${Icon} name="image" sm/></span>`
       : html`<span class="file-card__badge">${info.badge.slice(0, 4)}</span>`}
-    <span class="file-card__text"><b title=${a.name}>${a.name}</b><small class="num">${info.meta}</small></span>
-    <button type="button" class="file-card__x" aria-label=${`Remove ${a.name}`} title="Remove" onClick=${() => removeAttachment(i)}><${Icon} name="close" sm/></button>
+    <span class="file-card__text"><b title=${name}>${name}</b><small class="num">${pages && !pages.some((p) => p.url) ? "Scanned PDF" : meta}</small></span>
+    ${open ? html`<button type="button" class="file-card__open" aria-label=${`Open ${name}`} title="Open" onClick=${open}></button>` : null}
+    ${i != null ? html`<button type="button" class="file-card__x" aria-label=${`Remove ${name}`} title="Remove" onClick=${() => removeAttachment(i)}><${Icon} name="close" sm/></button>` : null}
   </span>`;
+}
+// a file being read by the server (a PDF, a Word file): its card waits there, so a slow one is not dropped again
+function ReadingCard({r}) {
+  return html`<span class="file-card is-reading" role="status">
+    <span class="file-card__badge"><span class="spin" aria-hidden="true"></span></span>
+    <span class="file-card__text"><b title=${r.name}>${r.name}</b><small>Reading…</small></span>
+  </span>`;
+}
+// the composer's cards: a PDF's pages as one, the files being read after them
+function ComposerFiles() {
+  return html`<div class="composer__files">
+    ${groups(S.attachments).map((g) => g.doc ? html`<${FileCard} a=${g.items[0].a} i=${g.items.map((x) => x.i)} pages=${g.items.map((x) => x.a)}/>`
+                                             : html`<${FileCard} a=${g.items[0].a} i=${g.items[0].i}/>`)}
+    ${(S.reading || []).map((r) => html`<${ReadingCard} r=${r}/>`)}
+  </div>`;
+}
+// a sent message's attachments: its files and PDFs as cards, its pictures and videos as a grid that opens the viewer
+function SentFiles({m}) {
+  const cards = [...(m.files || []).map((a) => ({a})), ...groups(m.images).filter((g) => g.doc || !g.items[0].a.url)
+    .map((g) => (g.doc ? {a: g.items[0].a, pages: g.items.map((x) => x.a)} : {a: g.items[0].a}))];
+  const pics = (m.images || []).filter((a) => a.url && !docOf(a));
+  return html`<div class="you__files">
+    ${cards.length ? html`<div class="you__cards">${cards.map((c) => html`<${FileCard} a=${c.a} pages=${c.pages}/>`)}</div>` : null}
+    <${PictureGrid} items=${pics}/>
+  </div>`;
 }
 
 // a new chat's box has the model on top of it, one object: who answers (its state, context, images, the last answer's
@@ -499,18 +527,18 @@ function Composer({strip}) {
   const compactW = useRef(0);
   const text = S.draft;
   const mine = S.busy && S.busy.chat === S.current;
-  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload;
+  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload && !(S.reading || []).length;
   useLayoutEffect(() => {
     const t = ta.current;
     if (!t) return;
     if (!tall) compactW.current = t.clientWidth - 8;
     // (tall: files, a second line, a text wider than the field - or a field too narrow for its placeholder)
-    const need = !!strip || S.attachments.length > 0 || text.includes("\n") ||
+    const need = !!strip || S.attachments.length > 0 || (S.reading || []).length > 0 || text.includes("\n") ||
       (!!text && textWidth(text, t) > compactW.current) || compactW.current < 120;
     if (need !== tall) { setTall(need); return; }
     t.style.height = "auto";
     t.style.height = `${Math.min(t.scrollHeight, Math.round(innerHeight * 0.4))}px`;
-  }, [text, S.attachments.length, tall, strip]);   // (not on every repaint: the chat below must not jump while it streams)
+  }, [text, S.attachments.length, (S.reading || []).length, tall, strip]);   // (not on every repaint: the chat below must not jump while it streams)
   const keydown = (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !coarse()) { e.preventDefault(); send(); }
   };
@@ -525,7 +553,7 @@ function Composer({strip}) {
       <button type="button" class="btn btn--secondary btn--sm" onClick=${() => cancelEdit()}>Cancel</button></div>` : null}
     <form ref=${box} class=${`composer${tall ? " is-tall" : ""}${strip ? " has-strip" : ""}`} onSubmit=${(e) => { e.preventDefault(); send(); }}>
       ${strip ? html`<${ModelStrip}/>` : null}
-      ${S.attachments.length ? html`<div class="composer__files">${S.attachments.map((a, i) => html`<${FileCard} a=${a} i=${i}/>`)}</div>` : null}
+      ${S.attachments.length || (S.reading || []).length ? html`<${ComposerFiles}/>` : null}
       <span class="anchor composer__plus">
         <button type="button" ref=${plusBtn} class="composer__btn" aria-label="Add files, images and tools" title="Add files, images and tools"
           aria-haspopup="menu" aria-expanded=${String(plus)} onClick=${() => setPlus(!plus)}><${Icon} name="plus"/></button>
@@ -649,6 +677,7 @@ export function ChatPage() {
     ${empty && !phone ? html`<p class="composer-note composer-note--foot">${note()}</p>` : html`<div class="chat__dock">
       ${jump && !empty ? html`<button type="button" class="jump" onClick=${() => scrollDown(true)} aria-label="Scroll to the latest">
         <${Icon} name="arrow-down" sm/></button>` : null}<${Composer} strip=${empty}/></div>`}
+    <${Viewer}/>
     ${drop ? html`<div class="drop" aria-hidden="true"><${Icon} name="attach" lg/><span>Drop files${S.health.images ? " or images" : ""} to attach them</span></div>` : null}
   </main>`;
 }
