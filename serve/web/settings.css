@@ -391,7 +391,7 @@
 .use-speed b { font-family: var(--st-font-mono); font-size: 14px; font-weight: 700; color: var(--st-ink); white-space: nowrap; }
 .use-speed span { font-size: 12px; color: var(--st-ink-muted); white-space: nowrap; }
 
-/* ---------------------------------------------------------------- Use on your phone */
+/* ---------------------------------------------------------------- Use on other devices */
 /* the protection: the four choices across the group, the field for a new PIN or password and its button beside it */
 .seg--fill { display: flex; align-self: stretch; }
 .seg--fill button { flex: 1 1 0; }

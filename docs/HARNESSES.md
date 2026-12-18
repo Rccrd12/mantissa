@@ -16,7 +16,7 @@ push:
 | Qwen Code | 0.29.10 | `/v1/chat/completions` |
 
 The examples use `http://127.0.0.1:8080`, the address Mantissa starts on. Put yours if you changed the port, or use the
-address from Settings › Use on your phone from another computer. Without an API key in Mantissa, any key works; with
+address from Settings › Use on other devices from another computer. Without an API key in Mantissa, any key works; with
 one, give that key. The model's name is the one `GET /v1/models` lists (`qwen4-35b-a3b` for Qwen4-35B-A3B).
 
 ## Claude Code

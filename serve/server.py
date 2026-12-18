@@ -59,11 +59,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import gpu_map, loop_guard, model_api, model_pull, models, usage  # noqa: E402
-from serve import access, attach  # noqa: E402  (access: Settings > Use on your phone)
+from serve import access, attach  # noqa: E402  (access: Settings > Use on other devices)
 from serve import workspace  # noqa: E402  (the web app chats' folders of copies)
 from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
-from serve import chat_sync  # noqa: E402  (Settings > Use on your phone's Same chats everywhere)
+from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
@@ -2776,7 +2776,7 @@ class Service:
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.api_key_from = None                       # where it came from: "command line", "config" or "page"
-        self.access = access.Access()                  # who else may come in (Settings > Use on your phone)
+        self.access = access.Access()                  # who else may come in (Settings > Use on other devices)
         self.chats = chat_sync.ChatSync(ROOT)            # the chats shared between this PC and the phone (main: beside the configs)
         self.host_from = None                          # "--host": the command line fixed the address, the page can't
         self.httpd = None                              # the listening server (rebind() replaces it)
@@ -3595,7 +3595,7 @@ class Service:
             except OSError as e:
                 print(f"[mantissa] could not change the port in {script.name}: {e}", flush=True)
 
-    # -------------------------------------------------------------- Settings > Use on your phone (serve/access.py)
+    # -------------------------------------------------------------- Settings > Use on other devices (serve/access.py)
     def access_info(self, who, session=None) -> dict:
         """The page's state: the mode, where the server listens, the addresses a phone can use (this PC's LAN ones, its
         Tailscale address and name, an https address `tailscale serve` already proxies here), the signed-in devices.  The
@@ -7727,7 +7727,7 @@ def make_handler(svc: Service):
                 self._json(401, {"error": {"type": "authentication_error", "message": f"wrong {what}"}, "left": n})
 
         def _access_post(self, path):
-            """Settings > Use on your phone.  The protection, the address and the key change only on this PC: a phone
+            """Settings > Use on other devices.  The protection, the address and the key change only on this PC: a phone
             signed in with a PIN must not be able to turn the protection off or lock the owner out.  Any signed-in
             device may sign the others out."""
             body = self._body()
@@ -8230,9 +8230,9 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._zim_page()
             elif path in ("/api/sync", "/api/sync/chat"):
-                self._sync_get(path)          # (Settings > Use on your phone's Same chats everywhere: serve/chat_sync.py)
+                self._sync_get(path)          # (Settings > Use on other devices's Same chats everywhere: serve/chat_sync.py)
             elif path == "/api/access":
-                # Settings > Use on your phone: this PC, or a device signed in (or with the key) - not one let in by "none"
+                # Settings > Use on other devices: this PC, or a device signed in (or with the key) - not one let in by "none"
                 if self.who.cls != "loopback" and not self.session and not self._key_ok():
                     self._json(403, {"error": {"type": "permission_error", "message": "sign in to see this"}})
                 elif self._authorized():
@@ -8875,7 +8875,7 @@ def make_handler(svc: Service):
             commands = False
             if use_files:
                 # the chat's folder of copies (serve/workspace.py); copying from this PC: this PC always, another device
-                # as Settings > Use on your phone says
+                # as Settings > Use on other devices says
                 may_copy = self.who is None or self.who.cls == "loopback" or svc.files_from_afar()
                 files = [t for t in workspace.tools() if t["name"] not in own and t["name"] not in {x["name"] for x in extra}
                          and (may_copy or t["name"] not in workspace.FROM_PC)
@@ -9197,7 +9197,7 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
 
 
 def rebind(svc: Service, host: str):
-    """Settings > Use on your phone: listen on `host` instead, same port, without a restart - the model stays loaded and
+    """Settings > Use on other devices: listen on `host` instead, same port, without a restart - the model stays loaded and
     answers being written go on (their connections are not the listening socket).  Where the system lets both listen at
     once (Windows: a wildcard beside a specific address) the new socket comes first; else (Linux) the old one closes and,
     SO_REUSEADDR letting the port be bound again at once, the new one takes it - or, failing that, the old address comes
@@ -9227,7 +9227,7 @@ SIGN_IN_FILES = {"/api/login", "/api/logout", "/web/login.js", "/web/login.css",
                  "/web/mantissa.css", "/web/sprite.svg", "/web/manifest.webmanifest", "/web/icon-32.png",
                  "/web/icon-180.png", "/web/icon-192.png", "/web/icon-512.png"}
 NOT_HERE = {"none": "Mantissa takes requests from the internet only with a password or the API key "
-                    "(Settings > Use on your phone, on the PC it runs on)",
+                    "(Settings > Use on other devices, on the PC it runs on)",
             "pin": "a PIN works only at home or over Tailscale: from the internet Mantissa needs a password or the API key",
             "password": "", "apikey": ""}
 ACCESS_NAMES = {"none": "no protection (home and Tailscale only)", "pin": "a PIN (home and Tailscale only)",
@@ -9804,7 +9804,7 @@ def main() -> int:
     open_transcript(cfg)
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
-    # Settings > Use on your phone keeps its choices beside the configs (one file for every model); its listen switch wins
+    # Settings > Use on other devices keeps its choices beside the configs (one file for every model); its listen switch wins
     # over the config's "host", the command line's --host over both
     remote = access.Access(Path(a.config).resolve().with_name(access.FILE) if a.config else None)
     # Settings > Tools' search service and its key, beside them too
@@ -10076,10 +10076,10 @@ def main() -> int:
         if not ips:
             print("       from other devices: http://<this PC's IP address>:" + str(a.port) + "/", flush=True)
         mode = remote.mode(svc.api_key)
-        print(f"       other devices need: {ACCESS_NAMES[mode]} (Settings > Use on your phone)", flush=True)
+        print(f"       other devices need: {ACCESS_NAMES[mode]} (Settings > Use on other devices)", flush=True)
         if mode == "none":
             print("       WARNING: no protection - anyone on your network can use this model. Choose a PIN, a password "
-                  "or the API key in Settings > Use on your phone", flush=True)
+                  "or the API key in Settings > Use on other devices", flush=True)
         if os.name == "nt":
             print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "
                   "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Mantissa " + str(a.port) + "\" "

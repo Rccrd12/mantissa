@@ -1053,6 +1053,60 @@ console.log(JSON.stringify({ids: all.map((c) => c.id), taken: taken.map((c) => c
         self.assertEqual(got["a"]["messages"][0]["images"][0]["url"], "data:image/png;base64,AAAA")   # (its picture back)
         self.assertEqual(got["b"], "kept")                                    # (IndexedDB's is newer: it stays)
 
+    def test_an_answer_from_another_device_is_followed_live_not_taken_over(self):
+        # Same chats everywhere: the open chat comes from the PC with an answer another page is writing (m.by): this page
+        # reads the same stream (watch) and saves nothing of it; its own answer cut off by a reload is still taken up
+        got = self.node("""
+globalThis.sessionStorage = {getItem: () => "me", setItem: () => {}};
+globalThis.requestAnimationFrame = (f) => setTimeout(f, 0);
+const ch = await import(web + "/chats.js");
+const lib = await import(web + "/lib.js");
+const sy = await import(web + "/sync.js");
+const asked = [], posted = [];
+lib.db.put = async () => {}; lib.db.del = async () => {};
+const enc = new TextEncoder();
+const chunk = (o) => "data: " + JSON.stringify(o) + "\\n\\n";
+const remote = {id: "c1", updated: 9e15, edited: 9e15, messages: [{id: "u", role: "user", text: "hi"},
+  {id: "a", role: "assistant", text: "", reasoning: "", pending: true, job: "j1", by: "phone"}]};
+globalThis.fetch = async (url, o = {}) => {
+  url = String(url); asked.push(url);
+  if (o.method === "POST") posted.push(url);
+  const json = (x) => ({ok: true, status: 200, json: async () => x});
+  if (url === "api/sync") return json({on: true, chats: {c1: {updated: 9e15}}});
+  if (url.startsWith("api/sync/chat?")) return json({chat: JSON.parse(JSON.stringify(remote))});
+  if (url.startsWith("v1/strata/stream")) {
+    const body = chunk({id: "j1", choices: [{delta: {content: "Hello"}}]}) + chunk({choices: [{delta: {content: " there"}}]}) + "data: [DONE]\\n\\n";
+    let sent = false;
+    return {ok: true, status: 200, body: {getReader: () => ({read: async () => sent ? {done: true} : (sent = true, {value: enc.encode(body), done: false}),
+                                                            cancel: async () => {}})}};
+  }
+  return json({});
+};
+st.S.health = {model: "m"};
+st.S.chats = [];
+st.S.current = ch.newChatObj();
+st.S.current.id = "c1";
+st.S.chats.push(st.S.current);
+const out = {};
+await sy.pull();
+out.watch = st.S.busy && st.S.busy.watch;
+for (let i = 0; i < 50 && st.S.busy; i++) await new Promise((r) => setTimeout(r, 10));
+const m = st.S.current.messages[1];
+out.text = m.text; out.pending = !!m.pending; out.followed = asked.some((u) => u.startsWith("v1/strata/stream?id=j1"));
+out.savedDuring = posted.filter((u) => u === "api/sync/chat").length;
+// this page's own answer, cut off by a reload: taken up as its own
+m.pending = true; m.job = "j2"; m.by = "me"; m.text = "";
+ch.resumePending(true);
+out.own = st.S.busy && st.S.busy.watch;
+console.log(JSON.stringify(out));
+process.exit(0);""")
+        self.assertTrue(got["watch"])
+        self.assertTrue(got["followed"])
+        self.assertEqual(got["text"], "Hello there")
+        self.assertFalse(got["pending"])
+        self.assertEqual(got["savedDuring"], 0)            # (the page that asked saves it)
+        self.assertFalse(got["own"])
+
     def test_an_incognito_chat_is_never_saved_and_goes_when_left(self):
         # the header's incognito switch: the chat stays out of the list and out of IndexedDB; leaving it deletes it;
         # turned off, it is saved like any other

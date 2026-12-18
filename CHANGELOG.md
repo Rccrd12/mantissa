@@ -25,7 +25,7 @@ changed copy shows its differences and **Write it over the original**, which is 
 To see what a folder holds, the model lists it by name, sizes and dates, without copying anything; it copies only the
 files it needs to read or change.
 Keys, passwords, browser profiles, network paths and Mantissa's own folder are never copied. A chat on another device
-copies only with Settings › Use on your phone › Files on this PC on, and a PIN, a password or the API key set. The folder
+copies only with Settings › Use on other devices › Files on this PC on, and a PIN, a password or the API key set. The folder
 goes with its chat.
 
 **The model runs commands, after your click.** On Windows, when it needs to run a script or a program, the chat
@@ -127,17 +127,22 @@ the pinned wheel, its SHA-256 checked, into python/Lib/site-packages).
 comes (no tools on, or the answer ends first) it goes as soon as the answer ends. Edit puts it back in the box, × drops
 it, Stop puts every one back. A reload mid-answer takes the answer up with its parts.
 
-**The same chats on the phone and on the PC.** Settings › Use on your phone › **Same chats everywhere** (off by
+**The same chats on every device, live.** Settings › Use on other devices › **Same chats everywhere** (off by
 default, turned on only on the PC) keeps a copy of every chat on the PC: a phone signed in shows the chats of the PC's
-window, a chat started on the phone shows on the PC, and a chat deleted on one goes from the other. The folders come
-along. Only this PC and devices signed in with the PIN, the password or the API key see them, never one let in with
-no protection; incognito chats are never shared. Turning it off deletes the PC's copy: each device keeps its own.
+window, a chat started on the phone shows on the PC, and a chat deleted on one goes from the other, within a second or
+two and without reloading the page. An answer being written on one device is written live on the other too when its
+chat is open there; Stop works from either, and the device that asked keeps it. The folders come along. Only this PC
+and devices signed in with the PIN, the password or the API key see them, never one let in with no protection;
+incognito chats are never shared. Turning it off deletes the PC's copy: each device keeps its own.
+
+**Use on your phone is now Use on other devices.** The same page in Settings, renamed: a tablet or another PC on
+your network reaches Mantissa the same way as a phone.
 
 **Mantissa can keep running when its window closes.** Settings › Connect your tools › In the background: with
 **Keep running in the background** on, closing the window hides it and the server keeps answering phones and apps
 through the API; an icon by the clock opens the window again or quits Mantissa. **Start with Windows** then starts it
 hidden at sign-in, the model loaded by the first request. A loaded model keeps its VRAM and RAM while hidden. Other
-devices still reach it only through Settings › Use on your phone, with its protection. Needs the new Mantissa.exe of
+devices still reach it only through Settings › Use on other devices, with its protection. Needs the new Mantissa.exe of
 this release.
 
 **Files dragged from Explorer attach to the chat in the app.** The window's own drop handler took them before the

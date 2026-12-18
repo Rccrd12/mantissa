@@ -1,4 +1,4 @@
-"""serve/chat_sync.py - Settings > Use on your phone's Same chats everywhere: the chats each browser keeps (IndexedDB,
+"""serve/chat_sync.py - Settings > Use on other devices's Same chats everywhere: the chats each browser keeps (IndexedDB,
 serve/web/chats.js) copied to this PC too, so the phone shows the chats of the PC's window and the other way round.
 
 Off by default, turned on and off only on this PC (server.py: /api/sync/setting).  On, every browser that opens

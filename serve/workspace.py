@@ -15,7 +15,7 @@ differences seen first (`diff`).  Nothing else ever writes outside the folder.
 Keys, passwords, recovery codes, browser profiles and Mantissa's own data are never copied (`is_sensitive`), and
 network paths are never opened: that would hand the server the user's Windows login.
 
-Who may copy from the computer is the server's choice (Settings > Use on your phone > Files on this PC): a chat on this
+Who may copy from the computer is the server's choice (Settings > Use on other devices > Files on this PC): a chat on this
 PC always, one on another device only with that switch on and a PIN, a password or the API key protecting the server.
 """
 from __future__ import annotations

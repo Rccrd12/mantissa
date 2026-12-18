@@ -14,7 +14,7 @@ export const S = {
   portInfo: null,           // GET /api/port
   websearch: null,          // GET /api/websearch: Settings > Tools' search service and which keys are saved
   zim: null,                // GET /api/zim: Settings > Tools' offline library, its .zim files
-  access: null,             // GET /api/access: Settings > Use on your phone
+  access: null,             // GET /api/access: Settings > Use on other devices
   thinkBudget: null,        // GET /api/thinking-budget: {budget, supported, saved}
   update: null,             // GET /api/update
   updateWatch: null,        // {to, down, st}: an update in progress (st: the Windows app's download, GET /api/update's state)
