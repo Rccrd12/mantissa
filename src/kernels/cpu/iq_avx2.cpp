@@ -1094,7 +1094,16 @@ inline float dot1_iq2_xxs(const uint8_t* row, int nb, const block_q8_K* y, const
             const uint32_t a0 = u32(q2), a1 = u32(q2 + 4), a2 = u32(q2 + 8), a3 = u32(q2 + 12);
             q2 += 16;
             __m256i q2_1, q2_2, q8s_1, q8s_2;
-            if constexpr (V == 2) {
+            if constexpr (V == 3) {   // (the grid rows and the sign rows by vpgatherqq)
+                const __m256i sh = _mm256_setr_epi64x(0, 7, 14, 21);
+                q2_1 = _mm256_i32gather_epi64((const long long*) iq2xxs_grid, _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) a0)), 8);
+                q2_2 = _mm256_i32gather_epi64((const long long*) iq2xxs_grid, _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) a2)), 8);
+                const __m256i m7 = _mm256_set1_epi64x(127);
+                const __m256i i1 = _mm256_and_si256(_mm256_srlv_epi64(_mm256_set1_epi64x((long long) a1), sh), m7);
+                const __m256i i3 = _mm256_and_si256(_mm256_srlv_epi64(_mm256_set1_epi64x((long long) a3), sh), m7);
+                q8s_1 = _mm256_sign_epi8(q8_1, _mm256_i64gather_epi64((const long long*) signs64, i1, 8));
+                q8s_2 = _mm256_sign_epi8(q8_2, _mm256_i64gather_epi64((const long long*) signs64, i3, 8));
+            } else if constexpr (V == 2) {
                 q2_1 = _mm256_set_epi64x((long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
                                          (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
                 q2_2 = _mm256_set_epi64x((long long) iq2xxs_grid[a2 >> 24], (long long) iq2xxs_grid[(a2 >> 16) & 255],
@@ -1103,7 +1112,8 @@ inline float dot1_iq2_xxs(const uint8_t* row, int nb, const block_q8_K* y, const
                 q2_1 = tab4(iq2xxs_grid, a0 & 255, (a0 >> 8) & 255, (a0 >> 16) & 255, a0 >> 24);
                 q2_2 = tab4(iq2xxs_grid, a2 & 255, (a2 >> 8) & 255, (a2 >> 16) & 255, a2 >> 24);
             }
-            if constexpr (V == 1) {
+            if constexpr (V == 3) {
+            } else if constexpr (V == 1) {
                 q8s_1 = _mm256_sign_epi8(q8_1, tab4(signs64, a1 & 127, (a1 >> 7) & 127, (a1 >> 14) & 127, (a1 >> 21) & 127));
                 q8s_2 = _mm256_sign_epi8(q8_2, tab4(signs64, a3 & 127, (a3 >> 7) & 127, (a3 >> 14) & 127, (a3 >> 21) & 127));
             } else {
@@ -1245,7 +1255,7 @@ void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, in
                 const block_q8_K* y = (const block_q8_K*) act[t];
                 const uint8_t* p = t == 0 ? pf : nullptr;
                 out[t][r] = var == 1 ? dot1_iq2_xxs<1>(row, nb, y, p) : var == 2 ? dot1_iq2_xxs<2>(row, nb, y, p)
-                                                                        : dot1_iq2_xxs<0>(row, nb, y, p);
+                          : var == 3 ? dot1_iq2_xxs<3>(row, nb, y, p) : dot1_iq2_xxs<0>(row, nb, y, p);
             }
         }
         return;
