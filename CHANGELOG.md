@@ -12,7 +12,8 @@ repository's git history and on Project Maya's releases page.
 **Long chats compact.** Compact the chat (a chat's ⋯ menu, or the model menu) has the model sum up the
 conversation; from the next question on it reads that summary in place of the messages it stands for, which stay on
 screen above a "Chat compacted" line that opens the summary. With the context over 80% full after an answer, the chat
-compacts by itself before the next question (Settings › Chat defaults › Compact by itself, on). The system message
+compacts by itself as soon as that answer ends, a question typed meanwhile going once it is done, and before the next
+question when it could not then (Settings › Chat defaults › Compact by itself, on). The system message
 stays first and unchanged, so its cached prefix holds.
 
 **The local model can search the web.** Settings › Tools › Let the model search the web (off by default, also

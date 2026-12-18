@@ -362,6 +362,13 @@ function queueToBox(c) {
   S.draft = [...list.map((x) => x.text), S.draft.trim()].filter(Boolean).join("\n");
   emit();
 }
+// an answer that left the context nearly full: the chat is compacted at once, while the reader reads, so the next
+// question goes without waiting (what is typed meanwhile is sent once it is done)
+function afterAnswer(c) {
+  if (P.auto_compact === false || S.busy || S.compacting) return;
+  const pct = lastAnswerPct(c);
+  if (pct != null && pct >= AUTO_COMPACT_PCT) compactChat(c, pct, true);
+}
 // the answer ended: what still waits is the next question (or, typed in the box meanwhile, goes back into it)
 function sendQueued(c) {
   const list = queueOf(c);
@@ -468,7 +475,7 @@ async function summarize(text, signal) {
 }
 // Compact chat `c` (the open one by default).  `auto`: by itself before a question, with the context this full (%).
 // -> whether it was compacted
-export async function compactChat(c = S.current, auto = null) {
+export async function compactChat(c = S.current, auto = null, ended = false) {
   if (S.compacting || (S.busy && S.busy.chat === c)) return false;
   const upto = compactUpto(c);
   if (!upto) {
@@ -476,7 +483,7 @@ export async function compactChat(c = S.current, auto = null) {
     return false;
   }
   const controller = new AbortController(), last = c.messages[upto - 1];
-  S.compacting = {chat: c, auto, controller};
+  S.compacting = {chat: c, auto, ended, controller};
   emit();
   // (after the repaint that adds the row, or it stays under the box)
   if (c === S.current) requestAnimationFrame(() => scrollDown(true));
@@ -497,9 +504,12 @@ export async function compactChat(c = S.current, auto = null) {
       toast("error", "The chat was not compacted", e instanceof TypeError ? "Can't reach Mantissa. Is it running?" : e.message || String(e), 6000);
     }
   }
+  const then = S.compacting.then;
   S.compacting = null;
   emit();
   if (c === S.current) updateCtxMeter();
+  // (a question sent while it compacted after an answer: now it goes; after Stop it stays in the box)
+  if (then && done && c === S.current && auto != null) setTimeout(send, 0);
   return done;
 }
 export const canCompact = (c = S.current) => !!c && !S.busy && !S.compacting && compactUpto(c) > 0;
@@ -870,7 +880,8 @@ export async function answer(resumeJob = null) {
   if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(); }
   // what was typed meanwhile and did not go at a step: the next question - or back in the box after a stop or an error
   if (m.stopped || m.error || keep) queueToBox(chat);
-  else sendQueued(chat);
+  else if (queueOf(chat).length) sendQueued(chat);
+  else afterAnswer(chat);
   resumePending();                                 // the open chat's answer cut off by a reload, now that none runs
 }
 // after a reload: an answer the page was streaming when it went away is taken back up from the server; one whose
@@ -886,6 +897,10 @@ if (typeof globalThis.addEventListener === "function")              // the netwo
 export async function send() {
   if (S.busy && S.busy.chat === S.current && S.editIndex == null) { if (!S.busy.stopping) enqueue(); return; }
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
+  if (S.compacting && S.compacting.chat === S.current && S.editIndex == null) {
+    if (S.draft.trim() || S.attachments.length) { S.compacting.then = true; emit(); }   // (sent once it is compacted)
+    return;
+  }
   if ((!S.draft.trim() && !S.attachments.length) || S.busy || S.compacting) return;
   const c = S.current;
   // nearly full: the chat is compacted first, the question waiting in the box

@@ -370,7 +370,7 @@ function Thread() {
                                            : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`,
                         cp && cp.upto === i + 1 ? html`<${CompactMark} key=${`compact-${m.id}`} cp=${cp}/>` : null])}
     ${run ? html`<div class="compact-run" role="status"><span class="spin" aria-hidden="true"></span>${run.auto != null
-      ? `Context at ${run.auto}%: compacting the chat before answering…` : "Compacting the chat…"}</div>` : null}
+      ? `Context at ${run.auto}%: compacting the chat${run.ended && !run.then ? "" : " before answering"}…` : "Compacting the chat…"}</div>` : null}
   </div>`;
 }
 // the line after the messages a summary stands for: what was said stays on screen, the model goes
@@ -524,6 +524,9 @@ function Composer({strip}) {
   const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload && !S.compacting;
   // (while this chat answers, a text in the box waits for the answer's next step: Send queues it, Esc still stops)
   const canQueue = !!(S.busy && S.busy.chat === S.current && !S.busy.stopping && text.trim() && !S.attachments.length && S.editIndex == null);
+  // (compacting this chat: a question typed meanwhile goes once it is done)
+  const canAfter = !!(!S.busy && S.compacting && S.compacting.chat === S.current && !S.compacting.then
+                      && (text.trim() || S.attachments.length) && S.editIndex == null);
   const queue = queueOf();
   useLayoutEffect(() => {
     const t = ta.current;
@@ -571,6 +574,7 @@ function Composer({strip}) {
           aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
           <${Gauge} level=${level}/><span class="think-chip__word">Thinking</span><b>${lv.name}</b></button>
         ${canQueue ? html`<button key="queue" type="submit" class="send" aria-label="Send at the next step" title="Send at the next step (Enter)"><${Icon} name="arrow-up"/></button>`
+          : canAfter ? html`<button key="after" type="submit" class="send" aria-label="Send once compacted" title="Send once compacted (Enter)"><${Icon} name="arrow-up"/></button>`
           : mine ? html`<button key="stop" type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>`
                : html`<button key="send" type="submit" class="send" aria-label="Send" title="Send (Enter)" disabled=${!canSend}><${Icon} name="arrow-up"/></button>`}
