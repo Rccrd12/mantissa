@@ -1244,6 +1244,11 @@ if(STRATA_NATIVE_EXPERTS)
       target_link_libraries(mantissa-gemma4 PRIVATE strata_mmq)
       target_compile_definitions(mantissa-gemma4 PRIVATE G4_MMQ=1)
     endif()
+    # mantissa-nemochonk's prompt: an expert picked by many of a batch's tokens on the same MMQ kernels
+    if(TARGET mantissa-nemochonk)
+      target_link_libraries(mantissa-nemochonk PRIVATE strata_mmq)
+      target_compile_definitions(mantissa-nemochonk PRIVATE NEMO_MMQ=1)
+    endif()
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1)
     target_link_libraries(strata_engine PUBLIC strata_mmq ${_strata_gpu_blas_target})
     # Strata's fused int8 prompt-expert kernels (third_party/strata_fused: moe_fused.cu and moe_fused_iq.cu of Strata

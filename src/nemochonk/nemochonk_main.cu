@@ -23,6 +23,9 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "gemma4_cpu.hpp"
+#if defined(NEMO_MMQ)
+#include "strata/prefill/moe_mmq.hpp"
+#endif
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -616,6 +619,15 @@ struct Engine {
     // the GPU: a copy straight from the map was synchronous, about 5 GB/s)
     uint8_t* bounce = nullptr;
     int n_bounce = 0, n_fill = 4;
+    // an expert that mmq_min or more of a long batch's tokens picked: its two products on llama.cpp's MMQ kernels
+    // (int8 tensor cores, the expert read once for all its tokens) rather than native_mmvq 8 tokens at a time.
+    // NEMO_MMQ_MIN sets the threshold, 0 turns it off
+    int mmq_min = 0;
+#if defined(NEMO_MMQ)
+    std::unique_ptr<strata::prefill::mmq::Context> mmq_ctx;
+    void *mq_x = nullptr, *mq_h = nullptr;   // an expert's tokens, then its hidden rows, as MMQ's q8_1 blocks
+    int32_t *mq_ids = nullptr, *mq_bnd = nullptr;   // the identity row map (+ IDS_PAD); pairs {0, r} at 2r
+#endif
     std::vector<cudaEvent_t> bounce_ev;
     // a token's GPU experts (moe_batch): their hidden rows, codes and outputs side by side
     float *e_t3 = nullptr, *e_t4 = nullptr;
@@ -627,6 +639,7 @@ struct Engine {
     bool prof = false;
     double t_wait = 0, t_lane = 0, t_copy = 0, t_route = 0;
     long prof_tokens = 0;
+    long mmq_experts = 0;
     // (a prompt's long batches: the fill threads' copies out of the map and their waits for the GPU, summed over the
     // threads; the ring loop's waits for a fill; the GPU's time on the grouped experts, from events)
     std::atomic<long long> fill_ns{0}, fillwait_ns{0};
@@ -1004,6 +1017,24 @@ struct Engine {
             g_w = dalloc((size_t) TMAX * n_used);
             CK(cudaMallocHost(&h_gtok, (size_t) TMAX * n_used * 4));
             CK(cudaMallocHost(&h_gw, (size_t) TMAX * n_used * 4));
+#if defined(NEMO_MMQ)
+            mmq_min = env_int("NEMO_MMQ_MIN", 16, 0, 1 << 20);
+            if (mmq_min > 0) {
+                namespace mq = strata::prefill::mmq;
+                mq::set_whole_tiles(true);   // (an expert's bits independent of the launch's other work)
+                mmq_ctx = std::make_unique<mq::Context>();
+                CK(cudaMalloc(&mq_x, mq::q8_bytes(TMAX, latent)));
+                CK(cudaMalloc(&mq_h, mq::q8_bytes(TMAX, ffmax)));
+                const int64_t nid = (int64_t) TMAX + mq::IDS_PAD;
+                CK(cudaMalloc(&mq_ids, (size_t) nid * 4));
+                mq::iota(mq_ids, nid, s);
+                std::vector<int32_t> bnd((size_t) 2 * (TMAX + 1));
+                for (int r = 0; r <= TMAX; ++r) { bnd[2 * r] = 0; bnd[2 * r + 1] = r; }
+                CK(cudaMalloc(&mq_bnd, bnd.size() * 4));
+                CK(cudaMemcpy(mq_bnd, bnd.data(), bnd.size() * 4, cudaMemcpyHostToDevice));
+                std::fprintf(stderr, "nemochonk: a prompt's experts picked by %d tokens or more on MMQ\n", mmq_min);
+            }
+#endif
         }
         // the expert cache: what --cache-gb asks, else the free VRAM less 0.75 GB
         size_t fr = 0, tot = 0;
@@ -1160,7 +1191,8 @@ struct Engine {
 
     // the counters, and with NEMO_PROFILE=1 where a token's time went
     void report() {
-        std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU, %ld staged\n", hits, misses, cpu_experts, staged_experts);
+        std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU, %ld staged, %ld products on MMQ\n", hits,
+                     misses, cpu_experts, staged_experts, mmq_experts);
         if (prof && prof_tokens > 0)
             std::fprintf(stderr, "nemochonk: per token: GPU waits %.1f ms, routing %.2f ms, CPU lane %.1f ms, copies %.1f ms\n",
                          1e3 * t_wait / prof_tokens, 1e3 * t_route / prof_tokens, 1e3 * t_lane / prof_tokens,
@@ -1711,6 +1743,27 @@ struct Engine {
         auto run = [&](int e, const uint8_t* d) {
             const int n = (int) by[e].size(), F = l.n_ff_exp;
             const int* tk = g_tok + at[e];
+#if defined(NEMO_MMQ)
+            namespace mq = strata::prefill::mmq;
+            if (mmq_ctx && n >= mmq_min && mq::supported(l.up_type) && mq::supported(l.dn_type)) {
+                mq::Product pr;
+                pr.n = 1; pr.bounds = mq_bnd + 2 * n; pr.ids = mq_ids; pr.total_rows = n; pr.max_rows = n;
+                mq::quantize(lat_b, tk, mq_x, l.up_type, latent, latent, n, s);
+                pr.w = d; pr.type = l.up_type; pr.w_rows = F; pr.w_cols = latent;
+                pr.expert_bytes = mq::matrix_bytes(l.up_type, F, latent);
+                pr.xq = mq_x; pr.dst = g_t3; pr.ld_dst = F;
+                mmq_ctx->run(pr, s);
+                k_relu2<<<nblk((long) n * F), TB, 0, s>>>(g_t3, n * F);
+                mq::quantize(g_t3, nullptr, mq_h, l.dn_type, F, F, n, s);
+                pr.w = d + l.up_bytes; pr.type = l.dn_type; pr.w_rows = latent; pr.w_cols = F;
+                pr.expert_bytes = mq::matrix_bytes(l.dn_type, latent, F);
+                pr.xq = mq_h; pr.dst = g_t4; pr.ld_dst = latent;
+                mmq_ctx->run(pr, s);
+                k_scatter_axpy<<<nblk((long) n * latent), TB, 0, s>>>(acc_b, g_t4, tk, g_w + at[e], n, latent);
+                ++mmq_experts;
+                return;
+            }
+#endif
             k_gather_cols<<<nblk((long) n * (cb / 4)), TB, 0, s>>>((const uint32_t*) g_qall, (uint32_t*) g_qg, tk, n, (int) (cb / 4));
             for (int c = 0; c < n; c += 8)
                 k::native_mmvq(l.up_type, d, g_qg + c * cb, g_t3 + (size_t) c * F, latent, F, std::min(8, n - c), s);
