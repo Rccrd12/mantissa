@@ -441,6 +441,91 @@ __global__ void k_attn_out(float* __restrict__ sc, const __half* __restrict__ V,
     }
 }
 
+// the positions a query reads, in order: past k positions the ones keep marks (k of them), else all of them.
+// (blockIdx.x a token at n_pos + x: its keep kst bytes and idx ist ints after the one before)
+__global__ void k_keep_idx(const uint8_t* __restrict__ keep, int n_pos, int k, int* __restrict__ idx, size_t kst = 0,
+                           size_t ist = 0) {
+    n_pos += blockIdx.x;
+    idx += blockIdx.x * ist;
+    if (n_pos <= k || keep == nullptr) {
+        for (int i = threadIdx.x; i < n_pos && i < k; i += blockDim.x) idx[i] = i;
+        return;
+    }
+    keep += blockIdx.x * kst;
+    __shared__ uint32_t wsum[32];
+    __shared__ int base;
+    if (threadIdx.x == 0) base = 0;
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = (int) (blockDim.x >> 5);
+    for (int c = 0; c < n_pos; c += blockDim.x) {
+        const int i = c + threadIdx.x;
+        const bool on = i < n_pos && keep[i];
+        const unsigned bal = __ballot_sync(0xffffffffu, on);
+        if (lane == 0) wsum[warp] = __popc(bal);
+        __syncthreads();
+        int before = base;
+        for (int w = 0; w < warp; ++w) before += (int) wsum[w];
+        before += __popc(bal & ((1u << lane) - 1u));
+        if (on && before < k) idx[before] = i;
+        __syncthreads();
+        if (threadIdx.x == 0)
+            for (int w = 0; w < nw; ++w) base += (int) wsum[w];
+        __syncthreads();
+    }
+}
+// k_attn_scores over the positions idx names (min(n_pos, k) of them): sc[h][j] = q_h . K_idx[j] * scale, a row of k
+// a head
+__global__ void k_attn_scores_idx(const float* __restrict__ q, const __half* __restrict__ K, const int* __restrict__ idx,
+                                  float* __restrict__ sc, int H, int D, int n_pos, int k, float scale, size_t qst = 0,
+                                  size_t ist = 0, size_t sst = 0) {
+    n_pos += blockIdx.y;
+    q += blockIdx.y * qst;
+    idx += blockIdx.y * ist;
+    sc += blockIdx.y * sst;
+    const int cnt = min(n_pos, k);
+    const int j = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (j >= cnt) return;
+    const __half* kp = K + (size_t) idx[j] * D;
+    for (int h = 0; h < H; ++h) {
+        const float* qh = q + (size_t) h * D;
+        float s = 0.0f;
+        for (int d = lane; d < D; d += 32) s += qh[d] * __half2float(kp[d]);
+        s = warp_sum(s);
+        if (lane == 0) sc[(size_t) h * k + j] = s * scale;
+    }
+}
+// k_attn_out over the positions idx names: the softmax of a head's row and the weighted sum of their V, in position
+// order as k_attn_out sums them (only the softmax's denominator is added up in another grouping)
+__global__ void k_attn_out_idx(float* __restrict__ sc, const __half* __restrict__ V, const int* __restrict__ idx,
+                               float* __restrict__ out, int D, int n_pos, int k, size_t sst = 0, size_t ist = 0,
+                               size_t ost = 0) {
+    n_pos += blockIdx.y;
+    out += blockIdx.y * ost;
+    idx += blockIdx.y * ist;
+    const int cnt = min(n_pos, k);
+    float* s = sc + blockIdx.y * sst + (size_t) blockIdx.x * k;
+    float m = -INFINITY;
+    for (int j = threadIdx.x; j < cnt; j += blockDim.x) m = fmaxf(m, s[j]);
+    m = block_max(m);
+    float z = 0.0f;
+    for (int j = threadIdx.x; j < cnt; j += blockDim.x) {
+        const float e = s[j] == -INFINITY ? 0.0f : expf(s[j] - m);
+        s[j] = e;
+        z += e;
+    }
+    z = block_sum(z);
+    __syncthreads();
+    const int d = threadIdx.x;
+    if (d < D) {
+        float acc = 0.0f;
+        for (int j = 0; j < cnt; ++j) {
+            const float e = s[j];
+            if (e != 0.0f) acc += e * __half2float(V[(size_t) idx[j] * D + d]);
+        }
+        out[(size_t) blockIdx.x * D + d] = acc / z;
+    }
+}
+
 // the lightning indexer's score of every key: sum_h relu(q_h . k_p) w_h (w prescaled)
 __global__ void k_idx_scores(const float* __restrict__ q, const __half* __restrict__ K, const float* __restrict__ w,
                              float* __restrict__ sc, int H, int D, int n_pos, size_t qst = 0, size_t wst = 0,
@@ -956,6 +1041,10 @@ struct Engine {
     float *t1 = nullptr, *t2 = nullptr, *t3 = nullptr, *t4 = nullptr, *t5 = nullptr, *lat = nullptr, *acc = nullptr;
     float *logits = nullptr, *scores = nullptr, *iscores = nullptr;
     uint8_t* keep = nullptr;
+    // NEMO_ATTN_IDX (default on): attention over the indexer's top k positions only, listed in order (a_idx), instead
+    // of over every position with the others masked - the same sums but the softmax's denominator
+    bool attn_idx = true;
+    int* a_idx = nullptr;
     void* q8 = nullptr;
     std::vector<float> h_logits, h_iscores, h_router;
     std::vector<uint8_t> h_keep;
@@ -1593,7 +1682,9 @@ struct Engine {
             CK(cudaMalloc(&l.Vc, (size_t) max_ctx * head * 2));
             CK(cudaMalloc(&l.IKc, (size_t) max_ctx * idx_dim * 2));
         }
-        scores = dalloc((size_t) n_head * max_ctx);
+        scores = dalloc((size_t) n_head * std::max(max_ctx, idx_top_k));
+        attn_idx = env_on("NEMO_ATTN_IDX", true);
+        CK(cudaMalloc(&a_idx, (size_t) std::max(idx_top_k, 1) * sizeof(int)));
         iscores = dalloc(max_ctx);
         h_iscores.resize(max_ctx);
         h_keep.resize(max_ctx);
@@ -2541,6 +2632,14 @@ struct Engine {
             const float* xin = x_b + (size_t) t * E;
             const uint8_t* kp = nullptr;
             if (n_pos > idx_top_k) kp = indexer_keep(l, xin, n_pos);
+            if (attn_idx) {   // (only the positions read: a long context's attention costs its top k, not every position)
+                const int k = idx_top_k, cnt = std::min(n_pos, k);
+                k_keep_idx<<<1, 1024, 0, s>>>(kp, n_pos, k, a_idx);
+                k_attn_scores_idx<<<nblk((long) cnt * 32), TB, 0, s>>>(bq + (size_t) t * nq, l.Kc, a_idx, scores, n_head,
+                                                                       head, n_pos, k, 1.0f / std::sqrt((float) head));
+                k_attn_out_idx<<<n_head, TB, 0, s>>>(scores, l.Vc, a_idx, bo + (size_t) t * nq, head, n_pos, k);
+                continue;
+            }
             k_attn_scores<<<nblk((long) n_pos * 32), TB, 0, s>>>(bq + (size_t) t * nq, l.Kc, kp, scores, n_head, head,
                                                                   n_pos, 1.0f / std::sqrt((float) head));
             k_attn_out<<<n_head, TB, 0, s>>>(scores, l.Vc, bo + (size_t) t * nq, head, n_pos);
@@ -2559,10 +2658,41 @@ struct Engine {
         k_to_f16<<<nblk((long) T * idx_dim), TB, 0, s>>>(bb, l.IKc + (size_t) p * idx_dim, T * idx_dim);
         const float scale = 1.0f / std::sqrt((float) head), isc = 1.0f / std::sqrt((float) (idx_dim * idx_heads));
         const int last = p + T;   // (the batch's last token reads this many positions)
-        const size_t per = (size_t) last * (n_head * 4 + 4 + 1);
+        // (attn_idx: a token's scores a row of its top k, not of every position - more tokens at once at long contexts)
+        const int kq = std::min(last, idx_top_k);
+        const size_t per = attn_idx ? (size_t) last * (4 + 1) + (size_t) kq * (n_head * 4 + 4) + 16
+                                    : (size_t) last * (n_head * 4 + 4 + 1);
         const int tc = (int) std::max<size_t>(1, std::min<size_t>(T, p_attn_bytes / per));
         for (int t0 = 0; t0 < T; t0 += tc) {
             const int n = std::min(tc, T - t0), n0 = p + t0 + 1, nmax = n0 + n - 1;
+            if (attn_idx) {
+                const int k = idx_top_k, ks = std::min(nmax, k);   // (ks: a token's row of scores)
+                float* sc = (float*) p_attn;
+                float* isc_b = sc + (size_t) n * n_head * ks;
+                int* ix = (int*) (isc_b + (size_t) n * nmax);
+                uint8_t* kp = (uint8_t*) (ix + (size_t) n * ks);
+                const bool idx = nmax > k;
+                if (idx) {
+                    const float* xin = xb + (size_t) t0 * E;
+                    k_layernorm<<<dim3(1, n), TB, 0, s>>>(xin, l.iq_norm, l.iq_norm_b, bk, E, ln_eps, E, E);
+                    mvb(l.iq_b, bk, bv, n, false);
+                    mvb(l.iproj, xin, bg, n, false);
+                    CK(cudaMemsetAsync(bb, 0, (size_t) n * idx_heads * 4, s));
+                    k_axpy<<<nblk(n * idx_heads), TB, 0, s>>>(bb, bg, isc, n * idx_heads);
+                    k_idx_scores<<<dim3(nblk((long) nmax * 32), n), TB, 0, s>>>(bv, l.IKc, bb, isc_b, idx_heads, idx_dim,
+                                                                                n0, (size_t) l.iq_b.n_out,
+                                                                                (size_t) idx_heads, (size_t) nmax);
+                    k_topk_keep<<<n, 1024, 0, s>>>(isc_b, n0, k, kp, (size_t) nmax, (size_t) nmax);
+                }
+                // (a row's positions: its keep's, or all of them for a token at k or fewer)
+                k_keep_idx<<<n, 1024, 0, s>>>(idx ? kp : nullptr, n0, ks, ix, (size_t) nmax, (size_t) ks);
+                k_attn_scores_idx<<<dim3(nblk((long) ks * 32), n), TB, 0, s>>>(bq + (size_t) t0 * nq, l.Kc, ix, sc, n_head,
+                                                                               head, n0, ks, scale, (size_t) nq,
+                                                                               (size_t) ks, (size_t) n_head * ks);
+                k_attn_out_idx<<<dim3(n_head, n), TB, 0, s>>>(sc, l.Vc, ix, bo + (size_t) t0 * nq, head, n0, ks,
+                                                              (size_t) n_head * ks, (size_t) ks, (size_t) nq);
+                continue;
+            }
             float* sc = (float*) p_attn;
             float* isc_b = sc + (size_t) n * n_head * nmax;
             uint8_t* kp = (uint8_t*) (isc_b + (size_t) n * nmax);
