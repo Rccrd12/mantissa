@@ -203,6 +203,23 @@ class WorkspaceTest(unittest.TestCase):
         r = sp.call("c3", W.COPY, {"path": str(src)}, True, "a2")
         self.assertIn("to game.html", r["text"])
 
+    def test_a_copy_left_behind_is_taken_back(self):
+        # a copy an answer written again left without its manifest entry (before 2.1.0): the next copy takes it back
+        src = Path(self.tmp.name) / "pc" / "game.html"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text("dmg:16", encoding="utf-8")
+        ws = self.spaces.of("c4", "a1")
+        ws.dir.mkdir(parents=True)
+        (ws.dir / "game.html").write_text("dmg:16", encoding="utf-8")
+        self.assertIn("to game.html", self.spaces.call("c4", W.COPY, {"path": str(src)}, True, "a1")["text"])
+        self.assertEqual([e["copy"] for e in ws.manifest()], ["game.html"])
+        self.spaces.rewind("c4", ["a1"])
+        self.assertEqual(ws.manifest(), [])
+        self.assertTrue((ws.dir / "game.html").is_file())
+        # a different file of that name, one the model wrote, stays its own
+        (ws.dir / "game.html").write_text("mine", encoding="utf-8")
+        self.assertIn("to game (2).html", self.spaces.call("c4", W.COPY, {"path": str(src)}, True, "a2")["text"])
+
     def test_a_command_is_undone_too(self):
         from unittest import mock
         from serve import sandbox

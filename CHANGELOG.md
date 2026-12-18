@@ -65,7 +65,7 @@ a number plays there. Closing the panel stops it.
 
 **An answer written again takes its files back.** Regenerate, or an earlier message edited, undoes what the answers
 removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A copy the answer took in and then changed goes
-too, so the next answer's copy keeps its name instead of becoming `game (2).html`. A fork gets its own copy of the
+too, so the next answer's copy keeps its name instead of becoming `game (2).html`; one left behind earlier is taken back. A fork gets its own copy of the
 folder, as it was at the message it starts from. Show in folder selects the file in Explorer even when its name has a
 space, instead of opening Documents.
 
