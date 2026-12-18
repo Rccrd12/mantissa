@@ -3388,6 +3388,14 @@ struct Engine {
             }
             if (!want_logits) return;
             mv(head_w, hid_b + (size_t) (T - 1) * E, logits);
+        } else if (score_all) {
+            k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, hc_head_read, out_norm, sc_hid, eps,
+                                                (size_t) n_stream * E, E);
+            mvb(head_w, sc_hid, sc_logits, T, false);
+            CK(cudaMemcpyAsync(h_score.data(), sc_logits, (size_t) T * n_vocab * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaStreamSynchronize(s));
+            std::memcpy(h_logits.data(), h_score.data() + (size_t) (T - 1) * n_vocab, (size_t) n_vocab * 4);
+            return;
         } else {
             if (!want_logits) return;
             k_hc_read<<<1, TB, 0, s>>>(streams_b + (size_t) (T - 1) * n_stream * E, n_stream, E, hc_head_read, out_norm, x,
@@ -3404,6 +3412,17 @@ struct Engine {
           *m_hin = nullptr, *logits_all = nullptr;
     std::vector<float> h_logits_all;
     long mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
+
+    // ---- scoring (--score-from, --check-attn): every position's logits of a batch, in h_score (T rows)
+    bool score_all = false;
+    float *sc_hid = nullptr, *sc_logits = nullptr;
+    std::vector<float> h_score;
+    void score_init() {
+        if (sc_hid != nullptr) return;
+        sc_hid = dalloc((size_t) TMAX * E);
+        sc_logits = dalloc((size_t) TMAX * n_vocab);
+        h_score.resize((size_t) TMAX * n_vocab);
+    }
 
     // the head for T positions q0 ..: toks[t] the token after position q0 + t, hin's row t the trunk's (or the head's
     // own, for a guess after a guess) output at q0 + t; m_out's rows its outputs, the last one's logits in h_logits
@@ -3634,7 +3653,8 @@ int main(int argc, char** argv) {
     int n_gen = 0;
     double cache_gb = -1;
     int max_ctx = 8192;
-    bool serve = false, cpu_lane = true, check_batch = false;
+    bool serve = false, cpu_lane = true, check_batch = false, check_attn = false;
+    int score_from = -1, score_tail = 64, check_ckpt = 0;
     std::string mtp_file;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
@@ -3654,11 +3674,16 @@ int main(int argc, char** argv) {
         else if (a == "--no-cpu-lane") cpu_lane = false;
         else if (a == "--check-batch") check_batch = true;
         else if (a == "--mtp") mtp_file = next();
+        else if (a == "--score-from") score_from = std::atoi(next().c_str());
+        else if (a == "--tail") score_tail = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--check-attn") check_attn = true;
+        else if (a == "--check-ckpt") check_ckpt = std::max(1, std::atoi(next().c_str()));
         else {
             std::fprintf(stderr,
                          "nemochonk: unknown argument %s\n"
                          "usage: mantissa-nemochonk --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
-                         "                          [--cache-gb G] [--max-context N] [--eos ID,..] [--no-cpu-lane]\n",
+                         "                          [--cache-gb G] [--max-context N] [--eos ID,..] [--no-cpu-lane]\n"
+                         "                          [--score-from K [--tail N] [--check-attn]] [--check-ckpt D]\n",
                          a.c_str());
             return 2;
         }
@@ -3685,6 +3710,158 @@ int main(int argc, char** argv) {
         std::vector<float> all;
         const bool keep_all = !dump.empty();
         const double t0 = now_s();
+        if (score_from >= 0 || check_ckpt > 0) {
+            if (e.mtp) die("--score-from and --check-ckpt without --mtp");
+            const int n = (int) toks.size();
+            // the log-probability of target under a row of logits, and the row's top token
+            auto nll_of = [&](const float* lg, int target, int* top) {
+                double mx = lg[0];
+                int am = 0;
+                for (int i = 1; i < e.n_vocab; ++i) if (lg[i] > mx) { mx = lg[i]; am = i; }
+                double se = 0;
+                for (int i = 0; i < e.n_vocab; ++i) se += std::exp((double) lg[i] - mx);
+                *top = am;
+                return mx + std::log(se) - (double) lg[target];
+            };
+            auto diff = [&](const float* a, const float* b, double* worst, double* sum) {
+                for (int i = 0; i < e.n_vocab; ++i) {
+                    const double d = std::fabs((double) a[i] - (double) b[i]);
+                    *worst = std::max(*worst, d);
+                    *sum += d;
+                }
+            };
+            if (check_ckpt > 0) {
+                // a conversation that parts D tokens before the end (an edited message, the loop guard): the prompt
+                // read with checkpoints after every batch as --serve does, then a different ending, then back to the
+                // nearest checkpoint and the real ending.  Its last logits and 32 greedy tokens against a fresh read
+                const int m = std::max(1, n - check_ckpt);
+                auto greedy = [&](int p0) {
+                    std::vector<int> g;
+                    for (int i = 0; i < 32 && p0 + i < e.max_ctx; ++i) {
+                        const int t = argmax(e.h_logits);
+                        g.push_back(t);
+                        e.step(t, p0 + i, true);
+                    }
+                    return g;
+                };
+                e.reset();
+                e.prefill(toks.data(), n, 0);
+                const std::vector<float> la = e.h_logits;
+                const std::vector<int> ga = greedy(n);
+                e.reset();
+                std::vector<int> alt(toks.begin(), toks.begin() + m);
+                for (int i = n - 1; i >= m; --i) alt.push_back(toks[i]);   // (the same ending, backwards)
+                for (int p = 0; p < n;) {
+                    const int T = std::min(e.TMAX, n - p);
+                    e.step_batch(alt.data() + p, T, p, p + T == n);
+                    p += T;
+                    e.ckpt_save(p);
+                }
+                const int from = e.ckpt_restore(m);
+                if (from == 0) e.reset();
+                const double tr = now_s();
+                e.prefill(toks.data() + from, n - from, from);
+                const double tr1 = now_s();
+                const std::vector<float> lb = e.h_logits;
+                const std::vector<int> gb = greedy(n);
+                double worst = 0, sum = 0;
+                diff(la.data(), lb.data(), &worst, &sum);
+                int same = 0;
+                while (same < (int) ga.size() && ga[same] == gb[same]) ++same;
+                std::printf("check-ckpt: %d tokens, parted at %d, resumed from the checkpoint at %d (%d tokens read "
+                            "again in %.2f s): max |logit difference| %.3g, mean %.3g, top token %d / %d, %d of %zu "
+                            "greedy tokens the same\n",
+                            n, m, from, n - from, tr1 - tr, worst, sum / e.n_vocab, argmax(la), argmax(lb), same,
+                            ga.size());
+                return 0;
+            }
+            // perplexity of the positions from score_from on: the prompt but its last tail tokens in batches (every
+            // row's logits), the tail token at a time (a generated token's path).  --check-attn: three passes, the
+            // indexer's top k only, every position, the top k again; the logits of every 64th scored position and
+            // of the tail kept from the first and compared
+            const int tail = std::min(score_tail, std::max(0, n - 1 - score_from));
+            const int npf = n - tail;   // (read in batches)
+            e.score_init();
+            struct Pass { double nll_pf = 0, nll_tl = 0; long n_pf = 0, n_tl = 0; std::vector<int> top; std::vector<float> keep; double secs = 0; };
+            auto run = [&](bool keep) {
+                Pass r;
+                const double ta = now_s();
+                e.reset();
+                e.score_all = true;
+                for (int p = 0; p < npf; p += e.TMAX) {
+                    const int T = std::min(e.TMAX, npf - p);
+                    e.step_batch(toks.data() + p, T, p, true);
+                    for (int t = 0; t < T; ++t) {
+                        const int q = p + t;
+                        if (q < score_from || q + 1 >= n) continue;
+                        const float* lg = e.h_score.data() + (size_t) t * e.n_vocab;
+                        int top;
+                        r.nll_pf += nll_of(lg, toks[q + 1], &top);
+                        ++r.n_pf;
+                        r.top.push_back(top);
+                        if (keep && (q - score_from) % 64 == 0) r.keep.insert(r.keep.end(), lg, lg + e.n_vocab);
+                    }
+                }
+                e.score_all = false;
+                for (int q = npf; q + 1 < n; ++q) {   // (h_logits: position q - 1's, the batch's last row)
+                    e.step(toks[q], q, true);
+                    int top;
+                    r.nll_tl += nll_of(e.h_logits.data(), toks[q + 1], &top);
+                    ++r.n_tl;
+                    r.top.push_back(top);
+                    if (keep) r.keep.insert(r.keep.end(), e.h_logits.begin(), e.h_logits.end());
+                }
+                r.secs = now_s() - ta;
+                return r;
+            };
+            auto show = [&](const char* name, const Pass& r) {
+                std::printf("score %s: %ld positions in batches nll %.5f ppl %.4f, %ld token at a time nll %.5f ppl "
+                            "%.4f, all %.5f / %.4f (%.0f s)\n",
+                            name, r.n_pf, r.nll_pf / std::max(1L, r.n_pf), std::exp(r.nll_pf / std::max(1L, r.n_pf)),
+                            r.n_tl, r.nll_tl / std::max(1L, r.n_tl), std::exp(r.nll_tl / std::max(1L, r.n_tl)),
+                            (r.nll_pf + r.nll_tl) / std::max(1L, r.n_pf + r.n_tl),
+                            std::exp((r.nll_pf + r.nll_tl) / std::max(1L, r.n_pf + r.n_tl)), r.secs);
+                std::fflush(stdout);
+            };
+            auto cmp = [&](const char* name, const Pass& a, const Pass& b) {
+                double worst = 0, sum = 0;
+                const size_t rows = std::min(a.keep.size(), b.keep.size()) / e.n_vocab;
+                const size_t pf_rows = rows - (size_t) std::min<long>((long) rows, a.n_tl);
+                double worst_pf = 0, sum_pf = 0;
+                for (size_t r = 0; r < rows; ++r) {
+                    double w = 0, sm = 0;
+                    diff(a.keep.data() + r * e.n_vocab, b.keep.data() + r * e.n_vocab, &w, &sm);
+                    if (r < pf_rows) { worst_pf = std::max(worst_pf, w); sum_pf += sm; }
+                    else { worst = std::max(worst, w); sum += sm; }
+                }
+                size_t agree = 0;
+                for (size_t i = 0; i < std::min(a.top.size(), b.top.size()); ++i) agree += a.top[i] == b.top[i];
+                std::printf("compare %s: in batches max |logit difference| %.3g mean %.3g over %zu rows; token at a "
+                            "time max %.3g mean %.3g over %zu rows; top token the same at %zu of %zu positions\n",
+                            name, worst_pf, sum_pf / std::max<size_t>(1, pf_rows * e.n_vocab), pf_rows, worst,
+                            sum / std::max<size_t>(1, (rows - pf_rows) * e.n_vocab), rows - pf_rows, agree,
+                            std::min(a.top.size(), b.top.size()));
+                std::fflush(stdout);
+            };
+            std::printf("score: %d tokens, positions %d .. %d scored, the last %d token at a time, batches of %d%s\n", n,
+                        score_from, n - 2, tail, e.TMAX, cpu_lane ? "" : ", no CPU lane");
+            if (!check_attn) {
+                show(e.attn_idx ? "top k" : "every position", run(false));
+                return 0;
+            }
+            e.attn_idx = true;
+            const Pass a = run(true);
+            show("top k", a);
+            e.attn_idx = false;
+            const Pass b = run(true);
+            show("every position", b);
+            e.attn_idx = true;
+            const Pass c = run(true);
+            show("top k again", c);
+            cmp("top k vs every position", a, b);
+            cmp("top k vs top k again (the noise)", a, c);
+            return 0;
+        }
         if (check_batch) {
             // the prompt token at a time, then in batches: the last logits must agree (to the bit without the CPU lane,
             // where every expert runs on the GPU the same way; with it, a cached expert may run on the other side)
