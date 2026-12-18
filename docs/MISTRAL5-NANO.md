@@ -7,16 +7,23 @@ guide [models/mistral-5-nano.md](models/mistral-5-nano.md).*
 ## At a glance
 
 `IQ2_XXS` (28.95 GB) on an RTX 5070 Laptop (8 GB) with 32 GB of RAM, against llama.cpp PR 35028 on the same file and
-machine. Greedy decoding; details and caveats in section 6.
+machine, greedy decoding. Same output quality; faster decode on varied text and faster prefill up to 16K; about even
+in decode after a long repeating prompt; slower prefill at 64K. Details and caveats in section 6.
 
-| | Mantissa | llama.cpp |
-|---|---|---|
-| Perplexity, 512-token text | 9.92 | 9.76 ± 1.63 |
-| Decode, code prompt, same dense weights, interleaved runs | 17.4 tok/s | 14.0 tok/s |
-| Decode, code prompt, shipped config (dense Q5_0) | 19.5-20.6 tok/s | not rerun |
-| Prefill, 4K / 16K / 32K / 64K tokens | 291 / 345 / 350 / 324 tok/s | 147-164 / 302-305 / 319-364 / 363 tok/s |
-| Decode after 4K / 16K / 32K / 64K, repeating prompt | 24.3 / 21.9 / 24.2 / 23.3 tok/s | 25.3 / 25.3 / 22.0 / 24.4 tok/s |
-| MTP, two drafts | +9% short prompt, -13% to -21% long context | not supported |
+| | Mantissa | llama.cpp | Mantissa vs llama.cpp |
+|---|---|---|---|
+| Perplexity, 512-token text (lower is better) | 9.92 | 9.76 ± 1.63 | same within the error |
+| Decode, code prompt, same dense weights, interleaved runs | 17.4 tok/s | 14.0 tok/s | **+24%** |
+| Decode, code prompt, shipped config (dense Q5_0) | 19.5-20.6 tok/s | 13.1-14.4 tok/s, earlier runs | ahead, not interleaved |
+| Prefill, 4K tokens | 291 tok/s | 147-164 tok/s | **+80%** |
+| Prefill, 16K | 345 tok/s | 302-305 tok/s | +13% |
+| Prefill, 32K | 350 tok/s | 319-364 tok/s | even |
+| Prefill, 64K | 324 tok/s | 363 tok/s | -11% |
+| Decode after 4K / 16K / 32K / 64K, repeating prompt | 24.3 / 21.9 / 24.2 / 23.3 tok/s | 25.3 / 25.3 / 22.0 / 24.4 tok/s | -4% / -13% / +10% / -5%, not interleaved |
+
+The last row uses a prompt whose experts all stay in RAM, the case where Mantissa's VRAM cache helps least; on this
+laptop run-to-run noise is about 10% (section 5). MTP, which llama.cpp does not support for this model, is in
+section 8.1.
 
 ## Abstract
 
