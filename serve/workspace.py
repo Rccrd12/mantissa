@@ -487,6 +487,15 @@ class Workspace:
                         return f"Already copied: {top} (your changes to it are kept).", []
         name = reachable_name(src.name or "copy")
         top = name
+        # the same file there, the copy of no one (left by an answer written again before 2.1.0): it is this copy
+        there = self.dir / name
+        if not is_dir and there.is_file() and not _is_link(there) and not any(e["copy"] == name for e in entries) \
+                and meta.st_size <= MAX_FILE and _hash_of(there) == _hash_of(src):
+            self._keep()
+            entries.append({"copy": name, "original": str(src), "hash": _hash_of(there) or 0})
+            self.save_manifest(entries)
+            return (f"Copied the file to {name} in your folder. Work on it there: {source} stays as it was. Read it "
+                    "(workspace_read) before you answer about it or change it."), [["read", name, str(src)]]
         for n in range(2, 1000):
             if not (self.dir / top).exists():
                 break
