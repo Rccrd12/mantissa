@@ -693,6 +693,7 @@ struct Engine {
     // products in another, where native_mmvq took a launch for each (NEMO_GEN_MMQ=1; off by default: the launch over
     // every slot took ~177 us against ~4.5 us a native_mmvq launch, a tie in tok/s)
     bool slot_unit_ok = true, gen_mmq = false;
+    bool multi_mv = true;   // NEMO_MULTI_MV=0: a native_mmvq launch an expert (else one for all of a token's)
     int32_t *g1_bnd = nullptr, *h1_bnd = nullptr, *g1_zero = nullptr;
     long gen_mmq_layers = 0;
     cudaStream_t s2 = nullptr;
@@ -1194,6 +1195,7 @@ struct Engine {
         if (const char* v = std::getenv("NEMO_STAGE_MIN")) stage_min = std::max(2, std::atoi(v));
         if (n_stage > 0) CK(cudaMalloc(&stage, (size_t) n_stage * slot_bytes));
         split_pct = env_int("NEMO_SPLIT", 0, 0, 100);
+        multi_mv = env_on("NEMO_MULTI_MV", true);
         if (split_pct > 0 && n_moe > 0) {
             int ffmax = 0;
             for (const Layer& l : L) ffmax = std::max(ffmax, l.n_ff_exp);
@@ -1227,7 +1229,7 @@ struct Engine {
             if (const char* v = std::getenv("NEMO_RING")) n_ring = std::max(1, std::atoi(v));
             if (const char* v = std::getenv("NEMO_RING_MIN")) ring_min = std::max(1, std::atoi(v));
             CK(cudaMalloc(&ring, (size_t) n_ring * slot_bytes));
-            n_bounce = 8;
+            n_bounce = 16;   // (16 with 8 fill threads: 4K prompt 250-276 tok/s against 219-255 with 8)
             if (const char* v = std::getenv("NEMO_BOUNCE")) n_bounce = std::max(0, std::atoi(v));
             if (const char* v = std::getenv("NEMO_FILL")) n_fill = std::max(1, std::atoi(v));
             if (n_bounce > 0) {
@@ -2111,12 +2113,17 @@ struct Engine {
             }
             if (ng > 0) {
                 k::native_quantize_q8_1(lt, q8, latent, 1, s);   // (one quantization of the latent for every expert's up)
-                for (int g = 0; g < ng; ++g) k::native_mmvq(l.up_type, dp[g], q8, e_t3 + (size_t) g * F, latent, F, 1, s);
+                // (each product of all the experts in one launch: the same sums as a launch an expert)
+                std::vector<const void*> dd(ng);
+                for (int g = 0; g < ng; ++g) dd[g] = dp[g] + l.up_bytes;
+                if (!multi_mv || !k::iq_mmvq_experts(l.up_type, (const void* const*) dp.data(), ng, q8, 0, e_t3, latent, F, s))
+                    for (int g = 0; g < ng; ++g) k::native_mmvq(l.up_type, dp[g], q8, e_t3 + (size_t) g * F, latent, F, 1, s);
                 k_relu2<<<nblk((long) ng * F), TB, 0, s>>>(e_t3, ng * F);
                 for (int c = 0; c < ng; c += 8)
                     k::native_quantize_q8_1(e_t3 + (size_t) c * F, e_q3 + c * cb3, F, std::min(8, ng - c), s);
-                for (int g = 0; g < ng; ++g)
-                    k::native_mmvq(l.dn_type, dp[g] + l.up_bytes, e_q3 + g * cb3, e_t4 + (size_t) g * latent, F, latent, 1, s);
+                if (!multi_mv || !k::iq_mmvq_experts(l.dn_type, dd.data(), ng, e_q3, (int) (cb3 / 36), e_t4, F, latent, s))
+                    for (int g = 0; g < ng; ++g)
+                        k::native_mmvq(l.dn_type, dp[g] + l.up_bytes, e_q3 + g * cb3, e_t4 + (size_t) g * latent, F, latent, 1, s);
             }
             k_combine<<<nblk(latent), TB, 0, s>>>(ac, e_t4, wk, ng, latent);
         }
