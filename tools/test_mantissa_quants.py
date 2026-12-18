@@ -100,5 +100,14 @@ class ModelOption(unittest.TestCase):
         self.assertIn("not a model this setup knows", r.stderr)
 
 
+class MistralConfig(unittest.TestCase):
+    def test_saved_record_is_not_a_qwen_quant(self):
+        # (the Models page writes an installer record on a save; Mistral 5 Nano's config then read as Qwen4's UD-Q4_K_S)
+        for exe in ("C:\\M\\build\\mantissa-nemochonk.exe", "build/mantissa-nemochonk"):
+            cfg = {"exe": exe, "installer": {"as_set_up": {"context": 65536}}}
+            self.assertIsNone(Q.config_key(cfg))
+        self.assertEqual(Q.config_key({"exe": "build/mantissa", "installer": {}}), Q.QWEN4.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
