@@ -1,4 +1,4 @@
-// node record-agent.js URL OUTDIR [--prompt-file F] [--allow-wait-s 1.2] [--end-s 90] [--preview-s 6] [--monitor-s 6]
+// node record-agent.js URL OUTDIR [--prompt-file F] [--allow-wait-s 1.2] [--end-s 90] [--preview-s 6] [--monitor-s 0]
 // (npm i playwright-core; uses the installed Edge.)  Encode: python3 concat.py OUTDIR, then ffmpeg as in README.md.
 // The 2.1 scene: a prompt typed at a person's pace, the model's plan, its files, a command's card answered with Allow,
 // the answer and its chart, the script opened in the Preview and run there, then the Monitor.  PNG frames of a CDP
@@ -11,9 +11,9 @@ const [url, out] = process.argv.slice(2);
 const opt = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : d; };
 const num = (k, d) => Number(opt(k, d));
 const SCALE = num('--scale', 1.5), ALLOW_WAIT = num('--allow-wait-s', 1.2), END_S = num('--end-s', 150);
-const PREVIEW_S = num('--preview-s', 6), MON_S = num('--monitor-s', 6), CHANNEL = opt('--channel', 'msedge');
+const PREVIEW_S = num('--preview-s', 6), MON_S = num('--monitor-s', 0), CHANNEL = opt('--channel', 'msedge');
 const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf8').trim()
-  : 'Make expenses.csv with a month of sample expenses, then a Python script that prints the total per category. Run it and show the totals as a bar chart.';
+  : 'Make expenses.csv with a month of sample expenses and a Python script that charts the total per category. Run it.';
 
 (async () => {
   fs.mkdirSync(out, { recursive: true });
@@ -86,7 +86,9 @@ const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf
 
   // the script in the Preview, run there
   const py = p.locator('button[data-a="made-open"][data-made$=".py"]').first();
-  if (PREVIEW_S > 0 && await py.isVisible().catch(() => false)) {
+  if (PREVIEW_S > 0 && await p.locator('.pv').isVisible().catch(() => false)) {   // it opened by itself on a picture
+    mark('preview open'); await p.waitForTimeout(PREVIEW_S * 1000);
+  } else if (PREVIEW_S > 0 && await py.isVisible().catch(() => false)) {
     await py.scrollIntoViewIfNeeded().catch(() => {});
     await py.click(); mark('preview'); await p.waitForTimeout(1500);
     const run = p.locator('.pv button:has-text("Run")').first();
