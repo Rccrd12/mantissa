@@ -2831,9 +2831,21 @@ struct Engine {
         k_add<<<nblk((long) T * E), TB, 0, s>>>(f_b, bup, T * E);
     }
     // pre_done: (A) already queued; post: queue (C) too
+    // the lane's experts the last layer left for the cache (see moe_batch): taken in while the GPU works
+    std::vector<std::pair<int, int>> adm_pend;   // (layer, expert)
+    void adm_flush() {
+        for (const auto& [li, e] : adm_pend) {
+            const int sl = admit_slot(li, e);
+            if (sl < 0) continue;
+            ++misses;
+            copy_in_host(sl, li, e);
+        }
+        adm_pend.clear();
+    }
     void moe_batch(int li, int T, bool pre_done = false, bool post = true) {
         Layer& l = L[li];
         if (!pre_done) moe_pre(li, T);
+        adm_flush();
         double tm = prof ? now_s() : 0;
         CK(cudaStreamSynchronize(s));
         if (prof) { t_wait += now_s() - tm; tm = now_s(); }
@@ -3014,14 +3026,10 @@ struct Engine {
                 split_th.join();
                 if (prof) t_split_join += now_s() - tj;
             }
-            // some of them into the cache, for the tokens after
-            for (const auto& c : cpu) {
-                if (l.no_cache) break;
-                const int sl = admit_slot(li, c.first);
-                if (sl < 0) continue;
-                ++misses;
-                copy_in_host(sl, li, c.first);
-            }
+            // some of them into the cache, for the tokens after: chosen once the next layer's work is queued
+            // (adm_flush), so the GPU doesn't wait for the choice
+            if (!l.no_cache)
+                for (const auto& c : cpu) adm_pend.emplace_back(li, c.first);
         }
         if (!split.empty()) {
             CK(cudaStreamWaitEvent(s, ev_split, 0));
@@ -3330,6 +3338,7 @@ struct Engine {
     void step_batch(const int* toks, int T, int p, bool want_logits, bool all_logits = false) {
         if (T < 1 || T > TMAX) die("a batch of " + std::to_string(T) + " tokens");
         if (p + T > max_ctx) die("past --max-context");
+        adm_flush();   // (the last token's, with its budget)
         admit_left = admit_max * T;   // (a batch takes in as many as its tokens one by one would)
         prof_tokens += T;
         const double ts0 = prof ? now_s() : 0;
