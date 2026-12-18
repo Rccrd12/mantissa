@@ -12,6 +12,7 @@ Most settings are a click away, and each one says what it does on screen:
 | **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded |
 | **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
 | **Settings** › Chat defaults | the thinking level and the thinking budget, and the sampling |
+| A chat's **+** › Permissions, or the word left of Thinking | what the model's tools may do in that chat: **Chat** reads and makes a plan, changes nothing; **Ask** (the default) works freely on the copies and asks before a command uses the internet or an MCP tool acts; **Run** never asks. A copy goes back over your file only on your click, in every mode. An app that sends no `strata_permissions` keeps MCP tools as before, with no card |
 | **Settings** › Use on your phone | other devices on your Wi-Fi or Tailscale, their PIN, password or API key, and **Files on this PC**: whether a chat on another device may copy this PC's files into its folder (on, but only with a PIN, a password or the API key) |
 
 ## Contents

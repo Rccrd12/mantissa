@@ -61,6 +61,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import gpu_map, loop_guard, model_api, model_pull, models, savings  # noqa: E402
 from serve import access, attach  # noqa: E402  (access: Settings > Use on your phone)
 from serve import workspace  # noqa: E402  (the web app chats' folders of copies)
+from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
@@ -4760,12 +4761,18 @@ class Service:
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
             tools = (tools or []) + self.mcp.template_tools(exclude=own) or None
+        mode = agent.mode_of(req.get("strata_permissions"))
         if req.get("strata_files") is True and self.workspaces is not None and req.get("strata_chat"):
             own = {t.get("name") for t in tools or []}
-            tools = (tools or []) + [t for t in workspace.tools() if t["name"] not in own]
-            if workspace.commands_on() and workspace.RUN not in own:
+            tools = (tools or []) + [t for t in workspace.tools() if t["name"] not in own
+                                     and not (mode == "chat" and t["name"] in workspace.CHANGES)]
+            if workspace.commands_on() and workspace.RUN not in own and mode != "chat":
                 tools.append(workspace.command_tool())
             messages = workspace.with_note(messages, workspace.system_note())
+        if req.get("strata_chat") and tools and agent.PLAN not in {t.get("name") for t in tools}:
+            tools = tools + [agent.plan_tool()]
+            if agent.MODE_NOTES.get(mode):
+                messages = workspace.with_note(messages, agent.MODE_NOTES[mode])
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
             kw = {**kw, **effort_kwargs(self.default_effort)}
         return messages, tools, kw
@@ -5965,7 +5972,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
     could not reach the model before the client's)."""
     max_rounds = int(hub.settings["max_rounds"])
+    agent = getattr(hub, "agent", None)                  # the chat's plan and guards (serve/agent.py), web app only
     total, rounds, done = 0, 0, None
+    hush = False                                         # a round the user doesn't see (the plan put right after it)
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
@@ -5985,10 +5994,32 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     own_calls += 1
                 elif ev.kind == "content":
                     text.append(ev.text)
+                    if hush:
+                        continue
                 elif ev.kind == "reasoning":
                     reasoning.append(ev.text)
+                    if hush:
+                        continue
             yield kind, x
         total += done["completion_tokens"]
+        hush = False
+        if (agent is not None and not calls and not own_calls and done["finish"] in ("stop", "length")
+                and not cancel.is_set()):
+            fix = agent.after_answer("".join(text), cut=done["finish"] == "length")
+            if fix is not None:
+                kind_, note, keep = fix
+                yield "mcp", {"event": "guard", "kind": kind_, "keep": keep}
+                print(f"[mantissa] agent: {kind_} - the model is sent back once", flush=True)
+                messages.append({"role": "assistant", "content": "".join(text).strip(),
+                                 **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {})})
+                messages.append({"role": "user", "content": note})
+                hush = kind_ == "plan"
+                kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
+                sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
+                                                     cjk=svc._cjk_on(sampling))
+                sampling = {**(sampling or {}), "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
+                continue
         run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
         if run_them and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
@@ -6039,10 +6070,21 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             results.append(r["text"])
             yield "mcp", {"event": "result", "id": c.id, **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")},
                           **({"files": r["files"]} if r.get("files") else {}),   # the copies it touched (serve/workspace.py)
-                          **({"exit": r["exit"]} if r.get("exit") is not None else {})}   # a command's exit code
+                          **({"exit": r["exit"]} if r.get("exit") is not None else {}),   # a command's exit code
+                          **({"plan": r["plan"]} if r.get("plan") else {})}      # update_plan's steps (serve/agent.py)
+            if agent is not None and agent.repeat(c.name, c.arguments, r["text"]):
+                results[-1] = f"{results[-1]}\n\n{agent.stuck_note()}"
+                yield "mcp", {"event": "stuck", "id": c.id, "name": c.name}
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
+        if agent is not None:
+            note = agent.after_round("".join(text), [(c.name, c.arguments) for c in calls], results)
+            if note:
+                results[-1] = f"{results[-1]}\n\n{note}"
+                if agent.plan and "list" in agent.fixed and not getattr(agent, "_list_shown", False):
+                    agent._list_shown = True             # a list in the answer, shown as the plan
+                    yield "mcp", {"event": "plan", "plan": agent.plan}
         messages.append({"role": "assistant", "content": "".join(text).strip(),
                          **({"reasoning_content": "".join(reasoning).strip()}
                             if reasoning else {}),
@@ -7292,8 +7334,9 @@ def make_handler(svc: Service):
                         out = preview.run_script(svc.previews, ws, chat, req["path"])
                         print(f"[mantissa] a script run from the Preview: {req['path'][:120]}", flush=True)
                     else:
-                        out = ws.put_back(req["path"])
-                        print(f"[mantissa] a copy written over {out['original']}", flush=True)
+                        out = ws.put_back(req["path"], force=req.get("force") is True)
+                        if not out.get("conflict"):
+                            print(f"[mantissa] a copy written over {out['original']}", flush=True)
             except workspace.WorkspaceError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
@@ -8151,23 +8194,41 @@ def make_handler(svc: Service):
             if use_mcp or use_files:
                 if not self._own_page("tools can be used"):       # tools run with the user's rights on this PC
                     return
+            mode = agent.mode_of(req.get("strata_permissions"))   # the chat's permissions (serve/agent.py)
             if use_mcp:
                 svc.mcp.wait(10)                                  # servers still starting (only right after start)
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
+                if mode == "chat":                                # Chat: only the MCP tools that say they only read
+                    extra = [t for t in extra if svc.mcp.read_only(t["name"])]
             may_copy = False
+            commands = False
             if use_files:
                 # the chat's folder of copies (serve/workspace.py); copying from this PC: this PC always, another device
                 # as Settings > Use on your phone says
                 may_copy = self.who is None or self.who.cls == "loopback" or svc.files_from_afar()
                 files = [t for t in workspace.tools() if t["name"] not in own and t["name"] not in {x["name"] for x in extra}
-                         and (may_copy or t["name"] not in workspace.FROM_PC)]
+                         and (may_copy or t["name"] not in workspace.FROM_PC)
+                         and not (mode == "chat" and t["name"] in workspace.CHANGES)]
                 # commands in the chat's folder, in the Windows sandbox (serve/sandbox.py): where it works, from this PC
-                commands = may_copy and workspace.commands_on() and workspace.RUN not in own
+                commands = (may_copy and workspace.commands_on() and workspace.RUN not in own and mode != "chat")
                 if commands:
                     files.append(workspace.command_tool())
                 extra = extra + files
                 note = workspace.system_note() if may_copy else workspace.FAR_NOTE
                 messages = workspace.with_note(messages, note)
+            helper = None
+            if chat and extra and agent.PLAN not in own:          # the web app's chat: the plan and the guards
+                extra = extra + [agent.plan_tool()]
+                if agent.MODE_NOTES.get(mode):
+                    messages = workspace.with_note(messages, agent.MODE_NOTES[mode])
+                plan = agent.plan_from_input({"plan": req.get("strata_plan")}) if req.get("strata_plan") else None
+                query = next((m.get("content") for m in reversed(messages) if m.get("role") == "user"), "")
+                query = query if isinstance(query, str) else " ".join(
+                    p.get("text", "") for p in query if isinstance(p, dict)) if isinstance(query, list) else ""
+                if plan and any(st["status"] != "completed" for st in plan) and messages and messages[-1].get("role") == "user" \
+                        and isinstance(messages[-1].get("content"), str):
+                    messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + agent.turn_note(plan)}]
+                helper = agent.Agent(mode, query, plan, [t["name"] for t in extra])
             use_mcp = bool(extra)
             if use_mcp:
                 tools = (tools or []) + extra
@@ -8184,7 +8245,8 @@ def make_handler(svc: Service):
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
             box = workspace.ChatTools(svc.mcp, svc.workspaces if use_files else None, chat, may_copy,
-                                      commands=use_files and commands,
+                                      commands=use_files and commands, mode=mode, agent=helper,
+                                      asks_tools="strata_permissions" in req,
                                       turn=req.get("strata_turn") if isinstance(req.get("strata_turn"), str) else None)
             run = run_with_mcp(svc, box, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None

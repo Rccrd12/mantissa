@@ -6,6 +6,7 @@ them: what is copied, what stays outside, the reads and changes, the differences
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -53,6 +54,25 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(self.doc.read_text(encoding="utf-8"), "one\nTWO\nthree\n")
         self.assertFalse(ws.diff("notes.txt")["changed"])
         self.assertIn("Already copied", self.call(W.COPY, {"path": str(self.doc)})["text"])
+
+    def test_put_back_saves_the_original_and_asks_when_it_changed(self):
+        self.call(W.COPY, {"path": str(self.doc)})
+        self.call(W.EDIT, {"path": "notes.txt", "old": "two", "new": "TWO"})
+        ws = self.spaces.of("c1")
+        r = ws.put_back("notes.txt")
+        self.assertEqual(Path(r["backup"]).read_text(encoding="utf-8"), "one\ntwo\nthree\n")
+        self.assertFalse(str(r["backup"]).startswith(str(ws.dir) + os.sep), "the backup is out of the model's folder")
+        # the original changed by hand after that: nothing written until the user says so
+        self.doc.write_text("one\nmine\nthree\n", encoding="utf-8")
+        self.call(W.EDIT, {"path": "notes.txt", "old": "TWO", "new": "2"})
+        r = ws.put_back("notes.txt")
+        self.assertTrue(r.get("conflict"))
+        self.assertEqual(self.doc.read_text(encoding="utf-8"), "one\nmine\nthree\n")
+        r = ws.put_back("notes.txt", force=True)
+        self.assertEqual(self.doc.read_text(encoding="utf-8"), "one\n2\nthree\n")
+        self.assertEqual(Path(r["backup"]).read_text(encoding="utf-8"), "one\nmine\nthree\n")
+        self.spaces.forget("c1")
+        self.assertFalse(ws.backups.exists())
 
     def test_paths_stay_inside(self):
         self.call(W.COPY, {"path": str(self.doc)})
@@ -232,6 +252,8 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(box.routes()[W.LIST][0].name, "files")
 
     def test_a_command_waits_for_the_click(self):
+        """Ask: a command in the sandbox runs without a card; one that wants the internet waits for the click.  Run
+        never asks, Chat offers no command (serve/agent.py)."""
         import threading
         from unittest import mock
         from serve import sandbox
@@ -244,27 +266,33 @@ class WorkspaceTest(unittest.TestCase):
         box = W.ChatTools(None, self.spaces, "c9", True, commands=True)
         self.assertIn(W.RUN, box.routes())
         with mock.patch.object(sandbox, "run", fake):
+            r = box.call(W.RUN, {"command": "type a.txt"})       # offline: no card
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["files"][0][:2], ["created", "out.txt"])
             for answer, runs in (("deny", False), ("once", True)):
                 box.begin(f"k-{answer}")
                 result = {}
-                t = threading.Thread(target=lambda: result.update(box.call(W.RUN, {"command": "type a.txt", "reason": "x"})))
+                t = threading.Thread(target=lambda: result.update(
+                    box.call(W.RUN, {"command": "npm install x", "reason": "x", "internet": True})))
                 t.start()
                 for _ in range(100):
-                    if box.asking:
+                    if box.asking and not box.asking.get("running"):
                         break
                     threading.Event().wait(0.02)
-                self.assertEqual(box.asking["command"], "type a.txt")
+                self.assertEqual(box.asking["command"], "npm install x")
                 self.assertTrue(W.ASKS.answer("c9", f"k-{answer}", answer))
                 t.join(5)
                 self.assertEqual(result["ok"], runs)
                 self.assertIsNone(box.asking)
-            self.assertEqual(len(ran), 1)
-            self.assertEqual(result["files"][0][:2], ["created", "out.txt"])
-            W.ASKS.allowed.add("c9")      # Allow for this chat: no card, but always one for the internet
-            self.assertTrue(box.call(W.RUN, {"command": "dir"})["ok"])
-            self.assertIsNone(box.asking)
+            self.assertEqual(ran, [("type a.txt", False), ("npm install x", True)])
+            run = W.ChatTools(None, self.spaces, "c9", True, commands=True, mode="run")
+            self.assertTrue(run.call(W.RUN, {"command": "npm install y", "internet": True})["ok"])   # Run: no card
             self.assertFalse(W.ASKS.answer("c9", "nobody", "once"))
-        W.ASKS.allowed.discard("c9")
+        chat = W.ChatTools(None, self.spaces, "c9", True, commands=True, mode="chat")
+        self.assertNotIn(W.RUN, chat.routes())
+        self.assertNotIn(W.EDIT, chat.routes())
+        self.assertIn(W.READ, chat.routes())
+        self.assertFalse(chat.call(W.WRITE, {"path": "a.txt", "content": "x"})["ok"])
 
     def test_note(self):
         m = W.with_note([{"role": "user", "content": "hi"}], W.system_note(self.home))

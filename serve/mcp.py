@@ -551,6 +551,16 @@ class McpHub:
                         "parameters": schema or {"type": "object", "properties": {}}})
         return out
 
+    def read_only(self, name: str) -> bool:
+        """Whether a tool says it only reads (MCP's `readOnlyHint` annotation): the chat's Chat permissions offer only
+        those, and Ask runs them without a card (serve/agent.py)."""
+        server, tool = self.routes().get(name, (None, None))
+        if server is None:
+            return False
+        t = next((x for x in server.tools if x.get("name") == tool), None) or {}
+        notes = t.get("annotations") if isinstance(t.get("annotations"), dict) else {}
+        return notes.get("readOnlyHint") is True
+
     def openai_tools(self) -> list[dict]:
         return [{"type": "function", "function": t} for t in self.template_tools()]
 

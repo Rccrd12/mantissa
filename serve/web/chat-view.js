@@ -3,12 +3,14 @@
 // greeting: the box with the model that answers it on top, and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, api, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
+import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, openDialog, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
-        regenerate, regenerateAt, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
+        regenerate, regenerateAt, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter,
+        MODES, modeOf, openPlan, sendNow, setMode} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
-import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
+import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, planHtml, secondsText, stuckHtml, toolHtml,
+        traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
 import {openPreview, previewOpen, togglePreview} from "./preview.js";
 import {MS, loadModels} from "./models.js";
@@ -157,18 +159,32 @@ function answerHtml(m, streaming) {
   // (the files it made once the answer is done, all of them when its "+N" was clicked)
   const copies = (streaming ? "" : madeHtml(m, madeAll.has(m))) + (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
   const asks = (m.tools || []).map((t, k) => askHtml(t, k)).join("");   // (a command waiting for a click, last)
-  return answerText(m, streaming) + (copies ? `<div class="copies">${copies}</div>` : "") + asks;
+  // (in Chat, the last answer's plan not started yet: Start with Ask, Start with Run)
+  const c = S.current, last = c.messages[c.messages.length - 1] === m;
+  const start = !streaming && last && !S.busy && modeOf(c) === "chat" && openPlan(c) === m.plan &&
+    (m.plan || []).every((s) => s.status === "pending");
+  const limit = !streaming && last && !S.busy && m.limit && !m.error
+    ? `<div class="ask ask--limit"><div class="ask__foot"><span class="ask__note">It stopped after ${m.limit} rounds of tools.</span>` +
+      `<button type="button" class="btn btn--sm btn--secondary" data-a="limit-go">Continue</button></div></div>` : "";
+  // (two copies or more changed, not put back yet: one review for all of them)
+  const left = streaming ? [] : copiesLeft(m);
+  const review = left.length > 1 ? `<div class="review-bar"><span>${left.length} copies changed. Your files stay as they are until you put them back.</span>` +
+    `<button type="button" class="btn btn--sm btn--secondary" data-a="review">Review and put back…</button></div>` : "";
+  return planHtml(m, start) + answerText(m, streaming) + (copies ? `<div class="copies">${review}${copies}</div>` : "") + asks +
+    stuckHtml(m, streaming) + limit;
 }
 function answerText(m, streaming) {
-  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t));
+  // (the plan's own calls are its card, not rows; the server's notes sit where they were made, among the tools)
+  const items = [...(m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t) && !t.plan),
+                 ...(m.notes || []).map((n) => [n, -1])].sort((a, b) => (a[0].at || 0) - (b[0].at || 0));
   const scope = `a${m.id || m.time || ""}`;   // (the answer's cards keep their own state: md.js markdown)
-  if (!tools.length) return streaming ? streamingMarkdown(m, scope) : markdown(m.text || "", false, scope);
+  if (!items.length) return streaming ? streamingMarkdown(m, scope) : markdown(m.text || "", false, scope);
   let out = "", pos = 0;
-  for (const [t, k] of tools) {
+  for (const [t, k] of items) {
     const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
     if (at > pos) out += markdown(m.text.slice(pos, at), false, `${scope}.${pos}`);
     pos = at;
-    out += `<div class="tool-solo">${toolHtml(t, k)}</div>`;
+    out += k < 0 ? noteHtml(t) : `<div class="tool-solo">${toolHtml(t, k)}</div>`;
   }
   return out + markdown(m.text.slice(pos), streaming, `${scope}.${pos}`);
 }
@@ -178,6 +194,77 @@ const numsHtml = (text) => text.split(" · ").map((p) => {
   const x = /^([\d.,\s]+[KM]?)\s+(.*)$/.exec(p);
   return x ? `<span class="nu"><b>${esc(x[1])}</b> ${esc(x[2])}</span>` : `<span class="nu">${esc(p)}</span>`;
 }).join(`<i class="sep" aria-hidden="true"></i>`);
+
+// the copies an answer changed and that aren't back over their originals yet: [tool, its index, copy, original]
+function copiesLeft(m) {
+  const seen = new Map();
+  (m.tools || []).forEach((t, k) => {
+    for (const [kind, copy, original] of t.files || []) {
+      if (kind === "edited" && original && !(t.put || {})[copy]) seen.set(copy, [t, k, copy, original]);
+    }
+  });
+  for (const t of m.tools || []) for (const c of Object.keys(t.put || {})) seen.delete(c);
+  return [...seen.values()];
+}
+// a copy over its original (the server saves the original first); one changed since the copy was made: asked first
+async function putBack(chat, copy) {
+  let r = await api("api/files/put_back", {method: "POST", body: {chat: chat.id, path: copy}});
+  if (r.conflict) {
+    const yes = await confirmDialog("The original changed", `<p>${esc(r.original)} was edited after the copy was made. ` +
+      "Writing the copy over it loses those edits; the original is saved first.</p>", "Write it anyway", true);
+    if (!yes) return null;
+    r = await api("api/files/put_back", {method: "POST", body: {chat: chat.id, path: copy, force: true}});
+  }
+  return r;
+}
+// every copy an answer changed, in one dialog: a box each, its changes on a click, then the ones ticked put back
+async function openReview(m, repaint) {
+  const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+  const left = copiesLeft(m);
+  if (!chat || !left.length) return;
+  const node = document.createElement("div");
+  node.className = "review";
+  node.innerHTML = `<p class="review__intro">Tick the copies to write over your files. Each original is saved first.</p>` +
+    left.map(([, , copy, original], i) => `<div class="review__row" data-i="${i}"><label class="review__pick">` +
+      `<input type="checkbox" checked><span class="review__name" title="${esc(original)}">${esc(copy)}</span></label>` +
+      `<button type="button" class="btn btn--sm btn--ghost" data-a="diff">Show changes</button>` +
+      `<pre class="tool__pre copy__diff" hidden></pre></div>`).join("");
+  node.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-a=diff]");
+    if (!b) return;
+    const row = b.closest(".review__row"), pre = row.querySelector("pre"), [, , copy] = left[+row.dataset.i];
+    if (!pre.hidden) { pre.hidden = true; b.textContent = "Show changes"; return; }
+    if (!pre.dataset.done) {
+      try {
+        const d = await api("api/files/diff", {method: "POST", body: {chat: chat.id, path: copy}});
+        pre.innerHTML = (d.lines || []).map((l) => {
+          const c = l[0] === "+" ? "add" : l[0] === "-" ? "del" : "";
+          return `<span class="copy__line${c ? ` copy__line--${c}` : ""}">${esc(l === "…" ? "…" : l.slice(1)) || " "}</span>`;
+        }).join("") || "No changes.";
+      } catch (err) { pre.textContent = err.message; }
+      pre.dataset.done = "1";
+    }
+    pre.hidden = false;
+    b.textContent = "Hide changes";
+  });
+  const run = async () => {
+    const picked = [...node.querySelectorAll(".review__row")].filter((r) => r.querySelector("input").checked).map((r) => left[+r.dataset.i]);
+    let n = 0;
+    for (const [t, , copy] of picked) {
+      try {
+        const r = await putBack(chat, copy);
+        if (!r) continue;
+        t.put = {...(t.put || {}), [copy]: true};
+        n++;
+      } catch (err) { toast("error", `${copy} not written`, err.message); }
+    }
+    if (n) toast("success", n === 1 ? "1 file written" : `${n} files written`);
+    saveChat(chat);
+    repaint();
+  };
+  openDialog({title: "Review and put back", node, wide: true,
+              actions: [{label: "Cancel"}, {label: "Put back the ticked ones", primary: true, run}]});
+}
 
 // A file the model made in the chat's folder, opened from its card: in the Preview beside the chat (preview.js), where
 // a page runs, a picture shows and a script runs on a click
@@ -209,6 +296,15 @@ class Answer extends Component {
       if (b.dataset.a === "copy-diff" || b.dataset.a === "copy-put") { this.onCopy(b); return; }
       if (b.dataset.a === "made-open") { openMade(m, b.dataset.made); return; }
       if (b.dataset.a.startsWith("ask-")) { this.onAsk(b); return; }
+      if (b.dataset.a === "plan-ask" || b.dataset.a === "plan-run") {   // the plan written in Chat, started
+        setMode(b.dataset.a.slice(5));
+        sendNow("Go ahead with the plan.");
+        return;
+      }
+      if (b.dataset.a === "limit-go") { sendNow("Continue."); return; }
+      if (b.dataset.a === "review") { openReview(m, this.paint); return; }
+      if (b.dataset.a === "stuck-go") { m.stuckSeen = true; this.paint(); return; }
+      if (b.dataset.a === "stuck-hint") { m.stuckSeen = true; stopAnswer(); focusInput(); return; }
       if (b.dataset.a === "made-more") { if (madeAll.has(m)) madeAll.delete(m); else madeAll.add(m); this.paint(); return; }
       if (b.dataset.a === "copy-error") copyText(m.error || "", true);
       else if (b.dataset.a === "retry") { if (m.lost && m.pending && m.job) resumePending(true); else regenerate(); }
@@ -246,7 +342,8 @@ class Answer extends Component {
       }
       b.disabled = true;
       try {
-        const r = await api("api/files/put_back", {method: "POST", body: {chat: chat.id, path: copy}});
+        const r = await putBack(chat, copy);
+        if (!r) { b.disabled = false; return; }
         t.put = {...(t.put || {}), [copy]: true};
         if (t.diffs[copy]) t.diffs[copy] = {...t.diffs[copy], open: false, lines: null};
         toast("success", "Written over the original", r.original);
@@ -297,6 +394,8 @@ class Answer extends Component {
     const live = (S.metrics && S.metrics.live) || {};
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
                  m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show,
+                 m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, modeOf(),
+                 (m.tools || []).map((t) => `${t.ask ? (t.ask.sent || "a") : ""}${t.stuck ? "s" : ""}${Object.keys(t.put || {}).length}`).join(),
                  streaming ? `${Math.floor(performance.now() / 250)}${live.prompt_read}` : ""].join("|");
     if (!force && sig === this.sig) return;
     this.sig = sig;
@@ -312,7 +411,8 @@ class Answer extends Component {
       loading: streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null});
     const body = this.body;
     const thinking = state === "live" || state === "wait";
-    let html = !m.text && streaming && thinking ? "" : answerHtml(m, streaming);
+    // (while it thinks, its plan already shows: the steps it does there tick off as they go)
+    let html = !m.text && streaming && thinking ? planHtml(m, false) : answerHtml(m, streaming);
     // an answer stopped, or cut off, before its text says so - and an error goes under what was written, not over it
     if (m.stopped && !m.text && !m.error) {
       html += `<p class="answer__note">${m.reasoning ? "Stopped while thinking. Nothing was written." : "Stopped before it wrote anything."}</p>`;
@@ -530,10 +630,58 @@ function ThinkPanel({open, close, anchor, box}) {
   </div>`;
 }
 
+// the chat's permissions: what its tools may do before they ask (serve/agent.py); a copy goes back only on a click
+const MODE_INFO = {
+  chat: {name: "Chat", title: "Reads and plans", hint: "It reads your files and makes a plan, never edits or runs."},
+  ask: {name: "Ask", title: "Asks before leaving the copies", hint: "The internet and MCP tools that act wait for your click."},
+  run: {name: "Run", title: "Never asks", hint: "It may send what it read to a website."},
+};
+function ModeItems({after}) {
+  const now = modeOf();
+  return html`${MODES.map((id) => html`<button type="button" role="menuitemradio" aria-checked=${String(id === now)}
+      class=${`menu__item mode-item mode-item--${id}`} onClick=${() => { setMode(id); if (after) after(); }}>
+      <span class="mode-item__word">${MODE_INFO[id].name}</span>
+      <span class="menu__label">${MODE_INFO[id].title}<span class="menu__hint">${MODE_INFO[id].hint}</span></span>
+      ${id === now ? html`<${Icon} name="check" sm cls="menu__check"/>` : null}</button>`)}
+    <p class="mode-foot">Your files change only when you put them back.</p>`;
+}
+function ModeMenu({open, close, anchor}) {
+  return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Permissions" align="left" width=${330} cls="mode-menu" prefer="up">
+    <${ModeItems} after=${close}/>
+  <//>`;
+}
+
+// the permissions' list, beside their row in the + menu (on its right, or its left where there is no room)
+function ModeFlyout({row, close}) {
+  const ref = useRef(null);
+  const [pos, setPos] = useState(null);
+  useLayoutEffect(() => {
+    const place = () => {
+      if (!row.current || !ref.current) return;
+      const r = row.current.getBoundingClientRect(), w = ref.current.offsetWidth, h = ref.current.offsetHeight;
+      const right = r.right + 10 + w <= innerWidth - 8;
+      setPos({left: right ? r.right + 10 : Math.max(8, r.left - w - 10), top: Math.max(8, Math.min(r.top - 6, innerHeight - h - 8))});
+    };
+    place();
+    addEventListener("resize", place);
+    return () => removeEventListener("resize", place);
+  }, []);
+  return html`<div ref=${ref} class="menu mode-fly" role="group" aria-label="Permissions"
+    style=${pos ? `left:${pos.left}px;top:${pos.top}px` : "left:0;top:0;visibility:hidden"}><${ModeItems} after=${close}/></div>`;
+}
+
 function PlusMenu({open, close, anchor, pickFiles}) {
   const servers = (S.mcp.servers || []).length;
+  const [perm, setPerm] = useState(false);
+  const permRow = useRef(null);
+  useEffect(() => { if (!open) setPerm(false); }, [open]);
   return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Add" align="left" width=${270} cls="plus-menu" prefer="up">
     <${MenuItem} icon="attach" label="Select file" onClick=${() => { close(); pickFiles(); }}/>
+    <${MenuSep}/>
+    <button type="button" ref=${permRow} role="menuitem" class=${`menu__item${perm ? " is-open" : ""}`} aria-haspopup="true" aria-expanded=${String(perm)}
+      onClick=${() => setPerm(!perm)} onKeyDown=${(e) => { if (e.key === "ArrowRight") { e.preventDefault(); setPerm(true); } }}>
+      <${Icon} name="shield" sm/><span class="menu__label">Permissions</span><span class="menu__sub">${MODE_INFO[modeOf()].name}</span><${Icon} name="chevron-right" sm/></button>
+    ${perm ? html`<${ModeFlyout} row=${permRow} close=${close}/>` : null}
     ${servers ? html`<${MenuSep}/>
       <button type="button" role="menuitemcheckbox" aria-checked=${String(P.mcp !== false)} class="menu__item"
         onClick=${() => savePrefs({mcp: P.mcp === false})}>
@@ -598,23 +746,29 @@ function ModelStrip() {
 
 // strip: a new chat's box (the model on top, the text over its buttons)
 function Composer({strip}) {
-  const ta = useRef(null), box = useRef(null), file = useRef(null), plusBtn = useRef(null), thinkBtn = useRef(null);
+  const ta = useRef(null), box = useRef(null), file = useRef(null), plusBtn = useRef(null), thinkBtn = useRef(null), modeBtn = useRef(null);
   const [tall, setTall] = useState(false), [plus, setPlus] = useState(false), [think, setThink] = useState(false);
-  const compactW = useRef(0);
+  const [modes, setModes] = useState(false), [hideWord, setHideWord] = useState(false);
+  const compactW = useRef(0), wordW = useRef(0);
   const text = S.draft;
   const mine = S.busy && S.busy.chat === S.current;
   const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload;
   useLayoutEffect(() => {
     const t = ta.current;
     if (!t) return;
-    if (!tall) compactW.current = t.clientWidth - 8;
+    // (the permissions' word, on one row: the text takes its place once it reaches it - compactW is the field beside it)
+    if (modeBtn.current && !hideWord) wordW.current = modeBtn.current.offsetWidth + 8;
+    if (!tall) compactW.current = t.clientWidth - 8 - (hideWord ? wordW.current : 0);
+    const w = text ? textWidth(text, t) : 0;
     // (tall: files, a second line, a text wider than the field - or a field too narrow for its placeholder)
     const need = !!strip || S.attachments.length > 0 || text.includes("\n") ||
-      (!!text && textWidth(text, t) > compactW.current) || compactW.current < 120;
+      w > compactW.current + wordW.current || compactW.current < 120;
     if (need !== tall) { setTall(need); return; }
+    const hide = !tall && w > compactW.current;
+    if (hide !== hideWord) { setHideWord(hide); return; }
     t.style.height = "auto";
     t.style.height = `${Math.min(t.scrollHeight, Math.round(innerHeight * 0.4))}px`;
-  }, [text, S.attachments.length, tall, strip]);   // (not on every repaint: the chat below must not jump while it streams)
+  }, [text, S.attachments.length, tall, strip, hideWord]);   // (not on every repaint: the chat below must not jump while it streams)
   const keydown = (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !coarse()) { e.preventDefault(); send(); }
   };
@@ -639,6 +793,12 @@ function Composer({strip}) {
       <textarea id="composer-input" ref=${ta} class="composer__input" rows="1" placeholder="Ask anything" aria-label="Ask anything"
         value=${text} onInput=${(e) => { S.draft = e.target.value; emit(); updateCtxMeter(); }} onKeyDown=${keydown} onPaste=${paste}></textarea>
       <div class="composer__tools">
+        <span class=${`anchor mode-anchor${hideWord ? " is-hidden" : ""}`}>
+          <button type="button" ref=${modeBtn} class=${`mode-word mode-word--${modeOf()}`} aria-haspopup="menu" aria-expanded=${String(modes)}
+            aria-label=${`Permissions: ${MODE_INFO[modeOf()].name}. Change them`} title=${MODE_INFO[modeOf()].title}
+            onClick=${() => setModes(!modes)}>${MODE_INFO[modeOf()].name}</button>
+          <${ModeMenu} open=${modes} close=${() => setModes(false)} anchor=${modeBtn}/>
+        </span>
         <button type="button" ref=${thinkBtn} class=${`think-chip${think ? " is-open" : ""}`} aria-haspopup="dialog" aria-expanded=${String(think)}
           aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
           <${Gauge} level=${level}/><span class="think-chip__word">Thinking</span><b>${lv.name}</b></button>

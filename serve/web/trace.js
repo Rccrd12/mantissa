@@ -105,6 +105,7 @@ export function madeHtml(m, all = false) {
 export function askHtml(t, k) {
   const a = t.ask;
   if (!a || t.state !== "running") return "";
+  if (a.tool) return toolAskHtml(t, k);
   const sent = a.sent ? `<span class="ask__sent">${a.sent === "deny" ? "Not allowed" : a.sent === "stop" ? "Stopping" : "Allowed"}</span>` : "";
   const buttons = a.running ? `<span class="ask__sent">Running</span><button type="button" class="btn btn--sm btn--secondary" data-a="ask-stop">Stop</button>`
     : `<button type="button" class="btn btn--sm btn--ghost" data-a="ask-deny">Deny</button>` +
@@ -118,6 +119,64 @@ export function askHtml(t, k) {
       : "Runs in the sandbox: it sees only this chat's folder."}</span>` +
     (sent || buttons) + `</div></div>`;
 }
+// An MCP tool that acts outside the chat's folder, with this PC's rights (Ask): its name, server and arguments, and the
+// user's answer - it runs only after a click
+function toolAskHtml(t, k) {
+  const a = t.ask, args = Object.entries(a.arguments || {});
+  const sent = a.sent ? `<span class="ask__sent">${a.sent === "deny" ? "Not allowed" : "Allowed"}</span>` : "";
+  const buttons = `<button type="button" class="btn btn--sm btn--ghost" data-a="ask-deny">Deny</button>` +
+    `<button type="button" class="btn btn--sm btn--secondary" data-a="ask-chat">Allow for this chat</button>` +
+    `<button type="button" class="btn btn--sm btn--primary" data-a="ask-once">Allow</button>`;
+  return `<div class="ask" data-tool="${k}" role="group" aria-label="A tool to allow">` +
+    `<div class="ask__head">${ico("tool")}<span class="ask__title">${esc(a.tool)}</span>` +
+    (a.server ? `<span class="tool__server">${esc(a.server)}</span>` : "") + `</div>` +
+    (args.length ? `<pre class="tool__pre ask__cmd">${esc(args.map(([n, v]) => `${n}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n"))}</pre>` : "") +
+    `<div class="ask__foot"><span class="ask__note">It acts outside this chat's copies, as you.</span>` +
+    (sent || buttons) + `</div></div>`;
+}
+
+// The plan the model keeps (update_plan, serve/agent.py), at the top of its answer: its steps, done, under way, to do.
+// In Chat, once it is written and nothing is done yet, the buttons that start it.
+export function planHtml(m, start) {
+  const plan = m.plan;
+  if (!plan || !plan.length) return "";
+  const done = plan.filter((s) => s.status === "completed").length;
+  // (a plan that came only once everything was done: what it did, not steps to follow)
+  if (m.planLate && done === plan.length) {
+    return `<div class="plan plan--done" role="group" aria-label="What it did"><div class="plan__head"><b>What it did</b>` +
+      `<span class="num">${plan.length} steps</span></div><ol class="plan__steps">${plan.map((s) =>
+        `<li class="plan__step"><span class="plan__mark" aria-hidden="true"></span><span>${esc(s.step)}</span></li>`).join("")}</ol></div>`;
+  }
+  const steps = plan.map((s) => `<li class="plan__step plan__step--${s.status === "completed" ? "done" : s.status === "in_progress" ? "now" : "todo"}">` +
+    `<span class="plan__mark" aria-hidden="true"></span><span>${esc(s.step)}</span></li>`).join("");
+  return `<div class="plan" role="group" aria-label="Plan">` +
+    `<div class="plan__head"><b>Plan</b><span class="num">${done} of ${plan.length} done</span>` +
+    `<span class="plan__bar" aria-hidden="true"><i style="width:${Math.round((100 * done) / plan.length)}%"></i></span></div>` +
+    `<ol class="plan__steps">${steps}</ol>` +
+    (start ? `<div class="plan__foot"><button type="button" class="btn btn--sm btn--primary" data-a="plan-ask">Start with Ask</button>` +
+      `<button type="button" class="btn btn--sm btn--secondary" data-a="plan-run">Start with Run</button></div>` : "") + `</div>`;
+}
+// A turn the server put right (serve/agent.py: a tool call written as text, "done" with nothing done, a stop half way,
+// nothing said after the tools): one quiet line where it happened
+const NOTES = {
+  written: "It wrote a tool call as text, so Mantissa asked it to make the call.",
+  said_done: "It said it was done without doing it, so Mantissa sent it back.",
+  stopped: "It stopped before doing what it said, so Mantissa asked it to go on.",
+  silent: "It wrote nothing after its tools, so Mantissa asked it to answer.",
+};
+export const noteHtml = (n) => NOTES[n.kind] ? `<p class="guard-note">${ico("refresh")}<span>${esc(NOTES[n.kind])}</span></p>` : "";
+// the same call with the same result three times: the model was told; the user can let it go on or stop it
+export function stuckHtml(m, streaming) {
+  const t = (m.tools || []).find((x) => x.stuck);
+  if (!t || !streaming || m.stuckSeen) return "";
+  return `<div class="ask ask--stuck" role="group" aria-label="It is repeating itself">` +
+    `<div class="ask__head">${ico("refresh")}<span class="ask__title">It's repeating the same step</span>` +
+    `<span class="tool__server">${esc(t.tool || t.name || "")}</span></div>` +
+    `<div class="ask__foot"><span class="ask__note">Stop it and tell it what to try, or let it go on.</span>` +
+    `<button type="button" class="btn btn--sm btn--ghost" data-a="stuck-go">Let it go on</button>` +
+    `<button type="button" class="btn btn--sm btn--primary" data-a="stuck-hint">Stop and give a hint</button></div></div>`;
+}
+
 // a tool call made while the model thought (before any of the answer's text) sits in the trace; one made once the answer
 // had started stays in the text, where it was made - and so does every call of a model that does not think
 export const inTrace = (m, t) => !!m.reasoning && !(t.at > 0);
@@ -166,7 +225,7 @@ function itemsOf(m) {
   let a = c.from;
   while (a < r.length && /\s/.test(r[a])) a++;
   if (a < r.length) steps.push([a, r.length, true]);
-  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => inTrace(m, t));
+  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => inTrace(m, t) && !t.plan);   // (the plan: its card)
   const out = [];
   let ti = 0;
   for (const s of steps) {

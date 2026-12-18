@@ -25,6 +25,22 @@ download or a git clone always count as needing it. The files it makes
 show under the answer like the others. A command has no short time limit: while it runs its card shows Stop. It may use
 the RAM free when it starts, less 2 GB kept for Windows and the model.
 
+**Each chat has its permissions: Chat, Ask or Run.** The word left of Thinking, or **+** › Permissions, sets them for
+the chat. Chat reads your files and makes a plan, never edits or runs anything; Ask, the default, works freely on the
+copies and offline commands, and asks before a command uses the internet or an MCP tool acts outside the copies; Run
+never asks. In every mode a copy reaches your file only when you put it back. On one row the word gives its place to
+the text once the text reaches it.
+
+**The model keeps a plan.** On a longer task it writes its steps with `update_plan`, shown at the top of its answer and
+ticked off as it goes; a plan made in Chat starts with **Start with Ask** or **Start with Run**. Mantissa also puts a
+turn right once when the model writes a tool call as text, says it changed a file without doing it, announces a step
+and stops, or says nothing after its tools; a line in the answer says so. When it makes the same call three times with
+the same result, it is told, and the chat offers to stop it. At the tool rounds' limit, **Continue** takes it on.
+
+**Putting copies back is safer.** The original is saved first, with the date, beside the chat's folder; one edited
+since the copy was made is not overwritten without asking. Two changed copies or more show **Review and put back…**:
+tick them, see their changes, write them in one go.
+
 **A Preview beside the chat.** A page or a game the model makes opens live in a panel on the right, and reloads
 when its files change; pictures, SVG and Markdown show there too, and a Python script runs on **Run**, in the sandbox,
 with its output and the pictures it made above its code. Open it from a file's card under the answer, from the panel
