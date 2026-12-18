@@ -1040,13 +1040,10 @@ Pool::Pool(int threads, bool pin) {
     for (int i = 1; i < threads; ++i) th_.emplace_back([this, i] { pin_to(i); work(); });
 }
 Pool::~Pool() {
-    {
-        std::lock_guard<std::mutex> l(m_);
-        stop_ = true;
-        gen_.fetch_add(1);
-        next_.store(batch_word(gen_.load(), 0));
-    }
-    cv_.notify_all();
+    stop_.store(true);
+    next_.store(batch_word(gen_.load() + 1, 0));
+    gen_.fetch_add(1, std::memory_order_release);
+    gen_.notify_all();
     for (auto& t : th_) t.join();
 }
 void Pool::work() {
@@ -1067,16 +1064,17 @@ void Pool::work() {
                 if ((++spins & 255u) == 0 && std::chrono::steady_clock::now() - t0 >= lim) break;
             }
         }
+        // (asleep on the counter itself - WaitOnAddress / futex - not on a mutex and a condition: woken workers left
+        // the condition one at a time through the mutex, and the caller's wake took 40% of its time on the laptop)
         if (gen_.load(std::memory_order_acquire) == seen) {
-            std::unique_lock<std::mutex> l(m_);
             sleeping_.fetch_add(1);
-            cv_.wait(l, [&] { return gen_.load() != seen; });
+            gen_.wait(seen, std::memory_order_seq_cst);
             sleeping_.fetch_sub(1);
         }
         seen = gen_.load(std::memory_order_acquire);
-        if (stop_) return;
-        const std::function<void(int)>* f = f_;
-        const int n = n_;
+        if (stop_.load()) return;
+        const std::function<void(int)>* f = f_.load(std::memory_order_relaxed);
+        const int n = n_.load(std::memory_order_relaxed);
         // items carry the batch's number: a worker late from the last batch takes nothing from this one
         for (int i; (i = take(seen, n)) >= 0;) {
             (*f)(i);
@@ -1093,17 +1091,15 @@ void Pool::run(int n, const std::function<void(int)>& f) {
         }
         return;
     }
-    unsigned g;
-    {
-        std::lock_guard<std::mutex> l(m_);
-        f_ = &f;
-        n_ = n;
-        done_.store(0);
-        g = gen_.load() + 1;
-        next_.store(batch_word(g, n));
-        gen_.store(g, std::memory_order_release);
-    }
-    if (sleeping_.load()) cv_.notify_all();
+    // (no lock: the batch is published by gen_'s release; a worker that goes to sleep after the load of sleeping_
+    // below finds gen_ already changed and doesn't wait)
+    f_.store(&f, std::memory_order_relaxed);
+    n_.store(n, std::memory_order_relaxed);
+    done_.store(0);
+    const unsigned g = gen_.load() + 1;
+    next_.store(batch_word(g, n));
+    gen_.store(g, std::memory_order_seq_cst);
+    if (sleeping_.load(std::memory_order_seq_cst)) gen_.notify_all();
     for (int i; (i = take(g, n)) >= 0;) {
         f(i);
         done_.fetch_add(1, std::memory_order_release);

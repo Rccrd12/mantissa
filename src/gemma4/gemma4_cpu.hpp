@@ -101,17 +101,16 @@ private:
     std::vector<int> cores_;
     int take(unsigned g, int n);
     std::vector<std::thread> th_;
-    std::mutex m_;
-    std::condition_variable cv_;
-    const std::function<void(int)>* f_ = nullptr;
-    int n_ = 0;
+    // (atomic: a worker late from the last batch may read them as the next is set; take() then gives it nothing)
+    std::atomic<const std::function<void(int)>*> f_{nullptr};
+    std::atomic<int> n_{0};
     std::atomic<uint64_t> next_{0};   // the batch (24 bits) | its item count (20) | the next item (20)
     std::atomic<int> done_{0};
     std::atomic<unsigned> gen_{0};
     std::atomic<int> sleeping_{0};
     std::atomic<int> spin_us_{50};
     std::atomic<int> wait_us_{0};
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
 };
 
 }  // namespace g4cpu

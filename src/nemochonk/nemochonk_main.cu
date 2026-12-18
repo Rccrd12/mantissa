@@ -1777,7 +1777,9 @@ struct Engine {
         int threads = g4cpu::perf_cores() > 0 ? g4cpu::perf_cores() : (int) std::thread::hardware_concurrency() / 2;
         if (const char* v = std::getenv("NEMO_CPU_THREADS")) threads = std::atoi(v);
         if (cpu_lane && threads > 0 && types_ok && g4cpu::available()) {
-            pool = std::make_unique<g4cpu::Pool>(threads, env_on("NEMO_CPU_PIN", true));
+            // (NEMO_CPU_PIN=1: each worker tied to a core.  Off by default: on the 285H a pinned worker a DPC or another
+            // process took its core from held the whole phase, and unpinned the lane ran 16.9 tok/s against 14.6)
+            pool = std::make_unique<g4cpu::Pool>(threads, env_on("NEMO_CPU_PIN", false));
             // (how long an idle worker spins, or waits in umwait's light sleep, for the next phase before it sleeps:
             // a sleeping worker takes a while to wake, and a token has 3 phases in each of 28 layers)
             // (2000 us: longer than a layer's gap, so the workers don't sleep between layers - 1000-3000 measured the
