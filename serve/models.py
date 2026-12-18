@@ -525,10 +525,15 @@ def model_folder(cfg: dict) -> Path | None:
 
 
 def folder_size(cfg: dict) -> int | None:
-    """The model's files: its folder's (the GGUF shards beside the pack) and the pack's, one level each."""
+    """The model's files: its folder's (the GGUF shards beside the pack) and the pack's, one level each; a --model GGUF's
+    own parts, drafter and image encoder, never the rest of the folder it sits in (Downloads, beside other models)."""
     folder, pack = model_folder(cfg), pack_of(cfg)
     if folder is None:
         return None
+    gguf = flag(cfg.get("args") or [], "--model") if not flag(cfg.get("args") or [], "--pack") else None
+    if gguf:
+        files = gguf_parts(Path(gguf)) + [p for p in (drafter_of(cfg), *vision_files(cfg)) if p is not None]
+        return sum(_size(p) for p in dict.fromkeys(files)) or None
     total = 0
     for d in dict.fromkeys((folder, pack)):
         try:
@@ -541,6 +546,26 @@ def folder_size(cfg: dict) -> int | None:
     return total or None
 
 
+# a quant's name in a GGUF's file name: NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf -> IQ2_S, ...-MXFP4_MOE-00001-of-00002.gguf
+# -> MXFP4_MOE, Inkling-2-Mini-UD-Q4_K_XL.gguf -> UD-Q4_K_XL
+GGUF_QUANT = re.compile(r"[-_.]((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|MXFP4(?:_MOE)?|NVFP4|BF16|F16|F32))$", re.I)
+
+
+def gguf_quant(gguf) -> str | None:
+    stem = re.sub(r"(?i)(-\d{5}-of-\d{5})?\.gguf$", "", Path(str(gguf)).name)
+    m = GGUF_QUANT.search(stem)
+    return m.group(1).upper() if m else None
+
+
+def gguf_parts(p: Path) -> list:
+    """A GGUF and, for a split one, every part of it."""
+    part = GGUF_PART.match(p.name)
+    if not part:
+        return [p]
+    n = int(part.group(3))
+    return [p.with_name(f"{part.group(1)}-{i:05d}-of-{part.group(3)}.gguf") for i in range(1, n + 1)]
+
+
 def quant_label(cfg: dict, path: Path) -> str:
     """The files a config runs, as shown after the model's name (the setup's names, mantissa_quants); else its installer
     key, or the config's own name for one the setup did not write."""
@@ -551,6 +576,8 @@ def quant_label(cfg: dict, path: Path) -> str:
         what = mantissa_quants.OTHERS.get((fam, key))
     if fam == "moe":
         what = mantissa_quants.moe_label(key)
+    if not what and not key and not flag(cfg.get("args") or [], "--pack"):   # (a config written by hand: its GGUF's quant)
+        what = gguf_quant(flag(cfg.get("args") or [], "--model") or "")
     return str(what or key or mantissa_names.bare_config_name(path.stem))
 
 

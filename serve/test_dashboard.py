@@ -1092,6 +1092,7 @@ st.S.health = {model: "qwen4-35b-a3b"};
 out.levels = st.LEVELS.map((l) => l.id); out.dflt = st.DEFAULTS.thinking; out.titles = Object.keys(st.thinkTitles());
 out.key = st.prefsKey(); out.nearest = ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l));
 out.logo = lib.modelLogo("qwen4-35b-a3b");
+out.logos = ["inkling-2-mini", "mistral-5-nano", "gemma-4-26b-a4b", "other"].map((n) => lib.modelLogo(n));
 console.log(JSON.stringify(out));""")
         self.assertEqual((got["family"], got["ink"]), ("qwen4", "inkling"))
         self.assertEqual(got["levels"], ["none", "low", "high", "xhigh"])
@@ -1099,6 +1100,11 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(sorted(got["titles"]), ["high", "low", "none", "xhigh"])
         self.assertEqual(got["nearest"], ["none", None, "low", "high", "high", "xhigh", "xhigh"])
         self.assertEqual(got["logo"]["src"], "web/logo-qwen.svg")
+        self.assertEqual(got["logos"], [None,                                           # (Inkling: no mark, the chip)
+                                        {"src": "web/logo-mistral.svg", "mono": False},
+                                        {"src": "web/logo-gemma.svg", "mono": False}, None])
+        for n in ("mistral", "gemma"):                                    # (each one there to be served)
+            self.assertTrue((Path(__file__).parent / "web" / f"logo-{n}.svg").is_file())
 
     def test_inkling_its_five_efforts(self):
         # Inkling 2 ("inkling-2"): Off and the efforts low / medium / high / xhigh, High its default; the fastest Turbo
