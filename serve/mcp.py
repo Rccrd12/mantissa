@@ -1,7 +1,10 @@
 """serve/mcp.py - tools from MCP (Model Context Protocol) servers for the web app's chats.
 
-The user lists servers in the run config (`"mcp_servers"`, or Claude Desktop's `"mcpServers"` block pasted as is) or
-in a separate file (`--mcp-config`).  Each one is either a program Mantissa starts (`command`, `args`, `env`, `cwd`:
+The user adds servers in Settings > Tools (kept in `mcp.json` next to the run config, Claude Desktop's format), lists
+them in the run config (`"mcp_servers"`, or Claude Desktop's `"mcpServers"` block pasted as is) or in a separate file
+(`--mcp-config`).  The app's file wins a name clash: changing a server from the run config in the app keeps the change
+there, and removing it from the app brings back the run config's.  `"disabled": true` keeps a server listed but not
+started; `"disabledTools": [...]` hides some of its tools from the model.  Each one is either a program Mantissa starts (`command`, `args`, `env`, `cwd`:
 the stdio transport, newline-delimited JSON-RPC 2.0 on its stdin/stdout) or an address (`url`, `headers`: the
 Streamable HTTP transport, JSON-RPC POSTed, answered as JSON or as an event stream).  Both are implemented here with
 the standard library only; no MCP SDK is needed.
@@ -153,7 +156,13 @@ class StdioTransport:
             s.done.set()
 
     def _tail(self) -> str:
-        return f": {self.stderr[-1][:300]}" if self.stderr else ""
+        """Its log's telling line: the first that says error (npm's last only points at its own log file), else the
+        last one."""
+        if not self.stderr:
+            return ""
+        lines = list(self.stderr)
+        line = next((x for x in lines if re.search(r"\berror\b", x, re.I) and "complete log" not in x), lines[-1])
+        return f": {line[:300]}"
 
     def _dispatch(self, m: dict):
         if "method" in m:
@@ -386,10 +395,11 @@ class HttpTransport:
 class McpServer:
     """One configured server: started once (and again after it stopped), with the tools it listed."""
 
-    def __init__(self, name: str, cfg: dict, settings: dict):
-        self.name, self.cfg, self.settings = name, cfg, settings
+    def __init__(self, name: str, cfg: dict, settings: dict, source: str = "config"):
+        self.name, self.cfg, self.settings, self.source = name, cfg, settings, source
         self.kind = "http" if cfg.get("url") else "stdio"
-        self.status = "idle"             # idle -> starting -> ready | failed; ready -> stopped when it ends
+        # idle -> starting -> ready | failed; ready -> stopped when it ends; off: turned off ("disabled": true)
+        self.status = "idle" if self.enabled else "off"
         self.error = None
         self.tools: list[dict] = []
         self.info: dict = {}
@@ -397,8 +407,18 @@ class McpServer:
         self.lock = threading.Lock()
         self.last_start = 0.0
 
+    @property
+    def enabled(self) -> bool:
+        return self.cfg.get("disabled") is not True
+
+    def tool_on(self, tool: str) -> bool:
+        return tool not in (self.cfg.get("disabledTools") or [])
+
     def start(self) -> bool:
         with self.lock:
+            if not self.enabled:
+                self.status = "off"
+                return False
             return self._start()
 
     def _start(self) -> bool:
@@ -443,6 +463,8 @@ class McpServer:
 
     def call(self, tool: str, arguments: dict, timeout: float, cancel=None) -> dict:
         with self.lock:
+            if not self.enabled:
+                raise McpError("the server is turned off")
             if self.transport is None or not self.transport.alive():
                 # it stopped since its last call (a crash, an expired session): start it again; one that failed to
                 # start is tried again at most every 10 s, so a broken command does not run on every call
@@ -463,7 +485,9 @@ class McpServer:
         with self.lock:
             if self.transport is not None:
                 self.transport.close()
-            if self.status in ("ready", "starting"):
+            if not self.enabled:
+                self.status, self.error, self.tools = "off", None, []
+            elif self.status in ("ready", "starting"):
                 self.status = "stopped"
 
 
@@ -498,37 +522,52 @@ def _clean(name: str) -> str:
 
 
 class McpHub:
-    """Every configured server, and the merged, namespaced tool list the model sees."""
+    """Every configured server, and the merged, namespaced tool list the model sees.
 
-    def __init__(self, servers: dict[str, dict], settings: dict | None = None):
+    `app_path`: the app's own file (Settings > Tools), where the servers added, changed, turned off or on in the app
+    are kept; `base`: the run config's entries, which a server removed from the app goes back to."""
+
+    def __init__(self, servers: dict[str, dict], settings: dict | None = None, app_path=None,
+                 app: dict[str, dict] | None = None):
         self.settings = {**DEFAULTS, **(settings or {})}
+        self.base = dict(servers)
+        self.app_path = app_path
         self.servers = {name: McpServer(name, cfg, self.settings) for name, cfg in servers.items()}
+        for name, cfg in (app or {}).items():
+            self.servers[name] = McpServer(name, cfg, self.settings, "app")
         self.threads: list[threading.Thread] = []
         self._routes: dict[str, tuple[McpServer, str]] = {}
+        self.edit_lock = threading.Lock()
 
     def start(self, wait: bool = False):
         """Start every server on its own thread (npx may download a package first: that must not delay the chat)."""
-        self.threads = [threading.Thread(target=s.start, daemon=True, name=f"mcp-{s.name}")
-                        for s in self.servers.values()]
-        for t in self.threads:
-            t.start()
+        for s in list(self.servers.values()):
+            self._spawn(s)
         if wait:
             self.wait(None)
+
+    def _spawn(self, s: McpServer):
+        t = threading.Thread(target=s.start, daemon=True, name=f"mcp-{s.name}")
+        self.threads = [x for x in self.threads if x.is_alive()] + [t]
+        t.start()
+        return t
 
     def wait(self, timeout: float | None) -> None:
         """Wait (up to `timeout` s in all) for servers that are still starting."""
         end = None if timeout is None else time.monotonic() + timeout
-        for t in self.threads:
+        for t in list(self.threads):
             t.join(None if end is None else max(0.0, end - time.monotonic()))
 
     def routes(self) -> dict[str, tuple[McpServer, str]]:
         """tool name the model sees -> (server, the tool's own name).  A server that stopped after it was ready keeps
-        its tools here: a call starts it again."""
+        its tools here: a call starts it again.  Servers and tools turned off are left out."""
         out = {}
-        for s in self.servers.values():
-            if s.status not in ("ready", "stopped"):
+        for s in list(self.servers.values()):
+            if s.status not in ("ready", "stopped") or not s.enabled:
                 continue
             for t in s.tools:
+                if not s.tool_on(t["name"]):
+                    continue
                 name = f"{_clean(s.name)}__{_clean(t['name'])}"[:64]
                 n = 2
                 while name in out:                       # two names that differ only in cleaned characters
@@ -592,21 +631,150 @@ class McpHub:
                    ms=int((time.monotonic() - t0) * 1000))
         return out
 
-    def status(self) -> dict:
-        """GET /mcp: every server, its state and its tools (for the web app)."""
+    def status(self, secrets: bool = False) -> dict:
+        """GET /mcp: every server, its state, its entry and its tools (for the web app).  `secrets`: the values of its
+        `env` and `headers` too (tokens, often) - only for this PC, which may edit them; others see the names."""
         routes = self.routes()
         servers = []
-        for s in self.servers.values():
+        for s in list(self.servers.values()):
             names = {tool: n for n, (srv, tool) in routes.items() if srv is s}
             servers.append({"name": s.name, "transport": s.kind, "status": s.status, "error": s.error,
-                            "info": s.info,
+                            "info": s.info, "enabled": s.enabled, "source": s.source,
+                            "in_config": s.name in self.base, "config": public_entry(s.cfg, secrets),
+                            "log": list(getattr(s.transport, "stderr", None) or [])[-8:] if s.status == "failed" else [],
                             "tools": [{"name": names.get(t["name"], t["name"]), "tool": t["name"],
+                                       "on": s.tool_on(t["name"]),
                                        "description": str(t.get("description") or "")[:300]} for t in s.tools]})
-        return {"servers": servers, "tools": len(routes),
+        return {"servers": servers, "tools": len(routes), "editable": self.app_path is not None,
                 "settings": {k: self.settings[k] for k in ("timeout_s", "max_result_chars", "max_rounds")}}
 
+    # ---------------------------------------------------------------- changes from the app (POST /api/mcp)
+    def _save(self):
+        """The app's servers into its file, whole (written next to it, then moved over it: never half a file)."""
+        if self.app_path is None:
+            return
+        data = {"mcpServers": {n: s.cfg for n, s in self.servers.items() if s.source == "app"}}
+        tmp = f"{self.app_path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, self.app_path)
+
+    def _replace(self, name: str, cfg: dict, source: str, old: str | None = None) -> McpServer:
+        """Put a server in (a new one, or a changed one started again); the old one is closed off the lock's path."""
+        gone = [self.servers.pop(n) for n in {name, old or name} if n in self.servers]
+        s = McpServer(name, cfg, self.settings, source)
+        self.servers[name] = s
+        for g in gone:
+            threading.Thread(target=g.close, daemon=True).start()
+        self._spawn(s)
+        return s
+
+    def put(self, name: str, cfg: dict, old: str | None = None) -> None:
+        """Add a server (`old` None) or change one (`old`: its name before): kept in the app's file and started."""
+        name = check_name(name)
+        cfg = check_entry(name, cfg)
+        with self.edit_lock:
+            if (old is None or old != name) and name in self.servers:
+                raise ValueError(f"there is already a server named {name}")
+            if old is not None and old not in self.servers:
+                raise ValueError(f"there is no server named {old}")
+            if old is not None:                          # its switches stay as they were
+                prev = self.servers[old].cfg
+                for k in ("disabled", "disabledTools"):
+                    if k in prev and k not in cfg:
+                        cfg[k] = prev[k]
+            self._replace(name, cfg, "app", old)
+            if old is not None and old != name and old in self.base:   # renamed: the run config's comes back
+                self.servers[old] = McpServer(old, self.base[old], self.settings)
+                self._spawn(self.servers[old])
+            self._save()
+
+    def import_json(self, text: str, name: str = "") -> list[str]:
+        """Servers pasted as JSON: Claude Desktop's {"mcpServers": {...}}, VS Code's {"servers": {...}}, the block
+        itself, or one entry (then `name` names it).  Each is added, or replaces the one of the same name."""
+        try:
+            data = json.loads(text)
+        except ValueError as e:
+            raise ValueError(f"this is not valid JSON: {e}") from None
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        block = next((data[k] for k in ("mcpServers", "mcp_servers", "servers") if isinstance(data.get(k), dict)), None)
+        if block is None and ("command" in data or "url" in data):
+            if not name.strip():
+                raise ValueError("give the server a name")
+            block = {name: data}
+        if block is None:
+            block = data
+        if not block or not all(isinstance(v, dict) for v in block.values()):
+            raise ValueError("no MCP server in it: expected \"command\" or \"url\"")
+        entries = {check_name(n): check_entry(n, dict(c)) for n, c in block.items()}
+        with self.edit_lock:
+            for n, c in entries.items():
+                self._replace(n, c, "app")
+            self._save()
+        return list(entries)
+
+    def remove(self, name: str) -> None:
+        """Take a server out of the app's file; one the run config lists too goes back to that entry."""
+        with self.edit_lock:
+            s = self.servers.get(name)
+            if s is None:
+                raise ValueError(f"there is no server named {name}")
+            if s.source != "app":
+                raise ValueError("this server is in the run config: turn it off here, or remove it there")
+            if name in self.base:
+                self._replace(name, self.base[name], "config")
+            else:
+                del self.servers[name]
+                threading.Thread(target=s.close, daemon=True).start()
+            self._save()
+
+    def _own(self, name: str) -> dict:
+        """The server's entry as the app keeps it: one from the run config is copied into the app's file first."""
+        s = self.servers.get(name)
+        if s is None:
+            raise ValueError(f"there is no server named {name}")
+        if s.source != "app":
+            s.cfg, s.source = dict(s.cfg), "app"
+        return s.cfg
+
+    def set_enabled(self, name: str, on: bool) -> None:
+        with self.edit_lock:
+            cfg = self._own(name)
+            s = self.servers[name]
+            if on:
+                cfg.pop("disabled", None)
+            else:
+                cfg["disabled"] = True
+            self._save()
+        if on and s.status in ("off", "failed", "idle", "stopped"):
+            self._spawn(s)
+        elif not on:
+            threading.Thread(target=s.close, daemon=True).start()
+
+    def set_tool(self, name: str, tool: str, on: bool) -> None:
+        with self.edit_lock:
+            cfg = self._own(name)
+            off = [t for t in cfg.get("disabledTools") or [] if t != tool]
+            if not on:
+                off.append(tool)
+            if off:
+                cfg["disabledTools"] = off
+            else:
+                cfg.pop("disabledTools", None)
+            self._save()
+
+    def restart(self, name: str) -> None:
+        """Connect again: the server stopped, started over, its tools listed anew."""
+        s = self.servers.get(name)
+        if s is None:
+            raise ValueError(f"there is no server named {name}")
+        if not s.enabled:
+            raise ValueError("the server is turned off")
+        self._spawn(s)
+
     def close(self):
-        for s in self.servers.values():
+        for s in list(self.servers.values()):
             try:
                 s.close()
             except Exception:  # noqa: BLE001 - closing is best effort
@@ -614,33 +782,62 @@ class McpHub:
 
 
 # ------------------------------------------------------------------------------------------------ config
-def _check_server(name, cfg, where) -> dict:
+def public_entry(cfg: dict, secrets: bool) -> dict:
+    """A server's entry for the app: without `secrets`, the values of `env` and `headers` become null."""
+    out = {k: cfg[k] for k in ("command", "args", "cwd", "url") if k in cfg}
+    for k in ("env", "headers"):
+        if isinstance(cfg.get(k), dict) and cfg[k]:
+            out[k] = {str(n): (str(v) if secrets else None) for n, v in cfg[k].items()}
+    return out
+
+
+def check_name(name) -> str:
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("give the server a name")
+    if len(name) > 64:
+        raise ValueError("the name is longer than 64 characters")
+    return name
+
+
+def check_entry(name, cfg) -> dict:
+    """One server's entry, checked (ValueError says what is wrong)."""
     if not isinstance(cfg, dict):
-        raise SystemExit(f"[mantissa] {where}: MCP server {name!r} must be an object with \"command\" or \"url\"")
+        raise ValueError(f"MCP server {name!r} must be an object with \"command\" or \"url\"")
     if cfg.get("url"):
         if cfg.get("type") == "sse":
-            raise SystemExit(f"[mantissa] {where}: MCP server {name!r} uses the old SSE transport (\"type\": \"sse\"); "
-                             "Strata speaks Streamable HTTP - most servers offer it at /mcp")
+            raise ValueError(f"MCP server {name!r} uses the old SSE transport (\"type\": \"sse\"); Mantissa speaks "
+                             "Streamable HTTP - most servers offer it at /mcp")
+        if not re.match(r"https?://", str(cfg["url"])):
+            raise ValueError(f"MCP server {name!r}: the address must start with http:// or https://")
         if not isinstance(cfg.get("headers") or {}, dict):
-            raise SystemExit(f"[mantissa] {where}: MCP server {name!r}: \"headers\" must be an object")
-        return cfg
-    if not isinstance(cfg.get("command"), str) or not cfg["command"].strip():
-        raise SystemExit(f"[mantissa] {where}: MCP server {name!r} needs \"command\" (a program to start) or \"url\"")
-    if not isinstance(cfg.get("args") or [], list):
-        raise SystemExit(f"[mantissa] {where}: MCP server {name!r}: \"args\" must be a list")
-    if not isinstance(cfg.get("env") or {}, dict):
-        raise SystemExit(f"[mantissa] {where}: MCP server {name!r}: \"env\" must be an object")
+            raise ValueError(f"MCP server {name!r}: \"headers\" must be an object")
+    else:
+        if not isinstance(cfg.get("command"), str) or not cfg["command"].strip():
+            raise ValueError(f"MCP server {name!r} needs \"command\" (a program to start) or \"url\"")
+        if not isinstance(cfg.get("args") or [], list):
+            raise ValueError(f"MCP server {name!r}: \"args\" must be a list")
+        if not isinstance(cfg.get("env") or {}, dict):
+            raise ValueError(f"MCP server {name!r}: \"env\" must be an object")
+    if not isinstance(cfg.get("disabledTools") or [], list):
+        raise ValueError(f"MCP server {name!r}: \"disabledTools\" must be a list")
     return cfg
 
 
+def _check_server(name, cfg, where) -> dict:
+    try:
+        return check_entry(name, cfg)
+    except ValueError as e:
+        raise SystemExit(f"[mantissa] {where}: {e}") from None
+
+
 def servers_from(block, where: str) -> dict[str, dict]:
-    """{"name": {...}} with the entries checked; `"disabled": true` leaves one out."""
+    """{"name": {...}} with the entries checked; one with `"disabled": true` is kept, listed but not started."""
     if block is None:
         return {}
     if not isinstance(block, dict):
         raise SystemExit(f"[mantissa] {where}: the MCP servers must be an object {{\"name\": {{...}}}}")
-    return {str(n): _check_server(n, c, where) for n, c in block.items()
-            if not (isinstance(c, dict) and c.get("disabled") is True)}
+    return {str(n): _check_server(n, c, where) for n, c in block.items()}
 
 
 def settings_from(cfg: dict) -> dict:
@@ -661,9 +858,31 @@ def settings_from(cfg: dict) -> dict:
     return out
 
 
-def hub_from_config(cfg: dict, mcp_config_path: str | None = None) -> McpHub | None:
+def app_servers(path) -> dict[str, dict]:
+    """The servers added in the app (its file, Claude Desktop's format).  A file that can't be read is set aside with
+    one log line, never a reason not to start: the app wrote it, the user can add the servers again."""
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        block = data.get("mcpServers") if isinstance(data, dict) else None
+        out = {}
+        for n, c in (block or {}).items():
+            try:
+                out[check_name(n)] = check_entry(n, c)
+            except ValueError as e:
+                print(f"[mantissa] {path}: {e}; left out", flush=True)
+        return out
+    except (OSError, ValueError) as e:
+        print(f"[mantissa] {path} can't be read ({e}); the servers added in the app are left out", flush=True)
+        return {}
+
+
+def hub_from_config(cfg: dict, mcp_config_path: str | None = None, app_path=None) -> McpHub | None:
     """The run config's `"mcp_servers"` (or `"mcpServers"`) plus the servers in the --mcp-config file (Claude
-    Desktop's format: {"mcpServers": {...}}); a name in both takes the file's entry.  None when there are none."""
+    Desktop's format: {"mcpServers": {...}}); a name in both takes the file's entry.  Then the app's own file
+    (`app_path`), which wins over both.  None when there are none and no app file to add them to."""
     servers = {}
     servers.update(servers_from(cfg.get("mcp_servers"), "config mcp_servers"))
     servers.update(servers_from(cfg.get("mcpServers"), "config mcpServers"))
@@ -677,9 +896,10 @@ def hub_from_config(cfg: dict, mcp_config_path: str | None = None) -> McpHub | N
         if block is None:
             raise SystemExit(f"[mantissa] --mcp-config {mcp_config_path}: expected {{\"mcpServers\": {{...}}}}")
         servers.update(servers_from(block, f"--mcp-config {mcp_config_path}"))
-    if not servers:
+    app = app_servers(app_path)
+    if not servers and not app and app_path is None:
         return None
-    return McpHub(servers, settings_from(cfg))
+    return McpHub(servers, settings_from(cfg), app_path=app_path, app=app)
 
 
 if __name__ == "__main__":                               # python -m serve.mcp config.json: list what a config offers

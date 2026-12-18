@@ -9,7 +9,7 @@
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, store} from "./lib.js";
+import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
         resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
@@ -407,26 +407,119 @@ function notes(patch) {
 }
 
 // ------------------------------------------------------------------ Tools (MCP)
-const MCP_STATE = {ready: ["ok", "Connected"], starting: ["info", "Starting"], failed: ["danger", "Failed"],
-                   stopped: ["warn", "Stopped"], idle: ["muted", "Waiting"]};
+// The MCP servers: each with its state, a switch, and its tools to turn off one by one; Add a server at the bottom, as a
+// program, an address or pasted JSON (serve/mcp.py keeps them in mcp.json next to the run config).  Only this PC adds
+// or changes one: it starts a program with the user's rights
 function Tools() {
   const servers = S.mcp.servers || [];
   const ready = servers.filter((s) => s.status === "ready" || s.status === "stopped");
   return html`<${Group}>
     <${Row} icon="tool" label="Let the model use MCP tools" sub=${`They run on ${here("this machine", "your PC")} with your rights, when the model calls them.`}>
       <${Switch} label="Let the model use MCP tools" on=${P.mcp !== false} onChange=${(v) => savePrefs({mcp: v})}/><//><//>
-    ${servers.length ? html`<${Group} cap=${`Servers in the run config · ${fmt(S.mcp.tools)} tools · ${ready.length} of ${servers.length} connected`}>
-      ${servers.map((s) => {
-        const [tone, label] = MCP_STATE[s.status] || ["muted", s.status];
-        const info = s.info && s.info.name ? ` · ${s.info.name}${s.info.version ? ` ${s.info.version}` : ""}` : "";
-        return html`<div class="mcp">
-          <div class="mcp__head"><span class=${`badge badge--${tone}`}><i class="badge__dot"></i>${label}</span>
-            <b>${s.name}</b><span class="muted">${s.transport} · ${fmt(s.tools.length)} tools${info}</span></div>
-          ${s.error ? html`<div class="msg-error">${s.error}</div>` : null}
-          ${s.tools.length ? html`<div class="mcp__tools">${s.tools.map((t) => html`<span class="tag" title=${t.description || ""}>${t.tool}</span>`)}</div>` : null}
-        </div>`;
-      })}<//>`
-    : html`<p class="set-note">No MCP servers yet. Add them to the run config as “mcpServers”, or start Mantissa with --mcp-config.</p>`}`;
+    <${McpServers} servers=${servers}/>`;
+}
+
+// arguments as one line: split at spaces, "quoted parts" kept whole (a Windows path with spaces)
+const splitArgs = (t) => [...t.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => (m[1] !== undefined ? m[1] : m[2]));
+const joinArgs = (a) => (a || []).map((x) => (/\s/.test(x) || x === "" ? `"${x}"` : x)).join(" ");
+const pairsText = (o, sep) => Object.entries(o || {}).map(([k, v]) => `${k}${sep}${v == null ? "" : v}`).join("\n");
+const pairs = (t, sep) => Object.fromEntries(t.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
+  const i = l.indexOf(sep);
+  return i < 0 ? [l, ""] : [l.slice(0, i).trim(), l.slice(i + 1).trim()];
+}));
+
+function McpServers({servers}) {
+  const [open, setOpen] = useState(null), [form, setForm] = useState(null), [busy, setBusy] = useState(false);
+  const canEdit = !remote && S.mcp.editable !== false;
+  const post = async (body, done, failed = "Not saved") => {
+    setBusy(true);
+    try { S.mcp = await api("api/mcp", {method: "POST", body}); emit(); loadMcp(); if (done) done(); }
+    catch (e) { toast("error", failed, e.message); }
+    setBusy(false);
+  };
+  const remove = async (s) => {
+    if (!(await confirmDialog(`Remove ${s.name}?`, s.in_config ? "<p>The run config's entry for it comes back.</p>"
+      : "<p>The model can no longer use its tools.</p>", "Remove", true))) return;
+    post({remove: s.name}, () => setOpen(null));
+  };
+  const editing = form && form.old;
+  if (!servers.length && !form && !canEdit) return html`<p class="set-note">No MCP servers yet. Add them from Mantissa on your PC.</p>`;
+  return html`<${Group} cap="Servers">
+    ${servers.map((s) => editing === s.name
+      ? html`<${McpForm} key=${s.name} old=${s} busy=${busy} onCancel=${() => setForm(null)} onSave=${(b, n) => post(b, () => { setForm(null); setOpen(n); })}/>`
+      : html`<${McpServer} key=${s.name} s=${s} open=${open === s.name} busy=${busy} canEdit=${canEdit}
+          onOpen=${() => setOpen(open === s.name ? null : s.name)} post=${post}
+          onEdit=${() => setForm({old: s.name})} onRemove=${() => remove(s)}/>`)}
+    ${form && !editing ? html`<${McpForm} busy=${busy} onCancel=${() => setForm(null)} onSave=${(b, n) => post(b, () => { setForm(null); setOpen(n); })}/>`
+      : canEdit && !form ? html`<button type="button" class="mcp-add" onClick=${() => setForm({})}><${Icon} name="plus" sm/>Add a server</button>` : null}<//>`;
+}
+
+const MCP_DOT = {ready: "ok", stopped: "ok", starting: "info", failed: "danger", idle: "muted", off: "muted"};
+function McpServer({s, open, busy, canEdit, onOpen, post, onEdit, onRemove}) {
+  const on = s.tools.filter((t) => t.on !== false).length;
+  const state = s.status === "failed" ? "Failed" : s.status === "starting" ? "Starting…" : s.status === "off" ? "Off"
+    : s.tools.length ? `${on === s.tools.length ? fmt(on) : `${fmt(on)} of ${fmt(s.tools.length)}`} tool${s.tools.length === 1 ? "" : "s"}` : "";
+  return html`<div class=${`mcp-srv${open ? " is-open" : ""}`}>
+    <div class="mcp-srv__head">
+      <button type="button" class="mcp-srv__open" aria-expanded=${String(open)} onClick=${onOpen}>
+        <i class=${`mcp-dot mcp-dot--${MCP_DOT[s.status] || "muted"}`} aria-hidden="true"></i>
+        <span class="mcp-srv__name">${s.name}</span>
+        <span class=${`mcp-srv__state${s.status === "failed" ? " is-bad" : ""}`}>${state}</span>
+        <${Icon} name="chevron-right" sm cls="mcp-srv__chev"/></button>
+      <${Switch} label=${`Use ${s.name}`} on=${s.enabled !== false} disabled=${busy} onChange=${(v) => post({enable: s.name, on: v})}/></div>
+    ${open ? html`<div class="mcp-srv__body">
+      ${s.error ? html`<p class="mcp-srv__error" title=${(s.log || []).join("\n")}>${s.error}</p>` : null}
+      ${s.tools.map((t) => html`<div class="mcp-tool" key=${t.tool} title=${t.description || ""}>
+        <span>${t.tool}</span>
+        <${Switch} label=${`Let the model use ${t.tool}`} on=${t.on !== false} disabled=${busy}
+          onChange=${(v) => post({tool: s.name, name: t.tool, on: v})}/></div>`)}
+      <div class="mcp-srv__btns">
+        ${s.enabled !== false ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${busy || s.status === "starting"}
+          onClick=${() => post({restart: s.name})}>Reconnect</button>` : null}
+        ${canEdit ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${busy} onClick=${onEdit}>Edit</button>` : null}
+        ${canEdit && s.source === "app" ? html`<button type="button" class="btn btn--ghost btn--sm mcp-srv__remove" disabled=${busy} onClick=${onRemove}>Remove</button>` : null}
+      </div></div>` : null}
+  </div>`;
+}
+
+// one field for a server: a command line, a web address or the JSON from its instructions
+const mcpJson = (t) => { if (!t.trim().startsWith("{")) return null; try { return JSON.parse(t); } catch (e) { return false; } };
+function McpForm({old, busy, onCancel, onSave}) {
+  const c = (old && old.config) || {};
+  const [name, setName] = useState(old ? old.name : "");
+  const [what, setWhat] = useState(c.url || [c.command, joinArgs(c.args)].filter(Boolean).join(" "));
+  const [vars, setVars] = useState(c.url ? pairsText(c.headers, ": ") : pairsText(c.env, "="));
+  const [showVars, setShowVars] = useState(!!vars);
+  const box = useRef(null);
+  useEffect(() => { const i = box.current && box.current.querySelector("input"); if (i) i.focus(); }, []);
+  const j = mcpJson(what), url = /^https?:\/\//i.test(what.trim());
+  const block = j && !("command" in j || "url" in j);          // a whole mcpServers block names its own servers
+  const ok = j === false ? false : block ? true : !!(name.trim() && what.trim());
+  const save = () => {
+    if (!ok || busy) return;
+    if (j && !old) return onSave({import: what, name: name.trim()}, block ? null : name.trim());
+    const [command, ...args] = splitArgs(what.trim());
+    const v = vars.trim();
+    const entry = j || (url ? {url: what.trim(), ...(v ? {headers: pairs(vars, ":")} : {})}
+      : {command, args, ...(c.cwd ? {cwd: c.cwd} : {}), ...(v ? {env: pairs(vars, "=")} : {})});
+    onSave({...(old ? {edit: old.name} : {add: true}), name: name.trim(), entry}, name.trim());
+  };
+  const enter = (e) => { if (e.key === "Enter") save(); if (e.key === "Escape") { e.stopPropagation(); onCancel(); } };
+  return html`<div class="mcp-form" ref=${box}>
+    <div class="mcp-form__row">
+      ${block ? null : html`<input class="input mcp-form__name" type="text" autocomplete="off" spellcheck=${false} aria-label="Name"
+        placeholder="Name" value=${name} onInput=${(e) => setName(e.target.value)} onKeyDown=${enter}/>`}
+      <input class="input mcp-form__what" type="text" autocomplete="off" spellcheck=${false} aria-label="Command, address or JSON"
+        placeholder="npx -y @modelcontextprotocol/server-filesystem C:\\Users\\you" value=${what}
+        onInput=${(e) => setWhat(e.target.value)} onKeyDown=${enter}/></div>
+    ${showVars ? html`<textarea class="input input--area mcp-form__vars" rows="2" spellcheck=${false} aria-label=${url ? "Headers" : "Environment variables"}
+        placeholder=${url ? "Authorization: Bearer …" : "GITHUB_TOKEN=…"} value=${vars} onInput=${(e) => setVars(e.target.value)}></textarea>` : null}
+    <div class="mcp-form__foot">
+      <span class="mcp-form__hint">${j === false ? "This JSON isn't valid yet." : "A command, a web address or the JSON from the server's page."}</span>
+      ${showVars || j ? null : html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => setShowVars(true)}>${url ? "Headers" : "Variables"}</button>`}
+      <button type="button" class="btn btn--ghost btn--sm" onClick=${onCancel}>Cancel</button>
+      <button type="button" class="btn btn--primary btn--sm" disabled=${!ok || busy} onClick=${save}>${old ? "Save" : "Add"}</button>
+    </div></div>`;
 }
 
 // ------------------------------------------------------------------ Connect your tools (as in v1.1.52: both APIs' base URLs,

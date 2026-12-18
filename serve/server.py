@@ -78,6 +78,7 @@ from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
+from serve.mcp import McpHub, settings_from  # noqa: E402  (Settings > Tools: servers added in the app)
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
@@ -7712,7 +7713,8 @@ def make_handler(svc: Service):
             if path == "/mcp":
                 # the MCP servers, their state and tools (the web app's switch and Monitor card)
                 if self._authorized():
-                    self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
+                    local = self.who is not None and self.who.cls == "loopback"
+                    self._json(200, svc.mcp.status(secrets=local) if svc.mcp else {"servers": [], "tools": 0})
                 return
             if path == "":
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
@@ -7918,6 +7920,9 @@ def make_handler(svc: Service):
                 if path == "/api/port":
                     self._port()
                     return
+                if path == "/api/mcp":                  # Settings > Tools: the MCP servers (serve/mcp.py)
+                    self._mcp_post()
+                    return
                 if path in ("/api/app/setup", "/api/app/folder"):
                     self._app_action(path.rsplit("/", 1)[1])
                     return
@@ -8074,6 +8079,48 @@ def make_handler(svc: Service):
                 self._json(403, {"error": {"message": f"{what} only from Mantissa's own page"}})
                 return False
             return True
+
+        def _mcp_post(self):
+            """POST /api/mcp, Settings > Tools: {"add": {name, entry}}, {"edit": old name, name, entry},
+            {"import": JSON text, name}, {"remove": name}, {"enable": name, on}, {"tool": name, tool, on},
+            {"restart": name} -> GET /mcp's answer.  Adding or changing a server starts a program on this PC with the
+            user's rights, so only this PC may do that; turning servers and tools on or off is open to the app."""
+            body = self._body()
+            if not self._own_page("MCP servers can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                local = self.who is not None and self.who.cls == "loopback"
+                if svc.mcp is None:
+                    svc.mcp = McpHub({})
+                hub = svc.mcp
+                if any(k in req for k in ("add", "edit", "import", "remove")):
+                    if not local:
+                        self._json(403, {"error": {"message": "MCP servers are added and changed on the PC "
+                                                              "Mantissa runs on"}})
+                        return
+                    if hub.app_path is None:
+                        raise ValueError("this Mantissa has no run config to keep MCP servers next to")
+                if "add" in req or "edit" in req:
+                    hub.put(req.get("name"), dict(req.get("entry") or {}), old=req.get("edit"))
+                elif "import" in req:
+                    hub.import_json(str(req["import"]), str(req.get("name") or ""))
+                elif "remove" in req:
+                    hub.remove(str(req["remove"]))
+                elif "enable" in req:
+                    hub.set_enabled(str(req["enable"]), bool(req.get("on")))
+                elif "tool" in req:
+                    hub.set_tool(str(req["tool"]), str(req.get("name") or ""), bool(req.get("on")))
+                elif "restart" in req:
+                    hub.restart(str(req["restart"]))
+                else:
+                    raise ValueError("nothing to do")
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, hub.status(secrets=local))
 
         def _context(self):
             # It reloads the model for every client, so only the app's own page may ask for it
@@ -9245,7 +9292,12 @@ def main() -> int:
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
         tok = ST.Tokenizer.from_dir(tpath)              # with the model's own pre-tokenizer (#27)
-    hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
+    # before the minutes of loading: a bad entry stops here.  The servers added in Settings > Tools are kept in
+    # mcp.json next to the run config (every model's config is in that folder: they share them), else in Mantissa's
+    mcp_app = str(Path(a.config).resolve().with_name("mcp.json") if a.config else ROOT / "mcp.json")
+    hub = hub_from_config(cfg, a.mcp_config, mcp_app)
+    if hub is None:
+        hub = McpHub({}, settings_from(cfg))
     # the model's own chat template (exported with its tokenizer), else the original model's.  Read before the load:
     # the config's reasoning_effort is checked here, not after the minutes of loading (#807)
     template = ChatTemplate(chat_template_path(tpath))
@@ -9448,13 +9500,13 @@ def main() -> int:
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
         except (OSError, ValueError):
             svc.shared = {}
-    if hub is not None:
-        import atexit
-        svc.mcp = hub
+    svc.mcp = hub
+    if hub.servers:
         print(f"[mantissa] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
               f"chat: {', '.join(hub.servers)}", flush=True)
-        hub.start()
-        atexit.register(hub.close)                      # the servers Strata started end with it
+    hub.start()
+    import atexit                                       # (main imports it again below: a local name here)
+    atexit.register(hub.close)                          # the servers Mantissa started end with it (and the app's later)
     try:
         svc.check_arch()                                # (a MoE the engine was not checked on: before the port opens)
     except arch_check.ArchRefused as e:

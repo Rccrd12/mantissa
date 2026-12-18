@@ -27,6 +27,7 @@ td.log
 /.venv/
 /.venv-ui/
 /.ui-dev-webview/
+/mcp.json
 /build/
 /third_party/llama.cpp/
 /models/
