@@ -19,9 +19,8 @@ Back to the [README](../../README.md) · the other model: [Qwen4-35B-A3B](qwen4-
 |---|---|---|
 | **8 GB laptop, decode** | UD-Q4_K_XL, 128K context: 34–44 tok/s. llama.cpp b13171 with the best expert offload that fits decodes 18–20, Unsloth Studio's automatic settings 5–11 | The experts stay in RAM with a VRAM cache of the ones in use. The CPU computes the ones that miss instead of copying them over PCIe. A whole token is one CUDA graph |
 | **8 GB laptop, reading a long prompt** | UD-Q4_K_XL: a 37K-token prompt in 27 s, against 1 min 10 s for tuned llama.cpp b13171 | Big lent chunks; the next layer's experts are copied while the GPU computes the current one |
-| **16 and 12 GB** (L4) | UD-Q4_K_XL: 42.2 and 37.0 tok/s, 1.5–1.7× Strata on the same file | The cache holds most of what the text uses, and the CPU computes the rest at the same time |
+| **16 and 12 GB** (L4) | UD-Q4_K_XL: 42.2 and 37.0 tok/s | The cache holds most of what the text uses, and the CPU computes the rest at the same time |
 | **24 GB** | UD-Q4_K_XL: a tie with the original engine, 47.2 against 46.7 tok/s | Every expert fits in VRAM: the original engine's path |
-| **12, 8 and 6 GB against Strata's own packs** | Ties, 37.0 / 25.4 / 16.4 against 35.7 / 24.8 / 17.0 tok/s; with only 4 CPU cores Strata is faster, 24.8 against 20.8 | Strata's SQ-10 pack is a smaller quantization, 10.5 GB against 17.6, so less of it lives outside the card |
 | **4 and 6 GB** (L4) | UD-Q4_K_XL: 14.1 and 16.4 tok/s. Prompts at 893 tok/s on 6 GB, but 375 on 4 GB against the original engine's 679 | A small cache lends almost all of itself to the prompt; on 4 GB it is too small to lend big chunks |
 | **Setup** | The model and a context size are all it needs | At load it measures the free VRAM, the PCIe link and the CPU, picks the settings and prints them |
 
@@ -100,28 +99,27 @@ The smaller cards here are simulated: the laptop or an L4 with part of its VRAM 
 
 The 8 and 4 GB rows are from 2026-12-12, the median of 3 runs; after a 53 and a 37,000-token prompt the 4 GB case decodes 27.1 and 21.7 tok/s and reads the long prompt at 501 tok/s. The 6 GB row is from an earlier build, whose prompt reading was slower. With 2.8 GiB free the engine doesn't start: the cache needs a floor next to the dense weights. More rows are in the [bench notes](../../bench/inkling2-mini/README.md#the-laptop-as-a-smaller-card).
 
-**Four engines on one card, from 24 GB down to 4 GB.** A Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), every engine with a 131K context, the same 5,500-token prompt and 512 tokens to write, with no drafter. Smaller cards were made by holding the rest of the VRAM, the same for every engine, and every engine started as a new user would start it: the original maya-inkling-mini with only `IK2_KV=fp8`, llama.cpp with only the model and the context. The first four columns load the same **UD-Q4_K_XL** file (17.6 GB); the last is [Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) with its own SQ pack for that card size, at its factory settings. Decode in tok/s:
+**Three engines on one card, from 24 GB down to 4 GB.** A Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), every engine with a 131K context, the same 5,500-token prompt and 512 tokens to write, with no drafter. Smaller cards were made by holding the rest of the VRAM, the same for every engine, and every engine started as a new user would start it: the original maya-inkling-mini with only `IK2_KV=fp8`, llama.cpp with only the model and the context. All three load the same **UD-Q4_K_XL** file (17.6 GB). Decode in tok/s:
 
-<p align="center"><img src="../../assets/inkling2-mini-l4-engines.svg" alt="Out of the box, decode speed on one NVIDIA L4 with VRAM held back to act as 24, 16, 12, 8 and 6 GB cards. Mantissa: 47.2, 42.2, 37.0, 25.4, 16.4 tok/s. Original maya-inkling-mini as it starts: 46.7, 7.0, 11.4, 11.4, 5.9. Plain llama-server: 34.1, 9.7, 3.5, then does not start. Strata on the same GGUF: 32.8, 28.7, 22.3, 14.2, 9.5. Strata with its own smaller packs: 32.9, 32.0, 35.7, 24.8, 17.0." width="860"></p>
+<p align="center"><img src="../../assets/inkling2-mini-l4-engines.svg" alt="Out of the box, decode speed on one NVIDIA L4 with VRAM held back to act as 24, 16, 12, 8 and 6 GB cards. Mantissa: 47.2, 42.2, 37.0, 25.4, 16.4 tok/s. Original maya-inkling-mini as it starts: 46.7, 7.0, 11.4, 11.4, 5.9. Plain llama-server: 34.1, 9.7, 3.5, then does not start." width="860"></p>
 
-| Free VRAM | **Mantissa** | Original maya-inkling-mini | llama.cpp, default `llama-server` | Strata, same GGUF | Strata, own SQ pack |
-|---|---:|---:|---:|---:|---:|
-| 24 GB (whole card) | **47.2** | 46.7 | 34.1 | 32.8 | 32.9 (SQ-20, 19.4 GB) |
-| 16 GB | **42.2** | 7.0 | 9.7 | 28.7 | 32.0 (SQ-15, 14.3 GB) |
-| 12 GB | **37.0** | 11.4 | 3.5 | 22.3 | 35.7 (SQ-10, 10.5 GB) |
-| 8 GB | **25.4** | 11.4 | doesn't start | 14.2 | 24.8 (SQ-10) |
-| 8 GB, 4 CPU cores | 20.8 | 6.6 | doesn't start | 12.4 | **24.8** (SQ-10) |
-| 6 GB | 16.4 | 5.9 | doesn't start | 9.5 | **17.0** (SQ-10) |
-| 4 GB | **14.1** | 5.8 | – | – | – |
+| Free VRAM | **Mantissa** | Original maya-inkling-mini | llama.cpp, default `llama-server` |
+|---|---:|---:|---:|
+| 24 GB (whole card) | **47.2** | 46.7 | 34.1 |
+| 16 GB | **42.2** | 7.0 | 9.7 |
+| 12 GB | **37.0** | 11.4 | 3.5 |
+| 8 GB | **25.4** | 11.4 | doesn't start |
+| 8 GB, 4 CPU cores | **20.8** | 6.6 | doesn't start |
+| 6 GB | **16.4** | 5.9 | doesn't start |
+| 4 GB | **14.1** | 5.8 | – |
 
 What it says:
 
-* **On the same file, out of the box, Mantissa is ahead from 16 GB down:** 1.4–1.8× Strata and 2–6× the original engine started without its 8 GB settings. At 24 GB it ties the original, since both keep every expert in VRAM.
-* **Strata's own SQ-10 pack ties it at 12, 8 and 6 GB,** and with only 4 CPU cores it is faster.
-* **Prompt reading is ahead down to 6 GB and behind at 4 GB:** 1,392–1,622 tok/s from 16 to 8 GB against 728–1,060 for Strata's packs, 893 at 6 GB, 375 at 4 GB against the original's 679.
+* **On the same file, out of the box, Mantissa is ahead from 16 GB down:** 2–6× the original engine started without its 8 GB settings, and llama.cpp's defaults don't start below 12 GB. At 24 GB it ties the original, since both keep every expert in VRAM.
+* **Prompt reading is ahead down to 6 GB and behind at 4 GB:** 1,392–1,622 tok/s from 16 to 8 GB, 893 at 6 GB, 375 at 4 GB against the original's 679.
 * **Differences under ~5% are ties.** llama.cpp's defaults don't fit a 131K context at 8 GB or less; tuned offload isn't measured on the L4.
 
-Mantissa's column is from 2026-12-02 with the [L4 notebook](../../bench/inkling2-mini/colab-l4-main-refresh.ipynb), the others from 2026-12-01. Strata ran through its chat API and the two Inkling engines from the command line, which costs Strata a little. The L4 is a 72 W server card on a 6-core VM, so real cards with the same VRAM and a desktop CPU should all do better. With about 7 GiB or more free, prompts are read in 8,192-token chunks, which can cost 3–9% of the decode in the 8, 12 and 16 GB rows, for prompts up to 55% faster. Full table with prompt speeds, versions and commits: [bench/inkling2-mini](../../bench/inkling2-mini/README.md#2-nvidia-l4-on-colab-four-engines). The [plug and play notebook](../../bench/inkling2-mini/colab-plug-and-play.ipynb) shows what the engine picks on each card size.
+Mantissa's column is from 2026-12-02 with the [L4 notebook](../../bench/inkling2-mini/colab-l4-main-refresh.ipynb), the others from 2026-12-01. The L4 is a 72 W server card on a 6-core VM, so real cards with the same VRAM and a desktop CPU should all do better. With about 7 GiB or more free, prompts are read in 8,192-token chunks, which can cost 3–9% of the decode in the 8, 12 and 16 GB rows, for prompts up to 55% faster. Full table with prompt speeds, versions and commits: [bench/inkling2-mini](../../bench/inkling2-mini/README.md#2-nvidia-l4-on-colab-three-engines). The [plug and play notebook](../../bench/inkling2-mini/colab-plug-and-play.ipynb) shows what the engine picks on each card size.
 
 **24 GB: the original engine's path.** All 3,072 experts, the dense weights and an FP8 KV cache fit on one 24 GB card, with up to 344K context. The original project measured on one RTX 3090 at 300 W, UD-Q4_K_XL:
 

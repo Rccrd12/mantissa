@@ -187,32 +187,21 @@ If you find a faster llama.cpp command for an 8 GB card, open an issue with it a
 
 The 2026-12-01 version of this section compared against the Unsloth Studio profile the owner used day to day. It had `--no-op-offload`, which makes llama.cpp do the CPU-side experts' prompt work on the CPU, and small batches (`-b 512 -ub 128`), so it read the 37K prompt in 10 min 20 s (Q3, 60 tok/s) and 4 min 17 s (Q4, 145 tok/s): a measure of that profile, not of llama.cpp, which with the settings above reads it in 38.5 and 42.1 s. That run also gave mantissa-ik2 59 s (632 tok/s) for the 37K prompt at a 64K context; `main` now takes 33–37 s at 128K (48.5 s before #17). Its other Studio numbers (automatic settings at 64K: 9.6 tok/s with the drafter, 12.3–12.6 without; the LRU cache forced on: 4–5 tok/s) were at a different context and aren't comparable with the table above.
 
-## 2. NVIDIA L4 on Colab: four engines
+## 2. NVIDIA L4 on Colab: three engines
 
-Same machine as below (NVIDIA L4, 12 vCPU / 6 cores, AVX-512, CUDA 13.0), a 5,500-token prompt, 512 tokens generated, a 131,072-token context, no drafter. Smaller cards: an outside process holds the rest of the VRAM, the same amount for every engine; "4 cores" pins the run to 4 CPU cores. The first four engines load the same file, Unsloth's current `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`, 17.6 GB). Prompt / decode in tok/s:
+Same machine as below (NVIDIA L4, 12 vCPU / 6 cores, AVX-512, CUDA 13.0), a 5,500-token prompt, 512 tokens generated, a 131,072-token context, no drafter. Smaller cards: an outside process holds the rest of the VRAM, the same amount for every engine; "4 cores" pins the run to 4 CPU cores. The three engines load the same file, Unsloth's current `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`, 17.6 GB). Prompt / decode in tok/s:
 
-| Card | mantissa-ik2, plug and play | Original maya-inkling-mini | llama.cpp, default `llama-server` | Strata, same GGUF |
-|---|---:|---:|---:|---:|
-| 24 GB (whole card) | 1,423.6 / **47.27** (every expert in VRAM) | 1,732.4 / **46.70** (every expert in VRAM) | 633.1 / **34.11** | 958 / **32.8** |
-| 16 GB | 1,043.5 / **41.75** | 649.3 / **6.98** | 132.6 / **9.68** | 620 / **28.7** |
-| 12 GB | 701.3 / **35.66** | 677.8 / **11.37** | 111.1 / **3.49** | 409 / **22.3** |
-| 8 GB | 708.1 / **24.49** | 675.4 / **11.42** | out of memory at start (7.0 GiB compute buffer) | 250 / **14.2** |
-| 8 GB, 4 cores | 757.2 / **20.10** | 678.3 / **6.56** | out of memory at start | 250 / **12.4** |
-| 6 GB | 200.6 / **16.95** | 678.4 / **5.91** | out of memory at start (KV cache) | 209 / **9.5** |
-| 4 GB | (not run) | 679 / **5.8** | | |
+| Card | mantissa-ik2, plug and play | Original maya-inkling-mini | llama.cpp, default `llama-server` |
+|---|---:|---:|---:|
+| 24 GB (whole card) | 1,423.6 / **47.27** (every expert in VRAM) | 1,732.4 / **46.70** (every expert in VRAM) | 633.1 / **34.11** |
+| 16 GB | 1,043.5 / **41.75** | 649.3 / **6.98** | 132.6 / **9.68** |
+| 12 GB | 701.3 / **35.66** | 677.8 / **11.37** | 111.1 / **3.49** |
+| 8 GB | 708.1 / **24.49** | 675.4 / **11.42** | out of memory at start (7.0 GiB compute buffer) |
+| 8 GB, 4 cores | 757.2 / **20.10** | 678.3 / **6.56** | out of memory at start |
+| 6 GB | 200.6 / **16.95** | 678.4 / **5.91** | out of memory at start (KV cache) |
+| 4 GB | (not run) | 679 / **5.8** | |
 
-And Strata with its own pack for each card size (a different quantization: SQ-20 19.4 GB, SQ-15 14.3 GB, SQ-10 10.5 GB), launched as it comes, with its own tuning and drafting choices:
-
-| Card | Pack | Prompt / decode |
-|---|---|---:|
-| 24 GB | SQ-20 | 1,022 / **32.9** |
-| 16 GB | SQ-15 | 1,031 / **32.0** |
-| 12 GB | SQ-10 | 1,060 / **35.7** |
-| 8 GB | SQ-10 | 728 / **24.8** |
-| 8 GB, 4 cores | SQ-10 | 726 / **24.8** |
-| 6 GB | SQ-10 | 464 / **17.0** |
-
-Versions: mantissa-ik2 `3e72683` (#9's branch), the original `262540e` (Maya v1.1.84), llama.cpp `92f76e5` (master), Strata's Inkling 2 Mini engine 0.1.71 (CUDA). The two Mantissa engines ran from the command line (`--tokens`, `--gen`); llama.cpp and Strata through their OpenAI-compatible chat endpoint, which adds a little overhead to theirs. llama.cpp ran with no settings beyond the model and the context, as a new user would start it; tuned expert offload (`-ot`, `--n-cpu-moe`) is not measured here.
+Versions: mantissa-ik2 `3e72683` (#9's branch), the original `262540e` (Maya v1.1.84), llama.cpp `92f76e5` (master). The two Inkling engines ran from the command line (`--tokens`, `--gen`); llama.cpp through its OpenAI-compatible chat endpoint, which adds a little overhead to it. llama.cpp ran with no settings beyond the model and the context, as a new user would start it; tuned expert offload (`-ot`, `--n-cpu-moe`) is not measured here.
 
 After this run, the prompt fixes merged into `main` with #9 (`--chunk 4096` where every expert fits in VRAM, the lent chunk taken from the pool that can lend the most, the cache following the GPU's memory off Windows too) changed mantissa-ik2's rows:
 
