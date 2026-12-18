@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## 2.0.5 (unreleased)
+## 2.0.5 (2026-12-18)
 
 **The model works on copies of your files.** Each chat has a folder of its own: the model copies a file
 or a folder of this PC into it, then reads, searches and changes the copies, never the originals. Under the answer each
@@ -182,6 +182,32 @@ read, how much of it from the cache, and wrote, the answers, the average writing
 working, the last 30 days and each model's share and speed. The sidebar's Saved line is gone. The count is kept in
 `token-usage.json` beside the configs (`MANTISSA_USAGE_PATH` names another file); the tokens of `token-savings.json`
 carry over once, speeds start counting now.
+
+**Chats are named by the model.** After the first answer the model gives the chat a short title in the language of the
+conversation, in place of the first words of the question.
+
+**Deleting a chat's last message deletes the chat.** It leaves the sidebar with Undo, instead of staying there empty
+and coming back with its message at the next load.
+
+**"Loading the model · 40%" in the chat.** A message sent while the model is not loaded shows the load's progress, from
+the last load's time, instead of "Reading the prompt".
+
+**Thinking › Hide leaves only the head.** The hidden thinking no longer keeps an empty box under it, and Hide and Show
+take every click while the model thinks.
+
+**The report's "draft switch" line is whole.** On Windows the engine and the server now append to the log through
+handles that write at its end, so one line no longer cuts into another.
+
+**Qwen3.8-Flash-Next starts with the experts it uses in VRAM.** The setup ranks another Qwen4-engine model's expert
+profile by the experts its answers route to, instead of every expert in turn; the guide's table now gives the first
+pass of each question, beside llama.cpp's.
+
+**K-quant files share the misses with the PCIe link.** When the CPU reads experts faster than the link, the link still
+takes its share of the missed experts instead of none: Qwen4 35B UD-Q4_K_XL on an 8 GB RTX 5070 Laptop decodes 79.6
+tok/s instead of 69.0 (`tools/ab_engine.py`, 5 prompts).
+
+**The Models page shows Mistral's and Gemma's logos.** A hand-written config of a GGUF shows the quant from the file's
+name and counts only its own files in its size.
 
 ## 2.0.4 (2026-12-16)
 
