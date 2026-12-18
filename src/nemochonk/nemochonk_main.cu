@@ -1224,13 +1224,63 @@ struct Engine {
         w.n_in = n_in;
         w.n_out = n_out;
         w.type = (int) t->type;
-        const size_t bytes = strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1];
+        size_t bytes = strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1];
+        const uint8_t* src = g->tensor_data(*t);
+        std::vector<uint8_t> conv;
+        if (dense_q != 0 && w.type == 8 && (dense_q_head || name != "output.weight")) {
+            conv = requant_q8_0(src, bytes / 34, dense_q);
+            w.type = dense_q == 4 ? 2 : 6;
+            src = conv.data();
+            bytes = conv.size();
+        }
         void* d = nullptr;
         CK(cudaMalloc(&d, bytes));
-        CK(cudaMemcpy(d, g->tensor_data(*t), bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
         vram_weights += bytes;
         w.p = d;
         return w;
+    }
+    // NEMO_DENSE_Q=5 (or 4): the Q8_0 matrices on the GPU as Q5_0 (Q4_0), as ggml's reference quantizer makes them
+    // from the Q8_0 values - a third (half) less VRAM, the room going to the experts' cache; the output head stays
+    // Q8_0 unless NEMO_DENSE_Q_HEAD=1.  Off by default: it changes the model's numbers.
+    int dense_q = 0;
+    bool dense_q_head = false;
+    static std::vector<uint8_t> requant_q8_0(const uint8_t* q8, size_t nb, int bits) {
+        const size_t ob = bits == 4 ? 18 : 22;
+        std::vector<uint8_t> out(nb * ob);
+        std::vector<std::thread> th;
+        const int nt = 8;
+        for (int k = 0; k < nt; ++k)
+            th.emplace_back([&, k] {
+                float x[32];
+                for (size_t b = nb * k / nt; b < nb * (k + 1) / nt; ++b) {
+                    strata::dequantize_q8_0(q8 + b * 34, x);
+                    float amax = 0.0f, mx = 0.0f;
+                    for (int j = 0; j < 32; ++j)
+                        if (std::fabs(x[j]) > amax) { amax = std::fabs(x[j]); mx = x[j]; }
+                    uint8_t* o = out.data() + b * ob;
+                    const float dd = bits == 4 ? mx / -8.0f : mx / -16.0f, id = dd != 0.0f ? 1.0f / dd : 0.0f;
+                    const __half hd = __float2half(dd);
+                    std::memcpy(o, &hd, 2);
+                    if (bits == 4) {
+                        for (int j = 0; j < 16; ++j) {
+                            const int a = std::min(15, (int) (x[j] * id + 8.5f)), c = std::min(15, (int) (x[j + 16] * id + 8.5f));
+                            o[2 + j] = (uint8_t) (a | (c << 4));
+                        }
+                    } else {
+                        uint32_t qh = 0;
+                        for (int j = 0; j < 16; ++j) {
+                            const int a = std::min(31, (int) (x[j] * id + 16.5f)), c = std::min(31, (int) (x[j + 16] * id + 16.5f));
+                            o[6 + j] = (uint8_t) ((a & 0x0F) | ((c & 0x0F) << 4));
+                            qh |= ((uint32_t) (a & 0x10) >> 4) << j;
+                            qh |= ((uint32_t) (c & 0x10) >> 4) << (j + 16);
+                        }
+                        std::memcpy(o + 2, &qh, 4);
+                    }
+                }
+            });
+        for (auto& t : th) t.join();
+        return out;
     }
     // y = W x (W as stored; x f32 on the GPU)
     void mv(const DW& w, const float* xin, float* yout) { mv_raw(w.p, w.type, w.n_in, w.n_out, xin, yout); }
@@ -1244,7 +1294,7 @@ struct Engine {
 #if defined(NEMO_MMQ)
         namespace mq = strata::prefill::mmq;
         if (mmq_ok && T > GROUP_FROM && mmq_ctx && mq_dense && w.n_in <= mq_cols && w.n_in % 256 == 0 &&
-            mq::supported(w.type)) {
+            (mq::supported(w.type) || mq::supported_extra(w.type))) {
             mq::quantize(xin, nullptr, mq_x, w.type, w.n_in, w.n_in, T, s);
             mq::Product pr;
             pr.w = w.p; pr.type = w.type; pr.w_rows = w.n_out; pr.w_cols = w.n_in;
@@ -1332,6 +1382,9 @@ struct Engine {
     }
 
     void load(const std::string& path, double cache_gb) {
+        dense_q = env_int("NEMO_DENSE_Q", 0, 0, 8);
+        if (dense_q != 0 && dense_q != 4 && dense_q != 5) die("NEMO_DENSE_Q: 4 or 5");
+        dense_q_head = env_on("NEMO_DENSE_Q_HEAD", false);
         g = std::make_unique<Gguf>(path);
         const strata::MetaValue* arch = g->get("general.architecture");
         if (!arch || arch->s != "nemochonk") die(path + ": architecture " + (arch ? arch->s : "?") + ", not nemochonk");
