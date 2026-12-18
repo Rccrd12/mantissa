@@ -9,6 +9,16 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.1.0 (2026-12-18)
 
+**Mantissa opens on the chat.** With the model not loaded yet it opened on the Models page; the first message loads
+the model, as Load does.
+
+**A scanned PDF attaches before the model has loaded.** With a model that reads images but was not loaded yet, its pages
+were refused as if the model read none; they now attach as pictures, as they do once it has loaded.
+
+**A model without images reads a scanned PDF's text.** Its pages are read by the OCR Windows already has, up to 20, and
+attached as text with a note that names and numbers may be misread; elsewhere by tesseract when it is installed. Without
+an OCR the message says to choose a model that reads images.
+
 **The model works on copies of your files.** Each chat has a folder of its own: the model copies a file
 or a folder of this PC into it, then reads, searches and changes the copies, never the originals. Under the answer each
 changed copy shows its differences and **Write it over the original**, which is the only way a change reaches your file.

@@ -2855,6 +2855,12 @@ class Service:
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
 
+    def images_on(self) -> bool:
+        """Whether this model reads pictures: its vision encoder is running, or it is not loaded yet and its config
+        has one (--start-unloaded: the encoder starts with the model, which a request with pictures loads).  A
+        scanned PDF sent before the first load is pictures, as it is after it."""
+        return self.vision is not None or (self.standby is not None and self.standby_images)
+
     def cjk_supported(self) -> bool:
         """Whether "block_cjk" works here: an engine that applies a logit bias (INFO logit_bias=1) and a vocabulary."""
         return (getattr(self.engine, "info", None) or {}).get("logit_bias") == 1 and \
@@ -8450,7 +8456,7 @@ def make_handler(svc: Service):
                     # file parts (OpenAI file / Responses input_file / Anthropic document): their text, or a
                     # scanned PDF's pages as pictures, before anything reads the messages (serve/attach.py)
                     attach.expand_request(req, {"/v1/responses": "responses", "/v1/messages": "anthropic"}.get(
-                        path, "openai"), want_images=svc.vision is not None,
+                        path, "openai"), want_images=svc.images_on(),
                         text_limit=text_file_limit(svc.engine.max_context))
                 if path == "/v1/chat/completions":
                     self._openai(req)
@@ -8695,7 +8701,7 @@ def make_handler(svc: Service):
                                                                                  "application/pdf" else "file")
             # the same text-file cap health advertises (the page's own limit), and the same images flag: a model
             # without vision gets a clear error instead of pictures its request would drop
-            self._json(200, attach.extract(name, raw, want_images=svc.vision is not None,
+            self._json(200, attach.extract(name, raw, want_images=svc.images_on(),
                                            text_limit=text_file_limit(svc.engine.max_context)))
 
         def _sse(self):
@@ -10013,8 +10019,8 @@ def main() -> int:
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
-    # (not loaded yet: the page opens on the Models page, where the model is chosen and loaded)
-    page = f"http://{here}:{a.port}/" + ("#models" if svc.standby is not None else "")
+    # (the chat, loaded or not: the first message loads the model, and the Models page is one click away)
+    page = f"http://{here}:{a.port}/"
     svc.app_quit = lambda: request_stop(stop, "Mantissa's window was closed")
     app_note(url=page, pid=os.getpid())                 # (Mantissa for Windows: its window shows the page now)
     if os.environ.get("MANTISSA_APP_READY"):
