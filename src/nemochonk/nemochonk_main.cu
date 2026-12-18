@@ -1138,6 +1138,7 @@ struct Engine {
             q_lat_b.resize(TMAX);
             if (mtp && !g4cpu::fast(L[mtp_li].up_type)) die("the MTP head's experts have no CPU kernel");
             if (env_on("NEMO_LANE_BENCH", false)) lane_bench();
+            if (const char* v = std::getenv("NEMO_LANE_BENCH2"); v != nullptr && std::atoi(v) > 0) lane_bench2(std::atoi(v));
             std::fprintf(stderr, "nemochonk: CPU lane on, %d threads: the experts the cache doesn't hold computed from "
                          "RAM, at most %d a token taken into the cache\n", pool->size(), admit_max);
         } else {
@@ -1333,6 +1334,49 @@ struct Engine {
     static int env_int(const char* name, int dflt, int lo, int hi) {
         const char* v = std::getenv(name);
         return v == nullptr ? dflt : std::max(lo, std::min(hi, std::atoi(v)));
+    }
+    // NEMO_LANE_BENCH2=K: the lane as a generated token runs it - K random experts of a random MoE layer, one token -
+    // 300 calls over all the layers (cold, from the mapped file), then the same 300 calls again (now in the page cache
+    // and the working set), the phases per call each time
+    void lane_bench2(int K) {
+        std::vector<int> moe;
+        for (int i = 0; i < n_layer; ++i) if (L[i].ffn == Ffn::Moe && !L[i].no_cache) moe.push_back(i);
+        if (moe.empty()) return;
+        std::mt19937 rng(7);
+        std::vector<std::pair<int, std::vector<int>>> calls;
+        for (int c = 0; c < 300; ++c) {
+            const int li = moe[rng() % moe.size()];
+            std::vector<int> es;
+            while ((int) es.size() < K) {
+                const int e = (int) (rng() % n_expert);
+                if (std::find(es.begin(), es.end(), e) == es.end()) es.push_back(e);
+            }
+            calls.emplace_back(li, es);
+        }
+        for (int i = 0; i < latent; ++i) h_lat_b[i] = std::sin(0.37f * i);
+        for (int rep = 0; rep < 2; ++rep) {
+            const bool pf = prof;
+            prof = true;
+            for (double& x : lane_ph) x = 0;
+            lane_calls = 0;
+            const double t0 = now_s();
+            for (const auto& [li, es] : calls) {
+                std::vector<std::pair<int, std::vector<std::pair<int, float>>>> cpu;
+                for (int k = 0; k < (int) es.size(); ++k) {
+                    pick_rank[es[k]] = k;
+                    cpu.push_back({es[k], {{0, 0.1f}}});
+                }
+                lane_experts(L[li], cpu, 1);
+            }
+            const double tt = now_s() - t0;
+            std::fprintf(stderr, "nemochonk: lane bench2 %s, %d experts a call: %.3f ms a call (quantize %.3f, up %.3f, "
+                         "relu2 %.3f, down %.3f, sum %.3f)\n", rep ? "again" : "cold", K, tt / calls.size() * 1e3,
+                         lane_ph[0] / lane_calls * 1e3, lane_ph[1] / lane_calls * 1e3, lane_ph[2] / lane_calls * 1e3,
+                         lane_ph[3] / lane_calls * 1e3, lane_ph[4] / lane_calls * 1e3);
+            prof = pf;
+            for (double& x : lane_ph) x = 0;
+            lane_calls = 0;
+        }
     }
     double lane_ph[5] = {};
     long lane_calls = 0;
