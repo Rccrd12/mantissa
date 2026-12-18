@@ -385,6 +385,7 @@ public:
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
     uint64_t file_size() const { return size_; }
+    const std::string& path() const { return path_; }
 
     const TensorInfo* find(const std::string& name) const {
         for (const auto& t : tensors_)
