@@ -1216,10 +1216,11 @@ class MistralRewriter(InklingRewriter):
 
 
 def mistral_render(messages: list[dict], tools: list[dict] | None, effort: str = "low") -> str:
-    """Mistral 5 Nano's prompt as Mistral's own tokenizer (mistral-common) writes it.  The GGUF's template has no
-    tools and no tool turns, so it is not used: the tools go as [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS] just before
-    the last user message, a past call as the model writes it ([TOOL_CALLS]NAME[ARGS]{...}</s>) and a tool's result
-    as [TOOL_RESULTS]...[/TOOL_RESULTS] on its own, no [INST].  One system message at the start (the others joined to
+    """Mistral 5 Nano's prompt as Mistral's own tokenizer writes it (mistral-common's InstructTokenizerV15, which
+    unsloth's GGUF template mirrors; AtomicChat's has no tools and no tool turns, so neither template is used): the
+    tools as [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS] and then [MODEL_SETTINGS] just before the first user message, a
+    past call as the model writes it ([TOOL_CALLS]NAME[ARGS]{...}</s>) and a tool's result as
+    [TOOL_RESULTS]...[/TOOL_RESULTS] on its own, no [INST].  One system message at the start (the others joined to
     it), a past answer without its thinking, text only."""
     system, turns = [], []
     for m in messages:
@@ -1246,13 +1247,20 @@ def mistral_render(messages: list[dict], tools: list[dict] | None, effort: str =
     out = [MS_BOS]
     if system:
         out.append("[SYSTEM_PROMPT]" + "\n\n".join(system) + "[/SYSTEM_PROMPT]")
-    out.append('[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]')
-    specs = [t if "function" in t else {"type": "function", "function": t} for t in tools or []]
-    last_user = max((i for i, t in enumerate(turns) if t["role"] == "user"), default=-1)
+    specs = []
+    for t in tools or []:
+        fn = t.get("function", t) if isinstance(t, dict) else {}
+        specs.append({"type": "function", "function": {"name": fn.get("name"), "description": fn.get("description") or "",
+                                                       "parameters": fn.get("parameters") or {}}})
+    head = ("[AVAILABLE_TOOLS]" + json.dumps(specs, ensure_ascii=False) + "[/AVAILABLE_TOOLS]" if specs else "") + \
+        '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]'
+    first_user = next((i for i, t in enumerate(turns) if t["role"] == "user"), -1)
+    if first_user < 0:   # (no user message: the settings after the system prompt)
+        out.append(head)
     for i, t in enumerate(turns):
         if t["role"] == "user":
-            if i == last_user and specs:
-                out.append("[AVAILABLE_TOOLS]" + json.dumps(specs, ensure_ascii=False) + "[/AVAILABLE_TOOLS]")
+            if i == first_user:
+                out.append(head)
             out.append("[INST]" + t["content"] + "[/INST]")
         elif t["role"] == "tool":
             out.append("[TOOL_RESULTS]" + t["content"] + "[/TOOL_RESULTS]")

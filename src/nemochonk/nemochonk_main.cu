@@ -1341,7 +1341,8 @@ struct Engine {
         const uint8_t* p = g->tensor_data(t);
         if (t.type == 0) std::memcpy(h.data(), p, n * 4);
         else if (t.type == 1) strata::dequantize_f16(p, h.data(), n);
-        else die(t.name + ": " + t.type_name() + ", F32 or F16 expected");
+        else if (t.type == 30) strata::dequantize_bf16(p, h.data(), (int) n);
+        else die(t.name + ": " + t.type_name() + ", F32, F16 or BF16 expected");
         if (ram_free) ramfree::drop(p, t.type == 0 ? n * 4 : n * 2);
         return h;
     }
@@ -1351,7 +1352,8 @@ struct Engine {
         if (t->shape.size() != 2 || (int) t->shape[0] != n_in || (int) t->shape[1] != n_out)
             die(name + ": shape " + std::to_string(t->shape[0]) + " x " + std::to_string(t->shape.size() > 1 ? t->shape[1] : 1) +
                 ", " + std::to_string(n_in) + " x " + std::to_string(n_out) + " expected");
-        if (!k::native_mmvq_supported((int) t->type) || n_in % 32)
+        const bool flt = t->type == 0 || t->type == 1 || t->type == 30;
+        if ((!flt && !k::native_mmvq_supported((int) t->type)) || n_in % 32)
             die(name + ": " + t->type_name() + " has no kernel here (Q8_0, the K types, MXFP4 ... do)");
         w.n_in = n_in;
         w.n_out = n_out;
@@ -1359,8 +1361,22 @@ struct Engine {
         size_t bytes = strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1];
         const uint8_t* src = g->tensor_data(*t);
         std::vector<uint8_t> conv;
+        if (flt) {
+            // (F32, F16 or BF16, as unsloth's UD quants keep some matrices and a BF16 MTP head all of them: Q8_0 on
+            // the GPU, ggml's reference quantizer, as llama-quantize would make them)
+            conv = quant_q8_0(host_f32(*t));
+            w.type = 8;
+            src = conv.data();
+            bytes = conv.size();
+            ++n_float_w;
+        }
         if (dense_q != 0 && w.type == 8 && (dense_q_head || name != "output.weight")) {
-            conv = requant_q8_0(src, bytes / 34, dense_q);
+            if (flt) {   // (from the Q8_0 just made)
+                std::vector<uint8_t> q8 = std::move(conv);
+                conv = requant_q8_0(q8.data(), bytes / 34, dense_q);
+            } else {
+                conv = requant_q8_0(src, bytes / 34, dense_q);
+            }
             w.type = dense_q == 4 ? 2 : 6;
             src = conv.data();
             bytes = conv.size();
@@ -1379,6 +1395,23 @@ struct Engine {
     int dense_q = 0;
     bool dense_q_head = false;
     bool ram_free = false;   // NEMO_RAM_FREE=1 (see ramfree): off, on the laptop 15% fewer SSD reads but no faster
+    int n_float_w = 0;   // matrices the file holds in F32 / F16 / BF16, run as Q8_0
+    // ggml's quantize_row_q8_0_ref: d = amax / 127 (F16), q = round(x / d), in blocks of 32
+    static std::vector<uint8_t> quant_q8_0(const std::vector<float>& x) {
+        const size_t nb = x.size() / 32;
+        std::vector<uint8_t> out(nb * 34);
+        for (size_t b = 0; b < nb; ++b) {
+            const float* v = x.data() + b * 32;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(v[j]));
+            const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+            uint8_t* o = out.data() + b * 34;
+            const __half hd = __float2half(d);
+            std::memcpy(o, &hd, 2);
+            for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t) (int8_t) std::lround(v[j] * id);
+        }
+        return out;
+    }
     static std::vector<uint8_t> requant_q8_0(const uint8_t* q8, size_t nb, int bits) {
         const size_t ob = bits == 4 ? 18 : 22;
         std::vector<uint8_t> out(nb * ob);
@@ -1466,6 +1499,17 @@ struct Engine {
         Layer& l = L.back();
         const std::string p = "blk." + std::to_string(n_layer) + ".";
         if (!T(p + "nextn.eh_proj.weight", false)) die(mtp_path + ": no " + p + "nextn.eh_proj.weight");
+        // (llama.cpp's --mtp GGUF, as unsloth's MTP files, writes the head's own sizes, which may differ from the
+        // trunk's: this engine shares one set; tools/nemochonk_mtp_gguf.py writes none)
+        for (auto [key, want] : {std::pair<const char*, int>{"attention.indexer.head_count", idx_heads},
+                                 {"attention.indexer.key_length", idx_dim}, {"embedding_length", E}, {"expert_count", n_expert}, {"moe_latent_size", latent}}) {
+            const int v = meta_i(key, want);
+            if (v != want)
+                die(mtp_path + ": nemochonk." + key + " is " + std::to_string(v) + ", the model's " + std::to_string(want));
+        }
+        if (meta_i("attention.indexer.top_k", idx_top_k) != idx_top_k)
+            std::fprintf(stderr, "nemochonk: the MTP head's indexer keeps %d positions, the trunk's %d: %d here\n",
+                         meta_i("attention.indexer.top_k", idx_top_k), idx_top_k, idx_top_k);
         l.mixer = Mixer::Mqa;
         l.ffn = Ffn::Moe;
         l.no_cache = true;
@@ -1489,7 +1533,8 @@ struct Engine {
         l.pre_exp_norm = upload_f32(p + "ffn_pre_exp_norm.weight", E);
         {
             const strata::TensorInfo* r = T(p + "ffn_gate_inp.weight");
-            if (r->type != 0) die(p + "ffn_gate_inp.weight: " + r->type_name() + ", F32 expected");
+            if (r->type != 0 && r->type != 1 && r->type != 30)
+                die(p + "ffn_gate_inp.weight: " + r->type_name() + ", F32, F16 or BF16 expected");
             l.router = upload_f32(p + "ffn_gate_inp.weight", (long) E * n_expert);
         }
         l.bias = host_f32(*T(p + "exp_probs_b.bias"));
@@ -1507,6 +1552,9 @@ struct Engine {
         l.sh_down = upload_w(p + "ffn_down_shexp.weight", l.n_ff_exp, E);
         l.up_type = (int) up->type;
         l.dn_type = (int) dn->type;
+        if (!g4cpu::supported(l.up_type) || !g4cpu::supported(l.dn_type))
+            die(p + "the MTP head's experts' types (" + std::string(up->type_name()) + ", " + dn->type_name() +
+                ") have no CPU kernel");
         l.up_bytes = strata::ggml_row_bytes(up->type, up->shape[0]) * up->shape[1];
         l.dn_bytes = strata::ggml_row_bytes(dn->type, dn->shape[0]) * dn->shape[1];
         l.host_up = g->tensor_data(*up);
@@ -1623,7 +1671,8 @@ struct Engine {
             l.pre_exp_norm = upload_f32(p + "ffn_pre_exp_norm.weight", E);
             {
                 const strata::TensorInfo* r = T(p + "ffn_gate_inp.weight");
-                if (r->type != 0) die(p + "ffn_gate_inp.weight: " + r->type_name() + ", F32 expected");
+                if (r->type != 0 && r->type != 1 && r->type != 30)
+                    die(p + "ffn_gate_inp.weight: " + r->type_name() + ", F32, F16 or BF16 expected");
                 l.router = upload_f32(p + "ffn_gate_inp.weight", (long) E * n_expert);
             }
             l.bias = host_f32(*T(p + "exp_probs_b.bias"));
@@ -1856,6 +1905,8 @@ struct Engine {
                      "%d experts cached (%.2f GB), context %d, loaded in %.1f s\n",
                      n_layer, n_mqa, n_moe, vram_weights / 1e9, n_slots, (double) n_slots * slot_bytes / 1e9, max_ctx,
                      now_s() - t0);
+        if (n_float_w > 0)
+            std::fprintf(stderr, "nemochonk: %d matrices stored in F32 / F16 / BF16 run as Q8_0\n", n_float_w);
         if (ram_free) { ramfree::process_priority(false); ramfree::thread_priority(false); }
         freq.assign((size_t) L.size() * n_expert, 0);
         // NEMO_ARENA_GB=G: up to G GB of the experts copied out of the mapped file into the process's own memory, whole

@@ -1,6 +1,6 @@
 # Mistral 5 Nano on Mantissa: a first run
 
-`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_XXS`, `IQ2_S` or `MXFP4_MOE`. Text only.
+`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_XXS`, `IQ2_S` or `MXFP4_MOE`, and from unsloth's. Text only: unsloth's `mmproj` files, the image encoder, aren't read.
 
 Back to the [README](../../README.md) · the other models: [other-models.md](other-models.md) · the technical report, with every measurement: [MISTRAL5-NANO.md](../MISTRAL5-NANO.md)
 
@@ -14,6 +14,9 @@ The engine follows `ref/nemochonk.py`, a reference forward pass held to llama.cp
 
 1. Mantissa for Windows has `build/mantissa-nemochonk.exe` from 2.1.0. Elsewhere, build it as in [CONTRIBUTING.md](../../CONTRIBUTING.md): `cmake --build build --target mantissa-nemochonk`.
 2. Download `IQ2_XXS` (29 GB, AtomicChat's calibrated quant) from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`; the config below runs it. Both parts of `MXFP4_MOE` (53.4 GB) keep the original expert weights but run three times slower; `IQ2_S` (28.8 GB) answers much worse.
+   Or unsloth's, from `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`: with 32 GB of RAM, `UD-IQ2_XXS` (26.8 GB); the
+   larger ones, `UD-Q2_K_XL` (38.3 GB) up to `UD-Q8_K_XL` (58 GB), need more RAM or are read from the SSD. Point the
+   config's `--model` at the file, or at the first part of a split one.
 3. Write the tokenizer: `python tools/strata_tokenizer.py --gguf models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf --out mistral5-nano`.
 4. Copy [mantissa-mistral5-nano.json](../mistral5-nano/mantissa-mistral5-nano.json) to Mantissa's folder, and the model appears on the Models page.
 
@@ -36,12 +39,16 @@ At long contexts, 120 tokens greedy: the answer comes at 24.3 tok/s at 4K, 21.9 
 How it runs: the experts the GPU's cache holds run there, the others on the CPU from RAM (the CPU lane), and the cache keeps the most picked. The prompt goes in batches of 256 tokens, each expert run once for all the tokens that picked it. A generated token's fixed work is replayed from CUDA graphs.
 
 - The thinking has three levels, low, high and max, and can't be turned off; low is the default.
-- The GGUF's chat template has no tools: a conversation with tool calls still runs, but the model isn't told which tools exist.
+- The prompt is written as Mistral's own tokenizer writes it, not by the GGUF's template (AtomicChat's has no tools): the tools and the thinking level before the first user message, as unsloth's template does too.
 - The recurrent state can't go back, so the engine keeps 8 checkpoints of it: a prompt that leaves the conversation a little way back, as when the loop guard drops repeats, restarts from the nearest one, under half a second instead of 25 s at 2,000 tokens. A changed message far back still restarts from the beginning.
+
+## unsloth's GGUFs
+
+Same tokenizer as AtomicChat's, token for token, and the same tensors, mixed differently by layer: `UD-IQ2_XXS` keeps its experts in IQ1_S to IQ2_S. A few small matrices stay in F32 or BF16 (the indexer's projection, and in some quants the recurrence's gates); the engine runs them as Q8_0, and says how many at load. In `UD-Q8_K_XL` that is most dense matrices of 12 layers. `UD-Q4_K_XL` and `UD-Q8_K_XL` keep the experts in the original MXFP4, like `MXFP4_MOE`. Their perplexity against llama.cpp hasn't been measured yet.
 
 ## MTP
 
-The GGUFs leave out the model's MTP head, which guesses the next three tokens. `tools/nemochonk_mtp_gguf.py` makes it a GGUF of its own from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`), and `--mtp FILE` loads it.
+AtomicChat's GGUFs leave out the model's MTP head, which guesses the next three tokens. unsloth's has it in a file of its own, `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.5 GB, its experts MXFP4): `--mtp FILE` loads it as it is; the BF16 one runs the same, as Q8_0. Otherwise, `tools/nemochonk_mtp_gguf.py` makes it from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`).
 
 With it 72% of the guesses are kept, 3.2 tokens a step. On `IQ2_XXS` two guesses a step, `NEMO_MTP_DRAFT=2`, were 9% faster on the laptop and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
 

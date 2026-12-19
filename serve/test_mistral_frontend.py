@@ -106,12 +106,13 @@ class MistralTemplate(unittest.TestCase):
                  "tool_calls": [{"function": {"name": "w", "arguments": {"c": 1}}}]},
                 {"role": "tool", "content": "sunny"}, {"role": "user", "content": "And so?"}]
         tools = [{"type": "function", "function": {"name": "w", "description": "Weather.", "parameters": {}}}]
+        # (mistral-common's V15: the tools and the settings before the first user message)
         self.assertEqual(self.t.render(msgs, tools=tools),
-                         '<s>[SYSTEM_PROMPT]Late note.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "low"}'
-                         '[/MODEL_SETTINGS][INST]Weather?[/INST][TOOL_CALLS]w[ARGS]{"c": 1}</s>'
-                         '[TOOL_RESULTS]sunny[/TOOL_RESULTS]'
+                         '<s>[SYSTEM_PROMPT]Late note.[/SYSTEM_PROMPT]'
                          '[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "w", "description": "Weather.", '
-                         '"parameters": {}}}][/AVAILABLE_TOOLS][INST]And so?[/INST]')
+                         '"parameters": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "low"}'
+                         '[/MODEL_SETTINGS][INST]Weather?[/INST][TOOL_CALLS]w[ARGS]{"c": 1}</s>'
+                         '[TOOL_RESULTS]sunny[/TOOL_RESULTS][INST]And so?[/INST]')
 
     def test_tools_reach_the_prompt(self):
         # (the GGUF's own template drops them: the model in the app saw none and only described what it would do)
@@ -119,7 +120,25 @@ class MistralTemplate(unittest.TestCase):
         bare = {"name": "workspace_copy", "description": "Copy a file.", "parameters": {"type": "object"}}
         out = self.t.render(msgs, tools=[bare])
         self.assertIn('[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "workspace_copy"', out)
-        self.assertTrue(out.endswith("[/AVAILABLE_TOOLS][INST]Do it[/INST]"))
+        self.assertTrue(out.endswith('[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+                                     '[INST]Do it[/INST]'))
+
+    def test_matches_unsloth_template(self):
+        # (unsloth's GGUF template, serve/fixtures/mistral5_unsloth.jinja, mirrors mistral-common's V15: the same
+        # prompt for a conversation with tools and their results)
+        try:
+            u = ChatTemplate(Path(__file__).parent / "fixtures" / "mistral5_unsloth.jinja")
+        except OSError:
+            self.skipTest("no fixture")
+        self.assertTrue(u.mistral)
+        tools = [{"type": "function", "function": {"name": "w", "description": "Weather.", "parameters": {}}}]
+        msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "Weather?"},
+                {"role": "assistant", "content": "",
+                 "tool_calls": [{"id": "a", "function": {"name": "w", "arguments": {"c": 1}}}]},
+                {"role": "tool", "tool_call_id": "a", "content": "sunny"}, {"role": "user", "content": "And so?"}]
+        ref = u.template.render(messages=msgs, tools=tools, bos_token="<s>", eos_token="</s>",
+                                reasoning_effort="low")
+        self.assertEqual(self.t.render(msgs, tools=tools, reasoning_effort="low"), ref)
 
     def test_agent_loop_keeps_its_prefix(self):
         # (a tool's result is not a user turn: the tools stay where they were, the engine goes on from its prompt)
