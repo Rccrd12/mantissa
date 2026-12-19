@@ -18,8 +18,8 @@ with the Windows setup; the model and its config are added by hand, as
 
 **Mistral 5 Nano from unsloth's GGUFs too.** `mantissa-nemochonk` stopped at load on every one of them: they keep a
 few small matrices in F32 or BF16, which now run as Q8_0. Their `UD-IQ2_XXS` is the one to use with 32 GB of RAM:
-perplexity 9.35 on wikitext against 14.04 for AtomicChat's `IQ2_XXS`, the same as llama.cpp's, and 22 tok/s against
-15-17 in llama.cpp: a token's experts are now asked of the SSD by 4 threads instead of one, 10% faster. Their MTP file loads with `--mtp` as it is, and MTP now guesses 2 tokens a step instead of 3, which was 12% slower. With tools, the
+perplexity 9.35 on wikitext against 14.04 for AtomicChat's `IQ2_XXS`, the same as llama.cpp's, and 20-22 tok/s against
+15-17 in llama.cpp: a token's experts are now asked of the SSD by 4 threads instead of one, 4-10% faster. Their MTP file loads with `--mtp` as it is, and MTP now guesses 2 tokens a step instead of 3, which was 12% slower. With tools, the
 prompt puts them and the thinking level before the first message, as Mistral's own tokenizer does. It reads pictures
 with unsloth's image encoder, a Pixtral `mmproj`: [mistral-5-nano.md](docs/models/mistral-5-nano.md#pictures).
 

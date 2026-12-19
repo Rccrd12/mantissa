@@ -463,7 +463,8 @@ These misled us, at real cost in time. They apply to any engine when the model i
   Nsight Systems and Windows' counters put the limit on the SSD: about 20 MB a token in 4 KB faults in both engines,
   the GPU busy 15% of the time in Mantissa and 2% in llama.cpp; with the experts in RAM, 26-28 tok/s. The token's
   experts asked of the SSD by 4 threads instead of one call (`NEMO_PF_THREADS`): 22.3 tok/s against 20.1, median of
-  5 interleaved runs; 8 threads 19.9, 12 20.5. With `NEMO_PROFILE=1` the gain did not show (20.8 vs 20.6). A VRAM
+  5 interleaved runs, and 20.5 against 19.6 in 4 more rounds later, ahead in each; 3 threads as 4, 6 19.7, 8 19.9,
+  12 20.5. The next layer's guess, `NEMO_GUESS`: 0 20.0, 10 20.6, 20 19.8, 30 18.1. With `NEMO_PROFILE=1` the gain did not show (20.8 vs 20.6). A VRAM
   margin of 0.25 GB instead of 0.75 (the display runs on the integrated GPU) cached 1,667 experts instead of 1,387,
   at the same speed. We have not tested UD-Q4_K_XL
   (53.4 GB) or UD-Q8_K_XL (58 GB); at the size of `MXFP4_MOE` we would expect similar speed on this laptop.
