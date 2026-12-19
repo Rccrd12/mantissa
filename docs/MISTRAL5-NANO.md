@@ -479,8 +479,9 @@ These misled us, at real cost in time. They apply to any engine when the model i
   prompt, so an expert of the answer never outnumbered the one it would replace: after 4K, 85 of a token's 280 experts
   ran on the GPU, against ~148 after a short prompt. Fading the counts (`NEMO_FREQ_SHIFT=8`, `NEMO_FREQ_HALF=128`) and
   16 admissions a token: 26.4-27.3 after 4K, 25.6-26.9 after 16K. Nsight then showed `k_attn_out_idx`, one block a
-  head walking 2,048 gathered V rows, at 375 us a call, 3 ms a token; spread over the GPU, decode after 16K reached
-  27.3. llama.cpp's 28-30 after 16K and 32K came from an answer that repeated one sentence. Nsight also shows the GPU
+  head walking 2,048 gathered V rows, at 375 us a call, 3 ms a token; spread over the GPU in blocks of 64 positions by
+  8 heads (9ba8ad6), two interleaved rounds: 29.4-29.8 after 4K and 29.8-30.0 after 16K, against 27.1-27.6 for the same
+  build without it; perplexity within 0.15% (wikitext 12.093 vs 12.111, a long prompt 2.7781 vs 2.7741). llama.cpp's 28-30 after 16K and 32K came from an answer that repeated one sentence. Nsight also shows the GPU
   idle 10-16 ms a token between `k_combine` and `k_add`, waiting for the CPU's experts in each MoE layer. We have not tested UD-Q4_K_XL
   (53.4 GB) or UD-Q8_K_XL (58 GB); at the size of `MXFP4_MOE` we would expect similar speed on this laptop.
 - **The shipped configuration's decode was not compared in alternation** with llama.cpp (table 2).

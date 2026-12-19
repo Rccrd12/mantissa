@@ -26,7 +26,7 @@ while the head is 85% sure (`NEMO_MTP_P`): 24.2 tok/s on code against 22.4 witho
 4K tokens it kept the prompt's experts and the answer's ran on the CPU; the counts now fade after a prompt and as the
 answer goes, and 16 experts a token can take a slot instead of 8. A generated token's attention over the 2,048
 positions the indexer keeps is spread over the whole GPU, 3 ms a token before. After a 4K prompt 25.3 tok/s became
-26.5-27, after 16K 24.1 became 27.3. Prompts read at 320-370 tok/s from 4K to 32K, against 110-330 in llama.cpp. With tools, the
+29.4-29.8, after 16K 24.1 became 29.8-30.0. Prompts read at 320-370 tok/s from 4K to 32K, against 110-330 in llama.cpp. With tools, the
 prompt puts them and the thinking level before the first message, as Mistral's own tokenizer does. It reads pictures
 with unsloth's image encoder, a Pixtral `mmproj`: [mistral-5-nano.md](docs/models/mistral-5-nano.md#pictures).
 
