@@ -6244,7 +6244,7 @@ class ToolHub:
     def __init__(self, mcp, web: bool, lang: str = "en", offline: bool = False, origin: str = ""):
         self.mcp, self.web, self.lang = mcp, web, lang
         self.offline, self.origin = offline, origin     # the offline library (serve/zim.py), its links on this server
-        self.settings = mcp.settings if mcp is not None else {"max_rounds": 8}
+        self.settings = mcp.settings if mcp is not None else {"max_rounds": None}
 
     def read_only(self, name) -> bool:
         """The web search and the offline library only read; an MCP tool says so itself (serve/agent.py's permissions)."""
@@ -6347,9 +6347,9 @@ def mailbox_for(req: dict) -> Mailbox | None:
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
                  mcp_names, mail: Mailbox | None = None):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
-    the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
-    Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
-    one ("done", ...) at the very end with the output tokens of every round.
+    the call and its result to the conversation and lets the model continue - with no limit unless the config sets
+    `mcp.max_rounds`.  Yields what Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...})
+    for the tool activity, and one ("done", ...) at the very end with the output tokens of every round.
 
     `mcp_names`: the MCP tools this request offered; any other call is one of the request's own tools and ends the
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
@@ -6365,7 +6365,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
 
 def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel, mcp_names, mail):
-    max_rounds = int(hub.settings["max_rounds"])
+    max_rounds = int(hub.settings.get("max_rounds") or 0)   # 0: no limit (mcp.max_rounds in the config sets one)
     agent = getattr(hub, "agent", None)                  # the chat's plan and guards (serve/agent.py), web app only
     total, rounds, done = 0, 0, None
     hush = False                                         # a round the user doesn't see (the plan put right after it)
@@ -6419,7 +6419,7 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                 sampling = {**(sampling or {}), "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
                 continue
         run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
-        if run_them and rounds >= max_rounds:
+        if run_them and max_rounds and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
             run_them = False
         if not run_them:

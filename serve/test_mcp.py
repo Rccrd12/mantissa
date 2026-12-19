@@ -235,6 +235,7 @@ class Config(unittest.TestCase):
                              (5.0, 100, 3))
         self.assertIsNone(hub_from_config({}))
         self.assertEqual(McpHub({}).settings["max_result_chars"], 20000)
+        self.assertIsNone(McpHub({}).settings["max_rounds"])          # no limit on rounds of tools unless one is set
 
     def test_bad_entries_stop_the_start(self):
         for cfg in ({"mcp_servers": {"x": {}}}, {"mcp_servers": {"x": {"command": "a", "args": "b"}}},
@@ -269,9 +270,9 @@ class ToolLoop(unittest.TestCase):
         del os.environ["FAKE_MCP_LOG"]
         os.unlink(self.log.name)
 
-    def start(self, *scripts, delay_s=0.0):
+    def start(self, *scripts, delay_s=0.0, max_context=CTX):
         tok = ByteTokenizer()
-        self.engine = ScriptedEngine(tok, list(scripts), delay_s=delay_s)
+        self.engine = ScriptedEngine(tok, list(scripts), max_context=max_context, delay_s=delay_s)
         self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         self.svc.mcp = self.hub
         self.httpd = serve(self.svc, port=0)
@@ -388,6 +389,17 @@ class ToolLoop(unittest.TestCase):
         second = self.engine.prompt_text(1)
         self.assertIn("y" * 500 + "\n\n[... truncated: the tool returned 3,000 characters", second)
         self.assertNotIn("y" * 501, second)
+
+    def test_no_limit_by_default(self):
+        self.hub.settings["max_rounds"] = None
+        self.start(*[call_script("fake__echo", text=f"step {k}") for k in range(30)], "</think>\n\nDone.",
+                   max_context=4 * CTX)                                 # (30 rounds of bytes: more than 8K)
+        code, text = self.post({"strata_mcp": True})
+        mcp = [c["strata_mcp"] for c in self.chunks(text) if "strata_mcp" in c]
+        self.assertEqual(sum(m["event"] == "call" for m in mcp), 30)    # past the old 25: every round runs
+        self.assertFalse([m for m in mcp if m["event"] == "limit"])
+        self.assertIn("Done.", "".join(c["choices"][0]["delta"].get("content") or "" for c in self.chunks(text)
+                                       if c.get("choices")))
 
     def test_max_rounds(self):
         self.start(call_script("fake__echo", text="again"))          # the model never stops calling
