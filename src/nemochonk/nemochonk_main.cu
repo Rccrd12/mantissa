@@ -557,13 +557,34 @@ __global__ void k_attn_out_idx(float* __restrict__ sc, const __half* __restrict_
     }
     z = block_sum(z);
     __syncthreads();
-    const int d = threadIdx.x;
-    if (d < D) {
+    // (the weighted sum in G groups of D threads, group g taking positions g, g + G, ...: one thread walking all 2,048
+    // kept positions alone took 375 us a call; the groups' sums then added in group order)
+    const int G = (int) blockDim.x >= D ? (int) blockDim.x / D : 1;
+    __shared__ float part[1024];
+    if (G == 1) {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float acc = 0.0f;
+            for (int j = 0; j < cnt; ++j) {
+                const float e = s[j];
+                if (e != 0.0f) acc += e * __half2float(V[(size_t) idx[j] * D + d]);
+            }
+            out[(size_t) blockIdx.x * D + d] = acc / z;
+        }
+        return;
+    }
+    const int g = threadIdx.x / D, d = threadIdx.x - g * D;
+    if (g < G) {
         float acc = 0.0f;
-        for (int j = 0; j < cnt; ++j) {
+        for (int j = g; j < cnt; j += G) {
             const float e = s[j];
             if (e != 0.0f) acc += e * __half2float(V[(size_t) idx[j] * D + d]);
         }
+        part[g * D + d] = acc;
+    }
+    __syncthreads();
+    if (g == 0) {
+        float acc = 0.0f;
+        for (int i = 0; i < G; ++i) acc += part[i * D + d];
         out[(size_t) blockIdx.x * D + d] = acc / z;
     }
 }
@@ -2746,7 +2767,7 @@ struct Engine {
                 k_keep_idx<<<1, 1024, 0, s>>>(kp, n_pos, k, a_idx);
                 k_attn_scores_idx<<<nblk((long) cnt * 32), TB, 0, s>>>(bq + (size_t) t * nq, l.Kc, a_idx, scores, n_head,
                                                                        head, n_pos, k, 1.0f / std::sqrt((float) head));
-                k_attn_out_idx<<<n_head, TB, 0, s>>>(scores, l.Vc, a_idx, bo + (size_t) t * nq, head, n_pos, k);
+                k_attn_out_idx<<<n_head, 1024, 0, s>>>(scores, l.Vc, a_idx, bo + (size_t) t * nq, head, n_pos, k);
                 continue;
             }
             k_attn_scores<<<nblk((long) n_pos * 32), TB, 0, s>>>(bq + (size_t) t * nq, l.Kc, kp, scores, n_head, head,
