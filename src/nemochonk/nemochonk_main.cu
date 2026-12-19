@@ -2059,6 +2059,7 @@ struct Engine {
         g_post.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
         if (mtp) {
             if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
+            mtp_vocab = env_int("NEMO_MTP_VOCAB", 32768, 0, 1 << 30);
             if (const char* v = std::getenv("NEMO_MTP_P")) mtp_p = (float) std::max(0.0, std::min(1.0, std::atof(v)));
             mtp_pause_after = env_int("NEMO_MTP_PAUSE_AFTER", 4, 0, 1000);
             mtp_pause = env_int("NEMO_MTP_PAUSE", 16, 1, 1000);
@@ -3591,6 +3592,12 @@ struct Engine {
     static constexpr int MTP_REST_ROWS = 64;   // (m_hin's rows for the outputs the head reads when it wakes)
     int mtp_pause_after = 4, mtp_pause = 16, mtp_low = 0, mtp_rest = 0;
     long mtp_rested = 0;
+    // NEMO_MTP_VOCAB: the head guesses among the vocabulary's first rows only (0: all of it). Tekken numbers its
+    // special tokens first, then the bytes, then its pieces from the commonest; the whole 262,144-row projection, its
+    // copy to the host and its softmax took about 3.5 ms of a 6.4 ms head step, as long as the trunk's own. The
+    // trunk still scores every token, so a word past these rows is never guessed, never wrong
+    int mtp_vocab = 32768;
+    std::vector<float> h_dlog;   // (the guess's logits, mtp_vocab rows or all of them)
     float mtp_p = 0.85f;   // NEMO_MTP_P (see mtp_round): on code 24.2 tok/s against 23.4 with every guess and 22.4 without
 
     // ---- scoring (--score-from, --check-attn): every position's logits of a batch, in h_score (T rows)
@@ -3605,7 +3612,8 @@ struct Engine {
     }
 
     // the head for T positions q0 ..: toks[t] the token after position q0 + t, hin's row t the trunk's (or the head's
-    // own, for a guess after a guess) output at q0 + t; m_out's rows its outputs, the last one's logits in h_logits
+    // own, for a guess after a guess) output at q0 + t; m_out's rows its outputs, the last one's logits over the first
+    // mtp_vocab rows in h_dlog
     void mtp_step(const int* toks, const float* hin, int T, int q0, bool want_logits) {
         Layer& l = L[mtp_li];
         if (T < 1) return;
@@ -3634,8 +3642,10 @@ struct Engine {
         moe_batch(mtp_li, 1);
         k_add<<<nblk((long) E), TB, 0, s>>>(m_h1, f_b, E);
         rms(m_h1, l.head_norm, m_out + last, E, 1);
-        mv(head_w, m_out + (size_t) (T - 1) * E, logits);
-        CK(cudaMemcpyAsync(h_logits.data(), logits, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, s));
+        const int nv = mtp_vocab > 0 && mtp_vocab < n_vocab ? mtp_vocab : n_vocab;
+        mv_raw(head_w.p, head_w.type, head_w.n_in, nv, m_out + last, logits);   // (the first nv rows, one after another)
+        h_dlog.resize(nv);
+        CK(cudaMemcpyAsync(h_dlog.data(), logits, (size_t) nv * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
     }
 
@@ -3687,18 +3697,18 @@ struct Engine {
             std::vector<int> tk = pend_tok;
             tk.push_back(a);
             mtp_step(tk.data(), m_hin, pend_n, pend_pos, true);
-            d[0] = argmax_v(h_logits);
+            d[0] = argmax_v(h_dlog);
         }
         // (NEMO_MTP_P: a guess the head gives less than this probability ends the guesses there, the round checking
         // only those before it, none at all for the first: each checked token picks experts of its own, which the CPU
         // computes and the SSD may have to read, so a guess likely to be thrown away costs more than it saves; 0 off)
-        if (mtp_p > 0 && top_prob(h_logits) < mtp_p) D = 0;
+        if (mtp_p > 0 && top_prob(h_dlog) < mtp_p) D = 0;
         for (int j = 1; j < D; ++j) {
             CK(cudaMemcpyAsync(m_hin, m_out + (size_t) (j == 1 ? pend_n - 1 : 0) * E, (size_t) E * 4,
                                cudaMemcpyDeviceToDevice, s));
             mtp_step(&d[j - 1], m_hin, 1, P - 1 + j, true);
-            d[j] = argmax_v(h_logits);
-            if (mtp_p > 0 && top_prob(h_logits) < mtp_p) {
+            d[j] = argmax_v(h_dlog);
+            if (mtp_p > 0 && top_prob(h_dlog) < mtp_p) {
                 D = j;
                 break;
             }
