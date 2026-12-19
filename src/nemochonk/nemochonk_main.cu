@@ -2002,6 +2002,7 @@ struct Engine {
         g_post.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
         if (mtp) {
             if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
+            if (const char* v = std::getenv("NEMO_MTP_P")) mtp_p = (float) std::max(0.0, std::min(1.0, std::atof(v)));
             for (int i = 0; i < n_layer; ++i) {
                 Layer& l = L[i];
                 if (l.mixer != Mixer::Gdp) continue;
@@ -3465,7 +3466,8 @@ struct Engine {
     float *hid_b = nullptr, *m_e = nullptr, *m_cat = nullptr, *m_h0 = nullptr, *m_h1 = nullptr, *m_out = nullptr,
           *m_hin = nullptr, *logits_all = nullptr;
     std::vector<float> h_logits_all;
-    long mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
+    long mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0, mtp_skipped = 0;
+    float mtp_p = 0;   // NEMO_MTP_P (see mtp_round)
 
     // ---- scoring (--score-from, --check-attn): every position's logits of a batch, in h_score (T rows)
     bool score_all = false;
@@ -3540,7 +3542,7 @@ struct Engine {
     // sampler, on a token's logits) keeps the guesses it agrees with.  Returns them and the trunk's next token, which
     // the next step starts from; the trunk's state goes back to just after the last one kept
     std::vector<int> mtp_round(int a, int P, const std::function<int(const float*)>& pick) {
-        const int D = mtp_draft;
+        int D = mtp_draft;
         std::vector<int> d(D);
         if (pend_n == 0 || pend_pos + pend_n != P) die("the MTP head is behind the trunk");
         {
@@ -3549,12 +3551,22 @@ struct Engine {
             mtp_step(tk.data(), m_hin, pend_n, pend_pos, true);
             d[0] = argmax_v(h_logits);
         }
+        // (NEMO_MTP_P: a guess the head gives less than this probability ends the guesses there, the round checking
+        // only those before it, none at all for the first: each checked token picks experts of its own, which the CPU
+        // computes and the SSD may have to read, so a guess likely to be thrown away costs more than it saves)
+        if (mtp_p > 0 && top_prob(h_logits) < mtp_p) D = 0;
         for (int j = 1; j < D; ++j) {
             CK(cudaMemcpyAsync(m_hin, m_out + (size_t) (j == 1 ? pend_n - 1 : 0) * E, (size_t) E * 4,
                                cudaMemcpyDeviceToDevice, s));
             mtp_step(&d[j - 1], m_hin, 1, P - 1 + j, true);
             d[j] = argmax_v(h_logits);
+            if (mtp_p > 0 && top_prob(h_logits) < mtp_p) {
+                D = j;
+                break;
+            }
         }
+        d.resize(D);
+        if (D == 0) ++mtp_skipped;
         std::vector<int> vt(1, a);
         vt.insert(vt.end(), d.begin(), d.end());
         step_batch(vt.data(), D + 1, P, true, true);
@@ -3580,6 +3592,13 @@ struct Engine {
         return out;
     }
     static int argmax_v(const std::vector<float>& v) { return (int) (std::max_element(v.begin(), v.end()) - v.begin()); }
+    // the softmax's largest probability over logits v
+    static float top_prob(const std::vector<float>& v) {
+        const float m = *std::max_element(v.begin(), v.end());
+        double z = 0;
+        for (float x : v) z += std::exp((double) x - m);
+        return (float) (1.0 / z);
+    }
 
     // back to the recurrence after token k of the last check (k < its length - 1)
     void mtp_rewind(int k) {
@@ -4038,9 +4057,10 @@ int main(int argc, char** argv) {
                      gen.size() / std::max(1e-9, t2 - t1));
         e.report();
         if (e.mtp)
-            std::fprintf(stderr, "nemochonk: MTP %ld steps, %ld of %ld guesses kept (%.1f%%), %.2f tokens a step\n",
+            std::fprintf(stderr, "nemochonk: MTP %ld steps, %ld of %ld guesses kept (%.1f%%), %.2f tokens a step, %ld steps "
+                         "without a guess\n",
                          e.mtp_rounds, e.mtp_accepted, e.mtp_drafted, 100.0 * e.mtp_accepted / std::max(1L, e.mtp_drafted),
-                         (double) (e.mtp_accepted + e.mtp_rounds) / std::max(1L, e.mtp_rounds));
+                         (double) (e.mtp_accepted + e.mtp_rounds) / std::max(1L, e.mtp_rounds), e.mtp_skipped);
         std::printf("generated:");
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
