@@ -1182,44 +1182,41 @@ struct Engine {
         madvise((void*) a, n + ((uintptr_t) p - a), MADV_WILLNEED);
 #endif
     }
-    // a generated token's lane experts asked of the file in one go, by a thread of their own, as soon as the picks are
-    // known: the lane's page faults then wait on large concurrent reads instead of each starting a small one (on varied
-    // text the experts don't all fit in RAM, and the SSD read ~300 MB/s in faults).  NEMO_GEN_PREFETCH=0: off
-    bool gen_pf = true, gpf_thread = false;
+    // a generated token's lane experts asked of the file as soon as the picks are known, by gpf_n threads of their own,
+    // one expert's range at a time: the lane's page faults then wait on reads already under way instead of each
+    // starting a small one. One thread asking for every range read ~0.6 GB/s through the map, twelve ~5 GB/s (table
+    // 8 of docs/MISTRAL5-NANO.md). The layer's own picks go to the front of the queue, the guess at the next layer to
+    // the back.  NEMO_GEN_PREFETCH=0: off; NEMO_PF_THREADS: the threads, 8 by default
+    bool gen_pf = true;
+    int gpf_n = 8, gpf_started = 0;
     std::mutex gpf_m;
     std::condition_variable gpf_cv;
-    std::vector<std::pair<const void*, size_t>> gpf_q;
-    void gen_prefetch(std::vector<std::pair<const void*, size_t>>&& r) {
-        if (!gpf_thread) {
-            gpf_thread = true;
+    std::deque<std::pair<const void*, size_t>> gpf_q;
+    void gen_prefetch(std::vector<std::pair<const void*, size_t>>&& r, bool now = true) {
+        while (gpf_started < gpf_n) {
+            ++gpf_started;
             std::thread([this] {
                 for (;;) {
-                    std::vector<std::pair<const void*, size_t>> v;
+                    std::pair<const void*, size_t> x;
                     {
                         std::unique_lock<std::mutex> lk(gpf_m);
                         gpf_cv.wait(lk, [&] { return !gpf_q.empty(); });
-                        v.swap(gpf_q);
+                        x = gpf_q.front();
+                        gpf_q.pop_front();
                     }
-#if defined(_WIN32)
-                    struct Range { void* p; size_t n; };
-                    using Fn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, Range*, ULONG);
-                    static const Fn fn = (Fn) (void*) GetProcAddress(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory");
-                    if (fn) {
-                        std::vector<Range> rr;
-                        for (auto& [p, n] : v) rr.push_back({(void*) p, n});
-                        fn(GetCurrentProcess(), (ULONG_PTR) rr.size(), rr.data(), 0);
-                        continue;
-                    }
-#endif
-                    for (auto& [p, n] : v) prefetch_range(p, n);
+                    prefetch_range(x.first, x.second);
                 }
             }).detach();
         }
         {
             std::lock_guard<std::mutex> lk(gpf_m);
-            for (auto& x : r) gpf_q.push_back(x);
+            if (now)
+                for (auto it = r.rbegin(); it != r.rend(); ++it) gpf_q.push_front(*it);
+            else
+                for (auto& x : r) gpf_q.push_back(x);
+            while (gpf_q.size() > 1024) gpf_q.pop_back();   // (guesses no thread got to in time: the oldest picks)
         }
-        gpf_cv.notify_one();
+        gpf_cv.notify_all();
     }
     void prefetch_ahead(int li) {
         if (pf_ahead <= 0) return;
@@ -1793,6 +1790,7 @@ struct Engine {
         split_pct = env_int("NEMO_SPLIT", 0, 0, 100);
         multi_mv = env_on("NEMO_MULTI_MV", true);
         gen_pf = env_on("NEMO_GEN_PREFETCH", true);
+        gpf_n = env_int("NEMO_PF_THREADS", 8, 1, 32);
         tier_guess_n = env_int("NEMO_GUESS", n_used, 0, 64);   // (a generated token's next layer read ahead: 0 off)
         if (split_pct > 0 && n_moe > 0) {
             int ffmax = 0;
@@ -2128,7 +2126,7 @@ struct Engine {
             }
         }
         if (tier.on()) tier.submit(ups, dns, ExpertTier::Soon);
-        else if (!r.empty()) gen_prefetch(std::move(r));
+        else if (!r.empty()) gen_prefetch(std::move(r), false);
     }
 
     // NEMO_DISK_BENCH=1: what the SSD gives for the experts' bytes, then exit - random unbuffered reads of each size at
