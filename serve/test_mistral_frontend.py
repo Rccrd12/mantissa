@@ -1,10 +1,14 @@
 """Mistral 5 Nano's output as the server reads it: [THINK]...[/THINK] and [TOOL_CALLS]NAME[ARGS]{...} (MistralRewriter),
 streamed in pieces that cut its marks anywhere."""
+import contextlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from serve import server
 from serve.frontend import ChatTemplate, MistralRewriter, OutputParser
+from serve.server import ByteTokenizer, Service, openai_to_messages
 
 # the template Mistral 5 Nano's GGUF carries (tokenizer.chat_template of AtomicChat's MXFP4_MOE conversion)
 TEMPLATE = r"""{{- bos_token -}}
@@ -139,6 +143,18 @@ class MistralTemplate(unittest.TestCase):
         ref = u.template.render(messages=msgs, tools=tools, bos_token="<s>", eos_token="</s>",
                                 reasoning_effort="low")
         self.assertEqual(self.t.render(msgs, tools=tools, reasoning_effort="low"), ref)
+        # pictures: [IMG] where each stands, a user turn's one picture after its text moved before it
+        img = {"type": "image", "source": "a.png"}
+        for content in ([{"type": "text", "text": "What is it?"}, img],
+                        [img, {"type": "text", "text": "And this?"}],
+                        [{"type": "text", "text": "Compare"}, img, {"type": "text", "text": "with"}, img]):
+            msgs = [{"role": "user", "content": content}]
+            ref = u.template.render(messages=msgs, bos_token="<s>", eos_token="</s>", reasoning_effort="high")
+            self.assertEqual(self.t.render(msgs, reasoning_effort="high"), ref)
+        msgs = [{"role": "user", "content": "Look"}, {"role": "user", "content": [img]}]
+        ref = u.template.render(messages=msgs, bos_token="<s>", eos_token="</s>", reasoning_effort="high")
+        self.assertEqual(self.t.render(msgs, reasoning_effort="high"), ref)
+        self.assertIn("[INST][IMG]Look[/INST]", ref)
 
     def test_agent_loop_keeps_its_prefix(self):
         # (a tool's result is not a user turn: the tools stay where they were, the engine goes on from its prompt)
@@ -149,6 +165,70 @@ class MistralTemplate(unittest.TestCase):
         ra, rb = self.t.render(a, tools=tools), self.t.render(b, tools=tools)
         self.assertTrue(rb.startswith(ra))
         self.assertTrue(rb.endswith('[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]done[/TOOL_RESULTS]'))
+
+
+
+class MsTok(ByteTokenizer):
+    """ByteTokenizer with Mistral's marks as one token each."""
+    SPECIALS = ByteTokenizer.SPECIALS + ["<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+                                         "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[AVAILABLE_TOOLS]",
+                                         "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[ARGS]", "[TOOL_RESULTS]",
+                                         "[/TOOL_RESULTS]", "[THINK]", "[/THINK]", "[IMG]", "[IMG_END]", "[IMG_BREAK]"]
+    special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
+    special_ids = {}
+
+
+class Scripted:
+    def __init__(self, tok):
+        self.tok, self.max_context, self.prompts = tok, 32768, []
+        self.info = {"engine": "nemochonk", "engine_kind": "nemochonk"}
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.prompts.append(list(ids))
+        yield self.tok.special_tokens["</s>"]
+
+
+class MistralPictures(unittest.TestCase):
+    def test_pictures_with_the_encoder(self):
+        """The prompt's one [IMG] a picture becomes one [IMG] per row of the encoder and [IMG_END] (Pixtral's form,
+        what mantissa-nemochonk --vision matches to the GENI records); the same text in a message stays text."""
+        class FakeVision:
+            def __init__(self, d):
+                self.dir = Path(d)
+                self.rows = self.dir / "img.sve"
+                self.rows.write_bytes(b"rows")
+            owed = False
+
+            def encode(self, source):
+                return self.rows, 3
+
+            def active(self):
+                return contextlib.nullcontext(self)
+
+        tok = MsTok()
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "chat_template.jinja").write_text(TEMPLATE, encoding="utf-8")
+            svc = Service(Scripted(tok), tok, ChatTemplate(Path(d) / "chat_template.jinja"), vision=FakeVision(d))
+            two = {"role": "user", "content": [{"type": "text", "text": "Compare [IMG] and"},
+                                               {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                                               {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}}]}
+            msgs, tools, kw = openai_to_messages({"messages": [two]})
+            ids, _, _ = svc.prepare(msgs, tools, kw, 100)
+            img, end = tok.special_tokens["[IMG]"], tok.special_tokens["[IMG_END]"]
+            self.assertEqual(ids.count(img), 6)                  # (two pictures of three rows, not the text's)
+            self.assertEqual(ids.count(end), 2)
+            at = [i for i in range(len(ids)) if ids[i:i + 4] == [img, img, img, end]]
+            self.assertEqual(len(at), 2)
+            self.assertIn("Compare [IMG] and", tok.decode(ids))
+            self.assertEqual(svc.embeddings.path.read_bytes(), b"rowsrows")
+            svc.embeddings.path.unlink(missing_ok=True)
+
+    def test_the_engine_reads_pictures_when_asked(self):
+        cfg = {"exe": "build/mantissa-nemochonk.exe", "args": ["--model", "m.gguf"], "vision": {"mmproj": "p.gguf"}}
+        with patch.object(server, "engine_takes_vision", return_value=True):
+            self.assertEqual(server.engine_args(cfg), ["--model", "m.gguf", "--vision"])
+        with patch.object(server, "engine_takes_vision", return_value=False):   # (an engine from before the pictures)
+            self.assertEqual(server.engine_args(cfg), ["--model", "m.gguf"])
 
 
 if __name__ == "__main__":

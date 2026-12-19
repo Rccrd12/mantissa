@@ -1,6 +1,6 @@
 # Mistral 5 Nano on Mantissa: a first run
 
-`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_XXS`, `IQ2_S` or `MXFP4_MOE`, and from unsloth's. Text only: unsloth's `mmproj` files, the image encoder, aren't read.
+`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_XXS`, `IQ2_S` or `MXFP4_MOE`, and from unsloth's. It reads pictures too, with unsloth's image encoder.
 
 Back to the [README](../../README.md) · the other models: [other-models.md](other-models.md) · the technical report, with every measurement: [MISTRAL5-NANO.md](../MISTRAL5-NANO.md)
 
@@ -45,6 +45,16 @@ How it runs: the experts the GPU's cache holds run there, the others on the CPU 
 ## unsloth's GGUFs
 
 Same tokenizer as AtomicChat's, token for token, and the same tensors, mixed differently by layer: `UD-IQ2_XXS` keeps its experts in IQ1_S to IQ2_S. A few small matrices stay in F32 or BF16 (the indexer's projection, and in some quants the recurrence's gates); the engine runs them as Q8_0, and says how many at load. In `UD-Q8_K_XL` that is most dense matrices of 12 layers. `UD-Q4_K_XL` and `UD-Q8_K_XL` keep the experts in the original MXFP4, like `MXFP4_MOE`. Their perplexity against llama.cpp hasn't been measured yet.
+
+## Pictures
+
+unsloth's repository has the model's image encoder, a Pixtral of 1.7B parameters (`mmproj-F16.gguf`, 3.3 GB). `mantissa-vision` reads it, and the engine puts its rows in place of the picture's `[IMG]` tokens, as llama.cpp does.
+
+1. Download `mmproj-F16.gguf` into `models/` as `mistral5-nano-mmproj-F16.gguf`.
+2. Write the vocabulary file the encoder opens: `python tools/nemochonk_vision_vocab.py models/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf models/mistral5-nano-vocab.gguf`. The llama.cpp `mantissa-vision` is built on doesn't know the `nemochonk` architecture, so it can't open the model's own file.
+3. Use [mantissa-mistral5-nano-unsloth.json](../mistral5-nano/mantissa-mistral5-nano-unsloth.json), or add its `"vision"` to your config.
+
+The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine doesn't lend it GPU memory yet. On a GPU with room for it beside the model, `"gpu": true, "resident": true` in `"vision"` keeps it there. Pictures only, no videos.
 
 ## MTP
 

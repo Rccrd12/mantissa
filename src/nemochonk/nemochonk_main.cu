@@ -3396,7 +3396,8 @@ struct Engine {
             for (int t = 0; t < T; ++t) {
                 if (toks[t] < 0 || toks[t] >= n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
                 float* r = rows.data() + (size_t) t * n_stream * E;
-                embed_row(toks[t], r);
+                if (const float* pr = row_at(p + t)) std::memcpy(r, pr, (size_t) E * 4);
+                else embed_row(toks[t], r);
                 for (int st = 1; st < n_stream; ++st) std::memcpy(r + (size_t) st * E, r, (size_t) E * 4);
             }
             CK(cudaMemcpyAsync(streams_b, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, s));
@@ -3485,7 +3486,10 @@ struct Engine {
         if (T < 1) return;
         {
             std::vector<float> rows((size_t) T * E);
-            for (int t = 0; t < T; ++t) embed_row(toks[t], rows.data() + (size_t) t * E);
+            for (int t = 0; t < T; ++t) {
+                if (const float* pr = row_at(q0 + t + 1)) std::memcpy(rows.data() + (size_t) t * E, pr, (size_t) E * 4);
+                else embed_row(toks[t], rows.data() + (size_t) t * E);
+            }
             CK(cudaMemcpyAsync(m_e, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, s));
             CK(cudaStreamSynchronize(s));
         }
@@ -3616,7 +3620,11 @@ struct Engine {
     std::vector<Ckpt> ckpts;
     static constexpr int kPrefixLeast = 512;   // (a shared start this much past where the request starts: worth one)
     int user_token = -1;                       // (the role token of a user message: Mistral's [INST])
-    int tools_token = -1;                      // ([AVAILABLE_TOOLS]: the tools go before the last user message)
+    int tools_token = -1;                      // ([AVAILABLE_TOOLS]: the tools go before the first user message)
+    // --vision: the request's picture rows, by position (nullptr: the token's own embedding).  A picture's [IMG]
+    // positions read the rows mantissa-vision wrote in place of the token's row, in the trunk and the MTP head alike
+    std::vector<const float*> pos_row;
+    const float* row_at(int p) const { return p >= 0 && (size_t) p < pos_row.size() ? pos_row[p] : nullptr; }
     size_t ckpt_floats = 0;
     int ckpt_every = 128;
     void ckpt_init() {
@@ -3743,7 +3751,7 @@ int main(int argc, char** argv) {
     int n_gen = 0;
     double cache_gb = -1;
     int max_ctx = 8192;
-    bool serve = false, cpu_lane = true, check_batch = false, check_attn = false;
+    bool serve = false, cpu_lane = true, check_batch = false, check_attn = false, vision = false;
     int score_from = -1, score_tail = 64, check_ckpt = 0;
     std::string mtp_file;
     std::vector<int> eos;
@@ -3764,6 +3772,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-cpu-lane") cpu_lane = false;
         else if (a == "--check-batch") check_batch = true;
         else if (a == "--mtp") mtp_file = next();
+        else if (a == "--vision") vision = true;
         else if (a == "--score-from") score_from = std::atoi(next().c_str());
         else if (a == "--tail") score_tail = std::max(0, std::atoi(next().c_str()));
         else if (a == "--check-attn") check_attn = true;
@@ -3773,7 +3782,9 @@ int main(int argc, char** argv) {
                          "nemochonk: unknown argument %s\n"
                          "usage: mantissa-nemochonk --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                          "                          [--cache-gb G] [--max-context N] [--eos ID,..] [--no-cpu-lane]\n"
-                         "                          [--score-from K [--tail N] [--check-attn]] [--check-ckpt D]\n",
+                         "                          [--score-from K [--tail N] [--check-attn]] [--check-ckpt D]\n"
+                         "                          [--mtp HEAD.gguf] [--vision (--serve takes pictures: GENI requests, "
+                         "embeddings from mantissa-vision)]\n",
                          a.c_str());
             return 2;
         }
@@ -4049,9 +4060,21 @@ int main(int argc, char** argv) {
     std::string mname = "NemoChonk";
     if (const strata::MetaValue* v = e.g->get("general.name")) mname = v->s;
     for (char& ch : mname) if (ch == ' ') ch = '-';
+    // --vision: pictures come as GENI <max_new> [keys] <embeddings file> <ids>, the file one or more mantissa-vision
+    // records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order, each picture's rows going to
+    // its run of [IMG] tokens (the server writes [IMG] x n [IMG_END]: the Pixtral encoder's rows hold its own
+    // [IMG_BREAK]s).  The encoder runs on the CPU, or on the GPU beside the model ("resident"): vision_lend=0
+    int img_pad = -1;
+    if (vision) {
+        strata::MetaValue tv;
+        if (e.g->get_full("tokenizer.ggml.tokens", tv))
+            for (size_t i = 0; i < tv.items.size() && i < 4096; ++i)
+                if (tv.items[i].s == "[IMG]") img_pad = (int) i;
+        if (img_pad < 0) die("--vision: the vocabulary has no [IMG] token");
+    }
     std::printf("INFO engine=nemochonk engine_kind=nemochonk model=%s ctx=%d experts_cached=%d cpu_lane=0 mtp=%d "
-                "lookup=0 arch=nemochonk arch_checked=1\n",
-                mname.c_str(), e.max_ctx, e.n_slots, e.mtp ? 1 : 0);
+                "lookup=0 arch=nemochonk arch_checked=1%s\n",
+                mname.c_str(), e.max_ctx, e.n_slots, e.mtp ? 1 : 0, vision ? " vision=on vision_lend=0" : "");
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
     std::mutex qm;
@@ -4124,7 +4147,8 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
-        if (cmd != "GEN") {
+        const bool geni = cmd == "GENI" && vision;
+        if (cmd != "GEN" && !geni) {
             if (!cmd.empty()) { std::printf("ERR unknown command %s\n", cmd.c_str()); std::fflush(stdout); }
             continue;
         }
@@ -4161,13 +4185,68 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
+        // the pictures: each record's rows to its run of [IMG] tokens.  keys: the ids, a picture's positions as a tag
+        // of their own (a hash of its rows and the index in it, negative), so a context, a checkpoint or a prefix with
+        // another picture of the same size isn't taken for this one
+        std::vector<float> img_rows;
+        std::vector<int> keys = ids;
+        e.pos_row.clear();
+        if (geni) {
+            std::string err;
+            std::vector<std::pair<size_t, int>> recs;   // (offset in img_rows, rows)
+            if (rest.size() < 2) err = "GENI without an embeddings file";
+            if (err.empty()) {
+                std::ifstream f(rest[rest.size() - 2], std::ios::binary);
+                if (!f) err = "cannot read " + rest[rest.size() - 2];
+                int32_t hdr[5];
+                while (err.empty() && f.read((char*) hdr, sizeof hdr)) {
+                    if (hdr[0] != 0x31455653 || hdr[1] <= 0 || hdr[4] != e.E) {
+                        err = "not a picture's embeddings for this model (width " + std::to_string(hdr[4]) + ")";
+                        break;
+                    }
+                    const size_t off = img_rows.size();
+                    img_rows.resize(off + (size_t) hdr[1] * e.E);
+                    if (!f.read((char*) (img_rows.data() + off), (std::streamsize) ((size_t) hdr[1] * e.E * 4)))
+                        err = "a short embeddings file";
+                    recs.push_back({off, hdr[1]});
+                }
+            }
+            size_t k = 0;
+            if (err.empty()) e.pos_row.assign(ids.size(), nullptr);
+            for (size_t i = 0; err.empty() && i < ids.size(); ++i) {
+                if (ids[i] != img_pad || (i > 0 && ids[i - 1] == img_pad)) continue;
+                size_t j = i;
+                while (j + 1 < ids.size() && ids[j + 1] == img_pad) ++j;
+                if (k >= recs.size()) { err = "more pictures in the prompt than in the embeddings file"; break; }
+                if ((int) (j - i + 1) != recs[k].second) {
+                    err = "picture " + std::to_string(k + 1) + ": " + std::to_string(j - i + 1) + " [IMG] tokens for " +
+                          std::to_string(recs[k].second) + " rows";
+                    break;
+                }
+                uint64_t hsh = 1469598103934665603ull;   // (FNV-1a over the picture's rows)
+                const uint8_t* b = (const uint8_t*) (img_rows.data() + recs[k].first);
+                for (size_t x = 0; x < (size_t) recs[k].second * e.E * 4; ++x) hsh = (hsh ^ b[x]) * 1099511628211ull;
+                for (size_t x = i; x <= j; ++x) {
+                    e.pos_row[x] = img_rows.data() + recs[k].first + (x - i) * e.E;
+                    keys[x] = -1 - (int) ((hsh ^ (x - i + 1) * 0x9e3779b97f4a7c15ull) & 0x3fffffff);
+                }
+                ++k;
+            }
+            if (err.empty() && k != recs.size()) err = "fewer pictures in the prompt than in the embeddings file";
+            if (!err.empty()) {
+                e.pos_row.clear();
+                std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+        }
         // the conversation so far, when the prompt goes on from it; else from the start
         size_t from = 0, same = 0;
-        while (same < ctx_ids.size() && same < ids.size() && ctx_ids[same] == ids[same]) ++same;
+        while (same < ctx_ids.size() && same < keys.size() && ctx_ids[same] == keys[same]) ++same;
         if (!ctx_ids.empty() && ctx_ids.size() < ids.size() && same == ctx_ids.size())
             from = ctx_ids.size();
         if (from == 0 && !ctx_ids.empty()) {   // (it parts from the conversation: back to a checkpoint before that)
-            from = (size_t) e.ckpt_restore((int) std::min(same, ids.size() - 1), ids.data(), ids.size());
+            from = (size_t) e.ckpt_restore((int) std::min(same, ids.size() - 1), keys.data(), keys.size());
             ctx_ids.resize(from);
         }
         // where this request parts from the last one after a long shared start, or else where its last user message
@@ -4196,14 +4275,15 @@ int main(int argc, char** argv) {
             if (si < splits.size() && splits[si] < p + T) T = splits[si] - p;   // (a batch ends at a split)
             e.step_batch(ids.data() + p, (int) T, (int) p, p + T == ids.size());
             e.mtp_follow(ids.data() + p, (int) T, (int) p);
-            ctx_ids.insert(ctx_ids.end(), ids.begin() + p, ids.begin() + p + T);
+            ctx_ids.insert(ctx_ids.end(), keys.begin() + p, keys.begin() + p + T);
             p += T;
-            if (si < splits.size() && p == splits[si] && !e.mtp) e.ckpt_save_prefix(ids.data(), (int) p);
+            if (si < splits.size() && p == splits[si] && !e.mtp) e.ckpt_save_prefix(keys.data(), (int) p);
             e.ckpt_save((int) p);
             const double ms = (now_s() - t0) * 1e3;
             std::printf("PP %zu %zu %.0f %.1f %zu\n", p, ids.size(), ms, (p - from) / (ms / 1e3), from);
             std::fflush(stdout);
         }
+        e.pos_row.clear();   // (img_rows ends with the request; generated positions are text)
         const double t1 = now_s();
         if (cancelled) {
             ctx_ids.clear();
