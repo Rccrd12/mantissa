@@ -74,7 +74,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             unmark_literals, LiteralMemo,
                             INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter,
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
-                            Gemma4Rewriter, MS_EOS, MS_THINK_END)
+                            Gemma4Rewriter, MS_EOS, MS_THINK, MS_THINK_END)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
 from serve import zim  # noqa: E402  (the web app's offline library: ZIM files, an extra off until files are added)
@@ -4840,6 +4840,12 @@ class Service:
             # first segment may be a call.)
             kwargs = {**kwargs, "enable_thinking": False}
             prefill = "<|message_model|><|content_text|>"
+        if not prefill and getattr(self.template, "mistral", False) and \
+                (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
+            # Mistral 5 Nano has no level that turns its thinking off (low / high / max): with thinking off the prompt
+            # opens and closes it, empty, so the model goes on with the answer or a call
+            kwargs = {**kwargs, "enable_thinking": False}
+            prefill = MS_THINK + MS_THINK_END
         given["_prefill"] = prefill
         given["_blocked"] = self._block_suffixes(blocked, tools, kwargs) if blocked and force is None else None
         if looping and tools and force is None and not loop_guard.answers_user(asked):   # (an answer to the user ends)

@@ -1,10 +1,12 @@
 """Mistral 5 Nano's output as the server reads it: [THINK]...[/THINK] and [TOOL_CALLS]NAME[ARGS]{...} (MistralRewriter),
 streamed in pieces that cut its marks anywhere."""
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
-from serve.frontend import ChatTemplate, MistralRewriter, OutputParser
+from serve.frontend import ChatTemplate, MistralRewriter, OutputParser, openai_to_messages
+from serve.server import ByteTokenizer, Service
 
 # the template Mistral 5 Nano's GGUF carries (tokenizer.chat_template of AtomicChat's MXFP4_MOE conversion)
 TEMPLATE = r"""{{- bos_token -}}
@@ -130,6 +132,56 @@ class MistralTemplate(unittest.TestCase):
         ra, rb = self.t.render(a, tools=tools), self.t.render(b, tools=tools)
         self.assertTrue(rb.startswith(ra))
         self.assertTrue(rb.endswith('[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]done[/TOOL_RESULTS]'))
+
+
+class MsTok(ByteTokenizer):
+    """ByteTokenizer with Mistral's marks as one token each, </s> its end."""
+    SPECIALS = ByteTokenizer.SPECIALS + ["<s>", "</s>", "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[SYSTEM_PROMPT]",
+                                         "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[TOOL_CALLS]",
+                                         "[ARGS]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
+                                         "[/TOOL_RESULTS]"]
+    special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
+    special_ids = {"eos": special_tokens["</s>"]}
+
+
+class Scripted:
+    def __init__(self, tok, text):
+        self.tok, self.max_context, self.text, self.prompts = tok, 32768, text, []
+        self.info = {"engine": "nemochonk", "engine_kind": "nemochonk"}
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.prompts.append(list(ids))
+        yield from (self.tok.encode(self.text, parse_special=True) + [self.tok.special_tokens["</s>"]])[:max_new]
+
+
+class ThinkingOff(unittest.TestCase):
+    """Its template has no level that turns the thinking off (low / high / max): with Off the prompt opens and closes it,
+    empty, and the model answers (the app's Thinking Off went on reasoning)."""
+
+    def answer(self, effort, script):
+        d = tempfile.mkdtemp()
+        (Path(d) / "chat_template.jinja").write_text(TEMPLATE, encoding="utf-8")
+        tok = MsTok()
+        eng = Scripted(tok, script)
+        svc = Service(eng, tok, ChatTemplate(Path(d) / "chat_template.jinja"))
+        msgs, tools, kw = openai_to_messages({"messages": [{"role": "user", "content": "Hi"}],
+                                              "reasoning_effort": effort})
+        ids, thinking, max_new = svc.prepare(msgs, tools, kw, 200)
+        sampling = {k: kw.get(k) for k in ("_prefill", "_blocked", "_think_resume")}
+        evs = [x for kind, x in svc.run(ids, thinking, tools, max_new, sampling, threading.Event()) if kind == "event"]
+        prompt = tok.decode(eng.prompts[0])
+        return prompt, "".join(e.text for e in evs if e.kind == "content"), "".join(
+            e.text for e in evs if e.kind == "reasoning")
+
+    def test_off_closes_the_thinking(self):
+        prompt, content, reasoning = self.answer("none", "Hello!")
+        self.assertTrue(prompt.endswith("[INST]Hi[/INST][THINK][/THINK]"), prompt)
+        self.assertEqual((content, reasoning), ("Hello!", ""))
+
+    def test_a_level_leaves_it_to_the_model(self):
+        prompt, content, reasoning = self.answer("high", "[THINK]Greet.[/THINK]Hello!")
+        self.assertTrue(prompt.endswith('"high"}[/MODEL_SETTINGS][INST]Hi[/INST]'), prompt)
+        self.assertEqual((content, reasoning), ("Hello!", "Greet."))
 
 
 if __name__ == "__main__":
