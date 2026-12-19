@@ -416,6 +416,14 @@ P = 0 (always) 23.4, 54-70% accepted; 0.5 21.5; 0.7 23.5; **0.85 24.2**, 92-95% 
 guess; 0.95 22.1; 3 drafts at 0.85 24.4, 1 draft 22.4. On a 31-token Italian prose prompt the head is right 27-32% of
 the time: 26.5 without MTP, 21.9 at P = 0, 24.9 at 0.85. The default is 0.85; MTP stays off unless `--mtp` is given.
 
+**The head's own cost (19 Dec, evening).** A head that runs every step and never guesses (`NEMO_MTP_P=1`) was 14-15%
+slower than no MTP: a step of the head costs 6-8 ms, nearly all its 10 experts on the CPU, read from the MTP file.
+Resting the head after 4 steps that gave one token (`NEMO_MTP_PAUSE_AFTER=4`, `NEMO_MTP_PAUSE=16`) did not help at
+first, because on waking it ran every skipped row through its experts; only the last row's output is ever read, so
+the head now runs its experts for that row alone (11cb2d3), and not at all while it follows a prompt. Medians of 3
+interleaved runs: code 23.1 without MTP, 24.7 with, 24.4 resting; prose 27.8, 27.3, 26.7. Prefill at 4K: 323 tok/s
+without the head, 288 with it.
+
 ### 8.2 Other attempts
 
 **Table 10.**
@@ -601,6 +609,8 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_GEN_PREFETCH` | on | request the lane's experts as soon as they are picked |
 | `NEMO_PF_THREADS` | 4 | threads that request those experts from the SSD |
 | `NEMO_MTP_P` | 0.85 | with `--mtp`, the head's least probability for a guess; 0 guesses always |
+| `NEMO_MTP_PAUSE_AFTER` | 4 | steps in a row that gave one token before the head rests; 0 never |
+| `NEMO_MTP_PAUSE` | 16 | tokens the head rests |
 | `NEMO_PREFETCH` | on | prefill: read the next layers' experts ahead |
 | `NEMO_PCH` | 256 | prefill: tokens per pass in the mixers |
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |
