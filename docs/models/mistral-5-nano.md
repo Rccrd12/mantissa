@@ -51,7 +51,7 @@ Perplexity on the same tokens in both engines, llama.cpp b13506 with `-ngl 99 -o
 | unsloth `UD-IQ2_XXS`, 26.8 GB | Mantissa 9.35, llama.cpp 9.36 ± 0.40 | 5.12, 5.16 ± 0.69 |
 | AtomicChat `IQ2_XXS`, 29 GB | Mantissa 14.04, llama.cpp 14.06 ± 0.63 | 9.46-9.75, 9.74 ± 1.63 |
 
-The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0. With the CPU lane on, Mantissa's perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly. On the code prompt, 300 tokens greedy, interleaved: `UD-IQ2_XXS` 20.2-21.5 tok/s in Mantissa, 15.1-17.4 in llama.cpp. The file is larger than the RAM Windows leaves it, so each token reads about 20 MB from the SSD in both engines; on a text whose experts stay in RAM Mantissa gives 26-28 tok/s.
+The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0. With the CPU lane on, Mantissa's perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly. On the code prompt, 300 tokens greedy, interleaved: `UD-IQ2_XXS` 20.2-21.5 tok/s in Mantissa, 15.1-17.4 in llama.cpp, and 22.3 since the experts are asked of the SSD by 4 threads. The file is larger than the RAM Windows leaves it, so each token reads about 20 MB from the SSD in both engines; on a text whose experts stay in RAM Mantissa gives 26-28 tok/s.
 
 ## Pictures
 
@@ -76,6 +76,7 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; 12 was best for `IQ2_XXS` on the laptop, 8 for `IQ2_S`.
 - `NEMO_BATCH`: a prompt's batch, 256 by default; 2048 read prompts fastest on the laptop.
 - `NEMO_CPU_PIN=1`: each lane thread tied to one core; off by default, because a thread whose core Windows gave to something else held up the whole layer.
+- `NEMO_PF_THREADS`: the threads that ask the SSD for a token's experts, 4 by default; on the laptop 4 gave 22.3 tok/s against 20.1 with one, 8 and 12 no faster.
 - `NEMO_GUESS`: the next layer's experts a generated token asks of the file cache ahead, 10 by default, 0 for none.
 - `NEMO_TIER=1`: the lane's experts in a cache of the engine's own, read straight from the SSD, instead of Windows' file cache; on the laptop it held less and was slower.
 - `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.

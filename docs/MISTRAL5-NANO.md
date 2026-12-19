@@ -461,7 +461,11 @@ These misled us, at real cost in time. They apply to any engine when the model i
   b13506 on the same tokens: wikitext-2, 15 windows of 512, 9.36 ± 0.40 in llama.cpp and 9.35 in Mantissa, against
   14.06 ± 0.63 and 14.04 for `IQ2_XXS`. Decode on the code prompt, interleaved: 20.2-21.5 tok/s against 15.1-17.4 in llama.cpp.
   Nsight Systems and Windows' counters put the limit on the SSD: about 20 MB a token in 4 KB faults in both engines,
-  the GPU busy 15% of the time in Mantissa and 2% in llama.cpp; with the experts in RAM, 26-28 tok/s. We have not tested UD-Q4_K_XL
+  the GPU busy 15% of the time in Mantissa and 2% in llama.cpp; with the experts in RAM, 26-28 tok/s. The token's
+  experts asked of the SSD by 4 threads instead of one call (`NEMO_PF_THREADS`): 22.3 tok/s against 20.1, median of
+  5 interleaved runs; 8 threads 19.9, 12 20.5. With `NEMO_PROFILE=1` the gain did not show (20.8 vs 20.6). A VRAM
+  margin of 0.25 GB instead of 0.75 (the display runs on the integrated GPU) cached 1,667 experts instead of 1,387,
+  at the same speed. We have not tested UD-Q4_K_XL
   (53.4 GB) or UD-Q8_K_XL (58 GB); at the size of `MXFP4_MOE` we would expect similar speed on this laptop.
 - **The shipped configuration's decode was not compared in alternation** with llama.cpp (table 2).
 - **Small evaluation sets.** Perplexity uses 512 tokens; long-context quality uses one retrieval task. They show the
@@ -578,6 +582,7 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_CPU_PIN` | off | pin each lane thread to a core |
 | `NEMO_GUESS` | 10 | next layer's experts requested ahead; 0 for none |
 | `NEMO_GEN_PREFETCH` | on | request the lane's experts as soon as they are picked |
+| `NEMO_PF_THREADS` | 4 | threads that request those experts from the SSD |
 | `NEMO_PREFETCH` | on | prefill: read the next layers' experts ahead |
 | `NEMO_PCH` | 256 | prefill: tokens per pass in the mixers |
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |

@@ -1186,9 +1186,10 @@ struct Engine {
     // one expert's range at a time: the lane's page faults then wait on reads already under way instead of each
     // starting a small one. One thread asking for every range read ~0.6 GB/s through the map, twelve ~5 GB/s (table
     // 8 of docs/MISTRAL5-NANO.md). The layer's own picks go to the front of the queue, the guess at the next layer to
-    // the back.  NEMO_GEN_PREFETCH=0: off; NEMO_PF_THREADS: the threads, 8 by default
+    // the back (UD-IQ2_XXS on the laptop, code: 22.3 tok/s with 4 threads against 20.1 with the single call, 19.9
+    // with 8, 20.5 with 12).  NEMO_GEN_PREFETCH=0: off; NEMO_PF_THREADS: the threads, 4 by default
     bool gen_pf = true;
-    int gpf_n = 8, gpf_started = 0;
+    int gpf_n = 4, gpf_started = 0;
     std::mutex gpf_m;
     std::condition_variable gpf_cv;
     std::deque<std::pair<const void*, size_t>> gpf_q;
@@ -1790,7 +1791,7 @@ struct Engine {
         split_pct = env_int("NEMO_SPLIT", 0, 0, 100);
         multi_mv = env_on("NEMO_MULTI_MV", true);
         gen_pf = env_on("NEMO_GEN_PREFETCH", true);
-        gpf_n = env_int("NEMO_PF_THREADS", 8, 1, 32);
+        gpf_n = env_int("NEMO_PF_THREADS", 4, 1, 32);
         tier_guess_n = env_int("NEMO_GUESS", n_used, 0, 64);   // (a generated token's next layer read ahead: 0 off)
         if (split_pct > 0 && n_moe > 0) {
             int ffmax = 0;
