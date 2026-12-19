@@ -1792,6 +1792,8 @@ struct Engine {
         multi_mv = env_on("NEMO_MULTI_MV", true);
         gen_pf = env_on("NEMO_GEN_PREFETCH", true);
         gpf_n = env_int("NEMO_PF_THREADS", 4, 1, 32);
+        freq_shift = env_int("NEMO_FREQ_SHIFT", 4, 0, 31);
+        freq_half = env_int("NEMO_FREQ_HALF", 256, 0, 1 << 20);
         tier_guess_n = env_int("NEMO_GUESS", n_used, 0, 64);   // (a generated token's next layer read ahead: 0 off)
         if (split_pct > 0 && n_moe > 0) {
             int ffmax = 0;
@@ -3381,9 +3383,23 @@ struct Engine {
     // another (the recurrent state and the caches in order), the experts shared among them (moe_batch).  The logits of
     // the last token in h_logits when want_logits.  Token at a time and in batches give the same answer: every token's
     // operations are the same, in the same order
+    // The cache's pick counts (freq), which decide which expert takes a slot, fade: shifted right by freq_shift once
+    // a prompt is read, and halved every freq_half generated tokens. Counts summed over a long prompt otherwise held
+    // its experts in the cache for good, the answer's own never picked often enough to take their place: after a 4K
+    // prompt 85 of a token's 280 experts ran on the GPU and 23 were admitted in 120 tokens, against ~148 and 15 a token
+    // after a short one.  NEMO_FREQ_SHIFT (0-31, 31 clears them), NEMO_FREQ_HALF (0: never)
+    int freq_shift = 4, freq_half = 256, freq_gen = 0;
+    void freq_fade(int sh) {
+        if (sh <= 0) return;
+        for (uint32_t& f : freq) f = sh >= 31 ? 0 : f >> sh;
+    }
     void step_batch(const int* toks, int T, int p, bool want_logits, bool all_logits = false) {
         if (T < 1 || T > TMAX) die("a batch of " + std::to_string(T) + " tokens");
         if (p + T > max_ctx) die("past --max-context");
+        if (T <= GRAPH_T && freq_half > 0 && (freq_gen += T) >= freq_half) {
+            freq_gen = 0;
+            freq_fade(1);
+        }
         admit_left = admit_max * T;   // (a batch takes in as many as its tokens one by one would)
         prof_tokens += T;
         const double ts0 = prof ? now_s() : 0;
@@ -3621,6 +3637,7 @@ struct Engine {
             step_batch(toks + i, T, p + i, i + T == n);
             mtp_follow(toks + i, T, p + i);
         }
+        if (n > GRAPH_T) freq_fade(freq_shift);
         tier_warm();
     }
 
