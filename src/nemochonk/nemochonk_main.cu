@@ -3467,7 +3467,7 @@ struct Engine {
           *m_hin = nullptr, *logits_all = nullptr;
     std::vector<float> h_logits_all;
     long mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0, mtp_skipped = 0;
-    float mtp_p = 0;   // NEMO_MTP_P (see mtp_round)
+    float mtp_p = 0.85f;   // NEMO_MTP_P (see mtp_round): on code 24.2 tok/s against 23.4 with every guess and 22.4 without
 
     // ---- scoring (--score-from, --check-attn): every position's logits of a batch, in h_score (T rows)
     bool score_all = false;
@@ -3553,7 +3553,7 @@ struct Engine {
         }
         // (NEMO_MTP_P: a guess the head gives less than this probability ends the guesses there, the round checking
         // only those before it, none at all for the first: each checked token picks experts of its own, which the CPU
-        // computes and the SSD may have to read, so a guess likely to be thrown away costs more than it saves)
+        // computes and the SSD may have to read, so a guess likely to be thrown away costs more than it saves; 0 off)
         if (mtp_p > 0 && top_prob(h_logits) < mtp_p) D = 0;
         for (int j = 1; j < D; ++j) {
             CK(cudaMemcpyAsync(m_hin, m_out + (size_t) (j == 1 ? pend_n - 1 : 0) * E, (size_t) E * 4,

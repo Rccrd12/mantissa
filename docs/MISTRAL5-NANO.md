@@ -410,6 +410,12 @@ MXFP4); it loads with `--mtp` as it is and is kept as often as ours, being the s
 same code prompt, 300 tokens greedy, two runs each: 22.6-22.7 tok/s without MTP; 1 draft 73-77% accepted, 23.3-23.4;
 2 drafts 65-73%, 23.1-24.4 (+2-8%); 3 drafts 51-56%, 20.0 (-12%). The default is now 2 drafts.
 
+**Adaptive drafting (19 Dec).** A guess whose probability under the head is below `NEMO_MTP_P` ends the round's
+guesses, so the trunk checks only likely tokens. Same prompt, 6-7 interleaved runs, medians: without MTP 22.4 tok/s;
+P = 0 (always) 23.4, 54-70% accepted; 0.5 21.5; 0.7 23.5; **0.85 24.2**, 92-95% accepted, 32-53% of steps without a
+guess; 0.95 22.1; 3 drafts at 0.85 24.4, 1 draft 22.4. On a 31-token Italian prose prompt the head is right 27-32% of
+the time: 26.5 without MTP, 21.9 at P = 0, 24.9 at 0.85. The default is 0.85; MTP stays off unless `--mtp` is given.
+
 ### 8.2 Other attempts
 
 **Table 10.**
@@ -584,6 +590,7 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_GUESS` | 10 | next layer's experts requested ahead; 0 for none |
 | `NEMO_GEN_PREFETCH` | on | request the lane's experts as soon as they are picked |
 | `NEMO_PF_THREADS` | 4 | threads that request those experts from the SSD |
+| `NEMO_MTP_P` | 0.85 | with `--mtp`, the head's least probability for a guess; 0 guesses always |
 | `NEMO_PREFETCH` | on | prefill: read the next layers' experts ahead |
 | `NEMO_PCH` | 256 | prefill: tokens per pass in the mixers |
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |
@@ -594,7 +601,7 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_TIER` | off | the engine's own RAM tier |
 | `NEMO_ARENA_GB`, `NEMO_LOCK_GB`, `NEMO_WS_GB` | off | memory experiments |
 | `NEMO_UP_CHUNK`, `NEMO_DN_CHUNK` | 128 / 32 | rows per lane task |
-| `NEMO_MTP_DRAFT` | – | drafts per step with `--mtp`, 1 to 3 |
+| `NEMO_MTP_DRAFT` | 2 | drafts per step with `--mtp`, 1 to 3 |
 | `NEMO_CKPT`, `NEMO_CKPT_EVERY` | 8 / 128 | recurrent-state snapshots kept, and decoded tokens between two |
 | `NEMO_PROFILE` | off | per-token time breakdown in the log |
 | `NEMO_LANE_BENCH2`, `NEMO_DISK_BENCH` | off | benchmarks, then exit |

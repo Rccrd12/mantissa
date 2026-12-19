@@ -67,7 +67,7 @@ The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine d
 
 AtomicChat's GGUFs leave out the model's MTP head, which guesses the next three tokens. unsloth's has it in a file of its own, `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.5 GB, its experts MXFP4): `--mtp FILE` loads it as it is; the BF16 one runs the same, as Q8_0. Otherwise, `tools/nemochonk_mtp_gguf.py` makes it from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`).
 
-It guesses two tokens a step. On `UD-IQ2_XXS`, code prompt, 300 tokens greedy: 22.6 tok/s without it, 23.3 with one guess (73-77% kept), 23.1-24.4 with two (65-73%), 20.0 with three (51-56%); a later session gave 17.1-20.9 with two against 20.5 without, as acceptance fell below 60%. On AtomicChat's `IQ2_XXS` two were 9% faster and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
+It guesses up to two tokens a step, only while the head gives its guess a probability of 0.85 or more (`NEMO_MTP_P`). On `UD-IQ2_XXS`, code prompt: 24.2 tok/s against 22.4 without MTP and 23.4 guessing always; on Italian prose, where the head is right a third of the time, 24.9 against 26.5 without and 21.9 guessing always, so keep it for code. Before the threshold: On `UD-IQ2_XXS`, code prompt, 300 tokens greedy: 22.6 tok/s without it, 23.3 with one guess (73-77% kept), 23.1-24.4 with two (65-73%), 20.0 with three (51-56%); a later session gave 17.1-20.9 with two against 20.5 without, as acceptance fell below 60%. On AtomicChat's `IQ2_XXS` two were 9% faster and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
 
 ## Settings
 
@@ -85,4 +85,5 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_ATTN_IDX=0`: attention over every past position instead of only the 2,048 the indexer keeps; slower past 16K, 201 tok/s reading a 64K prompt against 324.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
+- `NEMO_MTP_P`: the head's least probability for a guess, 0.85 by default, 0 to guess always.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none; `NEMO_CKPT_EVERY` the generated tokens between two, 128 by default.
