@@ -51,7 +51,7 @@ Perplexity on the same tokens in both engines, llama.cpp b13506 with `-ngl 99 -o
 | unsloth `UD-IQ2_XXS`, 26.8 GB | Mantissa 9.35, llama.cpp 9.36 ± 0.40 | 5.12, 5.16 ± 0.69 |
 | AtomicChat `IQ2_XXS`, 29 GB | Mantissa 14.04, llama.cpp 14.06 ± 0.63 | 9.46-9.75, 9.74 ± 1.63 |
 
-The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0. With the CPU lane on, Mantissa's perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly. On the same code prompt `UD-IQ2_XXS` answered at 22.6 tok/s, AtomicChat's at 16.0.
+The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0. With the CPU lane on, Mantissa's perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly. On the code prompt, 300 tokens greedy, interleaved: `UD-IQ2_XXS` 20.2-21.5 tok/s in Mantissa, 15.1-17.4 in llama.cpp. The file is larger than the RAM Windows leaves it, so each token reads about 20 MB from the SSD in both engines; on a text whose experts stay in RAM Mantissa gives 26-28 tok/s.
 
 ## Pictures
 
@@ -67,7 +67,7 @@ The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine d
 
 AtomicChat's GGUFs leave out the model's MTP head, which guesses the next three tokens. unsloth's has it in a file of its own, `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.5 GB, its experts MXFP4): `--mtp FILE` loads it as it is; the BF16 one runs the same, as Q8_0. Otherwise, `tools/nemochonk_mtp_gguf.py` makes it from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`).
 
-It guesses two tokens a step. On `UD-IQ2_XXS`, code prompt, 300 tokens greedy: 22.6 tok/s without it, 23.3 with one guess (73-77% kept), 23.1-24.4 with two (65-73%), 20.0 with three (51-56%). On AtomicChat's `IQ2_XXS` two were 9% faster and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
+It guesses two tokens a step. On `UD-IQ2_XXS`, code prompt, 300 tokens greedy: 22.6 tok/s without it, 23.3 with one guess (73-77% kept), 23.1-24.4 with two (65-73%), 20.0 with three (51-56%); a later session gave 17.1-20.9 with two against 20.5 without, as acceptance fell below 60%. On AtomicChat's `IQ2_XXS` two were 9% faster and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
 
 ## Settings
 

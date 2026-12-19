@@ -459,7 +459,9 @@ These misled us, at real cost in time. They apply to any engine when the model i
 - **Mostly AtomicChat's quants.** Results are for `IQ2_XXS`; `MXFP4_MOE` is much better in quality but runs at 6-7 tok/s
   here. Unsloth's GGUFs came after this work. Their `UD-IQ2_XXS` (26.76 GB), measured on 19 December with llama.cpp
   b13506 on the same tokens: wikitext-2, 15 windows of 512, 9.36 ± 0.40 in llama.cpp and 9.35 in Mantissa, against
-  14.06 ± 0.63 and 14.04 for `IQ2_XXS`; 22.6 tok/s on the code prompt against 16.0. We have not tested UD-Q4_K_XL
+  14.06 ± 0.63 and 14.04 for `IQ2_XXS`. Decode on the code prompt, interleaved: 20.2-21.5 tok/s against 15.1-17.4 in llama.cpp.
+  Nsight Systems and Windows' counters put the limit on the SSD: about 20 MB a token in 4 KB faults in both engines,
+  the GPU busy 15% of the time in Mantissa and 2% in llama.cpp; with the experts in RAM, 26-28 tok/s. We have not tested UD-Q4_K_XL
   (53.4 GB) or UD-Q8_K_XL (58 GB); at the size of `MXFP4_MOE` we would expect similar speed on this laptop.
 - **The shipped configuration's decode was not compared in alternation** with llama.cpp (table 2).
 - **Small evaluation sets.** Perplexity uses 512 tokens; long-context quality uses one retrieval task. They show the
