@@ -3581,13 +3581,19 @@ struct Engine {
         rms(m_h0, l.attn_norm, x_b, E, T);
         rms(m_h0, l.pre_exp_norm, sc_b, E, T);
         mqa_batch(l, T, q0);
-        CK(cudaMemcpyAsync(m_h1, m_h0, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, s));
-        k_add<<<nblk((long) T * E), TB, 0, s>>>(m_h1, mix_b, T * E);
-        rms(m_h1, l.ffn_norm, y_b, E, T);
-        moe_batch(mtp_li, T);
-        k_add<<<nblk((long) T * E), TB, 0, s>>>(m_h1, f_b, T * E);
-        rms(m_h1, l.head_norm, m_out, E, T);
+        // (only the last row's output is ever read - the next guess, or the guess after it - and nothing at all when
+        // the head only follows the trunk: the rows before it need only their keys and values, which the attention
+        // wrote. Their mixture of experts, each row its own 10 experts on the CPU, was most of the head's cost when it
+        // caught up on a prompt or after resting)
         if (!want_logits) return;
+        const size_t last = (size_t) (T - 1) * E;
+        CK(cudaMemcpyAsync(m_h1, m_h0 + last, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+        k_add<<<nblk((long) E), TB, 0, s>>>(m_h1, mix_b + last, E);
+        if (T > 1) CK(cudaMemcpyAsync(sc_b, sc_b + last, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+        rms(m_h1, l.ffn_norm, y_b, E, 1);
+        moe_batch(mtp_li, 1);
+        k_add<<<nblk((long) E), TB, 0, s>>>(m_h1, f_b, E);
+        rms(m_h1, l.head_norm, m_out + last, E, 1);
         mv(head_w, m_out + (size_t) (T - 1) * E, logits);
         CK(cudaMemcpyAsync(h_logits.data(), logits, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
