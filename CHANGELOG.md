@@ -20,8 +20,10 @@ with the Windows setup; the model and its config are added by hand, as
 few small matrices in F32 or BF16, which now run as Q8_0. Their `UD-IQ2_XXS` is the one to use with 32 GB of RAM:
 perplexity 9.35 on wikitext against 14.04 for AtomicChat's `IQ2_XXS`, the same as llama.cpp's, and 20-22 tok/s against
 15-17 in llama.cpp: a token's experts are now asked of the SSD by 4 threads instead of one, 4-10% faster. Their MTP file loads with `--mtp` as it is; MTP now guesses at most 2 tokens a step, and only
-while the head is 85% sure (`NEMO_MTP_P`), and the head runs its experts only for the row whose output is read: on code
-5-7% faster than without, on prose 2-4% slower.
+while the head is 85% sure (`NEMO_MTP_P`) and among the vocabulary's 32,768 first rows (`NEMO_MTP_VOCAB`), and the
+head runs its experts only for the row whose output is read: on code about 9% faster than without, on prose up to 5%
+faster. With `--mtp` a prompt is read as fast as without, and a prompt's embedding rows are dequantized at once: 3%
+faster at 4K.
 
 **Mistral 5 Nano answers faster after a long prompt.** The GPU's expert cache counted every pick of the prompt, so after
 4K tokens it kept the prompt's experts and the answer's ran on the CPU; the counts now fade after a prompt and as the

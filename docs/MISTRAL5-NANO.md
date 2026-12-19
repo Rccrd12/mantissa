@@ -424,6 +424,19 @@ the head now runs its experts for that row alone (11cb2d3), and not at all while
 interleaved runs: code 23.1 without MTP, 24.7 with, 24.4 resting; prose 27.8, 27.3, 26.7. Prefill at 4K: 323 tok/s
 without the head, 288 with it.
 
+**A lighter head (19 Dec, night).** Following a 4K prompt the head took about 1 s: 0.45 s of its own (each row's
+embedding dequantized with its own copy and wait, 8K single-row norm launches, its attention) and 0.3-0.5 s from 42
+fewer expert slots in the trunk's cache. The embedding rows of a batch are now dequantized in one copy and one launch,
+for the trunk too, and the head's norms in one launch each (807d964): prefill at 4K 324 tok/s without the head, 322
+with it, against 315 and 291 before; wikitext perplexity bit-identical, the same greedy text. A head step projected
+onto the whole 262,144-row vocabulary, copied it to the host and took its softmax there, about 3.5 ms of 6.4; it now
+guesses among the first 32,768 rows (`NEMO_MTP_VOCAB`, 17befc2): Tekken numbers its 1,000 control tokens first, then
+the 256 bytes, then its pieces in merge order. They hold about 90% of the tokens of code and 75% of Italian prose, so
+fewer guesses are kept (code 81-85% against 91-96%), but the head is surer of those it makes. Medians of 3 interleaved
+runs, a noisy machine: prose 28.6 tok/s against 27.3 without MTP and 26.5 with the whole vocabulary; code 23.3 against
+21.3 without and 23.0 with the whole vocabulary, 16K and 64K rows within noise of 32K. A list of the commonest ids
+instead of the first ones should keep more of the guesses on code.
+
 ### 8.2 Other attempts
 
 **Table 10.**
@@ -611,6 +624,7 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_MTP_P` | 0.85 | with `--mtp`, the head's least probability for a guess; 0 guesses always |
 | `NEMO_MTP_PAUSE_AFTER` | 4 | steps in a row that gave one token before the head rests; 0 never |
 | `NEMO_MTP_PAUSE` | 16 | tokens the head rests |
+| `NEMO_MTP_VOCAB` | 32768 | with `--mtp`, the vocabulary's first rows the head guesses among; 0 all |
 | `NEMO_PREFETCH` | on | prefill: read the next layers' experts ahead |
 | `NEMO_PCH` | 256 | prefill: tokens per pass in the mixers |
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |
