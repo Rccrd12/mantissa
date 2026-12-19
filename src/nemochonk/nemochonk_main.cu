@@ -2060,6 +2060,8 @@ struct Engine {
         if (mtp) {
             if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
             if (const char* v = std::getenv("NEMO_MTP_P")) mtp_p = (float) std::max(0.0, std::min(1.0, std::atof(v)));
+            mtp_pause_after = env_int("NEMO_MTP_PAUSE_AFTER", 4, 0, 1000);
+            mtp_pause = env_int("NEMO_MTP_PAUSE", 16, 1, 1000);
             for (int i = 0; i < n_layer; ++i) {
                 Layer& l = L[i];
                 if (l.mixer != Mixer::Gdp) continue;
@@ -2070,7 +2072,7 @@ struct Engine {
             }
             hid_b = dalloc((size_t) TMAX * E);
             m_e = dalloc((size_t) TMAX * E); m_cat = dalloc((size_t) TMAX * 2 * E); m_h0 = dalloc((size_t) TMAX * E);
-            m_h1 = dalloc((size_t) TMAX * E); m_out = dalloc((size_t) TMAX * E); m_hin = dalloc((size_t) (TMAX + GRAPH_T) * E);
+            m_h1 = dalloc((size_t) TMAX * E); m_out = dalloc((size_t) TMAX * E); m_hin = dalloc((size_t) (TMAX + GRAPH_T + MTP_REST_ROWS) * E);
             logits_all = dalloc((size_t) (GRAPH_T) * n_vocab);
             h_logits_all.resize((size_t) GRAPH_T * n_vocab);
             std::fprintf(stderr, "nemochonk: MTP on, %d guesses a step\n", mtp_draft);
@@ -3541,6 +3543,9 @@ struct Engine {
           *m_hin = nullptr, *logits_all = nullptr;
     std::vector<float> h_logits_all;
     long mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0, mtp_skipped = 0;
+    static constexpr int MTP_REST_ROWS = 64;   // (m_hin's rows for the outputs the head reads when it wakes)
+    int mtp_pause_after = 4, mtp_pause = 16, mtp_low = 0, mtp_rest = 0;
+    long mtp_rested = 0;
     float mtp_p = 0.85f;   // NEMO_MTP_P (see mtp_round): on code 24.2 tok/s against 23.4 with every guess and 22.4 without
 
     // ---- scoring (--score-from, --check-attn): every position's logits of a batch, in h_score (T rows)
@@ -3616,9 +3621,22 @@ struct Engine {
     // sampler, on a token's logits) keeps the guesses it agrees with.  Returns them and the trunk's next token, which
     // the next step starts from; the trunk's state goes back to just after the last one kept
     std::vector<int> mtp_round(int a, int P, const std::function<int(const float*)>& pick) {
+        if (pend_n == 0 || pend_pos + pend_n != P) die("the MTP head is behind the trunk");
+        // (the head at rest: the trunk alone, as without MTP, its output kept as one more pending row the head reads
+        // in one batch when it wakes - see mtp_pause_after)
+        if (mtp_rest > 0 && pend_n < std::min(TMAX, GRAPH_T + MTP_REST_ROWS)) {
+            --mtp_rest;
+            ++mtp_rested;
+            step_batch(&a, 1, P, true);
+            const int b = pick(h_logits.data());
+            CK(cudaMemcpyAsync(m_hin + (size_t) pend_n * E, hid_b, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+            pend_tok.push_back(a);
+            ++pend_n;
+            pos = P + 1;
+            return {b};
+        }
         int D = mtp_draft;
         std::vector<int> d(D);
-        if (pend_n == 0 || pend_pos + pend_n != P) die("the MTP head is behind the trunk");
         {
             std::vector<int> tk = pend_tok;
             tk.push_back(a);
@@ -3656,6 +3674,14 @@ struct Engine {
         ++mtp_rounds;
         mtp_drafted += D;
         mtp_accepted += k;
+        // (NEMO_MTP_PAUSE_AFTER steps in a row that gave one token: the head rests NEMO_MTP_PAUSE steps. Even a step
+        // without a guess runs the head, a layer with experts of its own on the CPU: on prose, where it is right a
+        // third of the time, MTP at P = 0.85 was 6% slower than none)
+        if (k == 0) {
+            if (mtp_pause_after > 0 && ++mtp_low >= mtp_pause_after) mtp_rest = mtp_pause, mtp_low = 0;
+        } else {
+            mtp_low = 0;
+        }
         if (k < D) mtp_rewind(k);
         pos = P + k + 1;
         // (the outputs at P .. P + k: pending, with the tokens after them)
@@ -3811,6 +3837,7 @@ struct Engine {
         CK(cudaStreamSynchronize(s));
         pos = 0;
         pend_pos = -1, pend_n = 0;
+        mtp_rest = mtp_low = 0;
         pend_tok.clear();
     }
 };
@@ -4133,9 +4160,9 @@ int main(int argc, char** argv) {
         e.report();
         if (e.mtp)
             std::fprintf(stderr, "nemochonk: MTP %ld steps, %ld of %ld guesses kept (%.1f%%), %.2f tokens a step, %ld steps "
-                         "without a guess\n",
+                         "without a guess, %ld with the head at rest\n",
                          e.mtp_rounds, e.mtp_accepted, e.mtp_drafted, 100.0 * e.mtp_accepted / std::max(1L, e.mtp_drafted),
-                         (double) (e.mtp_accepted + e.mtp_rounds) / std::max(1L, e.mtp_rounds), e.mtp_skipped);
+                         (double) (e.mtp_accepted + e.mtp_rounds) / std::max(1L, e.mtp_rounds), e.mtp_skipped, e.mtp_rested);
         std::printf("generated:");
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
