@@ -472,7 +472,16 @@ These misled us, at real cost in time. They apply to any engine when the model i
   5 interleaved runs, and 20.5 against 19.6 in 4 more rounds later, ahead in each; 3 threads as 4, 6 19.7, 8 19.9,
   12 20.5. The next layer's guess, `NEMO_GUESS`: 0 20.0, 10 20.6, 20 19.8, 30 18.1. With `NEMO_PROFILE=1` the gain did not show (20.8 vs 20.6). A VRAM
   margin of 0.25 GB instead of 0.75 (the display runs on the integrated GPU) cached 1,667 experts instead of 1,387,
-  at the same speed. We have not tested UD-Q4_K_XL
+  at the same speed.
+- **Decode after a long prompt (19 Dec, `UD-IQ2_XXS`).** Prefill, tok/s, two interleaved rounds: Mantissa 318-343 /
+  341-367 / 347 at 4K / 16K / 32K; llama.cpp 112-114 / 170-179 / 183-187 by default, 101-107 / 283-285 / 321-330 with
+  `-ub 2048 -b 2048`. Decode after a 4K prompt was 24 against 27-28.6. The cache's pick counts had summed the whole
+  prompt, so an expert of the answer never outnumbered the one it would replace: after 4K, 85 of a token's 280 experts
+  ran on the GPU, against ~148 after a short prompt. Fading the counts (`NEMO_FREQ_SHIFT=8`, `NEMO_FREQ_HALF=128`) and
+  16 admissions a token: 26.4-27.3 after 4K, 25.6-26.9 after 16K. Nsight then showed `k_attn_out_idx`, one block a
+  head walking 2,048 gathered V rows, at 375 us a call, 3 ms a token; spread over the GPU, decode after 16K reached
+  27.3. llama.cpp's 28-30 after 16K and 32K came from an answer that repeated one sentence. Nsight also shows the GPU
+  idle 10-16 ms a token between `k_combine` and `k_add`, waiting for the CPU's experts in each MoE layer. We have not tested UD-Q4_K_XL
   (53.4 GB) or UD-Q8_K_XL (58 GB); at the size of `MXFP4_MOE` we would expect similar speed on this laptop.
 - **The shipped configuration's decode was not compared in alternation** with llama.cpp (table 2).
 - **Small evaluation sets.** Perplexity uses 512 tokens; long-context quality uses one retrieval task. They show the
@@ -596,6 +605,9 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |
 | `NEMO_MAPPED` | on | router and sums in mapped host memory |
 | `NEMO_ADMIT_ASYNC` | on | cache admissions on a background thread |
+| `NEMO_ADMIT` | 16 | experts a generated token may admit to the cache |
+| `NEMO_FREQ_SHIFT` | 8 | pick counts shifted right once a prompt is read (31 clears them) |
+| `NEMO_FREQ_HALF` | 128 | generated tokens between two halvings of the pick counts |
 | `NEMO_GEN_MMQ` | off | MMQ for the decoded token |
 | `NEMO_SPLIT`, `NEMO_SPLIT_MAX` | off | split lane experts with the GPU |
 | `NEMO_TIER` | off | the engine's own RAM tier |

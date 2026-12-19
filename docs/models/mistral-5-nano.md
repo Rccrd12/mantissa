@@ -85,5 +85,6 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_ATTN_IDX=0`: attention over every past position instead of only the 2,048 the indexer keeps; slower past 16K, 201 tok/s reading a 64K prompt against 324.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
+- `NEMO_FREQ_SHIFT`, `NEMO_FREQ_HALF`: how fast the GPU cache forgets the prompt's experts, 8 and 128 by default; `NEMO_ADMIT`: the experts a token can admit, 16.
 - `NEMO_MTP_P`: the head's least probability for a guess, 0.85 by default, 0 to guess always.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none; `NEMO_CKPT_EVERY` the generated tokens between two, 128 by default.
