@@ -557,35 +557,66 @@ __global__ void k_attn_out_idx(float* __restrict__ sc, const __half* __restrict_
     }
     z = block_sum(z);
     __syncthreads();
-    // (the weighted sum in G groups of D threads, group g taking positions g, g + G, ...: one thread walking all 2,048
-    // kept positions alone took 375 us a call; the groups' sums then added in group order)
-    const int G = (int) blockDim.x >= D ? (int) blockDim.x / D : 1;
-    __shared__ float part[1024];
-    if (G == 1) {
-        for (int d = threadIdx.x; d < D; d += blockDim.x) {
-            float acc = 0.0f;
-            for (int j = 0; j < cnt; ++j) {
-                const float e = s[j];
-                if (e != 0.0f) acc += e * __half2float(V[(size_t) idx[j] * D + d]);
-            }
-            out[(size_t) blockIdx.x * D + d] = acc / z;
-        }
-        return;
-    }
-    const int g = threadIdx.x / D, d = threadIdx.x - g * D;
-    if (g < G) {
+    const int d = threadIdx.x;
+    if (d < D) {
         float acc = 0.0f;
-        for (int j = g; j < cnt; j += G) {
+        for (int j = 0; j < cnt; ++j) {
             const float e = s[j];
             if (e != 0.0f) acc += e * __half2float(V[(size_t) idx[j] * D + d]);
         }
-        part[g * D + d] = acc;
-    }
-    __syncthreads();
-    if (g == 0) {
-        float acc = 0.0f;
-        for (int i = 0; i < G; ++i) acc += part[i * D + d];
         out[(size_t) blockIdx.x * D + d] = acc / z;
+    }
+}
+// A generated token's k_attn_out_idx in three steps, for the many SMs one block a head left idle (one KV head: every
+// head reads the same V rows). k_softmax_rows: each head's row of scores turned into exp(s - max) in place, its sum in
+// z[h]; k_pv_split: block (c, y) takes positions c * PV_CHUNK .. + PV_CHUNK and heads y * 8 .. + 8, each thread a
+// column of V read once for those 8 heads, the chunk's sums in part[c][h][d]; k_pv_reduce adds the chunks in order.
+// 281-375 us a call after a 4K prompt with one block a head.
+constexpr int PV_CHUNK = 64;
+__global__ void k_softmax_rows(float* __restrict__ sc, float* __restrict__ z, int k, int cnt) {
+    float* s = sc + (size_t) blockIdx.x * k;
+    float m = -INFINITY;
+    for (int j = threadIdx.x; j < cnt; j += blockDim.x) m = fmaxf(m, s[j]);
+    m = block_max(m);
+    float t = 0.0f;
+    for (int j = threadIdx.x; j < cnt; j += blockDim.x) {
+        const float e = s[j] == -INFINITY ? 0.0f : expf(s[j] - m);
+        s[j] = e;
+        t += e;
+    }
+    t = block_sum(t);
+    if (threadIdx.x == 0) z[blockIdx.x] = t;
+}
+__global__ void k_pv_split(const float* __restrict__ sc, const __half* __restrict__ V, const int* __restrict__ idx,
+                           float* __restrict__ part, int D, int k, int cnt, int H) {
+    __shared__ float sh[8][PV_CHUNK];
+    __shared__ int si[PV_CHUNK];
+    const int c = blockIdx.x, j0 = c * PV_CHUNK, n = min(PV_CHUNK, cnt - j0), hb = blockIdx.y * 8;
+    for (int i = threadIdx.x; i < 8 * PV_CHUNK; i += blockDim.x) {
+        const int hh = i / PV_CHUNK, j = i - hh * PV_CHUNK;
+        sh[hh][j] = (j < n && hb + hh < H) ? sc[(size_t) (hb + hh) * k + j0 + j] : 0.0f;
+    }
+    for (int j = threadIdx.x; j < PV_CHUNK; j += blockDim.x) si[j] = j < n ? idx[j0 + j] : 0;
+    __syncthreads();
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int j = 0; j < n; ++j) {
+            const float v = __half2float(V[(size_t) si[j] * D + d]);
+#pragma unroll
+            for (int hh = 0; hh < 8; ++hh) acc[hh] += sh[hh][j] * v;
+        }
+#pragma unroll
+        for (int hh = 0; hh < 8; ++hh)
+            if (hb + hh < H) part[((size_t) c * H + hb + hh) * D + d] = acc[hh];
+    }
+}
+__global__ void k_pv_reduce(const float* __restrict__ part, const float* __restrict__ z, float* __restrict__ out,
+                            int nchunk, int H, int D) {
+    const int h = blockIdx.x;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int c = 0; c < nchunk; ++c) acc += part[((size_t) c * H + h) * D + d];
+        out[(size_t) h * D + d] = acc / z[h];
     }
 }
 
@@ -1108,6 +1139,7 @@ struct Engine {
     // of over every position with the others masked - the same sums but the softmax's denominator
     bool attn_idx = true;
     int* a_idx = nullptr;
+    float *pv_z = nullptr, *pv_part = nullptr;   // (a generated token's indexed attention: k_pv_split)
     void* q8 = nullptr;
     std::vector<float> h_logits, h_iscores, h_router;
     std::vector<uint8_t> h_keep;
@@ -1128,7 +1160,7 @@ struct Engine {
     // the ones picked more often than the slot they replace (freq: picks per layer and expert)
     std::unique_ptr<g4cpu::Pool> pool;
     bool lane = false, cpu_lane = true;
-    int admit_max = 8, admit_left = 0;
+    int admit_max = 16, admit_left = 0;   // (NEMO_ADMIT: 16 against 8 +1-2% after a 4K prompt, 32 no more)
     std::vector<uint32_t> freq;
     // a batch's tokens (step_batch): their streams and the MoE's inputs and outputs, on the GPU and (pinned) the host
     int TMAX = 16;
@@ -1800,6 +1832,8 @@ struct Engine {
         scores = dalloc((size_t) n_head * std::max(max_ctx, idx_top_k));
         attn_idx = env_on("NEMO_ATTN_IDX", true);
         CK(cudaMalloc(&a_idx, (size_t) std::max(idx_top_k, 1) * sizeof(int)));
+        pv_z = dalloc((size_t) n_head);
+        pv_part = dalloc((size_t) ((std::max(idx_top_k, 1) + PV_CHUNK - 1) / PV_CHUNK) * n_head * head);
         iscores = dalloc(max_ctx);
         h_iscores.resize(max_ctx);
         h_keep.resize(max_ctx);
@@ -2767,7 +2801,10 @@ struct Engine {
                 k_keep_idx<<<1, 1024, 0, s>>>(kp, n_pos, k, a_idx);
                 k_attn_scores_idx<<<nblk((long) cnt * 32), TB, 0, s>>>(bq + (size_t) t * nq, l.Kc, a_idx, scores, n_head,
                                                                        head, n_pos, k, 1.0f / std::sqrt((float) head));
-                k_attn_out_idx<<<n_head, 1024, 0, s>>>(scores, l.Vc, a_idx, bo + (size_t) t * nq, head, n_pos, k);
+                const int nch = (cnt + PV_CHUNK - 1) / PV_CHUNK, tb = std::min(head, 1024);
+                k_softmax_rows<<<n_head, TB, 0, s>>>(scores, pv_z, k, cnt);
+                k_pv_split<<<dim3(nch, (n_head + 7) / 8), tb, 0, s>>>(scores, l.Vc, a_idx, pv_part, head, k, cnt, n_head);
+                k_pv_reduce<<<n_head, tb, 0, s>>>(pv_part, pv_z, bo + (size_t) t * nq, nch, n_head, head);
                 continue;
             }
             k_attn_scores<<<nblk((long) n_pos * 32), TB, 0, s>>>(bq + (size_t) t * nq, l.Kc, kp, scores, n_head, head,
