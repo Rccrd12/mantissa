@@ -220,9 +220,9 @@ __global__ void k_hc_write(float* __restrict__ streams, int S, int n, const floa
 
 // RMS norm of each of `rows` rows of n (one block a row), times w when given
 __global__ void k_rms_rows(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int n,
-                           float eps) {
+                           float eps, size_t ys = 0) {
     const float* xr = x + (size_t) blockIdx.x * n;
-    float* yr = y + (size_t) blockIdx.x * n;
+    float* yr = y + (size_t) blockIdx.x * (ys ? ys : (size_t) n);   // (ys: the output's row stride, n when 0)
     float ss = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
     const float r = rsqrtf(block_sum(ss) / n + eps);
@@ -3396,6 +3396,51 @@ struct Engine {
     }
     mutable void* emb_raw = nullptr;
     mutable float* emb_f = nullptr;
+    // T tokens' rows, row t at rows + t * stride: a table the GPU dequantizes in one copy and one launch for all of
+    // them (a row at a time, a 4K prompt's 4096 copies and waits took 0.16 s of its reading, and as much again in the
+    // MTP head following it)
+    mutable void* embs_raw = nullptr;
+    mutable float* embs_f = nullptr;
+    mutable int embs_cap = 0;
+    void embed_rows(const int* toks, int T, float* rows, size_t stride) const {
+        if (T <= 0) return;
+        const int ty = embd->type;
+        if (T == 1 || ty == 8 || ty == 0 || ty == 1 || !k::embed_supported(ty)) {
+            for (int t = 0; t < T; ++t) embed_row(toks[t], rows + (size_t) t * stride);
+            return;
+        }
+        const size_t rb = strata::ggml_row_bytes(ty, embd->shape[0]);
+        const uint8_t* base = g->tensor_data(*embd);
+        if (T > embs_cap) {
+            if (embs_raw) CK(cudaFree(embs_raw));
+            if (embs_f) CK(cudaFree(embs_f));
+            embs_cap = std::max(T, 64);
+            CK(cudaMalloc(&embs_raw, (size_t) embs_cap * rb));
+            CK(cudaMalloc(&embs_f, (size_t) embs_cap * E * 4));
+        }
+        std::vector<uint8_t> raw((size_t) T * rb);
+        for (int t = 0; t < T; ++t) std::memcpy(raw.data() + (size_t) t * rb, base + (size_t) toks[t] * rb, rb);
+        std::vector<float> f((size_t) T * E);
+        CK(cudaMemcpyAsync(embs_raw, raw.data(), raw.size(), cudaMemcpyHostToDevice, s));
+        k::iq_dequant_f32(ty, embs_raw, (int64_t) T * E, embs_f, s);   // (rows of whole blocks, one after another)
+        CK(cudaMemcpyAsync(f.data(), embs_f, f.size() * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        for (int t = 0; t < T; ++t) std::memcpy(rows + (size_t) t * stride, f.data() + (size_t) t * E, (size_t) E * 4);
+    }
+    // rows for positions p .. p + T - 1 (toks[t] at p + t): a row --embed-rows gave, else the token's
+    void input_rows(const int* toks, int T, int p, float* rows, size_t stride) const {
+        std::vector<int> miss_tok, miss_t;
+        for (int t = 0; t < T; ++t) {
+            if (const float* pr = row_at(p + t)) std::memcpy(rows + (size_t) t * stride, pr, (size_t) E * 4);
+            else miss_tok.push_back(toks[t]), miss_t.push_back(t);
+        }
+        if (miss_tok.empty()) return;
+        if ((int) miss_tok.size() == T) return embed_rows(toks, T, rows, stride);
+        std::vector<float> f(miss_tok.size() * (size_t) E);
+        embed_rows(miss_tok.data(), (int) miss_tok.size(), f.data(), E);
+        for (size_t i = 0; i < miss_t.size(); ++i)
+            std::memcpy(rows + (size_t) miss_t[i] * stride, f.data() + i * E, (size_t) E * 4);
+    }
 
     // a layer's work up to its experts: the mixer's reads, the mixer, its write, the ffn's read (and a dense ffn)
     void layer_front(int li, int T, int p) {
@@ -3469,11 +3514,11 @@ struct Engine {
         } step_time{this, ts0};
         {
             std::vector<float> rows((size_t) T * n_stream * E);
-            for (int t = 0; t < T; ++t) {
+            for (int t = 0; t < T; ++t)
                 if (toks[t] < 0 || toks[t] >= n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
+            input_rows(toks, T, p, rows.data(), (size_t) n_stream * E);
+            for (int t = 0; t < T; ++t) {
                 float* r = rows.data() + (size_t) t * n_stream * E;
-                if (const float* pr = row_at(p + t)) std::memcpy(r, pr, (size_t) E * 4);
-                else embed_row(toks[t], r);
                 for (int st = 1; st < n_stream; ++st) std::memcpy(r + (size_t) st * E, r, (size_t) E * 4);
             }
             CK(cudaMemcpyAsync(streams_b, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, s));
@@ -3566,17 +3611,12 @@ struct Engine {
         if (T < 1) return;
         {
             std::vector<float> rows((size_t) T * E);
-            for (int t = 0; t < T; ++t) {
-                if (const float* pr = row_at(q0 + t + 1)) std::memcpy(rows.data() + (size_t) t * E, pr, (size_t) E * 4);
-                else embed_row(toks[t], rows.data() + (size_t) t * E);
-            }
+            input_rows(toks, T, q0 + 1, rows.data(), E);
             CK(cudaMemcpyAsync(m_e, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, s));
             CK(cudaStreamSynchronize(s));
         }
-        for (int t = 0; t < T; ++t) {
-            k_rms_rows<<<1, TB, 0, s>>>(m_e + (size_t) t * E, l.enorm, m_cat + (size_t) t * 2 * E, E, eps);
-            k_rms_rows<<<1, TB, 0, s>>>(hin + (size_t) t * E, l.hnorm, m_cat + (size_t) t * 2 * E + E, E, eps);
-        }
+        k_rms_rows<<<T, TB, 0, s>>>(m_e, l.enorm, m_cat, E, eps, (size_t) 2 * E);
+        k_rms_rows<<<T, TB, 0, s>>>(hin, l.hnorm, m_cat + E, E, eps, (size_t) 2 * E);
         mvb(l.eh_proj, m_cat, m_h0, T);
         rms(m_h0, l.attn_norm, x_b, E, T);
         rms(m_h0, l.pre_exp_norm, sc_b, E, T);
