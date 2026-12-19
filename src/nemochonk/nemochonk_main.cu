@@ -1792,8 +1792,8 @@ struct Engine {
         multi_mv = env_on("NEMO_MULTI_MV", true);
         gen_pf = env_on("NEMO_GEN_PREFETCH", true);
         gpf_n = env_int("NEMO_PF_THREADS", 4, 1, 32);
-        freq_shift = env_int("NEMO_FREQ_SHIFT", 4, 0, 31);
-        freq_half = env_int("NEMO_FREQ_HALF", 256, 0, 1 << 20);
+        freq_shift = env_int("NEMO_FREQ_SHIFT", 8, 0, 31);
+        freq_half = env_int("NEMO_FREQ_HALF", 128, 0, 1 << 20);
         tier_guess_n = env_int("NEMO_GUESS", n_used, 0, 64);   // (a generated token's next layer read ahead: 0 off)
         if (split_pct > 0 && n_moe > 0) {
             int ffmax = 0;
@@ -3387,8 +3387,8 @@ struct Engine {
     // a prompt is read, and halved every freq_half generated tokens. Counts summed over a long prompt otherwise held
     // its experts in the cache for good, the answer's own never picked often enough to take their place: after a 4K
     // prompt 85 of a token's 280 experts ran on the GPU and 23 were admitted in 120 tokens, against ~148 and 15 a token
-    // after a short one.  NEMO_FREQ_SHIFT (0-31, 31 clears them), NEMO_FREQ_HALF (0: never)
-    int freq_shift = 4, freq_half = 256, freq_gen = 0;
+    // after a short one.  NEMO_FREQ_SHIFT (0-31, 31 clears them; 8), NEMO_FREQ_HALF (0: never; 128)
+    int freq_shift = 8, freq_half = 128, freq_gen = 0;   // (8 / 128: after 16K 26.0 / 24.9 tok/s against 24.2 / 24.0)
     void freq_fade(int sh) {
         if (sh <= 0) return;
         for (uint32_t& f : freq) f = sh >= 31 ? 0 : f >> sh;
