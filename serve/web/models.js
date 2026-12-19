@@ -595,7 +595,27 @@ function fieldsOf(m, d) {
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
     })}</div>`}/>`;
   return m.family === "qwen" ? qwenFields(m, d, s, ch, gpus) : m.family === "gemma4" || m.family === "moe" ? gemma4Fields(m, d, s, ch, gpus)
-    : ik2Fields(m, d, s, ch, gpus);
+    : m.family === "mistral5" ? mistral5Fields(m, d, s, ch, gpus) : ik2Fields(m, d, s, ch, gpus);
+}
+
+// Mistral 5 Nano's (mantissa-nemochonk: one GPU; it stops at a flag it does not know, so only --mtp is offered, its
+// other settings are environment variables; pictures through its "vision" entry)
+function mistral5Fields(m, d, s, ch, gpus) {
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, {}),
+      html`<${Row} label="Images" flag="vision" changed=${ch("images")}
+        hint=${m.choices.images ? "Lets the model read images."
+          : "This model was set up without its image encoder."}>
+        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`]},
+    {label: "GPUs and memory", rows: [gpus]},
+    ...(m.choices.draft.includes("mtp") ? [{label: "Speed", rows: [
+      html`<${Row} label="Drafting" flag="--mtp" changed=${ch("draft")}
+        hint="The MTP head guesses the next tokens for the model to check. Faster on code."
+        warn=${d.gpus.length > 1 ? "Mistral 5 Nano's engine runs on one GPU: pick one." : null}>
+        <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, {id: "none", label: "Off"}]}
+          onChange=${(v) => setDraft({draft: v})}/><//>`]}] : []),
+  ];
 }
 
 // Gemma 4's (mantissa-gemma4: one GPU, one answer at a time, text only; it stops at a flag it does not know, so only its own

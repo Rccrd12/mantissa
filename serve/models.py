@@ -50,6 +50,7 @@ IK2_KEYS = ("context", "images", "gpus", "env", "parallel", "cache_gb", "prefill
 # Gemma 4 (mantissa-gemma4: one GPU, one answer at a time, text only; it stops at a flag it does not know): its expert
 # cache (--cache-gb), prompt chunk (--chunk) and CPU lane's threads (--cpu-threads: 0 none, empty the engine's own)
 GEMMA4_KEYS = ("context", "images", "gpus", "env", "cache_gb", "prefill_chunk", "cpu_threads", "draft")
+MISTRAL5_KEYS = ("context", "images", "gpus", "env", "draft")   # (mantissa-nemochonk: its settings through env)
 
 
 # ------------------------------------------------------------------ the engine's arguments
@@ -260,7 +261,7 @@ def _choices(cfg: dict) -> dict:
         return {"draft": (["auto"] if df and mtp else []) + (["dflash2"] if df else []) +
                          (["mtp", "none"] if mtp else ["none"]),
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
-    if engine(cfg) == "gemma4":                        # (its MTP drafter: --mtp, or kept off in "mtp_off")
+    if engine(cfg) in ("gemma4", "mistral5"):          # (its MTP drafter: --mtp, or kept off in "mtp_off")
         mtp = bool(flag(cfg.get("args") or [], "--mtp") or cfg.get("mtp_off"))
         return {"draft": ["mtp", "none"] if mtp else [], "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     # Inkling: mantissa-ik2's --draft is Inkling-2-Mini's drafter, given by hand (not offered); images: the vision entry
@@ -282,6 +283,9 @@ def settings_of(cfg: dict) -> dict:
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                    kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram),
                    low_memory=str(mantissa_names.lookup(env, "MANTISSA_SPILL") or "0").strip() not in ("", "0"))
+        return out
+    if engine(cfg) == "mistral5":                       # (mantissa-nemochonk: its other settings are its env's)
+        out.update(images=bool(cfg.get("vision")), draft="mtp" if flag(args, "--mtp") else "none")
         return out
     if engine(cfg) == "gemma4":                         # (mantissa-gemma4's own defaults where the config names none)
         out.update(images=bool(cfg.get("vision")), cache_gb=_float(flag(args, "--cache-gb")),
@@ -328,7 +332,8 @@ def apply(cfg: dict, settings: dict) -> dict:
     if not isinstance(settings, dict):
         raise ValueError("the settings must be a JSON object")
     fam = engine(cfg)                                  # (another MoE model: Gemma 4's engine, its settings)
-    known = QWEN_KEYS if fam == "qwen" else GEMMA4_KEYS if fam == "gemma4" else IK2_KEYS
+    known = QWEN_KEYS if fam == "qwen" else GEMMA4_KEYS if fam == "gemma4" else MISTRAL5_KEYS if fam == "mistral5" \
+        else IK2_KEYS
     unknown = sorted(set(settings) - set(known))
     if unknown:
         raise ValueError(f"not a setting of this model: {', '.join(unknown)}")
@@ -368,6 +373,8 @@ def apply(cfg: dict, settings: dict) -> dict:
 
     if fam == "gemma4" and len(set(gpus)) > 1:
         raise ValueError("GPUs: Gemma 4's engine runs on one GPU - pick one")
+    if fam == "mistral5" and len(set(gpus)) > 1:
+        raise ValueError("GPUs: Mistral 5 Nano's engine runs on one GPU - pick one")
     if fam == "gemma4" and s.get("images") and not (out.get("vision") or out.get("vision_off")):
         raise ValueError("Images: Gemma 4 was set up without its image encoder (run the setup again, without "
                          "--no-vision, with an engine that reads pictures)")
@@ -439,6 +446,8 @@ def apply(cfg: dict, settings: dict) -> dict:
             out["env"] = env2
         else:
             out.pop("env", None)
+    elif fam == "mistral5":
+        args = _mtp_switch(out, args, s.get("draft") or "none", can)
     elif fam == "gemma4":
         # (mantissa-gemma4: empty, the engine's own - its expert cache from the free VRAM, its chunk, half the CPU's
         #  threads for the CPU lane)
@@ -448,15 +457,7 @@ def apply(cfg: dict, settings: dict) -> dict:
                                         ("cpu_threads", "--cpu-threads", 0, 512, "CPU threads")):
             v = _num(s, key, lo, hi, what)
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
-        draft = s.get("draft") or "none"
-        if draft not in ("mtp", "none") or (draft == "mtp" and "mtp" not in can["draft"]):
-            raise ValueError("Drafting: this model was set up without its MTP drafter (the setup downloads it)"
-                             if draft == "mtp" else "Drafting: MTP or off")
-        if draft == "mtp" and not flag(args, "--mtp"):
-            args = set_flag(args, "--mtp", out.pop("mtp_off"))
-        elif draft == "none" and flag(args, "--mtp"):
-            out["mtp_off"] = flag(args, "--mtp")      # (kept, so Drafting can be switched on again)
-            args = drop_flag(args, "--mtp")
+        args = _mtp_switch(out, args, s.get("draft") or "none", can)
     else:
         # (mantissa-ik2: one answer at a time unless asked; its --gpus counts the cards the config picks, in their order -
         #  the server shows the engine only those; empty: the engine's own expert cache, prompt chunk and threads)
@@ -475,6 +476,20 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
     out["args"] = args
     return out
+
+
+def _mtp_switch(out: dict, args: list, draft: str, can: dict) -> list:
+    """Drafting MTP or off for an engine that takes --mtp FILE (Gemma 4's, Mistral 5 Nano's): off keeps the file in
+    the config's "mtp_off", so it can be switched on again."""
+    if draft not in ("mtp", "none") or (draft == "mtp" and "mtp" not in can["draft"]):
+        raise ValueError("Drafting: this model was set up without its MTP drafter (the setup downloads it)"
+                         if draft == "mtp" else "Drafting: MTP or off")
+    if draft == "mtp" and not flag(args, "--mtp"):
+        args = set_flag(args, "--mtp", out.pop("mtp_off"))
+    elif draft == "none" and flag(args, "--mtp"):
+        out["mtp_off"] = flag(args, "--mtp")          # (kept, so Drafting can be switched on again)
+        args = drop_flag(args, "--mtp")
+    return args
 
 
 def shown_env(env: dict | None) -> dict:

@@ -16,6 +16,11 @@ or wherever the window was last; the first message loads the model, as Load does
 with the Windows setup; the model and its config are added by hand, as
 [mistral-5-nano.md](docs/models/mistral-5-nano.md) says.
 
+**Mistral 5 Nano on the Models page.** Download sets it up as Gemma 4 is: unsloth's `UD-IQ2_XXS`, the one that fits
+32 GB of RAM, with its MTP head and its image encoder, the tokenizer and the config; unsloth's larger files, `UD-Q2_K_XL`
+up to `UD-Q8_K_XL`, are listed under it for PCs with more RAM. Its Engine settings offer Images and Drafting, and no
+longer the Qwen engine's settings it doesn't take.
+
 **Mistral 5 Nano from unsloth's GGUFs too.** `mantissa-nemochonk` stopped at load on every one of them: they keep a
 few small matrices in F32 or BF16, which now run as Q8_0. Their `UD-IQ2_XXS` is the one to use with 32 GB of RAM:
 perplexity 9.35 on wikitext against 14.04 for AtomicChat's `IQ2_XXS`, the same as llama.cpp's, and 20-22 tok/s against
