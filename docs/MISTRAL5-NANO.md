@@ -403,7 +403,12 @@ once. In a fine-grained MoE **each verified token selects its own experts**: thr
 experts per layer instead of 10. We measured the CPU lane computing 24-52% more experts with MTP, and the lane is the
 bottleneck, so the extra work cancels the accepted tokens. We expect the same effect wherever experts are offloaded to
 a slower device. Not tried: adaptive drafting that stops when the head is unsure; verifying only drafts whose experts
-are cached on the GPU; the MTP head Unsloth published after this work.
+are cached on the GPU.
+
+**Unsloth's MTP head (19 Dec).** Unsloth then published the head as a GGUF (`mtp-…-Q8_0.gguf`, 3.5 GB, experts in
+MXFP4); it loads with `--mtp` as it is and is kept as often as ours, being the same weights. On Unsloth's `UD-IQ2_XXS`,
+same code prompt, 300 tokens greedy, two runs each: 22.6-22.7 tok/s without MTP; 1 draft 73-77% accepted, 23.3-23.4;
+2 drafts 65-73%, 23.1-24.4 (+2-8%); 3 drafts 51-56%, 20.0 (-12%). The default is now 2 drafts.
 
 ### 8.2 Other attempts
 
@@ -451,9 +456,11 @@ These misled us, at real cost in time. They apply to any engine when the model i
 - **One machine.** All results come from one laptop. The SSD's size-bound throughput (likely BitLocker), the low-power
   E-cores and the 8 GB GPU all shape the numbers. On a machine where the file fits in RAM, the decode gap to
   llama.cpp should shrink or change, since the VRAM cache matters less; we have not measured it.
-- **AtomicChat's quants only.** Results are for `IQ2_XXS`; `MXFP4_MOE` is much better in quality but runs at 6-7 tok/s
-  here. Unsloth published UD-Q4_K_XL (53.4 GB) and UD-Q8_K_XL (58 GB) during this work; we have not tested them, and
-  at the size of `MXFP4_MOE` we would expect similar speed on this laptop.
+- **Mostly AtomicChat's quants.** Results are for `IQ2_XXS`; `MXFP4_MOE` is much better in quality but runs at 6-7 tok/s
+  here. Unsloth's GGUFs came after this work. Their `UD-IQ2_XXS` (26.76 GB), measured on 19 December with llama.cpp
+  b13506 on the same tokens: wikitext-2, 15 windows of 512, 9.36 ± 0.40 in llama.cpp and 9.35 in Mantissa, against
+  14.06 ± 0.63 and 14.04 for `IQ2_XXS`; 22.6 tok/s on the code prompt against 16.0. We have not tested UD-Q4_K_XL
+  (53.4 GB) or UD-Q8_K_XL (58 GB); at the size of `MXFP4_MOE` we would expect similar speed on this laptop.
 - **The shipped configuration's decode was not compared in alternation** with llama.cpp (table 2).
 - **Small evaluation sets.** Perplexity uses 512 tokens; long-context quality uses one retrieval task. They show the
   engines agree, not how good the model is.

@@ -3462,7 +3462,7 @@ struct Engine {
     }
 
     // ---- MTP
-    int mtp_draft = 3;
+    int mtp_draft = 2;
     float *hid_b = nullptr, *m_e = nullptr, *m_cat = nullptr, *m_h0 = nullptr, *m_h1 = nullptr, *m_out = nullptr,
           *m_hin = nullptr, *logits_all = nullptr;
     std::vector<float> h_logits_all;

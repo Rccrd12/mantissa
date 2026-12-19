@@ -13,12 +13,10 @@ The engine follows `ref/nemochonk.py`, a reference forward pass held to llama.cp
 ## Run it
 
 1. Mantissa for Windows has `build/mantissa-nemochonk.exe` from 2.1.0. Elsewhere, build it as in [CONTRIBUTING.md](../../CONTRIBUTING.md): `cmake --build build --target mantissa-nemochonk`.
-2. Download `IQ2_XXS` (29 GB, AtomicChat's calibrated quant) from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`; the config below runs it. Both parts of `MXFP4_MOE` (53.4 GB) keep the original expert weights but run three times slower; `IQ2_S` (28.8 GB) answers much worse.
-   Or unsloth's, from `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`: with 32 GB of RAM, `UD-IQ2_XXS` (26.8 GB); the
-   larger ones, `UD-Q2_K_XL` (38.3 GB) up to `UD-Q8_K_XL` (58 GB), need more RAM or are read from the SSD. Point the
-   config's `--model` at the file, or at the first part of a split one.
+2. Download unsloth's `UD-IQ2_XXS` (26.8 GB) from `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`; [mantissa-mistral5-nano-unsloth.json](../mistral5-nano/mantissa-mistral5-nano-unsloth.json) runs it. With 32 GB of RAM it is the best choice: perplexity 9.36 against 14.06 for AtomicChat's `IQ2_XXS`, and smaller. unsloth's larger ones, `UD-Q2_K_XL` (38.3 GB) up to `UD-Q8_K_XL` (58 GB), need more RAM or are read from the SSD; point the config's `--model` at the file, or at the first part of a split one.
+   Or AtomicChat's, from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF`: `IQ2_XXS` (29 GB), which [mantissa-mistral5-nano.json](../mistral5-nano/mantissa-mistral5-nano.json) runs. Both parts of `MXFP4_MOE` (53.4 GB) keep the original expert weights but run three times slower; `IQ2_S` (28.8 GB) answers much worse.
 3. Write the tokenizer: `python tools/strata_tokenizer.py --gguf models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf --out mistral5-nano`.
-4. Copy [mantissa-mistral5-nano.json](../mistral5-nano/mantissa-mistral5-nano.json) to Mantissa's folder, and the model appears on the Models page.
+4. Copy the config to Mantissa's folder, and the model appears on the Models page.
 
 ## What to expect
 
@@ -44,7 +42,16 @@ How it runs: the experts the GPU's cache holds run there, the others on the CPU 
 
 ## unsloth's GGUFs
 
-Same tokenizer as AtomicChat's, token for token, and the same tensors, mixed differently by layer: `UD-IQ2_XXS` keeps its experts in IQ1_S to IQ2_S. A few small matrices stay in F32 or BF16 (the indexer's projection, and in some quants the recurrence's gates); the engine runs them as Q8_0, and says how many at load. In `UD-Q8_K_XL` that is most dense matrices of 12 layers. `UD-Q4_K_XL` and `UD-Q8_K_XL` keep the experts in the original MXFP4, like `MXFP4_MOE`. Their perplexity against llama.cpp hasn't been measured yet.
+Same tokenizer as AtomicChat's, token for token, and the same tensors, mixed differently by layer: `UD-IQ2_XXS` keeps its experts in IQ1_S to IQ2_S. A few small matrices stay in F32 or BF16 (the indexer's projection, and in some quants the recurrence's gates); the engine runs them as Q8_0, and says how many at load. In `UD-Q8_K_XL` that is most dense matrices of 12 layers. `UD-Q4_K_XL` and `UD-Q8_K_XL` keep the experts in the original MXFP4, like `MXFP4_MOE`.
+
+Perplexity on the same tokens in both engines, llama.cpp b13506 with `-ngl 99 -ot exps=CPU -t 12`:
+
+| GGUF | Wikitext-2, 15 windows of 512 | Bicycle text, 2 of 256 |
+|---|---|---|
+| unsloth `UD-IQ2_XXS`, 26.8 GB | Mantissa 9.35, llama.cpp 9.36 ± 0.40 | 5.12, 5.16 ± 0.69 |
+| AtomicChat `IQ2_XXS`, 29 GB | Mantissa 14.04, llama.cpp 14.06 ± 0.63 | 9.46-9.75, 9.74 ± 1.63 |
+
+The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0. With the CPU lane on, Mantissa's perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly. On the same code prompt `UD-IQ2_XXS` answered at 22.6 tok/s, AtomicChat's at 16.0.
 
 ## Pictures
 
@@ -60,7 +67,7 @@ The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine d
 
 AtomicChat's GGUFs leave out the model's MTP head, which guesses the next three tokens. unsloth's has it in a file of its own, `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.5 GB, its experts MXFP4): `--mtp FILE` loads it as it is; the BF16 one runs the same, as Q8_0. Otherwise, `tools/nemochonk_mtp_gguf.py` makes it from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`).
 
-With it 72% of the guesses are kept, 3.2 tokens a step. On `IQ2_XXS` two guesses a step, `NEMO_MTP_DRAFT=2`, were 9% faster on the laptop and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
+It guesses two tokens a step. On `UD-IQ2_XXS`, code prompt, 300 tokens greedy: 22.6 tok/s without it, 23.3 with one guess (73-77% kept), 23.1-24.4 with two (65-73%), 20.0 with three (51-56%). On AtomicChat's `IQ2_XXS` two were 9% faster and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
 
 ## Settings
 
@@ -76,5 +83,5 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_RAM_FREE=1`: the weights the GPU holds leave Windows' file cache first; on the laptop 15% fewer SSD reads, no faster.
 - `NEMO_ATTN_IDX=0`: attention over every past position instead of only the 2,048 the indexer keeps; slower past 16K, 201 tok/s reading a 64K prompt against 324.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
-- `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3.
+- `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none; `NEMO_CKPT_EVERY` the generated tokens between two, 128 by default.
