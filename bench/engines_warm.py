@@ -1,5 +1,5 @@
 """The README chart's Mantissa row again, with a chosen Drafting setting: bench/engines_client16k.py's prompts and
-measures (65 / ~2.5K / ~6.7K tokens + a 70-token code prompt, 256 greedy tokens, thinking off, plus a ~21K prompt read
+measures (65 / ~2.5K / ~6.2K tokens + a 70-token code prompt, 256 greedy tokens, thinking off, plus a ~21K prompt read
 only), through serve/server.py with the setup's config set as the Models page sets it, every start warm.
 
     python engines_warm.py --repo <mantissa checkout> --config <the setup's mantissa-qwen4-35b.json> --prompt-root <dir
@@ -8,7 +8,7 @@ only), through serve/server.py with the setup's config set as the Models page se
 One priming start per arm (its answers thrown away), then --starts starts per arm (arms alternated), each: the
 client's warm-up thrown away, then --reps cycles of the 5 prompts. Medians over every warm start's runs.
 The prompts are cut by characters (n tokens -> 4n characters), as the 2026-12-09/10 laptop runs were (no `tokenizers`
-there): that gave 2,535 / 6,668 / 21,052 tokens with docs/ at 21de05a; the prompt tokens are printed to check."""
+there): that gives 2,549 / 6,156 / 21,079 tokens with docs/ at 21de05a, every run since 2026-12-12; the prompt tokens are printed to check."""
 import argparse, json, shutil, statistics, sys, time, urllib.request, uuid
 from pathlib import Path
 

@@ -29,14 +29,14 @@
 
 Qwen4-35B-A3B **GSQ-RCO IQ3_XXS**, the same file for both engines, on an RTX 5070 Laptop 8 GB with 32 GB of RAM, a 64K context, 256 greedy tokens, medians, in tok/s:
 
-| GSQ-RCO IQ3_XXS | Chat, after 65 / 2.5K / 6.7K tokens | Code | Reading 6.7K tokens |
+| GSQ-RCO IQ3_XXS | Chat, after 65 / 2.5K / 6.2K tokens | Code | Reading 6.2K tokens |
 |---|---:|---:|---:|
-| **Mantissa 2.0.2**, DFlash 2 | **72** / **95** / **97** | **113** | **2,573** |
+| **Mantissa 2.1.0**, DFlash 2 | **69** / **92** / **94** | **109** | **2,518** |
 | llama.cpp b13171, tuned | 28 / 28 / 28 | 28 | 1,275 |
 
-Mantissa 2.0.2 as the app runs it, with DFlash 2, its default, and the setup's NVFP4 KV cache, every start warm: decode measured on 2026-12-13 with the same code as the release, prompt reading on 2026-12-13 with `af8a3afa`, before the decode change of the release, which changes only the decode. llama.cpp b13171 on 2026-12-12 interleaved with Mantissa, on the same prompts. With Qwen4's MTP drafter llama.cpp was no faster: 30 tok/s on code, 23 after the short prompt ([details](docs/models/qwen4-35b-a3b.md#against-llamacpp)).
+Mantissa 2.1.0 as the app runs it, with DFlash 2, its default, and the setup's NVFP4 KV cache, every start warm, measured on 2026-12-20 with the release's code. llama.cpp b13171 on 2026-12-12, on the same prompts. With Qwen4's MTP drafter llama.cpp was no faster: 30 tok/s on code, 23 after the short prompt ([details](docs/models/qwen4-35b-a3b.md#against-llamacpp)).
 
-<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, both engines on the same file: after a 6,700-token prompt Mantissa 2.0.2 decodes at 96.5 tok/s with DFlash 2 and llama.cpp b13171 at 27.5; they read that prompt at 2,573 and 1,275 tok/s"></a></p>
+<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, both engines on the same file: after a 6,200-token prompt Mantissa 2.1.0 decodes at 93.7 tok/s with DFlash 2 and llama.cpp b13171 at 27.5; they read that prompt at 2,518 and 1,275 tok/s"></a></p>
 
 The Drafting settings on the same laptop and file on 2026-12-12, warm starts as the app runs them, medians of 3, in tok/s. Chat and math are 384 greedy tokens and code 256, measured as in the table above after its chat prompts, then basalt-bench's conversation and prose at temperature 0.6 and its JSON:
 

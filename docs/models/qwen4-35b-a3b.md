@@ -11,14 +11,14 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 - [How it fits in 8 GB](#how-it-fits-in-8-gb)
 - [Limits](#limits)
 
-<p align="center"><a href="#against-llamacpp"><img src="../../assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, both engines on the same file: after a 6,700-token prompt Mantissa 2.0.2 decodes at 96.5 tok/s with DFlash 2 and llama.cpp b13171 at 27.5; they read that prompt at 2,573 and 1,275 tok/s"></a></p>
+<p align="center"><a href="#against-llamacpp"><img src="../../assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, both engines on the same file: after a 6,200-token prompt Mantissa 2.1.0 decodes at 93.7 tok/s with DFlash 2 and llama.cpp b13171 at 27.5; they read that prompt at 2,518 and 1,275 tok/s"></a></p>
 
 ## At a glance
 
 | Where | Result | Why |
 |---|---|---|
-| **8 GB laptop, decode** | GSQ-RCO IQ3_XXS, DFlash 2: 113 tok/s writing code, 72–97 on chat, 178 on structured output (JSON). On the same file llama.cpp decodes 28 | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes tokens, and the model checks every one |
-| **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 2,100 / 2,573 / 2,957 tok/s on 2.5K / 6.7K / 21K tokens, about 2× llama.cpp's speed | The prompt's experts run in fused int8 kernels, its dense projections on int8 tensor cores, in big chunks |
+| **8 GB laptop, decode** | GSQ-RCO IQ3_XXS, DFlash 2: 109 tok/s writing code, 69–94 on chat, 178 on structured output (JSON). On the same file llama.cpp decodes 28 | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes tokens, and the model checks every one |
+| **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 2,036 / 2,518 / 2,916 tok/s on 2.5K / 6.2K / 21K tokens, about 2× llama.cpp's speed | The prompt's experts run in fused int8 kernels, its dense projections on int8 tensor cores, in big chunks |
 | **8 GB laptop, a 128K context** | UD-IQ4_XS, DFlash 2: 50–54 tok/s after a 120K–126K-token prompt, with no out-of-memory. A needle at 120K is found | The KV cache past a window kept in VRAM streams from RAM, and its RAM copy only grows as the conversation does |
 | **16 GB of RAM** | GSQ-RCO IQ3_XXS: 41 tok/s in a conversation with 4 GiB of experts in RAM, 58 with 6 GiB. 1M tokens of context fit | The RAM keeps a cache of the experts the conversation uses and reads the others from the SSD |
 | **Quality** | GSQ-RCO IQ3_XXS: a KL divergence of 0.0271 nats from llama.cpp with a full-precision (F16) KV cache, against 0.0257 for llama.cpp's own 4-bit cache on the same file | The model is computed as the GGUF holds it |
@@ -46,36 +46,36 @@ All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 50 W by defaul
 
 ### Against llama.cpp
 
-Both engines on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, on the laptop above. A 64K context, everything through each engine's OpenAI-compatible server and measured the same way by the client: 256 greedy tokens, thinking off, prompts of 65, 2,535, 6,668 and 21,052 tokens and a 70-token code prompt, each starting with a line of its own so neither engine answers from a prompt cache. One engine at a time on the GPU; medians, in tok/s.
+Both engines on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, on the laptop above. A 64K context, everything through each engine's OpenAI-compatible server and measured the same way by the client: 256 greedy tokens, thinking off, prompts of 65, 2,549, 6,156 and 21,079 tokens and a 70-token code prompt, each starting with a line of its own so neither engine answers from a prompt cache. One engine at a time on the GPU; medians, in tok/s.
 
-* **Mantissa 2.0.2** with the setup's config: DFlash 2, its default drafter, and the NVFP4 KV cache the setup writes on RTX 50 cards, through the app's server, every start warm: one start to prime it, then 3 starts of 3 runs each, medians of the 9 ([`bench/engines_warm.py`](../../bench/engines_warm.py)). The decode was measured on 2026-12-13 with the code of the release (`5dbac48`, its two decode switches on, as 2.0.2 ships them), the prompt reading the same afternoon with `af8a3afa`, before that change, which changes only the decode.
+* **Mantissa 2.1.0** with the setup's config: DFlash 2, its default drafter, and the NVFP4 KV cache the setup writes on RTX 50 cards, through the app's server, every start warm: one start to prime it, then 3 starts of 3 runs each, medians of the 9 ([`bench/engines_warm.py`](../../bench/engines_warm.py)). Measured on 2026-12-20 with the code of the release (`02d5a373`), the GPU at 73 °C at most.
 * **llama.cpp b13171** as llama-server with the settings found fastest on this laptop: `-fa on -b 4096 -ub 4096 --fit on -np 1 --jinja`, without a drafter, its fastest ([below](#llamacpp-with-qwen4s-mtp-drafter)). Measured on 2026-12-12, interleaved with Mantissa.
 
 #### Reading prompts
 
-| Engine | 2,535 tokens | 6,668 | 21,052 |
+| Engine | 2,549 tokens | 6,156 | 21,079 |
 |---|---:|---:|---:|
-| Mantissa 2.0.2 | **2,100** | **2,573** | **2,957** |
+| Mantissa 2.1.0 | **2,036** | **2,518** | **2,916** |
 | llama.cpp b13171 | 1,002 | 1,275 | 1,429 |
 
 #### Decoding speed
 
-| Engine | After a 65 / 2,535 / 6,668-token prompt | Writing code |
+| Engine | After a 65 / 2,549 / 6,156-token prompt | Writing code |
 |---|---:|---:|
-| **Mantissa 2.0.2**, DFlash 2 | **72.2** / **95.0** / **96.5** | **113.1** |
+| **Mantissa 2.1.0**, DFlash 2 | **68.7** / **91.7** / **93.7** | **109.2** |
 | llama.cpp b13171, tuned settings | 28.0 / 27.9 / 27.5 | 28.3 |
 
 What it says:
 
-* **Decode:** Mantissa with DFlash 2 decodes 2.6–4.0× as fast as llama.cpp.
-* **Reading prompts:** Mantissa reads 2.0–2.1× faster than llama.cpp. 2.0.2's prompt path reads in bigger chunks, with its dense projections on int8 tensor cores ([CHANGELOG.md](../../CHANGELOG.md)).
+* **Decode:** Mantissa with DFlash 2 decodes 2.5–3.9× as fast as llama.cpp.
+* **Reading prompts:** Mantissa reads about 2× faster than llama.cpp. Since 2.0.2 the prompt path reads in bigger chunks, with its dense projections on int8 tensor cores ([CHANGELOG.md](../../CHANGELOG.md)).
 * **The laptop's state moves these numbers.** On 2026-12-15 the release build measured 61.4 / 84.5 / 86.6 and 106.5 on code, reading 2,007 / 2,404 / 2,743, with its CPU at 83–86 °C and throttling 45–52% of the time, against 77–79 °C and 8–24% on 2026-12-13.
 
 #### llama.cpp with Qwen4's MTP drafter
 
 The GGUF carries Qwen4's MTP layer, and llama.cpp b13171 drafts with it (`--spec-type draft-mtp`). Measured on 2026-12-12 with the tuned settings above, 2 and 3 tokens a round against no drafter, interleaved with Mantissa, the same client and prompts, 3 starts of 3 runs, medians, in tok/s:
 
-| Arm | Decode after 65 / 2,535 / 6,668 tokens | Writing code | Reading 2,535 / 6,668 / 21,052 | Drafts accepted |
+| Arm | Decode after 65 / 2,549 / 6,156 tokens | Writing code | Reading 2,549 / 6,156 / 21,079 | Drafts accepted |
 |---|---:|---:|---:|---:|
 | llama.cpp b13171, no drafter | 28.0 / 27.9 / 27.5 | 28.3 | 1,002 / 1,275 / 1,429 | |
 | llama.cpp b13171, MTP, 2 tokens | 22.6 / 28.6 / 27.7 | 29.8 | 1,051 / 1,166 / 1,292 | 75% |
