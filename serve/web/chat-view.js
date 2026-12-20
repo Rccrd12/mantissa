@@ -10,8 +10,8 @@ import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editM
         MODES, modeOf, openPlan, sendNow, setMode} from "./chats.js";
 import {setIncognito} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
-import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, planHtml, secondsText, stuckHtml, toolHtml,
-        traceClick} from "./trace.js";
+import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, phasesOf, planHtml, secondsText, stuckHtml,
+        toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status} from "./sidebar.js";
 import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
 import {MS, loadModels} from "./models.js";
@@ -163,8 +163,8 @@ function UserMsg({m, i}) {
     </div></div>`;
 }
 
-// the answer's text with the tool blocks it called while writing it, where it called them (those it called while it
-// thought are in its reasoning's trace: trace.js)
+// the answer's text with the tool blocks it called while writing it, where it called them, and the blocks of the
+// stretches it thought again after writing, where it did (a model that thinks: its tools are in those traces, trace.js)
 function answerHtml(m, streaming) {
   // the copies its tools changed, under it, wherever the calls were made (serve/workspace.py)
   // (the files it made once the answer is done, all of them when its "+N" was clicked)
@@ -187,8 +187,11 @@ function answerHtml(m, streaming) {
 }
 function answerText(m, streaming) {
   // (the plan's own calls are its card, not rows; the server's notes sit where they were made, among the tools)
+  // (a stretch of thinking after the first: an empty box here, painted by Answer.update like the first - md.js' patchHtml
+  //  keeps it, by its data-keep, while the text around it grows)
   const items = [...(m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t) && !t.plan),
-                 ...(m.notes || []).map((n) => [n, -1])].sort((a, b) => (a[0].at || 0) - (b[0].at || 0));
+                 ...(m.notes || []).map((n) => [n, -1]),
+                 ...phasesOf(m).slice(1).map((ph) => [ph, -2])].sort((a, b) => (a[0].at || 0) - (b[0].at || 0));
   const scope = `a${m.id || m.time || ""}`;   // (the answer's cards keep their own state: md.js markdown)
   if (!items.length) return streaming ? streamingMarkdown(m, scope) : markdown(m.text || "", false, scope);
   let out = "", pos = 0;
@@ -196,7 +199,8 @@ function answerText(m, streaming) {
     const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
     if (at > pos) out += markdown(m.text.slice(pos, at), false, `${scope}.${pos}`);
     pos = at;
-    out += k < 0 ? noteHtml(t) : `<div class="tool-solo">${toolHtml(t, k)}</div>`;
+    out += k === -2 ? `<div class="think" data-ph="${t.k}" data-keep="ph${t.k}" hidden></div>`
+      : k < 0 ? noteHtml(t) : `<div class="tool-solo">${toolHtml(t, k)}</div>`;
   }
   return out + markdown(m.text.slice(pos), streaming, `${scope}.${pos}`);
 }
@@ -299,15 +303,20 @@ class Answer extends Component {
     this.sig = "";
     this.paint = () => this.update(this.props, true);
     // the reasoning's box: open it, close it, hide the live steps, open a folded run - and the keyboard follows
+    // (the first stretch's box above the text, a later one's in it)
     this.onThink = (e) => {
-      const to = traceClick(e, this.props.m, this.det);
-      if (to === null && !e.target.closest("[data-run]")) return;
+      const el = e.target.closest(".think");
+      if (!el) return false;
+      const to = traceClick(e, this.props.m, el);
+      if (to === null && !e.target.closest("[data-run]")) return true;
       this.paint();
-      const f = to && this.det.querySelector(to);
+      const f = to && el.querySelector(to);
       if (f) f.focus({preventScroll: true});
+      return true;
     };
     // the error's buttons: Try again (a lost connection is taken up again; anything else asks again), Copy error
     this.onBody = (e) => {
+      if (this.onThink(e)) return;
       const b = e.target.closest("[data-a]");
       if (!b) return;
       const m = this.props.m;
@@ -424,14 +433,17 @@ class Answer extends Component {
     this.sig = sig;
     // the reasoning: a card while it thinks, then a capsule that opens to its trace (trace.js)
     const lv = LEVELS.find((l) => l.id === m.level);
-    const tok = streaming ? thinkTokens(m) : null;
-    const state = paintTrace(this.det, m, {
+    const tok = streaming ? thinkTokens(m) : null, phases = phasesOf(m), now = phases[phases.length - 1];
+    // (a later stretch's clock and tokens count from where it began)
+    const o = (ph) => ({
       streaming, show: P.show, level: lv && lv.id !== "none" ? lv : null,
-      live: tok && {tokens: tok.n, rate: tok.rate, secs: m._th0 ? (performance.now() - m._th0) / 1000 : null},
+      live: tok && {tokens: tok.n - (ph.p._n0 || 0), rate: tok.rate,
+                    secs: (ph.p._t0 || m._th0) ? (performance.now() - (ph.p._t0 || m._th0)) / 1000 : null},
       reading: reading ? {tokens: live.prompt_total || live.prompt_tokens,
         pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null,
       // (a message sent with the model unloaded waits for its load: that, not the prompt, is what it waits for)
       loading: streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null});
+    const state = paintTrace(this.det, m, o(phases[0]), phases[0]);
     const body = this.body;
     const thinking = state === "live" || state === "wait";
     // (while it thinks, its plan already shows: the steps it does there tick off as they go)
@@ -440,25 +452,25 @@ class Answer extends Component {
     let html = !m.text && streaming && thinking ? planHtml(m, false) + (m.tools || []).map((t, k) => askHtml(t, k)).join("")
       : answerHtml(m, streaming);
     // an answer stopped, or cut off, before its text says so - and an error goes under what was written, not over it
-    // (thinking again after it has written, between two tool rounds: its last lines under the text, as they come)
-    if (streaming && m.text && m._late != null && !m.error) {
-      const t = (m.reasoning || "").slice(m._late).trimStart();
-      html += `<div class="late-think" aria-live="off"><div class="late-think__head"><span class="think-pulse" aria-hidden="true"></span>Thinking</div>` +
-              `<div class="late-think__text">${esc(t.length > 900 ? t.slice(-900) : t)}</div></div>`;
-    }
     if (m.stopped && !m.text && !m.error) {
       html += `<p class="answer__note">${m.reasoning ? "Stopped while thinking. Nothing was written." : "Stopped before it wrote anything."}</p>`;
     }
     if (m.error) html += errorHtml(m, last && !S.busy);
     patchHtml(body, html);
-    body.classList.toggle("is-streaming", streaming && !!m.text && m._late == null);   // (no caret while it thinks)
+    for (const el of body.querySelectorAll(":scope > .think[data-ph]")) {
+      const ph = phases[+el.dataset.ph];
+      if (ph) paintTrace(el, m, o(ph), ph);
+    }
+    // (thinking again after it has written: its card is under the text, so no caret and no line under the answer)
+    const late = streaming && now.k > 0 && !m.text.slice(now.at).trim();
+    body.classList.toggle("is-streaming", streaming && !!m.text && !late);   // (no caret while it thinks)
     // "Writing · 698 tokens · 44 tok/sec" under the answer being written (the speed right now; the mean once done)
     // (and "Reading · 76%" while it reads the results of a tool it called in the text)
     const rd = !m.error && m.text && reading ? live : null;
     const ls = rd ? `${rd.prompt_total ? `${fmt(100 * (rd.prompt_read || 0) / rd.prompt_total)}%` : ""}`
-      : streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
-    line.hidden = ls == null;
-    const word = rd ? "Reading" : m._late != null ? "Thinking" : "Writing";
+      : streaming && !m.error && m.text && !late ? liveSpeed(m) : null, line = this.liveEl;
+    line.hidden = ls == null || late;
+    const word = rd ? "Reading" : "Writing";
     if (line._w !== word) { line._w = word; line.querySelector(".reply-speed__word").textContent = word; }
     if (ls != null && line._t !== ls) { line._t = ls; line.lastChild.innerHTML = rd ? esc(ls) : numsHtml(ls); }
     const acts = this.acts;
