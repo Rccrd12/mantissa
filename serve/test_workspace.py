@@ -242,6 +242,40 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["data.txt"])
         self.assertEqual((folder / "data.txt").read_text(encoding="utf-8"), "old")
 
+    def test_a_junction_is_never_gone_into(self):
+        """A junction a command made (to a folder of the PC): os.walk goes into it, as into a folder - the journal
+        must not, or writing the answer again deletes and rewrites files there.  (Linux has no junctions: `jn` is a
+        folder that _is_link calls a link, as it does a junction on Windows.)"""
+        from unittest import mock
+        from serve import sandbox
+        sp = self.spaces
+        sp.call("c8", W.WRITE, {"path": "data.txt", "content": "old"}, True, "a0")
+        folder = sp.of("c8").dir
+        (folder / "jn").mkdir()
+        (folder / "jn" / "victim.txt").write_text("precious", encoding="utf-8")
+
+        def fake(command, folder, internet=False, **kw):
+            (Path(folder) / "data.txt").write_text("new", encoding="utf-8")
+            (Path(folder) / "jn" / "victim.txt").write_text("the user's edit", encoding="utf-8")   # (on the PC)
+            (Path(folder) / "jn" / "new.txt").write_text("the user's new file", encoding="utf-8")
+            return sandbox.Ran(command=command, code=0, output="", internet=internet, changed=[("edited", "data.txt")])
+        real = W._is_link
+        W.ASKS.allowed.add("c8")
+        try:
+            with mock.patch.object(W, "_is_link", lambda p: Path(p).name == "jn" or real(p)):
+                self.assertNotIn("jn/victim.txt", W._everything(folder))
+                box = W.ChatTools(None, sp, "c8", True, commands=True, turn="a1")
+                with mock.patch.object(sandbox, "run", fake), mock.patch.object(sandbox, "needs_card", lambda *a: False):
+                    self.assertTrue(box.call(W.RUN, {"command": "python make.py"})["ok"])
+                sp.rewind("c8", ["a1"])
+                self.assertEqual((folder / "data.txt").read_text(encoding="utf-8"), "old")
+                self.assertEqual((folder / "jn" / "victim.txt").read_text(encoding="utf-8"), "the user's edit")
+                self.assertTrue((folder / "jn" / "new.txt").is_file())
+                sp.fork("c8", "f8", {})
+                self.assertFalse((sp.of("f8").dir / "jn").exists(), "a fork copies no junction's folder")
+        finally:
+            W.ASKS.allowed.discard("c8")
+
     def test_an_answer_deleted_on_its_own(self):
         sp = self.spaces
         for turn in ("a1", "a2", "a3"):
@@ -427,6 +461,37 @@ class ServerLoop(unittest.TestCase):
         code, _ = self.post("/api/files/forget", {"chat": "chat-1"})
         self.assertEqual(code, 200)
         self.assertFalse((Path(self.tmp.name) / "workspaces" / "chat-1").exists())
+
+    def repeat_listing(self, guard: bool):
+        from serve import agent as A
+        self.svc.loop_guard = guard
+        from serve.server import ByteTokenizer
+        from serve.test_mcp import ScriptedEngine
+        self.engine = self.svc.engine = ScriptedEngine(
+            ByteTokenizer(), [self.call_script(W.LIST, path="") for _ in range(10)] + ["</think>\n\nDone."],
+            max_context=65536)
+        code, text = self.post("/v1/chat/completions", {"model": "m", "stream": True, "strata_files": True,
+                                                         "strata_chat": "chat-2", "max_tokens": 400,
+                                                         "messages": [{"role": "user", "content": "look"}]})
+        self.assertEqual(code, 200, text)
+        self.assertNotIn('"error"', text)
+        events = [json.loads(l[6:])["strata_mcp"] for l in text.splitlines()
+                  if l.startswith("data: {") and "strata_mcp" in json.loads(l[6:])]
+        return A, events
+
+    def test_the_same_call_again_and_again(self):
+        """The agent's repeat guard (its note is the module's stuck_note: `agent` in the tool loop is the turn's
+        Agent, which has none) - and with the loop guard off, the tools stop at agent.GIVE_UP."""
+        A, events = self.repeat_listing(False)
+        self.assertEqual(sum(e["event"] == "stuck" for e in events), 1, events)
+        self.assertIn(A.stuck_note(), self.engine.prompt_text(3))
+        self.assertEqual(sum(e["event"] == "call" for e in events), A.GIVE_UP)
+        self.assertIn({"event": "limit", "max_rounds": A.GIVE_UP, "why": "repeat"}, events)
+
+    def test_the_same_call_with_the_loop_guard(self):
+        A, events = self.repeat_listing(True)                     # (the server's own guard: blocked before GIVE_UP)
+        self.assertEqual(sum(e["event"] == "stuck" for e in events), 1, events)
+        self.assertLessEqual(sum(e["event"] == "call" for e in events), A.GIVE_UP)
 
     def test_plain_requests_get_no_folder(self):
         code, text = self.post("/v1/chat/completions", {"model": "m", "stream": False,

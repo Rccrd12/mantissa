@@ -906,21 +906,50 @@ def diff_numbered(before: str, after: str):
 
 
 # ------------------------------------------------------------------------------------------------ undoing an answer
+def walk(top, skip=()):
+    """os.walk, top down, never into a link or a junction: os.walk's followlinks=False leaves out symbolic links but
+    goes into junctions (to Python a junction is a folder, not a link), and a command in the sandbox can make one to
+    any folder of the PC - the server, outside the sandbox, would then read, delete or write there.  A link stays in
+    `dirs` / `names` as a name (`links`: the set of those that are links); `skip`: folder names not gone into."""
+    for at, dirs, names in os.walk(top, topdown=True, followlinks=False):
+        links = {d for d in dirs if _is_link(Path(at) / d)}
+        yield at, dirs, names, links
+        dirs[:] = [d for d in dirs if d not in links and d not in skip]
+
+
 def _files_under(top: Path):
-    """Every file under a folder, links not followed."""
+    """Every file under a folder, links not followed (a junction neither)."""
     out = []
-    for at, dirs, names in os.walk(top, followlinks=False):
+    for at, dirs, names, _ in walk(top):
         out += [os.path.join(at, n) for n in names]
     return out
 
 
 def _everything(top: Path) -> list[str]:
-    """Every file and folder in the chat's folder, as paths in it ("a/b.txt")."""
+    """Every file and folder in the chat's folder, as paths in it ("a/b.txt"); a link is named, never gone into."""
     out = []
-    for at, dirs, names in os.walk(top, followlinks=False):
+    for at, dirs, names, _ in walk(top):
         base = Path(at).relative_to(top).parts
         out += [_rel(base + (n,)) for n in dirs + names]
     return out
+
+
+def _via_link(top: Path, rel: str) -> bool:
+    """Whether a path in the folder ("a/b.txt") passes a link or a junction - or is one."""
+    at = top
+    for part in rel.split("/"):
+        at = at / part
+        if _is_link(at):
+            return True
+    return False
+
+
+def _remove_link(p: Path):
+    """A link or a junction removed - the link alone, never what it points to."""
+    try:
+        os.unlink(p)
+    except OSError:
+        os.rmdir(p)                                 # (a junction, or a link to a folder, on Windows)
 
 
 class Journal:
@@ -970,7 +999,7 @@ class Journal:
             if rel in kept or rel not in existed:
                 continue
             full = self.ws.dir.joinpath(*rel.split("/"))
-            if not full.is_file() or _is_link(full):
+            if not full.is_file() or _via_link(self.ws.dir, rel):
                 continue
             if budget is not None:
                 size = full.stat().st_size
@@ -989,12 +1018,15 @@ class Journal:
         top = self.ws.dir
         existed = set(self.meta.get("existed") or [])
         if top.is_dir():
-            for at, dirs, names in os.walk(top, topdown=True, followlinks=False):
+            for at, dirs, names, links in walk(top):
                 base = Path(at).relative_to(top).parts
                 for d in list(dirs):
                     if _rel(base + (d,)) not in existed:
                         p = Path(at) / d
-                        p.unlink() if _is_link(p) and not p.is_dir() else shutil.rmtree(p, ignore_errors=True)
+                        try:
+                            _remove_link(p) if d in links else shutil.rmtree(p, ignore_errors=True)
+                        except OSError:
+                            pass
                         dirs.remove(d)
                 for n in names:
                     if _rel(base + (n,)) not in existed:
@@ -1004,6 +1036,8 @@ class Journal:
                 continue
             src = self.home / name
             to = top.joinpath(*rel.split("/"))
+            if _via_link(top, rel):                  # (a link made since: what it points to is not the folder)
+                continue
             if src.is_file():
                 to.parent.mkdir(parents=True, exist_ok=True)
                 if not to.is_file() or _hash_of(to) != _hash_of(src):
@@ -1076,7 +1110,10 @@ class Workspaces:
         src, dst = self.of(chat), self.of(to)
         if dst.dir.exists() or not src.dir.is_dir():
             return {"files": 0}
-        shutil.copytree(src.dir, dst.dir, symlinks=True)
+        # (links and junctions left out: copytree goes into a junction - a folder of the PC copied in, for the model
+        #  to read)
+        shutil.copytree(src.dir, dst.dir, symlinks=True,
+                        ignore=lambda at, names: [n for n in names if _is_link(Path(at) / n)])
         if src.manifest_path.is_file():
             shutil.copyfile(src.manifest_path, dst.manifest_path)
         if self._turns(chat).is_dir():
@@ -1094,7 +1131,7 @@ class Workspaces:
                 p = self._turns(to) / old
                 if p.is_dir() and old != safe_id(new):
                     p.rename(self._turns(to) / safe_id(new))
-        return {"files": sum(1 for p in dst.dir.rglob("*") if p.is_file())}
+        return {"files": len(_files_under(dst.dir))}
 
     def call(self, chat: str, name: str, args: dict, may_copy: bool = True, turn: str | None = None) -> dict:
         """One tool call -> {"ok", "text", "files"}: what the model reads, and the files it touched for the answer."""

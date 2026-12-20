@@ -26,7 +26,6 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import datetime
-import gzip
 import http.client
 import ipaddress
 import json
@@ -505,14 +504,19 @@ def _accept_language(lang: str) -> str:
     return "en" if short == "en" else f"{lang},{short};q=0.9,en;q=0.6"
 
 
+MAX_DECODED = 8 * MAX_PAGE      # the most a compressed page is unpacked to (2 MB of gzip can hold gigabytes)
+
+
 def _decoded(body: bytes, encoding: str) -> bytes:
-    try:
-        if encoding == "gzip":
-            return gzip.decompress(body)
-        if encoding == "deflate":
-            return zlib.decompress(body)
-    except (OSError, zlib.error, EOFError):
-        pass
+    """A page's body unpacked (gzip, deflate), MAX_DECODED at most; the body as it came when it is not."""
+    encoding = (encoding or "").strip().lower()
+    if encoding not in ("gzip", "deflate"):
+        return body
+    for wbits in ((16 + zlib.MAX_WBITS,) if encoding == "gzip" else (zlib.MAX_WBITS, -zlib.MAX_WBITS)):
+        try:                                     # (deflate: zlib's wrapper, or the raw stream some servers send)
+            return zlib.decompressobj(wbits).decompress(body, MAX_DECODED)
+        except zlib.error:
+            continue
     return body
 
 

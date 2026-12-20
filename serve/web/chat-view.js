@@ -176,7 +176,7 @@ function answerHtml(m, streaming) {
   const start = !streaming && last && !S.busy && modeOf(c) === "chat" && openPlan(c) === m.plan &&
     (m.plan || []).every((s) => s.status === "pending");
   const limit = !streaming && last && !S.busy && m.limit && !m.error
-    ? `<div class="ask ask--limit"><div class="ask__foot"><span class="ask__note">It stopped after ${m.limit} rounds of tools.</span>` +
+    ? `<div class="ask ask--limit"><div class="ask__foot"><span class="ask__note">${m.limitWhy === "repeat" ? "It stopped because it kept repeating the same step." : `It stopped after ${m.limit} rounds of tools.`}</span>` +
       `<button type="button" class="btn btn--sm btn--secondary" data-a="limit-go">Continue</button></div></div>` : "";
   // (two copies or more changed, not put back yet: one review for all of them)
   const left = streaming ? [] : copiesLeft(m);
@@ -478,7 +478,7 @@ class Answer extends Component {
     // (a stop stays in sight - on the reasoning's capsule when there is one -, and so does the tool rounds' limit; the
     //  numbers go on the bar, their details on hover)
     acts.querySelector(".answer__meta").textContent = streaming ? "" :
-      m.limit ? `Stopped at the limit of ${m.limit} tool rounds` : m.stopped && m.text ? "Stopped" : "";
+      m.limit ? (m.limitWhy === "repeat" ? "Stopped repeating the same step" : `Stopped at the limit of ${m.limit} tool rounds`) : m.stopped && m.text ? "Stopped" : "";
     const sp = streaming ? null : speedView(m), el = this.speedEl;
     el.hidden = !sp;
     const key = sp ? JSON.stringify(sp) : "";

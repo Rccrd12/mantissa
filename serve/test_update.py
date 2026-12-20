@@ -257,6 +257,25 @@ class WindowsApp(unittest.TestCase):
         self.assertFalse((self.root / U.APP_UPDATE).exists())
         self.svc.close_for_restart.assert_not_called()
 
+    def test_an_empty_sha256_fails_and_keeps_serving(self):
+        # (it raised IndexError on the update's thread: "updating" for ever, every chat a 503)
+        with mock.patch.object(U, "fetch_text", return_value="\n"), mock.patch.object(U.os, "_exit") as ex, \
+                mock.patch.object(U, "on_windows", return_value=True):
+            self.u.start(self.svc)
+            self.u.thread.join(10)
+            ex.assert_not_called()
+        self.assertEqual(self.u.state["state"], "failed")
+        self.assertFalse(self.u.busy())
+
+    def test_a_note_that_cannot_be_written_fails_and_keeps_serving(self):
+        import hashlib
+        payload = b"MZ installer"
+        (self.root / U.APP_UPDATE).mkdir()                       # (written over a folder: an OSError)
+        ft, exits = self.run_update(payload, hashlib.sha256(payload).hexdigest())
+        self.assertEqual(exits, [])
+        self.assertEqual(self.u.state["state"], "failed")
+        self.svc.close_for_restart.assert_not_called()
+
     def test_a_release_without_the_installer(self):
         err = U.urllib.error.HTTPError("u", 404, "Not Found", {}, None)
         with mock.patch.object(U, "fetch_text", side_effect=err), mock.patch.object(U.os, "_exit") as ex, \

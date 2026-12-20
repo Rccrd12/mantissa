@@ -62,6 +62,7 @@ from serve import gpu_map, loop_guard, model_api, model_pull, models, usage  # n
 from serve import access, attach  # noqa: E402  (access: Settings > Use on other devices)
 from serve import workspace  # noqa: E402  (the web app chats' folders of copies)
 from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
+agent_mod = agent       # (inside _tool_loop, `agent` is the turn's serve.agent.Agent)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
 from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
@@ -6422,6 +6423,11 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
         if run_them and max_rounds and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
             run_them = False
+        elif run_them and agent is not None and getattr(agent, "looping", False):
+            # (no limit on rounds: the same call with the same result again after the note, it goes nowhere)
+            print(f"[mantissa] agent: the same call {agent_mod.GIVE_UP} times - its tools stop", flush=True)
+            yield "mcp", {"event": "limit", "max_rounds": rounds, "why": "repeat"}
+            run_them = False
         if not run_them:
             for c in calls:                              # announced, never run: close them in the client's view
                 yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
@@ -6471,7 +6477,7 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                           **({"exit": r["exit"]} if r.get("exit") is not None else {}),   # a command's exit code
                           **({"plan": r["plan"]} if r.get("plan") else {})}      # update_plan's steps (serve/agent.py)
             if agent is not None and agent.repeat(c.name, c.arguments, r["text"]):
-                results[-1] = f"{results[-1]}\n\n{agent.stuck_note()}"
+                results[-1] = f"{results[-1]}\n\n{agent_mod.stuck_note()}"   # (the module's: `agent` is the turn's)
                 yield "mcp", {"event": "stuck", "id": c.id, "name": c.name}
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}

@@ -141,8 +141,8 @@ def stamp(ws: workspace.Workspace, rel: str) -> str:
     top = _beside(ws, rel)
     h = hashlib.sha1()
     n = 0
-    for at, dirs, names in os.walk(top, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in workspace.SKIP_DIRS)
+    for at, dirs, names, _ in workspace.walk(top, workspace.SKIP_DIRS):   # (never into a junction)
+        dirs.sort()
         for name in sorted(names):
             try:
                 st = os.stat(os.path.join(at, name), follow_symlinks=False)
@@ -160,8 +160,7 @@ def previewable(ws: workspace.Workspace) -> list[dict]:
     out = []
     if not ws.dir.is_dir():
         return out
-    for at, dirs, names in os.walk(ws.dir, followlinks=False):
-        dirs[:] = [d for d in dirs if d not in workspace.SKIP_DIRS and d not in (".libs", ".tmp")]
+    for at, dirs, names, _ in workspace.walk(ws.dir, (*workspace.SKIP_DIRS, ".libs", ".tmp")):   # (never into a junction)
         base = Path(at).relative_to(ws.dir).parts
         for name in names:
             if ext_of(name) not in OFFERED:

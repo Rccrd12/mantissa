@@ -191,8 +191,8 @@ def snapshot(folder: Path) -> dict[str, tuple[int, float]]:
             if len(seen) >= MAX_SEEN:
                 return seen
             try:
-                if e.is_symlink():
-                    continue
+                if e.is_symlink() or (getattr(e, "is_junction", None) and e.is_junction()):
+                    continue                    # (a junction too: to Python it is a folder, not a link)
                 if e.is_dir(follow_symlinks=False):
                     if e.name.lower() not in NOT_LISTED:
                         stack.append(Path(e.path))

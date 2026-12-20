@@ -174,6 +174,23 @@ class Documents(unittest.TestCase):
         self.assertEqual(r["format"], "RTF document")
         self.assertEqual(r["text"], "Café au lait\nSecond bold line € euro")
 
+    def test_hostile_files_end(self):
+        # a negative \uc went back before each \u for ever; a cell at column ZZZZZZZ asked for billions of empty cells
+        r = ex("loop.rtf", rb"{\rtf1\uc-4\u65 x\u66 y}")
+        self.assertEqual(r["format"], "RTF document")
+        self.assertIn("A", r["text"])
+        with zipfile.ZipFile(io.BytesIO(xlsx())) as z:
+            parts = {n: z.read(n).decode() for n in z.namelist()}
+        sheet = "xl/worksheets/sheet1.xml"
+        self.assertIn('r="E2"', parts[sheet])
+        wide = _zip({**parts, sheet: parts[sheet].replace('r="E2"', 'r="ZZZZZZZ2"')})
+        self.assertLess(len(ex("wide.xlsx", wide, limit=10 ** 6)["text"]), 100_000)
+
+    def test_png_predictor_with_impossible_sizes(self):
+        with self.assertRaises(pdf_text.PdfError):
+            pdf_text._png_unpredict(b"\x00" * 64, 10 ** 9, 1, 8)
+        self.assertEqual(pdf_text._png_unpredict(b"\x00ab\x02\x01\x01", 2, 1, 8), b"abbc")
+
     def test_cut_at_the_limit(self):
         r = ex("report.docx", docx(), limit=20)
         self.assertEqual((len(r["text"]), r["truncated"]), (20, True))

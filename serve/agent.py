@@ -32,6 +32,7 @@ QUIET_ROUNDS = 2                   # rounds of other tools, the plan left as it 
 ASK_ROUNDS = 2                     # rounds of tools that changed something, with no plan, before one is asked for
 NOTE_TEXT = 80                     # the longest step text in the notes to the model
 REPEATS = 3                        # the same call with the same result this many times in a turn: the user is told
+GIVE_UP = 6                        # ... and this many: the turn's tools stop (the model answers with what it has)
 
 
 def mode_of(value) -> str:
@@ -352,6 +353,7 @@ class Agent:
         self.fixed = set()                            # the corrections already made (each one once a turn)
         self.seen = {}                                # (name, arguments, result) -> times
         self.stuck = False
+        self.looping = False                          # the same call and result GIVE_UP times: no more tools this turn
 
     @property
     def offers_plan(self) -> bool:
@@ -412,6 +414,8 @@ class Agent:
         except (TypeError, ValueError):
             key = (name, str(arguments), result)
         self.seen[key] = self.seen.get(key, 0) + 1
+        if self.seen[key] >= GIVE_UP:
+            self.looping = True
         if self.seen[key] >= REPEATS and not self.stuck:
             self.stuck = True
             return True
