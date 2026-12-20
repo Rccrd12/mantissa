@@ -293,7 +293,7 @@ class Updater:
         dest = download_dir() / f"Mantissa-Setup-{tag}.exe"
         print(f"[mantissa] downloading the update {tag} ({url}) ...", flush=True)
         try:
-            want = fetch_text(url + ".sha256").split()[0].lower()
+            want = (fetch_text(url + ".sha256").split() or [""])[0].lower()   # (an empty file: not a sha256)
             if not re.fullmatch(r"[0-9a-f]{64}", want):
                 raise RuntimeError(f"{INSTALLER}.sha256 of {tag} is not a sha256")
             got = download(url, dest, lambda done, total: self.state.update(phase="downloading", got=done, total=total))
@@ -307,9 +307,13 @@ class Updater:
         except (OSError, ValueError, RuntimeError) as e:
             self._fail(f"the download failed: {getattr(e, 'reason', None) or e}")
             return
+        try:
+            (self.root / APP_UPDATE).write_text(json.dumps({"installer": str(dest), "tag": tag, "root": str(self.root),
+                                                            "time": time.time()}), encoding="utf-8")
+        except OSError as e:                            # (else "updating" for ever: every chat answered 503)
+            self._fail(f"the update could not be noted for the installer: {e}")
+            return
         self.state.update(phase="installing")
-        (self.root / APP_UPDATE).write_text(json.dumps({"installer": str(dest), "tag": tag, "root": str(self.root),
-                                                        "time": time.time()}), encoding="utf-8")
         with svc.fifo:                                  # the request in flight finishes first
             print(f"[mantissa] {tag} downloaded: Mantissa closes, installs it and starts again ...", flush=True)
             svc.close_for_restart()

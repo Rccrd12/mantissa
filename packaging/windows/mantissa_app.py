@@ -121,7 +121,7 @@ def already_running() -> int:
         print("Mantissa is already running in another window: this one starts once that one has ended.", flush=True)
         return BUSY_EXIT
     url = f"http://127.0.0.1:{port()}/"
-    if answers(url + "manifest.webmanifest"):
+    if answers(url + "web/manifest.webmanifest"):   # (the page's own file: /web/, not the root)
         print(f"Mantissa is already running: opening {url}", flush=True)
         webbrowser.open(url)
         return 0

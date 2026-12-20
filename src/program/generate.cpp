@@ -4824,28 +4824,45 @@ int main(int argc, char** argv) {
         if (handover.open(from_gguf, o.adapt_swaps, strata::kernels::cpu::expert_layout().max_blob))
             std::fprintf(stderr, "mantissa serve: the RAM tier takes back the experts the VRAM tier evicts\n");
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
+        // (on each verifier's own stream, waited for: a cudaMemcpy of pageable memory this small returns once the
+        //  bytes are staged, before they reach the GPU, and the legacy stream it uses does not order the verifiers'
+        //  non-blocking streams - the next round could read the table before it)
         auto res_upload = [&]() {
-            if (d_res != nullptr)
-                cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            const size_t nb = host_res.size() * sizeof(int32_t);
+            if (d_res != nullptr) {
+                cudaMemcpyAsync(d_res, host_res.data(), nb, cudaMemcpyHostToDevice, ver.stream());
+                cudaStreamSynchronize(ver.stream());
+            }
             for (auto& st : stages) {
                 const strata::core::OnDevice on(st->dev);
-                cudaMemcpy(st->d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                cudaMemcpy(st->d_res, host_res.data(), nb, cudaMemcpyHostToDevice);
+                cudaStreamSynchronize(nullptr);   // (the stage's device: its legacy stream, the copy landed)
             }
         };
+        // the experts adapt() evicted, not yet out of the GPU's table (d_res): until then the GPU still computes them
+        // from their old slot - which the swap's copy is overwriting - while the CPU, reading host_res, computes them
+        // too, and the layer adds both
+        bool evicted_unsent = false;
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
+            // (the copies not landed yet: the evictions go to the GPU now, the GPU idle between rounds - the slots
+            //  being filled are then no expert's, and the CPU computes those experts until apply_pending admits them)
+            auto not_yet = [&] {
+                if (evicted_unsent) { res_upload(); evicted_unsent = false; }
+            };
             if (wait) cudaEventSynchronize(adapt_ev);
-            else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
+            else if (cudaEventQuery(adapt_ev) != cudaSuccess) { not_yet(); return; }
             for (auto& st : stages)
                 if (st->adapt_live) {
                     if (wait) cudaEventSynchronize(st->adapt_ev);
-                    else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
+                    else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) { not_yet(); return; }
                 }
             for (auto& st : stages) st->adapt_live = false;
             handover.land(gguf_src);
             if (from_gguf) gguf_src.release_held();   // (the copies from the RAM tier's slots have landed)
             for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
             pending.clear();
+            evicted_unsent = false;
             res_upload();
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
@@ -4907,6 +4924,7 @@ int main(int argc, char** argv) {
                 else main_live = true;
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+                evicted_unsent = true;                         // (and the GPU's table told before the next round)
             }
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
             (void) main_live;
@@ -6052,7 +6070,10 @@ int main(int argc, char** argv) {
                 }
                 at = to;
                 if ((to == turn_at || to == root_at) && !checkpoint_at(to)) {
-                    std::printf("ERR saving a conversation checkpoint failed\n");
+                    // (a NOTE, not an ERR: the request goes on, and the server ends a request at its ERR - this one's
+                    //  lines, its DONE included, were then read as the next request's)
+                    std::printf("NOTE saving a conversation checkpoint failed: this conversation is read again next "
+                                "time\n");
                     std::fflush(stdout);
                     continue;   // the conversation is fine, only its checkpoint is lost: the next request runs
                 }

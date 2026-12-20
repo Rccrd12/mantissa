@@ -708,7 +708,8 @@ def driver_major(gpu):
         return 0
 
 
-ENGINE_SOURCES = ("CMakeLists.txt", "cmake", "src", "include", "third_party/ggml")
+# (VERSION: the engines print it; third_party/strata_fused: compiled into mantissa)
+ENGINE_SOURCES = ("VERSION", "CMakeLists.txt", "cmake", "src", "include", "third_party/ggml", "third_party/strata_fused")
 
 
 def source_hash(parts) -> str:

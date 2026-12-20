@@ -32,6 +32,17 @@ def hits(rows):
 
 
 class Parsing(unittest.TestCase):
+    def test_a_compressed_page_is_unpacked_up_to_a_limit(self):
+        import gzip
+        import zlib
+        self.assertEqual(W._decoded(gzip.compress(b"<p>hi</p>"), "gzip"), b"<p>hi</p>")
+        self.assertEqual(W._decoded(zlib.compress(b"zlib"), "Deflate"), b"zlib")
+        raw = zlib.compressobj(wbits=-15)
+        self.assertEqual(W._decoded(raw.compress(b"raw") + raw.flush(), "deflate"), b"raw")
+        self.assertEqual(W._decoded(b"plain", "br"), b"plain")
+        bomb = gzip.compress(b"\0" * (W.MAX_DECODED * 4))           # (a few hundred KB that unpack to 64 MB)
+        self.assertEqual(len(W._decoded(bomb, "gzip")), W.MAX_DECODED)
+
     def test_bing_results_lead_to_their_pages_through_its_redirects(self):
         html = '''<ol id="b_results"><li class="b_algo" data-id=""><div class="b_tpcn"><a class="tilk" href="https://example.com/news?id=1"><div class="tptt">Example</div></a></div>
 <h2><a href="https://www.bing.com/ck/a?!&amp;&amp;p=abc&amp;u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS9uZXdzP2lkPTE&amp;ntb=1" h="ID=SERP,1">Shooting in <strong>Kraków</strong></a></h2>

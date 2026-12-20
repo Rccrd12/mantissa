@@ -6,7 +6,7 @@ import {inlineSprite, isPhone} from "./lib.js";
 import {S, applyScheme, applyTheme, closeDialog, emit, toast, useStore} from "./state.js";
 import {announceUpdate, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
 import {startSync} from "./sync.js";
-import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
+import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {UpdateCard} from "./update-card.js";
@@ -117,7 +117,9 @@ function route() {
 addEventListener("hashchange", route);
 
 // ------------------------------------------------------------------ start
-const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... starts a chat (a shortcut)
+// /?q=... a new chat with the question in the box (a shortcut): never sent by itself - a link from any site could
+// otherwise make the model read this PC's files (Files is on by default) without a click
+const startQuestion = new URLSearchParams(location.search).get("q");
 if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
 // the app always opens on the home: a #models, #monitor or #settings the window kept from the last time (a model
 // switch restarts the server and the page with its address) is dropped, so a model not loaded yet no longer opens Models
@@ -136,7 +138,9 @@ loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); sta
   if (startQuestion) {
     if (S.current.messages.length) openChat(newChatObj());
     S.draft = startQuestion;
-    send();
+    emit();
+    updateCtxMeter();
+    focusInput();
   }
 });
 poll();

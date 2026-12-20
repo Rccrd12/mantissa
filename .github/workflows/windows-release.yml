@@ -152,7 +152,7 @@ jobs:
             build/mantissa-ik2.exe
             build/mantissa-gemma4.exe
             build/mantissa-nemochonk.exe
-          key: app-engines-nemochonk-${{ env.CUDA_VERSION }}-${{ env.APP_ARCHS }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'include/**', 'third_party/ggml/**') }}
+          key: app-engines-nemochonk-${{ env.CUDA_VERSION }}-${{ env.APP_ARCHS }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('VERSION', 'CMakeLists.txt', 'cmake/**', 'src/**', 'include/**', 'third_party/ggml/**', 'third_party/strata_fused/**') }}
       - uses: actions/checkout@v4
         if: steps.cache.outputs.cache-hit != 'true'
         with:

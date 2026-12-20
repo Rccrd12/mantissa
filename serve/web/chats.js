@@ -173,17 +173,20 @@ export function newChat() {
   focusInput();
 }
 // a chat out of the list and out of this browser's storage
-async function unsave(c) {
+async function unsave(c, files = true) {
   S.chats = S.chats.filter((x) => x !== c);
   syncDelete(c);
   try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
-  api("api/files/forget", {method: "POST", body: {chat: c.id}}).catch(() => {});   // its folder of copies goes too
+  if (files) forgetFiles(c);                       // its folder of copies goes too
   if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
 }
+const forgetFiles = (c) => api("api/files/forget", {method: "POST", body: {chat: c.id}}).catch(() => {});
 export async function deleteChat(c) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
-  await unsave(c);
+  await unsave(c, false);
   if (S.current === c) openChat(newChatObj());     // (the home, a new chat: not another chat)
+  // its folder of copies once Undo is gone: Undo brought the messages back, the folder was already deleted
+  setTimeout(() => { if (!S.chats.some((x) => x.id === c.id)) forgetFiles(c); }, 6100);   // (back by Undo, or by a sync)
   focusInput();
   emit();
   toast("info", "Chat deleted", chatTitle(c), 6000, {label: "Undo", run: () => {
@@ -678,9 +681,11 @@ export const RATE_WINDOW_MS = 5000;
 // thinking again, or a tool call, after text the answer wrote: a new stretch of thinking, its own block under that text
 // (trace.js' phasesOf).  Where it begins - the text's length, the reasoning's, the tools' count -, and how long it
 // thought (its clock: from here to its next text)
-function newPhase(m) {
+// `thinking`: its first token is here (an answer that wrote first and thinks after: that thinking is not the first
+// block's, above the text, but a stretch of its own under it)
+function newPhase(m, thinking = false) {
   const ps = m.phases || [], last = ps[ps.length - 1];
-  if (!m.reasoning || !m.text.slice(last ? last.at : 0).trim()) return;
+  if ((!m.reasoning && !thinking) || !m.text.slice(last ? last.at : 0).trim()) return;
   if (last && last.secs == null && last._t0) last.secs = (performance.now() - last._t0) / 1000;
   m.phases = [...ps, {at: m.text.length, r: m.reasoning.length, t: (m.tools || []).length, _t0: performance.now(), _n0: m._nr || 0}];
 }
@@ -690,7 +695,7 @@ function phaseWrites(m) {        // (its text begins: the stretch's clock stops)
 }
 // a tool event from the stream (the `strata_mcp` field of a chunk)
 function onTool(m, x) {
-  if (x.event === "limit") { m.limit = x.max_rounds; return; }
+  if (x.event === "limit") { m.limit = x.max_rounds; if (x.why) m.limitWhy = x.why; return; }   // (why: "repeat", the same call again and again)
   if (x.event === "plan") { m.plan = x.plan; return; }    // a list in the answer, taken as its plan
   if (x.event === "guard") {                     // a turn put right by the server: a line where it happened
     if (x.kind === "plan") return;               // (its check of the plan: unseen)
@@ -828,11 +833,12 @@ export async function answer(resumeJob = null, watch = false) {
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
     if (webOn()) body.strata_web = webField();     // and search the web (serve/websearch.py)
     if (zimOn()) body.strata_zim = true;           // and the offline library (serve/zim.py)
-    if (body.strata_mcp || body.strata_web || body.strata_zim) S.busy.mail = body.strata_mail = mailKey();   // (messages at the next step)
     // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
     // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
     // (strata_turn: what this answer changes there is undone if it's written again)
     if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id, strata_turn: m.id});
+    // (messages at the next step: any tools, the file tools too)
+    if (body.strata_mcp || body.strata_web || body.strata_zim || body.strata_files) S.busy.mail = body.strata_mail = mailKey();
     body.strata_permissions = modeOf(chat);        // what its tools may do without asking (serve/agent.py)
     const plan = openPlan({messages: messages.slice(0, -1)});
     if (plan) body.strata_plan = plan;             // the plan it is working through, carried to this turn
@@ -871,6 +877,8 @@ export async function answer(resumeJob = null, watch = false) {
     thinkStart = null;
     const next = {id: uid(), role: "assistant", text: "", reasoning: "", time: m.time, level: m.level, cont: true,
                   job: m.job, pending: m.pending};
+    phaseWrites(m);                                 // (this part ends here: its last stretch's clock too)
+    for (const p of m.phases || []) { delete p._t0; delete p._n0; }
     delete m.pending; delete m._n; delete m._nr; delete m._t0; delete m._th0;
     if (m._md) m._md = null;
     for (const it of x.items || []) messages.push({id: uid(), role: "user", text: it.text, time: Date.now(), mail: batch});
@@ -933,7 +941,7 @@ export async function answer(resumeJob = null, watch = false) {
           if (!thinkStart) m._th0 = thinkStart = performance.now();      // (the reasoning's card: its clock)
           m._nr = (m._nr || 0) + 1;                                      // (and its tokens so far)
           if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += TOOL_ROUND_SEP;
-          newPhase(m);                                                   // (thinking again after it has written)
+          newPhase(m, true);                                             // (thinking again after it has written)
           m.reasoning += d.reasoning_content;
         }
         if (d.content) {
@@ -1021,6 +1029,7 @@ export async function answer(resumeJob = null, watch = false) {
   m.meta = answerMeta(m, n, secs);
   phaseWrites(m);
   for (const p of m.phases || []) { delete p._t0; delete p._n0; }
+  for (const t of m.tools || []) { delete t._s; delete t._e; delete t._r; }   // (a running tool's clock: this page's only)
   delete m._n; delete m._nr; delete m._t0; delete m._w; delete m._th0; delete m._tokAt;
   m.speed = n ? speedOf(m, n, secs, usage, !resumeJob) : undefined;
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)

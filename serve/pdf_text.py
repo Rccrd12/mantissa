@@ -202,8 +202,12 @@ class Lexer:
 
 # ------------------------------------------------------------------ filters
 def _png_unpredict(data: bytes, columns: int, colors: int, bpc: int) -> bytes:
+    if not (0 < columns <= 1 << 20 and 0 < colors <= 32 and bpc in (1, 2, 4, 8, 16)):
+        raise PdfError("a stream's predictor has impossible sizes")   # (a row of a gigabyte, padded each time)
     bpp = max(1, colors * bpc // 8)
     row = (columns * colors * bpc + 7) // 8
+    if (len(data) // (row + 1) + 1) * row > MAX_STREAM:
+        raise PdfError("a stream is too big once decoded")
     out, prev, i = bytearray(), bytearray(row), 0
     while i + 1 < len(data):
         ft, cur = data[i], bytearray(data[i + 1:i + 1 + row].ljust(row, b"\0"))
@@ -393,6 +397,8 @@ class Document:
                     else:
                         out += data[i + 1:i + 2] * (257 - n)
                         i += 2
+                    if len(out) > MAX_STREAM:              # (128 times its size at most: still a bomb)
+                        raise PdfError("a stream is too big once decoded")
                 data = bytes(out)
             elif keep_image and f in ("DCTDecode", "DCT", "JPXDecode", "CCITTFaxDecode", "CCF", "JBIG2Decode"):
                 return data

@@ -167,6 +167,9 @@ def _docx(z: _Zip) -> str:
     return "\n".join(out)
 
 
+XLSX_COLS = 16_384                    # the most columns a sheet has (ZZZZZZZ1 asked for billions of empty cells)
+
+
 def _xlsx(z: _Zip) -> str:
     shared = []
     ss = z.xml("xl/sharedStrings.xml")
@@ -198,9 +201,9 @@ def _xlsx(z: _Zip) -> str:
                 ref = re.match(r"([A-Z]+)", c.get("r") or "")
                 if ref:                                   # empty cells skipped in the XML keep their column
                     col = 0
-                    for ch in ref.group(1):
+                    for ch in ref.group(1)[:3]:             # (Excel's last column is XFD, 16,384)
                         col = col * 26 + ord(ch) - 64
-                    cells.extend([""] * max(0, col - 1 - len(cells)))
+                    cells.extend([""] * max(0, min(col, XLSX_COLS) - 1 - len(cells)))
                 kind, val = c.get("t"), None
                 for el in c:
                     if _local(el.tag) == "v":
@@ -394,7 +397,7 @@ def _rtf(data: bytes) -> str:
                 if word in skip_dest:
                     skip = True
                 elif word == "uc" and arg:
-                    uc = int(arg)
+                    uc = min(max(int(arg), 0), 16)          # (a negative one went back for ever: \uc-4)
                 elif skip:
                     pass
                 elif word in ("par", "line", "row", "sect", "page"):
