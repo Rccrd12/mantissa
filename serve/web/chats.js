@@ -675,6 +675,19 @@ export const focusInput = () => setTimeout(() => { const t = document.getElement
 const TOOL_ROUND_SEP = "\n\n";
 // the live speed's window: the last 5 s, as the engine's own live rate (RATE_WINDOW_S in serve/server.py)
 export const RATE_WINDOW_MS = 5000;
+// thinking again, or a tool call, after text the answer wrote: a new stretch of thinking, its own block under that text
+// (trace.js' phasesOf).  Where it begins - the text's length, the reasoning's, the tools' count -, and how long it
+// thought (its clock: from here to its next text)
+function newPhase(m) {
+  const ps = m.phases || [], last = ps[ps.length - 1];
+  if (!m.reasoning || !m.text.slice(last ? last.at : 0).trim()) return;
+  if (last && last.secs == null && last._t0) last.secs = (performance.now() - last._t0) / 1000;
+  m.phases = [...ps, {at: m.text.length, r: m.reasoning.length, t: (m.tools || []).length, _t0: performance.now(), _n0: m._nr || 0}];
+}
+function phaseWrites(m) {        // (its text begins: the stretch's clock stops)
+  const last = m.phases && m.phases[m.phases.length - 1];
+  if (last && last.secs == null && last._t0) last.secs = (performance.now() - last._t0) / 1000;
+}
 // a tool event from the stream (the `strata_mcp` field of a chunk)
 function onTool(m, x) {
   if (x.event === "limit") { m.limit = x.max_rounds; return; }
@@ -688,8 +701,7 @@ function onTool(m, x) {
   }
   m.tools = m.tools || [];
   let t = m.tools.find((y) => y.id === x.id);
-  if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
-  delete m._late;                                  // (the thought under the text led to this call: its card takes over)
+  if (!t) { newPhase(m); t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
     t._s = performance.now();                      // (the tool's time is not the model's: liveSecs leaves it out)
@@ -782,7 +794,7 @@ export async function answer(resumeJob = null, watch = false) {
       if (at >= 0 && at < messages.length - 1) messages.splice(at + 1);
       m = head;
       if (S.busy) S.busy.msg = head;
-      Object.assign(head, {text: "", reasoning: "", tools: [], pending: true});
+      Object.assign(head, {text: "", reasoning: "", tools: [], phases: undefined, pending: true});
     };
     Object.assign(m, {error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _w: undefined, _th0: undefined});
@@ -921,15 +933,14 @@ export async function answer(resumeJob = null, watch = false) {
           if (!thinkStart) m._th0 = thinkStart = performance.now();      // (the reasoning's card: its clock)
           m._nr = (m._nr || 0) + 1;                                      // (and its tokens so far)
           if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += TOOL_ROUND_SEP;
-          // (thinking again after it has written: where this thought starts, shown under the text until it writes)
-          if (m.text && m._late == null) m._late = m.reasoning.length;
+          newPhase(m);                                                   // (thinking again after it has written)
           m.reasoning += d.reasoning_content;
         }
         if (d.content) {
           if (!firstAt) firstAt = performance.now();
           if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
           if (lastTool && m.text && lastTool.at === m.text.length) m.text += TOOL_ROUND_SEP;
-          delete m._late;
+          phaseWrites(m);
           m.text += d.content;
         }
         schedule();
@@ -1008,7 +1019,9 @@ export async function answer(resumeJob = null, watch = false) {
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const secs = firstAt ? (performance.now() - firstAt) / 1000 : 0;
   m.meta = answerMeta(m, n, secs);
-  delete m._n; delete m._nr; delete m._t0; delete m._w; delete m._th0; delete m._late; delete m._tokAt;
+  phaseWrites(m);
+  for (const p of m.phases || []) { delete p._t0; delete p._n0; }
+  delete m._n; delete m._nr; delete m._t0; delete m._w; delete m._th0; delete m._tokAt;
   m.speed = n ? speedOf(m, n, secs, usage, !resumeJob) : undefined;
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
   else {

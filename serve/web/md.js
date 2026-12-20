@@ -146,6 +146,7 @@ export function patchHtml(el, html) {
     else if (a.nodeType === 3 && b.nodeType === 3) { if (a.data !== b.data) a.data = b.data; }
     else if (a.nodeType === 1 && b.nodeType === 1 && a.isEqualNode(b)) { /* the same */ }
     else if (a.nodeType === 1 && b.nodeType === 1 && a.dataset.rich && a.dataset.rich === b.dataset.rich) { /* the card */ }
+    else if (a.nodeType === 1 && b.nodeType === 1 && a.dataset.keep && a.dataset.keep === b.dataset.keep) { /* painted by its owner */ }
     else if (a.nodeType === 1 && b.nodeType === 1 && a.matches(".code") && b.matches(".code") &&
              a.dataset.lang === b.dataset.lang) patchCode(a, b);
     else el.replaceChild(b, a);
