@@ -174,5 +174,44 @@ class NotAConfig(unittest.TestCase):
             self.assertEqual([p.name for p in N.config_files(d)], ["mantissa-qwen4-35b.json"])
 
 
+
+class MistralStart(ChatStart):
+    """Mistral 5 Nano's engine keeps a new chat's start by itself (a checkpoint where the last user message starts), so
+    it says no keep_prefix: the server still finds the start, saves it, and the warm-up reads it at the next load."""
+
+    def service(self, *, old=True, start_path=None):
+        from serve.test_mistral_frontend import TEMPLATE, MsTok
+        (self.dir / "mistral.jinja").write_text(TEMPLATE, encoding="utf-8")
+        eng = StrataEngine(self.exe, ["old", str(self.log)])
+        self.engines.append(eng)
+        svc = Service(eng, MsTok(), ChatTemplate(self.dir / "mistral.jinja"))
+        svc.start_path = start_path
+        return svc
+
+    def test_the_warm_up_reads_the_apps_start(self):
+        path = self.dir / "model.chat-start.json"
+        svc = self.service(start_path=str(path))
+        ids, kw = self.run_once(svc, chat(MATH, "Ciao"))
+        self.assertIsNotNone(kw["_start"])
+        svc.remember_start(kw["_start"])
+        fresh = self.service(start_path=str(path))
+        seen, gen = [], fresh.engine.generate
+        fresh.engine.generate = lambda ids, *a, **k: (seen.append(list(ids)), gen(ids, *a, **k))[1]
+        with unittest.mock.patch.dict(os.environ, {"MANTISSA_WARMUP": "1"}):
+            self.assertTrue(fresh.warm_up())
+        self.assertIsNone(self.keep_of(self.lines()[-1]))   # (no keep= for this engine)
+        start = fresh.chat_start(chat(MATH, "x"), None, HIGH)
+        self.assertIn(MATH.encode(), bytes(t for t in start if t < 256))
+        self.assertEqual(seen[-1][:len(start)], start)   # (the warm-up read the chats' start: the first chat goes on)
+
+    # (the Qwen-template cases of ChatTemplate don't apply)
+    test_the_start_is_the_system_part_up_to_the_first_turn = None
+    test_another_system_prompt_tools_or_thinking_level_is_another_start = None
+    test_an_engine_that_does_not_keep_starts_gets_the_line_as_before = None
+    test_without_a_system_prompt_the_templates_own_start = None
+    test_a_new_system_prompt_replaces_the_saved_start = None
+    test_the_saved_start_is_not_taken_for_a_models_config = None
+    test_the_engine_is_asked_to_keep_it = None
+
 if __name__ == "__main__":
     unittest.main()

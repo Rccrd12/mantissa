@@ -278,6 +278,37 @@ GEMMA4_CONFIG = "mantissa-gemma-4-26b-a4b"
 GEMMA4_KV_BYTES, GEMMA4_RING_GIB = 20480, 0.31
 GEMMA4_KEPT_FLAGS = ("--cache-gb", "--chunk", "--cpu-threads")   # (set on the Models page: a setup again keeps them)
 INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Download", 5: "Download", 6: "Preparing", 8: "Preparing"}
+# Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview: 95B parameters, 7B at work for each token) on its own
+# engine (build/mantissa-nemochonk: src/nemochonk/nemochonk_main.cu): unsloth's GGUFs used in place, the tokenizer
+# written from the file, unsloth's MTP head (--mtp) and image encoder beside it (docs/models/mistral-5-nano.md).  Its
+# experts the VRAM does not hold are read from RAM, or from the SSD where the file is larger than the RAM: on a PC with
+# 32 GB only UD-IQ2_XXS fits, perplexity 9.35 on wikitext and 20-22 tok/s on an RTX 5070 Laptop 8 GB; the others were
+# not measured by Mantissa.  {quant: (file, or its first part, GB, about)}
+MISTRAL5_EXE = BUILD / ("mantissa-nemochonk.exe" if WIN else "mantissa-nemochonk")
+MISTRAL5_REPO = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+MISTRAL5_DIR = "NemoChonk-Nano-95B-A7B-Preview"
+MISTRAL5_STEM = "NemoChonk-Nano-95B-A7B-Preview"
+MISTRAL5_QUANTS = {
+    "UD-IQ2_XXS": (f"{MISTRAL5_STEM}-UD-IQ2_XXS.gguf", 26.76, "the one that fits 32 GB of RAM"),
+    "UD-Q2_K_XL": (f"{MISTRAL5_STEM}-UD-Q2_K_XL.gguf", 38.33, "for 48 GB of RAM or more"),
+    "UD-IQ3_XXS": (f"{MISTRAL5_STEM}-UD-IQ3_XXS.gguf", 41.40, "for 48 GB of RAM or more"),
+    "UD-Q3_K_XL": (f"{MISTRAL5_STEM}-UD-Q3_K_XL.gguf", 49.91, "for 64 GB of RAM or more"),
+    "UD-Q4_K_XL": (f"{MISTRAL5_STEM}-UD-Q4_K_XL-00001-of-00002.gguf", 53.38, "for 64 GB of RAM or more"),
+    "UD-Q8_K_XL": (f"{MISTRAL5_STEM}-UD-Q8_K_XL-00001-of-00002.gguf", 58.02, "for 64 GB of RAM or more"),
+}
+MISTRAL5_QUANT = "UD-IQ2_XXS"                       # (the default: the installer record's quant)
+MISTRAL5_SHOWN = "Mistral 5 Nano"
+MISTRAL5_MODEL_NAME = "mistral-5-nano"
+MISTRAL5_IDS = ("mistral-5-nano", "mistral-5", "mistral5", "mistral", "nemochonk")   # (--model)
+MISTRAL5_MTP, MISTRAL5_MTP_GB = "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", 3.53   # (its MTP head: on unless
+# --drafting off; with it code answers about 9% faster and prose no slower)
+MISTRAL5_MMPROJ, MISTRAL5_MMPROJ_GB = "mmproj-F16.gguf", 3.34   # (its image encoder, a Pixtral, on the CPU)
+MISTRAL5_VOCAB = "mistral5-nano-vocab.gguf"         # (tools/nemochonk_vision_vocab.py: the encoder's vocabulary file)
+MISTRAL5_MIN_CC = 75
+MISTRAL5_CONTEXTS = [8192, 16384, 32768, 65536]
+MISTRAL5_DEFAULT_CONTEXT = 32768                    # (at 64K it no longer finds a long text's first file again)
+MISTRAL5_CONFIG = "mantissa-mistral-5-nano"
+MISTRAL5_ENV = {"NEMO_CPU_THREADS": "12", "NEMO_BATCH": "2048", "NEMO_DENSE_Q": "5"}
 QWEN_STEPS_NO_9 = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing",
                    7: "Preparing", 8: "Preparing"}   # (the window's steps when the speed test is left out)
 # the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,
@@ -304,12 +335,14 @@ QWEN_SHOWN = Q.SHOWN["qwen"]
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
-ENGINE_TARGETS = ("mantissa", "mantissa-ik2", "mantissa-gemma4")   # (CMakeLists.txt: Qwen's, Inkling's, Gemma 4's)
+ENGINE_TARGETS = ("mantissa", "mantissa-ik2", "mantissa-gemma4", "mantissa-nemochonk")   # (CMakeLists.txt: Qwen's,
+# Inkling's, Gemma 4's, Mistral 5 Nano's)
 
 
 def exe_for_target(target: str) -> Path:
     """The engine binary for a build target name ("mantissa", "mantissa-ik2", "mantissa-gemma4")."""
-    return {"mantissa": EXE, "mantissa-ik2": IK2_EXE, "mantissa-gemma4": GEMMA4_EXE}.get(
+    return {"mantissa": EXE, "mantissa-ik2": IK2_EXE, "mantissa-gemma4": GEMMA4_EXE,
+            "mantissa-nemochonk": MISTRAL5_EXE}.get(
         target, BUILD / (target + (".exe" if WIN else "")))
 
 
@@ -2511,6 +2544,8 @@ def set_up(a, prev: dict) -> Path | None:
         return pc_tuning(a, set_up_inkling(a, of("ik2"), pc, prev))
     if family == "gemma4":
         return pc_tuning(a, set_up_gemma4(a, of("gemma4"), pc, prev))
+    if family == "mistral5":                           # (no PC tuning of its own yet)
+        return set_up_mistral5(a, of("mistral5"), pc, prev)
     if family == "moe":                                # (--add-model: another MoE model - no PC tuning of its own yet)
         return set_up_moe(a, {}, pc, prev)
     S.model_named(getattr(a, "qwen_shown", None) or QWEN_SHOWN)
@@ -3524,6 +3559,238 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if env:
         cfg["env"] = env
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok("Ready" if in_window() else f"config: {cfg_path}")
+    script = write_run_script(cfg_path, port)
+    if not in_window():
+        ok(f"start script: {script}")
+    return cfg_path
+
+
+# ------------------------------------------------------------------------------------------- Mistral 5 Nano
+def mistral5_id(quant: str) -> str:
+    """A quant's --model id (and the Models page's): mistral-5-nano for the default, mistral-5-nano-q2_k_xl ..."""
+    return MISTRAL5_IDS[0] if quant == MISTRAL5_QUANT else MISTRAL5_IDS[0] + "-" + quant.lower().removeprefix("ud-")
+
+
+def mistral5_quant_of(name: str | None) -> str | None:
+    """The quant a --model id names (mistral5_id), or None."""
+    n = str(name or "").strip().lower()
+    return next((q for q in MISTRAL5_QUANTS if q != MISTRAL5_QUANT and mistral5_id(q) == n), None)
+
+
+def mistral5_gpu(pc: dict) -> dict | None:
+    """The GPU Mistral 5 Nano runs on (mantissa-nemochonk takes one): the one with the most VRAM, or None."""
+    fit = [g for g in pc["gpus"] if int(g.get("arch") or 0) >= MISTRAL5_MIN_CC and not g.get("unified_memory")]
+    return max(fit, key=lambda g: g["vram_gb"]) if fit else None
+
+
+def mistral5_parts(quant: str) -> list:
+    """A quant's file names on Hugging Face, its parts in order (UD-Q4_K_XL and UD-Q8_K_XL come in two)."""
+    first = MISTRAL5_QUANTS[quant][0]
+    m = SHARD_RE.search(first)
+    if not m:
+        return [first]
+    n, stem = int(m.group(2)), first[:m.start()]
+    return [f"{stem}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
+
+
+def mistral5_form(quant: str) -> dict:
+    """A quant's files as offer_download's form: bytes and sha256 from Hugging Face's API at the repo's commit (a split
+    one in its folder), else the files at the repo's head, checked by their own headers."""
+    names = mistral5_parts(quant)
+    about = f"{MISTRAL5_SHOWN} in unsloth's {quant} GGUF; Apache 2.0"
+    try:
+        import hf_quant
+        m = hf_quant.manifest(MISTRAL5_REPO, quant, look=False)
+        if sorted(m.get("files") or {}) == sorted(names):
+            return {"about": about, "repo": MISTRAL5_REPO, "revision": m["revision"], "folder": m.get("folder") or "",
+                    "files": {n: m["files"][n][0] for n in names}, "sha256": {n: m["files"][n][1] for n in names},
+                    "download_gb": sum(m["files"][n][0] for n in names) / 1e9}
+    except (Exception, SystemExit):  # noqa: BLE001 - (no network, an API change: the files by their own headers)
+        pass
+    folder = quant if len(names) > 1 else ""
+    return {"about": about, "repo": MISTRAL5_REPO, "revision": "main", "folder": folder, "file": names[0],
+            "shards": len(names), "sha256": {}, "download_gb": MISTRAL5_QUANTS[quant][1]}
+
+
+def mistral5_root_form(name: str, about: str, gb: float) -> dict:
+    """A file at the root of the repo (the MTP head, the image encoder) as offer_download's form (gemma4_root_form's)."""
+    try:
+        import hf_quant
+        sha = hf_quant.commit(MISTRAL5_REPO)
+        f = next(x for x in hf_quant.tree(MISTRAL5_REPO, sha) if x["path"] == name and x.get("sha256"))
+        return {"about": about, "repo": MISTRAL5_REPO, "revision": sha, "folder": "", "files": {name: f["size"]},
+                "sha256": {name: f["sha256"]}, "download_gb": f["size"] / 1e9}
+    except Exception:  # noqa: BLE001 - (no network, an API change: the file by its own header)
+        return {"about": about, "repo": MISTRAL5_REPO, "revision": "main", "folder": "", "file": name, "shards": 1,
+                "sha256": {}, "download_gb": gb}
+
+
+def mistral5_whole(p: Path) -> bool:
+    return p.is_file() and MI.whole_gguf(p, "nemochonk", 5 * 10**9) is None
+
+
+def mistral5_model_step(a, d: Path, quant: str) -> Path | None:
+    """Step 5: the quant's file, or all its parts, in <d> - already there, found where Hugging Face or LM Studio keep
+    it (linked into place), else downloaded after a yes.  Returns the file, or the first part, the engine opens."""
+    step(5, f"the model ({MISTRAL5_SHOWN})")
+    gb = MISTRAL5_QUANTS[quant][1]
+    parts = [d / n for n in mistral5_parts(quant)]
+    whole = lambda: mistral5_whole(parts[0]) and all(MI.whole_gguf(p) is None for p in parts[1:])   # noqa: E731
+    if len(parts) == 1 and not whole() and not getattr(a, "no_search", False):
+        src = next((p for p in MI.elsewhere(parts[0].name, MISTRAL5_REPO) if mistral5_whole(p)), None)
+        if src is not None and Path(src) != parts[0]:
+            done = MI.link_or_copy(Path(src), parts[0], Path(src).stat().st_size, False)
+            if done is not None:
+                ok(f"{parts[0].name}: found in {Path(src).parent} - {done}, not downloaded")
+    if not whole():
+        what = f"{MISTRAL5_SHOWN} {quant} ({gb:.0f} GB" + (f" in {len(parts)} files)" if len(parts) > 1 else ")")
+        if not offer_download(a, what, d, parts, mistral5_form(quant)):
+            return None
+        if not whole():
+            fail(f"{d}: {MISTRAL5_SHOWN} {quant} is not whole after the download", "run the setup again: it continues")
+    ok(f"{MISTRAL5_SHOWN}: {sum(p.stat().st_size for p in parts) / 1e9:.1f} GB" + ("" if in_window() else f" in {d}"))
+    return parts[0]
+
+
+def mistral5_tokenizer_step(d: Path, gguf: Path) -> Path:
+    """Step 6: the tokenizer the server reads, written from the GGUF once (<d>/mistral5/tokenizer)."""
+    step(6, "the tokenizer")
+    tok = d / "mistral5"
+    if not (tok / "tokenizer" / "vocab.json").exists():
+        say("  Writing the tokenizer from the model file ...")
+        import strata_tokenizer
+        strata_tokenizer.extract(str(gguf), str(tok))
+    ok("tokenizer: written from the model file")
+    return tok / "tokenizer"
+
+
+def mistral5_mtp_step(a, d: Path) -> Path | None:
+    """(Step 5, after the model) unsloth's MTP head (Q8_0, its experts MXFP4, 3.5 GB) in the model's folder, the
+    engine's --mtp - or None: --drafting off, or not downloaded."""
+    if getattr(a, "drafting", None) == "off":
+        ok("drafter: off (--drafting off)")
+        return None
+    f = d / MISTRAL5_MTP
+    if MI.whole_gguf(f) is not None:
+        m = mistral5_root_form(MISTRAL5_MTP, f"{MISTRAL5_SHOWN}'s MTP head (unsloth's Q8_0)", MISTRAL5_MTP_GB)
+        if not offer_download(a, f"its MTP head ({MISTRAL5_MTP_GB:.1f} GB)", d, [f], m, addon=True):
+            warn("the MTP head was not downloaded: the model answers without it (the setup asks again)")
+            return None
+        if MI.whole_gguf(f) is not None:
+            fail(f"{f} is not whole after the download", "run the setup again: it continues")
+    ok(f"drafter: {f.name}, on (the Models page turns it off)")
+    return f
+
+
+def mistral5_vision_step(a, d: Path, gguf: Path, pc: dict | None = None, llama: Path | None = None) -> dict | None:
+    """Step 7 (--no-vision: text only): the config's "vision" entry - mantissa-vision with unsloth's mmproj-F16.gguf
+    and the vocabulary file tools/nemochonk_vision_vocab.py writes from the GGUF (the encoder's llama.cpp doesn't know
+    the nemochonk architecture), on the CPU - or None (text only, said why)."""
+    if getattr(a, "no_vision", False):
+        return None
+    step(7, "images (the vision encoder)")
+    if pc is None or llama is None:
+        if not VEXE.exists():
+            warn(f"this Mantissa came without the vision encoder ({VEXE}): the model reads text only")
+            return None
+    elif not vision_encoder_ready(a, pc, read_json(STAMP), llama):
+        return None
+    vd = d / "vision"
+    f = vd / MISTRAL5_MMPROJ
+    if MI.whole_gguf(f) is not None:
+        m = dict(mistral5_root_form(MISTRAL5_MMPROJ, f"{MISTRAL5_SHOWN}'s image encoder (it lets the model read "
+                                                     "pictures)", MISTRAL5_MMPROJ_GB), format="mmproj")
+        if not offer_download(a, f"the image encoder ({MISTRAL5_MMPROJ_GB:.1f} GB)", vd, [f], m, addon=True):
+            warn(f"the image encoder was not downloaded: the model reads text only ({ME} --setup asks again)")
+            return None
+        if MI.whole_gguf(f) is not None:
+            fail(f"{f} is not whole after the download", "run the setup again: it continues")
+    voc = vd / MISTRAL5_VOCAB
+    if MI.whole_gguf(voc) is not None:
+        say("  Writing the image encoder's vocabulary file ...")
+        r = run([sys.executable, str(ROOT / "tools" / "nemochonk_vision_vocab.py"), str(gguf), str(voc)], check=False)
+        if r.returncode != 0 or MI.whole_gguf(voc) is not None:
+            warn("the image encoder's vocabulary file could not be written: the model reads text only")
+            return None
+    ok(f"pictures: ON - the vision encoder {VEXE.name} with {f.name}; it starts only when a picture arrives")
+    return {"exe": str(VEXE), "mmproj": str(f), "model": str(voc), "gpu": False}
+
+
+def set_up_mistral5(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
+    """Mistral 5 Nano's steps, as Gemma 4's: the PC (an NVIDIA GPU), the context and the folder, its engine
+    (build/mantissa-nemochonk), unsloth's GGUF (UD-IQ2_XXS unless --model names another), its MTP head, its tokenizer,
+    the image encoder, the config."""
+    S.model_named(MISTRAL5_SHOWN)
+    if in_window():
+        S.UI.plan(INKLING_STEPS if getattr(a, "no_vision", False) else {**INKLING_STEPS, 7: "Download"})
+    chose = pc is not None
+    pc = pc or check_pc(a)                             # 1
+    g = mistral5_gpu(pc)
+    if g is None:
+        fail(f"{MISTRAL5_SHOWN}'s engine needs an NVIDIA GPU from the RTX 20 series on (compute capability 7.5)",
+             "set up Qwen4-35B-A3B instead")
+    if not chose:
+        step(2, "your choices")                        # 2
+    inst = prev.get("installer") or {}
+    prev_args = prev.get("args") or []
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    quant = getattr(a, "mistral5_quant", None) or MISTRAL5_QUANT
+    gb = MISTRAL5_QUANTS[quant][1]
+    ok(f"file: unsloth {quant} ({gb:.1f} GB)")
+    ctx = choose_context(a, prev_ctx, MISTRAL5_CONTEXTS, MISTRAL5_DEFAULT_CONTEXT)
+    ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
+    other = (before or {}).get("installer") or {}
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst.get("models_dir") or other.get("models_dir") or N.own_models_dirs(ROOT)[0]))
+    if in_window() and not a.models_dir:
+        models = ask_models_dir(models, gb + MISTRAL5_MTP_GB + MISTRAL5_MMPROJ_GB + 1, MISTRAL5_DIR)
+    d = models / MISTRAL5_DIR
+    ok(f"model folder: {d}")
+    llama = engine_step(a, pc, "mantissa-nemochonk", g)   # (3), 4
+    gguf = mistral5_model_step(a, d / quant if len(mistral5_parts(quant)) > 1 else d, quant)   # 5
+    if gguf is None:
+        return None
+    mtp = mistral5_mtp_step(a, d)                      # 5 (its drafter)
+    tok = mistral5_tokenizer_step(d, gguf)             # 6
+    vision = mistral5_vision_step(a, d, gguf, pc, llama)   # 7
+    return write_config_mistral5(a, g, gguf, tok, ctx, models, d, quant, vision, mtp)   # 8
+
+
+def write_config_mistral5(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path, quant: str,
+                          vision: dict | None = None, mtp: Path | None = None) -> Path:
+    """mantissa-mistral-5-nano.json (and its start script), one for each quant (-<quant> after the default's): the
+    engine on the GGUF with the context; what the config before says that this setup does not ask (the server's address
+    and key, engine settings set by hand) kept."""
+    step(8, "the configuration" if in_window() else "the configuration and the start script")
+    port = a.port or 8080
+    name = MISTRAL5_CONFIG if quant == MISTRAL5_QUANT else f"{MISTRAL5_CONFIG}-{quant.lower().removeprefix('ud-')}"
+    cfg_path = ROOT / f"{name}.json"
+    old = read_json(cfg_path)
+    inst = {"family": "mistral5", "quant": quant}
+    sampling, effort = Q.model_defaults({"installer": inst})
+    args = ["--model", str(gguf), "--max-context", str(ctx)]
+    old_args = [str(x) for x in old.get("args") or []]
+    cfg = {"exe": str(MISTRAL5_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok),
+           "model_name": MISTRAL5_MODEL_NAME, "gpu": [g["index"]], "sampling": sampling, "reasoning_effort": effort,
+           "lib_dirs": [str(BUILD)], "port": port}
+    if mtp is not None and old.get("mtp_off") and "--mtp" not in old_args:
+        cfg["mtp_off"] = str(mtp)                      # (switched off on the Models page: kept off)
+    elif mtp is not None:
+        args += ["--mtp", str(mtp)]
+    if vision:
+        cfg["vision"] = vision
+    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
+        if old.get(k) is not None:
+            cfg[k] = old[k]
+    cfg["env"] = {**MISTRAL5_ENV, **(old.get("env") or {}), **parse_env(a.env)}
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -5610,6 +5877,12 @@ def model_option(a) -> str | None:
         if q:
             a.inkling_quant = q
         a.family = "ik2"
+        return None
+    if a.model.strip().lower() in MISTRAL5_IDS or mistral5_quant_of(a.model):
+        if getattr(a, "qwen_quant", None):
+            return f"--model {a.model} is {MISTRAL5_SHOWN}, but --qwen-quant names Qwen4-35B-A3B's files: give one of them"
+        a.mistral5_quant = mistral5_quant_of(a.model) or MISTRAL5_QUANT
+        a.family = "mistral5"
         return None
     if a.model.strip().lower() in GEMMA4_IDS or gemma4_quant_of(a.model):
         if getattr(a, "qwen_quant", None):

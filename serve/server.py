@@ -916,6 +916,7 @@ WARM_UP_QUESTION = "Say hello in five languages."
 # StrataEngine.note_start: the starts of new chats (system prompt and tools) the server knows, for keep=K - the engine
 # keeps four in RAM; as many here, so a start that comes back after a third is still asked for
 KEEP_STARTS = 4
+TURN_TAGS = ("<|im_start|>", "<|turn>", "<|message_user|>")   # (the tokens a chat turn opens with, by model)
 WARM_UP_TOKENS = 48
 # A request whose OWN lines stop (T / PP / DONE / ERR for its rid) is not slow, it is lost: the engine is working on
 # other requests, so the engine-wide stall check above never fires, and this one waited for a line that no longer came
@@ -2322,6 +2323,17 @@ def is_gemma4_engine(cfg: dict) -> bool:
     return Path(str(cfg.get("exe") or "")).name.startswith("mantissa-gemma4")
 
 
+def is_nemochonk_engine(cfg: dict) -> bool:
+    """Whether the config runs mantissa-nemochonk (Mistral 5 Nano's engine)."""
+    return Path(str(cfg.get("exe") or "")).name.startswith("mantissa-nemochonk")
+
+
+def asks_vision_flag(cfg: dict) -> bool:
+    """Whether the config's engine takes picture embeddings only when started with --vision (mantissa-gemma4,
+    mantissa-nemochonk); one from before the pictures doesn't list the flag and runs text only."""
+    return is_gemma4_engine(cfg) or is_nemochonk_engine(cfg)
+
+
 _ENGINE_HELP: dict = {}
 
 
@@ -2343,8 +2355,8 @@ def engine_help(exe: str) -> str:
 
 
 def engine_takes_vision(exe: str) -> bool:
-    """Whether this mantissa-gemma4 takes --vision (its --help lists it): one from before the pictures (#108) refuses
-    the flag and would not start, so it runs text only."""
+    """Whether this mantissa-gemma4 or mantissa-nemochonk takes --vision (its --help lists it): one from before the
+    pictures (#108) refuses the flag and would not start, so it runs text only."""
     return "--vision" in engine_help(exe)
 
 
@@ -2356,7 +2368,7 @@ def engine_checks_arch(exe: str) -> bool:
 
 def gemma4_vision_ok(cfg: dict) -> bool:
     """The config's "vision" entry can be used: it has one, and its engine is not a mantissa-gemma4 without --vision."""
-    return bool(cfg.get("vision")) and (not is_gemma4_engine(cfg) or engine_takes_vision(str(cfg["exe"])))
+    return bool(cfg.get("vision")) and (not asks_vision_flag(cfg) or engine_takes_vision(str(cfg["exe"])))
 
 
 def gemma4_vision_cap(cfg: dict, vcfg: dict) -> dict:
@@ -2372,8 +2384,8 @@ def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
-    if is_gemma4_engine(cfg) and "--vision" not in args and gemma4_vision_ok(cfg):
-        args.append("--vision")                         # (mantissa-gemma4 takes picture embeddings only when asked)
+    if asks_vision_flag(cfg) and "--vision" not in args and gemma4_vision_ok(cfg):
+        args.append("--vision")                         # (these engines take picture embeddings only when asked)
     # a MoE of an architecture the engine was not checked on: loaded all the same, and checked at its first load
     # (Service.check_arch; "arch_check": false in the config loads it unchecked)
     if is_gemma4_engine(cfg) and "--arch-untested" not in args and engine_checks_arch(str(cfg["exe"])):
@@ -3007,12 +3019,15 @@ class Service:
         return lead
 
     def _turn_token(self) -> int | None:
-        """The token that opens a chat turn (<|im_start|>, the engine's --turn-token), or None."""
+        """The token that opens a chat turn (Qwen's <|im_start|>, the engine's --turn-token; Mistral's [INST], Gemma 4's
+        <|turn>, Inkling 2's <|message_user|>), or None."""
         if "_turn_id" not in self.__dict__:
             t = None
             try:
-                if "<|im_start|>" in self.literals:
-                    ids = self.tok.encode("<|im_start|>", parse_special=True)
+                tag = "[INST]" if getattr(self.template, "mistral", False) else \
+                    next((x for x in TURN_TAGS if x in self.literals), None)
+                if tag is not None and tag in self.literals:
+                    ids = self.tok.encode(tag, parse_special=True)
                     t = ids[0] if len(ids) == 1 else None
             except Exception:  # noqa: BLE001 - a tokenizer without it: no start is kept
                 t = None
@@ -3033,7 +3048,10 @@ class Service:
         keep=K): its next new chat gets it back instead of reading the system prompt again.  What it is made of
         (remember_start) when there is one; None otherwise - and never a failed request."""
         eng = self.engine
-        if not isinstance(eng, StrataEngine) or (getattr(eng, "info", None) or {}).get("keep_prefix") != 1:
+        # (an engine without keep= - Gemma 4's, Inkling 2's, Mistral 5 Nano's - keeps it by itself: the start the KV
+        # cache already has, or a checkpoint where a prompt's last user message starts.  Only the warm-up needs to know
+        # it, so the first new chat after a load finds it ready too)
+        if not isinstance(eng, StrataEngine):
             return None
         try:
             start = self.chat_start(messages, tools, kwargs)
@@ -4869,12 +4887,18 @@ class Service:
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
             gemma4 = getattr(self.template, "gemma4", False)
+            mistral = getattr(self.template, "mistral", False)
+            if self.vision is None and mistral:
+                raise ValueError(f"{self.model} on mantissa-nemochonk reads text only without the image encoder (a "
+                                 "\"vision\" entry in its config: mantissa-vision and the model's mmproj file), so it "
+                                 "cannot read images: send the request without them (describe the picture in text "
+                                 "instead)")
             if self.vision is None and gemma4:
                 raise ValueError(f"{self.model} on mantissa-gemma4 reads text only without the image encoder (a "
                                  "\"vision\" entry in its config: mantissa-vision and the model's mmproj file), so it "
                                  "cannot read images or videos: send the request without them (describe the picture in "
                                  "text instead)")
-            if (inkling or gemma4) and any(kind == "video" for kind, _ in media):
+            if (inkling or gemma4 or mistral) and any(kind == "video" for kind, _ in media):
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -4891,10 +4915,14 @@ class Service:
                 # Gemma 4 writes one <|image|> per picture: it becomes <|image> + one <|image|> per image token +
                 # <image|>, as Gemma's own processor (and llama.cpp's mtmd) write it; pictures only
                 image_pad = image_start = "<|image|>"
+            if mistral:
+                # Mistral 5 Nano (mistral_render) writes one [IMG] per picture: it becomes one [IMG] per row of the
+                # Pixtral encoder (its [IMG_BREAK]s among them, as mtmd writes them) + [IMG_END]; pictures only
+                image_pad = image_start = "[IMG]"
             pad = self.tok.encode(image_pad, parse_special=True)[0]
             start = self.tok.encode(image_start, parse_special=True)[0]
             vp = vstart = iend = None
-            if not inkling and not gemma4:
+            if not inkling and not gemma4 and not mistral:
                 vp = self.tok.encode(video_pad, parse_special=True)[0]
                 vstart = self.tok.encode(video_start, parse_special=True)[0]
                 # every frame is an independent image: the image's own begin / end markers around its pads
@@ -4926,9 +4954,14 @@ class Service:
             if gemma4:   # (every <|image|> in the prompt is the template's: a message's own text is encoded as text)
                 boi = self.tok.encode("<|image>", parse_special=True)[0]
                 eoi = self.tok.encode("<image|>", parse_special=True)[0]
+            if mistral:  # (the same: every [IMG] is mistral_render's)
+                img_end = self.tok.encode("[IMG_END]", parse_special=True)[0]
             for j, t in enumerate(ids):
                 if gemma4 and t == pad and k < len(encoded):
                     out += [boi] + [pad] * encoded[k][1] + [eoi]
+                    k += 1
+                elif mistral and t == pad and k < len(encoded):
+                    out += [pad] * encoded[k][1] + [img_end]
                     k += 1
                 elif t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
                     out += [pad] * encoded[k][1]

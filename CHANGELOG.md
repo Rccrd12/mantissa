@@ -16,6 +16,32 @@ or wherever the window was last; the first message loads the model, as Load does
 with the Windows setup; the model and its config are added by hand, as
 [mistral-5-nano.md](docs/models/mistral-5-nano.md) says.
 
+**Mistral 5 Nano on the Models page.** Download sets it up as Gemma 4 is: unsloth's `UD-IQ2_XXS`, the one that fits
+32 GB of RAM, with its MTP head and its image encoder, the tokenizer and the config; unsloth's larger files, `UD-Q2_K_XL`
+up to `UD-Q8_K_XL`, are listed under it for PCs with more RAM. Its Engine settings offer Images and Drafting, and no
+longer the Qwen engine's settings it doesn't take.
+
+**Mistral 5 Nano with MTP keeps the system prompt for every new chat.** With the MTP head on, no checkpoint was kept:
+every new chat read its system prompt again, and an edited message went back to the start. A new chat after another
+with a 1,200-token system prompt now starts its answer in 1.3 s instead of 5.6.
+
+**Mistral 5 Nano from unsloth's GGUFs too.** `mantissa-nemochonk` stopped at load on every one of them: they keep a
+few small matrices in F32 or BF16, which now run as Q8_0. Their `UD-IQ2_XXS` is the one to use with 32 GB of RAM:
+perplexity 9.35 on wikitext against 14.04 for AtomicChat's `IQ2_XXS`, the same as llama.cpp's, and 20-22 tok/s against
+15-17 in llama.cpp: a token's experts are now asked of the SSD by 4 threads instead of one, 4-10% faster. Their MTP file loads with `--mtp` as it is; MTP now guesses at most 2 tokens a step, and only
+while the head is 85% sure (`NEMO_MTP_P`) and among the vocabulary's 32,768 first rows (`NEMO_MTP_VOCAB`), and the
+head runs its experts only for the row whose output is read: on code about 9% faster than without, on prose up to 5%
+faster. With `--mtp` a prompt is read as fast as without, and a prompt's embedding rows are dequantized at once: 3%
+faster at 4K.
+
+**Mistral 5 Nano answers faster after a long prompt.** The GPU's expert cache counted every pick of the prompt, so after
+4K tokens it kept the prompt's experts and the answer's ran on the CPU; the counts now fade after a prompt and as the
+answer goes, and 16 experts a token can take a slot instead of 8. A generated token's attention over the 2,048
+positions the indexer keeps is spread over the whole GPU, 3 ms a token before. After a 4K prompt 25.3 tok/s became
+29.4-29.8, after 16K 24.1 became 29.8-30.0. Prompts read at 320-370 tok/s from 4K to 32K, against 110-330 in llama.cpp. With tools, the
+prompt puts them and the thinking level before the first message, as Mistral's own tokenizer does. It reads pictures
+with unsloth's image encoder, a Pixtral `mmproj`: [mistral-5-nano.md](docs/models/mistral-5-nano.md#pictures).
+
 **Coding agents on Mantissa: Claude Code, OpenCode, Codex CLI and Qwen Code tried, and a page for each.** All four ran
 whole agent turns against the server, two tool calls at once included, and `serve/test_harnesses.py` replays their
 requests on every push. What they showed: a tool parameter that takes a string or null (Pydantic's optional field, as

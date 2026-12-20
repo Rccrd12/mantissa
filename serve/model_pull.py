@@ -53,6 +53,15 @@ GEMMA4_OTHER = {"gemma-4-26b-a4b-iq2_m": ("UD-IQ2_M", 10.01), "gemma-4-26b-a4b-q
                 "gemma-4-26b-a4b-q5_k_xl": ("UD-Q5_K_XL", 21.22),
                 "gemma-4-26b-a4b-q6_k": ("UD-Q6_K", 23.17)}   # {catalog id: (quant, GB)}
 GEMMA4_EXE = ROOT / "build" / ("mantissa-gemma4.exe" if os.name == "nt" else "mantissa-gemma4")
+# Mistral 5 Nano (unsloth's GGUFs): where mantissa-nemochonk is (build/) and a GPU it runs on (mantissa.MISTRAL5_MIN_CC);
+# UD-IQ2_XXS a model of its own, the larger ones under it with the RAM they want (mantissa.MISTRAL5_QUANTS)
+MISTRAL5 = ("mistral-5-nano", "mistral5", "UD-IQ2_XXS", "unsloth")
+MISTRAL5_MIN_CC = 75
+MISTRAL5_GB = 26.76 + 3.53 + 3.34                    # (the model, its MTP head and its image encoder)
+MISTRAL5_OTHER = {"mistral-5-nano-q2_k_xl": ("UD-Q2_K_XL", 38.33), "mistral-5-nano-iq3_xxs": ("UD-IQ3_XXS", 41.40),
+                  "mistral-5-nano-q3_k_xl": ("UD-Q3_K_XL", 49.91), "mistral-5-nano-q4_k_xl": ("UD-Q4_K_XL", 53.38),
+                  "mistral-5-nano-q8_k_xl": ("UD-Q8_K_XL", 58.02)}   # {catalog id: (quant, GB of the model alone)}
+MISTRAL5_EXE = ROOT / "build" / ("mantissa-nemochonk.exe" if os.name == "nt" else "mantissa-nemochonk")
 
 
 def _offered(fam: str, key: str, ccs: list) -> bool:
@@ -109,7 +118,21 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
         for oid, (q, gb) in GEMMA4_OTHER.items():
             out.append({"id": oid, "family": fam, "name": "Gemma 4 26B-A4B", "quant": f"{by} {q}", "group": "other",
                         "by": by, "note": "", "installed": (fam, q) in have, "size_gb": gb})
+    if mistral5_offered(ccs):
+        ident, fam, key, by = MISTRAL5
+        out.append({"id": ident, "family": fam, "model": ident, "name": "Mistral 5 Nano", "quant": f"{by} {key}",
+                    "group": "model", "by": by, "note": "", "installed": (fam, key) in have,
+                    "size_gb": round(MISTRAL5_GB, 1)})
+        for oid, (q, gb) in MISTRAL5_OTHER.items():
+            out.append({"id": oid, "family": fam, "name": "Mistral 5 Nano", "quant": f"{by} {q}", "group": "other",
+                        "by": by, "note": "", "installed": (fam, q) in have,
+                        "size_gb": round(gb + MISTRAL5_GB - 26.76, 1)})
     return out
+
+
+def mistral5_offered(ccs: list) -> bool:
+    """Whether the setup can set Mistral 5 Nano up here: its engine is there and a GPU it runs on (sm_75 on)."""
+    return MISTRAL5_EXE.is_file() and bool(ccs) and max(ccs) >= MISTRAL5_MIN_CC
 
 
 def gemma4_offered(ccs: list) -> bool:
@@ -122,7 +145,7 @@ def engine_missing(family: str, ccs: list | None = None) -> str | None:
     """Why another model of this family (tools/model_add.py's verdict) can't be set up here, or None when it can: the
     engine isn't in this Mantissa (a release without it), or this PC's GPU can't run it."""
     exe, low = {"ik2": (IK2_EXE, INKLING_MIN_CC), "gemma4": (GEMMA4_EXE, GEMMA4_MIN_CC),
-                "moe": (GEMMA4_EXE, GEMMA4_MIN_CC)}.get(family, (None, 0))
+                "moe": (GEMMA4_EXE, GEMMA4_MIN_CC), "mistral5": (MISTRAL5_EXE, MISTRAL5_MIN_CC)}.get(family, (None, 0))
     if exe is None:
         return None
     if not exe.is_file():
@@ -388,6 +411,10 @@ class Puller:
                 expected = int(GEMMA4_GB * 1e9)
             if not expected and ident in GEMMA4_OTHER:
                 expected = int(GEMMA4_OTHER[ident][1] * 1e9)
+            if not expected and ident == MISTRAL5[0]:
+                expected = int(MISTRAL5_GB * 1e9)
+            if not expected and ident in MISTRAL5_OTHER:
+                expected = int((MISTRAL5_OTHER[ident][1] + MISTRAL5_GB - 26.76) * 1e9)
             self.current = Pull(ident, cmd, on_success=keep_order, expected=expected)
             return self.current
 

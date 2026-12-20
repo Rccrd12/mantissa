@@ -17,7 +17,8 @@ from pathlib import Path
 
 FAMILIES = ("qwen", "ik2", "gemma4", "moe")
 MODEL = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B", "moe": "MoE"}
-SHOWN = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B", "moe": "MoE model"}   # the model's name on screen; its ids stay
+SHOWN = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B", "moe": "MoE model",
+         "mistral5": "Mistral-5-Nano"}   # the model's name on screen; its ids stay
 SEP = " · "
 
 # Each model's own defaults - what its config gets (the setup, the dashboard's switch to it) and what a config without
@@ -36,6 +37,9 @@ MODEL_DEFAULTS = {
     # any other mixture-of-experts model (mantissa-gemma4): the sampling its GGUF names (general.sampling.*, kept in the
     # config's installer.model_sampling by the setup), else this; "auto" its template's own thinking default
     "moe": ({"temperature": 0.7, "top_p": 0.95}, "auto"),
+    # Mistral 5 Nano (mantissa-nemochonk): Mistral's card - temperature 0.7, top_p 0.95; its thinking levels are low /
+    # high / max and none turns it off, low the lightest
+    "mistral5": ({"temperature": 0.7, "top_p": 0.95}, "low"),
 }
 # A quant with its own sampling or thinking level, keyed by (family, tier): none today
 QUANT_SAMPLING: dict = {}
@@ -405,7 +409,7 @@ def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
     GB)"; no key: the model."""
     name = qwen_model(key) if family == "qwen" and key else SHOWN.get(family, family)
     what = (tier(family, key) or OTHERS.get((family, key)) or source_label(key) or
-            (f"unsloth {key}" if family == "gemma4" and key else key))
+            (f"unsloth {key}" if family in ("gemma4", "mistral5") and key else key))
     return (name + SEP + what if what else name) + (f" ({gb:.0f} GB)" if gb else "")
 
 
@@ -435,8 +439,8 @@ def resolve(name: str, downloads=()) -> tuple | None:
 
 def family_of(cfg: dict) -> str:
     """"ik2" for an Inkling 2 config (mantissa-ik2), "gemma4" for a Gemma 4 one (mantissa-gemma4), "moe" for another
-    mixture-of-experts model set up on mantissa-gemma4 (its installer record says so), else "qwen" (the `mantissa`
-    engine's Qwen path)."""
+    mixture-of-experts model set up on mantissa-gemma4 (its installer record says so), "mistral5" for Mistral 5 Nano
+    (mantissa-nemochonk), else "qwen" (the `mantissa` engine's Qwen path)."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
     if inst.get("family") == "moe":                     # (another mixture-of-experts model on mantissa-gemma4)
@@ -445,6 +449,8 @@ def family_of(cfg: dict) -> str:
         return "gemma4"
     if inst.get("family") == "ik2" or exe.startswith("mantissa-ik2"):   # (Inkling 2: run by hand so far, no setup)
         return "ik2"
+    if inst.get("family") == "mistral5" or _nemochonk(cfg):   # (Mistral 5 Nano, set up or written by hand)
+        return "mistral5"
     return "qwen"
 
 

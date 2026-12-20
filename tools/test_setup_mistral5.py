@@ -1,0 +1,151 @@
+"""tools/test_setup_mistral5.py - Mistral 5 Nano in the setup (where its engine is there: build/mantissa-nemochonk):
+--model names it or one of unsloth's files, the card it runs on, the file (or its two parts) found or downloaded, its
+tokenizer, and its config - mantissa-nemochonk with --model, --max-context and --mtp, Mistral's sampling, its env; the
+Models page's catalog lists it, and its Drafting switches --mtp.  No GPU, no network.
+
+    python -m unittest tools.test_setup_mistral5 -v
+"""
+from pathlib import Path
+import json
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+import mantissa  # noqa: E402
+import mantissa_quants as Q  # noqa: E402
+from serve import model_pull, models  # noqa: E402
+
+GPU = lambda arch, gb, i=0: {"index": i, "name": f"RTX {arch}", "vram_gb": gb, "arch": str(arch)}  # noqa: E731
+
+
+def args(**kw):
+    base = dict(model=None, qwen_quant=None, family=None, yes=True, context=None, models_dir=None, model_dir=None,
+                no_search=True, download_model=False, port=None, host=None, api_key=None, env=[], no_vision=True)
+    return types.SimpleNamespace(**{**base, **kw})
+
+
+class Choice(unittest.TestCase):
+    def test_model_option(self):
+        for name in ("mistral-5-nano", "Mistral5", "nemochonk"):
+            a = args(model=name)
+            self.assertIsNone(mantissa.model_option(a))
+            self.assertEqual((a.family, a.mistral5_quant), ("mistral5", "UD-IQ2_XXS"))
+        a = args(model="mistral-5-nano-q4_k_xl")
+        self.assertIsNone(mantissa.model_option(a))
+        self.assertEqual((a.family, a.mistral5_quant), ("mistral5", "UD-Q4_K_XL"))
+        self.assertIn("give one of them", mantissa.model_option(args(model="mistral5", qwen_quant="qwen4-35b")))
+
+    def test_the_files(self):
+        self.assertEqual(mantissa.mistral5_parts("UD-IQ2_XXS"), ["NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"])
+        self.assertEqual(mantissa.mistral5_parts("UD-Q8_K_XL"),
+                         ["NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
+                          "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf"])
+        self.assertEqual(set(model_pull.MISTRAL5_OTHER),
+                         {mantissa.mistral5_id(q) for q in mantissa.MISTRAL5_QUANTS if q != mantissa.MISTRAL5_QUANT})
+
+    def test_the_card(self):
+        self.assertIsNone(mantissa.mistral5_gpu({"gpus": [GPU(61, 8.0)]}))
+        self.assertEqual(mantissa.mistral5_gpu({"gpus": [GPU(75, 8.0), GPU(89, 24.0, 1)]})["index"], 1)
+
+
+class SetUp(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        (self.d / "build").mkdir()
+        self.exe = self.d / "build" / "mantissa-nemochonk.exe"
+        self.exe.write_bytes(b"x")
+
+    def run_setup(self, quant="UD-IQ2_XXS", model="mistral-5-nano"):
+        offered = []
+
+        def offer(a, what, d, shards, m=None, extra_gb=0, addon=False):
+            offered.append((what, [s.name for s in shards], m.get("folder")))
+            for s in shards:
+                s.parent.mkdir(parents=True, exist_ok=True)
+                s.write_bytes(b"g")
+            return True
+
+        def extract(gguf, out, template=None):
+            (Path(out) / "tokenizer").mkdir(parents=True)
+            (Path(out) / "tokenizer" / "vocab.json").write_text("{}")
+
+        st = types.ModuleType("strata_tokenizer")
+        st.extract = extract
+        form = lambda q: {"folder": q if len(mantissa.mistral5_parts(q)) > 1 else ""}   # noqa: E731
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "BUILD", self.d / "build"), \
+                patch.object(mantissa, "MISTRAL5_EXE", self.exe), \
+                patch.object(mantissa, "check_pc", return_value={"gpus": [GPU(120, 8.0)]}), \
+                patch.object(mantissa, "mistral5_whole", lambda p: p.is_file()), \
+                patch.object(mantissa.MI, "whole_gguf", lambda p, *x: None if Path(p).is_file() else "missing"), \
+                patch.object(mantissa, "mistral5_form", form), \
+                patch.object(mantissa, "mistral5_root_form", lambda n, about, gb: {"folder": ""}), \
+                patch.object(mantissa, "offer_download", offer), \
+                patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.bat"), \
+                patch.object(mantissa, "engine_step"), patch.object(mantissa, "configs", return_value=[]), \
+                patch.dict(sys.modules, {"strata_tokenizer": st}), \
+                patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
+            a = args(models_dir=str(self.d / "models"), model=model)
+            self.assertIsNone(mantissa.model_option(a))
+            cfg = mantissa.set_up(a, {})
+        return cfg, offered
+
+    def test_a_setup(self):
+        cfg_path, offered = self.run_setup()
+        self.assertEqual(cfg_path.name, "mantissa-mistral-5-nano.json")
+        d = self.d / "models" / mantissa.MISTRAL5_DIR
+        self.assertEqual([o[1] for o in offered], [["NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"],
+                                                   [mantissa.MISTRAL5_MTP]])
+        cfg = json.loads(cfg_path.read_text())
+        self.assertEqual(cfg["exe"], str(self.exe))
+        self.assertEqual(cfg["args"], ["--model", str(d / "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"),
+                                       "--max-context", "32768", "--mtp", str(d / mantissa.MISTRAL5_MTP)])
+        self.assertEqual(cfg["tokenizer"], str(d / "mistral5" / "tokenizer"))
+        self.assertEqual(cfg["env"], mantissa.MISTRAL5_ENV)
+        self.assertEqual((cfg["model_name"], cfg["installer"]["family"], cfg["installer"]["quant"]),
+                         ("mistral-5-nano", "mistral5", "UD-IQ2_XXS"))
+        self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]), ({"temperature": 0.7, "top_p": 0.95}, "low"))
+        self.assertEqual((Q.family_of(cfg), Q.config_key(cfg)), ("mistral5", "UD-IQ2_XXS"))
+        self.assertEqual(models.quant_label(cfg, cfg_path), "UD-IQ2_XXS")
+        # Drafting off on the Models page keeps the head's file, and on again puts it back
+        off = models.apply(cfg, {"draft": "none"})
+        self.assertNotIn("--mtp", off["args"])
+        self.assertEqual(models.settings_of(off)["draft"], "none")
+        self.assertEqual(models.apply(off, {"draft": "mtp"})["args"], cfg["args"])
+        with self.assertRaises(ValueError):
+            models.apply(cfg, {"cache_gb": 4})        # (not a flag mantissa-nemochonk takes)
+
+    def test_a_file_in_two_parts(self):
+        cfg_path, offered = self.run_setup("UD-Q4_K_XL", "mistral-5-nano-q4_k_xl")
+        self.assertEqual(cfg_path.name, "mantissa-mistral-5-nano-q4_k_xl.json")
+        self.assertEqual(offered[0][1], ["NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+                                         "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf"])
+        cfg = json.loads(cfg_path.read_text())
+        first = self.d / "models" / mantissa.MISTRAL5_DIR / "UD-Q4_K_XL" / offered[0][1][0]
+        self.assertEqual(cfg["args"][:2], ["--model", str(first)])
+
+
+class Catalog(unittest.TestCase):
+    def test_listed_where_its_engine_is(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(model_pull, "MISTRAL5_EXE", Path(__file__)), \
+                patch.object(model_pull, "GEMMA4_EXE", Path(tmp) / "none"), \
+                patch.object(model_pull, "IK2_EXE", Path(tmp) / "none"):
+            got = [m for m in model_pull.catalog(Path(tmp), ccs=[120], other_sizes={}) if m["family"] == "mistral5"]
+            self.assertEqual([(m["id"], m["group"], m["quant"]) for m in got][:2],
+                             [("mistral-5-nano", "model", "unsloth UD-IQ2_XXS"),
+                              ("mistral-5-nano-q2_k_xl", "other", "unsloth UD-Q2_K_XL")])
+            self.assertEqual(len(got), 6)
+            self.assertEqual([m for m in model_pull.catalog(Path(tmp), ccs=[61], other_sizes={})
+                              if m["family"] == "mistral5"], [])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(model_pull, "MISTRAL5_EXE", Path(tmp) / "none"):
+            self.assertEqual([m for m in model_pull.catalog(Path(tmp), ccs=[120], other_sizes={})
+                              if m["family"] == "mistral5"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

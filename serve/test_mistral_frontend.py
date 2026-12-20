@@ -1,10 +1,13 @@
 """Mistral 5 Nano's output as the server reads it: [THINK]...[/THINK] and [TOOL_CALLS]NAME[ARGS]{...} (MistralRewriter),
 streamed in pieces that cut its marks anywhere."""
+import contextlib
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from serve import server
 from serve.frontend import ChatTemplate, MistralRewriter, OutputParser, openai_to_messages
 from serve.server import ByteTokenizer, Service
 
@@ -108,12 +111,13 @@ class MistralTemplate(unittest.TestCase):
                  "tool_calls": [{"function": {"name": "w", "arguments": {"c": 1}}}]},
                 {"role": "tool", "content": "sunny"}, {"role": "user", "content": "And so?"}]
         tools = [{"type": "function", "function": {"name": "w", "description": "Weather.", "parameters": {}}}]
+        # (mistral-common's V15: the tools and the settings before the first user message)
         self.assertEqual(self.t.render(msgs, tools=tools),
-                         '<s>[SYSTEM_PROMPT]Late note.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "low"}'
-                         '[/MODEL_SETTINGS][INST]Weather?[/INST][TOOL_CALLS]w[ARGS]{"c": 1}</s>'
-                         '[TOOL_RESULTS]sunny[/TOOL_RESULTS]'
+                         '<s>[SYSTEM_PROMPT]Late note.[/SYSTEM_PROMPT]'
                          '[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "w", "description": "Weather.", '
-                         '"parameters": {}}}][/AVAILABLE_TOOLS][INST]And so?[/INST]')
+                         '"parameters": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "low"}'
+                         '[/MODEL_SETTINGS][INST]Weather?[/INST][TOOL_CALLS]w[ARGS]{"c": 1}</s>'
+                         '[TOOL_RESULTS]sunny[/TOOL_RESULTS][INST]And so?[/INST]')
 
     def test_tools_reach_the_prompt(self):
         # (the GGUF's own template drops them: the model in the app saw none and only described what it would do)
@@ -121,7 +125,37 @@ class MistralTemplate(unittest.TestCase):
         bare = {"name": "workspace_copy", "description": "Copy a file.", "parameters": {"type": "object"}}
         out = self.t.render(msgs, tools=[bare])
         self.assertIn('[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "workspace_copy"', out)
-        self.assertTrue(out.endswith("[/AVAILABLE_TOOLS][INST]Do it[/INST]"))
+        self.assertTrue(out.endswith('[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
+                                     '[INST]Do it[/INST]'))
+
+    def test_matches_unsloth_template(self):
+        # (unsloth's GGUF template, serve/fixtures/mistral5_unsloth.jinja, mirrors mistral-common's V15: the same
+        # prompt for a conversation with tools and their results)
+        try:
+            u = ChatTemplate(Path(__file__).parent / "fixtures" / "mistral5_unsloth.jinja")
+        except OSError:
+            self.skipTest("no fixture")
+        self.assertTrue(u.mistral)
+        tools = [{"type": "function", "function": {"name": "w", "description": "Weather.", "parameters": {}}}]
+        msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "Weather?"},
+                {"role": "assistant", "content": "",
+                 "tool_calls": [{"id": "a", "function": {"name": "w", "arguments": {"c": 1}}}]},
+                {"role": "tool", "tool_call_id": "a", "content": "sunny"}, {"role": "user", "content": "And so?"}]
+        ref = u.template.render(messages=msgs, tools=tools, bos_token="<s>", eos_token="</s>",
+                                reasoning_effort="low")
+        self.assertEqual(self.t.render(msgs, tools=tools, reasoning_effort="low"), ref)
+        # pictures: [IMG] where each stands, a user turn's one picture after its text moved before it
+        img = {"type": "image", "source": "a.png"}
+        for content in ([{"type": "text", "text": "What is it?"}, img],
+                        [img, {"type": "text", "text": "And this?"}],
+                        [{"type": "text", "text": "Compare"}, img, {"type": "text", "text": "with"}, img]):
+            msgs = [{"role": "user", "content": content}]
+            ref = u.template.render(messages=msgs, bos_token="<s>", eos_token="</s>", reasoning_effort="high")
+            self.assertEqual(self.t.render(msgs, reasoning_effort="high"), ref)
+        msgs = [{"role": "user", "content": "Look"}, {"role": "user", "content": [img]}]
+        ref = u.template.render(messages=msgs, bos_token="<s>", eos_token="</s>", reasoning_effort="high")
+        self.assertEqual(self.t.render(msgs, reasoning_effort="high"), ref)
+        self.assertIn("[INST][IMG]Look[/INST]", ref)
 
     def test_agent_loop_keeps_its_prefix(self):
         # (a tool's result is not a user turn: the tools stay where they were, the engine goes on from its prompt)
@@ -139,7 +173,7 @@ class MsTok(ByteTokenizer):
     SPECIALS = ByteTokenizer.SPECIALS + ["<s>", "</s>", "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[SYSTEM_PROMPT]",
                                          "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[TOOL_CALLS]",
                                          "[ARGS]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
-                                         "[/TOOL_RESULTS]"]
+                                         "[/TOOL_RESULTS]", "[IMG]", "[IMG_END]", "[IMG_BREAK]"]
     special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
     special_ids = {"eos": special_tokens["</s>"]}
 
@@ -182,6 +216,49 @@ class ThinkingOff(unittest.TestCase):
         prompt, content, reasoning = self.answer("high", "[THINK]Greet.[/THINK]Hello!")
         self.assertTrue(prompt.endswith('"high"}[/MODEL_SETTINGS][INST]Hi[/INST]'), prompt)
         self.assertEqual((content, reasoning), ("Hello!", "Greet."))
+
+
+class MistralPictures(unittest.TestCase):
+    def test_pictures_with_the_encoder(self):
+        """The prompt's one [IMG] a picture becomes one [IMG] per row of the encoder and [IMG_END] (Pixtral's form,
+        what mantissa-nemochonk --vision matches to the GENI records); the same text in a message stays text."""
+        class FakeVision:
+            def __init__(self, d):
+                self.dir = Path(d)
+                self.rows = self.dir / "img.sve"
+                self.rows.write_bytes(b"rows")
+            owed = False
+
+            def encode(self, source):
+                return self.rows, 3
+
+            def active(self):
+                return contextlib.nullcontext(self)
+
+        tok = MsTok()
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "chat_template.jinja").write_text(TEMPLATE, encoding="utf-8")
+            svc = Service(Scripted(tok, ""), tok, ChatTemplate(Path(d) / "chat_template.jinja"), vision=FakeVision(d))
+            two = {"role": "user", "content": [{"type": "text", "text": "Compare [IMG] and"},
+                                               {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                                               {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}}]}
+            msgs, tools, kw = openai_to_messages({"messages": [two]})
+            ids, _, _ = svc.prepare(msgs, tools, kw, 100)
+            img, end = tok.special_tokens["[IMG]"], tok.special_tokens["[IMG_END]"]
+            self.assertEqual(ids.count(img), 6)                  # (two pictures of three rows, not the text's)
+            self.assertEqual(ids.count(end), 2)
+            at = [i for i in range(len(ids)) if ids[i:i + 4] == [img, img, img, end]]
+            self.assertEqual(len(at), 2)
+            self.assertIn("Compare [IMG] and", tok.decode(ids))
+            self.assertEqual(svc.embeddings.path.read_bytes(), b"rowsrows")
+            svc.embeddings.path.unlink(missing_ok=True)
+
+    def test_the_engine_reads_pictures_when_asked(self):
+        cfg = {"exe": "build/mantissa-nemochonk.exe", "args": ["--model", "m.gguf"], "vision": {"mmproj": "p.gguf"}}
+        with patch.object(server, "engine_takes_vision", return_value=True):
+            self.assertEqual(server.engine_args(cfg), ["--model", "m.gguf", "--vision"])
+        with patch.object(server, "engine_takes_vision", return_value=False):   # (an engine from before the pictures)
+            self.assertEqual(server.engine_args(cfg), ["--model", "m.gguf"])
 
 
 if __name__ == "__main__":
