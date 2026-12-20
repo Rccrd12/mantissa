@@ -186,7 +186,7 @@ export async function deleteChat(c) {
   await unsave(c, false);
   if (S.current === c) openChat(newChatObj());     // (the home, a new chat: not another chat)
   // its folder of copies once Undo is gone: Undo brought the messages back, the folder was already deleted
-  setTimeout(() => { if (!S.chats.includes(c)) forgetFiles(c); }, 6100);
+  setTimeout(() => { if (!S.chats.some((x) => x.id === c.id)) forgetFiles(c); }, 6100);   // (back by Undo, or by a sync)
   focusInput();
   emit();
   toast("info", "Chat deleted", chatTitle(c), 6000, {label: "Undo", run: () => {

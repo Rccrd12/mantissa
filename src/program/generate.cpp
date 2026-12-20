@@ -4824,12 +4824,19 @@ int main(int argc, char** argv) {
         if (handover.open(from_gguf, o.adapt_swaps, strata::kernels::cpu::expert_layout().max_blob))
             std::fprintf(stderr, "mantissa serve: the RAM tier takes back the experts the VRAM tier evicts\n");
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
+        // (on each verifier's own stream, waited for: a cudaMemcpy of pageable memory this small returns once the
+        //  bytes are staged, before they reach the GPU, and the legacy stream it uses does not order the verifiers'
+        //  non-blocking streams - the next round could read the table before it)
         auto res_upload = [&]() {
-            if (d_res != nullptr)
-                cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            const size_t nb = host_res.size() * sizeof(int32_t);
+            if (d_res != nullptr) {
+                cudaMemcpyAsync(d_res, host_res.data(), nb, cudaMemcpyHostToDevice, ver.stream());
+                cudaStreamSynchronize(ver.stream());
+            }
             for (auto& st : stages) {
                 const strata::core::OnDevice on(st->dev);
-                cudaMemcpy(st->d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                cudaMemcpy(st->d_res, host_res.data(), nb, cudaMemcpyHostToDevice);
+                cudaStreamSynchronize(nullptr);   // (the stage's device: its legacy stream, the copy landed)
             }
         };
         // the experts adapt() evicted, not yet out of the GPU's table (d_res): until then the GPU still computes them
