@@ -1,6 +1,6 @@
 # Mistral 5 Nano on Mantissa: a first run
 
-`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_XXS`, `IQ2_S` or `MXFP4_MOE`. Text only.
+`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_XXS`, `IQ2_S` or `MXFP4_MOE`, and from unsloth's. It reads pictures too, with unsloth's image encoder.
 
 Back to the [README](../../README.md) · the other models: [other-models.md](other-models.md) · the technical report, with every measurement: [MISTRAL5-NANO.md](../MISTRAL5-NANO.md)
 
@@ -12,10 +12,13 @@ The engine follows `ref/nemochonk.py`, a reference forward pass held to llama.cp
 
 ## Run it
 
+On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Download takes unsloth's `UD-IQ2_XXS`, its MTP head and its image encoder, writes the tokenizer and the config, and the other quants of unsloth's, `UD-Q2_K_XL` up to `UD-Q8_K_XL`, are under it. The setup does the same with `python mantissa.py --setup --model mistral-5-nano` (or `mistral-5-nano-q4_k_xl` and so on). By hand:
+
 1. Mantissa for Windows has `build/mantissa-nemochonk.exe` from 2.1.0. Elsewhere, build it as in [CONTRIBUTING.md](../../CONTRIBUTING.md): `cmake --build build --target mantissa-nemochonk`.
-2. Download `IQ2_XXS` (29 GB, AtomicChat's calibrated quant) from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`; the config below runs it. Both parts of `MXFP4_MOE` (53.4 GB) keep the original expert weights but run three times slower; `IQ2_S` (28.8 GB) answers much worse.
+2. Download unsloth's `UD-IQ2_XXS` (26.8 GB) from `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`; [mantissa-mistral5-nano-unsloth.json](../mistral5-nano/mantissa-mistral5-nano-unsloth.json) runs it. With 32 GB of RAM it is the best choice: perplexity 9.36 against 14.06 for AtomicChat's `IQ2_XXS`, and smaller. unsloth's larger ones, `UD-Q2_K_XL` (38.3 GB) up to `UD-Q8_K_XL` (58 GB), need more RAM or are read from the SSD; point the config's `--model` at the file, or at the first part of a split one.
+   Or AtomicChat's, from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF`: `IQ2_XXS` (29 GB), which [mantissa-mistral5-nano.json](../mistral5-nano/mantissa-mistral5-nano.json) runs. Both parts of `MXFP4_MOE` (53.4 GB) keep the original expert weights but run three times slower; `IQ2_S` (28.8 GB) answers much worse.
 3. Write the tokenizer: `python tools/strata_tokenizer.py --gguf models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf --out mistral5-nano`.
-4. Copy [mantissa-mistral5-nano.json](../mistral5-nano/mantissa-mistral5-nano.json) to Mantissa's folder, and the model appears on the Models page.
+4. Copy the config to Mantissa's folder, and the model appears on the Models page.
 
 ## What to expect
 
@@ -36,14 +39,37 @@ At long contexts, 120 tokens greedy: the answer comes at 24.3 tok/s at 4K, 21.9 
 How it runs: the experts the GPU's cache holds run there, the others on the CPU from RAM (the CPU lane), and the cache keeps the most picked. The prompt goes in batches of 256 tokens, each expert run once for all the tokens that picked it. A generated token's fixed work is replayed from CUDA graphs.
 
 - The thinking has three levels, low, high and max, and can't be turned off; low is the default.
-- The GGUF's chat template has no tools: a conversation with tool calls still runs, but the model isn't told which tools exist.
+- The prompt is written as Mistral's own tokenizer writes it, not by the GGUF's template (AtomicChat's has no tools): the tools and the thinking level before the first user message, as unsloth's template does too.
 - The recurrent state can't go back, so the engine keeps 8 checkpoints of it: a prompt that leaves the conversation a little way back, as when the loop guard drops repeats, restarts from the nearest one, under half a second instead of 25 s at 2,000 tokens. A changed message far back still restarts from the beginning.
+
+## unsloth's GGUFs
+
+Same tokenizer as AtomicChat's, token for token, and the same tensors, mixed differently by layer: `UD-IQ2_XXS` keeps its experts in IQ1_S to IQ2_S. A few small matrices stay in F32 or BF16 (the indexer's projection, and in some quants the recurrence's gates); the engine runs them as Q8_0, and says how many at load. In `UD-Q8_K_XL` that is most dense matrices of 12 layers. `UD-Q4_K_XL` and `UD-Q8_K_XL` keep the experts in the original MXFP4, like `MXFP4_MOE`.
+
+Perplexity on the same tokens in both engines, llama.cpp b13506 with `-ngl 99 -ot exps=CPU -t 12`:
+
+| GGUF | Wikitext-2, 15 windows of 512 | Bicycle text, 2 of 256 |
+|---|---|---|
+| unsloth `UD-IQ2_XXS`, 26.8 GB | Mantissa 9.35, llama.cpp 9.36 ± 0.40 | 5.12, 5.16 ± 0.69 |
+| AtomicChat `IQ2_XXS`, 29 GB | Mantissa 14.04, llama.cpp 14.06 ± 0.63 | 9.46-9.75, 9.74 ± 1.63 |
+
+The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0. With the CPU lane on, Mantissa's perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly. On the code prompt, 300 tokens greedy, interleaved: `UD-IQ2_XXS` 20.2-21.5 tok/s in Mantissa, 15.1-17.4 in llama.cpp, and 4-10% faster since the experts are asked of the SSD by 4 threads. The file is larger than the RAM Windows leaves it, so each token reads about 20 MB from the SSD in both engines; on a text whose experts stay in RAM Mantissa gives 26-28 tok/s.
+
+## Pictures
+
+unsloth's repository has the model's image encoder, a Pixtral of 1.7B parameters (`mmproj-F16.gguf`, 3.3 GB). `mantissa-vision` reads it, and the engine puts its rows in place of the picture's `[IMG]` tokens, as llama.cpp does.
+
+1. Download `mmproj-F16.gguf` into `models/` as `mistral5-nano-mmproj-F16.gguf`.
+2. Write the vocabulary file the encoder opens: `python tools/nemochonk_vision_vocab.py models/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf models/mistral5-nano-vocab.gguf`. The llama.cpp `mantissa-vision` is built on doesn't know the `nemochonk` architecture, so it can't open the model's own file.
+3. Use [mantissa-mistral5-nano-unsloth.json](../mistral5-nano/mantissa-mistral5-nano-unsloth.json), or add its `"vision"` to your config.
+
+The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine doesn't lend it GPU memory yet. On a GPU with room for it beside the model, `"gpu": true, "resident": true` in `"vision"` keeps it there. Pictures only, no videos.
 
 ## MTP
 
-The GGUFs leave out the model's MTP head, which guesses the next three tokens. `tools/nemochonk_mtp_gguf.py` makes it a GGUF of its own from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`), and `--mtp FILE` loads it.
+AtomicChat's GGUFs leave out the model's MTP head, which guesses the next three tokens. unsloth's has it in a file of its own, `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.5 GB, its experts MXFP4): `--mtp FILE` loads it as it is; the BF16 one runs the same, as Q8_0. Otherwise, `tools/nemochonk_mtp_gguf.py` makes it from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`).
 
-With it 72% of the guesses are kept, 3.2 tokens a step. On `IQ2_XXS` two guesses a step, `NEMO_MTP_DRAFT=2`, were 9% faster on the laptop and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
+It guesses up to two tokens a step, only while the head gives its guess a probability of 0.85 or more (`NEMO_MTP_P`). On `UD-IQ2_XXS`, code prompt: 24.2 tok/s against 22.4 without MTP and 23.4 guessing always; on Italian prose, where the head is right a third of the time, 24.9 against 26.5 without and 21.9 guessing always, so keep it for code. Since the head rests after 4 steps in a row that gave one token and runs its experts for its last row only: code 24.4-24.7 against 23.1 without, prose 26.7-27.3 against 27.8. With the head guessing among the vocabulary's first 32,768 rows (`NEMO_MTP_VOCAB`), medians on a noisy machine: code 23.3 against 21.3 without MTP, prose 28.6 against 27.3; reading a prompt costs it nothing now, 322 tok/s at 4K against 324 without. Before the threshold: On `UD-IQ2_XXS`, code prompt, 300 tokens greedy: 22.6 tok/s without it, 23.3 with one guess (73-77% kept), 23.1-24.4 with two (65-73%), 20.0 with three (51-56%); a later session gave 17.1-20.9 with two against 20.5 without, as acceptance fell below 60%. On AtomicChat's `IQ2_XXS` two were 9% faster and three no faster: the tokens a step checks pick their own experts, and the CPU computes most of them. It is off unless `--mtp` is given.
 
 ## Settings
 
@@ -52,6 +78,7 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; 12 was best for `IQ2_XXS` on the laptop, 8 for `IQ2_S`.
 - `NEMO_BATCH`: a prompt's batch, 256 by default; 2048 read prompts fastest on the laptop.
 - `NEMO_CPU_PIN=1`: each lane thread tied to one core; off by default, because a thread whose core Windows gave to something else held up the whole layer.
+- `NEMO_PF_THREADS`: the threads that ask the SSD for a token's experts, 4 by default; on the laptop 4 were 4-10% faster than one call, 6, 8 and 12 no faster.
 - `NEMO_GUESS`: the next layer's experts a generated token asks of the file cache ahead, 10 by default, 0 for none.
 - `NEMO_TIER=1`: the lane's experts in a cache of the engine's own, read straight from the SSD, instead of Windows' file cache; on the laptop it held less and was slower.
 - `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.
@@ -59,5 +86,9 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_RAM_FREE=1`: the weights the GPU holds leave Windows' file cache first; on the laptop 15% fewer SSD reads, no faster.
 - `NEMO_ATTN_IDX=0`: attention over every past position instead of only the 2,048 the indexer keeps; slower past 16K, 201 tok/s reading a 64K prompt against 324.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
-- `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3.
+- `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
+- `NEMO_FREQ_SHIFT`, `NEMO_FREQ_HALF`: how fast the GPU cache forgets the prompt's experts, 8 and 128 by default; `NEMO_ADMIT`: the experts a token can admit, 16.
+- `NEMO_MTP_PAUSE_AFTER`, `NEMO_MTP_PAUSE`: after 4 steps in a row that gave one token the head rests 16 tokens; 0 never rests.
+- `NEMO_MTP_P`: the head's least probability for a guess, 0.85 by default, 0 to guess always.
+- `NEMO_MTP_VOCAB`: the vocabulary's first rows the head guesses among, 32768 by default, 0 for all of them.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none; `NEMO_CKPT_EVERY` the generated tokens between two, 128 by default.

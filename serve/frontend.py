@@ -1215,44 +1215,66 @@ class MistralRewriter(InklingRewriter):
         return super()._text(s)
 
 
+MS_IMG = "[IMG]"   # a picture, one marker: the server makes it its rows' [IMG]s and [IMG_END]
+
+
 def mistral_render(messages: list[dict], tools: list[dict] | None, effort: str = "low") -> str:
-    """Mistral 5 Nano's prompt as Mistral's own tokenizer (mistral-common) writes it.  The GGUF's template has no
-    tools and no tool turns, so it is not used: the tools go as [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS] just before
-    the last user message, a past call as the model writes it ([TOOL_CALLS]NAME[ARGS]{...}</s>) and a tool's result
-    as [TOOL_RESULTS]...[/TOOL_RESULTS] on its own, no [INST].  One system message at the start (the others joined to
-    it), a past answer without its thinking, text only."""
+    """Mistral 5 Nano's prompt as Mistral's own tokenizer writes it (mistral-common's InstructTokenizerV15, which
+    unsloth's GGUF template mirrors; AtomicChat's has no tools and no tool turns, so neither template is used): the
+    tools as [AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS] and then [MODEL_SETTINGS] just before the first user message, a
+    past call as the model writes it ([TOOL_CALLS]NAME[ARGS]{...}</s>) and a tool's result as
+    [TOOL_RESULTS]...[/TOOL_RESULTS] on its own, no [INST].  One system message at the start (the others joined to
+    it), a past answer without its thinking.  A picture in a user message or a tool's result is [IMG] where it
+    stands; a user turn's one picture, after its text, goes before the text, as mistral-common moves it."""
     system, turns = [], []
     for m in messages:
-        role, text = m.get("role"), m.get("content")
-        if not isinstance(text, str):
-            text = "".join(p.get("text", "") for p in text or [] if isinstance(p, dict))
+        role, content = m.get("role"), m.get("content")
+        parts = [content or ""] if isinstance(content, str) or content is None else \
+            [MS_IMG if p.get("type") == "image" and role in ("user", "tool") else p.get("text", "")
+             for p in content if isinstance(p, dict)]
+        parts = [x for x in parts if x]
         if role in ("system", "developer"):
-            system.append(text)
+            system.append("".join(parts))
             continue
         if role == "assistant":
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function") or {}
                 args = fn.get("arguments")
                 args = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
-                text += MS_CALLS + str(fn.get("name") or "") + MS_ARGS + args
+                parts.append(MS_CALLS + str(fn.get("name") or "") + MS_ARGS + args)
         elif role != "tool":
             role = "user"
         if turns and turns[-1]["role"] == role and role != "tool":   # (two turns of one side in a row: one turn)
-            turns[-1]["content"] += ("" if role == "assistant" else "\n\n") + text
+            prev = turns[-1]["parts"]
+            if role == "user" and prev and prev[-1] != MS_IMG and parts and parts[0] != MS_IMG:
+                parts[0] = "\n\n" + parts[0]                      # (text after text: a blank line between them)
+            prev += parts
         else:
-            turns.append({"role": role, "content": text})
+            turns.append({"role": role, "parts": parts})
+    for t in turns:
+        ps = t["parts"]
+        if t["role"] == "user" and ps.count(MS_IMG) == 1 and len(ps) > 1 and ps[-1] == MS_IMG:
+            ps.insert(0, ps.pop())
+        t["content"] = "".join(ps)
     if effort not in ("low", "high", "max"):
         effort = "low"
     out = [MS_BOS]
     if system:
         out.append("[SYSTEM_PROMPT]" + "\n\n".join(system) + "[/SYSTEM_PROMPT]")
-    out.append('[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]')
-    specs = [t if "function" in t else {"type": "function", "function": t} for t in tools or []]
-    last_user = max((i for i, t in enumerate(turns) if t["role"] == "user"), default=-1)
+    specs = []
+    for t in tools or []:
+        fn = t.get("function", t) if isinstance(t, dict) else {}
+        specs.append({"type": "function", "function": {"name": fn.get("name"), "description": fn.get("description") or "",
+                                                       "parameters": fn.get("parameters") or {}}})
+    head = ("[AVAILABLE_TOOLS]" + json.dumps(specs, ensure_ascii=False) + "[/AVAILABLE_TOOLS]" if specs else "") + \
+        '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]'
+    first_user = next((i for i, t in enumerate(turns) if t["role"] == "user"), -1)
+    if first_user < 0:   # (no user message: the settings after the system prompt)
+        out.append(head)
     for i, t in enumerate(turns):
         if t["role"] == "user":
-            if i == last_user and specs:
-                out.append("[AVAILABLE_TOOLS]" + json.dumps(specs, ensure_ascii=False) + "[/AVAILABLE_TOOLS]")
+            if i == first_user:
+                out.append(head)
             out.append("[INST]" + t["content"] + "[/INST]")
         elif t["role"] == "tool":
             out.append("[TOOL_RESULTS]" + t["content"] + "[/TOOL_RESULTS]")
