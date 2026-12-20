@@ -587,6 +587,7 @@ function contextRow(m, d, ch, cost, keys = [], extra = null, note = null) {
 function fieldsOf(m, d) {
   const s = m.settings, ch = (...ks) => ks.some((k) => !same(d[k], s[k]));
   const gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint="The model is split across the GPUs picked."
+    warn=${m.family === "mistral5" && d.gpus.length > 1 ? "Mistral 5 Nano's engine runs on one GPU: pick one." : null}
     below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
       const on = d.gpus.includes(g.index);
       return html`<button type="button" role="checkbox" aria-checked=${String(on)} class="mdl-gpu"
@@ -611,8 +612,7 @@ function mistral5Fields(m, d, s, ch, gpus) {
     {label: "GPUs and memory", rows: [gpus]},
     ...(m.choices.draft.includes("mtp") ? [{label: "Speed", rows: [
       html`<${Row} label="Drafting" flag="--mtp" changed=${ch("draft")}
-        hint="The MTP head guesses the next tokens for the model to check. Faster on code."
-        warn=${d.gpus.length > 1 ? "Mistral 5 Nano's engine runs on one GPU: pick one." : null}>
+        hint="The MTP head guesses the next tokens for the model to check. Faster on code.">
         <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`]}] : []),
   ];
