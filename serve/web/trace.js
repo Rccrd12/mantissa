@@ -17,6 +17,13 @@ export function secondsText(secs) {
   const m = Math.floor(Math.round(secs) / 60), s = Math.round(secs) % 60;
   return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : s ? `${m} min ${s} s` : `${m} min`;
 }
+// how long a tool or a command has been running, "Running · 12 s", from its start in this page (none before a second)
+export function runningText(t) {
+  const since = t._r || (t.ask ? null : t._s);    // (a call that waited for a click: from the click)
+  if (!since) return "Running";
+  const secs = Math.floor((performance.now() - since) / 1000);
+  return secs < 1 ? "Running" : `Running · ${secs < 60 ? `${secs} s` : secondsText(secs)}`;
+}
 const sentence = (s) => { s = String(s || "").trim(); return s && s[0].toUpperCase() + s.slice(1) + (/[.!?…)]$/.test(s) ? "" : "."); };
 
 // ------------------------------------------------------------------ a tool call (in the trace, or in the answer's text)
@@ -46,7 +53,7 @@ export function toolHtml(t, k) {
     }
   }
   const ms = t.ms != null && t.state !== "skipped" ? `${fmt(t.ms / 1000, t.ms < 10000 ? 2 : 1)} s` : "";
-  const st = tone === "run" ? `<span class="spin" aria-hidden="true"></span>${label}` :
+  const st = tone === "run" ? `<span class="spin" aria-hidden="true"></span><span class="tool__run">${t.state === "running" ? runningText(t) : label}</span>` :
     tone === "ok" ? `${ico("check")}<span class="num">${ms || "Done"}</span>` :
     tone === "err" ? `${ico("error")}${label}${ms ? ` <span class="num">${ms}</span>` : ""}` :
     t.state === "exited" ? `<span class="num">${label}${ms ? ` · ${ms}` : ""}</span>` : label;
@@ -118,7 +125,7 @@ export function askHtml(t, k) {
   if (!a || t.state !== "running") return "";
   if (a.tool) return toolAskHtml(t, k);
   const sent = a.sent ? `<span class="ask__sent">${a.sent === "deny" ? "Not allowed" : a.sent === "stop" ? "Stopping" : "Allowed"}</span>` : "";
-  const buttons = a.running ? `<span class="ask__sent">Running</span><button type="button" class="btn btn--sm btn--secondary" data-a="ask-stop">Stop</button>`
+  const buttons = a.running ? `<span class="ask__sent">${runningText(t)}</span><button type="button" class="btn btn--sm btn--secondary" data-a="ask-stop">Stop</button>`
     : `<button type="button" class="btn btn--sm btn--ghost" data-a="ask-deny">Deny</button>` +
       (a.internet ? "" : `<button type="button" class="btn btn--sm btn--secondary" data-a="ask-chat">Allow for this chat</button>`) +
       `<button type="button" class="btn btn--sm btn--primary" data-a="ask-once">Allow</button>`;
@@ -270,6 +277,10 @@ function sync(box, rows) {
       const p = el.querySelector(".trace-text");
       if (p.textContent !== r.text) p.textContent = r.text;
     }
+    if (r.run != null) {                           // (a tool running: its time ticks on, the row kept)
+      const p = el.querySelector(".tool__run");
+      if (p && p.textContent !== r.run) p.textContent = r.run;
+    }
     const want = prev ? prev.nextSibling : box.firstChild;
     if (want !== el) box.insertBefore(el, want);
     prev = el;
@@ -281,7 +292,8 @@ const stepRow = (key, cls, text) => ({key, sig: cls, text,
 const toolRow = (m, k) => {
   const t = m.tools[k];
   return {key: `t${k}`, sig: `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}${t.ms}${JSON.stringify(t.arguments || "").length}`,
-          html: `<div class="trace-row trace-tool" role="listitem"><span class="trace-node"><span class="trace-sq">${ico("tool")}</span></span>${toolHtml(t, k)}</div>`};
+          html: `<div class="trace-row trace-tool" role="listitem"><span class="trace-node"><span class="trace-sq">${ico("tool")}</span></span>${toolHtml(t, k)}</div>`,
+          run: t.state === "running" && !(t.ask && !t.ask.running) ? runningText(t) : null};
 };
 
 // ------------------------------------------------------------------ the marks: the whole reasoning in at most 8 signs
