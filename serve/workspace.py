@@ -51,7 +51,6 @@ MAX_SHOW = 2 * 1024 * 1024                   # the most of a file the page shows
 MANIFEST_SUFFIX = ".copies.json"
 DIFF_MAX = 3_000                             # the most lines compared line by line
 DIFF_TEXT = 20_000                           # the most characters of each side sent with the differences
-MAX_ROUNDS = 25                              # rounds of tools an answer may take while it works on copies
 
 ABOUT = "Your own folder for this chat: you can't read or change the user's files, only copies of them here."
 
@@ -1190,8 +1189,7 @@ class ChatTools:
         self.commands = commands and self.workspaces is not None and bool(chat) and self.mode != "chat"
         self.call_id, self.asking = None, None   # the call running, and the card it waits on (run_with_mcp shows it)
         self.refused = 0                           # commands in a row the sandbox refused something (REFUSED_MAX)
-        rounds = int(hub.settings["max_rounds"]) if hub is not None else 0
-        self.settings = {"max_rounds": max(rounds, MAX_ROUNDS) if self.files_on else rounds}
+        self.settings = {"max_rounds": hub.settings.get("max_rounds") if hub is not None else None}   # None: no limit
 
     @property
     def files_on(self) -> bool:

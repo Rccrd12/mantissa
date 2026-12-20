@@ -278,7 +278,7 @@ class WorkspaceTest(unittest.TestCase):
     def test_chat_tools_route_and_rounds(self):
         box = W.ChatTools(None, self.spaces, "c1", True)
         self.assertEqual(set(box.routes()), set(W.NAMES))
-        self.assertEqual(box.settings["max_rounds"], W.MAX_ROUNDS)
+        self.assertIsNone(box.settings["max_rounds"])                  # no limit on rounds of tools
         r = box.call(W.LIST, {})
         self.assertTrue(r["ok"])
         self.assertEqual(box.routes()[W.LIST][0].name, "files")

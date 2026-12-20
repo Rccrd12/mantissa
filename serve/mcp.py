@@ -39,7 +39,7 @@ except ImportError:                                      # (run as `python serve
     import mcp_script  # type: ignore[no-redef]
 
 PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
-DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0}
+DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": None, "start_timeout_s": 120.0}
 # The most an HTTP server's answer may be (a JSON body, or the event stream up to the answering event): one is read in
 # memory whole, and a server that sends without end would take the server's RAM.  A result is cut far below this anyway.
 MAX_ANSWER_BYTES = 32 << 20
@@ -854,7 +854,9 @@ def servers_from(block, where: str) -> dict[str, dict]:
 
 
 def settings_from(cfg: dict) -> dict:
-    """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s."""
+    """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s.
+    No max_rounds (the default): an answer runs as many rounds of tools as it needs; the agent's guards and Stop end a
+    loop that goes nowhere."""
     out = {}
     for key, value in (cfg.get("mcp") or {}).items():
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
