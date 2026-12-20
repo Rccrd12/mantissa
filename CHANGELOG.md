@@ -21,6 +21,10 @@ with the Windows setup; the model and its config are added by hand, as
 up to `UD-Q8_K_XL`, are listed under it for PCs with more RAM. Its Engine settings offer Images and Drafting, and no
 longer the Qwen engine's settings it doesn't take.
 
+**Mistral 5 Nano with MTP keeps the system prompt for every new chat.** With the MTP head on, no checkpoint was kept:
+every new chat read its system prompt again, and an edited message went back to the start. A new chat after another
+with a 1,200-token system prompt now starts its answer in 1.3 s instead of 5.6.
+
 **Mistral 5 Nano from unsloth's GGUFs too.** `mantissa-nemochonk` stopped at load on every one of them: they keep a
 few small matrices in F32 or BF16, which now run as Q8_0. Their `UD-IQ2_XXS` is the one to use with 32 GB of RAM:
 perplexity 9.35 on wikitext against 14.04 for AtomicChat's `IQ2_XXS`, the same as llama.cpp's, and 20-22 tok/s against
