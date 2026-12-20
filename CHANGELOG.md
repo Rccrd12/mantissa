@@ -110,6 +110,7 @@ removed did in the chat's folder: the files they made go, the ones they changed 
 too, so the next answer's copy keeps its name instead of becoming `game (2).html`; one left behind earlier is taken back. A fork gets its own copy of the
 folder, as it was at the message it starts from. Show in folder selects the file in Explorer even when its name has a
 space, instead of opening Documents.
+Two files of the same name in different folders show their folder on their card, so they no longer look like the same file twice.
 
 **Delete removes one message.** Under every message, yours too, with Undo; the last answer's files go with it.
 A command that ran and ended with a code other than 0, like a failing test, shows that code instead of a red Error.

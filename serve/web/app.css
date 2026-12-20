@@ -484,7 +484,7 @@
 .made__svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .made__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; line-height: 1.3; }
 .made__name { font-size: 15px; font-weight: 600; color: var(--st-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.made__type { font-family: var(--st-font-mono); font-size: 12.5px; color: var(--st-ink-muted); }
+.made__type { font-family: var(--st-font-mono); font-size: 12.5px; color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 640px) {
   .tool__server { display: none; }
   .tool__body { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
