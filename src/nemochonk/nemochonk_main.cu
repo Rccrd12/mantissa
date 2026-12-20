@@ -3791,7 +3791,12 @@ struct Engine {
     // user message starts.  They outlive reset() and keep their tokens: good for a request that starts with them
     // while the conversation the caches hold has them too.  Also where the tools start: Mistral's prompt has them just
     // before the last user message, so the next turn parts there.  NEMO_CKPT_PREFIX: how many (default 4, 0 off).
-    struct Ckpt { int pos = -1; float* buf = nullptr; bool prefix = false; std::vector<int> toks; };
+    // With --mtp a checkpoint also keeps the head's pending rows (m_hin: the trunk's outputs it has not read yet, and
+    // the tokens after them); the head's own KV cache before them is the conversation's, as the trunk's is
+    struct Ckpt {
+        int pos = -1; float* buf = nullptr; bool prefix = false; std::vector<int> toks;
+        int pend_pos = -1, pend_n = 0; std::vector<int> pend_tok; std::vector<float> hin;
+    };
     std::vector<Ckpt> ckpts;
     static constexpr int kPrefixLeast = 512;   // (a shared start this much past where the request starts: worth one)
     int user_token = -1;                       // (the role token of a user message: Mistral's [INST])
@@ -3824,6 +3829,13 @@ struct Engine {
             o += (size_t) H * DK * DV;
             CK(cudaMemcpyAsync(o, l.conv_state, (size_t) 3 * C * 4, cudaMemcpyDeviceToHost, s));
             o += (size_t) 3 * C;
+        }
+        c->pend_n = mtp && pend_n > 0 ? pend_n : 0;
+        if (c->pend_n > 0) {
+            c->hin.resize((size_t) pend_n * E);
+            CK(cudaMemcpyAsync(c->hin.data(), m_hin, c->hin.size() * 4, cudaMemcpyDeviceToHost, s));
+            c->pend_pos = pend_pos;
+            c->pend_tok = pend_tok;
         }
         CK(cudaStreamSynchronize(s));
     }
@@ -3865,7 +3877,7 @@ struct Engine {
                 continue;
             best = &k;
         }
-        if (best == nullptr || mtp) return 0;   // (the MTP head's pending rows aren't checkpointed)
+        if (best == nullptr) return 0;
         const float* o = best->buf;
         for (int i = 0; i < n_layer; ++i) {
             Layer& l = L[i];
@@ -3874,6 +3886,16 @@ struct Engine {
             o += (size_t) H * DK * DV;
             CK(cudaMemcpyAsync(l.conv_state, o, (size_t) 3 * C * 4, cudaMemcpyHostToDevice, s));
             o += (size_t) 3 * C;
+        }
+        if (mtp) {   // (the head's pending rows as they were; none kept: it starts again from the next prompt token)
+            mtp_rest = mtp_low = 0;
+            if (best->pend_n > 0 && best->pend_pos + best->pend_n == best->pos) {
+                CK(cudaMemcpyAsync(m_hin, best->hin.data(), best->hin.size() * 4, cudaMemcpyHostToDevice, s));
+                pend_pos = best->pend_pos, pend_n = best->pend_n, pend_tok = best->pend_tok;
+            } else {
+                pend_pos = -1, pend_n = 0;
+                pend_tok.clear();
+            }
         }
         CK(cudaStreamSynchronize(s));
         for (Ckpt& k : ckpts) if (!k.prefix && k.pos > best->pos) k.pos = -1;   // (another continuation's)
@@ -4454,7 +4476,7 @@ int main(int argc, char** argv) {
             e.mtp_follow(ids.data() + p, (int) T, (int) p);
             ctx_ids.insert(ctx_ids.end(), keys.begin() + p, keys.begin() + p + T);
             p += T;
-            if (si < splits.size() && p == splits[si] && !e.mtp) e.ckpt_save_prefix(keys.data(), (int) p);
+            if (si < splits.size() && p == splits[si]) e.ckpt_save_prefix(keys.data(), (int) p);
             e.ckpt_save((int) p);
             const double ms = (now_s() - t0) * 1e3;
             std::printf("PP %zu %zu %.0f %.1f %zu\n", p, ids.size(), ms, (p - from) / (ms / 1e3), from);
