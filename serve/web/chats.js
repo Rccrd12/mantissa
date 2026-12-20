@@ -607,11 +607,15 @@ export function estimateTokens(msgs, c = S.current) {   // an older server witho
   for (const m of msgs) chars += m.role === "user" ? userText(m).length : (m.text || "").length;
   return Math.round(chars / 3.5) + 8 * msgs.length;
 }
-// while an answer is written in the open chat: the server's live count (every poll)
+// while an answer is written in the open chat: the server's live count (every poll), what it read and what it wrote -
+// and between two rounds, a tool running, the last count it gave, not the chat's count from before the question
 export function liveCtx() {
-  const live = S.metrics && S.metrics.live;
-  if (!S.busy || S.busy.chat !== S.current || !live || live.state === "idle" || live.prompt_tokens == null) return null;
-  return {tokens: live.prompt_tokens + (live.generated || 0), approx: false, why: "This request"};
+  const live = S.metrics && S.metrics.live, b = S.busy;
+  if (!b || b.chat !== S.current) return null;
+  if (live && live.state !== "idle" && live.prompt_tokens != null) {
+    b.ctx = {tokens: live.prompt_tokens + (live.generated || 0), wrote: live.generated || 0, approx: false, why: "This request"};
+  }
+  return b.ctx || null;
 }
 export function updateCtxMeter() {
   clearTimeout(ctxTimer);
@@ -694,6 +698,7 @@ function onTool(m, x) {
   } else if (x.event === "ask") {                // a command or an MCP tool waiting for the user's click (serve/workspace.py)
     t.ask = x.tool ? {tool: x.tool, server: x.server, arguments: x.arguments || {}}
       : {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running};
+    if (x.running && !t._r) t._r = performance.now();   // (a command's time counts from its start, not from the card)
   } else if (x.event === "result") {
     delete t.ask;
     if (t._s) t._e = performance.now();

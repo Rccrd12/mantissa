@@ -135,7 +135,7 @@ function ChatList() {
 function CtxBar() {
   const c = ctxMeter();
   if (!c) return null;
-  const live = S.metrics && S.metrics.live, wrote = c.why === "This request" && live && live.generated ? live.generated : 0;
+  const wrote = c.wrote || 0;
   const w = (n) => `width:${Math.max(0, Math.min(100, (100 * n) / c.max))}%`;
   return html`<span class=${`status-card__meter${c.level ? ` is-${c.level}` : ""}`} title=${c.title}>
     <span class="status-card__bar" aria-hidden="true"><i class="is-read" style=${w(c.tokens - wrote)}></i>${wrote ? html`<i class="is-wrote" style=${w(wrote)}></i>` : null}</span>

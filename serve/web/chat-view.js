@@ -335,6 +335,7 @@ class Answer extends Component {
       if (!t || !t.ask || !chat || t.ask.sent) return;
       const answer = b.dataset.a.slice(4);
       t.ask.sent = answer;
+      if ((answer === "once" || answer === "chat") && !t._r) t._r = performance.now();
       this.paint();
       try { await api("api/files/answer", {method: "POST", body: {chat: chat.id, path: t.id, answer}}); }
       catch (e) { t.ask.sent = null; this.paint(); toast("error", "Not sent", e.message); }
