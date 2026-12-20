@@ -252,6 +252,19 @@ drafting off, the model not loaded or never tuned), the six usual problems, each
 that fixes it (Engine settings, Tune for this PC, Context size, the block on Chinese characters...), only the causes
 that apply to this PC's system, RAM and models, and the report and GitHub's forms for when none helps. `#help` opens it.
 
+**Fixes found in a review before this release.** A model that made the same tool call with the same result three times
+ended its answer with an error instead of the note telling it to change course; with no limit on rounds, the same call
+six times now stops the turn's tools (Continue goes on). A link to `/?q=...` puts the question in the box instead of
+sending it: any site could otherwise have made the model read this PC's files. A junction made by a command in the
+sandbox is never followed when an answer is written again or a chat is forked, so nothing outside the chat's folder is
+read, deleted or written back. In `--serve`, an expert the VRAM tier swaps out leaves the GPU's table before the next
+round, so it is no longer computed twice while its slot is refilled; a checkpoint that could not be saved no longer
+ends the request in the server while the engine went on. Smaller: compressed web pages, RTF, XLSX and PDF streams are
+unpacked with a limit; an update whose checksum file is empty fails instead of blocking every chat; messages typed
+during a task on files reach the model at its next step; Undo after deleting a chat keeps its folder of copies;
+`START-MANTISSA.bat` opens the browser when Mantissa is already running; thinking that starts after the answer has
+written is its own block under the text; the release's engine cache follows `VERSION`.
+
 ## 2.0.4 (2026-12-16)
 
 **Qwen4 K-quant models: Q6_K experts computed several tokens at once on AVX-2 CPUs.** The multi-token AVX-2 CPU expert path now handles `Q6_K` rows (used in `UD-Q4_K_XL` and other K-quant mixes) alongside the other i-quant and K-quant formats, reading each expert weight once per verify window instead of once per token.
