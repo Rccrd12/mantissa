@@ -3018,12 +3018,13 @@ class Service:
         return lead
 
     def _turn_token(self) -> int | None:
-        """The token that opens a chat turn (<|im_start|>, the engine's --turn-token), or None."""
+        """The token that opens a chat turn (<|im_start|>, the engine's --turn-token; Mistral's [INST]), or None."""
         if "_turn_id" not in self.__dict__:
             t = None
             try:
-                if "<|im_start|>" in self.literals:
-                    ids = self.tok.encode("<|im_start|>", parse_special=True)
+                tag = "[INST]" if getattr(self.template, "mistral", False) else "<|im_start|>"
+                if tag in self.literals:
+                    ids = self.tok.encode(tag, parse_special=True)
                     t = ids[0] if len(ids) == 1 else None
             except Exception:  # noqa: BLE001 - a tokenizer without it: no start is kept
                 t = None
@@ -3044,7 +3045,10 @@ class Service:
         keep=K): its next new chat gets it back instead of reading the system prompt again.  What it is made of
         (remember_start) when there is one; None otherwise - and never a failed request."""
         eng = self.engine
-        if not isinstance(eng, StrataEngine) or (getattr(eng, "info", None) or {}).get("keep_prefix") != 1:
+        # (mantissa-nemochonk keeps it by itself, a checkpoint where a prompt's last user message starts: only the
+        # warm-up needs to know it, so the first new chat after a load finds it ready too)
+        keeps = (getattr(eng, "info", None) or {}).get("keep_prefix") == 1 or getattr(self.template, "mistral", False)
+        if not isinstance(eng, StrataEngine) or not keeps:
             return None
         try:
             start = self.chat_start(messages, tools, kwargs)
