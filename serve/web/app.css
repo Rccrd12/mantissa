@@ -2,6 +2,10 @@
    greeting), search, and the phone's layout (the chats pushing the page aside, floating buttons, sheets).  Settings: settings.css; the Monitor: monitor.css. */
 
 #app { height: 100%; }
+/* the phone's keyboard open (app.js): the page is the part of the screen above it, its bottom on the keyboard */
+html.kb-open, html.kb-open body { overflow: hidden; }
+html.kb-open #app { position: fixed; top: 0; left: 0; right: 0; height: var(--vv-h, 100%); transform: translateY(var(--vv-top, 0px)); }
+html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the home indicator) */
 .shell { display: flex; height: 100%; min-height: 0; }
 
 /* ---------------------------------------------------------------- the sidebar */
@@ -492,7 +496,7 @@
   .think-card.is-live .trace { height: 232px; }
   .think-head { padding-left: 14px; gap: 8px; }
   .think-head__btn .think-lv, .think-head__btn .trace-marks { display: none; }
-  .think-cap__nums { display: none; }
+  .think-cap:not(.is-wait) .think-cap__nums { display: none; }   /* (the load's and the prompt's percent stay) */
   .msg-error__text, .msg-error__btns { margin-left: 0; }
 }
 

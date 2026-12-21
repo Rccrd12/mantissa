@@ -104,6 +104,33 @@ document.addEventListener("keydown", (e) => {
 let wasPhone = isPhone();
 addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; emit(); } });
 
+// the phone's keyboard: the page fits the part of the screen above it.  (iOS Safari keeps the page as tall as the
+// screen behind the keyboard and scrolls it, so the message box floated over a gap; the visual viewport is what shows)
+const vv = window.visualViewport;
+if (vv) {
+  const root = document.documentElement;
+  let frame = 0;
+  const fit = () => {
+    frame = 0;
+    const a = document.activeElement;
+    const typing = !!a && (a.isContentEditable || /^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName));
+    const kb = typing && isPhone() && root.clientHeight - vv.height > 120;
+    root.classList.toggle("kb-open", kb);
+    if (kb) {
+      root.style.setProperty("--vv-h", `${Math.round(vv.height)}px`);
+      root.style.setProperty("--vv-top", `${Math.round(vv.offsetTop)}px`);
+    } else {
+      root.style.removeProperty("--vv-h");
+      root.style.removeProperty("--vv-top");
+    }
+  };
+  const ask = () => { if (!frame) frame = requestAnimationFrame(fit); };
+  vv.addEventListener("resize", ask);
+  vv.addEventListener("scroll", ask);
+  addEventListener("focusin", ask);
+  addEventListener("focusout", ask);
+}
+
 // the address: #monitor, #models, #settings, #help, #about
 function route() {
   const h = location.hash.slice(1);
