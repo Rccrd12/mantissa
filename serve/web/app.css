@@ -810,6 +810,12 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
                     border-bottom: 1px solid var(--st-glass-line); box-shadow: var(--st-bar-shadow);
                     -webkit-backdrop-filter: blur(18px) saturate(160%); backdrop-filter: blur(18px) saturate(160%); }
 .model-btn--phone { height: 44px; font-size: 16px; gap: 4px; }
+/* the phone's capsule: as tall as the round buttons beside it; the name gives way first when the bar is narrow */
+.head-cap--phone { height: 44px; min-width: 0; flex: 0 1 auto; }
+.head-cap--phone .head-cap__model { height: 36px; gap: 7px; padding-right: 8px; }
+.head-cap--phone .head-cap__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.head-cap--phone .meter { height: 36px; padding: 0 9px 0 6px; gap: 6px; }
+.head-cap--phone .meter small { display: none; }   /* (the ring says how full it is; the model menu has the size) */
 
 @media (max-width: 767px) {
   .nav-item .kbd { display: none; }

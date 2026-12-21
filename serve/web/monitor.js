@@ -325,7 +325,7 @@ function ContextCard({m}) {
     </div>
     <div class="ctx__r">
       <div class=${`ctx__track${showWin ? " ctx__track--win" : ""}`}>
-        ${showWin ? html`<span class="ctx__win" style=${`left:${(100 * win) / max}%`}><span>VRAM window · ${ctxfmt(win)}</span></span>` : null}
+        ${showWin ? html`<span class=${`ctx__win${win / max < 0.25 ? " ctx__win--start" : win / max > 0.75 ? " ctx__win--end" : ""}`} style=${`left:${(100 * win) / max}%`}><span>VRAM window · ${ctxfmt(win)}</span></span>` : null}
         <div class="ctxbar" role="img" aria-label=${aria}>${segs.filter((s) => s.n > 0).map((s) => html`<span class=${`ctxbar__${s.k}`} style=${`flex-grow:${s.n}`}></span>`)}
           <span class="ctxbar__free" style=${`flex-grow:${free}`}></span></div></div>
       <div class="ticks num" aria-hidden="true">${[0, 1, 2, 3, 4].map((i) => html`<span style=${`left:${i * 25}%`}>${i ? ctxfmt((max * i) / 4) : "0"}</span>`)}</div>

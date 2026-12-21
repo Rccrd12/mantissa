@@ -89,17 +89,21 @@ function Header({empty}) {
   const [model, setModel] = useState(false), [opts, setOpts] = useState(false);
   const mBtn = useRef(null), oBtn = useRef(null);
   const name = modelName(S.health.model, true);   // (the short form here: "Qwen-3.8-Flash-Next"; the menu's line below it has the full one)
+  const c = empty ? null : ctxMeter();
   if (isPhone()) {
+    // (the same capsule as on a computer: the model's logo and name, then its context)
     return html`<header class="chat-head chat-head--float">
       <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
-      ${empty ? html`<span></span>` : html`<button type="button" ref=${mBtn} class="model-btn model-btn--phone" aria-haspopup="menu" aria-expanded=${String(model)}
-        onClick=${() => setModel(!model)}>${name}<${Icon} name="chevron" sm/></button>`}
+      ${empty ? html`<span></span>` : html`<span class="head-cap head-cap--phone">
+        <button type="button" ref=${mBtn} class=${`head-cap__model${model ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded=${String(model)}
+          onClick=${() => setModel(!model)}><${ModelLogo} model=${S.health.model} size=${26}/>
+          <span class="head-cap__name">${name}</span><${Icon} name="chevron" sm/></button>
+        ${c ? html`<span class="head-cap__rule" aria-hidden="true"></span><${Meter} c=${c}/>` : null}</span>`}
       <span class="chat-head__right"><${IncognitoBtn} cls="glass-btn"/>
         <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></span>
       ${empty ? null : html`<${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>`}
     </header>`;
   }
-  const c = empty ? null : ctxMeter();
   return html`<header class="chat-head">
     <div class="chat-head__left">
       ${S.sideOpen ? null : html`
