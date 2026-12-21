@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## 2.1.0 (2026-12-18)
+## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page
 or wherever the window was last; the first message loads the model, as Load does.
@@ -186,7 +186,7 @@ your network reaches Mantissa the same way as a phone.
 through the API; an icon by the clock opens the window again or quits Mantissa. **Start with Windows** then starts it
 hidden at sign-in, the model loaded by the first request. A loaded model keeps its VRAM and RAM while hidden. Other
 devices still reach it only through Settings › Use on other devices, with its protection. Needs the new Mantissa.exe of
-this release.
+this release. Its `/v1` address is labelled **From other apps**, since apps use it, not browsers.
 
 **Files dragged from Explorer attach to the chat in the app.** The window's own drop handler took them before the
 page, so a drop in Mantissa's window did nothing; the chat's drop, which already worked in the browser, now gets them.
@@ -196,6 +196,12 @@ the sent message, and one × removes all its pages. A sent message's pictures ar
 with "+N" for the rest, and a click opens them full screen with ← → between them. A file the server reads shows its
 card with "Reading…" at once, Send waits for it, and the same file dropped again is not attached twice. Without
 poppler a PDF is read in memory, with no temporary copy on disk.
+A sent message with a long line of code stays inside the chat column: the line scrolls in its block instead of
+cutting off the start of the message.
+
+**The chat on a phone.** "Loading the model" and "Reading the prompt" show their percent, the message box sits on the
+keyboard in Safari with no gap under it, and the chat's bar shows the model's logo and the context, as on a computer.
+Monitor › Context keeps its VRAM window's label inside the card.
 
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
