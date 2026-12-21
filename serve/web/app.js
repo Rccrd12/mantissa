@@ -114,7 +114,9 @@ if (vv) {
     frame = 0;
     const a = document.activeElement;
     const typing = !!a && (a.isContentEditable || /^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName));
-    const kb = typing && isPhone() && root.clientHeight - vv.height > 120;
+    // (the screen's height too: on the Home screen the page itself shrinks above the keyboard, so only the screen
+    //  says the keyboard is there - and the home indicator's room under the box is then a gap)
+    const kb = typing && isPhone() && Math.max(root.clientHeight, screen.height) - vv.height > 200;
     root.classList.toggle("kb-open", kb);
     if (kb) {
       // (Safari scrolls the page up to show the box, and the page went up with it, the gap now above the keyboard:
