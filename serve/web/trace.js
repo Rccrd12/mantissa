@@ -101,10 +101,15 @@ export function madeHtml(m, all = false, shown = null, near = false) {
   }
   const names = [...made.keys()], cut = !all && names.length > MADE_SHOWN + 1 ? MADE_SHOWN : names.length;
   if (!names.length) return "";
+  // two files of the same name in different folders: each card says its folder, so they don't look the same
+  const baseOf = (n) => n.split(/[\\/]/).pop(), seen = new Map();
+  for (const n of names) seen.set(baseOf(n), (seen.get(baseOf(n)) || 0) + 1);
   const cards = names.slice(0, cut).map((name) => {
-    const base = name.split(/[\\/]/).pop(), dot = base.lastIndexOf(".");
-    const type = dot > 0 ? base.slice(dot + 1).toUpperCase() : "File";
-    const page = /^html?$/i.test(type), on = shown === name;
+    const base = baseOf(name), dot = base.lastIndexOf(".");
+    const ext = dot > 0 ? base.slice(dot + 1).toUpperCase() : "File";
+    const dir = name.split(/[\\/]/).slice(0, -1).join("/");
+    const type = seen.get(base) > 1 ? `${dir || "main folder"} · ${ext}` : ext;
+    const page = /^html?$/i.test(ext), on = shown === name;
     return `<span class="made-card"><button type="button" class="made${on ? " is-shown" : ""}" data-a="made-open" data-made="${esc(name)}"` +
       ` title="${page ? "Run" : "Open"} ${esc(name)} in the Preview"${on ? ` aria-current="true"` : ""}>` +
       `<span class="made__ico">${FILE_ICON}${page ? PLAY_MARK : ""}</span>` +
