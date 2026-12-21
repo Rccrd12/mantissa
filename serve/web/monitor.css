@@ -147,6 +147,9 @@
 .ctx__win { position: absolute; top: 16px; bottom: -4px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--st-ink-soft); z-index: 1; }
 .ctx__win > span { position: absolute; bottom: calc(100% + 2px); left: 50%; transform: translateX(-50%); font-size: 11px; font-weight: 600;
                    color: var(--st-ink-soft); white-space: nowrap; }
+/* (near an end of the bar the words run inward from the mark, not past the card's edge: a phone's narrow bar) */
+.ctx__win--start > span { left: -1px; transform: none; }
+.ctx__win--end > span { left: auto; right: -1px; transform: none; }
 .ctxbar { display: flex; gap: 2px; height: 14px; }
 .ctxbar > span { flex: 0 1 0; min-width: 0; border-radius: 4px; transition: flex-grow 400ms var(--st-ease); }
 .ctxbar > span:not(.ctxbar__free) { min-width: 3px; }

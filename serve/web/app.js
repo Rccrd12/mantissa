@@ -104,6 +104,39 @@ document.addEventListener("keydown", (e) => {
 let wasPhone = isPhone();
 addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; emit(); } });
 
+// the phone's keyboard: the page fits the part of the screen above it.  (iOS Safari keeps the page as tall as the
+// screen behind the keyboard and scrolls it, so the message box floated over a gap; the visual viewport is what shows)
+const vv = window.visualViewport;
+if (vv) {
+  const root = document.documentElement;
+  let frame = 0;
+  const fit = () => {
+    frame = 0;
+    const a = document.activeElement;
+    const typing = !!a && (a.isContentEditable || /^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName));
+    // (the screen's height too: on the Home screen the page itself shrinks above the keyboard, so only the screen
+    //  says the keyboard is there - and the home indicator's room under the box is then a gap)
+    const kb = typing && isPhone() && Math.max(root.clientHeight, screen.height) - vv.height > 200;
+    root.classList.toggle("kb-open", kb);
+    if (kb) {
+      // (Safari scrolls the page up to show the box, and the page went up with it, the gap now above the keyboard:
+      //  the page stays at its top, the box already sits on the keyboard)
+      if (scrollX || scrollY) scrollTo(0, 0);
+      root.style.setProperty("--vv-h", `${Math.round(vv.height)}px`);
+      root.style.setProperty("--vv-top", `${Math.round(vv.offsetTop)}px`);
+    } else {
+      root.style.removeProperty("--vv-h");
+      root.style.removeProperty("--vv-top");
+    }
+  };
+  const ask = () => { if (!frame) frame = requestAnimationFrame(fit); };
+  vv.addEventListener("resize", ask);
+  vv.addEventListener("scroll", ask);
+  addEventListener("focusin", ask);
+  addEventListener("focusout", ask);
+  addEventListener("scroll", () => { if (root.classList.contains("kb-open")) ask(); }, {passive: true});
+}
+
 // the address: #monitor, #models, #settings, #help, #about
 function route() {
   const h = location.hash.slice(1);
