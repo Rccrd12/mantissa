@@ -117,6 +117,9 @@ if (vv) {
     const kb = typing && isPhone() && root.clientHeight - vv.height > 120;
     root.classList.toggle("kb-open", kb);
     if (kb) {
+      // (Safari scrolls the page up to show the box, and the page went up with it, the gap now above the keyboard:
+      //  the page stays at its top, the box already sits on the keyboard)
+      if (scrollX || scrollY) scrollTo(0, 0);
       root.style.setProperty("--vv-h", `${Math.round(vv.height)}px`);
       root.style.setProperty("--vv-top", `${Math.round(vv.offsetTop)}px`);
     } else {
@@ -129,6 +132,7 @@ if (vv) {
   vv.addEventListener("scroll", ask);
   addEventListener("focusin", ask);
   addEventListener("focusout", ask);
+  addEventListener("scroll", () => { if (root.classList.contains("kb-open")) ask(); }, {passive: true});
 }
 
 // the address: #monitor, #models, #settings, #help, #about

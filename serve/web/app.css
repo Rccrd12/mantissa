@@ -3,7 +3,7 @@
 
 #app { height: 100%; }
 /* the phone's keyboard open (app.js): the page is the part of the screen above it, its bottom on the keyboard */
-html.kb-open, html.kb-open body { overflow: hidden; }
+html.kb-open, html.kb-open body { height: var(--vv-h, 100%); overflow: hidden; }
 html.kb-open #app { position: fixed; top: 0; left: 0; right: 0; height: var(--vv-h, 100%); transform: translateY(var(--vv-top, 0px)); }
 html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the home indicator) */
 .shell { display: flex; height: 100%; min-height: 0; }
