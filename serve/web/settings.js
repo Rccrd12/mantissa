@@ -681,8 +681,8 @@ function Background() {
     ${a.background && a.autostart != null ? html`<${Row} icon="bolt" label="Start with Windows"
       sub="Starts hidden and loads the model when something asks.">
       <${Switch} on=${!!a.autostart} label="Start with Windows" disabled=${busy || !local} onChange=${(on) => set("autostart", on)}/><//>` : null}
-    ${lan ? html`<div class="addr"><span>From other devices</span><code>${lan.url}v1</code>
-      <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy the address for other devices" title="Copy" onClick=${() => copyText(`${lan.url}v1`)}><${Icon} name="copy" sm/></button></div>`
+    ${lan ? html`<div class="addr"><span>From other apps</span><code>${lan.url}v1</code>
+      <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy the address for other apps" title="Copy" onClick=${() => copyText(`${lan.url}v1`)}><${Icon} name="copy" sm/></button></div>`
       : html`<${Row} icon="wifi" label="Other devices" sub="Turn on Use on other devices to reach it from your Wi-Fi.">
       <button type="button" class="btn btn--secondary btn--sm" onClick=${toPhone}>Use on other devices</button><//>`}
     ${open ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
