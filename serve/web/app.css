@@ -203,8 +203,8 @@
 
 /* you */
 .you { position: relative; align-self: flex-end; max-width: 75%; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
-.you__bubble { padding: 10px 16px; border-radius: var(--st-r-xl); background: var(--st-surface-2); font-size: var(--st-fs-chat); line-height: 1.6;
-               white-space: pre-wrap; overflow-wrap: anywhere; }
+.you__bubble { max-width: 100%; padding: 10px 16px; border-radius: var(--st-r-xl); background: var(--st-surface-2); font-size: var(--st-fs-chat); line-height: 1.6;
+               white-space: pre-wrap; overflow-wrap: anywhere; }   /* (never wider than the column: a long code line scrolls in its block) */
 /* a sent message's attachments: its files and PDFs as cards, its pictures as a grid of thumbnails (attachments.js) */
 .you__files { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 100%; }
 .you__cards { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 100%; }
