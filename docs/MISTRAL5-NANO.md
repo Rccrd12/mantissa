@@ -127,7 +127,7 @@ Of these, only the 2-bit files come close to fitting in 32 GB of RAM, and `UD-IQ
    with random weights: logits equal within 1e-4 (`tests/nemochonk_ref_test.py`).
 3. The CUDA engine was checked against the reference layer by layer.
 4. The tokenizer matches llama.cpp token for token, and AtomicChat's and Unsloth's files tokenize identically.
-5. Perplexity matches llama.cpp within the uncertainty on every GGUF tried (section 3).
+5. Perplexity matches llama.cpp within the uncertainty on every GGUF tried (below).
 
 **Perplexity, Unsloth's `UD-IQ2_XXS` against AtomicChat's `IQ2_XXS`.** llama.cpp b13506, same tokens in both
 engines.
@@ -433,7 +433,7 @@ expert costs the lane 0.27 ms on the repeating prompt and 0.54-0.61 ms on code; 
 
 ### 7.4 The SSD
 
-**** `NEMO_DISK_BENCH=1`, reading expert-sized ranges from the model file. MB/s, mean ms per read in brackets.
+`NEMO_DISK_BENCH=1`, reading expert-sized ranges from the model file. MB/s, mean ms per read in brackets.
 
 | Read size | QD 1 | QD 4 | QD 16 | QD 32 |
 |---|---|---|---|---|
