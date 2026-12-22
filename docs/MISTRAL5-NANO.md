@@ -1,59 +1,60 @@
 # Running a 95B mixture-of-experts model on an 8 GB laptop GPU: Mistral 5 Nano in Mantissa
 
-*Technical report, Mantissa project, December 2026. Work done 17-18 December 2026, code in
+*Technical report, Mantissa project, December 2026. Work done 17-21 December 2026, released in Mantissa 2.1.0; code in
 [PR #179](https://github.com/Rccrd12/mantissa/pull/179) and the commits cited below. To run the model, see the short
 guide [models/mistral-5-nano.md](models/mistral-5-nano.md).*
 
 ## At a glance
 
-`IQ2_XXS` (28.95 GB) on an RTX 5070 Laptop (8 GB) with 32 GB of RAM, against llama.cpp PR 35028 on the same file and
-machine, greedy decoding. Same output quality; faster decode on varied text and faster prefill up to 16K; about even
-in decode after a long repeating prompt; slower prefill at 64K. Details and caveats in section 6.
+Unsloth's `UD-IQ2_XXS` (26.76 GB), the file Mantissa downloads for Mistral 5 Nano, on an RTX 5070 Laptop (8 GB) with
+32 GB of RAM, against llama.cpp on the same file and machine, greedy decoding. Same output quality; faster decode on
+code, faster prefill, faster decode after a long prompt; MTP adds a little on code. Details and caveats in section 6.
 
 | | Mantissa | llama.cpp | Mantissa vs llama.cpp |
 |---|---|---|---|
-| Perplexity, 512-token text (lower is better) | 9.92 | 9.76 ± 1.63 | same within the error |
-| Decode, code prompt, same dense weights, interleaved runs | 17.4 tok/s | 14.0 tok/s | **+24%** |
-| Decode, code prompt, shipped config (dense Q5_0) | 19.5-20.6 tok/s | 13.1-14.4 tok/s, earlier runs | ahead, not interleaved |
-| Prefill, 4K tokens | 291 tok/s | 147-164 tok/s | **+80%** |
-| Prefill, 16K | 345 tok/s | 302-305 tok/s | +13% |
-| Prefill, 32K | 350 tok/s | 319-364 tok/s | even |
-| Prefill, 64K | 324 tok/s | 363 tok/s | -11% |
-| Decode after 4K / 16K / 32K / 64K, repeating prompt | 24.3 / 21.9 / 24.2 / 23.3 tok/s | 25.3 / 25.3 / 22.0 / 24.4 tok/s | -4% / -13% / +10% / -5%, not interleaved |
+| Perplexity, wikitext-2, 15 windows of 512 (lower is better) | 9.35 | 9.36 ± 0.40 | same |
+| Decode, code prompt, interleaved runs | 20.2-21.5 tok/s | 15.1-17.4 tok/s | **ahead in every run**, +28% between midpoints |
+| Decode, code prompt, with MTP (shipped default) | 23.3-24.7 tok/s | not supported | +7-9% over no MTP |
+| Prefill, 4K tokens | 318-343 tok/s | 112-114 tok/s; 101-107 with `-ub 2048` | **about 3×** |
+| Prefill, 16K | 341-367 tok/s | 170-179; 283-285 with `-ub 2048` | +20-30% against its best |
+| Prefill, 32K | 347 tok/s | 183-187; 321-330 with `-ub 2048` | +5-8% against its best |
+| Decode after a 4K prompt | 29.4-29.8 tok/s | 27.0-28.6 tok/s | +3-10%, not interleaved |
 
-The last row uses a prompt whose experts all stay in RAM, the case where Mantissa's VRAM cache helps least; on this
-laptop run-to-run noise is about 10% (section 5). MTP, which llama.cpp does not support for this model, is in
-section 8.1.
+Not yet measured on `UD-IQ2_XXS`, so from AtomicChat's `IQ2_XXS` (28.95 GB), the file of the first two days: prefill
+at 64K, where llama.cpp led (363 against 324 tok/s), and retrieval in a long text, which failed at 32K in both engines
+(section 6.4). On a machine where the file fits in RAM none of this has been measured (section 11).
 
 ## Abstract
 
 Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) is a 95B-parameter mixture-of-experts model with 7B active
 parameters per token, 512 experts per layer, a Gated DeltaProduct recurrence and sparse attention driven by a lightning
 indexer. We report on running it on a consumer laptop (RTX 5070 Laptop, 8 GB VRAM, 32 GB RAM), where even its 2-bit
-quantization (28.95 GB) does not fit in RAM. We built a dedicated engine in Mantissa that keeps a learned cache of hot
-experts in VRAM, computes the rest on the CPU concurrently with the GPU, groups prompt tokens by expert, and restricts
-attention to the positions the indexer selects. Against llama.cpp on the same file and machine, with matched dense
-weights and interleaved runs, decoding on a code prompt is 24% faster (17.4 vs 14.0 tok/s), and reaches 19.5-20.6 tok/s
-with the dense weights requantized to Q5_0; prompt processing is 80% faster at 4K tokens, even at 32K, and 12% slower at
-64K. Perplexity matches llama.cpp within noise. We also report what did not help, including MTP speculative decoding,
-which loses on this hardware because each drafted token selects its own experts, and a custom RAM tier, which loses to
-the OS page cache on an SSD whose throughput depends on read size rather than queue depth. Finally, we list the
+quantizations (26.8-29 GB) do not fit in the RAM Windows leaves free. We built a dedicated engine in Mantissa that
+keeps a learned cache of hot experts in VRAM, computes the rest on the CPU concurrently with the GPU, groups prompt
+tokens by expert, and restricts attention to the positions the indexer selects. On Unsloth's `UD-IQ2_XXS`, against
+llama.cpp on the same file and machine, perplexity is the same (9.35 against 9.36), decode on a code prompt is faster in every
+interleaved run (20.2-21.5 against 15.1-17.4 tok/s), prefill is faster up to 32K (about 3× at 4K, 5-8% at 32K against
+llama.cpp's best batch size), and decode after a 4K prompt is 3-10% faster. MTP speculative decoding first lost on this hardware, because each drafted token selects its
+own experts and the CPU computes most of them; drafting only when the head is at least 85% sure, and resting it when
+it misses, turned that into a 7-9% gain on code. We also report what did not help, including a custom RAM tier that
+loses to the OS page cache on an SSD whose throughput depends on read size rather than queue depth, and the
 measurement pitfalls that misled us, since they apply to anyone benchmarking a model larger than their RAM.
 
 ## Contents
 
 1. [Introduction](#1-introduction)
-2. [Background: the model](#2-background-the-model)
+2. [Background: the model and the files](#2-background-the-model-and-the-files)
 3. [Correctness](#3-correctness)
 4. [System design](#4-system-design)
 5. [Experimental setup](#5-experimental-setup)
 6. [Results](#6-results)
 7. [Where the time goes](#7-where-the-time-goes)
-8. [Negative results](#8-negative-results)
-9. [Benchmarking pitfalls](#9-benchmarking-pitfalls)
-10. [Limitations](#10-limitations)
-11. [Future work](#11-future-work)
-12. [Conclusion](#12-conclusion)
+8. [MTP: from a loss to a small gain](#8-mtp-from-a-loss-to-a-small-gain)
+9. [Negative results](#9-negative-results)
+10. [Benchmarking pitfalls](#10-benchmarking-pitfalls)
+11. [Limitations](#11-limitations)
+12. [Future work](#12-future-work)
+13. [Conclusion](#13-conclusion)
 - [Appendix A. Every llama.cpp run](#appendix-a-every-llamacpp-run)
 - [Appendix B. Timeline](#appendix-b-timeline)
 - [Appendix C. Engine settings](#appendix-c-engine-settings)
@@ -63,7 +64,7 @@ measurement pitfalls that misled us, since they apply to anyone benchmarking a m
 
 Large sparse MoE models activate only a few billion parameters per token, which in principle makes them fast enough
 for consumer hardware. In practice the total weights must still live somewhere. On a laptop with 8 GB of VRAM and
-32 GB of RAM, a 29 GB file leaves the GPU holding a small fraction of the experts, the RAM holding most of the rest,
+32 GB of RAM, a 27-29 GB file leaves the GPU holding a small fraction of the experts, the RAM holding most of the rest,
 and the SSD serving what the RAM cannot. Speed then depends less on arithmetic than on where each expert is when a
 token needs it.
 
@@ -77,13 +78,15 @@ This report describes:
 2. how a VRAM expert cache, a concurrent CPU lane, expert-grouped prefill and indexer-restricted attention perform
    against llama.cpp's CPU-expert offload (sections 5-6);
 3. a profiling study of where time goes when the model does not fit in RAM, including the SSD's behaviour (section 7);
-4. negative results: MTP, custom memory tiers, pinning and others (section 8);
-5. benchmarking pitfalls (section 9), limitations (section 10) and future work (section 11).
+4. MTP speculative decoding on an offloaded MoE, which loses unless the drafting adapts (section 8);
+5. negative results (section 9), benchmarking pitfalls (section 10), limitations (section 11) and future work
+   (section 12).
 
-All numbers come from one laptop. We do not claim they generalize to other machines; section 10 discusses what likely
-does and does not transfer.
+The work started on AtomicChat's GGUFs, the only ones available on the first day; Unsloth's came out on the second and
+are what Mantissa now uses. Sections that rest on AtomicChat's files say so. All numbers come from one laptop: we do
+not claim they generalize to other machines, and section 11 discusses what likely does and does not transfer.
 
-## 2. Background: the model
+## 2. Background: the model and the files
 
 | | Mistral 5 Nano |
 |---|---|
@@ -104,10 +107,18 @@ Compared with the Qwen-family engine Mantissa already had (Gated DeltaNet, GQA w
 SwiGLU, one residual stream), nearly every component differs, so the model got its own engine, `mantissa-nemochonk`
 (`src/nemochonk/`), behind the same server and app.
 
-**Files.** We used AtomicChat's GGUFs, which follow the `nemochonk` architecture of llama.cpp
-[PR 35028](https://github.com/ggml-org/llama.cpp/pull/35028). The main file, `IQ2_XXS`, is 28.95 GB: experts in
-IQ2_XXS (~2.06 bits per weight), dense parts (attention, recurrence, latent projections, shared expert, output head) in
-Q8_0, 4.59 GB.
+**Files.** Two sets of GGUFs follow the `nemochonk` architecture of llama.cpp
+[PR 35028](https://github.com/ggml-org/llama.cpp/pull/35028):
+
+- **AtomicChat's**, out first: `IQ2_XXS` (28.95 GB: experts in IQ2_XXS, ~2.06 bits per weight; dense parts in Q8_0,
+  4.59 GB), `IQ2_S` (28.8 GB) and `MXFP4_MOE` (53.4 GB). No MTP head.
+- **Unsloth's**, a day later: `UD-IQ2_XXS` (26.76 GB, experts mixed by layer from IQ1_S to IQ2_S) up to `UD-Q8_K_XL`
+  (58 GB); `UD-Q4_K_XL` and up keep the experts in the original MXFP4. The MTP head comes as a GGUF of its own
+  (`mtp-…-Q8_0.gguf`, 3.5 GB), and the image encoder, a 1.7B-parameter Pixtral (`mmproj-F16.gguf`, 3.3 GB), too. A few
+  small matrices stay in F32 or BF16 (the indexer's projection, in some quants the recurrence's gates); the engine runs
+  them as Q8_0, at no measurable cost in perplexity.
+
+Of these, only the 2-bit files come close to fitting in 32 GB of RAM, and `UD-IQ2_XXS` is the one Mantissa downloads.
 
 ## 3. Correctness
 
@@ -115,12 +126,23 @@ Q8_0, 4.59 GB.
 2. A Python reference forward pass, one operation at a time (`ref/nemochonk.py`), matches PR 35028 on a tiny model
    with random weights: logits equal within 1e-4 (`tests/nemochonk_ref_test.py`).
 3. The CUDA engine was checked against the reference layer by layer.
-4. The tokenizer matches llama.cpp token for token.
-5. Perplexity matches llama.cpp within the uncertainty on all three GGUFs (table 1).
+4. The tokenizer matches llama.cpp token for token, and AtomicChat's and Unsloth's files tokenize identically.
+5. Perplexity matches llama.cpp within the uncertainty on every GGUF tried (section 3).
 
-**Table 1. Perplexity and speed by GGUF.** Text: the first 512 tokens of a text about the bicycle. Mantissa's first
-value is over 511 tokens; in brackets, over 2 blocks of 128 tokens, the scheme `llama-perplexity` uses with
-`n_ctx 256`.
+**Perplexity, Unsloth's `UD-IQ2_XXS` against AtomicChat's `IQ2_XXS`.** llama.cpp b13506, same tokens in both
+engines.
+
+| GGUF | Wikitext-2, 15 windows of 512 | Bicycle text, 2 windows of 256 |
+|---|---|---|
+| Unsloth `UD-IQ2_XXS`, 26.76 GB | Mantissa 9.35, llama.cpp 9.36 ± 0.40 | 5.12, 5.16 ± 0.69 |
+| AtomicChat `IQ2_XXS`, 28.95 GB | Mantissa 14.04, llama.cpp 14.06 ± 0.63 | 9.46-9.75, 9.74 ± 1.63 |
+
+Unsloth's file is both smaller and much better: 9.36 against 14.06 on wikitext. With the CPU lane on, Mantissa's
+perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly.
+
+**AtomicChat's three files** (first day, llama.cpp PR 35028). Text: the first 512 tokens of a text about the
+bicycle; Mantissa's first value is over 511 tokens, in brackets over 2 blocks of 128, the scheme `llama-perplexity`
+uses with `n_ctx 256`.
 
 | GGUF | Size | Mantissa | llama.cpp | Decode | Prefill |
 |---|---|---|---|---|---|
@@ -128,9 +150,9 @@ value is over 511 tokens; in brackets, over 2 blocks of 128 tokens, the scheme `
 | `IQ2_S` | 28.8 GB | 14.6 (17.37) | 17.30 ± 2.98 | 24-26 tok/s, but output loops | 66-72 tok/s |
 | `IQ2_XXS` | 28.95 GB | 9.92 (9.52) | 9.76 ± 1.63 | 19.5-20.6 tok/s, code | 291-350 tok/s |
 
-`IQ2_S` produced looping reasoning in chat, while `MXFP4_MOE` answered the same prompt with a working program. Both
-engines give `IQ2_S` the same poor perplexity, so the fault is in the file; AtomicChat's model card marks it
-experimental. `IQ2_XXS` is their calibrated quant and the one we use from here on.
+AtomicChat's `IQ2_S` produced looping reasoning in chat, while `MXFP4_MOE` answered the same prompt with a working
+program. Both engines give `IQ2_S` the same poor perplexity, so the fault is in the file; AtomicChat's model card marks
+it experimental.
 
 ## 4. System design
 
@@ -146,8 +168,9 @@ not fit in RAM is paged in from the SSD by Windows.
 
 - **requantizes them from Q8_0 to Q5_0 on load** (`NEMO_DENSE_Q=5`), from 4.59 to 3.34 GB (the output head stays
   Q8_0 unless `NEMO_DENSE_Q_HEAD=1`);
-- turns all remaining VRAM into a **cache of frequently selected experts** (1,379 experts with Q5_0 dense weights,
-  671 with Q8_0), admitted by selection frequency on a background thread (`NEMO_ADMIT_ASYNC`);
+- turns all remaining VRAM into a **cache of frequently selected experts** (on AtomicChat's file 1,379 experts with
+  Q5_0 dense weights, 671 with Q8_0; on `UD-IQ2_XXS` 1,387), admitted by selection frequency on a background thread
+  (`NEMO_ADMIT_ASYNC`);
 - computes the experts the cache misses on the CPU (the **lane**) **concurrently** with the GPU, which computes the
   cached ones; the two partial sums are then added.
 
@@ -160,7 +183,8 @@ not fit in RAM is paged in from the SSD by Windows.
   threads sleep on the work counter itself, e15c03f); threads **not pinned** to cores (section 7.1).
 - The activation and the requantization of activations are fused into the up projection's tasks.
 - Expert pages are requested from Windows ahead of use: as soon as the router picks them, and a guess for the next
-  layer (`NEMO_GEN_PREFETCH`, `NEMO_GUESS`).
+  layer (`NEMO_GEN_PREFETCH`, `NEMO_GUESS`). Since 19 December the requests for a token's experts are spread over 4
+  threads instead of one call (`NEMO_PF_THREADS`, b8eef68), 4-10% faster on code (section 6.1).
 
 ### 4.3 Prefill
 
@@ -185,6 +209,8 @@ version, and the indexer's top-k runs on the GPU.
   selected positions into a list (prefix sum with warp ballots; below 2,048 positions it takes all of them in order),
   two compute scores and outputs over that list. The top-k selects exactly 2,048 positions (radix select), so the
   compaction is exact. On short prompts the output is identical to full attention.
+  The output kernel first gave each head one block walking 2,048 gathered V rows, 375 µs a call and 3 ms a token;
+  it now spreads the work over the GPU in blocks of 64 positions by 8 heads (9ba8ad6).
 
 ### 4.5 Recurrent-state checkpoints
 
@@ -192,6 +218,21 @@ A recurrent state cannot be rewound like a KV cache. In chat, every new request 
 few tokens before its end, because the template rewrites the last turn, so without help the whole conversation would
 be recomputed. The engine keeps 8 snapshots of the state along the sequence (`NEMO_CKPT`) and resumes from the nearest
 one: **0.4 s instead of 25 s** on a 2,000-token chat (6301f85).
+
+### 4.6 A cache that forgets the prompt
+
+The cache admits the experts picked most often. At first the counts summed the whole prompt, so after a 4K prompt the
+prompt's experts outnumbered those of the answer, and an expert the answer needed never displaced one: 85 of a token's
+280 experts ran on the GPU after a 4K prompt, against about 148 after a short one. The counts are now shifted right
+once a prompt is read (`NEMO_FREQ_SHIFT=8`) and halved every 128 generated tokens (`NEMO_FREQ_HALF`), and a token may
+admit 16 experts instead of 8 (`NEMO_ADMIT`). Section 6.3 gives the effect.
+
+### 4.7 Pictures
+
+Unsloth's repository carries the model's image encoder. `mantissa-vision`, built on llama.cpp's `mtmd`, reads it and
+the engine puts its rows in place of the picture's `[IMG]` tokens, as llama.cpp does. It runs on the CPU, at up to
+1,024 image tokens a picture, because the engine does not lend it GPU memory yet. We have not measured its speed or
+quality in this report.
 
 ## 5. Experimental setup
 
@@ -202,35 +243,49 @@ one: **0.4 s instead of 25 s** on a 2,000-token chat (6301f85).
 | GPU | NVIDIA RTX 5070 Laptop, 8 GB |
 | SSD | SK hynix PC801 2 TB NVMe, software BitLocker (XTS-AES 128), NTFS |
 | OS | Windows, with the usual desktop apps open |
-| Baseline | llama.cpp PR 35028, commit 14e7c7a, `llama-completion` (`llama-bench` for the first day) |
+| Baseline, 17-18 Dec (AtomicChat's files) | llama.cpp PR 35028, commit 14e7c7a, `llama-completion` (`llama-bench` for the first day) |
+| Baseline, from 19 Dec (Unsloth's files) | llama.cpp b13506 for perplexity (`-ngl 99 -ot exps=CPU -t 12`) |
 
 **Workloads.**
 - *Code prompt:* a short request for a program, 22-24 tokens in, 300 out, greedy. Every token selects different
   experts, so it exposes SSD traffic. This is our decode benchmark.
-- *Repeating prompt:* a file repeated to 4K-64K tokens, used for prefill and long-context decode, 120 tokens out. It
-  keeps selecting the same experts, which stay in RAM, so its decode numbers are optimistic (section 9).
+- *Prose prompt:* 31 tokens of Italian prose, used for MTP, where the head guesses worse than on code.
+- *Long prompts:* 4K-64K tokens, for prefill and for decode after a long prompt. On the first two days a file
+  repeated to length; it keeps selecting the same experts, which stay in RAM, so its decode numbers are optimistic
+  (section 10).
 
 **Protocol.** Greedy decoding, the Mantissa app closed. Decode speed on this machine varies from 9 to 18 tok/s across
 runs of the same build depending on the OS page cache, so engine comparisons alternate runs and report all values or
-medians. llama.cpp used `-no-cnv` and `--ignore-eos` where noted; runs without them are flagged (section 9). Every
-llama.cpp command line is in appendix A.
+medians, and say when they do not. llama.cpp used `-no-cnv` and `--ignore-eos` where noted; runs without them are
+flagged (section 10). The llama.cpp command lines are in appendix A.
 
 ## 6. Results
 
 ### 6.1 Decode on code
 
-**Table 2. Decode, code prompt, 300 tokens, greedy.**
+**Unsloth's `UD-IQ2_XXS`, code prompt, 300 tokens, greedy, interleaved runs.**
 
-| Engine state | Mantissa | llama.cpp (`-ngl 99 -ot exps=CPU -t 12`) |
+| | Mantissa | llama.cpp |
+|---|---|---|
+| One call for a token's experts | 20.2-21.5 tok/s | 15.1-17.4 tok/s |
+| 4 threads for a token's experts (`NEMO_PF_THREADS=4`) | 22.3 tok/s against 20.1 with one call, median of 5; 20.5 against 19.6 in 4 later rounds, ahead in each | – |
+| With MTP, shipped default (section 8) | 23.3-24.7 tok/s, 7-9% over the same build without | not supported |
+
+Every Mantissa run was ahead of every llama.cpp run. With 3 threads the speed was as with 4; 6, 8 and 12 gave 19.7, 19.9
+and 20.5. The next layer's guess (`NEMO_GUESS`): 0 → 20.0, 10 → 20.6, 20 → 19.8, 30 → 18.1 tok/s. A VRAM margin of
+0.25 GB instead of 0.75 (the display runs on the integrated GPU) cached 1,667 experts instead of 1,387, at the same
+speed.
+
+**How the engine got there, on AtomicChat's `IQ2_XXS`** (same prompt, llama.cpp PR 35028,
+`-ngl 99 -ot exps=CPU -t 12`).
+
+| Engine state | Mantissa | llama.cpp |
 |---|---|---|
 | Start of day 2 | 7.7 tok/s | 12.15 tok/s |
 | Unpinned threads, mutex-free pool, dense Q8_0 (same weights as llama.cpp), interleaved | **17.35 tok/s** | 14.01 / 13.09 / 14.38 tok/s |
-| Dense Q5_0 and top-k attention (shipped) | 19.5-20.6 tok/s | not rerun |
+| Dense Q5_0 and top-k attention | 19.5-20.6 tok/s | not rerun |
 
-The interleaved, same-weights comparison gives Mantissa **+24%**. The shipped configuration is faster still, but its
-llama.cpp counterpart was not rerun in alternation, so we do not quote a ratio for it.
-
-**Table 3. Dense-weight precision** (`NEMO_DENSE_Q`), decode on code.
+**Dense-weight precision** (`NEMO_DENSE_Q`), AtomicChat's `IQ2_XXS`, decode on code.
 
 | | Q8_0 (as in file) | Q5_0 | Q4_0 |
 |---|---|---|---|
@@ -241,40 +296,65 @@ llama.cpp counterpart was not rerun in alternation, so we do not quote a ratio f
 | Decode | 16.82 tok/s | **19.61 tok/s** | 19.96 tok/s |
 
 Q5_0 costs 1.2-1.6% perplexity on code and technical prose (the bicycle text improves, within noise) and doubles the
-expert cache for **+17%** decode. Q4_0 adds 2% more speed for a much larger quality loss.
+expert cache for **+17%** decode. Q4_0 adds 2% more speed for a much larger quality loss. Q5_0 is the default for every
+file.
 
-**Lane threads** (`NEMO_CPU_THREADS`, shipped build): 8 → 20.57, 9 → 19.79, 10 → 20.48, 12 → 19.54, 16 → 11.92 tok/s.
-8 to 12 are within noise; at 16 the low-power E-cores join and every layer waits for them.
+**Lane threads** (`NEMO_CPU_THREADS`, AtomicChat's file): 8 → 20.57, 9 → 19.79, 10 → 20.48, 12 → 19.54,
+16 → 11.92 tok/s. 8 to 12 are within noise; at 16 the low-power E-cores join and every layer waits for them. The
+default is 12.
 
-### 6.2 Prefill and long context
+### 6.2 Prefill
 
-**Table 4. Repeating prompt, 120 tokens out, greedy.** Mantissa with top-k attention / full attention.
+**`UD-IQ2_XXS`, prefill in tok/s, two interleaved rounds.**
 
-| Context | Prefill | Decode | GPU wait per token |
+| Context | Mantissa | llama.cpp, default | llama.cpp, `-ub 2048 -b 2048` |
 |---|---|---|---|
-| 4K | 291 / 256 tok/s | 24.3 / 24.3 tok/s | 15.7 / 15.8 ms |
-| 16K | 345 / 328 tok/s | 21.9 / 21.9 tok/s | 15.8 / 19.1 ms |
-| 32K | 350 / 283 tok/s | 24.2 / 19.1 tok/s | 16.5 / 22.9 ms |
-| 64K | 324 / 201 tok/s | 23.3 / 17.3 tok/s | 17.4 / 31.0 ms |
+| 4K | **318-343** | 112-114 | 101-107 |
+| 16K | **341-367** | 170-179 | 283-285 |
+| 32K | **347** | 183-187 | 321-330 |
 
-**Table 5. Against llama.cpp, same prompts** (`-no-cnv --ignore-eos`, `-ot exps=CPU` or `--n-cpu-moe 40`).
+With the MTP head loaded, Mantissa reads a 4K prompt at 322 tok/s against 324 without it (section 8).
 
-| Context | Prefill, Mantissa | Prefill, llama.cpp | Decode, Mantissa | Decode, llama.cpp |
-|---|---|---|---|---|
-| 4K | **291** | 147-164 | 24.3 | 25.3 |
-| 16K | **345** | 302-305 | 21.9 | 25.3 |
-| 32K | 350 | 319-364 | 24.2 | 22.0 |
-| 64K | 324 | **363** | 23.3 | 24.4 |
+**AtomicChat's `IQ2_XXS`, repeating prompt** (`-no-cnv --ignore-eos`, `-ot exps=CPU` or `--n-cpu-moe 40`),
+including 64K, not yet measured on Unsloth's file.
 
-Restricting attention to the indexer's selection gives **+61% prefill and +35% decode at 64K** over full attention,
-and keeps decode flat from 4K to 64K. Against llama.cpp, Mantissa leads prefill up to 16K, ties at 32K and trails by
-12% at 64K. Decode at long context is within ±15% either way; llama.cpp ran 200 tokens at 4K-16K and 120 at 32K-64K,
-Mantissa 120 throughout. llama.cpp at `-ub 2048 --n-cpu-moe 40` reached 415 tok/s prefill at 4K in an earlier run
-(appendix A), so its default batch is not its best case for short prompts.
+| Context | Mantissa, top-k / full attention | llama.cpp |
+|---|---|---|
+| 4K | 291 / 256 | 147-164 |
+| 16K | 345 / 328 | 302-305 |
+| 32K | 350 / 283 | 319-364 |
+| 64K | 324 / 201 | **363** |
 
-### 6.3 Long-context quality
+Restricting attention to the indexer's selection gives **+61% prefill at 64K** over full attention. At 64K llama.cpp
+led by 12% on this file. llama.cpp at `-ub 2048 --n-cpu-moe 40` reached 415 tok/s at 4K in a first-day run (appendix A),
+so its default batch is not always its best case.
 
-Prompt: a long text made of code files, followed by a question about the first file.
+### 6.3 Decode after a long prompt
+
+On `UD-IQ2_XXS`, before the changes of section 4.6, decode after a 4K prompt was 24 tok/s against 27-28.6 in llama.cpp:
+the cache was holding the prompt's experts. Fading the counts and 16 admissions a token gave 26.4-27.3 after 4K and
+25.6-26.9 after 16K. Spreading the attention output over the GPU (section 4.4) gave **29.4-29.8 after 4K and 29.8-30.0
+after 16K**, against 27.1-27.6 for the same build without it, in two interleaved rounds; perplexity within 0.15%
+(wikitext 12.093 against 12.111, a long prompt 2.7781 against 2.7741). llama.cpp's 28-30 after 16K and 32K came from an
+answer that repeated one sentence, so we do not compare against them. These runs were not interleaved with llama.cpp.
+
+**AtomicChat's `IQ2_XXS`, decode after a repeating prompt, 120 tokens** (top-k / full attention), before the
+changes of section 4.6.
+
+| Context | Mantissa | llama.cpp | GPU wait per token, Mantissa |
+|---|---|---|---|
+| 4K | 24.3 / 24.3 tok/s | 25.3 | 15.7 / 15.8 ms |
+| 16K | 21.9 / 21.9 tok/s | 25.3 | 15.8 / 19.1 ms |
+| 32K | 24.2 / 19.1 tok/s | 22.0 | 16.5 / 22.9 ms |
+| 64K | 23.3 / 17.3 tok/s | 24.4 | 17.4 / 31.0 ms |
+
+Top-k attention gives **+35% decode at 64K** and keeps it flat from 4K to 64K. llama.cpp ran 200 tokens at 4K-16K and
+120 at 32K-64K; none of these runs were interleaved.
+
+### 6.4 Long-context quality
+
+Measured on AtomicChat's `IQ2_XXS` only. Prompt: a long text made of code files, followed by a question about the
+first file.
 
 | Context | Mantissa | llama.cpp |
 |---|---|---|
@@ -283,9 +363,10 @@ Prompt: a long text made of code files, followed by a question about the first f
 | 32K | wrong | wrong, generic and looping |
 | 64K | wrong | wrong, repeats the question |
 
-Neither engine retrieves the first file at 32K or beyond. We attribute this to the model (a preview, at 2 bits) rather
-than to either engine, and the shipped configuration stops at 32K although 128K loads. In one 16K greedy case, top-k
-attention repeated a sentence that full attention did not; `NEMO_ATTN_IDX=0` restores full attention.
+Neither engine retrieves the first file at 32K or beyond on this file. We attribute this to the model (a preview, at
+2 bits) rather than to either engine, and the default context stops at 32K although 128K loads. Unsloth's file, with a
+much lower perplexity, may do better; we have not tested it. In one 16K greedy case, top-k attention repeated a sentence
+that full attention did not; `NEMO_ATTN_IDX=0` restores full attention.
 
 ## 7. Where the time goes
 
@@ -294,7 +375,7 @@ performance counters.
 
 ### 7.1 Thread behaviour (build 7092c56, 25.6 s of decode, 299 tokens)
 
-**Table 6. CPU lane threads.**
+**CPU lane threads.**
 
 | Where the time goes | % |
 |---|---|
@@ -309,7 +390,7 @@ performance counters.
 Lane threads lost their core to a DPC or quantum end in 57.9% of context switches, to page-fault collisions with other
 threads in 22.9%, to disk page faults in 13.3%, and to pool waits in 4.3%.
 
-**Table 7. Main thread.**
+**Main thread.**
 
 | Where the time goes | % |
 |---|---|
@@ -324,7 +405,7 @@ The prefetch thread spends nearly all its time in `MiPrefetchVirtualMemory`; 80.
 
 Two changes followed. **Unpinning lane threads** gave +16% (14.57 → 16.93 tok/s): with pinning, whenever Windows lent a
 thread's core to something else, the whole layer waited for that one thread. **Removing the pool's mutex**, so idle
-threads sleep on the work counter, cut the main thread's wake-up cost; together they gave the 17.35 tok/s of table 2.
+threads sleep on the work counter, cut the main thread's wake-up cost; together they gave the 17.35 tok/s of section 6.1.
 
 ### 7.2 Disk traffic (a run at 8.87 tok/s, 33.8 s of decode)
 
@@ -338,7 +419,7 @@ threads sleep on the work counter, cut the main thread's wake-up cost; together 
 The SSD is far from saturated. The cost is latency: each synchronous page fault stalls one lane thread, and the layer
 waits for its slowest thread.
 
-### 7.3 The shipped build (49 ms per token)
+### 7.3 AtomicChat's file, build of 18 December (49 ms per token)
 
 | | ms per token |
 |---|---|
@@ -352,7 +433,7 @@ expert costs the lane 0.27 ms on the repeating prompt and 0.54-0.61 ms on code; 
 
 ### 7.4 The SSD
 
-**Table 8.** `NEMO_DISK_BENCH=1`, reading expert-sized ranges from the model file. MB/s, mean ms per read in brackets.
+**** `NEMO_DISK_BENCH=1`, reading expert-sized ranges from the model file. MB/s, mean ms per read in brackets.
 
 | Read size | QD 1 | QD 4 | QD 16 | QD 32 |
 |---|---|---|---|---|
@@ -365,7 +446,7 @@ administrator).
 
 Throughput depends on read size and barely on queue depth, unlike typical NVMe behaviour. Our most likely explanation is
 software BitLocker decrypting every read on the CPU; we did not test with it off. This is why a custom RAM tier with
-128 KB reads lost to Windows' page cache (section 8).
+128 KB reads lost to Windows' page cache (section 9).
 
 ### 7.5 Why IQ2 costs more on the CPU
 
@@ -373,16 +454,29 @@ On random experts (`NEMO_LANE_BENCH2`), IQ2 dot products on the CPU run at 4.3 G
 slower per byte**: IQ2 looks up a grid vector for every 8 weights, MXFP4 does not. A 2-bit file is smaller, but its
 experts are not cheap to compute on the CPU.
 
-## 8. Negative results
+### 7.6 Unsloth's file (19 December)
 
-### 8.1 MTP speculative decoding
+Nsight Systems and Windows' counters on `UD-IQ2_XXS`, code prompt:
 
-The GGUFs omit the model's MTP head and llama.cpp does not support MTP for this architecture. We fetched only the
+- Both engines read about **20 MB a token from the SSD**, in 4 KB page faults: the file is larger than the RAM Windows
+  leaves it, whichever engine runs it.
+- The GPU is busy 15% of the time in Mantissa and 2% in llama.cpp.
+- The GPU idles **10-16 ms a token** between `k_combine` and `k_add`, waiting for the CPU's experts in each MoE layer.
+- On a text whose experts stay in RAM, Mantissa gives 26-28 tok/s: that is roughly what the SSD costs.
+
+## 8. MTP: from a loss to a small gain
+
+The model has an MTP head of depth 3: it guesses up to three tokens past the one just written, and the model checks
+them all in one pass. If it gets 2 of 3 right, one pass yields 3 tokens.
+
+### 8.1 The first attempt: a loss
+
+AtomicChat's GGUFs omit the model's MTP head, and llama.cpp does not support MTP for this architecture. We fetched only the
 `mtp_*` tensors from the original safetensors on Hugging Face with HTTP range requests, converted them with
 `tools/nemochonk_mtp_gguf.py` (about 1.8 GB), and implemented drafting and verification following vLLM PR 68198
 (`--mtp FILE`, `NEMO_MTP_DRAFT` 1-3).
 
-**Table 9. MTP.**
+**On AtomicChat's files, 17-18 December, drafting always.**
 
 | When | Build | Prompt | Drafts | Accepted | Tokens per step | With MTP | Without |
 |---|---|---|---|---|---|---|---|
@@ -395,55 +489,71 @@ The GGUFs omit the model's MTP head and llama.cpp does not support MTP for this 
 | 10:40 | dense Q5_0 | 64K | 2 | 50.0% | 2.00 | 13.21 | **16.65** |
 | 11:37 | top-k + Q5_0 | 20K | 2 | 45.2% | 1.90 | 18.68 | ~24 |
 
-Best case: +9% with two drafts on a short code prompt. At long context, acceptance falls to 45-61% and MTP is 13-21%
-slower.
+Best case: +9% with two drafts on a short code prompt. At long context, acceptance fell to 45-61% and MTP was 13-21%
+slower, so it was left off.
+
+### 8.2 Why it loses on an offloaded MoE
 
 **Why.** For a dense model, verifying k tokens costs about as much as decoding one, because the same weights are read
 once. In a fine-grained MoE **each verified token selects its own experts**: three tokens can need up to 30 distinct
 experts per layer instead of 10. We measured the CPU lane computing 24-52% more experts with MTP, and the lane is the
 bottleneck, so the extra work cancels the accepted tokens. We expect the same effect wherever experts are offloaded to
-a slower device. Not tried: adaptive drafting that stops when the head is unsure; verifying only drafts whose experts
-are cached on the GPU.
+a slower device.
 
-**Unsloth's MTP head (19 Dec).** Unsloth then published the head as a GGUF (`mtp-…-Q8_0.gguf`, 3.5 GB, experts in
-MXFP4); it loads with `--mtp` as it is and is kept as often as ours, being the same weights. On Unsloth's `UD-IQ2_XXS`,
-same code prompt, 300 tokens greedy, two runs each: 22.6-22.7 tok/s without MTP; 1 draft 73-77% accepted, 23.3-23.4;
-2 drafts 65-73%, 23.1-24.4 (+2-8%); 3 drafts 51-56%, 20.0 (-12%). The default is now 2 drafts.
+### 8.3 Unsloth's head and adaptive drafting (19 December)
 
-**Adaptive drafting (19 Dec).** A guess whose probability under the head is below `NEMO_MTP_P` ends the round's
-guesses, so the trunk checks only likely tokens. Same prompt, 6-7 interleaved runs, medians: without MTP 22.4 tok/s;
-P = 0 (always) 23.4, 54-70% accepted; 0.5 21.5; 0.7 23.5; **0.85 24.2**, 92-95% accepted, 32-53% of steps without a
-guess; 0.95 22.1; 3 drafts at 0.85 24.4, 1 draft 22.4. On a 31-token Italian prose prompt the head is right 27-32% of
-the time: 26.5 without MTP, 21.9 at P = 0, 24.9 at 0.85. The default is 0.85; MTP stays off unless `--mtp` is given.
+Unsloth published the head as a GGUF (`mtp-…-Q8_0.gguf`, 3.5 GB, experts in MXFP4). It loads with `--mtp` as it is and
+its guesses are kept as often as ours, being the same weights.
 
-**The head's own cost (19 Dec, evening).** A head that runs every step and never guesses (`NEMO_MTP_P=1`) was 14-15%
-slower than no MTP: a step of the head costs 6-8 ms, nearly all its 10 experts on the CPU, read from the MTP file.
-Resting the head after 4 steps that gave one token (`NEMO_MTP_PAUSE_AFTER=4`, `NEMO_MTP_PAUSE=16`) did not help at
-first, because on waking it ran every skipped row through its experts; only the last row's output is ever read, so
-the head now runs its experts for that row alone (11cb2d3), and not at all while it follows a prompt. Medians of 3
-interleaved runs: code 23.1 without MTP, 24.7 with, 24.4 resting; prose 27.8, 27.3, 26.7. Prefill at 4K: 323 tok/s
-without the head, 288 with it.
+**Drafting always**, `UD-IQ2_XXS`, code prompt, 300 tokens greedy, two runs each: 22.6-22.7 tok/s without MTP; 1 draft
+73-77% accepted, 23.3-23.4; 2 drafts 65-73%, 23.1-24.4 (+2-8%); 3 drafts 51-56%, 20.0 (-12%). A later session gave
+17.1-20.9 with two drafts against 20.5 without, as acceptance fell below 60%.
 
-**A lighter head (19 Dec, night).** Following a 4K prompt the head took about 1 s: 0.45 s of its own (each row's
-embedding dequantized with its own copy and wait, 8K single-row norm launches, its attention) and 0.3-0.5 s from 42
-fewer expert slots in the trunk's cache. The embedding rows of a batch are now dequantized in one copy and one launch,
-for the trunk too, and the head's norms in one launch each (807d964): prefill at 4K 324 tok/s without the head, 322
-with it, against 315 and 291 before; wikitext perplexity bit-identical, the same greedy text. A head step projected
-onto the whole 262,144-row vocabulary, copied it to the host and took its softmax there, about 3.5 ms of 6.4; it now
-guesses among the first 32,768 rows (`NEMO_MTP_VOCAB`, 17befc2): Tekken numbers its 1,000 control tokens first, then
-the 256 bytes, then its pieces in merge order. They hold about 90% of the tokens of code and 75% of Italian prose, so
-fewer guesses are kept (code 81-85% against 91-96%), but the head is surer of those it makes. Medians of 3 interleaved
-runs, a noisy machine: prose 28.6 tok/s against 27.3 without MTP and 26.5 with the whole vocabulary; code 23.3 against
-21.3 without and 23.0 with the whole vocabulary, 16K and 64K rows within noise of 32K. A list of the commonest ids
-instead of the first ones should keep more of the guesses on code.
+**Adaptive drafting.** A guess whose probability under the head is below `NEMO_MTP_P` ends the step's guesses, so the
+model checks only likely tokens. Same prompt, 6-7 interleaved runs, medians:
 
-### 8.2 Other attempts
+| `NEMO_MTP_P` | Code | Accepted |
+|---|---|---|
+| no MTP | 22.4 tok/s | – |
+| 0 (always) | 23.4 | 54-70% |
+| 0.5 | 21.5 | |
+| 0.7 | 23.5 | |
+| **0.85** | **24.2** | 92-95%; 32-53% of steps without a guess |
+| 0.95 | 22.1 | |
+| 0.85, 3 drafts / 1 draft | 24.4 / 22.4 | |
 
-**Table 10.**
+On the prose prompt the head is right 27-32% of the time: 26.5 tok/s without MTP, 21.9 drafting always, 24.9 at 0.85.
+
+**The head's own cost.** A head that runs every step and never guesses (`NEMO_MTP_P=1`) was 14-15% slower than no MTP:
+a step of the head costs 6-8 ms, nearly all its 10 experts computed on the CPU from the MTP file. Two changes:
+
+- **Resting.** After 4 steps in a row that gave one token the head rests 16 tokens (`NEMO_MTP_PAUSE_AFTER`,
+  `NEMO_MTP_PAUSE`). At first this did not help, because on waking the head ran every skipped row through its experts;
+  only the last row's output is ever read, so it now runs its experts for that row alone, and not at all while it
+  follows a prompt (11cb2d3). Medians of 3 interleaved runs: code 23.1 tok/s without MTP, 24.7 with, 24.4 resting;
+  prose 27.8, 27.3, 26.7.
+- **A lighter step.** Following a 4K prompt the head took about 1 s, and prefill at 4K fell from 323 to 288 tok/s.
+  Embedding rows are now dequantized in one copy and one launch, for the trunk too, and the head's norms in one launch
+  each (807d964): 324 tok/s without the head, 322 with it, perplexity bit-identical. A head step also projected onto
+  the whole 262,144-row vocabulary and took its softmax on the host, about 3.5 ms of 6.4; it now guesses among the
+  first 32,768 rows (`NEMO_MTP_VOCAB`, 17befc2), where Tekken puts its control tokens, the bytes and its commonest
+  pieces: about 90% of the tokens of code and 75% of Italian prose. Fewer guesses are kept on code (81-85% against
+  91-96%), but the head is surer of those it makes. Medians of 3 interleaved runs, a noisy machine: code 23.3 tok/s
+  against 21.3 without MTP; prose 28.6 against 27.3.
+
+**Result.** With all of the above, MTP gives **+7-9% on code** across three sessions, and on prose from -6% to +5%, better as the
+head got lighter (+5% in the last session).
+It is on in the configuration Mantissa writes, with 2 drafts at 0.85, and off in a hand-written config unless `--mtp`
+is given.
+
+**What might help further:** guessing among the commonest token ids instead of the first ones, to keep more of the
+guesses on code; verifying only guesses whose experts are already cached on the GPU.
+
+## 9. Negative results
 
 | Attempt | Setting | Result | Why |
 |---|---|---|---|
-| Custom RAM tier, read straight from the SSD | `NEMO_TIER` | 7.4-8.5 vs 13.4-14.8 tok/s | small reads are slow on this SSD (table 8) |
+| Custom RAM tier, read straight from the SSD | `NEMO_TIER` | 7.4-8.5 vs 13.4-14.8 tok/s | small reads are slow on this SSD (section 7.4) |
 | The same, in chunks across threads | – | worse than whole reads | same |
 | Experts copied to private memory | `NEMO_ARENA_GB` | no stable gain | memory taken from the page cache is missed elsewhere |
 | Experts locked in RAM | `NEMO_LOCK_GB` | no gain | same |
@@ -462,7 +572,7 @@ instead of the first ones should keep more of the guesses on code.
 The common thread of the memory experiments: once the model does not fit, Windows' page cache is a hard baseline to
 beat, and any memory an engine takes for itself is taken from that cache.
 
-## 9. Benchmarking pitfalls
+## 10. Benchmarking pitfalls
 
 These misled us, at real cost in time. They apply to any engine when the model is larger than RAM.
 
@@ -475,72 +585,67 @@ These misled us, at real cost in time. They apply to any engine when the model i
 5. **Without `--ignore-eos`** llama.cpp may stop early and decode speed is not measured.
 6. llama.cpp's `failed to fit params to free device memory ... abort` is a warning; the run continues.
 7. **Profiles need symbols and the right sample type.** Counting context-switch stacks as CPU time made 58% look like
-   kernel time. Separating timer samples from context-switch samples gave tables 6 and 7.
+   kernel time. Separating timer samples from context-switch samples gave section 7.1.
 8. **A bad quant looks like an engine bug.** Perplexity in two independent engines settled `IQ2_S` in minutes.
+9. **Check the baseline's output too.** llama.cpp's 28-30 tok/s after a 16K and a 32K prompt came from an answer that
+   repeated one sentence.
+10. **A drafting gain on one prompt is not a gain.** MTP was +9% on a short code prompt and 13-21% slower at long
+    context; the head's acceptance differs between code and prose by a factor of three.
 
-## 10. Limitations
+## 11. Limitations
 
 - **One machine.** All results come from one laptop. The SSD's size-bound throughput (likely BitLocker), the low-power
   E-cores and the 8 GB GPU all shape the numbers. On a machine where the file fits in RAM, the decode gap to
   llama.cpp should shrink or change, since the VRAM cache matters less; we have not measured it.
-- **Mostly AtomicChat's quants.** Results are for `IQ2_XXS`; `MXFP4_MOE` is much better in quality but runs at 6-7 tok/s
-  here. Unsloth's GGUFs came after this work. Their `UD-IQ2_XXS` (26.76 GB), measured on 19 December with llama.cpp
-  b13506 on the same tokens: wikitext-2, 15 windows of 512, 9.36 ± 0.40 in llama.cpp and 9.35 in Mantissa, against
-  14.06 ± 0.63 and 14.04 for `IQ2_XXS`. Decode on the code prompt, interleaved: 20.2-21.5 tok/s against 15.1-17.4 in llama.cpp.
-  Nsight Systems and Windows' counters put the limit on the SSD: about 20 MB a token in 4 KB faults in both engines,
-  the GPU busy 15% of the time in Mantissa and 2% in llama.cpp; with the experts in RAM, 26-28 tok/s. The token's
-  experts asked of the SSD by 4 threads instead of one call (`NEMO_PF_THREADS`): 22.3 tok/s against 20.1, median of
-  5 interleaved runs, and 20.5 against 19.6 in 4 more rounds later, ahead in each; 3 threads as 4, 6 19.7, 8 19.9,
-  12 20.5. The next layer's guess, `NEMO_GUESS`: 0 20.0, 10 20.6, 20 19.8, 30 18.1. With `NEMO_PROFILE=1` the gain did not show (20.8 vs 20.6). A VRAM
-  margin of 0.25 GB instead of 0.75 (the display runs on the integrated GPU) cached 1,667 experts instead of 1,387,
-  at the same speed.
-- **Decode after a long prompt (19 Dec, `UD-IQ2_XXS`).** Prefill, tok/s, two interleaved rounds: Mantissa 318-343 /
-  341-367 / 347 at 4K / 16K / 32K; llama.cpp 112-114 / 170-179 / 183-187 by default, 101-107 / 283-285 / 321-330 with
-  `-ub 2048 -b 2048`. Decode after a 4K prompt was 24 against 27-28.6. The cache's pick counts had summed the whole
-  prompt, so an expert of the answer never outnumbered the one it would replace: after 4K, 85 of a token's 280 experts
-  ran on the GPU, against ~148 after a short prompt. Fading the counts (`NEMO_FREQ_SHIFT=8`, `NEMO_FREQ_HALF=128`) and
-  16 admissions a token: 26.4-27.3 after 4K, 25.6-26.9 after 16K. Nsight then showed `k_attn_out_idx`, one block a
-  head walking 2,048 gathered V rows, at 375 us a call, 3 ms a token; spread over the GPU in blocks of 64 positions by
-  8 heads (9ba8ad6), two interleaved rounds: 29.4-29.8 after 4K and 29.8-30.0 after 16K, against 27.1-27.6 for the same
-  build without it; perplexity within 0.15% (wikitext 12.093 vs 12.111, a long prompt 2.7781 vs 2.7741). llama.cpp's 28-30 after 16K and 32K came from an answer that repeated one sentence. Nsight also shows the GPU
-  idle 10-16 ms a token between `k_combine` and `k_add`, waiting for the CPU's experts in each MoE layer. We have not tested UD-Q4_K_XL
-  (53.4 GB) or UD-Q8_K_XL (58 GB); at the size of `MXFP4_MOE` we would expect similar speed on this laptop.
-- **The shipped configuration's decode was not compared in alternation** with llama.cpp (table 2).
-- **Small evaluation sets.** Perplexity uses 512 tokens; long-context quality uses one retrieval task. They show the
-  engines agree, not how good the model is.
+- **Two quants in depth.** AtomicChat's `IQ2_XXS` and Unsloth's `UD-IQ2_XXS`. Unsloth's larger files, `UD-Q2_K_XL`
+  (38.3 GB) to `UD-Q8_K_XL` (58 GB), load but were not measured; at the size of `MXFP4_MOE` (6-7 tok/s here) we would
+  expect similar speed on this laptop.
+- **Some results only on AtomicChat's file:** prefill at 64K, long-context retrieval, the profiles of sections 7.1-7.3
+  and the dense-weight study.
+- **Not every comparison is interleaved.** Decode on code (section 6.1) and prefill (section 6.2) on
+  `UD-IQ2_XXS` are; decode after a long prompt is not.
+- **Small evaluation sets.** Perplexity uses wikitext-2 (15 windows of 512) and a 512-token text; long-context quality
+  uses one retrieval task. They show the engines agree, not how good the model is.
 - **Run-to-run noise** limits differences smaller than ~10% outside interleaved runs.
-- **The model is a preview** at 2 bits, and its retrieval fails at 32K.
+- **Pictures** are supported but not measured here.
+- **The model is a preview**, run here at 2 bits.
 
-## 11. Future work
+## 12. Future work
 
 In order of expected gain:
 
-1. **A quant under about 24 GB**, so that all experts stay in RAM. On the repeating prompt, which reads nothing from
-   disk, the engine already reaches 27 tok/s.
-2. **More RAM** (48-64 GB) has the same effect without a new quant.
-3. **The ~22 ms the GPU waits for the CPU per token:** give the GPU more experts, or start the next layer while the CPU
-   finishes.
-4. **The ~14 ms of launches and synchronization:** capture the 8 attention layers in CUDA graphs too, which is
-   delicate because the context length changes each token.
-5. **Adaptive MTP** (section 8.1).
-6. **Prefill at 64K**, where llama.cpp leads by 12%.
+1. **A quant under about 24 GB**, so that all experts stay in RAM. With the experts in RAM the engine already reaches
+   26-28 tok/s on `UD-IQ2_XXS`.
+2. **More RAM** (48-64 GB) has the same effect without a new quant, and opens `UD-Q2_K_XL` and up.
+3. **The 10-16 ms per token the GPU waits for the CPU:** give the GPU more experts, or start the next layer while the
+   CPU finishes.
+4. **Launches and synchronization** (~14 ms per token on the first day's profile): capture the 8 attention layers in
+   CUDA graphs too, which is delicate because the context length changes each token.
+5. **Measure on `UD-IQ2_XXS` what was only measured on AtomicChat's file:** prefill at 64K, where llama.cpp led by 12%,
+   and long-context retrieval.
+6. **MTP:** guess among the commonest token ids, and check only guesses whose experts are cached.
+7. **Pictures on the GPU**, when the expert cache can lend it memory.
 
-On this laptop with this quant, we do not expect decode on code to exceed about 25 tok/s: each token touches about
-1 GB of experts and the RAM cannot hold them all.
+On this laptop with a 27-29 GB file, we do not expect decode on code to go much past the 26-28 tok/s measured with the
+experts in RAM: each token touches about 1 GB of experts and the RAM cannot hold them all.
 
-## 12. Conclusion
+## 13. Conclusion
 
-A 95B fine-grained MoE model runs on an 8 GB laptop GPU at 20 tok/s on code, with output matching llama.cpp. What made
-the difference was not faster arithmetic but placement and latency: a learned VRAM cache of hot experts, CPU and GPU
-working on the same layer at once, prompt tokens grouped by expert, attention limited to what the model's own indexer
-selects, and a thread pool that tolerates Windows taking cores away. What did not help is as informative:
-speculative decoding loses when each drafted token pulls in its own experts, and replacing the OS page cache with an
-engine-managed tier loses on an SSD whose speed depends on read size. When the model does not fit in RAM, the SSD's
-latency is the bottleneck, and the benchmark prompt decides whether it shows up.
+A 95B fine-grained MoE model runs on an 8 GB laptop GPU at 20-22 tok/s on code, 23-25 with MTP, with output matching
+llama.cpp. What made the difference was not faster arithmetic but placement and latency: a learned VRAM cache of hot
+experts that forgets the prompt, CPU and GPU working on the same layer at once, prompt tokens grouped by expert,
+attention limited to what the model's own indexer selects, and a thread pool that tolerates Windows taking cores away.
+Speculative decoding loses on an offloaded MoE when each drafted token pulls in its own experts, and gains a little
+only when the head drafts what it is sure of and rests when it is not. Replacing the OS page cache with an
+engine-managed tier loses on an SSD whose speed depends on read size. The quant mattered as much as the engine:
+Unsloth's 2-bit file is smaller than AtomicChat's and has a third lower perplexity. When the model does not fit in RAM,
+the SSD's latency is the bottleneck, and the benchmark prompt decides whether it shows up.
 
 ---
 
 ## Appendix A. Every llama.cpp run
+
+**17-18 December, AtomicChat's `IQ2_XXS`.**
 
 PR 35028, commit 14e7c7a, always `-m …IQ2_XXS.gguf -ngl 99`. The first four rows are `llama-bench`; the others are
 `llama-completion` with `--temp 0`.
@@ -568,9 +673,21 @@ PR 35028, commit 14e7c7a, always `-m …IQ2_XXS.gguf -ngl 99`. The first four ro
 The chat-mode runs are the invalid ones of pitfall 4, kept for completeness. The first day's figures come from the
 work notes rather than surviving logs.
 
+**From 19 December, Unsloth's `UD-IQ2_XXS`** (perplexity with llama.cpp b13506; the speed runs' flags were not all
+recorded):
+
+| Options | What | Result |
+|---|---|---|
+| `llama-perplexity -ngl 99 -ot exps=CPU -t 12` | wikitext-2, 15 windows of 512 | 9.36 ± 0.40 |
+| same | bicycle text, 2 windows of 256 | 5.16 ± 0.69 |
+| interleaved with Mantissa | code prompt, 300 tokens | 15.1-17.4 tok/s |
+| default batch, two rounds | prefill 4K / 16K / 32K | 112-114 / 170-179 / 183-187 tok/s |
+| `-ub 2048 -b 2048`, two rounds | prefill 4K / 16K / 32K | 101-107 / 283-285 / 321-330 tok/s |
+| – | decode after a 4K prompt | 27.0-28.6 tok/s |
+
 ## Appendix B. Timeline
 
-**Day 1, 17 December.** Most decode figures here use short or repeating prompts and are optimistic (section 9).
+**Day 1, 17 December.** Most decode figures here use short or repeating prompts and are optimistic (section 10).
 
 | Time | Step | Prefill tok/s | Decode tok/s |
 |---|---|---|---|
@@ -595,20 +712,35 @@ replaced trial and error.
 
 **Day 2, 18 December.** From 7.7 against 12.15 tok/s on code:
 
-1. Custom RAM tier, three versions (bfbfd39, 2a16dd2, 7092c56), off by default (section 8.2).
+1. Custom RAM tier, three versions (bfbfd39, 2a16dd2, 7092c56), off by default (section 9).
 2. Administrator profile with WPR/ETW (section 7.1).
 3. Unpinned threads and mutex-free pool (e15c03f): 17.35 against 14.01.
-4. MTP, second round (section 8.1); removed from the shipped configuration.
+4. MTP, second round (section 8.1); left off.
 5. Dense weights in Q5_0 (cdd0448): +17%.
 6. Long context before top-k attention: prefill 312 / 325 / 275 / 194 tok/s and decode 23.7 / 21.8 / 19.4 / 16.7 at
    4K / 16K / 32K / 64K.
-7. Top-k attention (fae5f60): table 4.
+7. Top-k attention (fae5f60): sections 6.2 and 6.3.
 8. Thread sweep, `NEMO_RAM_FREE` (c6e7d53, off by default in 6d19fcf), admissions during GPU work (ff483fa, reverted).
+
+**19-21 December, Unsloth's files.**
+
+1. Unsloth's GGUFs stopped at load (small F32 and BF16 matrices); they now run as Q8_0. `UD-IQ2_XXS` measured: section 3.
+2. Unsloth's MTP head loads as it is; 2 drafts by default (bb33b21).
+3. 4 threads for a token's expert requests (b8eef68): +4-10%.
+4. MTP drafts only at 0.85 probability or more (d1e259d), the head rests and runs its last row only (11cb2d3), lighter
+   steps and a 32K-row vocabulary (807d964, 17befc2).
+5. Cache counts that fade after a prompt, 16 admissions a token, attention output spread over the GPU (9ba8ad6): decode
+   after a 4K prompt from 24 to 29.4-29.8 tok/s.
+6. The system prompt kept across chats with MTP on: a new chat after a 1,200-token system prompt starts its answer in
+   1.3 s instead of 5.6.
+7. Pictures through Unsloth's image encoder.
+8. Mantissa 2.1.0 (21 December): Mistral 5 Nano on the Models page, downloading `UD-IQ2_XXS`, the MTP head and the
+   image encoder.
 
 ## Appendix C. Engine settings
 
-Environment variables of `mantissa-nemochonk`, set through the config's `env`. In bold, those the shipped config
-([mantissa-mistral5-nano.json](mistral5-nano/mantissa-mistral5-nano.json)) changes.
+Environment variables of `mantissa-nemochonk`, set through the config's `env`. In bold, those the config Mantissa writes changes; it also passes `--mtp` with Unsloth's head
+([mantissa-mistral5-nano-unsloth.json](mistral5-nano/mantissa-mistral5-nano-unsloth.json) is the same by hand, without MTP).
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -645,6 +777,7 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 
 ## Acknowledgements
 
-AtomicChat for the GGUFs used throughout; llama.cpp PR 35028, the reference for the architecture and the baseline for
-every comparison, and ggml, whose IQ2 dot products and MMQ kernels Mantissa uses; vLLM for the model's implementation
-and PR 68198 for MTP; Mistral AI for the model.
+AtomicChat for the first GGUFs; Unsloth for the GGUFs Mantissa now uses, the MTP head and the image encoder; llama.cpp
+PR 35028, the reference for the architecture, and llama.cpp, the baseline for every comparison; ggml, whose IQ2 dot
+products and MMQ kernels Mantissa uses; vLLM for the model's implementation and PR 68198 for MTP; Mistral AI for the
+model.
