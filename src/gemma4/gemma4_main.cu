@@ -32,6 +32,7 @@
 #include <mma.h>
 #if defined(G4_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/tile_groups.hpp"
 #endif
 
 #include <algorithm>
@@ -2281,6 +2282,7 @@ struct Engine {
         CK(cudaHostAlloc(&h_rows, (size_t) hrows * c.n_used * 4, 0));
         CK(cudaHostAlloc(&h_wts, (size_t) hrows * c.n_used * 4, 0));
         if (const char* v = std::getenv("MANTISSA_G4_PROMPT_LEARN")) prompt_learn = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_TILE_PLAN")) tile_plan = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_GROUP")) group_n = std::max(0, std::min(GROUP_MAX, std::atoi(v)));
         if (!use_mmq || !mm_quant || !mm_experts) group_n = 0;
         if (group_n > 1) {
@@ -3127,19 +3129,35 @@ struct Engine {
     }
 
     // Experts es of layer li, off[e] .. off[e + 1] - 1 of h_rows / h_wts their tokens and weights, for the T tokens of a
-    // prompt pass: their weighted outputs into moe, group_n of them a launch (at most T rows: what the buffers hold)
-    void group_experts(int li, const std::vector<int>& es, const std::vector<int>& off, int T) {
+    // prompt pass: their weighted outputs into moe, up to group_n of them a launch (at most T rows: what the buffers
+    // hold).  The first n_here are in the cache, the others on their way: each part sorted by its tokens and cut into
+    // launches of experts alike (tile_groups.hpp).  MANTISSA_G4_TILE_PLAN=0: group_n neighbours, tiles for the busiest
+    bool tile_plan = true;
+    void group_experts(int li, std::vector<int> es, int n_here, const std::vector<int>& off, int T) {
 #if defined(G4_MMQ)
         namespace mq = strata::prefill::mmq;
         const Layer& l = L[li];
         const int E = c.n_embd, ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
-        struct Group { int i0, n, at, rows, most, bnd, tok, n_tok; };
+        struct Group { int i0, n, at, rows, most, bnd, tok, n_tok, tile; };
         std::vector<Group> groups;
         int np = 0;
-        for (int i = 0; i < (int) es.size(); ++i) {
+        for (int part = 0; part < 2 && tile_plan; ++part) {
+            const int i0 = part ? n_here : 0, i1 = part ? (int) es.size() : n_here;
+            std::stable_sort(es.begin() + i0, es.begin() + i1,
+                             [&](int a2, int b2) { return off[a2 + 1] - off[a2] > off[b2 + 1] - off[b2]; });
+            std::vector<int> rows;
+            for (int i = i0; i < i1; ++i) rows.push_back(off[es[i] + 1] - off[es[i]]);
+            for (const auto& q : strata::prefill::tiles::plan(rows, group_n, T)) {
+                Group g{i0 + q.first, q.n, np, 0, rows[(size_t) q.first], 0, 0, 0, q.j};
+                for (int i = q.first; i < q.first + q.n; ++i) g.rows += rows[(size_t) i];
+                np += g.rows;
+                groups.push_back(g);
+            }
+        }
+        for (int i = 0; i < (int) es.size() && !tile_plan; ++i) {
             const int n = off[es[i] + 1] - off[es[i]];
             if (groups.empty() || groups.back().n >= group_n || groups.back().rows + n > T)
-                groups.push_back({i, 0, np, 0, 0, 0, 0, 0});
+                groups.push_back({i, 0, np, 0, 0, 0, 0, 0, 0});
             Group& g = groups.back();
             ++g.n;
             g.rows += n;
@@ -3195,7 +3213,7 @@ struct Engine {
                 from, (uint4*) g_stage, l.grp_stride / 16, used16);
             mq::Product pr;
             pr.n = g.n; pr.bounds = d_ints + g.bnd; pr.ids = mq_ids; pr.total_rows = g.rows; pr.max_rows = g.most;
-            pr.expert_bytes = l.grp_stride;
+            pr.expert_bytes = l.grp_stride; pr.tile_rows = g.tile;
             mq::quantize(z, d_tk + g.at, mq_x, l.gu_type, E, E, g.rows, s);
             pr.w = g_stage; pr.type = l.gu_type; pr.w_rows = 2 * ffe; pr.w_cols = E;
             pr.xq = mq_x; pr.dst = gu; pr.ld_dst = 2 * ffe;
@@ -4323,6 +4341,7 @@ struct Engine {
                 // the order the GPU takes them in: with overlap, the cached ones first (touched now, so no copy below
                 // takes their slot), and the copies of the others queued at once on the copy stream behind them
                 std::vector<int> order;
+                int n_miss = 0;
                 ++epoch;
                 for (int k : pf_keys)
                     if (off[k % c.n_expert + 1] > off[k % c.n_expert]) ++pf_used;
@@ -4352,6 +4371,7 @@ struct Engine {
                         }
                     }
                     order.insert(order.end(), miss.begin(), miss.end());
+                    n_miss = (int) miss.size();
                     if (big && big_prefetch && li + 1 < l_to && !L[li + 1].dense) {
                         // a big pass uses nearly every expert of a layer: the next layer's, all of them, copied behind
                         // this layer's (this layer's are touched now, so none of these copies takes their slots)
@@ -4386,9 +4406,14 @@ struct Engine {
                 }
                 if (grouping && l.grp_stride > 0) {
                     std::vector<int> es, rest;
-                    for (int e : order)
-                        if (off[e + 1] > off[e]) (on_cpu.size() && on_cpu[e] ? rest : es).push_back(e);
-                    group_experts(li, es, off, T);
+                    int n_here = 0;   // (order: the cached ones, then n_miss copied for this pass)
+                    for (int i = 0; i < (int) order.size(); ++i) {
+                        const int e = order[i];
+                        if (off[e + 1] == off[e]) continue;
+                        (on_cpu.size() && on_cpu[e] ? rest : es).push_back(e);
+                        if (i < (int) order.size() - n_miss) n_here = (int) es.size();
+                    }
+                    group_experts(li, std::move(es), n_here, off, T);
                     order = std::move(rest);
                 }
                 for (int e : order) {
@@ -5065,6 +5090,18 @@ int main(int argc, char** argv) {
     bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false, vision = false;
     std::vector<int> eos;
+#if defined(G4_MMQ)
+    // MANTISSA_MMQ_BENCH=type:rows:cols[,...]: the time of the prompt's products by the width of their tiles, and out
+    if (const char* v = std::getenv("MANTISSA_MMQ_BENCH")) {
+        strata::prefill::mmq::set_whole_tiles(true);
+        int t = 0, r = 0, k = 0, used = 0;
+        for (const char* q = v; std::sscanf(q, "%d:%d:%d%n", &t, &r, &k, &used) == 3; q += used + (q[used] == ',')) {
+            strata::prefill::mmq::bench(t, r, k);
+            if (!q[used]) break;
+        }
+        return 0;
+    }
+#endif
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {

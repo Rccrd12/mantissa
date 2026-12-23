@@ -277,7 +277,7 @@ void Context::run(const Product& p, void* stream) {
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
                         1, 1, 0, 0, 0,
-                        p.max_rows, p.max_rows};
+                        p.max_rows, p.tile_rows > 0 ? p.tile_rows : p.max_rows};
     dispatch(*(ggml_backend_cuda_context*) ctx_, a, (cudaStream_t) stream);
 }
 
@@ -307,7 +307,7 @@ void Context::run_glu(const Product& p, float limit, void* stream) {
                   p.w_cols, n_ff, p.total_rows, bpr, p.total_rows, p.ld_dst,
                   p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
                   1, 1, 0, 0, 0,
-                  p.max_rows, p.max_rows};
+                  p.max_rows, p.tile_rows > 0 ? p.tile_rows : p.max_rows};
     a.x_gate = (const char*) p.w;
     a.glu_limit = limit;
     dispatch(*(ggml_backend_cuda_context*) ctx_, a, (cudaStream_t) stream);
@@ -318,6 +318,58 @@ void Context::run_glu(const Product& p, float limit, void* stream) {
     std::fprintf(stderr, "prefill mmq: this build has no fused gate/up product\n");
     std::exit(1);
 #endif
+}
+
+void bench(int t, int64_t rows, int64_t cols) {
+    constexpr int NE = 16, REP = 20;
+    if (!supported(t) && !supported_extra(t)) return;
+    const size_t eb = matrix_bytes(t, rows, cols);
+    void *w = nullptr, *xq = nullptr;
+    float *x = nullptr, *dst = nullptr;
+    int32_t *ids = nullptr, *bnd = nullptr;
+    const int64_t R = NE * 128;
+    ck(cudaMalloc(&w, eb * NE + (1 << 20)), "bench");
+    ck(cudaMalloc(&xq, q8_bytes(R, cols)), "bench");
+    ck(cudaMalloc((void**) &x, (size_t) (R * cols) * 4), "bench");
+    ck(cudaMalloc((void**) &dst, (size_t) (R * rows) * 4), "bench");
+    ck(cudaMalloc((void**) &ids, (size_t) (R + IDS_PAD) * 4), "bench");
+    ck(cudaMalloc((void**) &bnd, (NE + 1) * 4), "bench");
+    cudaMemset(w, 0x35, eb * NE + (1 << 20));
+    cudaMemset(x, 0, (size_t) (R * cols) * 4);
+    cudaStream_t s = nullptr;
+    cudaEvent_t e0, e1;
+    cudaStreamCreate(&s);
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    iota(ids, R + IDS_PAD, s);
+    Context ctx;
+    for (int n : {1, NE}) {
+        std::fprintf(stderr, "mmq bench: type %d, %lld x %lld, %d expert%s:", t, (long long) rows, (long long) cols, n, n > 1 ? "s" : "");
+        for (int j : {8, 16, 24, 32, 48, 64, 80, 96, 112, 128}) {
+            int32_t b[NE + 1];
+            for (int i = 0; i <= n; ++i) b[i] = i * j;
+            cudaMemcpy(bnd, b, (size_t) (n + 1) * 4, cudaMemcpyHostToDevice);
+            quantize(x, nullptr, xq, t, cols, cols, n * j, s);
+            Product p;
+            p.w = w; p.type = t; p.w_rows = rows; p.w_cols = cols; p.expert_bytes = eb; p.n = n;
+            p.xq = xq; p.bounds = bnd; p.ids = ids; p.total_rows = n * j; p.max_rows = j; p.tile_rows = j;
+            p.dst = dst; p.ld_dst = rows;
+            ctx.run(p, s);
+            cudaEventRecord(e0, s);
+            for (int i = 0; i < REP; ++i) ctx.run(p, s);
+            cudaEventRecord(e1, s);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            std::fprintf(stderr, "  %d: %.1f us", j, ms * 1e3 / REP);
+        }
+        std::fprintf(stderr, "\n");
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(s);
+    for (void* p : {w, xq, (void*) x, (void*) dst, (void*) ids, (void*) bnd}) cudaFree(p);
+    ck(cudaGetLastError(), "bench");
 }
 
 void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const void* down, size_t d_bytes,

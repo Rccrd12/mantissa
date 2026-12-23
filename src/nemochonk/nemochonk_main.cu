@@ -28,6 +28,7 @@
 #include "read_ahead.hpp"
 #if defined(NEMO_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/tile_groups.hpp"
 #endif
 
 #if defined(_WIN32)
@@ -1268,6 +1269,8 @@ struct Engine : RowBufs {
     // own launches left most of the GPU idle, ~8 of them an expert, 57,000 experts in an 8K prompt.  NEMO_GROUP; 1: an
     // expert at a time, as before
     int group_n = 8;
+    bool tile_plan = env_int("NEMO_TILE_PLAN", 1, 0, 1) != 0;   // the experts of a launch alike in tokens (tile_groups.hpp)
+    bool tile_sort = env_int("NEMO_TILE_SORT", 1, 0, 1) != 0;   // ... the copied ones too, out of the file's order
     int* h_grp = nullptr;
     size_t ring_slot = 0;                     // (a place of the ring: the widest layer's grp_bytes)
     // The ring's places. A long pass runs a layer's mixer for ~0.1 s while the host reads that layer's experts: with 32
@@ -3810,6 +3813,14 @@ struct Engine : RowBufs {
             if (!tier.has(li)) prefetch_picks(l, li, want);
             prefetch_ahead(li, picked);
         }
+        // (experts with alike numbers of tokens next to each other, for the launches they share)
+        if (tile_plan && can_group(l)) {
+            const auto more = [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                return by[a.first].size() > by[b.first].size();
+            };
+            std::stable_sort(cached.begin(), cached.end(), more);
+            if (tile_sort) std::stable_sort(copied.begin(), copied.end(), more);
+        }
         // the GPU's pairs, expert after expert: tokens and weights in one copy
         std::vector<int> at(n_expert, 0);
         int np = 0;
@@ -3820,7 +3831,8 @@ struct Engine : RowBufs {
             }
         // the groups: consecutive experts of cached, then copied, in consecutive places of the ring, at most RMAX rows (what
         // the products' buffers hold), or one expert with more
-        struct Group { int i0, n, at0, rows, most, r0, bnd, tok, n_tok; };
+        // (alike in rows: tile_groups.hpp; NEMO_TILE_PLAN=0: group_n neighbours, the tiles for the busiest)
+        struct Group { int i0, n, at0, rows, most, r0, bnd, tok, n_tok, tile; };
         std::vector<Group> groups;
         const bool grouped = can_group(l);
         const int n_items = (int) (cached.size() + copied.size());
@@ -3829,11 +3841,26 @@ struct Engine : RowBufs {
         };
         if (grouped) {
             int r = 0;
-            for (int i = 0; i < n_items; ++i) {
+            for (int part = 0; part < 2 && tile_plan; ++part) {
+                const int i0 = part ? (int) cached.size() : 0, i1 = part ? n_items : (int) cached.size();
+                std::vector<int> rows;
+                for (int i = i0; i < i1; ++i) rows.push_back((int) by[item(i).first].size());
+                for (const auto& q : strata::prefill::tiles::plan(rows, std::min(group_n, n_ring), RMAX)) {
+                    if (r + q.n > n_ring) r = 0;
+                    Group g{i0 + q.first, q.n, at[item(i0 + q.first).first], 0, 0, r, 0, 0, 0, q.j};
+                    for (int i = q.first; i < q.first + q.n; ++i) {
+                        g.rows += rows[(size_t) i];
+                        g.most = std::max(g.most, rows[(size_t) i]);
+                    }
+                    r += q.n;
+                    groups.push_back(g);
+                }
+            }
+            for (int i = 0; i < n_items && !tile_plan; ++i) {
                 const int n = (int) by[item(i).first].size();
                 if (groups.empty() || groups.back().n >= group_n || groups.back().rows + n > RMAX || r >= n_ring) {
                     if (r >= n_ring) r = 0;
-                    groups.push_back({i, 0, at[item(i).first], 0, 0, r, 0, 0, 0});
+                    groups.push_back({i, 0, at[item(i).first], 0, 0, r, 0, 0, 0, 0});
                 }
                 Group& g = groups.back();
                 ++g.n;
@@ -3941,7 +3968,7 @@ struct Engine : RowBufs {
             const uint8_t* d = in_ring(g, 0);
             mq::Product pr;
             pr.n = g.n; pr.bounds = g_grp + g.bnd; pr.ids = mq_ids; pr.total_rows = g.rows; pr.max_rows = g.most;
-            pr.expert_bytes = l.grp_bytes;
+            pr.expert_bytes = l.grp_bytes; pr.tile_rows = g.tile;
             mq::quantize(lat_b, g_tok + g.at0, mq_x, l.up_type, latent, latent, g.rows, s);
             pr.w = d; pr.type = l.up_type; pr.w_rows = F; pr.w_cols = latent;
             pr.xq = mq_x; pr.dst = g_t3; pr.ld_dst = F;

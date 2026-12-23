@@ -37,6 +37,8 @@ MANTISSA = {   # nome: (variabili, con MTP)
     "senza-imparare-mtp": ({"MANTISSA_G4_PROMPT_LEARN": "0"}, True),
     # (gli esperti di un prompt insieme in un lancio)
     "gruppi-0": ({"MANTISSA_G4_GROUP": "0"}, False),
+    "piastrelle-vecchie": ({"MANTISSA_G4_TILE_PLAN": "0"}, False),
+    "gruppi-4": ({"MANTISSA_G4_GROUP": "4"}, False),
     "gruppi-8": ({"MANTISSA_G4_GROUP": "8"}, False),
     "gruppi-32": ({"MANTISSA_G4_GROUP": "32"}, False),
 }

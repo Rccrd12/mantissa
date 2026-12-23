@@ -30,6 +30,7 @@
 #include "strata/prefill/failure.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/tile_groups.hpp"
 #if defined(STRATA_PREFILL_FUSED)
 #include "strata/prefill/fused_experts.hpp"
 #endif
@@ -606,6 +607,12 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
 // Step 2b: which layers' experts go through MMQ (both weight types covered; the Strata Q2_0 pack always - its blob
 // is converted to GGUF Q2_0 blocks on the gather), whether any layer keeps the FP16 path (IQ1_M), and the largest
 // gate/up and down matrices a group buffer slot holds.  MANTISSA_PREFILL_MMQ=0: the FP16 path everywhere (the A/B).
+// The tiles of a launch over n experts as wide as suits them all, not the busiest alone (tile_groups.hpp).
+// MANTISSA_PREFILL_TILES=0: the busiest's
+int tile_of(const int* rows, int n) {
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_PREFILL_TILES"); return v == nullptr || v[0] != '0'; }();
+    return on && n > 0 ? tiles::width(rows, n) : 0;
+}
 constexpr int MMQ_GROUP = 16;                  // experts per MMQ launch (the gather is per expert, as blobs arrive)
 // MMQ reads up to one 256-value tile past a matrix's last row when the row length is not a multiple of it (the down
 // product: 640 values).  Those bytes meet zero activations, which is harmless only if they decode to finite numbers -
@@ -2438,10 +2445,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                 if (nr > 0) {
                                     pt.mark(kPfDequant, cs);
                                     int64_t maxr = 0, n_used = 0;
+                                    std::vector<int> grp_rows;
                                     for (int64_t e = e0; e < e1; ++e) {
                                         const int32_t c = m.cnt[(size_t) e];
                                         if (c == 0) continue;
                                         maxr = std::max<int64_t>(maxr, c);
+                                        grp_rows.push_back(c);
                                         n_used = e - e0 + 1;
                                         const int32_t slot = m.host_res && m.cache ? m.host_res[(size_t) l * ne + e] : -1;
                                         if (slot < 0) continue;   // (streamed: already in its place)
@@ -2452,11 +2461,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                                            gb + (size_t) (e - e0) * mmq_gub,
                                                            gb + m.dg_gu_bytes + (size_t) (e - e0) * mmq_db, m.cs);
                                     }
+                                    const int tile = tile_of(grp_rows.data(), (int) grp_rows.size());
                                     pt.mark(kPfGemmGU, cs);
                                     mmq::Product gu;
                                     gu.w = gb; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
                                     gu.n = (int) n_used; gu.xq = m.Xq; gu.bounds = m.bounds_dev + e0; gu.ids = m.ids_identity;
-                                    gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
+                                    gu.total_rows = T * K; gu.max_rows = maxr; gu.tile_rows = tile; gu.dst = m.GU; gu.ld_dst = 2 * FF;
                                     m.mmq_ctx->run(gu, m.cs);
                                     mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, false, m.cs);
                                     pt.mark(kPfGemmD, cs);
@@ -2465,7 +2475,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                     dn.w = gb + m.dg_gu_bytes; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF;
                                     dn.expert_bytes = mmq_db; dn.n = (int) n_used;
                                     dn.xq = m.Hq; dn.bounds = m.bounds_dev + ne + 1 + gi * (gs + 1);
-                                    dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
+                                    dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.tile_rows = tile; dn.dst = m.Dm + r0 * N;
                                     dn.ld_dst = N;
                                     m.mmq_ctx->run(dn, m.cs);
                                 }
@@ -2579,7 +2589,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                     const int ngx = (int) (q + 1);
                                     const int64_t r0 = m.bounds_host[j0], nr = m.bounds_host[j + 1] - r0;
                                     int64_t maxr = 0;
-                                    for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order[i]]);
+                                    int grp_rows[MMQ_GROUP];
+                                    for (size_t i = j0; i <= j; ++i) {
+                                        grp_rows[i - j0] = m.cnt[(size_t) order[i]];
+                                        maxr = std::max<int64_t>(maxr, grp_rows[i - j0]);
+                                    }
+                                    const int tile = tile_of(grp_rows, ngx);
                                     pt.mark(kPfGemmGU, cs);
                                     if (use_wmma) {
                                         // the Volta tensor-core grouped GEMM: FP16 activations read through `src` (no q8_1
@@ -2607,7 +2622,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                     mmq::Product gu;
                                     gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
                                     gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
-                                    gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
+                                    gu.total_rows = T * K; gu.max_rows = maxr; gu.tile_rows = tile; gu.dst = m.GU; gu.ld_dst = 2 * FF;
                                     m.mmq_ctx->run(gu, m.cs);
                                     mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs);
                                     if (d_signs != nullptr) strata::kernels::rotate128(m.H + r0 * FF, d_signs, (int) FF, (int) nr, m.cs);
@@ -2616,7 +2631,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                     mmq::Product dn;
                                     dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
                                     dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
-                                    dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
+                                    dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.tile_rows = tile; dn.dst = m.Dm + r0 * N;
                                     dn.ld_dst = N;
                                     m.mmq_ctx->run(dn, m.cs);
                                     return true;
