@@ -40,7 +40,7 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 | **Qwen3 MoE**: Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B | MoE | Checked against llama.cpp token by token |
 | **DeepSeek 2**: GLM-4.7-Flash, DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes | MoE | Checked against llama.cpp token by token; drafts with the GGUF's own MTP block |
 | **Flint 1.1** | MoE | Runs after a check at its first load |
-| **Dense models** and other MoE models | [llama.cpp](../MODELS.md#models-on-llamacpp) | Text only, at llama.cpp's own speed; not measured by Mantissa |
+| **Dense models** and other MoE models | [llama.cpp](../MODELS.md#models-on-llamacpp) | With pictures when the model reads them, at llama.cpp's own speed; not measured by Mantissa |
 | **Qwen3.8-Flash-Next** | Qwen4 | From the Models page, bigger than the RAM ([below](#qwen38-flash-next-larger-than-the-ram)); not measured through the setup yet |
 | **Inkling-2-Small** | Inkling | By hand, on servers with about 330 GB of RAM ([MODELS.md](../MODELS.md#inkling-2-small-by-hand-for-now)) |
 
