@@ -693,7 +693,7 @@ if(STRATA_ENABLE_CUDA)
   if(STRATA_ENABLE_CUDA)
     # (the CPU lane's kernels, gemma4_cpu.cpp, with AVX2 on that file only: main checks the CPU before using them)
     add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/gemma4/gemma4_cpu.cpp src/core/model_spec.cpp
-                   src/spec/suffix_drafter.cpp)
+                   src/spec/suffix_drafter.cpp src/spec/draft_policy.cpp)
     target_include_directories(mantissa-gemma4 PRIVATE include src/gemma4 ${_strata_gpu_include_directories})
     target_link_libraries(mantissa-gemma4 PRIVATE strata_blocks strata_kernels ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target} Threads::Threads)
     if(MSVC)

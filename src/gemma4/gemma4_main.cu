@@ -24,6 +24,7 @@
 #include "strata/core/model_spec.hpp"
 #include "strata/platform/power.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -5601,6 +5602,39 @@ struct DraftPolicy {
     }
 };
 
+// How many of the suffix drafter's guesses are worth checking: the Qwen4 engine's policy, from how often guesses after
+// a match of that length held and what a round of that many tokens takes.  On GLM-4.7-Flash (RTX 5070 Laptop) always 3
+// gave 11% on a text that repeats itself (2 of 3 kept) and cost 3-5% on code and prose (1 in 3).
+// MANTISSA_G4_SUFFIX_ADAPT=0: always all of them.
+struct LookupGate {
+    static constexpr int kRetry = 12;   // refused this many times in a row, one guess is tried: the text may have changed
+    static constexpr int kProbes = 3;   // the first rounds of all the guesses, then of one: what each takes, before deciding
+    strata::spec::DraftPolicy pol;
+    bool on = true;
+    int refused = 0;
+    int seen[strata::spec::DraftPolicy::kMaxT + 1] = {};
+    explicit LookupGate(int max_t) : pol(max_t) {
+        if (const char* v = std::getenv("MANTISSA_G4_SUFFIX_ADAPT")) on = std::atoi(v) != 0;
+    }
+    // of ks guesses after a match of `match` tokens, how many to check in place of a round of t tokens
+    int pick(int ks, int match, int t) {
+        if (!on || ks <= 0) return ks;
+        if (seen[std::min(ks + 1, strata::spec::DraftPolicy::kMaxT)] < kProbes) return ks;
+        if (seen[2] < kProbes) return 1;
+        const auto p = pol.choose(t, ks, match);
+        if (p.lookup) { refused = 0; return std::min(ks, p.t - 1); }
+        if (++refused < kRetry) return 0;
+        refused = 0;
+        return 1;
+    }
+    // a round of t tokens (its own guesses, or none), `kept` of its guesses held
+    void add(bool lookup, int t, int kept, int match, double ms) {
+        t = std::min(t, strata::spec::DraftPolicy::kMaxT);
+        if (seen[t]++ == 0) ms = 0;   // (its first: the graph's capture)
+        pol.observe(lookup, t, kept, match, ms);
+    }
+};
+
 #if defined(G4_MMQ)
 // a product of 1 to 8 tokens, us: native_mmvq in its two layouts, and MMQ in tiles of 8
 static void dec_bench(int type, int rows, int cols) {
@@ -5790,6 +5824,7 @@ int main(int argc, char** argv) {
     DraftPolicy drafts_pol;
     drafts_pol.kmax = mtp_k;
     if (const char* v = std::getenv("MANTISSA_G4_MTP_ADAPT")) drafts_pol.on = std::atoi(v) != 0;
+    LookupGate look(std::max(suffix_k, e.nextn_want ? mtp_k : 0) + 1);
     e.any_arch = any_arch;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
@@ -5880,17 +5915,20 @@ int main(int argc, char** argv) {
             out.push_back(t);
             std::vector<int32_t> g((size_t) suffix_k);
             while ((int) out.size() < gen && !is_eos(t)) {
+                const double r0 = now_s();
                 sfx.append(t);
                 const int kmax = std::min({suffix_k, gen - (int) out.size(), max_ctx - pos - 1});
-                const int kk = kmax >= 1 ? sfx.propose(kmax, g.data()) : 0;
+                const int kk = kmax >= 1 ? look.pick(sfx.propose(kmax, g.data()), sfx.last_match(), 1) : 0;
                 if (kk == 0) {
                     if (max_ctx - pos - 1 < 0) break;
                     e.forward(&t, 1, pos, true);
                     t = e.argmax();
                     out.push_back(t);
                     pos += 1;
+                    look.add(false, 1, 0, 0, (now_s() - r0) * 1e3);
                     continue;
                 }
+                const int match = sfx.last_match();
                 std::vector<int> v(g.begin(), g.begin() + kk);
                 v.insert(v.begin(), t);
                 e.forward(v.data(), kk + 1, pos, true, true);
@@ -5906,6 +5944,7 @@ int main(int argc, char** argv) {
                 }
                 t = out.back();
                 pos += j + 1;
+                look.add(true, kk + 1, j, match, (now_s() - r0) * 1e3);
             }
         } else {
             for (int n = 0; n < gen; ++n) {
@@ -6268,6 +6307,7 @@ int main(int argc, char** argv) {
             sfx.append(ctx_ids.data(), ctx_ids.size());
         }
         bool sfx_round = false;   // (the drafts the last pass checked are the suffix drafter's)
+        int sfx_match = 0;        // (the match they followed)
         const long sacc0 = e.s_accepted, sdr0 = e.s_drafted;
         std::vector<int> recent(ids.end() - std::min<size_t>(ids.size(), (size_t) std::max(pen_n, 0)), ids.end());
         std::vector<float> lg(e.c.n_vocab);
@@ -6361,7 +6401,10 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 const double rn = now_s();
-                if (pk >= 0) drafts_pol.add(pk, (rn - pr0) * 1e3, n_out - pn0);
+                if (pk >= 0 && !sfx_round) drafts_pol.add(pk, (rn - pr0) * 1e3, n_out - pn0);
+                // (a round of the block's own guesses counts as one of all it may make)
+                if (sfx_on && pr0 > 0 && (sfx_round || pk >= 0))
+                    look.add(sfx_round, 1 + (sfx_round ? (int) drafts.size() : pk), j, sfx_match, (rn - pr0) * 1e3);
                 if (e.m_log && pk > 0 && !sfx_round) {
                     std::fprintf(stderr, "gemma4: mtp round: %zu guesses, %.2f ms, %d tokens; chances", drafts.size(),
                                  (rn - pr0) * 1e3, n_out - pn0);
@@ -6380,7 +6423,8 @@ int main(int argc, char** argv) {
                     for (size_t q = sfx.size(); q < ctx_ids.size(); ++q) sfx.append((int32_t) ctx_ids[q]);
                     sfx.append((int32_t) t);   // (t joins ctx_ids below: the two stay one apart until then)
                     const int kmax = std::min({suffix_k, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1});
-                    if (kmax >= 1) ks = sfx.propose(kmax, sfx_buf.data());
+                    if (kmax >= 1) ks = look.pick(sfx.propose(kmax, sfx_buf.data()), sfx.last_match(), k + 1);
+                    sfx_match = sfx.last_match();
                 }
                 sfx_round = ks > 0;
                 if (ks > 0) {
