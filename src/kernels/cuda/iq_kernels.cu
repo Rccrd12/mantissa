@@ -1834,7 +1834,8 @@ bool iq_mmvq_experts(int t, const void* const* w, int n, const void* x_q8_1, int
     switch (t) {
 #define MVE(T) case T: strata::kernels::pdl::launch(mmvq_experts_kernel<T>, grid, block, 0, s, P, rb, X, x_stride_blocks, y, n_in, n_out); break;
         MVE(16) MVE(17) MVE(18) MVE(19) MVE(20) MVE(21) MVE(22) MVE(23) MVE(29) MVE(10) MVE(39) MVE(42) MVE(13)
-        MVE(2) MVE(3) MVE(6) MVE(7) MVE(8) MVE(144) MVE(145) MVE(146) MVE(150) MVE(151)
+        MVE(2) MVE(3) MVE(6) MVE(7) MVE(8) MVE(144) MVE(145) MVE(146) MVE(147) MVE(148) MVE(149)
+        MVE(150) MVE(151)
 #undef MVE
         default: return false;
     }
