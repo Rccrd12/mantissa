@@ -2521,6 +2521,8 @@ struct Engine {
         CK(cudaHostAlloc(&h_logits, (size_t) logit_rows * c.n_vocab * 4, 0));
         CK(cudaMalloc(&d_amax, (size_t) logit_rows * 4));
         CK(cudaHostAlloc(&h_amax, (size_t) logit_rows * 4, 0));
+        CK(cudaMalloc(&d_aprob, (size_t) logit_rows * 4));
+        CK(cudaHostAlloc(&h_aprob, (size_t) logit_rows * 4, 0));
         CK(cudaMalloc(&d_topv, (size_t) logit_rows * kTopK * 4));
         CK(cudaMalloc(&d_topi, (size_t) logit_rows * kTopK * 4));
         CK(cudaHostAlloc(&h_topv, (size_t) logit_rows * kTopK * 4, 0));
@@ -4842,8 +4844,11 @@ struct Engine {
                 CK(cudaMemcpyAsync(bb, m_next_post ? x : hin, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
             if (lite_now && lite == 1) {   // (greedy: each row's best on the GPU, its index the only copy back)
-                for (int r = 0; r < rows; ++r) k_argmax<<<1, 1024, 0, s>>>(logits + (size_t) r * c.n_vocab, c.n_vocab, d_amax + r);
+                for (int r = 0; r < rows; ++r) k_argmax<<<1, 1024, 0, s>>>(logits + (size_t) r * c.n_vocab, c.n_vocab, d_amax + r,
+                                                                        nx_mode == 1 ? d_aprob + r : nullptr);
                 CK(cudaMemcpyAsync(h_amax, d_amax, (size_t) rows * 4, cudaMemcpyDeviceToHost, s));
+                if (nx_mode == 1)   // (a guess: its chance too, for --mtp-min-p)
+                    CK(cudaMemcpyAsync(h_aprob, d_aprob, (size_t) rows * 4, cudaMemcpyDeviceToHost, s));
             } else if (lite_now) {   // (sampled: each row's best kTopK, unordered)
                 k_topk<<<rows, 1024, 0, s>>>(logits, c.n_vocab, kTopK, d_topv, d_topi);
                 CK(cudaMemcpyAsync(h_topv, d_topv, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost, s));
@@ -4944,6 +4949,16 @@ struct Engine {
     int* h_tok = nullptr;
     float *d_p = nullptr, *h_p = nullptr;   // each guess's probability under the drafter
     float m_min_p = 0.0f;                   // --mtp-min-p
+    bool m_chain = false;                   // MANTISSA_G4_MTP_CHAIN: held against a guess's chance times those before it
+    bool m_log = false;                     // MANTISSA_G4_MTP_LOG: a line a round on stderr
+    // whether guess i, whose own chance is p, ends the round before it (the first never does: a pass verifies one
+    // token anyway); chance: the product so far, 1 at a round's start
+    float m_ps[16] = {};                    // (each guess's chance in the last draft)
+    bool guess_ends(int i, float p, float& chance) {
+        if (i < 16) m_ps[i] = p;
+        chance *= p;
+        return i > 0 && (m_chain ? chance : p) < m_min_p;
+    }
     bool m_attn_split = true;               // MANTISSA_G4_MTP_SPLIT=0: a guess's attention one block a head
     bool m_dev_embed = true;                // MANTISSA_G4_MTP_DEV=0: a stop on the host for every guess, as before
     long m_rounds = 0, m_drafted = 0, m_accepted = 0;
@@ -4991,6 +5006,8 @@ struct Engine {
             m_head = !v || std::atoi(v) != 0 ? upload_q4_0("token_embd.weight") : upload_w("token_embd.weight");
         }
         if (const char* v = std::getenv("MANTISSA_G4_MTP_PROF")) m_prof = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_MTP_CHAIN")) m_chain = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_MTP_LOG")) m_log = std::atoi(v) != 0;
         if (m_prof)
             for (auto& ev : m_pev) CK(cudaEventCreate(&ev));
         m_out_norm = upload_f32("output_norm.weight", mE);
@@ -5145,8 +5162,11 @@ struct Engine {
         const int lite0 = lite;
         lite = 1;   // (greedy guesses: each one's best token found on the GPU)
         nx_mode = 1;
+        float chance = 1.0f;
         for (int i = 0; i < n; ++i) {
             forward(&tok, 1, pos - 1 + i, true);
+            const float p = last_lite == 1 && h_aprob ? h_aprob[last_row] : 1.0f;
+            if (guess_ends(i, p, chance)) break;
             tok = argmax();
             out.push_back(tok);
         }
@@ -5191,6 +5211,7 @@ struct Engine {
         }
         const bool prof = m_prof && n <= 16;
         int ran = 0;
+        float chance = 1.0f;
         for (int i = 0; i < n; ++i) {
             if (prof) CK(cudaEventRecord(m_pev[3 * i], s));
             if (on_dev)
@@ -5242,7 +5263,7 @@ struct Engine {
             CK(cudaStreamSynchronize(s));
             // --mtp-min-p: a guess the drafter gives less than this chance ends the round (the first is always kept:
             // a pass verifies one token anyway) - the target's pass over fewer tokens reads fewer experts
-            if (i > 0 && h_p[i] < m_min_p) break;
+            if (guess_ends(i, h_p[i], chance)) break;
             tok = h_tok[i];
             out.push_back(tok);
         }
@@ -5251,7 +5272,7 @@ struct Engine {
             CK(cudaMemcpyAsync(h_p, d_p, (size_t) n * 4, cudaMemcpyDeviceToHost, s));
             CK(cudaStreamSynchronize(s));
             for (int i = 0; i < n; ++i) {
-                if (i > 0 && h_p[i] < m_min_p) break;
+                if (guess_ends(i, h_p[i], chance)) break;
                 out.push_back(h_tok[i]);
             }
         }
@@ -5300,6 +5321,7 @@ struct Engine {
     long topk_n = 0, topk_bad = 0;
     int lite = 0, last_lite = 0;
     bool lite_ok = true;
+    float *d_aprob = nullptr, *h_aprob = nullptr;   // the chance of a guess's best token (the model's own MTP block)
     int *d_amax = nullptr, *h_amax = nullptr, *d_topi = nullptr, *h_topi = nullptr;
     float *d_topv = nullptr, *h_topv = nullptr;
     // a row's kTopK as (logit, token), best first (ties: the lower token)
@@ -6088,6 +6110,12 @@ int main(int argc, char** argv) {
                 }
                 const double rn = now_s();
                 if (pk >= 0) drafts_pol.add(pk, (rn - pr0) * 1e3, n_out - pn0);
+                if (e.m_log && pk > 0 && !sfx_round) {
+                    std::fprintf(stderr, "gemma4: mtp round: %zu guesses, %.2f ms, %d tokens; chances", drafts.size(),
+                                 (rn - pr0) * 1e3, n_out - pn0);
+                    for (size_t i = 0; i < drafts.size() && i < 16; ++i) std::fprintf(stderr, " %.3f", e.m_ps[i]);
+                    std::fputc('\n', stderr);
+                }
                 const bool mtp_now = e.mg || (e.nx && req_mtp != 0);
                 const int kp = mtp_now ? drafts_pol.pick() : 0;
                 const int k = mtp_now ? std::min({kp, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1}) : 0;
