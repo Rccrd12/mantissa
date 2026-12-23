@@ -37,6 +37,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <chrono>
 #include <cmath>
@@ -1453,6 +1454,11 @@ __global__ void __launch_bounds__(256) k_moe_mix(const int32_t* __restrict__ pgp
     }
 }
 
+__global__ void k_zero(float* x, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = 0.0f;
+}
+
 // A small host-to-device copy done by a kernel reading mapped host memory: a decode pass's few inputs (its embedding,
 // its position, the cache's table) do not queue on the copy engine behind the cache's admissions (tens of MB a token,
 // which held each token's first copy ~4 ms on an RTX 5070 Laptop).
@@ -1505,18 +1511,23 @@ struct Engine {
     void* q8;                // Q8_1 scratch
     float *h_logits = nullptr, *h_rl = nullptr, *h_embd = nullptr;   // pinned host
     float* h_embd_d = nullptr;   // (h_embd is mapped: its device address)
+    // ... by a kernel whatever their size: a prompt layer's token lists (up to 1 MB), which on the copy engine waited for
+    // every copy of an expert queued before them, the next layer's included - 42 ms a layer on Gemma 4's 8K prompt
+    void h2d_kernel(void* dst, const void* host_d, size_t bytes) {
+        const size_t n = bytes / 4;
+        k_copy_mapped<<<(unsigned) std::min<size_t>((n + 255) / 256, 64), 256, 0, s>>>((uint32_t*) dst,
+                                                                                     (const uint32_t*) host_d, n);
+    }
     // bytes (a multiple of 4) from mapped host memory to the device on s: by a kernel when small, else a copy
     void h2d_small(void* dst, const void* host, const void* host_d, size_t bytes) {
         if (bytes <= ((size_t) 256 << 10) && host_d) {
-            const size_t n = bytes / 4;
-            k_copy_mapped<<<(unsigned) std::min<size_t>((n + 255) / 256, 64), 256, 0, s>>>((uint32_t*) dst,
-                                                                                         (const uint32_t*) host_d, n);
+            h2d_kernel(dst, host_d, bytes);
         } else {
             CK(cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, s));
         }
     }
-    int* h_rows = nullptr;
-    float* h_wts = nullptr;
+    int *h_rows = nullptr, *h_rows_d = nullptr;   // (mapped, as h_grp: _d their device addresses)
+    float *h_wts = nullptr, *h_wts_d = nullptr;
     // A prompt pass's experts run group_n at a time (group_experts): gathered from their slots side by side into g_stage,
     // one MMQ launch for their gate / up products and one for their down's, instead of 7 launches an expert, each too
     // small to fill the GPU.  MANTISSA_G4_GROUP: the experts a launch, up to 32; 0 or 1: one at a time, as before
@@ -1525,7 +1536,7 @@ struct Engine {
     int grp_borrow = 0;               // the slots a pass of `chunk` tokens or fewer lends for it; 0: no groups in those
     bool grouping = false;            // this pass has g_stage and d_grp
     uint8_t* g_stage = nullptr;       // (in the cache's last slots, as a big pass's other buffers)
-    int *d_grp = nullptr, *h_grp = nullptr;   // the groups' rows, weights, bounds and tokens, 4 bytes each
+    int *d_grp = nullptr, *h_grp = nullptr, *h_grp_d = nullptr;   // the groups' rows, weights, bounds and tokens, 4 bytes each
     long grouped_experts = 0;
     // (a pick's token, row, weight, distinct token and first row; an expert's bound, and two ends a group)
     size_t group_ints(int T) const { return (size_t) 5 * T * c.n_used + 3 * (size_t) c.n_expert + 8; }
@@ -2496,15 +2507,18 @@ struct Engine {
         CK(cudaHostAlloc(&h_rl, (size_t) (hrows + 1) * c.n_expert * 4, 0));   // (+1: --prefetch's guess)
         CK(cudaHostAlloc(&h_embd, (size_t) hrows * c.n_embd * 4, cudaHostAllocMapped));
         CK(cudaHostGetDevicePointer((void**) &h_embd_d, h_embd, 0));
-        CK(cudaHostAlloc(&h_rows, (size_t) hrows * c.n_used * 4, 0));
-        CK(cudaHostAlloc(&h_wts, (size_t) hrows * c.n_used * 4, 0));
+        CK(cudaHostAlloc(&h_rows, (size_t) hrows * c.n_used * 4, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_wts, (size_t) hrows * c.n_used * 4, cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer((void**) &h_rows_d, h_rows, 0));
+        CK(cudaHostGetDevicePointer((void**) &h_wts_d, h_wts, 0));
         if (const char* v = std::getenv("MANTISSA_G4_PROMPT_LEARN")) prompt_learn = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_TILE_PLAN")) tile_plan = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_GROUP")) group_n = std::max(0, std::min(GROUP_MAX, std::atoi(v)));
         if (!use_mmq || !mm_quant || !mm_experts) group_n = 0;
         if (group_n > 1) {
             for (const Layer& l : L) group_stride = std::max(group_stride, l.grp_stride);
-            CK(cudaHostAlloc(&h_grp, group_ints(hrows) * 4, 0));
+            CK(cudaHostAlloc(&h_grp, group_ints(hrows) * 4, cudaHostAllocMapped));
+            CK(cudaHostGetDevicePointer((void**) &h_grp_d, h_grp, 0));
 #if defined(G4_MMQ)
             strata::prefill::mmq::set_whole_tiles(true);   // (an expert's bits independent of the launch's others)
 #endif
@@ -2916,6 +2930,8 @@ struct Engine {
     // does
     void slots_back(int first) {
         CK(cudaMemsetAsync(slot_ptr(first), 0, cache_bytes - slot_off[first], s));
+        if ((int) slot_shape.size() < n_slots) slot_shape.resize((size_t) n_slots, kShapeAny);
+        std::fill(slot_shape.begin() + first, slot_shape.begin() + n_main, kShapeZeros);
         for (int sl = n_main - 1; sl >= first; --sl) free_slots.push_back(sl);
     }
     // a pass of `chunk` tokens or fewer: its own buffers, but the groups' in lent slots
@@ -3132,10 +3148,22 @@ struct Engine {
     }
     bool cached(int li, int e) const { return n_slots > 0 && where.count(li * c.n_expert + e); }
 
+    // what a slot's bytes last took: an expert's sizes (gate/up, down's offset, down, its padding), all zeros, anything
+    // (a KV cache's lent positions always)
+    static constexpr std::array<size_t, 4> kShapeAny{~(size_t) 0, 0, 0, 0}, kShapeZeros{0, 0, 0, 0};
+    std::vector<std::array<size_t, 4>> slot_shape;
     // the zeros after a slot's gate/up and down that MMQ reads (the slot may have held a bigger expert of another
     // layer: its bytes would be read as this one's)
-    void slot_pads(uint8_t* dst, const Layer& l, cudaStream_t st) {
+    // Not again for a slot that held an expert of the same sizes, or nothing since it was all zeroed: a memset is the
+    // compute engine's, and between two copies it made the copy stream wait for the kernels running
+    void slot_pads(int slot, const Layer& l, cudaStream_t st) {
         if (!use_mmq || !mm_experts) return;
+        if ((int) slot_shape.size() < n_slots) slot_shape.resize((size_t) n_slots, kShapeAny);
+        const std::array<size_t, 4> shape{l.gu_bytes, l.dn_off, l.dn_bytes, mm_pad(l.dn_type)};
+        const bool zeros = slot < n_main && (slot_shape[slot] == shape || slot_shape[slot] == kShapeZeros);
+        slot_shape[slot] = shape;
+        if (zeros) return;
+        uint8_t* dst = slot_ptr(slot);
         CK(cudaMemsetAsync(dst + l.gu_bytes, 0, l.dn_off - l.gu_bytes, st));
         CK(cudaMemsetAsync(dst + l.dn_off + l.dn_bytes, 0, mm_pad(l.dn_type), st));
     }
@@ -3161,7 +3189,7 @@ struct Engine {
             // the same stream as the kernels: the slot's last reader has run before the copy lands
             CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, s));
             CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
-            slot_pads(dst, l, s);
+            slot_pads(slot, l, s);
             copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
         }
         gu_p = slot_ptr(slot);
@@ -3176,7 +3204,7 @@ struct Engine {
         uint8_t* dst = slot_ptr(slot);
         CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cs));
         CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cs));
-        slot_pads(dst, l, cs);
+        slot_pads(slot, l, cs);
         CK(cudaEventRecord(slot_ev[slot], cs));
         slot_pending[slot] = 1;
         if (slot_nth.size() < slot_pending.size()) slot_nth.resize(slot_pending.size(), 0);
@@ -3237,7 +3265,7 @@ struct Engine {
             uint8_t* dst = slot_ptr(sl);
             CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cs));
             CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cs));
-            slot_pads(dst, l, cs);
+            slot_pads(sl, l, cs);
             lru.push_back(key);   // (the least counted the first to go, as lfu would have it)
             where[key] = {sl, std::prev(lru.end())};
             slot_key[sl] = key;
@@ -3342,6 +3370,7 @@ struct Engine {
         if (e != cudaSuccess) { err = "the expert cache's memory is not back"; return false; }
         cache_lent = false;
         CK(cudaMemsetAsync(cache, 0, cache_bytes, s));   // (the slots' MMQ padding)
+        slot_shape.assign((size_t) n_slots, kShapeAny);  // (the experts back below: the next in each zeroes its own)
         for (int sl = 0; sl < n_slots; ++sl) {
             const int key = slot_key[sl];
             if (key < 0 || !where.count(key) || where[key].first != sl) continue;
@@ -3426,7 +3455,7 @@ struct Engine {
             }
             for (int t : seen) cnt[t] = 0;
         }
-        CK(cudaMemcpyAsync(d_grp, h_grp, (3 * (size_t) np + ni) * 4, cudaMemcpyHostToDevice, s));
+        h2d_kernel(d_grp, h_grp_d, (3 * (size_t) np + ni) * 4);
         const int *d_tk = d_grp, *d_row = d_grp + np, *d_ints = d_grp + 3 * (size_t) np;
         const float* d_wt = (const float*) (d_grp + 2 * (size_t) np);
         for (const Group& g : groups) {
@@ -4220,18 +4249,26 @@ struct Engine {
             const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
             CK(cudaStreamSynchronize(s));   // h_embd is reused
             const float sc = c.emb_scale;
-            for (int t = 0; t < T; ++t) {
-                if (toks[t] < 0 || toks[t] >= c.n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
-                float* r = h_embd + (size_t) t * E;
-                if (t < (int) row_over.size() && row_over[t]) {   // an image's row, as the projector wrote it
-                    std::memcpy(r, row_over[t], (size_t) E * 4);
-                    continue;
+            auto rows = [&](int t0, int t1) {
+                for (int t = t0; t < t1; ++t) {
+                    if (toks[t] < 0 || toks[t] >= c.n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
+                    float* r = h_embd + (size_t) t * E;
+                    if (t < (int) row_over.size() && row_over[t]) {   // an image's row, as the projector wrote it
+                        std::memcpy(r, row_over[t], (size_t) E * 4);
+                        continue;
+                    }
+                    if (!dequant_row((int) embd->type, g->tensor_data(*embd) + (size_t) toks[t] * rb, E, r))
+                        die(std::string("token_embd in ") + embd->type_name() + ": no dequantizer");
+                    if (sc != 1.0f)
+                        for (int i = 0; i < E; ++i) r[i] *= sc;
                 }
-                if (!dequant_row((int) embd->type, g->tensor_data(*embd) + (size_t) toks[t] * rb, E, r))
-                    die(std::string("token_embd in ") + embd->type_name() + ": no dequantizer");
-                if (sc != 1.0f)
-                    for (int i = 0; i < E; ++i) r[i] *= sc;
-            }
+            };
+            // (a prompt's on the CPU lane's threads: 4,096 rows on one took 70 ms with the GPU waiting)
+            constexpr int kRows = 32;
+            if (pool && T > 2 * kRows)
+                pool->run((T + kRows - 1) / kRows, [&](int i) { rows(i * kRows, std::min(T, (i + 1) * kRows)); });
+            else
+                rows(0, T);
         }
         // (a decode pass: its experts picked on the GPU, the ones not cached on the CPU while it runs - dev_learn)
         const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && prefetch == 0 && nx_mode == 0;
@@ -4547,10 +4584,10 @@ struct Engine {
                         h_wts[n] = pick_w[i];
                     }
                 }
-                CK(cudaMemcpyAsync(d_rows, h_rows, (size_t) off[c.n_expert] * 4, cudaMemcpyHostToDevice, s));
-                CK(cudaMemcpyAsync(d_wts, h_wts, (size_t) off[c.n_expert] * 4, cudaMemcpyHostToDevice, s));
+                h2d_kernel(d_rows, h_rows_d, (size_t) off[c.n_expert] * 4);
+                h2d_kernel(d_wts, h_wts_d, (size_t) off[c.n_expert] * 4);
                 mark(2);
-                CK(cudaMemsetAsync(moe, 0, (size_t) T * E * 4, s));
+                k_zero<<<nblk(T * E), TB, 0, s>>>(moe, T * E);
                 std::vector<CpuJob> cpu_jobs;
                 std::vector<int> to_admit;
                 const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
