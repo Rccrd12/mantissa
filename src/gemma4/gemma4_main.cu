@@ -5747,6 +5747,15 @@ int main(int argc, char** argv) {
     if (!serve) {
         if (tokens.empty()) die("--tokens or --serve");
         std::vector<int> toks = parse_ids(tokens);
+        // MANTISSA_G4_GIVEN=N: --tokens' last N are an answer already written, taken token by token in place of the
+        // model's choices, so that two runs guess at the same text and the guesses they keep compare
+        std::vector<int> given;
+        if (const char* v = std::getenv("MANTISSA_G4_GIVEN"))
+            if (const int n = std::atoi(v); n > 0 && n < (int) toks.size()) {
+                given.assign(toks.end() - n, toks.end());
+                toks.resize(toks.size() - n);
+                gen = n;
+            }
         if (toks.empty()) die("no tokens");
         if (!dump.empty()) {
             e.dump_dir = dump;
@@ -5768,7 +5777,8 @@ int main(int argc, char** argv) {
             // with the drafter: the last token and k guesses in one pass, greedy; the guesses kept up to the first
             // one the target would not have picked, and the target's own token after them
             e.keep_hidden(e.last_row);
-            int t = e.argmax(), pos = (int) toks.size();
+            auto pick = [&](int model) { return out.size() < given.size() ? given[out.size()] : model; };
+            int t = pick(e.argmax()), pos = (int) toks.size();
             out.push_back(t);
             while ((int) out.size() < gen && !is_eos(t)) {
                 const double r0 = now_s();
@@ -5777,7 +5787,7 @@ int main(int argc, char** argv) {
                 const int k = std::min({kp, gen - (int) out.size(), max_ctx - pos - 1});
                 if (kp == 0 && max_ctx - pos - 1 >= 1) {   // (a plain pass: the token after t, as without the drafter)
                     e.forward(&t, 1, pos, true);
-                    t = e.argmax();
+                    t = pick(e.argmax());
                     out.push_back(t);
                     e.keep_hidden(e.last_row);
                     pos += 1;
@@ -5792,7 +5802,7 @@ int main(int argc, char** argv) {
                 ++e.m_rounds;
                 int j = 0;
                 for (;; ++j) {
-                    const int s2 = e.argmax_row(j);
+                    const int s2 = pick(e.argmax_row(j));
                     out.push_back(s2);
                     t = s2;
                     if (is_eos(s2) || (int) out.size() >= gen || j == kk || s2 != v[j + 1]) break;
