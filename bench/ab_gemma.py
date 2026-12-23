@@ -32,10 +32,10 @@ MANTISSA = {   # nome: (variabili, con MTP)
     "divisi-40-in-fila": ({SHARE: "0.4", "MANTISSA_G4_PCIE_SIDE": "0"}, False),
     "divisi-25-mtp": ({SHARE: "0.25"}, True),
     "scelte-vecchie": ({"MANTISSA_G4_PICK_LANE": "0"}, False),
-    # (gli esperti di un prompt insieme in un lancio)
     # (gli esperti che il prompt ha usato di piu' in cache prima della risposta)
     "senza-imparare": ({"MANTISSA_G4_PROMPT_LEARN": "0"}, False),
     "senza-imparare-mtp": ({"MANTISSA_G4_PROMPT_LEARN": "0"}, True),
+    # (gli esperti di un prompt insieme in un lancio)
     "gruppi-0": ({"MANTISSA_G4_GROUP": "0"}, False),
     "gruppi-8": ({"MANTISSA_G4_GROUP": "8"}, False),
     "gruppi-32": ({"MANTISSA_G4_GROUP": "32"}, False),
@@ -97,12 +97,15 @@ def main():
                 try:
                     if name in LLAMA:
                         args = [str(a.mtp) if x == "MTP" else x for x in LLAMA[name]]
+                        if not a.mtp and "-md" in args:   # (l'MTP dentro il GGUF, come GLM-4.7-Flash)
+                            args = args[:args.index("-md")]
                         eng = kit.Llama(server, a.gguf, args, out / f"{rnd + 1}-{name}.log")
                     else:
                         env, mtp = MANTISSA[name]
                         args = ["--model", str(a.gguf), "--max-context", "32768", *a.arg]
                         if mtp and a.mtp:
                             args += ["--mtp", str(a.mtp)]
+                        args += ["--mtp-nextn", "1" if mtp else "0"]   # (l'MTP dentro il GGUF, se c'e')
                         cfg = {"exe": str(a.exe.resolve()), "args": args, "cwd": str(a.exe.resolve().parent), "env": env,
                                "lib_dirs": a.lib}
                         eng = kit.Mantissa(cfg, True, out / f"{rnd + 1}-{name}.log")
