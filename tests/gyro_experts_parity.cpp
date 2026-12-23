@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <random>
 #include <vector>
 
@@ -68,7 +69,10 @@ static void run(int gu, int d) {
         scales(b, f.down_off, f.gu_row / (H / 128));
         scales(b + f.down_off, f.bytes - f.down_off, f.d_row / (FF / 128));
     }
-    std::vector<float> sx(H), sh(FF), x((size_t) T * H), ref((size_t) N * H);
+    // (rotation_signs keeps a device copy by the signs' address, as a model's stay put: no two runs may share one)
+    static std::deque<std::vector<float>> signs;
+    std::vector<float>&sx = signs.emplace_back(H), &sh = signs.emplace_back(FF);
+    std::vector<float> x((size_t) T * H), ref((size_t) N * H);
     for (auto& s : sx) s = rng() & 1 ? 1.0f : -1.0f;
     for (auto& s : sh) s = rng() & 1 ? 1.0f : -1.0f;
     std::normal_distribution<float> nd;
