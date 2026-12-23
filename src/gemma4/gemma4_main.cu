@@ -24,6 +24,7 @@
 #include "strata/core/model_spec.hpp"
 #include "strata/platform/power.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -316,42 +317,69 @@ __global__ void k_embed_q8_0(const uint8_t* __restrict__ W, size_t row_bytes, co
         out[i] = v * sc;
     }
 }
-__global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ out, float* __restrict__ pout = nullptr,
-                         float cap = 0.0f) {
+// The best token of each of rows logits rows of n, the first of equal ones, over `parts` blocks a row (one block a row took
+// 0.12 ms over 262,144 tokens, five times a round): block (b, r) leaves its part's largest value, softcapped, its
+// token and, with `sums`, the sum of exp(value - largest) at part[r * parts + b], and k_best_join puts them together
+constexpr int kBestParts = 64;
+__global__ void k_best_part(const float* __restrict__ x, int n, float4* __restrict__ part, int parts, bool sums, float cap) {
     __shared__ float sv[32];
     __shared__ int si[32];
     __shared__ float best;
+    const float* row = x + (size_t) blockIdx.y * n;
+    const int per = (n + parts - 1) / parts, lo = blockIdx.x * per, hi = min(n, lo + per), nw = blockDim.x >> 5;
     float bv = -INFINITY;
-    int bi = 0;
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-        if (x[i] > bv) { bv = x[i]; bi = i; }
+    int bi = n;
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x)
+        if (row[i] > bv) { bv = row[i]; bi = i; }
     for (int o = 16; o > 0; o >>= 1) {
-        const float v2 = __shfl_down_sync(0xffffffffu, bv, o);
-        const int i2 = __shfl_down_sync(0xffffffffu, bi, o);
+        const float v2 = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int i2 = __shfl_xor_sync(0xffffffffu, bi, o);
         if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
     }
     if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
     __syncthreads();
     if (threadIdx.x == 0) {
-        for (int w = 1; w < (int) (blockDim.x >> 5); ++w)
+        for (int w = 1; w < nw; ++w)
             if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
-        out[0] = bi;
         best = cap > 0.0f ? cap * tanhf(bv / cap) : bv;
+        part[(size_t) blockIdx.y * parts + blockIdx.x] = make_float4(bv, __int_as_float(bi), best, 0.0f);
     }
-    if (!pout) return;
+    if (!sums) return;
     __syncthreads();
     const float m = best;
     float sum = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) sum += __expf((cap > 0.0f ? cap * tanhf(x[i] / cap) : x[i]) - m);
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
-    __syncthreads();
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) sum += __expf((cap > 0.0f ? cap * tanhf(row[i] / cap) : row[i]) - m);
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
     if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = sum;
     __syncthreads();
     if (threadIdx.x == 0) {
         float t = 0.0f;
-        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) t += sv[w];
-        pout[0] = 1.0f / t;
+        for (int w = 0; w < nw; ++w) t += sv[w];
+        part[(size_t) blockIdx.y * parts + blockIdx.x].w = t;
     }
+}
+// (block r: row r's token to out[r]; with pout its chance)
+__global__ void k_best_join(const float4* __restrict__ part, int parts, int* __restrict__ out, float* __restrict__ pout) {
+    const float4* p = part + (size_t) blockIdx.x * parts;
+    float bv = -INFINITY, m = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int b = threadIdx.x; b < parts; b += 32) {
+        const float4 v = p[b];
+        const int i = __float_as_int(v.y);
+        if (v.x > bv || (v.x == bv && i < bi)) { bv = v.x; bi = i; m = v.z; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float v2 = __shfl_xor_sync(0xffffffffu, bv, o), m2 = __shfl_xor_sync(0xffffffffu, m, o);
+        const int i2 = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; m = m2; }
+    }
+    if (threadIdx.x == 0) out[blockIdx.x] = bi;
+    if (!pout) return;
+    float t = 0.0f;
+    for (int b = threadIdx.x; b < parts; b += 32)
+        if (p[b].w > 0.0f) t += p[b].w * __expf(p[b].z - m);
+    for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+    if (threadIdx.x == 0) pout[blockIdx.x] = 1.0f / t;
 }
 
 // NEOX rope over the first n_rot dims of each of H heads of D, in place, token blockIdx.y at position pos0 + y: pairs
@@ -1856,7 +1884,7 @@ struct Engine {
     // A pass of mm_min tokens or more: its attention on tensor cores, for heads of 64, 128, 256 or 512; false:
     // k_attn's.  prompt_attn.cuh's kernel, or on a card before sm_80 k_attn_tc when it has the shared memory.
     // MANTISSA_G4_ATTN_TC=0: k_attn for every pass; 1: k_attn_tc.
-    int attn_tc_on = -1;
+    int attn_tc_on = -1, sm_count = 1;
     template <int D>
     bool attn_prompt(const float* qq, const Layer& l, float* out, int T, int pos0) {
         const int Hq = c.n_head, rep = Hq / l.Hk;
@@ -1982,6 +2010,61 @@ struct Engine {
             }
         }
     }
+    // A decode pass's attention on the same kernel, its keys split over as many blocks as the GPU runs at once (Dec): what
+    // the heads of a KV head and the pass's tokens share is read once, where k_attn_dec reads it once each - a full layer
+    // of Gemma 4 26B-A4B after 8,000 tokens took 1 ms of a round's 46.  keys: how many the pass may see; last: the last
+    // position read.  false: the others' (MANTISSA_G4_ATTN_DEC below 2, no tensor cores, a pass the sums' buffer is short for)
+    template <int D, int DR = 0>
+    bool attn_split(const g4pa::RowsIn& qq, const void* K, const void* V, float* out, int T, int Hq, int Hk, int pos0,
+                    int window, int ring, int keys, const int* dpos, int last, float scale, const float* sinks,
+                    const g4pa::RowsIn& q2 = {nullptr, 0, 0}, const void* K2 = nullptr) {
+        if (attn_dec < 2 || !attn_part || prompt_attn_on() != 2) return false;
+        const int rep = Hq / Hk;
+        int hb = 1, xy = 1 << 30;   // (a block's heads, a divisor of those that share a KV head: the fewest blocks)
+        for (int b = 1; b <= std::min(rep, g4pa::NQ); ++b)
+            if (const int tb = g4pa::NQ / b, blocks = (T + tb - 1) / tb * (Hq / b); rep % b == 0 && blocks < xy) hb = b, xy = blocks;
+        constexpr int per_sm = D == 512 ? 1 : D == 256 ? 3 : 6;   // (blocks at once on an SM, by their shared memory)
+        const int n = std::max(1, std::min({(sm_count * per_sm + xy - 1) / xy, kAttnSplits,
+                                            (keys + g4pa::kSplitKeys - 1) / g4pa::kSplitKeys}));
+        if (n > 1 && (size_t) T * Hq * n * (D + 2) > attn_part_cap) return false;
+        g4pa::Dec dec;
+        dec.part = n > 1 ? attn_part : nullptr;
+        dec.pos = dpos;
+        dec.n = n;
+        dec.last = last;
+        dec.scale = scale;
+        const int tb = g4pa::NQ / hb;
+        g4pa::k_prompt_attn<D, DR, true, true><<<dim3((T + tb - 1) / tb, Hq / hb, n), D / 2, sizeof(g4pa::Smem<D / 64, DR>), s>>>(
+            qq, (const uint16_t*) K, (const uint16_t*) V, {out, (size_t) Hq * D, D}, T, Hq, Hk, hb, pos0, window, ring, sinks,
+            q2, (const uint16_t*) K2, dec);
+        if (n > 1) k_attn_merge<<<dim3(Hq, T), TB, 0, s>>>(attn_part, out, Hq, D, n, sinks);
+        return true;
+    }
+    bool attn_split_d(int D, const float* qq, const void* K, const void* V, float* out, int T, int Hq, int Hk, int pos0,
+                      int window, int ring, int keys, const int* dpos, int last, const float* sinks) {
+        const g4pa::RowsIn r{qq, (size_t) Hq * D, (size_t) D};
+        switch (D) {
+        case 64: return attn_split<64>(r, K, V, out, T, Hq, Hk, pos0, window, ring, keys, dpos, last, 1.0f, sinks);
+        case 128: return attn_split<128>(r, K, V, out, T, Hq, Hk, pos0, window, ring, keys, dpos, last, 1.0f, sinks);
+        case 256: return attn_split<256>(r, K, V, out, T, Hq, Hk, pos0, window, ring, keys, dpos, last, 1.0f, sinks);
+        case 512: return attn_split<512>(r, K, V, out, T, Hq, Hk, pos0, window, ring, keys, dpos, last, 1.0f, sinks);
+        default: return false;
+        }
+    }
+    // MLA's, for the block's forward of a decode pass (mla_forward's hook)
+    bool mla_split(const strata::core::AttnSpec& at, const strata::blocks::MlaCache& mc, const float* qlat, const float* qrope,
+                   float* olat, float scale, int T, int pos0, int keys, const int* dpos) {
+        if (at.kv_lora_rank != 512 || T > cpu_max_t) return false;
+        const int H = at.n_head;
+        const g4pa::RowsIn q{qlat, (size_t) H * 512, 512}, q2{qrope, (size_t) H * at.head_k, (size_t) at.head_k};
+        if (at.head_rope == 64)
+            return attn_split<512, 64>(q, mc.latent, nullptr, olat, T, H, 1, pos0, 0, mc.slots, keys, dpos, 0x7fffffff, scale,
+                                       nullptr, q2, mc.k_rope);
+        if (at.head_rope == 32)
+            return attn_split<512, 32>(q, mc.latent, nullptr, olat, T, H, 1, pos0, 0, mc.slots, keys, dpos, 0x7fffffff, scale,
+                                       nullptr, q2, mc.k_rope);
+        return false;
+    }
     bool attn_lo = true;   // MANTISSA_G4_ATTN_LO=0: MLA's queries as one FP16 rounding, not two halves
     template <int D>
     bool attn_tc_d(const float* qq, const Layer& l, float* out, int T, int pos0) {
@@ -2002,9 +2085,9 @@ struct Engine {
         return true;
     }
     // (a block's shared memory past the 48 KB a kernel gets unasked: heads of 512)
-    template <int DR, bool LO>
+    template <int DR, bool LO, bool DEC = false>
     static bool attn_prompt_ready() {
-        const bool ok = cudaFuncSetAttribute(g4pa::k_prompt_attn<512, DR, LO>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        const bool ok = cudaFuncSetAttribute(g4pa::k_prompt_attn<512, DR, LO, DEC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int) sizeof(g4pa::Smem<8, DR>)) == cudaSuccess;
         if (!ok) cudaGetLastError();
         return ok;
@@ -2016,10 +2099,12 @@ struct Engine {
             int dev = 0, major = 0;
             cudaGetDevice(&dev);
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
             if (attn_tc_on > 1)
                 attn_tc_on = major >= 8 && attn_prompt_ready<0, true>() && attn_prompt_ready<32, true>() &&
                                      attn_prompt_ready<64, true>() && attn_prompt_ready<32, false>() &&
-                                     attn_prompt_ready<64, false>()
+                                     attn_prompt_ready<64, false>() && attn_prompt_ready<0, true, true>() &&
+                                     attn_prompt_ready<32, true, true>() && attn_prompt_ready<64, true, true>()
                                  ? 2 : 1;
             if (const char* v = std::getenv("MANTISSA_G4_ATTN_LO")) attn_lo = std::atoi(v) != 0;
         }
@@ -2054,6 +2139,7 @@ struct Engine {
     int q8_nin = 0, q8_cols = 0;
     void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1,
                 bool same_x = false) {
+        if (!same_x) q8_from = nullptr;   // (another input, or the same place written again)
         if (ncols >= mm_min) {
             const bool plain = type == 0 || type == 1 || type == 30;
             if (plain ? mm_plain(p, type, n_in, n_out, xin, yout, ncols) : mm_q(p, type, n_in, n_out, xin, yout, ncols)) {
@@ -2536,6 +2622,7 @@ struct Engine {
         CK(cudaHostAlloc(&h_logits, (size_t) logit_rows * c.n_vocab * 4, 0));
         CK(cudaMalloc(&d_amax, (size_t) logit_rows * 4));
         CK(cudaHostAlloc(&h_amax, (size_t) logit_rows * 4, 0));
+        CK(cudaMalloc(&d_best, (size_t) std::max(1, logit_rows) * kBestParts * sizeof(float4)));
         CK(cudaMalloc(&d_aprob, (size_t) logit_rows * 4));
         CK(cudaHostAlloc(&h_aprob, (size_t) logit_rows * 4, 0));
         CK(cudaMalloc(&d_topv, (size_t) logit_rows * kTopK * 4));
@@ -2638,7 +2725,7 @@ struct Engine {
         big_plan(hrows);
         kv_lend_setup();
         dev_init();
-        if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v);
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_NORMS")) norms_fused = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_QKV"); (!v || std::atoi(v) != 0) && !attn_blocks &&
@@ -2657,9 +2744,12 @@ struct Engine {
             bell_umwait = true;
         }
         if (const char* v = std::getenv("MANTISSA_G4_CPU_PREFETCH")) g4cpu::set_prefetch(std::atoi(v));
-        if (const char* v = std::getenv("MANTISSA_G4_ATTN_SPLIT"); !v || std::atoi(v) != 0)
-            CK(cudaMalloc(&attn_part, (size_t) cpu_max_t * c.n_head * kAttnSplits *
-                                          (std::max(c.head_full, c.head_swa) + 2) * 4));
+        if (const char* v = std::getenv("MANTISSA_G4_ATTN_SPLIT"); !v || std::atoi(v) != 0) {
+            int widest = std::max(c.head_full, c.head_swa);
+            for (const Layer& l : L) if (l.mla) widest = std::max(widest, 512);   // (its latent rows: mla_split)
+            attn_part_cap = (size_t) cpu_max_t * c.n_head * kAttnSplits * (widest + 2);
+            CK(cudaMalloc(&attn_part, attn_part_cap * 4));
+        }
         std::fprintf(stderr, "gemma4: CPU lane %s\n", pool ? ("on, " + std::to_string(pool->size()) + " threads, passes of up to " +
                                                              std::to_string(cpu_max_t) + " tokens" +
                                                              (lane_prompt > 0 ? ", in a prompt's the experts with up to " +
@@ -3922,7 +4012,8 @@ struct Engine {
     // a decode pass's attention in up to kAttnSplits blocks a (head, token) (MANTISSA_G4_ATTN_SPLIT=0: one, as before)
     static constexpr int kAttnSplits = 32;
     float* attn_part = nullptr;
-    bool attn_dec = true;   // k_attn_dec for a decode pass (MANTISSA_G4_ATTN_DEC=0: k_attn)
+    size_t attn_part_cap = 0;   // floats
+    int attn_dec = 2;   // a decode pass's attention: attn_split (MANTISSA_G4_ATTN_DEC=1: k_attn_dec, 0: k_attn)
     bool mlp_after = true;  // a dev pass's dense MLP after the CPU lane is rung
     bool norms_fused = true;
     double* rope_inv[2] = {nullptr, nullptr};   // the full layers' inverse frequencies and the sliding ones' (k_rope_inv)
@@ -3946,7 +4037,8 @@ struct Engine {
     double dev_gain = 1.5;
     int dev_admit_max = 16;   // (8 to 16: 54 -> 57% from the cache; with MTP 32 -> 33.4 tok/s on the RTX 5070 Laptop)
     long dev_skipped = 0, dev_gpu = 0, dev_cpu = 0;   // (an expert a layer a pass: in the table, not)
-    std::vector<int> learn_cand, learn_adm, layer_slots;   // dev_learn's
+    std::vector<int> learn_cand, learn_adm, layer_slots, learn_vict;   // dev_learn's
+    std::vector<std::pair<long long, int>> learn_fly;                  // (admissions on their way: their order, their slot)
     // MANTISSA_G4_ADMIT_FLOOR: each MoE layer keeps at least that share of slots / layers (0: off, 1: an equal share)
     double dev_floor = 0.0;
     int n_moe_layers = 0;
@@ -4167,7 +4259,8 @@ struct Engine {
                     const int key = li * c.n_expert + uniq[j];
                     const bool was = tab_now[key] != 0;
                     ++(was ? dev_gpu : dev_cpu);
-                    if (lookup(key) >= 0) { if (was) ++hits; continue; }
+                    // (lfu: the last use's order, which lookup keeps, is a prompt's; here it was a tenth of a millisecond)
+                    if (lfu ? where.count(key) != 0 : lookup(key) >= 0) { if (was) ++hits; continue; }
                     learn_cand.push_back(key);
                 }
             }
@@ -4183,15 +4276,36 @@ struct Engine {
                 for (int sl = 0; sl < n_slots; ++sl)
                     if (slot_key[sl] >= 0) ++layer_slots[slot_key[sl] / c.n_expert];
             }
+            // slots of one size and no floor: the victims are the same for every layer, so found at once, the least used
+            // first (looking through a thousand slots for each candidate was half of the time between two passes)
+            const bool one_size = lfu && cls_size.size() <= 1 && dev_floor <= 0;
+            size_t nv = 0;
+            learn_vict.clear();
+            if (one_size && !learn_cand.empty()) {
+                for (int sl = 0; sl < n_slots; ++sl)
+                    if (slot_key[sl] >= 0) learn_vict.push_back(sl);
+                const size_t k2 = std::min(learn_vict.size(), (size_t) dev_admit_max);
+                std::partial_sort(learn_vict.begin(), learn_vict.begin() + k2, learn_vict.end(), [&](int a, int b) {
+                    const double x = score[slot_key[a]], y = score[slot_key[b]];
+                    return x < y || (x == y && a < b);
+                });
+                learn_vict.resize(k2);
+            }
             bool rec = true;
             int adm_all = 0;
-            for (const int key : learn_cand) {
-                const int li = key / c.n_expert;
-                if (learn_adm[li] >= admit_per_layer || adm_all >= dev_admit_max) { ++dev_skipped; continue; }
+            for (size_t ci = 0; ci < learn_cand.size(); ++ci) {
+                const int key = learn_cand[ci], li = key / c.n_expert;
+                if (adm_all >= dev_admit_max) { dev_skipped += (long) (learn_cand.size() - ci); break; }
+                if (learn_adm[li] >= admit_per_layer) { ++dev_skipped; continue; }
                 int v = -1;
                 if (lfu && free_for(key, false) < 0) {
-                    v = dev_floor > 0 ? floor_victim(li) : lfu_victim(li);
-                    if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) { ++dev_skipped; continue; }
+                    v = one_size ? (nv < learn_vict.size() ? learn_vict[nv] : -1) : dev_floor > 0 ? floor_victim(li) : lfu_victim(li);
+                    if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) {
+                        if (one_size) { dev_skipped += (long) (learn_cand.size() - ci); break; }   // (the rest are used less)
+                        ++dev_skipped;
+                        continue;
+                    }
+                    if (one_size) ++nv;
                 }
                 if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
                 if (dev_floor > 0 && v >= 0) --layer_slots[slot_key[v] / c.n_expert];
@@ -4202,20 +4316,23 @@ struct Engine {
             }
             log_T = 0;
         }
-        std::fill(tab_now.begin(), tab_now.end(), 0ull);
-        for (int sl = 0; sl < n_slots; ++sl) {
-            const int key = slot_key[sl];
-            if (key < 0) continue;
-            const auto it = where.find(key);
-            if (it == where.end() || it->second.first != sl) continue;
-            if (slot_pending[sl]) {
-                const cudaError_t q = cudaEventQuery(slot_ev[sl]);
-                if (q == cudaErrorNotReady) continue;
-                CK(q);
-                slot_pending[sl] = 0;
-            }
-            tab_now[key] = (unsigned long long) slot_ptr(sl);
+        // the admissions that have landed: they land in their order, so a few queries tell, not one each
+        learn_fly.clear();
+        for (int sl = 0; sl < n_slots; ++sl)
+            if (slot_pending[sl]) learn_fly.push_back({slot_nth[sl], sl});
+        std::sort(learn_fly.begin(), learn_fly.end());
+        size_t landed = 0;
+        for (size_t end = learn_fly.size(); landed < end;) {
+            const size_t mid = (landed + end) / 2;
+            const cudaError_t q = cudaEventQuery(slot_ev[learn_fly[mid].second]);
+            if (q == cudaErrorNotReady) { end = mid; continue; }
+            CK(q);
+            landed = mid + 1;
         }
+        for (size_t i = 0; i < landed; ++i) slot_pending[learn_fly[i].second] = 0;
+        std::fill(tab_now.begin(), tab_now.end(), 0ull);
+        for (int sl = 0; sl < n_slots; ++sl)
+            if (const int key = slot_key[sl]; key >= 0 && !slot_pending[sl]) tab_now[key] = (unsigned long long) slot_ptr(sl);
         if (tab_now != tab_dev) {
             std::memcpy(h_tab, tab_now.data(), tab_now.size() * 8);
             h2d_small(d_tab, h_tab, h_tab_d, tab_now.size() * 8);
@@ -4350,9 +4467,18 @@ struct Engine {
                 strata::blocks::MlaCache& mc = l.mc;
                 if (T >= mm_min && !gmode && mla_prompt_ok(spec.layers[li].attn))
                     mla_prompt(li, T, pos0);
-                else if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, o, T, pos0, blk_scratch, s,
-                                                      gmode ? d_pos : nullptr))
+                else if (!strata::blocks::mla_forward(
+                             spec.layers[li].attn, E, c.eps, l.mw, mc, h, o, T, pos0, blk_scratch, s, gmode ? d_pos : nullptr,
+                             nullptr, [&](const float* qlat, const float* qrope, float* olat, float scale) {
+                                 return mla_split(spec.layers[li].attn, mc, qlat, qrope, olat, scale, T, pos0,
+                                                  gmode ? max_ctx : pos0 + T, gmode ? d_pos : nullptr);
+                             }))
                     die("layer " + std::to_string(li) + ": the MLA block refused it");
+                if (check_on() && !gmode && T <= cpu_max_t) {   // (mla_split against the block's attention, the products alike)
+                    if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, chk_buf, T, pos0, blk_scratch, s))
+                        die("layer " + std::to_string(li) + ": the MLA block refused it");
+                    check_cmp(o, chk_buf, (size_t) T * E, "MLA attention (decode)", li, T, pos0, 0);
+                }
             } else if (attn_blocks && span_lo < 0) {   // (an image's pass: the engine's own kernels, which take its span)
                 namespace sb = strata::blocks;
                 auto lin = [](const DW& w) { return sb::Linear{w.p, w.type, w.n_in, w.n_out}; };
@@ -4436,7 +4562,11 @@ struct Engine {
                         const int ns = attn_part && n <= cpu_max_t && span_lo < 0
                                            ? std::max(1, std::min(kAttnSplits, (keys + 255) / 256)) : 1;
                         float* pt = ns > 1 ? attn_part : nullptr;
-                        if (attn_dec && n <= cpu_max_t && span_lo < 0 && (D == 256 || D == 512)) {
+                        const bool split = n <= cpu_max_t && span_lo < 0 &&
+                                           attn_split_d(D, qt, l.Kc, l.Vc, at, n, Hq, Hk, p0 + t0, l.swa ? c.window : 0,
+                                                        l.slots, keys, dp, 0x7fffffff, l.sinks);
+                        if (split) {
+                        } else if (attn_dec && n <= cpu_max_t && span_lo < 0 && (D == 256 || D == 512)) {
                             if (D == 256)
                                 k_attn_dec<256><<<dim3(Hq, n, ns), 128, 0, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, Hq / Hk,
                                                                                p0 + t0, l.swa ? c.window : 0, l.slots,
@@ -4450,7 +4580,7 @@ struct Engine {
                                 qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk, p0 + t0, l.swa ? c.window : 0, l.slots,
                                 0x7fffffff, span_lo, span_hi, ns, pt, dp, l.sinks);
                         }
-                        if (ns > 1) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns, l.sinks);
+                        if (ns > 1 && !split) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns, l.sinks);
                         if (check_on() && !gmode && (size_t) n * Hq * D <= chk_cap) {
                             // (MANTISSA_G4_CHECK: a decode pass's attention against k_attn in one block a head, the
                             // reference the prompt's kernels are checked with too)
@@ -4859,8 +4989,7 @@ struct Engine {
                 CK(cudaMemcpyAsync(bb, m_next_post ? x : hin, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
             if (lite_now && lite == 1) {   // (greedy: each row's best on the GPU, its index the only copy back)
-                for (int r = 0; r < rows; ++r) k_argmax<<<1, 1024, 0, s>>>(logits + (size_t) r * c.n_vocab, c.n_vocab, d_amax + r,
-                                                                        nx_mode == 1 ? d_aprob + r : nullptr);
+                best_tokens(logits, rows, d_amax, nx_mode == 1 ? d_aprob : nullptr, 0.0f);
                 CK(cudaMemcpyAsync(h_amax, d_amax, (size_t) rows * 4, cudaMemcpyDeviceToHost, s));
                 if (nx_mode == 1)   // (a guess: its chance too, for --mtp-min-p)
                     CK(cudaMemcpyAsync(h_aprob, d_aprob, (size_t) rows * 4, cudaMemcpyDeviceToHost, s));
@@ -4964,15 +5093,13 @@ struct Engine {
     int* h_tok = nullptr;
     float *d_p = nullptr, *h_p = nullptr;   // each guess's probability under the drafter
     float m_min_p = 0.0f;                   // --mtp-min-p
-    bool m_chain = false;                   // MANTISSA_G4_MTP_CHAIN: held against a guess's chance times those before it
     bool m_log = false;                     // MANTISSA_G4_MTP_LOG: a line a round on stderr
-    // whether guess i, whose own chance is p, ends the round before it (the first never does: a pass verifies one
-    // token anyway); chance: the product so far, 1 at a round's start
+    // whether guess i, whose chance is p, ends the round before it (the first never does: a pass verifies one token
+    // anyway).  Held against the product of the round's chances instead, 812 rounds of Gemma 4 gained 1% at best
     float m_ps[16] = {};                    // (each guess's chance in the last draft)
-    bool guess_ends(int i, float p, float& chance) {
+    bool guess_ends(int i, float p) {
         if (i < 16) m_ps[i] = p;
-        chance *= p;
-        return i > 0 && (m_chain ? chance : p) < m_min_p;
+        return i > 0 && p < m_min_p;
     }
     bool m_attn_split = true;               // MANTISSA_G4_MTP_SPLIT=0: a guess's attention one block a head
     bool m_dev_embed = true;                // MANTISSA_G4_MTP_DEV=0: a stop on the host for every guess, as before
@@ -5021,7 +5148,6 @@ struct Engine {
             m_head = !v || std::atoi(v) != 0 ? upload_q4_0("token_embd.weight") : upload_w("token_embd.weight");
         }
         if (const char* v = std::getenv("MANTISSA_G4_MTP_PROF")) m_prof = std::atoi(v) != 0;
-        if (const char* v = std::getenv("MANTISSA_G4_MTP_CHAIN")) m_chain = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_MTP_LOG")) m_log = std::atoi(v) != 0;
         if (m_prof)
             for (auto& ev : m_pev) CK(cudaEventCreate(&ev));
@@ -5177,11 +5303,10 @@ struct Engine {
         const int lite0 = lite;
         lite = 1;   // (greedy guesses: each one's best token found on the GPU)
         nx_mode = 1;
-        float chance = 1.0f;
         for (int i = 0; i < n; ++i) {
             forward(&tok, 1, pos - 1 + i, true);
             const float p = last_lite == 1 && h_aprob ? h_aprob[last_row] : 1.0f;
-            if (guess_ends(i, p, chance)) break;
+            if (guess_ends(i, p)) break;
             tok = argmax();
             out.push_back(tok);
         }
@@ -5226,7 +5351,6 @@ struct Engine {
         }
         const bool prof = m_prof && n <= 16;
         int ran = 0;
-        float chance = 1.0f;
         for (int i = 0; i < n; ++i) {
             if (prof) CK(cudaEventRecord(m_pev[3 * i], s));
             if (on_dev)
@@ -5249,14 +5373,17 @@ struct Engine {
                 // (the keys split over blocks of at least 256, as the target's decode: one block a head left most
                 // of the GPU idle, a guess's attention growing with the context; MANTISSA_G4_MTP_SPLIT=0: one)
                 const int keys = l.swa ? std::min(m_window, pos) : pos;
-                int ns = m_attn_split && attn_part ? std::max(1, std::min(kAttnSplits, (keys + 255) / 256)) : 1;
-                if ((size_t) Hq * ns * (l.D + 2) >
-                    (size_t) cpu_max_t * c.n_head * kAttnSplits * (std::max(c.head_full, c.head_swa) + 2))
-                    ns = 1;
-                k_attn<<<dim3(Hq, 1, ns), TB, (size_t) (TB / 32) * l.D * 4, s>>>(
-                    m_q, tl.Kc, tl.Vc, m_att, Hq, l.Hk, l.D, Hq / l.Hk, pos + i, l.swa ? m_window : 0, tl.slots, pos - 1,
-                    -1, -1, ns, ns > 1 ? attn_part : nullptr);
-                if (ns > 1) k_attn_merge<<<dim3(Hq, 1), TB, 0, s>>>(attn_part, m_att, Hq, l.D, ns);
+                if (!m_attn_split || !attn_split_d(l.D, m_q, tl.Kc, tl.Vc, m_att, 1, Hq, l.Hk, pos + i, l.swa ? m_window : 0,
+                                                   tl.slots, keys, nullptr, pos - 1, nullptr)) {
+                    int ns = m_attn_split && attn_part ? std::max(1, std::min(kAttnSplits, (keys + 255) / 256)) : 1;
+                    if ((size_t) Hq * ns * (l.D + 2) >
+                        (size_t) cpu_max_t * c.n_head * kAttnSplits * (std::max(c.head_full, c.head_swa) + 2))
+                        ns = 1;
+                    k_attn<<<dim3(Hq, 1, ns), TB, (size_t) (TB / 32) * l.D * 4, s>>>(
+                        m_q, tl.Kc, tl.Vc, m_att, Hq, l.Hk, l.D, Hq / l.Hk, pos + i, l.swa ? m_window : 0, tl.slots, pos - 1,
+                        -1, -1, ns, ns > 1 ? attn_part : nullptr);
+                    if (ns > 1) k_attn_merge<<<dim3(Hq, 1), TB, 0, s>>>(attn_part, m_att, Hq, l.D, ns);
+                }
                 mv(l.o, m_att, m_o);
                 k_add_rms<<<1, TB, 0, s>>>(m_x, m_o, l.post_attn, m_a, mE, c.eps, nullptr);
                 rms(m_a, l.ffn_norm, m_y, mE);
@@ -5269,7 +5396,7 @@ struct Engine {
             if (prof) CK(cudaEventRecord(m_pev[3 * i + 1], s));
             rms(m_x, m_out_norm, m_y, mE);
             mv(m_head, m_y, m_logits);
-            k_argmax<<<1, 1024, 0, s>>>(m_logits, c.n_vocab, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
+            best_tokens(m_logits, 1, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
             if (prof) { CK(cudaEventRecord(m_pev[3 * i + 2], s)); ran = i + 1; }
             mv(m_post, m_next_post ? m_y : m_x, bb);
             if (on_dev) continue;
@@ -5278,7 +5405,7 @@ struct Engine {
             CK(cudaStreamSynchronize(s));
             // --mtp-min-p: a guess the drafter gives less than this chance ends the round (the first is always kept:
             // a pass verifies one token anyway) - the target's pass over fewer tokens reads fewer experts
-            if (guess_ends(i, h_p[i], chance)) break;
+            if (guess_ends(i, h_p[i])) break;
             tok = h_tok[i];
             out.push_back(tok);
         }
@@ -5287,7 +5414,7 @@ struct Engine {
             CK(cudaMemcpyAsync(h_p, d_p, (size_t) n * 4, cudaMemcpyDeviceToHost, s));
             CK(cudaStreamSynchronize(s));
             for (int i = 0; i < n; ++i) {
-                if (guess_ends(i, h_p[i], chance)) break;
+                if (guess_ends(i, h_p[i])) break;
                 out.push_back(h_tok[i]);
             }
         }
@@ -5336,6 +5463,12 @@ struct Engine {
     long topk_n = 0, topk_bad = 0;
     int lite = 0, last_lite = 0;
     bool lite_ok = true;
+    float4* d_best = nullptr;           // best_tokens' parts, [logit_rows][kBestParts]
+    // each row's best token into tok, its chance into prob when not null (k_best_part)
+    void best_tokens(const float* lg, int rows, int* tok, float* prob, float cap) {
+        k_best_part<<<dim3(kBestParts, rows), 256, 0, s>>>(lg, c.n_vocab, d_best, kBestParts, prob != nullptr, cap);
+        k_best_join<<<rows, 32, 0, s>>>(d_best, kBestParts, tok, prob);
+    }
     float *d_aprob = nullptr, *h_aprob = nullptr;   // the chance of a guess's best token (the model's own MTP block)
     int *d_amax = nullptr, *h_amax = nullptr, *d_topi = nullptr, *h_topi = nullptr;
     float *d_topv = nullptr, *h_topv = nullptr;
@@ -5432,6 +5565,39 @@ struct DraftPolicy {
         for (int k = 0; k <= kmax; ++k)
             if (n[k]) std::fprintf(f, " %d: %d rounds, %.1f tok/s;", k, seen[k], 1000.0 * rate(k));
         std::fprintf(f, "\n");
+    }
+};
+
+// How many of the suffix drafter's guesses are worth checking: the Qwen4 engine's policy, from how often guesses after
+// a match of that length held and what a round of that many tokens takes.  On GLM-4.7-Flash (RTX 5070 Laptop) always 3
+// gave 11% on a text that repeats itself (2 of 3 kept) and cost 3-5% on code and prose (1 in 3).
+// MANTISSA_G4_SUFFIX_ADAPT=0: always all of them.
+struct LookupGate {
+    static constexpr int kRetry = 12;   // refused this many times in a row, one guess is tried: the text may have changed
+    static constexpr int kProbes = 3;   // the first rounds of all the guesses, then of one: what each takes, before deciding
+    strata::spec::DraftPolicy pol;
+    bool on = true;
+    int refused = 0;
+    int seen[strata::spec::DraftPolicy::kMaxT + 1] = {};
+    explicit LookupGate(int max_t) : pol(max_t) {
+        if (const char* v = std::getenv("MANTISSA_G4_SUFFIX_ADAPT")) on = std::atoi(v) != 0;
+    }
+    // of ks guesses after a match of `match` tokens, how many to check in place of a round of t tokens
+    int pick(int ks, int match, int t) {
+        if (!on || ks <= 0) return ks;
+        if (seen[std::min(ks + 1, strata::spec::DraftPolicy::kMaxT)] < kProbes) return ks;
+        if (seen[2] < kProbes) return 1;
+        const auto p = pol.choose(t, ks, match);
+        if (p.lookup) { refused = 0; return std::min(ks, p.t - 1); }
+        if (++refused < kRetry) return 0;
+        refused = 0;
+        return 1;
+    }
+    // a round of t tokens (its own guesses, or none), `kept` of its guesses held
+    void add(bool lookup, int t, int kept, int match, double ms) {
+        t = std::min(t, strata::spec::DraftPolicy::kMaxT);
+        if (seen[t]++ == 0) ms = 0;   // (its first: the graph's capture)
+        pol.observe(lookup, t, kept, match, ms);
     }
 };
 
@@ -5556,6 +5722,7 @@ int main(int argc, char** argv) {
     DraftPolicy drafts_pol;
     drafts_pol.kmax = mtp_k;
     if (const char* v = std::getenv("MANTISSA_G4_MTP_ADAPT")) drafts_pol.on = std::atoi(v) != 0;
+    LookupGate look(std::max(suffix_k, e.nextn_want ? mtp_k : 0) + 1);
     e.any_arch = any_arch;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
@@ -5581,6 +5748,15 @@ int main(int argc, char** argv) {
     if (!serve) {
         if (tokens.empty()) die("--tokens or --serve");
         std::vector<int> toks = parse_ids(tokens);
+        // MANTISSA_G4_GIVEN=N: --tokens' last N are an answer already written, taken token by token in place of the
+        // model's choices, so that two runs guess at the same text and the guesses they keep compare
+        std::vector<int> given;
+        if (const char* v = std::getenv("MANTISSA_G4_GIVEN"))
+            if (const int n = std::atoi(v); n > 0 && n < (int) toks.size()) {
+                given.assign(toks.end() - n, toks.end());
+                toks.resize(toks.size() - n);
+                gen = n;
+            }
         if (toks.empty()) die("no tokens");
         if (!dump.empty()) {
             e.dump_dir = dump;
@@ -5602,7 +5778,8 @@ int main(int argc, char** argv) {
             // with the drafter: the last token and k guesses in one pass, greedy; the guesses kept up to the first
             // one the target would not have picked, and the target's own token after them
             e.keep_hidden(e.last_row);
-            int t = e.argmax(), pos = (int) toks.size();
+            auto pick = [&](int model) { return out.size() < given.size() ? given[out.size()] : model; };
+            int t = pick(e.argmax()), pos = (int) toks.size();
             out.push_back(t);
             while ((int) out.size() < gen && !is_eos(t)) {
                 const double r0 = now_s();
@@ -5611,7 +5788,7 @@ int main(int argc, char** argv) {
                 const int k = std::min({kp, gen - (int) out.size(), max_ctx - pos - 1});
                 if (kp == 0 && max_ctx - pos - 1 >= 1) {   // (a plain pass: the token after t, as without the drafter)
                     e.forward(&t, 1, pos, true);
-                    t = e.argmax();
+                    t = pick(e.argmax());
                     out.push_back(t);
                     e.keep_hidden(e.last_row);
                     pos += 1;
@@ -5626,7 +5803,7 @@ int main(int argc, char** argv) {
                 ++e.m_rounds;
                 int j = 0;
                 for (;; ++j) {
-                    const int s2 = e.argmax_row(j);
+                    const int s2 = pick(e.argmax_row(j));
                     out.push_back(s2);
                     t = s2;
                     if (is_eos(s2) || (int) out.size() >= gen || j == kk || s2 != v[j + 1]) break;
@@ -5646,17 +5823,20 @@ int main(int argc, char** argv) {
             out.push_back(t);
             std::vector<int32_t> g((size_t) suffix_k);
             while ((int) out.size() < gen && !is_eos(t)) {
+                const double r0 = now_s();
                 sfx.append(t);
                 const int kmax = std::min({suffix_k, gen - (int) out.size(), max_ctx - pos - 1});
-                const int kk = kmax >= 1 ? sfx.propose(kmax, g.data()) : 0;
+                const int kk = kmax >= 1 ? look.pick(sfx.propose(kmax, g.data()), sfx.last_match(), 1) : 0;
                 if (kk == 0) {
                     if (max_ctx - pos - 1 < 0) break;
                     e.forward(&t, 1, pos, true);
                     t = e.argmax();
                     out.push_back(t);
                     pos += 1;
+                    look.add(false, 1, 0, 0, (now_s() - r0) * 1e3);
                     continue;
                 }
+                const int match = sfx.last_match();
                 std::vector<int> v(g.begin(), g.begin() + kk);
                 v.insert(v.begin(), t);
                 e.forward(v.data(), kk + 1, pos, true, true);
@@ -5672,6 +5852,7 @@ int main(int argc, char** argv) {
                 }
                 t = out.back();
                 pos += j + 1;
+                look.add(true, kk + 1, j, match, (now_s() - r0) * 1e3);
             }
         } else {
             for (int n = 0; n < gen; ++n) {
@@ -6034,6 +6215,7 @@ int main(int argc, char** argv) {
             sfx.append(ctx_ids.data(), ctx_ids.size());
         }
         bool sfx_round = false;   // (the drafts the last pass checked are the suffix drafter's)
+        int sfx_match = 0;        // (the match they followed)
         const long sacc0 = e.s_accepted, sdr0 = e.s_drafted;
         std::vector<int> recent(ids.end() - std::min<size_t>(ids.size(), (size_t) std::max(pen_n, 0)), ids.end());
         std::vector<float> lg(e.c.n_vocab);
@@ -6127,7 +6309,10 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 const double rn = now_s();
-                if (pk >= 0) drafts_pol.add(pk, (rn - pr0) * 1e3, n_out - pn0);
+                if (pk >= 0 && !sfx_round) drafts_pol.add(pk, (rn - pr0) * 1e3, n_out - pn0);
+                // (a round of the block's own guesses counts as one of all it may make)
+                if (sfx_on && pr0 > 0 && (sfx_round || pk >= 0))
+                    look.add(sfx_round, 1 + (sfx_round ? (int) drafts.size() : pk), j, sfx_match, (rn - pr0) * 1e3);
                 if (e.m_log && pk > 0 && !sfx_round) {
                     std::fprintf(stderr, "gemma4: mtp round: %zu guesses, %.2f ms, %d tokens; chances", drafts.size(),
                                  (rn - pr0) * 1e3, n_out - pn0);
@@ -6146,7 +6331,8 @@ int main(int argc, char** argv) {
                     for (size_t q = sfx.size(); q < ctx_ids.size(); ++q) sfx.append((int32_t) ctx_ids[q]);
                     sfx.append((int32_t) t);   // (t joins ctx_ids below: the two stay one apart until then)
                     const int kmax = std::min({suffix_k, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1});
-                    if (kmax >= 1) ks = sfx.propose(kmax, sfx_buf.data());
+                    if (kmax >= 1) ks = look.pick(sfx.propose(kmax, sfx_buf.data()), sfx.last_match(), k + 1);
+                    sfx_match = sfx.last_match();
                 }
                 sfx_round = ks > 0;
                 if (ks > 0) {

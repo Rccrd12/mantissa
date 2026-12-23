@@ -13,6 +13,10 @@
 // MLA's attention in its latent space (DeepSeek 2, GLM-4.7-Flash) is the same kernel with DR > 0: the values are the
 // keys' latent rows, copied once, and DR rope dims that all the heads share join the scores (a few warps take 16 each).
 //
+// A decode pass (DEC) has a few queries and the whole conversation as keys: one block a KV head would leave most of the
+// GPU idle, so its keys are split over blocks (grid z), each writing its partial sums for a merge.  What the queries
+// share is still read once: a full layer's K and V go by in one pass of the memory, not one a head and token.
+//
 // The kernel is written over a few primitives (the tensor core product, the asynchronous copy) so that
 // prompt_attn_test.cpp can run it without a GPU.  mma.sync m16n8k16 and cp.async need sm_80: an older build's kernel
 // traps, and attn_prompt() never launches it there.
@@ -88,6 +92,22 @@ struct Smem {
 struct RowsIn { const float* p; size_t tok, head; };
 struct RowsOut { float* p; size_t tok, head; };
 
+// a decode pass's keys over n blocks: split z's sums at part[((token * Hq + head) * n + z) * (D + 2)] - the values', then
+// the largest score they are scaled to and the weights' sum (0: no key).  pos (null: 0) is added to pos0 on the device, as
+// a graph replayed at other positions needs; keys past `last` are not read (the MTP drafter's queries are past the
+// model's last position); scale multiplies the queries
+struct Dec {
+    float* part = nullptr;
+    const int* pos = nullptr;
+    int n = 1, last = 0x7fffffff;
+    float scale = 1.0f;
+};
+constexpr int kSplitKeys = 64;   // keys a split at least
+__device__ __forceinline__ int split_keys(int len, int n) {   // ... and how many: whole steps
+    const int k = (len + n - 1) / n;
+    return k <= kSplitKeys ? kSplitKeys : (k + CH - 1) / CH * CH;
+}
+
 // where (key, dim) of a tile is: the row's pieces of 8 values XORed by the key, so that a tensor core's 32 loads, by
 // key (K) or by dim (V), never meet in a bank
 __device__ __forceinline__ int at(int key, int dim) {
@@ -95,14 +115,14 @@ __device__ __forceinline__ int at(int key, int dim) {
 }
 
 // q, out: T tokens x Hq heads x D; K, V [ring][Hk][D]; grid: ceil(T / (32 / hb)) x Hq / hb, hb a power of two that
-// divides Hq / Hk; blocks of D / 2 threads.  sinks: one more score a head, with no value (null: none).  DR > 0 (one KV
+// divides Hq / Hk, x dec.n in a decode pass; blocks of D / 2 threads.  sinks: one more score a head, with no value (null: none).  DR > 0 (one KV
 // head): V is not read, the values are K's rows; q2 (rows of DR) . K2 [ring][DR] joins the scores.  LO false: a query is
 // its FP16 rounding alone.
-template <int D, int DR = 0, bool LO = true>
+template <int D, int DR = 0, bool LO = true, bool DEC = false>
 __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
     k_prompt_attn(RowsIn q, const uint16_t* __restrict__ K, const uint16_t* __restrict__ V, RowsOut out, int T, int Hq,
                   int Hk, int hb, int pos0, int window, int ring, const float* __restrict__ sinks, RowsIn q2,
-                  const uint16_t* __restrict__ K2) {
+                  const uint16_t* __restrict__ K2, Dec dec = Dec()) {
     constexpr int W = D / DW, PER = CH / W;   // warps (and threads a row of the softmax); keys a thread of it
     static_assert(D % DW == 0 && (W == 1 || W == 2 || W == 4 || W == 8), "heads of 64, 128, 256 or 512");
     static_assert(DR % 16 == 0 && DR / 16 <= W, "a warp takes at most 16 rope dims");
@@ -110,8 +130,16 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
     Smem<W, DR>& S = *reinterpret_cast<Smem<W, DR>*>(smem);
     const int tb = NQ / hb, t0 = blockIdx.x * tb, nt = min(tb, T - t0), h0 = blockIdx.y * hb, kh = h0 / (Hq / Hk);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gid = lane >> 2, tig = lane & 3, dim0 = warp * DW;
-    const int hi = pos0 + t0 + nt - 1, lo = window > 0 ? max(0, pos0 + t0 - window + 1) : 0;   // the keys' positions
-    const int steps = (hi - lo) / CH + 1, slot0 = lo % ring;
+    if constexpr (DEC)
+        if (dec.pos) pos0 += *dec.pos;
+    int hi = pos0 + t0 + nt - 1, lo = window > 0 ? max(0, pos0 + t0 - window + 1) : 0;   // the keys' positions
+    if constexpr (DEC) {
+        hi = min(hi, dec.last);
+        const int per = split_keys(hi - lo + 1, dec.n);
+        lo += (int) blockIdx.z * per;
+        hi = min(hi, lo + per - 1);
+    }
+    const int steps = hi >= lo ? (hi - lo) / CH + 1 : 0, slot0 = lo % ring;
 
     // this warp's dims of the queries: rows 16 m + gid and + 8, as the products' A
     auto frag = [&](const RowsIn& from, int m, int d0, uint32_t* fh, uint32_t* fl) {
@@ -121,6 +149,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
             float2 x = make_float2(0.0f, 0.0f);
             if (t < nt)
                 x = *reinterpret_cast<const float2*>(from.p + (size_t) (t0 + t) * from.tok + (size_t) (h0 + r % hb) * from.head + d);
+            if constexpr (DEC) x = make_float2(x.x * dec.scale, x.y * dec.scale);
             const uint32_t h = h2_bits(x.x, x.y);
             const float2 f = h2_floats(h);
             fh[i] = h;
@@ -235,7 +264,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
                 float s = 0.0f;
 #pragma unroll
                 for (int w = 0; w < W; ++w) s += S.part[w][row][cell];
-                x[j] = row_t < nt && kp <= qp && kp >= klo ? s : -INFINITY;
+                x[j] = row_t < nt && kp <= qp && kp >= klo && (!DEC || kp <= hi) ? s : -INFINITY;
                 mx = fmaxf(mx, x[j]);
             }
 #pragma unroll
@@ -289,6 +318,25 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
             }
         }
         __syncwarp();   // (the values are read: the next copy goes there)
+    }
+    if constexpr (DEC) {
+        if (dec.part) {
+            auto to = [&](int r) {
+                return dec.part + (((size_t) (t0 + r / hb) * Hq + h0 + r % hb) * dec.n + blockIdx.z) * (D + 2);
+            };
+            if (sub == 0 && row_t < nt) *reinterpret_cast<float2*>(to(row) + D) = make_float2(r_max, r_sum);
+#pragma unroll
+            for (int m = 0; m < 2; ++m)
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int r = 16 * m + gid + 8 * i;
+                    if (r / hb >= nt) continue;
+                    float* o = to(r) + dim0 + 2 * tig;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) *reinterpret_cast<float2*>(o + 8 * j) = make_float2(acc[m][j][2 * i], acc[m][j][2 * i + 1]);
+                }
+            return;
+        }
     }
     if (sub == 0) {
         float f = r_sum > 0.0f ? 1.0f / r_sum : 0.0f;
