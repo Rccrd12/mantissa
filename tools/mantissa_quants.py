@@ -123,11 +123,12 @@ QWEN4_IDS = ("qwen4-35b", "qwen4-35b-a3b", "qwen4-35b-a3b-ud-q4_k_s", "qwen4-35b
 QWEN4 = "qwen4-35b"
 # Qwen4-35B-A3B's GGUFs the setup offers, smallest first: the setup's key (mantissa.QWEN_UNSLOTH) -> the quant.
 # ISTA-DASLab's GSQ-RCO IQ3_XXS first (11.3 GiB of experts; the one recommended on a GPU under 10 GB: as fast as
-# UD-IQ4_XS on the 8 GB laptop with DFlash 2, prompts read 9-15% faster, 4 GB more RAM free), then unsloth's Q3 and Q4.
+# UD-IQ4_XS on the 8 GB laptop with DFlash 2, prompts read 9-15% faster, 4 GB more RAM free), then AgentionAI's Gyro ones, then unsloth's.
 # UD-Q4_K_S keeps its key from before ("qwen4-35b": the installs and configs that name it).  Each key's manifest is
 # tools/qwen/download_qwen4_35b_<the key past "qwen4-35b-">.json (qwen4_manifest_name; Lumo reads them by that name).
 QWEN4_GSQ = "qwen4-35b-gsq-iq3_xxs"
 QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
+                "qwen4-35b-gyro-m-fast": "Gyro-M-fast", "qwen4-35b-gyro-l-fast": "Gyro-L-fast",
                 "qwen4-35b-iq1_s": "UD-IQ1_S", "qwen4-35b-iq1_m": "UD-IQ1_M",
                 "qwen4-35b-iq2_xxs": "UD-IQ2_XXS", "qwen4-35b-iq2_xs": "UD-IQ2_XS", "qwen4-35b-iq2_s": "UD-IQ2_S",
                 "qwen4-35b-iq2_m": "UD-IQ2_M",
@@ -141,12 +142,17 @@ QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
 # 8 GB, 63 GB of RAM (setup, --bench, a chat: 104 / 93 / 80 / 70 / 62 / 55 / 51 tok/s), placed after GSQ-RCO so that it stays the smallest one recommended; their
 # answers on a 16/32 GB PC not measured)
 QWEN4_NOT_RECOMMENDED = frozenset({"qwen4-35b-q5_k_m", "qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs",
-                                   "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s", "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl"})
+                                   "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s", "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl",
+                                   "qwen4-35b-gyro-m-fast", "qwen4-35b-gyro-l-fast"})
 # who made each quant's files (unsloth unless named here)
-QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
+QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab", "qwen4-35b-gyro-m-fast": "AgentionAI", "qwen4-35b-gyro-l-fast": "AgentionAI"}
+# the vocabulary file mantissa-vision opens in place of a quant's own GGUF, in <model folder>/vision, when the GGUF holds
+# types its llama.cpp can't read (Gyro's: tools/vision_vocab.py writes it)
+QWEN4_VISION_VOCAB = "qwen4-vocab.gguf"
 # the other files the setup offers, as shown after the model's name
 OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, quant in QWEN4_QUANTS.items()}
 OTHERS.update({("mistral5", q): f"AgentionAI {q}" for q in ("Gyro-S", "Gyro-M")})
+OTHERS.update({("ik2", q): f"AgentionAI {q}" for q in ("Gyro-S", "Gyro-M")})
 # Any other of unsloth's Qwen4-35B-A3B files, once a setup read it from Hugging Face (mantissa.py qwen_another: its
 # header checked, its bytes and sha256 from the API): its manifest written beside the others, as
 # tools/qwen/download_qwen4_35b_hf-<quant>.json, and its key qwen4-35b-hf-<quant> (lower case, "UD-" kept: never one of
@@ -364,7 +370,7 @@ def qwen4_mtp_spec(mtp_dir) -> int:
 
 
 def qwen4_maker(key: str) -> str:
-    """Who made a Qwen4 quant's files: "unsloth", "ISTA-DASLab"."""
+    """Who made a Qwen4 quant's files: "unsloth", "ISTA-DASLab", "AgentionAI"."""
     return QWEN4_MAKERS.get(key, "unsloth")
 
 

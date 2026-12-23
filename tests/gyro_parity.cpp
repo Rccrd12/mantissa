@@ -52,7 +52,7 @@ int main() {
     cudaStream_t st;
     CK(cudaStreamCreate(&st));
     struct Shape { int in, out; };
-    for (int type : {144, 145, 146, 150, 151}) {
+    for (int type : {144, 145, 146, 147, 148, 149, 150, 151}) {
         const size_t bs = tq::block_bytes(type);
         if (!k::tq_supported(type) || k::native_mmvq_supported(type)) { std::printf("FAIL type %d: support\n", type); ++fails; continue; }
         for (const Shape sh : {Shape{768, 4096}, Shape{4096, 768}, Shape{128, 3}}) {
