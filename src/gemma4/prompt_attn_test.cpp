@@ -2,7 +2,7 @@
 // block's threads are fibers that meet at the barriers, a tensor core's product is computed from what the 32 lanes
 // hold, and an asynchronous copy lands only when it is waited for (its place holds NaNs until then, as all of shared
 // memory at a block's start).  Against the attention written plainly in FP64: heads of 64 to 512, grouped heads,
-// a sliding window over a ring, a sink, prompts that do not fill their last block.
+// a sliding window over a ring, a sink, MLA's latent rows with their rope keys, prompts that do not fill their last block.
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -176,28 +176,37 @@ static void run_block(int threads, const std::function<void()>& body) {
     }
 }
 
-template <int D>
+template <int D, int DR = 0>
 static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, bool with_sinks) {
     std::mt19937 rng((unsigned) (D + T * 7 + pos0 * 31 + Hq));
     std::normal_distribution<float> nd;
     const float qs = 10.0f / std::sqrt((float) D);   // (scores of tens, as a model's)
     std::vector<float> q((size_t) T * Hq * D), out(q.size(), -7.0f), sinks((size_t) Hq);
     std::vector<uint16_t> K((size_t) ring * Hk * D, 0x7e00), V(K);   // (never written slots hold NaNs)
+    // MLA (DR > 0): rows [head][token] as the engine's, the rope's part apart
+    std::vector<float> q2((size_t) T * Hq * std::max(1, DR));
+    std::vector<uint16_t> K2((size_t) ring * std::max(1, DR), 0x7e00);
+    const size_t tok = DR ? D : (size_t) Hq * D, head = DR ? (size_t) T * D : D;
     for (float& v : q) v = nd(rng) * qs;
+    for (float& v : q2) v = nd(rng) * qs;
     for (float& v : sinks) v = 5.0f + nd(rng);
     const int first = std::max(0, pos0 + T - ring);
     for (int p = first; p < pos0 + T; ++p)
         for (int i = 0; i < Hk * D; ++i) {
             K[(size_t) (p % ring) * Hk * D + i] = g4pa::f_half(nd(rng));
-            V[(size_t) (p % ring) * Hk * D + i] = g4pa::f_half(nd(rng));
+            V[(size_t) (p % ring) * Hk * D + i] = DR ? K[(size_t) (p % ring) * Hk * D + i] : g4pa::f_half(nd(rng));
         }
+    for (int p = first; p < pos0 + T; ++p)
+        for (int i = 0; i < DR; ++i) K2[(size_t) (p % ring) * DR + i] = g4pa::f_half(nd(rng));
     const int tb = g4pa::NQ / hb;
     for (int y = 0; y < Hq / hb; ++y)
         for (int x = 0; x < (T + tb - 1) / tb; ++x) {
             emu::block_idx = {x, y, 0};
             run_block(D / 2, [&] {
-                g4pa::k_prompt_attn<D>(q.data(), K.data(), V.data(), out.data(), T, Hq, Hk, hb, pos0, window, ring,
-                                       with_sinks ? sinks.data() : nullptr);
+                g4pa::k_prompt_attn<D, DR>({q.data(), tok, head}, K.data(), DR ? nullptr : V.data(),
+                                           {out.data(), tok, head}, T, Hq, Hk, hb, pos0, window, ring,
+                                           with_sinks ? sinks.data() : nullptr,
+                                           {q2.data(), (size_t) DR, (size_t) T * DR}, K2.data());
             });
         }
     double worst = 0, largest = 0;
@@ -205,13 +214,14 @@ static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, b
     for (int t = 0; t < T; ++t)
         for (int h = 0; h < Hq; ++h) {
             const int kh = h / (Hq / Hk), qp = pos0 + t, lo = window > 0 ? std::max(0, qp - window + 1) : 0;
-            const float* qv = q.data() + ((size_t) t * Hq + h) * D;
+            const float *qv = q.data() + (size_t) t * tok + (size_t) h * head, *qr = q2.data() + ((size_t) h * T + t) * DR;
             std::vector<double> s;
             double m = with_sinks ? sinks[(size_t) h] : -1e300, sum = 0;
             for (int p = lo; p <= qp; ++p) {
                 double v = 0;
                 for (int d = 0; d < D; ++d)
                     v += (double) qv[d] * g4pa::half_f(K[((size_t) (p % ring) * Hk + kh) * D + d]);
+                for (int d = 0; d < DR; ++d) v += (double) qr[d] * g4pa::half_f(K2[(size_t) (p % ring) * DR + d]);
                 s.push_back(v);
                 m = std::max(m, v);
             }
@@ -221,15 +231,15 @@ static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, b
                 double o = 0;
                 for (int p = lo; p <= qp; ++p)
                     o += s[(size_t) (p - lo)] / sum * g4pa::half_f(V[((size_t) (p % ring) * Hk + kh) * D + d]);
-                const float got = out[((size_t) t * Hq + h) * D + d];
+                const float got = out[(size_t) t * tok + (size_t) h * head + d];
                 nan = nan || got != got;
                 worst = std::max(worst, std::fabs(got - o));
                 largest = std::max(largest, std::fabs(o));
             }
         }
     const bool ok = !nan && worst < 2e-3 * largest;
-    std::printf("%s D %3d, T %3d at %4d, heads %2d / %d (%d a block), window %3d, ring %4d%s: off by %.1e of %.2f%s\n",
-                ok ? "ok  " : "BAD ", D, T, pos0, Hq, Hk, hb, window, ring, with_sinks ? ", a sink" : "", worst, largest,
+    std::printf("%s D %3d + %2d, T %3d at %4d, heads %2d / %d (%d a block), window %3d, ring %4d%s: off by %.1e of %.2f%s\n",
+                ok ? "ok  " : "BAD ", D, DR, T, pos0, Hq, Hk, hb, window, ring, with_sinks ? ", a sink" : "", worst, largest,
                 nan ? ", NaNs" : "");
     return ok;
 }
@@ -244,6 +254,8 @@ int main() {
     ok &= one<128>(20, 12, 2, 2, 30, 0, 64, true);        // heads not a power of two; a sink
     ok &= one<64>(35, 4, 1, 4, 13, 24, 64, false);
     ok &= one<64>(1, 32, 1, 32, 77, 0, 100, true);
+    ok &= one<512, 64>(11, 20, 1, 4, 41, 0, 64, false);   // MLA: GLM-4.7-Flash's shape
+    ok &= one<512, 32>(9, 16, 1, 16, 0, 0, 9, false);
     std::printf("prompt_attn_test: %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }

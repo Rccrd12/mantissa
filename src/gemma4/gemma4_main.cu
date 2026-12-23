@@ -396,6 +396,58 @@ __global__ void k_rope_heads(float* __restrict__ q, float* __restrict__ k, int H
     }
 }
 
+// MLA's rows of a prompt's token (a block): kva [T][R + rope] into the cache as strata::blocks writes them, the latent
+// part normed and the rope key turned
+__global__ void k_mla_kv(const float* __restrict__ kva, const float* __restrict__ w, float eps, __half* __restrict__ lat,
+                         __half* __restrict__ key, int R, int rope, int pos0, int slots, const double* __restrict__ inv,
+                         int neox) {
+    const int t = blockIdx.x, slot = (pos0 + t) % slots, half = rope / 2;
+    const float* x = kva + (size_t) t * (R + rope);
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < R; i += blockDim.x) ss += x[i] * x[i];
+    ss = block_sum(ss);
+    const float r = rsqrtf(ss / R + eps);
+    for (int i = threadIdx.x; i < R; i += blockDim.x) lat[(size_t) slot * R + i] = __float2half(x[i] * r * w[i]);
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        double sn, cs;
+        sincos((double) (pos0 + t) * inv[i], &sn, &cs);
+        const int ia = neox ? i : 2 * i, ib = neox ? i + half : 2 * i + 1;
+        const float a = x[R + ia], b = x[R + ib];
+        key[(size_t) slot * rope + ia] = __float2half((float) (a * cs - b * sn));
+        key[(size_t) slot * rope + ib] = __float2half((float) (b * cs + a * sn));
+    }
+}
+// MLA's queries of a prompt's token (a block), q [T][H][nope + rope], by head: qn [H][T][nope] FP16 (cuBLAS's columns)
+// and q2 [H][T][rope], turned and scaled
+__global__ void k_mla_q(const float* __restrict__ q, __half* __restrict__ qn, float* __restrict__ q2, int T, int H,
+                        int nope, int rope, int pos0, float scale, const double* __restrict__ inv, int neox) {
+    const int t = blockIdx.x, half = rope / 2, Dk = nope + rope;
+    const float* x = q + (size_t) t * H * Dk;
+    for (int i = threadIdx.x; i < H * nope; i += blockDim.x) {
+        const int h = i / nope, d = i - h * nope;
+        qn[((size_t) h * T + t) * nope + d] = __float2half(x[h * Dk + d]);
+    }
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        double sn, cs;
+        sincos((double) (pos0 + t) * inv[i], &sn, &cs);
+        const int ia = neox ? i : 2 * i, ib = neox ? i + half : 2 * i + 1;
+        for (int h = 0; h < H; ++h) {
+            const float a = x[h * Dk + nope + ia], b = x[h * Dk + nope + ib];
+            float* o = q2 + ((size_t) h * T + t) * rope;
+            o[ia] = (float) (a * cs - b * sn) * scale;
+            o[ib] = (float) (b * cs + a * sn) * scale;
+        }
+    }
+}
+// [H][T][D] -> [T][H][D], a block a token
+__global__ void k_heads_back(const float* __restrict__ x, float* __restrict__ y, int T, int H, int D) {
+    const int t = blockIdx.x;
+    for (int i = threadIdx.x; i < H * D; i += blockDim.x) {
+        const int h = i / D;
+        y[(size_t) t * H * D + i] = x[((size_t) h * T + t) * D + i - h * D];
+    }
+}
+
 // k_rope's angles for a pass's T tokens, once for all its layers of a kind: tab[t * half + i] = (cos, sin), the same
 // doubles k_rope computes
 __global__ void k_rope_table(double2* __restrict__ tab, int T, int n_rot, int pos0, double base,
@@ -1792,11 +1844,105 @@ struct Engine {
         int hb = 1;   // (the query heads a block takes: what they share, the KV head's keys and values, is read once)
         while (hb < g4pa::NQ && rep % (2 * hb) == 0) hb *= 2;
         const int tb = g4pa::NQ / hb;
+        const size_t tok = (size_t) Hq * D;
         g4pa::k_prompt_attn<D><<<dim3((T + tb - 1) / tb, Hq / hb), D / 2, sizeof(g4pa::Smem<D / 64>), s>>>(
-            qq, (const uint16_t*) l.Kc, (const uint16_t*) l.Vc, out, T, Hq, l.Hk, hb, pos0, l.swa ? c.window : 0, l.slots,
-            l.sinks);
+            {qq, tok, D}, (const uint16_t*) l.Kc, (const uint16_t*) l.Vc, {out, tok, D}, T, Hq, l.Hk, hb, pos0,
+            l.swa ? c.window : 0, l.slots, l.sinks, {nullptr, 0, 0}, nullptr);
         return true;
     }
+
+    // MLA's attention of a prompt pass (DeepSeek 2, GLM-4.7-Flash), what strata::blocks::mla_forward computes: the
+    // projections on MMQ, W_kb and W_vb on cuBLAS, a head a batch, and the attention in the latent space on
+    // prompt_attn.cuh's kernel, chunk tokens at a time in blk_scratch.  MANTISSA_G4_ATTN_TC below 2: the block's.
+    struct MlaRows {
+        float *hn, *qa, *q, *kva, *q2, *qlat, *olat;
+        __half* qn;
+        size_t bytes;
+    };
+    static MlaRows mla_rows(const strata::core::AttnSpec& at, int E, int n, void* base) {
+        const size_t N = (size_t) n, H = (size_t) at.n_head, R = (size_t) at.kv_lora_rank, Dv = (size_t) at.head_v;
+        size_t off = 0;
+        auto take = [&](size_t b) {
+            float* p = (float*) ((uint8_t*) base + off);
+            off = (off + b + 255) / 256 * 256;
+            return p;
+        };
+        MlaRows r;
+        r.hn = take(N * E * 4);
+        r.qa = take(N * std::max(1, at.q_lora_rank) * 4);
+        r.q = take(N * H * std::max({(size_t) at.head_k * 4, R * 2, Dv * 4}));   // (then olat in FP16, then the values)
+        r.kva = take(N * (R + at.head_rope) * 4);
+        r.qn = (__half*) take(N * H * (at.head_k - at.head_rope) * 2);
+        r.q2 = take(N * H * at.head_rope * 4);
+        r.qlat = take(N * H * std::max(R, Dv) * 4);                              // (then the values by head)
+        r.olat = take(N * H * R * 4);
+        r.bytes = off;
+        return r;
+    }
+    bool mla_prompt_ok(const strata::core::AttnSpec& at) {
+        return use_mmq && use_blas && prompt_attn_on() == 2 && at.kv_lora_rank == 512 &&
+               (at.head_rope == 32 || at.head_rope == 64);
+    }
+    template <int DR, bool LO>
+    void mla_attn(const MlaRows& r, const strata::blocks::MlaCache& mc, int H, int n, int pos0) {
+        int hb = 1;
+        while (hb < g4pa::NQ && H % (2 * hb) == 0) hb *= 2;
+        const int tb = g4pa::NQ / hb;
+        g4pa::k_prompt_attn<512, DR, LO><<<dim3((n + tb - 1) / tb, H / hb), 256, sizeof(g4pa::Smem<8, DR>), s>>>(
+            {r.qlat, 512, (size_t) n * 512}, (const uint16_t*) mc.latent, nullptr, {r.olat, 512, (size_t) n * 512}, n, H, 1,
+            hb, pos0, 0, mc.slots, nullptr, {r.q2, DR, (size_t) n * DR}, (const uint16_t*) mc.k_rope);
+    }
+    void mla_prompt(int li, int T, int pos0) {
+        const Layer& l = L[li];
+        const strata::core::AttnSpec& at = spec.layers[(size_t) li].attn;
+        const strata::blocks::MlaWeights& w = l.mw;
+        const int E = c.n_embd, H = at.n_head, R = at.kv_lora_rank, rope = at.head_rope, nope = at.head_k - rope, Dv = at.head_v;
+        const float scale = at.scale > 0 ? at.scale : 1.0f / std::sqrt((float) at.head_k), one = 1.0f, zero = 0.0f;
+        const double* inv = rope_inv_of(false, rope, at.rope.base, nullptr);
+        auto product = [&](const strata::blocks::Linear& m, const float* in, float* out, int n) {
+            mv_raw(m.w, m.type, m.n_in, m.n_out, in, out, n);
+        };
+        // y [H][n][rows] = W[h] [rows][cols] x [H][n][cols]
+        auto by_head = [&](const void* W, int rows, int cols, const __half* in, float* out, int n, const float* alpha) {
+            const cublasStatus_t st = cublasGemmStridedBatchedEx(
+                blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols, alpha, W, CUDA_R_16F, cols, (long long) rows * cols, in,
+                CUDA_R_16F, cols, (long long) n * cols, &zero, out, CUDA_R_32F, rows, (long long) n * rows, H,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            if (st != CUBLAS_STATUS_SUCCESS) die("cuBLAS: MLA's heads failed (" + std::to_string((int) st) + ")");
+        };
+        for (int t0 = 0; t0 < T; t0 += chunk) {
+            const int n = std::min(chunk, T - t0), p0 = pos0 + t0;
+            const MlaRows r = mla_rows(at, E, n, blk_scratch);
+            const float* in = h + (size_t) t0 * E;
+            float* out = o + (size_t) t0 * E;
+            rms(in, w.attn_norm, r.hn, E, n);
+            if (at.q_lora_rank > 0) {
+                product(w.q_a, r.hn, r.qa, n);
+                rms(r.qa, w.q_a_norm, r.qa, at.q_lora_rank, n);
+                product(w.q_b, r.qa, r.q, n);
+            } else {
+                product(w.q, r.hn, r.q, n);
+            }
+            product(w.kv_a, r.hn, r.kva, n);
+            k_mla_kv<<<n, TB, 0, s>>>(r.kva, w.kv_a_norm, c.eps, (__half*) l.mc.latent, (__half*) l.mc.k_rope, R, rope, p0,
+                                      l.mc.slots, inv, at.rope.neox);
+            k_mla_q<<<n, TB, 0, s>>>(r.q, r.qn, r.q2, n, H, nope, rope, p0, scale, inv, at.rope.neox);
+            by_head(w.k_b, R, nope, r.qn, r.qlat, n, &scale);
+            if (rope == 64) attn_lo ? mla_attn<64, true>(r, l.mc, H, n, p0) : mla_attn<64, false>(r, l.mc, H, n, p0);
+            else attn_lo ? mla_attn<32, true>(r, l.mc, H, n, p0) : mla_attn<32, false>(r, l.mc, H, n, p0);
+            const size_t nl = (size_t) n * H * R;
+            k_to_f16<<<(unsigned) ((nl + TB - 1) / TB), TB, 0, s>>>(r.olat, (__half*) r.q, nl);
+            by_head(w.v_b, Dv, R, (const __half*) r.q, r.qlat, n, &one);
+            k_heads_back<<<n, TB, 0, s>>>(r.qlat, r.q, n, H, Dv);
+            product(w.o, r.q, out, n);
+            if (check_on() && (size_t) n * E * 2 <= chk_cap) {   // (against the block's; the cache is then the block's too)
+                if (!strata::blocks::mla_forward(at, E, c.eps, w, L[li].mc, in, chk_buf, n, p0, blk_scratch, s))
+                    die("layer " + std::to_string(li) + ": the MLA block refused it");
+                check_cmp(out, chk_buf, (size_t) n * E, "MLA attention", li, n, p0, H);
+            }
+        }
+    }
+    bool attn_lo = true;   // MANTISSA_G4_ATTN_LO=0: MLA's queries as one FP16 rounding, not two halves
     template <int D>
     bool attn_tc_d(const float* qq, const Layer& l, float* out, int T, int pos0) {
         static int ok = -1;   // (per D: the shared memory asked for once)
@@ -1816,22 +1962,31 @@ struct Engine {
         return true;
     }
     // (a block's shared memory past the 48 KB a kernel gets unasked: heads of 512)
+    template <int DR, bool LO>
     static bool attn_prompt_ready() {
-        const bool ok = cudaFuncSetAttribute(g4pa::k_prompt_attn<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                             (int) sizeof(g4pa::Smem<8>)) == cudaSuccess;
+        const bool ok = cudaFuncSetAttribute(g4pa::k_prompt_attn<512, DR, LO>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int) sizeof(g4pa::Smem<8, DR>)) == cudaSuccess;
         if (!ok) cudaGetLastError();
         return ok;
     }
-    bool attn_tc(const float* qq, const Layer& l, float* out, int T, int pos0) {
+    int prompt_attn_on() {
         if (attn_tc_on < 0) {
             const char* env = std::getenv("MANTISSA_G4_ATTN_TC");
             attn_tc_on = env ? std::atoi(env) : 2;
             int dev = 0, major = 0;
             cudaGetDevice(&dev);
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-            if (attn_tc_on > 1) attn_tc_on = major >= 8 && attn_prompt_ready() ? 2 : 1;
+            if (attn_tc_on > 1)
+                attn_tc_on = major >= 8 && attn_prompt_ready<0, true>() && attn_prompt_ready<32, true>() &&
+                                     attn_prompt_ready<64, true>() && attn_prompt_ready<32, false>() &&
+                                     attn_prompt_ready<64, false>()
+                                 ? 2 : 1;
+            if (const char* v = std::getenv("MANTISSA_G4_ATTN_LO")) attn_lo = std::atoi(v) != 0;
         }
-        if (attn_tc_on <= 0 || T < mm_min) return false;
+        return attn_tc_on;
+    }
+    bool attn_tc(const float* qq, const Layer& l, float* out, int T, int pos0) {
+        if (prompt_attn_on() <= 0 || T < mm_min) return false;
         if (attn_tc_on == 2) switch (l.D) {
         case 64: return attn_prompt<64>(qq, l, out, T, pos0);
         case 128: return attn_prompt<128>(qq, l, out, T, pos0);
@@ -2292,6 +2447,11 @@ struct Engine {
         // activations
         const int qmax = c.n_head * std::max(c.head_full, c.head_swa);
         const int wide = std::max({c.n_embd, qmax, c.n_ff, 2 * c.n_ff_exp, c.n_expert});
+        int wide_mla = 0;   // (MLA's products, at most chunk tokens each: mla_prompt)
+        for (int li = 0; li < c.n_layers; ++li)
+            if (const strata::core::AttnSpec& at = spec.layers[(size_t) li].attn; L[li].mla)
+                wide_mla = std::max({wide_mla, at.q_lora_rank, at.n_head * std::max(at.head_k, at.head_v)});
+        act_wide_mla = std::max(wide, wide_mla);
         int kvmax = 0;
         for (const Layer& l : L) kvmax = std::max(kvmax, l.Hk * l.D);
         // each as wide as what it holds (a pass of chunk rows; rl one row more, --prefetch's guess): at passes of 256,
@@ -2307,12 +2467,13 @@ struct Engine {
         CK(cudaMalloc(&rl, (size_t) (chunk + 1) * c.n_expert * 4));
         act_bytes += (size_t) (chunk + 1) * c.n_expert * 4;
         CK(cudaMalloc(&logits, (size_t) logit_rows * c.n_vocab * 4));
-        CK(cudaMalloc(&q8, k::native_q8_1_bytes(((wide + 255) / 256) * 256, 8)));
-        mm_init(chunk, wide);
+        CK(cudaMalloc(&q8, k::native_q8_1_bytes(((act_wide_mla + 255) / 256) * 256, 8)));
+        mm_init(chunk, act_wide_mla);
         if (attn_blocks || std::any_of(L.begin(), L.end(), [](const Layer& l) { return l.mla; })) {   // (MLA: the block's)
             size_t sb = 0;
             for (int li = 0; li < c.n_layers; ++li)
-                sb = std::max(sb, L[li].mla ? strata::blocks::mla_scratch_bytes(spec.layers[li].attn, c.n_embd, chunk)
+                sb = std::max(sb, L[li].mla ? std::max(strata::blocks::mla_scratch_bytes(spec.layers[li].attn, c.n_embd, chunk),
+                                                       mla_rows(spec.layers[li].attn, c.n_embd, chunk, nullptr).bytes)
                                             : strata::blocks::gqa_scratch_bytes(spec.layers[li].attn, c.n_embd, chunk));
             CK(cudaMalloc(&blk_scratch, sb));
             act_bytes += sb;
@@ -2552,7 +2713,7 @@ struct Engine {
     int n_borrow = 0;         // the slots a big pass borrows
     bool big = false;         // a big pass is running
     bool big_prefetch = true; // MANTISSA_G4_BIG_PREFETCH=0: off
-    int act_qmax = 0, act_kvmax = 0, act_wide = 0;
+    int act_qmax = 0, act_kvmax = 0, act_wide = 0, act_wide_mla = 0;
     std::vector<std::pair<float**, int>> act_bufs() {
         // each as wide as what it holds (a pass of chunk rows; rl one row more, --prefetch's guess): at passes of 256,
         // 64 MB rather than 184 at the widest for all - the rest goes to the expert cache
@@ -2580,11 +2741,11 @@ struct Engine {
         if (base) d_rows = (int*) p;
         p = take((size_t) R * c.n_used * 4);
         if (base) d_wts = (float*) p;
-        const size_t wide_p = (size_t) (act_wide + 511) / 512 * 512;
+        const size_t wide_p = (size_t) (act_wide + 511) / 512 * 512, wide_m = (size_t) (act_wide_mla + 511) / 512 * 512;
 #if defined(G4_MMQ)
         if (use_mmq) {
             namespace mq = strata::prefill::mmq;
-            p = take(mq::q8_bytes(R, (int64_t) wide_p));
+            p = take(std::max(mq::q8_bytes(R, (int64_t) wide_p), mq::q8_bytes(chunk, (int64_t) wide_m)));
             if (base) mq_x = p;
             p = take((size_t) (R + mq::IDS_PAD) * 4);
             if (base) mq_ids = (int32_t*) p;
@@ -2593,7 +2754,7 @@ struct Engine {
         }
 #endif
         if (use_blas) {
-            p = take((size_t) R * wide_p * 2);
+            p = take(std::max((size_t) R * wide_p, (size_t) chunk * wide_m) * 2);
             if (base) mm_half = p;
         }
         if (group_n > 1 && group_stride > 0) {
@@ -2678,7 +2839,7 @@ struct Engine {
     // the largest pass (of kBigMax, 3072, 2048 ... above chunk) whose buffers leave the cache 2 layers of experts and 16
     void big_plan(int hrows) {
         bool can = pchunk != 0 && n_slots > 0 && overlap && !attn_blocks && dump_dir.empty();
-        for (const Layer& l : L) can &= !l.mla;
+        for (int li = 0; li < c.n_layers; ++li) can &= !L[li].mla || mla_prompt_ok(spec.layers[(size_t) li].attn);
         if (const char* env = std::getenv("MANTISSA_G4_BIG_PREFETCH")) big_prefetch = std::atoi(env) != 0;
         const int want = std::min(hrows, pchunk < 0 ? kBigMax : pchunk);
         pchunk = 0;
@@ -4104,8 +4265,10 @@ struct Engine {
             // attention
             if (l.mla) {
                 strata::blocks::MlaCache& mc = l.mc;
-                if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, o, T, pos0, blk_scratch, s,
-                                                 gmode ? d_pos : nullptr))
+                if (T >= mm_min && !gmode && mla_prompt_ok(spec.layers[li].attn))
+                    mla_prompt(li, T, pos0);
+                else if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, o, T, pos0, blk_scratch, s,
+                                                      gmode ? d_pos : nullptr))
                     die("layer " + std::to_string(li) + ": the MLA block refused it");
             } else if (attn_blocks && span_lo < 0) {   // (an image's pass: the engine's own kernels, which take its span)
                 namespace sb = strata::blocks;

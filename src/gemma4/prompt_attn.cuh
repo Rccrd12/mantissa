@@ -10,6 +10,9 @@
 // the hundreds, where one FP16 query moves them by tenths), FP32 sums; position p in slot p % ring, causal, and with a
 // window only the last `window` positions.
 //
+// MLA's attention in its latent space (DeepSeek 2, GLM-4.7-Flash) is the same kernel with DR > 0: the values are the
+// keys' latent rows, copied once, and DR rope dims that all the heads share join the scores (a few warps take 16 each).
+//
 // The kernel is written over a few primitives (the tensor core product, the asynchronous copy) so that
 // prompt_attn_test.cpp can run it without a GPU.  mma.sync m16n8k16 and cp.async need sm_80: an older build's kernel
 // traps, and attn_prompt() never launches it there.
@@ -73,12 +76,17 @@ __device__ __forceinline__ uint32_t h2_bits(float a, float b) {   // a in the lo
 __device__ __forceinline__ float2 h2_floats(uint32_t u) { return __half22float2(*reinterpret_cast<const __half2*>(&u)); }
 #endif
 
-template <int W>
+template <int W, int DR = 0>
 struct Smem {
     uint16_t kv[NBUF][W][CH * DW];   // FP16 bits, the rows' 16-byte pieces swizzled (at())
     float part[W][NQ][CH];           // each warp's share of the scores; the weights then take the first one's place
     float alpha[NQ];                 // the factor the sums so far take in this step; at the end 1 / the weights' sum
+    uint16_t rope[NBUF][DR > 0 ? DR / 16 : 1][DR > 0 ? CH * 16 : 1];   // the rope keys, 16 dims a warp
 };
+
+// rows of floats by token and head: p[token * tok + head * head_ + d]
+struct RowsIn { const float* p; size_t tok, head; };
+struct RowsOut { float* p; size_t tok, head; };
 
 // where (key, dim) of a tile is: the row's pieces of 8 values XORed by the key, so that a tensor core's 32 loads, by
 // key (K) or by dim (V), never meet in a bank
@@ -86,45 +94,56 @@ __device__ __forceinline__ int at(int key, int dim) {
     return key * DW + (((dim >> 3) ^ (key & 7)) << 3) + (dim & 7);
 }
 
-// q [T][Hq][D], out the same; K, V [ring][Hk][D]; grid: ceil(T / (32 / hb)) x Hq / hb, hb a power of two that divides
-// Hq / Hk; blocks of D / 2 threads.  sinks: one more score a head, with no value (null: none).
-template <int D>
+// q, out: T tokens x Hq heads x D; K, V [ring][Hk][D]; grid: ceil(T / (32 / hb)) x Hq / hb, hb a power of two that
+// divides Hq / Hk; blocks of D / 2 threads.  sinks: one more score a head, with no value (null: none).  DR > 0 (one KV
+// head): V is not read, the values are K's rows; q2 (rows of DR) . K2 [ring][DR] joins the scores.  LO false: a query is
+// its FP16 rounding alone.
+template <int D, int DR = 0, bool LO = true>
 __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
-    k_prompt_attn(const float* __restrict__ q, const uint16_t* __restrict__ K, const uint16_t* __restrict__ V,
-                  float* __restrict__ out, int T, int Hq, int Hk, int hb, int pos0, int window, int ring,
-                  const float* __restrict__ sinks) {
+    k_prompt_attn(RowsIn q, const uint16_t* __restrict__ K, const uint16_t* __restrict__ V, RowsOut out, int T, int Hq,
+                  int Hk, int hb, int pos0, int window, int ring, const float* __restrict__ sinks, RowsIn q2,
+                  const uint16_t* __restrict__ K2) {
     constexpr int W = D / DW, PER = CH / W;   // warps (and threads a row of the softmax); keys a thread of it
     static_assert(D % DW == 0 && (W == 1 || W == 2 || W == 4 || W == 8), "heads of 64, 128, 256 or 512");
+    static_assert(DR % 16 == 0 && DR / 16 <= W, "a warp takes at most 16 rope dims");
     extern __shared__ __align__(16) unsigned char smem[];
-    Smem<W>& S = *reinterpret_cast<Smem<W>*>(smem);
+    Smem<W, DR>& S = *reinterpret_cast<Smem<W, DR>*>(smem);
     const int tb = NQ / hb, t0 = blockIdx.x * tb, nt = min(tb, T - t0), h0 = blockIdx.y * hb, kh = h0 / (Hq / Hk);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gid = lane >> 2, tig = lane & 3, dim0 = warp * DW;
     const int hi = pos0 + t0 + nt - 1, lo = window > 0 ? max(0, pos0 + t0 - window + 1) : 0;   // the keys' positions
     const int steps = (hi - lo) / CH + 1, slot0 = lo % ring;
 
     // this warp's dims of the queries: rows 16 m + gid and + 8, as the products' A
-    uint32_t qh[2][4][4], ql[2][4][4];
+    auto frag = [&](const RowsIn& from, int m, int d0, uint32_t* fh, uint32_t* fl) {
 #pragma unroll
-    for (int m = 0; m < 2; ++m)
+        for (int i = 0; i < 4; ++i) {
+            const int r = 16 * m + gid + (i & 1) * 8, d = d0 + 2 * tig + (i >> 1) * 8, t = r / hb;
+            float2 x = make_float2(0.0f, 0.0f);
+            if (t < nt)
+                x = *reinterpret_cast<const float2*>(from.p + (size_t) (t0 + t) * from.tok + (size_t) (h0 + r % hb) * from.head + d);
+            const uint32_t h = h2_bits(x.x, x.y);
+            const float2 f = h2_floats(h);
+            fh[i] = h;
+            fl[i] = h2_bits(x.x - f.x, x.y - f.y);
+        }
+    };
+    uint32_t qh[2][4][4], ql[2][4][4], rh[2][4], rl[2][4];
+    const bool rope_warp = DR > 0 && warp < DR / 16;
 #pragma unroll
-        for (int kk = 0; kk < 4; ++kk)
+    for (int m = 0; m < 2; ++m) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int r = 16 * m + gid + (i & 1) * 8, d = dim0 + 16 * kk + 2 * tig + (i >> 1) * 8, t = r / hb;
-                float2 x = make_float2(0.0f, 0.0f);
-                if (t < nt) x = *reinterpret_cast<const float2*>(q + ((size_t) (t0 + t) * Hq + h0 + r % hb) * D + d);
-                const uint32_t h = h2_bits(x.x, x.y);
-                const float2 f = h2_floats(h);
-                qh[m][kk][i] = h;
-                ql[m][kk][i] = h2_bits(x.x - f.x, x.y - f.y);
-            }
+        for (int kk = 0; kk < 4; ++kk) frag(q, m, dim0 + 16 * kk, qh[m][kk], ql[m][kk]);
+        if constexpr (DR > 0)
+            if (rope_warp) frag(q2, m, 16 * warp, rh[m], rl[m]);
+    }
     float acc[2][8][4];
 #pragma unroll
     for (int m = 0; m < 2; ++m)
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[m][j][0] = acc[m][j][1] = acc[m][j][2] = acc[m][j][3] = 0.0f;
 
-    // copy j (step c's keys: 2 c, its values: 2 c + 1) into tile j % 3; past the last step an empty group
+    // copy j into tile j % 3: step c's keys are copy 2 c and its values 2 c + 1, or both copy c (DR > 0).  Past the last
+    // step an empty group
     auto copy = [&](const uint16_t* src, int j, int c) {
         if (c < steps) {
             uint16_t* dst = S.kv[j % NBUF][warp];
@@ -136,6 +155,15 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
                 if (sl >= ring) sl -= ring;   // (the keys of a block are at most ring: once round)
                 copy16(dst + at(key, d), src + ((size_t) sl * Hk + kh) * D + dim0 + d, ok);
             }
+            if constexpr (DR > 0) {
+                if (rope_warp) {   // (16 keys x 2 pieces: one a lane)
+                    const int key = lane >> 1, d = (lane & 1) * 8, o = c * CH + key;
+                    const bool ok = lo + o <= hi;
+                    int sl = ok ? slot0 + o : 0;
+                    if (sl >= ring) sl -= ring;
+                    copy16(&S.rope[j % NBUF][warp][key * 16 + d], K2 + (size_t) sl * DR + 16 * warp + d, ok);
+                }
+            }
         }
         copy_commit();
     };
@@ -146,13 +174,14 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
     float r_max = -INFINITY, r_sum = 0.0f;
 
     copy(K, 0, 0);
-    copy(V, 1, 0);
+    copy(DR > 0 ? K : V, 1, DR > 0 ? 1 : 0);
     for (int c = 0; c < steps; ++c) {
-        copy(K, 2 * c + 2, c + 1);   // (into the tile of the last step's values)
-        copy_wait2();                // this step's keys are here
+        const int jk = DR > 0 ? c : 2 * c, jv = DR > 0 ? c : 2 * c + 1;   // this step's copies
+        copy(K, jk + 2, DR > 0 ? c + 2 : c + 1);   // (into the tile of the last step's values)
+        copy_wait2();                              // this step's keys are here
         __syncwarp();
         {
-            const uint16_t* kt = S.kv[(2 * c) % NBUF][warp];
+            const uint16_t* kt = S.kv[jk % NBUF][warp];
             float sc[2][2][4];
 #pragma unroll
             for (int i = 0; i < 16; ++i) sc[i >> 3][(i >> 2) & 1][i & 3] = 0.0f;
@@ -166,9 +195,25 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
 #pragma unroll
                     for (int m = 0; m < 2; ++m) {
                         mma(sc[m][n], qh[m][kk], b);
-                        mma(sc[m][n], ql[m][kk], b);
+                        if constexpr (LO) mma(sc[m][n], ql[m][kk], b);
                     }
                 }
+            if constexpr (DR > 0) {
+                if (rope_warp) {
+                    const uint16_t* rt = S.rope[jk % NBUF][warp];
+#pragma unroll
+                    for (int n = 0; n < 2; ++n) {
+                        uint32_t b[2];
+                        b[0] = *reinterpret_cast<const uint32_t*>(rt + (8 * n + gid) * 16 + 2 * tig);
+                        b[1] = *reinterpret_cast<const uint32_t*>(rt + (8 * n + gid) * 16 + 2 * tig + 8);
+#pragma unroll
+                        for (int m = 0; m < 2; ++m) {
+                            mma(sc[m][n], rh[m], b);
+                            if constexpr (LO) mma(sc[m][n], rl[m], b);
+                        }
+                    }
+                }
+            }
 #pragma unroll
             for (int m = 0; m < 2; ++m)
 #pragma unroll
@@ -181,7 +226,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
                 }
         }
         __syncthreads();
-        copy(V, 2 * c + 3, c + 1);   // (into the tile of this step's keys)
+        if constexpr (DR == 0) copy(V, jv + 2, c + 1);   // (into the tile of this step's keys)
         {
             float x[PER], mx = r_max;
 #pragma unroll
@@ -226,7 +271,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
         copy_wait2();      // this step's values are here
         __syncwarp();
         {
-            const uint16_t* vt = S.kv[(2 * c + 1) % NBUF][warp];
+            const uint16_t* vt = S.kv[jv % NBUF][warp];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int d = 8 * j + gid;
@@ -261,7 +306,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
             const int r = 16 * m + gid + 8 * i, t = r / hb;
             if (t >= nt) continue;
             const float f = S.alpha[r];
-            float* o = out + ((size_t) (t0 + t) * Hq + h0 + r % hb) * D + dim0 + 2 * tig;
+            float* o = out.p + (size_t) (t0 + t) * out.tok + (size_t) (h0 + r % hb) * out.head + dim0 + 2 * tig;
 #pragma unroll
             for (int j = 0; j < 8; ++j)
                 *reinterpret_cast<float2*>(o + 8 * j) = make_float2(acc[m][j][2 * i] * f, acc[m][j][2 * i + 1] * f);
