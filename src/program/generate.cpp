@@ -4521,6 +4521,7 @@ int main(int argc, char** argv) {
             }
         }
         if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
+        else sp.set_cpu_pool(&pool);   // (a short prompt's experts few of its tokens picked: the lane is idle meanwhile)
         // (no expert cache - a card that holds only the fixed weights: none handed over, as the generate path does)
         if (!sp.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr, host_res.empty() ? nullptr : host_res.data(),
                      o.prefill_chunk, main_cs, err, borrow, borrow_bytes)) {
@@ -6873,6 +6874,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "mantissa generate: prompt chunk %lld -> %lld tokens: its own buffers, %lld MiB of "
                                      "VRAM free\n", (long long) was, (long long) o.prefill_chunk, (long long) (free_b >> 20));
         }
+        if (!o.no_pool) prefill.set_cpu_pool(&pool);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -6978,10 +6980,12 @@ int main(int argc, char** argv) {
         ss.ple_prev[1] = pos_start >= 1 ? (int32_t) o.tokens[(size_t) (pos_start - 1)] : -1;
         const strata::prefill::PrefillStats& ps = prefill.stats();
         std::fprintf(stderr, "mantissa generate: prefill %lld tokens in %lld chunks, %.1f ms (%.1f tok/s); experts "
-                             "streamed %lld (%lld by DMA, host %.1f ms), resident %lld; PLE %.1f ms\n",
+                             "streamed %lld (%lld by DMA, host %.1f ms), resident %lld, on the CPU %lld (%.1f ms); PLE "
+                             "%.1f ms\n",
                      (long long) ps.tokens, (long long) ps.chunks, ps.ms_total,
                      ps.ms_total > 0 ? 1000.0 * (double) ps.tokens / ps.ms_total : 0.0, (long long) ps.experts_streamed,
-                     (long long) ps.experts_dma, ps.ms_experts_host, (long long) ps.experts_resident, ps.ms_ple);
+                     (long long) ps.experts_dma, ps.ms_experts_host, (long long) ps.experts_resident,
+                     (long long) ps.experts_cpu, ps.ms_experts_cpu, ps.ms_ple);
     }
 
     for (int64_t pos = pos_start;; ++pos) {

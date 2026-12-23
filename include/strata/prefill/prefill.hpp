@@ -32,11 +32,14 @@ struct PrefillStats {
     int64_t experts_streamed = 0;   ///< expert blobs copied host -> device
     int64_t experts_dma = 0;        ///< ...of which straight from the pinned arena (no CPU copy)
     int64_t experts_resident = 0;   ///< expert-layer groups served from the VRAM tier
+    int64_t experts_cpu = 0;        ///< experts of a short chunk computed by the CPU lane (set_cpu_pool)
+    double ms_experts_cpu = 0;      ///< ...and its time on them, beside the GPU's
     double ms_ple = 0;
 };
 
 }  // namespace strata::prefill
 namespace strata::core { class MtpDrafter; }
+namespace strata::kernels::cpu { class ExpertPool; }
 namespace strata::prefill {
 
 class Prefill {
@@ -64,6 +67,11 @@ public:
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
     int64_t chunk() const;
+
+    /// The decode's CPU lane, idle while a prompt is read: in a chunk whose experts are copied after its routing (a short
+    /// one) it computes the missing experts with the fewest rows, the GPU the others (cpu_share.hpp).  One GPU stage
+    /// only; null (the default) or MANTISSA_PREFILL_CPU=0: every expert on the GPU.  The pool must outlive the runs.
+    void set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all).  Sizes the streamed
     /// ring (a big one only pays when the copy engine, not the host copies, is the limit); set before bytes_needed.
@@ -125,6 +133,7 @@ private:
     std::vector<int> df_targets_;
     bool df_output_ = false;
     Prefill* next_ = nullptr;
+    kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool drain_pipe(std::string& err);  // waits for the chunks handed on to the later stages
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)

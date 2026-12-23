@@ -424,6 +424,15 @@ a 21,075-token prompt reads at 2,810-2,860 tok/s instead of 2,410-2,430 and a 6,
 2,110. Read in 2 chunks instead of 3 (`MANTISSA_PREFILL_LEND_PCT=93`) the 21K prompt was no faster: the expert products
 saved 61 ms and the hyper-connection write lost 80.
 
+**Reading a short prompt: the CPU beside the GPU.** A chunk under 2,048 tokens copies the experts it picked that are not
+in VRAM to the GPU after each layer's routing, and the CPU lane that computes them in decode used to wait. It now computes
+the ones with the fewest tokens, since a copy costs the same for one token as for a hundred, and the GPU the others. How
+many it takes is worked out for each layer from what the two sides measured on the layers before, so that they end
+together. The idea is [Strata](https://github.com/niko1221/strata)'s CPU share (MIT). The CPU rounds differently from the
+GPU, as in decode, so the last digits move. `MANTISSA_PREFILL_CPU=0` leaves every expert to the GPU, as before;
+`MANTISSA_PREFILL_CPU_ROWS=n` (64) is the most tokens of an expert the CPU takes, and `MANTISSA_PREFILL_STREAM_MIN=n`
+(2048, from 1024 to 8192) the size from which a chunk streams every expert instead.
+
 **Reading a prompt: two queries a block in the attention.** With 8 query heads a KV head (Qwen4 35B-A3B) the NVFP4
 prompt attention filled 8 of its tensor-core products' 16 rows; it now takes two neighbouring queries a block over the
 union of their selected cells, which they mostly share, so all 16 rows are in use and a shared cell is read and decoded
