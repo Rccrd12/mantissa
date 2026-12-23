@@ -7364,7 +7364,7 @@ int main(int argc, char** argv) {
             std::vector<float> sc;
             const std::string sn = b + "ffn_" + pr.first + "_exps.scale";
             if (S.info(sn)) sc = host_f32(S, sn, c.E);
-            else if (ti->type == k::kNVFP4) die(n + ": NVFP4 without its .scale");
+            // (without one, as AgentionAI's Gyro-M: 1, its NVFP4 blocks hold the weights at their own size)
             for (int i = 0; i < nr; ++i) {
                 const int r = pr.second[i];
                 Ly.ty[r] = (int) ti->type;
