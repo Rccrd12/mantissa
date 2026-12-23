@@ -792,6 +792,11 @@ __global__ void k_mv_plain(const T* __restrict__ w, const float* __restrict__ x,
     if (lane == 0) y[row] = s;
 }
 
+// x moved by a millionth, up or down (MANTISSA_G4_CHECK)
+__global__ void k_nudge(const float* __restrict__ x, float* __restrict__ y, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = x[i] * ((((unsigned) i * 2654435761u) >> 31) ? 1.000001f : 0.999999f);
+}
 // out[0] = max |a - b|, out[1] = max |b|, out[2] += NaNs in a (MANTISSA_G4_CHECK; out zeroed first)
 __global__ void k_cmp(const float* __restrict__ a, const float* __restrict__ b, size_t n, float* out) {
     float d = 0.0f, m = 0.0f, nan = 0.0f;
@@ -1947,9 +1952,17 @@ struct Engine {
             k_heads_back<<<n, TB, 0, s>>>(r.qlat, r.q, n, H, Dv);
             product(w.o, r.q, out, n);
             if (check_on() && (size_t) n * E * 2 <= chk_cap) {   // (against the block's; the cache is then the block's too)
-                if (!strata::blocks::mla_forward(at, E, c.eps, w, L[li].mc, in, chk_buf, n, p0, blk_scratch, s))
+                // ... and the block against itself with its input moved by a millionth: what the 8-bit activations of its
+                // five products make of a rounding, so how far apart two right answers are
+                const size_t nE = (size_t) n * E;
+                float *in2 = chk_buf + nE, *moved = in2 + nE;
+                const bool noise = nE * 3 <= chk_cap;
+                if (noise) k_nudge<<<(unsigned) ((nE + TB - 1) / TB), TB, 0, s>>>(in, in2, nE);
+                if ((noise && !strata::blocks::mla_forward(at, E, c.eps, w, L[li].mc, in2, moved, n, p0, blk_scratch, s)) ||
+                    !strata::blocks::mla_forward(at, E, c.eps, w, L[li].mc, in, chk_buf, n, p0, blk_scratch, s))
                     die("layer " + std::to_string(li) + ": the MLA block refused it");
-                check_cmp(out, chk_buf, (size_t) n * E, "MLA attention", li, n, p0, H);
+                if (noise) chk_mla[1].add(check_diff(moved, chk_buf, nE));
+                chk_mla[0].add(check_cmp(out, chk_buf, nE, "MLA attention", li, n, p0, H));
             }
         }
     }
@@ -2059,17 +2072,30 @@ struct Engine {
         }
         return chk == 1;
     }
-    void check_cmp(const float* got, const float* ref, size_t n, const char* kind, int a0, int a1, int a2, int a3) {
+    struct CheckSum {   // the comparisons' largest differences, each over its reference's largest value
+        long n = 0;
+        double sum = 0, worst = 0;
+        void add(const std::array<float, 3>& d) {
+            const double r = d[1] > 0 ? d[0] / d[1] : 0;
+            ++n, sum += r, worst = std::max(worst, r);
+        }
+    } chk_mla[2];
+    std::array<float, 3> check_diff(const float* got, const float* ref, size_t n) {   // max |diff|, max |ref|, NaN
         CK(cudaMemsetAsync(chk_dev, 0, 16, s));
         k_cmp<<<(unsigned) std::min<size_t>((n + TB - 1) / TB, 4096), TB, 0, s>>>(got, ref, n, chk_dev);
-        float h3[3];
-        CK(cudaMemcpyAsync(h3, chk_dev, 12, cudaMemcpyDeviceToHost, s));
+        std::array<float, 3> h3{};
+        CK(cudaMemcpyAsync(h3.data(), chk_dev, 12, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
+        return h3;
+    }
+    std::array<float, 3> check_cmp(const float* got, const float* ref, size_t n, const char* kind, int a0, int a1, int a2, int a3) {
+        const std::array<float, 3> h3 = check_diff(got, ref, n);
         ++chk_n;
         const bool bad = h3[2] > 0 || h3[0] > chk_tol * h3[1];
         if (bad && chk_bad++ < 40)
             std::fprintf(stderr, "gemma4: check layer %d %s %s (%d %d %d %d): max |diff| %.4g of max %.4g, NaN %.0f\n",
                          chk_layer, kind, chk_what, a0, a1, a2, a3, h3[0], h3[1], h3[2]);
+        return h3;
     }
     void check_mm(const void* p, int type, int n_in, int n_out, const float* xin, const float* y, int ncols) {
         const size_t n = (size_t) ncols * n_out;
@@ -5651,6 +5677,11 @@ int main(int argc, char** argv) {
             std::printf("prefetch: %ld experts copied ahead, %ld of them used by their layer (%.1f%%)\n", e.pf_copied,
                         e.pf_used, 100.0 * e.pf_used / std::max(1L, e.pf_copied));
         if (e.chk == 1) std::printf("check: %ld compared, %ld differ\n", e.chk_n, e.chk_bad);
+        if (e.chk == 1 && e.chk_mla[0].n > 0)
+            std::printf("check: MLA attention, largest difference over largest value: %.3f%% a comparison, %.3f%% at worst; "
+                        "the reference with its input moved by a millionth: %.3f%%, %.3f%%\n",
+                        100.0 * e.chk_mla[0].sum / e.chk_mla[0].n, 100.0 * e.chk_mla[0].worst,
+                        100.0 * e.chk_mla[1].sum / std::max(1L, e.chk_mla[1].n), 100.0 * e.chk_mla[1].worst);
         if (profile) {
             const double n = (double) (toks.size() + out.size());
             std::printf("profile, ms a token (synchronized):");
