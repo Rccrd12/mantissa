@@ -92,9 +92,8 @@ public:
     /// they need not wait for, as the GPU's launches)
     void run(int n, const std::function<void(int)>& f, const std::function<void()>* first = nullptr);
     void pin_caller() { pin_to(0); }
-    /// how long an idle worker spins for the next batch before it sleeps: long enough for a layer's next phase, not
-    /// for the next layer (~0.5 ms later) - on a laptop the spinning cores took the power the others ran on (3 ms:
-    /// 31 -> 29 tok/s on a Core Ultra 9 285H)
+    /// how long an idle worker spins for the next batch before it sleeps.  50 us covers a layer's next phase, 2 ms the
+    /// next layer (~0.5 ms later) too: better where the workers are not pinned
     void set_spin_us(int us) { spin_us_.store(us); }
     /// with WAITPKG: an idle worker waits this long for the next batch in umwait's light sleep instead of the spin
     /// (0: the spin, as before), so the workers can wait out a layer's gap without the spin's power

@@ -1579,6 +1579,7 @@ struct Engine {
     // the CPU from host memory while the GPU runs the cached ones; its copy goes to the cache on a stream of its own
     // (at most admit_per_layer a layer), so the cache keeps learning
     std::unique_ptr<g4cpu::Pool> pool;
+    static constexpr int kLaneSpin = 2000;   // (us: longer than a layer's gap, so the lane's threads sleep only after a pass)
     bool lane_on = true;    // a request's cpu_lane=0 (tools/calibrate.py): this request's misses copied, not computed
     int cpu_max_t = 4, admit_per_layer = 2;
     // A prompt's pass of more than cpu_max_t tokens (up to `chunk`, not a big pass): the experts missing from the cache
@@ -2605,10 +2606,11 @@ struct Engine {
                          lane_reach ? "the CPU lane computes the missing ones, none read over PCIe"
                                     : "the CPU lane is off - a layer of them has a type it does not compute");
         if (cpu_threads > 0 && n_slots > 0 && lane_reach && cpu_types && g4cpu::available()) {
-            // (MANTISSA_G4_PIN=0: the lane's threads where the OS puts them; on Windows they are tied to the fastest
-            // cores by default, the bell's thread to the first)
+            // (the lane's threads where the OS puts them: tied to the fastest cores, the bell's to the first, a phase
+            // waited for whichever worker a driver or another program had taken the core of.  MANTISSA_G4_PIN=1: tied)
             const char* pv = std::getenv("MANTISSA_G4_PIN");
-            pool = std::make_unique<g4cpu::Pool>(cpu_threads, !pv || std::atoi(pv) != 0);
+            pool = std::make_unique<g4cpu::Pool>(cpu_threads, pv && std::atoi(pv) != 0);
+            pool->set_spin_us(kLaneSpin);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
             if (const char* v = std::getenv("MANTISSA_G4_LANE_PROMPT")) lane_prompt = std::max(0, std::atoi(v));
             lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, chunk) : cpu_max_t;
@@ -3825,7 +3827,7 @@ struct Engine {
                                  lane_ph[0] / iters * 1e3, lane_ph[1] / iters * 1e3, lane_ph[2] / iters * 1e3,
                                  lane_ph[3] / iters * 1e3, lane_ph[4] / iters * 1e3);
                 }
-        pool->set_spin_us(50);
+        pool->set_spin_us(kLaneSpin);
         if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
     }
 
@@ -5405,9 +5407,9 @@ int main(int argc, char** argv) {
     int prefetch_n = 0;
     double cache_gb = -1;
     std::string mtp;
-    // (measured on the RTX 5060, 4 prompts x 2 rounds, 256 tokens: k 2 with min-p 0.6 +10.6% over no drafter, k 4 with
-    //  0.8 +9.2%, k 1 +7.5%, k 3 with 0.5 +4.1%; k 3 alone had been -4.6%)
-    int mtp_k = 2;   // (the most guesses a round; DraftPolicy picks 0 .. mtp_k each round)
+    // (Gemma 4 26B-A4B on the RTX 5070 Laptop, min-p 0.6, 3 prompts x 4 answers: k 2 59 tok/s, k 3 64, k 4 68, with 82, 79
+    //  and 78% of the guesses kept; k 6 54 against k 4's 67)
+    int mtp_k = 4;   // (the most guesses a round; DraftPolicy picks 0 .. mtp_k each round)
     // --mtp-nextn: the GGUF's own MTP block as the drafter, when it has one - with --serve unless 0; a --tokens run only
     // with 1 (its tokens then come from passes of several, which may round a near tie the other way)
     int mtp_nextn = -1;
@@ -5480,7 +5482,7 @@ int main(int argc, char** argv) {
                       "                [--prompt-chunk N (a prompt's passes without pictures; -1 the largest that fits, 0 chunk's)]\n"
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
                       "                [--arch-untested (INFO arch_checked=0: --serve's PPL SKIP IDS lets the server check it)]\n"
-                      "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]] [--suffix 3 (0: off)] [--suffix-k 3]\n"
+                      "                [--mtp ASSISTANT.gguf [--mtp-k 4] [--mtp-min-p 0.6]] [--suffix 3 (0: off)] [--suffix-k 3]\n"
                       "                [--mtp-nextn 0|1|MTP.gguf (the GGUF's own MTP block as the drafter, or an MTP-only GGUF's; --serve's default 1)]\n"
                       "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]\n"
                       "                [--vision (--serve takes pictures: GENI requests, embeddings from mantissa-vision)]");
