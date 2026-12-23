@@ -775,11 +775,12 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_PREFETCH` | 2 | prefill: MoE layers whose experts are read ahead; 0 for none |
 | `NEMO_PREFETCH_MIN` | 75 | prefill: percentage of a layer's experts a batch must pick for the next layers to be read whole, without those in VRAM; below it, only the batch's own picks. 0 reads every layer whole |
 | `NEMO_PREFETCH_THREADS` | 4 | prefill: threads that read those layers, 8 experts at a time |
+| `NEMO_FILL_READ` | on | prefill: experts read from the file into the bounce buffers; 0 copies them from its map |
 | `NEMO_FLUSH` | on | prefill: each group's work sent to the GPU at once, not when Windows' driver decides |
 | `NEMO_PCH` | 256 | prefill: tokens per pass in the mixers |
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |
 | `NEMO_GROUP`, `NEMO_GROUP_ROWS` | 8, 2048 | prefill: the experts of an MMQ launch, and the rows they may have together |
-| `NEMO_RING` | 32 | prefill: experts on the GPU at a time, copied or waiting to run |
+| `NEMO_RING` | a layer's, 32 | prefill: experts on the GPU at a time, copied or waiting to run; by default a layer's in a pass of 1,024 tokens or more, where the cache lends the room |
 | `NEMO_ROUTE_FIRST` | on | prefill: a layer's router before its mixer |
 | `NEMO_COPY_STREAM` | on | prefill: experts copied on a stream of their own |
 | `NEMO_PROMPT_KERNELS` | 1 | prefill: the prompt's own kernels; 2 only those with the same bits as a generated token's, 0 none |

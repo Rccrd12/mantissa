@@ -24,6 +24,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "gemma4_cpu.hpp"
+#include "file_read.hpp"
 #include "read_ahead.hpp"
 #if defined(NEMO_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
@@ -1159,7 +1160,8 @@ struct RowBufs {
     int conv_tok = 0;
     void* p_attn = nullptr;
     size_t p_attn_bytes = 0;
-    // a prompt's experts (moe_grouped)
+    // a prompt's experts (moe_grouped): n_ring of them on the GPU at a time, copied in or waiting to run
+    int n_ring = 0;
     uint8_t *ring = nullptr, *g_qall = nullptr, *g_qg = nullptr, *g_q3 = nullptr;
     float *g_t3 = nullptr, *g_t4 = nullptr, *g_w = nullptr;
     int *g_tok = nullptr, *g_grp = nullptr;   // (g_grp: each group's bounds, tokens, first rows and rows)
@@ -1268,7 +1270,13 @@ struct Engine : RowBufs {
     int group_n = 8;
     int* h_grp = nullptr;
     size_t ring_slot = 0;                     // (a place of the ring: the widest layer's grp_bytes)
-    int n_ring = 0, ring_min = 3;
+    // The ring's places. A long pass runs a layer's mixer for ~0.1 s while the host reads that layer's experts: with 32
+    // places it filled them and waited, then the GPU waited for the other 400. Where the cache lends the room, a pass of
+    // RING_FROM tokens or more has one for every expert of a layer (ring_most: what fits), a shorter one RING_FEW.
+    // NEMO_RING: the places, whatever the pass
+    static constexpr int RING_FROM = 1024, RING_FEW = 32;
+    int ring_cfg = 0, ring_most = RING_FEW, ring_min = 3;
+    int ring_for(int T) const { return ring_cfg > 0 ? ring_cfg : T >= RING_FROM ? ring_most : RING_FEW; }
     // (Windows sends the GPU its commands in batches, when they are many or something waits for one: a group's copies and
     // products, asked for by a query, leave as soon as they are queued.  NEMO_FLUSH=0: when the driver decides)
     bool flush = true;
@@ -1279,6 +1287,16 @@ struct Engine : RowBufs {
     // the GPU: a copy straight from the map was synchronous, about 5 GB/s)
     uint8_t* bounce = nullptr;
     int n_bounce = 0, n_fill = 8;   // (8: 4K prompt 255-301 tok/s against 205-208 with 4, batch 2048)
+    // (read from the file rather than copied from its map, a page fault every 4 KB: file_read.hpp.  NEMO_FILL_READ=0: copied)
+    nemo::FileReads fill_rd;
+    // expert e of layer l into h, its up matrix and then its down one, by thread t of them
+    void fill_expert(int t, const Layer& l, int e, uint8_t* h) {
+        if (l.tier_file >= 0 && fill_rd.read(t, l.tier_file, l.up_foff + (uint64_t) e * l.up_bytes, h, l.up_bytes) &&
+            fill_rd.read(t, l.tier_file, l.dn_foff + (uint64_t) e * l.dn_bytes, h + l.up_bytes, l.dn_bytes))
+            return;
+        std::memcpy(h, l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
+        std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+    }
     int pch = 256;   // the tokens a prompt's mixers take at a time (gdp_batch, mqa_batch)
     bool prompt_chunked = false;
     // prompt_kernels.cuh's in place of a generated token's: 1 all of them, 2 those with the same bits (all but the
@@ -2008,8 +2026,8 @@ struct Engine : RowBufs {
             flush = env_on("NEMO_FLUSH", true);
         }
         if (PMAX > GROUP_FROM && n_moe > 0) {
-            n_ring = 32;
-            if (const char* v = std::getenv("NEMO_RING")) n_ring = std::max(1, std::atoi(v));
+            if (const char* v = std::getenv("NEMO_RING")) ring_cfg = std::max(1, std::atoi(v));
+            const int places = std::max({ring_cfg, RING_FEW, n_expert});   // (the most any pass has)
             if (const char* v = std::getenv("NEMO_RING_MIN")) ring_min = std::max(1, std::atoi(v));
             ring_slot = slot_bytes;
             for (Layer& l : L) {
@@ -2027,19 +2045,20 @@ struct Engine : RowBufs {
             if (n_bounce > 0) {
                 n_bounce = std::max(n_bounce, n_fill);
                 CK(cudaMallocHost(&bounce, (size_t) n_bounce * slot_bytes));
+                if (env_on("NEMO_FILL_READ", true)) fill_rd.open(tier_files, n_bounce);
                 bounce_ev.resize(n_bounce);
                 for (auto& ev : bounce_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
                 if (env_on("NEMO_COPY_STREAM", true)) {
                     CK(cudaStreamCreateWithFlags(&s_in, cudaStreamNonBlocking));
-                    ring_ev.resize(n_ring);
-                    in_ev.resize(n_ring);
+                    ring_ev.resize(places);
+                    in_ev.resize(places);
                     for (auto& ev : ring_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
                     for (auto& ev : in_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
                 }
             }
             CK(cudaMallocHost(&h_gtok, (size_t) PMAX * n_used * 4));
             CK(cudaMallocHost(&h_gw, (size_t) PMAX * n_used * 4));
-            group_n = std::min(env_int("NEMO_GROUP", 8, 1, 32), n_ring);
+            group_n = std::min(env_int("NEMO_GROUP", 8, 1, 32), ring_for(1));
             CK(cudaMallocHost(&h_grp, group_ints(PMAX) * 4));
 #if defined(NEMO_MMQ)
             mmq_min = env_int("NEMO_MMQ_MIN", 16, 0, 1 << 20);
@@ -2095,11 +2114,14 @@ struct Engine : RowBufs {
         slot_used.assign(n_slots, 0);
         if (lending) {
             const int most = std::max(1, n_slots * 3 / 4);   // (a pass keeps a quarter of the cache at least)
+            ring_most = std::max(n_expert, RING_FEW);
+            while (ring_most > RING_FEW && slots_for(PMAX) > most) ring_most = std::max(RING_FEW, ring_most - 32);
             while (PMAX > rows_cfg && slots_for(PMAX) > most) PMAX /= 2;
             if (slots_for(PMAX) > n_slots) die("VRAM for " + std::to_string(n_slots) + " experts, a prompt's buffers take " +
                                                std::to_string(slots_for(PMAX)) + " of them: set a smaller NEMO_ROWS");
-            std::fprintf(stderr, "nemochonk: a prompt's buffers in the cache's slots while it is read: %d of %d for %d tokens, "
-                         "%d for 100\n", slots_for(PMAX), n_slots, PMAX, slots_for(std::min(PMAX, 100)));
+            std::fprintf(stderr, "nemochonk: a prompt's buffers in the cache's slots while it is read: %d of %d for %d tokens "
+                         "(%d experts at a time), %d for 100\n", slots_for(PMAX), n_slots, PMAX, ring_for(PMAX),
+                         slots_for(std::min(PMAX, 100)));
         }
 #if defined(NEMO_MMQ)
         if (mmq_ctx && slot_unit_ok) {
@@ -2611,7 +2633,8 @@ struct Engine : RowBufs {
         }
 #endif
         if (!prompt) return at;
-        take(b.ring, (size_t) n_ring * ring_slot);
+        b.n_ring = ring_for(P);
+        take(b.ring, (size_t) b.n_ring * ring_slot);
         take(b.g_qall, k::native_q8_1_bytes(latent, 1) * P);
         take(b.g_qg, k::native_q8_1_bytes(latent, 1) * R);
         take(b.g_q3, k::native_q8_1_bytes(ffmax, 1) * R);
@@ -2713,12 +2736,17 @@ struct Engine : RowBufs {
                 const size_t i = i0 + (size_t) b;
                 const int e = want[i].second & 0xFFFF;
                 const Layer& l = L[want[i].second >> 16];
-                const uint8_t* up = ts[i] >= 0 ? tier.up(ts[i]) : l.host_up + (size_t) e * l.up_bytes;
-                const uint8_t* dn = ts[i] >= 0 ? tier.dn(ts[i]) : l.host_dn + (size_t) e * l.dn_bytes;
                 uint8_t* h = bounce + (size_t) b * slot_bytes;
-                std::memcpy(h, up, l.up_bytes);
-                std::memcpy(h + l.up_bytes, dn, l.dn_bytes);
-                if (ts[i] < 0 && ram_free) { ramfree::drop(up, l.up_bytes); ramfree::drop(dn, l.dn_bytes); }
+                if (ts[i] >= 0) {
+                    std::memcpy(h, tier.up(ts[i]), l.up_bytes);
+                    std::memcpy(h + l.up_bytes, tier.dn(ts[i]), l.dn_bytes);
+                    return;
+                }
+                fill_expert(b, l, e, h);
+                if (ram_free) {
+                    ramfree::drop(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
+                    ramfree::drop(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+                }
             });
             for (int b = 0; b < nb; ++b) {
                 const size_t i = i0 + (size_t) b;
@@ -3954,8 +3982,7 @@ struct Engine : RowBufs {
                             std::memcpy(h, tier.up(fts[i]), l.up_bytes);
                             std::memcpy(h + l.up_bytes, tier.dn(fts[i]), l.dn_bytes);
                         } else {
-                            std::memcpy(h, l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
-                            std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+                            fill_expert(f, l, e, h);
                         }
                         ready[i].store(1, std::memory_order_release);
                         if (prof) {

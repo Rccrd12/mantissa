@@ -1,9 +1,11 @@
 // nemochonk_read_ahead_test.cpp - what mantissa-nemochonk's prompt asks of the model's file ahead of use, and how far
 // its cache forgets a prompt (src/nemochonk/read_ahead.hpp).  Host code only.
+#include "file_read.hpp"
 #include "read_ahead.hpp"
 
 #include <chrono>
 #include <cstdio>
+#include <string>
 #include <thread>
 
 static int fails = 0;
@@ -101,6 +103,33 @@ int main() {
         CHECK(c.layer == 1 && c.ranges.size() == 2 && q.queued(1) && q.wanted(b));
         q.passed(1);
         CHECK(!q.queued(1) && !q.wanted(c));
+    }
+
+    // the bytes of a file at an offset, by any thread; none past its end, of a file not opened, or of one that isn't there
+    {
+        const std::string name = "nemochonk_read_ahead_test.tmp";
+        std::vector<uint8_t> data(100000);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = (uint8_t) (i * 7 + i / 251);
+        std::FILE* f = std::fopen(name.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f != nullptr) {
+            CHECK(std::fwrite(data.data(), 1, data.size(), f) == data.size());
+            std::fclose(f);
+        }
+        {
+            FileReads r;
+            std::vector<uint8_t> got(5000);
+            CHECK(!r.ready() && !r.read(0, 0, 0, got.data(), 1));
+            CHECK(r.open({name}, 2) && r.ready());
+            for (int t = 0; t < 2; ++t) {
+                CHECK(r.read(t, 0, 12345, got.data(), got.size()));
+                CHECK(std::equal(got.begin(), got.end(), data.begin() + 12345));
+            }
+            CHECK(!r.read(0, 0, data.size() - 10, got.data(), 11));
+            CHECK(!r.read(0, 1, 0, got.data(), 1) && !r.read(0, -1, 0, got.data(), 1) && !r.read(2, 0, 0, got.data(), 1));
+            CHECK(!r.open({name + ".none"}, 1) && !r.ready());
+        }
+        std::remove(name.c_str());
     }
 
     // a reader that falls behind: of the layers gone past while it slept it reads none
