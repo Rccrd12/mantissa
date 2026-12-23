@@ -27,6 +27,11 @@ ARMS = {
     "solo-cache": {"NEMO_PREFETCH_MIN": "0"},                          # solo la cache che dimentica il prompt
     "nuovo": {},                                                       # tutte e due
     "nuovo-senza-ipotesi": {"NEMO_GUESS": "0"},                        # e niente letture per gli esperti ipotizzati
+    # (secondo turno: la scelta degli esperti prima del mixer, le copie del prompt su uno stream loro)
+    "ordine-vecchio": {"NEMO_ROUTE_FIRST": "0", "NEMO_COPY_STREAM": "0"},
+    "bloccati-10": {"NEMO_PIN_GB": "10"},                              # 10 GB di esperti bloccati in RAM dove sono
+    "bloccati-10-4096": {"NEMO_PIN_GB": "10", "NEMO_BATCH": "4096"},
+    "blocco-4096": {"NEMO_BATCH": "4096"},
 }
 
 
@@ -144,6 +149,16 @@ def main():
                     if eng is not None:
                         eng.close()
                 time.sleep(5)
+    # (gli stessi token? il primo diverso dal primo braccio, giro per giro)
+    print("\nprimo token diverso da " + names[0] + " (- uguali):")
+    for name in names[1:]:
+        cells = []
+        for p in prompts:
+            by = {(r["round"], r["arm"]): r["ids"] for r in rows if r["prompt"] == p}
+            d = [next((str(i) for i, (x, y) in enumerate(zip(by[g, names[0]], by[g, name])) if x != y), "-")
+                 for g in range(1, a.rounds + 1) if (g, names[0]) in by and (g, name) in by]
+            cells.append(f"{p} {'/'.join(d)}")
+        print(f"  {name:20s} " + "  ".join(cells))
     for what in ("prompt_ms", "disk_prompt_mb", "gen_tps", "disk_gen_mb"):
         print(f"\n{what}: mediana (min-max)")
         for name in names:
