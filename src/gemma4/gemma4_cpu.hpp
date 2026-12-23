@@ -28,6 +28,10 @@ int perf_cores();
 /// The PC's RAM in bytes, 0 when it can't be read.
 uint64_t ram_bytes();
 
+/// The whole pages of [p, p + n), a file's mapping already copied elsewhere, out of this process's memory: Windows counts
+/// them as taken until then, and other programs find no RAM.  They stay in its file cache.  Elsewhere nothing to do.
+void drop_mapped(const void* p, size_t n);
+
 /// x quantized in blocks of 32: q[i], d[b] (x ~ d q), sum[b] (the block's sum of x, unquantized)
 struct Q8 {
     std::vector<int8_t> q;

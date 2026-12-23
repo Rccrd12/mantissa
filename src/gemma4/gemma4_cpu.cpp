@@ -62,6 +62,16 @@ uint64_t ram_bytes() {
 #endif
 }
 
+void drop_mapped(const void* p, size_t n) {
+#if defined(_WIN32)
+    const uintptr_t pg = 4096, a = ((uintptr_t) p + pg - 1) / pg * pg, b = ((uintptr_t) p + n) / pg * pg;
+    if (b > a) (void) VirtualUnlock((LPVOID) a, (SIZE_T) (b - a));   // (pages not locked: out of the working set, and an error)
+#else
+    (void) p;
+    (void) n;
+#endif
+}
+
 bool available() {
 #if !defined(__AVX2__)
     return false;

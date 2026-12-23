@@ -1448,7 +1448,8 @@ struct Engine {
     uint8_t* g_stage = nullptr;       // (in the cache's last slots, as a big pass's other buffers)
     int *d_grp = nullptr, *h_grp = nullptr;   // the groups' rows, weights, bounds and tokens, 4 bytes each
     long grouped_experts = 0;
-    size_t group_ints(int T) const { return (size_t) 4 * T * c.n_used + 3 * (size_t) c.n_expert + 8; }
+    // (a pick's token, row, weight, distinct token and first row; an expert's bound, and two ends a group)
+    size_t group_ints(int T) const { return (size_t) 5 * T * c.n_used + 3 * (size_t) c.n_expert + 8; }
 
     // the expert cache: slots in VRAM, least recently used out.  Slots come in classes by size (cls_size, largest
     // first, laid out in that order): a layer's experts go into slots of its class or a larger one, so a model whose
@@ -1600,6 +1601,7 @@ struct Engine {
         void* d = nullptr;
         CK(cudaMalloc(&d, bytes + pad));
         CK(cudaMemcpy(d, g->tensor_data(*t), bytes, cudaMemcpyHostToDevice));
+        g4cpu::drop_mapped(g->tensor_data(*t), bytes);
         if (pad) CK(cudaMemset((uint8_t*) d + bytes, 0, pad));   // (MMQ's reads past the last row: see dn_off)
         vram_weights += bytes + pad;
         auto& dk = dense_kinds[t->type_name()];
@@ -2187,6 +2189,8 @@ struct Engine {
                     l.host_dn = l.host_gu + l.gu_bytes * c.n_expert;
                     fill_gu(l.host_gu);
                     std::memcpy(l.host_dn, g->tensor_data(*dn), l.dn_bytes * c.n_expert);
+                    for (const strata::TensorInfo* t : {gu, ge, ue, dn})
+                        if (t) g4cpu::drop_mapped(g->tensor_data(*t), strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1] * t->shape[2]);
                 } else if (gu) {
                     cudaGetLastError();
                     l.host_gu = const_cast<uint8_t*>(g->tensor_data(*gu));   // (the file's mapping: slower copies)
@@ -2195,6 +2199,7 @@ struct Engine {
                     cudaGetLastError();
                     l.host_own.resize(l.gu_bytes * c.n_expert);   // (gate and up side by side: a copy of the file's)
                     fill_gu(l.host_own.data());
+                    for (const strata::TensorInfo* t : {ge, ue}) g4cpu::drop_mapped(g->tensor_data(*t), half * c.n_expert);
                     l.host_gu = l.host_own.data();
                     l.host_dn = const_cast<uint8_t*>(g->tensor_data(*dn));
                 }
