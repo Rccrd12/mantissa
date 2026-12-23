@@ -7,17 +7,6 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
-
-**llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
-Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
-the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine of Mantissa's stay on it.
-
-**Settings › Engines.** Mantissa Engine and llama.cpp, each with its version. Mantissa looks for a newer stable one by
-itself, says so, and installs it with a click; if the model does not start with it, the version before comes back.
-
-**The Models page says which engine runs each model.**
-
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page
