@@ -37,6 +37,12 @@ ARMS = {
     "divisi-25": {"NEMO_PIN_GB": "10", "NEMO_PIN_SPLIT": "25"},
     "divisi-40": {"NEMO_PIN_GB": "10", "NEMO_PIN_SPLIT": "40"},
     "divisi-60": {"NEMO_PIN_GB": "10", "NEMO_PIN_SPLIT": "60"},
+    # (quarto turno: gli esperti del prompt a gruppi)
+    "gruppi-1": {"NEMO_GROUP": "1"},
+    "gruppi-16": {"NEMO_GROUP": "16"},
+    "gruppi-4096": {"NEMO_BATCH": "4096"},
+    "fisso-gruppi-1": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1", "NEMO_GROUP": "1"},
+    "fisso-gruppi-8": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1"},
     # (il testo si ripete? la cache prende gli esperti in un momento fisso: gli stessi token in ogni giro e braccio)
     "fisso-nuovo": {"NEMO_ADMIT_ASYNC": "0"},
     "fisso-senza-anticipo": {"NEMO_ADMIT_ASYNC": "0", "NEMO_LANE_EARLY": "0"},

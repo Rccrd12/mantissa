@@ -281,6 +281,28 @@ __global__ void k_scatter_axpy(float* __restrict__ acc, const float* __restrict_
     const int c = (int) (i / m), j = (int) (i % m);
     acc[(long) tok[c] * m + j] += w[c] * y[i];
 }
+// a group of experts' rows y into their tokens' sums: block b is token tok[b], its rows row[first[b]] .. in the experts'
+// order, each added as k_scatter_axpy adds it (the same bits as an expert a launch, in that order)
+__global__ void k_group_axpy(float* __restrict__ acc, const float* __restrict__ y, const int* __restrict__ tok,
+                             const int* __restrict__ first, const int* __restrict__ row, const float* __restrict__ w, int m) {
+    const int b = blockIdx.x, r0 = first[b], r1 = first[b + 1];
+    float* a = acc + (long) tok[b] * m;
+    for (int j = threadIdx.x; j < m; j += blockDim.x) {
+        float v = a[j];
+        for (int r = r0; r < r1; ++r) v += w[r] * y[(long) row[r] * m + j];
+        a[j] = v;
+    }
+}
+// cached experts side by side: slot sl[i] (-1: none) to place i of dst, 16 bytes a thread
+struct Sl { int sl[32]; };
+__global__ void k_gather_slots(const uint4* __restrict__ slots, uint4* __restrict__ dst, Sl from, int n, size_t slot16,
+                               size_t used16) {
+    const int sl = from.sl[blockIdx.y];
+    if (sl < 0) return;
+    const uint4* a = slots + (size_t) sl * slot16;
+    uint4* d = dst + (size_t) blockIdx.y * slot16;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < used16; i += (size_t) gridDim.x * blockDim.x) d[i] = a[i];
+}
 // a token's GPU experts summed: y = w0 x0 + w1 x1 + ..., in that order, each product added as k_axpy adds it
 // (one launch where k_axpy took k, and no memset: the same bits)
 struct Wk { float w[16]; };
@@ -1215,6 +1237,12 @@ struct Engine {
     uint8_t *ring = nullptr, *g_qall = nullptr, *g_qg = nullptr, *g_q3 = nullptr;
     float *g_t3 = nullptr, *g_t4 = nullptr, *g_w = nullptr, *h_gw = nullptr;
     int *g_tok = nullptr, *h_gtok = nullptr;
+    // a long batch's experts group_n at a time: side by side in the ring, their up products in one MMQ launch, their
+    // down products in another, their tokens' sums in one more.  An expert has ~40 of a 2,048-token batch's tokens: its
+    // own launches left most of the GPU idle, ~8 of them an expert, 57,000 experts in an 8K prompt.  NEMO_GROUP; 1: an
+    // expert at a time, as before
+    int group_n = 8;
+    int *g_grp = nullptr, *h_grp = nullptr;   // each group's bounds, tokens, first rows and rows (ints)
     int n_ring = 0, ring_min = 3;
     // (the ring's copies go through pinned bounce buffers, filled from the mapped file by n_fill threads (4: 72 tok/s against 66 with 2 on a 663-token prompt) ahead of
     // the GPU: a copy straight from the map was synchronous, about 5 GB/s)
@@ -1990,6 +2018,11 @@ struct Engine {
             g_w = dalloc((size_t) TMAX * n_used);
             CK(cudaMallocHost(&h_gtok, (size_t) TMAX * n_used * 4));
             CK(cudaMallocHost(&h_gw, (size_t) TMAX * n_used * 4));
+            group_n = std::min(env_int("NEMO_GROUP", 8, 1, 32), n_ring);
+            // (at most a row, a token and a first row a pair, a bound an expert, and two ends a group)
+            const size_t ng = (size_t) 3 * TMAX * n_used + 3 * (size_t) n_expert;
+            CK(cudaMalloc(&g_grp, ng * 4));
+            CK(cudaMallocHost(&h_grp, ng * 4));
 #if defined(NEMO_MMQ)
             mmq_min = env_int("NEMO_MMQ_MIN", 16, 0, 1 << 20);
             mq_dense = env_on("NEMO_MMQ_DENSE", true);
@@ -3497,6 +3530,62 @@ struct Engine {
                 at[e] = np;
                 for (const auto& [t, w] : by[e]) { h_gtok[np] = t; h_gw[np] = w; ++np; }
             }
+        // the groups: consecutive experts of cached, then copied, in consecutive places of the ring, at most TMAX rows (what
+        // the products' buffers hold)
+        struct Group { int i0, n, at0, rows, most, r0, bnd, tok, n_tok; };
+        std::vector<Group> groups;
+#if defined(NEMO_MMQ)
+        const bool grouped = group_n > 1 && mmq_ctx && mmq_min > 0 && slot_unit_ok &&
+                             strata::prefill::mmq::supported(l.up_type) && strata::prefill::mmq::supported(l.dn_type);
+#else
+        const bool grouped = false;
+#endif
+        const int n_items = (int) (cached.size() + copied.size());
+        const auto item = [&](int i) -> const std::pair<int, int>& {
+            return i < (int) cached.size() ? cached[i] : copied[i - cached.size()];
+        };
+        if (grouped) {
+            int r = 0;
+            for (int i = 0; i < n_items; ++i) {
+                const int n = (int) by[item(i).first].size();
+                if (groups.empty() || groups.back().n >= group_n || groups.back().rows + n > TMAX || r >= n_ring) {
+                    if (r >= n_ring) r = 0;
+                    groups.push_back({i, 0, at[item(i).first], 0, 0, r, 0, 0, 0});
+                }
+                Group& g = groups.back();
+                ++g.n;
+                g.rows += n;
+                g.most = std::max(g.most, n);
+                ++r;
+            }
+            // each group's rows by token: h_gw reordered with them, and the ints: bounds, tokens, first rows, then rows
+            int* ints = h_grp + np;   // (h_grp's first np: the rows)
+            int ni = 0;
+            std::vector<int> cnt(T, 0), seen;
+            std::vector<float> wt(h_gw, h_gw + np);
+            for (Group& g : groups) {
+                g.bnd = np + ni;
+                int b = 0;
+                for (int i = g.i0; i < g.i0 + g.n; ++i) { ints[ni++] = b; b += (int) by[item(i).first].size(); }
+                ints[ni++] = b;
+                seen.clear();
+                for (int q = 0; q < g.rows; ++q)
+                    if (cnt[h_gtok[g.at0 + q]]++ == 0) seen.push_back(h_gtok[g.at0 + q]);
+                g.n_tok = (int) seen.size();
+                g.tok = np + ni;
+                for (int t : seen) ints[ni++] = t;
+                int f = 0;
+                for (int t : seen) { ints[ni++] = f; const int c = cnt[t]; cnt[t] = f; f += c; }   // (cnt: the next place)
+                ints[ni++] = f;
+                for (int q = 0; q < g.rows; ++q) {
+                    const int o = cnt[h_gtok[g.at0 + q]]++;
+                    h_grp[g.at0 + o] = q;
+                    h_gw[g.at0 + o] = wt[g.at0 + q];
+                }
+                for (int t : seen) cnt[t] = 0;
+            }
+            CK(cudaMemcpyAsync(g_grp, h_grp, (size_t) (np + ni) * 4, cudaMemcpyHostToDevice, s));
+        }
         CK(cudaMemcpyAsync(g_tok, h_gtok, (size_t) np * 4, cudaMemcpyHostToDevice, s));
         CK(cudaMemcpyAsync(g_w, h_gw, (size_t) np * 4, cudaMemcpyHostToDevice, s));
         if (prof) t_route += now_s() - tm;
@@ -3510,7 +3599,7 @@ struct Engine {
         if (!cpu.empty()) side = std::thread([&] { lane_experts(l, cpu, T); });
         CK(cudaMemsetAsync(acc_b, 0, (size_t) T * latent * 4, s));
         const size_t cb = k::native_q8_1_bytes(latent, 1), cb3 = k::native_q8_1_bytes(l.n_ff_exp, 1);
-        for (int c = 0; c < T; c += 8)
+        for (int c = 0; c < T && !grouped; c += 8)
             k::native_quantize_q8_1(lat_b + (size_t) c * latent, g_qall + c * cb, latent, std::min(8, T - c), s);
         auto run = [&](int e, const uint8_t* d) {
             const int n = (int) by[e].size(), F = l.n_ff_exp;
@@ -3555,7 +3644,33 @@ struct Engine {
                                std::min(8, n - c), s);
             k_scatter_axpy<<<nblk((long) n * latent), TB, 0, s>>>(acc_b, g_t4, tk, g_w + at[e], n, latent);
         };
-        for (const auto& [e, sl] : cached) run(e, slots + (size_t) sl * slot_bytes);
+        // a group, its experts in the ring from place g.r0 on
+        const auto run_group = [&](const Group& g) {
+#if defined(NEMO_MMQ)
+            namespace mq = strata::prefill::mmq;
+            const int F = l.n_ff_exp;
+            const uint8_t* d = ring + (size_t) g.r0 * slot_bytes;
+            mq::Product pr;
+            pr.n = g.n; pr.bounds = g_grp + g.bnd; pr.ids = mq_ids; pr.total_rows = g.rows; pr.max_rows = g.most;
+            pr.expert_bytes = slot_bytes;
+            mq::quantize(lat_b, g_tok + g.at0, mq_x, l.up_type, latent, latent, g.rows, s);
+            pr.w = d; pr.type = l.up_type; pr.w_rows = F; pr.w_cols = latent;
+            pr.xq = mq_x; pr.dst = g_t3; pr.ld_dst = F;
+            mmq_ctx->run(pr, s);
+            squash(l, g_t3, g.rows, s);
+            mq::quantize(g_t3, nullptr, mq_h, l.dn_type, F, F, g.rows, s);
+            pr.w = d + l.up_bytes; pr.type = l.dn_type; pr.w_rows = latent; pr.w_cols = F;
+            pr.xq = mq_h; pr.dst = g_t4; pr.ld_dst = latent;
+            mmq_ctx->run(pr, s);
+            k_group_axpy<<<g.n_tok, TB, 0, s>>>(acc_b, g_t4, g_grp + g.tok, g_grp + g.tok + g.n_tok, g_grp + g.at0,
+                                                g_w + g.at0, latent);
+            mmq_experts += g.n;
+#else
+            (void) g;
+#endif
+        };
+        if (!grouped)
+            for (const auto& [e, sl] : cached) run(e, slots + (size_t) sl * slot_bytes);
         // (the cached ones are queued first: a copy into the cache below can only replace one already run)
         const double tc = prof ? now_s() : 0;
         const int nc = (int) copied.size();
@@ -3591,35 +3706,65 @@ struct Engine {
                         }
                     }
                 });
-        for (int i = 0; i < nc; ++i) {
+        // copied expert i into place r of the ring; the caller has the place's last products done (ring_ev), and waits for
+        // the copy on s
+        const auto copy_expert = [&](int i, int r, cudaStream_t sc) {
             const int e = copied[i].first;
-            const int r = i % n_ring;
             uint8_t* d = ring + (size_t) r * slot_bytes;
-            if (l.pinned) {   // (s_in is there: NEMO_PIN_GB asks for it)
-                CK(cudaStreamWaitEvent(s_in, ring_ev[r], 0));
-                CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s_in));
-                CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s_in));
-                CK(cudaEventRecord(in_ev[r], s_in));
-                CK(cudaStreamWaitEvent(s, in_ev[r], 0));
-            } else if (bounce) {
+            if (bounce && !l.pinned) {
                 const double tr = prof ? now_s() : 0;
                 while (!ready[i].load(std::memory_order_acquire)) std::this_thread::yield();
                 if (prof) { t_ready += now_s() - tr; g_bytes += (long long) (l.up_bytes + l.dn_bytes); }
                 const int b = i % n_bounce;
-                cudaStream_t sc = s_in ? s_in : s;
-                if (s_in) CK(cudaStreamWaitEvent(s_in, ring_ev[r], 0));   // (the slot's last expert, of any layer)
                 CK(cudaMemcpyAsync(d, bounce + (size_t) b * slot_bytes, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, sc));
                 CK(cudaEventRecord(bounce_ev[b], sc));
-                if (s_in) CK(cudaStreamWaitEvent(s, bounce_ev[b], 0));
                 issued.store(i + 1, std::memory_order_release);
-            } else {
-                CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s));
-                CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+            } else {   // (a pinned layer's from where the file maps it - s_in is there: NEMO_PIN_GB asks for it)
+                CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, sc));
+                CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, sc));
+            }
+        };
+        const cudaStream_t sc = s_in ? s_in : s;
+        const auto admit_from = [&](int e, const uint8_t* d) {   // (into the cache from the ring: no second read of the file)
+            staged_experts += (long) by[e].size();
+            const int sl = admit_slot(li, e);
+            if (sl >= 0) { ++misses; copy_in(sl, li, e, d); }
+        };
+        for (const Group& g : groups) {
+            const int c0 = std::max(0, (int) cached.size() - g.i0);   // (its first copied expert)
+            if (c0 > 0) {
+                Sl from;
+                for (int k = 0; k < 32; ++k) from.sl[k] = k < std::min(c0, g.n) ? cached[g.i0 + k].second : -1;
+                const size_t used16 = (l.up_bytes + l.dn_bytes + 15) / 16;
+                k_gather_slots<<<dim3(nblk((long) used16) / 4 + 1, std::min(c0, g.n)), TB, 0, s>>>(
+                    (const uint4*) slots, (uint4*) (ring + (size_t) g.r0 * slot_bytes), from, g.n, slot_bytes / 16, used16);
+            }
+            if (c0 < g.n) {
+                if (s_in)
+                    for (int k = c0; k < g.n; ++k) CK(cudaStreamWaitEvent(s_in, ring_ev[g.r0 + k], 0));
+                for (int k = c0; k < g.n; ++k) copy_expert(g.i0 + k - (int) cached.size(), g.r0 + k, sc);
+                if (s_in) {
+                    CK(cudaEventRecord(in_ev[g.r0], s_in));
+                    CK(cudaStreamWaitEvent(s, in_ev[g.r0], 0));
+                }
+            }
+            run_group(g);
+            for (int k = c0; k < g.n; ++k)
+                admit_from(copied[g.i0 + k - (int) cached.size()].first, ring + (size_t) (g.r0 + k) * slot_bytes);
+            if (s_in)
+                for (int k = 0; k < g.n; ++k) CK(cudaEventRecord(ring_ev[g.r0 + k], s));
+        }
+        for (int i = 0; i < nc && !grouped; ++i) {
+            const int e = copied[i].first, r = i % n_ring;
+            uint8_t* d = ring + (size_t) r * slot_bytes;
+            if (s_in) CK(cudaStreamWaitEvent(s_in, ring_ev[r], 0));   // (the slot's last expert, of any layer)
+            copy_expert(i, r, sc);
+            if (s_in) {
+                CK(cudaEventRecord(in_ev[r], s_in));
+                CK(cudaStreamWaitEvent(s, in_ev[r], 0));
             }
             run(e, d);
-            staged_experts += (long) by[e].size();
-            const int sl = admit_slot(li, e);   // (into the cache from the ring: no second read of the file)
-            if (sl >= 0) { ++misses; copy_in(sl, li, e, d); }
+            admit_from(e, d);
             if (s_in) CK(cudaEventRecord(ring_ev[r], s));
         }
         for (auto& th : fillers) th.join();
