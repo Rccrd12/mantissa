@@ -122,6 +122,7 @@ def main():
     ap.add_argument("--until", help="HH:MM: dopo quest'ora non avvia altri motori")
     ap.add_argument("--no-mtp", action="store_true")
     ap.add_argument("--profile", action="store_true", help="NEMO_PROFILE=1: conta anche le ipotesi giuste (piu' lento)")
+    ap.add_argument("--extra", default="", help="altri argomenti per il motore, in ogni braccio: --extra=\"--cache-gb 1.8\"")
     a = ap.parse_args()
     kit = load_kit(a.kit)
     busy = kit.engines_running()
@@ -137,6 +138,7 @@ def main():
     names = a.only.split(",") if a.only else list(ARMS)
     if bad := [n for n in names if n not in ARMS]:
         sys.exit("bracci sconosciuti: " + ", ".join(bad))
+    cfg["args"] = [*cfg["args"], *a.extra.split()]
     prompts = json.loads(a.prompts.read_text(encoding="utf-8"))
     warm = prompts.pop("warmup", None)
     # (il controllo: sotto i 17 token il motore non legge in anticipo, quindi i bracci devono essere uguali)
