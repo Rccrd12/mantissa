@@ -50,6 +50,9 @@ ARMS = {
     "passi-8192-anello-64": {"NEMO_BATCH": "8192", "NEMO_RING": "64"},
     "passi-8192-righe-1024": {"NEMO_BATCH": "8192", "NEMO_ROWS": "1024"},
     "passi-16384": {"NEMO_BATCH": "16384"},
+    # (i calcoli del prompt nei posti della cache, resi agli esperti quando comincia la risposta)
+    "senza-prestito": {"NEMO_LEND": "0"},
+    "passi-8192-senza-prestito": {"NEMO_BATCH": "8192", "NEMO_LEND": "0"},
     "fisso-calcoli-0": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1", "NEMO_PROMPT_KERNELS": "0"},
     "fisso-calcoli-2": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1", "NEMO_PROMPT_KERNELS": "2"},
     "fisso-righe-256": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1", "NEMO_ROWS": "256"},
