@@ -16,7 +16,7 @@
 // --dump DIR: DIR/logits.f32 ([T][n_vocab], every position, prompt and generated), DIR/blk.L.out.f32 ([T][n_embd]),
 // DIR/tokens.txt.  --serve: Mantissa's engine protocol (serve/server.py's StrataEngine): INFO / READY, then
 // "GEN <max_new> [key=value ...] <ids>" in, "PP ...", "T <id>" and "DONE ..." out.
-#include "gemma4_cpu.hpp"
+#include "strata/moe/cpu_lane.hpp"
 #include "prompt_attn.cuh"
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -71,6 +71,7 @@
 #endif
 
 namespace k = strata::kernels;
+namespace g4cpu = strata::moe::cpu;
 
 #define CK(x)                                                                                              \
     do {                                                                                                   \
@@ -1576,7 +1577,7 @@ struct Engine {
     std::vector<int> free_slots;                              // empty slots, the next one to take last
     long hits = 0, misses = 0, cpu_experts = 0, admitted = 0;
     double copy_bytes = 0;
-    // the CPU lane (gemma4_cpu.hpp): in a pass of at most cpu_max_t tokens, an expert not in the cache is computed by
+    // the CPU lane (cpu_lane.hpp): in a pass of at most cpu_max_t tokens, an expert not in the cache is computed by
     // the CPU from host memory while the GPU runs the cached ones; its copy goes to the cache on a stream of its own
     // (at most admit_per_layer a layer), so the cache keeps learning
     std::unique_ptr<g4cpu::Pool> pool;
