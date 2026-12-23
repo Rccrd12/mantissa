@@ -275,6 +275,23 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/idle_gate_test.cpp")
   add_test(NAME idle_gate_test COMMAND idle_gate_test)
 endif()
 
+# ---- ik2_cpu_test ----------------------------------------------------------
+# mantissa-ik2's CPU lane (src/ik2/ik2_cpu*.cpp) on synthetic NVFP4 experts, host code only: the rows with the 16-bit
+# activation against the scalar ones, a batch through the pool.  "ik2_cpu_test bench [threads]" measures its speed.
+if(STRATA_CPU_X86 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ik2_cpu_test.cpp")
+  add_executable(ik2_cpu_test EXCLUDE_FROM_ALL tests/ik2_cpu_test.cpp src/ik2/ik2_cpu.cpp src/ik2/ik2_cpu_avx2.cpp)
+  target_compile_definitions(ik2_cpu_test PRIVATE IK2_CPU_AVX2=1)
+  set_source_files_properties(src/ik2/ik2_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS
+                              "$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>")
+  target_link_libraries(ik2_cpu_test PRIVATE strata_warnings)
+  find_package(Threads)
+  if(Threads_FOUND)
+    target_link_libraries(ik2_cpu_test PRIVATE Threads::Threads)
+  endif()
+  add_test(NAME ik2_cpu_test COMMAND ik2_cpu_test)
+  set_tests_properties(ik2_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # ---- strata_plan ----------------------------------------------------------
 # Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
 # whole point of P1.S9 is that the decision is arithmetic you can check by hand.
