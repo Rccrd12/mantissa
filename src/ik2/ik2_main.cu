@@ -2602,6 +2602,30 @@ __global__ void combine_prefill_groups(const float* y, const int* rows, const fl
     }
 }
 
+// A prompt layer's tables (each row's token, pick and scales), from pinned host memory to the device on the compute stream:
+// read by a kernel, since on the copy engine they waited for the copies of experts queued before them - this layer's
+// misses and the next layer's - and the experts already in VRAM with them.  IK2_TABLES_DMA=1: copies, as before.
+struct TableCopies {
+    static constexpr int kMax = 5;
+    const uint32_t* from[kMax] = {};
+    uint32_t* to[kMax] = {};
+    int n = 0;
+    void add(void* d, const void* h) { to[n] = (uint32_t*) d, from[n] = (const uint32_t*) h, ++n; }
+};
+__global__ void tables_in_kernel(TableCopies t, int S) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < S; i += gridDim.x * blockDim.x)
+        for (int q = 0; q < t.n; ++q) t.to[q][i] = __ldcv(t.from[q] + i);
+}
+void tables_in(const TableCopies& t, int S) {
+    static const bool dma = getenv("IK2_TABLES_DMA") && std::atoi(getenv("IK2_TABLES_DMA"));
+    if (!dma) {
+        tables_in_kernel<<<std::min((S + 255) / 256, 64), 256, 0, g_s>>>(t, S);
+        return;
+    }
+    for (int q = 0; q < t.n; ++q)
+        CU(cudaMemcpyAsync(t.to[q], t.from[q], (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+}
+
 void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, uint16_t* xq16, const int* top, const float* w,
                      const float* r_in, float* h_out, Work& W, ExpertCache& EC, double& t_exp) {
     const Config& c = M.c;
@@ -2704,11 +2728,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, uint16_t* xq16, co
             for (int t = 0; t < T; ++t)
                 std::sort(inv + t * c.K, inv + (t + 1) * c.K);
         }
-        CU(cudaMemcpyAsync(X.gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-        CU(cudaMemcpyAsync(X.inv, inv, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-        CU(cudaMemcpyAsync(X.sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-        CU(cudaMemcpyAsync(X.su, su, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-        CU(cudaMemcpyAsync(X.wtr, wtr, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+        TableCopies tc;
+        tc.add(X.gidx, gidx), tc.add(X.inv, inv), tc.add(X.sg, sg), tc.add(X.su, su), tc.add(X.wtr, wtr);
+        tables_in(tc, S);
         auto gate_up_product = [&](int e, const uint16_t* input, float* output) {
             const uint8_t* blob = X.slot_ptrs[e];
             if (Ly.ty[0] == Ly.ty[1]) {
@@ -2874,10 +2896,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, uint16_t* xq16, co
                 for (int m = b0; m < b1; ++m) XC.copy_in(Ly, X.miss_exps[m], X.slot_ptrs[X.miss_exps[m]], cst);
                 if (cst != g_s) CU(cudaEventRecord(X.miss_ev[b], cst));
             }
-            CU(cudaMemcpyAsync(X.gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-            CU(cudaMemcpyAsync(X.sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-            CU(cudaMemcpyAsync(X.su, su, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-            CU(cudaMemcpyAsync(X.wtr, wtr, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+            TableCopies tc;
+            tc.add(X.gidx, gidx), tc.add(X.sg, sg), tc.add(X.su, su), tc.add(X.wtr, wtr);
+            tables_in(tc, S);
             size_t o0, b0g, o1, b1u;
             tp_part(Ly, d, 0, o0, b0g);
             tp_part(Ly, d, 1, o1, b1u);
@@ -7820,12 +7841,12 @@ int main(int argc, char** argv) {
     W.T_host = (int) std::max<size_t>({T_buf, W.T_sup > 0 ? (size_t) ctx : 0, (size_t) g_lend_chunk});
     const size_t S_host = (size_t) W.T_host * c.K;
     for (int i = 0; i < 2; ++i) {
-        CU(cudaHostAlloc(&W.gidx_h[i], S_host * 4, cudaHostAllocPortable));
-        CU(cudaHostAlloc(&W.inv_h[i], S_host * 4, cudaHostAllocPortable));
-        CU(cudaHostAlloc(&W.sg_h[i], S_host * 4, cudaHostAllocPortable));
-        CU(cudaHostAlloc(&W.su_h[i], S_host * 4, cudaHostAllocPortable));
+        CU(cudaHostAlloc(&W.gidx_h[i], S_host * 4, cudaHostAllocPortable | cudaHostAllocMapped));
+        CU(cudaHostAlloc(&W.inv_h[i], S_host * 4, cudaHostAllocPortable | cudaHostAllocMapped));
+        CU(cudaHostAlloc(&W.sg_h[i], S_host * 4, cudaHostAllocPortable | cudaHostAllocMapped));
+        CU(cudaHostAlloc(&W.su_h[i], S_host * 4, cudaHostAllocPortable | cudaHostAllocMapped));
         CU(cudaHostAlloc(&W.wt_h[i], S_host * 4, cudaHostAllocPortable));
-        CU(cudaHostAlloc(&W.wtr_h[i], S_host * 4, cudaHostAllocPortable));
+        CU(cudaHostAlloc(&W.wtr_h[i], S_host * 4, cudaHostAllocPortable | cudaHostAllocMapped));
     }
     CU(cudaHostAlloc(&W.x_h, (size_t) 8 * C * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.emb_h, (size_t) W.T_host * C * 4, cudaHostAllocPortable));   // (Tm, or a lent chunk's)
