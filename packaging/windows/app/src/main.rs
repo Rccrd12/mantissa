@@ -212,7 +212,7 @@ fn window(h: &AppHandle, test: bool) -> tauri::Result<WebviewWindow> {
         .title("Mantissa")
         .inner_size(1180.0, 820.0)
         .min_inner_size(420.0, 520.0)
-        .background_color(tauri::window::Color(0x17, 0x18, 0x1b, 255))
+        .background_color(tauri::window::Color(0x0f, 0x0f, 0x0f, 255))
         .visible(false)
         .on_navigation(allowed)
         .on_new_window(|url, _| {

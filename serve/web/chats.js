@@ -6,6 +6,7 @@ import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {cjkCounts, mcpOn, webOn, zimOn} from "./server.js";
+import {notify} from "./notify.js";
 import {onPulled, pull, syncChat, syncDelete, syncFolders} from "./sync.js";
 
 // ------------------------------------------------------------------ the chats' list
@@ -693,8 +694,9 @@ function phaseWrites(m) {        // (its text begins: the stretch's clock stops)
   const last = m.phases && m.phases[m.phases.length - 1];
   if (last && last.secs == null && last._t0) last.secs = (performance.now() - last._t0) / 1000;
 }
-// a tool event from the stream (the `strata_mcp` field of a chunk)
-function onTool(m, x) {
+// a tool event from the stream (the `strata_mcp` field of a chunk); chat: the one to tell of a question, none for
+// another device's answer followed here
+function onTool(m, x, chat) {
   if (x.event === "limit") { m.limit = x.max_rounds; if (x.why) m.limitWhy = x.why; return; }   // (why: "repeat", the same call again and again)
   if (x.event === "plan") { m.plan = x.plan; return; }    // a list in the answer, taken as its plan
   if (x.event === "guard") {                     // a turn put right by the server: a line where it happened
@@ -715,6 +717,10 @@ function onTool(m, x) {
   } else if (x.event === "ask") {                // a command or an MCP tool waiting for the user's click (serve/workspace.py)
     t.ask = x.tool ? {tool: x.tool, server: x.server, arguments: x.arguments || {}}
       : {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running};
+    // (still asked a moment later: an answer taken back up reads its old, answered questions again)
+    if (chat && !x.running) setTimeout(() => {
+      if (t.ask && !t.ask.running && !t.ask.sent) notify("Mantissa needs your OK", x.reason || x.tool || x.command, chat.id, () => openChat(chat));
+    }, 800);
     if (x.running && !t._r) t._r = performance.now();   // (a command's time counts from its start, not from the card)
   } else if (x.event === "result") {
     delete t.ask;
@@ -923,7 +929,7 @@ export async function answer(resumeJob = null, watch = false) {
         if (j.strata_stopped) m.stopped = true;               // (stopped on the server: a switch or an unload)
         if (j.timings) m.timings = j.timings;
         if (j.strata_mcp && j.strata_mcp.event === "mail") { split(j.strata_mcp); continue; }
-        if (j.strata_mcp) { onTool(m, j.strata_mcp); emit(); }
+        if (j.strata_mcp) { onTool(m, j.strata_mcp, watch ? null : chat); emit(); }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content || d.content) {               // (the line under the answer being written: its tokens so far)
@@ -1047,6 +1053,8 @@ export async function answer(resumeJob = null, watch = false) {
     pull();
   } else saveChat(chat);
   emit();
+  if (!watch && !m.stopped && !keep && !(queueOf(chat).length && !m.error))   // (a question queued goes next: not over yet)
+    notify(m.error ? "The answer stopped" : "Your answer is ready", chatTitle(chat), chat.id, () => openChat(chat));
   // (after the page has drawn the answer's bar - copy, regenerate, its numbers - so the chat follows it down to them)
   if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(); }
   // what was typed meanwhile and did not go at a step: the next question - or back in the box after a stop or an error

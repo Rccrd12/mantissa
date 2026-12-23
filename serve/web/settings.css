@@ -502,6 +502,8 @@
   .set-row:has(.switch) .set-row__text { flex: 1; }
   .set-row:has(.switch) .set-row__ctl { margin-left: 0; }
   .set-row--wrap .set-row__ctl { max-width: none; justify-content: flex-start; }
+  .set-row--wrap .seg { display: flex; flex: 1 1 100%; min-width: 0; flex-wrap: nowrap; }
+  .set-row--wrap .seg button { flex: 1 1 auto; padding: 0 4px; }
   .set-model__eng { display: none; }
   .ctx-slider__sub { display: none; }
   .themes { gap: 6px; }

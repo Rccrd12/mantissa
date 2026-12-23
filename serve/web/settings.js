@@ -21,6 +21,7 @@ import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
 import {pull as pullChats} from "./sync.js";
 import {TurboButton} from "./turbo.js";
+import {canNotify, notifyOn, setNotify} from "./notify.js";
 import {previewAuto, setPreviewAuto} from "./preview.js";
 import {CtxSlider, Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {qrSvg} from "./qr.js";
@@ -44,9 +45,10 @@ const PAGES = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.id
 const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthropic: "connect", savings: "usage"};
 // what the search box finds a page by, besides its name: the settings on it
 const FIND = {
-  general: "theme dark light system look colours text size font bigger smaller show thinking keyboard shortcuts keys",
+  general: "theme dark light system look colours text size font bigger smaller notifications notify alert show thinking keyboard shortcuts keys",
   chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
-        "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats",
+        "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats " +
+        "unload idle free memory vram ram",
   instr: "system prompt instructions new chats built-in formulas math cards",
   connect: "connect your tools api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
@@ -193,6 +195,9 @@ function General() {
     <${Group}>
     <${Row} icon="panel-right" label="Open the Preview by itself" sub="When the model makes a page or a picture.">
       <${Switch} label="Open the Preview by itself" on=${previewAuto()} onChange=${setPreviewAuto}/><//><//>
+    ${canNotify() ? html`<${Group}>
+    <${Row} icon="bell" label="Tell me when an answer is ready" sub="A notification, only while you're in another window.">
+      <${Switch} label="Tell me when an answer is ready" on=${notifyOn()} onChange=${setNotify}/><//><//>` : null}
     ${isPhone() ? null   /* (a phone: Enter is a new line and there are no shortcuts to list) */
       : html`<${Group} cap="Keyboard shortcuts" cls="set-group--keys">
       ${SHORTCUTS.map(([h, rows]) => html`<div class="keys__col"><span class="keys__head">${h}</span>
@@ -237,7 +242,24 @@ function ModelCtx() {
       ${changed ? html`<div class="callout callout--warn"><span>${warns.join(" ")}</span>
         <button type="button" class="btn btn--primary btn--sm" onClick=${reload}>Reload with ${ctxfmt(v)}</button></div>` : null}
     </div>` : html`<p class="set-note">This server can't change its context from here.</p>`}
-    <${Port}/><//>`;
+    <${Port}/><${IdleUnload}/><//>`;
+}
+
+// ------------------------------------------------------------------ after how long unused the model gives its memory back
+// (for every model, kept by the server: serve/server.py set_idle_unload)
+const IDLE = [[0, "Never"], [300, "5 min"], [900, "15 min"], [1800, "30 min"], [3600, "1 h"]];
+function IdleUnload() {
+  const [s, setS] = useState(null);
+  useEffect(() => { api("api/idle-unload").then((r) => setS(r.seconds), () => {}); }, []);
+  if (s == null) return null;                      // (an engine that can't, or an older server)
+  const set = async (n) => {
+    try { setS((await api("api/idle-unload", {method: "POST", body: {seconds: n}})).seconds); }
+    catch (e) { toast("error", "Not changed", e.message, 6000); }
+  };
+  // (another time, set in the config by hand: beside the others)
+  const options = IDLE.some(([n]) => n === s) ? IDLE : [...IDLE, [s, s < 120 ? `${s} s` : `${Math.round(s / 60)} min`]];
+  return html`<${Row} icon="memory" cls="set-row--wrap" label="Free the memory when idle" sub="Your next message loads the model again.">
+    <${Seg} label="Free the memory when idle" value=${s} onChange=${set} options=${options.map(([id, label]) => ({id, label}))}/><//>`;
 }
 
 // ------------------------------------------------------------------ the port (with the running model): a restart

@@ -682,12 +682,15 @@ def logprob_entry(tok, t, n_top: int) -> dict | None:
     return e
 
 
-def idle_unload_setting(given, cfg: dict | None, env=None) -> float:
-    """Seconds without a request before the model unloads (0: never): --idle-unload, else the run config's
+def idle_unload_setting(given, cfg: dict | None, env=None, chosen=None) -> float:
+    """Seconds without a request before the model unloads (0: never): --idle-unload, else the app's own choice
+    (Settings > Chat defaults > Free the memory when idle: chosen, for every model), else the run config's
     "idle_unload_s", else MANTISSA_IDLE_UNLOAD_S - one setting for every model, so a switch from the Models page to a
     config that does not say it, or a model set up later, keeps unloading (Maya #1527)."""
     if given is not None:
         return max(0.0, float(given))
+    if isinstance(chosen, (int, float)) and not isinstance(chosen, bool):
+        return max(0.0, float(chosen))
     v = (cfg or {}).get("idle_unload_s")
     if v is None:
         v = mantissa_names.lookup(os.environ if env is None else env, "MANTISSA_IDLE_UNLOAD_S")
@@ -3362,6 +3365,23 @@ class Service:
             return self.idle_unload_s
         return 0.0 if ka < 0 else ka
 
+    def idle_info(self) -> dict:
+        """Settings > Chat defaults > Free the memory when idle: the seconds in use, null where this engine can't."""
+        can = all(hasattr(self.engine, k) for k in ("close", "restart", "alive"))
+        return {"seconds": int(self.idle_unload_s) if can else None}
+
+    def set_idle_unload(self, value) -> dict:
+        """The app's choice, 0 (never) or 60 s to a day: at once, for every model, and kept in APP_OPTIONS beside the
+        configs.  A request's keep_alive before it no longer counts."""
+        if self.idle_info()["seconds"] is None:
+            raise ValueError("this engine can't unload its model")
+        if isinstance(value, bool) or not isinstance(value, int) or not (value == 0 or 60 <= value <= 86400):
+            raise ValueError("send the seconds: 0 for never, or 60 to 86400")
+        self._save_app_options({**self.app_options(), "idle_unload_s": value})
+        self.idle_unload_s, self.keep_alive_s = float(value), None
+        print(f"[mantissa] the model unloads {f'after {value} s without requests' if value else 'only by hand'}", flush=True)
+        return self.idle_info()
+
     def start_idle_unload(self):
         if not hasattr(self.engine, "close"):
             return
@@ -4333,6 +4353,11 @@ class Service:
         except (OSError, ValueError):
             return {}
 
+    def _save_app_options(self, opts: dict) -> None:
+        tmp = self.models_root() / (APP_OPTIONS + ".tmp")
+        tmp.write_text(json.dumps(opts), encoding="utf-8")
+        os.replace(tmp, self.models_root() / APP_OPTIONS)
+
     def _app_exe(self):
         """Mantissa.exe, for Start with Windows: the one that started this Mantissa (MANTISSA_APP_EXE), else the
         installed folder's own."""
@@ -4360,9 +4385,7 @@ class Service:
         if what == "background":
             opts = self.app_options()
             opts["background"] = on
-            tmp = self.models_root() / (APP_OPTIONS + ".tmp")
-            tmp.write_text(json.dumps(opts), encoding="utf-8")
-            os.replace(tmp, self.models_root() / APP_OPTIONS)
+            self._save_app_options(opts)
             if not on and self.autostart():
                 self._set_autostart(False)
         elif what == "autostart":
@@ -8254,6 +8277,10 @@ def make_handler(svc: Service):
             elif path == "/api/thinking-budget":
                 if self._authorized():
                     self._json(200, svc.think_budget_info())
+            elif path == "/api/idle-unload":
+                # Settings > Chat defaults > Free the memory when idle: after how long the model unloads
+                if self._authorized():
+                    self._json(200, svc.idle_info())
             elif path == "/api/port":
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
@@ -8470,6 +8497,18 @@ def make_handler(svc: Service):
                     try:
                         req = json.loads(body or b"{}")
                         out = svc.set_think_budget(req.get("budget") if isinstance(req, dict) else None)
+                    except (TypeError, ValueError, OSError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, out)
+                    return
+                if path == "/api/idle-unload":
+                    body = self._body()
+                    if not self._own_page("this can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        out = svc.set_idle_unload(req.get("seconds") if isinstance(req, dict) else None)
                     except (TypeError, ValueError, OSError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
@@ -10032,7 +10071,6 @@ def main() -> int:
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else
                            mantissa_quants.DEFAULT_THINK_BUDGET)         if svc.think_end_id is not None else 0
-    svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg)
     if svc.think_budget:
         print(f"[mantissa] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
@@ -10068,6 +10106,7 @@ def main() -> int:
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
             print(f"[mantissa] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
+    svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg, chosen=svc.app_options().get("idle_unload_s"))   # (the app's own, beside the config)
     args = [str(x) for x in cfg.get("args") or []]
     if "--gguf" in args[:-1]:                          # the model's folder: the parent of the GGUF file
         svc.model_dir = Path(args[args.index("--gguf") + 1]).resolve().parent
