@@ -37,6 +37,10 @@ ARMS = {
     "divisi-25": {"NEMO_PIN_GB": "10", "NEMO_PIN_SPLIT": "25"},
     "divisi-40": {"NEMO_PIN_GB": "10", "NEMO_PIN_SPLIT": "40"},
     "divisi-60": {"NEMO_PIN_GB": "10", "NEMO_PIN_SPLIT": "60"},
+    # (il testo si ripete? la cache prende gli esperti in un momento fisso: gli stessi token in ogni giro e braccio)
+    "fisso-nuovo": {"NEMO_ADMIT_ASYNC": "0"},
+    "fisso-senza-anticipo": {"NEMO_ADMIT_ASYNC": "0", "NEMO_LANE_EARLY": "0"},
+    "fisso-vecchio": {"NEMO_ADMIT_ASYNC": "0", "NEMO_LANE_EARLY": "0", "NEMO_ROUTE_FIRST": "0", "NEMO_COPY_STREAM": "0"},
 }
 
 
@@ -95,6 +99,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--gen", type=int, default=400)
     ap.add_argument("--only", help="bracci da provare, separati da virgola")
+    ap.add_argument("--skip", default="", help="prompt da saltare, separati da virgola")
     ap.add_argument("--until", help="HH:MM: dopo quest'ora non avvia altri motori")
     ap.add_argument("--no-mtp", action="store_true")
     ap.add_argument("--profile", action="store_true", help="NEMO_PROFILE=1: conta anche le ipotesi giuste (piu' lento)")
@@ -118,6 +123,7 @@ def main():
     # (il controllo: sotto i 17 token il motore non legge in anticipo, quindi i bracci devono essere uguali)
     if "code" in prompts:
         prompts = {"corto-15": prompts["code"][:15], **prompts}
+    prompts = {p: ids for p, ids in prompts.items() if p not in a.skip.split(",")}
     a.out.mkdir(parents=True, exist_ok=True)
     out = a.out.resolve()
     rows = []
@@ -162,6 +168,15 @@ def main():
             by = {(r["round"], r["arm"]): r["ids"] for r in rows if r["prompt"] == p}
             d = [next((str(i) for i, (x, y) in enumerate(zip(by[g, names[0]], by[g, name])) if x != y), "-")
                  for g in range(1, a.rounds + 1) if (g, names[0]) in by and (g, name) in by]
+            cells.append(f"{p} {'/'.join(d)}")
+        print(f"  {name:20s} " + "  ".join(cells))
+    print("\nprimo token diverso dal primo giro dello stesso braccio (- uguali):")
+    for name in names:
+        cells = []
+        for p in prompts:
+            by = {r["round"]: r["ids"] for r in rows if r["prompt"] == p and r["arm"] == name}
+            d = [next((str(i) for i, (x, y) in enumerate(zip(by[1], by[g])) if x != y), "-")
+                 for g in sorted(by) if g > 1 and 1 in by]
             cells.append(f"{p} {'/'.join(d)}")
         print(f"  {name:20s} " + "  ".join(cells))
     for what in ("prompt_ms", "disk_prompt_mb", "gen_tps", "disk_gen_mb"):
