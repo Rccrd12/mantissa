@@ -1,19 +1,18 @@
-// node record-agent.js URL OUTDIR [--prompt-file F] [--allow-wait-s 1.2] [--end-s 90] [--preview-s 6] [--monitor-s 0]
+// node record-agent.js URL OUTDIR [--prompt-file F] [--allow-wait-s 1.2] [--open-s 1.2] [--end-s 60] [--preview-s 4] [--monitor-s 0]
 // (npm i playwright-core; uses the installed Edge.)  Encode: python3 concat.py OUTDIR, then ffmpeg as in README.md.
-// The 2.1 scene: a prompt typed at a person's pace, the model's plan, its files, a command's card answered with Allow,
-// the answer and its chart, the script opened in the Preview and run there, then the Monitor.  PNG frames of a CDP
-// screencast at 1920x1200 with their timestamps (frames.json); marks.json has when each step happened.
-// While the prompt is typed nothing else runs, so every frame is kept (no keystroke is lost); once it is sent the
-// screencast keeps one frame in four, so the capture leaves the CPU to the engine (see README.md).
+// The scene, 20-30 s: the prompt is already in the box and Enter sends it; the model's plan, its files, the command it runs
+// (a card, if one shows, is answered with Allow), then the page it made in the Preview.  PNG frames of a CDP screencast at
+// 1920x1200 with their timestamps (frames.json); marks.json has when each step happened.  The screencast keeps one frame
+// in four, so the capture leaves the CPU to the engine (see README.md).
 let pw; try { pw = require('playwright'); } catch (e) { pw = require('playwright-core'); }
 const fs = require('fs'), path = require('path');
 const [url, out] = process.argv.slice(2);
 const opt = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : d; };
 const num = (k, d) => Number(opt(k, d));
-const SCALE = num('--scale', 1.5), ALLOW_WAIT = num('--allow-wait-s', 1.2), END_S = num('--end-s', 150);
-const PREVIEW_S = num('--preview-s', 6), MON_S = num('--monitor-s', 0), CHANNEL = opt('--channel', 'msedge');
+const SCALE = num('--scale', 1.5), ALLOW_WAIT = num('--allow-wait-s', 1.2), OPEN_S = num('--open-s', 1.2), END_S = num('--end-s', 60);
+const PREVIEW_S = num('--preview-s', 4), MON_S = num('--monitor-s', 0), CHANNEL = opt('--channel', 'msedge');
 const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf8').trim()
-  : 'Make expenses.csv with a month of sample expenses and a Python script that writes chart.html: a dark SVG chart with a tall vertical bar per category filling the window, data as JSON. Run it.';
+  : 'Make a month of sample expenses in expenses.csv, then write and run a short Python script that turns it into chart.html: a dark page with one tall SVG bar per category.';
 
 (async () => {
   fs.mkdirSync(out, { recursive: true });
@@ -27,46 +26,31 @@ const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf
   await p.locator('.think-chip').first().click();                                // thinking Off for this chat
   await p.locator('.think-pop__track').focus(); await p.keyboard.press('Home'); await p.waitForTimeout(200);
   await p.keyboard.press('Escape'); await p.waitForTimeout(300);
+  await p.locator('#composer-input').fill(PROMPT);
   await p.locator('#composer-input').focus();
   await p.screenshot({ path: path.join(out, 'before.png') });
   await p.mouse.move(1270, 790);
 
   const cdp = await ctx.newCDPSession(p);
-  const frames = []; let n = 0, waiters = [];
+  const frames = []; let n = 0;
   cdp.on('Page.screencastFrame', (f) => {
     const name = `f${String(n++).padStart(5, '0')}.png`;
     fs.writeFileSync(path.join(out, name), Buffer.from(f.data, 'base64'));
     frames.push({ name, t: f.metadata.timestamp });
     cdp.send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {});
-    const w = waiters; waiters = []; w.forEach((r) => r());
   });
-  const nextFrame = (ms) => new Promise((r) => { waiters.push(r); setTimeout(r, ms); });
   const cast = (every) => cdp.send('Page.startScreencast', { format: 'png', maxWidth: Math.round(1280 * SCALE),
     maxHeight: Math.round(800 * SCALE), everyNthFrame: every });
   const t0 = Date.now(), marks = [];
   const mark = (m) => { const s = (Date.now() - t0) / 1000; marks.push({ s, m }); console.log(s.toFixed(2), m); };
 
-  await cast(1);
-  await p.waitForTimeout(600);
-  await p.locator('#composer-input').click();
-  for (const ch of PROMPT) {                                                     // a person typing: uneven keys, short stops
-    const k0 = Date.now();
-    await p.keyboard.type(ch);
-    await nextFrame(250);                                                        // this keystroke is on a frame
-    let d = 30 + Math.random() * 30;
-    if (ch === ' ') d += Math.random() * 70;
-    if (ch === ',' || ch === '.') d += 120 + Math.random() * 100;
-    if (Math.random() < 0.03) d += 150 + Math.random() * 150;
-    const left = d - (Date.now() - k0);
-    if (left > 0) await p.waitForTimeout(left);
-  }
-  await p.waitForTimeout(400);
-  await cdp.send('Page.stopScreencast'); await cast(4);
+  await cast(4);
+  await p.waitForTimeout(OPEN_S * 1000);                                         // the prompt can be read
   mark('send');
   await p.keyboard.press('Enter');
 
   // the answer: each command's card gets Allow after a moment (as a person reads it); done when the Stop button has
-  // been gone for 2.5 s with no card waiting
+  // been gone for 1.5 s with no card waiting
   let idleSince = 0, allows = 0;
   await p.locator('.send--stop').waitFor({ timeout: 30000 }).catch(() => {});
   while ((Date.now() - t0) / 1000 < END_S) {
@@ -78,11 +62,11 @@ const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf
       continue;
     }
     const busy = await p.locator('.send--stop').isVisible().catch(() => false);
-    if (busy) idleSince = 0; else if (!idleSince) idleSince = Date.now(); else if (Date.now() - idleSince > 2500) break;
+    if (busy) idleSince = 0; else if (!idleSince) idleSince = Date.now(); else if (Date.now() - idleSince > 1500) break;
     await p.waitForTimeout(150);
   }
   mark(`answered, ${allows} allowed`);
-  await p.waitForTimeout(1500);
+  await p.waitForTimeout(500);
 
   // the script in the Preview, run there
   const page = p.locator('button[data-a="made-open"][data-made$=".html"]').first();
