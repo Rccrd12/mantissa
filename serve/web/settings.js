@@ -4,7 +4,7 @@
 // model's name, the API key and the examples on one page, as in v1.1.52; Use on other devices: other devices, their sign-in
 // and a QR code per address; MCP tools), Usage (the tokens the models read and wrote, their speed, the last 30
 // days), Privacy (Data) and About (Help: what to do when something goes wrong, help.js; updates).  A change applies at once; the two that restart the model (the
-// context size, the port) ask first.  The look ("Strumento"): two rounded panels on the ground - the list of pages, each
+// context size, the port) ask first.  Two columns: the list of pages, each
 // with its state on the right (the theme, Custom, the servers, the answers counted, the version), and the open page, its
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
@@ -152,10 +152,10 @@ const Custom = ({keys, onReset}) => {
 const ENGINES = {qwen: "Qwen path", ik2: "Inkling 2"};
 
 // ------------------------------------------------------------------ General (Appearance)
-// the themes as miniatures of the app: a sidebar and a page on the ground, the page's lines and its coral button.  Their
+// the themes as miniatures of the app: the sidebar and the page, the page's lines and its coral button.  Their
 // colours are each theme's own (mantissa.css), whatever the theme on screen; System is half of each
 const THEMES = [{id: "system", label: "System", sub: "Follows your computer"}, {id: "dark", label: "Dark", sub: "Grey, easy at night"},
-                {id: "light", label: "Light", sub: "White panels"}];
+                {id: "light", label: "Light", sub: "White, clear by day"}];
 const Mini = ({k, cut}) => html`<span class=${`mini mini--${k}${cut ? " mini--cut" : ""}`}>
   <span class="mini__side"><i></i><i></i></span><span class="mini__page"><i></i><i></i><i class="mini__send"></i></span></span>`;
 const Thumb = ({k}) => html`<span class="thumb">${k === "system" ? html`<${Mini} k="dark"/><${Mini} k="light" cut/>` : html`<${Mini} k=${k}/>`}</span>`;

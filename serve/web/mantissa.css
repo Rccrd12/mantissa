@@ -1,6 +1,6 @@
-/* Mantissa - the look: dark grey, rounded panels, one coral accent (Manrope).
-   Loaded after every other stylesheet: it sets the tokens and lays the sidebar and the page out as two rounded panels
-   on a darker ground. The structure and the behaviour stay in app.css and the scripts. */
+/* Mantissa - the look: neutral dark grey, one flat page, one coral accent (Manrope).
+   Loaded after every other stylesheet: it sets the tokens and lays the sidebar and the page side by side, edge to edge, a
+   hairline between them. The structure and the behaviour stay in app.css and the scripts. */
 
 /* Manrope (SIL Open Font License 1.1, serve/web/fonts/OFL-manrope.txt): one variable font, weights 200-800 */
 @font-face{font-family:"Manrope";src:url("../fonts/manrope-latin-wght.woff2") format("woff2-variations");font-weight:200 800;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
@@ -9,154 +9,157 @@
 :root{
   --st-font:"Manrope",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
   --st-font-mono:"JetBrains Mono","Cascadia Code",ui-monospace,"SF Mono",Consolas,"Liberation Mono",monospace;
-  --st-fw-medium:500; --st-fw-bold:700; --st-fw-black:800;
+  --st-fw-medium:500; --st-fw-bold:600; --st-fw-black:600;
 
-  /* rounder everywhere */
-  --st-r-xs:8px; --st-r-sm:10px; --st-r-row:12px; --st-r-md:14px; --st-r-lg:18px; --st-r-xl:22px; --st-r-box:26px;
+  /* tight corners */
+  --st-r-xs:5px; --st-r-sm:7px; --st-r-row:8px; --st-r-md:10px; --st-r-lg:12px; --st-r-xl:14px; --st-r-box:16px;
 
   --mt-side:284px;
-  --mt-gap:12px;            /* between the panels and around them */
-  --mt-panel-r:24px;        /* a panel's corners */
 
-  /* dark grey: the ground, the panels on it, the fills inside them */
-  --mt-ground:#17181b;
-  --st-side:#212226;
-  --st-side-glass:#212226;
+  /* neutral greys, no blue in them: the ground, the page, the fills on it */
+  --mt-ground:#191919;
+  --st-side:#141414;
+  --st-side-glass:#141414;
   --st-glass-sheen:transparent;
   --st-glass-edge:transparent;
-  --st-bg:#212226;
-  --st-surface:#2a2b30;
-  --st-surface-2:#2e3035;
-  --st-surface-3:#3a3c42;
-  --st-open:#2e3035;
-  --st-glass-hover:#28292e;
-  --st-line:#2e3035;
-  --st-line-strong:#393b41;
-  --st-card:#2a2b30;
-  --st-inset:#1c1d20;
-  --st-hair:#33353b;
-  --st-fill:#313237;        /* (not the card's #2a2b30: a fill must read on a card) */
-  --st-fill-hover:#3a3c42;
-  --st-seg-on:#3a3c42;
-  --st-ink:#ececee;
-  --st-ink-soft:#c9cacf;
-  --st-ink-muted:#9a9ca3;
+  --st-bg:#191919;
+  --st-surface:#212121;
+  --st-surface-2:#262626;
+  --st-surface-3:#333333;
+  --st-open:#262626;
+  --st-glass-hover:#1e1e1e;
+  --st-line:#292929;
+  --st-line-strong:#383838;
+  --st-card:#202020;
+  --st-inset:#151515;
+  --st-hair:#2b2b2b;
+  --st-fill:#282828;        /* (not the card's #202020: a fill must read on a card) */
+  --st-fill-hover:#323232;
+  --st-seg-on:#333333;
+  --st-ink:#ededed;
+  --st-ink-soft:#c6c6c6;
+  --st-ink-muted:#989898;
 
   --st-accent:#ff8a5b;
   --st-accent-2:#ffb08f;
   --st-accent-hover:#ff9d75;
-  --st-accent-ink:#17181b;
+  --st-accent-ink:#191919;
   --st-accent-text:#ffa884;
   --st-accent-tint:rgba(255,138,91,.14);
   --st-focus:#ffa884;
-  --st-ok:#5dd39e; --st-ok-tint:rgba(93,211,158,.14); --st-ok-text:#8fe6bd;
+  --st-ok:#58b98a; --st-ok-tint:rgba(88,185,138,.13); --st-ok-text:#86cfaa;
+  --st-info:#6ea8dc; --st-info-tint:rgba(110,168,220,.14); --st-info-text:#9cc5ea;
 
-  --st-code-bg:#18191c; --st-code-head:#1e1f23; --st-code-ink:#d7d9de; --st-code-dim:#9a9ca3;
+  --st-code-bg:#141414; --st-code-head:#141414; --st-code-line:#292929; --st-code-ink:#dadada; --st-code-dim:#989898;
 
-  --st-shadow-pop:0 0 0 1px #393b41,0 16px 40px rgba(0,0,0,.5);
-  --st-shadow-soft:0 0 0 1px #393b41,0 6px 18px rgba(0,0,0,.25);
-  --st-glass-bar:rgba(33,34,38,.82);
+  --st-shadow-pop:0 0 0 1px #383838,0 12px 32px rgba(0,0,0,.45);
+  --st-shadow-soft:0 0 0 1px #383838,0 4px 14px rgba(0,0,0,.25);
+  --st-glass-bar:rgba(25,25,25,.9); --st-glass-bg:transparent; --st-glass-line:transparent; --st-bar-shadow:none;
 
-  /* Strumento: the controls are parts of an instrument - a 1px edge, a faint light along the top, tight corners.
+  /* the controls: flat, a 1px edge at most, tight corners - no gradients, no top light, no shadow under them.
      Every view uses these (with a fallback: var(--mt-r-ctl, 8px)); only this file defines them. */
-  --mt-r-chip:7px;          /* chips, badges, keycaps' holders, small buttons */
-  --mt-r-ctl:8px;           /* buttons, fields, segmented controls, menu items' frame */
-  --mt-r-card:12px;         /* cards, menus, toasts, the status card */
-  --mt-r-dialog:20px;       /* dialogs (the panels keep --mt-panel-r) */
+  --mt-r-chip:6px;          /* chips, badges, keycaps' holders, small buttons */
+  --mt-r-ctl:7px;           /* buttons, fields, segmented controls, menu items' frame */
+  --mt-r-card:10px;         /* cards, menus, toasts */
+  --mt-r-dialog:14px;       /* dialogs */
   /* motion: what opens (menus, dialogs, toasts, a switch's knob) arrives fast and settles slowly; the rest eases (--st-ease) */
   --mt-ease-out:cubic-bezier(.16,1,.3,1);
-  --mt-ctl-bg:#26272b; --mt-ctl-bg-hover:#2c2d32; --mt-ctl-bg-press:#212226;
-  --mt-ctl-bd:#3a3c42; --mt-ctl-bd-hover:#4d4f56;
-  --mt-ctl-hi:inset 0 1px 0 rgba(255,255,255,.04);   /* the top light */
-  --mt-ctl-lift:0 1px 1px rgba(0,0,0,.18);           /* and the shadow under a raised control */
-  --mt-ctl-press:inset 0 1px 2px rgba(0,0,0,.28);
+  --mt-ctl-bg:transparent; --mt-ctl-bg-hover:#272727; --mt-ctl-bg-press:#1f1f1f;
+  --mt-ctl-bd:#353535; --mt-ctl-bd-hover:#4b4b4b;
+  --mt-ctl-hi:inset 0 0 0 transparent;   /* (no light on top, no lift, no press: a shadow list still needs a value) */
+  --mt-ctl-lift:0 0 0 transparent;
+  --mt-ctl-press:inset 0 0 0 transparent;
   --mt-quiet-hover:rgba(255,255,255,.055); --mt-quiet-press:rgba(255,255,255,.035);
-  --mt-dis-bg:#242529; --mt-dis-bd:#2e3035; --mt-dis-ink:#5f6168;
-  --mt-edge:#393b41;        /* a card's, a menu's, a field's edge */
-  --mt-ink-faint:#7e8088;   /* section labels, units, counts */
-  /* the primary button: the accent as a lit key (light: darker, so its white text reads, 4.6:1 and more) */
-  --mt-pri-top:#ff9567; --mt-pri-bot:#ff8350; --mt-pri-bd:#e2693a; --mt-pri-hi:rgba(255,255,255,.3); --mt-pri-ink:#1f130d;
-  --mt-pri-hover-top:#ffa47c; --mt-pri-hover-bot:#ff9161; --mt-pri-press-top:#f27a48; --mt-pri-press-bot:#f57f4d;
+  --mt-dis-bg:#242424; --mt-dis-bd:#242424; --mt-dis-ink:#666666;
+  --mt-edge:#2f2f2f;        /* a card's, a menu's, a field's edge */
+  --mt-ink-faint:#868686;   /* section labels, units, counts */
+  /* the primary button: the accent, flat (light: darker, so its white text reads, 4.6:1 and more) */
+  --mt-pri-top:#ff8a5b; --mt-pri-bot:#ff8a5b; --mt-pri-bd:#ff8a5b; --mt-pri-hi:transparent; --mt-pri-ink:#1a0f0a;
+  --mt-pri-hover-top:#ff9d75; --mt-pri-hover-bot:#ff9d75; --mt-pri-press-top:#f27a48; --mt-pri-press-bot:#f27a48;
   --mt-danger-bd:rgba(251,113,133,.38); --mt-danger-bd-hover:rgba(251,113,133,.6);
   /* keycaps */
-  --mt-kbd-bg:#1c1d20; --mt-kbd-bd:#3a3c42; --mt-kbd-ink:#b5b7bd;
+  --mt-kbd-bg:transparent; --mt-kbd-bd:#353535; --mt-kbd-ink:#989898;
 }
 [data-theme="light"]{
-  --mt-ground:#e9eaee;
-  --st-side:#ffffff; --st-side-glass:#ffffff; --st-bg:#ffffff;
-  --st-surface:#ffffff; --st-surface-2:#f1f2f5; --st-surface-3:#e4e5ea;
-  --st-open:#f1f2f5; --st-glass-hover:#f5f6f8;
-  --st-line:#ebecf0; --st-line-strong:#dcdde3;
-  --st-card:#f4f5f7; --st-inset:#ffffff; --st-hair:#e6e7ec; --st-fill:#eaebef; --st-fill-hover:#e0e1e6; --st-seg-on:#ffffff;
-  --st-ink:#17181b; --st-ink-soft:#3a3c42; --st-ink-muted:#65676f;
+  --mt-ground:#ffffff;
+  --st-side:#f7f7f7; --st-side-glass:#f7f7f7; --st-bg:#ffffff;
+  --st-surface:#ffffff; --st-surface-2:#f2f2f2; --st-surface-3:#e5e5e5;
+  --st-open:#ebebeb; --st-glass-hover:#f0f0f0;
+  --st-line:#ebebeb; --st-line-strong:#dcdcdc;
+  --st-card:#f6f6f6; --st-inset:#ffffff; --st-hair:#e7e7e7; --st-fill:#ececec; --st-fill-hover:#e2e2e2; --st-seg-on:#ffffff;
+  --st-ink:#191919; --st-ink-soft:#3d3d3d; --st-ink-muted:#666666;
   --st-accent:#e8602f; --st-accent-2:#ff8a5b; --st-accent-hover:#d4531f; --st-accent-ink:#ffffff;
   --st-accent-text:#b4431a; --st-accent-tint:#fdece4; --st-focus:#e8602f;
-  --st-code-bg:#1c1d20; --st-code-head:#25262a;
-  --st-glass-bar:rgba(255,255,255,.82);
+  --st-code-bg:#191919; --st-code-head:#191919; --st-code-line:#2e2e2e;
+  --st-glass-bar:rgba(255,255,255,.92);
   /* (:root above sets these for the dark theme with the same weight as tokens.css' light block, and comes later: so the
      light theme names them again, or it gets the dark ones - black shadows, a pale green on white) */
   --st-ok:#10b981; --st-ok-tint:#e7f8f1; --st-ok-text:#047857;
-  --st-shadow-pop:0 0 0 1px #dcdde3,0 12px 32px rgba(24,24,29,.12);
-  --st-shadow-soft:0 0 0 1px #ebecf0,0 4px 14px rgba(24,24,29,.06);
+  --st-info:#2f7fc1; --st-info-tint:#e6f1fa; --st-info-text:#1f659f;
+  --st-shadow-pop:0 0 0 1px #dcdcdc,0 12px 32px rgba(0,0,0,.12);
+  --st-shadow-soft:0 0 0 1px #ebebeb,0 4px 14px rgba(0,0,0,.06);
 
-  --mt-ctl-bg:#ffffff; --mt-ctl-bg-hover:#f8f8fa; --mt-ctl-bg-press:#eff0f3;
-  --mt-ctl-bd:#d9dae0; --mt-ctl-bd-hover:#c3c5cc;
-  --mt-ctl-hi:inset 0 1px 0 rgba(255,255,255,.7);
-  --mt-ctl-lift:0 1px 2px rgba(24,24,29,.06);
-  --mt-ctl-press:inset 0 1px 2px rgba(24,24,29,.12);
-  --mt-quiet-hover:rgba(23,24,27,.05); --mt-quiet-press:rgba(23,24,27,.08);
-  --mt-dis-bg:#f4f5f7; --mt-dis-bd:#e6e7ec; --mt-dis-ink:#a6a8b0;
-  --mt-edge:#dcdde3;
-  --mt-ink-faint:#6f717a;
-  --mt-pri-top:#c94a1b; --mt-pri-bot:#bf4519; --mt-pri-bd:#a93d16; --mt-pri-hi:rgba(255,255,255,.22); --mt-pri-ink:#ffffff;
-  --mt-pri-hover-top:#cc4b1c; --mt-pri-hover-bot:#c4471a; --mt-pri-press-top:#b8421a; --mt-pri-press-bot:#bf4519;
+  --mt-ctl-bg:#ffffff; --mt-ctl-bg-hover:#f5f5f5; --mt-ctl-bg-press:#ededed;
+  --mt-ctl-bd:#dadada; --mt-ctl-bd-hover:#c2c2c2;
+  --mt-quiet-hover:rgba(0,0,0,.05); --mt-quiet-press:rgba(0,0,0,.08);
+  --mt-dis-bg:#f0f0f0; --mt-dis-bd:#f0f0f0; --mt-dis-ink:#a3a3a3;
+  --mt-edge:#dedede;
+  --mt-ink-faint:#707070;
+  --mt-pri-top:#c4471a; --mt-pri-bot:#c4471a; --mt-pri-bd:#c4471a; --mt-pri-ink:#ffffff;
+  --mt-pri-hover-top:#cc4b1c; --mt-pri-hover-bot:#cc4b1c; --mt-pri-press-top:#b8421a; --mt-pri-press-bot:#b8421a;
   --mt-danger-bd:rgba(225,29,72,.35); --mt-danger-bd-hover:rgba(225,29,72,.55);
-  --mt-kbd-bg:#f7f7f9; --mt-kbd-bd:#d9dae0; --mt-kbd-ink:#4a4c53;
+  --mt-kbd-bg:#ffffff; --mt-kbd-bd:#dadada; --mt-kbd-ink:#5c5c5c;
 }
 
-/* ---------------------------------------------------------------- the panels: sidebar and page float on the ground */
+/* ---------------------------------------------------------------- the sidebar and the page, side by side */
 html, body { background: var(--mt-ground); }
 @media (min-width: 768px) {
-  .shell { padding: var(--mt-gap); gap: var(--mt-gap); box-sizing: border-box; }
-  .side { height: 100%; border-radius: var(--mt-panel-r); padding: 14px 12px 12px;
+  .side { box-sizing: border-box; padding: 10px 12px 0; border-right: 1px solid var(--st-line);
           background: var(--st-side); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none; }
-  .shell > .chat, .shell > .mon { border-left: 0; border-radius: var(--mt-panel-r); overflow: hidden; background: var(--st-bg); }
-  .chat-head { height: 64px; padding: 0 14px 0 16px; border-bottom: 1px solid var(--st-line); }
+  .shell > .chat, .shell > .mon { border-left: 0; overflow: hidden; }
+  .chat-head { height: 56px; padding: 0 14px 0 16px; border-bottom: 1px solid var(--st-line); }
 }
 
 /* ---------------------------------------------------------------- the sidebar (rows, labels, the status card: app.css) */
-.side__brand { font-weight: 700; letter-spacing: -.015em; }
+.side__brand { font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
 .mantissa-mark { display: block; flex: none; }
-.side__foot { border-top: 0; }
+/* (the model's status: the sidebar's foot, a hairline over it, edge to edge) */
+.side__foot { margin: 0 -12px; padding: 0; border-top: 1px solid var(--st-line); }
+.status-card { padding: 12px 20px 14px; border: 0; border-radius: 0; background: transparent; }
+.status-card:hover { background: var(--st-glass-hover); }
+.status-card__mem { padding-top: 0; border-top: 0; }
+.status-card__bar { height: 3px; background: var(--st-surface-3); }
+.status-card__bar > .is-read, .status-card__meter.mem .is-ram { background: var(--st-ink-muted); opacity: 1; }
+.status-card__meter.is-warn .is-read, .status-card__meter.mem.is-warn .is-ram { background: var(--st-warn); }
+.status-card__meter.is-danger .is-read { background: var(--st-danger); }
 
 /* ---------------------------------------------------------------- the page's header */
-/* (the phone's model button; wider, the model and its context are one capsule: app.css .head-cap) */
+/* (the phone's model button; wider, the model and its context: app.css .head-cap) */
 .model-btn { height: 40px; padding: 0 14px; border-radius: var(--mt-r-ctl, 8px); background: var(--st-fill); font-size: 15px; font-weight: 600; }
 .model-btn:hover, .model-btn.is-open { background: var(--st-fill-hover); }
-.chat-head .icon-btn { border-radius: var(--st-r-md); }
 .chat--empty .chat-head { border-bottom-color: transparent; }   /* (a new chat: nothing scrolls under it) */
 
 /* ---------------------------------------------------------------- messages */
-.you__bubble { border-radius: 18px; background: var(--st-surface-2); padding: 12px 18px; }
+.you__bubble { border-radius: 12px; background: var(--st-surface-2); padding: 10px 16px; }
 .answer { color: var(--st-ink); }
 /* a code block (md.js): the language and how many lines on its head, the copy a labelled key; the lines numbered in a
    gutter that stays put when the code scrolls sideways (gone when the lines wrap, and on a phone) */
 .code { position: relative; border: 0; border-radius: var(--mt-r-card, 12px); }
 .code::after { content: ""; position: absolute; inset: 0; z-index: 2; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--st-line); pointer-events: none; }
 [data-theme="light"] .code::after { display: none; }
-.code__head { justify-content: flex-start; height: 42px; padding: 0 7px 0 14px; background: var(--st-code-head); font-size: 12.5px; color: var(--st-code-dim); }
-.code__lang { font-weight: 700; color: var(--st-code-ink); }
+.code__head { justify-content: flex-start; height: 38px; padding: 0 5px 0 14px; border-bottom: 1px solid var(--st-code-line); background: var(--st-code-head); font-size: 12.5px; color: var(--st-code-dim); }
+.code__lang { font-weight: 500; }
 .code__lines { margin-left: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .code__actions { margin-left: auto; }
 .code__btn { border-radius: var(--mt-r-ctl, 8px); }
-.code__btn--label { margin-left: 4px; padding: 0 10px; background: rgba(255, 255, 255, .07); color: var(--st-code-ink); font-weight: 650; }
-.code__writing { display: inline-flex; align-items: center; gap: 7px; padding-right: 8px; color: var(--st-accent-text); font-weight: 650; }
+.code__btn--label { margin-left: 4px; padding: 0 10px; color: var(--st-code-ink); font-weight: 500; }
+.code__writing { display: inline-flex; align-items: center; gap: 7px; padding-right: 8px; color: var(--st-accent-text); font-weight: 600; }
 .code__writing .spin { color: var(--st-accent); }
 [data-theme="light"] .code__writing { color: var(--st-accent-2); }
 .code__body { display: flex; align-items: flex-start; max-height: 70vh; overflow: auto; }   /* (the gutter as long as the code, its ground under every number) */
 .code__body > pre { flex: 1 0 auto; min-width: 0; max-height: none; overflow: visible; padding: 16px 18px; }
 .code__gut { position: sticky; left: 0; z-index: 1; flex: none; min-width: 38px; padding: 16px 2px 16px 16px; background: var(--st-code-bg);
-             color: #55585f; font-family: var(--st-font-mono); font-size: 13.5px; line-height: 1.62; text-align: right; white-space: pre; user-select: none; }
+             color: #5a5a5a; font-family: var(--st-font-mono); font-size: 13.5px; line-height: 1.62; text-align: right; white-space: pre; user-select: none; }
 /* the code in the gutter's font, not the browser's own for <code>: two fonts on a line make it taller than a number's */
 .code__body > pre, .code__body > pre code { line-height: 1.62; }
 .code__body > pre code { font: inherit; font-feature-settings: "calt" 0, "liga" 0; }   /* (== and != as typed) */
@@ -166,32 +169,23 @@ html, body { background: var(--mt-ground); }
 .set-block .code__gut { display: none; }
 
 /* ---------------------------------------------------------------- the message box */
-/* (its look is app.css' own, in the Strumento tokens; the light theme: the box white on the page, its model strip and the
-   cards inside it the card's grey) */
+/* (its look is app.css' own; the light theme: the box white on the page, the cards inside it the card's grey) */
 .chat__dock::before { background: linear-gradient(to bottom, transparent, var(--st-bg)); }
-[data-theme="light"] .composer { background: var(--st-surface); box-shadow: var(--mt-ctl-hi, none), 0 1px 2px rgba(24,24,29,.04), 0 8px 26px rgba(24,24,29,.07); }
-[data-theme="light"] .composer:focus-within { box-shadow: 0 0 0 3px color-mix(in srgb, var(--st-ink) 4%, transparent), 0 8px 26px rgba(24,24,29,.07); }
-[data-theme="light"] .cstrip { background: var(--st-card); }
+[data-theme="light"] .composer { background: var(--st-surface); }
 [data-theme="light"] .file-card, [data-theme="light"] .stat-tile { background: var(--st-card); box-shadow: none; }
 [data-theme="light"] .think-pop__track { background: var(--st-fill); box-shadow: none; }
-[data-theme="light"] .cstrip__logo, [data-theme="light"] .model-menu__card .model-logo, [data-theme="light"] .head-cap__model .model-logo {
-  background: var(--st-surface); box-shadow: inset 0 0 0 1px var(--st-line-strong); }
+[data-theme="light"] .model-menu__card .model-logo { background: var(--st-surface); box-shadow: inset 0 0 0 1px var(--st-line-strong); }
 
-/* ---------------------------------------------------------------- controls everywhere: Strumento's corners (components.css) */
+/* ---------------------------------------------------------------- controls everywhere: the same corners (components.css) */
 .field, .input, input[type="text"], input[type="search"], input[type="password"], input[type="number"], input[type="url"], select, textarea.field {
   border-radius: var(--mt-r-ctl); }
 .chip:not(.chip--file) { border-radius: var(--mt-r-chip); }   /* (a chip is not a pill: only the switch and status dots are) */
 
-/* the sidebar's first two rows: New chat a raised key with a coral + (its keycaps on hover or focus); Search a field with Ctrl K */
-.side .nav-item--new { height: 40px; margin: 0 0 8px; gap: 10px; padding: 0 7px 0 6px; border: 1px solid var(--mt-ctl-bd); border-radius: 10px;
-                       background: var(--mt-ctl-bg); box-shadow: var(--mt-ctl-hi), var(--mt-ctl-lift); color: var(--st-ink); font-size: 14.5px; font-weight: 650; }
+/* the sidebar's first row: New chat, the only one with an edge, its + coral (its keycaps on hover or focus); Search is a
+   row like the ones under it, its Ctrl K always shown */
+.side .nav-item--new { height: 36px; margin: 0 0 8px; padding: 0 7px 0 9px; border: 1px solid var(--mt-ctl-bd); background: var(--mt-ctl-bg); color: var(--st-ink); }
 .side .nav-item--new:hover { background: var(--mt-ctl-bg-hover); border-color: var(--mt-ctl-bd-hover); }
-.side .nav-item--new:active { background: var(--mt-ctl-bg-press); box-shadow: var(--mt-ctl-press); }
-.nav-item > .nav-item__plus { display: grid; place-items: center; width: 26px; height: 26px; flex: none; border: 1px solid var(--mt-pri-bd); border-radius: var(--mt-r-chip);
-                  background: linear-gradient(var(--mt-pri-top), var(--mt-pri-bot)); box-shadow: inset 0 1px 0 var(--mt-pri-hi); color: var(--mt-pri-ink); }
+.side .nav-item--new:active { background: var(--mt-ctl-bg-press); }
+.nav-item > .nav-item__plus { display: grid; place-items: center; width: 18px; height: 18px; flex: none; color: var(--st-accent-text); }
 .nav-item__plus .st-icon { --st-icon-stroke: 2.2; }
-.side .nav-item--search { height: 36px; margin-bottom: 10px; gap: 9px; padding: 0 7px 0 10px; border: 1px solid var(--mt-edge); border-radius: var(--mt-r-ctl);
-                          background: var(--st-inset); color: var(--mt-ink-faint); font-weight: 500; }
-.side .nav-item--search:hover { background: var(--st-inset); border-color: var(--mt-ctl-bd-hover); color: var(--st-ink-muted); }
-.side .nav-item--search > .st-icon { color: var(--mt-ink-faint); }
 .side .nav-item--search .kbd { opacity: 1; }
