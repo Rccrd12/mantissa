@@ -295,7 +295,7 @@ MISTRAL5_QUANTS = {
     "UD-Q3_K_XL": (f"{MISTRAL5_STEM}-UD-Q3_K_XL.gguf", 49.91, "for 64 GB of RAM or more"),
     "UD-Q4_K_XL": (f"{MISTRAL5_STEM}-UD-Q4_K_XL-00001-of-00002.gguf", 53.38, "for 64 GB of RAM or more"),
     "UD-Q8_K_XL": (f"{MISTRAL5_STEM}-UD-Q8_K_XL-00001-of-00002.gguf", 58.02, "for 64 GB of RAM or more"),
-    "Gyro-S": ("NemoChonk-Nano-95B-A7B-Gyro-S.gguf", 23.21, "the smallest, fits 32 GB of RAM"),
+    "Gyro-S": ("NemoChonk-Nano-95B-A7B-Gyro-S.gguf", 23.21, "the smallest, fits 32 GB of RAM; perplexity 8.05 on wikitext"),
     "Gyro-M": ("NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf", 27.43, "fits 32 GB of RAM"),
 }
 # AgentionAI's Gyro quants (trellis types, the experts' rows stored rotated), at one commit: they were encoded again
