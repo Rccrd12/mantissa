@@ -3345,27 +3345,43 @@ struct Engine {
             CK(cudaEventRecord(pe0, s));
         }
         std::vector<std::vector<std::pair<int, float>>> by(n_expert);
-        std::vector<float> prob(n_expert), sel(n_expert);
-        std::vector<int> ord(n_expert);
-        for (int t = 0; t < T; ++t) {
-            const float* hr = h_router_b + (size_t) t * n_expert;
-            for (int e = 0; e < n_expert; ++e) {
-                prob[e] = 1.0f / (1.0f + std::exp(-hr[e]));
-                sel[e] = (bias_on_logits ? hr[e] : prob[e]) + l.bias[e];
-                ord[e] = e;
+        // (each token's picks on the lane's threads, idle until its experts are known: on one thread the GPU waited 6 ms
+        // for them in every layer of a batch of 2,048.  The picks then join their experts token after token)
+        std::vector<std::pair<int, float>> picks((size_t) T * n_used);
+        auto pick = [&](int t0, int t1) {
+            std::vector<float> prob(n_expert), sel(n_expert);
+            std::vector<int> ord(n_expert);
+            for (int t = t0; t < t1; ++t) {
+                const float* hr = h_router_b + (size_t) t * n_expert;
+                for (int e = 0; e < n_expert; ++e) {
+                    prob[e] = 1.0f / (1.0f + std::exp(-hr[e]));
+                    sel[e] = (bias_on_logits ? hr[e] : prob[e]) + l.bias[e];
+                    ord[e] = e;
+                }
+                std::partial_sort(ord.begin(), ord.begin() + n_used, ord.end(),
+                                  [&](int a, int b) { return sel[a] > sel[b] || (sel[a] == sel[b] && a < b); });
+                float sum = 0.0f;
+                for (int i = 0; i < n_used; ++i) sum += prob[ord[i]];
+                sum = std::max(sum, 6.103515625e-5f);
+                for (int i = 0; i < n_used; ++i) {
+                    const int e = ord[i];
+                    pick_rank[(size_t) t * n_expert + e] = i;
+                    picks[(size_t) t * n_used + i] = {e, (w_norm ? prob[e] / sum : prob[e]) * w_scale};
+                }
             }
-            std::partial_sort(ord.begin(), ord.begin() + n_used, ord.end(),
-                              [&](int a, int b) { return sel[a] > sel[b] || (sel[a] == sel[b] && a < b); });
-            float sum = 0.0f;
-            for (int i = 0; i < n_used; ++i) sum += prob[ord[i]];
-            sum = std::max(sum, 6.103515625e-5f);
+        };
+        constexpr int kPickChunk = 32;
+        if (lane && pool && T >= 2 * kPickChunk)
+            pool->run((T + kPickChunk - 1) / kPickChunk,
+                      [&](int c) { pick(c * kPickChunk, std::min(T, (c + 1) * kPickChunk)); });
+        else
+            pick(0, T);
+        for (int t = 0; t < T; ++t)
             for (int i = 0; i < n_used; ++i) {
-                const int e = ord[i];
-                pick_rank[(size_t) t * n_expert + e] = i;
+                const auto& [e, w] = picks[(size_t) t * n_used + i];
                 ++freq[(size_t) li * n_expert + e];
-                by[e].emplace_back(t, (w_norm ? prob[e] / sum : prob[e]) * w_scale);
+                by[e].emplace_back(t, w);
             }
-        }
         std::vector<std::pair<int, int>> cached, copied;   // (expert, slot)
         std::vector<std::pair<int, std::vector<std::pair<int, float>>>> cpu;
         for (int e = 0; e < n_expert; ++e) {
