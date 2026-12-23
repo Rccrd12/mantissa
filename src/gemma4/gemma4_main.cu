@@ -315,42 +315,69 @@ __global__ void k_embed_q8_0(const uint8_t* __restrict__ W, size_t row_bytes, co
         out[i] = v * sc;
     }
 }
-__global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ out, float* __restrict__ pout = nullptr,
-                         float cap = 0.0f) {
+// The best token of each of rows logits rows of n, the first of equal ones, over `parts` blocks a row (one block a row took
+// 0.12 ms over 262,144 tokens, five times a round): block (b, r) leaves its part's largest value, softcapped, its
+// token and, with `sums`, the sum of exp(value - largest) at part[r * parts + b], and k_best_join puts them together
+constexpr int kBestParts = 64;
+__global__ void k_best_part(const float* __restrict__ x, int n, float4* __restrict__ part, int parts, bool sums, float cap) {
     __shared__ float sv[32];
     __shared__ int si[32];
     __shared__ float best;
+    const float* row = x + (size_t) blockIdx.y * n;
+    const int per = (n + parts - 1) / parts, lo = blockIdx.x * per, hi = min(n, lo + per), nw = blockDim.x >> 5;
     float bv = -INFINITY;
-    int bi = 0;
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-        if (x[i] > bv) { bv = x[i]; bi = i; }
+    int bi = n;
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x)
+        if (row[i] > bv) { bv = row[i]; bi = i; }
     for (int o = 16; o > 0; o >>= 1) {
-        const float v2 = __shfl_down_sync(0xffffffffu, bv, o);
-        const int i2 = __shfl_down_sync(0xffffffffu, bi, o);
+        const float v2 = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int i2 = __shfl_xor_sync(0xffffffffu, bi, o);
         if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
     }
     if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
     __syncthreads();
     if (threadIdx.x == 0) {
-        for (int w = 1; w < (int) (blockDim.x >> 5); ++w)
+        for (int w = 1; w < nw; ++w)
             if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
-        out[0] = bi;
         best = cap > 0.0f ? cap * tanhf(bv / cap) : bv;
+        part[(size_t) blockIdx.y * parts + blockIdx.x] = make_float4(bv, __int_as_float(bi), best, 0.0f);
     }
-    if (!pout) return;
+    if (!sums) return;
     __syncthreads();
     const float m = best;
     float sum = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) sum += __expf((cap > 0.0f ? cap * tanhf(x[i] / cap) : x[i]) - m);
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
-    __syncthreads();
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) sum += __expf((cap > 0.0f ? cap * tanhf(row[i] / cap) : row[i]) - m);
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
     if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = sum;
     __syncthreads();
     if (threadIdx.x == 0) {
         float t = 0.0f;
-        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) t += sv[w];
-        pout[0] = 1.0f / t;
+        for (int w = 0; w < nw; ++w) t += sv[w];
+        part[(size_t) blockIdx.y * parts + blockIdx.x].w = t;
     }
+}
+// (block r: row r's token to out[r]; with pout its chance)
+__global__ void k_best_join(const float4* __restrict__ part, int parts, int* __restrict__ out, float* __restrict__ pout) {
+    const float4* p = part + (size_t) blockIdx.x * parts;
+    float bv = -INFINITY, m = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int b = threadIdx.x; b < parts; b += 32) {
+        const float4 v = p[b];
+        const int i = __float_as_int(v.y);
+        if (v.x > bv || (v.x == bv && i < bi)) { bv = v.x; bi = i; m = v.z; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float v2 = __shfl_xor_sync(0xffffffffu, bv, o), m2 = __shfl_xor_sync(0xffffffffu, m, o);
+        const int i2 = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; m = m2; }
+    }
+    if (threadIdx.x == 0) out[blockIdx.x] = bi;
+    if (!pout) return;
+    float t = 0.0f;
+    for (int b = threadIdx.x; b < parts; b += 32)
+        if (p[b].w > 0.0f) t += p[b].w * __expf(p[b].z - m);
+    for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+    if (threadIdx.x == 0) pout[blockIdx.x] = 1.0f / t;
 }
 
 // NEOX rope over the first n_rot dims of each of H heads of D, in place, token blockIdx.y at position pos0 + y: pairs
@@ -1761,6 +1788,9 @@ struct Engine {
     bool mm_quant = true;           // MANTISSA_G4_MMQ_Q=0: no product on MMQ, cuBLAS's kept (a debugging aid)
     bool mm_experts = true;         // MANTISSA_G4_MMQ_EXPERTS=0: the experts' products on native_mmvq (a debugging aid)
     int mm_min = 16;
+    // MANTISSA_G4_MMQ_DEC=N: a decode pass's products over N tokens or more on MMQ too, in its narrowest tiles (8
+    // tokens); 0: on native_mmvq, whose blocks take one row of the matrix each
+    int mm_dec = 0;
     cublasHandle_t blas = nullptr;
     void* mm_half = nullptr;        // a pass's columns in FP16 / BF16 (cuBLAS)
 #if defined(G4_MMQ)
@@ -1788,6 +1818,7 @@ struct Engine {
             return;
         }
         if (const char* m = std::getenv("MANTISSA_G4_MM_MIN")) mm_min = std::max(2, std::atoi(m));
+        if (const char* m = std::getenv("MANTISSA_G4_MMQ_DEC")) mm_dec = std::atoi(m) > 0 ? std::max(2, std::atoi(m)) : 0;
         if (const char* m = std::getenv("MANTISSA_G4_MMQ_EXPERTS")) mm_experts = std::atoi(m) != 0;
         if (const char* m = std::getenv("MANTISSA_G4_MMQ_Q")) mm_quant = std::atoi(m) != 0;
         const size_t wide_p = (size_t) (wide + 511) / 512 * 512;
@@ -1851,6 +1882,29 @@ struct Engine {
         return false;
 #endif
     }
+
+    // a decode pass's (mm_dec): the input's int8 copy used again for the next product of the same input and type
+    bool mm_q_dec(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols, bool same_x) {
+#if defined(G4_MMQ)
+        if (!use_mmq || !mm_quant || mm_dec <= 0 || ncols < mm_dec || ncols > 8 || !mmq_type(type)) return false;
+        namespace mq = strata::prefill::mmq;
+        if (!same_x || mq_from != xin || mq_type != type || mq_nin != n_in || mq_cols != ncols)
+            mq::quantize(xin, nullptr, mq_x, type, n_in, n_in, ncols, s);
+        mq_from = xin; mq_type = type; mq_nin = n_in; mq_cols = ncols;
+        mq::Product pr;
+        pr.w = p; pr.type = type; pr.w_rows = n_out; pr.w_cols = n_in;
+        pr.expert_bytes = mq::matrix_bytes(type, n_out, n_in);
+        pr.n = 1; pr.xq = mq_x; pr.bounds = mq_bnd + 2 * ncols; pr.ids = mq_ids;
+        pr.total_rows = ncols; pr.max_rows = ncols; pr.tile_rows = 8; pr.dst = yout; pr.ld_dst = n_out;
+        mmq_ctx->run(pr, s);
+        return true;
+#else
+        (void) p; (void) type; (void) n_in; (void) n_out; (void) xin; (void) yout; (void) ncols; (void) same_x;
+        return false;
+#endif
+    }
+    const float* mq_from = nullptr;   // what mq_x holds: mm_q_dec's input, its weights' type, width and columns
+    int mq_type = -1, mq_nin = 0, mq_cols = 0;
 
     // A pass of mm_min tokens or more: its attention on tensor cores, for heads of 64, 128, 256 or 512; false:
     // k_attn's.  prompt_attn.cuh's kernel, or on a card before sm_80 k_attn_tc when it has the shared memory.
@@ -2110,12 +2164,19 @@ struct Engine {
     int q8_nin = 0, q8_cols = 0;
     void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1,
                 bool same_x = false) {
+        if (!same_x) q8_from = mq_from = nullptr;   // (another input, or the same place written again)
         if (ncols >= mm_min) {
             const bool plain = type == 0 || type == 1 || type == 30;
             if (plain ? mm_plain(p, type, n_in, n_out, xin, yout, ncols) : mm_q(p, type, n_in, n_out, xin, yout, ncols)) {
                 if (check_on()) check_mm(p, type, n_in, n_out, xin, yout, ncols);
                 return;
             }
+        } else if (ncols > 1 && mm_q_dec(p, type, n_in, n_out, xin, yout, ncols, same_x)) {
+            if (check_on()) {
+                check_mm(p, type, n_in, n_out, xin, yout, ncols);
+                q8_from = nullptr;   // (check_mm's own)
+            }
+            return;
         }
         mv_vec(p, type, n_in, n_out, xin, yout, ncols, same_x);
     }
@@ -2592,6 +2653,7 @@ struct Engine {
         CK(cudaHostAlloc(&h_logits, (size_t) logit_rows * c.n_vocab * 4, 0));
         CK(cudaMalloc(&d_amax, (size_t) logit_rows * 4));
         CK(cudaHostAlloc(&h_amax, (size_t) logit_rows * 4, 0));
+        CK(cudaMalloc(&d_best, (size_t) std::max(1, logit_rows) * kBestParts * sizeof(float4)));
         CK(cudaMalloc(&d_aprob, (size_t) logit_rows * 4));
         CK(cudaHostAlloc(&h_aprob, (size_t) logit_rows * 4, 0));
         CK(cudaMalloc(&d_topv, (size_t) logit_rows * kTopK * 4));
@@ -2695,6 +2757,8 @@ struct Engine {
         kv_lend_setup();
         dev_init();
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v);
+        // MANTISSA_G4_MMVQ_EXACT=0: a pass's products in llama.cpp's layout for several columns, not one column's
+        if (const char* v = std::getenv("MANTISSA_G4_MMVQ_EXACT")) k::native_mmvq_set_multi_exact(std::atoi(v) != 0);
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_NORMS")) norms_fused = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_QKV"); (!v || std::atoi(v) != 0) && !attn_blocks &&
@@ -4006,7 +4070,8 @@ struct Engine {
     double dev_gain = 1.5;
     int dev_admit_max = 16;   // (8 to 16: 54 -> 57% from the cache; with MTP 32 -> 33.4 tok/s on the RTX 5070 Laptop)
     long dev_skipped = 0, dev_gpu = 0, dev_cpu = 0;   // (an expert a layer a pass: in the table, not)
-    std::vector<int> learn_cand, learn_adm, layer_slots;   // dev_learn's
+    std::vector<int> learn_cand, learn_adm, layer_slots, learn_vict;   // dev_learn's
+    std::vector<std::pair<long long, int>> learn_fly;                  // (admissions on their way: their order, their slot)
     // MANTISSA_G4_ADMIT_FLOOR: each MoE layer keeps at least that share of slots / layers (0: off, 1: an equal share)
     double dev_floor = 0.0;
     int n_moe_layers = 0;
@@ -4227,7 +4292,8 @@ struct Engine {
                     const int key = li * c.n_expert + uniq[j];
                     const bool was = tab_now[key] != 0;
                     ++(was ? dev_gpu : dev_cpu);
-                    if (lookup(key) >= 0) { if (was) ++hits; continue; }
+                    // (lfu: the last use's order, which lookup keeps, is a prompt's; here it was a tenth of a millisecond)
+                    if (lfu ? where.count(key) != 0 : lookup(key) >= 0) { if (was) ++hits; continue; }
                     learn_cand.push_back(key);
                 }
             }
@@ -4243,15 +4309,36 @@ struct Engine {
                 for (int sl = 0; sl < n_slots; ++sl)
                     if (slot_key[sl] >= 0) ++layer_slots[slot_key[sl] / c.n_expert];
             }
+            // slots of one size and no floor: the victims are the same for every layer, so found at once, the least used
+            // first (looking through a thousand slots for each candidate was half of the time between two passes)
+            const bool one_size = lfu && cls_size.size() <= 1 && dev_floor <= 0;
+            size_t nv = 0;
+            learn_vict.clear();
+            if (one_size && !learn_cand.empty()) {
+                for (int sl = 0; sl < n_slots; ++sl)
+                    if (slot_key[sl] >= 0) learn_vict.push_back(sl);
+                const size_t k2 = std::min(learn_vict.size(), (size_t) dev_admit_max);
+                std::partial_sort(learn_vict.begin(), learn_vict.begin() + k2, learn_vict.end(), [&](int a, int b) {
+                    const double x = score[slot_key[a]], y = score[slot_key[b]];
+                    return x < y || (x == y && a < b);
+                });
+                learn_vict.resize(k2);
+            }
             bool rec = true;
             int adm_all = 0;
-            for (const int key : learn_cand) {
-                const int li = key / c.n_expert;
-                if (learn_adm[li] >= admit_per_layer || adm_all >= dev_admit_max) { ++dev_skipped; continue; }
+            for (size_t ci = 0; ci < learn_cand.size(); ++ci) {
+                const int key = learn_cand[ci], li = key / c.n_expert;
+                if (adm_all >= dev_admit_max) { dev_skipped += (long) (learn_cand.size() - ci); break; }
+                if (learn_adm[li] >= admit_per_layer) { ++dev_skipped; continue; }
                 int v = -1;
                 if (lfu && free_for(key, false) < 0) {
-                    v = dev_floor > 0 ? floor_victim(li) : lfu_victim(li);
-                    if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) { ++dev_skipped; continue; }
+                    v = one_size ? (nv < learn_vict.size() ? learn_vict[nv] : -1) : dev_floor > 0 ? floor_victim(li) : lfu_victim(li);
+                    if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) {
+                        if (one_size) { dev_skipped += (long) (learn_cand.size() - ci); break; }   // (the rest are used less)
+                        ++dev_skipped;
+                        continue;
+                    }
+                    if (one_size) ++nv;
                 }
                 if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
                 if (dev_floor > 0 && v >= 0) --layer_slots[slot_key[v] / c.n_expert];
@@ -4262,20 +4349,23 @@ struct Engine {
             }
             log_T = 0;
         }
-        std::fill(tab_now.begin(), tab_now.end(), 0ull);
-        for (int sl = 0; sl < n_slots; ++sl) {
-            const int key = slot_key[sl];
-            if (key < 0) continue;
-            const auto it = where.find(key);
-            if (it == where.end() || it->second.first != sl) continue;
-            if (slot_pending[sl]) {
-                const cudaError_t q = cudaEventQuery(slot_ev[sl]);
-                if (q == cudaErrorNotReady) continue;
-                CK(q);
-                slot_pending[sl] = 0;
-            }
-            tab_now[key] = (unsigned long long) slot_ptr(sl);
+        // the admissions that have landed: they land in their order, so a few queries tell, not one each
+        learn_fly.clear();
+        for (int sl = 0; sl < n_slots; ++sl)
+            if (slot_pending[sl]) learn_fly.push_back({slot_nth[sl], sl});
+        std::sort(learn_fly.begin(), learn_fly.end());
+        size_t landed = 0;
+        for (size_t end = learn_fly.size(); landed < end;) {
+            const size_t mid = (landed + end) / 2;
+            const cudaError_t q = cudaEventQuery(slot_ev[learn_fly[mid].second]);
+            if (q == cudaErrorNotReady) { end = mid; continue; }
+            CK(q);
+            landed = mid + 1;
         }
+        for (size_t i = 0; i < landed; ++i) slot_pending[learn_fly[i].second] = 0;
+        std::fill(tab_now.begin(), tab_now.end(), 0ull);
+        for (int sl = 0; sl < n_slots; ++sl)
+            if (const int key = slot_key[sl]; key >= 0 && !slot_pending[sl]) tab_now[key] = (unsigned long long) slot_ptr(sl);
         if (tab_now != tab_dev) {
             std::memcpy(h_tab, tab_now.data(), tab_now.size() * 8);
             h2d_small(d_tab, h_tab, h_tab_d, tab_now.size() * 8);
@@ -4932,8 +5022,7 @@ struct Engine {
                 CK(cudaMemcpyAsync(bb, m_next_post ? x : hin, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
             if (lite_now && lite == 1) {   // (greedy: each row's best on the GPU, its index the only copy back)
-                for (int r = 0; r < rows; ++r) k_argmax<<<1, 1024, 0, s>>>(logits + (size_t) r * c.n_vocab, c.n_vocab, d_amax + r,
-                                                                        nx_mode == 1 ? d_aprob + r : nullptr);
+                best_tokens(logits, rows, d_amax, nx_mode == 1 ? d_aprob : nullptr, 0.0f);
                 CK(cudaMemcpyAsync(h_amax, d_amax, (size_t) rows * 4, cudaMemcpyDeviceToHost, s));
                 if (nx_mode == 1)   // (a guess: its chance too, for --mtp-min-p)
                     CK(cudaMemcpyAsync(h_aprob, d_aprob, (size_t) rows * 4, cudaMemcpyDeviceToHost, s));
@@ -5340,7 +5429,7 @@ struct Engine {
             if (prof) CK(cudaEventRecord(m_pev[3 * i + 1], s));
             rms(m_x, m_out_norm, m_y, mE);
             mv(m_head, m_y, m_logits);
-            k_argmax<<<1, 1024, 0, s>>>(m_logits, c.n_vocab, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
+            best_tokens(m_logits, 1, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
             if (prof) { CK(cudaEventRecord(m_pev[3 * i + 2], s)); ran = i + 1; }
             mv(m_post, m_next_post ? m_y : m_x, bb);
             if (on_dev) continue;
@@ -5407,6 +5496,12 @@ struct Engine {
     long topk_n = 0, topk_bad = 0;
     int lite = 0, last_lite = 0;
     bool lite_ok = true;
+    float4* d_best = nullptr;           // best_tokens' parts, [logit_rows][kBestParts]
+    // each row's best token into tok, its chance into prob when not null (k_best_part)
+    void best_tokens(const float* lg, int rows, int* tok, float* prob, float cap) {
+        k_best_part<<<dim3(kBestParts, rows), 256, 0, s>>>(lg, c.n_vocab, d_best, kBestParts, prob != nullptr, cap);
+        k_best_join<<<rows, 32, 0, s>>>(d_best, kBestParts, tok, prob);
+    }
     float *d_aprob = nullptr, *h_aprob = nullptr;   // the chance of a guess's best token (the model's own MTP block)
     int *d_amax = nullptr, *h_amax = nullptr, *d_topi = nullptr, *h_topi = nullptr;
     float *d_topv = nullptr, *h_topv = nullptr;
@@ -5506,6 +5601,72 @@ struct DraftPolicy {
     }
 };
 
+#if defined(G4_MMQ)
+// a product of 1 to 8 tokens, us: native_mmvq in its two layouts, and MMQ in tiles of 8
+static void dec_bench(int type, int rows, int cols) {
+    namespace mq = strata::prefill::mmq;
+    namespace k = strata::kernels;
+    if (!mq::supported(type) && !mq::supported_extra(type)) return;
+    constexpr int NW = 32, REP = 4;   // (as many matrices as a pass goes through, so none is in the GPU's cache)
+    const size_t bytes = (mq::matrix_bytes(type, rows, cols) + (1 << 12) + 255) / 256 * 256;
+    uint8_t* w = nullptr;
+    void *xq = nullptr, *q8 = nullptr;
+    float *x = nullptr, *y = nullptr;
+    int32_t *ids = nullptr, *bnd = nullptr;
+    CK(cudaMalloc(&w, bytes * NW));
+    CK(cudaMalloc(&xq, mq::q8_bytes(8, cols)));
+    CK(cudaMalloc(&q8, k::native_q8_1_bytes(cols, 8)));
+    CK(cudaMalloc(&x, (size_t) 8 * cols * 4));
+    CK(cudaMalloc(&y, (size_t) 8 * rows * 4));
+    CK(cudaMalloc(&ids, (size_t) (8 + mq::IDS_PAD) * 4));
+    CK(cudaMalloc(&bnd, 8));
+    CK(cudaMemset(w, 0x35, bytes * NW));
+    CK(cudaMemset(x, 0, (size_t) 8 * cols * 4));
+    cudaStream_t s = nullptr;
+    cudaEvent_t e0, e1;
+    CK(cudaStreamCreate(&s));
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    mq::iota(ids, 8 + mq::IDS_PAD, s);
+    mq::Context ctx;
+    auto time = [&](const std::function<void(const uint8_t*)>& run) {
+        for (int i = 0; i < NW; ++i) run(w + bytes * i);
+        CK(cudaEventRecord(e0, s));
+        for (int i = 0; i < REP * NW; ++i) run(w + bytes * (i % NW));
+        CK(cudaEventRecord(e1, s));
+        CK(cudaEventSynchronize(e1));
+        float ms = 0;
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        return ms * 1e3f / (REP * NW);
+    };
+    const bool exact = k::native_mmvq_multi_exact();
+    std::fprintf(stderr, "decode bench: type %d, %d x %d, us by tokens (native_mmvq, its other layout, MMQ):", type, rows, cols);
+    for (int t = 1; t <= 8; ++t) {
+        const int32_t b[2] = {0, t};
+        CK(cudaMemcpy(bnd, b, 8, cudaMemcpyHostToDevice));
+        k::native_quantize_q8_1(x, q8, cols, t, s);
+        mq::quantize(x, nullptr, xq, type, cols, cols, t, s);
+        float us[2];
+        for (const bool ex : {true, false}) {
+            k::native_mmvq_set_multi_exact(ex);
+            us[ex ? 0 : 1] = time([&](const uint8_t* m) { k::native_mmvq(type, m, q8, y, cols, rows, t, s); });
+        }
+        mq::Product pr;
+        pr.type = type; pr.w_rows = rows; pr.w_cols = cols; pr.expert_bytes = mq::matrix_bytes(type, rows, cols);
+        pr.n = 1; pr.xq = xq; pr.bounds = bnd; pr.ids = ids; pr.total_rows = t; pr.max_rows = t; pr.tile_rows = 8;
+        pr.dst = y; pr.ld_dst = rows;
+        const float um = time([&](const uint8_t* m) { pr.w = m; ctx.run(pr, s); });
+        std::fprintf(stderr, "  %d: %.1f %.1f %.1f", t, us[0], us[1], um);
+    }
+    std::fprintf(stderr, "\n");
+    k::native_mmvq_set_multi_exact(exact);
+    CK(cudaEventDestroy(e0));
+    CK(cudaEventDestroy(e1));
+    CK(cudaStreamDestroy(s));
+    for (void* p : {(void*) w, xq, q8, (void*) x, (void*) y, (void*) ids, (void*) bnd}) CK(cudaFree(p));
+}
+#endif
+
 int main(int argc, char** argv) {
     strata::platform::no_power_throttling();
     std::string model, tokens, dump, trace;
@@ -5534,12 +5695,14 @@ int main(int argc, char** argv) {
     bool serve = false, profile = false, vision = false;
     std::vector<int> eos;
 #if defined(G4_MMQ)
-    // MANTISSA_MMQ_BENCH=type:rows:cols[,...]: the time of the prompt's products by the width of their tiles, and out
+    // MANTISSA_MMQ_BENCH=type:rows:cols[,...]: the time of the prompt's products by the width of their tiles, a decode
+    // pass's by its kernel, and out
     if (const char* v = std::getenv("MANTISSA_MMQ_BENCH")) {
         strata::prefill::mmq::set_whole_tiles(true);
         int t = 0, r = 0, k = 0, used = 0;
         for (const char* q = v; std::sscanf(q, "%d:%d:%d%n", &t, &r, &k, &used) == 3; q += used + (q[used] == ',')) {
             strata::prefill::mmq::bench(t, r, k);
+            dec_bench(t, r, k);
             if (!q[used]) break;
         }
         return 0;
