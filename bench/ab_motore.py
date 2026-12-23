@@ -4,7 +4,8 @@
     python ab_motore.py --config CONFIG.json --mantissa DIR --out DIR --arm base --arm f32:IK2_LANE_I16=0
            [--arm new:exe=C:\\path\\mantissa-ik2.exe] [--rounds 4] [--prompts chat,code,prosa,long] [--nsys nsys.exe]
 
-An arm is NAME[:KEY=VALUE]...: exe=PATH runs another build, any other key is an environment variable of the engine.
+An arm is NAME[:KEY=VALUE]...: exe=PATH runs another build, args=A B adds engine arguments, any other key is an environment
+variable of the engine.  A prompt named tN is a message of about N tokens with a 48-token answer: t40, t250, t1000...
 Each round starts every arm afresh in rotating order, throws a warm-up answer away and asks the prompts, greedy, thinking
 off, every prompt opened by a line of its own.  An arm runs a copy of the config in OUT, with a copy of what the installed
 expert cache learned, so the installed one is not written.  It prints medians and each arm against the first, pairing the
@@ -60,10 +61,10 @@ def parse_arm(text):
     if not re.fullmatch(r"[\w.-]+", name):
         sys.exit(f"--arm {text}: the name takes letters, digits, '.', '-' and '_'")
     kv = dict(x.split("=", 1) for x in rest)
-    return name, kv.pop("exe", None), kv
+    return name, kv.pop("exe", None), kv.pop("args", "").split(), kv
 
 
-def arm_config(src, root, out, name, exe, env):
+def arm_config(src, root, out, name, exe, args, env):
     cfg = json.loads(src.read_text(encoding="utf-8-sig"))
     cfg["cwd"] = cfg.get("cwd") or str(root)
     cfg["log"] = str(out / f"{name}-engine.log")
@@ -71,6 +72,7 @@ def arm_config(src, root, out, name, exe, env):
         cfg.pop(k, None)
     if exe:
         cfg["exe"] = exe
+    cfg["args"] = [*(cfg.get("args") or []), *args]
     cfg["env"] = {**(cfg.get("env") or {}), **env}
     d = out / f"cfg-{name}"
     d.mkdir(exist_ok=True)
@@ -146,7 +148,7 @@ def ask(text, n):
 def summary(rows, arms, prompts):
     base = arms[0]
     for what, label in (("gen_tps", "generation, tok/s"), ("prompt_tps", "prompt, tok/s")):
-        names = [p for p in prompts if what == "gen_tps" or p == "long"]
+        names = [p for p in prompts if (what == "gen_tps") != bool(re.fullmatch(r"t\d+", p)) or p == "long"]
         if not names:
             continue
         print(f"\n{label}: median (min-max), then each round against {base}")
@@ -181,16 +183,22 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     out = a.out.resolve()
     arms = [parse_arm(x) for x in a.arm]
-    names = [n for n, _, _ in arms]
+    names = [n for n, *_ in arms]
     if len(set(names)) != len(names):
         sys.exit("two arms have the same name")
     texts = dict(TEXTS)
     texts["long"] = ((root / "docs" / "SETTINGS.md").read_text(encoding="utf-8")[:a.long_chars]
                      + "\n\nExplain every setting in the text above, one paragraph each, with an example.", 200)
     prompts = a.prompts.split(",")
+    doc = (root / "docs" / "SETTINGS.md").read_text(encoding="utf-8")
+    for p in prompts:   # (each size from a place of its own: no two share a start)
+        if m := re.fullmatch(r"t(\d+)", p):
+            n = max(0, int(m[1]) - 30) * 4
+            at = (int(m[1]) * 37) % max(1, len(doc) - n)
+            texts[p] = (doc[at:at + n] + "\n\nWhat is this text about? Two sentences.", 48)
     if bad := [p for p in prompts if p not in texts]:
         sys.exit("no such prompt: " + ", ".join(bad))
-    cfgs = {n: arm_config(a.config.resolve(), root, out, n, exe, env) for n, exe, env in arms}
+    cfgs = {n: arm_config(a.config.resolve(), root, out, n, exe, args, env) for n, exe, args, env in arms}
 
     def start(name, log, before=()):
         return Server([*before, a.python, str(root / "serve" / "server.py"), "--engine", "mantissa", "--config",
