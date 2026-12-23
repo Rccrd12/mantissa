@@ -24,6 +24,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "gemma4_cpu.hpp"
+#include "read_ahead.hpp"
 #if defined(NEMO_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
@@ -1213,13 +1214,15 @@ struct Engine {
     int conv_tok = 0, pch = 256;
     bool prompt_chunked = false;
     // a prompt's batch: the next pf_ahead MoE layers' experts read ahead from the file into RAM by a thread of their
-    // own (PrefetchVirtualMemory, madvise), while the GPU works on this one: the prompt reads every expert, more than
-    // the RAM holds, and a copy that faults them in one page at a time read the SSD at ~0.5 GB/s.  NEMO_PREFETCH=0: off
-    int pf_ahead = 2;
+    // own (PrefetchVirtualMemory, madvise), while the GPU works on this one: a long prompt reads every expert, more
+    // than the RAM holds, and a copy that faults them in one page at a time read the SSD at ~0.5 GB/s.  Those the GPU's
+    // cache holds are left out, and a batch that picked fewer than pf_min percent of this layer's experts (a chat
+    // message) asks only for its own picks (read_ahead.hpp).  NEMO_PREFETCH: the layers ahead, 0 none; NEMO_PREFETCH_MIN:
+    // the percentage, 0 every layer whole at any batch, those in VRAM too, as before
+    int pf_ahead = 2, pf_min = 75;
     bool more_batches = false;
-    std::mutex pf_m;
-    std::condition_variable pf_cv;
-    std::deque<int> pf_q;
+    nemo::LayerReads pf_q;
+    std::vector<char> pf_whole;   // the layers the batch at hand has asked for whole
     bool pf_thread = false;
     void prefetch_range(const void* p, size_t n) {
         if (!p || !n) return;
@@ -1276,22 +1279,20 @@ struct Engine {
         }
         gpf_cv.notify_all();
     }
-    void prefetch_ahead(int li) {
-        if (pf_ahead <= 0) return;
+    // (picked: how many of layer li's experts this batch picked)
+    void prefetch_ahead(int li, int picked) {
+        if (pf_ahead <= 0 || !nemo::read_layers_whole(picked, n_expert, pf_min)) return;
         if (!pf_thread) {
             pf_thread = true;
+            pf_q.init((int) L.size());
+            pf_whole.assign(L.size(), 0);
             std::thread([this] {
                 for (;;) {
-                    int j;
-                    {
-                        std::unique_lock<std::mutex> lk(pf_m);
-                        pf_cv.wait(lk, [&] { return !pf_q.empty(); });
-                        j = pf_q.front();
-                        pf_q.pop_front();
+                    const nemo::LayerReads::Job j = pf_q.pop();
+                    for (const nemo::ByteRange& r : j.ranges) {
+                        if (!pf_q.wanted(j)) break;
+                        prefetch_range(r.first, r.second);
                     }
-                    const Layer& m = L[j];
-                    prefetch_range(m.host_up, (size_t) n_expert * m.up_bytes);
-                    prefetch_range(m.host_dn, (size_t) n_expert * m.dn_bytes);
                 }
             }).detach();
         }
@@ -1305,10 +1306,33 @@ struct Engine {
             }
             if (L[j].ffn == Ffn::Moe && L[j].host_up && !L[j].no_cache) next.push_back(j);
         }
-        std::lock_guard<std::mutex> lk(pf_m);
-        for (int j : next)
-            if (std::find(pf_q.begin(), pf_q.end(), j) == pf_q.end()) pf_q.push_back(j);
-        pf_cv.notify_one();
+        for (int j : next) {
+            if (pf_whole[j]) continue;
+            const Layer& m = L[j];
+            std::vector<char> want(n_expert, 1);
+            if (pf_min > 0)
+                for (int e = 0; e < n_expert; ++e) want[e] = slot_of.find(j << 16 | e) == slot_of.end();
+            std::vector<nemo::ByteRange> r;
+            nemo::expert_ranges(m.host_up, m.up_bytes, want, r);
+            nemo::expert_ranges(m.host_dn, m.dn_bytes, want, r);
+            pf_whole[j] = 1;
+            pf_q.push(j, std::move(r));
+        }
+    }
+    // a batch's experts of its own layer, asked of the file by the generated token's threads (gen_prefetch) now that
+    // the picks are known: where the layer was not read ahead whole
+    void prefetch_picks(const Layer& l, int li, const std::vector<char>& want) {
+        if (pf_ahead <= 0 || pf_min <= 0 || !gen_pf || (!pf_whole.empty() && pf_whole[li])) return;
+        std::vector<nemo::ByteRange> r;
+        nemo::expert_ranges(l.host_up, l.up_bytes, want, r);
+        nemo::expert_ranges(l.host_dn, l.dn_bytes, want, r);
+        if (!r.empty()) gen_prefetch(std::move(r));
+    }
+    // layer li is done with: what is still queued or being read for it is dropped
+    void prefetch_passed(int li) {
+        if (!pf_q.ready()) return;
+        pf_whole[li] = 0;
+        if (pf_min > 0) pf_q.passed(li);
     }
     void* p_attn = nullptr;
     size_t p_attn_bytes = 0;
@@ -1911,6 +1935,7 @@ struct Engine {
         }
         if (prompt_chunked) {
             pf_ahead = env_int("NEMO_PREFETCH", 2, 0, 16);
+            pf_min = env_int("NEMO_PREFETCH_MIN", 75, 0, 100);
             conv_tok = (int) std::max<size_t>(1, std::min<size_t>(TMAX, (16u << 20) / ((size_t) C * 4)));
             t_conv = dalloc((size_t) conv_tok * C);
             p_attn_bytes = (size_t) 32 << 20;
@@ -2195,6 +2220,10 @@ struct Engine {
     }
     // the layer whose experts a generated token's layer li guesses (the next one with experts), -1: none
     int tier_guess_n = 0;
+    // (NEMO_PROFILE: the experts guessed and asked of the file, and how many of them the next layer then picked)
+    int guess_li = -1;
+    std::vector<int> guess_e;
+    long guess_asked = 0, guess_used = 0;
     int guess_layer(int li, int T) const {
         if (T != 1 || tier_guess_n <= 0 || !mapped || !lane || li >= n_layer) return -1;
         for (int j = li + 1; j < n_layer; ++j)
@@ -2218,9 +2247,12 @@ struct Engine {
         std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), [&](int a, int b) { return sel[a] > sel[b]; });
         std::vector<int> ups, dns;
         std::vector<std::pair<const void*, size_t>> r;
+        guess_li = nx;
+        guess_e.clear();
         for (int i = 0; i < k; ++i) {   // (a look at the GPU's cache that doesn't touch its order: find_slot would)
             const int e = ord[i];
             if (slot_of.find(nx << 16 | e) != slot_of.end()) continue;
+            if (prof) guess_e.push_back(e);
             if (tier.on()) {
                 tier.want(nx, e, ExpertTier::Soon, ups, dns);
             } else {   // (without the tier: asked of the file cache, behind this layer's own)
@@ -2353,6 +2385,9 @@ struct Engine {
             std::fprintf(stderr, "nemochonk: per token: step %.2f ms, of which the output head %.2f ms; %ld experts split to the "
                          "GPU, waits for the split %.2f ms\n", 1e3 * t_step / prof_tokens, 1e3 * t_head / prof_tokens,
                          split_experts, 1e3 * t_split_join / prof_tokens);
+        if (prof && guess_asked > 0)
+            std::fprintf(stderr, "nemochonk: %ld experts guessed a layer ahead and asked of the file, %ld of them used\n",
+                         guess_asked, guess_used);
         if (prof && gen_mmq_layers > 0)
             std::fprintf(stderr, "nemochonk: %ld layers' cached experts on MMQ\n", gen_mmq_layers);
         if (prof && t_moe_wall > 0)
@@ -3058,6 +3093,10 @@ struct Engine {
             }
             gen_prefetch(std::move(r));
         }
+        if (prof && T == 1 && guess_li == li) {
+            guess_asked += (long) guess_e.size();
+            for (const auto& c : cpu) guess_used += std::count(guess_e.begin(), guess_e.end(), c.first);
+        }
         if (T == 1) tier_guess(li);
         // the experts several tokens picked: staged and run on the GPU (the most picked first)
         std::vector<std::vector<std::pair<int, float>>> gpu_staged(T);
@@ -3237,7 +3276,6 @@ struct Engine {
     // logits differ from token at a time by roundings
     void moe_grouped(Layer& l, int li, int T) {
         const double tm = prof ? now_s() : 0;
-        prefetch_ahead(li);
         if (prof) {
             if (!pe0) { CK(cudaEventCreate(&pe0)); CK(cudaEventCreate(&pe1)); }
             CK(cudaEventRecord(pe0, s));
@@ -3272,6 +3310,16 @@ struct Engine {
             if (sl >= 0) { cached.emplace_back(e, sl); hits += (long) by[e].size(); }
             else if (!l.no_cache && (!lane || (int) by[e].size() >= ring_min)) copied.emplace_back(e, -1);
             else cpu.push_back({e, by[e]});
+        }
+        // the file's reads: the next layers whole, or this layer's picks alone (read_ahead.hpp)
+        {
+            std::vector<char> want(n_expert, 0);
+            int picked = 0;
+            for (int e = 0; e < n_expert; ++e) picked += !by[e].empty();
+            for (const auto& c : copied) want[c.first] = 1;
+            for (const auto& c : cpu) want[c.first] = 1;
+            if (!tier.has(li)) prefetch_picks(l, li, want);
+            prefetch_ahead(li, picked);
         }
         // the GPU's pairs, expert after expert: tokens and weights in one copy
         std::vector<int> at(n_expert, 0);
@@ -3414,6 +3462,7 @@ struct Engine {
                 copy_in_host(sl, li, c.first);
             }
         }
+        prefetch_passed(li);
         if (prof) {
             CK(cudaEventRecord(pe1, s));
             CK(cudaEventSynchronize(pe1));
@@ -3546,11 +3595,19 @@ struct Engine {
     // a prompt is read, and halved every freq_half generated tokens. Counts summed over a long prompt otherwise held
     // its experts in the cache for good, the answer's own never picked often enough to take their place: after a 4K
     // prompt 85 of a token's 280 experts ran on the GPU and 23 were admitted in 120 tokens, against ~148 and 15 a token
-    // after a short one.  NEMO_FREQ_SHIFT (0-31, 31 clears them; 8), NEMO_FREQ_HALF (0: never; 128)
+    // after a short one.  NEMO_FREQ_SHIFT (0-31, 31 clears them; 8, less after a prompt under 4,096 tokens:
+    // prompt_fade_shift), NEMO_FREQ_HALF (0: never; 128)
     int freq_shift = 8, freq_half = 128, freq_gen = 0;   // (8 / 128: after 16K 26.0 / 24.9 tok/s against 24.2 / 24.0)
     void freq_fade(int sh) {
         if (sh <= 0) return;
         for (uint32_t& f : freq) f = sh >= 31 ? 0 : f >> sh;
+    }
+    // a prompt of n tokens is read, by prefill or by --serve's own loop
+    void prompt_done(int n) {
+        if (n > GRAPH_T) freq_fade(nemo::prompt_fade_shift(n, freq_shift));
+        if (pf_q.ready() && pf_min > 0) pf_q.drop_all();
+        std::fill(pf_whole.begin(), pf_whole.end(), 0);
+        tier_warm();
     }
     void step_batch(const int* toks, int T, int p, bool want_logits, bool all_logits = false) {
         if (T < 1 || T > TMAX) die("a batch of " + std::to_string(T) + " tokens");
@@ -3830,8 +3887,7 @@ struct Engine {
             step_batch(toks + i, T, p + i, i + T == n);
             mtp_follow(toks + i, T, p + i);
         }
-        if (n > GRAPH_T) freq_fade(freq_shift);
-        tier_warm();
+        prompt_done(n);
     }
 
     // Checkpoints of the recurrence: the DeltaProduct states and convolutions after position pos, in pinned host
@@ -4525,6 +4581,7 @@ int main(int argc, char** argv) {
             size_t T = std::min<size_t>((size_t) e.TMAX, ids.size() - p);
             while (si < splits.size() && splits[si] <= p) ++si;
             if (si < splits.size() && splits[si] < p + T) T = splits[si] - p;   // (a batch ends at a split)
+            e.more_batches = p + T < ids.size();
             e.step_batch(ids.data() + p, (int) T, (int) p, p + T == ids.size());
             e.mtp_follow(ids.data() + p, (int) T, (int) p);
             ctx_ids.insert(ctx_ids.end(), keys.begin() + p, keys.begin() + p + T);
@@ -4536,6 +4593,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         e.pos_row.clear();   // (img_rows ends with the request; generated positions are text)
+        e.prompt_done((int) (ctx_ids.size() - from));
         const double t1 = now_s();
         if (cancelled) {
             ctx_ids.clear();

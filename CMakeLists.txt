@@ -292,6 +292,20 @@ if(STRATA_CPU_X86 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ik2_cpu_test.cpp
   set_tests_properties(ik2_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# ---- nemochonk_read_ahead_test ----------------------------------------------
+# What mantissa-nemochonk's prompt asks of the file, and how its cache forgets a prompt (src/nemochonk/read_ahead.hpp):
+# host code only.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_read_ahead_test.cpp")
+  add_executable(nemochonk_read_ahead_test EXCLUDE_FROM_ALL tests/nemochonk_read_ahead_test.cpp)
+  target_include_directories(nemochonk_read_ahead_test PRIVATE src/nemochonk)
+  target_link_libraries(nemochonk_read_ahead_test PRIVATE strata_warnings)
+  find_package(Threads)
+  if(Threads_FOUND)
+    target_link_libraries(nemochonk_read_ahead_test PRIVATE Threads::Threads)
+  endif()
+  add_test(NAME nemochonk_read_ahead_test COMMAND nemochonk_read_ahead_test)
+endif()
+
 # ---- strata_plan ----------------------------------------------------------
 # Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
 # whole point of P1.S9 is that the decision is arithmetic you can check by hand.
