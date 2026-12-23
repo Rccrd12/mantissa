@@ -7,6 +7,12 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Mistral 5 Nano in AgentionAI's Gyro quants.** `Gyro-S`, 23.2 GB, and `Gyro-M`, 27.4 GB, are on the Models page beside
+unsloth's files and run as downloaded: `mantissa-nemochonk` reads their trellis-coded experts on the GPU and on the CPU,
+and rotates the experts' inputs as the files ask.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page

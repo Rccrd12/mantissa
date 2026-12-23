@@ -14,6 +14,7 @@
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
+#include "../../../third_party/strata_fused/src/kernels/cuda/tq_lut_i8.cuh"   // Gyro's codebook in int8, at one scale
 
 #include <algorithm>
 #include <cstdio>
@@ -509,6 +510,94 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq,
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
 }
 
+// ---------------------------------------------------------------- Gyro's trellis types (AgentionAI)
+// TQ2_T (144), TQK6 (145), TQK7 (146), TQK5 (150), TQK4 (151): src/kernels/cpu/tq_rows.hpp says what a block is.  A
+// call is a lane of four steps, 16 weights, against half a q8_1 block.
+constexpr int tq_bits(int t) { return t == 144 ? 8 : t == 145 ? 6 : t == 146 ? 7 : t == 150 ? 5 : t == 151 ? 4 : 0; }
+// the 16 weights of lane l (steps 4l .. 4l + 3) as four ints of int8, times the block's scale and TQ_LUT_I8_SCALE
+template<int K>
+__device__ __forceinline__ void tq_lane(const uint8_t* __restrict__ block, int l, int* w) {
+    const uint16_t* qs = (const uint16_t*) (block + 2);   // (a block has an even size: 2-byte aligned)
+    uint32_t st[4];
+    if constexpr (K == 8) {   // a step's state: the byte before it, then its own
+        const uint32_t v = qs[2 * l] | (uint32_t) qs[2 * l + 1] << 16;
+        st[0] = (uint32_t) (block + 2)[(4 * l + 31) & 31] << 8 | (v & 0xFF);
+        st[1] = (v & 0xFF) << 8 | (v >> 8 & 0xFF);
+        st[2] = (v & 0xFF00) | (v >> 16 & 0xFF);
+        st[3] = (v >> 8 & 0xFF00) | v >> 24;
+    } else {                  // the windows at bits (31 - t) K of the stream: all four in 3 K + 15 bits from the last one's
+        constexpr int NW = 2 * K;
+        const int o = (28 - 4 * l) * K, i = o >> 4, r = o & 15;
+        const uint64_t v = (uint64_t) qs[i] | (uint64_t) qs[i + 1 < NW ? i + 1 : i + 1 - NW] << 16 |
+                           (uint64_t) qs[i + 2 < NW ? i + 2 : i + 2 - NW] << 32 |
+                           (uint64_t) qs[i + 3 < NW ? i + 3 : i + 3 - NW] << 48;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) st[j] = (uint32_t) (v >> (r + (3 - j) * K));
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t x = (st[j] & 0x7FFFu) * 0x9E3779B1u;
+        w[j] = (int) ((uint32_t) tq_lut_i8[x >> 21] | (uint32_t) tq_lut_i8[(x >> 10) & 2047u] << 16);
+    }
+}
+template<int K>
+__device__ __forceinline__ float vec_dot_tq_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                 const int& kbx, const int& l) {
+    const uint8_t* b = (const uint8_t*) vbq + (size_t) kbx * (2 + 4 * K);
+    int w[4];
+    tq_lane<K>(b, l, w);
+    const block_q8_1* y = bq8_1 + l / 2;
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sumi = ggml_cuda_dp4a(w[j], get_int_b4(y->qs, 4 * (l & 1) + j), sumi);
+    return __half2float(*(const __half*) b) * TQ_LUT_I8_SCALE * __low2float(y->ds) * (float) sumi;
+}
+// a matrix of n weights as Q8_0 blocks, with the same int8 weights: block x's lane of 16 by a warp's lane
+template<int K>
+__global__ void tq_to_q8_0_kernel(const uint8_t* __restrict__ w, block_q8_0* __restrict__ y, int64_t n) {
+    STRATA_PDL_ENTRY();
+    const int64_t at = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // (a thread: 16 weights)
+    if (at >= n / 16) return;
+    const uint8_t* b = w + (size_t) (at / 8) * (2 + 4 * K);
+    int v[4];
+    tq_lane<K>(b, (int) (at % 8), v);
+    block_q8_0* q = y + at / 2;
+    uint16_t* out = (uint16_t*) q->qs + 8 * (at & 1);     // (Q8_0's 34 bytes: 2-byte aligned)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        out[2 * j] = (uint16_t) v[j];
+        out[2 * j + 1] = (uint16_t) ((uint32_t) v[j] >> 16);
+    }
+    if ((at & 1) == 0) *(__half*) &q->d = __float2half(__half2float(*(const __half*) b) * TQ_LUT_I8_SCALE);
+}
+
+// Gyro's rotation (strata/artifact/hadamard.hpp) of rows of n values, a multiple of 128, in place: a warp a 128-value
+// piece, the signs those of a row
+__global__ void rotate128_kernel(float* x, const float* __restrict__ signs, int n, int rows) {
+    STRATA_PDL_ENTRY();
+    const long piece = (long) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int per = n / 128, lane = threadIdx.x & 31;
+    if (piece >= (long) per * rows) return;
+    float* p = x + piece * 128;
+    const float* sg = signs + (piece % per) * 128;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = p[32 * j + lane] * sg[32 * j + lane];
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[j], h);
+            v[j] = lane & h ? o - v[j] : v[j] + o;
+        }
+    const float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
+    const float k = 0.08838834764831845f;   // 1 / sqrt(128)
+    p[lane] = (a + c) * k;
+    p[32 + lane] = (b + d) * k;
+    p[64 + lane] = (a - c) * k;
+    p[96 + lane] = (b - d) * k;
+}
+
 // ---------------------------------------------------------------- the formats
 // qk = values per block, ipb = dot calls per block (qi / vdr), step = the iqs stride between calls.
 template<int TY> struct Fmt;
@@ -548,6 +637,13 @@ template<> struct Fmt<13> { static constexpr int qk = 256, ipb = 16, step = 2;  
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
+template<int K> struct FmtTq { static constexpr int qk = 128, ipb = 8, step = 1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<K>(v, y, kbx, iqs); } };
+template<> struct Fmt<144> : FmtTq<8> {};
+template<> struct Fmt<145> : FmtTq<6> {};
+template<> struct Fmt<146> : FmtTq<7> {};
+template<> struct Fmt<150> : FmtTq<5> {};
+template<> struct Fmt<151> : FmtTq<4> {};
 #include "iq_kquant.cuh"   // Fmt<10> .. Fmt<14>, the K-quants (Q2_K .. Q6_K) for native_expert_grouped
 
 // ---------------------------------------------------------------- decode once, apply per token (after Basalt, MIT)
@@ -1607,6 +1703,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         case 30: return (size_t) n * 2;   // BF16
+        case 144: case 145: case 146: case 150: case 151: return (size_t) (n / 128) * (size_t) (2 + 4 * tq_bits(t));
         default: return 0;
     }
 }
@@ -1646,6 +1743,11 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
         case 7: launch_mmvq<7>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         case 8: launch_mmvq<8>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         case 30: launch_mmvq<30>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
+        case 144: launch_mmvq<144>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
+        case 145: launch_mmvq<145>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
+        case 146: launch_mmvq<146>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
+        case 150: launch_mmvq<150>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
+        case 151: launch_mmvq<151>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         default: std::fprintf(stderr, "iq_mmvq: type %d is not supported\n", t); std::exit(1);
     }
     check("iq_mmvq");
@@ -1664,12 +1766,33 @@ bool iq_mmvq_experts(int t, const void* const* w, int n, const void* x_q8_1, int
     switch (t) {
 #define MVE(T) case T: strata::kernels::pdl::launch(mmvq_experts_kernel<T>, grid, block, 0, s, P, rb, X, x_stride_blocks, y, n_in, n_out); break;
         MVE(16) MVE(17) MVE(18) MVE(19) MVE(20) MVE(21) MVE(22) MVE(23) MVE(29) MVE(10) MVE(39) MVE(42) MVE(13)
-        MVE(2) MVE(3) MVE(6) MVE(7) MVE(8)
+        MVE(2) MVE(3) MVE(6) MVE(7) MVE(8) MVE(144) MVE(145) MVE(146) MVE(150) MVE(151)
 #undef MVE
         default: return false;
     }
     check("iq_mmvq_experts");
     return true;
+}
+
+bool tq_supported(int t) noexcept { return tq_bits(t) != 0; }
+
+void tq_to_q8_0(int t, const void* w, void* dst, int64_t n, void* stream) {
+    if (n % 128 != 0 || !tq_supported(t)) { std::fprintf(stderr, "tq_to_q8_0: bad arguments\n"); std::exit(1); }
+    const unsigned grid = (unsigned) ((n / 16 + 255) / 256);
+    cudaStream_t s = (cudaStream_t) stream;
+    switch (t) {
+#define TQ8(T) case T: strata::kernels::pdl::launch(tq_to_q8_0_kernel<tq_bits(T)>, grid, 256, 0, s, (const uint8_t*) w, (block_q8_0*) dst, n); break;
+        TQ8(144) TQ8(145) TQ8(146) TQ8(150) TQ8(151)
+#undef TQ8
+    }
+    check("tq_to_q8_0");
+}
+
+void rotate128(float* x, const float* signs, int n, int rows, void* stream) {
+    if (n % 128 != 0 || rows < 1) { std::fprintf(stderr, "rotate128: bad arguments\n"); std::exit(1); }
+    const unsigned grid = (unsigned) (((int64_t) n * rows / 128 + 7) / 8);
+    strata::kernels::pdl::launch(rotate128_kernel, grid, 256, 0, (cudaStream_t) stream, x, signs, n, rows);
+    check("rotate128");
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
