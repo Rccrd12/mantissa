@@ -208,7 +208,8 @@ class SetUp(unittest.TestCase):
         cfg_path, seen = self.run_setup([GPU(120, 8.0, 0)])
         self.assertEqual(seen["questions"], ["Which model?", "Which file?", "Context?"])
         self.assertEqual(seen["engine"], "mantissa-ik2")
-        self.assertEqual(seen["files"], ["UD-IQ1_S  7.8 GB", "UD-IQ1_M  8.0 GB", "UD-IQ2_XXS  8.5 GB",
+        self.assertEqual(seen["files"], ["Gyro-S  7.7 GB", "UD-IQ1_S  7.8 GB", "UD-IQ1_M  8.0 GB", "Gyro-M  8.4 GB",
+                                         "UD-IQ2_XXS  8.5 GB",
                                      "UD-Q2_K_XL  9.1 GB", "UD-IQ3_XXS  11.7 GB", "UD-Q3_K_XL  13.6 GB",
                                          "UD-IQ4_XS  15.7 GB", "UD-Q4_K_M  16.6 GB", "UD-Q4_K_XL  17.6 GB",
                                          "Another file ..."])
@@ -269,10 +270,11 @@ class SetUp(unittest.TestCase):
                 mantissa.window_choices(args(drafting=None), {}, {"gpus": [GPU(120, vram)]}, lambda fam: {})
             ik = next(m for m in seen["spec"]["models"] if m["id"] == "ik2")
             self.assertEqual([(q["id"], q["note"]) for q in ik["quants"]],
-                             [("UD-IQ1_S", None), ("UD-IQ1_M", None), ("UD-IQ2_XXS", None), ("UD-Q2_K_XL", None),
+                             [("Gyro-S", None), ("UD-IQ1_S", None), ("UD-IQ1_M", None), ("Gyro-M", None),
+                          ("UD-IQ2_XXS", None), ("UD-Q2_K_XL", None),
                       ("UD-IQ3_XXS", None), ("UD-Q3_K_XL", None), ("UD-IQ4_XS", None),
                               ("UD-Q4_K_M", None), ("UD-Q4_K_XL", "recommended"), ("UD-Q5_K_M", "not tried")])
-            self.assertEqual(ik["quant"], 8)
+            self.assertEqual(ik["quant"], 10)
             self.assertEqual([c["label"] for c in ik["contexts"]][-3:], ["256K", "512K", "1M"])
             for c in ik["contexts"]:
                 past = c["value"] > limit
@@ -384,6 +386,24 @@ class Another(unittest.TestCase):
     def quiet(self):
         return patch.multiple(mantissa, say=lambda *a, **k: None, ok=lambda *a, **k: None)
 
+    def test_gyro(self):
+        """AgentionAI's files: their repository at one commit, bytes and sha256 without asking Hugging Face, their maker
+        named on the Models page."""
+        sys.path.insert(0, str(ROOT / "serve"))
+        import model_pull
+        self.assertEqual(mantissa.inkling_quant_of("inkling-2-mini-gyro-s"), "Gyro-S")
+        for q in mantissa.INKLING_GYRO:
+            f = mantissa.inkling_form(q)
+            self.assertEqual(f["repo"], "agentionai/Inkling-2-Mini-Gyro-GGUF")
+            self.assertRegex(f["revision"], r"^[0-9a-f]{40}$")
+            self.assertEqual(list(f["files"]), [mantissa.INKLING_QUANTS[q][0]])
+            self.assertAlmostEqual(sum(f["files"].values()) / 1e9, mantissa.INKLING_QUANTS[q][1], 2)
+            self.assertEqual(model_pull.INKLING_OTHER[mantissa.inkling_id(q)], (q, mantissa.INKLING_QUANTS[q][1]))
+        with patch.object(model_pull, "inkling_offered", return_value=True):
+            rows = {r["id"]: r for r in model_pull.catalog(ROOT, ccs=[86], other_sizes={})}
+        self.assertEqual((rows["inkling-2-mini-gyro-m"]["quant"], rows["inkling-2-mini-gyro-m"]["by"]),
+                         ("AgentionAI Gyro-M", "AgentionAI"))
+
     def test_by_flag(self):
         calls = []
         with patch.dict(sys.modules, {"hf_quant": fake_hf(calls=calls)}), self.quiet():
@@ -424,7 +444,7 @@ class Another(unittest.TestCase):
         with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet(), patch.object(mantissa, "choose", choose):
             self.assertEqual(mantissa.inkling_quant(args(), {}), "UD-Q5_K_M")
         self.assertEqual(asked[0][1][-2:], ["UD-Q4_K_XL  17.6 GB", "Another file ..."])
-        self.assertEqual(asked[0][2], 8)
+        self.assertEqual(asked[0][2], 10)
         self.assertEqual(asked[1][:2], ("Which other file?", ["UD-Q5_K_M  20.0 GB", "UD-Q8_K_XL  22.9 GB"]))
         asked.clear()                                   # (a setup again of such a file: offered again, first)
         with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet(), \

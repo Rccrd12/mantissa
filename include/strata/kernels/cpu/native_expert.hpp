@@ -35,6 +35,12 @@ struct NativeFmt {
     /// Qwen3.8 UD-IQ1_S keeps blk.18's gate IQ2_S, its up IQ2_XXS).  The up rows then take down_off - up_off bytes.
     int u_type = -1;
     size_t u_row = 0;
+    /// Gyro's files (TQ2_T, TQK4 .. TQK7) store the rows rotated (strata/artifact/hadamard.hpp): the signs of the
+    /// gate/up input (n_embd) and of the down input (n_ff), in host memory; null = plain rows.
+    /// native_quant_act / native_quant_h rotate; the GPU paths take their copy (iq_kernels.hpp, rotation_signs).
+    const float* gu_signs = nullptr;
+    const float* d_signs = nullptr;
+    bool rotated() const { return gu_signs != nullptr || d_signs != nullptr; }
     bool mixed() const { return u_type >= 0 && u_type != gu_type; }
 };
 

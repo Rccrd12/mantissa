@@ -8,6 +8,8 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/lane_row4.hpp"   // MANTISSA_LANE_ROW4 lane hooks
+#include "strata/artifact/hadamard.hpp"
+#include "tq_native.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -183,53 +185,83 @@ RowsFn exact_rows1(int type) {
     return fn[type];
 }
 
-// the exact rows for nt tokens of a weight type (nt >= 1), nullptr: ggml-cpu's dot
-RowsFn exact_rows_nt(int type, int nt) { return nt >= 2 ? exact_rows(type) : exact_rows1(type); }
+// the exact rows for nt tokens of a weight type (nt >= 1), nullptr: ggml-cpu's dot.  Gyro's types have only their own
+RowsFn exact_rows_nt(int type, int nt) {
+    if (tq_type(type)) return tq_rows();
+    return nt >= 2 ? exact_rows(type) : exact_rows1(type);
+}
+
+// a weight type's row bytes and the bytes of its activation (Gyro's types: the scales, then the int8 values)
+size_t row_bytes(int type, int64_t n) { return tq_type(type) ? tq_row_bytes(type, n) : ggml_row_size((ggml_type) type, n); }
+size_t act_bytes(int type, int act, int64_t n) { return tq_type(type) ? tq_act_bytes(n) : ggml_row_size((ggml_type) act, n); }
+
+// false (and err) when a layer's gate/up or down cannot be computed here with rows of n values; act: its activation
+bool check_type(int type, int64_t n, int& act, std::string& err) {
+    if (tq_type(type)) {
+        act = type;
+        if (n % 128 == 0) return true;
+        err = "native experts: expert geometry is not whole blocks";
+        return false;
+    }
+    if (type < 0 || type >= GGML_TYPE_COUNT) {
+        err = "native experts: type " + std::to_string(type) + " is not a ggml type";
+        return false;
+    }
+    const ggml_type_traits_cpu* t = traits(type);
+    if (t == nullptr || t->vec_dot == nullptr) {
+        err = "native experts: ggml-cpu has no dot product for type " + std::to_string(type);
+        return false;
+    }
+    const ggml_type_traits_cpu* a = traits(t->vec_dot_type);
+    if (a == nullptr || a->from_float == nullptr) {
+        err = "native experts: ggml-cpu cannot quantize an activation for this layer";
+        return false;
+    }
+    if (n % ggml_blck_size((ggml_type) type) || n % ggml_blck_size(t->vec_dot_type)) {
+        err = "native experts: expert geometry is not whole blocks";
+        return false;
+    }
+    act = (int) t->vec_dot_type;
+    return true;
+}
+
+// x -> dst, the activation of format `act` (a Gyro type: its own), rotated first where the rows are
+void quant(int act, const float* x, const float* signs, void* dst, int64_t n) {
+    thread_local std::vector<float> r;
+    if (signs != nullptr) {
+        r.assign(x, x + n);
+        hadamard128(r.data(), signs, (int) n);
+        x = r.data();
+    }
+    if (tq_type(act)) tq_quant(x, dst, (int) n);
+    else traits(act)->from_float(x, dst, n);
+}
 
 }  // namespace
 
 bool native_experts_available() noexcept { return true; }
 
-bool native_multi_rows_exact(int type) { return exact_rows(type) != nullptr; }
+bool native_multi_rows_exact(int type) { return tq_type(type) || exact_rows(type) != nullptr; }
 
-bool native_rows1_exact(int type) { return exact_rows1(type) != nullptr; }
+bool native_rows1_exact(int type) { return tq_type(type) || exact_rows1(type) != nullptr; }
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
-    if (gu_type < 0 || gu_type >= GGML_TYPE_COUNT || d_type < 0 || d_type >= GGML_TYPE_COUNT) {
-        err = "native experts: type " + std::to_string(gu_type) + "/" + std::to_string(d_type) + " is not a ggml type";
-        return false;
-    }
     init_once();
-    const ggml_type_traits_cpu* tg = traits(gu_type);
-    const ggml_type_traits_cpu* td = traits(d_type);
-    if (tg == nullptr || tg->vec_dot == nullptr || td == nullptr || td->vec_dot == nullptr) {
-        err = "native experts: ggml-cpu has no dot product for type " + std::to_string(tg && tg->vec_dot ? d_type : gu_type);
-        return false;
-    }
-    const ggml_type_traits_cpu* ag = traits(tg->vec_dot_type);
-    const ggml_type_traits_cpu* ad = traits(td->vec_dot_type);
-    if (ag == nullptr || ag->from_float == nullptr || ad == nullptr || ad->from_float == nullptr) {
-        err = "native experts: ggml-cpu cannot quantize an activation for this layer";
-        return false;
-    }
-    if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_ff % ggml_blck_size((ggml_type) d_type) ||
-        n_embd % ggml_blck_size(tg->vec_dot_type) || n_ff % ggml_blck_size(td->vec_dot_type)) {
-        err = "native experts: expert geometry is not whole blocks";
-        return false;
-    }
+    int gu_act = -1, d_act = -1;
+    if (!check_type(gu_type, n_embd, gu_act, err) || !check_type(d_type, n_ff, d_act, err)) return false;
     f.gu_type = gu_type;
     f.d_type = d_type;
-    f.gu_act = (int) tg->vec_dot_type;
-    f.d_act = (int) td->vec_dot_type;
+    f.gu_act = gu_act;
+    f.d_act = d_act;
     f.n_embd = n_embd;
     f.n_ff = n_ff;
-    f.gu_row = ggml_row_size((ggml_type) gu_type, n_embd);
-    f.d_row = ggml_row_size((ggml_type) d_type, n_ff);
+    f.gu_row = row_bytes(gu_type, n_embd);
+    f.d_row = row_bytes(d_type, n_ff);
     f.up_off = f.gu_row * (size_t) n_ff;
     f.down_off = 2 * f.up_off;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
-    f.act_bytes = ggml_row_size(tg->vec_dot_type, n_embd);
-    f.h_bytes = ggml_row_size(td->vec_dot_type, n_ff);
+    f.act_bytes = act_bytes(gu_type, gu_act, n_embd);
+    f.h_bytes = act_bytes(d_type, d_act, n_ff);
     if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
         err = "native experts: activation larger than the pool's buffers";
         return false;
@@ -249,7 +281,7 @@ bool native_fmt_mixed(int gate_type, int up_type, int d_type, int64_t n_embd, in
         err = "native experts: Q2_0 gate/up cannot be mixed with another type";
         return false;
     }
-    if (u.gu_act != f.gu_act) {
+    if (u.gu_act != f.gu_act && !(tq_type(gate_type) && tq_type(up_type))) {   // (Gyro's types share theirs)
         err = "native experts: gate type " + std::to_string(gate_type) + " and up type " + std::to_string(up_type) +
               " quantize their activation differently";
         return false;
@@ -262,11 +294,11 @@ bool native_fmt_mixed(int gate_type, int up_type, int d_type, int64_t n_embd, in
 }
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
-    traits(f.gu_act)->from_float(x, dst, f.n_embd);
+    quant(f.gu_act, x, f.gu_signs, dst, f.n_embd);
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
-    traits(f.d_act)->from_float(h, dst, f.n_ff);
+    quant(f.d_act, h, f.d_signs, dst, f.n_ff);
 }
 
 namespace {
@@ -307,7 +339,7 @@ void mixed_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* a
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
-    if (f.mixed()) {
+    if (f.mixed() || tq_type(f.gu_type)) {   // (Gyro's types: the same rows for one type or two)
         mixed_gu_rows(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -434,8 +466,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     // the other formats' down rows (Qwen4's K-quant files: Q4_K / Q5_K down): the exact multi-token rows, each row
     // decoded once for the window's tokens and bit for bit ggml-cpu's dot (checked once, exact_rows) - as
     // native_down_rows_split takes them; ggml's single-token dot below otherwise
-    if (nt >= 2 && r1 > r0) {
-        if (const RowsFn fn = exact_rows(f.d_type)) {
+    if ((nt >= 2 || tq_type(f.d_type)) && r1 > r0) {
+        if (const RowsFn fn = tq_type(f.d_type) ? tq_rows() : exact_rows(f.d_type)) {
             thread_local std::vector<float*> o;
             o.resize((size_t) nt);
             for (int t = 0; t < nt; ++t) o[(size_t) t] = out[t] + r0;

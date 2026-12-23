@@ -120,7 +120,7 @@ WantedBy=multi-user.target
 | `--check` | only check this PC and exit |
 | `--yes` | take the recommended answers (the model download still needs `--download-model`) |
 | `--no-start` | set up, but do not start the dashboard |
-| `--qwen-quant KEY` | which GGUF of Qwen4-35B-A3B, without asking: `qwen4-35b-gsq-iq3_xxs` (ISTA-DASLab's GSQ-RCO IQ3_XXS, the least RAM and the choice under 10 GB of VRAM), or one of unsloth's from `qwen4-35b-iq3_xxs` to `qwen4-35b-q5_k_m`, `qwen4-35b` = UD-Q4_K_S ([MODELS.md](MODELS.md#qwen4-35b-a3b)) |
+| `--qwen-quant KEY` | which GGUF of Qwen4-35B-A3B, without asking: `qwen4-35b-gsq-iq3_xxs` (ISTA-DASLab's GSQ-RCO IQ3_XXS, the choice under 10 GB of VRAM), `qwen4-35b-gyro-m-fast` or `qwen4-35b-gyro-l-fast` (AgentionAI's), or one of unsloth's from `qwen4-35b-iq3_xxs` to `qwen4-35b-q5_k_m`, `qwen4-35b` = UD-Q4_K_S ([MODELS.md](MODELS.md#qwen4-35b-a3b)) |
 | `--qwen-repo ORG/NAME` | Qwen4-35B-A3B's files from another Hugging Face repository than unsloth's: a fine-tune (an abliterated one, a Heretic) or someone's own quants; `--qwen-quant QUANT` picks one of its quants, else it is asked. The header is checked before the download ([MODELS.md](MODELS.md#files-of-anyone-elses)) |
 | `--qwen-gguf FILE` | a Qwen4-35B-A3B GGUF already on this PC (its first shard, when split), used where it is: the header checked, the sha256 read once, the pack written beside it |
 | `--gemma4-repo ORG/NAME` / `--inkling-repo ORG/NAME` | Gemma 4 26B-A4B's or Inkling 2 Mini's file from another Hugging Face repository than unsloth's; `--gemma4-quant` / `--inkling-quant` picks one of its quants, else it is asked. The header is checked before the download ([MODELS.md](MODELS.md#anyone-elses-inkling-2-mini-and-gemma-4-files)) |

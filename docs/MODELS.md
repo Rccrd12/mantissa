@@ -15,7 +15,7 @@ what is special about it. Back to the [README](../README.md). The full guide of 
 the `mantissa` engine, from [unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) as they are: the setup
 downloads one, checks each file's sha256 and indexes it in place (`tools/iq_pack.py`), so nothing is converted or copied.
 
-Any of unsloth's eight Q3 and Q4 quants runs, and ISTA-DASLab's GSQ-RCO IQ3_XXS. Each is two files: the weights with
+Any of unsloth's eight Q3 and Q4 quants runs, ISTA-DASLab's GSQ-RCO IQ3_XXS and AgentionAI's Gyro ones. Each is two files: the weights with
 the MTP block, which differ, and the per-layer n-gram table (11.5 GB, IQ4_NL), which is the same file in all of them, so
 a second quant downloads only its first file. The setup asks which one. On a GPU under 10 GB it recommends GSQ-RCO
 IQ3_XXS whatever the RAM: it decodes as fast as UD-IQ4_XS writing code and about 7% faster on structured output, reads
@@ -32,6 +32,8 @@ runs it (its architecture, the experts' types the GPU kernels take) before anyth
 | `--qwen-quant` | Files | Download | Experts in RAM |
 | --- | --- | ---: | ---: |
 | `qwen4-35b-gsq-iq3_xxs` | **ISTA-DASLab GSQ-RCO IQ3_XXS** (the choice under 10 GB of VRAM): IQ1_M ... IQ3_S experts and down, per layer | 27.1 GB | 11.3 GiB |
+| `qwen4-35b-gyro-m-fast` | AgentionAI Gyro-M-fast (measured below; offered, not recommended yet): TQ2_T experts, 2.1 bits a weight | 22.9 GB | 8.0 GiB |
+| `qwen4-35b-gyro-l-fast` | AgentionAI Gyro-L-fast (measured below; offered, not recommended yet): TQP6 experts, TQP7 down, 3.1-3.6 bits a weight | 27.6 GB | 12.3 GiB |
 | `qwen4-35b-iq3_xxs` | UD-IQ3_XXS: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / Q4_K / IQ4_XS down | 28.7 GB | 13.2 GiB |
 | `qwen4-35b-iq3_s` | UD-IQ3_S: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / IQ4_XS / Q4_K down | 29.8 GB | 14.5 GiB |
 | `qwen4-35b-q3_k_xl` | UD-Q3_K_XL: IQ3_S / IQ4_XS experts, Q4_K down | 30.9 GB | 15.0 GiB |
@@ -41,6 +43,37 @@ runs it (its architecture, the experts' types the GPU kernels take) before anyth
 | `qwen4-35b-q4_k_m` | UD-Q4_K_M: IQ4_XS / Q4_K / Q5_K experts, Q5_K / Q6_K down | 35.2 GB | 18.8 GiB |
 | `qwen4-35b-q4_k_xl` | UD-Q4_K_XL: Q4_K / Q5_K experts, Q5_K / Q6_K down | 36.2 GB | 19.9 GiB |
 | `qwen4-35b-q5_k_m` | UD-Q5_K_M (offered, never recommended; on the RTX 5060 8 GB runner with 63 GB of RAM and DFlash 2: decode 21.0 tok/s, prefill 301 / 576 tok/s at 2K / 8K): Q5_K experts, the n-gram table the Q4 quants share | 38.5 GB | ~22 GiB |
+
+**AgentionAI's Gyro** (`qwen4-35b-gyro-m-fast`, `qwen4-35b-gyro-l-fast`). [Their
+GGUFs](https://huggingface.co/agentionai/Qwen4-35B-A3B-Gyro-GGUF) keep the experts trellis-coded: each group of four
+weights (Gyro-M) or two (Gyro-L) is looked up in a fixed codebook by 15 bits of the block. The experts' rows are stored
+rotated by a Hadamard transform, so the engine rotates each expert's input the same way. The files run as they are
+downloaded, with unsloth's n-gram table as their second file. The repo's other two files keep the dense weights in Q8_0,
+0.8 GB more; AgentionAI measures the "fast" ones listed here 18-23% faster to decode, and a little further
+from the full model. Pictures: the setup writes a small copy of the file's header for the image encoder, whose
+llama.cpp doesn't know the trellis types (`tools/vision_vocab.py`).
+
+Perplexity on an RTX 5070 Laptop 8 GB, 2,048 positions of each text's 8,192 tokens, lower is better:
+
+| Text | Gyro-L-fast | Gyro-M-fast | GSQ-RCO IQ3_XXS |
+| --- | ---: | ---: | ---: |
+| Code | 6.22 | 6.58 | 7.02 |
+| English (wikitext-2) | 6.80 | 7.21 | 7.00 |
+| Italian (Wikipedia) | 8.43 | 8.94 | 8.70 |
+
+Both are clearly better than GSQ-RCO on code. In English and Italian the differences from it are within about two
+standard errors.
+
+Speed on the same laptop, tokens/s, two starts each:
+
+| | Gyro-L-fast | Gyro-M-fast | GSQ-RCO IQ3_XXS |
+| --- | ---: | ---: | ---: |
+| Code | 93 / 100 | 144 / 147 | 100 / 103 |
+| Italian text | 55 / 55 | 58 / 65 | 57 / 70 |
+| Reading a 4,200-token prompt | 1,424 / 1,493 | 1,962 / 1,960 | 1,842 / 1,840 |
+| RAM left free | 5-6 GB | about 10 GB | 6-7 GB |
+
+GSQ-RCO wrote code at 110-115 tokens/s in runs an hour earlier; the difference isn't explained yet.
 
 **ISTA-DASLab's GSQ-RCO IQ3_XXS** (`qwen4-35b-gsq-iq3_xxs`). [Their GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) uses the
 same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S experts, 11.3 GiB in RAM (UD-IQ4_XS:
@@ -133,7 +166,8 @@ updated layer, which the setup uses for every quant.
 
 **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (thinkingmachines; a 26B looped MoE,
 Apache 2.0) runs on the `mantissa-ik2` engine, from [unsloth's GGUFs](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-as they are. Both the original `inkling2` layout and the `inkling2_loop` layout load, and give the same tokens.
+as they are. [AgentionAI's Gyro-S and Gyro-M](https://huggingface.co/agentionai/Inkling-2-Mini-Gyro-GGUF) (`inkling-2-mini-gyro-s`, 7.7 GB, and
+`inkling-2-mini-gyro-m`, 8.4 GB) run too. Both the original `inkling2` layout and the `inkling2_loop` layout load, and give the same tokens.
 
 | Files | Size | Runs on |
 | --- | --- | --- |

@@ -1283,7 +1283,8 @@ def quant_config(cfg: dict, root: Path, key: str) -> dict:
     for k in ("vision", "vision_off"):
         if isinstance(out.get(k), dict):
             v = dict(out[k])
-            v["model"] = str(first)
+            voc = new / "vision" / mantissa_quants.QWEN4_VISION_VOCAB   # (Gyro's: tools/vision_vocab.py)
+            v["model"] = str(voc if voc.exists() else first)
             mm = v.get("mmproj")
             if isinstance(mm, str) and (new / "vision" / Path(mm).name).exists():
                 v["mmproj"] = str(new / "vision" / Path(mm).name)

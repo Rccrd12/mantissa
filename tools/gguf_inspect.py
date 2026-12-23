@@ -119,7 +119,8 @@ GPU_EXPERT_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q3_K", "Q4_K", "Q5_
 # (iq_kernels.cu native_expert_grouped, dq_dispatch) take the same set since then too
 NATIVE_MMVQ_TYPES = GPU_EXPERT_TYPES | {"Q2_K", "IQ1_S", "MXFP4"}
 # the Qwen4 engine's grouped experts also take BF16 (Fmt<30>: unsloth's UD-Q8_K_XL keeps one layer's experts in it)
-QWEN4_EXPERT_TYPES = NATIVE_MMVQ_TYPES | {"BF16"}
+# and AgentionAI's trellis types (its Gyro GGUFs: iq_kernels.cu FmtTq, the experts' rows stored rotated)
+QWEN4_EXPERT_TYPES = NATIVE_MMVQ_TYPES | {"BF16", "TQ2_T", "TQK4", "TQK5", "TQK6", "TQK7", "TQP5", "TQP6", "TQP7"}
 # the Qwen4 engine's other weights it cannot do without, by the types it reads them in (a file of another publisher
 # than unsloth may store them otherwise): the n-gram table (src/kernels/ngram.cpp ple_row_bytes), the output head
 # (src/core/native_head.cpp: native_mmvq_supported) and the token embedding (src/kernels/cuda/iq_kernels.cu
@@ -138,7 +139,8 @@ GEMMA4_DEQUANT = {"F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", 
 IK2_TYPES = {"Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "NVFP4",
              # decode_value since 2026-12-09: every other type of unsloth's quants (tests/ik2_decode_types_test.cu)
              "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K", "Q4_K", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_S", "IQ1_S",
-             "IQ1_M", "IQ4_NL", "MXFP4", "Q2_0", "F16", "BF16"}
+             "IQ1_M", "IQ4_NL", "MXFP4", "Q2_0", "F16", "BF16",
+             "TQ2_T"}   # (AgentionAI's Gyro: its rows stored rotated)
 ENGINE_TYPES = {
     "qwen4exp": (QWEN4_EXPERT_TYPES, None),
     "gemma4": (NATIVE_MMVQ_TYPES | {"F32", "F16", "BF16"}, NATIVE_MMVQ_TYPES | GEMMA4_DEQUANT),

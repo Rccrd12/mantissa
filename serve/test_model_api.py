@@ -230,7 +230,7 @@ class Pull(Api):
 
     def test_catalog_and_pull_stream(self):
         s, b = self.req("GET", "/api/catalog")
-        self.assertEqual({m["id"] for m in b["models"]}, set(model_pull.Q.QWEN4_QUANTS))   # (GSQ-RCO and unsloth's 8)
+        self.assertEqual({m["id"] for m in b["models"]}, set(model_pull.Q.QWEN4_QUANTS))
         quants = {m["id"]: m["quant"] for m in b["models"]}       # (the Models page lists them under the model, by quant)
         self.assertEqual((quants["qwen4-35b"], quants["qwen4-35b-gsq-iq3_xxs"]), ("unsloth UD-Q4_K_S", "ISTA-DASLab GSQ-RCO-IQ3_XXS"))
         self.hook()
@@ -501,9 +501,10 @@ class OtherQuantsTest(unittest.TestCase):
     def test_offered_from_v100_on(self):
         self.assertEqual([m["id"] for m in self.cat(ccs=(61,))], [])         # (Pascal: before the Qwen path's kernels)
         every = list(model_pull.Q.QWEN4_QUANTS)                              # (smallest first, UD-Q4_K_S among them)
-        self.assertEqual(len(every), 17)                                     # (ISTA-DASLab's GSQ-RCO, unsloth's 16)
+        self.assertEqual(len(every), 19)                       # (ISTA-DASLab's GSQ-RCO, AgentionAI's 2 Gyro, unsloth's 16)
         self.assertEqual(every[0], "qwen4-35b-gsq-iq3_xxs")
-        self.assertEqual([by for _, _, _, by in model_pull.OTHER][:2], ["ISTA-DASLab", "unsloth"])
+        self.assertEqual([by for _, _, _, by in model_pull.OTHER][:4], ["ISTA-DASLab", "AgentionAI", "AgentionAI",
+                                                                              "unsloth"])
         self.assertIn("qwen4-35b", every)
         self.assertEqual([m["id"] for m in self.cat(ccs=(70,))], every)
         self.assertEqual([m["id"] for m in self.cat(ccs=(61, 89))], every)

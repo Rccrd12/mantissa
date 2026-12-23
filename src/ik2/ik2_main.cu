@@ -26,6 +26,7 @@
 #include "ik2_draft.hpp"
 #include "ik2_kernels.cuh"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/hadamard.hpp"
 #include "strata/platform/env_alias.hpp"   // (a MAYA_X setting from before the rename counts as MANTISSA_X)
 
 #include <cublas_v2.h>
@@ -590,6 +591,7 @@ struct Layer {
     bool host_contig = false;
     size_t slot_bytes = 0;
     std::vector<float> scale[3];                   // empty: 1
+    bool rot_x = false, rot_h = false;             // a Gyro file: gate / up's rows, down's rows stored rotated (g_rot)
     // a looped core's layer: its later passes' message gates by module (0 q's, 1 k's, 2 v's, 3 the MoE's) -
     // down [rank][2 C], forget and gain [rank][C] - and the four messages' queries [4][C] in that order (F32)
     float *lp_down[4] = {}, *lp_forget[4] = {}, *lp_gain[4] = {}, *lp_query = nullptr;
@@ -658,6 +660,21 @@ inline Layer& bind_visit(Model& M, int v, int slot = 0) {
     Ly.h_mlp = Vi.h_mlp + (size_t) slot * 3 * C;
     for (int i = 0; i < 4; ++i) Ly.rec_old[i] = Vi.rec_old[i], Ly.rec_x[i] = Vi.rec_x[i];
     return Ly;
+}
+
+// ---- a Gyro file's rotation (strata/artifact/hadamard.hpp): an expert's input rotated before its rows, stored rotated
+
+k::RowSigns g_rot[2];   // the signs of gate / up's input (C values) and of down's (F)
+
+// the experts' input of `rows` tokens for gate / up: x itself, or its rotation in buf [rows][C]
+inline const float* expert_x(const Layer& Ly, const float* x, int rows, float* buf, cudaStream_t s) {
+    if (!Ly.rot_x) return x;
+    k::rotate_rows(x, g_rot[0], rows, buf, s);
+    return buf;
+}
+// down's input [rows][F], rotated in place where the layer's down is
+inline void expert_h(const Layer& Ly, uint16_t* h, int rows, cudaStream_t s) {
+    if (Ly.rot_h) k::rotate_rows_f16(h, g_rot[1], rows, h, s);
 }
 
 // ---- the device helpers
@@ -2585,11 +2602,12 @@ __global__ void combine_prefill_groups(const float* y, const int* rows, const fl
     }
 }
 
-void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq16, const int* top, const float* w,
+void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, uint16_t* xq16, const int* top, const float* w,
                      const float* r_in, float* h_out, Work& W, ExpertCache& EC, double& t_exp) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, S = T * c.K;
     const double te0 = now();
+    if (Ly.rot_x) k::rotate_rows_f16(xq16, g_rot[0], T, xq16, g_s);   // (the router has read it: the experts' alone now)
     if (g_seq_done + 1 < g_seq_next) {
         CU(cudaStreamSynchronize(g_cs));
         if (g_ls) CU(cudaStreamSynchronize(g_ls));
@@ -2716,6 +2734,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 gate_up_product(e, sorted_input + offset * C, X.gu32 + offset * 2 * F);
             }
             k::swiglu_cap_f32(X.gu32, S, F, X.sg, X.su, c.gate_cap, c.up_cap, sorted_input, g_s);
+            expert_h(Ly, sorted_input, S, g_s);
             for (int e : X.hit_exps) {
                 const size_t offset = W.start[e];
                 down_product(e, sorted_input + offset * F, sorted_out + offset * C);
@@ -2734,6 +2753,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             gather_f16_16_kernel<<<cnt_e, 256, 0, g_s>>>(xin, X.gidx + st_e, cnt_e, C, X.ex16);
             gate_up_product(e, X.ex16, X.gu32);
             k::swiglu_cap_f32(X.gu32, cnt_e, F, X.sg + st_e, X.su + st_e, c.gate_cap, c.up_cap, X.h16, g_s);
+            expert_h(Ly, X.h16, cnt_e, g_s);
             down_product(e, X.h16, X.y32);
             scatter_add_rows_kernel<<<cnt_e, 256, 0, g_s>>>(X.y32, X.gidx + st_e, X.wtr + st_e, C, X.tmp, C);
         };
@@ -3524,8 +3544,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int slot = 0) {
                 k::expert_limb_mv(true, W.blob, Ly.eb[0], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su, c.gate_cap,
                                   c.up_cap, W.gu32, g_s, q8_gate, true);
             else
-                k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
-                                          c.gate_cap, c.up_cap, W.h16, g_s);
+                k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0],
+                                          expert_x(Ly, W.xq, 1, W.gu32, g_s), C, c.F, W.sg, W.su, c.gate_cap, c.up_cap,
+                                          W.h16, g_s);
+            expert_h(Ly, W.h16, c.K, g_s);
             if (fast_down && C % 2 == 0)
                 k::expert_limb_mv(false, W.blob, Ly.eb[0] + Ly.eb[1], C, c.F, c.K, W.xq, W.h16, W.y32, W.sg, W.su,
                                   c.gate_cap, c.up_cap, W.gu32, g_s, Ly.ty[2] == k::kQ8_0, false);
@@ -4670,8 +4692,10 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
                                    g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_block_down_q8(g_blk.blob, g_blk.n, g_blk.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32, g_s);
         } else {
-            k::experts_gate_up_swiglu_g(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq,
-                                        C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            k::experts_gate_up_swiglu_g(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
+                                        expert_x(Ly, W.xq, T, W.gu32, g_s), C, c.F, g_blk.sg, g_blk.su, c.gate_cap,
+                                        c.up_cap, W.h16, g_s);
+            expert_h(Ly, W.h16, S, g_s);
             k::experts_down_g(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32,
                               g_s);
         }
@@ -4938,8 +4962,10 @@ void fast_slots_launches(Model& M, Work& W, int B, int tier, OutMode out_mode) {
                                    g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_block_down_q8(g_blk.blob, g_blk.n, g_blk.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32, g_s);
         } else {
-            k::experts_gate_up_swiglu_g(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq,
-                                        C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            k::experts_gate_up_swiglu_g(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
+                                        expert_x(Ly, W.xq, B, W.gu32, g_s), C, c.F, g_blk.sg, g_blk.su, c.gate_cap,
+                                        c.up_cap, W.h16, g_s);
+            expert_h(Ly, W.h16, S, g_s);
             k::experts_down_g(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32,
                               g_s);
         }
@@ -5566,12 +5592,14 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 const float* psg = (const float*) (pk_d + 1024);
                 const float* psu = (const float*) (pk_d + 1280);
                 if (d == 1) CU(cudaMemcpyPeerAsync(Wd.xq, 1, dev_work(0).xq, 0, (size_t) C * 4, g_s));
+                const float* xe = expert_x(Ly, Wd.xq, 1, Wd.gu32, g_s);
                 for (int part = 0; part < 2; ++part) {
                     const int p0 = part ? nhit : 0, m = part ? nmis : nhit;
                     if (part) CU(cudaStreamWaitEvent(g_s, g_ep_cp[d], 0));
                     if (!m) continue;
-                    k::experts_gate_up_swiglu(pb + p0, ptk + p0, m, Ly.ty[0], Ly.ty[1], Ly.eb[0], Wd.xq, C, F, psg + p0,
+                    k::experts_gate_up_swiglu(pb + p0, ptk + p0, m, Ly.ty[0], Ly.ty[1], Ly.eb[0], xe, C, F, psg + p0,
                                               psu + p0, c.gate_cap, c.up_cap, Wd.h16 + (size_t) p0 * F, g_s);
+                    expert_h(Ly, Wd.h16 + (size_t) p0 * F, m, g_s);
                     k::experts_down(pb + p0, m, Ly.ty[2], Ly.eb[0] + Ly.eb[1], Wd.h16 + (size_t) p0 * F, C, F,
                                     Wd.y32 + (size_t) p0 * C, g_s);
                 }
@@ -5645,8 +5673,10 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             CU(cudaMemcpyAsync(W.rg_d, W.rg_h, W.rg_bytes, cudaMemcpyHostToDevice, g_s));
             k::experts_gate_up_swiglu_g((const uint8_t* const*)W.rg_d, (const int*)(W.rg_d + o_n),
                                         (const int*)(W.rg_d + o_tok), (const int*)(W.rg_d + o_row), G, Ly.ty[0],
-                                        Ly.ty[1], Ly.eb[0], W.xq, C, c.F, (const float*)(W.rg_d + o_sg),
-                                        (const float*)(W.rg_d + o_su), c.gate_cap, c.up_cap, W.h16, g_s, W.x16);
+                                        Ly.ty[1], Ly.eb[0], expert_x(Ly, W.xq, T, W.gu32, g_s), C, c.F,
+                                        (const float*)(W.rg_d + o_sg), (const float*)(W.rg_d + o_su), c.gate_cap,
+                                        c.up_cap, W.h16, g_s, W.x16);
+            expert_h(Ly, W.h16, S, g_s);
             k::experts_down_g((const uint8_t* const*) W.rg_d, (const int*) (W.rg_d + o_n), (const int*) (W.rg_d + o_row),
                               G, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
             k::moe_combine_f32(W.y32, (const int*) (W.rg_d + o_id), (const float*) (W.rg_d + o_wt), T, c.K, C, W.tmp,
@@ -5840,6 +5870,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             static const int exp_mma_c = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
             const bool tc = exp_mma_c && T == 1 && nh + nw > 0 && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F);
             if (tc) k::to_f16_limbs(W.xq, C, (uint16_t*) W.gu32, g_s);
+            const float* xe = nh + nw > 0 ? expert_x(Ly, W.xq, T, W.gu32, g_s) : W.xq;
             for (int part = 0; part < 2; ++part) {
                 const int p0 = part ? nh : 0, n = part ? nw : nh;
                 if (part && cst != g_s) CU(cudaStreamWaitEvent(g_s, g_ev, 0));
@@ -5855,13 +5886,15 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     const int g0 = part ? ng[0] : 0, gc = ng[part];
                     k::experts_gate_up_swiglu_g(pgb + g0, pgn + g0, pgt + (size_t) g0 * k::kGroupMax,
                                                 pgr + (size_t) g0 * k::kGroupMax, gc, Ly.ty[0], Ly.ty[1], Ly.eb[0],
-                                                W.xq, C, F, psg, psu, c.gate_cap, c.up_cap, W.h16, g_s);
+                                                xe, C, F, psg, psu, c.gate_cap, c.up_cap, W.h16, g_s);
+                    expert_h(Ly, W.h16 + (size_t) p0 * F, n, g_s);   // (a part's rows are its own run of slots)
                     k::experts_down_g(pgb + g0, pgn + g0, pgr + (size_t) g0 * k::kGroupMax, gc, Ly.ty[2],
                                       Ly.eb[0] + Ly.eb[1], W.h16, C, F, W.y32, g_s);
                     continue;
                 }
-                k::experts_gate_up_swiglu(pb + p0, ptk + p0, n, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, F, psg + p0,
+                k::experts_gate_up_swiglu(pb + p0, ptk + p0, n, Ly.ty[0], Ly.ty[1], Ly.eb[0], xe, C, F, psg + p0,
                                           psu + p0, c.gate_cap, c.up_cap, W.h16 + (size_t) p0 * F, g_s);
+                expert_h(Ly, W.h16 + (size_t) p0 * F, n, g_s);
                 k::experts_down(pb + p0, n, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16 + (size_t) p0 * F, C, F,
                                 W.y32 + (size_t) p0 * C, g_s);
             }
@@ -6940,7 +6973,8 @@ int main(int argc, char** argv) {
         }
     }
     g_ep = n_gpu == 2 && getenv("IK2_EP") && std::atoi(getenv("IK2_EP"));
-    g_tp = n_gpu == 2 && !g_ep && getenv("IK2_TP") && std::atoi(getenv("IK2_TP"));
+    // (tensor-parallel halves take the input as it is: a Gyro file, whose rows are rotated, runs without them)
+    g_tp = n_gpu == 2 && !g_ep && getenv("IK2_TP") && std::atoi(getenv("IK2_TP")) && !S.get("prism.hadamard.version");
     if (dual()) {
         int p01 = 0, p10 = 0;
         CU(cudaDeviceCanAccessPeer(&p01, 0, 1));
@@ -7184,6 +7218,20 @@ int main(int argc, char** argv) {
             for (auto& x : w) x *= 1.0f / std::sqrt(9.0f);
         return w;
     };
+    // a Gyro file's rotated experts: the signs of their inputs, gate / up's [C] and down's [F]
+    strata::Hadamard rot;
+    try {
+        rot = strata::read_hadamard(*S.files[0]);
+        for (int i = 0; i < 2 && !rot.weights.empty(); ++i) {
+            const auto& v = rot.signs_for(i == 0 ? c.C : c.F);
+            if (v.size() > 32 * sizeof(g_rot[i].neg) / 4) die("prism.hadamard: rows too long");
+            g_rot[i] = {};
+            g_rot[i].n = (int) v.size();
+            for (size_t j = 0; j < v.size(); ++j)
+                if (v[j] < 0) g_rot[i].neg[j / 32] |= 1u << (j % 32);
+        }
+    } catch (const std::exception& e) { die(e.what()); }
+    if (!rot.weights.empty()) std::printf("Gyro: %zu expert tensors rotated\n", rot.weights.size());
     std::printf("layout: %s\n", rw ? "unsloth's GGUF_shard_rewrite (llama.cpp master)" : "llama.cpp PR #32187");
     struct ExpJob {
         int l;
@@ -7298,11 +7346,15 @@ int main(int argc, char** argv) {
         else parts = {{"gate", {0}}, {"up", {1}}, {"down", {2}}};
         for (const auto& pr : parts) {
             const std::string n = b + "ffn_" + pr.first + "_exps.weight";
+            bool* const turned = pr.first == "gate_up" ? &Ly.rot_x : pr.first == "down" ? &Ly.rot_h : nullptr;
+            if (turned && rot.weights.erase(n)) *turned = true;
             const auto* ti = S.info(n);
             if (!ti) die("no " + n);
             const int nr = (int) pr.second.size();
             if (ti->elements() != (uint64_t) c.E * c.F * C * nr) die(n + ": shape");
             if (!k::block_values((int) ti->type)) die(n + ": type " + ti->type_name() + " not decoded here");
+            if (turned && *turned && (int) ti->type != k::kTQ2_T)
+                die(n + ": rotated rows of " + ti->type_name());   // (the other types' paths take the input as it is)
             // (a row is the input's width: C for gate / up, F for down - unsloth's K- and i-quants keep 256-wide
             // blocks on gate_up when F is not a multiple of 256, and a 32-wide type on down)
             const int row_len = pr.first == "down" ? c.F : C;
@@ -7312,7 +7364,7 @@ int main(int argc, char** argv) {
             std::vector<float> sc;
             const std::string sn = b + "ffn_" + pr.first + "_exps.scale";
             if (S.info(sn)) sc = host_f32(S, sn, c.E);
-            else if (ti->type == k::kNVFP4) die(n + ": NVFP4 without its .scale");
+            // (without one, as AgentionAI's Gyro-M: 1, its NVFP4 blocks hold the weights at their own size)
             for (int i = 0; i < nr; ++i) {
                 const int r = pr.second[i];
                 Ly.ty[r] = (int) ti->type;
