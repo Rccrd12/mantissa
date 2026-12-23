@@ -72,6 +72,19 @@ class Release(unittest.TestCase):
         self.assertFalse(L.is_llama("/x/mantissa"))
 
 
+class Architectures(Folder):
+    def test_a_newer_build_says_what_it_runs(self):
+        lib = "llama.dll" if os.name == "nt" else "libllama.so.0.1"
+        self.assertTrue(L.runs("llama", self.home))                               # (the pinned release's)
+        self.assertFalse(L.runs("newthing", self.home))
+        for tag, want in ((L.TAG, False), (f"b{L.number(L.TAG) + 1}", True)):
+            home = self.d / tag
+            self.build(home, tag)
+            (home / lib).write_bytes(b"\0qwen3\0newthing\0xotherthing\0")
+            self.assertEqual(L.runs("newthing", home), want)
+            self.assertFalse(L.runs("otherthing", home) or L.runs("..", home) or L.runs(None, home))
+
+
 class Unpack(Folder):
     def test_a_zip_stays_in_its_folder(self):
         z, out = self.d / "a.zip", self.d / "out"

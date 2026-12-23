@@ -12,6 +12,7 @@ serve/llamacpp.py runs it.
 
 llama.cpp publishes many builds a day ("b13368"), and now and then calls one stable ("v1.2.0": a release whose
 nightly-tag.txt names the build).  Mantissa installs the one below, and offers stable ones only."""
+import contextlib
 import json
 import os
 import platform
@@ -94,6 +95,22 @@ def installed(home: Path | None = None) -> dict | None:
         return b if exe(home).is_file() and BUILD_TAG.match(str(b.get("tag"))) else None
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def runs(arch, home: Path | None = None) -> bool:
+    """Whether llama.cpp runs an architecture: the pinned release's list, and the names in the newer build here, if any."""
+    if arch in ARCHS:
+        return True
+    home = home or HOME
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{2,40}", str(arch or "")) or number((installed(home) or {}).get("tag")) <= number(TAG):
+        return False
+    name = b"\0" + arch.encode() + b"\0"                # (a string of its own in the program)
+    for p in home.iterdir():
+        if re.match(r"(lib)?llama[.-]", p.name) and p.is_file() and not p.is_symlink():
+            with contextlib.suppress(OSError):
+                if name in p.read_bytes():
+                    return True
+    return False
 
 
 def number(tag) -> int:

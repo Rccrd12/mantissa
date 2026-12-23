@@ -202,7 +202,7 @@ which engine runs it:
 | Qwen4-35B-A3B, Gemma 4 26B-A4B, Inkling 2 Mini (anyone's) | their own setup, as `--qwen-repo`, `--gemma4-repo`, `--inkling-repo` would |
 | `qwen3moe` (Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B...), `deepseek2` (DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes) | the MoE engine, with a config of its own (`mantissa-<model>-<quant>.json`) |
 | a dense model, another MoE architecture, a tokenizer Mantissa can't read | [llama.cpp](#models-on-llamacpp), when it has the architecture |
-| another MoE architecture llama.cpp does not have, whose blocks the MoE engine has | the MoE engine with `--arch-untested`, and a warning that Mantissa never ran it |
+| Flint 1.1, or another MoE architecture llama.cpp does not have, whose blocks the MoE engine has | the MoE engine with `--arch-untested`: checked at its first load, and the setup says so |
 | an architecture neither has, no tokenizer, no chat template | refused, saying what is missing |
 
 The files are downloaded pinned to the repository's commit and checked by sha256 (a file on this PC is used where it

@@ -39,7 +39,8 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 | **Gemma 4 26B-A4B** | MoE | With pictures and its MTP drafter; not offered by the Windows app yet |
 | **Qwen3 MoE**: Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B | MoE | Checked against llama.cpp token by token |
 | **DeepSeek 2**: GLM-4.7-Flash, DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes | MoE | Checked against llama.cpp token by token; drafts with the GGUF's own MTP block |
-| **Flint 1.1** and other MoE GGUFs whose pieces the engine has | MoE | Run after a check at their first load |
+| **Flint 1.1** | MoE | Runs after a check at its first load |
+| **Dense models** and other MoE models | [llama.cpp](../MODELS.md#models-on-llamacpp) | Text only, at llama.cpp's own speed; not measured by Mantissa |
 | **Qwen3.8-Flash-Next** | Qwen4 | From the Models page, bigger than the RAM ([below](#qwen38-flash-next-larger-than-the-ram)); not measured through the setup yet |
 | **Inkling-2-Small** | Inkling | By hand, on servers with about 330 GB of RAM ([MODELS.md](../MODELS.md#inkling-2-small-by-hand-for-now)) |
 
@@ -51,13 +52,10 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 
 | What | Why |
 |---|---|
-| **Dense models** | Mantissa's speed comes from keeping a mixture of experts' experts in RAM with a VRAM cache of the ones in use. A dense model uses every weight for every token, so there is nothing to cache: llama.cpp is the right tool for it |
-| **A MoE with a piece the engine doesn't have** | A new kind of attention, router or layer needs its kernels written first. The setup names the pieces that are missing |
-| **A tokenizer Mantissa can't read** | Mantissa reads byte-level BPE with the pre-tokenizers of Qwen, Qwen2, GLM-4/5, DeepSeek-V3, Flint and o200k, and Gemma's SentencePiece. Another one needs its rules transcribed |
-| **No chat template in the GGUF** | Mantissa writes the template from the file; without it, it can't format a conversation |
-| **Gemma 4 E2B and E4B** | Their per-layer embeddings are a piece the MoE engine doesn't have |
+| **An architecture llama.cpp doesn't have either** | A new kind of attention, router or layer needs its kernels written first, in one of the two |
+| **No chat template in the GGUF** | The template comes from the file; without it, no engine can format a conversation |
 | **An Inkling file split in parts** | The Inkling engine reads one file |
-| **GLM-5.3, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash** | Their engines were removed in 2.0.0, when Mantissa focused on the models it runs best. The code is still in git history |
+| **Mantissa's own engines for GLM-5.3, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash** | They were removed in 2.0.0, when Mantissa focused on the models it runs best. The code is still in git history |
 | **AMD and Apple GPUs** | Mantissa is CUDA only since 2.0.0: an NVIDIA RTX 20 or newer |
 
 For a model not in these lists, `python tools/gguf_inspect.py MODEL.gguf`, or `hf:ORG/REPO/PATH.gguf` for a file on Hugging Face, reads its header and says which engine runs it, which of its pieces Mantissa has and where, whether it carries an MTP drafter, and how much of it a 6 to 24 GB card would hold.
@@ -93,8 +91,8 @@ GSQ-RCO IQ2_XS is run here as Strata's tools pack it, with their expert profile 
 Mantissa reads GGUF files, so a new model can come in as soon as someone publishes it as a GGUF. What happens then depends on what the model is made of:
 
 1. **A new fine-tune or quant of a model Mantissa runs**, such as a Qwen4-35B-A3B fine-tune or another quant of Gemma 4 26B-A4B: it goes through that model's own setup and runs the same day, on the same engine.
-2. **A new MoE whose pieces the MoE engine already has**, for example a new model in the Qwen3 MoE or DeepSeek 2 family, or one that reuses their kind of attention, router and experts: add it from the Models page and it runs the same day, with no new version of Mantissa. If its architecture was never checked, the setup says so and the first-load check refuses it if the engine computes it wrong. If its GGUF carries an MTP block, it drafts with it.
-3. **A MoE with a piece Mantissa doesn't have yet**, such as a new kind of attention, a new router or a tokenizer that splits text a new way: the setup says which piece is missing and downloads nothing. That piece has to be written, its kernels checked against llama.cpp token by token, and it comes with a Mantissa update. Then the model, and every later one built from the same pieces, runs like case 2.
-4. **A dense model** stays outside Mantissa: keeping experts in RAM doesn't help it, and llama.cpp is the tool for it.
+2. **A new model in the Qwen3 MoE or DeepSeek 2 family**: add it from the Models page and it runs the same day on the MoE engine, with no new version of Mantissa. If its GGUF carries an MTP block, it drafts with it.
+3. **Another MoE, or a dense model**, of an architecture llama.cpp has: it runs on llama.cpp. A MoE can get an engine of Mantissa's later: its pieces are written, checked against llama.cpp token by token, and come with an update.
+4. **An architecture neither has**: the setup says so and downloads nothing. llama.cpp's update in Settings › Engines may bring it.
 
 To know which case a new model is before downloading it, add it on the Models page, which reads only the header, or run `python tools/gguf_inspect.py hf:ORG/REPO/PATH.gguf`, which lists its pieces and which of them Mantissa has. A model you'd like Mantissa to run, or numbers from your card, are welcome as an [issue](https://github.com/Rccrd12/mantissa/issues/new/choose) or a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml).

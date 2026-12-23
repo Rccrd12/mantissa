@@ -109,6 +109,12 @@ class Verdict(unittest.TestCase):
         self.assertEqual((v["ok"], v["family"], v["untested"]), (True, "moe", True))
         self.assertIn(MA.UNTESTED, v["warnings"])
 
+    def test_flint_stays_on_the_moe_engine(self):
+        meta, t = qwen3moe()
+        meta = {k.replace("qwen3moe.", "flint."): v for k, v in meta.items()}
+        v = MA.look(self.file(dict(meta, **{"general.architecture": "flint", "tokenizer.ggml.pre": "flint"}), t))
+        self.assertEqual((v["ok"], v["family"], v["untested"]), (True, "moe", True), v["problems"])
+
     def test_a_tokenizer_mantissa_does_not_read_goes_to_llama_cpp(self):
         meta, t = qwen3moe()
         self.goes_to_llama(MA.look(self.file(dict(meta, **{"tokenizer.ggml.pre": "llama-bpe"}), t)))

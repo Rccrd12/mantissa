@@ -38,6 +38,8 @@ FAMILY_OF_ARCH = {"qwen4exp": "qwen", "gemma4": "gemma4", "inkling2": "ik2", "in
 FAMILY_SHOWN = {"qwen": "Qwen4-35B-A3B", "gemma4": "Gemma 4 26B-A4B", "ik2": "Inkling 2 Mini"}
 # the architectures besides Gemma 4 the MoE engine was checked on against llama.cpp (gemma4_main.cu's kChecked)
 MOE_CHECKED = ("qwen3moe", "deepseek2")
+# ... and the ones it was made to run fast without that check: they stay on it, "untested" (Flint 1.1)
+MOE_RUN = ("flint",)
 # the engine each family runs on, as users see it
 ENGINE_SHOWN = {"qwen": "Qwen4 engine", "gemma4": "MoE engine", "ik2": "Inkling engine", "moe": "MoE engine",
                 "llama": llamacpp.LABEL}
@@ -121,7 +123,7 @@ def llama_problems(c: dict) -> list:
     """What keeps llama.cpp from running a file, [] when it runs it."""
     arch, tk = c.get("architecture"), c.get("tokenizer") or {}
     out = []
-    if arch not in llamacpp.ARCHS:
+    if not llamacpp.runs(arch):
         out.append(f"neither Mantissa nor llama.cpp runs the architecture {arch}")
     if c.get("unknown_types"):
         out.append("types the reader cannot size: " + ", ".join(sorted(c["unknown_types"])))
@@ -135,9 +137,9 @@ def llama_problems(c: dict) -> list:
 def route(c: dict, shards: int = 1) -> dict:
     """hf_quant's check of a file -> {"family" (qwen, gemma4, ik2, moe, llama or None), "untested", "ok", "problems",
     "warnings", "notes"}: which setup runs it, and what stops it.  Mantissa's own engine where it runs the file and was
-    checked on its architecture, else llama.cpp."""
+    checked or tuned on its architecture, else llama.cpp."""
     own = own_route(c, shards)
-    if own["ok"] and not own["untested"]:
+    if own["ok"] and (not own["untested"] or c.get("architecture") in MOE_RUN):
         return own
     problems = llama_problems(c)
     if problems:                                        # (what the user can act on: their own model's engine's reasons)
