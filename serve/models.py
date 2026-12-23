@@ -10,6 +10,7 @@ A config's settings, as the page shows them (None: the engine's own default, or 
   Inkling (mantissa-ik2: it stops at a flag it does not know - only its own are written): parallel, cache_gb,
              prefill_chunk, cpu_threads
   Gemma 4 (mantissa-gemma4, the same: only its own): cache_gb, prefill_chunk, cpu_threads
+  a model on llama.cpp: none of its own (llama.cpp fits the model to the free memory itself), text only
 apply() writes them back into the config's "args", "env", "gpu" and "vision" - its other keys as they are."""
 from __future__ import annotations
 
@@ -50,6 +51,7 @@ IK2_KEYS = ("context", "images", "gpus", "env", "parallel", "cache_gb", "prefill
 # Gemma 4 (mantissa-gemma4: one GPU, one answer at a time, text only; it stops at a flag it does not know): its expert
 # cache (--cache-gb), prompt chunk (--chunk) and CPU lane's threads (--cpu-threads: 0 none, empty the engine's own)
 GEMMA4_KEYS = ("context", "images", "gpus", "env", "cache_gb", "prefill_chunk", "cpu_threads", "draft")
+LLAMA_KEYS = ("context", "gpus", "env")
 MISTRAL5_KEYS = ("context", "images", "gpus", "env", "draft")   # (mantissa-nemochonk: its settings through env)
 
 
@@ -97,7 +99,7 @@ def _float(v, default=None):
 
 
 def family(cfg: dict) -> str:
-    """"qwen", "ik2", "gemma4" or "moe" (mantissa_quants.family_of, as mantissa.py and the server read it)."""
+    """"qwen", "ik2", "gemma4", "moe", "mistral5" or "llama" (mantissa_quants.family_of, as mantissa.py and the server read it)."""
     return mantissa_quants.family_of(cfg)
 
 
@@ -186,7 +188,7 @@ def trained_context_of(cfg: dict) -> int | None:
     if qwen and is_qwen4(cfg):
         return QWEN_TRAINED_CONTEXT
     m = flag(cfg.get("args") or [], "--native" if qwen else "--model")
-    if not m or not (qwen or engine(cfg) in ("ik2", "gemma4")):
+    if not m or not (qwen or engine(cfg) in ("ik2", "gemma4", "llama")):
         return None
     key, read_it = ("gguf", str(Path(m).resolve().parent)), trained_context
     if key not in _trained:
@@ -256,6 +258,8 @@ def choices(cfg: dict) -> dict:
 
 
 def _choices(cfg: dict) -> dict:
+    if family(cfg) == "llama":
+        return {"draft": [], "images": False, "text_only": True}
     if family(cfg) == "qwen":                          # (images: the setup's mantissa-vision entry, on or kept off)
         df, mtp = qwen_dflash2(cfg) is not None, qwen_mtp(cfg) is not None
         return {"draft": (["auto"] if df and mtp else []) + (["dflash2"] if df else []) +
@@ -283,6 +287,8 @@ def settings_of(cfg: dict) -> dict:
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                    kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram),
                    low_memory=str(mantissa_names.lookup(env, "MANTISSA_SPILL") or "0").strip() not in ("", "0"))
+        return out
+    if engine(cfg) == "llama":
         return out
     if engine(cfg) == "mistral5":                       # (mantissa-nemochonk: its other settings are its env's)
         out.update(images=bool(cfg.get("vision")), draft="mtp" if flag(args, "--mtp") else "none")
@@ -333,7 +339,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         raise ValueError("the settings must be a JSON object")
     fam = engine(cfg)                                  # (another MoE model: Gemma 4's engine, its settings)
     known = QWEN_KEYS if fam == "qwen" else GEMMA4_KEYS if fam == "gemma4" else MISTRAL5_KEYS if fam == "mistral5" \
-        else IK2_KEYS
+        else LLAMA_KEYS if fam == "llama" else IK2_KEYS
     unknown = sorted(set(settings) - set(known))
     if unknown:
         raise ValueError(f"not a setting of this model: {', '.join(unknown)}")
@@ -371,6 +377,9 @@ def apply(cfg: dict, settings: dict) -> dict:
     else:
         out.pop("env", None)
 
+    if fam == "llama":
+        out["args"] = args
+        return out
     if fam == "gemma4" and len(set(gpus)) > 1:
         raise ValueError("GPUs: Gemma 4's engine runs on one GPU - pick one")
     if fam == "mistral5" and len(set(gpus)) > 1:
@@ -589,7 +598,7 @@ def quant_label(cfg: dict, path: Path) -> str:
     if fam == "qwen" and not what and key:
         qwen_register(path.parent)
         what = mantissa_quants.OTHERS.get((fam, key))
-    if fam == "moe":
+    if fam in ("moe", "llama"):
         what = mantissa_quants.moe_label(key)
     if not what and not key and not flag(cfg.get("args") or [], "--pack"):   # (a config written by hand: its GGUF's quant)
         what = gguf_quant(flag(cfg.get("args") or [], "--model") or "")
@@ -602,6 +611,8 @@ def missing(cfg: dict) -> str | None:
     pack = pack_of(cfg)
     if not cfg.get("exe") or pack is None:
         return "its engine or pack is not set"
+    if family(cfg) == "llama" and not Path(cfg["exe"]).is_file():
+        return "llama.cpp is not on this PC"
     if not pack.is_dir():
         return f"its model files are not on this PC ({model_folder(cfg)})"
     return None
@@ -623,7 +634,7 @@ def describe(path: Path, running: str | None) -> dict:
     setup = dict(inst.get("as_set_up") or cur)
     setup["env"] = shown_env(setup.get("env"))
     return {"file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
-            "shown": inst.get("shown") if family(cfg) in ("moe", "qwen") else None,   # (another model: its own name)
+            "shown": inst.get("shown") if family(cfg) in ("moe", "qwen", "llama") else None,   # (another model: its own name)
             "quant": quant_label(cfg, path), "key": mantissa_quants.config_key(cfg), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(folder) if folder else None,

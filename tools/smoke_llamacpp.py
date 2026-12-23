@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""llama.cpp through Mantissa, for real: a small dense model from Hugging Face is looked at (tools/model_add.py must send
+it to llama.cpp), downloaded, and answers through serve/server.py on the llama.cpp installed here - a chat, a stream, a
+tool call, an unload and a load - then the server ends and leaves no llama-server behind.  On a PC without a GPU it
+runs on the CPU.  .github/workflows/llamacpp.yml runs it on Windows and Linux.
+
+    python tools/smoke_llamacpp.py [FOLDER]        the folder for the model and the logs (else a temporary one)"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hf_quant  # noqa: E402
+import llamacpp  # noqa: E402
+import model_add  # noqa: E402
+
+REPO, QUANT = "unsloth/Qwen3-0.6B-GGUF", "Q4_K_M"
+PORT = 8093
+NONE = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0}
+
+
+def call(path: str, body=None, timeout: float = 300):
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", headers={"Content-Type": "application/json"},
+                                 data=json.dumps(body).encode() if body is not None else None)
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as r:
+        return r.read().decode("utf-8")
+
+
+def chat(text: str, **more) -> dict:
+    return json.loads(call("/v1/chat/completions", {"messages": [{"role": "user", "content": text}], "max_tokens": 80,
+                                                    **NONE, **more}))
+
+
+def running() -> str:
+    cmd = ["tasklist", "/FI", "IMAGENAME eq llama-server.exe"] if os.name == "nt" else ["pgrep", "-x", "llama-server"]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    return out if os.name != "nt" or "llama-server" in out else ""
+
+
+def main() -> int:
+    d = Path(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="llama-smoke-")).resolve()
+    d.mkdir(parents=True, exist_ok=True)
+    v = model_add.look(f"{REPO}:{QUANT}")
+    print("look:", v["family"], v["engine"], v["architecture"], v["notes"])
+    assert v["ok"] and v["family"] == "llama", v
+    m = hf_quant.manifest(REPO, QUANT, look=False)
+    (name, (_, sha)), = m["files"].items()
+    gguf = d / name
+    llamacpp._fetch(f"https://huggingface.co/{REPO}/resolve/{m['revision']}/{name}", gguf, sha)
+    cfg = d / "mantissa-smoke.json"
+    cfg.write_text(json.dumps({
+        "exe": str(llamacpp.exe()), "args": ["--model", str(gguf), "--max-context", "4096"], "cwd": str(d),
+        "model_name": "smoke", "gpu": [0], "port": PORT, "log": str(d / "smoke.log"),
+        "installer": {"family": "llama", "quant": v["source"], "shown": v["name"]}}), encoding="utf-8")
+    out = open(d / "server.txt", "w", encoding="utf-8")
+    flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+    srv = subprocess.Popen([sys.executable, str(llamacpp.ROOT / "serve" / "server.py"), "--engine", "mantissa", "--config",
+                            str(cfg), "--port", str(PORT), "--start-unloaded"], stdout=out, stderr=out, **flags)
+    try:
+        for _ in range(120):
+            try:
+                call("/health", timeout=5)
+                break
+            except OSError:
+                assert srv.poll() is None, "the server ended"
+                time.sleep(0.5)
+        assert not running(), "llama-server runs before it is asked for"
+        a = chat("What is the capital of France? One word.")
+        print("answer:", a["choices"][0]["message"]["content"], a["timings"]["predicted_per_second"], "tok/s")
+        assert "Paris" in a["choices"][0]["message"]["content"]
+        s = call("/v1/chat/completions", {"messages": [{"role": "user", "content": "Count to five."}], "max_tokens": 40,
+                                          "stream": True, **NONE})
+        assert s.count("data: ") > 5 and s.rstrip().endswith("[DONE]"), s[-300:]
+        tool = {"type": "function", "function": {"name": "get_weather", "description": "The weather in a city", "parameters": {
+            "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+        t = chat("What is the weather in Rome? Use the tool.", tools=[tool])["choices"][0]
+        print("tool:", t["message"].get("tool_calls"))
+        assert t["finish_reason"] == "tool_calls" and json.loads(t["message"]["tool_calls"][0]["function"]["arguments"])["city"]
+        call("/models/unload", {"model": "smoke"})
+        assert not running(), "llama-server still runs after the unload"
+        assert "Paris" in chat("What is the capital of France? One word.")["choices"][0]["message"]["content"]
+        e = json.loads(call("/api/engines"))["llama"]
+        print("engine:", e["installed"], "newest:", e["latest"], e["error"])
+        assert e["running"] and e["installed"]["tag"] == llamacpp.installed()["tag"]
+    except BaseException:
+        out.flush()
+        print((d / "server.txt").read_text(encoding="utf-8", errors="replace")[-4000:])
+        if (d / "smoke.log").exists():
+            print((d / "smoke.log").read_text(encoding="utf-8", errors="replace")[-4000:])
+        raise
+    finally:
+        srv.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
+        try:
+            srv.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+        out.close()
+    time.sleep(1)
+    assert not running(), "llama-server outlived the server"
+    print("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

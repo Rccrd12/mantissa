@@ -596,8 +596,12 @@ function fieldsOf(m, d) {
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
     })}</div>`}/>`;
   return m.family === "qwen" ? qwenFields(m, d, s, ch, gpus) : m.family === "gemma4" || m.family === "moe" ? gemma4Fields(m, d, s, ch, gpus)
-    : m.family === "mistral5" ? mistral5Fields(m, d, s, ch, gpus) : ik2Fields(m, d, s, ch, gpus);
+    : m.family === "mistral5" ? mistral5Fields(m, d, s, ch, gpus) : m.family === "llama" ? llamaFields(m, d, s, ch, gpus)
+    : ik2Fields(m, d, s, ch, gpus);
 }
+
+// a model on llama.cpp: it places the model in the free memory by itself, so only the context and the GPUs are set here
+const llamaFields = (m, d, s, ch, gpus) => [{label: "Model", rows: [contextRow(m, d, ch, {})]}, {label: "GPUs and memory", rows: [gpus]}];
 
 // Mistral 5 Nano's (mantissa-nemochonk: one GPU; it stops at a flag it does not know, so only --mtp is offered, its
 // other settings are environment variables; pictures through its "vision" entry)
@@ -990,7 +994,7 @@ function DeleteDialog() {
 // ------------------------------------------------------------------ the sheet
 function Overview({m}) {
   const about = ["CUDA", size(m.size), setUpOn(m.written)].filter(Boolean).join(" · ");
-  const facts = [["Config", m.path, true], ["Start script", m.script ? `./${m.script}` : "–", !!m.script], ["Model folder", m.folder || "–", true],
+  const facts = [["Engine", onLlama(m.family) ? "llama.cpp" : "Mantissa's own"], ["Config", m.path, true], ["Start script", m.script ? `./${m.script}` : "–", !!m.script], ["Model folder", m.folder || "–", true],
                  ["Port", m.port ? String(m.port) : "8080"], ["API model name", m.model, true],
                  ["Last used", m.running ? "running now" : m.used ? relTime(m.used * 1000) : "not yet"]];
   return html`<div class="mdl-sheet__sec">
@@ -1213,6 +1217,7 @@ function FromVerdict({v}) {
   return html`<div class="mdl-from__v" role="status">
     <div class="mdl-from__name"><${ModelLogo} model=${v.name} size=${28}/><span><b>${v.name}</b>
       <span>${what}</span></span></div>
+    ${["qwen", "gemma4", "ik2"].includes(v.family) ? html`<span class="mdl-from__note">Runs on Mantissa's own engine.</span>` : null}
     ${(v.notes || []).map((n) => html`<span class="mdl-from__note">${n}</span>`)}
     ${(v.warnings || []).map((w) => html`<div class="mdl-warn">${w}</div>`)}
     ${v.need_token ? html`<div class="mdl-warn">The repository is gated. Accept its terms on Hugging Face and set HF_TOKEN on ${here("this PC", "the PC")}.</div>` : null}
@@ -1233,7 +1238,7 @@ function AddFrom() {
   const R = F.repo;
   return html`<section class="card mdl-add mdl-from" aria-label="Add from Hugging Face or a file">
     <b>From Hugging Face or a file</b>
-    <span>A mixture-of-experts GGUF from Hugging Face or ${here("this PC", "the PC")}.</span>
+    <span>Any chat model in GGUF, from Hugging Face or ${here("this PC", "the PC")}.</span>
     <form class="mdl-from__row" onSubmit=${submit}>
       <input class="input mdl-mono" aria-label="Repository or file" placeholder=${FROM_PH} title=${FROM_TIP} value=${F.text} spellcheck="false"
         autocomplete="off" onInput=${(e) => { F.text = e.target.value; emit(); }}/>
@@ -1474,6 +1479,11 @@ function Quants({g}) {
 // one model open at a time, as an accordion: a click on a model's line opens it (its quants, its figures, its actions)
 // and closes the one open before.  MS.open: the open model's key; undefined (the page as it opens) - the running one's,
 // else the first's; null - none (the open one closed again)
+// the engine that runs a model: one of Mantissa's own, or llama.cpp (Settings > Engines says more of them)
+const onLlama = (family) => family === "llama";
+const EngineTag = ({family}) => html`<span class=${`mdl-eng${onLlama(family) ? "" : " mdl-eng--own"}`}
+  title=${onLlama(family) ? "Runs on llama.cpp" : "Runs on Mantissa's own engine"}><${Icon} name=${onLlama(family) ? "box" : "mantissa"} sm/>${
+  onLlama(family) ? "llama.cpp" : "Mantissa engine"}</span>`;
 const keyOf = (g) => `${g.family}:${g.model}`;
 const openKey = (gs) => MS.open !== undefined ? MS.open : (gs.length ? keyOf(gs.find((g) => g.head && g.head.running) || gs[0]) : null);
 const fold = (key, open) => { MS.open = open ? null : key; emit(); };
@@ -1504,7 +1514,7 @@ function ModelGroup({g, open}) {
   if (!m) {                                            // (Qwen4 quants downloaded, no Qwen4 config here: not set up;
                                                        //  a model the setup offers, not here: to download)
     return html`<${Fold} g=${g} open=${open} state=${dl}
-      sub=${g.avail ? `not on ${here("this machine", "your PC")} yet` : "not set up"}
+      sub=${html`<${EngineTag} family=${g.family}/>${g.avail ? ` · not on ${here("this machine", "your PC")} yet` : " · not set up"}`}
       cells=${["Size", "Context", "Draft", "GPU", "Images"].map((k) => html`<span class="mdl-c"><i class="mdl-k">${k} </i>–</span>`)}>
       <${Quants} g=${g}/></${Fold}>`;
   }
@@ -1529,7 +1539,8 @@ function ModelGroup({g, open}) {
   const tab = (id, icon, label, off) => html`<button type="button" class=${`btn btn--ghost btn--sm${sheet === id ? " is-on" : ""}`}
       aria-haspopup="dialog" disabled=${!!off} onClick=${() => openSheet(m, id)}><${Icon} name=${icon} sm/>${label}</button>`;
   return html`<${Fold} g=${g} open=${open} cls=${`${m.running ? " is-running" : ""}${loading ? " is-loading" : ""}`} state=${state}
-      sub=${`${n} ${n === 1 ? "quant" : "quants"} on ${here("this PC", "your PC")}${s.parallel > 1 ? ` · ${s.parallel} answers at once` : ""}`}
+      sub=${html`<${EngineTag} family=${m.family}/>${` · ${n} ${n === 1 ? "quant" : "quants"} on ${here("this PC", "your PC")}${
+        s.parallel > 1 ? ` · ${s.parallel} answers at once` : ""}`}`}
       cells=${cells.map(([k, v]) => html`<span class=${`mdl-c mdl-c--${k.toLowerCase()}`} title=${title[k]}><i class="mdl-k">${k} </i>${v}</span>`)}>
     ${m.missing && !m.running ? html`<div class="mdl-warn mdl-row__warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./mantissa.sh --setup</code>).</div>` : null}
     <${Quants} g=${g}/>

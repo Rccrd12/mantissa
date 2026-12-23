@@ -148,12 +148,12 @@ class OnTheWindowCard(unittest.TestCase):
                                                                                      True))
         self.assertEqual(mantissa.MOE_SOURCE["source"], v["source"])
         self.assertEqual([c["value"] for c in spec["add_contexts"]], mantissa.MOE_CONTEXTS)
-        self.assertEqual((spec["add_context"], spec["add_families"]), (32768, ["qwen", "gemma4", "moe"]))
+        self.assertEqual((spec["add_context"], spec["add_families"]), (32768, ["qwen", "gemma4", "moe", "llama"]))
 
     def test_the_card_offers_only_the_engines_here(self):
         _, _, spec = self.card({"model": "qwen", "quant": "qwen4-35b", "context": 65536, "folder": "D:/m",
                                 "measure": True}, gemma4=False)
-        self.assertEqual(spec["add_families"], ["qwen"])
+        self.assertEqual(spec["add_families"], ["qwen", "llama"])
 
     def test_a_qwen4_finetune_goes_through_qwen4s_own_setup(self):
         v = verdict("qwen", repo="someone/Qwen4-35B-A3B-Heretic-GGUF", quant="IQ4_XS")
@@ -269,6 +269,24 @@ class SetUpMoE(unittest.TestCase):
         v["context_trained"] = 16384
         _, cfg, _ = self.run_setup(v)
         self.assertEqual(cfg["args"][2:4], ["--max-context", "16384"])
+
+    def test_a_dense_model_on_llama_cpp(self):
+        import llamacpp
+        home = self.d / "build-llama"
+        with patch.object(llamacpp, "HOME", home), \
+                patch.object(llamacpp, "installed", side_effect=[None, {"tag": "b1", "version": "1.0.0"}]), \
+                patch.object(llamacpp, "install", return_value={"tag": "b1", "version": "1.0.0"}) as install, \
+                patch.object(mantissa, "tools_step"):
+            path, cfg, got = self.run_setup(verdict("llama", arch="llama"), family="llama")
+        install.assert_called_once()
+        gguf = self.d / "models" / "someone--Qwen3-30B-A3B-Instruct-2507-GGUF" / "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf"
+        self.assertEqual((cfg["exe"], cfg["args"], got["tok"]),
+                         (str(llamacpp.exe(home)), ["--model", str(gguf), "--max-context", "16384"], []))
+        self.assertEqual((cfg["installer"]["family"], cfg["sampling"]), ("llama", {"temperature": 0.6}))
+        self.assertEqual(Q.family_of(cfg), "llama")
+        d = M.describe(path, None)
+        self.assertEqual((d["family"], d["quant"]), ("llama", "someone Q4_K_M"))
+        self.assertNotIn("cache_gb", d["settings"])
 
 
 if __name__ == "__main__":

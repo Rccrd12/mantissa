@@ -183,8 +183,9 @@ Text only, one request at a time. Its engine settings: [SETTINGS.md](SETTINGS.md
 ## Another model
 
 Mantissa is not only Qwen4, Gemma 4 and Inkling: the MoE engine (`mantissa-gemma4`) composes a mixture-of-experts
-model's layers from its GGUF's header, so another MoE model can be added by its Hugging Face repository or a file on
-this PC - on the Models page (Add a model › From Hugging Face or a file), on the setup window's card (Other model), or
+model's layers from its GGUF's header, and [llama.cpp](https://github.com/ggml-org/llama.cpp), the second engine, runs
+the models Mantissa's own do not, dense ones too. Either way a model is added by its Hugging Face repository or a file
+on this PC - on the Models page (Add a model › From Hugging Face or a file), on the setup window's card (Other model), or
 in a terminal:
 
 ```
@@ -200,8 +201,9 @@ which engine runs it:
 | --- | --- |
 | Qwen4-35B-A3B, Gemma 4 26B-A4B, Inkling 2 Mini (anyone's) | their own setup, as `--qwen-repo`, `--gemma4-repo`, `--inkling-repo` would |
 | `qwen3moe` (Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B...), `deepseek2` (DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes) | the MoE engine, with a config of its own (`mantissa-<model>-<quant>.json`) |
-| another MoE architecture whose blocks the MoE engine has | the MoE engine with `--arch-untested`, and a warning that Mantissa never ran it |
-| a dense model, a missing block, a tokenizer Mantissa can't read | refused, saying what is missing |
+| a dense model, another MoE architecture, a tokenizer Mantissa can't read | [llama.cpp](#models-on-llamacpp), when it has the architecture |
+| another MoE architecture llama.cpp does not have, whose blocks the MoE engine has | the MoE engine with `--arch-untested`, and a warning that Mantissa never ran it |
+| an architecture neither has, no tokenizer, no chat template | refused, saying what is missing |
 
 The files are downloaded pinned to the repository's commit and checked by sha256 (a file on this PC is used where it
 is); the tokenizer and the chat template are written from the GGUF (byte-level BPE with the pre-tokenizers of Qwen,
@@ -209,6 +211,24 @@ Qwen2, GLM-4/5, DeepSeek-V3, Flint, o200k and Gemma's SentencePiece); the sampli
 temperature 0.7, top-p 0.95. Such a model runs text only and without a drafter, and is not measured by Mantissa: the
 setup, the card and the Models page say so. Its engine settings are the MoE engine's
 ([SETTINGS.md](SETTINGS.md)); the PC tuning does not cover it yet.
+
+### Models on llama.cpp
+
+The first model that needs it downloads llama.cpp once, its official release for CUDA from GitHub (about 0.7 GB on
+Windows), into `build-llama/`: the version this Mantissa was tried with, each file checked by sha256. It needs an NVIDIA
+GPU from the RTX 20 series on; on Windows and on Linux, x64 and ARM. The Models page says which engine each model runs
+on, and **Settings › Engines** which version of llama.cpp is here: a newer stable one is looked for every six hours and
+installed with a click on **Update**; when the loaded model does not start with it, the version before comes back.
+
+The chats, the API, the tools, the Monitor and the model switch are the same. What is different:
+
+- text only: no pictures, no drafter;
+- the chat template, the tokenizer and the tool calls are llama.cpp's, read from the GGUF;
+- the loop guard, the language correction, the PC tuning and `--bench` do not cover it;
+- the setup starts it at a 16K context: a dense model that leaves the VRAM slows down much more than a MoE one;
+- `"args"` in its config go to `llama-server` as they are, after `--model` and `--max-context`.
+
+Mantissa has not measured these models: their speed is llama.cpp's with its own defaults.
 
 ## A model Mantissa does not run yet
 

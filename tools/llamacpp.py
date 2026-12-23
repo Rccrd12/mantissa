@@ -38,7 +38,14 @@ MIN_CC = 75                                     # ... which leaves out the GPUs 
 
 # The release a new install gets: llama.cpp's stable v1.2.0.
 VERSION, TAG = "1.2.0", "b13368"
-DIGESTS = {}
+DIGESTS = {
+    "cudart-llama-b13368-bin-ubuntu-cuda-13.5-arm64.tar.gz": "256a0f9dd41147b7d6cee13a6f949b3d6a3500123a3b187695cec4566cb3257d",
+    "cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz": "23b3f4a151e762dc15690450a4504b6d0e32cce441a6b6fbe9ae9c5cb3cb875d",
+    "cudart-llama-bin-win-cuda-13.5-x64.zip": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+    "llama-b13368-bin-ubuntu-cuda-13.5-arm64.tar.gz": "0fbf1afb636afa30ec80a8b9c2befd03c2a1e73d4fa9ebd3778fa2d69ff2242e",
+    "llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz": "5e02a5c20816617e12a1a80bccb28adb796effd60a277280bedece458d7f3ebd",
+    "llama-b13368-bin-win-cuda-13.5-x64.zip": "587ec596e095bfdfa796197e47a8cd7116e580bf654d853f46fa5dd6e4efe70e",
+}
 
 BUILD_TAG = re.compile(r"^b(\d+)$")
 STABLE_TAG = re.compile(r"^v?(\d+\.\d+\.\d+)$")
@@ -57,7 +64,7 @@ graniteswitch granite_swa chameleon plm bailingmoe bailingmoe2 bailingmoe3 dots1
 ernie4_5 ernie4_5-moe hunyuan-moe hunyuan-dense hunyuan_vl hy_v3 hy_v4 hy_v4_flash smollm3 gpt-oss lfm2 lfm2moe lfm3
 zaya1 smallthinker seed_oss grovemoe apertus minimax-01 minimax-m2 minimax-m3 cogvlm pangu-embedded mistral3 mistral4
 mistral-large4 mimo2 step35 spark2_5 maincoder maion-coder kimi-linear kimi-k3 kimi-k31 talkie mellum nanbeige
-k2-horizon inkling2
+k2-horizon inkling2 inkling2_loop
 """.split())
 
 

@@ -11,8 +11,9 @@ tools/gguf_inspect.py says which engine runs its architecture - and is one of:
   * moe: another mixture-of-experts model the MoE engine (mantissa-gemma4, src/gemma4/gemma4_main.cu) composes from its
     blocks - checked against llama.cpp for qwen3moe and deepseek2 (MOE_CHECKED), any other only with --arch-untested
     ("untested": it may not start, or answer wrong) - prepared by mantissa.py's set_up_moe;
-  * refused: what is missing said (an architecture no engine runs, a block none composes, an expert type without a GPU
-    kernel, a tokenizer the server does not transcribe).
+  * llama: llama.cpp, the second engine (tools/llamacpp.py) - every model Mantissa's own engines do not run or were not
+    checked on, dense ones among them, of an architecture llama.cpp knows - prepared by the same set_up_moe;
+  * refused: what is missing said (an architecture llama.cpp does not know either, no chat template, a damaged file).
 
     python tools/model_add.py ORG/NAME              # a repository: its files, by quant
     python tools/model_add.py ORG/NAME:QUANT        # one of them: the verdict
@@ -29,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hf_quant  # noqa: E402
+import llamacpp  # noqa: E402
 import mantissa_quants as Q  # noqa: E402
 
 # the architectures with a setup of their own, by the family that sets them up
@@ -37,7 +39,8 @@ FAMILY_SHOWN = {"qwen": "Qwen4-35B-A3B", "gemma4": "Gemma 4 26B-A4B", "ik2": "In
 # the architectures besides Gemma 4 the MoE engine was checked on against llama.cpp (gemma4_main.cu's kChecked)
 MOE_CHECKED = ("qwen3moe", "deepseek2")
 # the engine each family runs on, as users see it
-ENGINE_SHOWN = {"qwen": "Qwen4 engine", "gemma4": "MoE engine", "ik2": "Inkling engine", "moe": "MoE engine"}
+ENGINE_SHOWN = {"qwen": "Qwen4 engine", "gemma4": "MoE engine", "ik2": "Inkling engine", "moe": "MoE engine",
+                "llama": llamacpp.LABEL}
 REPO_RE = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+")
 HF_URL = re.compile(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([^/\s]+)/([^/\s?#]+)(?:/(?:blob|resolve|tree)/"
                     r"([^/\s?#]+)(?:/([^\s?#]+))?)?")
@@ -46,6 +49,8 @@ HF_URL = re.compile(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([^/\s
 NOT_MEASURED = "Not measured by Mantissa: it may run slower or answer worse than the listed files."
 UNTESTED = "Mantissa never ran this architecture: it may not start, or answer wrong."
 MOE_LIMITS = "Runs on the MoE engine, text only and without a drafter."
+LLAMA_LIMITS = "Runs on llama.cpp, text only."
+LLAMA_DOWNLOAD = "llama.cpp downloads with it once, about 0.7 GB."
 
 
 def parse(text: str) -> dict:
@@ -112,21 +117,52 @@ def tokenizer_problem(c: dict) -> str | None:
     return None
 
 
+def llama_problems(c: dict) -> list:
+    """What keeps llama.cpp from running a file, [] when it runs it."""
+    arch, tk = c.get("architecture"), c.get("tokenizer") or {}
+    out = []
+    if arch not in llamacpp.ARCHS:
+        out.append(f"neither Mantissa nor llama.cpp runs the architecture {arch}")
+    if c.get("unknown_types"):
+        out.append("types the reader cannot size: " + ", ".join(sorted(c["unknown_types"])))
+    if not tk.get("model") or tk.get("model") == "none":
+        out.append("it has no tokenizer")
+    elif not tk.get("chat_template"):
+        out.append("it has no chat template")
+    return out
+
+
 def route(c: dict, shards: int = 1) -> dict:
-    """hf_quant's check of a file -> {"family" (qwen, gemma4, ik2, moe or None), "untested", "ok", "problems",
-    "warnings", "notes"}: which setup runs it, and what stops it."""
+    """hf_quant's check of a file -> {"family" (qwen, gemma4, ik2, moe, llama or None), "untested", "ok", "problems",
+    "warnings", "notes"}: which setup runs it, and what stops it.  Mantissa's own engine where it runs the file and was
+    checked on its architecture, else llama.cpp."""
+    own = own_route(c, shards)
+    if own["ok"] and not own["untested"]:
+        return own
+    problems = llama_problems(c)
+    if problems:                                        # (what the user can act on: their own model's engine's reasons)
+        if own["family"] is None:
+            own["problems"] = problems
+        return own
+    return {"family": "llama", "untested": False, "ok": True, "problems": [], "warnings": [],
+            "notes": [LLAMA_LIMITS] + ([] if llamacpp.installed() else [LLAMA_DOWNLOAD])}
+
+
+def own_route(c: dict, shards: int = 1) -> dict:
+    """route()'s answer among Mantissa's own engines."""
     arch = c.get("architecture")
     problems = list(c.get("problems") or [])
     warnings: list = []
     notes: list = []
-    family = FAMILY_OF_ARCH.get(arch)
+    dense = c.get("experts") == 0
+    family = None if dense else FAMILY_OF_ARCH.get(arch)   # (a dense Gemma 4: not the model its engine was written for)
     untested = False
-    if family is None and c.get("engine") and "MoE engine" in str(c["engine"]):
+    if family is None and not dense and c.get("engine") and "MoE engine" in str(c["engine"]):
         family = "moe"
         untested = arch not in MOE_CHECKED
     if family is None and not any("no Mantissa engine" in p for p in problems):
         problems.insert(0, f"no Mantissa engine runs the architecture {arch}")
-    if family is None and c.get("experts") == 0:
+    if family is None and dense:
         problems.append("it is a dense model, and Mantissa's engines run mixture-of-experts models")
     if family is None and c.get("blocks_new"):
         problems.append("blocks no engine has: " + ", ".join(c["blocks_new"]))
