@@ -33,6 +33,9 @@ MANTISSA = {   # nome: (variabili, con MTP)
     "divisi-25-mtp": ({SHARE: "0.25"}, True),
     "scelte-vecchie": ({"MANTISSA_G4_PICK_LANE": "0"}, False),
     # (gli esperti di un prompt insieme in un lancio)
+    # (gli esperti che il prompt ha usato di piu' in cache prima della risposta)
+    "senza-imparare": ({"MANTISSA_G4_PROMPT_LEARN": "0"}, False),
+    "senza-imparare-mtp": ({"MANTISSA_G4_PROMPT_LEARN": "0"}, True),
     "gruppi-0": ({"MANTISSA_G4_GROUP": "0"}, False),
     "gruppi-8": ({"MANTISSA_G4_GROUP": "8"}, False),
     "gruppi-32": ({"MANTISSA_G4_GROUP": "32"}, False),

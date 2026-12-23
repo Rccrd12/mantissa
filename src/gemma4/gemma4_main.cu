@@ -1437,12 +1437,14 @@ struct Engine {
     }
     int* h_rows = nullptr;
     float* h_wts = nullptr;
-    // A big pass's experts run group_n at a time (group_experts): gathered from their slots side by side into g_stage,
+    // A prompt pass's experts run group_n at a time (group_experts): gathered from their slots side by side into g_stage,
     // one MMQ launch for their gate / up products and one for their down's, instead of 7 launches an expert, each too
     // small to fill the GPU.  MANTISSA_G4_GROUP: the experts a launch, up to 32; 0 or 1: one at a time, as before
     int group_n = 16;
     size_t group_stride = 0;          // the widest layer's grp_stride
-    uint8_t* g_stage = nullptr;       // (lent, as a big pass's other buffers)
+    int grp_borrow = 0;               // the slots a pass of `chunk` tokens or fewer lends for it; 0: no groups in those
+    bool grouping = false;            // this pass has g_stage and d_grp
+    uint8_t* g_stage = nullptr;       // (in the cache's last slots, as a big pass's other buffers)
     int *d_grp = nullptr, *h_grp = nullptr;   // the groups' rows, weights, bounds and tokens, 4 bytes each
     long grouped_experts = 0;
     size_t group_ints(int T) const { return (size_t) 4 * T * c.n_used + 3 * (size_t) c.n_expert + 8; }
@@ -2272,6 +2274,7 @@ struct Engine {
         CK(cudaHostGetDevicePointer((void**) &h_embd_d, h_embd, 0));
         CK(cudaHostAlloc(&h_rows, (size_t) hrows * c.n_used * 4, 0));
         CK(cudaHostAlloc(&h_wts, (size_t) hrows * c.n_used * 4, 0));
+        if (const char* v = std::getenv("MANTISSA_G4_PROMPT_LEARN")) prompt_learn = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_GROUP")) group_n = std::max(0, std::min(GROUP_MAX, std::atoi(v)));
         if (!use_mmq || !mm_quant || !mm_experts) group_n = 0;
         if (group_n > 1) {
@@ -2452,8 +2455,18 @@ struct Engine {
         if (score.empty()) { score.assign((size_t) c.n_layers * c.n_expert, 0.0); touched.assign(score.size(), -1); }
         score[key] += score_inc;
     }
-    void next_pass() {
-        score_inc /= lfu_decay;
+    // A prompt's pass counts as its tokens would one at a time: an expert n of its T tokens picked gets n / T a token,
+    // the earlier counts fading T times. Counted once a pass, all of a layer's experts came out of a long prompt equal,
+    // and the answer began with whatever the last layers had left in the cache. Once the prompt is read the cache takes
+    // the experts it used most (settle).  MANTISSA_G4_PROMPT_LEARN=0: neither
+    bool prompt_learn = true;
+    void count_prompt(int key, int n, int T) {
+        if (score.empty()) { score.assign((size_t) c.n_layers * c.n_expert, 0.0); touched.assign(score.size(), -1); }
+        const double passes = lfu_decay < 1.0 ? (1.0 - std::pow(lfu_decay, T)) / (1.0 - lfu_decay) : (double) T;
+        score[key] += score_inc * n / T * passes;
+    }
+    void next_pass(int n = 1) {
+        score_inc /= std::pow(lfu_decay, n);
         if (score_inc > 1e200) {
             for (double& v : score) v /= score_inc;
             score_inc = 1.0;
@@ -2605,19 +2618,25 @@ struct Engine {
         if (const char* env = std::getenv("MANTISSA_G4_BIG_PREFETCH")) big_prefetch = std::atoi(env) != 0;
         const int want = std::min(hrows, pchunk < 0 ? kBigMax : pchunk);
         pchunk = 0;
+        // (lent from the last class's slots, the smallest)
+        const size_t last = cls_size.empty() ? 0 : cls_size.back();
+        const auto lendable = [&](int nb) {
+            // (with classes: while a layer of the last class runs, the next one's copies may spill into the larger
+            // slots; the slots above a layer's worth there must hold that spill, or a larger class's layer after it
+            // would find its slots taken)
+            const int above = cls_first[cls_size.size() - 1], n_last = n_slots - above;
+            return cls_size.size() == 1 ? n_slots - nb >= 2 * c.n_expert + 16
+                                        : n_last - nb + (above - c.n_expert) >= 2 * c.n_expert + 16;
+        };
+        if (group_n > 1 && group_stride > 0 && n_slots > 0 && overlap && last > 0) {
+            const int nb = (int) ((group_layout(nullptr) + 256 + last - 1) / last);
+            if (lendable(nb)) grp_borrow = nb;
+        }
         if (can)
             for (int R : {want, 3072, 2048, 1536, 1024, 768, 512}) {
                 if (R > want || R <= chunk) continue;
-                // (lent from the last class's slots, the smallest)
-                const size_t last = cls_size.back();
                 const int nb = (int) ((big_layout(R, nullptr) + 256 + last - 1) / last);
-                // (with classes: while a layer of the last class runs, the next one's copies may spill into the
-                // larger slots; the slots above a layer's worth there must hold that spill, or a larger class's
-                // layer after it would find its slots taken)
-                const int above = cls_first[cls_size.size() - 1], n_last = n_slots - above;
-                const bool ok = cls_size.size() == 1 ? n_slots - nb >= 2 * c.n_expert + 16
-                                                     : n_last - nb + (above - c.n_expert) >= 2 * c.n_expert + 16;
-                if (ok) {
+                if (lendable(nb)) {
                     pchunk = R;
                     n_borrow = nb;
                     break;
@@ -2649,10 +2668,9 @@ struct Engine {
         v.push_back(&mm_half);
         return v;
     }
-    void big_begin(int T) {
-        // the slots lent: their experts out of the cache, any copy into them landed
+    // the cache's slots from first to n_main lent: their experts out of it, any copy into them landed; -> their memory
+    uint8_t* lend_slots(int first) {
         CK(cudaStreamSynchronize(cs));
-        const int first = n_main - n_borrow;
         for (int sl = first; sl < n_main; ++sl) {
             const int key = slot_key[sl];
             if (key >= 0) {
@@ -2667,13 +2685,39 @@ struct Engine {
         }
         free_slots.erase(std::remove_if(free_slots.begin(), free_slots.end(), [&](int sl) { return sl >= first && sl < n_main; }),
                          free_slots.end());
+        return (uint8_t*) (((uintptr_t) slot_ptr(first) + 255) / 256 * 256);
+    }
+    // ... and back, empty and zeroed - their MMQ padding: a copy into one waits for this pass's kernels, as any admission
+    // does
+    void slots_back(int first) {
+        CK(cudaMemsetAsync(slot_ptr(first), 0, cache_bytes - slot_off[first], s));
+        for (int sl = n_main - 1; sl >= first; --sl) free_slots.push_back(sl);
+    }
+    // a pass of `chunk` tokens or fewer: its own buffers, but the groups' in lent slots
+    size_t group_layout(uint8_t* base) {
+        const size_t st = ((size_t) group_n * group_stride + 255) / 256 * 256;
+        if (base) {
+            g_stage = base;
+            d_grp = (int*) (base + st);
+        }
+        return st + group_ints(chunk) * 4;
+    }
+    void group_begin() {
+        group_layout(lend_slots(n_main - grp_borrow));
+        grouping = true;
+    }
+    void group_end() {
+        slots_back(n_main - grp_borrow);
+        grouping = false;
+    }
+    void big_begin(int T) {
+        uint8_t* base = lend_slots(n_main - n_borrow);
         big_saved.clear();
         for (void** p : big_ptrs()) big_saved.push_back(*p);
         big_h_small = h;
         big_x_small = x;
-        uintptr_t base = (uintptr_t) slot_ptr(first);
-        base = (base + 255) / 256 * 256;   // (a slot's size is whole blocks of the experts' types, not 256 B)
-        big_layout(pchunk, (uint8_t*) base);
+        big_layout(pchunk, base);
+        grouping = group_n > 1 && group_stride > 0;
 #if defined(G4_MMQ)
         if (use_mmq) {
             strata::prefill::mmq::iota(mq_ids, (int64_t) T + strata::prefill::mmq::IDS_PAD, s);
@@ -2692,10 +2736,8 @@ struct Engine {
         }
         const std::vector<void**> ps = big_ptrs();
         for (size_t i = 0; i < ps.size(); ++i) *ps[i] = big_saved[i];
-        // (the slots back, empty and zeroed - their MMQ padding: a copy into one waits for this pass's kernels, as any
-        // admission does)
-        CK(cudaMemsetAsync(slot_ptr(n_main - n_borrow), 0, cache_bytes - slot_off[n_main - n_borrow], s));
-        for (int sl = n_main - 1; sl >= n_main - n_borrow; --sl) free_slots.push_back(sl);
+        slots_back(n_main - n_borrow);
+        grouping = false;
         big = false;
     }
 
@@ -3079,7 +3121,7 @@ struct Engine {
     }
 
     // Experts es of layer li, off[e] .. off[e + 1] - 1 of h_rows / h_wts their tokens and weights, for the T tokens of a
-    // big pass: their weighted outputs into moe, group_n of them a launch (at most T rows: what the buffers hold)
+    // prompt pass: their weighted outputs into moe, group_n of them a launch (at most T rows: what the buffers hold)
     void group_experts(int li, const std::vector<int>& es, const std::vector<int>& off, int T) {
 #if defined(G4_MMQ)
         namespace mq = strata::prefill::mmq;
@@ -3732,6 +3774,41 @@ struct Engine {
     }
     // Before a pass (the stream idle): the last dev pass's choices counted and its CPU experts admitted, then this
     // pass's table - the slots whose copies have landed - to the device when it changed.
+    // a prompt is read: the experts it used most into the cache, in its free slots (those the pass borrowed too) and in
+    // the place of ones used less.  On the copy stream: the answer's first tokens find those that have landed
+    void settle() {
+        if (!prompt_learn || !lfu || score.empty() || n_slots == 0 || !cs) return;
+        std::vector<int> keys;
+        for (int li = 0; li < n_trunk; ++li)
+            for (int e = 0; e < c.n_expert && !L[li].dense; ++e)
+                if (const int key = li * c.n_expert + e; score[key] > 0 && !where.count(key)) keys.push_back(key);
+        std::stable_sort(keys.begin(), keys.end(), [&](int a, int b) { return score[a] > score[b]; });
+        ++epoch;   // (a victim may be any slot but one admitted here)
+        if (dev_floor > 0) {
+            layer_slots.assign(c.n_layers, 0);
+            for (int sl = 0; sl < n_slots; ++sl)
+                if (slot_key[sl] >= 0) ++layer_slots[slot_key[sl] / c.n_expert];
+        }
+        CK(cudaEventRecord(ev_now, s));
+        for (const int key : keys) {
+            const int li = key / c.n_expert;
+            int v = -1;
+            if (free_for(key, false) < 0) {
+                v = dev_floor > 0 ? floor_victim(li) : lfu_victim(li);
+                if (v < 0) continue;
+                if (score[key] < std::max(1.0, dev_gain) * score[slot_key[v]]) {
+                    if (dev_floor > 0 || cls_size.size() > 1) continue;
+                    break;   // (the rest are used less, and any slot would do)
+                }
+                if (dev_floor > 0) --layer_slots[slot_key[v] / c.n_expert];
+            }
+            admit(li, key % c.n_expert, ev_now, v);
+            if (dev_floor > 0) ++layer_slots[li];
+            ++settled;
+        }
+        cudaStreamQuery(cs);   // (Windows: off to the GPU now)
+    }
+    long settled = 0;
     void dev_learn() {
         if (log_T > 0) {
             const int K = c.n_used, n = log_T * K;
@@ -3863,14 +3940,16 @@ struct Engine {
     // T tokens (at most `chunk`) at positions pos0 .. pos0 + T - 1, layer by layer.  The logits (softcapped) of the last
     // token - of every token when all_logits (T at most logit_rows) - left in h_logits.
     void forward(const int* toks, int T, int pos0, bool want_logits, bool all_logits = false) {
-        if (lfu && nx_mode == 0) next_pass();   // (an MTP guess is not a pass of the model's)
+        if (lfu && nx_mode == 0) next_pass(prompt_learn && T > cpu_max_t ? T : 1);   // (an MTP guess is not a pass of the model's)
         const bool big_pass = T > chunk;
         if (T < 1 || T > (pchunk > 0 && !all_logits ? std::max(chunk, pchunk) : chunk))
             die("a pass of " + std::to_string(T) + " tokens");
         if (pos0 + T > max_ctx) die("past --max-context");
         if (all_logits && T > logit_rows) die("all logits of more than logit_rows tokens");
         kv_fit(pos0 + T);
+        const bool group_pass = !big_pass && grp_borrow > 0 && T > cpu_max_t && T >= mm_min;
         if (big_pass) big_begin(T);
+        if (group_pass) group_begin();
         const int E = c.n_embd;
         if (profile) {
             CK(cudaStreamSynchronize(s));
@@ -4243,8 +4322,12 @@ struct Engine {
                     if (off[k % c.n_expert + 1] > off[k % c.n_expert]) ++pf_used;
                 pf_keys.clear();
                 if (lfu)
-                    for (int e = 0; e < c.n_expert; ++e)
-                        if (off[e + 1] > off[e]) count_use(li * c.n_expert + e);
+                    for (int e = 0; e < c.n_expert; ++e) {
+                        const int n = off[e + 1] - off[e];
+                        if (n == 0) continue;
+                        if (prompt_learn && T > cpu_max_t) count_prompt(li * c.n_expert + e, n, T);
+                        else count_use(li * c.n_expert + e);
+                    }
                 if (overlap && n_slots > 0) {
                     std::vector<int> miss;
                     for (int e = 0; e < c.n_expert; ++e) {
@@ -4295,7 +4378,7 @@ struct Engine {
                 } else {
                     for (int e = 0; e < c.n_expert; ++e) order.push_back(e);
                 }
-                if (big && group_n > 1 && l.grp_stride > 0 && n_slots > 0) {
+                if (grouping && l.grp_stride > 0) {
                     std::vector<int> es, rest;
                     for (int e : order)
                         if (off[e + 1] > off[e]) (on_cpu.size() && on_cpu[e] ? rest : es).push_back(e);
@@ -4459,6 +4542,8 @@ struct Engine {
         }
         mark(5);
         if (big_pass) big_end(T, want_logits);
+        if (group_pass) group_end();
+        if (T > cpu_max_t && want_logits && !all_logits) settle();
         CK(cudaGetLastError());
     }
 
