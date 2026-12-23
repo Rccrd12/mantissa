@@ -35,7 +35,7 @@ DEMO = HERE / "fixtures" / "ui_demo"
 STORAGE = ROOT / ".ui-dev-webview"                      # the window's settings and chats (WebView2's profile)
 PORT = 8090
 TITLE = "Mantissa (UI dev)"
-BACKGROUND = "#191919"                                  # the page's dark background: no white flash as it loads
+BACKGROUND = "#0f0f0f"                                  # the page's dark background: no white flash as it loads
 SIZE, MIN_SIZE = (1280, 860), (420, 560)
 READY_S = 60
 

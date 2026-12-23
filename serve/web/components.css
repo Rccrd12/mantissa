@@ -35,6 +35,8 @@ a:hover { color: var(--st-ink); }
 .model-logo { display: inline-grid; place-items: center; flex: none; border-radius: 9px; background: var(--st-surface-2); color: var(--st-ink); }
 .model-logo img { display: block; }
 [data-theme="dark"] .model-logo img.is-mono, :root:not([data-theme="light"]) .model-logo img.is-mono { filter: invert(1); }
+/* Qwen's own blue is too deep to read on dark grey: a lighter one there */
+:root:not([data-theme="light"]) .model-logo img[src*="logo-qwen"] { filter: contrast(.6) brightness(1.4); }
 
 /* ---------------------------------------------------------------- buttons
    Flat: a 1px edge, tight corners, no gradient and no shadow (the --mt-* tokens, mantissa.css).  Every kind has its hover, pressed (:active), focus (the ring, keyboard only) and

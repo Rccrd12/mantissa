@@ -1,21 +1,21 @@
-/* Mantissa UI - the Settings dialog: two columns with a hairline between them, as the app itself - the list
+/* Mantissa UI - the Settings dialog: two panels on the darker ground, as the app itself - the list
    of pages on the left (each with its state on the right: the theme, Custom, the servers, the answers counted, the
    version), the open page on the right, its title fixed above it and the page in inset groups of rows below.  The page
    picked: a fill and a coral icon, never an outline.  On a phone: the whole screen, the list of pages
    first, each page with a way back; the notch and the home bar keep their room (env(safe-area-inset-*)).
    The shared tokens (--mt-*) are mantissa.css'; each has a fallback here. */
 
-/* ---------------------------------------------------------------- the dialog and its two columns */
+/* ---------------------------------------------------------------- the dialog: the ground and its two panels */
 /* (.dialog.settings: wins over every .dialog rule, mantissa.css' corners too) */
 .dialog.settings { width: min(1080px, 100%); height: min(820px, calc(100vh - 48px)); max-height: none; display: grid;
-                   grid-template-columns: 280px minmax(0, 1fr); gap: 0; padding: 0; border: 0; border-radius: var(--mt-r-dialog, 14px);
-                   background: var(--st-bg); box-shadow: 0 0 0 1px var(--st-line-strong), 0 24px 60px rgba(0, 0, 0, .45); }
+                   grid-template-columns: 280px minmax(0, 1fr); gap: 6px; padding: 6px; border: 0; border-radius: calc(var(--mt-r-card, 12px) + 5px);
+                   background: var(--mt-ground); box-shadow: 0 0 0 1px var(--st-line-strong), 0 24px 60px rgba(0, 0, 0, .45); }
 .dialog.settings:focus { outline: none; }
 [data-theme="light"] .dialog.settings { box-shadow: 0 0 0 1px rgba(23, 24, 27, .06), 0 24px 60px rgba(23, 24, 27, .18); }
-.set-nav, .set-panel { min-height: 0; }
+.set-nav, .set-panel { min-height: 0; border: 1px solid var(--mt-panel-bd, transparent); border-radius: var(--mt-r-card, 12px); }
 
 /* ---------------------------------------------------------------- the list of pages */
-.set-nav { display: flex; flex-direction: column; gap: 2px; padding: 16px 12px; border-right: 1px solid var(--st-line); background: var(--st-side); overflow-y: auto; }
+.set-nav { display: flex; flex-direction: column; gap: 2px; padding: 16px 12px; background: var(--st-side); overflow-y: auto; }
 .set-nav__top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 2px 8px 12px; }
 .set-nav__top h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.02em; line-height: 1.2; }
 .set-close--list, .set-ptop { display: none; }
@@ -120,15 +120,15 @@
 .themes__cap span span { font-size: 12.5px; color: var(--st-ink-muted); }
 .themes__radio { width: 18px; height: 18px; flex: none; margin-top: 1px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--st-ink-muted); }
 .themes > button[aria-checked="true"] .themes__radio { box-shadow: inset 0 0 0 5px var(--st-accent); background: var(--st-accent-ink); }
-/* a theme in miniature: the sidebar and the page with two lines and its coral button - each theme's own colours */
+/* a theme in miniature: the ground, a sidebar and a page with two lines and its coral button - each theme's own colours */
 .thumb { position: relative; display: block; height: 78px; border-radius: 7px; overflow: hidden; }
-.mini { position: absolute; inset: 0; display: grid; grid-template-columns: 30% 1fr; }
-.mini--dark { background: #191919; }
-.mini--light { background: #ffffff; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .08); }
+.mini { position: absolute; inset: 0; display: grid; grid-template-columns: 30% 1fr; gap: 4px; padding: 5px; }
+.mini--dark { background: #0f0f0f; }
+.mini--light { background: #ebebeb; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .06); }
 .mini--cut { clip-path: polygon(62% 0, 100% 0, 100% 100%, 38% 100%); }
-.mini__side, .mini__page { display: flex; flex-direction: column; gap: 6px; padding: 12px 10px; }
-.mini--dark .mini__side { background: #141414; border-right: 1px solid #292929; }
-.mini--light .mini__side { background: #f7f7f7; border-right: 1px solid #ebebeb; }
+.mini__side, .mini__page { display: flex; flex-direction: column; gap: 6px; padding: 10px 9px; border-radius: 4px; }
+.mini--dark .mini__side, .mini--dark .mini__page { background: #191919; box-shadow: inset 0 0 0 1px #242424; }
+.mini--light .mini__side, .mini--light .mini__page { background: #ffffff; }
 .mini i { display: block; height: 5px; width: 80%; border-radius: 3px; }
 .mini i:nth-child(2) { width: 55%; }
 .mini__side i { height: 4px; }
@@ -150,7 +150,7 @@
 .tprev__fold { height: 28px; padding: 0 8px 0 12px; border-radius: var(--mt-r-chip, 7px); border: 1px solid var(--st-line-strong);
                font-weight: 600; color: var(--st-ink-soft); }
 .tprev__fold .st-icon { color: var(--st-ink-muted); }
-.tprev__fold--cap { gap: 8px; padding: 0; border: 0; color: var(--st-ink-muted); font-weight: 500; }
+.tprev__fold--cap { gap: 8px; padding: 0 8px 0 9px; border-color: var(--mt-edge, var(--st-line-strong)); border-radius: var(--mt-r-ctl, 8px); color: var(--st-ink-muted); font-weight: 500; }
 .tprev__text { min-width: 0; color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tprev__text--a { color: var(--st-ink-soft); }
 .tprev__text--off { font-style: italic; }
@@ -514,7 +514,7 @@
   .presets { gap: 6px; }
   .presets > button { padding: 10px 10px 11px; }
   .presets .num { white-space: normal; font-size: 11.5px; line-height: 1.35; }
-  .presets__pick { top: 12px; right: 10px; }
+  .presets__pick { position: static; margin-bottom: 3px; }
   .set-think__head { flex-direction: column; gap: 10px; }
   .set-slider { grid-template-columns: minmax(0, 1fr) 60px 28px; gap: 6px 12px; min-height: 0; padding: 14px 0; }
   .set-slider__text { grid-column: 1 / -1; }

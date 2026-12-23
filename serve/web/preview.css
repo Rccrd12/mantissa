@@ -99,15 +99,17 @@
 /* the chat keeps room to be read: the panel gives way first (down to its own least width) */
 .shell:has(> .pv) > .chat { min-width: 440px; }
 
-/* a wide screen: a column beside the chat, its bar as tall as the chat's */
+/* a wide screen: a panel of its own on the ground, as the chat (its edge and corners: mantissa.css); the gap between them drags it */
 @media (min-width: 768px) {
+  .pv__grip { left: calc(-1 * var(--mt-gap, 8px) - 1px); width: var(--mt-gap, 8px); }
+  .pv__grip::after { left: calc(50% - 1px); top: 12px; bottom: 12px; border-radius: 2px; }
   .pv__head { padding: 0 12px 0 10px; }
   .pv__body { padding: 0 12px 12px; }
 }
 
-/* full screen, inside Mantissa: over the sidebar and the chat, edge to edge; Escape or the button leaves it */
-.pv--full { position: fixed; inset: 0; z-index: 45; width: auto; height: auto; min-width: 0; max-width: none;
-            border-left: 0; animation: pv-grow .18s var(--st-ease); }
+/* full screen, inside Mantissa: over the sidebar and the chat, on the ground's margin; Escape or the button leaves it */
+.pv--full { position: fixed; inset: var(--mt-gap, 0); z-index: 45; width: auto; height: auto; min-width: 0; max-width: none;
+            box-shadow: 0 0 0 var(--mt-gap, 0px) var(--mt-ground); animation: pv-grow .18s var(--st-ease); }
 @keyframes pv-grow { from { opacity: .4; transform: scale(.985); } }
 @media (prefers-reduced-motion: reduce) { .pv--full { animation: none; } }
 

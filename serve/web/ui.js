@@ -13,7 +13,7 @@ export const Icon = ({name, sm, lg, cls = ""}) => html`
 // which stay the same in both themes, as an app's icon does)
 export const MantissaMark = ({size = 28}) => html`
   <svg class="mantissa-mark" width=${size} height=${size} viewBox="0 0 32 32" aria-hidden="true">
-    <rect width="32" height="32" rx="8" fill="#212121"/>
+    <rect width="32" height="32" rx="8" fill="#17181b"/>
     <rect x="5.5" y="9" width="3" height="14" rx="1.5" fill="#ececee"/><circle cx="11.5" cy="21.1" r="1.9" fill="#ff8a5b"/>
     <rect x="14.5" y="11" width="3" height="12" rx="1.5" fill="#ececee"/>
     <rect x="19" y="14" width="3" height="9" rx="1.5" fill="#ececee" fill-opacity=".72"/>

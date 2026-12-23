@@ -66,8 +66,8 @@
 .mdl-switch { flex: none; }
 .mdl-more { flex: none; width: 32px; height: 32px; margin-right: -6px; color: var(--st-ink-muted); }
 .mdl-row__warn { margin: -4px 20px 12px 74px; }
-/* the running model: a faint accent wash (no outline, no notch: its Running badge says it) */
-.mdl-row.is-running { background: color-mix(in srgb, var(--st-accent) 3.5%, transparent); }
+/* the running model: a shade lighter (no outline, no notch: its Running badge says it) */
+.mdl-row.is-running { background: color-mix(in srgb, var(--st-ink) 2.5%, transparent); }
 .mdl-row.is-loading { background: color-mix(in srgb, var(--st-info) 4%, transparent); }
 /* one model open at a time: its line a control (a quiet hover while closed, a chevron at its end), its body sliding open */
 .mdl-model > .mdl-row__line { cursor: pointer; transition: background 140ms var(--st-ease), padding 240ms var(--mt-ease-out, var(--st-ease)); }

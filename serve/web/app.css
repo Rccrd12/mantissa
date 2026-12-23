@@ -155,8 +155,10 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
              background: transparent; color: var(--st-ink); font-size: 17px; font-weight: 600; white-space: nowrap; }
 .model-btn .st-icon { color: var(--st-ink-muted); }
 .model-btn:hover, .model-btn.is-open { background: var(--st-surface-2); }
-/* the model and its context, side by side: the model's button (its logo, its name), a rule, the context meter */
-.head-cap { display: flex; align-items: center; height: 36px; }
+/* the model and its context, one capsule: the model's button (its logo, its name), a rule, the context meter.  Its corners
+   follow the button's inside it (2px in) */
+.head-cap { display: flex; align-items: center; height: 38px; padding: 1px; border-radius: calc(var(--mt-r-ctl, 8px) + 2px);
+            border: 1px solid var(--mt-edge, var(--st-line-strong)); }
 .head-cap__model { display: flex; align-items: center; gap: 9px; height: 34px; min-width: 0; padding: 0 10px 0 3px; border: 0;
                    border-radius: var(--mt-r-ctl, 8px); background: transparent; color: var(--st-ink); font-size: 15px; font-weight: 600;
                    white-space: nowrap; transition: background 120ms var(--st-ease); }
@@ -265,8 +267,8 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
    each tool call, the true numbers; live or opened, a card with its steps on a rail, the tool calls square nodes on it */
 .think { align-self: stretch; min-width: 0; }
 .think[hidden] { display: none; }
-.think-cap { align-self: flex-start; display: inline-flex; align-items: center; gap: 9px; max-width: 100%; height: 30px; margin-left: -8px; padding: 0 8px;
-             border: 0; border-radius: var(--mt-r-ctl, 8px); background: transparent;
+.think-cap { align-self: flex-start; display: inline-flex; align-items: center; gap: 9px; max-width: 100%; height: 32px; padding: 0 9px 0 10px;
+             border: 1px solid var(--mt-edge, var(--st-line-strong)); border-radius: var(--mt-r-ctl, 8px); background: transparent;
              color: var(--st-ink-muted); font: inherit; font-size: var(--st-fs-md); font-weight: 500;
              white-space: nowrap; cursor: pointer; transition: background 120ms var(--st-ease), color 120ms var(--st-ease); }
 .think-cap:hover { background: var(--mt-quiet-hover, var(--st-fill)); color: var(--st-ink); }
@@ -729,9 +731,9 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 /* ideas: four tiles, two by two - an icon, what it asks for, a line of detail */
 .ideas { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .idea { display: flex; align-items: center; gap: 12px; width: 100%; height: 100%; padding: 12px 14px; border-radius: var(--mt-r-card, 12px);
-        border: 1px solid var(--mt-edge, var(--st-line-strong)); background: transparent; color: var(--st-ink); text-align: left;
-        transition: background 160ms var(--st-ease), border-color 160ms var(--st-ease); }
-.idea:hover { background: var(--st-card); border-color: var(--mt-ctl-bd-hover, var(--st-line-strong)); }
+        border: 0; background: var(--st-card); color: var(--st-ink); text-align: left;
+        transition: background 160ms var(--st-ease); }
+.idea:hover { background: var(--st-surface-2); }
 /* (the icon quiet; coral once the idea is touched) */
 .idea__icon { display: grid; place-items: center; flex: none; width: 20px; height: 20px;
               color: var(--st-ink-muted); transition: color 160ms var(--st-ease); }

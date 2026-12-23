@@ -1,6 +1,6 @@
-/* Mantissa - the look: neutral dark grey, one flat page, one coral accent (Manrope).
-   Loaded after every other stylesheet: it sets the tokens and lays the sidebar and the page side by side, edge to edge, a
-   hairline between them. The structure and the behaviour stay in app.css and the scripts. */
+/* Mantissa - the look: neutral dark grey, two flat panels, one coral accent (Manrope).
+   Loaded after every other stylesheet: it sets the tokens and lays the sidebar and the page out as two panels with a thin
+   edge on a darker ground. The structure and the behaviour stay in app.css and the scripts. */
 
 /* Manrope (SIL Open Font License 1.1, serve/web/fonts/OFL-manrope.txt): one variable font, weights 200-800 */
 @font-face{font-family:"Manrope";src:url("../fonts/manrope-latin-wght.woff2") format("woff2-variations");font-weight:200 800;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
@@ -15,11 +15,14 @@
   --st-r-xs:5px; --st-r-sm:7px; --st-r-row:8px; --st-r-md:10px; --st-r-lg:12px; --st-r-xl:14px; --st-r-box:16px;
 
   --mt-side:284px;
+  --mt-gap:8px;             /* between the panels and around them */
+  --mt-panel-r:12px;        /* a panel's corners */
 
-  /* neutral greys, no blue in them: the ground, the page, the fills on it */
-  --mt-ground:#191919;
-  --st-side:#141414;
-  --st-side-glass:#141414;
+  /* neutral greys, no blue in them: the ground, the panels on it, the fills inside them */
+  --mt-ground:#0f0f0f;
+  --mt-panel-bd:#242424;    /* a panel's edge */
+  --st-side:#191919;
+  --st-side-glass:#191919;
   --st-glass-sheen:transparent;
   --st-glass-edge:transparent;
   --st-bg:#191919;
@@ -27,7 +30,7 @@
   --st-surface-2:#262626;
   --st-surface-3:#333333;
   --st-open:#262626;
-  --st-glass-hover:#1e1e1e;
+  --st-glass-hover:#212121;
   --st-line:#292929;
   --st-line-strong:#383838;
   --st-card:#202020;
@@ -64,6 +67,7 @@
   --mt-r-dialog:14px;       /* dialogs */
   /* motion: what opens (menus, dialogs, toasts, a switch's knob) arrives fast and settles slowly; the rest eases (--st-ease) */
   --mt-ease-out:cubic-bezier(.16,1,.3,1);
+  --mt-key-bg:#232323;      /* a key that stands out from the rest: New chat */
   --mt-ctl-bg:transparent; --mt-ctl-bg-hover:#272727; --mt-ctl-bg-press:#1f1f1f;
   --mt-ctl-bd:#353535; --mt-ctl-bd-hover:#4b4b4b;
   --mt-ctl-hi:inset 0 0 0 transparent;   /* (no light on top, no lift, no press: a shadow list still needs a value) */
@@ -81,10 +85,10 @@
   --mt-kbd-bg:transparent; --mt-kbd-bd:#353535; --mt-kbd-ink:#989898;
 }
 [data-theme="light"]{
-  --mt-ground:#ffffff;
-  --st-side:#f7f7f7; --st-side-glass:#f7f7f7; --st-bg:#ffffff;
+  --mt-ground:#ebebeb; --mt-panel-bd:#e0e0e0;
+  --st-side:#ffffff; --st-side-glass:#ffffff; --st-bg:#ffffff;
   --st-surface:#ffffff; --st-surface-2:#f2f2f2; --st-surface-3:#e5e5e5;
-  --st-open:#ebebeb; --st-glass-hover:#f0f0f0;
+  --st-open:#f0f0f0; --st-glass-hover:#f6f6f6;
   --st-line:#ebebeb; --st-line-strong:#dcdcdc;
   --st-card:#f6f6f6; --st-inset:#ffffff; --st-hair:#e7e7e7; --st-fill:#ececec; --st-fill-hover:#e2e2e2; --st-seg-on:#ffffff;
   --st-ink:#191919; --st-ink-soft:#3d3d3d; --st-ink-muted:#666666;
@@ -99,6 +103,7 @@
   --st-shadow-pop:0 0 0 1px #dcdcdc,0 12px 32px rgba(0,0,0,.12);
   --st-shadow-soft:0 0 0 1px #ebebeb,0 4px 14px rgba(0,0,0,.06);
 
+  --mt-key-bg:#ffffff;
   --mt-ctl-bg:#ffffff; --mt-ctl-bg-hover:#f5f5f5; --mt-ctl-bg-press:#ededed;
   --mt-ctl-bd:#dadada; --mt-ctl-bd-hover:#c2c2c2;
   --mt-quiet-hover:rgba(0,0,0,.05); --mt-quiet-press:rgba(0,0,0,.08);
@@ -111,32 +116,27 @@
   --mt-kbd-bg:#ffffff; --mt-kbd-bd:#dadada; --mt-kbd-ink:#5c5c5c;
 }
 
-/* ---------------------------------------------------------------- the sidebar and the page, side by side */
+/* ---------------------------------------------------------------- the panels: sidebar and page float on the ground */
 html, body { background: var(--mt-ground); }
 @media (min-width: 768px) {
-  .side { box-sizing: border-box; padding: 10px 12px 0; border-right: 1px solid var(--st-line);
-          background: var(--st-side); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none; }
-  .shell > .chat, .shell > .mon { border-left: 0; overflow: hidden; }
+  .shell { padding: var(--mt-gap); gap: var(--mt-gap); box-sizing: border-box; }
+  .side, .shell > .chat, .shell > .mon, .shell > .pv { box-sizing: border-box; border: 1px solid var(--mt-panel-bd); border-radius: var(--mt-panel-r); }
+  .side { padding: 10px 11px 11px; background: var(--st-side); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none; }
+  .shell > .chat, .shell > .mon { overflow: hidden; }
   .chat-head { height: 56px; padding: 0 14px 0 16px; border-bottom: 1px solid var(--st-line); }
 }
 
 /* ---------------------------------------------------------------- the sidebar (rows, labels, the status card: app.css) */
 .side__brand { font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
 .mantissa-mark { display: block; flex: none; }
-/* (the model's status: the sidebar's foot, a hairline over it, edge to edge) */
-.side__foot { margin: 0 -12px; padding: 0; border-top: 1px solid var(--st-line); }
-.status-card { padding: 12px 20px 14px; border: 0; border-radius: 0; background: transparent; }
-.status-card:hover { background: var(--st-glass-hover); }
-.status-card__mem { padding-top: 0; border-top: 0; }
-.status-card__bar { height: 3px; background: var(--st-surface-3); }
-.status-card__bar > .is-read, .status-card__meter.mem .is-ram { background: var(--st-ink-muted); opacity: 1; }
-.status-card__meter.is-warn .is-read, .status-card__meter.mem.is-warn .is-ram { background: var(--st-warn); }
-.status-card__meter.is-danger .is-read { background: var(--st-danger); }
+.side__foot { border-top: 0; }
 
 /* ---------------------------------------------------------------- the page's header */
 /* (the phone's model button; wider, the model and its context: app.css .head-cap) */
 .model-btn { height: 40px; padding: 0 14px; border-radius: var(--mt-r-ctl, 8px); background: var(--st-fill); font-size: 15px; font-weight: 600; }
 .model-btn:hover, .model-btn.is-open { background: var(--st-fill-hover); }
+/* a page's name in the phone's bar: a title, not a button */
+span.model-btn { background: none; }
 .chat--empty .chat-head { border-bottom-color: transparent; }   /* (a new chat: nothing scrolls under it) */
 
 /* ---------------------------------------------------------------- messages */
@@ -181,11 +181,13 @@ html, body { background: var(--mt-ground); }
   border-radius: var(--mt-r-ctl); }
 .chip:not(.chip--file) { border-radius: var(--mt-r-chip); }   /* (a chip is not a pill: only the switch and status dots are) */
 
-/* the sidebar's first row: New chat, the only one with an edge, its + coral (its keycaps on hover or focus); Search is a
-   row like the ones under it, its Ctrl K always shown */
-.side .nav-item--new { height: 36px; margin: 0 0 8px; padding: 0 7px 0 9px; border: 1px solid var(--mt-ctl-bd); background: var(--mt-ctl-bg); color: var(--st-ink); }
+/* the sidebar's first two rows: New chat a key with a coral + (its keycaps on hover or focus); Search a field with Ctrl K */
+.side .nav-item--new { height: 36px; margin: 0 0 6px; padding: 0 7px 0 9px; border: 1px solid var(--mt-ctl-bd); background: var(--mt-key-bg); color: var(--st-ink); }
 .side .nav-item--new:hover { background: var(--mt-ctl-bg-hover); border-color: var(--mt-ctl-bd-hover); }
 .side .nav-item--new:active { background: var(--mt-ctl-bg-press); }
 .nav-item > .nav-item__plus { display: grid; place-items: center; width: 18px; height: 18px; flex: none; color: var(--st-accent-text); }
 .nav-item__plus .st-icon { --st-icon-stroke: 2.2; }
+.side .nav-item--search { height: 36px; margin-bottom: 12px; padding: 0 7px 0 9px; border: 1px solid var(--mt-ctl-bd); color: var(--mt-ink-faint); }
+.side .nav-item--search:hover { background: transparent; border-color: var(--mt-ctl-bd-hover); color: var(--st-ink-muted); }
+.side .nav-item--search > .st-icon { color: var(--mt-ink-faint); }
 .side .nav-item--search .kbd { opacity: 1; }
