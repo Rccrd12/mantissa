@@ -10,7 +10,7 @@ A config's settings, as the page shows them (None: the engine's own default, or 
   Inkling (mantissa-ik2: it stops at a flag it does not know - only its own are written): parallel, cache_gb,
              prefill_chunk, cpu_threads
   Gemma 4 (mantissa-gemma4, the same: only its own): cache_gb, prefill_chunk, cpu_threads
-  a model on llama.cpp: none of its own (llama.cpp fits the model to the free memory itself), text only
+  a model on llama.cpp: none of its own (llama.cpp fits the model to the free memory itself)
 apply() writes them back into the config's "args", "env", "gpu" and "vision" - its other keys as they are."""
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ IK2_KEYS = ("context", "images", "gpus", "env", "parallel", "cache_gb", "prefill
 # Gemma 4 (mantissa-gemma4: one GPU, one answer at a time, text only; it stops at a flag it does not know): its expert
 # cache (--cache-gb), prompt chunk (--chunk) and CPU lane's threads (--cpu-threads: 0 none, empty the engine's own)
 GEMMA4_KEYS = ("context", "images", "gpus", "env", "cache_gb", "prefill_chunk", "cpu_threads", "draft")
-LLAMA_KEYS = ("context", "gpus", "env")
+LLAMA_KEYS = ("context", "images", "gpus", "env")   # (images: its "vision" is the mmproj alone, llama.cpp runs it)
 MISTRAL5_KEYS = ("context", "images", "gpus", "env", "draft")   # (mantissa-nemochonk: its settings through env)
 
 
@@ -259,7 +259,8 @@ def choices(cfg: dict) -> dict:
 
 def _choices(cfg: dict) -> dict:
     if family(cfg) == "llama":
-        return {"draft": [], "images": False, "text_only": True}
+        images = bool(cfg.get("vision") or cfg.get("vision_off"))
+        return {"draft": [], "images": images, "text_only": not images}
     if family(cfg) == "qwen":                          # (images: the setup's mantissa-vision entry, on or kept off)
         df, mtp = qwen_dflash2(cfg) is not None, qwen_mtp(cfg) is not None
         return {"draft": (["auto"] if df and mtp else []) + (["dflash2"] if df else []) +
@@ -289,6 +290,7 @@ def settings_of(cfg: dict) -> dict:
                    low_memory=str(mantissa_names.lookup(env, "MANTISSA_SPILL") or "0").strip() not in ("", "0"))
         return out
     if engine(cfg) == "llama":
+        out.update(images=bool(cfg.get("vision")))
         return out
     if engine(cfg) == "mistral5":                       # (mantissa-nemochonk: its other settings are its env's)
         out.update(images=bool(cfg.get("vision")), draft="mtp" if flag(args, "--mtp") else "none")
@@ -377,9 +379,6 @@ def apply(cfg: dict, settings: dict) -> dict:
     else:
         out.pop("env", None)
 
-    if fam == "llama":
-        out["args"] = args
-        return out
     if fam == "gemma4" and len(set(gpus)) > 1:
         raise ValueError("GPUs: Gemma 4's engine runs on one GPU - pick one")
     if fam == "mistral5" and len(set(gpus)) > 1:
@@ -393,6 +392,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         out["vision"] = out.pop("vision_off")
     elif not s.get("images") and out.get("vision"):
         out["vision_off"] = out.pop("vision")           # (kept, so Images can be switched on again)
+    if fam == "llama":
+        out["args"] = args
+        return out
     if fam == "qwen":
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this pack has no MTP drafter (the setup builds it)" if s.get("draft") == "mtp"

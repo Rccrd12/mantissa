@@ -4165,6 +4165,45 @@ def llama_step(a) -> None:
     ok(f"engine: llama.cpp {llamacpp.shown(b)}")
 
 
+def llama_vision_step(a, v: dict, d: Path, gguf: Path) -> dict | None:
+    """Step 7 for a model on llama.cpp (--no-vision: text only): its image encoder, the mmproj file its repository has
+    (downloaded into <model folder>/vision) or beside the GGUF on this PC, as the config's "vision" entry; None: none."""
+    if getattr(a, "no_vision", False):
+        return None
+    import hf_quant
+    if v.get("path"):
+        name = hf_quant.projector([x.name for x in gguf.parent.glob("*.gguf")])
+        f = gguf.parent / name if name else None
+        if f is None or MI.whole_gguf(f) is not None:
+            return None
+        step(7, "images (the vision encoder)")
+        ok(f"pictures: ON - {f.name}, used where it is")
+        return {"mmproj": str(f)}
+    try:
+        sha = hf_quant.commit(v["repo"])
+        tree = hf_quant.tree(v["repo"], sha)
+        mm = hf_quant.projector(tree, next((x["path"] for x in tree if x["path"].rsplit("/", 1)[-1] == gguf.name), ""))
+    except (OSError, ValueError, SystemExit) as e:
+        have = sorted((d / "vision").glob("*.gguf")) if (d / "vision").is_dir() else []
+        if have and MI.whole_gguf(have[0]) is None:
+            return {"mmproj": str(have[0])}
+        warn(f"the vision encoder could not be looked for ({e}): the model reads text only ({ME} --setup asks again)")
+        return None
+    if mm is None or not mm.get("sha256"):
+        return None
+    step(7, "images (the vision encoder)")
+    folder, _, name = mm["path"].rpartition("/")
+    f = d / "vision" / name
+    form = {"about": f"{v['file_name']}'s vision encoder (it lets the model read pictures)", "repo": v["repo"], "revision": sha,
+            "folder": folder, "files": {name: mm["size"]}, "sha256": {name: mm["sha256"]}, "download_gb": mm["size"] / 1e9,
+            "format": "mmproj", **({"gated": True} if v.get("gated") else {})}
+    if file_incomplete(form, f) and not offer_download(a, f"the vision encoder ({mm['size'] / 1e9:.1f} GB)", d / "vision", [f], form, addon=True):
+        warn(f"the vision encoder was not downloaded: the model reads text only ({ME} --setup asks again)")
+        return None
+    ok(f"pictures: ON - {name}")
+    return {"mmproj": str(f)}
+
+
 def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
     """Another mixture-of-experts model (--add-model, MOE_SOURCE): the PC (an NVIDIA GPU from the RTX 20 series, as Gemma
     4's engine), the context (up to what it was trained for) and the folder, the engine (build/mantissa-gemma4), the
@@ -4178,7 +4217,7 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
     name = v["file_name"]
     S.model_named(name)
     if in_window():
-        S.UI.plan(INKLING_STEPS)
+        S.UI.plan({**INKLING_STEPS, 7: "Download"} if on_llama and not getattr(a, "no_vision", False) else INKLING_STEPS)
     chose = pc is not None
     pc = pc or check_pc(a)                             # 1
     g = gemma4_gpu(pc)
@@ -4246,6 +4285,7 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
             stamp_pack(d, shards)
     if not on_llama:
         ok("tokenizer: written from the model file")
+    vision = llama_vision_step(a, v, d, gguf) if on_llama else None   # 7
     step(8, "the configuration" if in_window() else "the configuration and the start script")   # 8
     port = a.port or old.get("port") or 8080
     args = ["--model", str(gguf), "--max-context", str(ctx)] + (["--arch-untested"] if v.get("untested") else [])
@@ -4263,6 +4303,8 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
         fit = [x["index"] for x in pc["gpus"] if int(x.get("arch") or 0) >= llamacpp.MIN_CC and not x.get("unified_memory")]
         cfg = {"exe": str(llamacpp.exe()), "args": args, "cwd": str(ROOT), "model_name": Q.slug(name), "gpu": fit,
                "sampling": sampling, "port": port}
+        if vision:                                      # (Images switched off on the Models page stays off)
+            cfg["vision_off" if old.get("vision_off") and not old.get("vision") else "vision"] = vision
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if (old.get(k) if old.get(k) is not None else (before or {}).get(k)) is not None:
             cfg[k] = old.get(k) if old.get(k) is not None else before[k]

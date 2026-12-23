@@ -1155,7 +1155,7 @@ function Engines() {
     <${Row} icon="mantissa" label="Mantissa Engine" cls="set-row--wrap" sub="Qwen, Inkling, Mistral and other MoE models">
       ${E.mantissa.running ? html`<${Running}/>` : null}<span class="set-item__state num">v${E.mantissa.version}</span><//>
     <${Row} icon="box" label="llama.cpp" cls="set-row--wrap" sub=${l.unsupported ? `${l.unsupported}.`
-      : l.installed ? "Every other model, dense ones too. Text only." : "Not installed. It downloads with the first model that needs it."}>
+      : l.installed ? "Every other model, dense ones too" : "Not installed. It downloads with the first model that needs it."}>
       ${l.running ? html`<${Running}/>` : null}${l.installed ? html`<span class="set-item__state num" title=${`Build ${l.installed.tag}`}>${l.installed.shown}</span>` : null}<//>
     <//>
     <${LlamaCard} l=${l}/>`;

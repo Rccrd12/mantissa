@@ -250,6 +250,21 @@ class Repository(unittest.TestCase):
                          ("moe", "Q4_K_M", "someone/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M"))
         self.assertEqual(v["name"], "Qwen3-30B-A3B-Instruct-2507")
 
+    def test_a_model_on_llama_cpp_says_whether_it_reads_images(self):
+        name, (meta, t) = "Llama-9-8B-Q4_K_M.gguf", dense()
+        for files, note in (({}, MA.LLAMA_LIMITS), ({"mmproj-BF16.gguf": b"x", "mmproj-F16.gguf": b"x"}, MA.LLAMA_IMAGES)):
+            v = MA.look("someone/Llama-9-8B-GGUF:Q4_K_M", opener=FakeHF("someone/Llama-9-8B-GGUF", {
+                name: header(meta, t), **files}))
+            self.assertEqual((v["family"], [n for n in v["notes"] if n in (MA.LLAMA_LIMITS, MA.LLAMA_IMAGES)]),
+                             ("llama", [note]))
+
+    def test_the_image_encoder_of_a_repository(self):
+        P = MA.hf_quant.projector
+        self.assertEqual(P(["mmproj-BF16.gguf", "mmproj-F16.gguf", "mmproj-F32.gguf", "m-F16.gguf"]), "mmproj-F16.gguf")
+        self.assertEqual(P(["mmproj-F32.gguf", "mmproj-BF16.gguf"]), "mmproj-BF16.gguf")
+        self.assertEqual(P(["other/mmproj-F16.gguf", "Q4/mmproj-Q8_0.gguf"], "Q4/m.gguf"), "Q4/mmproj-Q8_0.gguf")
+        self.assertIsNone(P(["m-F16.gguf"]))
+
     def test_a_quant_it_does_not_have(self):
         with self.assertRaises(ValueError) as e:
             MA.look("someone/Qwen3-30B-A3B-Instruct-2507-GGUF:IQ1_S", opener=self.hf)

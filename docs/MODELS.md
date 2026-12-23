@@ -208,7 +208,7 @@ which engine runs it:
 The files are downloaded pinned to the repository's commit and checked by sha256 (a file on this PC is used where it
 is); the tokenizer and the chat template are written from the GGUF (byte-level BPE with the pre-tokenizers of Qwen,
 Qwen2, GLM-4/5, DeepSeek-V3, Flint, o200k and Gemma's SentencePiece); the sampling is the one the GGUF names, else
-temperature 0.7, top-p 0.95. Such a model runs text only and without a drafter, and is not measured by Mantissa: the
+temperature 0.7, top-p 0.95. On the MoE engine such a model runs text only and without a drafter. Mantissa has not measured it: the
 setup, the card and the Models page say so. Its engine settings are the MoE engine's
 ([SETTINGS.md](SETTINGS.md)); the PC tuning does not cover it yet.
 
@@ -222,9 +222,12 @@ installed with a click on **Update**; when the loaded model does not start with 
 
 The chats, the API, the tools, the Monitor and the model switch are the same. What is different:
 
-- text only: no pictures, no drafter;
+- pictures work when the model's repository has its image encoder, an `mmproj` file: the setup downloads it with the
+  model (`--no-vision`: not) and the Models page has its **Images** switch; no videos, no drafter;
+- the loop guard works on the thinking, the answer and the same tool call made again and again; the text inside a tool
+  call is not watched;
 - the chat template, the tokenizer and the tool calls are llama.cpp's, read from the GGUF;
-- the loop guard, the language correction, the PC tuning and `--bench` do not cover it;
+- the language correction, the PC tuning and `--bench` do not cover it;
 - the setup starts it at a 16K context: a dense model that leaves the VRAM slows down much more than a MoE one;
 - `"args"` in its config go to `llama-server` as they are, after `--model` and `--max-context`.
 

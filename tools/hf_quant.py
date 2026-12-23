@@ -154,6 +154,21 @@ def quants(files: list[dict], repo: str | None = None) -> dict[str, list[dict]]:
     return dict(sorted(by.items(), key=lambda kv: sum(f["size"] for f in kv[1])))
 
 
+def projector(files: list, beside: str = "") -> dict | str | None:
+    """The image encoder (llama.cpp's mmproj) among a repository's files (tree()'s) or a folder's file names: the F16
+    one first, of those in the model's own folder (`beside`: its path) or at the root; None: it has none."""
+    def path(f):
+        return f["path"] if isinstance(f, dict) else str(f)
+    folder = beside.rsplit("/", 1)[0] if "/" in beside else ""
+    found = [f for f in files if "mmproj" in path(f).rsplit("/", 1)[-1].lower() and path(f).lower().endswith(".gguf")
+             and (path(f).rsplit("/", 1)[0] if "/" in path(f) else "") in ("", folder)]
+
+    def rank(f):
+        name = path(f).rsplit("/", 1)[-1].lower()
+        return next((i for i, t in enumerate((r"(?<!b)f16", "bf16", "q8_0", "f32")) if re.search(t, name)), 4)
+    return min(found, key=lambda f: (rank(f), path(f))) if found else None
+
+
 def check(repo: str, sha: str, first: str, opener=None) -> dict:
     """The first shard's header (and the other shards', for their tensors) read in ranges: whether an engine runs
     it.  {"ok", "problems", "architecture", "name", "ple_file" (the shard with the n-gram table, or None),

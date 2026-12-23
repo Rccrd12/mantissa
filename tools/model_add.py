@@ -52,6 +52,7 @@ NOT_MEASURED = "Not measured by Mantissa: it may run slower or answer worse than
 UNTESTED = "Mantissa never ran this architecture: it may not start, or answer wrong."
 MOE_LIMITS = "Runs on the MoE engine, text only and without a drafter."
 LLAMA_LIMITS = "Runs on llama.cpp, text only."
+LLAMA_IMAGES = "Runs on llama.cpp and reads images."
 LLAMA_DOWNLOAD = "llama.cpp downloads with it once, about 0.7 GB."
 
 
@@ -184,7 +185,7 @@ def own_route(c: dict, shards: int = 1) -> dict:
 
 
 def verdict(c: dict, *, repo: str | None = None, quant: str | None = None, path: str | None = None,
-            files: dict | None = None, gated: bool = False, unsloth_listed: bool = False) -> dict:
+            files: dict | None = None, gated: bool = False, unsloth_listed: bool = False, images: bool = False) -> dict:
     """The answer for one file: what it is, its size, the family that sets it up and the key the setup takes
     (--add-model's: ORG/NAME:QUANT, or the file's path), the problems and warnings."""
     r = route(c, len(files or {}) or 1)
@@ -193,6 +194,8 @@ def verdict(c: dict, *, repo: str | None = None, quant: str | None = None, path:
     if not unsloth_listed:
         w.insert(0, NOT_MEASURED)
     fam = r["family"]
+    if fam == "llama" and images:
+        r["notes"] = [LLAMA_IMAGES if n == LLAMA_LIMITS else n for n in r["notes"]]
     return {"kind": "file", "ok": r["ok"], "family": fam, "untested": r["untested"],
             "engine": ENGINE_SHOWN.get(fam), "name": shown_name(fam, c, repo, path),
             "file_name": model_name(c, repo, path), "architecture": c.get("architecture"),
@@ -222,12 +225,14 @@ def look(text: str, quant: str | None = None, opener=None) -> dict:
             raise ValueError(f"{first.name} is not a GGUF file Mantissa can read ({e})") from None
         shards = [Path(n) for n in GI.shard_names(str(first))]
         files = {s.name: [s.stat().st_size, None] for s in shards if s.exists()}
-        return verdict(c, path=str(first), files=files, unsloth_listed=False)
+        return verdict(c, path=str(first), files=files, unsloth_listed=False,
+                       images=bool(hf_quant.projector([x.name for x in first.parent.glob("*.gguf")])))
     repo, quant = src["repo"], quant or src["quant"]
     try:
         sha = hf_quant.commit(repo, "main", opener)
         gated = hf_quant.gated(repo, opener)
-        by = hf_quant.quants(hf_quant.tree(repo, sha, opener), repo)
+        tree = hf_quant.tree(repo, sha, opener)
+        by = hf_quant.quants(tree, repo)
     except SystemExit as e:
         raise ValueError(str(e)) from None
     except OSError as e:
@@ -252,7 +257,7 @@ def look(text: str, quant: str | None = None, opener=None) -> dict:
     except SystemExit as e:
         raise ValueError(str(e)) from None
     files = {f["path"].rsplit("/", 1)[-1]: [f["size"], f["sha256"]] for f in fs}
-    return verdict(c, repo=repo, quant=hit, files=files, gated=gated,
+    return verdict(c, repo=repo, quant=hit, files=files, gated=gated, images=bool(hf_quant.projector(tree, fs[0]["path"])),
                    unsloth_listed=repo.lower().startswith("unsloth/") and FAMILY_OF_ARCH.get(c.get("architecture"))
                    is not None)
 

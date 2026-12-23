@@ -5,6 +5,7 @@ answer's parts (reasoning, text, tool calls), its own chat template and tool-cal
 here is the engine (LlamaEngine: start, load, stop, and one streamed chat), and stand-ins for the tokenizer and the
 template that ask it; Service's part - the queue, the figures, the events - is server.py's LlamaService.  Which release
 runs is tools/llamacpp.py's."""
+import base64
 import http.client
 import json
 import os
@@ -76,6 +77,7 @@ class LlamaEngine:
         self.ended, self.end_reason = True, ""
         ctx = flag(self.spawn[1], "--max-context") or ""
         self.max_context = int(ctx) if ctx.isdigit() else 0
+        self.pictures = bool(flag(self.spawn[1], "--mmproj"))   # (the model's image encoder: llama.cpp runs it itself)
         self.multi, self.can_stop, self.can_pause = 0, True, False
         self.last, self.vram = {}, []
         self.progress = self.prefill_tok_s_mean = None
@@ -111,7 +113,20 @@ class LlamaEngine:
                 "--cache-ram", str(CACHE_RAM_MIB), *rest]
 
     def restart(self):
-        """Start llama-server and wait until the model is loaded; RuntimeError, with its last words, when it ends first."""
+        """Start llama-server and wait until the model is loaded; RuntimeError, with its last words, when it ends first.
+        An image encoder it cannot load does not keep the model from running: it starts without, text only."""
+        try:
+            self._start()
+        except RuntimeError:
+            if not self.pictures or not re.search(r"mmproj|mtmd|clip|projector", self._log_tail(), re.I):
+                raise
+            print("[mantissa] images: llama.cpp could not load the image encoder - the model reads text only", flush=True)
+            exe, args, *more = self.spawn
+            i = args.index("--mmproj")
+            self.spawn, self.pictures = (exe, args[:i] + args[i + 2:], *more), False
+            self._start()
+
+    def _start(self):
         if self.proc is not None:
             self._end()
             self.gpu_release(self.proc.pid)
@@ -148,6 +163,7 @@ class LlamaEngine:
         self.max_context = int(gen.get("n_ctx") or self.max_context)
         self.chat_template = str(props.get("chat_template") or "")
         self.caps = props.get("chat_template_caps") or {}
+        self.pictures = bool((props.get("modalities") or {}).get("vision"))
         self.info["version"] = self._version()
         self.load_s = round(time.time() - self.t0, 1)
         if "no usable GPU found" in self._log_tail(200_000):
@@ -331,8 +347,15 @@ class LlamaTemplate:
 
 
 class LlamaPrompt(list):
-    """A chat ready for llama.cpp: its token ids (what it takes of the context), and the request's own part of the body."""
+    """A chat ready for llama.cpp: its token ids (what it takes of the context), and the request's own part of the body -
+    with what that was made of, for the loop guard to go on from, the calls it blocks (loop_guard.tool_blocked) and, in
+    a conversation that repeats itself, what the model said before (None: it does not)."""
     body: dict = {}
+    messages: list = []
+    tools: list | None = None
+    kwargs: dict = {}
+    blocked: dict = {}
+    said_before: set | None = None
 
 
 # ------------------------------------------------------------------------------------------------ a chat's body
@@ -348,11 +371,29 @@ def text_of(content) -> str:
     return "" if content is None else str(content)
 
 
+def with_pictures(messages: list, load) -> list:
+    """The messages with each picture as the data: URL llama.cpp reads; load(source) gives its bytes."""
+    def part(p):
+        if not isinstance(p, dict) or p.get("type") != "image":
+            return p
+        data = load(p["source"])
+        kind = "png" if data[:4] == b"\x89PNG" else "gif" if data[:3] == b"GIF" else "bmp" if data[:2] == b"BM" else "jpeg"
+        return {"type": "image_url", "image_url": {"url": f"data:image/{kind};base64," + base64.b64encode(data).decode()}}
+    return [dict(m, content=[part(p) for p in m["content"]]) if isinstance(m.get("content"), list) else m for m in messages]
+
+
+def content_of(content):
+    """A message's content for llama.cpp: its text, or its parts when with_pictures() put pictures in it."""
+    if isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
+        return [p for p in content if isinstance(p, dict) and (p.get("type") == "image_url" or p.get("text"))]
+    return text_of(content)
+
+
 def openai_messages(messages: list) -> list:
     """The server's template messages in OpenAI's form: arguments as JSON text, every call and its result with an id."""
     out, n, waiting = [], 0, []
     for m in messages:
-        o = {"role": m["role"], "content": text_of(m.get("content"))}
+        o = {"role": m["role"], "content": content_of(m.get("content"))}
         if m.get("reasoning_content"):
             o["reasoning_content"] = m["reasoning_content"]
         if m.get("tool_calls"):
@@ -372,8 +413,9 @@ def openai_messages(messages: list) -> list:
     return out
 
 
-def chat_body(messages: list, tools: list | None, kwargs: dict, caps: dict | None = None) -> dict:
-    """The part of the body the prompt is made of: messages, tools, and the thinking as this model's template takes it."""
+def chat_body(messages: list, tools: list | None, kwargs: dict, caps: dict | None = None, go_on: str | None = None) -> dict:
+    """The part of the body the prompt is made of: messages, tools, and the thinking as this model's template takes it.
+    go_on: the last message is the answer so far, continued in its "reasoning_content" or its "content"."""
     body = {"messages": openai_messages(messages)}
     force = kwargs.get("_force_tool")
     if tools:
@@ -389,6 +431,8 @@ def chat_body(messages: list, tools: list | None, kwargs: dict, caps: dict | Non
     level = next((x for x in (kwargs.get("effort_name"), kwargs.get("reasoning_effort")) if x in levels), None)
     if level and kwargs.get("effort_name") != "auto" and extra.get("enable_thinking") is not False:
         body["reasoning_effort"] = level
+    if go_on:
+        body["add_generation_prompt"], body["continue_final_message"] = False, go_on
     return body
 
 

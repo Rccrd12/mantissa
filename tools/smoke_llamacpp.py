@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """llama.cpp through Mantissa, for real: a small dense model from Hugging Face is looked at (tools/model_add.py must send
-it to llama.cpp), downloaded, and answers through serve/server.py on the llama.cpp installed here - a chat, a stream, a
-tool call, an unload and a load - then the server ends and leaves no llama-server behind.  On a PC without a GPU it
+it to llama.cpp), downloaded with its image encoder, and answers through serve/server.py on the llama.cpp installed here - a chat, a stream, a
+picture, a loop the guard cuts, a tool call, an unload and a load - then the server ends and leaves no llama-server behind.  On a PC without a GPU it
 runs on the CPU.  .github/workflows/llamacpp.yml runs it on Windows and Linux.
 
     python tools/smoke_llamacpp.py [FOLDER]        the folder for the model and the logs (else a temporary one)"""
+import base64
 import json
 import os
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,7 +23,7 @@ import hf_quant  # noqa: E402
 import llamacpp  # noqa: E402
 import model_add  # noqa: E402
 
-REPO, QUANT = "unsloth/Qwen3-0.6B-GGUF", "Q4_K_M"
+REPO, QUANT = "unsloth/Qwen3.5-0.8B-GGUF", "Q4_K_M"
 PORT = 8093
 NONE = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0}
 
@@ -32,7 +35,16 @@ def call(path: str, body=None, timeout: float = 300):
         return r.read().decode("utf-8")
 
 
-def chat(text: str, **more) -> dict:
+def red_png(n: int = 224) -> str:
+    """A red square, as a data: URL."""
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+    raw = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 2, 0, 0, 0)) + \
+        chunk(b"IDAT", zlib.compress((b"\0" + b"\xdc\x14\x14" * n) * n)) + chunk(b"IEND", b"")
+    return "data:image/png;base64," + base64.b64encode(raw).decode()
+
+
+def chat(text, **more) -> dict:
     return json.loads(call("/v1/chat/completions", {"messages": [{"role": "user", "content": text}], "max_tokens": 80,
                                                     **NONE, **more}))
 
@@ -48,15 +60,18 @@ def main() -> int:
     d.mkdir(parents=True, exist_ok=True)
     v = model_add.look(f"{REPO}:{QUANT}")
     print("look:", v["family"], v["engine"], v["architecture"], v["notes"])
-    assert v["ok"] and v["family"] == "llama", v
+    assert v["ok"] and v["family"] == "llama" and model_add.LLAMA_IMAGES in v["notes"], v
     m = hf_quant.manifest(REPO, QUANT, look=False)
     (name, (_, sha)), = m["files"].items()
     gguf = d / name
     llamacpp._fetch(f"https://huggingface.co/{REPO}/resolve/{m['revision']}/{name}", gguf, sha)
+    mm = hf_quant.projector(hf_quant.tree(REPO, m["revision"]))
+    llamacpp._fetch(f"https://huggingface.co/{REPO}/resolve/{m['revision']}/{mm['path']}", d / mm["path"], mm["sha256"])
     cfg = d / "mantissa-smoke.json"
     cfg.write_text(json.dumps({
         "exe": str(llamacpp.exe()), "args": ["--model", str(gguf), "--max-context", "4096"], "cwd": str(d),
         "model_name": "smoke", "gpu": [0], "port": PORT, "log": str(d / "smoke.log"),
+        "vision": {"mmproj": str(d / mm["path"])},
         "installer": {"family": "llama", "quant": v["source"], "shown": v["name"]}}), encoding="utf-8")
     out = open(d / "server.txt", "w", encoding="utf-8")
     flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
@@ -77,6 +92,13 @@ def main() -> int:
         s = call("/v1/chat/completions", {"messages": [{"role": "user", "content": "Count to five."}], "max_tokens": 40,
                                           "stream": True, **NONE})
         assert s.count("data: ") > 5 and s.rstrip().endswith("[DONE]"), s[-300:]
+        p = chat([{"type": "text", "text": "Which color is this picture? One word."},
+                  {"type": "image_url", "image_url": {"url": red_png()}}])
+        print("picture:", p["choices"][0]["message"]["content"], p["usage"]["prompt_tokens"], "prompt tokens")
+        assert "red" in p["choices"][0]["message"]["content"].lower()
+        r = chat("Repeat the word apple 3000 times, separated by spaces. Do not stop, do not use dots.", max_tokens=600)
+        print("loop:", r["usage"]["completion_tokens"], "tokens,", r["choices"][0]["finish_reason"])
+        assert r["choices"][0]["finish_reason"] == "stop" and r["usage"]["completion_tokens"] < 500
         tool = {"type": "function", "function": {"name": "get_weather", "description": "The weather in a city", "parameters": {
             "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
         t = chat("What is the weather in Rome? Use the tool.", tools=[tool])["choices"][0]

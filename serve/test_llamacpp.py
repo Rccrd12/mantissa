@@ -24,7 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # ------------------------------------------------------------------------------------------------ the fake llama-server
 def fake(argv: list) -> int:
-    """What it answers is in the last user message: "die", "slow", "tool", "refuse", else "Hello!"."""
+    """What it answers is in the last user message: "die", "slow", "tool", "refuse", "loop", "ponder"
+    (thinking in circles), "agent" (the same call again), else "Hello!"; what continues an answer is " The end."."""
     def opt(name):
         return argv[argv.index(name) + 1]
     if Path(opt("--model")).read_bytes() == b"bad":
@@ -32,6 +33,9 @@ def fake(argv: list) -> int:
         return 1
     if (Path(opt("--model")).parent / "broken").exists():
         return 3
+    if "--mmproj" in argv and Path(opt("--mmproj")).read_bytes() == b"bad":
+        print("0.00.001 E srv load_model: failed to load multimodal model, '--mmproj'", flush=True)
+        return 1
     key, ctx = os.environ["LLAMA_API_KEY"], int(opt("--ctx-size"))
     seen = Path(opt("--model")).with_name("seen.jsonl")
 
@@ -50,6 +54,7 @@ def fake(argv: list) -> int:
             if self.path == "/health":
                 return self.say(200, {"status": "ok"})
             return self.say(200, {"default_generation_settings": {"n_ctx": ctx}, "chat_template": "{{ messages }}",
+                                  "modalities": {"vision": "--mmproj" in argv},
                                   "chat_template_caps": {"reasoning_effort_levels": ["low", "high"]}})
 
         def chunk(self, delta=None, **more):
@@ -62,14 +67,18 @@ def fake(argv: list) -> int:
             if self.headers.get("Authorization") != f"Bearer {key}":
                 return self.say(401, {"error": {"message": "Invalid API Key", "code": 401}})
             if self.path == "/apply-template":
-                return self.say(200, {"prompt": "".join(m["content"] for m in body["messages"])})
+                return self.say(200, {"prompt": "".join(
+                    m["content"] if isinstance(m["content"], str) else "<image>" for m in body["messages"])})
             if self.path == "/tokenize":
                 return self.say(200, {"tokens": list(body["content"].encode())})
             if self.path == "/detokenize":
                 return self.say(200, {"content": bytes(body["tokens"]).decode()})
+            if self.path.endswith("/input_tokens"):
+                return self.say(200, {"input_tokens": 300})
             with open(seen, "a") as f:
                 f.write(json.dumps(body) + "\n")
-            text = body["messages"][-1]["content"]
+            text = next(m["content"] for m in body["messages"] if m["role"] == "user") if body.get("tools") else \
+                next(m["content"] for m in reversed(body["messages"]) if m["role"] == "user")
             if text == "refuse":
                 return self.say(400, {"error": {"message": "no such thing", "type": "invalid_request_error", "code": 400}})
             self.send_response(200)
@@ -88,7 +97,22 @@ def fake(argv: list) -> int:
                         f.write('"hung up"\n')
                     return None
             finish = "stop"
-            if text == "tool":
+            if body.get("continue_final_message"):
+                self.chunk({"content": " The end."})
+            elif text in ("loop", "ponder"):
+                kind = "content" if text == "loop" else "reasoning_content"
+                self.chunk({kind: "Once:"})
+                try:
+                    for i in range(3000):
+                        self.chunk({kind: (" round", " and", " round", " we", " go")[i % 5]})
+                except OSError:                         # (the guard hung up)
+                    return None
+                finish = "length"
+            elif text == "agent":
+                self.chunk({"reasoning_content": "Look again."})
+                self.chunk({"tool_calls": [{"index": 0, "id": "z", "function": {"name": "run", "arguments": '{"cmd": "ls"}'}}]})
+                finish = "tool_calls"
+            elif text == "tool":
                 self.chunk({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "weather", "arguments": '{"ci'}}]})
                 self.chunk({"tool_calls": [{"index": 0, "function": {"arguments": 'ty": "Rome"}'}}]})
                 finish = "tool_calls"
@@ -220,6 +244,81 @@ class OnLlama(unittest.TestCase):
         c = b["choices"][0]
         self.assertEqual((c["finish_reason"], c["message"]["tool_calls"][0]["function"]["name"],
                           json.loads(c["message"]["tool_calls"][0]["function"]["arguments"])), ("tool_calls", "weather", {"city": "Rome"}))
+
+    def with_encoder(self, mm):
+        exe, args, *more = self.engine.spawn
+        self.engine.close()
+        self.engine = self.svc.engine = Engine(exe, args + ["--mmproj", str(mm)], log=str(self.d / "log"))
+        self.addCleanup(self.engine.close)
+
+    def sent(self):
+        return [json.loads(x) for x in (self.d / "seen.jsonl").read_text().splitlines()]
+
+    def test_a_loop_in_the_answer_is_cut_and_the_answer_goes_on(self):
+        ask = {"messages": [{"role": "user", "content": "loop"}], "max_tokens": 5000,
+               "chat_template_kwargs": {"enable_thinking": False}}
+        r = self.req("/v1/chat/completions", ask)[1]
+        text = r["choices"][0]["message"]["content"]
+        self.assertTrue(text.startswith("Once: round and") and text.endswith(" The end."), text)
+        self.assertLess(text.count("round"), 60)
+        first, then = self.sent()
+        self.assertNotIn("continue_final_message", first)
+        self.assertEqual((then["continue_final_message"], then["add_generation_prompt"], then["messages"][-1]["role"]),
+                         ("content", False, "assistant"))
+        self.assertEqual(then["messages"][-1]["content"] + " The end.", text)     # (it goes on from what the client has)
+        self.assertGreater(then["repeat_penalty"], 1)
+        self.assertEqual(len(self.svc.history[-1]["loop_guard"]), 1)
+        # a stream sends each piece once
+        raw = self.req("/v1/chat/completions", {**ask, "stream": True})[1]
+        got = "".join((json.loads(x[6:])["choices"] or [{"delta": {}}])[0]["delta"].get("content") or ""
+                      for x in raw.splitlines() if x.startswith("data: {"))
+        self.assertEqual(got, text)
+        # off, for the request
+        r = self.req("/v1/chat/completions", {**ask, "loop_guard": False})[1]
+        self.assertGreater(r["choices"][0]["message"]["content"].count("round"), 1000)
+
+    def test_thinking_in_circles_is_closed(self):
+        r = self.req("/v1/chat/completions", {"messages": [{"role": "user", "content": "ponder"}], "max_tokens": 5000})[1]
+        m = r["choices"][0]["message"]
+        self.assertEqual(m["content"].strip(), "The end.")
+        self.assertLess(m["reasoning_content"].count("round"), 200)
+
+    def test_the_same_call_again_is_not_run(self):
+        tools = [{"type": "function", "function": {"name": "run", "parameters": {"type": "object", "properties": {}}}}]
+        call = {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "run", "arguments": '{"cmd": "ls"}'}}]}
+        rounds = [call, {"role": "tool", "tool_call_id": "a", "content": "a.txt"}]
+        ask = lambda n: self.req("/v1/chat/completions", {"tools": tools, "messages": [  # noqa: E731
+            {"role": "user", "content": "agent"}] + rounds * n})[1]["choices"][0]
+        self.assertEqual(ask(1)["finish_reason"], "tool_calls")
+        got = ask(5)
+        self.assertEqual((got["finish_reason"], got["message"].get("tool_calls"), got["message"]["content"].strip()),
+                         ("stop", None, "The end."))
+        self.assertEqual([m["role"] for m in self.sent()[-1]["messages"][-4:]], ["assistant", "tool", "user", "assistant"])
+
+    PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+    def test_a_picture(self):
+        ask = {"messages": [{"role": "user", "content": [{"type": "text", "text": "what is it"},
+                                                         {"type": "image_url", "image_url": {"url": self.PNG}}]}]}
+        self.assertEqual(self.req("/v1/chat/completions", ask)[0], 400)           # (no encoder: text only)
+        self.assertFalse(self.req("/health")[1]["images"])
+        mm = self.d / "mmproj.gguf"
+        mm.write_bytes(b"ok")
+        self.with_encoder(mm)
+        self.assertTrue(self.req("/health")[1]["images"])
+        status, r = self.req("/v1/chat/completions", ask)
+        self.assertEqual((status, r["choices"][0]["message"]["content"], r["usage"]["prompt_tokens"]), (200, "Hello!", 300))
+        parts = self.sent()[-1]["messages"][-1]["content"]
+        self.assertEqual([p["type"] for p in parts], ["text", "image_url"])
+        self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_an_encoder_that_does_not_load_leaves_the_model_text_only(self):
+        mm = self.d / "mmproj.gguf"
+        mm.write_bytes(b"bad")
+        self.with_encoder(mm)
+        self.assertFalse(self.req("/health")[1]["images"])
+        self.assertEqual(self.req("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}]})[0], 200)
 
     def test_what_is_refused(self):
         s, b = self.chat("refuse")

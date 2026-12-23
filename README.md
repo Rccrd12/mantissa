@@ -111,7 +111,7 @@ The first run checks the PC, builds the engines, asks before every download and 
 
 ### Other models
 
-Models Mantissa has no engine for, dense ones too, run on [llama.cpp](https://github.com/ggml-org/llama.cpp), downloaded the first time one needs it: text only, at llama.cpp's own speed. The Models page says which engine runs each model.
+Models Mantissa has no engine for, dense ones too, run on [llama.cpp](https://github.com/ggml-org/llama.cpp), downloaded the first time one needs it: with pictures when the model reads them, at llama.cpp's own speed. The Models page says which engine runs each model.
 
 Gemma 4 26B-A4B, Qwen3-30B-A3B, GLM-4.7-Flash, Flint 1.1 and other MoE GGUFs whose parts Mantissa knows come in from the Models page by their Hugging Face address or from your disk; the header is checked before any download. Qwen3.8-Flash-Next, 68 GB, runs on the 8 GB laptop with 31 GB of RAM by reading part of its experts from the SSD. **[How it works, what runs and what doesn't →](docs/models/other-models.md)**
 

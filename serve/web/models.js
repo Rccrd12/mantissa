@@ -601,7 +601,9 @@ function fieldsOf(m, d) {
 }
 
 // a model on llama.cpp: it places the model in the free memory by itself, so only the context and the GPUs are set here
-const llamaFields = (m, d, s, ch, gpus) => [{label: "Model", rows: [contextRow(m, d, ch, {})]}, {label: "GPUs and memory", rows: [gpus]}];
+const llamaFields = (m, d, s, ch, gpus) => [{label: "Model", rows: [contextRow(m, d, ch, {}),
+  m.choices.images ? html`<${Row} label="Images" flag="vision" changed=${ch("images")} hint="Lets the model read images.">
+    <${Switch} label="Images" on=${d.images} onChange=${(v) => setDraft({images: v})}/><//>` : null].filter(Boolean)}, {label: "GPUs and memory", rows: [gpus]}];
 
 // Mistral 5 Nano's (mantissa-nemochonk: one GPU; it stops at a flag it does not know, so only --mtp is offered, its
 // other settings are environment variables; pictures through its "vision" entry)

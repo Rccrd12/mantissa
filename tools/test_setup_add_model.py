@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+import hf_quant  # noqa: E402
 import mantissa  # noqa: E402
 import mantissa_quants as Q  # noqa: E402
 import model_add as MA  # noqa: E402
@@ -178,11 +179,13 @@ class SetUpMoE(unittest.TestCase):
         meta["general.sampling.temp"] = 0.6
         self.body = header(meta, t)
 
+    repo_files = ()
+
     def run_setup(self, v, **kw):
         got = {"offers": [], "tok": []}
         body = self.body
 
-        def offer(a, what, folder, files, m):
+        def offer(a, what, folder, files, m, addon=False):
             got["offers"].append((folder, [f.name for f in files], m["repo"], m["revision"]))
             for f in files:
                 f.parent.mkdir(parents=True, exist_ok=True)
@@ -200,6 +203,9 @@ class SetUpMoE(unittest.TestCase):
         hf.manifest = lambda repo, quant, revision="main", opener=None, look=True: {
             "repo": repo, "revision": "beef", "folder": "",
             "files": {f"Qwen3-30B-A3B-Instruct-2507-{quant}.gguf": [len(body), "cd" * 32]}}
+        hf.commit = lambda repo: "beef"
+        hf.tree = lambda repo, sha: [{"path": n, "size": len(body), "sha256": "ab" * 32} for n in self.repo_files]
+        hf.projector = hf_quant.projector
         a = types.SimpleNamespace(**{**dict(yes=True, context=None, models_dir=str(self.d / "models"), port=None,
                                             host=None, api_key=None, env=[], family="moe", setup=True), **kw})
         mantissa.MOE_SOURCE.update(v)
@@ -269,6 +275,37 @@ class SetUpMoE(unittest.TestCase):
         v["context_trained"] = 16384
         _, cfg, _ = self.run_setup(v)
         self.assertEqual(cfg["args"][2:4], ["--max-context", "16384"])
+
+    def on_llama(self, v, **kw):
+        import llamacpp
+        with patch.object(llamacpp, "HOME", self.d / "build-llama"), \
+                patch.object(llamacpp, "installed", return_value={"tag": "b1", "version": "1.0.0"}), \
+                patch.object(mantissa, "tools_step"):
+            return self.run_setup(v, family="llama", **kw)
+
+    def test_its_image_encoder_on_llama_cpp(self):
+        self.repo_files = ("Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf", "mmproj-BF16.gguf", "mmproj-F16.gguf")
+        v = verdict("llama", arch="llama")
+        path, cfg, got = self.on_llama(v)
+        mm = self.d / "models" / "someone--Qwen3-30B-A3B-Instruct-2507-GGUF" / "vision" / "mmproj-F16.gguf"
+        self.assertEqual((cfg["vision"], got["offers"][-1]), ({"mmproj": str(mm)}, (mm.parent, [mm.name], REPO, "beef")))
+        # the Models page's Images switch, and a setup again keeps it off
+        self.assertEqual((M.describe(path, None)["choices"]["images"], M.settings_of(cfg)["images"]), (True, True))
+        off = M.apply(cfg, {"images": False})
+        self.assertEqual((off.get("vision"), off["vision_off"], M.settings_of(off)["images"]), (None, cfg["vision"], False))
+        self.assertEqual(M.apply(off, {"images": True})["vision"], cfg["vision"])
+        path.write_text(json.dumps(off))
+        _, cfg, got = self.on_llama(v)
+        self.assertEqual((cfg.get("vision"), cfg["vision_off"], got["offers"]), (None, {"mmproj": str(mm)}, []))
+        path.unlink()
+        self.assertNotIn("vision", self.on_llama(v, no_vision=True)[1])
+
+    def test_an_encoder_beside_a_file_on_this_pc(self):
+        for n in ("m-Q4_K_M.gguf", "mmproj-m-f16.gguf"):
+            (self.d / n).write_bytes(self.body)
+        with patch.object(mantissa.MI, "whole_gguf", return_value=None):
+            _, cfg, got = self.on_llama(verdict("llama", arch="llama", path=str(self.d / "m-Q4_K_M.gguf")))
+        self.assertEqual((cfg["vision"], got["offers"]), ({"mmproj": str(self.d / "mmproj-m-f16.gguf")}, []))
 
     def test_a_dense_model_on_llama_cpp(self):
         import llamacpp
