@@ -327,7 +327,8 @@ MISTRAL5_MIN_CC = 75
 MISTRAL5_CONTEXTS = [8192, 16384, 32768, 65536]
 MISTRAL5_DEFAULT_CONTEXT = 32768                    # (at 64K it no longer finds a long text's first file again)
 MISTRAL5_CONFIG = "mantissa-mistral-5-nano"
-MISTRAL5_ENV = {"NEMO_CPU_THREADS": "12", "NEMO_BATCH": "2048", "NEMO_DENSE_Q": "5"}
+MISTRAL5_ENV = {"NEMO_CPU_THREADS": "12", "NEMO_BATCH": "8192", "NEMO_DENSE_Q": "5"}
+MISTRAL5_OLD_ENV = {"NEMO_BATCH": "2048"}          # (what the setup wrote before: a value of ours, not the user's)
 QWEN_STEPS_NO_9 = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing",
                    7: "Preparing", 8: "Preparing"}   # (the window's steps when the speed test is left out)
 # the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,
@@ -3820,7 +3821,8 @@ def write_config_mistral5(a, g: dict, gguf: Path, tok: Path, ctx: int, models: P
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if old.get(k) is not None:
             cfg[k] = old[k]
-    cfg["env"] = {**MISTRAL5_ENV, **(old.get("env") or {}), **parse_env(a.env)}
+    kept = {k: v for k, v in (old.get("env") or {}).items() if MISTRAL5_OLD_ENV.get(k) != v}
+    cfg["env"] = {**MISTRAL5_ENV, **kept, **parse_env(a.env)}
     if a.host:
         cfg["host"] = a.host
     if a.api_key:

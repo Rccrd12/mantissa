@@ -96,7 +96,7 @@ It guesses up to two tokens a step, only while the head gives its guess a probab
 The engine reads a few environment variables, through the config's `env`:
 
 - `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; 12 was best for `IQ2_XXS` on the laptop, 8 for `IQ2_S`.
-- `NEMO_BATCH`: a prompt's batch, 256 by default; 2048 read prompts fastest on the laptop.
+- `NEMO_BATCH`: the tokens of a prompt read in one pass, 256 by default; the setup writes 8192, which read an 8,026-token prompt in 8.7 s on the laptop against 11.6 with 2048.
 - `NEMO_CPU_PIN=1`: each lane thread tied to one core; off by default, because a thread whose core Windows gave to something else held up the whole layer.
 - `NEMO_PF_THREADS`: the threads that ask the SSD for a token's experts, 4 by default; on the laptop 4 were 4-10% faster than one call, 6, 8 and 12 no faster.
 - `NEMO_GUESS`: the next layer's experts a generated token asks of the file cache ahead, 10 by default, 0 for none.

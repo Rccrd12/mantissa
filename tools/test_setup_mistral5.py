@@ -138,6 +138,17 @@ class SetUp(unittest.TestCase):
         with self.assertRaises(ValueError):
             models.apply(cfg, {"cache_gb": 4})        # (not a flag mantissa-nemochonk takes)
 
+    def test_set_up_again(self):
+        # the pass the setup wrote before (2048) becomes today's; a value of the user's stays
+        cfg_path, _ = self.run_setup()
+        cfg = json.loads(cfg_path.read_text())
+        for old, now in (("2048", mantissa.MISTRAL5_ENV["NEMO_BATCH"]), ("4096", "4096")):
+            cfg["env"] = {**mantissa.MISTRAL5_ENV, "NEMO_BATCH": old, "NEMO_CPU_THREADS": "6"}
+            cfg_path.write_text(json.dumps(cfg))
+            shutil.rmtree(self.d / "models")
+            env = json.loads(self.run_setup()[0].read_text())["env"]
+            self.assertEqual((env["NEMO_BATCH"], env["NEMO_CPU_THREADS"]), (now, "6"))
+
     def test_a_file_in_two_parts(self):
         cfg_path, offered = self.run_setup("UD-Q4_K_XL", "mistral-5-nano-q4_k_xl")
         self.assertEqual(cfg_path.name, "mantissa-mistral-5-nano-q4_k_xl.json")

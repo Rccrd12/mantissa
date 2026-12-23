@@ -191,7 +191,7 @@ not fit in RAM is paged in from the SSD by Windows.
 llama.cpp at the default `-ub 512` computes prompt experts on the CPU too; at `-ub 2048` it copies experts to the GPU
 for large batches.
 
-Mantissa processes the prompt in passes of up to 2,048 tokens (`NEMO_BATCH`) and, in each layer, **groups the pass's
+Mantissa processes the prompt in passes of up to 8,192 tokens (`NEMO_BATCH`) and, in each layer, **groups the pass's
 tokens by expert**: each expert crosses PCIe once per pass and runs on the GPU through llama.cpp's MMQ kernels for all
 tokens that selected it, up to 8 experts a launch (`NEMO_GROUP`). Experts reach the GPU through a ring of pinned bounce
 buffers filled by 8 threads while the GPU computes earlier ones, on a stream of their own (`NEMO_COPY_STREAM`), and the
@@ -758,7 +758,7 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | Variable | Default | Effect |
 |---|---|---|
 | **`NEMO_CPU_THREADS`** | P-cores; **12** | CPU lane threads |
-| **`NEMO_BATCH`** | 256; **2048** | prompt tokens per pass, up to 16384 |
+| **`NEMO_BATCH`** | 256; **8192** | prompt tokens per pass, up to 16384 |
 | `NEMO_ROWS` | 512 | prefill: tokens of a pass a dense product takes at a time |
 | `NEMO_LEND` | on | prefill: the pass's buffers in the expert cache's last slots until the prompt is read; 0 for VRAM of their own |
 | **`NEMO_DENSE_Q`** | Q8_0; **5** | dense weights in VRAM as Q5_0 (5) or Q4_0 (4) |
