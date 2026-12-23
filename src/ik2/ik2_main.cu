@@ -2542,6 +2542,35 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     }
 }
 
+// Small arrays of 4-byte values from pinned host memory to the device on the compute stream, read by a kernel: on the copy
+// engine they waited for the copies of experts queued before them - a prompt layer's misses and the next layer's, a
+// token's admissions - and the experts already in VRAM with them.  IK2_TABLES_DMA=1: copies, as before.
+struct TableCopies {
+    static constexpr int kMax = 5;
+    const uint32_t* from[kMax] = {};
+    uint32_t* to[kMax] = {};
+    int n = 0;
+    void add(void* d, const void* h) { to[n] = (uint32_t*) d, from[n] = (const uint32_t*) h, ++n; }
+};
+__global__ void tables_in_kernel(TableCopies t, int S) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < S; i += gridDim.x * blockDim.x)
+        for (int q = 0; q < t.n; ++q) t.to[q][i] = __ldcv(t.from[q] + i);
+}
+void tables_in(const TableCopies& t, int S) {   // (S values of each)
+    static const bool dma = getenv("IK2_TABLES_DMA") && std::atoi(getenv("IK2_TABLES_DMA"));
+    if (!dma) {
+        tables_in_kernel<<<std::min((S + 255) / 256, 64), 256, 0, g_s>>>(t, S);
+        return;
+    }
+    for (int q = 0; q < t.n; ++q)
+        CU(cudaMemcpyAsync(t.to[q], t.from[q], (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+}
+void table_in(void* d, const void* h, int S) {
+    TableCopies t;
+    t.add(d, h);
+    tables_in(t, S);
+}
+
 // A layer-major prefill pass of many tokens uses nearly every expert of a layer, so the ones not in VRAM can be
 // copied in before the layer's routing is known: while the previous layer's experts and this layer's attention run.
 // The copy stream then has no idle gap between layers. Slots are taken at the current tick, which keeps the previous
@@ -2600,30 +2629,6 @@ __global__ void combine_prefill_groups(const float* y, const int* rows, const fl
         }
         ((float4*)(out + (size_t)t * C))[j] = sum;
     }
-}
-
-// A prompt layer's tables (each row's token, pick and scales), from pinned host memory to the device on the compute stream:
-// read by a kernel, since on the copy engine they waited for the copies of experts queued before them - this layer's
-// misses and the next layer's - and the experts already in VRAM with them.  IK2_TABLES_DMA=1: copies, as before.
-struct TableCopies {
-    static constexpr int kMax = 5;
-    const uint32_t* from[kMax] = {};
-    uint32_t* to[kMax] = {};
-    int n = 0;
-    void add(void* d, const void* h) { to[n] = (uint32_t*) d, from[n] = (const uint32_t*) h, ++n; }
-};
-__global__ void tables_in_kernel(TableCopies t, int S) {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < S; i += gridDim.x * blockDim.x)
-        for (int q = 0; q < t.n; ++q) t.to[q][i] = __ldcv(t.from[q] + i);
-}
-void tables_in(const TableCopies& t, int S) {
-    static const bool dma = getenv("IK2_TABLES_DMA") && std::atoi(getenv("IK2_TABLES_DMA"));
-    if (!dma) {
-        tables_in_kernel<<<std::min((S + 255) / 256, 64), 256, 0, g_s>>>(t, S);
-        return;
-    }
-    for (int q = 0; q < t.n; ++q)
-        CU(cudaMemcpyAsync(t.to[q], t.from[q], (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
 }
 
 void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, uint16_t* xq16, const int* top, const float* w,
@@ -3334,10 +3339,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int slot = 0) {
     const float k_scale = c.qk_clip <= 28.0f ? 16.0f : 1.0f, v_scale = 32.0f;
     // the attention's key splits: fixed, so that the launches are the same at every position
     const int P_sl = std::min(128, std::max(1, (c.window + 63) / 64)), P_full = 128;
-    if (g_tg_cap) CU(cudaMemcpyAsync(g_tg.seq_d, g_tg.seq_h, 4, cudaMemcpyHostToDevice, g_s));
-    CU(cudaMemcpyAsync(W.tmp, W.emb_h, Cb, cudaMemcpyHostToDevice, g_s));
+    if (g_tg_cap) table_in(g_tg.seq_d, g_tg.seq_h, 1);
+    table_in(W.tmp, W.emb_h, C);
     k::rms(W.tmp, M.embd_norm, 1, C, c.eps, W.h, g_s);
-    CU(cudaMemcpyAsync(W.pos, W.pos_h, 4, cudaMemcpyHostToDevice, g_s));
+    table_in(W.pos, W.pos_h, 1);
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
     int nb = 0, nb_pre = 0, n_bank = 0;
     for (int vis = 0; vis < c.n_visit; ++vis) {
@@ -5875,7 +5880,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             std::memcpy(pk + 2304, gn, G * 4);
             std::memcpy(pk + 2560, gtok, (size_t) G * k::kGroupMax * 4);
             std::memcpy(pk + 4608, grow, (size_t) G * k::kGroupMax * 4);
-            CU(cudaMemcpyAsync(pk_d, pk, 6656, cudaMemcpyHostToDevice, g_s));
+            table_in(pk_d, pk, 6656 / 4);
             const auto* pgb = (const uint8_t* const*) (pk_d + 1792);
             const int* pgn = (const int*) (pk_d + 2304);
             const int* pgt = (const int*) (pk_d + 2560);
@@ -5923,8 +5928,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 { const double tw0 = now(); g_pool->wait(); if (T == 1) g_hp[1] += now() - tw0; }
                 g_cpu_busy += now() - tc0, ++g_cpu_batches;
                 t_cpu = 0.9 * t_cpu + 0.1 * (now() - tc0) / n_jobs;
-                CU(cudaMemcpyAsync(W.y32 + (size_t) (nh + nw) * C, yh, (size_t) n_jobs * C * 4, cudaMemcpyHostToDevice,
-                                   g_s));
+                table_in(W.y32 + (size_t) (nh + nw) * C, yh, n_jobs * C);
             }
             k::moe_combine_f32(W.y32, pid, pwt, T, c.K, C, W.tmp, false, g_s);
             g_pf.lap(g_pf.experts);
