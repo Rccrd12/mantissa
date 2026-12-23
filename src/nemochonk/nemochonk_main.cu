@@ -800,6 +800,7 @@ struct Layer {
     const float *up_signs = nullptr, *dn_signs = nullptr, *dn_signs_h = nullptr;
     size_t up_bytes = 0, dn_bytes = 0;
     bool no_cache = false;
+    bool pinned = false;   // (host_up and host_dn page-locked where they are: the GPU copies from them, see NEMO_PIN_GB)
     int tier_file = -1;                    // the RAM tier: the experts' file (-1: not in the tier) and where they start in it
     uint64_t up_foff = 0, dn_foff = 0;
     float *snap_state[3] = {}, *snap_conv[3] = {};   // (MTP: the recurrence after each of a check's first tokens)   // (the MTP head's experts: always the CPU lane, their slots would be another size)
@@ -1304,7 +1305,7 @@ struct Engine {
                 j = -1;
                 continue;
             }
-            if (L[j].ffn == Ffn::Moe && L[j].host_up && !L[j].no_cache) next.push_back(j);
+            if (L[j].ffn == Ffn::Moe && L[j].host_up && !L[j].no_cache && !L[j].pinned) next.push_back(j);
         }
         for (int j : next) {
             if (pf_whole[j]) continue;
@@ -1322,7 +1323,7 @@ struct Engine {
     // a batch's experts of its own layer, asked of the file by the generated token's threads (gen_prefetch) now that
     // the picks are known: where the layer was not read ahead whole
     void prefetch_picks(const Layer& l, int li, const std::vector<char>& want) {
-        if (pf_ahead <= 0 || pf_min <= 0 || !gen_pf || (!pf_whole.empty() && pf_whole[li])) return;
+        if (pf_ahead <= 0 || pf_min <= 0 || !gen_pf || l.pinned || (!pf_whole.empty() && pf_whole[li])) return;
         std::vector<nemo::ByteRange> r;
         nemo::expert_ranges(l.host_up, l.up_bytes, want, r);
         nemo::expert_ranges(l.host_dn, l.dn_bytes, want, r);
@@ -1349,6 +1350,11 @@ struct Engine {
     int32_t *mq_ids = nullptr, *mq_bnd = nullptr;   // the identity row map (+ IDS_PAD); pairs {0, r} at 2r
 #endif
     std::vector<cudaEvent_t> bounce_ev;
+    // the ring's copies on a stream of their own, so an expert crosses PCIe while the GPU runs the ones before it: in one
+    // stream with the products they took 15% of an 8K prompt with nothing else running (Nsight, the laptop, 23 December).
+    // ring_ev[r]: the products that read ring slot r are done.  NEMO_COPY_STREAM=0: one stream for both
+    cudaStream_t s_in = nullptr;
+    std::vector<cudaEvent_t> ring_ev, in_ev;   // (in_ev[r]: a pinned expert's copy into slot r is done)
     // a token's GPU experts (moe_batch): their hidden rows, codes and outputs side by side
     float *e_t3 = nullptr, *e_t4 = nullptr;
     uint8_t* e_q3 = nullptr;
@@ -1954,6 +1960,13 @@ struct Engine {
                 CK(cudaMallocHost(&bounce, (size_t) n_bounce * slot_bytes));
                 bounce_ev.resize(n_bounce);
                 for (auto& ev : bounce_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+                if (env_on("NEMO_COPY_STREAM", true)) {
+                    CK(cudaStreamCreateWithFlags(&s_in, cudaStreamNonBlocking));
+                    ring_ev.resize(n_ring);
+                    in_ev.resize(n_ring);
+                    for (auto& ev : ring_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+                    for (auto& ev : in_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+                }
             }
             int ffmax = 0;
             for (const Layer& l : L) ffmax = std::max(ffmax, l.n_ff_exp);
@@ -2114,6 +2127,43 @@ struct Engine {
             }
             std::fprintf(stderr, "nemochonk: experts locked in RAM %.2f GB, %d layers, in %.1f s (stopped: %s)\n",
                          took / 1073741824.0, layers, now_s() - t_lk, why.c_str());
+        }
+        // NEMO_PIN_GB=G: up to G GB of the mapped experts page-locked where the file maps them (cudaHostRegister, as
+        // llama.cpp's MoE cache does), whole layers, every second one first so the others' reads have time in between.  A
+        // prompt then copies them straight from there, with no bounce buffer to fill, and nothing is held twice.  Windows
+        // locks the pages at the GPU's first use.  0: off
+        if (const char* v = std::getenv("NEMO_PIN_GB"); v != nullptr && std::atof(v) > 0 && s_in) {
+            const double t_pin = now_s();
+            const size_t budget = (size_t) (std::atof(v) * 1073741824.0);
+            std::vector<int> order, odd;
+            int nth = 0;
+            for (int i = 0; i < n_layer; ++i)
+                if (L[i].ffn == Ffn::Moe && !L[i].no_cache && L[i].host_up) (nth++ % 2 ? odd : order).push_back(i);
+            order.insert(order.end(), odd.begin(), odd.end());
+            size_t took = 0;
+            int layers = 0;
+            std::string why = "all";
+            for (int i : order) {
+                Layer& l = L[i];
+                const size_t nu = (size_t) n_expert * l.up_bytes, nd = (size_t) n_expert * l.dn_bytes;
+                if (took + nu + nd > budget) { why = "budget"; break; }
+                const unsigned fl = cudaHostRegisterPortable | cudaHostRegisterReadOnly;
+                cudaError_t er = cudaHostRegister(const_cast<uint8_t*>(l.host_up), nu, fl);
+                if (er == cudaSuccess) {
+                    er = cudaHostRegister(const_cast<uint8_t*>(l.host_dn), nd, fl);
+                    if (er != cudaSuccess) cudaHostUnregister(const_cast<uint8_t*>(l.host_up));
+                }
+                if (er != cudaSuccess) {
+                    why = cudaGetErrorString(er);
+                    cudaGetLastError();   // (cleared: the engine goes on without)
+                    break;
+                }
+                l.pinned = true;
+                took += nu + nd;
+                ++layers;
+            }
+            std::fprintf(stderr, "nemochonk: experts pinned in place %.2f GB, %d layers, in %.1f s (stopped: %s)\n",
+                         took / 1073741824.0, layers, now_s() - t_pin, why.c_str());
         }
         bool types_ok = true;
         for (const Layer& l : L)
@@ -3410,7 +3460,7 @@ struct Engine {
         std::unique_ptr<std::atomic<char>[]> ready(new std::atomic<char>[std::max(nc, 1)]);
         for (int i = 0; i < nc; ++i) ready[i].store(0);
         std::vector<std::thread> fillers;
-        if (bounce)
+        if (bounce && !l.pinned)
             for (int f = 0; f < n_fill; ++f)
                 fillers.emplace_back([&, f] {
                     for (int i = f; i < nc; i += n_fill) {
@@ -3439,14 +3489,24 @@ struct Engine {
                 });
         for (int i = 0; i < nc; ++i) {
             const int e = copied[i].first;
-            uint8_t* d = ring + (size_t) (i % n_ring) * slot_bytes;
-            if (bounce) {
+            const int r = i % n_ring;
+            uint8_t* d = ring + (size_t) r * slot_bytes;
+            if (l.pinned) {   // (s_in is there: NEMO_PIN_GB asks for it)
+                CK(cudaStreamWaitEvent(s_in, ring_ev[r], 0));
+                CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s_in));
+                CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s_in));
+                CK(cudaEventRecord(in_ev[r], s_in));
+                CK(cudaStreamWaitEvent(s, in_ev[r], 0));
+            } else if (bounce) {
                 const double tr = prof ? now_s() : 0;
                 while (!ready[i].load(std::memory_order_acquire)) std::this_thread::yield();
                 if (prof) { t_ready += now_s() - tr; g_bytes += (long long) (l.up_bytes + l.dn_bytes); }
                 const int b = i % n_bounce;
-                CK(cudaMemcpyAsync(d, bounce + (size_t) b * slot_bytes, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s));
-                CK(cudaEventRecord(bounce_ev[b], s));
+                cudaStream_t sc = s_in ? s_in : s;
+                if (s_in) CK(cudaStreamWaitEvent(s_in, ring_ev[r], 0));   // (the slot's last expert, of any layer)
+                CK(cudaMemcpyAsync(d, bounce + (size_t) b * slot_bytes, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, sc));
+                CK(cudaEventRecord(bounce_ev[b], sc));
+                if (s_in) CK(cudaStreamWaitEvent(s, bounce_ev[b], 0));
                 issued.store(i + 1, std::memory_order_release);
             } else {
                 CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s));
@@ -3456,6 +3516,7 @@ struct Engine {
             staged_experts += (long) by[e].size();
             const int sl = admit_slot(li, e);   // (into the cache from the ring: no second read of the file)
             if (sl >= 0) { ++misses; copy_in(sl, li, e, d); }
+            if (s_in) CK(cudaEventRecord(ring_ev[r], s));
         }
         for (auto& th : fillers) th.join();
         for (int t : fts)
