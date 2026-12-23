@@ -1089,7 +1089,7 @@ __device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uin
 // (ent_tok = t, ent_dst = p); toff[t] = whether token t has a pair on the CPU.  When any has, the choices (-1 where
 // the GPU's), the weights and the experts' inputs z go out to the host and the bell rings.  log gets the choices
 // (the cache learns from them after the pass).
-// far != 0: the PCIe share is a second list of groups, its pointers and starts from index far on (ng[1] of them), so
+// list2 != 0: the PCIe share is a second list of groups, its pointers and starts from index list2 on (ng[1] of them), so
 // that the cached experts do not wait for it; the first nstage point at the staging slots (stage, stage_slot bytes
 // each) that k_stage_experts fills from host memory - sid their experts, ng[2] how many - and any past them are read
 // in place.
@@ -1102,7 +1102,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
                                                    const unsigned long long* __restrict__ tab,
                                                    const uint8_t* hgu, size_t gub, const uint8_t* hdn, size_t dnb,
                                                    size_t dn_off, float pcie_frac, int pcie_max,
-                                                   int far, uint8_t* stage, size_t stage_slot, int nstage,
+                                                   int list2, uint8_t* stage, size_t stage_slot, int nstage,
                                                    int32_t* __restrict__ sid,
                                                    const float* __restrict__ z, int E, int layer,
                                                    int32_t* __restrict__ pid, float* __restrict__ pw,
@@ -1212,7 +1212,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
         const unsigned long long te = e < NE ? tab[e] : 0ull;
         tb[e] = te;
         const int ne = e < NE ? (te ? cnt[e] : (pc[e] ? coff[e] : 0)) : 0;
-        const int sh = far && !te ? 16 : 0;   // (the second list's counts in the high halves: one scan for both)
+        const int sh = list2 && !te ? 16 : 0;   // (the second list's counts in the high halves: one scan for both)
         start[e] = ne << sh;
         gi[e] = (ne ? 1 : 0) << sh;
     }
@@ -1230,9 +1230,9 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
     __syncthreads();
     for (int e = threadIdx.x; e < NE; e += blockDim.x) {
         const int ne = tb[e] ? cnt[e] : (pc[e] ? coff[e] : 0);
-        const bool second = far && !tb[e];
+        const bool second = list2 && !tb[e];
         const int st = second ? n1 + (start[e] >> 16) - ne : (start[e] & 0xffff) - ne;
-        const int q = (second ? gi[e] >> 16 : gi[e] & 0xffff) - 1, g = second ? far + q : q;
+        const int q = (second ? gi[e] >> 16 : gi[e] & 0xffff) - 1, g = second ? list2 + q : q;
         if (ne) {
             if (second && q < nstage) {
                 const unsigned long long at = (unsigned long long) (stage + (size_t) q * stage_slot);
@@ -1250,8 +1250,8 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
     if (threadIdx.x == 0) {
         gst[all_g & 0xffff] = n1;
         ng[0] = all_g & 0xffff;
-        if (far) {
-            gst[far + (all_g >> 16)] = n1 + (all_e >> 16);
+        if (list2) {
+            gst[list2 + (all_g >> 16)] = n1 + (all_e >> 16);
             ng[1] = all_g >> 16;
             ng[2] = min(all_g >> 16, nstage);
         }
@@ -3676,12 +3676,12 @@ struct Engine {
         const float frac = !l.pinned ? 0.0f : l.cpu_ok ? pcie_frac : 1.0f;
         const int pmax = !l.pinned ? 0 : l.cpu_ok ? pcie_max : kRouteMaxE;
         const bool staged = stage && frac > 0 && pmax > 0 && l.gu_bytes % 16 == 0 && l.dn_bytes % 16 == 0;
-        const int far = staged ? dev_cap + 1 : 0;
+        const int list2 = staged ? dev_cap + 1 : 0;
         k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, c.sigmoid ? 1 : 0,
                                       d_ebias ? d_ebias + (size_t) li * NE : nullptr, c.n_group, c.n_group_used,
                                       d_dscale + (size_t) li * NE, c.w_scale, tb,
                                       l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off,
-                                      frac, pmax, far, stage, slot_bytes, n_stage, d_sid, z, E,
+                                      frac, pmax, list2, stage, slot_bytes, n_stage, d_sid, z, E,
                                       li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
                                       m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
         mark(2);
@@ -3707,7 +3707,7 @@ struct Engine {
         if (staged) {
             if (ss) CK(cudaStreamWaitEvent(s, ev_join, 0));
             else stage_on(s);
-            grouped(far, d_ng + 1, std::min(pmax, T * K));
+            grouped(list2, d_ng + 1, std::min(pmax, T * K));
         }
         k_moe_mix<<<dim3(T, 4), 256, 0, s>>>(d_pgpu, d_pw, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
     }

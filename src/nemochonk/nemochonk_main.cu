@@ -3267,7 +3267,7 @@ struct Engine {
         }
         // a pinned layer's share for the GPU (far_pct): copied now, before anything else; the experts most tokens picked
         // first, then the ones picked most lately, which the cache takes from the copy
-        std::vector<int> far;
+        std::vector<int> share;
         std::vector<std::vector<std::pair<int, float>>> gpu_far(T);
         if (n_far > 0 && l.pinned && lane && T <= GRAPH_T && cpu.size() >= 2) {
             const int j = std::min(n_far, (int) ((cpu.size() * far_pct + 50) / 100));
@@ -3281,7 +3281,7 @@ struct Engine {
                 CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s_in));
                 CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s_in));
                 for (const auto& [t, w] : cpu.back().second) gpu_far[t].emplace_back(k, w);
-                far.push_back(e);
+                share.push_back(e);
                 cpu.pop_back();
             }
             if (j > 0) {
@@ -3298,7 +3298,7 @@ struct Engine {
             else
 #endif
                 gpu_experts(l, gpu, gpu_staged, stage, acc_b, T);
-            if (!far.empty()) {
+            if (!share.empty()) {
                 CK(cudaStreamWaitEvent(s, ev_far, 0));
                 gpu_experts(l, std::vector<std::vector<std::pair<int, float>>>(T), gpu_far, far_d, far_acc, T);
                 k_add<<<nblk((long) T * latent), TB, 0, s>>>(acc_b, far_acc, T * latent);
@@ -3370,11 +3370,11 @@ struct Engine {
                 copy_in_host(sl, li, c.first);
             }
         }
-        for (int k = 0; k < (int) far.size(); ++k) {   // (into the cache from the GPU's copy)
-            const int sl = admit_slot(li, far[k]);
+        for (int k = 0; k < (int) share.size(); ++k) {   // (into the cache from the GPU's copy)
+            const int sl = admit_slot(li, share[k]);
             if (sl < 0) continue;
             ++misses;
-            copy_in(sl, li, far[k], far_d + (size_t) k * slot_bytes);
+            copy_in(sl, li, share[k], far_d + (size_t) k * slot_bytes);
         }
         if (!split.empty()) {
             CK(cudaStreamWaitEvent(s, ev_split, 0));
