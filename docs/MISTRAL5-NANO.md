@@ -774,6 +774,8 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_MTP_VOCAB` | 32768 | with `--mtp`, the vocabulary's first rows the head guesses among; 0 all |
 | `NEMO_PREFETCH` | 2 | prefill: MoE layers whose experts are read ahead; 0 for none |
 | `NEMO_PREFETCH_MIN` | 75 | prefill: percentage of a layer's experts a batch must pick for the next layers to be read whole, without those in VRAM; below it, only the batch's own picks. 0 reads every layer whole |
+| `NEMO_PREFETCH_THREADS` | 4 | prefill: threads that read those layers, 8 experts at a time |
+| `NEMO_FLUSH` | on | prefill: each group's work sent to the GPU at once, not when Windows' driver decides |
 | `NEMO_PCH` | 256 | prefill: tokens per pass in the mixers |
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |
 | `NEMO_GROUP`, `NEMO_GROUP_ROWS` | 8, 2048 | prefill: the experts of an MMQ launch, and the rows they may have together |

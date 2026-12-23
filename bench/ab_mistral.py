@@ -45,11 +45,19 @@ ARMS = {
     "fisso-gruppi-8": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1"},
     # (quinto turno: passi del prompt piu' lunghi, i calcoli del prompt riscritti)
     "calcoli-vecchi": {"NEMO_PROMPT_KERNELS": "0"},
+    "passi-2048": {"NEMO_BATCH": "2048"},
     "passi-4096": {"NEMO_BATCH": "4096"},
     "passi-8192": {"NEMO_BATCH": "8192"},
     "passi-8192-anello-64": {"NEMO_BATCH": "8192", "NEMO_RING": "64"},
     "passi-8192-righe-1024": {"NEMO_BATCH": "8192", "NEMO_ROWS": "1024"},
     "passi-16384": {"NEMO_BATCH": "16384"},
+    # (chi legge gli esperti in anticipo, e quando i comandi partono per la GPU)
+    "lettori-1": {"NEMO_PREFETCH_THREADS": "1"},
+    "lettori-8": {"NEMO_PREFETCH_THREADS": "8"},
+    "senza-invio": {"NEMO_FLUSH": "0"},
+    "prima-di-tutto": {"NEMO_PREFETCH_THREADS": "1", "NEMO_FLUSH": "0"},
+    "strati-4": {"NEMO_PREFETCH": "4"},
+    "anello-64": {"NEMO_RING": "64"},
     # (i calcoli del prompt nei posti della cache, resi agli esperti quando comincia la risposta)
     "senza-prestito": {"NEMO_LEND": "0"},
     "passi-8192-senza-prestito": {"NEMO_BATCH": "8192", "NEMO_LEND": "0"},
@@ -123,6 +131,7 @@ def main():
     ap.add_argument("--no-mtp", action="store_true")
     ap.add_argument("--profile", action="store_true", help="NEMO_PROFILE=1: conta anche le ipotesi giuste (piu' lento)")
     ap.add_argument("--extra", default="", help="altri argomenti per il motore, in ogni braccio: --extra=\"--cache-gb 1.8\"")
+    ap.add_argument("--env", action="append", default=[], help="NOME=valore in ogni braccio, che puo' cambiarlo")
     a = ap.parse_args()
     kit = load_kit(a.kit)
     busy = kit.engines_running()
@@ -139,6 +148,7 @@ def main():
     if bad := [n for n in names if n not in ARMS]:
         sys.exit("bracci sconosciuti: " + ", ".join(bad))
     cfg["args"] = [*cfg["args"], *a.extra.split()]
+    cfg["env"] = {**(cfg.get("env") or {}), **dict(x.split("=", 1) for x in a.env)}
     prompts = json.loads(a.prompts.read_text(encoding="utf-8"))
     warm = prompts.pop("warmup", None)
     # (il controllo: sotto i 17 token il motore non legge in anticipo, quindi i bracci devono essere uguali)

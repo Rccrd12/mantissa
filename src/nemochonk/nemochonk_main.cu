@@ -1269,6 +1269,12 @@ struct Engine : RowBufs {
     int* h_grp = nullptr;
     size_t ring_slot = 0;                     // (a place of the ring: the widest layer's grp_bytes)
     int n_ring = 0, ring_min = 3;
+    // (Windows sends the GPU its commands in batches, when they are many or something waits for one: a group's copies and
+    // products, asked for by a query, leave as soon as they are queued.  NEMO_FLUSH=0: when the driver decides)
+    bool flush = true;
+    void send(cudaStream_t st) {
+        if (flush && st) cudaStreamQuery(st);
+    }
     // (the ring's copies go through pinned bounce buffers, filled from the mapped file by n_fill threads (4: 72 tok/s against 66 with 2 on a 663-token prompt) ahead of
     // the GPU: a copy straight from the map was synchronous, about 5 GB/s)
     uint8_t* bounce = nullptr;
@@ -1284,7 +1290,9 @@ struct Engine : RowBufs {
     // cache holds are left out, and a batch that picked fewer than pf_min percent of this layer's experts (a chat
     // message) asks only for its own picks (read_ahead.hpp).  NEMO_PREFETCH: the layers ahead, 0 none; NEMO_PREFETCH_MIN:
     // the percentage, 0 every layer whole at any batch, those in VRAM too, as before
-    int pf_ahead = 2, pf_min = 75;
+    // NEMO_PREFETCH_THREADS: the threads that ask, 8 experts at a time in the order the prompt takes them (1: one, every
+    // up matrix of a layer and then every down one, as before)
+    int pf_ahead = 2, pf_min = 75, pf_threads = 4;
     bool more_batches = false;
     nemo::LayerReads pf_q;
     std::vector<char> pf_whole;   // the layers the batch at hand has asked for whole
@@ -1351,15 +1359,16 @@ struct Engine : RowBufs {
             pf_thread = true;
             pf_q.init((int) L.size());
             pf_whole.assign(L.size(), 0);
-            std::thread([this] {
-                for (;;) {
-                    const nemo::LayerReads::Job j = pf_q.pop();
-                    for (const nemo::ByteRange& r : j.ranges) {
-                        if (!pf_q.wanted(j)) break;
-                        prefetch_range(r.first, r.second);
+            for (int t = 0; t < pf_threads; ++t)
+                std::thread([this] {
+                    for (;;) {
+                        const nemo::LayerReads::Job j = pf_q.pop(pf_threads > 1 ? 1 : 0);
+                        for (const nemo::ByteRange& r : j.ranges) {
+                            if (!pf_q.wanted(j)) break;
+                            prefetch_range(r.first, r.second);
+                        }
                     }
-                }
-            }).detach();
+                }).detach();
         }
         const int nl = (int) L.size() - (mtp_li >= 0 ? 1 : 0);
         std::vector<int> next;
@@ -1378,8 +1387,7 @@ struct Engine : RowBufs {
             if (pf_min > 0)
                 for (int e = 0; e < n_expert; ++e) want[e] = slot_of.find(j << 16 | e) == slot_of.end();
             std::vector<nemo::ByteRange> r;
-            nemo::expert_ranges(m.host_up, m.up_bytes, want, r);
-            nemo::expert_ranges(m.host_dn, m.dn_bytes, want, r);
+            nemo::layer_ranges(m.host_up, m.up_bytes, m.host_dn, m.dn_bytes, want, pf_threads > 1 ? 8 : 0, r);
             pf_whole[j] = 1;
             pf_q.push(j, std::move(r));
         }
@@ -1996,6 +2004,8 @@ struct Engine : RowBufs {
         if (prompt_chunked) {
             pf_ahead = env_int("NEMO_PREFETCH", 2, 0, 16);
             pf_min = env_int("NEMO_PREFETCH_MIN", 75, 0, 100);
+            pf_threads = env_int("NEMO_PREFETCH_THREADS", 4, 1, 32);
+            flush = env_on("NEMO_FLUSH", true);
         }
         if (PMAX > GROUP_FROM && n_moe > 0) {
             n_ring = 32;
@@ -3994,6 +4004,7 @@ struct Engine : RowBufs {
                 if (s_in) {
                     CK(cudaEventRecord(in_ev[g.r0], s_in));
                     CK(cudaStreamWaitEvent(s, in_ev[g.r0], 0));
+                    send(s_in);
                 }
             }
             run_group(g);
@@ -4001,6 +4012,7 @@ struct Engine : RowBufs {
                 admit_from(copied[g.i0 + k - (int) cached.size()].first, in_ring(g, k));
             if (s_in)
                 for (int k = 0; k < g.n; ++k) CK(cudaEventRecord(ring_ev[g.r0 + k], s));
+            send(s);
         }
         for (int i = 0; i < nc && !grouped; ++i) {
             const int e = copied[i].first, r = i % n_ring;
@@ -4282,6 +4294,7 @@ struct Engine : RowBufs {
                 layer_mix(li, a.n, p + a.c, a.c);
                 if (a.m && l.mixer == Mixer::Gdp) ckpt_layer(a.m->c, l, at);
             }
+            send(s);
             if (l.mixer == Mixer::Gdp) at += ckpt_layer_floats();
             if (moe) {
                 const double tw = prof ? now_s() : 0;

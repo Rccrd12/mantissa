@@ -51,7 +51,19 @@ inline void expert_ranges(const uint8_t* base, size_t bytes, const std::vector<c
     }
 }
 
-// the layers whose experts a thread reads ahead, in order.  A layer the prompt has gone past, or a prompt that has
+// a layer's experts want marks, as the prompt takes them: `per` experts' up matrices, then their down ones, then the
+// next `per` (0: every up matrix first) - an expert runs only once both of its matrices are in
+inline void layer_ranges(const uint8_t* up, size_t up_bytes, const uint8_t* dn, size_t dn_bytes, const std::vector<char>& want,
+                         int per, std::vector<ByteRange>& out) {
+    const size_t n = want.size(), step = per > 0 ? (size_t) per : n;
+    for (size_t e = 0; e < n; e += step) {
+        const std::vector<char> w(want.begin() + (std::ptrdiff_t) e, want.begin() + (std::ptrdiff_t) (e + step < n ? e + step : n));
+        expert_ranges(up ? up + e * up_bytes : nullptr, up_bytes, w, out);
+        expert_ranges(dn ? dn + e * dn_bytes : nullptr, dn_bytes, w, out);
+    }
+}
+
+// the layers whose experts a thread or more read ahead, in order.  A layer the prompt has gone past, or a prompt that has
 // ended, leaves nothing worth reading: what is queued for it is dropped, and the thread gives up what it has begun
 class LayerReads {
 public:
@@ -76,13 +88,19 @@ public:
             if (ranges.empty() || queued_locked(layer)) return;
             q_.push_back({layer, passed_[(size_t) layer].load(), std::move(ranges)});
         }
-        cv_.notify_one();
+        cv_.notify_all();
     }
-    // the next job; waits for one
-    Job pop() {
+    // the next job, or its first `most` ranges (0: all), the rest left for the next pop; waits for one
+    Job pop(size_t most = 0) {
         std::unique_lock<std::mutex> lk(m_);
         cv_.wait(lk, [&] { return !q_.empty(); });
-        Job j = std::move(q_.front());
+        Job& f = q_.front();
+        if (most > 0 && f.ranges.size() > most) {
+            Job j{f.layer, f.ticket, {f.ranges.begin(), f.ranges.begin() + (std::ptrdiff_t) most}};
+            f.ranges.erase(f.ranges.begin(), f.ranges.begin() + (std::ptrdiff_t) most);
+            return j;
+        }
+        Job j = std::move(f);
         q_.pop_front();
         return j;
     }

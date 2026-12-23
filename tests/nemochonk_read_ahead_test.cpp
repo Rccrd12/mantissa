@@ -37,6 +37,17 @@ int main() {
         CHECK(r.size() == 4 && r[3] == ByteRange(base, 800));
         expert_ranges(nullptr, 100, want, r);
         CHECK(r.size() == 4);
+        // a layer's, two experts at a time: their ups, their downs; all at once with 0
+        const uint8_t* dn = base + 10000;
+        r.clear();
+        layer_ranges(base, 100, dn, 50, want, 3, r);   // (experts 0 1 3 6 7 in blocks 0-2, 3-5, 6-7)
+        CHECK(r.size() == 6);
+        CHECK(r[0] == ByteRange(base, 200) && r[1] == ByteRange(dn, 100));
+        CHECK(r[2] == ByteRange(base + 300, 100) && r[3] == ByteRange(dn + 150, 50));
+        CHECK(r[4] == ByteRange(base + 600, 200) && r[5] == ByteRange(dn + 300, 100));
+        r.clear();
+        layer_ranges(base, 100, dn, 50, want, 0, r);
+        CHECK(r.size() == 6 && r[2] == ByteRange(base + 600, 200) && r[3] == ByteRange(dn, 100));
     }
 
     // a long prompt's counts shift by 8, as measured at 4K and 16K; a short message leaves the conversation's
@@ -76,6 +87,20 @@ int main() {
         q.push(0, range());
         q.drop_all();
         CHECK(!q.wanted(b) && !q.queued(0));
+    }
+
+    // a job handed out in parts, to more threads: every range once, in order; a layer gone past takes the rest with it
+    {
+        static const uint8_t mem[8] = {};
+        LayerReads q;
+        q.init(2);
+        q.push(0, {{mem, 1}, {mem + 1, 1}, {mem + 2, 1}});
+        q.push(1, {{mem + 3, 1}, {mem + 4, 1}, {mem + 5, 1}});
+        const LayerReads::Job a = q.pop(2), b = q.pop(2), c = q.pop(2);
+        CHECK(a.layer == 0 && a.ranges.size() == 2 && b.layer == 0 && b.ranges.size() == 1 && b.ranges[0].first == mem + 2);
+        CHECK(c.layer == 1 && c.ranges.size() == 2 && q.queued(1) && q.wanted(b));
+        q.passed(1);
+        CHECK(!q.queued(1) && !q.wanted(c));
     }
 
     // a reader that falls behind: of the layers gone past while it slept it reads none
