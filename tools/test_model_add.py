@@ -265,6 +265,25 @@ class Repository(unittest.TestCase):
         self.assertEqual(P(["other/mmproj-F16.gguf", "Q4/mmproj-Q8_0.gguf"], "Q4/m.gguf"), "Q4/mmproj-Q8_0.gguf")
         self.assertIsNone(P(["m-F16.gguf"]))
 
+    def test_an_expired_token_is_left_out(self):
+        H, sent = MA.hf_quant, []
+
+        def hub(private):
+            def answer(req, timeout=None):
+                sent.append(req.get_header("Authorization"))
+                if sent[-1] or private:
+                    raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b""))
+                return self.hf(req)
+            return answer
+        with patch.dict("os.environ", {"HF_TOKEN": "old"}), patch.object(H, "REFUSED", None):
+            with patch.object(H.urllib.request, "urlopen", hub(False)):
+                v = MA.look("someone/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M")
+            self.assertTrue(v["ok"], v["problems"])
+            self.assertEqual([a for a in sent if a], ["Bearer old"])                  # (tried once, then left out)
+            with patch.object(H.urllib.request, "urlopen", hub(True)), self.assertRaises(ValueError) as e:
+                MA.look("someone/private-GGUF:Q4_K_M")
+            self.assertIn("refused your token", str(e.exception))
+
     def test_a_quant_it_does_not_have(self):
         with self.assertRaises(ValueError) as e:
             MA.look("someone/Qwen3-30B-A3B-Instruct-2507-GGUF:IQ1_S", opener=self.hf)

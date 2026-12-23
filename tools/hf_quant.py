@@ -22,6 +22,7 @@ import json
 import re
 import sys
 from struct import error as struct_error
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -33,6 +34,7 @@ API = "https://huggingface.co/api/models"
 UA = "mantissa-hf-quant"
 TIMEOUT = 30          # seconds a Hugging Face request may take (the setup's window waits on these)
 GIB = 1024 ** 3
+REFUSED = None        # the token Hugging Face answered 401 to (urlopen)
 # a quant's name at the end of a file's stem: unsloth's UD- dynamic quants, llama.cpp's types, the float ones, and a
 # publisher's own mix named the same way - letters, a digit, then "_" and more (synthetic0x's SMX4_L, SMX3_XL)
 QUANT_RE = re.compile(r"(?:^|[-_.])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4[A-Z0-9_]*|NVFP4[A-Z0-9_]*|"
@@ -59,11 +61,25 @@ def token() -> str | None:
 
 def urlopen(req):
     """urllib's urlopen with TIMEOUT, the user's token sent to huggingface.co itself only: never on to the CDN a file
-    redirects to (an unredirected header)."""
+    redirects to (an unredirected header).  A token Hugging Face refuses (expired, revoked: a 401 even for a public
+    repository) is left out from then on; an error after that has token_refused set."""
+    global REFUSED
     t = token()
-    if t and urllib.parse.urlsplit(req.full_url).hostname == "huggingface.co":
+    if t and t != REFUSED and urllib.parse.urlsplit(req.full_url).hostname == "huggingface.co":
         req.add_unredirected_header("Authorization", f"Bearer {t}")
-    return urllib.request.urlopen(req, timeout=TIMEOUT)
+        try:
+            return urllib.request.urlopen(req, timeout=TIMEOUT)
+        except urllib.error.HTTPError as e:
+            if e.code != 401:
+                raise
+            e.close()
+        REFUSED = t
+        req.remove_header("Authorization")
+    try:
+        return urllib.request.urlopen(req, timeout=TIMEOUT)
+    except urllib.error.HTTPError as e:
+        e.token_refused = bool(t) and t == REFUSED
+        raise
 
 
 def gated(repo: str, opener=None) -> bool:

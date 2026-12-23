@@ -237,6 +237,9 @@ def look(text: str, quant: str | None = None, opener=None) -> dict:
         raise ValueError(str(e)) from None
     except OSError as e:
         code = getattr(e, "code", None)
+        if code in (401, 403) and getattr(e, "token_refused", False):
+            raise ValueError(f"{repo} is gated, private or not there, and Hugging Face refused your token: "
+                             "set a new HF_TOKEN.") from None
         if code in (401, 403):
             raise ValueError(f"{repo} is gated or private: accept its terms on Hugging Face and set HF_TOKEN.") from None
         if code == 404:
