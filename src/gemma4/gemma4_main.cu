@@ -17,6 +17,7 @@
 // DIR/tokens.txt.  --serve: Mantissa's engine protocol (serve/server.py's StrataEngine): INFO / READY, then
 // "GEN <max_new> [key=value ...] <ids>" in, "PP ...", "T <id>" and "DONE ..." out.
 #include "strata/moe/cpu_lane.hpp"
+#include "strata/moe/group_launch.cuh"
 #include "prompt_attn.cuh"
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -767,27 +768,6 @@ __global__ void k_scatter_add(const float* __restrict__ src, const int* __restri
                               float* __restrict__ dst, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[(size_t) rows[blockIdx.y] * n + i] += w[blockIdx.y] * src[(size_t) blockIdx.y * n + i];
-}
-// A group of experts in one launch (Engine::group_experts): their weights from the cache's slots (from[i]) to places
-// `stride` bytes apart, 16 bytes a thread
-constexpr int GROUP_MAX = 32;
-struct GroupSlots { const uint4* p[GROUP_MAX]; };
-__global__ void k_group_weights(GroupSlots from, uint4* __restrict__ dst, size_t stride16, size_t used16) {
-    const uint4* a = from.p[blockIdx.y];
-    uint4* d = dst + (size_t) blockIdx.y * stride16;
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < used16; i += (size_t) gridDim.x * blockDim.x) d[i] = a[i];
-}
-// the group's rows y into their tokens' sums: block b is token tok[b], its rows row[first[b]] .. in the experts' order,
-// each added as k_scatter_add adds it (the bits of an expert a launch, in that order)
-__global__ void k_group_add(const float* __restrict__ y, const int* __restrict__ tok, const int* __restrict__ first,
-                            const int* __restrict__ row, const float* __restrict__ w, float* __restrict__ dst, int n) {
-    const int b = blockIdx.x, r0 = first[b], r1 = first[b + 1];
-    float* a = dst + (size_t) tok[b] * n;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        float v = a[i];
-        for (int r = r0; r < r1; ++r) v += w[r] * y[(size_t) row[r] * n + i];
-        a[i] = v;
-    }
 }
 // y = silu(g) * u
 __global__ void k_silu_mul(const float* g, const float* u, float* y, int n) {
@@ -2644,7 +2624,7 @@ struct Engine {
         CK(cudaHostGetDevicePointer((void**) &h_wts_d, h_wts, 0));
         if (const char* v = std::getenv("MANTISSA_G4_PROMPT_LEARN")) prompt_learn = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_TILE_PLAN")) tile_plan = std::atoi(v) != 0;
-        if (const char* v = std::getenv("MANTISSA_G4_GROUP")) group_n = std::max(0, std::min(GROUP_MAX, std::atoi(v)));
+        if (const char* v = std::getenv("MANTISSA_G4_GROUP")) group_n = std::max(0, std::min(strata::moe::GROUP_MAX, std::atoi(v)));
         if (!use_mmq || !mm_quant || !mm_experts) group_n = 0;
         if (group_n > 1) {
             for (const Layer& l : L) group_stride = std::max(group_stride, l.grp_stride);
@@ -3528,95 +3508,49 @@ struct Engine {
     bool tile_plan = true;
     void group_experts(int li, std::vector<int> es, int n_here, const std::vector<int>& off, int T) {
 #if defined(G4_MMQ)
-        namespace mq = strata::prefill::mmq;
         const Layer& l = L[li];
-        const int E = c.n_embd, ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
-        struct Group { int i0, n, at, rows, most, bnd, tok, n_tok, tile; };
-        std::vector<Group> groups;
-        int np = 0;
-        for (int i0 = 0, i1 = 0; i0 < (int) es.size() && tile_plan; i0 = i1) {
-            i1 = i0 < n_here ? n_here : std::min((int) es.size(), i0 + group_n);
-            std::stable_sort(es.begin() + i0, es.begin() + i1,
+        const int E = c.n_embd, ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2), n_es = (int) es.size();
+        const auto part_end = [&](int i0) { return i0 < n_here ? n_here : std::min(n_es, i0 + group_n); };
+        for (int i0 = 0; i0 < n_es && tile_plan; i0 = part_end(i0))
+            std::stable_sort(es.begin() + i0, es.begin() + part_end(i0),
                              [&](int a2, int b2) { return off[a2 + 1] - off[a2] > off[b2 + 1] - off[b2]; });
-            std::vector<int> rows;
-            for (int i = i0; i < i1; ++i) rows.push_back(off[es[i] + 1] - off[es[i]]);
-            for (const auto& q : strata::prefill::tiles::plan(rows, group_n, T)) {
-                Group g{i0 + q.first, q.n, np, 0, rows[(size_t) q.first], 0, 0, 0, q.j};
-                for (int i = q.first; i < q.first + q.n; ++i) g.rows += rows[(size_t) i];
-                np += g.rows;
-                groups.push_back(g);
-            }
-        }
-        for (int i = 0; i < (int) es.size() && !tile_plan; ++i) {
-            const int n = off[es[i] + 1] - off[es[i]];
-            if (groups.empty() || groups.back().n >= group_n || groups.back().rows + n > T)
-                groups.push_back({i, 0, np, 0, 0, 0, 0, 0, 0});
-            Group& g = groups.back();
-            ++g.n;
-            g.rows += n;
-            g.most = std::max(g.most, n);
-            np += n;
-        }
-        // h_grp: np tokens in the groups' order, np rows and np weights by token, then each group's bounds, tokens and
-        // first rows
+        std::vector<int> rows;
+        int np = 0;
+        for (int e : es) { rows.push_back(off[e + 1] - off[e]); np += rows.back(); }
+        std::vector<strata::moe::Group> groups;
+        for (int i0 = 0; i0 < n_es && tile_plan; i0 = part_end(i0))
+            strata::moe::add_groups(groups, rows, i0, part_end(i0), group_n, T, true);
+        if (!tile_plan) strata::moe::add_groups(groups, rows, 0, n_es, group_n, T, false);
+        // h_grp: np tokens in the groups' order, np rows and np weights by token, then group_tables' ints
         int *tk = h_grp, *row = h_grp + np, *ints = h_grp + 3 * (size_t) np;
-        float* wt = (float*) (h_grp + 2 * (size_t) np);
-        int ni = 0;
-        std::vector<int> cnt(T, 0), seen;
         std::vector<float> w;
-        for (Group& g : groups) {
-            w.clear();
-            g.bnd = ni;
-            for (int i = g.i0; i < g.i0 + g.n; ++i) {
-                ints[ni++] = (int) w.size();
-                for (int k = off[es[i]]; k < off[es[i] + 1]; ++k) {
-                    tk[g.at + (int) w.size()] = h_rows[k];
-                    w.push_back(h_wts[k]);
-                }
+        w.reserve((size_t) np);
+        for (int e : es)
+            for (int k = off[e]; k < off[e + 1]; ++k) {
+                tk[w.size()] = h_rows[k];
+                w.push_back(h_wts[k]);
             }
-            ints[ni++] = g.rows;
-            seen.clear();
-            for (int q = 0; q < g.rows; ++q)
-                if (cnt[tk[g.at + q]]++ == 0) seen.push_back(tk[g.at + q]);
-            g.n_tok = (int) seen.size();
-            g.tok = ni;
-            for (int t : seen) ints[ni++] = t;
-            int f = 0;
-            for (int t : seen) { ints[ni++] = f; const int n = cnt[t]; cnt[t] = f; f += n; }   // (cnt: the next place)
-            ints[ni++] = f;
-            for (int q = 0; q < g.rows; ++q) {
-                const int o = cnt[tk[g.at + q]]++;
-                row[g.at + o] = q;
-                wt[g.at + o] = w[q];
-            }
-            for (int t : seen) cnt[t] = 0;
-        }
+        const int ni = strata::moe::group_tables(groups, rows, T, tk, w.data(), row, (float*) (h_grp + 2 * (size_t) np), ints);
         h2d_kernel(d_grp, h_grp_d, (3 * (size_t) np + ni) * 4);
-        const int *d_tk = d_grp, *d_row = d_grp + np, *d_ints = d_grp + 3 * (size_t) np;
-        const float* d_wt = (const float*) (d_grp + 2 * (size_t) np);
-        for (const Group& g : groups) {
-            GroupSlots from{};
+        strata::moe::GroupLayer gl;
+        gl.up_type = l.gu_type; gl.down_type = l.dn_type; gl.n_embd = E; gl.n_up = 2 * ffe; gl.n_ff = ffe;
+        gl.stride = l.grp_stride; gl.down_at = l.dn_off;
+        gl.x = z; gl.tok = d_grp; gl.row = d_grp + np; gl.wt = (const float*) (d_grp + 2 * (size_t) np);
+        gl.ints = d_grp + 3 * (size_t) np; gl.ids = mq_ids; gl.xq = gl.hq = mq_x;
+        gl.up = gu; gl.hidden = act; gl.down = eo; gl.sum = moe;
+        for (const strata::moe::Group& g : groups) {
+            strata::moe::GroupSlots from{};
             for (int k = 0; k < g.n; ++k) {
                 const uint8_t *gp, *dp;
                 expert_ptrs(li, es[g.i0 + k], gp, dp);
                 from.p[k] = (const uint4*) gp;
             }
             const size_t used16 = l.slot_need / 16;
-            k_group_weights<<<dim3((unsigned) std::min<size_t>(64, (used16 + TB - 1) / TB), g.n), TB, 0, s>>>(
+            strata::moe::k_group_weights<<<dim3((unsigned) std::min<size_t>(64, (used16 + TB - 1) / TB), g.n), TB, 0, s>>>(
                 from, (uint4*) g_stage, l.grp_stride / 16, used16);
-            mq::Product pr;
-            pr.n = g.n; pr.bounds = d_ints + g.bnd; pr.ids = mq_ids; pr.total_rows = g.rows; pr.max_rows = g.most;
-            pr.expert_bytes = l.grp_stride; pr.tile_rows = g.tile;
-            mq::quantize(z, d_tk + g.at, mq_x, l.gu_type, E, E, g.rows, s);
-            pr.w = g_stage; pr.type = l.gu_type; pr.w_rows = 2 * ffe; pr.w_cols = E;
-            pr.xq = mq_x; pr.dst = gu; pr.ld_dst = 2 * ffe;
-            mmq_ctx->run(pr, s);
-            k_gelu_mul_fused<<<dim3(nblk(ffe), g.rows), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
-            mq::quantize(act, nullptr, mq_x, l.dn_type, ffe, ffe, g.rows, s);
-            pr.w = g_stage + l.dn_off; pr.type = l.dn_type; pr.w_rows = E; pr.w_cols = ffe;
-            pr.xq = mq_x; pr.dst = eo; pr.ld_dst = E;
-            mmq_ctx->run(pr, s);
-            k_group_add<<<g.n_tok, TB, 0, s>>>(eo, d_ints + g.tok, d_ints + g.tok + g.n_tok, d_row + g.at, d_wt + g.at, moe, E);
+            strata::moe::run_group(*mmq_ctx, gl, g, g_stage, [&](int n) {
+                k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
+            }, s);
             cudaStreamQuery(s);   // (Windows: off to the GPU now, not with the driver's next batch)
             grouped_experts += g.n;
         }
