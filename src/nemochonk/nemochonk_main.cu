@@ -2123,6 +2123,7 @@ struct Engine {
         use_graphs = env_on("NEMO_GRAPHS", true);
         g_pre.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
         g_post.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
+        g_route.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
         if (mtp) {
             if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
             mtp_vocab = env_int("NEMO_MTP_VOCAB", 32768, 0, 1 << 30);
@@ -2160,6 +2161,8 @@ struct Engine {
             if (const char* v = std::getenv("NEMO_UMWAIT_US"); v && std::atoi(v) > 0 && g4cpu::has_umwait())
                 pool->set_wait_us(std::atoi(v));
             lane = true;
+            route_first = mapped && env_on("NEMO_ROUTE_FIRST", true);
+            if (route_first) CK(cudaEventCreateWithFlags(&ev_route, cudaEventDisableTiming));
             q_lat_b.resize(TMAX);
             tier_init();
             if (n_slots > 0 && env_on("NEMO_ADMIT_ASYNC", true)) adm_init();
@@ -2167,7 +2170,8 @@ struct Engine {
             if (env_on("NEMO_LANE_BENCH", false)) lane_bench();
             if (const char* v = std::getenv("NEMO_LANE_BENCH2"); v != nullptr && std::atoi(v) > 0) lane_bench2(std::atoi(v));
             std::fprintf(stderr, "nemochonk: CPU lane on, %d threads: the experts the cache doesn't hold computed from "
-                         "RAM, at most %d a token taken into the cache\n", pool->size(), admit_max);
+                         "RAM%s, at most %d a token taken into the cache\n", pool->size(),
+                         route_first ? " while the GPU runs the mixer" : "", admit_max);
         } else {
             if (mtp) {
                 std::fprintf(stderr, "nemochonk: the MTP head needs the CPU lane: MTP off\n");
@@ -2999,6 +3003,11 @@ struct Engine {
     // where token at a time read them T times); (C) each token's sum normed and brought back up
     // (A) alone: no wait, so a generated token's (T = 1) goes into a layer's CUDA graph
     void moe_pre(int li, int T) {
+        moe_route(li, T);
+        moe_shared(li, T);
+    }
+    // the routers and the latent, sent to the host: they read sc_b alone, which layer_front makes before the mixer
+    void moe_route(int li, int T) {
         Layer& l = L[li];
         k_mv_f32<<<dim3(nblk((long) n_expert * 32), T), TB, 0, s>>>(l.router, sc_b, bq, E, n_expert);
         // (a generated token: the next layer's router on this layer's input too, its guess at that layer's experts,
@@ -3015,7 +3024,10 @@ struct Engine {
             CK(cudaMemcpyAsync(h_router_b, bq, (size_t) T * n_expert * 4, cudaMemcpyDeviceToHost, s));
             if (lane) CK(cudaMemcpyAsync(h_lat_b, lat_b, (size_t) T * latent * 4, cudaMemcpyDeviceToHost, s));
         }
-        // the shared expert meanwhile
+    }
+    // the shared expert meanwhile
+    void moe_shared(int li, int T) {
+        Layer& l = L[li];
         mvb(l.sh_up, y_b, bup, T);
         k_relu2<<<nblk((long) T * l.n_ff_exp), TB, 0, s>>>(bup, T * l.n_ff_exp);
         mvb(l.sh_down, bup, f_b, T);
@@ -3027,12 +3039,14 @@ struct Engine {
         mvb(l.lat_up, acc_b, bup, T);
         k_add<<<nblk((long) T * E), TB, 0, s>>>(f_b, bup, T * E);
     }
-    // pre_done: (A) already queued; post: queue (C) too
-    void moe_batch(int li, int T, bool pre_done = false, bool post = true) {
+    // pre_done: (A) already queued; post: queue (C) too; routed: ev_route follows the routers and the latent on s, with
+    // the mixer and the shared expert behind it, so the wait ends there
+    void moe_batch(int li, int T, bool pre_done = false, bool post = true, bool routed = false) {
         Layer& l = L[li];
         if (!pre_done) moe_pre(li, T);
         double tm = prof ? now_s() : 0;
-        CK(cudaStreamSynchronize(s));
+        if (routed) CK(cudaEventSynchronize(ev_route));
+        else CK(cudaStreamSynchronize(s));
         if (prof) { t_wait += now_s() - tm; tm = now_s(); }
         if (T > GROUP_FROM && ring) {
             moe_grouped(l, li, T);
@@ -3545,14 +3559,20 @@ struct Engine {
             std::memcpy(rows + (size_t) miss_t[i] * stride, f.data() + i * E, (size_t) E * 4);
     }
 
+    // what the routers and the latent read (sc_b): the streams as the mixer finds them
+    void moe_read(int li, int T) {
+        Layer& l = L[li];
+        k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_moe_read, l.pre_exp_norm, sc_b, eps,
+                                            (size_t) n_stream * E, E);
+    }
     // a layer's work up to its experts: the mixer's reads, the mixer, its write, the ffn's read (and a dense ffn)
-    void layer_front(int li, int T, int p) {
+    // (routed: moe_read is already queued, with moe_route after it)
+    void layer_front(int li, int T, int p, bool routed = false) {
         Layer& l = L[li];
         // (each token a block row: the same operations as a launch a token)
         const size_t sst = (size_t) n_stream * E;
         k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_attn_read, l.attn_norm, x_b, eps, sst, E);
-        if (l.ffn == Ffn::Moe)
-            k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_moe_read, l.pre_exp_norm, sc_b, eps, sst, E);
+        if (l.ffn == Ffn::Moe && !routed) moe_read(li, T);
         if (l.mixer == Mixer::Gdp) gdp_batch(l, T);
         else mqa_batch(l, T, p);
         k_hc_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b, sst, E);
@@ -3574,6 +3594,14 @@ struct Engine {
     // the work fn queues, captured into a CUDA graph the first time and replayed after (one launch for all of it)
     bool use_graphs = true;
     std::vector<cudaGraphExec_t> g_pre, g_post;   // [T][layer], T up to GRAPH_T
+    // A generated token's layer with experts, the picks first: the routers read what the mixer reads, not what it
+    // makes, so they run before it.  The host waits for them alone (ev_route) and the lane starts on its experts while
+    // the GPU goes on with the mixer, the shared expert and the cached ones: the lane started after all of that, and the
+    // GPU then waited 14 ms of a token's 41 for it (Nsight, the laptop, 23 December).  The same operations on the same
+    // values.  NEMO_ROUTE_FIRST=0: the mixer first
+    bool route_first = false;
+    cudaEvent_t ev_route = nullptr;
+    std::vector<cudaGraphExec_t> g_route;   // (as g_pre)
     static constexpr int GRAPH_T = 4;
     template <class F> void replay(cudaGraphExec_t& ge, F&& fn) {
         if (!ge) {
@@ -3639,20 +3667,29 @@ struct Engine {
         const bool graphs = T <= GRAPH_T && use_graphs;
         for (int li = 0; li < n_layer; ++li) {
             Layer& l = L[li];
+            const bool moe = l.ffn == Ffn::Moe, routed = moe && route_first && T <= GRAPH_T;
+            if (routed) {
+                const auto route = [&] { moe_read(li, T); moe_route(li, T); };
+                if (graphs) replay(g_route[(size_t) T * n_layer + li], route);
+                else route();
+                CK(cudaEventRecord(ev_route, s));
+            }
             if (graphs && l.mixer == Mixer::Gdp) {
                 replay(g_pre[(size_t) T * n_layer + li], [&] {
-                    layer_front(li, T, p);
-                    if (l.ffn == Ffn::Moe) moe_pre(li, T);
+                    layer_front(li, T, p, routed);
+                    if (routed) moe_shared(li, T);
+                    else if (moe) moe_pre(li, T);
                     else layer_back(li, T);
                 });
-                if (l.ffn == Ffn::Moe) {
-                    moe_batch(li, T, true, false);
+                if (moe) {
+                    moe_batch(li, T, true, false, routed);
                     replay(g_post[(size_t) T * n_layer + li], [&] { moe_post(li, T); layer_back(li, T); });
                 }
                 continue;
             }
-            layer_front(li, T, p);
-            if (l.ffn == Ffn::Moe) moe_batch(li, T);
+            layer_front(li, T, p, routed);
+            if (routed) moe_shared(li, T);
+            if (moe) moe_batch(li, T, routed, true, routed);
             layer_back(li, T);
         }
         pos = p + T;
