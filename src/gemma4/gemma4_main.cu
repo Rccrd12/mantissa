@@ -1942,6 +1942,14 @@ struct Engine {
                 product(w.q, r.hn, r.q, n);
             }
             product(w.kv_a, r.hn, r.kva, n);
+            // (the check's copies, in the buffer's second half: the products' own checks use the first)
+            const size_t nq = (size_t) n * H * at.head_k, nk = (size_t) n * (R + rope), nv = (size_t) n * H * Dv;
+            const bool checked = check_on() && (size_t) n * E * 3 <= chk_cap / 2 && nq + nk + 2 * nv <= chk_cap / 2;
+            float *cq = chk_buf + chk_cap / 2, *ck = cq + nq, *cv = ck + nk, *cref = cv + nv;
+            if (checked) {
+                CK(cudaMemcpyAsync(cq, r.q, nq * 4, cudaMemcpyDeviceToDevice, s));
+                CK(cudaMemcpyAsync(ck, r.kva, nk * 4, cudaMemcpyDeviceToDevice, s));
+            }
             k_mla_kv<<<n, TB, 0, s>>>(r.kva, w.kv_a_norm, c.eps, (__half*) l.mc.latent, (__half*) l.mc.k_rope, R, rope, p0,
                                       l.mc.slots, inv, at.rope.neox);
             k_mla_q<<<n, TB, 0, s>>>(r.q, r.qn, r.q2, n, H, nope, rope, p0, scale, inv, at.rope.neox);
@@ -1952,19 +1960,24 @@ struct Engine {
             k_to_f16<<<(unsigned) ((nl + TB - 1) / TB), TB, 0, s>>>(r.olat, (__half*) r.q, nl);
             by_head(w.v_b, Dv, R, (const __half*) r.q, r.qlat, n, &one);
             k_heads_back<<<n, TB, 0, s>>>(r.qlat, r.q, n, H, Dv);
+            if (checked) CK(cudaMemcpyAsync(cv, r.q, nv * 4, cudaMemcpyDeviceToDevice, s));
             product(w.o, r.q, out, n);
-            if (check_on() && (size_t) n * E * 2 <= chk_cap) {   // (against the block's; the cache is then the block's too)
-                // ... and the block against itself with its input moved by a millionth: what the 8-bit activations of its
-                // five products make of a rounding, so how far apart two right answers are
+            if (checked) {   // (against the block's; the cache is then the block's too)
+                // Counted: the attention from the same products of q and kv, up to the values o reads (the products have
+                // their own checks).  Told apart at the end: the whole layer, whose five products round their inputs to 8
+                // bits each its own way, and the block against itself with its input moved by a millionth.
                 const size_t nE = (size_t) n * E;
                 float *in2 = chk_buf + nE, *moved = in2 + nE;
-                const bool noise = nE * 3 <= chk_cap;
-                if (noise) k_nudge<<<(unsigned) ((nE + TB - 1) / TB), TB, 0, s>>>(in, in2, nE);
-                if ((noise && !strata::blocks::mla_forward(at, E, c.eps, w, L[li].mc, in2, moved, n, p0, blk_scratch, s)) ||
+                const strata::blocks::MlaGiven same{cq, ck, cref};
+                k_nudge<<<(unsigned) ((nE + TB - 1) / TB), TB, 0, s>>>(in, in2, nE);
+                if (!strata::blocks::mla_forward(at, E, c.eps, w, L[li].mc, in, nullptr, n, p0, blk_scratch, s, nullptr, &same))
+                    die("layer " + std::to_string(li) + ": the MLA block refused it");
+                chk_mla[0].add(check_cmp(cv, cref, nv, "MLA attention", li, n, p0, H));
+                if (!strata::blocks::mla_forward(at, E, c.eps, w, L[li].mc, in2, moved, n, p0, blk_scratch, s) ||
                     !strata::blocks::mla_forward(at, E, c.eps, w, L[li].mc, in, chk_buf, n, p0, blk_scratch, s))
                     die("layer " + std::to_string(li) + ": the MLA block refused it");
-                if (noise) chk_mla[1].add(check_diff(moved, chk_buf, nE));
-                chk_mla[0].add(check_cmp(out, chk_buf, nE, "MLA attention", li, n, p0, H));
+                chk_mla[1].add(check_diff(out, chk_buf, nE));
+                chk_mla[2].add(check_diff(moved, chk_buf, nE));
             }
         }
     }
@@ -2081,7 +2094,7 @@ struct Engine {
             const double r = d[1] > 0 ? d[0] / d[1] : 0;
             ++n, sum += r, worst = std::max(worst, r);
         }
-    } chk_mla[2];
+    } chk_mla[3];
     std::array<float, 3> check_diff(const float* got, const float* ref, size_t n) {   // max |diff|, max |ref|, NaN
         CK(cudaMemsetAsync(chk_dev, 0, 16, s));
         k_cmp<<<(unsigned) std::min<size_t>((n + TB - 1) / TB, 4096), TB, 0, s>>>(got, ref, n, chk_dev);
@@ -5704,10 +5717,12 @@ int main(int argc, char** argv) {
                         e.pf_used, 100.0 * e.pf_used / std::max(1L, e.pf_copied));
         if (e.chk == 1) std::printf("check: %ld compared, %ld differ\n", e.chk_n, e.chk_bad);
         if (e.chk == 1 && e.chk_mla[0].n > 0)
-            std::printf("check: MLA attention, largest difference over largest value: %.3f%% a comparison, %.3f%% at worst; "
-                        "the reference with its input moved by a millionth: %.3f%%, %.3f%%\n",
+            std::printf("check: MLA, largest difference over largest value, mean and worst: the attention from the same "
+                        "products %.3f%% %.3f%%; the whole layer %.3f%% %.3f%%; the reference with its input moved by a "
+                        "millionth %.3f%% %.3f%%\n",
                         100.0 * e.chk_mla[0].sum / e.chk_mla[0].n, 100.0 * e.chk_mla[0].worst,
-                        100.0 * e.chk_mla[1].sum / std::max(1L, e.chk_mla[1].n), 100.0 * e.chk_mla[1].worst);
+                        100.0 * e.chk_mla[1].sum / std::max(1L, e.chk_mla[1].n), 100.0 * e.chk_mla[1].worst,
+                        100.0 * e.chk_mla[2].sum / std::max(1L, e.chk_mla[2].n), 100.0 * e.chk_mla[2].worst);
         if (profile) {
             const double n = (double) (toks.size() + out.size());
             std::printf("profile, ms a token (synchronized):");

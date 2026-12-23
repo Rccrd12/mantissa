@@ -289,7 +289,7 @@ std::size_t mla_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t) {
 }
 
 bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeights& w, MlaCache& c, const float* x,
-                 float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos) {
+                 float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos, const MlaGiven* given) {
     if (a.kind != core::AttnKind::Mla) return fail("mla_forward: not an MLA layer");
     const int H = a.n_head, R = a.kv_lora_rank, rope = a.head_rope, Dk = a.head_k, Dv = a.head_v, nope = Dk - rope;
     if (H <= 0 || R <= 0 || rope <= 0 || rope % 2 || nope <= 0 || R + rope > kMaxHead || R > kMaxHead || Dv <= 0)
@@ -305,10 +305,13 @@ bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeight
     float* olat = (float*) take((size_t) T * H * R * 4);
     float* att = (float*) take((size_t) T * H * Dv * 4);
     void* q8 = p;
-    if (w.attn_norm) k_rms<<<T, 256, 0, s>>>(x, w.attn_norm, h, n_embd, n_embd, n_embd, eps);
+    if (w.attn_norm && !given) k_rms<<<T, 256, 0, s>>>(x, w.attn_norm, h, n_embd, n_embd, n_embd, eps);
     const float* hin = w.attn_norm ? h : x;
     // the query: its low-rank pair with the norm between, or one projection
-    if (a.q_lora_rank > 0) {
+    if (given) {
+        cudaMemcpyAsync(q, given->q, (size_t) T * H * Dk * 4, cudaMemcpyDeviceToDevice, s);
+        cudaMemcpyAsync(kva, given->kva, (size_t) T * (R + rope) * 4, cudaMemcpyDeviceToDevice, s);
+    } else if (a.q_lora_rank > 0) {
         if (!linear(w.q_a, hin, qa, T, q8, s)) return false;
         k_rms<<<T, 256, 0, s>>>(qa, w.q_a_norm, qa, a.q_lora_rank, a.q_lora_rank, a.q_lora_rank, eps);
         if (!linear(w.q_b, qa, q, T, q8, s)) return false;
@@ -316,7 +319,7 @@ bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeight
         return false;
     }
     // the KV: the latent row (normed) and the rope key, into the cache
-    if (!linear(w.kv_a, hin, kva, T, q8, s)) return false;
+    if (!given && !linear(w.kv_a, hin, kva, T, q8, s)) return false;
     k_rms<<<T, 256, 0, s>>>(kva, w.kv_a_norm, kva, R, (size_t) (R + rope), (size_t) (R + rope), eps);
     k_rope<<<dim3(H, T), 64, 0, s>>>(q, (size_t) H * Dk, H, Dk, nope, rope, pos0, d_pos, a.rope.base, nullptr, a.rope.neox);
     k_rope<<<dim3(1, T), 64, 0, s>>>(kva, (size_t) (R + rope), 1, R + rope, R, rope, pos0, d_pos, a.rope.base, nullptr, a.rope.neox);
@@ -329,8 +332,9 @@ bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeight
                 (size_t) H * Dk, Dk, (const __half*) c.k_rope, rope, olat, (size_t) H * R, T, pos0, d_pos, 0, c.slots, scale, 0.0f,
                 nullptr, s);
     if (!launched("mla attention")) return false;
-    k_unabsorb<<<dim3(H, T, std::max(1, Dv / 64)), 256, 0, s>>>(olat, w.v_b, w.vb_type, R, Dv, att, H);
+    k_unabsorb<<<dim3(H, T, std::max(1, Dv / 64)), 256, 0, s>>>(olat, w.v_b, w.vb_type, R, Dv, given ? given->values : att, H);
     if (!launched("mla values")) return false;
+    if (given) return true;
     return linear(w.o, att, out, T, q8, s);
 }
 
