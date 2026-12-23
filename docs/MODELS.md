@@ -57,12 +57,21 @@ Perplexity on an RTX 5070 Laptop 8 GB, 2,048 positions of each text's 8,192 toke
 
 | Text | Gyro-L-fast | Gyro-M-fast | GSQ-RCO IQ3_XXS |
 | --- | ---: | ---: | ---: |
-| Code | 6.22 | 6.54 | 7.02 |
-| English (wikitext-2) | 6.80 | 7.18 | 7.00 |
-| Italian (Wikipedia) | 8.43 | 8.86 | 8.70 |
+| Code | 6.22 | 6.58 | 7.02 |
+| English (wikitext-2) | 6.80 | 7.21 | 7.00 |
+| Italian (Wikipedia) | 8.43 | 8.94 | 8.70 |
 
 Both are clearly better than GSQ-RCO on code. In English and Italian the differences from it are within about two
 standard errors.
+
+Speed on the same laptop, tokens/s, two starts each:
+
+| | Gyro-L-fast | Gyro-M-fast | GSQ-RCO IQ3_XXS |
+| --- | ---: | ---: | ---: |
+| Code | 93 / 100 | 144 / 147 | 100 / 103 |
+| Italian text | 55 / 55 | 58 / 65 | 57 / 70 |
+| Reading a 4,200-token prompt | 1,424 / 1,493 | 1,962 / 1,960 | 1,842 / 1,840 |
+| RAM left free | 5-6 GB | about 10 GB | 6-7 GB |
 
 **ISTA-DASLab's GSQ-RCO IQ3_XXS** (`qwen4-35b-gsq-iq3_xxs`). [Their GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) uses the
 same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S experts, 11.3 GiB in RAM (UD-IQ4_XS:

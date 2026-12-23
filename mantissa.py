@@ -204,12 +204,12 @@ INKLING_CONFIG = "mantissa-inkling-2-mini"
 INKLING_QUANT = "UD-Q4_K_XL"                       # (the default: --inkling-quant, the installer record's quant)
 # (unsloth's run end to end on an RTX 5060 8 GB, 63 GB of RAM: setup, --bench, a chat - decode tok/s)
 INKLING_QUANTS = {
-    "Gyro-S": ("Inkling-2-Mini-Gyro-S.gguf", 7.73, "AgentionAI's, as small as UD-IQ1_S: not measured by Mantissa yet"),
+    "Gyro-S": ("Inkling-2-Mini-Gyro-S.gguf", 7.73, "AgentionAI's, as small as UD-IQ1_S (41 tok/s on an RTX 5070 Laptop 8 GB), its quality not measured"),
     "UD-IQ1_S": ("Inkling-2-Mini-UD-IQ1_S.gguf", 7.76,
                  "the smallest, for a PC short of RAM: its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
     "UD-IQ1_M": ("Inkling-2-Mini-UD-IQ1_M.gguf", 8.02,
                  "very small, its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
-    "Gyro-M": ("Inkling-2-Mini-Gyro-M.gguf", 8.44, "AgentionAI's, as small as UD-IQ2_XXS: not measured by Mantissa yet"),
+    "Gyro-M": ("Inkling-2-Mini-Gyro-M.gguf", 8.44, "AgentionAI's, as small as UD-IQ2_XXS (40 tok/s on an RTX 5070 Laptop 8 GB), its quality not measured"),
     "UD-IQ2_XXS": ("Inkling-2-Mini-UD-IQ2_XXS.gguf", 8.49, "very small, its answers worse (15 tok/s on an RTX 5060 8 GB)"),
     "UD-Q2_K_XL": ("Inkling-2-Mini-UD-Q2_K_XL.gguf", 9.14, "small, its answers worse (14 tok/s on an RTX 5060 8 GB)"),
     "UD-IQ3_XXS": ("Inkling-2-Mini-UD-IQ3_XXS.gguf", 11.66,
