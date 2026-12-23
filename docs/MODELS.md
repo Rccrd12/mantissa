@@ -73,6 +73,8 @@ Speed on the same laptop, tokens/s, two starts each:
 | Reading a 4,200-token prompt | 1,424 / 1,493 | 1,962 / 1,960 | 1,842 / 1,840 |
 | RAM left free | 5-6 GB | about 10 GB | 6-7 GB |
 
+GSQ-RCO wrote code at 110-115 tokens/s in runs an hour earlier; the difference isn't explained yet.
+
 **ISTA-DASLab's GSQ-RCO IQ3_XXS** (`qwen4-35b-gsq-iq3_xxs`). [Their GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) uses the
 same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S experts, 11.3 GiB in RAM (UD-IQ4_XS:
 16.2), a BF16 token embedding, BF16 `attn_k` / `attn_v` (uploaded as the Q8_0 blocks llama.cpp makes from them). Its
