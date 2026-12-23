@@ -1789,9 +1789,6 @@ struct Engine {
     bool mm_quant = true;           // MANTISSA_G4_MMQ_Q=0: no product on MMQ, cuBLAS's kept (a debugging aid)
     bool mm_experts = true;         // MANTISSA_G4_MMQ_EXPERTS=0: the experts' products on native_mmvq (a debugging aid)
     int mm_min = 16;
-    // MANTISSA_G4_MMQ_DEC=N: a decode pass's products over N tokens or more on MMQ too, in its narrowest tiles (8
-    // tokens); 0: on native_mmvq, whose blocks take one row of the matrix each
-    int mm_dec = 0;
     cublasHandle_t blas = nullptr;
     void* mm_half = nullptr;        // a pass's columns in FP16 / BF16 (cuBLAS)
 #if defined(G4_MMQ)
@@ -1819,7 +1816,6 @@ struct Engine {
             return;
         }
         if (const char* m = std::getenv("MANTISSA_G4_MM_MIN")) mm_min = std::max(2, std::atoi(m));
-        if (const char* m = std::getenv("MANTISSA_G4_MMQ_DEC")) mm_dec = std::atoi(m) > 0 ? std::max(2, std::atoi(m)) : 0;
         if (const char* m = std::getenv("MANTISSA_G4_MMQ_EXPERTS")) mm_experts = std::atoi(m) != 0;
         if (const char* m = std::getenv("MANTISSA_G4_MMQ_Q")) mm_quant = std::atoi(m) != 0;
         const size_t wide_p = (size_t) (wide + 511) / 512 * 512;
@@ -1883,29 +1879,6 @@ struct Engine {
         return false;
 #endif
     }
-
-    // a decode pass's (mm_dec): the input's int8 copy used again for the next product of the same input and type
-    bool mm_q_dec(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols, bool same_x) {
-#if defined(G4_MMQ)
-        if (!use_mmq || !mm_quant || mm_dec <= 0 || ncols < mm_dec || ncols > 8 || !mmq_type(type)) return false;
-        namespace mq = strata::prefill::mmq;
-        if (!same_x || mq_from != xin || mq_type != type || mq_nin != n_in || mq_cols != ncols)
-            mq::quantize(xin, nullptr, mq_x, type, n_in, n_in, ncols, s);
-        mq_from = xin; mq_type = type; mq_nin = n_in; mq_cols = ncols;
-        mq::Product pr;
-        pr.w = p; pr.type = type; pr.w_rows = n_out; pr.w_cols = n_in;
-        pr.expert_bytes = mq::matrix_bytes(type, n_out, n_in);
-        pr.n = 1; pr.xq = mq_x; pr.bounds = mq_bnd + 2 * ncols; pr.ids = mq_ids;
-        pr.total_rows = ncols; pr.max_rows = ncols; pr.tile_rows = 8; pr.dst = yout; pr.ld_dst = n_out;
-        mmq_ctx->run(pr, s);
-        return true;
-#else
-        (void) p; (void) type; (void) n_in; (void) n_out; (void) xin; (void) yout; (void) ncols; (void) same_x;
-        return false;
-#endif
-    }
-    const float* mq_from = nullptr;   // what mq_x holds: mm_q_dec's input, its weights' type, width and columns
-    int mq_type = -1, mq_nin = 0, mq_cols = 0;
 
     // A pass of mm_min tokens or more: its attention on tensor cores, for heads of 64, 128, 256 or 512; false:
     // k_attn's.  prompt_attn.cuh's kernel, or on a card before sm_80 k_attn_tc when it has the shared memory.
@@ -2165,19 +2138,13 @@ struct Engine {
     int q8_nin = 0, q8_cols = 0;
     void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1,
                 bool same_x = false) {
-        if (!same_x) q8_from = mq_from = nullptr;   // (another input, or the same place written again)
+        if (!same_x) q8_from = nullptr;   // (another input, or the same place written again)
         if (ncols >= mm_min) {
             const bool plain = type == 0 || type == 1 || type == 30;
             if (plain ? mm_plain(p, type, n_in, n_out, xin, yout, ncols) : mm_q(p, type, n_in, n_out, xin, yout, ncols)) {
                 if (check_on()) check_mm(p, type, n_in, n_out, xin, yout, ncols);
                 return;
             }
-        } else if (ncols > 1 && mm_q_dec(p, type, n_in, n_out, xin, yout, ncols, same_x)) {
-            if (check_on()) {
-                check_mm(p, type, n_in, n_out, xin, yout, ncols);
-                q8_from = nullptr;   // (check_mm's own)
-            }
-            return;
         }
         mv_vec(p, type, n_in, n_out, xin, yout, ncols, same_x);
     }
@@ -2758,8 +2725,6 @@ struct Engine {
         kv_lend_setup();
         dev_init();
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v);
-        // MANTISSA_G4_MMVQ_EXACT=0: a pass's products in llama.cpp's layout for several columns, not one column's
-        if (const char* v = std::getenv("MANTISSA_G4_MMVQ_EXACT")) k::native_mmvq_set_multi_exact(std::atoi(v) != 0);
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_NORMS")) norms_fused = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_QKV"); (!v || std::atoi(v) != 0) && !attn_blocks &&
@@ -5635,72 +5600,6 @@ struct LookupGate {
     }
 };
 
-#if defined(G4_MMQ)
-// a product of 1 to 8 tokens, us: native_mmvq in its two layouts, and MMQ in tiles of 8
-static void dec_bench(int type, int rows, int cols) {
-    namespace mq = strata::prefill::mmq;
-    namespace k = strata::kernels;
-    if (!mq::supported(type) && !mq::supported_extra(type)) return;
-    constexpr int NW = 32, REP = 4;   // (as many matrices as a pass goes through, so none is in the GPU's cache)
-    const size_t bytes = (mq::matrix_bytes(type, rows, cols) + (1 << 12) + 255) / 256 * 256;
-    uint8_t* w = nullptr;
-    void *xq = nullptr, *q8 = nullptr;
-    float *x = nullptr, *y = nullptr;
-    int32_t *ids = nullptr, *bnd = nullptr;
-    CK(cudaMalloc(&w, bytes * NW));
-    CK(cudaMalloc(&xq, mq::q8_bytes(8, cols)));
-    CK(cudaMalloc(&q8, k::native_q8_1_bytes(cols, 8)));
-    CK(cudaMalloc(&x, (size_t) 8 * cols * 4));
-    CK(cudaMalloc(&y, (size_t) 8 * rows * 4));
-    CK(cudaMalloc(&ids, (size_t) (8 + mq::IDS_PAD) * 4));
-    CK(cudaMalloc(&bnd, 8));
-    CK(cudaMemset(w, 0x35, bytes * NW));
-    CK(cudaMemset(x, 0, (size_t) 8 * cols * 4));
-    cudaStream_t s = nullptr;
-    cudaEvent_t e0, e1;
-    CK(cudaStreamCreate(&s));
-    CK(cudaEventCreate(&e0));
-    CK(cudaEventCreate(&e1));
-    mq::iota(ids, 8 + mq::IDS_PAD, s);
-    mq::Context ctx;
-    auto time = [&](const std::function<void(const uint8_t*)>& run) {
-        for (int i = 0; i < NW; ++i) run(w + bytes * i);
-        CK(cudaEventRecord(e0, s));
-        for (int i = 0; i < REP * NW; ++i) run(w + bytes * (i % NW));
-        CK(cudaEventRecord(e1, s));
-        CK(cudaEventSynchronize(e1));
-        float ms = 0;
-        CK(cudaEventElapsedTime(&ms, e0, e1));
-        return ms * 1e3f / (REP * NW);
-    };
-    const bool exact = k::native_mmvq_multi_exact();
-    std::fprintf(stderr, "decode bench: type %d, %d x %d, us by tokens (native_mmvq, its other layout, MMQ):", type, rows, cols);
-    for (int t = 1; t <= 8; ++t) {
-        const int32_t b[2] = {0, t};
-        CK(cudaMemcpy(bnd, b, 8, cudaMemcpyHostToDevice));
-        k::native_quantize_q8_1(x, q8, cols, t, s);
-        mq::quantize(x, nullptr, xq, type, cols, cols, t, s);
-        float us[2];
-        for (const bool ex : {true, false}) {
-            k::native_mmvq_set_multi_exact(ex);
-            us[ex ? 0 : 1] = time([&](const uint8_t* m) { k::native_mmvq(type, m, q8, y, cols, rows, t, s); });
-        }
-        mq::Product pr;
-        pr.type = type; pr.w_rows = rows; pr.w_cols = cols; pr.expert_bytes = mq::matrix_bytes(type, rows, cols);
-        pr.n = 1; pr.xq = xq; pr.bounds = bnd; pr.ids = ids; pr.total_rows = t; pr.max_rows = t; pr.tile_rows = 8;
-        pr.dst = y; pr.ld_dst = rows;
-        const float um = time([&](const uint8_t* m) { pr.w = m; ctx.run(pr, s); });
-        std::fprintf(stderr, "  %d: %.1f %.1f %.1f", t, us[0], us[1], um);
-    }
-    std::fprintf(stderr, "\n");
-    k::native_mmvq_set_multi_exact(exact);
-    CK(cudaEventDestroy(e0));
-    CK(cudaEventDestroy(e1));
-    CK(cudaStreamDestroy(s));
-    for (void* p : {(void*) w, xq, q8, (void*) x, (void*) y, (void*) ids, (void*) bnd}) CK(cudaFree(p));
-}
-#endif
-
 int main(int argc, char** argv) {
     strata::platform::no_power_throttling();
     std::string model, tokens, dump, trace;
@@ -5729,14 +5628,12 @@ int main(int argc, char** argv) {
     bool serve = false, profile = false, vision = false;
     std::vector<int> eos;
 #if defined(G4_MMQ)
-    // MANTISSA_MMQ_BENCH=type:rows:cols[,...]: the time of the prompt's products by the width of their tiles, a decode
-    // pass's by its kernel, and out
+    // MANTISSA_MMQ_BENCH=type:rows:cols[,...]: the time of the prompt's products by the width of their tiles, and out
     if (const char* v = std::getenv("MANTISSA_MMQ_BENCH")) {
         strata::prefill::mmq::set_whole_tiles(true);
         int t = 0, r = 0, k = 0, used = 0;
         for (const char* q = v; std::sscanf(q, "%d:%d:%d%n", &t, &r, &k, &used) == 3; q += used + (q[used] == ',')) {
             strata::prefill::mmq::bench(t, r, k);
-            dec_bench(t, r, k);
             if (!q[used]) break;
         }
         return 0;
