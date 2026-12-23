@@ -1600,7 +1600,7 @@ struct Engine {
     std::vector<cudaEvent_t> slot_ev;          // a slot's admission copy, done
     std::vector<char> slot_pending;
     float *h_z = nullptr, *h_moe = nullptr, *d_moe_cpu = nullptr;
-    cudaEvent_t ev_now = nullptr;
+    cudaEvent_t ev_now = nullptr, ev_next = nullptr;
     int cpu_threads = -1;   // -1: half the hardware threads; 0: no CPU lane
 
     // dumps
@@ -2549,6 +2549,7 @@ struct Engine {
             // the copy stream (--overlap's copies, the CPU lane's admissions)
             CK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&ev_now, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&ev_next, cudaEventDisableTiming));
         }
         // the CPU lane
         if (cpu_threads < 0) cpu_threads = std::max(1, (int) std::thread::hardware_concurrency() / 2);
@@ -4631,6 +4632,26 @@ struct Engine {
                         if (prompt_learn && T > cpu_max_t) count_prompt(li * c.n_expert + e, n, T);
                         else count_use(li * c.n_expert + e);
                     }
+                // a big pass uses nearly every expert of a layer: the next layer's, all of them, copied behind this
+                // layer's (this layer's are touched now, so none of these copies takes their slots) and behind what the
+                // compute stream had before this layer's experts (ev_next: the last readers of the slots taken)
+                bool next_later = false;
+                auto prefetch_next = [&] {
+                    std::vector<int> next;
+                    for (int e = 0; e < c.n_expert; ++e) {
+                        const int key = (li + 1) * c.n_expert + e;
+                        if (!where.count(key)) next.push_back(key);
+                        else if (!touched.empty()) touched[key] = epoch;
+                    }
+                    if (grouping && lfu && !score.empty())   // (as the misses: the likely busiest first)
+                        std::stable_sort(next.begin(), next.end(), [&](int a2, int b2) { return score[a2] > score[b2]; });
+                    for (int key : next) {
+                        admit(li + 1, key % c.n_expert, ev_next);
+                        --admitted;
+                        ++pf_copied;
+                    }
+                    if (!next.empty()) copies_go();
+                };
                 if (overlap && n_slots > 0) {
                     std::vector<int> miss;
                     for (int e = 0; e < c.n_expert; ++e) {
@@ -4655,23 +4676,11 @@ struct Engine {
                     }
                     order.insert(order.end(), miss.begin(), miss.end());
                     if (big && big_prefetch && li + 1 < l_to && !L[li + 1].dense) {
-                        // a big pass uses nearly every expert of a layer: the next layer's, all of them, copied behind
-                        // this layer's (this layer's are touched now, so none of these copies takes their slots)
-                        std::vector<int> next;
-                        for (int e = 0; e < c.n_expert; ++e) {
-                            const int key = (li + 1) * c.n_expert + e;
-                            if (!where.count(key)) next.push_back(key);
-                            else if (!touched.empty()) touched[key] = epoch;
-                        }
-                        if (grouping && lfu && !score.empty())   // (as the misses: the likely busiest first)
-                            std::stable_sort(next.begin(), next.end(), [&](int a2, int b2) { return score[a2] > score[b2]; });
-                        CK(cudaEventRecord(ev_now, s));
-                        for (int key : next) {
-                            admit(li + 1, key % c.n_expert, ev_now);
-                            --admitted;
-                            ++pf_copied;
-                        }
-                        if (!next.empty()) copies_go();
+                        // (in groups, after this layer's launches: queueing 130 copies took the host 5 ms a layer, and
+                        // the GPU waited for them)
+                        CK(cudaEventRecord(ev_next, s));
+                        next_later = grouping && l.grp_stride > 0;
+                        if (!next_later) prefetch_next();
                     }
                     if (guess) {
                         // the next layer's likeliest experts, behind this layer's copies
@@ -4711,6 +4720,7 @@ struct Engine {
                     for (const auto& f2 : flying) es.push_back(f2.second);
                     group_experts(li, std::move(es), n_here, off, T);
                     order = std::move(rest);
+                    if (next_later) prefetch_next();
                 }
                 for (int e : order) {
                     const int n = off[e + 1] - off[e];
