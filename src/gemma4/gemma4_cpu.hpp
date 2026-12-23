@@ -84,7 +84,9 @@ public:
     explicit Pool(int threads, bool pin = false);
     ~Pool();
     int size() const { return (int) th_.size() + 1; }
-    void run(int n, const std::function<void(int)>& f);
+    /// first: run by the caller once the workers have the batch, before it takes items itself (work of its own that
+    /// they need not wait for, as the GPU's launches)
+    void run(int n, const std::function<void(int)>& f, const std::function<void()>* first = nullptr);
     void pin_caller() { pin_to(0); }
     /// how long an idle worker spins for the next batch before it sleeps: long enough for a layer's next phase, not
     /// for the next layer (~0.5 ms later) - on a laptop the spinning cores took the power the others ran on (3 ms:

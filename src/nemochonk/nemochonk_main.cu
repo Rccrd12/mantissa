@@ -1182,6 +1182,16 @@ struct Engine {
     // slot and run on the GPU for all those tokens (a copy costs about what the CPU lane takes for one token)
     uint8_t* stage = nullptr;
     int n_stage = 0, stage_min = 3;
+    // the same split for the layers page-locked where the file maps them (NEMO_PIN_GB), a pass of up to GRAPH_T tokens:
+    // the GPU copies far_pct percent of the lane's experts (at most n_far) straight from there on s_in, no thread and no
+    // second copy in RAM, and runs them after the cached ones; the copies then feed the cache too.
+    // NEMO_PIN_SPLIT, NEMO_PIN_SPLIT_MAX; 0: off
+    int far_pct = 0, n_far = 0;
+    uint8_t* far_d = nullptr;
+    float* far_acc = nullptr;
+    cudaEvent_t ev_far = nullptr;
+    long far_experts = 0;
+    bool lane_early = true;   // the lane's workers start before the host launches the cached experts (NEMO_LANE_EARLY)
     // a generated token's split (T = 1): while the CPU lane computes its experts, split_pct percent of them (at most
     // n_split) go to the GPU instead, which waits on the lane otherwise: a thread of their own copies each from the
     // mapped file into a pinned buffer, then over PCIe, and runs it on stream s2.  NEMO_SPLIT=0: off
@@ -1913,6 +1923,7 @@ struct Engine {
         if (n_stage > 0) CK(cudaMalloc(&stage, (size_t) n_stage * slot_bytes));
         split_pct = env_int("NEMO_SPLIT", 0, 0, 100);
         multi_mv = env_on("NEMO_MULTI_MV", true);
+        lane_early = env_on("NEMO_LANE_EARLY", true);
         gen_pf = env_on("NEMO_GEN_PREFETCH", true);
         gpf_n = env_int("NEMO_PF_THREADS", 4, 1, 32);
         freq_shift = env_int("NEMO_FREQ_SHIFT", 8, 0, 31);
@@ -2164,6 +2175,15 @@ struct Engine {
             }
             std::fprintf(stderr, "nemochonk: experts pinned in place %.2f GB, %d layers, in %.1f s (stopped: %s)\n",
                          took / 1073741824.0, layers, now_s() - t_pin, why.c_str());
+            far_pct = env_int("NEMO_PIN_SPLIT", 0, 0, 100);
+            if (far_pct > 0 && layers > 0) {
+                n_far = env_int("NEMO_PIN_SPLIT_MAX", 6, 1, 16);
+                CK(cudaMalloc(&far_d, (size_t) n_far * slot_bytes));
+                far_acc = dalloc((size_t) GRAPH_T * latent);
+                CK(cudaEventCreateWithFlags(&ev_far, cudaEventDisableTiming));
+                std::fprintf(stderr, "nemochonk: %d%% of a pinned layer's missing experts copied to the GPU, at most %d\n",
+                             far_pct, n_far);
+            }
         }
         bool types_ok = true;
         for (const Layer& l : L)
@@ -2281,7 +2301,7 @@ struct Engine {
     int guess_layer(int li, int T) const {
         if (T != 1 || tier_guess_n <= 0 || !mapped || !lane || li >= n_layer) return -1;
         for (int j = li + 1; j < n_layer; ++j)
-            if (L[j].ffn == Ffn::Moe) return L[j].no_cache ? -1 : tier.on() ? (tier.has(j) ? j : -1) : (gen_pf ? j : -1);
+            if (L[j].ffn == Ffn::Moe) return L[j].no_cache || L[j].pinned ? -1 : tier.on() ? (tier.has(j) ? j : -1) : (gen_pf ? j : -1);
         return -1;
     }
     // the guess read ahead: the next layer's top picks by its router on this layer's input, those neither the GPU's
@@ -2426,6 +2446,7 @@ struct Engine {
     void report() {
         std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU, %ld staged, %ld products on MMQ\n", hits,
                      misses, cpu_experts, staged_experts, mmq_experts);
+        if (n_far > 0) std::fprintf(stderr, "nemochonk: %ld experts from the pinned layers to the GPU beside the lane\n", far_experts);
         if (tier.on())
             std::fprintf(stderr, "nemochonk: RAM tier (%s reads) %ld found, %ld read, %ld guessed, %.2f GB read at %.0f MB/s a reader, "
                          "the lane waited %.2f s for reads%s\n", tier.how(), tier.hits_, tier.misses_, tier.guessed_, tier.rd_bytes / 1073741824.0,
@@ -2574,7 +2595,7 @@ struct Engine {
         for (size_t k = 0; k < adm_jobs.size();) {
             AdmJob* j = adm_jobs[k].get();
             if (j->state.load() == 2 && cudaEventQuery(j->done) == cudaSuccess) {
-                adm_buf_busy[j->buf] = 0;
+                if (j->buf >= 0) adm_buf_busy[j->buf] = 0;
                 adm_ev_free.push_back(j->ready);
                 adm_ev_free.push_back(j->done);
                 adm_jobs.erase(adm_jobs.begin() + (long) k);
@@ -2585,6 +2606,24 @@ struct Engine {
     }
     void copy_in_host(int sl, int li, int e) {
         if (!adm_async) { copy_in(sl, li, e); return; }
+        if (const Layer& l = L[li]; l.pinned) {   // (straight from the mapped pages: no buffer, no thread)
+            if (slot_key[sl] >= 0) slot_of.erase(slot_key[sl]);
+            slot_key[sl] = -1;
+            adm_busy[sl] = 1;
+            auto j = std::make_unique<AdmJob>();
+            j->sl = sl; j->li = li; j->e = e; j->buf = -1;
+            j->ready = adm_event();
+            j->done = adm_event();
+            uint8_t* d = slots + (size_t) sl * slot_bytes;
+            CK(cudaEventRecord(j->ready, s));
+            CK(cudaStreamWaitEvent(s2, j->ready, 0));
+            CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s2));
+            CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s2));
+            CK(cudaEventRecord(j->done, s2));
+            j->state.store(1, std::memory_order_release);
+            adm_jobs.push_back(std::move(j));
+            return;
+        }
         int buf = -1;
         for (int b = 0; b < n_adm; ++b)
             if (!adm_buf_busy[b]) { buf = b; break; }
@@ -2639,7 +2678,9 @@ struct Engine {
     // the CPU lane's part of a layer: each expert (from the mapped file) for the tokens that picked it, its weights
     // read once for all of them (a chunk of rows stays in the core's cache from one token to the next); each token's
     // weighted sum, in the order of its own picks, into h_acc_b
-    void lane_experts(const Layer& l, const std::vector<std::pair<int, std::vector<std::pair<int, float>>>>& cpu, int T) {
+    // (launch: the GPU's own experts, queued by this thread once the workers have the up products)
+    void lane_experts(const Layer& l, const std::vector<std::pair<int, std::vector<std::pair<int, float>>>>& cpu, int T,
+                      const std::function<void()>* launch = nullptr) {
         const int ne = (int) cpu.size(), F = l.n_ff_exp;
         const size_t up_rb = l.up_bytes / F, dn_rb = l.dn_bytes / latent;
         std::vector<int> first(ne + 1, 0);   // each expert's pairs: first[m] .. first[m + 1] - 1
@@ -2706,7 +2747,7 @@ struct Engine {
                     g4cpu::quantize_range(hid[k].data(), r0 / 256, r1 / 256, q_hid[k]);
                 }
             }
-        });
+        }, launch);
         phase(1);
         if (!fused)
             pool->run(np, [&](int k) {
@@ -3089,6 +3130,42 @@ struct Engine {
         mvb(l.lat_up, acc_b, bup, T);
         k_add<<<nblk((long) T * E), TB, 0, s>>>(f_b, bup, T * E);
     }
+    // T tokens' experts on the GPU, each token's weighted sum into its row of acc: cached_at[t] in the cache's slots, at[t]
+    // in the slots at base (a slot and a weight each)
+    void gpu_experts(const Layer& l, const std::vector<std::vector<std::pair<int, float>>>& cached_at,
+                     const std::vector<std::vector<std::pair<int, float>>>& at, const uint8_t* base, float* acc, int T) {
+        for (int t = 0; t < T; ++t) {
+            float* lt = lat_b + (size_t) t * latent;
+            float* ac = acc + (size_t) t * latent;
+            // (each expert's up, then one relu2 and one quantization for all of them, each one's down, one sum: the
+            // same operations as one expert after another, in fewer launches)
+            const int F = l.n_ff_exp, ng = (int) (cached_at[t].size() + at[t].size());
+            const size_t cb3 = k::native_q8_1_bytes(F, 1);
+            Wk wk{};
+            std::vector<const uint8_t*> dp(ng);
+            for (int g = 0; g < ng; ++g) {
+                const bool cached = g < (int) cached_at[t].size();
+                const auto [sl, w] = cached ? cached_at[t][g] : at[t][g - cached_at[t].size()];
+                dp[g] = (cached ? slots : base) + (size_t) sl * slot_bytes;
+                wk.w[g] = w;
+            }
+            if (ng > 0) {
+                k::native_quantize_q8_1(lt, q8, latent, 1, s);   // (one quantization of the latent for every expert's up)
+                // (each product of all the experts in one launch: the same sums as a launch an expert)
+                std::vector<const void*> dd(ng);
+                for (int g = 0; g < ng; ++g) dd[g] = dp[g] + l.up_bytes;
+                if (!multi_mv || !k::iq_mmvq_experts(l.up_type, (const void* const*) dp.data(), ng, q8, 0, e_t3, latent, F, s))
+                    for (int g = 0; g < ng; ++g) k::native_mmvq(l.up_type, dp[g], q8, e_t3 + (size_t) g * F, latent, F, 1, s);
+                squash(l, e_t3, ng, s);
+                for (int c = 0; c < ng; c += 8)
+                    k::native_quantize_q8_1(e_t3 + (size_t) c * F, e_q3 + c * cb3, F, std::min(8, ng - c), s);
+                if (!multi_mv || !k::iq_mmvq_experts(l.dn_type, dd.data(), ng, e_q3, (int) (cb3 / 36), e_t4, F, latent, s))
+                    for (int g = 0; g < ng; ++g)
+                        k::native_mmvq(l.dn_type, dp[g] + l.up_bytes, e_q3 + g * cb3, e_t4 + (size_t) g * latent, F, latent, 1, s);
+            }
+            k_combine<<<nblk(latent), TB, 0, s>>>(ac, e_t4, wk, ng, latent);
+        }
+    }
     // pre_done: (A) already queued; post: queue (C) too; routed: ev_route follows the routers and the latent on s, with
     // the mixer and the shared expert behind it, so the wait ends there
     void moe_batch(int li, int T, bool pre_done = false, bool post = true, bool routed = false) {
@@ -3149,7 +3226,7 @@ struct Engine {
             }
         }
         if (prof) t_route += now_s() - tm;
-        if (gen_pf && lane && !cpu.empty() && !tier.has(li)) {
+        if (gen_pf && lane && !cpu.empty() && !tier.has(li) && !l.pinned) {
             std::vector<std::pair<const void*, size_t>> r;
             for (const auto& c : cpu) {
                 r.emplace_back(l.host_up + (size_t) c.first * l.up_bytes, l.up_bytes);
@@ -3188,42 +3265,47 @@ struct Engine {
                 cpu.swap(rest);
             }
         }
-#if defined(NEMO_MMQ)
-        if (T == 1 && gen_mmq && gpu_staged[0].empty() && gpu[0].size() >= 2) {
-            gen_cached_mmq(l, gpu[0]);
-        } else
-#endif
-        for (int t = 0; t < T; ++t) {
-            float* lt = lat_b + (size_t) t * latent;
-            float* ac = acc_b + (size_t) t * latent;
-            // (each expert's up, then one relu2 and one quantization for all of them, each one's down, one sum: the
-            // same operations as one expert after another, in fewer launches)
-            const int F = l.n_ff_exp, ng = (int) (gpu[t].size() + gpu_staged[t].size());
-            const size_t cb3 = k::native_q8_1_bytes(F, 1);
-            Wk wk{};
-            std::vector<const uint8_t*> dp(ng);
-            for (int g = 0; g < ng; ++g) {
-                const bool cached = g < (int) gpu[t].size();
-                const auto [sl, w] = cached ? gpu[t][g] : gpu_staged[t][g - gpu[t].size()];
-                dp[g] = (cached ? slots : stage) + (size_t) sl * slot_bytes;
-                wk.w[g] = w;
+        // a pinned layer's share for the GPU (far_pct): copied now, before anything else; the experts most tokens picked
+        // first, then the ones picked most lately, which the cache takes from the copy
+        std::vector<int> far;
+        std::vector<std::vector<std::pair<int, float>>> gpu_far(T);
+        if (n_far > 0 && l.pinned && lane && T <= GRAPH_T && cpu.size() >= 2) {
+            const int j = std::min(n_far, (int) ((cpu.size() * far_pct + 50) / 100));
+            std::stable_sort(cpu.begin(), cpu.end(), [&](const auto& a, const auto& b) {
+                if (a.second.size() != b.second.size()) return a.second.size() < b.second.size();
+                return freq[(size_t) li * n_expert + a.first] < freq[(size_t) li * n_expert + b.first];
+            });
+            for (int k = 0; k < j; ++k) {
+                const int e = cpu.back().first;
+                uint8_t* d = far_d + (size_t) k * slot_bytes;   // (free: s ran all of the layer before)
+                CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s_in));
+                CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s_in));
+                for (const auto& [t, w] : cpu.back().second) gpu_far[t].emplace_back(k, w);
+                far.push_back(e);
+                cpu.pop_back();
             }
-            if (ng > 0) {
-                k::native_quantize_q8_1(lt, q8, latent, 1, s);   // (one quantization of the latent for every expert's up)
-                // (each product of all the experts in one launch: the same sums as a launch an expert)
-                std::vector<const void*> dd(ng);
-                for (int g = 0; g < ng; ++g) dd[g] = dp[g] + l.up_bytes;
-                if (!multi_mv || !k::iq_mmvq_experts(l.up_type, (const void* const*) dp.data(), ng, q8, 0, e_t3, latent, F, s))
-                    for (int g = 0; g < ng; ++g) k::native_mmvq(l.up_type, dp[g], q8, e_t3 + (size_t) g * F, latent, F, 1, s);
-                squash(l, e_t3, ng, s);
-                for (int c = 0; c < ng; c += 8)
-                    k::native_quantize_q8_1(e_t3 + (size_t) c * F, e_q3 + c * cb3, F, std::min(8, ng - c), s);
-                if (!multi_mv || !k::iq_mmvq_experts(l.dn_type, dd.data(), ng, e_q3, (int) (cb3 / 36), e_t4, F, latent, s))
-                    for (int g = 0; g < ng; ++g)
-                        k::native_mmvq(l.dn_type, dp[g] + l.up_bytes, e_q3 + g * cb3, e_t4 + (size_t) g * latent, F, latent, 1, s);
+            if (j > 0) {
+                CK(cudaEventRecord(ev_far, s_in));
+                cudaStreamQuery(s_in);   // (Windows: the copies leave now)
+                far_experts += j;
             }
-            k_combine<<<nblk(latent), TB, 0, s>>>(ac, e_t4, wk, ng, latent);
         }
+        // the GPU's own: the cached experts (and the staged ones), then the share above.  Queued by this thread while
+        // the lane's workers are at theirs already (lane_early), else before them
+        const std::function<void()> launch = [&] {
+#if defined(NEMO_MMQ)
+            if (T == 1 && gen_mmq && gpu_staged[0].empty() && gpu[0].size() >= 2) gen_cached_mmq(l, gpu[0]);
+            else
+#endif
+                gpu_experts(l, gpu, gpu_staged, stage, acc_b, T);
+            if (!far.empty()) {
+                CK(cudaStreamWaitEvent(s, ev_far, 0));
+                gpu_experts(l, std::vector<std::vector<std::pair<int, float>>>(T), gpu_far, far_d, far_acc, T);
+                k_add<<<nblk((long) T * latent), TB, 0, s>>>(acc_b, far_acc, T * latent);
+            }
+        };
+        const bool early = lane_early && T <= GRAPH_T && !cpu.empty() && n_split == 0;
+        if (!early) launch();
         // a generated token: part of the lane's experts to the GPU, on a thread and a stream of their own
         std::vector<std::pair<int, float>> split;   // (expert, weight)
         std::thread split_th;
@@ -3265,7 +3347,7 @@ struct Engine {
         if (!cpu.empty()) {
             // (the GPU runs the cached ones meanwhile: everything above is queued)
             const double tl = prof ? now_s() : 0;
-            lane_experts(l, cpu, T);
+            lane_experts(l, cpu, T, early ? &launch : nullptr);
             for (const auto& c : cpu) cpu_experts += (long) c.second.size();
             if (prof) t_lane += now_s() - tl;
             if (mapped && T <= GRAPH_T) {
@@ -3287,6 +3369,12 @@ struct Engine {
                 ++misses;
                 copy_in_host(sl, li, c.first);
             }
+        }
+        for (int k = 0; k < (int) far.size(); ++k) {   // (into the cache from the GPU's copy)
+            const int sl = admit_slot(li, far[k]);
+            if (sl < 0) continue;
+            ++misses;
+            copy_in(sl, li, far[k], far_d + (size_t) k * slot_bytes);
         }
         if (!split.empty()) {
             CK(cudaStreamWaitEvent(s, ev_split, 0));

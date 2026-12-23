@@ -32,6 +32,11 @@ ARMS = {
     "bloccati-10": {"NEMO_PIN_GB": "10"},                              # 10 GB di esperti bloccati in RAM dove sono
     "bloccati-10-4096": {"NEMO_PIN_GB": "10", "NEMO_BATCH": "4096"},
     "blocco-4096": {"NEMO_BATCH": "4096"},
+    # (terzo turno: la CPU parte prima dei lanci della GPU; con gli esperti bloccati, una parte dei mancanti alla GPU)
+    "partenza-vecchia": {"NEMO_LANE_EARLY": "0"},
+    "divisi-25": {"NEMO_PIN_GB": "10", "NEMO_PIN_SPLIT": "25"},
+    "divisi-40": {"NEMO_PIN_GB": "10", "NEMO_PIN_SPLIT": "40"},
+    "divisi-60": {"NEMO_PIN_GB": "10", "NEMO_PIN_SPLIT": "60"},
 }
 
 

@@ -1095,12 +1095,15 @@ void Pool::work() {
         }
     }
 }
-void Pool::run(int n, const std::function<void(int)>& f) {
-    if (n <= 0) return;
+void Pool::run(int n, const std::function<void(int)>& f, const std::function<void()>* first) {
+    if (n <= 0) {
+        if (first) (*first)();
+        return;
+    }
     if (n > (int) kIdxMask) {   // (more items than a word counts: in slices)
         for (int a = 0; a < n; a += (int) kIdxMask) {
             const int b = std::min(n, a + (int) kIdxMask);
-            run(b - a, [&](int i) { f(a + i); });
+            run(b - a, [&](int i) { f(a + i); }, a == 0 ? first : nullptr);
         }
         return;
     }
@@ -1113,6 +1116,7 @@ void Pool::run(int n, const std::function<void(int)>& f) {
     next_.store(batch_word(g, n));
     gen_.store(g, std::memory_order_seq_cst);
     if (sleeping_.load(std::memory_order_seq_cst)) gen_.notify_all();
+    if (first) (*first)();
     for (int i; (i = take(g, n)) >= 0;) {
         f(i);
         done_.fetch_add(1, std::memory_order_release);
