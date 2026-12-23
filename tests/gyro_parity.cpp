@@ -25,7 +25,7 @@ static int fails = 0, checks = 0;
 static void check(bool ok, const char* what, int type, int n_in, int n_out, int cols, double err) {
     ++checks;
     if (!ok) ++fails;
-    std::printf("%s %-12s type %3d %4d x %4d, %2d: %.2e\n", ok ? "ok  " : "FAIL", what, type, n_in, n_out, cols, err);
+    std::printf("%s %-15s type %3d %4d x %4d, %2d: %.2e\n", ok ? "ok  " : "FAIL", what, type, n_in, n_out, cols, err);
 }
 template <class T> static T* up(const std::vector<T>& v) {
     T* p;
@@ -68,7 +68,7 @@ int main() {
             std::vector<int8_t> wi(w.size() / bs * 128);
             for (size_t b = 0; b < w.size() / bs; ++b) tq::decode_block(type, &w[b * bs], &wi[b * 128]);
             uint8_t* dw = up(w);
-            const int cols = 9;
+            const int cols = 8;   // (the most the quantizer takes at once)
             std::vector<float> x((size_t) sh.in * cols);
             for (auto& v : x) v = nd(rng);
             float* dx = up(x);
@@ -104,6 +104,17 @@ int main() {
                 double bad = 0;
                 for (int c = 0; c < n; ++c) bad = std::fmax(bad, worst(y, 0, c, (size_t) c * sh.out));
                 check(bad < 1e-5, "mmvq", type, sh.in, sh.out, n, bad);
+            }
+            // several matrices at once, on one row of x and on a row each (36 bytes a q8_1 block)
+            const void* ex[EX];
+            for (int e = 0; e < EX; ++e) ex[e] = dw + e * mat;
+            for (const int stride : {0, sh.in / 32}) {
+                const bool ran = k::iq_mmvq_experts(type, ex, EX, dq, stride, (float*) dy, sh.in, sh.out, st);
+                CK(cudaStreamSynchronize(st));
+                const auto y = down<float>(dy, (size_t) sh.out * EX);
+                double bad = ran ? 0 : 1;
+                for (int e = 0; e < EX; ++e) bad = std::fmax(bad, worst(y, e, stride ? e : 0, (size_t) e * sh.out));
+                check(bad < 1e-5, stride ? "experts, x each" : "experts, one x", type, sh.in, sh.out, EX, bad);
             }
             k::tq_to_q8_0(type, dw + mat, d8, (int64_t) sh.in * sh.out, st);
             CK(cudaStreamSynchronize(st));
