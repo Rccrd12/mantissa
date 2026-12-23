@@ -191,13 +191,21 @@ not fit in RAM is paged in from the SSD by Windows.
 llama.cpp at the default `-ub 512` computes prompt experts on the CPU too; at `-ub 2048` it copies experts to the GPU
 for large batches.
 
-Mantissa processes the prompt in batches of up to 2,048 tokens (`NEMO_BATCH`) and, in each layer, **groups the batch's
-tokens by expert**: each expert crosses PCIe once per batch and runs on the GPU through llama.cpp's MMQ kernels for all
-tokens that selected it. Experts reach the GPU through a ring of pinned bounce buffers filled by 8 threads while the
-GPU computes earlier ones, and the next layers' experts are read ahead from disk (`NEMO_PREFETCH`) when the batch picks
-most of a layer's experts; a shorter one asks only for its own picks (`NEMO_PREFETCH_MIN`). The dense work of
-the whole batch is issued in a few kernel launches, down from about 680 launches per prompt token in the first
-version, and the indexer's top-k runs on the GPU.
+Mantissa processes the prompt in passes of up to 2,048 tokens (`NEMO_BATCH`) and, in each layer, **groups the pass's
+tokens by expert**: each expert crosses PCIe once per pass and runs on the GPU through llama.cpp's MMQ kernels for all
+tokens that selected it, up to 8 experts a launch (`NEMO_GROUP`). Experts reach the GPU through a ring of pinned bounce
+buffers filled by 8 threads while the GPU computes earlier ones, on a stream of their own (`NEMO_COPY_STREAM`), and the
+next layers' experts are read ahead from disk (`NEMO_PREFETCH`) when the pass picks most of a layer's experts; a shorter
+one asks only for its own picks (`NEMO_PREFETCH_MIN`).
+
+- **A layer's router goes first** (`NEMO_ROUTE_FIRST`): the host has the picks, and reads and copies experts, while the
+  GPU runs the layer's mixer.
+- **A pass can be long** (`NEMO_BATCH`, up to 16,384): only the experts see all of it at once. The mixers and the dense
+  products take it 512 tokens at a time (`NEMO_ROWS`), since their buffers need three times the VRAM a token.
+- **Its buffers are lent by the expert cache** (`NEMO_LEND`): they lie over the cache's last slots while the prompt is
+  read, and the slots take the experts picked most once it ends, so they cost the answer nothing.
+- The recurrence, the routers and the attention have kernels of their own for a prompt (`NEMO_PROMPT_KERNELS`): the
+  recurrence keeps its state in registers from one token to the next, and the attention's take 16 heads a block.
 
 ### 4.4 Decode, GPU side
 
@@ -750,7 +758,9 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | Variable | Default | Effect |
 |---|---|---|
 | **`NEMO_CPU_THREADS`** | P-cores; **12** | CPU lane threads |
-| **`NEMO_BATCH`** | 256; **2048** | prompt tokens per batch, up to 4096 |
+| **`NEMO_BATCH`** | 256; **2048** | prompt tokens per pass, up to 16384 |
+| `NEMO_ROWS` | 512 | prefill: tokens of a pass a dense product takes at a time |
+| `NEMO_LEND` | on | prefill: the pass's buffers in the expert cache's last slots until the prompt is read; 0 for VRAM of their own |
 | **`NEMO_DENSE_Q`** | Q8_0; **5** | dense weights in VRAM as Q5_0 (5) or Q4_0 (4) |
 | `NEMO_ATTN_IDX` | on | attention over the indexer's top-k only; 0 for full |
 | `NEMO_RAM_FREE` | off | drop RAM pages of weights already in VRAM |
@@ -766,6 +776,14 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_PREFETCH_MIN` | 75 | prefill: percentage of a layer's experts a batch must pick for the next layers to be read whole, without those in VRAM; below it, only the batch's own picks. 0 reads every layer whole |
 | `NEMO_PCH` | 256 | prefill: tokens per pass in the mixers |
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |
+| `NEMO_GROUP`, `NEMO_GROUP_ROWS` | 8, 2048 | prefill: the experts of an MMQ launch, and the rows they may have together |
+| `NEMO_RING` | 32 | prefill: experts on the GPU at a time, copied or waiting to run |
+| `NEMO_ROUTE_FIRST` | on | prefill: a layer's router before its mixer |
+| `NEMO_COPY_STREAM` | on | prefill: experts copied on a stream of their own |
+| `NEMO_PROMPT_KERNELS` | 1 | prefill: the prompt's own kernels; 2 only those with the same bits as a generated token's, 0 none |
+| `NEMO_LANE_EARLY` | on | the CPU starts a layer's experts before the GPU has taken its own |
+| `NEMO_PIN_GB` | off | GB of the mapped file's experts pinned in place, copied with no bounce buffer; that RAM is then the engine's alone |
+| `NEMO_PIN_SPLIT`, `NEMO_PIN_SPLIT_MAX` | off, 6 | percentage of a pinned layer's missing experts the GPU runs, and the most |
 | `NEMO_MAPPED` | on | router and sums in mapped host memory |
 | `NEMO_ADMIT_ASYNC` | on | cache admissions on a background thread |
 | `NEMO_ADMIT` | 16 | experts a generated token may admit to the cache |

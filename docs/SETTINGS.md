@@ -500,6 +500,8 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_MTP_SPLIT` | on | a drafter guess's attention spread over the GPU: 1.95 ms a guess instead of 3.4 at 2,600 tokens, and it no longer slows down as the conversation grows. `0`: one block a head |
 | `MANTISSA_G4_LITE_LOGITS` | on | greedy picks its token on the GPU and sampling gets its 64 best logits from it, instead of every logit on the host |
 | `MANTISSA_G4_PCIE_SHARE` | off | the share of a layer's missing experts the GPU reads over PCIe while the CPU computes the rest; slower on the laptops measured, 0.3 with the drafter 28 tok/s against 42 |
+| `MANTISSA_G4_PCIE_COPY`, `MANTISSA_G4_PCIE_SIDE`, `MANTISSA_G4_PCIE_MAX`, `MANTISSA_G4_PCIE_BLOCKS` | on, on, 8, the GPU's SMs | with `MANTISSA_G4_PCIE_SHARE`: the GPU copies those experts whole before it runs them, beside the cached ones, at most this many a layer, with this many blocks a copy. `0`: read in place, or in line after the cached ones |
+| `MANTISSA_G4_PICK_LANE` | on | a prompt's experts are picked on the CPU lane's threads. `0`: on one thread |
 | `MANTISSA_G4_LANE_BENCH`, `MANTISSA_G4_VRAM_INFO`, `MANTISSA_G4_TOPK_CHECK`, `MANTISSA_G4_MTP_PROF`, `MANTISSA_G4_CACHE_CHECK` | off | diagnostics: the CPU lane's speed at load, where VRAM goes, the GPU's 64 best logits against the host's, a drafter guess's GPU time and its head's share, every cached expert compared with its host copy after the load and each answer |
 | `MANTISSA_G4_LANE_SKIP` | off | a timing test only, with wrong text: the CPU lane returns zeros |
 
