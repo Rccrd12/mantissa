@@ -5577,6 +5577,7 @@ struct LookupGate {
     strata::spec::DraftPolicy pol;
     bool on = true;
     int refused = 0;
+    double plain_ms = 0;   // a round without the lookup's guesses, lately
     int seen[strata::spec::DraftPolicy::kMaxT + 1] = {};
     explicit LookupGate(int max_t) : pol(max_t) {
         if (const char* v = std::getenv("MANTISSA_G4_SUFFIX_ADAPT")) on = std::atoi(v) != 0;
@@ -5596,6 +5597,12 @@ struct LookupGate {
     void add(bool lookup, int t, int kept, int match, double ms) {
         t = std::min(t, strata::spec::DraftPolicy::kMaxT);
         if (seen[t]++ == 0) ms = 0;   // (its first: the graph's capture)
+        // against the plain rounds around it: an answer starts slow, its experts not cached yet, and a size measured
+        // then stayed dear once the others were not
+        if (ms > 0) {
+            if (!lookup) plain_ms = plain_ms > 0 ? 0.8 * plain_ms + 0.2 * ms : ms;
+            ms = plain_ms > 0 ? std::min(ms / plain_ms, 3.0) : 0;
+        }
         pol.observe(lookup, t, kept, match, ms);
     }
 };
