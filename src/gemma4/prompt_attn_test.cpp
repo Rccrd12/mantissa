@@ -176,8 +176,11 @@ static void run_block(int threads, const std::function<void()>& body) {
     }
 }
 
+// split > 0: a decode pass's, its keys over that many blocks and their sums merged here as k_attn_merge merges them; its
+// first position half on the "device"; keys up to pos0 + last only (last < T - 1: the MTP drafter's queries)
 template <int D, int DR = 0>
-static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, bool with_sinks) {
+static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, bool with_sinks, int split = 0,
+                int last = 1 << 20, float scale = 1.0f) {
     std::mt19937 rng((unsigned) (D + T * 7 + pos0 * 31 + Hq));
     std::normal_distribution<float> nd;
     const float qs = 10.0f / std::sqrt((float) D);   // (scores of tens, as a model's)
@@ -198,8 +201,38 @@ static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, b
         }
     for (int p = first; p < pos0 + T; ++p)
         for (int i = 0; i < DR; ++i) K2[(size_t) (p % ring) * DR + i] = g4pa::f_half(nd(rng));
-    const int tb = g4pa::NQ / hb;
-    for (int y = 0; y < Hq / hb; ++y)
+    const int tb = g4pa::NQ / hb, dpos = pos0 / 2;
+    std::vector<float> part((size_t) T * Hq * std::max(1, split) * (D + 2), std::nanf(""));
+    for (int z = 0; z < split; ++z)
+        for (int y = 0; y < Hq / hb; ++y)
+            for (int x = 0; x < (T + tb - 1) / tb; ++x) {
+                emu::block_idx = {x, y, z};
+                run_block(D / 2, [&] {
+                    g4pa::Dec dec;
+                    dec.part = part.data(), dec.pos = &dpos, dec.n = split, dec.last = pos0 + last, dec.scale = scale;
+                    g4pa::k_prompt_attn<D, DR, true, true>({q.data(), tok, head}, K.data(), DR ? nullptr : V.data(),
+                                                           {nullptr, 0, 0}, T, Hq, Hk, hb, pos0 - dpos, window, ring, nullptr,
+                                                           {q2.data(), (size_t) DR, (size_t) T * DR}, K2.data(), dec);
+                });
+            }
+    for (int t = 0; split > 0 && t < T; ++t)
+        for (int h = 0; h < Hq; ++h) {
+            const float* p = part.data() + ((size_t) t * Hq + h) * split * (D + 2);
+            float m = with_sinks ? sinks[(size_t) h] : -INFINITY, l = with_sinks ? 1.0f : 0.0f;
+            const float sk = m;
+            for (int z = 0; z < split; ++z) if (p[z * (D + 2) + D + 1] > 0) m = std::max(m, p[z * (D + 2) + D]);
+            if (with_sinks) l = std::exp(sk - m);
+            for (int z = 0; z < split; ++z) if (p[z * (D + 2) + D + 1] > 0) l += p[z * (D + 2) + D + 1] * std::exp(p[z * (D + 2) + D] - m);
+            for (int d = 0; d < D; ++d) {
+                float o = 0;
+                for (int z = 0; z < split; ++z) {
+                    const float* pz = p + z * (D + 2);
+                    if (pz[D + 1] > 0 || pz[D + 1] != pz[D + 1]) o += pz[d] * std::exp(pz[D] - m);
+                }
+                out[(size_t) t * tok + (size_t) h * head + d] = o / l;
+            }
+        }
+    for (int y = 0; split == 0 && y < Hq / hb; ++y)
         for (int x = 0; x < (T + tb - 1) / tb; ++x) {
             emu::block_idx = {x, y, 0};
             run_block(D / 2, [&] {
@@ -213,7 +246,8 @@ static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, b
     bool nan = false;
     for (int t = 0; t < T; ++t)
         for (int h = 0; h < Hq; ++h) {
-            const int kh = h / (Hq / Hk), qp = pos0 + t, lo = window > 0 ? std::max(0, qp - window + 1) : 0;
+            const int kh = h / (Hq / Hk), lo = window > 0 ? std::max(0, pos0 + t - window + 1) : 0,
+                      qp = std::min(pos0 + t, pos0 + (split > 0 ? last : T));
             const float *qv = q.data() + (size_t) t * tok + (size_t) h * head, *qr = q2.data() + ((size_t) h * T + t) * DR;
             std::vector<double> s;
             double m = with_sinks ? sinks[(size_t) h] : -1e300, sum = 0;
@@ -222,6 +256,7 @@ static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, b
                 for (int d = 0; d < D; ++d)
                     v += (double) qv[d] * g4pa::half_f(K[((size_t) (p % ring) * Hk + kh) * D + d]);
                 for (int d = 0; d < DR; ++d) v += (double) qr[d] * g4pa::half_f(K2[(size_t) (p % ring) * DR + d]);
+                v *= scale;
                 s.push_back(v);
                 m = std::max(m, v);
             }
@@ -238,8 +273,8 @@ static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, b
             }
         }
     const bool ok = !nan && worst < 2e-3 * largest;
-    std::printf("%s D %3d + %2d, T %3d at %4d, heads %2d / %d (%d a block), window %3d, ring %4d%s: off by %.1e of %.2f%s\n",
-                ok ? "ok  " : "BAD ", D, DR, T, pos0, Hq, Hk, hb, window, ring, with_sinks ? ", a sink" : "", worst, largest,
+    std::printf("%s D %3d + %2d, T %3d at %4d, heads %2d / %d (%d a block), window %3d, ring %4d, splits %2d%s: off by %.1e of %.2f%s\n",
+                ok ? "ok  " : "BAD ", D, DR, T, pos0, Hq, Hk, hb, window, ring, split, with_sinks ? ", a sink" : "", worst, largest,
                 nan ? ", NaNs" : "");
     return ok;
 }
@@ -256,6 +291,17 @@ int main() {
     ok &= one<64>(1, 32, 1, 32, 77, 0, 100, true);
     ok &= one<512, 64>(11, 20, 1, 4, 41, 0, 64, false);   // MLA: GLM-4.7-Flash's shape
     ok &= one<512, 32>(9, 16, 1, 16, 0, 0, 9, false);
+    // a decode pass's splits: more of them than the keys fill, a window round its ring, the drafter's query, a sink, MLA
+    ok &= one<512>(5, 8, 2, 4, 700, 0, 800, false, 6);
+    ok &= one<512>(1, 8, 2, 4, 30, 0, 64, false, 18);
+    ok &= one<256>(5, 8, 8, 1, 300, 256, 300, false, 3);
+    ok &= one<256>(1, 4, 2, 2, 402, 200, 256, false, 4, -1);
+    ok &= one<512>(1, 4, 2, 2, 203, 0, 256, false, 2, -4);
+    ok &= one<128>(3, 32, 8, 4, 150, 0, 200, true, 5, 1 << 20, 0.5f);
+    ok &= one<64>(2, 8, 2, 4, 90, 0, 100, true, 2);
+    ok &= one<512, 64>(5, 20, 1, 4, 333, 0, 400, false, 4, 1 << 20, 0.7f);
+    ok &= one<512, 64>(1, 20, 1, 20, 150, 0, 200, false, 3, 1 << 20, 0.7f);   // (as many heads a block as share the keys)
+    ok &= one<512, 32>(5, 20, 1, 10, 97, 0, 200, false, 2);
     std::printf("prompt_attn_test: %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }

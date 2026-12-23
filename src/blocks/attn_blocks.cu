@@ -289,7 +289,8 @@ std::size_t mla_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t) {
 }
 
 bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeights& w, MlaCache& c, const float* x,
-                 float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos, const MlaGiven* given) {
+                 float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos, const MlaGiven* given,
+                 const MlaAttention& attn) {
     if (a.kind != core::AttnKind::Mla) return fail("mla_forward: not an MLA layer");
     const int H = a.n_head, R = a.kv_lora_rank, rope = a.head_rope, Dk = a.head_k, Dv = a.head_v, nope = Dk - rope;
     if (H <= 0 || R <= 0 || rope <= 0 || rope % 2 || nope <= 0 || R + rope > kMaxHead || R > kMaxHead || Dv <= 0)
@@ -328,9 +329,10 @@ bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeight
     // attention in the latent space: q_nope through W_kb, the rope part as it is; the latent rows are the values
     k_absorb<<<dim3(H, T, std::max(1, R / 64)), 256, 0, s>>>(q, (size_t) H * Dk, Dk, w.k_b, w.kb_type, R, nope, qlat, H);
     const float scale = a.scale > 0 ? a.scale : 1.0f / std::sqrt((float) Dk);
-    attn_launch(qlat, (size_t) H * R, H, 1, R, (const __half*) c.latent, (const __half*) c.latent, R, q + nope,
-                (size_t) H * Dk, Dk, (const __half*) c.k_rope, rope, olat, (size_t) H * R, T, pos0, d_pos, 0, c.slots, scale, 0.0f,
-                nullptr, s);
+    if (!attn || !attn(qlat, q + nope, olat, scale))
+        attn_launch(qlat, (size_t) H * R, H, 1, R, (const __half*) c.latent, (const __half*) c.latent, R, q + nope,
+                    (size_t) H * Dk, Dk, (const __half*) c.k_rope, rope, olat, (size_t) H * R, T, pos0, d_pos, 0, c.slots, scale,
+                    0.0f, nullptr, s);
     if (!launched("mla attention")) return false;
     k_unabsorb<<<dim3(H, T, std::max(1, Dv / 64)), 256, 0, s>>>(olat, w.v_b, w.vb_type, R, Dv, given ? given->values : att, H);
     if (!launched("mla values")) return false;
