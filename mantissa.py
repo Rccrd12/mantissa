@@ -295,6 +295,16 @@ MISTRAL5_QUANTS = {
     "UD-Q3_K_XL": (f"{MISTRAL5_STEM}-UD-Q3_K_XL.gguf", 49.91, "for 64 GB of RAM or more"),
     "UD-Q4_K_XL": (f"{MISTRAL5_STEM}-UD-Q4_K_XL-00001-of-00002.gguf", 53.38, "for 64 GB of RAM or more"),
     "UD-Q8_K_XL": (f"{MISTRAL5_STEM}-UD-Q8_K_XL-00001-of-00002.gguf", 58.02, "for 64 GB of RAM or more"),
+    "Gyro-S": ("NemoChonk-Nano-95B-A7B-Gyro-S.gguf", 23.21, "the smallest, fits 32 GB of RAM; perplexity 8.05 on wikitext"),
+    "Gyro-M": ("NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf", 27.43, "fits 32 GB of RAM"),
+}
+# AgentionAI's Gyro quants (trellis types, the experts' rows stored rotated), at one commit: they were encoded again
+# under the same names.  {quant: (bytes, sha256)}
+MISTRAL5_GYRO_REPO = "agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF"
+MISTRAL5_GYRO_REVISION = "14f5e253b3d18fb6e4910a55d51ad00d29eab231"
+MISTRAL5_GYRO = {
+    "Gyro-S": (23206001120, "74f5f6fdc824ec2a5b07feb4f29644374f7de3b992f9c103a8313f45d1cfbed1"),
+    "Gyro-M": (27433859552, "9e396ca74550438af8dccd9d83a289069b014f4eb7f125ef23521a2ebc7f9e8c"),
 }
 MISTRAL5_QUANT = "UD-IQ2_XXS"                       # (the default: the installer record's quant)
 MISTRAL5_SHOWN = "Mistral 5 Nano"
@@ -3605,6 +3615,11 @@ def mistral5_form(quant: str) -> dict:
     """A quant's files as offer_download's form: bytes and sha256 from Hugging Face's API at the repo's commit (a split
     one in its folder), else the files at the repo's head, checked by their own headers."""
     names = mistral5_parts(quant)
+    if quant in MISTRAL5_GYRO:
+        size, sha = MISTRAL5_GYRO[quant]
+        return {"about": f"{MISTRAL5_SHOWN} in AgentionAI's {quant} GGUF; Mistral's own license",
+                "repo": MISTRAL5_GYRO_REPO, "revision": MISTRAL5_GYRO_REVISION, "folder": "", "files": {names[0]: size},
+                "sha256": {names[0]: sha}, "download_gb": size / 1e9}
     about = f"{MISTRAL5_SHOWN} in unsloth's {quant} GGUF; Apache 2.0"
     try:
         import hf_quant
@@ -3643,9 +3658,10 @@ def mistral5_model_step(a, d: Path, quant: str) -> Path | None:
     step(5, f"the model ({MISTRAL5_SHOWN})")
     gb = MISTRAL5_QUANTS[quant][1]
     parts = [d / n for n in mistral5_parts(quant)]
+    repo = MISTRAL5_GYRO_REPO if quant in MISTRAL5_GYRO else MISTRAL5_REPO
     whole = lambda: mistral5_whole(parts[0]) and all(MI.whole_gguf(p) is None for p in parts[1:])   # noqa: E731
     if len(parts) == 1 and not whole() and not getattr(a, "no_search", False):
-        src = next((p for p in MI.elsewhere(parts[0].name, MISTRAL5_REPO) if mistral5_whole(p)), None)
+        src = next((p for p in MI.elsewhere(parts[0].name, repo) if mistral5_whole(p)), None)
         if src is not None and Path(src) != parts[0]:
             done = MI.link_or_copy(Path(src), parts[0], Path(src).stat().st_size, False)
             if done is not None:
@@ -3744,7 +3760,7 @@ def set_up_mistral5(a, prev: dict, pc: dict | None, before: dict | None = None) 
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     quant = getattr(a, "mistral5_quant", None) or MISTRAL5_QUANT
     gb = MISTRAL5_QUANTS[quant][1]
-    ok(f"file: unsloth {quant} ({gb:.1f} GB)")
+    ok(f"file: {Q.shown('mistral5', quant).split(Q.SEP)[-1]} ({gb:.1f} GB)")
     ctx = choose_context(a, prev_ctx, MISTRAL5_CONTEXTS, MISTRAL5_DEFAULT_CONTEXT)
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
     other = (before or {}).get("installer") or {}

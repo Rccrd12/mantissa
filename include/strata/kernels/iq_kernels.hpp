@@ -33,6 +33,18 @@ void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_i
 bool iq_mmvq_experts(int ggml_type, const void* const* w, int n, const void* x_q8_1, int x_stride_blocks, float* y,
                      int n_in, int n_out, void* stream);
 
+/// Gyro's trellis types (TQ2_T, TQK4 .. TQK7): iq_mmvq, iq_mmvq_experts and iq_row_bytes take them.  Not in
+/// iq_supported() or native_mmvq_supported(): their files store the rows rotated (strata/artifact/hadamard.hpp), so an
+/// engine takes them only where it rotates the input.
+bool tq_supported(int ggml_type) noexcept;
+/// `n` weights of a trellis type (n a multiple of 128) as Q8_0 blocks at dst: the same int8 weights iq_mmvq multiplies,
+/// for the products of many tokens on the MMQ kernels, which have no trellis type.
+void tq_to_q8_0(int ggml_type, const void* w, void* dst, int64_t n, void* stream);
+
+/// Rows of n values (a multiple of 128) rotated in place, the input such a file's matrix wants: each 128-value piece
+/// times its signs (n of them, a row's), then the orthonormal Hadamard transform.
+void rotate128(float* x, const float* signs, int n, int rows, void* stream);
+
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream);
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);

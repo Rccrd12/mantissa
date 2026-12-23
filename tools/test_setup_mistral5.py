@@ -48,6 +48,24 @@ class Choice(unittest.TestCase):
         self.assertEqual(set(model_pull.MISTRAL5_OTHER),
                          {mantissa.mistral5_id(q) for q in mantissa.MISTRAL5_QUANTS if q != mantissa.MISTRAL5_QUANT})
 
+    def test_gyro(self):
+        """AgentionAI's files: their repository at one commit, bytes and sha256 without asking Hugging Face, their maker
+        named on the Models page."""
+        self.assertEqual(mantissa.mistral5_quant_of("mistral-5-nano-gyro-s"), "Gyro-S")
+        for q in mantissa.MISTRAL5_GYRO:
+            f = mantissa.mistral5_form(q)
+            self.assertEqual(f["repo"], "agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF")
+            self.assertRegex(f["revision"], r"^[0-9a-f]{40}$")
+            self.assertEqual(list(f["files"]), mantissa.mistral5_parts(q))
+            self.assertAlmostEqual(sum(f["files"].values()) / 1e9, mantissa.MISTRAL5_QUANTS[q][1], 2)
+            self.assertEqual(model_pull.MISTRAL5_OTHER[mantissa.mistral5_id(q)], (q, mantissa.MISTRAL5_QUANTS[q][1]))
+            self.assertIn(f"AgentionAI {q}", mantissa.Q.shown("mistral5", q))
+        with patch.object(model_pull, "mistral5_offered", return_value=True):
+            rows = {r["id"]: r for r in model_pull.catalog(ROOT, ccs=[86], other_sizes={})}
+        self.assertEqual((rows["mistral-5-nano-gyro-s"]["quant"], rows["mistral-5-nano-q2_k_xl"]["quant"]),
+                         ("AgentionAI Gyro-S", "unsloth UD-Q2_K_XL"))
+        self.assertEqual(models.gguf_quant("NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf"), "Gyro-M-Fast")
+
     def test_the_card(self):
         self.assertIsNone(mantissa.mistral5_gpu({"gpus": [GPU(61, 8.0)]}))
         self.assertEqual(mantissa.mistral5_gpu({"gpus": [GPU(75, 8.0), GPU(89, 24.0, 1)]})["index"], 1)
@@ -139,7 +157,7 @@ class Catalog(unittest.TestCase):
             self.assertEqual([(m["id"], m["group"], m["quant"]) for m in got][:2],
                              [("mistral-5-nano", "model", "unsloth UD-IQ2_XXS"),
                               ("mistral-5-nano-q2_k_xl", "other", "unsloth UD-Q2_K_XL")])
-            self.assertEqual(len(got), 6)
+            self.assertEqual(len(got), 8)
             self.assertEqual([m for m in model_pull.catalog(Path(tmp), ccs=[61], other_sizes={})
                               if m["family"] == "mistral5"], [])
         with tempfile.TemporaryDirectory() as tmp, patch.object(model_pull, "MISTRAL5_EXE", Path(tmp) / "none"):

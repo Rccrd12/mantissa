@@ -55,6 +55,26 @@ Perplexity on the same tokens in both engines, llama.cpp b13506 with `-ngl 99 -o
 
 The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0. With the CPU lane on, Mantissa's perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly. On the code prompt, 300 tokens greedy, interleaved: `UD-IQ2_XXS` 20.2-21.5 tok/s in Mantissa, 15.1-17.4 in llama.cpp, and 4-10% faster since the experts are asked of the SSD by 4 threads. The file is larger than the RAM Windows leaves it, so each token reads about 20 MB from the SSD in both engines; on a text whose experts stay in RAM Mantissa gives 26-28 tok/s.
 
+## AgentionAI's Gyro GGUFs
+
+`Gyro-S` (23.2 GB) and `Gyro-M` (27.4 GB), from `agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF`, are on the Models page under `UD-IQ2_XXS`, or `python mantissa.py --setup --model mistral-5-nano-gyro-s`. They run as they are downloaded, with unsloth's MTP head and image encoder beside them. The setup takes them at one commit, because they were encoded again under the same names.
+
+Their experts are trellis-coded, 1.6 to 2.1 bits a weight: each group of four weights is looked up in a fixed codebook by 15 bits of the block. Their rows are stored rotated by a Hadamard transform, so the engine rotates each expert's input the same way. A prompt's experts picked by many tokens are written out as Q8_0 on the GPU first, with the same int8 values. The engine takes the types `TQK4` to `TQK7` and `TQ2_T`; not yet the pair types `TQP5` to `TQP7`, which no file of this model uses.
+
+On the same laptop, both in Mantissa with the CPU lane on, `NEMO_DENSE_Q=5` for the speeds, 2026-12-23:
+
+| | `Gyro-S`, 23.2 GB | `UD-IQ2_XXS`, 26.8 GB |
+|---|---|---|
+| Perplexity, wikitext-2, 15 windows of 512 | 8.05 | 9.34 |
+| Perplexity, Italian prose, 8 windows of 512 | 10.81 | 13.08 |
+| Perplexity, C++ / Python, 8 windows of 512 each | 2.17 / 3.67 | 2.27 / 3.79 |
+| Answer without MTP, code prompt, 300 tokens greedy, 3 runs | 25.6-26.1 tok/s | 23.8-24.5 tok/s |
+| Answer with MTP, code prompt | 29.0-29.5 tok/s | 25.0-26.1 tok/s |
+| Answer with MTP, Italian prose | 27.2-27.9 tok/s | 27.4-27.8 tok/s |
+| Prompt of 4,096 tokens | 407-408 tok/s | 373-398 tok/s |
+
+The Italian and code texts are short, so the 3-4% on code is small. `UD-IQ2_XXS` had read the same prompt at 416-422 tok/s three days before, so the prompt's speed is no clear win. `Gyro-M` was not measured.
+
 ## Pictures
 
 unsloth's repository has the model's image encoder, a Pixtral of 1.7B parameters (`mmproj-F16.gguf`, 3.3 GB). `mantissa-vision` reads it, and the engine puts its rows in place of the picture's `[IMG]` tokens, as llama.cpp does.
