@@ -26,9 +26,9 @@
 #include "gemma4_cpu.hpp"
 #include "file_read.hpp"
 #include "read_ahead.hpp"
+#include "strata/prefill/tile_groups.hpp"
 #if defined(NEMO_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
-#include "strata/prefill/tile_groups.hpp"
 #endif
 
 #if defined(_WIN32)
