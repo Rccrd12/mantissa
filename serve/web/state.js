@@ -12,8 +12,8 @@ export const S = {
   mcp: {servers: [], tools: 0},
   ctxInfo: null,            // GET /api/context
   portInfo: null,           // GET /api/port
-  websearch: null,          // GET /api/websearch: Settings > Tools' search service and which keys are saved
-  zim: null,                // GET /api/zim: Settings > Tools' offline library, its .zim files
+  websearch: null,          // GET /api/websearch: Settings > Model tools' search service and which keys are saved
+  zim: null,                // GET /api/zim: Settings > Model tools' offline library, its .zim files
   access: null,             // GET /api/access: Settings > Use on other devices
   thinkBudget: null,        // GET /api/thinking-budget: {budget, supported, saved}
   update: null,             // GET /api/update
@@ -120,7 +120,7 @@ export function applyTheme() {
   const t = c === "system" ? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : c;
   document.documentElement.dataset.theme = t;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = t === "dark" ? "#19191d" : "#ffffff";
+  if (meta) meta.content = t === "dark" ? "#0f0f0f" : "#ebebeb";
 }
 export function setTheme(c) {
   try { localStorage.setItem("mantissa.theme", c); localStorage.removeItem("maya.theme"); localStorage.removeItem("maya.ui-theme"); } catch (e) { /* ignore */ }
@@ -128,6 +128,14 @@ export function setTheme(c) {
   emit();
 }
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { if (themeChoice() === "system") applyTheme(); });
+// the chats' text size, in this browser: "small", "normal" or "large"; <html data-text="large"> (tokens.css)
+export const textSize = () => { const t = store.get("text-size", "normal"); return t === "small" || t === "large" ? t : "normal"; };
+export function applyTextSize() {
+  const t = textSize();
+  if (t === "normal") delete document.documentElement.dataset.text;
+  else document.documentElement.dataset.text = t;
+}
+export function setTextSize(t) { store.set("text-size", t); applyTextSize(); emit(); }
 // the colours, in either theme: "default" (neutral greys, violet the accent) or "violet" (violet-tinted surfaces and a soft
 // glow, the earlier dashboard's look) - saved as "mantissa.scheme" in this browser; <html data-scheme="violet"> (tokens.css)
 export function schemeChoice() {

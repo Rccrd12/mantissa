@@ -9,7 +9,7 @@ import {html, useEffect, useRef, useState} from "./preact.js";
 import {api, ctxfmt, esc, fmt, here, isPhone, modelName, relTime} from "./lib.js";
 import {S, confirmDialog, copyText, emit, openDialog, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
-import {setSide, showView} from "./sidebar.js";
+import {showView} from "./sidebar.js";
 import {confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
 import {CtxSlider, Icon, Menu, MenuItem, MenuSep, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {Mn} from "./monitor.js";
@@ -1672,9 +1672,7 @@ export function ModelsPage() {
         <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
         <span class="model-btn model-btn--phone">Models</span>
         <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></header>`
-      : !S.sideOpen ? html`<header class="chat-head"><div class="chat-head__left">
-        <button type="button" class="icon-btn" aria-label="Open the sidebar" title="Open the sidebar" onClick=${() => setSide(true)}><${Icon} name="panel-left"/></button>
-        <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></div></header>` : null}
+      : null}
     <div class="mon__scroll"><div class="mon__page mdl__page">
       <div class="mon__head">
         <div><h1>Models</h1><p>The models set up on ${here("this machine", "your PC")}. Mantissa runs one at a time.</p></div>

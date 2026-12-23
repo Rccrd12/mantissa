@@ -12,7 +12,7 @@ import {setIncognito} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, phasesOf, planHtml, secondsText, stuckHtml,
         toolHtml, traceClick} from "./trace.js";
-import {ChatMenuItems, openSettings, setSide, showView, status} from "./sidebar.js";
+import {ChatMenuItems, openSettings, showView, status} from "./sidebar.js";
 import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
@@ -106,9 +106,6 @@ function Header({empty}) {
   }
   return html`<header class="chat-head">
     <div class="chat-head__left">
-      ${S.sideOpen ? null : html`
-        <button type="button" class="icon-btn" aria-label="Open the sidebar" title="Open the sidebar" onClick=${() => setSide(true)}><${Icon} name="panel-left"/></button>
-        <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button>`}
       ${empty ? null : html`<span class="anchor head-cap">
         <button type="button" ref=${mBtn} class=${`head-cap__model${model ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded=${String(model)}
           title=${S.health.model} onClick=${() => setModel(!model)}><${ModelLogo} model=${S.health.model} size=${28}/>
@@ -483,6 +480,8 @@ class Answer extends Component {
     //  numbers go on the bar, their details on hover)
     acts.querySelector(".answer__meta").textContent = streaming ? "" :
       m.limit ? (m.limitWhy === "repeat" ? "Stopped repeating the same step" : `Stopped at the limit of ${m.limit} tool rounds`) : m.stopped && m.text ? "Stopped" : "";
+    // (an earlier answer's bar shows on hover or focus, the last one's always; "Stopped" always: app.css)
+    acts.classList.toggle("is-older", !last && !acts.querySelector(".answer__meta").textContent);
     const sp = streaming ? null : speedView(m), el = this.speedEl;
     el.hidden = !sp;
     const key = sp ? JSON.stringify(sp) : "";

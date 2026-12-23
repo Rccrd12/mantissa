@@ -1,9 +1,10 @@
-// serve/web/settings.js - the Settings dialog, its pages in five groups: General (Appearance; Chat defaults:
+// serve/web/settings.js - the Settings dialog, its pages in three groups: General (Appearance; Chat defaults:
 // the running model - its context size, also on the Models page's Engine settings, and the port - sampling, thinking,
-// shared with other apps; Global instructions), Integrations (Connect your tools: the OpenAI and Anthropic base URLs, the
-// model's name, the API key and the examples on one page, as in v1.1.52; Use on other devices: other devices, their sign-in
-// and a QR code per address; MCP tools), Usage (the tokens the models read and wrote, their speed, the last 30
-// days), Privacy (Data) and About (Help: what to do when something goes wrong, help.js; updates).  A change applies at once; the two that restart the model (the
+// shared with other apps; Global instructions; Model tools: the web search, the offline library, MCP), Connections (Use in
+// other apps: the OpenAI and Anthropic base URLs, the model's name, the API key and the examples on one page, as in
+// v1.1.52; Use on other devices: other devices, their sign-in and a QR code per address) and Mantissa (Usage: the tokens
+// the models read and wrote, their speed, the last 30 days; Data and privacy; Help: what to do when something goes wrong,
+// help.js; About and updates).  A change applies at once; the two that restart the model (the
 // context size, the port) ask first.  Two panels on the ground: the list of pages, each
 // with its state on the right (the theme, Custom, the servers, the answers counted, the version), and the open page, its
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
@@ -11,7 +12,7 @@
 import {html, useEffect, useRef, useState} from "./preact.js";
 import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
-        resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
+        resetPrefs, savePrefs, setTextSize, setTheme, textSize, themeChoice, thinkTitles, toast} from "./state.js";
 import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
         reloadWhenBack, speculationText,
         budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
@@ -28,26 +29,26 @@ import {Help} from "./help.js";
 const GROUPS = [
   {label: "General", items: [{id: "general", label: "Appearance", icon: "settings"},
                              {id: "chat", label: "Chat defaults", icon: "gauge"},
-                             {id: "instr", label: "Global instructions", icon: "edit"}]},
-  {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
-                                  {id: "phone", label: "Use on other devices", icon: "phone"},
-                                  {id: "tools", label: "Tools", icon: "tool"}]},
-  {label: "Usage", items: [{id: "usage", label: "Usage", icon: "activity"}]},
-  {label: "Privacy", items: [{id: "data", label: "Data and privacy", icon: "disk"}]},
-  {label: "About", items: [{id: "help", label: "Help", icon: "help"},
-                           {id: "about", label: "About and updates", icon: "info"}]},
+                             {id: "instr", label: "Global instructions", icon: "edit"},
+                             {id: "tools", label: "Model tools", icon: "tool"}]},
+  {label: "Connections", items: [{id: "connect", label: "Use in other apps", icon: "link"},
+                                 {id: "phone", label: "Use on other devices", icon: "phone"}]},
+  {label: "Mantissa", items: [{id: "usage", label: "Usage", icon: "activity"},
+                              {id: "data", label: "Data and privacy", icon: "disk"},
+                              {id: "help", label: "Help", icon: "help"},
+                              {id: "about", label: "About and updates", icon: "info"}]},
 ];
 const PAGES = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.id, i]));
 // other names a link or a hash may say: the Model page before the groups (its context size and port are on Chat
-// defaults now), and the revamp's API pages (one page again: Connect your tools)
+// defaults now), and the revamp's API pages (one page again: Use in other apps)
 const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthropic: "connect", savings: "usage"};
 // what the search box finds a page by, besides its name: the settings on it
 const FIND = {
-  general: "theme dark light system look colours show thinking keyboard shortcuts keys",
+  general: "theme dark light system look colours text size font bigger smaller show thinking keyboard shortcuts keys",
   chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
         "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats",
   instr: "system prompt instructions new chats built-in formulas math cards",
-  connect: "api openai anthropic base url address key claude code curl sdk examples",
+  connect: "connect your tools api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
          "files folder copies",
   tools: "mcp servers tools web search internet browse fetch pages search service api key tavily brave exa " +
@@ -181,6 +182,10 @@ function General() {
       <${Choices} cls="themes" label="Theme" value=${themeChoice()} onChange=${setTheme} options=${THEMES}
         item=${(o) => html`<${Thumb} k=${o.id}/><span class="themes__cap"><span class="themes__radio"></span>
           <span><b>${o.label}</b><span>${o.sub}</span></span></span>`}/><//>
+    <${Group}>
+    <${Row} icon="type" label="Text size" sub="The text and code in your chats.">
+      <${Seg} label="Text size" value=${textSize()} onChange=${setTextSize}
+        options=${[{id: "small", label: "Small"}, {id: "normal", label: "Normal"}, {id: "large", label: "Large"}]}/><//><//>
     <${Group}>
     <${Row} icon="thinking" label="Show thinking as it's written" sub="Folds away when the answer starts.">
       <${Switch} label="Show thinking as it's written" on=${P.show} onChange=${(v) => savePrefs({show: v})}/><//>
@@ -623,7 +628,7 @@ function OfflineLibrary() {
       </div>`}<//>`;
 }
 
-// ------------------------------------------------------------------ Connect your tools (as in v1.1.52: both APIs' base URLs,
+// ------------------------------------------------------------------ Use in other apps (as in v1.1.52: both APIs' base URLs,
 // the model's name and the API key on one page, then the examples)
 function Connect() {
   const base = location.origin, model = S.health.model, key = !!S.health.api_key;

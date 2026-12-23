@@ -337,7 +337,7 @@ a:hover { color: var(--st-ink); }
              border: 0; border-radius: var(--st-r-sm); background: transparent; color: var(--st-code-dim); font-size: var(--st-fs-sm); }
 .code__btn:hover, .code__btn[aria-pressed="true"] { background: rgba(255, 255, 255, .08); color: var(--st-code-ink); }
 .code__btn--label { padding: 0 8px; }
-.code pre { margin: 0; padding: 16px; overflow: auto; max-height: 70vh; font-family: var(--st-font-mono); font-size: 13.5px;
+.code pre { margin: 0; padding: 16px; overflow: auto; max-height: 70vh; font-family: var(--st-font-mono); font-size: var(--st-fs-code);
             line-height: 1.6; color: var(--st-code-ink); tab-size: 4; }
 .code.is-wrapped pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .tk-k { color: #c4a7ff; } .tk-s { color: #9ee6b8; } .tk-c { color: #7c84ad; font-style: italic; } .tk-n { color: #ffc58a; }

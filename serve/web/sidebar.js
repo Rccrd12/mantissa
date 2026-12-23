@@ -253,6 +253,27 @@ export function Sidebar({drawer, open}) {
   </nav>`;
 }
 
+// the sidebar closed, on a wide screen: a narrow rail with its buttons and the model's logo, its state a dot
+export function Rail() {
+  const newer = S.update && S.update.newer && !S.updateWatch;
+  const st = status(S.view === "monitor"), name = S.health.model_label || modelName(S.health.model), state = `${name}, ${st.text}`;
+  const item = ({icon, label, view, cls = "", dot, onClick}) => {
+    const cur = !!view && S.view === view;
+    return html`<button type="button" class=${`nav-item ${cls}${cur ? " is-current" : ""}`} aria-current=${cur ? "page" : undefined} aria-label=${label}
+      title=${label} onClick=${onClick || (() => showView(view))}><${Icon} name=${icon}/>${dot ? html`<i class="nav-item__dot"></i>` : null}</button>`;
+  };
+  return html`<nav class="side side--rail" aria-label="Mantissa">
+    <button type="button" class="icon-btn side__open" aria-label="Open the sidebar" title="Open the sidebar" onClick=${() => setSide(true)}><${Icon} name="panel-left"/></button>
+    ${item({icon: "plus", label: "New chat", cls: "nav-item--new", onClick: newChat})}
+    ${item({icon: "search", label: "Search chats", cls: "nav-item--search", onClick: () => { S.search = true; emit(); }})}
+    ${item({icon: "boxes", label: "Models", view: "models"})}
+    ${item({icon: "activity", label: "Monitor", view: "monitor"})}
+    ${item({icon: "settings", label: newer ? "Settings, a new version is available" : "Settings", dot: newer, onClick: () => openSettings(newer ? "about" : "general")})}
+    <button type="button" class="rail-model" aria-label=${`${state}. Open the Monitor`} title=${state} onClick=${() => showView("monitor")}>
+      <${ModelLogo} model=${S.health.model} size=${30}/><span class=${`status status--${st.tone}`}><i class="status__dot"></i></span></button>
+  </nav>`;
+}
+
 // ------------------------------------------------------------------ search (Ctrl K)
 // a message as plain words: a code fence's language tag and the Markdown's marks go (`csv`, ```py, ## , **, > , |)
 const plainText = (t) => (t || "").replace(/```[\w+-]*/g, " ").replace(/<\/?think>/g, " ").replace(/[#*`>|~]+|__+/g, " ")

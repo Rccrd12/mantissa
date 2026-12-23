@@ -3,7 +3,7 @@
 // in chats.js.
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {inlineSprite, isPhone} from "./lib.js";
-import {S, applyScheme, applyTheme, closeDialog, emit, toast, useStore} from "./state.js";
+import {S, applyScheme, applyTextSize, applyTheme, closeDialog, emit, toast, useStore} from "./state.js";
 import {announceUpdate, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
 import {startSync} from "./sync.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
@@ -11,7 +11,7 @@ import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openCh
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {UpdateCard} from "./update-card.js";
 import {ContextMenuHost} from "./context-menu.js";
-import {SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
+import {Rail, SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
 import {ChatPage} from "./chat-view.js";
 import {loadTurbo} from "./turbo.js";
 import {installTips} from "./tip.js";
@@ -22,6 +22,7 @@ import {ModelsPage} from "./models.js";
 
 applyTheme();
 applyScheme();
+applyTextSize();
 
 function App() {
   useStore();
@@ -33,8 +34,8 @@ function App() {
     if (location.hash !== want) history.replaceState(null, "", want || location.pathname + location.search);
   });
   const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>` : html`<${ChatPage}/>`;
-  return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}`}>
-    ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : null}
+  return html`<div class="shell">
+    ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : html`<${Rail}/>`}
     ${phone ? null : page}
     ${S.view === "chat" && previewOpen() ? html`<${PreviewPane}/>` : null}
     ${S.settings ? html`<${SettingsDialog}/>` : null}

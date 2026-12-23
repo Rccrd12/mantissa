@@ -5,7 +5,7 @@ import {GIB, ago, ctxfmt, fmt, gb, here, isPhone, kfmt, rate, store} from "./lib
 import {S, copyText, emit, toast} from "./state.js";
 import {fetchReport, gpuDrafter, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
-import {setSide, status} from "./sidebar.js";
+import {status} from "./sidebar.js";
 import {Icon} from "./ui.js";
 
 // ------------------------------------------------------------------ a sparkline (nothing drawn when idle: all zeros)
@@ -726,9 +726,7 @@ export function MonitorPage() {
         <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
         <span class="model-btn model-btn--phone">Monitor</span>
         <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></header>`
-      : !S.sideOpen ? html`<header class="chat-head"><div class="chat-head__left">
-        <button type="button" class="icon-btn" aria-label="Open the sidebar" title="Open the sidebar" onClick=${() => setSide(true)}><${Icon} name="panel-left"/></button>
-        <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></div></header>` : null}
+      : null}
     <div class="mon__scroll"><div class="mon__page">
       <div class="mon__head">
         <div><h1>Monitor</h1><p>The model, its experts and ${here("this machine", "your PC")}, live.</p></div>
@@ -744,7 +742,7 @@ export function MonitorPage() {
         <div class="mon__two"><${Tiers} t=${m.tiers} eng=${m.engine || {}}/><${GpuMap} m=${m}/></div>
         <${Requests} m=${m}/>`
       : html`<div class="card mon__wait">${S.conn === "down" ? "Can't reach the server. It may be starting or stopped."
-                                        : S.conn === "key" ? "This server needs an API key. Add it in Settings › Connect your tools."
+                                        : S.conn === "key" ? "This server needs an API key. Add it in Settings › Use in other apps."
                                         : "Waiting for the first reading…"}</div>`}
     </div></div>
   </main>`;

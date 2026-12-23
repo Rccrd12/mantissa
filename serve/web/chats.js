@@ -311,7 +311,7 @@ function builtInNotes(tools) {
   return [on && P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null]
     .filter(Boolean);
 }
-// With the web search on (Settings › Tools), how to use it (the same
+// With the web search on (Settings › Model tools), how to use it (the same
 // words as serve/websearch.py NOTE): after the math note, so the chat's own instructions still come first.
 export const WEB_NOTE = "Web search: web_search searches the web and gives you the best passages of the top pages with " +
   "their links; web_fetch reads a page. Search whenever the answer depends on current or specific facts, instead of " +
@@ -988,7 +988,7 @@ export async function answer(resumeJob = null, watch = false) {
   const failed = async (r) => {
     let msg = `HTTP ${r.status}`;
     try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
-    if (r.status === 401) msg = "This server needs an API key. Add it in Settings › Connect your tools.";
+    if (r.status === 401) msg = "This server needs an API key. Add it in Settings › Use in other apps.";
     return new Error(msg);
   };
   try {

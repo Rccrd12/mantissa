@@ -67,7 +67,7 @@ for those requests: only a password or the API key work there.
 **Apps on other devices** (an OpenAI or Anthropic client on a laptop, a phone app) use the API key on `/v1/*`, as
 before: `Authorization: Bearer <key>` or `x-api-key: <key>`. With a PIN or a password and no API key, only signed-in
 browsers can use the API from other devices. The key guards this PC's API too, so the browser that made it keeps it;
-another browser or app on the PC needs it as well (**Settings > Connect your tools**).
+another browser or app on the PC needs it as well (**Settings > Use in other apps**).
 
 ## The same chats
 
@@ -82,7 +82,7 @@ off deletes the copy on the PC: every device keeps the chats it has.
 
 ## With the window closed
 
-In Mantissa for Windows, **Settings > Connect your tools > Keep running in the background** keeps the server running
+In Mantissa for Windows, **Settings > Use in other apps > Keep running in the background** keeps the server running
 when the window closes: phones and apps go on using it, and an icon by the clock opens the window again or quits
 Mantissa. **Start with Windows** starts it hidden at sign-in; the model loads with the first request. A loaded model
 keeps its VRAM and RAM while hidden: unload it on the Models page to free them.

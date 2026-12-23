@@ -159,13 +159,13 @@ span.model-btn { background: none; }
 .code__body { display: flex; align-items: flex-start; max-height: 70vh; overflow: auto; }   /* (the gutter as long as the code, its ground under every number) */
 .code__body > pre { flex: 1 0 auto; min-width: 0; max-height: none; overflow: visible; padding: 16px 18px; }
 .code__gut { position: sticky; left: 0; z-index: 1; flex: none; min-width: 38px; padding: 16px 2px 16px 16px; background: var(--st-code-bg);
-             color: #5a5a5a; font-family: var(--st-font-mono); font-size: 13.5px; line-height: 1.62; text-align: right; white-space: pre; user-select: none; }
+             color: #5a5a5a; font-family: var(--st-font-mono); font-size: var(--st-fs-code); line-height: 1.62; text-align: right; white-space: pre; user-select: none; }
 /* the code in the gutter's font, not the browser's own for <code>: two fonts on a line make it taller than a number's */
 .code__body > pre, .code__body > pre code { line-height: 1.62; }
 .code__body > pre code { font: inherit; font-feature-settings: "calt" 0, "liga" 0; }   /* (== and != as typed) */
 .code.is-wrapped .code__gut { display: none; }
 .code.is-wrapped .code__body > pre { flex: 1 1 auto; }
-@media (max-width: 640px) { .code__gut, .code__lines { display: none; } .code__body > pre { padding: 14px; font-size: 12.5px; } }
+@media (max-width: 640px) { .code__gut, .code__lines { display: none; } .code__body > pre { padding: 14px; font-size: calc(var(--st-fs-code) - 1px); } }
 .set-block .code__gut { display: none; }
 
 /* ---------------------------------------------------------------- the message box */
