@@ -462,6 +462,7 @@ Its flags and switches for reading a prompt:
 | `--chunk N` | 256 | the passes of a prompt with pictures (a picture's tokens all in one pass) and of `--dump`; with `--prompt-chunk 0`, every prompt's |
 | `MANTISSA_G4_MMQ` | on | a pass of 16 tokens or more multiplies its quantized weights with llama.cpp's MMQ kernels (int8 tensor cores) and its F32 / F16 / BF16 ones (the router) with cuBLAS, instead of the decode's kernels 8 tokens at a time. `0`: the decode's kernels for every pass, as before 2.0.1 |
 | `MANTISSA_G4_ATTN_TC` | on | a pass of 16 tokens or more computes its attention on tensor cores (heads of 64 to 512); each query is multiplied as two FP16 halves, so the scores stay within 3e-4 of the FP32 kernel's. `0`: the FP32 kernel |
+| `MANTISSA_G4_GROUP` | 16 | in a pass bigger than `--chunk`, the experts a launch runs together, up to 32. `0`: one at a time |
 | `MANTISSA_G4_BIG_PREFETCH` | on | in a pass bigger than `--chunk`, the next layer's experts are copied while this layer's run (6,900 tokens: 946 tok/s, 922 without). `0`: off |
 | `MANTISSA_G4_CHECK` | off | a debugging aid, slow: every product and attention of a pass of 16 tokens or more is done again the old way and compared; the ones that differ by more than `MANTISSA_G4_CHECK_TOL` (0.02) of their largest value, or hold a NaN, are printed |
 

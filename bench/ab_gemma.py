@@ -32,6 +32,10 @@ MANTISSA = {   # nome: (variabili, con MTP)
     "divisi-40-in-fila": ({SHARE: "0.4", "MANTISSA_G4_PCIE_SIDE": "0"}, False),
     "divisi-25-mtp": ({SHARE: "0.25"}, True),
     "scelte-vecchie": ({"MANTISSA_G4_PICK_LANE": "0"}, False),
+    # (gli esperti di un prompt insieme in un lancio)
+    "gruppi-0": ({"MANTISSA_G4_GROUP": "0"}, False),
+    "gruppi-8": ({"MANTISSA_G4_GROUP": "8"}, False),
+    "gruppi-32": ({"MANTISSA_G4_GROUP": "32"}, False),
 }
 BASE = ["-ngl", "99", "-fa", "on", "-np", "1", "-c", "32768", "--jinja", "-t", "12"]
 LLAMA = {
