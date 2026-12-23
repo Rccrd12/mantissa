@@ -55,6 +55,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <vector>
 #if defined(_M_X64) || defined(__x86_64__)
