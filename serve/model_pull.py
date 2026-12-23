@@ -39,6 +39,7 @@ QWEN_MIN_CC = 70                                     # (mantissa.MIN_CC: V100 on
 INKLING = ("inkling-2-mini", "ik2", "UD-Q4_K_XL", "unsloth")
 INKLING_MIN_CC = 80
 INKLING_GB = 17.6                                    # (mantissa.INKLING_GB)
+INKLING_OTHER = {"inkling-2-mini-gyro-s": ("Gyro-S", 7.73), "inkling-2-mini-gyro-m": ("Gyro-M", 8.44)}   # {catalog id: (quant, GB)}
 IK2_EXE = ROOT / "build" / ("mantissa-ik2.exe" if os.name == "nt" else "mantissa-ik2")
 # Gemma 4 26B-A4B (unsloth's GGUFs): the same, where mantissa-gemma4 is (build/) and a GPU it runs on
 # (mantissa.GEMMA4_MIN_CC: sm_75 on).  Its default file a model of its own, the others under it (mantissa.GEMMA4_QUANTS:
@@ -112,6 +113,9 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
         ident, fam, key, by = INKLING
         out.append({"id": ident, "family": fam, "model": ident, "name": "Inkling 2 Mini", "quant": f"{by} {key}",
                     "group": "model", "by": by, "note": "", "installed": (fam, key) in have, "size_gb": INKLING_GB})
+        for oid, (q, gb) in INKLING_OTHER.items():
+            out.append({"id": oid, "family": fam, "name": "Inkling 2 Mini", "quant": f"AgentionAI {q}", "group": "other",
+                        "by": "AgentionAI", "note": "", "installed": (fam, q) in have, "size_gb": gb})
     if gemma4_offered(ccs):
         ident, fam, key, by = GEMMA4
         out.append({"id": ident, "family": fam, "model": ident, "name": "Gemma 4 26B-A4B", "quant": f"{by} {key}",
@@ -409,6 +413,8 @@ class Puller:
             expected = _other_bytes.get(ident, 0) if _other_sizes() else 0
             if not expected and ident == INKLING[0]:
                 expected = int(INKLING_GB * 1e9)
+            if not expected and ident in INKLING_OTHER:
+                expected = int(INKLING_OTHER[ident][1] * 1e9)
             if not expected and ident == GEMMA4[0]:
                 expected = int(GEMMA4_GB * 1e9)
             if not expected and ident in GEMMA4_OTHER:

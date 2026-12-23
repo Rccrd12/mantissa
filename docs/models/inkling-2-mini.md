@@ -221,6 +221,7 @@ Inkling 2 Mini has 24 layers, and layers 6 to 17 run three times, so a token is 
 * **Two machines measured.** One laptop and an L4 with part of its VRAM taken; 6 and 4 GB were only simulated. Real 4–16 GB cards aren't measured yet.
 * **The CPU and the RAM matter.** The CPU computes the experts that miss the cache, so fewer cores cost decode (L4 at 8 GB: 25.4 tok/s with 6 cores, 20.8 with 4), and the experts need ~16 GB of free RAM.
 * **UD-Q4_K_XL is the measured quant.** The setup also offers unsloth's quants from UD-IQ1_S to UD-Q4_K_M, run end to end only on an RTX 5060 8 GB (13–21 tok/s); `UD-Q8_K_XL` keeps BF16 experts the engine doesn't read.
+* **AgentionAI's Gyro-S and Gyro-M are new here.** The engine reads [their GGUFs](https://huggingface.co/agentionai/Inkling-2-Mini-Gyro-GGUF) in place, on the GPU only: an expert outside its cache is copied there, never computed by the CPU. For pictures, `mantissa-vision` needs a vocabulary file in place of the model's: `python tools/vision_vocab.py Inkling-2-Mini-Gyro-S.gguf inkling-vocab.gguf`.
 * **One request at a time on 8 GB.** `--parallel N` works on cards that hold every expert; on smaller ones requests queue.
 * **No drafter on 8 GB** ([Drafting](#drafting)).
 * **RTX 30 or newer (`sm_80`).** The kernels use instructions Turing and older don't have.

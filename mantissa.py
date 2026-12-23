@@ -202,12 +202,14 @@ INKLING_CONFIG = "mantissa-inkling-2-mini"
 # on; any other of unsloth's (--inkling-quant, --model inkling-2-mini-<quant>, "Another file ...") is read from Hugging
 # Face, its header checked first (hf_another), and kept in INKLING_FOUND with its download form
 INKLING_QUANT = "UD-Q4_K_XL"                       # (the default: --inkling-quant, the installer record's quant)
-# (all three run end to end on an RTX 5060 8 GB, 63 GB of RAM: setup, --bench, a chat - decode tok/s)
+# (unsloth's run end to end on an RTX 5060 8 GB, 63 GB of RAM: setup, --bench, a chat - decode tok/s)
 INKLING_QUANTS = {
+    "Gyro-S": ("Inkling-2-Mini-Gyro-S.gguf", 7.73, "AgentionAI's, as small as UD-IQ1_S: not measured by Mantissa yet"),
     "UD-IQ1_S": ("Inkling-2-Mini-UD-IQ1_S.gguf", 7.76,
                  "the smallest, for a PC short of RAM: its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
     "UD-IQ1_M": ("Inkling-2-Mini-UD-IQ1_M.gguf", 8.02,
                  "very small, its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
+    "Gyro-M": ("Inkling-2-Mini-Gyro-M.gguf", 8.44, "AgentionAI's, as small as UD-IQ2_XXS: not measured by Mantissa yet"),
     "UD-IQ2_XXS": ("Inkling-2-Mini-UD-IQ2_XXS.gguf", 8.49, "very small, its answers worse (15 tok/s on an RTX 5060 8 GB)"),
     "UD-Q2_K_XL": ("Inkling-2-Mini-UD-Q2_K_XL.gguf", 9.14, "small, its answers worse (14 tok/s on an RTX 5060 8 GB)"),
     "UD-IQ3_XXS": ("Inkling-2-Mini-UD-IQ3_XXS.gguf", 11.66,
@@ -220,6 +222,13 @@ INKLING_QUANTS = {
                                                           "8 GB)"),
     INKLING_QUANT: (INKLING_FILE, INKLING_GB, "the file Mantissa runs Inkling 2 Mini from: its experts NVFP4, "
                                               "IQ3_XXS / IQ4_XS and Q5_K / Q6_K"),
+}
+# AgentionAI's Gyro quants, at one commit.  {quant: (bytes, sha256)}
+INKLING_GYRO_REPO = "agentionai/Inkling-2-Mini-Gyro-GGUF"
+INKLING_GYRO_REVISION = "2c0968a9221eac6642a41785e1037db48d9253f3"
+INKLING_GYRO = {
+    "Gyro-S": (7732436320, "67f16623cc8c282ffc24c5c6829a6f520b28dc188336ea68f3db08309baa059d"),
+    "Gyro-M": (8438455392, "a4926f08d00afca6ad4de456a2d0deec62aa0629c96c8f9c187df93984c758d3"),
 }
 INKLING_FOUND: dict = {}
 _inkling_forms: dict = {}
@@ -2917,7 +2926,7 @@ def inkling_quant(a, prev: dict) -> str:
     keys = list(INKLING_QUANTS)
     mine = [before] if before and before not in keys else []
     default = keys.index(before) if before in keys else len(keys) if mine else keys.index(INKLING_QUANT)
-    pick = choose("Which file?", [f"{INKLING_SHOWN} in unsloth's GGUFs: a smaller one leaves more VRAM for the experts, "
+    pick = choose("Which file?", [f"{INKLING_SHOWN} in unsloth's and AgentionAI's GGUFs: a smaller one leaves more VRAM for the experts, "
                                   "a larger one answers a little better."],
                   [(f"{k}  {gb:.1f} GB", "recommended" if k == INKLING_QUANT else None, about)
                    for k, (_, gb, about) in INKLING_QUANTS.items()] +
@@ -2955,6 +2964,11 @@ def inkling_hf_form(quant: str) -> dict | None:
 def inkling_form(quant: str = INKLING_QUANT) -> dict:
     """Inkling 2 Mini's GGUF as offer_download's form: its bytes and sha256 from Hugging Face (inkling_hf_form; a file
     found there by inkling_another has its own), else unsloth's file at the repo's head, checked by its own header."""
+    if quant in INKLING_GYRO:
+        name, (size, sha) = inkling_files(quant)[0], INKLING_GYRO[quant]
+        return {"about": f"Inkling 2 Mini in AgentionAI's {quant} GGUF; Apache 2.0", "repo": INKLING_GYRO_REPO,
+                "revision": INKLING_GYRO_REVISION, "folder": "", "files": {name: size}, "sha256": {name: sha},
+                "download_gb": size / 1e9}
     form = _inkling_forms.get(quant) or inkling_hf_form(quant)
     if form is not None:
         _inkling_forms[quant] = form
@@ -3005,7 +3019,7 @@ def inkling_model_step(a, d: Path, quant: str = INKLING_QUANT) -> Path | None:
             fail(f"{mine['local']} is not a whole {INKLING_SHOWN} GGUF", "give the whole file")
         ok(f"{INKLING_SHOWN}: {mine['local'].stat().st_size / 1e9:.1f} GB, used where it is: {mine['local']}")
         return mine["local"]
-    d, repo = any_dir(d, quant), mine.get("repo") or INKLING_REPO
+    d, repo = any_dir(d, quant), mine.get("repo") or (INKLING_GYRO_REPO if quant in INKLING_GYRO else INKLING_REPO)
     gguf = d / name
     wanted = [{"key": name, "names": [name], "size": None}]
     verify = lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini"   # noqa: E731

@@ -144,7 +144,8 @@ updated layer, which the setup uses for every quant.
 
 **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (thinkingmachines; a 26B looped MoE,
 Apache 2.0) runs on the `mantissa-ik2` engine, from [unsloth's GGUFs](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-as they are. Both the original `inkling2` layout and the `inkling2_loop` layout load, and give the same tokens.
+as they are. [AgentionAI's Gyro-S and Gyro-M](https://huggingface.co/agentionai/Inkling-2-Mini-Gyro-GGUF) (`inkling-2-mini-gyro-s`, 7.7 GB, and
+`inkling-2-mini-gyro-m`, 8.4 GB) run too. Both the original `inkling2` layout and the `inkling2_loop` layout load, and give the same tokens.
 
 | Files | Size | Runs on |
 | --- | --- | --- |

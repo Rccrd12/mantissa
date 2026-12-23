@@ -2,6 +2,7 @@
 #include "ik2_kernels.cuh"
 #include "ik2_iq_tables.h"
 #include "ik2_iq_tables2.h"
+#include "../kernels/cuda/tq_lane.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -2037,7 +2038,35 @@ __host__ __device__ __forceinline__ uint32_t iq_signs8(uint32_t s7) {
 #endif
 }
 
+// ---- TQ2_T (AgentionAI's Gyro experts): sub-block sb of a row, 16 weights
+__device__ __forceinline__ float tq_scale(const uint8_t* b) { return h2f(*(const uint16_t*) b) * TQ_LUT_I8_SCALE; }
+__device__ __forceinline__ void tq_sub_weights(const uint8_t* row, int sb, float* wv) {   // times the block's scale
+    const uint8_t* b = row + (size_t) (sb >> 3) * 34;
+    int w[4];
+    strata::kernels::tq_lane<144>(b, sb & 7, w);
+    const float d = tq_scale(b);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        wv[4 * j] = d * (float) (int8_t) (w[j] & 0xFF);
+        wv[4 * j + 1] = d * (float) (int8_t) (w[j] >> 8 & 0xFF);
+        wv[4 * j + 2] = d * (float) (int8_t) (w[j] >> 16 & 0xFF);
+        wv[4 * j + 3] = d * (float) (w[j] >> 24);
+    }
+}
+__device__ __forceinline__ float tq_dot16(const float* wv, const float* x) {   // x: the padded xs of a sub-block
+    const float4 a = *(const float4*) x, b = *(const float4*) (x + 4), c = *(const float4*) (x + 8), d = *(const float4*) (x + 12);
+    return (wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w) + (wv[4] * b.x + wv[5] * b.y + wv[6] * b.z + wv[7] * b.w) +
+           (wv[8] * c.x + wv[9] * c.y + wv[10] * c.z + wv[11] * c.w) + (wv[12] * d.x + wv[13] * d.y + wv[14] * d.z + wv[15] * d.w);
+}
+
 __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, size_t v) {
+#ifdef __CUDA_ARCH__
+    if (type == kTQ2_T) {   // (the kernels below take 16 weights at a time; the host has no codebook: decode_host stops)
+        float wv[16];
+        tq_sub_weights(blocks + v / 128 * 34, (int) (v / 16 % 8), wv);
+        return wv[v % 16];
+    }
+#endif
     if (type == kNVFP4) {
         const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
         const uint8_t* b = blocks + (v / 64) * 36;
@@ -2496,6 +2525,12 @@ __device__ float row_dot(int type, const uint8_t* w, const float* xs, int K) {
             acc += iq3 ? iq3xxs_sub_dot(w + (size_t) (sb >> 3) * 98, sb & 7, xv)
                        : iq4xs_sub_dot(w + (size_t) (sb >> 3) * 136, sb & 7, xv);
         }
+    } else if (type == kTQ2_T) {
+        for (int sb = lane; sb < K / 16; sb += 32) {
+            float wv[16];
+            tq_sub_weights(w, sb, wv);
+            acc += tq_dot16(wv, xs + (sb >> 1) * 36 + (sb & 1) * 16);
+        }
     } else {
         for (int i = lane; i < K; i += 32) acc += decode_value(type, w, (size_t) i) * xs[xp(i)];
     }
@@ -2670,6 +2705,15 @@ __device__ void row_dot_2(int type, const uint8_t* wg, const uint8_t* wu, const 
             const size_t off = (size_t) (sb >> 3) * bb;
             ag += iq3 ? iq3xxs_sub_dot(wg + off, sb & 7, xv) : iq4xs_sub_dot(wg + off, sb & 7, xv);
             au += iq3 ? iq3xxs_sub_dot(wu + off, sb & 7, xv) : iq4xs_sub_dot(wu + off, sb & 7, xv);
+        }
+    } else if (type == kTQ2_T) {
+        for (int sb = lane; sb < K / 16; sb += 32) {
+            const float* x = xs + (sb >> 1) * 36 + (sb & 1) * 16;
+            float wv[16];
+            tq_sub_weights(wg, sb, wv);
+            ag += tq_dot16(wv, x);
+            tq_sub_weights(wu, sb, wv);
+            au += tq_dot16(wv, x);
         }
     } else {
         for (int i = lane; i < K; i += 32) {
@@ -3349,6 +3393,16 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
                 }
             }
         }
+    } else if (type == kTQ2_T) {
+        for (int sb = lane; sb < K / 16; sb += 32) {
+            float wv[16];
+            tq_sub_weights(w, sb, wv);
+#pragma unroll
+            for (int t = 0; t < N_CAP; ++t) {
+                if (t >= n) break;
+                acc[t] += dot16_vec(xs[t] + sb * 16, wv);
+            }
+        }
     } else {
         for (int i = lane; i < K; i += 32) {
             const float wv = decode_value(type, w, (size_t) i);
@@ -3504,6 +3558,18 @@ __device__ void row_dot_pair_multi(int type, const uint8_t* wg, const uint8_t* w
                     ag[t] += wg0 * xv0 + wg1 * xv1;
                     au[t] += wu0 * xv0 + wu1 * xv1;
                 }
+            }
+        }
+    } else if (type == kTQ2_T) {
+        for (int sb = lane; sb < K / 16; sb += 32) {
+            float wvg[16], wvu[16];
+            tq_sub_weights(wg, sb, wvg);
+            tq_sub_weights(wu, sb, wvu);
+#pragma unroll
+            for (int t = 0; t < N_CAP; ++t) {
+                if (t >= n) break;
+                ag[t] += dot16_vec(xs[t] + sb * 16, wvg);
+                au[t] += dot16_vec(xs[t] + sb * 16, wvu);
             }
         }
     } else {
@@ -4466,6 +4532,38 @@ __device__ __forceinline__ void store_f16x4(uint16_t* dst, float v0, float v1, f
     } else {
         dst[0] = f2h(v0), dst[1] = f2h(v1), dst[2] = f2h(v2), dst[3] = f2h(v3);
     }
+}
+
+// a thread 16 values of TQ2_T
+__global__ void decode_f16_tq_kernel(const uint8_t* blocks, size_t nsub, uint16_t* out) {
+    const size_t sb = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (sb >= nsub) return;
+    float wv[16];
+    tq_sub_weights(blocks + (sb >> 3) * 34, (int) (sb & 7), wv);
+#pragma unroll
+    for (int j = 0; j < 16; j += 4) store_f16x4(out + sb * 16 + j, wv[j], wv[j + 1], wv[j + 2], wv[j + 3]);
+}
+
+__device__ __forceinline__ float rot_load(const float* p) { return *p; }
+__device__ __forceinline__ float rot_load(const uint16_t* p) { return h2f(*p); }
+__device__ __forceinline__ void rot_store(float* p, float v) { *p = v; }
+__device__ __forceinline__ void rot_store(uint16_t* p, float v) { *p = f2h(v); }
+// rows of sg.n values rotated, a warp a 128-value piece
+template <class X>
+__global__ void rotate_rows_kernel(const X* x, const RowSigns sg, int rows, X* y) {
+    const size_t piece = (size_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int per = sg.n / 128, lane = threadIdx.x & 31;
+    if (piece >= (size_t) per * rows) return;
+    const int w0 = (int) (piece % per) * 4;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = rot_load(x + piece * 128 + 32 * j + lane);
+        v[j] = sg.neg[w0 + j] >> lane & 1u ? -a : a;
+    }
+    strata::kernels::rotate128_warp(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) rot_store(y + piece * 128 + 32 * j + lane, v[j]);
 }
 
 // one thread per 32-value sub-block of IQ3_XXS / IQ4_XS -> 32 FP16 (ggml's dequantize_row_iq3_xxs / iq4_xs values)
@@ -6068,6 +6166,7 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 int block_values(int type) {
     switch (type) {
     case kNVFP4: case kQ2_0: return 64;
+    case kTQ2_T: return 128;
     case kF16: case kBF16: return 1;
     case kQ8_0: case kQ4_0: case kQ4_1: case kQ5_0: case kQ5_1: case kIQ4_NL: case kMXFP4: return 32;
     case kQ5_K: case kQ6_K: case kIQ3_XXS: case kIQ4_XS: case kQ2_K: case kQ3_K: case kQ4_K: case kIQ2_XXS:
@@ -6078,6 +6177,7 @@ int block_values(int type) {
 size_t block_bytes(int type) {
     switch (type) {
     case kNVFP4: return 36;
+    case kTQ2_T: return 34;
     case kQ2_0: return 18;
     case kF16: case kBF16: return 2;
     case kQ8_0: return 34;
@@ -6613,6 +6713,11 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
         check("decode_f16_k");
         return;
     }
+    if (type == kTQ2_T && n % 16 == 0) {
+        decode_f16_tq_kernel<<<grid(n / 16), kBlk, 0, s>>>(blocks, n / 16, out);
+        check("decode_f16_tq");
+        return;
+    }
     decode_f16_kernel<<<grid(n), kBlk, 0, s>>>(type, blocks, n, out);
     check("decode_f16");
 }
@@ -6621,7 +6726,23 @@ void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStrea
     decode_f32_kernel<<<grid(n), kBlk, 0, s>>>(type, blocks, n, out);
     check("decode_f32");
 }
+template <class X>
+static void rotate_rows_launch(const X* x, const RowSigns& sg, int rows, X* y, cudaStream_t s) {
+    if (rows <= 0) return;
+    if (sg.n <= 0 || sg.n % 128 || sg.n > 32 * 128) {
+        std::fprintf(stderr, "ik2::k::rotate_rows: rows of %d\n", sg.n);
+        std::abort();
+    }
+    rotate_rows_kernel<X><<<(unsigned) (((size_t) rows * (sg.n / 128) + 3) / 4), 128, 0, s>>>(x, sg, rows, y);
+    check("rotate_rows");
+}
+void rotate_rows(const float* x, const RowSigns& sg, int rows, float* y, cudaStream_t s) { rotate_rows_launch(x, sg, rows, y, s); }
+void rotate_rows_f16(const uint16_t* x, const RowSigns& sg, int rows, uint16_t* y, cudaStream_t s) { rotate_rows_launch(x, sg, rows, y, s); }
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
+    if (type == kTQ2_T) {
+        std::fprintf(stderr, "ik2::k::decode_host: TQ2_T is read on the GPU only\n");
+        std::abort();
+    }
     for (size_t i = 0; i < n; ++i) out[i] = decode_value(type, blocks, i);
 }
 
