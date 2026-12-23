@@ -56,6 +56,14 @@ export function useStore() {
   }, []);
   return S;
 }
+// a dialog's scrim or the update card on the page (its `ref`): <html class="is-covered"> meanwhile, and the toasts go to
+// the bottom corner.  (Said by a class: as body:has(.dialog-scrim) in the CSS, every change of the page looked for one
+// through the whole chat, most of a long chat's style work while an answer streamed)
+let covers = 0;
+export const covering = (el) => {
+  covers += el ? 1 : -1;
+  document.documentElement.classList.toggle("is-covered", covers > 0);
+};
 export const set = (patch) => { Object.assign(S, patch); emit(); };
 
 // ------------------------------------------------------------------ toasts

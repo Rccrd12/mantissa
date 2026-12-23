@@ -97,7 +97,7 @@
 .pv__pics img { max-width: 100%; max-height: 360px; border-radius: var(--st-r-sm); background: #fff; }
 
 /* the chat keeps room to be read: the panel gives way first (down to its own least width) */
-.shell:has(> .pv) > .chat { min-width: 440px; }
+.shell--pv > .chat { min-width: 440px; }
 
 /* a wide screen: a panel of its own on the ground, as the chat; its edge is the gap between them */
 @media (min-width: 768px) {

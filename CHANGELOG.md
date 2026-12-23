@@ -7,6 +7,13 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Long chats stay quick.** Every key typed and every new answer drew all the messages of the chat again. Now only what
+changed is drawn, and the answers away from the screen cost nothing: in a 250-question chat, on a processor slowed four
+times as when the model runs on it, a letter shows in about 40 ms instead of 240, and an answer starts showing
+in about 1 s instead of 3.7.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page

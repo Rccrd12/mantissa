@@ -236,6 +236,12 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 /* an answer */
 .answer { display: flex; flex-direction: column; gap: 10px; font-size: var(--st-fs-chat); line-height: var(--st-lh-chat); min-width: 0; }
 .answer__body:empty { display: none; }
+/* An answer far from the screen is neither laid out nor painted: a long chat costs what is in view.  Its text only: the
+   bar's details and a question's buttons open outside their own box, which this would cut.  Its height until it is first
+   shown is a guess (chat-view.js, estHeight); where the browser does not hold the scroll as it changes, not at all. */
+@supports (overflow-anchor: auto) {
+  .answer__body:not(.is-streaming) { content-visibility: auto; contain-intrinsic-block-size: auto var(--est-h, 300px); overflow-clip-margin: 24px; }
+}
 .answer__body.is-streaming > :last-child:not(.code):not(.tool-solo):not(.md-math):not(.md-table):not(.md-rows):not(.rc-callout):not(.md-tasks):not(.md-rule):not(.rc-card):not(.rc-slot)::after, .answer__body.is-streaming > :last-child > li:last-child::after {
   content: ""; display: inline-block; width: 2px; height: 1.15em; margin-left: 2px; vertical-align: -.2em; border-radius: 1px;
   background: var(--st-accent); animation: caret 1.1s ease-in-out infinite; }

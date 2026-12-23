@@ -2,7 +2,7 @@
 // the model's status), a chat's ⋯ menu, and the search dialog.
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
 import {GIB, MOD, api, ctxfmt, dayGroup, fmt, gb, isPhone, modelName, relTime, store, tokfmt} from "./lib.js";
-import {S, confirmDialog, emit, toast} from "./state.js";
+import {S, confirmDialog, covering, emit, toast} from "./state.js";
 import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder, canCompact, compactChat} from "./chats.js";
 import {Icon, Kbd, MantissaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab, useDismiss} from "./ui.js";
@@ -289,7 +289,7 @@ export function SearchDialog() {
     const el = box.current && box.current.querySelector(`[data-i="${sel}"]`);
     if (el) el.scrollIntoView({block: "nearest"});
   }, [sel]);
-  return html`<div class="dialog-scrim dialog-scrim--top" onPointerDown=${(e) => { if (e.target === e.currentTarget) close(); }}>
+  return html`<div ref=${covering} class="dialog-scrim dialog-scrim--top" onPointerDown=${(e) => { if (e.target === e.currentTarget) close(); }}>
     <div ref=${box} class="dialog search" role="dialog" aria-modal="true" aria-label="Search chats" onKeyDown=${keys}>
       <div class="search__bar"><${Icon} name="search"/>
         <input ref=${input} class="search__input" placeholder="Search chats" aria-label="Search chats" value=${q}

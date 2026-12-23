@@ -1730,7 +1730,7 @@
   display: block;
   height: 100%;
   border-radius: 2px 4px 4px 2px;
-  opacity: 0.9;
+  opacity: var(--rc-lane, 0.9);
 }
 
 .rc-bars.many .rc-brow-lane i {
@@ -1745,8 +1745,8 @@
 }
 
 /* The row under the pointer lit, the others dimmed. */
-.rc-bars:has(.rc-brow:hover) .rc-brow:not(:hover) .rc-brow-lane i {
-  opacity: 0.35;
+.rc-bars:has(.rc-brow:hover) .rc-brow:not(:hover) .rc-brow-lane {
+  --rc-lane: 0.35;
 }
 
 .rc-brow:hover .rc-brow-k,

@@ -2,7 +2,7 @@
 // the toasts, the model's logo and the thinking speedometer.
 import {html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, ctxfmt, modelLogo} from "./lib.js";
-import {LEVELS, S, closeDialog, dismissToast} from "./state.js";
+import {LEVELS, S, closeDialog, covering, dismissToast} from "./state.js";
 
 export const Icon = ({name, sm, lg, cls = ""}) => html`
   <svg class=${`st-icon${sm ? " st-icon--sm" : ""}${lg ? " st-icon--lg" : ""}${cls ? " " + cls : ""}`} aria-hidden="true">
@@ -197,7 +197,7 @@ export function DialogHost() {
     else if (e.key === "Escape") { e.stopPropagation(); closeDialog(); }
     else if (e.key === "Enter" && d.prompt && !d.prompt.multiline && primary) { e.preventDefault(); act(primary); }
   };
-  return html`<div class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeDialog(); }}>
+  return html`<div ref=${covering} class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeDialog(); }}>
     <div ref=${box} class=${`dialog${d.wide ? " dialog--wide" : ""}`} role="dialog" aria-modal="true" aria-labelledby="dialog-title" onKeyDown=${keys}>
       <div class="dialog__head"><h2 id="dialog-title">${d.title}</h2>
         <button type="button" class="icon-btn dialog__close" aria-label="Close" onClick=${() => closeDialog()}><${Icon} name="close"/></button></div>

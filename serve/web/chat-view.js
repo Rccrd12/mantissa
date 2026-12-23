@@ -154,7 +154,16 @@ const questionHtml = (m) => {
   Object.defineProperty(m, "_qh", {value: {text: m.text, html}, enumerable: false, writable: true, configurable: true});
   return html;
 };
-function UserMsg({m, i}) {
+// (drawn again only when it changed: the page repaints at every key typed and every poll, and a long chat's hundreds of
+//  messages were each built again every time)
+class UserMsg extends Component {
+  shouldComponentUpdate(np) {
+    const p = this.props;
+    return np.m !== p.m || np.i !== p.i || np.text !== p.text || np.files !== p.files || np.images !== p.images || np.busy !== p.busy;
+  }
+  render({m, i, busy}) { return html`<${UserBubble} m=${m} i=${i} busy=${busy}/>`; }
+}
+function UserBubble({m, i, busy}) {
   const [copied, setCopied] = useState(false);
   const copy = () => { copyText(m.text, true); setCopied(true); setTimeout(() => setCopied(false), 1500); };
   return html`<div class="you" data-id=${m.id}>
@@ -163,7 +172,7 @@ function UserMsg({m, i}) {
     <div class="you__actions"><span class="you__time">${m.time ? timeStr(m.time) : ""}</span>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit and send again" title="Edit" onClick=${() => editMessage(i)}><${Icon} name="edit" sm/></button>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy" title="Copy" onClick=${copy}><${Icon} name=${copied ? "check" : "copy"} sm/></button>
-      <button type="button" class="icon-btn icon-btn--sm" aria-label="Delete this message" title="Delete" hidden=${!!(S.busy && S.busy.chat === S.current)} onClick=${() => deleteMessage(m)}><${Icon} name="trash" sm/></button>
+      <button type="button" class="icon-btn icon-btn--sm" aria-label="Delete this message" title="Delete" hidden=${busy} onClick=${() => deleteMessage(m)}><${Icon} name="trash" sm/></button>
     </div></div>`;
 }
 
@@ -300,6 +309,10 @@ async function revealMade(m, name) {
   catch (e) { toast("error", "Can't open the folder", e.message); }
 }
 
+// about how tall an answer's text is, for the scrollbar until it is first on screen (app.css, content-visibility):
+// some 95 characters a line, a line 24 px, each line of its text at least one
+const estHeight = (m) => Math.max(24, 24 * m.text.split("\n").reduce((n, l) => n + (l ? Math.ceil(l.length / 95) : 0), 0)) | 0;
+
 // An answer: painted in place (it repaints up to every frame while it streams), not re-rendered by the page
 class Answer extends Component {
   constructor() {
@@ -418,6 +431,17 @@ class Answer extends Component {
     painters.set(this.props.m, this.paint);
     this.update(this.props, true);
   }
+  showActions(m, streaming) {
+    const acts = this.acts, key = `${streaming}|${!m.text}|${!!S.busy}|${!!m.error}`;
+    if (acts._key === key) return;
+    acts._key = key;
+    acts.querySelector("[data-a=copy]").hidden = streaming || !m.text;
+    // (when nothing runs, and not under an error, which has its own Try again; an earlier answer asks first)
+    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !!m.error;
+    acts.querySelector("[data-a=fork]").hidden = streaming || !!S.busy;
+    acts.querySelector("[data-a=delete]").hidden = streaming || !!S.busy;
+    acts.hidden = streaming;
+  }
   update({m, last}, force) {
     if (!this.base) return;
     const streaming = !!S.busy && S.busy.msg === m;
@@ -430,10 +454,13 @@ class Answer extends Component {
     // poll is a second old at most, and "Reading the results" stayed over the first lines of the next round
     const reading = streaming && live.state === "reading" && !(m._tokAt > S.metricsAt);
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
-                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show, previewOpen() ? S.preview.path : "",
-                 m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, modeOf(),
+                 m.error, m.meta, m.stopped, streaming, last, last && !!S.busy, P.show, previewOpen() ? S.preview.path : "",
+                 m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, last && modeOf(),
                  (m.tools || []).map((t) => `${t.ask ? (t.ask.sent || "a") : ""}${t.stuck ? "s" : ""}${Object.keys(t.put || {}).length}`).join(),
                  streaming ? `${Math.floor(performance.now() / 250)}${live.prompt_read}${reading ? "r" : ""}` : ""].join("|");
+    // (another answer starting or ending changes an earlier one's buttons only, never its text: drawing the Markdown of
+    //  every answer again froze a long chat for up to a second at each message sent)
+    this.showActions(m, streaming);
     if (!force && sig === this.sig) return;
     this.sig = sig;
     // the reasoning: a card while it thinks, then a capsule that opens to its trace (trace.js)
@@ -461,6 +488,7 @@ class Answer extends Component {
       html += `<p class="answer__note">${m.reasoning ? "Stopped while thinking. Nothing was written." : "Stopped before it wrote anything."}</p>`;
     }
     if (m.error) html += errorHtml(m, last && !S.busy);
+    if (!streaming) body.style.setProperty("--est-h", `${estHeight(m)}px`);
     patchHtml(body, html);
     for (const el of body.querySelectorAll(":scope > .think[data-ph]")) {
       const ph = phases[+el.dataset.ph];
@@ -500,12 +528,6 @@ class Answer extends Component {
         return d;
       }));
     }
-    acts.querySelector("[data-a=copy]").hidden = streaming || !m.text;
-    // (when nothing runs, and not under an error, which has its own Try again; an earlier answer asks first)
-    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !!m.error;
-    acts.querySelector("[data-a=fork]").hidden = streaming || !!S.busy;
-    acts.querySelector("[data-a=delete]").hidden = streaming || !!S.busy;
-    acts.hidden = streaming;
   }
   render() {
     return html`<article class="answer" data-id=${this.props.m.id}>
@@ -624,9 +646,10 @@ function Thread() {
     const f = painters.get(m);
     if (f) f();
   };
+  const busy = !!(S.busy && S.busy.chat === S.current);
   const cp = S.current.compact, run = S.compacting && S.compacting.chat === S.current ? S.compacting : null;
   return html`<div class="thread" onClick=${click}>
-    ${ms.map((m, i) => [m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
+    ${ms.map((m, i) => [m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i} text=${m.text} files=${m.files} images=${m.images} busy=${busy}/>`
                                            : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`,
                         cp && cp.upto === i + 1 ? html`<${CompactMark} key=${`compact-${m.id}`} cp=${cp}/>` : null])}
     ${run ? html`<div class="compact-run" role="status"><span class="spin" aria-hidden="true"></span>${run.auto != null
@@ -995,6 +1018,14 @@ export function ChatPage() {
     return () => { if (chatView.el === s) chatView.el = null; };
   });
   useEffect(() => { scrollDown(true); }, [S.current]);
+  // (an answer takes its real height when it first comes near the screen: a chat at its end stays there.  Not at every
+  //  change of height: a reasoning opened at the end must not scroll away from under the pointer)
+  useEffect(() => {
+    const s = scroller.current;
+    const shown = (e) => { if (!e.skipped) scrollDown(); };
+    s.addEventListener("contentvisibilityautostatechange", shown);
+    return () => s.removeEventListener("contentvisibilityautostatechange", shown);
+  }, []);
   // the chat follows a streaming answer down until its reader takes over - a wheel or a swipe up, or a finger (or the
   // mouse button) held on it - and again once they are back at the end or press the arrow.  (Only the reader's own
   // input stops it: a smooth scroll's first small steps used to count as "still at the end" and pulled it back down.)

@@ -1285,6 +1285,9 @@ console.log(JSON.stringify({
         sheets = re.findall(r'<link rel="stylesheet" href="web/([^"]+)">', page)
         self.assertEqual(sheets[-3:], ["cards.css", "text.css", "mantissa.css"])   # (Lumo's cards, built with text.js)
         self.assertTrue((web / "cards.css").read_text(encoding="utf-8").startswith("/* serve/web/cards.css"))
+        # (a page-wide :has() is looked for through the whole chat at every change: a long chat lagged)
+        for sheet in web.glob("*.css"):
+            self.assertNotRegex(sheet.read_text(encoding="utf-8"), r"(?m)(^|[\s,{])(body|html|\.shell):has\(", sheet.name)
         self.assertTrue((web / "fonts" / "latinmodern-math.woff2").is_file())
         self.assertTrue((web / "fonts" / "GUST-FONT-LICENSE-latinmodern.txt").is_file())
         tests = sorted(str(p) for p in (ROOT / "serve" / "text" / "test").glob("*.test.mjs"))

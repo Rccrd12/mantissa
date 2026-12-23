@@ -33,10 +33,11 @@ function App() {
     if (location.hash !== want) history.replaceState(null, "", want || location.pathname + location.search);
   });
   const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>` : html`<${ChatPage}/>`;
-  return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}`}>
+  const preview = S.view === "chat" && previewOpen();
+  return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}${preview ? " shell--pv" : ""}`}>
     ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : null}
     ${phone ? null : page}
-    ${S.view === "chat" && previewOpen() ? html`<${PreviewPane}/>` : null}
+    ${preview ? html`<${PreviewPane}/>` : null}
     ${S.settings ? html`<${SettingsDialog}/>` : null}
     ${S.search ? html`<${SearchDialog}/>` : null}
     <${UpdateCard}/>
