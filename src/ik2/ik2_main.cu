@@ -49,6 +49,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#include "strata/platform/power.hpp"
 // a spin's pause: _mm_pause comes with windows.h under MSVC, gcc / clang need immintrin.h named
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -6587,6 +6588,7 @@ void embed_row(Model& M, int t, float* raw, float* out) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    strata::platform::no_power_throttling();
     // Every CUDA kernel loaded when the context is created, before the expert cache takes the free VRAM (as
     // generate.cpp does).  With CUDA's default lazy loading, a kernel first used mid-prompt found no VRAM left for its
     // code, and ik2::k::check aborted the engine (0xC0000409): "ik2::k::conv4_hist: launch failed: out of memory" at

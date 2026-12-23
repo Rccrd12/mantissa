@@ -43,6 +43,7 @@
 #include <sys/sysinfo.h>
 #endif
 #endif
+#include "strata/platform/power.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -4845,6 +4846,7 @@ struct Engine : RowBufs {
 static int argmax(const std::vector<float>& v) { return (int) (std::max_element(v.begin(), v.end()) - v.begin()); }
 
 int main(int argc, char** argv) {
+    strata::platform::no_power_throttling();
     // The CPU lane's experts come cold from RAM: their rows prefetched 2 KB ahead by default (MANTISSA_ROW_PREFETCH=0
     // turns it off); on one Sapphire Rapids core an IQ2_XS up 0.31 -> 0.21 ms, an IQ3_S down 0.91 -> 0.26 ms with the
     // new rows.  The kernels read it once, so before anything runs.

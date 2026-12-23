@@ -22,6 +22,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/blocks/attn_blocks.hpp"
 #include "strata/core/model_spec.hpp"
+#include "strata/platform/power.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -5421,6 +5422,7 @@ struct DraftPolicy {
 };
 
 int main(int argc, char** argv) {
+    strata::platform::no_power_throttling();
     std::string model, tokens, dump, trace;
     int gen = 0, max_ctx = 4096, chunk = 256, cpu_threads = -1, cpu_max_t = 4, admit_n = 2, prompt_chunk = -1;
     bool overlap = true, attn_blocks = false, any_arch = false;
