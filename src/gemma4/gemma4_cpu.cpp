@@ -323,7 +323,7 @@ static int block_of(int type, int& bytes) {
     case 14: e = 256; bytes = 210; break;
     case 23: e = 256; bytes = 136; break;
     case 39: e = 32; bytes = 17; break;
-    case 144: case 145: case 146: case 150: case 151:
+    case 144: case 145: case 146: case 147: case 148: case 149: case 150: case 151:
         e = strata::kernels::cpu::tq::kBlock;
         bytes = (int) strata::kernels::cpu::tq::block_bytes(type);
         break;
@@ -364,7 +364,7 @@ static bool dequant_block(int type, const uint8_t* p, float* out, int e) {
         }
         return true;
     }
-    case 144: case 145: case 146: case 150: case 151: {   // Gyro's trellis types
+    case 144: case 145: case 146: case 147: case 148: case 149: case 150: case 151: {   // Gyro's trellis types
         int8_t w[kernels::cpu::tq::kBlock];
         kernels::cpu::tq::decode_block(type, p, w);
         const float d = fp16_to_fp32(read_u16(p)) * kernels::cpu::tq::kScale;

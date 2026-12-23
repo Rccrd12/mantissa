@@ -1119,9 +1119,10 @@ if(STRATA_NATIVE_EXPERTS)
   if(STRATA_CPU_X86)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                              src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx512.cpp
-                                             src/kernels/cpu/iq_avx512_one.cpp)
+                                             src/kernels/cpu/iq_avx512_one.cpp src/kernels/cpu/tq_native.cpp
+                                             src/kernels/cpu/tq_native_avx2.cpp)
   else()
-    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
+    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/tq_native.cpp)
   endif()
   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
   if(STRATA_CPU_X86 AND MSVC)
@@ -1130,12 +1131,14 @@ if(STRATA_NATIVE_EXPERTS)
     # Match the non-MSVC no-contraction mode: IQ1_M's subnormal-scale parity checks need it too.
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict")
     set_source_files_properties(src/kernels/cpu/iq_avx512_one.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    set_source_files_properties(src/kernels/cpu/tq_native_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   elseif(STRATA_CPU_X86)
     # (no VNNI / VBMI needed - cpu_avx512bw_ok() is enough to run them; no FP contraction: their sums must take
     # ggml-cpu's float steps exactly, see iq_avx512.cpp)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mf16c;-mfma;-ffp-contract=off")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(src/kernels/cpu/tq_native_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     # the one-token IQ2_XXS rows: VBMI's multishift and BMI2's pdep (run only where cpu_avx512_ok() and BMI2 say so)
     set_source_files_properties(src/kernels/cpu/iq_avx512_one.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vbmi;-mbmi2;-mf16c;-mfma;-ffp-contract=off")
@@ -1170,6 +1173,11 @@ if(STRATA_NATIVE_EXPERTS)
     target_include_directories(bf16_q8_0_test PRIVATE include)
     target_link_libraries(bf16_q8_0_test PRIVATE ggml-base)
     add_test(NAME bf16_q8_0_test COMMAND bf16_q8_0_test)
+    # Gyro's trellis types as native experts (tq_native.cpp) against the same products in floating point
+    add_executable(tq_native_test tests/tq_native_test.cpp)
+    target_include_directories(tq_native_test PRIVATE include)
+    target_link_libraries(tq_native_test PRIVATE strata_kernels_cpu)
+    add_test(NAME tq_native_test COMMAND tq_native_test)
     # the multi-token expert rows (iq_avx512 / iq_avx2) bit for bit against ggml-cpu's dot, and the split rows for a
     # window of tokens against the same tokens one at a time
     if(STRATA_CPU_X86)   # (#471: x86-only kernels - native rows, the IQ1_S rows without pdep)
@@ -1288,6 +1296,14 @@ if(STRATA_NATIVE_EXPERTS)
     endif()
     target_link_libraries(strata_fused PUBLIC ${_strata_gpu_runtime_target})
     target_link_libraries(strata_prefill PUBLIC strata_fused)
+    if(STRATA_BUILD_TESTS)
+      # Gyro's experts on the grouped and the fused kernels against the CPU's rows
+      add_executable(gyro_experts_parity tests/gyro_experts_parity.cpp)
+      target_include_directories(gyro_experts_parity PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(gyro_experts_parity PRIVATE strata_fused strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+      add_test(NAME gyro_experts_parity COMMAND gyro_experts_parity)
+      set_tests_properties(gyro_experts_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endif()
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_FUSED=1)
   endif()
   if(STRATA_ENABLE_CUDA)

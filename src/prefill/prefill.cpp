@@ -501,6 +501,8 @@ constexpr int MMQ_GROUP = 16;                  // experts per MMQ launch (the ga
 constexpr size_t MMQ_TAIL = 4096;
 // the id table carries readable entries after its T * K: MMQ reads whole tiles of ids past the last row (see IDS_PAD)
 constexpr size_t MMQ_IDS_PAD = (size_t) mmq::IDS_PAD;
+// Gyro's trellis types have no MMQ kernels: the gather writes such a matrix as Q8_0, the same int8 weights
+int mmq_type(int t) { return strata::kernels::tq_supported(t) ? 8 : t; }   // 8: GGML_TYPE_Q8_0
 struct MmqPlan {
     bool any = false, fallback = true;
     std::vector<char> layer;                   // per layer: MMQ
@@ -516,13 +518,15 @@ const MmqPlan& mmq_plan() {
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fallback = !on || layers <= 0;
         for (int64_t l = 0; on && l < layers; ++l) {
-            const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
+            const int gt = lay.native ? mmq_type(lay.fmt[(size_t) l].gu_type) : 42, dt = lay.native ? mmq_type(lay.fmt[(size_t) l].d_type) : 42;
             // (+ Q5_0 here only: unsloth's Qwen3.8 UD-IQ2_XS keeps blk.4's routed down experts in it; mmq::supported()
             //  leaves it out, so the prompt path takes the same route as before for every pack)
             const auto ok = [](int t) { return mmq::supported(t) || t == 6; };   // 6: GGML_TYPE_Q5_0
             if (!ok(gt) || !ok(dt)) { p.fallback = true; continue; }
             // a mixed layer (gate and up of two types: one MMQ product cannot read both) takes the FP16 route
-            if (lay.native && lay.fmt[(size_t) l].mixed()) { p.fallback = true; continue; }
+            // (two trellis types both become Q8_0)
+            if (lay.native && lay.fmt[(size_t) l].mixed() && !(strata::kernels::tq_supported(lay.fmt[(size_t) l].gu_type) &&
+                                                               strata::kernels::tq_supported(lay.fmt[(size_t) l].u_type))) { p.fallback = true; continue; }
             p.layer[(size_t) l] = 1;
             p.any = true;
             p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, 2 * FF, N));
@@ -575,7 +579,9 @@ const std::vector<char>& fused_plan() {
         if (!mmq_plan().any || wmma_buffers()) return p;
         for (size_t l = 0; l < p.size(); ++l) {
             const auto& f = lay.fmt[l];
-            p[l] = !f.mixed() && f.n_embd == N && f.n_ff == FF && mfused::covers(f.n_embd, f.n_ff, f.gu_type, f.d_type);
+            // (a rotated layer only of the trellis types: the kernels rotate H for no others)
+            p[l] = !f.mixed() && (!f.rotated() || (strata::kernels::tq_supported(f.gu_type) && strata::kernels::tq_supported(f.d_type))) &&
+                   f.n_embd == N && f.n_ff == FF && mfused::covers(f.n_embd, f.n_ff, f.gu_type, f.d_type);
         }
 #endif
         return p;
@@ -605,6 +611,7 @@ bool dg_wanted() {
         if (!mp.any || mp.fallback || !lay.native || lay.fmt.empty() || N % 256 != 0 || FF % 256 != 0) return false;
         for (const auto& f : lay.fmt) {
             if (f.mixed() || f.n_embd != N || f.n_ff != FF) return false;
+            if (f.rotated() || mmq_type(f.gu_type) != f.gu_type || mmq_type(f.d_type) != f.d_type) return false;   // (Gyro: the gather converts)
             if (f.down_off != mmq::matrix_bytes(f.gu_type, 2 * FF, N) ||
                 f.bytes - f.down_off != mmq::matrix_bytes(f.d_type, N, FF)) return false;
         }
@@ -713,6 +720,16 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         return false;
     }
     cudaGetDevice(&m.device);
+    for (const auto& [n, sg] : strata::kernels::cpu::expert_layout().signs) (void) strata::kernels::rotation_signs(sg.data(), n);
+    for (size_t l = 0; l < strata::kernels::cpu::expert_layout().fmt.size(); ++l) {
+        const auto& f = strata::kernels::cpu::expert_layout().fmt[l];
+        const bool tq = strata::kernels::tq_supported(f.gu_type) || strata::kernels::tq_supported(f.u_type) || strata::kernels::tq_supported(f.d_type);
+        if ((tq || f.rotated()) && (!mmq_plan().layer[l] || wmma_buffers())) {
+            err = "prefill: layer " + std::to_string(l) + "'s Gyro experts are read only by the MMQ kernels (MANTISSA_PREFILL_MMQ=0, "
+                  "MANTISSA_PF_WMMA or a build without them turns those off)";
+            return false;
+        }
+    }
     // once: which path the prompt's routed experts take, by the layers' (gate/up, down) types - a layer MMQ cannot read
     // (IQ1_M, or gate and up of two types) takes the FP16 path, and one such layer turns the direct groups off for all
     if (static bool said = false; !said) {
@@ -2094,8 +2111,13 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     std::vector<int32_t> order;
                     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
                     const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
-                    const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
-                    const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
+                    const int mmq_gt = lay.native ? mmq_type(lay.fmt[(size_t) l].gu_type) : 42;
+                    const int mmq_dt = lay.native ? mmq_type(lay.fmt[(size_t) l].d_type) : 42;
+                    // Gyro's experts are stored rotated: their inputs are rotated too, the layer's here (every later read of
+                    // `mixed` is a routed expert's), H before each down product
+                    const float* gu_signs = lay.native ? strata::kernels::rotation_signs(lay.fmt[(size_t) l].gu_signs, N) : nullptr;
+                    const float* d_signs = lay.native ? strata::kernels::rotation_signs(lay.fmt[(size_t) l].d_signs, FF) : nullptr;
+                    if (gu_signs != nullptr) strata::kernels::rotate128(m.mixed, gu_signs, (int) N, (int) T, m.cs);
                     // Strata's fused int8 kernels (fused_experts.hpp) for a layer they cover, on the streamed walk only (every
                     // non-resident expert of the layer comes through the ring in id order, so each expert's place is known before the
                     // routing): the grouping on the GPU (no host sync), the activations to int8 once per token, then launches over the
@@ -2109,6 +2131,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         mfused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         const auto& f = lay.fmt[(size_t) l];
                         const mfused::Geom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                        mfused::rotate_down(d_signs);
                         const size_t per = (size_t) std::max(1, m.ring / 3);
                         size_t k = seq_start[(size_t) l];
                         const size_t kend = seq_start[(size_t) l + 1];
@@ -2141,6 +2164,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                 give_back(consumed);
                             }
                         }
+                        mfused::rotate_down(nullptr);
 #endif
                     } else {
                         // group the (token, k) pairs by expert on the host
@@ -2338,8 +2362,19 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                     const size_t q = j % MMQ_GROUP;
                                     if (lay.native) {
                                         const auto& f = lay.fmt[(size_t) l];
-                                        mmq::gather_native(blob_dev, blob_dev + f.up_off, mmq_gub / 2, blob_dev + f.down_off,
-                                                           mmq_db, m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, m.cs);
+                                        uint8_t *gu_at = m.grp_gu + q * mmq_gub, *d_at = m.grp_d + q * mmq_db;
+                                        if (mmq_gt == f.gu_type && mmq_dt == f.d_type) {
+                                            mmq::gather_native(blob_dev, blob_dev + f.up_off, mmq_gub / 2, blob_dev + f.down_off,
+                                                               mmq_db, gu_at, d_at, m.cs);
+                                        } else {   // a trellis matrix as Q8_0, another as it is
+                                            const auto put = [&](int type, const uint8_t* from, uint8_t* to, size_t bytes) {
+                                                if (strata::kernels::tq_supported(type)) strata::kernels::tq_to_q8_0(type, from, to, N * FF, m.cs);
+                                                else cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice, m.cs);
+                                            };
+                                            put(f.gu_type, blob_dev, gu_at, mmq_gub / 2);
+                                            put(f.u_type, blob_dev + f.up_off, gu_at + mmq_gub / 2, mmq_gub / 2);
+                                            put(f.d_type, blob_dev + f.down_off, d_at, mmq_db);
+                                        }
                                     } else {
                                         mmq::gather_strata_q2(blob_dev, m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, m.cs);
                                     }
@@ -2381,6 +2416,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                     gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
                                     m.mmq_ctx->run(gu, m.cs);
                                     mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs);
+                                    if (d_signs != nullptr) strata::kernels::rotate128(m.H + r0 * FF, d_signs, (int) FF, (int) nr, m.cs);
                                     pt.mark(kPfGemmD, cs);
                                     mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
                                     mmq::Product dn;

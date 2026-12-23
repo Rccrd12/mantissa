@@ -194,6 +194,30 @@ class Vision(unittest.TestCase):
                 patch.object(mantissa, "vision_encoder_ready", lambda *a: False):   # (the encoder did not compile: said)
             self.assertIsNone(mantissa.qwen_vision_step(self.a(), {}, {}, self.d, self.d, self.d / "m.gguf"))
 
+    def test_vocabulary_file(self):
+        """A GGUF with types llama.cpp can't read (Gyro's): the encoder opens a copy of its metadata without tensors;
+        any other GGUF is opened itself."""
+        import struct
+        import vision_vocab
+        from gguf_reader import GGUFFile
+        s = lambda t: struct.pack("<Q", len(t)) + t.encode()   # noqa: E731
+
+        def gguf(name, type_id):
+            p = self.d / name
+            p.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 1, 2) +
+                          s("general.architecture") + struct.pack("<I", 8) + s("qwen4exp") +
+                          s("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, 2) + s("a") + s("b") +
+                          s("blk.0.ffn_up_exps.weight") + struct.pack("<IQQIQ", 2, 128, 1, type_id, 0) + bytes(256))
+            return p
+        voc = self.d / "vision" / Q.QWEN4_VISION_VOCAB
+        plain, gyro = gguf("plain.gguf", 8), gguf("gyro.gguf", 144)
+        self.assertEqual(vision_vocab.text_model(plain, voc), plain)
+        self.assertFalse(voc.exists())
+        self.assertEqual(vision_vocab.text_model(gyro, voc), voc)
+        got = GGUFFile(voc)
+        self.assertEqual((got.metadata, got.tensors), (GGUFFile(gyro).metadata, []))
+        self.assertEqual(voc.stat().st_size % 32, 0)
+
     def test_config(self):
         """The config: "vision" and the engine's --vision with the encoder, neither without; a setup again writes them
         from this setup's step 7 (an earlier text-only config turns pictures on)."""
@@ -237,6 +261,7 @@ NGRAM_SHA = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
 # unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B: key -> (quant, shard 1's size, its sha256, experts GiB), from the files'
 # headers and the Hugging Face API at Q4_REV (bench/qwen4-quants.md)
 GSQ = "qwen4-35b-gsq-iq3_xxs"   # ISTA-DASLab's GSQ-RCO IQ3_XXS: tested on its own (test_gsq_rco)
+GYRO = ("qwen4-35b-gyro-m-fast", "qwen4-35b-gyro-l-fast")   # AgentionAI's: tested on their own (test_gyro)
 Q5 = "qwen4-35b-q5_k_m"          # unsloth's UD-Q5_K_M: at another revision, tested on its own (test_q5_k_m)
 SMALL = ("qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs", "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s",
          "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl")                    # unsloth's smallest, tested on the GPU
@@ -500,7 +525,7 @@ class Qwen4Quants(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def test_manifests(self):
-        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *SMALL, *QUANTS, Q5))   # (smallest first: the setup's menu order)
+        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *GYRO, *SMALL, *QUANTS, Q5))   # (smallest first: the setup's menu order)
         for key, (quant, size, sha, gib) in QUANTS.items():
             m = mantissa.qwen_entry(key)
             s1, s2 = (f"Qwen4-35B-A3B-{quant}-0000{i}-of-00002.gguf" for i in (1, 2))
@@ -529,9 +554,9 @@ class Qwen4Quants(unittest.TestCase):
         """The n-gram shard of any quant is found, by its sha256, under another quant's name in that quant's folder."""
         names = mantissa.qwen_same_file(NGRAM_SHA, "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
         self.assertEqual(names[0], "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
-        # unsloth's eight, its four smallest, and ISTA-DASLab's GSQ-RCO IQ3_XXS and unsloth's UD-Q5_K_M, whose
-        # shard 2 is the table under their own names
-        self.assertEqual(len(names), len(QUANTS) + len(SMALL) + 2)
+        # unsloth's eight, its seven smallest, and ISTA-DASLab's GSQ-RCO IQ3_XXS, AgentionAI's Gyro ones and unsloth's
+        # UD-Q5_K_M, whose shard 2 is the table under their own names
+        self.assertEqual(len(names), len(QUANTS) + len(SMALL) + len(GYRO) + 2)
         self.assertIn("Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf", names)
         self.assertIn("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", names)
         self.assertEqual(mantissa.qwen_same_file(QUANTS[Q4][2], "x.gguf"), ["x.gguf", Q4_SHARDS[0]])
@@ -554,6 +579,28 @@ class Qwen4Quants(unittest.TestCase):
             "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"))
         self.assertEqual(mantissa.QWEN_UNSLOTH[GSQ][0], "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
         self.assertEqual(mantissa.qwen_vision_model(GSQ)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
+
+    def test_gyro(self):
+        """AgentionAI's Gyro GGUFs: one file without the n-gram table, kept as shard 1 under the other quants' naming,
+        shard 2 unsloth's table; offered, never recommended (not measured on every PC)."""
+        want = {"qwen4-35b-gyro-m-fast": ("Gyro-M-fast", 11422104672, 8.0,
+                                          "006fd77c56cbfbcbbf437f88b8f1c8b22752dae14493c95418d362a181a8a8a4"),
+                "qwen4-35b-gyro-l-fast": ("Gyro-L-fast", 16119725152, 12.3,
+                                          "6e8686be9788dc389834053fcdc8ce2bcd6e641255d210cba9ebc8376c051bb1")}
+        self.assertEqual(set(want), set(GYRO))
+        for key, (quant, size, gib, sha) in want.items():
+            self.assertEqual(Q.resolve(f"qwen4-35b-a3b-{quant.lower()}"), ("qwen", key))
+            self.assertEqual(Q.shown("qwen", key), f"Qwen4-35B-A3B · AgentionAI {quant}")
+            self.assertIn(key, Q.QWEN4_NOT_RECOMMENDED)
+            m = mantissa.qwen_entry(key)
+            s1, s2 = m["files"]
+            self.assertEqual((m["files"][s1], m["sha256"][s1], m["experts_gib"]), (size, sha, gib))
+            self.assertEqual((m["ngram"], m["sha256"][s2]), (s2, NGRAM_SHA))
+            self.assertEqual(mantissa.file_url(m, s1), "https://huggingface.co/agentionai/Qwen4-35B-A3B-Gyro-GGUF/resolve/"
+                             f"7daf302bfc4341d38de7fe7c797c3801a103ce98/Qwen4-35B-A3B-{quant}-noPLE.gguf")
+            self.assertIn("/unsloth/Qwen4-35B-A3B-GGUF/resolve/", mantissa.file_url(m, s2))
+            self.assertIn(f"Qwen4-35B-A3B-{quant}-noPLE.gguf", mantissa.search_form(self.d / s1, m)["names"])
+            self.assertEqual(mantissa.qwen_vision_model(key)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
 
     def test_q5_k_m(self):
         """unsloth's UD-Q5_K_M: last in the menu (the largest), shard 1 at the revision with Qwen's MTP update, shard 2

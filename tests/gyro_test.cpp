@@ -49,12 +49,22 @@ static const Step kTq2tSteps[] = {{0, {0.137817f, 1.110352f, -0.016190f, 0.33496
                                   {2, {0.097473f, 0.123352f, -0.097412f, -0.225952f}},
                                   {30, {0.111755f, 1.028320f, 0.513184f, -0.323975f}},
                                   {31, {-0.215820f, -0.317139f, 1.118164f, -0.260742f}}};
+// section 10.3: a TQP5 block, d = -2, and the weights of its steps 0, 1, 2, 62 and 63
+static const uint8_t kTqp5[42] = {0x00, 0xc0, 0x03, 0x68, 0xcd, 0x32, 0x97, 0xfc, 0x61, 0xc6, 0x2b, 0x90, 0xf5, 0x5a,
+                                  0xbf, 0x24, 0x89, 0xee, 0x53, 0xb8, 0x1d, 0x82, 0xe7, 0x4c, 0xb1, 0x16, 0x7b, 0xe0,
+                                  0x45, 0xaa, 0x0f, 0x74, 0xd9, 0x3e, 0xa3, 0x08, 0x6d, 0xd2, 0x37, 0x9c, 0x01, 0x66};
+struct Pair { int t; float w[2]; };
+static const Pair kTqp5Steps[] = {{0, {0.792969f, -2.251953f}},
+                                  {1, {2.339844f, 0.539062f}},
+                                  {2, {-1.109375f, 2.826172f}},
+                                  {62, {-0.012222f, -2.412109f}},
+                                  {63, {2.078125f, -1.284180f}}};
 
-// section 3.2's definition, a bit at a time: the 16 stream bits from (31 - t) K up, wrapping
-static uint32_t state_by_bits(const uint8_t* qs, int K, int t) {
+// sections 3.2 and 3.3's definition, a bit at a time: the 16 stream bits from (S - 1 - t) K up, wrapping
+static uint32_t state_by_bits(const uint8_t* qs, int K, int t, int S) {
     uint32_t s = 0;
     for (int b = 0; b < 15; ++b) {
-        const int i = ((31 - t) * K + b) % (32 * K);
+        const int i = ((S - 1 - t) * K + b) % (S * K);
         s |= (uint32_t) (qs[i >> 3] >> (i & 7) & 1) << b;
     }
     return s;
@@ -115,15 +125,22 @@ int main() {
     for (const Step& s : kTq2tSteps)
         for (int j = 0; j < 4; ++j) worst = std::fmax(worst, std::fabs(w[4 * s.t + j] - s.w[j]) / (0.5 * tq::kScale));
     check(worst < 0.51, "TQ2_T's example, in steps of the int8 codebook", worst);
-    bool same = true;
-    for (int K : {4, 5, 6, 7})
-        for (int it = 0; it < 200; ++it) {
-            uint8_t qs[28];
-            for (auto& b : qs) b = (uint8_t) rng();
-            for (int t = 0; t < 32; ++t) same &= tq::state(qs, K, t) == state_by_bits(qs, K, t);
-        }
-    check(same, "the states of TQK4 .. TQK7, bit by bit");
-    for (int type : {151, 150, 145, 146, 144})
+    worst = 0;
+    g4cpu::dequant_row(147, kTqp5, 128, w);
+    for (const Pair& s : kTqp5Steps)
+        for (int j = 0; j < 2; ++j) worst = std::fmax(worst, std::fabs(w[2 * s.t + j] - s.w[j]) / (2 * tq::kScale));
+    check(worst < 0.51, "TQP5's example, in steps of the int8 codebook", worst);
+    for (int S : {32, 64}) {
+        bool same = true;
+        for (int K : {4, 5, 6, 7})
+            for (int it = 0; it < 200; ++it) {
+                uint8_t qs[56];
+                for (auto& b : qs) b = (uint8_t) rng();
+                for (int t = 0; t < S; ++t) same &= tq::state(qs, K, t, S) == state_by_bits(qs, K, t, S);
+            }
+        check(same, S == 32 ? "the states of TQK4 .. TQK7, bit by bit" : "the states of the pair types, bit by bit");
+    }
+    for (int type : {151, 150, 145, 146, 144, 147, 148, 149})
         check(strata::ggml_row_bytes(type, 256) == 2 * tq::block_bytes(type), strata::ggml_type_name(type), type);
 
     // the rotation: against the dense definition, (-1)^popcount(r & c) / sqrt(128)
@@ -171,7 +188,7 @@ int main() {
         std::printf("no AVX2: the row products skipped\n");
         return fails ? 1 : 0;
     }
-    for (int type : {151, 150, 145, 146, 144})
+    for (int type : {151, 150, 145, 146, 144, 147, 148, 149})
         for (int n : {768, 4096, 1152}) {
             const int rn = 33;
             const size_t rb = strata::ggml_row_bytes(type, n), bb = tq::block_bytes(type);

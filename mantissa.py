@@ -169,7 +169,7 @@ QWEN4_NGRAM_Q8_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_ngram_q8_0.j
 QWEN4_MTP_DIR = "Qwen4-35B-A3B-MTP"
 QWEN4_MTP_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_mtp.json"
 # The GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first
-# (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
+# (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, AgentionAI's Gyro ones, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
 # before the others) and its other Q3 and Q4 quants, each in tools/qwen/download_qwen4_35b_<key>.json
 # (Q.qwen4_manifest_name).  All are served under the same name; their second shard, the n-gram table, is the same file
 # in all of them (one sha256: linked, not downloaded again).
@@ -4373,7 +4373,7 @@ def search_form(f: Path, m: dict) -> dict:
     repo, _ = (m.get("sources") or {}).get(hub) or (m.get("repo"), m.get("revision"))
     folder = ((m.get("source_folders") or {}).get(hub, m.get("folder", "")) if hub in (m.get("sources") or {})
               else m.get("folder", ""))
-    names = [f.name, hub] + (qwen_same_file(m["sha256"][f.name], f.name) if m.get("format") == "qwen-gguf" else [])
+    names = [f.name, hub, (m.get("hub_names") or {}).get(hub, hub)] + (qwen_same_file(m["sha256"][f.name], f.name) if m.get("format") == "qwen-gguf" else [])
     return {"key": str(f), "names": list(dict.fromkeys(names)), "size": m["files"][hub], "repo": repo,
             "folder": folder, "sha": m["sha256"][f.name], "dest": f, "loud": QWEN_SHOWN.lower() in f.name.lower()}
 
@@ -5207,6 +5207,12 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
             f.unlink(missing_ok=True)                  # else the next run finds it complete and fails here again
             fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
     if not vision_encoder_ready(a, pc, meta, llama):
+        return None
+    try:                                               # (Gyro's types stop the encoder's llama.cpp: the header alone)
+        import vision_vocab
+        gguf = vision_vocab.text_model(gguf, vd / Q.QWEN4_VISION_VOCAB)
+    except (OSError, ValueError) as e:
+        warn(f"the vision encoder's vocabulary file could not be written ({e}): the model reads text only")
         return None
     ok(f"pictures: ON - the vision encoder {VEXE} with {files[0].name} ({m['download_gb']:.1f} GB on the SSD); it "
        "starts only when a picture arrives, no VRAM kept for it")

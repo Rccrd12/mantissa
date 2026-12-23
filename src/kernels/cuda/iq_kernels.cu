@@ -6,6 +6,7 @@
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/tq_types.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -19,7 +20,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <type_traits>
+#include <utility>
 
 namespace strata::kernels {
 namespace {
@@ -510,42 +514,58 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq,
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
 }
 
-// ---------------------------------------------------------------- Gyro's trellis types (AgentionAI)
-// TQ2_T (144), TQK6 (145), TQK7 (146), TQK5 (150), TQK4 (151): src/kernels/cpu/tq_rows.hpp says what a block is.  A
-// call is a lane of four steps, 16 weights, against half a q8_1 block.
-constexpr int tq_bits(int t) { return t == 144 ? 8 : t == 145 ? 6 : t == 146 ? 7 : t == 150 ? 5 : t == 151 ? 4 : 0; }
-// the 16 weights of lane l (steps 4l .. 4l + 3) as four ints of int8, times the block's scale and TQ_LUT_I8_SCALE
-template<int K>
-__device__ __forceinline__ void tq_lane(const uint8_t* __restrict__ block, int l, int* w) {
-    const uint16_t* qs = (const uint16_t*) (block + 2);   // (a block has an even size: 2-byte aligned)
-    uint32_t st[4];
+// ---------------------------------------------------------------- Gyro's trellis types (AgentionAI: tq_types.hpp)
+// src/kernels/cpu/tq_rows.hpp says what a block is.  A call is a lane of 16 weights - four steps, eight of the pair
+// types - against half a q8_1 block.
+// the states of steps 4q .. 4q + 3 (their low 15 bits; what is above them is noise)
+template<int TY>
+__device__ __forceinline__ void tq_states(const uint8_t* __restrict__ qs8, int q, uint32_t* st) {
+    constexpr int K = tq_bits(TY);
+    const uint16_t* qs = (const uint16_t*) qs8;   // (a block has an even size: 2-byte aligned)
     if constexpr (K == 8) {   // a step's state: the byte before it, then its own
-        const uint32_t v = qs[2 * l] | (uint32_t) qs[2 * l + 1] << 16;
-        st[0] = (uint32_t) (block + 2)[(4 * l + 31) & 31] << 8 | (v & 0xFF);
+        const uint32_t v = qs[2 * q] | (uint32_t) qs[2 * q + 1] << 16;
+        st[0] = (uint32_t) qs8[(4 * q + 31) & 31] << 8 | (v & 0xFF);
         st[1] = (v & 0xFF) << 8 | (v >> 8 & 0xFF);
         st[2] = (v & 0xFF00) | (v >> 16 & 0xFF);
         st[3] = (v >> 8 & 0xFF00) | v >> 24;
-    } else {                  // the windows at bits (31 - t) K of the stream: all four in 3 K + 15 bits from the last one's
-        constexpr int NW = 2 * K;
-        const int o = (28 - 4 * l) * K, i = o >> 4, r = o & 15;
+    } else {                  // the windows at bits (S - 1 - t) K of the stream: all four in 3 K + 15 bits from the last one's
+        constexpr int S = tq_steps(TY), NW = S * K / 16;
+        const int o = (S - 4 - 4 * q) * K, i = o >> 4, r = o & 15;
         const uint64_t v = (uint64_t) qs[i] | (uint64_t) qs[i + 1 < NW ? i + 1 : i + 1 - NW] << 16 |
                            (uint64_t) qs[i + 2 < NW ? i + 2 : i + 2 - NW] << 32 |
                            (uint64_t) qs[i + 3 < NW ? i + 3 : i + 3 - NW] << 48;
 #pragma unroll
         for (int j = 0; j < 4; ++j) st[j] = (uint32_t) (v >> (r + (3 - j) * K));
     }
+}
+// the 16 weights of lane l as four ints of int8, times the block's scale and TQ_LUT_I8_SCALE
+template<int TY>
+__device__ __forceinline__ void tq_lane(const uint8_t* __restrict__ block, int l, int* w) {
+    uint32_t st[4];
+    if constexpr (tq_steps(TY) == 64) {   // two weights a step
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t x = (st[j] & 0x7FFFu) * 0x9E3779B1u;
-        w[j] = (int) ((uint32_t) tq_lut_i8[x >> 21] | (uint32_t) tq_lut_i8[(x >> 10) & 2047u] << 16);
+        for (int h = 0; h < 2; ++h) {
+            tq_states<TY>(block + 2, 2 * l + h, st);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) st[j] = tq_lut_i8[(st[j] & 0x7FFFu) * 0x9E3779B1u >> 21];
+            w[2 * h] = (int) (st[0] | st[1] << 16);
+            w[2 * h + 1] = (int) (st[2] | st[3] << 16);
+        }
+    } else {
+        tq_states<TY>(block + 2, l, st);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t x = (st[j] & 0x7FFFu) * 0x9E3779B1u;
+            w[j] = (int) ((uint32_t) tq_lut_i8[x >> 21] | (uint32_t) tq_lut_i8[(x >> 10) & 2047u] << 16);
+        }
     }
 }
-template<int K>
+template<int TY>
 __device__ __forceinline__ float vec_dot_tq_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                  const int& kbx, const int& l) {
-    const uint8_t* b = (const uint8_t*) vbq + (size_t) kbx * (2 + 4 * K);
+    const uint8_t* b = (const uint8_t*) vbq + (size_t) kbx * tq_block_bytes(TY);
     int w[4];
-    tq_lane<K>(b, l, w);
+    tq_lane<TY>(b, l, w);
     const block_q8_1* y = bq8_1 + l / 2;
     int sumi = 0;
 #pragma unroll
@@ -553,14 +573,14 @@ __device__ __forceinline__ float vec_dot_tq_q8_1(const void* __restrict__ vbq, c
     return __half2float(*(const __half*) b) * TQ_LUT_I8_SCALE * __low2float(y->ds) * (float) sumi;
 }
 // a matrix of n weights as Q8_0 blocks, with the same int8 weights: block x's lane of 16 by a warp's lane
-template<int K>
+template<int TY>
 __global__ void tq_to_q8_0_kernel(const uint8_t* __restrict__ w, block_q8_0* __restrict__ y, int64_t n) {
     STRATA_PDL_ENTRY();
     const int64_t at = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // (a thread: 16 weights)
     if (at >= n / 16) return;
-    const uint8_t* b = w + (size_t) (at / 8) * (2 + 4 * K);
+    const uint8_t* b = w + (size_t) (at / 8) * tq_block_bytes(TY);
     int v[4];
-    tq_lane<K>(b, (int) (at % 8), v);
+    tq_lane<TY>(b, (int) (at % 8), v);
     block_q8_0* q = y + at / 2;
     uint16_t* out = (uint16_t*) q->qs + 8 * (at & 1);     // (Q8_0's 34 bytes: 2-byte aligned)
 #pragma unroll
@@ -571,8 +591,24 @@ __global__ void tq_to_q8_0_kernel(const uint8_t* __restrict__ w, block_q8_0* __r
     if ((at & 1) == 0) *(__half*) &q->d = __float2half(__half2float(*(const __half*) b) * TQ_LUT_I8_SCALE);
 }
 
-// Gyro's rotation (strata/artifact/hadamard.hpp) of rows of n values, a multiple of 128, in place: a warp a 128-value
-// piece, the signs those of a row
+// Gyro's rotation (strata/artifact/hadamard.hpp) of a warp's 128 values: v[j] the value at 32 j + lane, already times its
+// sign, and at 32 j + lane of the result
+__device__ __forceinline__ void rotate128_warp(float* v, int lane) {
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[j], h);
+            v[j] = lane & h ? o - v[j] : v[j] + o;
+        }
+    const float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
+    const float k = 0.08838834764831845f;   // 1 / sqrt(128)
+    v[0] = (a + c) * k;
+    v[1] = (b + d) * k;
+    v[2] = (a - c) * k;
+    v[3] = (b - d) * k;
+}
+// rows of n values, a multiple of 128, in place: a warp a 128-value piece, the signs those of a row
 __global__ void rotate128_kernel(float* x, const float* __restrict__ signs, int n, int rows) {
     STRATA_PDL_ENTRY();
     const long piece = (long) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -583,19 +619,9 @@ __global__ void rotate128_kernel(float* x, const float* __restrict__ signs, int 
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = p[32 * j + lane] * sg[32 * j + lane];
+    rotate128_warp(v, lane);
 #pragma unroll
-    for (int h = 1; h < 32; h <<= 1)
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float o = __shfl_xor_sync(0xffffffffu, v[j], h);
-            v[j] = lane & h ? o - v[j] : v[j] + o;
-        }
-    const float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
-    const float k = 0.08838834764831845f;   // 1 / sqrt(128)
-    p[lane] = (a + c) * k;
-    p[32 + lane] = (b + d) * k;
-    p[64 + lane] = (a - c) * k;
-    p[96 + lane] = (b - d) * k;
+    for (int j = 0; j < 4; ++j) p[32 * j + lane] = v[j];
 }
 
 // ---------------------------------------------------------------- the formats
@@ -637,13 +663,16 @@ template<> struct Fmt<13> { static constexpr int qk = 256, ipb = 16, step = 2;  
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
-template<int K> struct FmtTq { static constexpr int qk = 128, ipb = 8, step = 1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<K>(v, y, kbx, iqs); } };
-template<> struct Fmt<144> : FmtTq<8> {};
-template<> struct Fmt<145> : FmtTq<6> {};
-template<> struct Fmt<146> : FmtTq<7> {};
-template<> struct Fmt<150> : FmtTq<5> {};
-template<> struct Fmt<151> : FmtTq<4> {};
+template<int TY> struct FmtTq { static constexpr int qk = 128, ipb = 8, step = 1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<TY>(v, y, kbx, iqs); } };
+template<> struct Fmt<144> : FmtTq<144> {};
+template<> struct Fmt<145> : FmtTq<145> {};
+template<> struct Fmt<146> : FmtTq<146> {};
+template<> struct Fmt<147> : FmtTq<147> {};
+template<> struct Fmt<148> : FmtTq<148> {};
+template<> struct Fmt<149> : FmtTq<149> {};
+template<> struct Fmt<150> : FmtTq<150> {};
+template<> struct Fmt<151> : FmtTq<151> {};
 #include "iq_kquant.cuh"   // Fmt<10> .. Fmt<14>, the K-quants (Q2_K .. Q6_K) for native_expert_grouped
 
 // ---------------------------------------------------------------- decode once, apply per token (after Basalt, MIT)
@@ -731,6 +760,40 @@ template<> struct Split<20> {   // IQ4_NL
         return d * sumi;
     }
 };
+
+template<int TY> struct SplitTq {   // Gyro's trellis types
+    struct W { int v[4]; float dw; };
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int l, const uint32_t* __restrict__) {
+        const uint8_t* b = (const uint8_t*) vbq + (size_t) kbx * tq_block_bytes(TY);
+        W r;
+        tq_lane<TY>(b, l, r.v);
+        r.dw = __half2float(*(const __half*) b) * TQ_LUT_I8_SCALE;
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int l) {
+        const block_q8_1* y = bq8_1 + l / 2;
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sumi = ggml_cuda_dp4a(r.v[j], get_int_b4(y->qs, 4 * (l & 1) + j), sumi);
+        return r.dw * __low2float(y->ds) * (float) sumi;
+    }
+};
+template<> inline constexpr bool kSplit<144> = true;
+template<> inline constexpr bool kSplit<145> = true;
+template<> inline constexpr bool kSplit<146> = true;
+template<> inline constexpr bool kSplit<147> = true;
+template<> inline constexpr bool kSplit<148> = true;
+template<> inline constexpr bool kSplit<149> = true;
+template<> inline constexpr bool kSplit<150> = true;
+template<> inline constexpr bool kSplit<151> = true;
+template<> struct Split<144> : SplitTq<144> {};
+template<> struct Split<145> : SplitTq<145> {};
+template<> struct Split<146> : SplitTq<146> {};
+template<> struct Split<147> : SplitTq<147> {};
+template<> struct Split<148> : SplitTq<148> {};
+template<> struct Split<149> : SplitTq<149> {};
+template<> struct Split<150> : SplitTq<150> {};
+template<> struct Split<151> : SplitTq<151> {};
 
 // The IQ3_XXS grid (256 words) in a block's shared memory: every thread of the block calls it before any returns.
 template<int TY> inline constexpr bool kStageGrid = TY == 18;
@@ -995,6 +1058,8 @@ bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long*
         MANTISSA_GU_HALF(21) MANTISSA_GU_HALF(22) MANTISSA_GU_HALF(23) MANTISSA_GU_HALF(29)
         MANTISSA_GU_HALF(2) MANTISSA_GU_HALF(3) MANTISSA_GU_HALF(6) MANTISSA_GU_HALF(7) MANTISSA_GU_HALF(8)
         MANTISSA_GU_HALF(39) MANTISSA_GU_HALF(30)
+        MANTISSA_GU_HALF(144) MANTISSA_GU_HALF(145) MANTISSA_GU_HALF(146) MANTISSA_GU_HALF(147)
+        MANTISSA_GU_HALF(148) MANTISSA_GU_HALF(149) MANTISSA_GU_HALF(150) MANTISSA_GU_HALF(151)
         default: return false;
     }
 #undef MANTISSA_GU_HALF
@@ -1190,6 +1255,67 @@ __global__ void swiglu_q8_1_entries_kernel(const float* __restrict__ gate, const
     const long long ib = i / 32, iqs = i % 32;
     y[ib].qs[iqs] = q;
     if (iqs == 0) y[ib].ds = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+}
+
+// a warp's 32 values as one q8_1 block, as quantize_q8_1_kernel makes it
+__device__ __forceinline__ void store_q8_1(block_q8_1* __restrict__ y, float xi, int lane) {
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = fminf(amax / 127.0f, 65504.0f);
+    y->qs[lane] = amax == 0.0f ? (int8_t) 0 : (int8_t) fmaxf(-127.0f, fminf(127.0f, roundf(xi / d)));
+    if (lane == 0) y->ds = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+}
+
+// quantize_q8_1_kernel of the rows rotated (Gyro): x stays as it is; a warp a 128-value piece
+__global__ void rotate_quantize_q8_1_kernel(const float* __restrict__ x, const float* __restrict__ signs,
+                                            block_q8_1* __restrict__ y, int per, long long pieces) {
+    STRATA_PDL_ENTRY();
+    const long long piece = (long long) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (piece >= pieces) return;
+    const int lane = threadIdx.x & 31;
+    const float* p = x + piece * 128;
+    const float* sg = signs + (piece % per) * 128;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = p[32 * j + lane] * sg[32 * j + lane];
+    rotate128_warp(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) store_q8_1(y + piece * 4 + j, v[j], lane);
+}
+
+// swiglu_q8_1_entries_kernel for down matrices stored rotated: h rotated before it is quantized
+__global__ void swiglu_rotate_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                                  const float* __restrict__ signs, block_q8_1* __restrict__ y, float limit,
+                                                  const int32_t* __restrict__ grp_start,
+                                                  const int32_t* __restrict__ n_groups, int n_ff, long long cap, int gelu) {
+    STRATA_PDL_ENTRY();
+    const long long piece = (long long) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (piece * 128 >= cap || piece * 128 >= (long long) grp_start[*n_groups] * n_ff) return;
+    const int lane = threadIdx.x & 31;
+    const float* sg = signs + (piece % (n_ff / 128)) * 128;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const long long i = piece * 128 + 32 * j + lane;
+        float g = gate[i], u = up[i], h;
+        if (gelu) {
+            h = gelu_tanh_f(g) * u;
+        } else if (limit == INFINITY) {
+            h = (g / (1.0f + __expf(-g))) * u;
+        } else {
+            g = fminf(g, limit);
+            u = fminf(fmaxf(u, -limit), limit);
+            h = (g / (1.0f + expf(-g))) * u;
+        }
+        v[j] = h * sg[32 * j + lane];
+    }
+    rotate128_warp(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) store_q8_1(y + piece * 4 + j, v[j], lane);
 }
 
 // ---------------------------------------------------------------- dequant (dequantize.cuh)
@@ -1703,7 +1829,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         case 30: return (size_t) n * 2;   // BF16
-        case 144: case 145: case 146: case 150: case 151: return (size_t) (n / 128) * (size_t) (2 + 4 * tq_bits(t));
+        case 144: case 145: case 146: case 147: case 148: case 149: case 150: case 151: return tq_row_bytes(t, n);
         default: return 0;
     }
 }
@@ -1746,6 +1872,9 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
         case 144: launch_mmvq<144>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         case 145: launch_mmvq<145>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         case 146: launch_mmvq<146>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
+        case 147: launch_mmvq<147>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
+        case 148: launch_mmvq<148>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
+        case 149: launch_mmvq<149>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         case 150: launch_mmvq<150>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         case 151: launch_mmvq<151>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         default: std::fprintf(stderr, "iq_mmvq: type %d is not supported\n", t); std::exit(1);
@@ -1774,15 +1903,15 @@ bool iq_mmvq_experts(int t, const void* const* w, int n, const void* x_q8_1, int
     return true;
 }
 
-bool tq_supported(int t) noexcept { return tq_bits(t) != 0; }
+bool tq_supported(int t) noexcept { return tq_type(t); }
 
 void tq_to_q8_0(int t, const void* w, void* dst, int64_t n, void* stream) {
     if (n % 128 != 0 || !tq_supported(t)) { std::fprintf(stderr, "tq_to_q8_0: bad arguments\n"); std::exit(1); }
     const unsigned grid = (unsigned) ((n / 16 + 255) / 256);
     cudaStream_t s = (cudaStream_t) stream;
     switch (t) {
-#define TQ8(T) case T: strata::kernels::pdl::launch(tq_to_q8_0_kernel<tq_bits(T)>, grid, 256, 0, s, (const uint8_t*) w, (block_q8_0*) dst, n); break;
-        TQ8(144) TQ8(145) TQ8(146) TQ8(150) TQ8(151)
+#define TQ8(T) case T: strata::kernels::pdl::launch(tq_to_q8_0_kernel<T>, grid, 256, 0, s, (const uint8_t*) w, (block_q8_0*) dst, n); break;
+        TQ8(144) TQ8(145) TQ8(146) TQ8(147) TQ8(148) TQ8(149) TQ8(150) TQ8(151)
 #undef TQ8
     }
     check("tq_to_q8_0");
@@ -1793,6 +1922,36 @@ void rotate128(float* x, const float* signs, int n, int rows, void* stream) {
     const unsigned grid = (unsigned) (((int64_t) n * rows / 128 + 7) / 8);
     strata::kernels::pdl::launch(rotate128_kernel, grid, 256, 0, (cudaStream_t) stream, x, signs, n, rows);
     check("rotate128");
+}
+
+void rotate_quantize_q8_1_rows(const float* x, const float* signs, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+    if (n_rows <= 0) return;
+    if (signs == nullptr) { quantize_q8_1_rows(x, n_rows, n_cols, y, stream); return; }
+    if (n_cols % 128 != 0) { std::fprintf(stderr, "rotate_quantize_q8_1_rows: bad arguments\n"); std::exit(1); }
+    const long long pieces = (long long) n_rows * (n_cols / 128);
+    strata::kernels::pdl::launch(rotate_quantize_q8_1_kernel, (unsigned) ((pieces + 7) / 8), 256, 0, (cudaStream_t) stream, x, signs,
+                                 (block_q8_1*) y, (int) (n_cols / 128), pieces);
+    check("rotate_quantize_q8_1_rows");
+}
+
+const float* rotation_signs(const float* host, int64_t n) {
+    const auto must = [](cudaError_t e) {
+        if (e != cudaSuccess) { std::fprintf(stderr, "rotation_signs: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    };
+    if (host == nullptr) return nullptr;
+    static std::mutex lock;
+    static std::map<std::pair<int, const float*>, const float*> kept;
+    int dev = 0;
+    must(cudaGetDevice(&dev));
+    const std::lock_guard<std::mutex> hold(lock);
+    const float*& d = kept[{dev, host}];
+    if (d == nullptr) {
+        void* p = nullptr;
+        must(cudaMalloc(&p, (size_t) n * sizeof(float)));
+        must(cudaMemcpy(p, host, (size_t) n * sizeof(float), cudaMemcpyHostToDevice));
+        d = (const float*) p;
+    }
+    return d;
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
@@ -1893,6 +2052,7 @@ static int down_calls(int t, int64_t n_ff) {
         case 2: case 3: case 6: case 7: case 20: case 39: return (int) (n_ff / 32) * 2;
         case 8: case 30: return (int) (n_ff / 32) * 4;
         case 42: return (int) (n_ff / 64) * 2;
+        case 144: case 145: case 146: case 147: case 148: case 149: case 150: case 151: return (int) (n_ff / 128) * 8;
         case 10: case 11: case 12: case 13: return (int) (n_ff / 256) * 16;
         case 14: return (int) (n_ff / 256) * 32;
         default: return (int) (n_ff / 256) * 8;   // the i-quants 16..23, 29
@@ -1926,10 +2086,14 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // (Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / MXFP4: the plain formats of unsloth's larger quants, since 2026-12-09)
     const auto has_kernel = [](int t) {
         return (t >= 10 && t <= 14) || (t >= 16 && t <= 23) || t == 29 || t == 42 || t == 2 || t == 3 || t == 6 ||
-               t == 7 || t == 8 || t == 39 || t == 30;
+               t == 7 || t == 8 || t == 39 || t == 30 || tq_type(t);
     };
     if (!has_kernel(L.gu_type) || !has_kernel(L.d_type)) {
         std::fprintf(stderr, "native_expert_grouped: no kernel for gate/up type %d, down type %d\n", L.gu_type, L.d_type);
+        return false;
+    }
+    if (L.h_signs != nullptr && L.n_ff % 128 != 0) {
+        std::fprintf(stderr, "native_expert_grouped: rotated down rows of %lld values\n", (long long) L.n_ff);
         return false;
     }
     if (cap_groups <= 0 || cap_entries <= 0) return true;
@@ -1979,11 +2143,22 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         case 8: strata::kernels::pdl::launch(native_gu_kernel<8>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
         case 39: strata::kernels::pdl::launch(native_gu_kernel<39>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
         case 30: strata::kernels::pdl::launch(native_gu_kernel<30>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
+        case 144: strata::kernels::pdl::launch(native_gu_kernel<144>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
+        case 145: strata::kernels::pdl::launch(native_gu_kernel<145>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
+        case 146: strata::kernels::pdl::launch(native_gu_kernel<146>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
+        case 147: strata::kernels::pdl::launch(native_gu_kernel<147>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
+        case 148: strata::kernels::pdl::launch(native_gu_kernel<148>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
+        case 149: strata::kernels::pdl::launch(native_gu_kernel<149>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
+        case 150: strata::kernels::pdl::launch(native_gu_kernel<150>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
+        case 151: strata::kernels::pdl::launch(native_gu_kernel<151>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
         default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); return false;
     }
     check("native_expert_grouped/gu");
     const long long nh = (long long) cap_entries * L.n_ff;
-    if (expert_fuse() && L.n_ff % 32 == 0) {
+    if (L.h_signs != nullptr) {   // (Gyro: the down rows want h rotated)
+        strata::kernels::pdl::launch(swiglu_rotate_q8_1_entries_kernel, (unsigned) ((nh + 1023) / 1024), 256, 0, s, gate, up, L.h_signs, hq,
+                                     swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh, gelu ? 1 : 0);
+    } else if (expert_fuse() && L.n_ff % 32 == 0) {
         strata::kernels::pdl::launch(swiglu_q8_1_entries_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, gate, up, hq,
                                      swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh, gelu ? 1 : 0);
     } else {
@@ -2015,6 +2190,14 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         case 21: strata::kernels::pdl::launch(native_down_kernel<21>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
         case 22: strata::kernels::pdl::launch(native_down_kernel<22>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
         case 29: strata::kernels::pdl::launch(native_down_kernel<29>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 144: strata::kernels::pdl::launch(native_down_kernel<144>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 145: strata::kernels::pdl::launch(native_down_kernel<145>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 146: strata::kernels::pdl::launch(native_down_kernel<146>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 147: strata::kernels::pdl::launch(native_down_kernel<147>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 148: strata::kernels::pdl::launch(native_down_kernel<148>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 149: strata::kernels::pdl::launch(native_down_kernel<149>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 150: strata::kernels::pdl::launch(native_down_kernel<150>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 151: strata::kernels::pdl::launch(native_down_kernel<151>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); return false;
     }
     check("native_expert_grouped/down");
