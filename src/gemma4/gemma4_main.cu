@@ -2467,7 +2467,7 @@ struct Engine {
         score[key] += score_inc * n / T * passes;
     }
     void next_pass(int n = 1) {
-        score_inc /= std::pow(lfu_decay, n);
+        score_inc /= std::max(1e-90, std::pow(lfu_decay, n));   // (a long pass with a low --lfu-decay: not down to 0)
         if (score_inc > 1e200) {
             for (double& v : score) v /= score_inc;
             score_inc = 1.0;
@@ -5279,6 +5279,9 @@ int main(int argc, char** argv) {
                     toks.size(), t1 - t0, toks.size() / (t1 - t0), out.size(), t2 - t1,
                     out.empty() ? 0.0 : out.size() / (t2 - t1), e.hits, e.misses,
                     100.0 * e.hits / std::max(1L, e.hits + e.misses), e.copy_bytes / 1073741824.0, e.cpu_experts, e.admitted);
+        if (e.grouped_experts + e.settled > 0)
+            std::printf("prompt: %ld experts run in groups, %ld of the most used copied to the cache once it was read\n",
+                        e.grouped_experts, e.settled);
         if (e.topk_n > 0) std::printf("topk check: %ld rows, %ld differ\n", e.topk_n, e.topk_bad);
         if (e.lane_prompt_jobs > 0)
             std::printf("prompt passes: %ld expert-token jobs on the CPU lane, %.1f us a job\n", e.lane_prompt_jobs,
