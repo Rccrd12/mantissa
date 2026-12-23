@@ -562,14 +562,14 @@ def folder_size(cfg: dict) -> int | None:
 
 
 # a quant's name in a GGUF's file name: NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf -> IQ2_S, ...-MXFP4_MOE-00001-of-00002.gguf
-# -> MXFP4_MOE, Inkling-2-Mini-UD-Q4_K_XL.gguf -> UD-Q4_K_XL
-GGUF_QUANT = re.compile(r"[-_.]((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|MXFP4(?:_MOE)?|NVFP4|BF16|F16|F32))$", re.I)
+# -> MXFP4_MOE, ...-Gyro-S.gguf -> Gyro-S, Inkling-2-Mini-UD-Q4_K_XL.gguf -> UD-Q4_K_XL
+GGUF_QUANT = re.compile(r"[-_.]((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|MXFP4(?:_MOE)?|NVFP4|BF16|F16|F32)|Gyro-[SML](?:-Fast)?)$", re.I)
 
 
 def gguf_quant(gguf) -> str | None:
     stem = re.sub(r"(?i)(-\d{5}-of-\d{5})?\.gguf$", "", Path(str(gguf)).name)
     m = GGUF_QUANT.search(stem)
-    return m.group(1).upper() if m else None
+    return (m.group(1).title() if m.group(1).lower().startswith("gyro") else m.group(1).upper()) if m else None
 
 
 def gguf_parts(p: Path) -> list:

@@ -146,6 +146,7 @@ QWEN4_NOT_RECOMMENDED = frozenset({"qwen4-35b-q5_k_m", "qwen4-35b-iq1_s", "qwen4
 QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
 # the other files the setup offers, as shown after the model's name
 OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, quant in QWEN4_QUANTS.items()}
+OTHERS.update({("mistral5", q): f"AgentionAI {q}" for q in ("Gyro-S", "Gyro-M")})
 # Any other of unsloth's Qwen4-35B-A3B files, once a setup read it from Hugging Face (mantissa.py qwen_another: its
 # header checked, its bytes and sha256 from the API): its manifest written beside the others, as
 # tools/qwen/download_qwen4_35b_hf-<quant>.json, and its key qwen4-35b-hf-<quant> (lower case, "UD-" kept: never one of
