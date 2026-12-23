@@ -431,7 +431,8 @@ many it takes is worked out for each layer from what the two sides measured on t
 together. The idea is [Strata](https://github.com/niko1221/strata)'s CPU share (MIT). The CPU rounds differently from the
 GPU, as in decode, so the last digits move. `MANTISSA_PREFILL_CPU=0` leaves every expert to the GPU, as before;
 `MANTISSA_PREFILL_CPU_ROWS=n` (64) is the most tokens of an expert the CPU takes, and `MANTISSA_PREFILL_STREAM_MIN=n`
-(2048, from 1024 to 8192) the size from which a chunk streams every expert instead.
+(2048, from 1024 to 8192) the size from which a chunk streams every expert instead. MMQ's tiles in a launch of several
+experts are as wide as suits them all; `MANTISSA_PREFILL_TILES=0`: as the one with the most tokens, as before.
 
 **Reading a prompt: two queries a block in the attention.** With 8 query heads a KV head (Qwen4 35B-A3B) the NVFP4
 prompt attention filled 8 of its tensor-core products' 16 rows; it now takes two neighbouring queries a block over the

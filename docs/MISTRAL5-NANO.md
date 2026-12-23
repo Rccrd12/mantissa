@@ -780,6 +780,7 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_PCH` | 256 | prefill: tokens per pass in the mixers |
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |
 | `NEMO_GROUP`, `NEMO_GROUP_ROWS` | 8, 2048 | prefill: the experts of an MMQ launch, and the rows they may have together |
+| `NEMO_TILE_PLAN`, `NEMO_TILE_SORT` | on | prefill: the experts of a launch chosen alike in rows, so MMQ's tiles fit them all, and the copied ones too, out of the file's order. `0`: neighbours, with tiles for the busiest |
 | `NEMO_RING` | a layer's, 32 | prefill: experts on the GPU at a time, copied or waiting to run; by default a layer's in a pass of 1,024 tokens or more, where the cache lends the room |
 | `NEMO_ROUTE_FIRST` | on | prefill: a layer's router before its mixer |
 | `NEMO_COPY_STREAM` | on | prefill: experts copied on a stream of their own |
