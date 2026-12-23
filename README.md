@@ -31,12 +31,12 @@ Qwen4-35B-A3B **GSQ-RCO IQ3_XXS**, the same file for both engines, on an RTX 507
 
 | GSQ-RCO IQ3_XXS | Chat, after 65 / 2.5K / 6.2K tokens | Code | Reading 6.2K tokens |
 |---|---:|---:|---:|
-| **Mantissa 2.1.0**, DFlash 2 | **72** / **94** / **94** | **115** | **2,625** |
-| llama.cpp b13171, tuned | 28 / 28 / 28 | 28 | 1,275 |
+| **Mantissa 2.1.0**, DFlash 2 | **69** / **94** / **93** | **116** | **2,452** |
+| llama.cpp b13654, expert cache on | 63 / 62 / 61 | 62 | 1,424 |
 
-Mantissa 2.1.0 as the app runs it, with DFlash 2, its default, and the setup's NVFP4 KV cache, every start warm, measured on 2026-12-20 with the release's code. llama.cpp b13171 on 2026-12-12, on the same prompts. With Qwen4's MTP drafter llama.cpp was no faster: 30 tok/s on code, 23 after the short prompt ([details](docs/models/qwen4-35b-a3b.md#against-llamacpp)).
+Both engines interleaved on 2026-12-23, 3 rounds. Mantissa as the app runs it, with DFlash 2, its default, and the setup's NVFP4 KV cache, every start warm. llama.cpp with its expert cache in VRAM (`--moe-cache-fit`) and a q8_0 KV cache: without the expert cache it decodes 29–30 tok/s, the figure this table compared with before, and Qwen4's MTP drafter makes it no faster ([details](docs/models/qwen4-35b-a3b.md#against-llamacpp)).
 
-<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, both engines on the same file: after a 6,200-token prompt Mantissa 2.1.0 decodes at 93.5 tok/s with DFlash 2 and llama.cpp b13171 at 27.5; they read that prompt at 2,625 and 1,275 tok/s"></a></p>
+<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, both engines on the same file: after a 6,200-token prompt Mantissa decodes at 93.1 tok/s with DFlash 2 and llama.cpp b13654 with its expert cache at 61.4; they read that prompt at 2,452 and 1,424 tok/s"></a></p>
 
 The Drafting settings on the same laptop and file on 2026-12-12, warm starts as the app runs them, medians of 3, in tok/s. Chat and math are 384 greedy tokens and code 256, measured as in the table above after its chat prompts, then basalt-bench's conversation and prose at temperature 0.6 and its JSON:
 
@@ -49,7 +49,7 @@ The Drafting settings on the same laptop and file on 2026-12-12, warm starts as 
 
 DFlash 2 has the best mean and falls at most 8% behind the best setting, on prose. **[Drafting →](docs/models/qwen4-35b-a3b.md#drafting)**
 
-Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–44 tok/s, about twice llama.cpp's best.
+Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–44 tok/s, about twice llama.cpp b13171 without its expert cache. Not yet compared with a newer llama.cpp.
 
 ### On 12, 16 and 24 GB cards
 
@@ -107,7 +107,7 @@ The first run checks the PC, builds the engines, asks before every download and 
 
 ### Inkling 2 Mini
 
-[Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–44 tok/s on the laptop, about twice llama.cpp's best, and 22–27 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
+[Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–44 tok/s on the laptop, and 22–27 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
 
 ### Other models
 

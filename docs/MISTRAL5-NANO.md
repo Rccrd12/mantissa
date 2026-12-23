@@ -7,8 +7,24 @@ guide [models/mistral-5-nano.md](models/mistral-5-nano.md).*
 ## At a glance
 
 Unsloth's `UD-IQ2_XXS` (26.76 GB), the file Mantissa downloads for Mistral 5 Nano, on an RTX 5070 Laptop (8 GB) with
-32 GB of RAM, against llama.cpp on the same file and machine, greedy decoding. Same output quality; faster decode on
-code, faster prefill, faster decode after a long prompt; MTP adds a little on code. Details and caveats in section 6.
+32 GB of RAM, against llama.cpp on the same file and machine, greedy decoding.
+
+**Measured again on 23 December against llama.cpp b13654 with its expert cache in VRAM** (`--moe-cache-fit`), which the
+first comparison left off. The two engines are close: Mantissa is ahead on code and reasoning, with MTP; llama.cpp reads
+long prompts faster, and writes faster after one when enough RAM is free. Medians of 3 interleaved rounds, 400 tokens
+each; section 6.5 has every arm and the caveats.
+
+| 23 December, tok/s | Mantissa, MTP (shipped default) | Mantissa, no MTP | llama.cpp, expert cache | llama.cpp, no expert cache |
+|---|---|---|---|---|
+| Decode, this report's code prompt | **30.3** | 26.1 | 26.3 | 25.6 |
+| Decode, another code prompt | **32.2** | 29.2 | 27.7 | 28.9 |
+| Decode, Italian prose | 30.9 | 30.9 | 30.9 | 29.3 |
+| Decode, a reasoning question | **34.9** | 31.0 | 30.7 | 30.0 |
+| Decode after an 8K prompt | 29.6 | 28.3 | **33.0** | 31.2 |
+| Prefill, 8K tokens | 349 | 387 | **427** | 200 |
+
+**The first comparison, 19-21 December, llama.cpp without its expert cache.** Kept as measured; it does not describe
+llama.cpp at its best.
 
 | | Mantissa | llama.cpp | Mantissa vs llama.cpp |
 |---|---|---|---|
@@ -32,9 +48,10 @@ indexer. We report on running it on a consumer laptop (RTX 5070 Laptop, 8 GB VRA
 quantizations (26.8-29 GB) do not fit in the RAM Windows leaves free. We built a dedicated engine in Mantissa that
 keeps a learned cache of hot experts in VRAM, computes the rest on the CPU concurrently with the GPU, groups prompt
 tokens by expert, and restricts attention to the positions the indexer selects. On Unsloth's `UD-IQ2_XXS`, against
-llama.cpp on the same file and machine, perplexity is the same (9.35 against 9.36), decode on a code prompt is faster in every
+llama.cpp without its expert cache, on the same file and machine, perplexity is the same (9.35 against 9.36), decode on a code prompt is faster in every
 interleaved run (20.2-21.5 against 15.1-17.4 tok/s), prefill is faster up to 32K (about 3× at 4K, 5-8% at 32K against
-llama.cpp's best batch size), and decode after a 4K prompt is 3-10% faster. MTP speculative decoding first lost on this hardware, because each drafted token selects its
+llama.cpp's best batch size), and decode after a 4K prompt is 3-10% faster. Against a newer llama.cpp with that cache on, Mantissa is ahead only with
+MTP, by about 15% on code, and llama.cpp reads an 8K prompt about 20% faster (section 6.5). MTP speculative decoding first lost on this hardware, because each drafted token selects its
 own experts and the CPU computes most of them; drafting only when the head is at least 85% sure, and resting it when
 it misses, turned that into a 7-9% gain on code. We also report what did not help, including a custom RAM tier that
 loses to the OS page cache on an SSD whose throughput depends on read size rather than queue depth, and the
@@ -368,6 +385,45 @@ Neither engine retrieves the first file at 32K or beyond on this file. We attrib
 much lower perplexity, may do better; we have not tested it. In one 16K greedy case, top-k attention repeated a sentence
 that full attention did not; `NEMO_ATTN_IDX=0` restores full attention.
 
+### 6.5 Against llama.cpp's expert cache (23 December)
+
+llama.cpp has a cache of experts in VRAM of its own (`--moe-cache-mib`, `--moe-cache-fit`), and every earlier run in this
+report left it off. We measured `UD-IQ2_XXS` again with llama.cpp b13654 (official Windows build, CUDA 13.5) and the
+engine of [PR #214](https://github.com/Rccrd12/mantissa/pull/214), at a 32K context. Every engine started afresh in each
+round, in rotating order, answered a warm-up, then five prompts of the same token ids in the same order, 400 greedy
+tokens each, the end of text ignored. "This report's code prompt" is the one of section 6.1, 22 tokens, without a chat
+template; the others use the model's own.
+
+- **No expert cache:** `-ngl 99 -cmoe -fa on -np 1 -c 32768 --jinja -t 12`.
+- **Expert cache:** the same with `--moe-cache-fit -fitt 256`. It chose a 1,671 MiB cache and a 2,048-token micro-batch.
+
+**Three rounds, tok/s, median (min-max).**
+
+| | Code, this report's | Code | Prose | Reasoning | After 8K | Prefill, 8K |
+|---|---|---|---|---|---|---|
+| Mantissa, MTP | 30.3 (27.7-30.4) | 32.2 (31.6-34.1) | 30.9 (30.7-31.5) | 34.9 (34.2-36.6) | 29.6 (28.7-29.8) | 349 (347-367) |
+| Mantissa, no MTP | 26.1 (25.8-26.6) | 29.2 (28.3-29.3) | 30.9 (30.2-31.3) | 31.0 (30.9-31.4) | 28.3 (28.0-28.7) | 387 (380-390) |
+| llama.cpp, expert cache | 26.3 (24.3-27.2) | 27.7 (21.4-27.9) | 30.9 (24.5-31.6) | 30.7 (23.6-32.0) | 33.0 (23.3-33.9) | 427 (408-439) |
+| llama.cpp, no expert cache | 25.6 (25.0-25.8) | 28.9 (27.9-30.1) | 29.3 (29.3-30.6) | 30.0 (28.6-30.1) | 31.2 (31.1-31.3) | 200 (200-202) |
+
+- **Without MTP the engines decode at the same speed**, but for the 8K prompt, after which llama.cpp is ahead.
+- **llama.cpp's expert cache helps prefill (2.1×) far more than decode** on this file.
+- **llama.cpp's cache has a slow mode on this PC.** In some starts it read 14-44 GB from the SSD an answer instead of
+  0.6-3 GB, left about 7 GB of RAM free, and decoded at 21-25 tok/s: the minimums above are one such round. In 10 starts
+  it happened in all 7 with 23.1 GB of RAM free or less at the start, and in none of the 3 with more. We have not shown
+  the cause. In a second set of 3 rounds, with a download running, all three were slow: 24.5 on this report's code
+  prompt, 21.6 on the other, 23.7 after 8K, against 28.3, 31.4 and 27.4 for Mantissa with MTP.
+- **Another user's options** (`--moe-cache-mib 2000 --moe-cache-cpu-share 0 -b 800 -ub 800 -t 6 --lazy-mode on
+  -ctk q8_0 -ctv q8_0`) run out of memory here with `--load-mode none`; without it they gave 21-26 tok/s in the median and
+  24-32 in the one round of three without the heavy reads.
+- **Mantissa reads more from the SSD:** 15-18 GB in its first answer, 4-5 GB by the fourth, against 2.7-3.0 and
+  0.9-1.5 GB for llama.cpp without the cache. Why is open.
+- **Why llama.cpp was at 15.1-17.4 before.** Those runs were single `llama-completion` answers right after loading, with
+  b13506. The same command gave 20.7 on 23 December, and 17.7 with b13654, one run each. On the server, after a warm-up,
+  b13506 gave 23.1 and b13654 24.4 (medians of 3), so the version explains about 6%; the rest is the measurement and the
+  PC's state. Section 6.1's Mantissa runs were single answers too, so its comparison stands for what it measured:
+  the first answer, without llama.cpp's cache.
+
 ## 7. Where the time goes
 
 Tools: Nsight Systems, WPR/ETW with Windows symbols (as administrator), the engine's own `NEMO_PROFILE`, and Windows
@@ -589,7 +645,9 @@ These misled us, at real cost in time. They apply to any engine when the model i
 8. **A bad quant looks like an engine bug.** Perplexity in two independent engines settled `IQ2_S` in minutes.
 9. **Check the baseline's output too.** llama.cpp's 28-30 tok/s after a 16K and a 32K prompt came from an answer that
    repeated one sentence.
-10. **A drafting gain on one prompt is not a gain.** MTP was +9% on a short code prompt and 13-21% slower at long
+10. **Read the baseline's options again before publishing.** llama.cpp had an expert cache of its own, and this report
+   compared with it off until 23 December.
+11. **A drafting gain on one prompt is not a gain.** MTP was +9% on a short code prompt and 13-21% slower at long
     context; the head's acceptance differs between code and prose by a factor of three.
 
 ## 11. Limitations
@@ -603,7 +661,7 @@ These misled us, at real cost in time. They apply to any engine when the model i
 - **Some results only on AtomicChat's file:** prefill at 64K, long-context retrieval, the profiles of sections 7.1-7.3
   and the dense-weight study.
 - **Not every comparison is interleaved.** Decode on code (section 6.1) and prefill (section 6.2) on
-  `UD-IQ2_XXS` are; decode after a long prompt is not.
+  `UD-IQ2_XXS` are, and so is all of section 6.5; decode after a 4K prompt (section 6.3) is not.
 - **Small evaluation sets.** Perplexity uses wikitext-2 (15 windows of 512) and a 512-token text; long-context quality
   uses one retrieval task. They show the engines agree, not how good the model is.
 - **Run-to-run noise** limits differences smaller than ~10% outside interleaved runs.
@@ -626,13 +684,13 @@ In order of expected gain:
 6. **MTP:** guess among the commonest token ids, and check only guesses whose experts are cached.
 7. **Pictures on the GPU**, when the expert cache can lend it memory.
 
-On this laptop with a 27-29 GB file, we do not expect decode on code to go much past the 26-28 tok/s measured with the
-experts in RAM: each token touches about 1 GB of experts and the RAM cannot hold them all.
+On this laptop with a 27-29 GB file, we do not expect decode on code without MTP to go much past the 26-29 tok/s of
+section 6.5: each token touches about 1 GB of experts and the RAM cannot hold them all.
 
 ## 13. Conclusion
 
-A 95B fine-grained MoE model runs on an 8 GB laptop GPU at 20-22 tok/s on code, 23-25 with MTP, with output matching
-llama.cpp. What made the difference was not faster arithmetic but placement and latency: a learned VRAM cache of hot
+A 95B fine-grained MoE model runs on an 8 GB laptop GPU at 26-29 tok/s on code after a warm-up, 30-32 with MTP, with output matching
+llama.cpp. llama.cpp with its own expert cache is close: behind on code only by what MTP adds, and ahead on long prompts. What made the difference was not faster arithmetic but placement and latency: a learned VRAM cache of hot
 experts that forgets the prompt, CPU and GPU working on the same layer at once, prompt tokens grouped by expert,
 attention limited to what the model's own indexer selects, and a thread pool that tolerates Windows taking cores away.
 Speculative decoding loses on an offloaded MoE when each drafted token pulls in its own experts, and gains a little
@@ -673,7 +731,7 @@ PR 35028, commit 14e7c7a, always `-m …IQ2_XXS.gguf -ngl 99`. The first four ro
 The chat-mode runs are the invalid ones of pitfall 4, kept for completeness. The first day's figures come from the
 work notes rather than surviving logs.
 
-**From 19 December, Unsloth's `UD-IQ2_XXS`** (perplexity with llama.cpp b13506; the speed runs' flags were not all
+**From 19 December, Unsloth's `UD-IQ2_XXS`** (perplexity with llama.cpp b13506; the prefill runs' flags were not all
 recorded):
 
 | Options | What | Result |
@@ -684,6 +742,9 @@ recorded):
 | default batch, two rounds | prefill 4K / 16K / 32K | 112-114 / 170-179 / 183-187 tok/s |
 | `-ub 2048 -b 2048`, two rounds | prefill 4K / 16K / 32K | 101-107 / 283-285 / 321-330 tok/s |
 | – | decode after a 4K prompt | 27.0-28.6 tok/s |
+
+The speed runs on the code prompt used `llama-completion -n 300 --temp 0 -no-cnv --ignore-eos -ngl 99 -ot exps=CPU -t 12
+-c 8192`, without the expert cache. The runs of 23 December, with it, are in section 6.5.
 
 ## Appendix B. Timeline
 

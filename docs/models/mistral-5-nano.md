@@ -30,7 +30,9 @@ On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
 | `IQ2_S`, 28.8 GB | 66-72 tok/s at 663 tokens | 24-26 tok/s on a short chat |
 | `MXFP4_MOE`, 53.4 GB | 10-12 tok/s at 663 tokens | 7 tok/s, 13 after a short prompt |
 
-On the same code prompt, 300 tokens greedy, three runs each, interleaved: Mantissa 17.4 tok/s with the GGUF's Q8_0 dense layers, llama.cpp 14.0 (`-ngl 99 -ot exps=CPU -t 12`). The experts don't all fit in 32 GB of RAM, so the answer's speed depends on how many Windows' file cache holds: the same build gave 9-18 tok/s from run to run, and 24-25 on a text that repeats. llama.cpp read the 4K prompt at 232 tok/s by default, 415 with `-ub 2048` and the experts of 40 layers on the CPU; at 16K, 317.
+Against llama.cpp b13654 with its own expert cache (`--moe-cache-fit`), on unsloth's `UD-IQ2_XXS`, 2026-12-23: 30-32 tok/s on code with MTP against 26-28, the same on prose, 30 against 33 after an 8K prompt, which llama.cpp reads at 427 tok/s and Mantissa at 349 ([every arm](../MISTRAL5-NANO.md#65-against-llamacpps-expert-cache-23-december)). The llama.cpp figures below are without that cache.
+
+On AtomicChat's `IQ2_XXS`, the same code prompt, 300 tokens greedy, three runs each, interleaved: Mantissa 17.4 tok/s with the GGUF's Q8_0 dense layers, llama.cpp 14.0 (`-ngl 99 -ot exps=CPU -t 12`). The experts don't all fit in 32 GB of RAM, so the answer's speed depends on how many Windows' file cache holds: the same build gave 9-18 tok/s from run to run, and 24-25 on a text that repeats. llama.cpp read the 4K prompt at 232 tok/s by default, 415 with `-ub 2048` and the experts of 40 layers on the CPU; at 16K, 317.
 
 At long contexts, 120 tokens greedy: the answer comes at 24.3 tok/s at 4K, 21.9 at 16K, 24.2 at 32K and 23.3 at 64K; llama.cpp gives 331 / 22.0 tok/s at 32K and 363 / 24.4 at 64K. At 32K and 64K neither finds the first file of a long text again, so the config stops at 32K.
 
@@ -53,7 +55,7 @@ Perplexity on the same tokens in both engines, llama.cpp b13506 with `-ngl 99 -o
 | unsloth `UD-IQ2_XXS`, 26.8 GB | Mantissa 9.35, llama.cpp 9.36 ± 0.40 | 5.12, 5.16 ± 0.69 |
 | AtomicChat `IQ2_XXS`, 29 GB | Mantissa 14.04, llama.cpp 14.06 ± 0.63 | 9.46-9.75, 9.74 ± 1.63 |
 
-The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0. With the CPU lane on, Mantissa's perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly. On the code prompt, 300 tokens greedy, interleaved: `UD-IQ2_XXS` 20.2-21.5 tok/s in Mantissa, 15.1-17.4 in llama.cpp, and 4-10% faster since the experts are asked of the SSD by 4 threads. The file is larger than the RAM Windows leaves it, so each token reads about 20 MB from the SSD in both engines; on a text whose experts stay in RAM Mantissa gives 26-28 tok/s.
+The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0. With the CPU lane on, Mantissa's perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly. On the code prompt, 300 tokens greedy, interleaved: `UD-IQ2_XXS` 20.2-21.5 tok/s in Mantissa, 15.1-17.4 in llama.cpp without its expert cache, and 4-10% faster since the experts are asked of the SSD by 4 threads. The file is larger than the RAM Windows leaves it, so each token reads about 20 MB from the SSD in both engines; on a text whose experts stay in RAM Mantissa gives 26-28 tok/s.
 
 ## AgentionAI's Gyro GGUFs
 
