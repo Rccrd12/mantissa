@@ -295,7 +295,7 @@ class OnLlama(unittest.TestCase):
                 mock.patch.dict(os.environ, {"MANTISSA_UPDATE_CHECK": "1"}):
             s, b = self.req("/api/engines")
             self.assertEqual((s, b["llama"]["newer"], b["llama"]["running"], b["llama"]["installed"]["shown"]), (200, True, True, "v1.0.0"))
-            self.assertIn("Qwen4 engine", [e["name"] for e in b["own"]])
+            self.assertEqual(b["mantissa"], {"version": SV.MANTISSA_VERSION, "running": False})
             s, b = self.req("/api/engines", {"update": "llama.cpp"})
             self.assertEqual(s, 202, b)
             for _ in range(200):

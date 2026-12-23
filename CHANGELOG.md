@@ -13,7 +13,7 @@ repository's git history and on Project Maya's releases page.
 Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
 the tools work as with any model; text only for now. Models with an engine of Mantissa's stay on it.
 
-**Settings › Engines.** Which engines are here, and llama.cpp's version. Mantissa looks for a newer stable one by
+**Settings › Engines.** Mantissa Engine and llama.cpp, each with its version. Mantissa looks for a newer stable one by
 itself, says so, and installs it with a click; if the model does not start with it, the version before comes back.
 
 **The Models page says which engine runs each model.**

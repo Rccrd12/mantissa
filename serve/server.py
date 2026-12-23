@@ -3419,20 +3419,12 @@ class Service:
                 "vram_gb": info.get("vram_gb"), "vram_slots": info.get("vram_slots"), "reload": reload,
                 "load_s": getattr(self.engine, "load_s", None)}   # (the engine's last load: what a reload takes here)
 
-    # Mantissa's own engines (Settings > Engines): the program in build/, its name there, the models it runs
-    OWN_ENGINES = (("mantissa", "Qwen4 engine", "Qwen4 35B A3B"),
-                   ("mantissa-gemma4", "MoE engine", "Gemma 4 26B A4B, Qwen3 MoE and DeepSeek V2"),
-                   ("mantissa-ik2", "Inkling engine", "Inkling 2 Mini"),
-                   ("mantissa-nemochonk", "Mistral engine", "Mistral 5 Nano"))
-
     def engines_info(self, force: bool = False) -> dict:
-        """GET /api/engines: Mantissa's engines here (they come and update with Mantissa) and llama.cpp, with the
-        newest stable version of it (asked of GitHub at most every six hours; force: now)."""
-        exe = Path(str((getattr(self.engine, "spawn", None) or ("",))[0])).name.removesuffix(".exe")
-        end = ".exe" if os.name == "nt" else ""
-        return {"own": [{"id": i, "name": name, "runs": runs, "here": (ROOT / "build" / (i + end)).is_file(), "running": exe == i}
-                        for i, name, runs in self.OWN_ENGINES],
-                "version": MANTISSA_VERSION, "llama": {**self.llama_updates.check(force), "running": exe == "llama-server"}}
+        """GET /api/engines: Mantissa's engine (it comes and updates with Mantissa) and llama.cpp, with the newest
+        stable version of it (asked of GitHub at most every six hours; force: now)."""
+        on_llama = isinstance(self.engine, llamacpp.LlamaEngine)
+        return {"mantissa": {"version": MANTISSA_VERSION, "running": not on_llama},
+                "llama": {**self.llama_updates.check(force), "running": on_llama}}
 
     def swap_llama(self, new: Path, old: Path) -> None:
         """llama.cpp's update put in place: between two answers, with its server stopped (Windows keeps a running

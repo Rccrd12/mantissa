@@ -1150,14 +1150,12 @@ function Engines() {
   const E = S.engines;
   useEffect(() => { loadEngines(); }, []);
   if (!E) return html`<p class="set-note">Reading the engines…</p>`;
-  const l = E.llama, own = E.own.filter((e) => e.here || e.running);
-  return html`<${Group} cap="Mantissa's engines" note="Built for their models. They update with Mantissa."
-      extra=${E.version ? html`<span class="set-item__state num">v${E.version}</span>` : null}>
-    ${own.length ? own.map((e) => html`<${Row} key=${e.id} icon="mantissa" label=${e.name} sub=${e.runs}>${e.running ? html`<${Running}/>` : null}<//>`)
-      : html`<p class="set-note">None in this install.</p>`}<//>
-    <${Group} cap="Other models" note="Every model Mantissa's engines don't run, dense ones too. Text only.">
+  const l = E.llama;
+  return html`<${Group}>
+    <${Row} icon="mantissa" label="Mantissa Engine" cls="set-row--wrap" sub="Qwen, Inkling, Mistral and other MoE models">
+      ${E.mantissa.running ? html`<${Running}/>` : null}<span class="set-item__state num">v${E.mantissa.version}</span><//>
     <${Row} icon="box" label="llama.cpp" cls="set-row--wrap" sub=${l.unsupported ? `${l.unsupported}.`
-      : l.installed ? "Official release from ggml-org." : "Not installed. It downloads with the first model that needs it."}>
+      : l.installed ? "Every other model, dense ones too. Text only." : "Not installed. It downloads with the first model that needs it."}>
       ${l.running ? html`<${Running}/>` : null}${l.installed ? html`<span class="set-item__state num" title=${`Build ${l.installed.tag}`}>${l.installed.shown}</span>` : null}<//>
     <//>
     <${LlamaCard} l=${l}/>`;

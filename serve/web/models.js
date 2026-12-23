@@ -1483,7 +1483,7 @@ function Quants({g}) {
 const onLlama = (family) => family === "llama";
 const EngineTag = ({family}) => html`<span class=${`mdl-eng${onLlama(family) ? "" : " mdl-eng--own"}`}
   title=${onLlama(family) ? "Runs on llama.cpp" : "Runs on Mantissa's own engine"}><${Icon} name=${onLlama(family) ? "box" : "mantissa"} sm/>${
-  onLlama(family) ? "llama.cpp" : "Mantissa engine"}</span>`;
+  onLlama(family) ? "llama.cpp" : "Mantissa Engine"}</span>`;
 const keyOf = (g) => `${g.family}:${g.model}`;
 const openKey = (gs) => MS.open !== undefined ? MS.open : (gs.length ? keyOf(gs.find((g) => g.head && g.head.running) || gs[0]) : null);
 const fold = (key, open) => { MS.open = open ? null : key; emit(); };
