@@ -1,0 +1,271 @@
+// src/gemma4/prompt_attn.cuh - a prompt pass's attention over the FP16 KV cache, on tensor cores.
+//
+// A block takes 32 query columns that share a KV head (its hb query heads x 32 / hb tokens) and a warp 64 of the
+// head's dims.  A warp keeps its slice of the queries in registers and copies its slice of the keys and values
+// itself (cp.async), 16 keys a step, always the next step's while it computes this one's: nothing waits for the memory
+// but the first step.  One pass over the keys, with an online softmax: only the scores' partial sums (one a warp) and
+// the weights cross warps.  Shared memory is 32 KB for a head of 256, three blocks an SM on the GeForce cards' 100 KB.
+//
+// The numbers are k_attn's (gemma4_main.cu): scale 1, a query as two FP16 halves (q = hi + lo: Gemma 4's scores reach
+// the hundreds, where one FP16 query moves them by tenths), FP32 sums; position p in slot p % ring, causal, and with a
+// window only the last `window` positions.
+//
+// The kernel is written over a few primitives (the tensor core product, the asynchronous copy) so that
+// prompt_attn_test.cpp can run it without a GPU.  mma.sync m16n8k16 and cp.async need sm_80: an older build's kernel
+// traps, and attn_prompt() never launches it there.
+#pragma once
+#include <cstdint>
+
+#if defined(__CUDACC__)
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#endif
+
+namespace g4pa {
+
+constexpr int NQ = 32;   // query columns a block
+constexpr int CH = 16;   // keys a step
+constexpr int DW = 64;   // dims a warp
+constexpr int NBUF = 3;  // a warp's K / V tiles: the step's two and the next one's, in turn
+
+#if defined(__CUDACC__)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#define G4PA_SM80 1
+#else
+#define G4PA_SM80 0
+#endif
+// C[16][8] += A[16][16] B[16][8], FP16 in, FP32 sums.  With gid = lane / 4 and tig = lane % 4 a lane holds
+// c = C[gid][2 tig, + 1], C[gid + 8][same]; a = A[gid][2 tig, + 1], A[gid + 8][same], A[gid][2 tig + 8, + 9],
+// A[gid + 8][same]; b = B[2 tig, + 1][gid], B[2 tig + 8, + 9][gid]
+__device__ __forceinline__ void mma(float* c, const uint32_t* a, const uint32_t* b) {
+#if G4PA_SM80
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    __trap();
+#endif
+}
+// 16 bytes from the GPU's memory to shared memory, not waited for; zeros when !valid
+__device__ __forceinline__ void copy16(void* smem, const void* gmem, bool valid) {
+#if G4PA_SM80
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#else
+    __trap();
+#endif
+}
+__device__ __forceinline__ void copy_commit() {   // the copies since the last commit are a group (maybe an empty one)
+#if G4PA_SM80
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void copy_wait2() {    // every group but the last two has landed
+#if G4PA_SM80
+    asm volatile("cp.async.wait_group 2;\n" ::);
+#endif
+}
+__device__ __forceinline__ uint32_t h2_bits(float a, float b) {   // a in the low half
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+__device__ __forceinline__ float2 h2_floats(uint32_t u) { return __half22float2(*reinterpret_cast<const __half2*>(&u)); }
+#endif
+
+template <int W>
+struct Smem {
+    uint16_t kv[NBUF][W][CH * DW];   // FP16 bits, the rows' 16-byte pieces swizzled (at())
+    float part[W][NQ][CH];           // each warp's share of the scores; the weights then take the first one's place
+    float alpha[NQ];                 // the factor the sums so far take in this step; at the end 1 / the weights' sum
+};
+
+// where (key, dim) of a tile is: the row's pieces of 8 values XORed by the key, so that a tensor core's 32 loads, by
+// key (K) or by dim (V), never meet in a bank
+__device__ __forceinline__ int at(int key, int dim) {
+    return key * DW + (((dim >> 3) ^ (key & 7)) << 3) + (dim & 7);
+}
+
+// q [T][Hq][D], out the same; K, V [ring][Hk][D]; grid: ceil(T / (32 / hb)) x Hq / hb, hb a power of two that divides
+// Hq / Hk; blocks of D / 2 threads.  sinks: one more score a head, with no value (null: none).
+template <int D>
+__global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
+    k_prompt_attn(const float* __restrict__ q, const uint16_t* __restrict__ K, const uint16_t* __restrict__ V,
+                  float* __restrict__ out, int T, int Hq, int Hk, int hb, int pos0, int window, int ring,
+                  const float* __restrict__ sinks) {
+    constexpr int W = D / DW, PER = CH / W;   // warps (and threads a row of the softmax); keys a thread of it
+    static_assert(D % DW == 0 && (W == 1 || W == 2 || W == 4 || W == 8), "heads of 64, 128, 256 or 512");
+    extern __shared__ __align__(16) unsigned char smem[];
+    Smem<W>& S = *reinterpret_cast<Smem<W>*>(smem);
+    const int tb = NQ / hb, t0 = blockIdx.x * tb, nt = min(tb, T - t0), h0 = blockIdx.y * hb, kh = h0 / (Hq / Hk);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gid = lane >> 2, tig = lane & 3, dim0 = warp * DW;
+    const int hi = pos0 + t0 + nt - 1, lo = window > 0 ? max(0, pos0 + t0 - window + 1) : 0;   // the keys' positions
+    const int steps = (hi - lo) / CH + 1, slot0 = lo % ring;
+
+    // this warp's dims of the queries: rows 16 m + gid and + 8, as the products' A
+    uint32_t qh[2][4][4], ql[2][4][4];
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = 16 * m + gid + (i & 1) * 8, d = dim0 + 16 * kk + 2 * tig + (i >> 1) * 8, t = r / hb;
+                float2 x = make_float2(0.0f, 0.0f);
+                if (t < nt) x = *reinterpret_cast<const float2*>(q + ((size_t) (t0 + t) * Hq + h0 + r % hb) * D + d);
+                const uint32_t h = h2_bits(x.x, x.y);
+                const float2 f = h2_floats(h);
+                qh[m][kk][i] = h;
+                ql[m][kk][i] = h2_bits(x.x - f.x, x.y - f.y);
+            }
+    float acc[2][8][4];
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[m][j][0] = acc[m][j][1] = acc[m][j][2] = acc[m][j][3] = 0.0f;
+
+    // copy j (step c's keys: 2 c, its values: 2 c + 1) into tile j % 3; past the last step an empty group
+    auto copy = [&](const uint16_t* src, int j, int c) {
+        if (c < steps) {
+            uint16_t* dst = S.kv[j % NBUF][warp];
+#pragma unroll
+            for (int i = lane; i < CH * (DW / 8); i += 32) {
+                const int key = i >> 3, d = (i & 7) * 8, o = c * CH + key;
+                const bool ok = lo + o <= hi;
+                int sl = ok ? slot0 + o : 0;
+                if (sl >= ring) sl -= ring;   // (the keys of a block are at most ring: once round)
+                copy16(dst + at(key, d), src + ((size_t) sl * Hk + kh) * D + dim0 + d, ok);
+            }
+        }
+        copy_commit();
+    };
+
+    // the softmax's row of this thread, its largest score and sum so far
+    const int row = tid / W, sub = tid % W, row_t = row / hb, qp = pos0 + t0 + row_t,
+              klo = window > 0 ? qp - window + 1 : 0;
+    float r_max = -INFINITY, r_sum = 0.0f;
+
+    copy(K, 0, 0);
+    copy(V, 1, 0);
+    for (int c = 0; c < steps; ++c) {
+        copy(K, 2 * c + 2, c + 1);   // (into the tile of the last step's values)
+        copy_wait2();                // this step's keys are here
+        __syncwarp();
+        {
+            const uint16_t* kt = S.kv[(2 * c) % NBUF][warp];
+            float sc[2][2][4];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) sc[i >> 3][(i >> 2) & 1][i & 3] = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    uint32_t b[2];
+                    b[0] = *reinterpret_cast<const uint32_t*>(kt + at(8 * n + gid, 16 * kk + 2 * tig));
+                    b[1] = *reinterpret_cast<const uint32_t*>(kt + at(8 * n + gid, 16 * kk + 2 * tig + 8));
+#pragma unroll
+                    for (int m = 0; m < 2; ++m) {
+                        mma(sc[m][n], qh[m][kk], b);
+                        mma(sc[m][n], ql[m][kk], b);
+                    }
+                }
+#pragma unroll
+            for (int m = 0; m < 2; ++m)
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    float* p = &S.part[warp][16 * m + gid][8 * n + 2 * tig];
+                    p[0] = sc[m][n][0];
+                    p[1] = sc[m][n][1];
+                    p[8 * CH] = sc[m][n][2];
+                    p[8 * CH + 1] = sc[m][n][3];
+                }
+        }
+        __syncthreads();
+        copy(V, 2 * c + 3, c + 1);   // (into the tile of this step's keys)
+        {
+            float x[PER], mx = r_max;
+#pragma unroll
+            for (int j = 0; j < PER; ++j) {
+                const int cell = sub * PER + j, kp = lo + c * CH + cell;
+                float s = 0.0f;
+#pragma unroll
+                for (int w = 0; w < W; ++w) s += S.part[w][row][cell];
+                x[j] = row_t < nt && kp <= qp && kp >= klo ? s : -INFINITY;
+                mx = fmaxf(mx, x[j]);
+            }
+#pragma unroll
+            for (int o = 1; o < W; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < PER; ++j) {
+                const float e = x[j] > -INFINITY ? expf(x[j] - mx) : 0.0f;
+                S.part[0][row][sub * PER + j] = e;
+                sum += e;
+            }
+#pragma unroll
+            for (int o = 1; o < W; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float a = r_max > -INFINITY ? expf(r_max - mx) : 0.0f;
+            r_sum = r_sum * a + sum;
+            r_max = mx;
+            if (sub == 0) S.alpha[row] = a;
+        }
+        __syncthreads();
+        uint32_t p[2][4];
+        float al[2][2];
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            const float* w = &S.part[0][16 * m + gid][2 * tig];
+            p[m][0] = h2_bits(w[0], w[1]);
+            p[m][1] = h2_bits(w[8 * CH], w[8 * CH + 1]);
+            p[m][2] = h2_bits(w[8], w[9]);
+            p[m][3] = h2_bits(w[8 * CH + 8], w[8 * CH + 9]);
+            al[m][0] = S.alpha[16 * m + gid];
+            al[m][1] = S.alpha[16 * m + gid + 8];
+        }
+        __syncthreads();   // (the weights are read: the next step's scores may go there)
+        copy_wait2();      // this step's values are here
+        __syncwarp();
+        {
+            const uint16_t* vt = S.kv[(2 * c + 1) % NBUF][warp];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = 8 * j + gid;
+                uint32_t b[2];
+                b[0] = (uint32_t) vt[at(2 * tig, d)] | (uint32_t) vt[at(2 * tig + 1, d)] << 16;
+                b[1] = (uint32_t) vt[at(2 * tig + 8, d)] | (uint32_t) vt[at(2 * tig + 9, d)] << 16;
+#pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    acc[m][j][0] *= al[m][0];
+                    acc[m][j][1] *= al[m][0];
+                    acc[m][j][2] *= al[m][1];
+                    acc[m][j][3] *= al[m][1];
+                    mma(acc[m][j], p[m], b);
+                }
+            }
+        }
+        __syncwarp();   // (the values are read: the next copy goes there)
+    }
+    if (sub == 0) {
+        float f = r_sum > 0.0f ? 1.0f / r_sum : 0.0f;
+        if (sinks && r_max > -INFINITY) {
+            const float sk = sinks[h0 + row % hb], mn = fmaxf(r_max, sk), a = expf(r_max - mn);
+            f = a / (r_sum * a + expf(sk - mn));
+        }
+        S.alpha[row] = f;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int r = 16 * m + gid + 8 * i, t = r / hb;
+            if (t >= nt) continue;
+            const float f = S.alpha[r];
+            float* o = out + ((size_t) (t0 + t) * Hq + h0 + r % hb) * D + dim0 + 2 * tig;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                *reinterpret_cast<float2*>(o + 8 * j) = make_float2(acc[m][j][2 * i] * f, acc[m][j][2 * i + 1] * f);
+        }
+}
+
+}  // namespace g4pa

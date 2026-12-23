@@ -1065,6 +1065,16 @@ if(STRATA_BUILD_TESTS)
   add_executable(prefill_tile_groups_test src/prefill/tile_groups_test.cpp)
   target_include_directories(prefill_tile_groups_test PRIVATE include)
   add_test(NAME prefill_tile_groups_test COMMAND prefill_tile_groups_test)
+  # the prompt attention's CUDA kernel run on the CPU, its threads as fibers (ucontext) and its halves as _Float16
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles("#include <ucontext.h>
+    int main(int c, char**) { ucontext_t u; _Float16 v = (_Float16) c; return getcontext(&u) + (int) v; }" STRATA_HAS_FIBERS_F16)
+  if(STRATA_HAS_FIBERS_F16)
+    add_executable(gemma4_prompt_attn_test src/gemma4/prompt_attn_test.cpp)
+    target_include_directories(gemma4_prompt_attn_test PRIVATE src/gemma4)
+    target_compile_options(gemma4_prompt_attn_test PRIVATE -Wno-unknown-pragmas)
+    add_test(NAME gemma4_prompt_attn_test COMMAND gemma4_prompt_attn_test)
+  endif()
 endif()
 
 set(_strata_cpu_sources src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp)

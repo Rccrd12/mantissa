@@ -17,6 +17,7 @@
 // DIR/tokens.txt.  --serve: Mantissa's engine protocol (serve/server.py's StrataEngine): INFO / READY, then
 // "GEN <max_new> [key=value ...] <ids>" in, "PP ...", "T <id>" and "DONE ..." out.
 #include "gemma4_cpu.hpp"
+#include "prompt_attn.cuh"
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/blocks/attn_blocks.hpp"
@@ -36,6 +37,7 @@
 #endif
 
 #include <algorithm>
+#include <climits>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -367,6 +369,30 @@ __global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base,
         const float a = xh[ia], b = xh[ib];
         xh[ia] = (float) (a * c - b * s);
         xh[ib] = (float) (b * c + a * s);
+    }
+}
+
+// base^(-2i/n_rot) / factor_i, i < n_rot / 2: k_rope's, once at the start
+__global__ void k_rope_inv(double* __restrict__ inv, int n_rot, double base, const float* __restrict__ factors) {
+    for (int i = threadIdx.x; i < n_rot / 2; i += blockDim.x)
+        inv[i] = pow(base, -2.0 * i / n_rot) / (factors ? (double) factors[i] : 1.0);
+}
+// k_rope over a prompt token's heads of q and k at once (a block a token): an angle's sine and cosine, in FP64 a GPU
+// computes slowly, once for all of them - the same numbers
+__global__ void k_rope_heads(float* __restrict__ q, float* __restrict__ k, int Hq, int Hk, int D, int n_rot, int pos0,
+                             const double* __restrict__ inv, int neox) {
+    const int half = n_rot / 2, t = blockIdx.x;
+    float *qt = q + (size_t) t * Hq * D, *kt = k + (size_t) t * Hk * D;
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        double sn, cs;
+        sincos((double) (pos0 + t) * inv[i], &sn, &cs);
+        const int ia = neox ? i : 2 * i, ib = neox ? i + half : 2 * i + 1;
+        for (int h = 0; h < Hq + Hk; ++h) {
+            float* x = h < Hq ? qt + h * D : kt + (h - Hq) * D;
+            const float a = x[ia], b = x[ib];
+            x[ia] = (float) (a * cs - b * sn);
+            x[ib] = (float) (b * cs + a * sn);
+        }
     }
 }
 
@@ -1756,9 +1782,21 @@ struct Engine {
 #endif
     }
 
-    // A pass of mm_min tokens or more: its attention on tensor cores (k_attn_tc), for heads of 64, 128, 256 or 512
-    // when the GPU has the shared memory; false: k_attn's.  MANTISSA_G4_ATTN_TC=0: k_attn for every pass.
+    // A pass of mm_min tokens or more: its attention on tensor cores, for heads of 64, 128, 256 or 512; false:
+    // k_attn's.  prompt_attn.cuh's kernel, or on a card before sm_80 k_attn_tc when it has the shared memory.
+    // MANTISSA_G4_ATTN_TC=0: k_attn for every pass; 1: k_attn_tc.
     int attn_tc_on = -1;
+    template <int D>
+    bool attn_prompt(const float* qq, const Layer& l, float* out, int T, int pos0) {
+        const int Hq = c.n_head, rep = Hq / l.Hk;
+        int hb = 1;   // (the query heads a block takes: what they share, the KV head's keys and values, is read once)
+        while (hb < g4pa::NQ && rep % (2 * hb) == 0) hb *= 2;
+        const int tb = g4pa::NQ / hb;
+        g4pa::k_prompt_attn<D><<<dim3((T + tb - 1) / tb, Hq / hb), D / 2, sizeof(g4pa::Smem<D / 64>), s>>>(
+            qq, (const uint16_t*) l.Kc, (const uint16_t*) l.Vc, out, T, Hq, l.Hk, hb, pos0, l.swa ? c.window : 0, l.slots,
+            l.sinks);
+        return true;
+    }
     template <int D>
     bool attn_tc_d(const float* qq, const Layer& l, float* out, int T, int pos0) {
         static int ok = -1;   // (per D: the shared memory asked for once)
@@ -1777,12 +1815,30 @@ struct Engine {
                                                                   l.swa ? c.window : 0, l.slots, l.sinks);
         return true;
     }
+    // (a block's shared memory past the 48 KB a kernel gets unasked: heads of 512)
+    static bool attn_prompt_ready() {
+        const bool ok = cudaFuncSetAttribute(g4pa::k_prompt_attn<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int) sizeof(g4pa::Smem<8>)) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        return ok;
+    }
     bool attn_tc(const float* qq, const Layer& l, float* out, int T, int pos0) {
         if (attn_tc_on < 0) {
             const char* env = std::getenv("MANTISSA_G4_ATTN_TC");
-            attn_tc_on = !(env && std::atoi(env) == 0);
+            attn_tc_on = env ? std::atoi(env) : 2;
+            int dev = 0, major = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            if (attn_tc_on > 1) attn_tc_on = major >= 8 && attn_prompt_ready() ? 2 : 1;
         }
-        if (!attn_tc_on || T < mm_min) return false;
+        if (attn_tc_on <= 0 || T < mm_min) return false;
+        if (attn_tc_on == 2) switch (l.D) {
+        case 64: return attn_prompt<64>(qq, l, out, T, pos0);
+        case 128: return attn_prompt<128>(qq, l, out, T, pos0);
+        case 256: return attn_prompt<256>(qq, l, out, T, pos0);
+        case 512: return attn_prompt<512>(qq, l, out, T, pos0);
+        default: return false;
+        }
         switch (l.D) {
         case 64: return attn_tc_d<64>(qq, l, out, T, pos0);
         case 128: return attn_tc_d<128>(qq, l, out, T, pos0);
@@ -2962,8 +3018,18 @@ struct Engine {
         slot_pads(dst, l, cs);
         CK(cudaEventRecord(slot_ev[slot], cs));
         slot_pending[slot] = 1;
+        if (slot_nth.size() < slot_pending.size()) slot_nth.resize(slot_pending.size(), 0);
+        slot_nth[slot] = ++admits;
         copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
         ++admitted;
+    }
+    std::vector<long long> slot_nth;   // the admission a slot's bytes came with: the copies land in this order
+    long long admits = 0;
+    // the copies queued so far off to the GPU now, with what they wait for on the compute stream (Windows' driver
+    // otherwise keeps them for a later batch, and the layer that needs them finds them not even started)
+    void copies_go() {
+        cudaStreamQuery(s);
+        cudaStreamQuery(cs);
     }
 
     // MANTISSA_G4_WARM=FILE (the server sets it beside the run's config): how much each expert has been used, written
@@ -3130,8 +3196,9 @@ struct Engine {
 
     // Experts es of layer li, off[e] .. off[e + 1] - 1 of h_rows / h_wts their tokens and weights, for the T tokens of a
     // prompt pass: their weighted outputs into moe, up to group_n of them a launch (at most T rows: what the buffers
-    // hold).  The first n_here are in the cache, the others on their way: each part sorted by its tokens and cut into
-    // launches of experts alike (tile_groups.hpp).  MANTISSA_G4_TILE_PLAN=0: group_n neighbours, tiles for the busiest
+    // hold).  The first n_here are in the cache, the others on their way in this order: the first ones, then each
+    // group_n of the others, sorted by their tokens and cut into launches of experts alike (tile_groups.hpp).
+    // MANTISSA_G4_TILE_PLAN=0: group_n neighbours, tiles for the busiest
     bool tile_plan = true;
     void group_experts(int li, std::vector<int> es, int n_here, const std::vector<int>& off, int T) {
 #if defined(G4_MMQ)
@@ -3141,8 +3208,8 @@ struct Engine {
         struct Group { int i0, n, at, rows, most, bnd, tok, n_tok, tile; };
         std::vector<Group> groups;
         int np = 0;
-        for (int part = 0; part < 2 && tile_plan; ++part) {
-            const int i0 = part ? n_here : 0, i1 = part ? (int) es.size() : n_here;
+        for (int i0 = 0, i1 = 0; i0 < (int) es.size() && tile_plan; i0 = i1) {
+            i1 = i0 < n_here ? n_here : std::min((int) es.size(), i0 + group_n);
             std::stable_sort(es.begin() + i0, es.begin() + i1,
                              [&](int a2, int b2) { return off[a2 + 1] - off[a2] > off[b2 + 1] - off[b2]; });
             std::vector<int> rows;
@@ -3622,6 +3689,15 @@ struct Engine {
     bool attn_dec = true;   // k_attn_dec for a decode pass (MANTISSA_G4_ATTN_DEC=0: k_attn)
     bool mlp_after = true;  // a dev pass's dense MLP after the CPU lane is rung
     bool norms_fused = true;
+    double* rope_inv[2] = {nullptr, nullptr};   // the full layers' inverse frequencies and the sliding ones' (k_rope_inv)
+    const double* rope_inv_of(bool sw, int n_rot, double base, const float* fac) {
+        double*& p = rope_inv[sw ? 1 : 0];
+        if (!p) {
+            CK(cudaMalloc(&p, (size_t) (n_rot / 2) * sizeof(double)));
+            k_rope_inv<<<1, 128, 0, s>>>(p, n_rot, base, fac);
+        }
+        return p;
+    }
     double2* rope_tab = nullptr;   // [2][cpu_max_t][256]: a dev pass's rope angles, sliding then full layers
     // MANTISSA_G4_LANE_SKIP=1, for timing only: the CPU lane's experts skipped (their sum zero, the text wrong) - what
     // a token costs the GPU alone
@@ -4065,7 +4141,10 @@ struct Engine {
                     if (l.norms & 1) rms(q, l.q_norm, q, D, T * Hq);
                     if (l.norms & 2) rms(kk, l.k_norm, kk, D, T * Hk);
                     if (l.norms & 4) rms(vv, nullptr, vv, D, T * Hk);
-                    if (n_rot) {
+                    if (n_rot && !gmode && T >= mm_min) {
+                        k_rope_heads<<<T, 128, 0, s>>>(q, kk, Hq, Hk, D, n_rot, pos0, rope_inv_of(l.swa, n_rot, base, fac),
+                                                       l.neox);
+                    } else if (n_rot) {
                         k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, p0, base, fac, dp, l.neox);
                         k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, p0, base, fac, dp, l.neox);
                     }
@@ -4341,7 +4420,6 @@ struct Engine {
                 // the order the GPU takes them in: with overlap, the cached ones first (touched now, so no copy below
                 // takes their slot), and the copies of the others queued at once on the copy stream behind them
                 std::vector<int> order;
-                int n_miss = 0;
                 ++epoch;
                 for (int k : pf_keys)
                     if (off[k % c.n_expert + 1] > off[k % c.n_expert]) ++pf_used;
@@ -4362,6 +4440,10 @@ struct Engine {
                         else miss.push_back(e);
                     }
                     if (!miss.empty()) {
+                        if (grouping)   // (the busiest first: groups in the copies' order are of experts alike)
+                            std::stable_sort(miss.begin(), miss.end(), [&](int a2, int b2) {
+                                return off[a2 + 1] - off[a2] > off[b2 + 1] - off[b2];
+                            });
                         CK(cudaEventRecord(ev_now, s));
                         for (int e : miss) {
                             admit(li, e, ev_now);
@@ -4369,20 +4451,27 @@ struct Engine {
                             ++misses;
                             --hits;                       // (expert_ptrs counts it as a hit below)
                         }
+                        if (T > cpu_max_t) copies_go();
                     }
                     order.insert(order.end(), miss.begin(), miss.end());
-                    n_miss = (int) miss.size();
                     if (big && big_prefetch && li + 1 < l_to && !L[li + 1].dense) {
                         // a big pass uses nearly every expert of a layer: the next layer's, all of them, copied behind
                         // this layer's (this layer's are touched now, so none of these copies takes their slots)
-                        CK(cudaEventRecord(ev_now, s));
+                        std::vector<int> next;
                         for (int e = 0; e < c.n_expert; ++e) {
                             const int key = (li + 1) * c.n_expert + e;
-                            if (where.count(key)) { if (!touched.empty()) touched[key] = epoch; continue; }
-                            admit(li + 1, e, ev_now);
+                            if (!where.count(key)) next.push_back(key);
+                            else if (!touched.empty()) touched[key] = epoch;
+                        }
+                        if (grouping && lfu && !score.empty())   // (as the misses: the likely busiest first)
+                            std::stable_sort(next.begin(), next.end(), [&](int a2, int b2) { return score[a2] > score[b2]; });
+                        CK(cudaEventRecord(ev_now, s));
+                        for (int key : next) {
+                            admit(li + 1, key % c.n_expert, ev_now);
                             --admitted;
                             ++pf_copied;
                         }
+                        if (!next.empty()) copies_go();
                     }
                     if (guess) {
                         // the next layer's likeliest experts, behind this layer's copies
@@ -4405,14 +4494,21 @@ struct Engine {
                     for (int e = 0; e < c.n_expert; ++e) order.push_back(e);
                 }
                 if (grouping && l.grp_stride > 0) {
+                    // the experts in the cache now, then the ones whose copy is on its way, in the copies' order
                     std::vector<int> es, rest;
-                    int n_here = 0;   // (order: the cached ones, then n_miss copied for this pass)
-                    for (int i = 0; i < (int) order.size(); ++i) {
-                        const int e = order[i];
+                    std::vector<std::pair<long long, int>> flying;
+                    for (const int e : order) {
                         if (off[e + 1] == off[e]) continue;
-                        (on_cpu.size() && on_cpu[e] ? rest : es).push_back(e);
-                        if (i < (int) order.size() - n_miss) n_here = (int) es.size();
+                        if (on_cpu.size() && on_cpu[e]) { rest.push_back(e); continue; }
+                        const auto it = where.find(li * c.n_expert + e);
+                        if (it == where.end()) { flying.push_back({LLONG_MAX, e}); continue; }
+                        const int sl = it->second.first;
+                        if (slot_pending[sl] && cudaEventQuery(slot_ev[sl]) != cudaSuccess) flying.push_back({slot_nth[sl], e});
+                        else es.push_back(e);
                     }
+                    const int n_here = (int) es.size();
+                    std::stable_sort(flying.begin(), flying.end(), [](auto& a2, auto& b2) { return a2.first < b2.first; });
+                    for (const auto& f2 : flying) es.push_back(f2.second);
                     group_experts(li, std::move(es), n_here, off, T);
                     order = std::move(rest);
                 }

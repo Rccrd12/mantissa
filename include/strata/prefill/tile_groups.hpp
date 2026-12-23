@@ -1,9 +1,9 @@
 // include/strata/prefill/tile_groups.hpp - which experts of a prompt pass share an MMQ launch, and how wide its tiles are.
 //
 // MMQ multiplies an expert's rows in tiles of J (8 to 128, a multiple of 8), every tile a full one: 10 rows in a tile of 128
-// cost 128.  Alone, an expert gets the smallest J with the fewest tiles; in a launch with others it gets theirs, and the
-// width chosen for the busiest one left 64 rows an expert of nothing to compute (Gemma 4's 8K prompt lost a fifth of its
-// speed to it).  So the experts are sorted by their rows and cut into launches whose members fit one width.
+// cost 128.  Alone, an expert gets the smallest J with the fewest tiles; in a launch with others it gets theirs, and a
+// width chosen for the busiest one leaves the others rows of nothing to compute.  So the experts are sorted by their rows
+// and cut into launches whose members fit one width.
 #pragma once
 
 #include <algorithm>
@@ -15,9 +15,10 @@ namespace strata::prefill::tiles {
 constexpr int J_MAX = 128, J_STEP = 8, J_N = J_MAX / J_STEP;
 
 // Costs in rows of one expert multiplied: `tile` reading the weights once more for a tile of any width, `launch` a group's
-// own kernels
+// own kernels.  Measured with MANTISSA_MMQ_BENCH on an RTX 5070 Laptop: a tile 34 to 66 rows and a launch 110 to 160,
+// by the type and shape (Gemma 4's Q4_K the dearest tiles, Mistral's IQ2_XXS the cheapest)
 struct Cost {
-    double tile = 32, launch = 48;
+    double tile = 48, launch = 128;
 };
 
 // one launch: the experts [first, first + n) of the list, tiles of j
