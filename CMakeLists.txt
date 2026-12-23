@@ -306,6 +306,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_read_ahead_test.cpp")
   add_test(NAME nemochonk_read_ahead_test COMMAND nemochonk_read_ahead_test)
 endif()
 
+# ---- nemochonk_prompt_kernels_test -------------------------------------------
+# mantissa-nemochonk's kernels for a prompt (src/nemochonk/prompt_kernels.cuh), a block's threads emulated on the CPU.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_prompt_kernels_test.cpp")
+  find_package(Threads)
+  if(Threads_FOUND)
+    add_executable(nemochonk_prompt_kernels_test EXCLUDE_FROM_ALL tests/nemochonk_prompt_kernels_test.cpp)
+    target_include_directories(nemochonk_prompt_kernels_test PRIVATE src/nemochonk)
+    target_compile_features(nemochonk_prompt_kernels_test PRIVATE cxx_std_20)
+    target_link_libraries(nemochonk_prompt_kernels_test PRIVATE Threads::Threads)
+    add_test(NAME nemochonk_prompt_kernels_test COMMAND nemochonk_prompt_kernels_test)
+  endif()
+endif()
+
 # ---- strata_plan ----------------------------------------------------------
 # Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
 # whole point of P1.S9 is that the decision is arithmetic you can check by hand.

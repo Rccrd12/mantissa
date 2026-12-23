@@ -43,6 +43,16 @@ ARMS = {
     "gruppi-4096": {"NEMO_BATCH": "4096"},
     "fisso-gruppi-1": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1", "NEMO_GROUP": "1"},
     "fisso-gruppi-8": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1"},
+    # (quinto turno: passi del prompt piu' lunghi, i calcoli del prompt riscritti)
+    "calcoli-vecchi": {"NEMO_PROMPT_KERNELS": "0"},
+    "passi-4096": {"NEMO_BATCH": "4096"},
+    "passi-8192": {"NEMO_BATCH": "8192"},
+    "passi-8192-anello-64": {"NEMO_BATCH": "8192", "NEMO_RING": "64"},
+    "passi-8192-righe-1024": {"NEMO_BATCH": "8192", "NEMO_ROWS": "1024"},
+    "passi-16384": {"NEMO_BATCH": "16384"},
+    "fisso-calcoli-0": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1", "NEMO_PROMPT_KERNELS": "0"},
+    "fisso-calcoli-2": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1", "NEMO_PROMPT_KERNELS": "2"},
+    "fisso-righe-256": {"NEMO_ADMIT_ASYNC": "0", "NEMO_MMQ_MIN": "1", "NEMO_ROWS": "256"},
     # (il testo si ripete? la cache prende gli esperti in un momento fisso: gli stessi token in ogni giro e braccio)
     "fisso-nuovo": {"NEMO_ADMIT_ASYNC": "0"},
     "fisso-senza-anticipo": {"NEMO_ADMIT_ASYNC": "0", "NEMO_LANE_EARLY": "0"},
