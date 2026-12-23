@@ -32,8 +32,8 @@ runs it (its architecture, the experts' types the GPU kernels take) before anyth
 | `--qwen-quant` | Files | Download | Experts in RAM |
 | --- | --- | ---: | ---: |
 | `qwen4-35b-gsq-iq3_xxs` | **ISTA-DASLab GSQ-RCO IQ3_XXS** (the choice under 10 GB of VRAM): IQ1_M ... IQ3_S experts and down, per layer | 27.1 GB | 11.3 GiB |
-| `qwen4-35b-gyro-m-fast` | AgentionAI Gyro-M-fast (offered, not recommended yet): TQ2_T experts, 2.1 bits a weight | 22.9 GB | 8.0 GiB |
-| `qwen4-35b-gyro-l-fast` | AgentionAI Gyro-L-fast (offered, not recommended yet): TQP6 experts, TQP7 down, 3.1-3.6 bits a weight | 27.6 GB | 12.3 GiB |
+| `qwen4-35b-gyro-m-fast` | AgentionAI Gyro-M-fast (measured below; offered, not recommended yet): TQ2_T experts, 2.1 bits a weight | 22.9 GB | 8.0 GiB |
+| `qwen4-35b-gyro-l-fast` | AgentionAI Gyro-L-fast (measured below; offered, not recommended yet): TQP6 experts, TQP7 down, 3.1-3.6 bits a weight | 27.6 GB | 12.3 GiB |
 | `qwen4-35b-iq3_xxs` | UD-IQ3_XXS: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / Q4_K / IQ4_XS down | 28.7 GB | 13.2 GiB |
 | `qwen4-35b-iq3_s` | UD-IQ3_S: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / IQ4_XS / Q4_K down | 29.8 GB | 14.5 GiB |
 | `qwen4-35b-q3_k_xl` | UD-Q3_K_XL: IQ3_S / IQ4_XS experts, Q4_K down | 30.9 GB | 15.0 GiB |
@@ -52,6 +52,17 @@ downloaded, with unsloth's n-gram table as their second file. The repo's other t
 0.8 GB more; AgentionAI measures the "fast" ones listed here 18-23% faster to decode, and a little further
 from the full model. Pictures: the setup writes a small copy of the file's header for the image encoder, whose
 llama.cpp doesn't know the trellis types (`tools/vision_vocab.py`).
+
+Perplexity on an RTX 5070 Laptop 8 GB, 2,048 positions of each text's 8,192 tokens, lower is better:
+
+| Text | Gyro-L-fast | Gyro-M-fast | GSQ-RCO IQ3_XXS |
+| --- | ---: | ---: | ---: |
+| Code | 6.22 | 6.54 | 7.02 |
+| English (wikitext-2) | 6.80 | 7.18 | 7.00 |
+| Italian (Wikipedia) | 8.43 | 8.86 | 8.70 |
+
+Both are clearly better than GSQ-RCO on code. In English and Italian the differences from it are within about two
+standard errors.
 
 **ISTA-DASLab's GSQ-RCO IQ3_XXS** (`qwen4-35b-gsq-iq3_xxs`). [Their GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) uses the
 same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S experts, 11.3 GiB in RAM (UD-IQ4_XS:

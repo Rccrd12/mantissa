@@ -151,11 +151,6 @@ static void run(int gu, int d) {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no GPU, skipped\n"); return 77; }
-#if defined(_WIN32)
-    _putenv_s("MANTISSA_PF_FUSED_TQ", "1");
-#else
-    setenv("MANTISSA_PF_FUSED_TQ", "1", 1);
-#endif
     run(144, 144);   // Gyro-M
     run(145, 146);   // Gyro-S
     run(148, 149);   // Gyro-L
