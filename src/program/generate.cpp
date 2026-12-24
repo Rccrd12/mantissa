@@ -18,7 +18,6 @@
 #include "strata/platform/env_alias.hpp"
 #include "strata/platform/idle_gate.hpp"
 #include "strata/core/expert_source.hpp"
-#include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
@@ -152,105 +151,35 @@ struct Options {
     float temperature = 1.0f;
     std::string dump_logits;          // one line of logits per generated position
     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
-    /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
-    ///
-    /// C1 fails (LEDGER L116) and the pipeline is `embed -> 48 layers -> head`.  Dumping `R` splits it in half:
-    /// the head is one norm, two bf16 projections and one 794 MB GEMV, all of which can be recomputed in Python
-    /// from the manifest.  If Python agrees with the engine on the same `R`, the head is right and the layers
-    /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
-    bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
-    bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
-    bool check_logits = false;        // optional full-vocabulary finite scan
-    bool gr_fp32_activations = false;  // pinned CUDA single-token BF16 activation contract
-    bool gr_native_mmvf = false;       // pinned projection reduction tree as well as FP32 inputs
-    bool native_bf16 = false;          // SSM gates, router and indexer projections only
-    bool native_bf16_extra = false;    // PLE value and shared expert scalar gate
-    bool native_ple_key = false;       // unchanged Q2_0 key and CUDA Q8_1 activations
-    bool native_moe_combine = false;   // pinned fused CUDA weighted reduction
-    bool native_gdn = false;          // pinned CUDA recurrence and preprocessing
-    bool native_flash_attn_short = false; // diagnostic pinned attention, context <=256
-    bool native_qsa_indexer = false;  // pinned F16 key cache and F32 pooling
-    bool native_qsa = false;          // pinned F32 QSA norms and gate
-    bool native_rope = false;         // pinned text-only CUDA rotary arithmetic
-    bool native_ple_postops = false;  // pinned PLE postprojection arithmetic
-    bool native_router = false;       // pinned fused 512-expert top-10 router
-    bool cpu_oracle_q8_0 = false;      // pinned x86 activation scales/codes at both expert stages
-    std::string native_head_gguf;      // native output.weight experiment; same model shard as the pack
     std::vector<std::string> native_dense_gguf; // repeat for native GDN/QSA projection shards
-    /// Plan v0.3 P1: the whole native arithmetic set as ONE switch (model shard 1). It enables exactly the
-    /// combination recorded in bench/results/2026-09-23-attention-ple plus the native indexer, and never the
-    /// <=256-token attention adapter. It becomes the default once P0 shows it is not slower.
+    /// Plan v0.3 P1: the whole native arithmetic set as ONE switch (model shard 1): the combination recorded in
+    /// bench/results/2026-09-23-attention-ple plus the native indexer.
     std::string native_preset;
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
-    int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 64;
-    double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
-    bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     std::string kv_streaming;          ///< --kv-streaming on|off: streaming with kv_resident's window (32768 if none)
-    std::string dump_residual;
-    /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
-    /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
-    std::string dump_mixed;
-    /// One residual snapshot per layer per position: `n_layers * hc * n_embd` floats per position, appended in
-    /// position order.  This is the C1 BISECTION LADDER - it is what `llama-debug --tensor-filter l_last` prints
-    /// for the reference, so the first layer whose `sum` diverges is the layer that holds the bug.  It needs the
-    /// captured path (the expert pool only exists there), so it is refused with `--no-capture`.
-    std::string dump_layers;
-    /// `2 * n_embd + 2 * hc` floats per layer per position: the attention half's block output, the MoE half's,
-    /// and the two injection vectors.  It separates `linear_attn_out-<l>` from `ffn_out-<l>`, which the residual
-    /// ladder cannot.  **CAPTURED INTO THE LAYER GRAPHS**, so it must be armed before `session_capture`.
-    std::string dump_halves;
     /// P0.S8's routing trace, and a prerequisite the Phase 3 plan names explicitly.  One record per layer per
     /// position: `int32 layer, int32 k, k int32 ids, k float weights`.  It is what a hit-rate curve for a
     /// candidate VRAM expert cache is computed from, and it needs no new kernels - the doorbell already
     /// publishes exactly this much to pinned memory.
     std::string dump_routing;
-    bool no_capture = false;          // run the layers directly instead of replaying graphs
-    bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor
-    bool sync_every_layer = false;
-    /// Per-stage CUDA-event timings inside the layer halves.  `--no-capture` only: an event recorded inside a
-    /// stream capture is silently dropped, so the captured path cannot carry this.
-    bool stage_timing = false;
-    /// Launch the 48 captured `pre` graphs back to back with no host work between them and report the pure GPU
-    /// time per token.  This is the only measurement that separates host-bound from GPU-bound, because the
-    /// stage events include every gap where the GPU waited for the host.
-    bool graph_only = false;
-    bool gpu_only_full = false;   ///< R0.3: pre + post + head, the true per-token GPU floor
     int pool_workers = 0;         ///< R2.2: 0 = "all physical cores minus the host's"; >0 overrides
-    /// R2.2's first half, as an A/B arm.  **ON by default**, because the measurement that justifies it is the
-    /// pool's own drain: 33.7 GB/s against 5/6 x 44.14 = 36.8 for five workers, on a machine whose sixth core
-    /// is reserved for a host thread that has nothing to do while the drain runs.
-    bool no_host_worker = false;
-    bool mmap_experts = false;    ///< R2.1: opt OUT of the resident arena, back to MapViewOfFile
     /// v1.1.32: the experts straight from the model's GGUF - the hottest the GPUs leave in RAM as far as it goes, the
     /// rest read when routed.  "auto" (default): when this PC's RAM cannot hold them all; "on" / "off".
     std::string experts_from_gguf = "auto";
-    bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM
     /// R4: slots of VRAM-resident experts.  **0 = off, and off is the default.**
     /// **THE COMMENT THAT USED TO BE HERE WAS FALSE AND ROUND 328 MEASURED IT.**  It said "the cache has no
     /// consumer yet - `moe_hit_grouped_s2` does not exist - so switching it on costs the fill traffic and
     /// saves nothing".  The kernel exists (`src/kernels/cuda/s2_expert_grouped.cu`), it is wired at line ~660
     /// via `expert_hit_run`, and switching the cache on **does** move work off the CPU pool: the drain fell
-    /// **19.076 -> 10.312 ms/token** at 4096 per-layer slots, for **-2.7 ms/token** end to end.  What was
-    /// true is that the ADMISSION POLICY gave every slot to the first position, which is why the earlier
-    /// measurement found nothing - see `expert_cache_per_layer`.
+    /// **19.076 -> 10.312 ms/token** at 4096 slots, for **-2.7 ms/token** end to end.  What was true is that the
+    /// ADMISSION POLICY without a profile gave every slot to the first position, which is why the earlier
+    /// measurement found nothing.
     int expert_cache = 0;
-    std::array<int, 3> expert_cache_remote{}; ///< CUDA1..3 slots; CUDA0 keeps dense/state/MTP
-    std::string expert_cache_remote_placement = "stripe"; ///< stripe experts or assign complete layers to CUDA1..3
-    bool expert_cache_cpu_order = false;
-    /// **R4.2g.  ROUND 328 MEASURED THAT THE GLOBAL ADMISSION POLICY CANNOT WORK, AND THIS IS THE FIX.**
-    /// The default policy hands out slots in arrival order from one counter shared by all 48 layers, so the
-    /// first `n_slots` distinct pairs - about 26 LAYERS OF POSITION 0 - take every slot and hits are confined
-    /// to them.  Measured at 256 slots: **1781 of 60000 = 2.97%**, against **21.4%** for 8 slots per layer and
-    /// **70.4%** for 64, from `Memory/cache_allocation.py` on the same run's routing.  Off by default.
-    bool expert_cache_per_layer = false;
-    /// The PLE gather's prefetch, as an A/B arm.  The gather measured 2.10-2.61 ms/token because its sixteen
-    /// row reads are sixteen SEPARATE page faults into a 26.8 GB mapping; see `ple_prefetch_enable`.
-    bool no_ple_prefetch = false;
     /// R4.2e: a `profile.bin` from `tools/make_profile.py`.  **When given, it decides residency instead of the
     /// compulsory-miss policy**, which is the whole point: a profile ranked by routing frequency over a whole
     /// trace is what the plan's `h = 0.6447` refers to, and compulsory-miss measured 0.4864 because it fills
@@ -263,22 +192,7 @@ struct Options {
     /// with the experts this PC's conversations used, not the pack's general profile.  Needs `expert_profile`.
     std::string expert_profile_learned;
     double learned_save_s = 30.0;
-    /// R4.2d: **ON by default**, because the measurement is unambiguous and the alternative is known-broken.
-    /// Without it, 17 of 10,562 layers had the hit work done when the pool returned; with it, 9,190.  The
-    /// A/B arm is `--no-hit-poke`.
-    bool no_hit_poke = false;
-    /// R0.9: capture each layer as THREE graphs and time them from outside the capture, which is the only
-    /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
-    bool gpu_stages = false;
     bool stats = false;
-    bool shared_late = false;          ///< plan v0.3 P3 A/B: shared expert inside post[l] (old order)
-    bool keep_canonical = false;       ///< plan v0.3 P1 A/B: load canonical copies of natively served tensors
-    bool no_token_graph = false;       ///< plan v0.3 P3 A/B: two graphs per layer instead of one per token
-    bool no_fused_gr = false;          ///< plan v0.3 P3 A/B: the six-kernel native gr_read + separate gr_write
-    bool no_fast_attn = false;         ///< plan v0.3 P3 A/B: gather + one-block-per-head QSA attention
-    bool no_publish_kernel = false;    ///< plan v0.3 P3 A/B: memcpy nodes for the doorbell and QSA step
-    bool no_fused_gdn = false;         ///< plan v0.3 P3 A/B: llama.cpp-layout GDN step + separate out norm
-    bool no_fast_select = false;       ///< plan v0.3 P7 A/B: FP64 row scores + bit-serial cell top-k
     /// Plan v0.3 P4: `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
@@ -289,26 +203,15 @@ struct Options {
     /// routes to is streamed once per chunk, so a bigger chunk streams fewer bytes per token (the "ubatch" effect).
     bool prefill_auto = false;
     std::string prefill_arg;           ///< `--prefill` as given
-    bool no_split_rows = false;        ///< plan v0.3 P4 A/B: one whole expert per pool thread
-    /// Plan v0.3 P5: the prompt path borrows the top expert-cache slots for its buffers and refills them after
-    /// the prompt (default); `--no-prefill-borrow` reserves the buffers' VRAM for the whole session instead.
-    bool no_prefill_borrow = false;
     /// Plan v0.3 P5 validation: batch only positions [0, P) and run the rest of the prompt through the token path
     /// (teacher-forced), so the logits of positions >= P - which depend on the batched state - can be scored
     /// against the oracle at many positions.  0 = the whole prompt but the last position.
     int64_t prefill_until = 0;
-    /// Plan v0.3 P6: after every processed position, append the residual after the last layer (hc x n_embd
-    /// floats, the MTP draft head's input) to this file.  Token path only.
-    std::string dump_final_r;
     /// Plan v0.3 P6: speculative decoding with a verify window of this many tokens (the last accepted token and
-    /// spec-1 drafts); 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for
-    /// the exactness test); `spec_corrupt` N > 0 replaces every Nth draft with a wrong token.
+    /// spec-1 drafts); 0 = plain decode.
     int spec = 0;
-    std::string spec_oracle;
-    int spec_corrupt = 0;
     /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_from_gguf.py); drafts come from it.
     std::string mtp;
-    int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The DFlash 2 block drafter (RadixArk/Qwen4-35B-A3B-Dflash2: config.json and model.safetensors) in place of the
     /// MTP; its head scores `dflash2_vocab` (default: the --mtp directory's draft_vocab.bin).  `dflash2_t` > 0 fixes
     /// the window at that many rows (a measurement); 0 = the cost-aware window.
@@ -347,13 +250,10 @@ struct Options {
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
-    bool spec_split = false;   ///< opt-in split verify window (the overlap study: exact, ~7% slower)
     /// --serve, multi-GPU layer split: "K" or "K1,K2,.." (the first layer of each later stage) or "auto" (placed
-    /// from each GPU's free VRAM); empty = one GPU
+    /// from each GPU's free VRAM); empty = one GPU.  The later stages take the next visible GPUs; with one GPU and one
+    /// K both stages run on it, sharing everything - the bit-exact A/B of the hand-off.
     std::string layer_split;
-    /// the later stages' devices "D1,D2,.." (default: the next visible GPUs; "0" with one K: both stages on this
-    /// GPU, sharing everything - the bit-exact A/B of the hand-off)
-    std::string split_device;
     /// Plan v0.3 P8: stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
@@ -385,9 +285,6 @@ struct Options {
     /// gets them back in a copy instead of reading them again, whatever conversation the session held meanwhile.
     double keep_prefix_gb = 1.0;
     bool keep_prefix_gb_set = false;   ///< --keep-prefix-gb given (else MANTISSA_KEEP_PREFIX_GB, else the default)
-    /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
-    /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
-    int64_t prompt_cache_root = 2048;
     /// --serve: the token that opens a chat turn (<|im_start|>).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = 248045;
@@ -411,6 +308,28 @@ struct Options {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
 };
 
+/// The options that are gone.  A config or a script that still passes one starts all the same: the option is skipped
+/// with a line on stderr, and so is its value when it took one.
+bool gone_option(const std::string& a, bool& takes_value) {
+    static const std::set<std::string> flags = {
+        "--check-logits", "--cpu-oracle-q8-0", "--expert-cache-cpu-order", "--expert-cache-per-layer", "--gpu-only-full",
+        "--gpu-stages", "--gr-fp32-activations", "--gr-native-mmvf", "--graph-only", "--keep-canonical", "--mmap-experts",
+        "--native-bf16", "--native-bf16-extra", "--native-flash-attn-short", "--native-gdn", "--native-moe-combine",
+        "--native-ple-key", "--native-ple-postops", "--native-qsa", "--native-qsa-indexer", "--native-rope",
+        "--native-router", "--no-capture", "--no-fast-attn", "--no-fast-select", "--no-fused-gdn", "--no-fused-gr",
+        "--no-hit-poke", "--no-host-worker", "--no-ple", "--no-ple-prefetch", "--no-pool", "--no-prefill-borrow",
+        "--no-publish-kernel", "--no-spec-split", "--no-split-rows", "--no-token-graph", "--ple-sync-submit",
+        "--resident-cpu-experts", "--shared-late", "--spec-split", "--stage-timing", "--stream-token",
+        "--sync-every-layer"};
+    static const std::set<std::string> valued = {
+        "--dump-final-r", "--dump-halves", "--dump-layers", "--dump-mixed", "--dump-residual", "--expert-cache-device1",
+        "--expert-cache-device2", "--expert-cache-device3", "--expert-cache-remote-placement", "--mtp-window",
+        "--native-head-gguf", "--pcie-mode", "--ple-delay-us", "--ple-row-cache", "--prompt-cache-root",
+        "--spec-corrupt", "--spec-oracle", "--split-device"};
+    takes_value = valued.count(a) != 0;
+    return takes_value || flags.count(a) != 0;
+}
+
 void usage() {
     std::fprintf(stderr,
                  "mantissa generate --pack DIR --tokens \"1,2,3\" [options]\n"
@@ -422,13 +341,9 @@ void usage() {
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --ple-gguf PATH      required PLE table (original second GGUF shard)\n"
-                 "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
                  "  --ple-io direct|mmap  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm\n"
-                 "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
                  "  --ple-inflight N     outstanding SSD reads (default 64)\n"
-                 "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
-                 "  --ple-sync-submit    A/B arm: submit table reads on the token thread (default: an I/O thread)\n"
                  "  --kv fp16|int8       KV storage (plan v0.3 P7): int8 codes + fp16 scale per 64 values, half the\n"
                  "                       VRAM; default fp16 until gate G-C accepts int8\n"
                  "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
@@ -444,29 +359,10 @@ void usage() {
                  "  --kv-streaming on|off  KV streaming as a switch (the setup writes `on` into the config): on keeps\n"
                  "                       --kv-resident's N cells in VRAM, 32768 when it gives none; off keeps all\n"
                  "                       of the KV in VRAM whatever --kv-resident says\n"
-                 "  --stream-token       enqueue token work on the session stream (experimental)\n"
-                 "  --check-logits       copy and check all logits in the stream-token path\n"
-                 "  --gr-fp32-activations  experimental CUDA-oracle GR activation precision\n"
-                 "  --gr-native-mmvf      experimental pinned GR norm/projections; implies FP32 activations\n"
-                 "  --native-bf16         experimental CUDA-oracle SSM/router/indexer BF16 projections\n"
-                 "  --native-bf16-extra   experimental CUDA-oracle PLE/shared gate BF16 projections\n"
-                 "  --native-ple-key      experimental native PLE key; requires --native-dense-gguf\n"
-                 "  --native-moe-combine  experimental pinned CUDA routed/shared combination\n"
-                 "  --native-gdn          experimental pinned CUDA GDN norms/gates/recurrence\n"
-                 "  --native-flash-attn-short  diagnostic pinned vector attention; --max-context <=256\n"
-                 "  --native-qsa-indexer  experimental pinned indexer key cache and pooling\n"
-                 "  --native-qsa          experimental pinned QSA normalization and output gate\n"
-                 "  --native-rope         experimental pinned text-only CUDA rotary arithmetic\n"
-                 "  --native-ple-postops  experimental pinned PLE postprojection arithmetic\n"
-                 "  --native-router       experimental pinned CUDA 512-expert top-10 routing\n"
-                 "  --cpu-oracle-q8-0     experimental pinned CPU expert quantization and dot reduction\n"
-                 "  --native SHARD1      every full-context native path at once (plan v0.3 P1): stream-token,\n"
-                 "                       GR MMVF, BF16, head, dense + PLE key, MoE combine, GDN, router, QSA,\n"
-                 "                       indexer, RoPE, PLE postops, and the CPU q8_0 contract unless the\n"
-                 "                       expert cache is on. Individual --native-* flags stay for A/B.\n"
-                 "  --native-head-gguf PATH  native Q5_K head from model shard 1; requires --stream-token\n"
+                 "  --native SHARD1      every full-context native path at once (plan v0.3 P1): the token's\n"
+                 "                       work on the session stream, GR MMVF, BF16, head, dense + PLE key,\n"
+                 "                       MoE combine, GDN, router, QSA, indexer, RoPE and PLE postops\n"
                  "  --native-dense-gguf PATH native GDN/QSA/shared projections; repeat for each source model shard\n"
-                 "  --expert-cache-cpu-order  experimental GPU expert reduction matching CPU order\n"
                  "  --max-new N          tokens to generate (default 16)\n"
                  "  --max-context N      KV/state capacity (default 4096)\n"
                  "  --greedy             argmax (the default)\n"
@@ -474,13 +370,7 @@ void usage() {
                  "  --top-k N --top-p F --temperature F\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
-                 "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
-                 "  --dump-layers PATH   write R after EVERY layer, per position: the C1 bisection ladder\n"
-                 "  --dump-halves PATH   write both halves' block_out and inject per layer: the half bisection\n"
                  "  --dump-routing PATH  write the routed expert ids and weights per layer per position (P0.S8)\n"
-                 "  --no-capture         run the layers directly instead of replaying graphs\n"
-                 "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
-                 "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
                  "  --vision             --serve takes images too (GENI requests; embeddings from mantissa-vision)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
@@ -517,52 +407,17 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
-                 "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
-                 "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
                  "                       the largest chunk up to 16384 whose buffers the expert cache can lend\n"
-                 "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"
-                 "  --sync-every-layer   debug: synchronise after every layer\n"
-                 "  --ple-gguf PATH      the n-gram/PLE shard.  WITHOUT IT LAYER 1's PLE IS SILENTLY SKIPPED,\n"
-                 "                       which changes every number downstream - pass it for any real run\n"
-                 "  --dump-mixed PATH    write the post-attention residual (n_embd, f32)\n"
-                 "  --stage-timing       per-stage KERNEL-COUNT shares.  NOT a time profile: an uncaptured\n"
-                 "                       event interval includes host gaps, so run with --gpu-only-full first\n"
-                 "  --graph-only         MEASURE: replay the 48 `pre` graphs only.  OMITS the 48 `post` graphs\n"
-                 "                       and the LM head, so it is NOT the GPU floor (R0.3, Memory/ERRORS.md A4)\n"
-                 "  --gpu-only-full      MEASURE: replay pre+post for all 48 layers plus the LM head, no pool.\n"
-                 "                       THE TRUE PER-TOKEN GPU FLOOR.  Quote this one, not --graph-only.\n"
                  "  --stats              print the per-stage breakdown\n"
-                 "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
-                 "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
-                 "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
                  "  --expert-profile P   R4.2e: pre-load the VRAM tier from a `profile.bin` (see\n"
                  "                       tools/make_profile.py) instead of admitting on first use.\n"
                  "  --expert-profile-learned P  with --expert-profile: start from P when it is there and fits\n"
                  "                       the model, and (--serve) keep what the VRAM tier learned in P after\n"
                  "                       requests and at QUIT (also MANTISSA_EXPERT_PROFILE_LEARNED)\n"
-                 "  --no-hit-poke        R4.2d's A/B arm.  The hit path pokes the driver once right after its\n"
-                 "                       launch so the GPU starts while the CPU pool runs; without it the work\n"
-                 "                       waits for the next driver entry and does not overlap at all.\n"
-                 "  --no-ple-prefetch     A/B arm: read the PLE table's sixteen rows one at a time, instead of\n"
-                 "                       issuing them in one PrefetchVirtualMemory call.\n"
                  "  --expert-cache N     R4: keep N expert blobs resident in VRAM and compute their rows on the\n"
-                 "                       GPU via `moe_hit_grouped_s2`.  DEFAULT 0.  Measured at 4096 slots\n"
-                 "                       with --expert-cache-per-layer: 54.4%% hits, CPU pool drain 19.1 -> 10.3\n"
-                 "                       ms/token, -2.7 ms/token end to end.\n"
-                 "  --expert-cache-device1 N  pre-fill N experts on CUDA1 (experimental)\n"
-                 "  --expert-cache-device2 N  pre-fill N more experts on CUDA2\n"
-                 "  --expert-cache-device3 N  pre-fill N more experts on CUDA3\n"
-                 "  --expert-cache-remote-placement stripe|layer  distribute expert ranks or whole\n"
-                 "                       layers across CUDA1..3 (default: stripe)\n"
-                 "  --expert-cache-per-layer  R4.2g: give each layer its OWN slots instead of letting the first\n"
-                 "                       position take all of them.  The default policy fills in arrival order\n"
-                 "                       from one shared counter, so 256 slots went to ~26 layers of position 0\n"
-                 "                       and measured **2.97%%**.  Per-layer, the same routing gives 21.4%% at 8\n"
-                 "                       slots/layer and 70.4%% at 64.\n"
-                 "  --no-host-worker     R2.2: the A/B arm.  By default the HOST THREAD joins the drain, so the\n"
-                 "                       pool is six threads on six cores instead of five plus an idle core;\n"
-                 "                       this flag restores the five-worker form for comparison on `pool phases`.\n"
+                 "                       GPU via `moe_hit_grouped_s2`.  DEFAULT 0; auto = what the free\n"
+                 "                       VRAM holds\n"
                  "  --pool-workers N     R2.2: CPU expert pool worker count.  Default 0 = every physical core\n"
                  "                       except the one the host loop spins on.  A sweep is how the pool's\n"
                  "                       deviation from `cpu_s2` is attributed.\n"
@@ -570,13 +425,8 @@ void usage() {
                  "                       model GGUF - those the GPUs do not hold kept in RAM, hottest first, as far as\n"
                  "                       the free RAM goes (MANTISSA_EXPERT_RAM_GB caps it), the rest read when routed\n"
                  "                       (auto, the default: when the free RAM cannot hold every expert plus\n"
-                 "                       max(2 GiB, 6%) for the OS - MANTISSA_ARENA_MARGIN_GB - nor the RAM with a\n"
-                 "                       quarter to spare and half of them free now)\n"
-                 "  --mmap-experts       R2.1: opt OUT of the resident expert arena, back to MapViewOfFile.\n"
-                 "                       The A/B arm: the mmap's rate depends on the OS page cache holding\n"
-                 "                       34 GB, and measured 71.97 vs 34.78 ms/token cold vs warm.\n"
-                 "  --resident-cpu-experts  with mmap and a static profile, keep CPU misses resident in ordinary RAM.\n"
-                 "                       Borrowed GPU-cache entries may read from mmap during prompt prefill.\n");
+                 "                       max(2 GiB, 6%%) for the OS - MANTISSA_ARENA_MARGIN_GB - nor the RAM with a\n"
+                 "                       quarter to spare and half of them free now)\n");
 }
 
 /// All shards of a split GGUF, from shard 1's path ("...-00001-of-00002.gguf"); just the path when it is not split.
@@ -1382,13 +1232,6 @@ void mem_mark(const char* where) {
     if (fault_trace_on()) mem_regions_report();
 }
 
-int argmax(const std::vector<float>& v) {
-    int best = 0;
-    for (size_t i = 1; i < v.size(); ++i)
-        if (v[i] > v[best]) best = (int) i;
-    return best;
-}
-
 // ---- --serve's conversation cache.  A chat or an agent sends the whole conversation again with every request, and
 // reading it again is what made a long session wait minutes for every turn.  What a sequence leaves behind splits in
 // two, and only one half needs copying:
@@ -1822,61 +1665,23 @@ int main(int argc, char** argv) {
             }
             have_logits_stride = true;
         }
-        else if (a == "--dump-residual") o.dump_residual = next("--dump-residual");
-        else if (a == "--dump-mixed") o.dump_mixed = next("--dump-mixed");
-        else if (a == "--dump-layers") o.dump_layers = next("--dump-layers");
-        else if (a == "--dump-halves") o.dump_halves = next("--dump-halves");
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
-        else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") o.ple_io = next("--ple-io");
-        else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
         else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
-        else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
-        else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-streaming") o.kv_streaming = next("--kv-streaming");
-        else if (a == "--stream-token") o.stream_token = true;
-        else if (a == "--check-logits") o.check_logits = true;
-        else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
-        else if (a == "--gr-native-mmvf") o.gr_native_mmvf = true;
-        else if (a == "--native-bf16") o.native_bf16 = true;
-        else if (a == "--native-bf16-extra") o.native_bf16_extra = true;
-        else if (a == "--native-ple-key") o.native_ple_key = true;
-        else if (a == "--native-moe-combine") o.native_moe_combine = true;
-        else if (a == "--native-gdn") o.native_gdn = true;
-        else if (a == "--native-flash-attn-short") o.native_flash_attn_short = true;
-        else if (a == "--native-qsa-indexer") o.native_qsa_indexer = true;
-        else if (a == "--native-qsa") o.native_qsa = true;
-        else if (a == "--native-rope") o.native_rope = true;
-        else if (a == "--native-ple-postops") o.native_ple_postops = true;
-        else if (a == "--native-router") o.native_router = true;
-        else if (a == "--cpu-oracle-q8-0") o.cpu_oracle_q8_0 = true;
         else if (a == "--native") o.native_preset = next("--native");
-        else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
         else if (a == "--native-dense-gguf") o.native_dense_gguf.push_back(next("--native-dense-gguf"));
-        else if (a == "--no-capture") o.no_capture = true;
-        else if (a == "--no-pool") o.no_pool = true;
-        else if (a == "--sync-every-layer") o.sync_every_layer = true;
-        else if (a == "--stage-timing") o.stage_timing = true;
-        else if (a == "--graph-only") o.graph_only = true;
-        else if (a == "--gpu-only-full") o.gpu_only_full = true;
         else if (a == "--pool-workers") o.pool_workers = std::atoi(next("--pool-workers"));
-        else if (a == "--no-host-worker") o.no_host_worker = true;
-        else if (a == "--no-ple-prefetch") o.no_ple_prefetch = true;
         else if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
             o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
         }
         else handled = false;
         if (!handled) {   // (a second chain: MSVC stops an if-else chain this long, C1061 "blocks nested too deeply")
-        if (a == "--expert-cache-device1") o.expert_cache_remote[0] = std::atoi(next("--expert-cache-device1"));
-        else if (a == "--expert-cache-device2") o.expert_cache_remote[1] = std::atoi(next("--expert-cache-device2"));
-        else if (a == "--expert-cache-device3") o.expert_cache_remote[2] = std::atoi(next("--expert-cache-device3"));
-        else if (a == "--expert-cache-remote-placement")
-            o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
-        else if (a == "--vram-reserve-mib") {
+        if (a == "--vram-reserve-mib") {
             o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib"));
             o.vram_reserve_given = true;
         }
@@ -1886,13 +1691,8 @@ int main(int argc, char** argv) {
             o.prefill_auto = v == "auto";
             o.prefill_chunk = o.prefill_auto ? 8192 : std::atoll(v.c_str());
         }
-        else if (a == "--no-split-rows") o.no_split_rows = true;
-        else if (a == "--no-prefill-borrow") o.no_prefill_borrow = true;
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
-        else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
-        else if (a == "--spec-oracle") o.spec_oracle = next("--spec-oracle");
-        else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(next("--spec-corrupt"));
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--dflash2") o.dflash2 = next("--dflash2");
         else if (a == "--dflash2-vocab") o.dflash2_vocab = next("--dflash2-vocab");
@@ -1920,7 +1720,6 @@ int main(int argc, char** argv) {
             }
             o.dflash2_tap = v == "auto" ? -1 : v == "output" ? 1 : 0;
         }
-        else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") {
             o.pcie_frac = std::atof(next("--pcie-frac"));
             o.pcie_given = o.pcie_frac >= 0.0;
@@ -1930,15 +1729,12 @@ int main(int argc, char** argv) {
             o.spec_min_p = std::atof(next("--spec-min-p"));
         }
         else if (a == "--stop-eos") o.stop_eos = true;
-        else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
-        else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--serve") o.serve = true;
         else if (a == "--vision") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
         else if (a == "--decode-cache-every") o.decode_cache_every = std::max(0LL, std::atoll(next("--decode-cache-every")));
-        else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--park-gb") { o.park_gb = std::max(0.0, std::atof(next("--park-gb"))); o.park_gb_set = true; }
         else if (a == "--park-min") o.park_min = std::max(0LL, std::atoll(next("--park-min")));
@@ -1981,7 +1777,6 @@ int main(int argc, char** argv) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
-        else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             std::string e;
             if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { std::fprintf(stderr, "--eos-ids: %s\n", e.c_str()); return 2; }
@@ -1992,13 +1787,8 @@ int main(int argc, char** argv) {
             const std::string v = next("--cuda-loading");
             if (v != "lazy" && v != "eager") { std::fprintf(stderr, "--cuda-loading: lazy or eager\n"); return 2; }
         }
-        else if (a == "--expert-cache-cpu-order") o.expert_cache_cpu_order = true;
-        else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
-        else if (a == "--no-hit-poke") o.no_hit_poke = true;
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--expert-profile-learned") o.expert_profile_learned = next("--expert-profile-learned");
-        else if (a == "--gpu-stages") o.gpu_stages = true;
-        else if (a == "--mmap-experts") o.mmap_experts = true;
         else if (a == "--experts-from-gguf") {
             o.experts_from_gguf = next("--experts-from-gguf");
             if (o.experts_from_gguf != "auto" && o.experts_from_gguf != "on" && o.experts_from_gguf != "off") {
@@ -2006,18 +1796,9 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
-        else if (a == "--resident-cpu-experts") o.resident_cpu_experts = true;
         else if (a == "--stats") o.stats = true;
-        else if (a == "--shared-late") o.shared_late = true;
-        else if (a == "--keep-canonical") o.keep_canonical = true;
-        else if (a == "--no-token-graph") o.no_token_graph = true;
-        else if (a == "--no-fused-gr") o.no_fused_gr = true;
-        else if (a == "--no-fast-attn") o.no_fast_attn = true;
-        else if (a == "--no-publish-kernel") o.no_publish_kernel = true;
-        else if (a == "--no-fused-gdn") o.no_fused_gdn = true;
-        else if (a == "--no-fast-select") o.no_fast_select = true;
-        else if (a == "--pcie-mode") {   // options that are gone, with a value: a config that still gives one starts
-            next(a.c_str());
+        else if (bool takes_value = false; gone_option(a, takes_value)) {
+            if (takes_value) next(a.c_str());
             std::fprintf(stderr, "mantissa generate: %s no longer exists, ignored\n", a.c_str());
         }
         else {
@@ -2043,10 +1824,10 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
-    // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  Across
-    // GPUs, not yet: KV streaming, images, control vectors, the helper caches (--expert-cache-remote), and lending
-    // cache slots to the prompt path (each stage's prompt path has its own buffers).
+    // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs, the next visible ones;
+    // "auto" places the K from each GPU's free VRAM once the weights are in (below).  Across GPUs, not yet: KV
+    // streaming, images, control vectors, and lending cache slots to the prompt path (each stage's prompt path has its
+    // own buffers).
     const bool pcie_given = o.pcie_frac >= 0.0;
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
@@ -2070,8 +1851,7 @@ int main(int argc, char** argv) {
         };
         split_auto = o.layer_split == "auto";
         bool ok = o.serve && (split_auto || ints(o.layer_split, split_at));
-        if (ok && !o.split_device.empty()) ok = ints(o.split_device, split_devs);
-        else if (ok)
+        if (ok)
             for (int d = 1; d < n_dev && (split_auto || split_devs.size() < split_at.size()); ++d) split_devs.push_back(d);
         if (ok && !split_auto && split_devs.empty() && split_at.size() == 1) split_devs.push_back(0);   // one GPU
         split_same = ok && split_devs.size() == 1 && split_devs[0] == 0 && !split_auto;
@@ -2082,58 +1862,28 @@ int main(int argc, char** argv) {
         } else if (ok) {
             ok = (split_auto || split_at.size() == split_devs.size()) && split_devs.size() < (size_t) SplitDrive::kMax;
             for (size_t i = 0; ok && i < split_at.size(); ++i) ok = split_at[i] >= 2 && (i == 0 || split_at[i] > split_at[i - 1]);
-            for (size_t i = 0; ok && !split_same && i < split_devs.size(); ++i) {
-                ok = split_devs[i] > 0 && split_devs[i] < n_dev;
-                for (size_t j = 0; ok && j < i; ++j) ok = split_devs[i] != split_devs[j];
-            }
         }
         if (!ok) {
             std::fprintf(stderr, "mantissa generate: --layer-split K[,K2..]|auto needs --serve, rising K from 2, and one "
-                                 "distinct GPU per K in --split-device (1..%d; or 0 with one K: the same GPU)\n", n_dev - 1);
+                                 "GPU more per K (%d visible; with one GPU, one K)\n", n_dev);
             return 2;
         }
     }
     const bool multi_gpu = !split_devs.empty() && !split_same;
-    if (o.resident_cpu_experts && (!o.mmap_experts || o.expert_profile.empty() || o.adapt_every != 0)) {
-        std::fprintf(stderr, "mantissa generate: --resident-cpu-experts requires --mmap-experts, a static --expert-profile and --adapt-every 0\n");
-        return 2;
-    }
-    if (o.resident_cpu_experts &&
-        (!o.layer_split.empty() || o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
-         o.expert_cache_remote[2] > 0)) {
-        std::fprintf(stderr, "mantissa generate: --resident-cpu-experts does not support layer splits or remote expert caches\n");
-        return 2;
-    }
-    // the helper-GPU expert caches (--expert-cache-remote): CUDA1..3 on one GPU; with a layer
-    // split, the visible GPUs no stage runs on, in order
-    int remote_dev[3] = {1, 2, 3};
     if (multi_gpu) {
         if (o.expert_profile.empty()) {
             std::fprintf(stderr, "mantissa generate: a layer split across GPUs needs --expert-profile\n");
             return 2;
-        }
-        o.no_prefill_borrow = true;   // each stage's prompt path has its own buffers
-        int n_vis = 1;
-        if (cudaGetDeviceCount(&n_vis) != cudaSuccess || n_vis < 1) n_vis = 1;
-        cudaGetLastError();
-        int next_free = 1;
-        for (int r = 0; r < 3; ++r) {
-            if (o.expert_cache_remote[(size_t) r] <= 0) continue;
-            while (next_free < n_vis &&
-                   std::find(split_devs.begin(), split_devs.end(), next_free) != split_devs.end()) ++next_free;
-            if (next_free >= n_vis) {
-                std::fprintf(stderr, "mantissa generate: --expert-cache-remote with a layer split needs a GPU that runs no "
-                                     "stage (%d visible, %zu used by the split)\n", n_vis, split_devs.size() + 1);
-                return 2;
-            }
-            remote_dev[r] = next_free++;
         }
         std::string devs;
         for (const int d : split_devs) devs += (devs.empty() ? "" : ",") + std::to_string(d);
         std::fprintf(stderr, "mantissa generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
     }
-    if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
+    // Plan v0.3 P5: the prompt path borrows the top expert-cache slots for its buffers and refills them after the
+    // prompt; across GPUs each stage's prompt path has its own buffers, reserved for the session
+    const bool prefill_borrow = !multi_gpu;
+    if (o.prefill_auto && (!prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         o.prefill_chunk = 2048;
     }
@@ -2150,9 +1900,8 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    if ((o.ple_io != "direct" && o.ple_io != "mmap") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
-        o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
-        std::fprintf(stderr, "mantissa generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
+    if ((o.ple_io != "direct" && o.ple_io != "mmap") || o.ple_inflight < 1 || o.ple_inflight > 1024) {
+        std::fprintf(stderr, "mantissa generate: invalid --ple-io/--ple-inflight\n");
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
@@ -2191,18 +1940,16 @@ int main(int argc, char** argv) {
     // code) instead of 108.8 / 114.2, the same answers.  (The app's Drafting off runs --spec 3, which gave 5.)
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 1 && o.dflash2.empty())
         o.spec = 8;   // kVerifyMaxT
-    strata::core::layer_set_shared_early(!o.shared_late);
-    if (!o.native_preset.empty()) {
-        if (o.no_ple || o.ple_gguf.empty()) {
-            std::fprintf(stderr, "mantissa generate: --native requires --ple-gguf (the PLE key is native too)\n");
-            return 2;
-        }
-        o.stream_token = true;
-        o.gr_native_mmvf = true;
-        o.native_bf16 = o.native_bf16_extra = true;
-        o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
-        o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
-        if (o.native_head_gguf.empty()) o.native_head_gguf = shard_with(o.native_preset, "output.weight");
+    if (o.ple_gguf.empty()) {
+        std::fprintf(stderr, "mantissa generate: --ple-gguf is required\n");
+        return 2;
+    }
+    // --native: every native path at once - the token's work on the session stream, the hyper-connection read, the BF16
+    // projections, the PLE key and postops, the combine, the GDN, the router, the QSA with its indexer and RoPE
+    const bool native = !o.native_preset.empty();
+    std::string native_head_gguf;   // the shard with the model's own output.weight
+    if (native) {
+        native_head_gguf = shard_with(o.native_preset, "output.weight");
         if (o.native_dense_gguf.empty()) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1).
@@ -2219,23 +1966,9 @@ int main(int argc, char** argv) {
                 !foreign(o.ple_gguf))
                 dense.push_back(o.ple_gguf);
         }
-        // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
-        // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "mantissa generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
-        return 2;
-    }
-    if (o.no_ple && !o.ple_gguf.empty()) {
-        std::fprintf(stderr, "mantissa generate: --no-ple and --ple-gguf are mutually exclusive\n");
-        return 2;
-    }
-    if (o.native_ple_postops && o.no_ple) {
-        std::fprintf(stderr, "mantissa generate: --native-ple-postops requires PLE enabled\n");
-        return 2;
-    }
-    if (!o.no_ple && o.ple_gguf.empty()) {
-        std::fprintf(stderr, "mantissa generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
     }
     // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
@@ -2250,45 +1983,11 @@ int main(int argc, char** argv) {
     }
     if (!std::isfinite(o.temperature) || o.temperature < 0 || !std::isfinite(o.top_p) ||
         o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.expert_cache < -1 ||
-        o.pool_workers < 0 || std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
-                                           [](int slots) { return slots < 0; }) ||
-        (o.expert_cache_remote[1] > 0 && o.expert_cache_remote[0] == 0) ||
-        (o.expert_cache_remote[2] > 0 && o.expert_cache_remote[1] == 0)) {
+        o.pool_workers < 0) {
         std::fprintf(stderr, "mantissa generate: invalid sampling or resource parameter\n");
         return 2;
     }
-    if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer") {
-        std::fprintf(stderr, "mantissa generate: --expert-cache-remote-placement must be stripe or layer\n");
-        return 2;
-    }
-
-    if (o.native_flash_attn_short && o.max_context > 256) {
-        std::fprintf(stderr, "mantissa generate: --native-flash-attn-short requires --max-context <=256\n");
-        return 2;
-    }
-    if (o.native_flash_attn_short && (o.gpu_only_full || o.graph_only || o.gpu_stages)) {
-        std::fprintf(stderr, "mantissa generate: --native-flash-attn-short requires the normal decode loop for status validation\n");
-        return 2;
-    }
-    if (o.native_ple_key && (o.native_dense_gguf.empty() || o.no_ple)) {
-        std::fprintf(stderr, "mantissa generate: --native-ple-key requires PLE and --native-dense-gguf\n");
-        return 2;
-    }
-    if (o.cpu_oracle_q8_0 && (o.expert_cache != 0 || !o.expert_profile.empty())) {
-        std::fprintf(stderr, "mantissa generate: --cpu-oracle-q8-0 cannot be combined with --expert-cache or --expert-profile until the GPU expert contract matches\n");
-        return 2;
-    }
-
-    // **BEFORE ANYTHING ELSE.**  The CPU expert kernel is AVX-512 (VNNI + VBMI) and its translation unit is
-    // compiled `/arch:AVX512`, so on a CPU without those features it does not fail - it executes an illegal
-    // instruction at some unpredictable token.  Refusing at second zero is the whole point of P2.S3's check.
-    strata::kernels::cpu::expert_set_oracle_q8_0(o.cpu_oracle_q8_0);
-
     std::string err;
-    if (!o.native_head_gguf.empty() && !o.stream_token) {
-        std::fprintf(stderr, "--native-head-gguf requires --stream-token\n");
-        return 2;
-    }
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
@@ -2315,10 +2014,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mantissa generate: %lld layers, %lld wide, %lld/%lld experts, %lld heads (not Qwen3.8-Flash-Next's "
                              "sizes)\n", (long long) model_geo.n_layers, (long long) model_geo.n_embd,
                      (long long) model_geo.n_expert_used, (long long) model_geo.n_expert, (long long) model_geo.n_head);
-        if (o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0) {
-            std::fprintf(stderr, "mantissa generate: the experts on a second GPU take Qwen3.8-Flash-Next's sizes only\n");
-            return 2;
-        }
     }
     strata::kernels::cpu::set_expert_dims(model_geo.n_embd, model_geo.n_ff);
     {
@@ -2344,17 +2039,6 @@ int main(int argc, char** argv) {
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
-    if (o.expert_cache_remote[0] > 0) {
-        // Keep CUDA1's proven startup order: initialise its context before
-        // allocating GPU0 weights or mapping the large host expert arena.
-        double free_gib = 0;
-        if (!strata::core::RemoteExperts::preflight(remote_dev[0], free_gib, err)) {
-            std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
-            return 1;
-        }
-        std::fprintf(stderr, "mantissa generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
-                     remote_dev[0], free_gib);
-    }
     // plan v0.3 P6: the PCIe share of the missed experts, measured per kind of pack (the paper, finding on PCIe).
     // PR #44: a x8 link carries half of what the native default assumes - the GPU's SMs read that share over the
     // link (the copy kernel, since 0.1.14), so on a slower link it must shrink or the window waits for it.  The
@@ -2427,7 +2111,7 @@ int main(int argc, char** argv) {
 #endif
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
-        if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
+        if (!native || o.spec < 2 ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
             std::fprintf(stderr, "mantissa generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
                                  "and --prefill CHUNK\n", o.pack.c_str());
@@ -2444,25 +2128,21 @@ int main(int argc, char** argv) {
                      o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
                      native_embed.type(), (double) native_embed.bytes() / 1048576.0);
     }
-    // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
-    // to the expert cache with --native).  `--keep-canonical` loads both, as before.
-    // The fused hyper-connection read (Plan v0.3 P3): the per-stage and dump measurements need the unfused layout
-    // of R, so they keep the old kernels - and then the hc weights stay in their BF16 form (native_dense.hpp).
-    const bool fused_gr = o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
-                          o.dump_halves.empty() && !o.stage_timing;
-    strata::core::native_dense_set_hc(fused_gr);
+    // The fused hyper-connection read (Plan v0.3 P3) rides the native contract; without --native the hc weights stay in
+    // their BF16 form (native_dense.hpp).
+    strata::core::native_dense_set_hc(native);
+    // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back to the
+    // expert cache with --native).
     std::set<std::string> skip;
-    if (!o.keep_canonical) {
-        if (!o.native_dense_gguf.empty() &&
-            !strata::core::NativeDense::served_names(o.native_dense_gguf, o.native_ple_key, skip, err)) {
-            std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
-            return 1;
-        }
-        if (!o.native_head_gguf.empty()) skip.insert("output.weight");
-        // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
-        if (!native_pack) skip.erase("blk.1.ple_key.weight");
-        if (native_pack) skip.insert("token_embd.weight");
+    if (!o.native_dense_gguf.empty() &&
+        !strata::core::NativeDense::served_names(o.native_dense_gguf, native, skip, err)) {
+        std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
+        return 1;
     }
+    if (native) skip.insert("output.weight");
+    // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
+    if (!native_pack) skip.erase("blk.1.ple_key.weight");
+    if (native_pack) skip.insert("token_embd.weight");
     uint64_t pool_bytes = 0;
     if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
@@ -2507,7 +2187,7 @@ int main(int argc, char** argv) {
 
     strata::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
-        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
+        if (!native_dense.load(o.native_dense_gguf, wt, err, native)) {
             std::fprintf(stderr, "mantissa generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
@@ -2515,25 +2195,17 @@ int main(int argc, char** argv) {
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0));
     }
 
-    strata::kernels::gr_set_fp32_activations(o.gr_fp32_activations);
-    strata::kernels::gr_set_native_mmvf(o.gr_native_mmvf);
-    // Plan v0.3 P3: the fused hyper-connection read rides the native (FP32-activation) contract; the per-stage
-    // and dump measurements need the unfused layout of R, so they keep the old kernels.
-    strata::core::layer_set_fast_attn(!o.no_fast_attn);
-    strata::core::layer_set_publish_kernel(!o.no_publish_kernel);
-    strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
-    strata::core::layer_set_fast_select(!o.no_fast_select);
-    strata::core::layer_set_fused_gr(fused_gr);
-    strata::core::layer_set_native_bf16(o.native_bf16);
-    strata::core::layer_set_native_flash_attn_short(o.native_flash_attn_short);
-    strata::kernels::ple_set_native_bf16(o.native_bf16_extra);
-    strata::kernels::shared_expert_set_native_bf16(o.native_bf16_extra);
-    strata::kernels::native_moe_combine_set_enabled(o.native_moe_combine);
-    strata::kernels::native_gdn_set_enabled(o.native_gdn);
-    strata::kernels::native_router_set_enabled(o.native_router);
-    strata::kernels::native_qsa_set_enabled(o.native_qsa);
-    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
-    strata::kernels::native_rope_set_enabled(o.native_rope);
+    strata::kernels::gr_set_native_mmvf(native);
+    strata::core::layer_set_fused_gr(native);
+    strata::core::layer_set_native_bf16(native);
+    strata::kernels::ple_set_native_bf16(native);
+    strata::kernels::shared_expert_set_native_bf16(native);
+    strata::kernels::native_moe_combine_set_enabled(native);
+    strata::kernels::native_gdn_set_enabled(native);
+    strata::kernels::native_router_set_enabled(native);
+    strata::kernels::native_qsa_set_enabled(native);
+    strata::kernels::native_qsa_indexer_set_enabled(native);
+    strata::kernels::native_rope_set_enabled(native);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
@@ -2551,7 +2223,7 @@ int main(int argc, char** argv) {
         }
         strata::kernels::mrope_table_set(d_mrope);
     }
-    strata::kernels::ple_set_native_postops(o.native_ple_postops);
+    strata::kernels::ple_set_native_postops(native);
     strata::core::ModelGeometry g;   // canonical defaults; the model file overrides the MoE shape below
     int64_t K = 10;
     if (!o.native_preset.empty()) {
@@ -2599,9 +2271,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     strata::core::SessionState ss;
-    // **THE ENGINE RAN ON THE LEGACY DEFAULT STREAM, WHICH ON WDDM IS THE SLOW PATH.**  All four session
-    // calls - `session_capture`, `session_replay`, `session_token` and `session_loop` - were handed `nullptr`,
-    // i.e. stream 0.  `bench/micro/kernel_costs.cu` measures what that costs: EVERY kernel it launches through
+    // **THE ENGINE RAN ON THE LEGACY DEFAULT STREAM, WHICH ON WDDM IS THE SLOW PATH.**  Both session
+    // calls - `session_capture` and `session_loop` - were handed `nullptr`, i.e. stream 0.  `bench/micro/kernel_costs.cu` measures what that costs: EVERY kernel it launches through
     // a wrapper comes back at 28-31 us REGARDLESS OF SIZE, `scale_inplace` on 2,048 floats and `silu_inplace`
     // on 10,240 floats being indistinguishable, which is a fixed per-launch cost and not execution.
     // `bench/micro/graph_node_cost.cu` measures the same kernels on a real stream at 3.63 us ungrapped and
@@ -2625,30 +2296,6 @@ int main(int argc, char** argv) {
                             std::to_string((strata::core::qsa_kv_host_bytes() + strata::core::qsa_kv_host_pending()) >> 20) +
                             " MiB)").c_str() : "");
 
-    // ---- **THE HALF-LEVEL DUMP HAS TO BE ARMED BEFORE `session_capture`, AND THE LADDER MUST NOT BE.**  The
-    // half copies are issued from inside `block_layer_pre`/`block_layer_post`, so they are only ever enqueued
-    // while a graph is being CAPTURED - arming `ss.block.dump` afterwards would produce a file of zeros that
-    // reads exactly like a wrong answer.  The ladder is the opposite: `session_loop` enqueues it per token on
-    // the replay stream, so it must be armed after capture to stay out of the graph.
-    const uint64_t half_stride = (uint64_t) 2 * g.n_embd + (uint64_t) 2 * g.hc +
-                                 (uint64_t) g.n_head * g.head_dim +
-                                 (uint64_t) 5 * g.n_head_kv * g.head_dim + 8;
-    std::FILE* half_dump = nullptr;
-    float* half_stage = nullptr;
-    if (!o.dump_halves.empty()) {
-        half_dump = std::fopen(o.dump_halves.c_str(), "wb");
-        if (half_dump == nullptr) {
-            std::fprintf(stderr, "mantissa generate: cannot write %s\n", o.dump_halves.c_str());
-            return 1;
-        }
-        const size_t n = (size_t) g.n_layers * (size_t) half_stride;
-        if (cudaHostAlloc((void**) &half_stage, n * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-            std::fprintf(stderr, "mantissa generate: cannot pin the half-dump staging buffer\n");
-            return 1;
-        }
-        ss.block.dump = half_stage;
-    }
-
     strata::core::Doorbell db;
     if (strata::core::doorbell_init(g, K, db) == 0) {
         std::fprintf(stderr, "mantissa generate: doorbell_init failed\n");
@@ -2666,12 +2313,11 @@ int main(int argc, char** argv) {
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
-    if (!o.ple_gguf.empty()) {
+    {
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
         pio.max_inflight = (uint32_t) o.ple_inflight;
-        pio.cache_rows = (uint64_t) o.ple_row_cache;
-        pio.io_thread = !o.ple_sync_submit;
+        pio.cache_rows = 1ull << 20;   // rows of 90 B
         if (!ple_table.open(o.ple_gguf, err, pio)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
@@ -2696,7 +2342,7 @@ int main(int argc, char** argv) {
             ss.ple.w.key_codes = (const uint8_t*) wk->data;
             ss.ple.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
         }
-        if (o.native_ple_key && wk->quantized()) {
+        if (native && wk->quantized()) {
             if (!wk->native_data || (wk->native_type != 42 && wk->native_type != 18 && wk->native_type != 23) || !wk->native_q8_1) {
                 std::fprintf(stderr, "mantissa generate: native PLE key is absent or incompatible\n");
                 return 1;
@@ -2715,7 +2361,7 @@ int main(int argc, char** argv) {
         {
             strata::kernels::PleGeometry pg;
             bool found = false;
-            const std::string first = !o.native_preset.empty() ? o.native_preset : o.ple_gguf;
+            const std::string first = native ? o.native_preset : o.ple_gguf;
             if (!strata::kernels::ple_from_gguf(first, (int) g.n_embd, (int) g.hc, pg, ss.ple.consts, found, err) ||
                 (!found && first != o.ple_gguf &&
                  !strata::kernels::ple_from_gguf(o.ple_gguf, (int) g.n_embd, (int) g.hc, pg, ss.ple.consts, found, err))) {
@@ -2734,7 +2380,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
         ss.ple.prev = ss.ple_prev;
@@ -2753,10 +2398,6 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "mantissa generate: PLE on, table %llu rows of %s\n",
                      (unsigned long long) ple_table.rows(), o.ple_gguf.c_str());
-    } else {
-        std::fprintf(stderr,
-                     "mantissa generate: PLE OFF by explicit --no-ple diagnostic request.\n"
-                     "  The tokens below are NOT this model's; this is only useful for A/B measurement.\n");
     }
 
     float* d_parts = nullptr;
@@ -2775,7 +2416,7 @@ int main(int argc, char** argv) {
         st.dev = split_devs[i];
         const bool last = i + 1 == split_devs.size();
         double free_gib = 0;
-        if (!strata::core::RemoteExperts::preflight(st.dev, free_gib, err)) {
+        if (!strata::core::device_preflight(st.dev, free_gib, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
@@ -2787,7 +2428,7 @@ int main(int argc, char** argv) {
                          err.empty() ? "the weight arena does not fit" : err.c_str());
             return 1;
         }
-        if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
+        if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, native)) {
             std::fprintf(stderr, "mantissa generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
                          err.c_str());
             return 1;
@@ -2803,7 +2444,7 @@ int main(int argc, char** argv) {
         }
         const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
-            (last && !o.native_head_gguf.empty() && !st.head.load(o.native_head_gguf, g.n_embd, wo_s->ne1, err))) {
+            (last && native && !st.head.load(native_head_gguf, g.n_embd, wo_s->ne1, err))) {
             std::fprintf(stderr, "mantissa generate: layer split, CUDA%d head: %s\n", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str());
             return 1;
@@ -2881,24 +2522,12 @@ int main(int argc, char** argv) {
         }
         // with a layer split across GPUs the drafter reads the last stage's residual: it lives on that device
         const strata::core::OnDevice on_mtp(last_st ? last_st->dev : -1);
-        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, o.spec, err, o.mtp_window)) { std::fprintf(stderr, "mantissa generate: %s\n", err.c_str()); return 1; }
+        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, o.spec, err)) { std::fprintf(stderr, "mantissa generate: %s\n", err.c_str()); return 1; }
     }
-    // Create the additional contexts after MTP has secured CUDA0 memory, but
-    // before the host arena maps its expert pages into their address spaces.
-    for (int r = 1; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
-        double free_gib = 0;
-        if (!strata::core::RemoteExperts::preflight(remote_dev[r], free_gib, err)) {
-            std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
-            return 1;
-        }
-        std::fprintf(stderr, "mantissa generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
-                     remote_dev[r], free_gib);
-    }
-
     // ---- the CPU expert pool
     //
-    // R2.1: the experts are loaded into a RESIDENT ARENA by default.  The mmap path is kept behind
-    // `--mmap-experts` because it is the A/B arm, not because it is competitive.
+    // R2.1: the experts are loaded into a RESIDENT ARENA.  The mmap path is for a PC whose RAM cannot hold them, not
+    // because it is competitive.
     //
     // The reasoning is the review's C1 and it is now measured on both sides.  `FileExpertSource` maps the 34 GB
     // file, and mapped file pages are the first thing the OS reclaims; the engine's rate then depends on whether
@@ -2927,18 +2556,13 @@ int main(int argc, char** argv) {
     const bool has_experts_bin = std::filesystem::exists(std::filesystem::path(o.pack) / "experts.bin");
     // A pack that also ships experts.bin (Strata's setup writes one) whose experts this PC's RAM cannot hold reads them
     // from the GGUF too: the whole arena was loaded anyway, 33 GiB of Qwen3.8 into 18 GiB of free RAM, and the PC paged.
-    const bool gguf_capable = native_pack && !o.mmap_experts && !o.native_preset.empty() &&
+    const bool gguf_capable = native_pack && native &&
                               (!has_experts_bin || !arena_ok) &&
                               !strata::kernels::cpu::expert_layout().gguf_off.empty();
     const bool from_gguf = gguf_capable &&
         (o.experts_from_gguf == "on" || (o.experts_from_gguf == "auto" && !arena_ok));
-    // Neither fits nor has GGUF offsets but has experts.bin: through the OS cache (--mmap-experts) rather than an arena
-    // larger than the RAM.
-    if (!from_gguf && !o.mmap_experts && has_experts_bin && !arena_ok && o.experts_from_gguf != "off") {
-        o.mmap_experts = true;
-        std::fprintf(stderr, "mantissa generate: the experts do not fit in this PC's free RAM: read through the OS "
-                             "cache (--mmap-experts)\n");
-    }
+    // Neither fits nor has GGUF offsets but has experts.bin: through the OS cache rather than an arena larger than the RAM.
+    const bool mmap_experts = !from_gguf && has_experts_bin && !arena_ok && o.experts_from_gguf != "off";
     if (from_gguf) {
         // the misses read unbuffered on Windows too (Linux always tries O_DIRECT): through the mapping they went into
         // the page cache and the working set, which a 16 GB PC has no room for - the RAM tier is the cache; the 16 GB
@@ -2951,22 +2575,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mantissa generate: %s (the RAM tier is chosen once the GPUs hold theirs)\n",
                      gguf_src.note().c_str());
         srcp = &gguf_src;
-    } else if (o.mmap_experts) {
-        // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
-        // built with `tools/iq_pack.py --experts-bin` (the per-layer blob sizes of its layout, PR #121).  The low-RAM
-        // mode: the experts come from the file through the OS cache instead of a pinned copy in RAM, for a PC whose
-        // GPU holds most of them but whose RAM cannot hold them all.
-        if (native_pack && !std::filesystem::exists(std::filesystem::path(o.pack) / "experts.bin")) {
-            std::fprintf(stderr, "mantissa generate: --mmap-experts needs the pack's experts.bin; %s is a native (IQ) pack "
-                                 "built without it: python tools/iq_pack.py --gguf <shard 1> --out %s --experts-bin\n",
-                         o.pack.c_str(), o.pack.c_str());
-            return 2;
-        }
+    } else if (mmap_experts) {
+        // the low-RAM mode: the experts come from the pack's experts.bin (a canonical pack has it, a native one when
+        // built with `tools/iq_pack.py --experts-bin`) through the OS cache instead of a copy in RAM
         if (!src.open(o.pack, g.n_layers, g.n_expert, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "mantissa generate: experts via mmap (--mmap-experts; the A/B arm of R2.1)\n");
+        std::fprintf(stderr, "mantissa generate: the experts do not fit in this PC's free RAM: read through the OS "
+                             "cache\n");
         srcp = &src;
     } else {
         arena_src.set_gguf(o.native_preset);   // plan v0.3 P6: a native pack may take its experts from shard 1
@@ -2978,7 +2595,7 @@ int main(int argc, char** argv) {
         //  left the native head no VRAM to upload into on a 32 GB laptop)
         //  - and with the spill on, 20%: arena_pin_request)
         const uint64_t pin_limit =
-            strata::core::arena_pin_request((o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0);
+            strata::core::arena_pin_request(multi_gpu ? (8ull << 30) : 0);
         if (!arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
@@ -3010,8 +2627,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "mantissa generate: expert arena: no SSD spill (%s)\n", why.c_str());
         }
     }
-    strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker);
-    if (o.no_ple_prefetch) strata::kernels::ple_prefetch_enable(false);
+    strata::kernels::cpu::ExpertPool pool(o.pool_workers);
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
     // numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
@@ -3187,12 +2803,12 @@ int main(int argc, char** argv) {
     if (wo == nullptr) { std::fprintf(stderr, "mantissa generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
     strata::core::NativeHead native_head;
-    if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
-        if (!native_head.load(o.native_head_gguf, g.n_embd, n_vocab, err)) {
+    if (native && !multi_gpu) {   // a layer split's head is on its last stage
+        if (!native_head.load(native_head_gguf, g.n_embd, n_vocab, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "mantissa generate: experimental native Q5_K head, %llu bytes\n",
+        std::fprintf(stderr, "mantissa generate: the model's own output head, %llu bytes\n",
                      (unsigned long long) native_head.weight_bytes());
     }
     // the block drafter, before the expert cache is sized around what is left
@@ -3242,7 +2858,7 @@ int main(int argc, char** argv) {
         // Plan v0.3 P5: the batched prompt path's chunk buffers are allocated later, so they are reserved here -
         // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead)
-        const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
+        const bool borrow = prefill_borrow && !o.expert_profile.empty();
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob;
@@ -3435,7 +3051,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mantissa generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
         mem_mark("opening the expert cache");
-        xcache.set_per_layer_admission(o.expert_cache_per_layer);
         // Round 328 warned here that the GPU hit path was wrong (tokens diverged from a cache-off run from
         // token 0). That fault was fixed long since (native_expert_parity, expert_parity, the grouped kernels'
         // tests), and the warning outlived it (issue #23). What remains is rounding: a GPU expert and the CPU's
@@ -3445,12 +3060,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "mantissa generate: the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
                      "                 so a reply can differ slightly from a run without the cache (the same quality).\n");
-        if (o.expert_cache_per_layer) {
-            int64_t lo = 0, hi = 0;
-            xcache.layer_slot_range(0, lo, hi);
-            std::fprintf(stderr, "                 R4.2g PER-LAYER: each layer owns %lld slots (%lld..%lld).\n",
-                         (long long) (hi - lo), (long long) lo, (long long) (hi - 1));
-        } else if (profile.empty()) {
+        if (profile.empty()) {
             std::fprintf(stderr, "                 compulsory-miss (fills with whatever the run routes first).\n");
         } else {
             std::fprintf(stderr, "                 PROFILE, ranked by routing frequency, no eviction.\n");
@@ -3487,14 +3097,6 @@ int main(int argc, char** argv) {
         mem_mark("the profile fill");
         std::fprintf(stderr, "mantissa generate: pre-filled %lld of %lld slots from the profile; slot 0 verified\n",
                      (long long) prefilled, (long long) want);
-    }
-
-    if (o.resident_cpu_experts) {
-        if (!src.pin_cache_complement(xcache, err, /*pin=*/false)) {
-            std::fprintf(stderr, "mantissa generate: CPU expert residency: %s\n", err.c_str());
-            return 1;
-        }
-        std::fprintf(stderr, "mantissa generate: steady-state CPU cache misses are resident in ordinary RAM; borrowed cache entries may use mmap during prompt prefill\n");
     }
 
     for (auto& stp : stages) {
@@ -3545,89 +3147,6 @@ int main(int argc, char** argv) {
     if (multi_gpu)
         std::fprintf(stderr, "mantissa generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
 
-    std::array<strata::core::RemoteExperts, 3> remote_experts;
-    const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
-    if (o.expert_cache_remote[0] > 0) {
-        if (o.expert_cache <= 0 || profile.empty() || o.no_pool) {
-            std::fprintf(stderr, "mantissa generate: remote experts need --expert-profile, "
-                                 "a CUDA0 expert cache and the expert pool\n");
-            return 2;
-        }
-        std::vector<std::pair<int32_t, int32_t>> ranked = profile;
-        if (!stages.empty()) {   // a layer split: CUDA0's share of the profile, then the later stages' pairs no cache holds
-            for (auto& st : stages)
-                for (const auto& pr : st->profile)
-                    if (st->cache.slot_of(pr.first, pr.second) < 0) ranked.push_back(pr);
-        }
-        if (multi_remote) {
-            // The shipped frequency profile names only 8000 of 24576 experts. Once exhausted,
-            // fill remaining VRAM from unranked pairs in expert-then-layer order: this spreads
-            // the tail across all layers instead of concentrating it on layer zero.
-            std::vector<uint8_t> seen((size_t) g.n_layers * (size_t) g.n_expert, 0);
-            for (const auto& pair : ranked)
-                if (pair.first >= 0 && pair.first < g.n_layers && pair.second >= 0 && pair.second < g.n_expert)
-                    seen[(size_t) pair.first * (size_t) g.n_expert + (size_t) pair.second] = 1;
-            for (int64_t e = 0; e < g.n_expert; ++e)
-                for (int64_t l = 0; l < g.n_layers; ++l)
-                    if (!seen[(size_t) l * (size_t) g.n_expert + (size_t) e])
-                        ranked.emplace_back((int32_t) l, (int32_t) e);
-            std::fprintf(stderr, "mantissa generate: remote ranking: %zu profiled pairs, "
-                                 "%zu other pairs to fill CUDA1..3\n", profile.size(), ranked.size() - profile.size());
-        }
-        std::array<std::vector<std::pair<int32_t, int32_t>>, 3> by_device;
-        if (multi_remote) {
-            // Either stripe experts for parallel GPU work, or give each layer one
-            // secondary GPU to reduce switches and transfers over shared USB4.
-            std::vector<uint8_t> assigned((size_t) g.n_layers * (size_t) g.n_expert, 0);
-            const int devices = 1 + (o.expert_cache_remote[1] > 0) + (o.expert_cache_remote[2] > 0);
-            int next = 0;
-            for (const auto& pair : ranked) {
-                if (pair.first < 0 || pair.first >= g.n_layers || pair.second < 0 || pair.second >= g.n_expert ||
-                    xcache.slot_of(pair.first, pair.second) >= 0) continue;
-                const size_t index = (size_t) pair.first * (size_t) g.n_expert + (size_t) pair.second;
-                if (assigned[index]) continue;
-                int target = -1;
-                if (o.expert_cache_remote_placement == "layer") {
-                    target = pair.first % devices;
-                    // Other layers' owners may still have room: keep scanning ranks.
-                    if (by_device[(size_t) target].size() >=
-                        (size_t) o.expert_cache_remote[(size_t) target]) continue;
-                } else {
-                    for (int i = 0; i < devices; ++i) {
-                        const int r = (next + i) % devices;
-                        if (by_device[(size_t) r].size() < (size_t) o.expert_cache_remote[(size_t) r]) {
-                            target = r;
-                            break;
-                        }
-                    }
-                    if (target < 0) break;
-                }
-                assigned[index] = 1;
-                by_device[(size_t) target].push_back(pair);
-                next = (target + 1) % devices;
-            }
-            std::fprintf(stderr, "mantissa generate: remote ranks %s across %d CUDA devices\n",
-                         o.expert_cache_remote_placement == "layer" ? "grouped by layer" : "striped", devices);
-        } else {
-            by_device[0] = std::move(ranked);
-        }
-        std::vector<uint8_t> claimed((size_t) g.n_layers * (size_t) g.n_expert, 0);
-        for (auto& st : stages)   // a layer split: what a stage's cache holds is no helper's
-            for (const auto& pr : st->profile)
-                if (st->cache.slot_of(pr.first, pr.second) >= 0)
-                    claimed[(size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second] = 1;
-        for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
-            if (!remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
-                     g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err)) {
-                std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
-                return 1;
-            }
-            std::fprintf(stderr, "mantissa generate: CUDA%d: %lld additional experts, %.2f GiB; "
-                                 "results return through pinned host rows\n", remote_dev[r],
-                         (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
-        }
-    }
-
     if (from_gguf) {
         // v1.1.32: the RAM tier - the experts no GPU holds, the profile's hottest first, then the rest
         std::vector<uint8_t> seen((size_t) g.n_layers * (size_t) g.n_expert, 0);
@@ -3637,8 +3156,6 @@ int main(int argc, char** argv) {
                 bool held = xcache.valid() && xcache.slot_of(l, e) != strata::core::kNotResident;
                 for (auto& st : stages) held = held || st->cache.slot_of(l, e) != strata::core::kNotResident;
                 const int64_t i = l * g.n_expert + e;
-                for (int r = 0; r < 3; ++r)
-                    held = held || (o.expert_cache_remote[(size_t) r] > 0 && remote_experts[(size_t) r].owns(i));
                 if (held) { seen[(size_t) i] = 1; drop.emplace_back((int32_t) l, (int32_t) e); }
             }
         for (const auto& pr : profile) {
@@ -3651,7 +3168,7 @@ int main(int argc, char** argv) {
         for (int64_t e = 0; e < g.n_expert; ++e)   // the unprofiled tail spread over the layers
             for (int64_t l = 0; l < g.n_layers; ++l)
                 if (!seen[(size_t) (l * g.n_expert + e)]) order.emplace_back((int32_t) l, (int32_t) e);
-        const uint64_t pin_limit = (o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0;   // (host_pin_limit inside)
+        const uint64_t pin_limit = multi_gpu ? (8ull << 30) : 0;   // (host_pin_limit inside)
         if (!gguf_src.make_resident(order, 0, pin_limit, /*threads=*/6, drop, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
@@ -3662,10 +3179,6 @@ int main(int argc, char** argv) {
     }
 
     Drive drive;
-    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
-        drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
-    drive.d.hit_cpu_order = o.expert_cache_cpu_order;
-    drive.d.split_rows = !o.no_split_rows;
     drive.d.pool = &pool;
     drive.d.src = srcp;
     drive.d.n_expert = g.n_expert;
@@ -3679,7 +3192,7 @@ int main(int argc, char** argv) {
     uint8_t* d_hit_q8 = nullptr;
     float* d_hit_q8_scale = nullptr;   ///< R4.2h: the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
-    if (o.expert_cache > 0 && !o.no_pool) {
+    if (o.expert_cache > 0) {
         const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, g.n_ff);
         if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
@@ -3714,54 +3227,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         drive.d.hit_done = (void*) hit_done;
-        drive.d.hit_poke = !o.no_hit_poke;
         drive.d.h_dst.resize((size_t) K);
         mem_mark("the R4 hit path");
         std::fprintf(stderr, "mantissa generate: R4 hit path ON - resident experts are computed on the GPU\n");
     }
-    // ---- P0.S8: the routing trace.  Only meaningful with the pool running, because the ids arrive through
-    // the doorbell that the pool consumes - so `--no-pool` is refused rather than silently producing an empty
-    // file that would read as "the router selected nothing".
-    // ---- PER-STAGE TIMING.  `--no-capture` only: an event recorded inside a stream capture is silently
-    // dropped, so a captured graph cannot carry these events and the numbers would be zeros that read as
-    // "every stage is free".  Refusing is the fix.
-    if (o.stage_timing) {
-        if (!o.no_capture) {
-            std::fprintf(stderr, "mantissa generate: --stage-timing records CUDA events inside the layer path, "
-                                 "and an event record inside a stream capture is silently dropped. Pass "
-                                 "--no-capture as well.\n");
-            return 2;
-        }
-        if (!strata::core::stage_timing_enable()) {
-            std::fprintf(stderr, "mantissa generate: stage_timing_enable failed\n");
-            return 1;
-        }
-        strata::core::stage_timing_name(0, "gr_read (attn)");
-        strata::core::stage_timing_name(1, "attention block");
-        strata::core::stage_timing_name(2, "gr_write (attn)");
-        strata::core::stage_timing_name(3, "gr_read (ffn)");
-        strata::core::stage_timing_name(4, "moe_route");
-        strata::core::stage_timing_name(5, "moe_finish");
-        strata::core::stage_timing_name(6, "gr_write (ffn)");
-        // The GDN block's internals.  It is 36 of the 48 layers, 0.96 ms each, and its entire weight traffic
-        // is ~26 MB - so ~0.11 ms at the measured read rate.  ~13 tiny latency-bound launches live in it and
-        // a single "attention block" number cannot say which one costs anything.
-        strata::core::stage_timing_name(8, "  gdn: quantize x");
-        strata::core::stage_timing_name(9, "  gdn: qkv gemv");
-        strata::core::stage_timing_name(10, "  gdn: conv+silu");
-        strata::core::stage_timing_name(11, "  gdn: l2 norms");
-        strata::core::stage_timing_name(12, "  gdn: alpha/beta/gate");
-        strata::core::stage_timing_name(13, "  gdn: gdn_step");
-        strata::core::stage_timing_name(14, "  gdn: z + out_norm");
-        strata::core::stage_timing_name(15, "  gdn: out gemv");
-    }
+    // ---- P0.S8: the routing trace: the ids arrive through the doorbell that the pool consumes.
     std::FILE* routing = nullptr;
     if (!o.dump_routing.empty()) {
-        if (o.no_pool) {
-            std::fprintf(stderr, "mantissa generate: --dump-routing needs the expert pool; the routed ids reach "
-                                 "the host through the doorbell the pool reads. Drop --no-pool.\n");
-            return 2;
-        }
         routing = std::fopen(o.dump_routing.c_str(), "wb");
         if (routing == nullptr) {
             std::fprintf(stderr, "mantissa generate: cannot write %s\n", o.dump_routing.c_str());
@@ -3769,15 +3241,10 @@ int main(int argc, char** argv) {
         }
         drive.routing = routing;
     }
-    strata::core::PoolFn pool_fn = o.no_pool ? nullptr : &drive_pool;
-    // The hit hook rides the same switch as the pool: with no pool there is no `parts` staging to
-    // write into, and a hit path with nowhere to write is a wrong token rather than an error.
-    strata::core::HitFn hit_fn =
-        (o.no_pool || o.expert_cache <= 0) ? nullptr : &strata::core::expert_hit_run;
-    void* pool_user = o.no_pool ? nullptr : (void*) &drive;
-    std::fprintf(stderr, "mantissa generate: %d expert-pool workers%s%s\n", pool.workers(),
-                 pool.host_works() ? " + the host thread" : "",
-                 o.no_pool ? " (UNUSED: --no-pool)" : "");
+    strata::core::PoolFn pool_fn = &drive_pool;
+    strata::core::HitFn hit_fn = o.expert_cache <= 0 ? nullptr : &strata::core::expert_hit_run;
+    void* pool_user = (void*) &drive;
+    std::fprintf(stderr, "mantissa generate: %d expert-pool workers + the host thread\n", pool.workers());
 
     // **THE MISALIGNMENT WARNING THAT STOOD HERE IS GONE, BECAUSE THE MISALIGNMENT IS FIXED.**
     //
@@ -3795,43 +3262,11 @@ int main(int argc, char** argv) {
 
     // ---- the graphs
     strata::core::SessionGraphs gr;
-    if (!o.no_capture && !native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
-        if (!strata::core::session_capture(wt, g, ss, d_parts, gr, err, /*split=*/o.gpu_stages)) {
+    if (!native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
+        if (!strata::core::session_capture(wt, g, ss, d_parts, gr, err)) {
             std::fprintf(stderr, "mantissa generate: session_capture: %s\n", err.c_str());
             return 1;
         }
-    }
-
-    // **`--no-capture` AND THE EXPERTS ARE MUTUALLY EXCLUSIVE, AND SILENTLY SO.**
-    //
-    // The CPU expert pool is wired into `session_loop` - the host loop around the captured graphs - and
-    // `session_token` has no pool hook at all.  So `--no-capture` did not merely change HOW the layers were
-    // launched: it ran the whole model with `parts` left at whatever the buffer held, which is ZERO, and the
-    // only symptom was `expert blobs 0` in a stats line nobody had to read.  A run that silently omits the
-    // routed experts is not a slow measurement of this model, it is a measurement of a different model.
-    //
-    // Refusing is the fix.  `--no-pool` is the explicit way to say "I want the GPU-only floor".
-    if (o.no_capture && !o.no_pool) {
-        std::fprintf(stderr,
-                     "mantissa generate: --no-capture runs `session_token`, which has NO CPU expert pool hook, so "
-                     "the routed experts would silently contribute nothing. Pass --no-pool as well if the "
-                     "GPU-only floor is what you want.\n");
-        return 2;
-    }
-    // The ladder is written by `session_loop`, and `session_token` does not touch the staging buffer at all - so
-    // accepting the flag there would produce a file of uninitialised memory, which reads as a wrong answer rather
-    // than as a mistake.  `--no-capture` without `--no-pool` is already refused above, so this catches the pair.
-    if (o.no_capture && !o.dump_layers.empty()) {
-        std::fprintf(stderr,
-                     "mantissa generate: --dump-layers is written by `session_loop`; `--no-capture` runs "
-                     "`session_token` instead, which never fills the staging buffer. Drop one of the two.\n");
-        return 2;
-    }
-    if (o.no_capture && !o.dump_halves.empty()) {
-        std::fprintf(stderr,
-                     "mantissa generate: --dump-halves is CAPTURED into the layer graphs, so it needs the "
-                     "captured path; `--no-capture` never records it. Drop one of the two.\n");
-        return 2;
     }
 
     mem_mark("the expert cache and the graphs");
@@ -3839,7 +3274,7 @@ int main(int argc, char** argv) {
     // the graphs) with room to spare: each verify window then copies its rows out of RAM instead of waiting for the
     // drive (on Colab's disk 1-6 ms a window, the whole gap to Strata on mixed prompts).  Read on a thread of its own
     // while the rows keep coming from the drive.  MANTISSA_PLE_RAM=0 never, =1 whenever the RAM can be allocated.
-    if (!o.ple_gguf.empty() && ple_table.is_open()) {
+    if (ple_table.is_open()) {
         const char* pr = std::getenv("MANTISSA_PLE_RAM");
         // (Low memory, MANTISSA_SPILL=1, keeps the RAM for the PC's other programs: the table stays on the drive)
         const char* sp = std::getenv("MANTISSA_SPILL");
@@ -3885,7 +3320,7 @@ int main(int argc, char** argv) {
     // At `pos == 0` that is `session_zero`, which is the reference's own initial condition - the embedding
     // broadcast to all `hc` streams.  After that `session_zero` would also wipe the recurrence, so the
     // broadcast is done directly.  Getting this wrong is invisible for exactly one token.
-    void* token_stream = o.stream_token ? main_cs : nullptr;
+    void* token_stream = native ? main_cs : nullptr;
     auto put_input = [&](int64_t tok, int64_t pos) -> bool {
         if (!strata::core::embed_row(wt, g, tok, d_emb, token_stream, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
@@ -3901,7 +3336,7 @@ int main(int argc, char** argv) {
                     return false;
                 }
         }
-        return o.stream_token || cudaDeviceSynchronize() == cudaSuccess;
+        return native || cudaDeviceSynchronize() == cudaSuccess;
     };
 
     strata::kernels::SamplerParams sp;
@@ -3949,26 +3384,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- THE C1 ORACLE: ONE RESIDUAL SNAPSHOT PER LAYER PER POSITION, so the engine can be bisected against
-    // `llama-debug`'s `l_last-<il>` node instead of against a single end-to-end perplexity.  The buffer is
-    // PINNED because `session_loop` enqueues a device-to-host copy into it after every layer and the transfer
-    // would otherwise be staged through a pageable bounce buffer on the critical path.
-    std::FILE* layer_dump = nullptr;
-    float* layer_stage = nullptr;
-    const size_t layer_floats = (size_t) (g.n_layers + 1) * (size_t) g.hc * (size_t) g.n_embd;
-    if (!o.dump_layers.empty()) {
-        layer_dump = std::fopen(o.dump_layers.c_str(), "wb");
-        if (layer_dump == nullptr) {
-            std::fprintf(stderr, "mantissa generate: cannot write %s\n", o.dump_layers.c_str());
-            return 1;
-        }
-        if (cudaHostAlloc((void**) &layer_stage, layer_floats * sizeof(float), cudaHostAllocDefault) !=
-            cudaSuccess) {
-            std::fprintf(stderr, "mantissa generate: cannot pin the layer-dump staging buffer\n");
-            return 1;
-        }
-    }
-
     // ---- prefill is the DECODE PATH ONE TOKEN AT A TIME, which `phase-2-correct-engine.md:12-13` says is
     // fine here: "process the prompt through the decode-style graphs in small batches; a 19K-token prompt will
     // take minutes".  A real batched prefill is P2.S6's other half and is not this.
@@ -3987,243 +3402,6 @@ int main(int argc, char** argv) {
     const int64_t n_prompt = (int64_t) o.tokens.size();
     int64_t tok = o.tokens[0];
 
-    // ---- THE PURE-GPU MEASUREMENT.  `session_replay` launches all 48 `pre` graphs back to back on one stream
-    // with NO host work between them - no doorbell poll, no pool, no parts copy - so what it times is the GPU
-    // executing the layer sequence and nothing else.  It had been declared, defined and never called since the
-    // day it was written.
-    //
-    // **THIS IS THE MEASUREMENT THAT SAYS WHETHER THE ENGINE IS HOST-BOUND OR GPU-BOUND**, and the stage table
-    // cannot answer it: those events measure the interval between two marks on a stream, which includes every
-    // gap where the GPU sat idle waiting for the host to enqueue the next kernel.  In `--no-capture` those gaps
-    // are the host's launch latency and they are proportional to the KERNEL COUNT rather than to any work, so
-    // the no-capture stage shares are shares of kernel count - which is why the attention block, with the most
-    // kernels, looks like 55% of the token there.
-    // ---- R0.9: THE PER-STAGE TABLE ON THE CAPTURED GRAPH.
-    if (o.gpu_stages) {
-        strata::core::doorbell_reset(db);
-        double mix = 0, ffn = 0, post = 0;
-        if (!strata::core::session_replay_stages(g, 0, 0, ss, gr, main_cs, mix, ffn, post, err)) {
-            std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
-            return 1;
-        }
-        const int reps = 20;
-        double t_mix = 0, t_ffn = 0, t_post = 0;
-        for (int r = 0; r < reps; ++r) {
-            if (!strata::core::session_replay_stages(g, 0, 0, ss, gr, main_cs, mix, ffn, post, err)) {
-                std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
-                return 1;
-            }
-            t_mix += mix;
-            t_ffn += ffn;
-            t_post += post;
-        }
-        const double tot = t_mix + t_ffn + t_post;
-        std::printf("\nper-stage GPU time on the CAPTURED graph, one token over %lld layers\n",
-                    (long long) g.n_layers);
-        std::printf("  %-22s %9.3f ms/token  %8.3f ms/layer  %6.1f%%\n", "mixer (gr_read+attn+gr_write)",
-                    t_mix / reps, t_mix / reps / (double) g.n_layers, 100.0 * t_mix / tot);
-        std::printf("  %-22s %9.3f ms/token  %8.3f ms/layer  %6.1f%%\n", "ffn front + router",
-                    t_ffn / reps, t_ffn / reps / (double) g.n_layers, 100.0 * t_ffn / tot);
-        std::printf("  %-22s %9.3f ms/token  %8.3f ms/layer  %6.1f%%\n", "post (moe_finish+gr_write)",
-                    t_post / reps, t_post / reps / (double) g.n_layers, 100.0 * t_post / tot);
-        std::printf("  %-22s %9.3f ms/token\n", "sum of the three", tot / reps);
-
-        // ---- AND THE MIXER BY LAYER KIND, because 36 of the 48 are GDN and 12 are QSA and a total cannot
-        // separate them.  Round 309's uncaptured table put GDN at 10.88 ms for 36 layers against QSA's 4.56 for
-        // 12, which would make the recurrence the largest single R3 target - and that table had `moe_finish`
-        // wrong by 4x, so the ratio is re-derived here from the captured graph rather than inherited.
-        {
-            // **ACCUMULATED OVER `reps`, NOT MEASURED ONCE AND THEN DIVIDED.**  The first version called the
-            // per-layer replay a single time and printed `gdn / reps`, which reported GDN at 0.480 ms/token
-            // against a mixer total of 14.039 - a factor of exactly `reps`, and the tell was that
-            // 0.480 + 0.220 = 0.700 = 14.039 / 20.
-            std::vector<double> acc((size_t) g.n_layers, 0.0), per;
-            double f2 = 0, p2 = 0;
-            for (int r = 0; r < reps; ++r) {
-                if (!strata::core::session_replay_stages_per_layer(g, 0, 0, ss, gr, main_cs, per, f2, p2, err)) {
-                    std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
-                    return 1;
-                }
-                for (int64_t l = 0; l < g.n_layers; ++l) acc[(size_t) l] += per[(size_t) l];
-            }
-            double gdn = 0, qsa = 0, worst = 0;
-            int64_t ng = 0, nq = 0, worst_l = 0;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
-                const double v = acc[(size_t) l] / reps;
-                if (strata::core::is_qsa_layer(g, l)) { qsa += v; ++nq; }
-                else { gdn += v; ++ng; }
-                if (v > worst) { worst = v; worst_l = l; }
-            }
-            std::printf("\n  the mixer by layer kind, averaged over %d runs\n", reps);
-            std::printf("  %-22s %9.3f ms/token  %8.3f ms/layer  (%lld layers)\n", "GDN layers",
-                        gdn, ng ? gdn / (double) ng : 0.0, (long long) ng);
-            std::printf("  %-22s %9.3f ms/token  %8.3f ms/layer  (%lld layers)\n", "QSA layers",
-                        qsa, nq ? qsa / (double) nq : 0.0, (long long) nq);
-            std::printf("  %-22s layer %lld at %.3f ms\n", "worst mixer layer", (long long) worst_l, worst);
-            std::printf("  %-22s %9.3f ms/token (must equal the mixer above)\n", "GDN + QSA", gdn + qsa);
-        }
-
-        // ================================ R0.11: THE FIVE STAGES SEPARATELY ================================
-        //
-        // Prefixes 1..5 are replayed per layer with the residual restored between them, and consecutive
-        // differences are the per-stage times.  **THE CHECK IS THAT THE FIVE SUM TO THE THREE-GRAPH TOTAL** -
-        // the same independent-restatement test that caught round 320's divide-by-reps bug, and it is the only
-        // reason to believe a table built out of differences.
-        {
-            std::vector<double> acc5(5, 0.0), per, s5;
-            for (int r = 0; r < reps; ++r) {
-                if (!strata::core::session_replay_stage_prefixes(g, 0, 0, ss, gr, main_cs, s5, per, err)) {
-                    std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
-                    return 1;
-                }
-                for (int k = 0; k < 5; ++k) acc5[(size_t) k] += s5[(size_t) k];
-            }
-            static const char* sn[5] = {"0 gr_read (attn)", "1 attention", "2 gr_write (attn)",
-                                        "3 gr_read (ffn)", "4 moe_route (router)"};
-            const char* kind[5] = {"GR", "ATTN", "GR", "GR", "ROUTER"};
-            double tot5 = 0, gr_ms = 0;
-            std::printf("\n  the five stages separately, by differencing prefixes\n");
-            std::printf("  %-24s %-8s %10s %10s %8s\n", "stage", "kind", "ms/token", "ms/layer", "share");
-            for (int k = 0; k < 5; ++k) {
-                const double v = acc5[(size_t) k] / reps;
-                tot5 += v;
-                if (k != 1 && k != 4) gr_ms += v;
-                std::printf("  %-24s %-8s %10.3f %10.4f %7.1f%%\n", sn[k], kind[k], v,
-                            v / (double) g.n_layers, 0.0);
-            }
-            for (int k = 0; k < 5; ++k) {
-                const double v = acc5[(size_t) k] / reps;
-                (void) v;
-            }
-            std::printf("  %-24s %-8s %10.3f\n", "sum of the five", "", tot5);
-            std::printf("  %-24s %-8s %10.3f   <- R3.3's target is <= 3 ms for all four passes\n",
-                        "GR passes (0,2,3)", "GR", gr_ms);
-            std::printf("\n  the three-graph total above was %.3f ms/token; the five must account for it.\n",
-                        tot / reps);
-
-            // ================================ R3.5c: THE SAME TABLE, A DIFFERENT WAY ================================
-            //
-            // The differencing table above mixes five graphs per layer, so stage 4's interval carries the launch
-            // of the FULL five-stage graph while stage 3's carries a four-stage one.  This sweep launches ONE
-            // graph type per layer and nothing else, so that bias cannot exist.  **If the two disagree, the
-            // difference IS the bias and this one is right** - and stage 4 is the router, so it is exactly the
-            // number that must not be wrong.
-            {
-                double sweep[6] = {0, 0, 0, 0, 0, 0};
-                for (int k = 1; k <= 5; ++k) {
-                    double acc = 0, one = 0;
-                    for (int r = 0; r < reps; ++r) {
-                        if (!strata::core::session_replay_stage_sweep(g, 0, 0, ss, gr, main_cs, k, one, err)) {
-                            std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
-                            return 1;
-                        }
-                        acc += one;
-                    }
-                    sweep[k] = acc / reps;
-                }
-                std::printf("\n  the same five stages, by SWEEPING each prefix back to back (no graph switching)\n");
-                std::printf("  %-24s %10s %10s %12s\n", "stage", "prefix sweep", "difference", "bias");
-                static const char* sn2[5] = {"0 gr_read (attn)", "1 attention", "2 gr_write (attn)",
-                                             "3 gr_read (ffn)", "4 moe_route (router)"};
-                for (int k = 0; k < 5; ++k) {
-                    const double sw = sweep[k + 1] - sweep[k];
-                    const double df = acc5[(size_t) k] / reps;
-                    std::printf("  %-24s %10.3f %10.3f %11.1f%%\n", sn2[k], sw, df,
-                                sw != 0.0 ? 100.0 * (df / sw - 1.0) : 0.0);
-                }
-                std::printf("  %-24s %10.3f   (full pre, 48 layers)\n", "prefix 5 total", sweep[5]);
-            }
-        }
-        std::printf("\n  compare `--gpu-only-full`, which replays the same work as TWO graphs per layer.  The\n");
-        std::printf("  three sum slightly above it because each launch carries the driver's gap.\n");
-        strata::core::session_graphs_free(gr);
-        strata::core::doorbell_free(db);
-        cudaFree(d_next);
-        return 0;
-    }
-
-    if (o.graph_only) {
-        strata::core::doorbell_reset(db);
-        // one warm pass so the first launch does not pay for page mapping
-        if (!strata::core::session_replay(g, 0, 0, ss, gr, main_cs, err)) {
-            std::fprintf(stderr, "mantissa generate: session_replay warm: %s\n", err.c_str());
-            return 1;
-        }
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "mantissa generate: session_replay warm faulted\n");
-            return 1;
-        }
-        const int reps = 20;
-        const Clock::time_point t0 = Clock::now();
-        for (int r = 0; r < reps; ++r) {
-            if (!strata::core::session_replay(g, 0, 0, ss, gr, main_cs, err)) {
-                std::fprintf(stderr, "mantissa generate: session_replay: %s\n", err.c_str());
-                return 1;
-            }
-        }
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "mantissa generate: session_replay faulted: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return 1;
-        }
-        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / (double) reps;
-        std::printf("pre graphs only   %8.2f ms per token over %lld layers  ->  %.2f tok/s of GPU work\n", ms,
-                    (long long) g.n_layers, ms > 0 ? 1000.0 / ms : 0.0);
-        std::printf("                  %8.3f ms per layer\n", ms / (double) g.n_layers);
-        return 0;
-    }
-
-    // ---- R0.3: THE TRUE PER-TOKEN GPU FLOOR.
-    //
-    // `--graph-only` above launches ONLY `gr.execs[l]`, the `pre` graphs.  It omits the 48 `post` graphs - the
-    // shared expert, the combine and the second `gr_write` - and the LM head.  Everything this project published
-    // as "39.8 ms pure GPU" came from that loop while being described as the whole GPU, which also made the
-    // "host's share = 49.4 - 39.8 = 9.6 ms" figure wrong by however much the missing work costs.  See
-    // Memory/ERRORS.md A4/A5.
-    //
-    // This flag is what "pure GPU" has to mean, and it replaces that number everywhere.  No pool runs, so
-    // `parts` keeps whatever the buffer holds and the timing is GPU work alone.
-    if (o.gpu_only_full) {
-        strata::core::doorbell_reset(db);
-        const int reps = 20;
-        double ms_layers = 0, ms_head = 0;
-        for (int r = -1; r < reps; ++r) {          // r == -1 is the warm pass, not counted
-            const Clock::time_point t0 = Clock::now();
-            if (!strata::core::session_replay_full(g, 0, 0, ss, gr, main_cs, err)) {
-                std::fprintf(stderr, "mantissa generate: session_replay_full: %s\n", err.c_str());
-                return 1;
-            }
-            // The sync is INSIDE the interval on purpose: it is the wait for the GPU, so t1 - t0 is GPU time.
-            if (cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
-                std::fprintf(stderr, "mantissa generate: gpu-only-full layers faulted: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return 1;
-            }
-            const Clock::time_point t1 = Clock::now();
-            if (!run_head(main_cs)) {
-                std::fprintf(stderr, "mantissa generate: gpu-only-full lm_head: %s\n", err.c_str());
-                return 1;
-            }
-            if (cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
-                std::fprintf(stderr, "mantissa generate: gpu-only-full head faulted: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return 1;
-            }
-            const Clock::time_point t2 = Clock::now();
-            if (r < 0) continue;
-            ms_layers += std::chrono::duration<double, std::milli>(t1 - t0).count();
-            ms_head += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        }
-        ms_layers /= (double) reps;
-        ms_head /= (double) reps;
-        const double ms = ms_layers + ms_head;
-        std::printf("GPU floor pre+post+head %7.2f ms per token  ->  %.2f tok/s of GPU work\n", ms,
-                    ms > 0 ? 1000.0 / ms : 0.0);
-        std::printf("                  %8.3f ms layers (%lld x pre+post)\n", ms_layers, (long long) g.n_layers);
-        std::printf("                  %8.3f ms per layer\n", ms_layers / (double) g.n_layers);
-        std::printf("                  %8.3f ms LM head\n", ms_head);
-        return 0;
-    }
-
     // ---- **THE TOKEN PATH ALLOCATES NOTHING (P2.T10, review finding H3).**
     //
     // `session_loop` used to allocate its pinned staging buffer, its probe event and its host pin ON EVERY
@@ -4235,15 +3413,14 @@ int main(int argc, char** argv) {
         strata::core::SessionLoopScratch* p;
         ~ScratchFree() { if (p != nullptr) p->free(); }
     } scratch_free{&loop_scratch};
-    // Initialised unconditionally, including under --no-pool: the loop validates the scratch it is handed, so
-    // passing a default-constructed one is an error rather than a fallback.  (It was, and the guard caught it -
-    // which is the point of the guard.)  One allocation at setup either way.
+    // Initialised unconditionally: the loop validates the scratch it is handed, so passing a default-constructed one is
+    // an error rather than a fallback.
     if (!loop_scratch.init((size_t) K * g.n_embd * 4, err)) {
         std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
         return 1;
     }
-    // Plan v0.3 P3: the whole token as ONE graph whenever nothing needs a host step between the ring and post[l]
-    // (the VRAM expert tier and the per-layer dumps do).  `--no-token-graph` keeps two graphs per layer.
+    // Plan v0.3 P3: the whole token as ONE graph whenever nothing needs a host step between the ring and post[l] (a VRAM
+    // expert tier filled on demand does).
     strata::core::TokenGraph tgraph;
     struct TokenGraphFree {
         strata::core::TokenGraph* p;
@@ -4255,8 +3432,8 @@ int main(int argc, char** argv) {
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
     strata::core::TokenHits thits;
-    const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
-    if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
+    const bool graph_hits = hit_fn != nullptr && !profile.empty();
+    if (graph_hits) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
         int64_t resident = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
@@ -4298,8 +3475,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mantissa generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
-    if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
-        (hit_fn == nullptr || thits.on()) && !native_pack) {
+    if ((hit_fn == nullptr || thits.on()) && !native_pack) {
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
                                                  tgraph, err, thits.on() ? &thits : nullptr)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
@@ -4309,13 +3485,6 @@ int main(int argc, char** argv) {
     }
 
     // ================================ WHERE THE HOST TERM GOES, PER TOKEN ================================
-    //
-    // **`--gpu-only-full` MEASURES THE 48 LAYER GRAPHS AND THE LM HEAD AND NOTHING ELSE.**  It never enters
-    // this loop, so it does not run `ple_stage_token`, `embed_row`, the whole-vocabulary logits readback, the
-    // NaN scan or the sampler - and `--no-pool --stats` against that floor was being read as "the per-layer
-    // round trip costs 12.4 ms" when an unknown part of it is per TOKEN, not per layer.  That is the same error
-    // the review catalogued as A4/A5, one level down: a difference between two measurements attributed to a
-    // mechanism that neither of them isolates.
     //
     // Six accumulators, because the six have different fixes.  Reported in `--stats` as ms/token.  **The
     // boundary after the layer loop is the one that matters**: without it the head's interval swallows all 48
@@ -4451,7 +3620,7 @@ int main(int argc, char** argv) {
         // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card the
         // cache already filled to its reserve, that is the over-subscription the auto sizing avoids - so the
         // prompt chunk is halved until its buffers fit in the lendable slots (a smaller chunk only reads slower)
-        if (!o.no_prefill_borrow && d_res != nullptr) {
+        if (prefill_borrow && d_res != nullptr) {
             int64_t chunk = o.prefill_chunk;
             if (const int64_t k = plan_lend(chunk); k > 0) {
                 if (o.prefill_auto)
@@ -4543,7 +3712,7 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         // Layer split: `ver` runs layers [0, K1) and hands its residual to the next stage's verifier, and so on; the
         // last runs the head.  The hand-offs are mapped pinned memory, portable: a stage on another GPU reads it.
-        // (--split-device 0: the second stage on this GPU, sharing its weights, session and cache - the A/B.)
+        // (one GPU: the second stage on this GPU, sharing its weights, session and cache - the A/B.)
         strata::core::Verifier ver_same;
         SplitDrive split_drive;
         auto stage_ver = [&](int st) -> strata::core::Verifier& {
@@ -4623,13 +3792,11 @@ int main(int argc, char** argv) {
         }
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();
-            if (st > 0) stage_ver(st).set_split(o.spec_split);
         }
         // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
         const strata::core::PoolMultiFn win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
         void* const win_pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
         mem_mark("the verifier and the drafter's binding");
-        ver.set_split(o.spec_split);
         std::vector<int64_t> cur;
         // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens
         // it has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the
@@ -5502,16 +4669,6 @@ int main(int argc, char** argv) {
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
-            std::array<int64_t, 3> remote_before{};
-            std::array<int64_t, 3> launches_before{};
-            std::array<uint64_t, 3> compact_before{}, full_before{};
-            for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
-            {
-                remote_before[(size_t) r] = remote_experts[(size_t) r].computed();
-                launches_before[(size_t) r] = remote_experts[(size_t) r].launched_layers();
-                compact_before[(size_t) r] = remote_experts[(size_t) r].returned_bytes();
-                full_before[(size_t) r] = remote_experts[(size_t) r].full_row_bytes();
-            }
             cur = ids;
             const Clock::time_point r0 = Clock::now();
             // ---- where this request starts reading: the live session, or a checkpoint, whose tokens AND pictures are
@@ -6016,13 +5173,14 @@ int main(int argc, char** argv) {
             // A prompt read from token 0 also stops at its FIRST turn boundary: the end of the system prompt (with
             // the tools), which every new chat of the same client shares.  That checkpoint becomes the chain's root,
             // which the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.
-            // (PR #65, code-martin.)  Only for a system prompt of --prompt-cache-root tokens or more: a small one
-            // is cheaper to read again than the extra part costs (~0.3 s).
+            // (PR #65, code-martin.)  Only for a system prompt of kRootMin tokens or more: a small one is cheaper
+            // to read again than the extra part costs (~0.3 s).
+            constexpr int64_t kRootMin = 2048;
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && read_from == 0)
+            if (o.prompt_cache > 0 && o.turn_token >= 0 && read_from == 0)
                 for (int64_t i = 1; i < turn_at; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
-                        if (i >= o.prompt_cache_root) root_at = i;
+                        if (i >= kRootMin) root_at = i;
                         break;
                     }
             // keep=K, the start new chats share, not kept yet: read up to it in a part of its own, whatever its size
@@ -6770,15 +5928,6 @@ int main(int argc, char** argv) {
             if (sfx_windows > 0)
                 std::fprintf(stderr, "mantissa serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
-            for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
-                std::fprintf(stderr, "mantissa serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
-                                     "(%.1f MiB with full rows) in this request; host %.0f ms staging+launching, %.0f ms "
-                                     "waiting for it (since start)\n", r + 1,
-                             (long long) (remote_experts[(size_t) r].computed() - remote_before[(size_t) r]),
-                             (long long) (remote_experts[(size_t) r].launched_layers() - launches_before[(size_t) r]),
-                             (double) (remote_experts[(size_t) r].returned_bytes() - compact_before[(size_t) r]) / 1048576.0,
-                             (double) (remote_experts[(size_t) r].full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
-                             remote_experts[(size_t) r].ms_begin(), remote_experts[(size_t) r].ms_wait());
         }
         save_learned(true);   // (QUIT, or the server's end closed stdin)
         return 0;
@@ -6790,8 +5939,6 @@ int main(int argc, char** argv) {
     int64_t spec_pos = 0;   // plan v0.3 P6: where the speculative loop starts (0 = not used)
     strata::prefill::Prefill prefill;
     double prefill_batched_ms = 0;
-    std::FILE* final_r = o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");
-    std::vector<float> final_r_host(final_r ? (size_t) (g.hc * g.n_embd) : 0);
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
     bool spec_go = false;   // the speculative loop runs (spec_pos can be 0: a native pack's prompt read by windows)
@@ -6806,7 +5953,7 @@ int main(int argc, char** argv) {
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
-        if (!o.no_prefill_borrow && !host_res.empty() && d_res != nullptr) {
+        if (prefill_borrow && !host_res.empty() && d_res != nullptr) {
             int64_t chunk = o.prefill_chunk;
             int64_t k = plan_lend(chunk);             // auto: the largest chunk that fits; fixed: halved to fit
             const int64_t request_sized = request_chunk(n_batched, chunk);
@@ -6863,7 +6010,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "mantissa generate: prompt chunk %lld -> %lld tokens: its own buffers, %lld MiB of "
                                      "VRAM free\n", (long long) was, (long long) o.prefill_chunk, (long long) (free_b >> 20));
         }
-        if (!o.no_pool) prefill.set_cpu_pool(&pool);
+        prefill.set_cpu_pool(&pool);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -6991,7 +6138,7 @@ int main(int argc, char** argv) {
         // figure is a WALL-CLOCK rate: everything one token costs, PLE advance to sampled id.  A rate that
         // excludes real per-token work is not a rate anyone can plan against.
         const Clock::time_point t0 = Clock::now();
-        // **THE PLE'S TOKEN WINDOW ADVANCES HERE, ONCE PER TOKEN, AND `ple_stage_token` RUNS OUTSIDE THE
+        // **THE PLE'S TOKEN WINDOW ADVANCES HERE, ONCE PER TOKEN, AND `ple_issue_token` RUNS OUTSIDE THE
         // CAPTURE.**  Both are the driver's job: `ngram_rows` is a host hash over the last three tokens and the
         // table gather is a host read, so either one inside a captured graph would run once at capture time and
         // replay forever.  `ple_prev` is OLDEST FIRST and `-1` means "no predecessor", which `ngram_rows`
@@ -7037,31 +6184,17 @@ int main(int argc, char** argv) {
         drive.d.experts = 0;
         drive.d.failed = false;
         err.clear();
-        if (o.no_capture) {
-            if (!strata::core::session_token(wt, g, pos, /*pos_base=*/0, ss, d_parts, main_cs,
-                                             o.sync_every_layer, err)) {
-                std::fprintf(stderr, "mantissa generate: session_token: %s\n", err.c_str());
+        strata::core::doorbell_reset(db);
+        if (tgraph.captured) {
+            if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
+                                                 loop_scratch.y_miss, main_cs, err)) {
+                std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
                 return 1;
             }
-        } else {
-            strata::core::doorbell_reset(db);
-            if (tgraph.captured) {
-                if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
-                                                     loop_scratch.y_miss, main_cs, err)) {
-                    std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
-                    return 1;
-                }
-            } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user, /*overlap=*/true, main_cs,
-                                        err, layer_stage, &loop_scratch)) {
-                std::fprintf(stderr, "mantissa generate: session_loop: %s\n", err.c_str());
-                return 1;
-            }
-        }
-        if (final_r != nullptr) {
-            cudaMemcpy(final_r_host.data(), ss.R, final_r_host.size() * sizeof(float), cudaMemcpyDeviceToHost);
-            const int64_t posrec[2] = {pos, tok};
-            std::fwrite(posrec, sizeof posrec, 1, final_r);
-            std::fwrite(final_r_host.data(), sizeof(float), final_r_host.size(), final_r);
+        } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user, main_cs, err,
+                                               &loop_scratch)) {
+            std::fprintf(stderr, "mantissa generate: session_loop: %s\n", err.c_str());
+            return 1;
         }
         if (drive.d.failed) {
             std::fprintf(stderr, "mantissa generate: the expert pool failed at layer %lld expert %lld: %s\n",
@@ -7070,15 +6203,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         {
-            // **THE LAYER LOOP ITSELF, WHICH IS WHAT `--gpu-only-full` HAS TO BE COMPARED AGAINST.**
+            // the layer loop itself
             const Clock::time_point n = Clock::now();
             ms_layers += std::chrono::duration<double, std::milli>(n - tp).count();
             tp = n;
-        }
-        // ---- the ladder for THIS position, in the order `session_loop` filled it: layer 0 first.
-        if (layer_dump != nullptr) std::fwrite(layer_stage, sizeof(float), layer_floats, layer_dump);
-        if (half_dump != nullptr) {
-            std::fwrite(half_stage, sizeof(float), (size_t) g.n_layers * (size_t) half_stride, half_dump);
         }
         if (!run_head(token_stream)) {
             std::fprintf(stderr, "mantissa generate: lm_head: %s\n", err.c_str());
@@ -7089,7 +6217,7 @@ int main(int argc, char** argv) {
         // memory access" at a plane offset that has nothing to do with the fault, and the layer that actually
         // faulted had completed its own error checks successfully - because its kernels had not run yet.  A
         // sticky error surfaces at the next SYNCHRONISING call, which is whatever happens to come next.
-        if (!o.stream_token && cudaDeviceSynchronize() != cudaSuccess) {
+        if (!native && cudaDeviceSynchronize() != cudaSuccess) {
             std::fprintf(stderr, "mantissa generate: the device faulted in lm_head at position %lld: %s\n",
                          (long long) pos, cudaGetErrorString(cudaGetLastError()));
             return 1;
@@ -7101,7 +6229,7 @@ int main(int argc, char** argv) {
         }
         const bool emit_logits = dump != nullptr &&
             strata::program::logits_selection::selected(pos, dump_positions, o.logits_stride);
-        const bool read_logits = !o.stream_token || o.check_logits || emit_logits;
+        const bool read_logits = !native || emit_logits;
         if (read_logits && (cudaMemcpyAsync(logits.data(), d_logits, (size_t) n_vocab * 4,
                                            cudaMemcpyDeviceToHost, (cudaStream_t) token_stream) != cudaSuccess ||
                             cudaStreamSynchronize((cudaStream_t) token_stream) != cudaSuccess)) {
@@ -7143,17 +6271,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa generate: reading the sampled token back failed: %s\n",
                          cudaGetErrorString(cudaGetLastError()));
             return 1;
-        }
-        // The sampled-token synchronization also completes every captured QSA
-        // status readback. Retain one status per layer so a later layer cannot
-        // hide an earlier failure; no extra synchronization or token allocation.
-        if (o.native_flash_attn_short) for (int64_t i = 0; i < g.n_qsa_layers(); ++i) {
-            const int32_t status = ss.qsa_states[i].host_step[strata::kernels::kStepCount];
-            if (status != 0) {
-                std::fprintf(stderr, "mantissa generate: native attention status %d at QSA layer %lld, position %lld\n",
-                             status, (long long) i, (long long) pos);
-                return 1;
-            }
         }
         if (next < 0 || next >= n_vocab) {
             std::fprintf(stderr, "mantissa generate: the sampler returned %d, outside 0..%lld\n", next,
@@ -7200,16 +6317,6 @@ int main(int argc, char** argv) {
     const bool ended = o.stop_eos && !produced.empty() &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) produced.back()) != o.eos_ids.end();
     if (spec_go && (int64_t) produced.size() < o.max_new && !ended) {
-        std::vector<int64_t> oracle;
-        if (!o.spec_oracle.empty()) {
-            std::ifstream in(o.spec_oracle);
-            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            std::string e;
-            if (!in || !parse_i64_list(text.c_str(), oracle, e)) {
-                std::fprintf(stderr, "mantissa generate: cannot read --spec-oracle %s\n", o.spec_oracle.c_str());
-                return 2;
-            }
-        }
         if (thits.d_res == nullptr) {
             std::fprintf(stderr, "mantissa generate: --spec needs the device residency table (--expert-profile, "
                                  "--expert-cache and the token graph)\n");
@@ -7252,7 +6359,6 @@ int main(int argc, char** argv) {
         }
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
-        ver.set_split(o.spec_split);
         drive.d.plan = ver.plan_sink();
         const bool pcie_on0 = o.pcie_auto &&
                               pcie_start_on(from_gguf, from_gguf ? gguf_src.resident_blobs() : 0, g.n_layers * g.n_expert);
@@ -7399,7 +6505,7 @@ int main(int argc, char** argv) {
         }
         std::vector<int32_t> window((size_t) o.spec), outv((size_t) o.spec);
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
-        int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
+        int64_t rounds = 0, drafts_total = 0, drafts_ok = 0;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
@@ -7435,7 +6541,7 @@ int main(int argc, char** argv) {
         std::string wt_line;   // (MANTISSA_WINDOW_TRACE: this window's sizes as the policy saw them)
         while ((int64_t) produced.size() < o.max_new) {
             const Clock::time_point t0 = Clock::now();
-            int T = S_mtp;
+            int T = use_mtp || use_df ? S_mtp : 1;   // (no drafter: only a lookup fills a longer window)
             if (mtp_sized) T = mtp_window.rows(dprob.data(), S_mtp - 1);
             else if (use_mtp && min_p > 0.0f) {
                 T = 1;
@@ -7467,13 +6573,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             window[0] = x;
-            for (int i = 1; i < T; ++i) {
-                const size_t at = produced.size() - 1 + (size_t) i;
-                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : (use_mtp || use_df) ? drafts[(size_t) i - 1]
-                                                    : at < oracle.size() ? (int32_t) oracle[at] : 0;
-                if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
-                window[(size_t) i] = d;
-            }
+            for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf[(size_t) i - 1] : drafts[(size_t) i - 1];
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
@@ -7726,25 +6826,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mantissa generate: cannot finish logits dump\n");
         return 1;
     }
-    if (layer_dump != nullptr) {
-        std::fclose(layer_dump);
-        cudaFreeHost(layer_stage);
-        std::printf("%-24s %s (%lld layers + the input x %d streams x %lld per position)\n", "layers dumped",
-                    o.dump_layers.c_str(), (long long) g.n_layers, (int) g.hc, (long long) g.n_embd);
-    }
-    if (half_dump != nullptr) {
-        std::fclose(half_dump);
-        cudaFreeHost(half_stage);
-        std::printf("%-24s %s (%lld layers x %llu per position)\n", "halves dumped", o.dump_halves.c_str(),
-                    (long long) g.n_layers, (unsigned long long) half_stride);
-    }
     if (routing != nullptr) {
         std::fclose(routing);
         drive.routing = nullptr;
         std::printf("%-24s %s (%lld records of layer, k, ids, weights)\n", "routing dumped",
                     o.dump_routing.c_str(), (long long) drive.calls);
     }
-    if (o.stage_timing) strata::core::stage_timing_report(g.n_layers);
 
     const int64_t decoded = (int64_t) produced.size();
     std::printf("prompt  :");
@@ -7759,58 +6846,10 @@ int main(int argc, char** argv) {
         std::printf("%-24s %lld tokens in %.1f ms  ->  %.2f tok/s  (time to first token %.1f ms)\n", "prefill",
                     (long long) (n_prompt - 1), prefill_ms,
                     prefill_ms > 0 ? 1000.0 * (double) (n_prompt - 1) / prefill_ms : 0.0, ttft_ms);
-    if (!o.dump_mixed.empty()) {
-        std::vector<float> mx((size_t) g.n_embd);
-        if (cudaMemcpy(mx.data(), ss.block.mixed, mx.size() * sizeof(float), cudaMemcpyDeviceToHost) !=
-            cudaSuccess) {
-            std::fprintf(stderr, "mantissa generate: reading mixed back failed\n");
-            return 1;
-        }
-        std::FILE* mf = std::fopen(o.dump_mixed.c_str(), "wb");
-        if (mf == nullptr) {
-            std::fprintf(stderr, "mantissa generate: cannot write %s\n", o.dump_mixed.c_str());
-            return 1;
-        }
-        std::fwrite(mx.data(), sizeof(float), mx.size(), mf);
-        std::fclose(mf);
-        double s2 = 0, mag = 0;
-        for (float v : mx) { s2 += (double) v * (double) v; mag += std::fabs((double) v); }
-        std::printf("%-24s %s (n_embd %lld, rms %.5g, mean|.| %.5g)\n", "mixed dumped", o.dump_mixed.c_str(),
-                    (long long) g.n_embd, std::sqrt(s2 / (double) mx.size()), mag / (double) mx.size());
-    }
-
-    // ---- the residual, for bisecting the head against the layers (see `dump_residual`'s note)
-    if (!o.dump_residual.empty()) {
-        std::vector<float> R((size_t) g.hc * g.n_embd);
-        if (cudaMemcpy(R.data(), ss.R, R.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            std::fprintf(stderr, "mantissa generate: reading R back failed\n");
-            return 1;
-        }
-        std::FILE* rf = std::fopen(o.dump_residual.c_str(), "wb");
-        if (rf == nullptr) {
-            std::fprintf(stderr, "mantissa generate: cannot write %s\n", o.dump_residual.c_str());
-            return 1;
-        }
-        const int32_t hdr[2] = {(int32_t) g.hc, (int32_t) g.n_embd};
-        std::fwrite(hdr, sizeof hdr, 1, rf);
-        std::fwrite(R.data(), sizeof(float), R.size(), rf);
-        std::fclose(rf);
-        double mag = 0, mx = 0;
-        int bad = 0;
-        for (float v : R) {
-            if (!std::isfinite(v)) ++bad;
-            else { mag += std::fabs((double) v); mx = std::max(mx, (double) std::fabs((double) v)); }
-        }
-        std::printf("%-24s %s (%d x %lld, nonfinite %d, mean|.| %.4g, max|.| %.4g)\n", "residual dumped",
-                    o.dump_residual.c_str(), (int) g.hc, (long long) g.n_embd, bad, mag / (double) R.size(), mx);
-    }
-
     if (o.stats) {
         std::printf("%-24s %.3f ms/token (WALL CLOCK: embed, layers, head, sample)\n", "  per token", decode_ms);
-        // **THE PER-TOKEN HOST TERM, WHICH `--gpu-only-full` CANNOT SEE.**  That measurement never enters the
-        // token loop, so it excludes all six of these.  On the 78-token fixture + 200 generated tokens the six
-        // sum to ~9 ms of non-layer work against ~1.5 ms of actual head GPU work - 16% of the token, and it is
-        // not the pool.
+        // **THE PER-TOKEN HOST TERM.**  On the 78-token fixture + 200 generated tokens the six sum to ~9 ms of
+        // non-layer work against ~1.5 ms of actual head GPU work - 16% of the token, and it is not the pool.
         if (phase_tokens > 0) {
             const double pt = (double) phase_tokens;
             std::printf("%-24s PLE %.3f  embed %.3f  LAYERS %.3f  head %.3f  readback %.3f  sample %.3f  "
@@ -7841,9 +6880,6 @@ int main(int argc, char** argv) {
                         "  pool phases", wp / per, dr / per, rp / per);
         }
         std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
-        for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
-            std::printf("  CUDA%d experts           %lld routed entries computed\n",
-                        r + 1, (long long) remote_experts[(size_t) r].computed());
         // ---- **R4's DISPATCH MEASUREMENT: h, ON THE ENGINE'S OWN ROUTING.**  No offline trace, no corpus
         // question, no k-fold - these are the ids the router actually produced on this run.  Reported as
         // hits/lookups so it can be read directly as the h the cache would deliver, and alongside `refused`
@@ -7880,8 +6916,8 @@ int main(int argc, char** argv) {
                         gr.ms_to_ring / (double) (g.n_layers * positions), decode_ms / (double) g.n_layers);
             // **THE ROUND TRIP, SPLIT AT THE RING.**  `ring latency` is the first half and stops when the ring
             // is seen; this is the second half - the driver calls after it, during which the GPU is IDLE
-            // because `post[l]` has not been launched yet.  `--no-pool` is the arm that isolates it: 38.73
-            // ms/token against a 26.32 ms pure-GPU floor is 12.4 ms of round trip with no expert work at all.
+            // because `post[l]` has not been launched yet: without the pool, 38.73 ms/token against a 26.32 ms
+            // pure-GPU floor is 12.4 ms of round trip with no expert work at all.
             //
             // Same denominator as the pool line above (the positions the loop actually ran on), so the two can
             // be added without one of them being inflated by prefill.

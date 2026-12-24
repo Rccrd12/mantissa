@@ -182,30 +182,6 @@ void silu_inplace(float* x, int64_t n, void* stream) {
     sync_if_needed(stream, "silu_inplace");
 }
 
-/// THE DOORBELL.  One thread, one INCREMENT - the cost is the launch, and inside a graph that is paid once.
-///
-/// **IT INCREMENTS THE MEMORY, AND IT DOES NOT TAKE THE VALUE AS AN ARGUMENT.**  The first version did -
-/// doorbell_ring(d_seq, *(h_seq) + 1u) - and that is a CLONED LITERAL: the expression is evaluated on the HOST
-/// at CAPTURE time, so the graph rings 1 on every replay and a host waiting for a change waits forever.  It
-/// would have looked like a working doorbell on the first token, which is the worst way for it to be wrong.
-/// **THE FENCE IS NOT DECORATION, AND ITS ABSENCE WAS COSTING ~10 ms PER TOKEN ON THE HOST SIDE.**
-///
-/// The ring PUBLISHES three buffers the host is about to read - `h_x_f`, `h_ids`, `h_weights` - so the increment
-/// must be ordered after their writes, or the host can observe the ring and then read a payload that has not
-/// landed.  `__threadfence_system()` is what orders them, and it covers the HOST as well as the device, which is
-/// the whole point: the reader is the CPU.
-///
-/// Without it the host loop was compensating with a driver call.  `session_loop` polled with `cudaEventQuery`
-/// on EVERY spin iteration, because round 195 had measured that a memory-only spin never saw the datum flip -
-/// and that measurement was right about the symptom and wrong about the cause.  The cause is this missing fence:
-/// the write was not ordered into host-visible memory, so no amount of reading it would show it, and the driver
-/// call was flushing the whole pipeline enough to make it appear.  A 10-22 us driver call per iteration is a
-/// very expensive substitute for one fence instruction.
-__global__ void doorbell_ring_kernel(uint32_t* seq) {
-    __threadfence_system();
-    *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
-}
-
 __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
     const uint32_t want = *seq;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
@@ -272,6 +248,25 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     check_launch("copy_from_mapped");
 }
 
+/// THE RING IS AN INCREMENT, AFTER A FENCE.
+///
+/// **IT INCREMENTS THE MEMORY, AND IT DOES NOT TAKE THE VALUE AS AN ARGUMENT.**  The first version did -
+/// a ring of `*(h_seq) + 1u` - and that is a CLONED LITERAL: the expression is evaluated on the HOST
+/// at CAPTURE time, so the graph rings 1 on every replay and a host waiting for a change waits forever.  It
+/// would have looked like a working doorbell on the first token, which is the worst way for it to be wrong.
+/// **THE FENCE IS NOT DECORATION, AND ITS ABSENCE WAS COSTING ~10 ms PER TOKEN ON THE HOST SIDE.**
+///
+/// The ring PUBLISHES three buffers the host is about to read - `h_x_f`, `h_ids`, `h_weights` - so the increment
+/// must be ordered after their writes, or the host can observe the ring and then read a payload that has not
+/// landed.  `__threadfence_system()` is what orders them, and it covers the HOST as well as the device, which is
+/// the whole point: the reader is the CPU.
+///
+/// Without it the host loop was compensating with a driver call.  `session_loop` polled with `cudaEventQuery`
+/// on EVERY spin iteration, because round 195 had measured that a memory-only spin never saw the datum flip -
+/// and that measurement was right about the symptom and wrong about the cause.  The cause is this missing fence:
+/// the write was not ordered into host-visible memory, so no amount of reading it would show it, and the driver
+/// call was flushing the whole pipeline enough to make it appear.  A 10-22 us driver call per iteration is a
+/// very expensive substitute for one fence instruction.
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                         float* w_out, uint32_t* seq) {
@@ -301,13 +296,6 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
     if (n <= 0) return;
     copy_i32_from_mapped_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n);
     check_launch("copy_i32_from_mapped");
-}
-
-void doorbell_ring(uint32_t* d_seq, void* stream) {
-    if (d_seq == nullptr) return;
-    doorbell_ring_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_seq);
-    check_launch("doorbell_ring");
-    sync_if_needed(stream, "doorbell_ring");
 }
 
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {

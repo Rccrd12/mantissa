@@ -861,7 +861,7 @@ struct Engine : RowBufs {
     // through the page cache) while the GPU runs the cached ones; the cache takes in at most admit_max of them a token,
     // the ones picked more often than the slot they replace (freq: picks per layer and expert)
     std::unique_ptr<g4cpu::Pool> pool;
-    bool lane = false, cpu_lane = true;
+    bool lane = false;
     static constexpr int admit_max = 16;   // (16 against 8 +1-2% after a 4K prompt, 32 no more)
     int admit_left = 0;
     std::vector<uint32_t> freq;
@@ -1696,7 +1696,7 @@ struct Engine : RowBufs {
         // else half the hardware threads)
         int threads = g4cpu::perf_cores() > 0 ? g4cpu::perf_cores() : (int) std::thread::hardware_concurrency() / 2;
         if (const char* v = std::getenv("NEMO_CPU_THREADS")) threads = std::atoi(v);
-        if (cpu_lane && threads > 0 && types_ok && g4cpu::available()) {
+        if (threads > 0 && types_ok && g4cpu::available()) {
             // (the workers aren't tied to cores: on the 285H a pinned worker a DPC or another process took its core from
             // held the whole phase, and unpinned the lane ran 16.9 tok/s against 14.6)
             pool = std::make_unique<g4cpu::Pool>(threads);
@@ -1719,7 +1719,7 @@ struct Engine : RowBufs {
                 mtp = false;
             }
             std::fprintf(stderr, "nemochonk: CPU lane off (%s): the experts the cache doesn't hold copied in\n",
-                         !cpu_lane ? "--no-cpu-lane" : threads <= 0 ? "NEMO_CPU_THREADS=0" :
+                         threads <= 0 ? "NEMO_CPU_THREADS=0" :
                          !types_ok ? "an expert type without a CPU kernel" : "no AVX2");
         }
     }
@@ -3837,7 +3837,7 @@ int main(int argc, char** argv) {
     int n_gen = 0;
     double cache_gb = -1;
     int max_ctx = 8192;
-    bool serve = false, cpu_lane = true, check_batch = false, check_attn = false, vision = false;
+    bool serve = false, check_batch = false, check_attn = false, vision = false;
     int score_from = -1, score_tail = 64, check_ckpt = 0;
     std::string mtp_file;
     std::vector<int> eos;
@@ -3855,7 +3855,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") max_ctx = std::atoi(next().c_str());
         else if (a == "--serve") serve = true;
         else if (a == "--eos") eos = parse_ids(next());
-        else if (a == "--no-cpu-lane") cpu_lane = false;
+        else if (a == "--no-cpu-lane")   // an option that is gone: a config that still gives it starts
+            std::fprintf(stderr, "nemochonk: %s no longer exists, ignored (NEMO_CPU_THREADS=0 turns the CPU lane off)\n", a.c_str());
         else if (a == "--check-batch") check_batch = true;
         else if (a == "--mtp") mtp_file = next();
         else if (a == "--vision") vision = true;
@@ -3867,7 +3868,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "nemochonk: unknown argument %s\n"
                          "usage: mantissa-nemochonk --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
-                         "                          [--cache-gb G] [--max-context N] [--eos ID,..] [--no-cpu-lane]\n"
+                         "                          [--cache-gb G] [--max-context N] [--eos ID,..]\n"
                          "                          [--score-from K [--tail N] [--check-attn]] [--check-ckpt D]\n"
                          "                          [--mtp HEAD.gguf] [--vision (--serve takes pictures: GENI requests, "
                          "embeddings from mantissa-vision)]\n",
@@ -3878,7 +3879,6 @@ int main(int argc, char** argv) {
     if (model.empty() || (tokens_s.empty() && !serve)) die("--model and --tokens or --serve");
     Engine e;
     e.max_ctx = std::max(16, max_ctx);
-    e.cpu_lane = cpu_lane;
     e.mtp_path = mtp_file;
     e.load(model, cache_gb);
     if (const char* v = std::getenv("NEMO_DISK_BENCH"); v != nullptr && v[0] == '1') {
@@ -4036,7 +4036,7 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             };
             std::printf("score: %d tokens, positions %d .. %d scored, the last %d token at a time, batches of %d%s\n", n,
-                        score_from, n - 2, tail, e.PMAX, cpu_lane ? "" : ", no CPU lane");
+                        score_from, n - 2, tail, e.PMAX, e.lane ? "" : ", no CPU lane");
             if (!check_attn) {
                 show("top k", run(false));
                 return 0;
@@ -4067,7 +4067,7 @@ int main(int argc, char** argv) {
             std::printf("check-batch: %zu tokens in batches of %d (%.2f s), max |logit difference| %.3g, top token %d / %d\n",
                         toks.size(), e.PMAX, tb1 - tb, worst, argmax(a1), argmax(e.h_logits));
             e.report();
-            return worst == 0 || cpu_lane ? 0 : 1;
+            return worst == 0 || e.lane ? 0 : 1;
         }
         if (keep_all) {   // (every position's logits: token at a time)
             for (size_t i = 0; i < toks.size(); ++i) {

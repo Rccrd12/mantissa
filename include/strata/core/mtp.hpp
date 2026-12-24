@@ -44,8 +44,7 @@ public:
 
     /// Loads `rt_dir` (from tools/mtp_from_gguf.py) and allocates the layer's K/V and buffers for up to `max_t` rows.
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB.
-    bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
-              int64_t window = 32768);
+    bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
@@ -170,7 +169,8 @@ private:
     const int32_t* sh_ids_ = nullptr;
     int64_t sh_n_ = 0;
     std::string rt_dir_;
-    int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
+    static constexpr int64_t kWindow = 32768;   // the cells the draft layer's attention reaches back over
+    int64_t window_ = 0;        // kWindow on a longer context, 0 = every cell
     int64_t prompt_len_ = 0;
     float* probs_ = nullptr;
     // device
