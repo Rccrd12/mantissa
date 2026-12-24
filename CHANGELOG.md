@@ -103,6 +103,11 @@ Mistral and 6 for Gemma 4 and the models that share its engine. They were tries 
 faster, or changed the answers. None was in the app or in a config the setup writes, and the answers are the same. A
 config that still sets one of them starts as before: the name is ignored.
 
+**81 more settings of the engines are now fixed at the value they already had**: 33 of Qwen, 21 of Inkling, 21 of Mistral
+and 6 of Gemma 4 and the models that share its engine. They were internal sizes, waits and thresholds, measured once and
+not worth changing. `--pcie-mode` goes too: a config that has it still starts, and the engine says it is ignored. Reading
+a missing expert with the card's copy engine went with it. `NEMO_CKPT=0` now turns off every checkpoint of a Mistral chat.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page

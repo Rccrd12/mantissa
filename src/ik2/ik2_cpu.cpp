@@ -382,10 +382,7 @@ void post_expert(Pool& pool, ExpertJob* job, int C, int F, float gcap, float uca
 }
 
 namespace {
-int env_int(const char* name, int dflt) {
-    const char* v = std::getenv(name);
-    return v && *v ? std::max(1, std::atoi(v)) : dflt;
-}
+constexpr int rows1 = 32, rows2 = 64;   // Pool::run_experts' chunks
 }  // namespace
 
 // The chunks: [0, n * per1) a job's rows1 gate and up rows (and their activation), job-major; then [n * per1, total)
@@ -393,12 +390,10 @@ int env_int(const char* name, int dflt) {
 // ~80 KB a chunk: big enough that taking one costs nothing beside it, small enough that the efficient cores' slower
 // chunks do not hold the batch's end.
 void Pool::run_experts(ExpertJob* jobs, int n, int C, int F, float gcap, float ucap) {
-    static const int rows1 = env_int("IK2_LANE_ROWS1", 32), rows2 = env_int("IK2_LANE_ROWS2", 64);
     if (n <= 0) return;
     if (n > kMaxJobs) std::abort();
     if (b_h_.size() < (size_t) kMaxJobs * F) b_h_.assign((size_t) kMaxJobs * F, 0.0f);
     b_jobs_ = jobs, b_n_ = n, b_C_ = C, b_F_ = F, b_gcap_ = gcap, b_ucap_ = ucap;
-    b_rows1_ = rows1, b_rows2_ = rows2;
     b_per1_ = (F + rows1 - 1) / rows1, b_per2_ = (C + rows2 - 1) / rows2;
     b_total_ = n * (b_per1_ + b_per2_);
 #if defined(IK2_CPU_AVX2)
@@ -431,7 +426,6 @@ void Pool::run_experts(ExpertJob* jobs, int n, int C, int F, float gcap, float u
 
 void Pool::batch_work(uint32_t gen) {
     const int total = b_total_, n = b_n_, C = b_C_, F = b_F_, per1 = b_per1_, per2 = b_per2_;
-    const int rows1 = b_rows1_, rows2 = b_rows2_;
     const float gcap = b_gcap_, ucap = b_ucap_;
     ExpertJob* jobs = b_jobs_;
     float* hbuf = b_h_.data();
@@ -439,7 +433,7 @@ void Pool::batch_work(uint32_t gen) {
     const bool i16 = lane_i16();
     Act64* hq = b_hq_.data();
 #endif
-    float g[256], u[256];
+    float g[rows1], u[rows1];
     for (;;) {
         uint64_t v = next_.load(std::memory_order_acquire);
         int k;
@@ -452,23 +446,21 @@ void Pool::batch_work(uint32_t gen) {
         if (k < n * per1) {
             const int j = k / per1, c = k % per1;
             ExpertJob* job = &jobs[j];
-            const int r0 = c * rows1, r1 = std::min(F, r0 + rows1), m = r1 - r0;
-            auto rows = job->q8 ? q8_0_rows : nvfp4_rows;
-            for (int a = 0; a < m; a += 256) {   // (rows1 is small; the loop only guards a large IK2_LANE_ROWS1)
-                const int b0 = r0 + a, b1 = std::min(r1, b0 + 256);
+            const int r0 = c * rows1, r1 = std::min(F, r0 + rows1);
+            float* h = hbuf + (size_t) j * F;
 #if defined(IK2_CPU_AVX2)
-                if (i16 && !job->q8) {
-                    avx2::nvfp4_rows_i16(job->gate, C, b0, b1, b_xq_of_[j], g);
-                    avx2::nvfp4_rows_i16(job->up, C, b0, b1, b_xq_of_[j], u);
-                    avx2::glu(g, u, b1 - b0, job->sg, job->su, gcap, ucap, hbuf + (size_t) j * F + b0);
-                    continue;
-                }
+            if (i16 && !job->q8) {
+                avx2::nvfp4_rows_i16(job->gate, C, r0, r1, b_xq_of_[j], g);
+                avx2::nvfp4_rows_i16(job->up, C, r0, r1, b_xq_of_[j], u);
+                avx2::glu(g, u, r1 - r0, job->sg, job->su, gcap, ucap, h + r0);
+            } else
 #endif
-                rows(job->gate, C, b0, b1, job->x, g);
-                rows(job->up, C, b0, b1, job->x, u);
-                float* h = hbuf + (size_t) j * F;
-                for (int i = b0; i < b1; ++i) {
-                    const float gs = g[i - b0] * job->sg, us = u[i - b0] * job->su;
+            {
+                auto rows = job->q8 ? q8_0_rows : nvfp4_rows;
+                rows(job->gate, C, r0, r1, job->x, g);
+                rows(job->up, C, r0, r1, job->x, u);
+                for (int i = r0; i < r1; ++i) {
+                    const float gs = g[i - r0] * job->sg, us = u[i - r0] * job->su;
                     h[i] = gcap * std::tanh(gs / gcap) * (1.0f / (1.0f + std::exp(-gs))) * ucap * std::tanh(us / ucap);
                 }
             }
