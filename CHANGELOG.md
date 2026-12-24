@@ -80,21 +80,6 @@ in about 1.4 s instead of 3.
 **A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
 showed 30 GB after a 34 GB download.
 
-**60 experimental switches are gone from the engines, with the code behind them**: 18 for Qwen, 18 for Inkling, 18 for
-Mistral and 6 for Gemma 4 and the models that share its engine. They were tries that stayed off because they were no
-faster, or changed the answers. None was in the app or in a config the setup writes, and the answers are the same. A
-config that still sets one of them starts as before: the name is ignored.
-
-**81 more settings of the engines are now fixed at the value they already had**: 33 of Qwen, 21 of Inkling, 21 of Mistral
-and 6 of Gemma 4 and the models that share its engine. They were internal sizes, waits and thresholds, measured once and
-not worth changing. `--pcie-mode` goes too: a config that has it still starts, and the engine says it is ignored. Reading
-a missing expert with the card's copy engine went with it. `NEMO_CKPT=0` now turns off every checkpoint of a Mistral chat.
-
-**120 ways back to older code paths are gone too**: 72 of Qwen, 21 of Inkling, 19 of Gemma 4 and the models that share its
-engine, 8 of Mistral. Each brought back what a faster path had replaced, to compare the two. The paths the engines took
-are the ones that stay, and what still runs on other cards or short prompts stays with them. `NEMO_MMQ_MIN` and
-`NEMO_ADMIT_ASYNC` stay for tests: with them two runs of Mistral write the same tokens.
-
 **The Models page shows every size with one decimal.** Inkling 2 Mini's Gyro-S and Gyro-M, 7.7 and 8.4 GB, both read
 8 GB.
 
@@ -112,6 +97,21 @@ added later from the same place. One that another quant of the model already has
 
 **Another quant of Gemma 4 or Inkling 2 Mini is set up beside the first**, with a config of its own. It took the first
 one's place.
+
+**60 experimental switches are gone from the engines, with the code behind them**: 18 for Qwen, 18 for Inkling, 18 for
+Mistral and 6 for Gemma 4 and the models that share its engine. They were tries that stayed off because they were no
+faster, or changed the answers. None was in the app or in a config the setup writes, and the answers are the same. A
+config that still sets one of them starts as before: the name is ignored.
+
+**81 more settings of the engines are now fixed at the value they already had**: 33 of Qwen, 21 of Inkling, 21 of Mistral
+and 6 of Gemma 4 and the models that share its engine. They were internal sizes, waits and thresholds, measured once and
+not worth changing. `--pcie-mode` goes too: a config that has it still starts, and the engine says it is ignored. Reading
+a missing expert with the card's copy engine went with it. `NEMO_CKPT=0` now turns off every checkpoint of a Mistral chat.
+
+**120 ways back to older code paths are gone too**: 72 of Qwen, 21 of Inkling, 19 of Gemma 4 and the models that share its
+engine, 8 of Mistral. Each brought back what a faster path had replaced, to compare the two. The paths the engines took
+are the ones that stay, and what still runs on other cards or short prompts stays with them. `NEMO_MMQ_MIN` and
+`NEMO_ADMIT_ASYNC` stay for tests: with them two runs of Mistral write the same tokens.
 
 ## 2.1.0 (2026-12-21)
 
