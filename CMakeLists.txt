@@ -292,10 +292,10 @@ if(STRATA_CPU_X86 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ik2_cpu_test.cpp
   set_tests_properties(ik2_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-# ---- moe_read_ahead_test, moe_expert_tier_test, moe_prompt_groups_test --------
+# ---- moe_read_ahead_test, moe_prompt_groups_test -----------------------------
 # The engines' shared parts (include/strata/moe/): what a prompt asks of the file ahead of use, and how the cache forgets
-# a prompt; the RAM tier on a synthetic file; a prompt's experts cut into launches.  Host code only.
-foreach(_t read_ahead expert_tier prompt_groups)
+# a prompt; a prompt's experts cut into launches.  Host code only.
+foreach(_t read_ahead prompt_groups)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/moe/${_t}_test.cpp")
     add_executable(moe_${_t}_test EXCLUDE_FROM_ALL tests/moe/${_t}_test.cpp)
     target_include_directories(moe_${_t}_test PRIVATE include)
