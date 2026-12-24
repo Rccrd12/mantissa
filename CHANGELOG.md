@@ -60,6 +60,18 @@ waited one more token before it was used.
 **Every engine asks Windows for full speed behind other windows**, as Qwen's already did: Windows runs a program whose
 windows are all in the background on the slow cores.
 
+**llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
+Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
+the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine of Mantissa's stay on it.
+
+**Settings › Engines.** Mantissa Engine and llama.cpp, each with its version. Mantissa looks for a newer stable one by
+itself, says so, and installs it with a click; if the model does not start with it, the version before comes back.
+
+**llama.cpp is tuned for your PC by itself.** The first time one of its models is loaded, or left idle, Mantissa measures
+how much VRAM to use, the CPU threads and the prompt batch, and keeps only what is surely faster. A question stops it.
+
+**The Models page says which engine runs each model.**
+
 **Long chats stay quick.** Every key typed and every new answer drew all the messages of the chat again. Now only what
 changed is drawn, and the answers away from the screen cost nothing: in a 250-question chat, on a processor slowed four
 times as when the model runs on it, a letter shows in about 50 ms instead of 240, and an answer starts showing

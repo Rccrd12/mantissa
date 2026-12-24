@@ -2839,6 +2839,7 @@ class Service:
         self.tune_lock = threading.Lock()                # in-process live tuning state (Models > Tune for this PC)
         self.tune_state = None
         self.tune_cancel = None
+        self.tune_auto = False                           # it started by itself: a request that comes stops it
         # "idle_unload_s" / --idle-unload (as Strata's): after this long without a request the engine ends, giving back
         # its GPU memory and its pinned RAM tier, and the next request starts it again (0: never).
         self.idle_unload_s = 0.0
@@ -3865,7 +3866,7 @@ class Service:
         if not cfg:
             raise ValueError(f"{p.name}: not a config Mantissa can read")
         fam = models.family(cfg)
-        if fam not in ("qwen", "gemma4", "ik2"):
+        if fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         import calibrate as CAL
         # a drafter the last tuning switched to goes back to the one before, by Undo and by Reset alike (the setup's
@@ -3893,6 +3894,8 @@ class Service:
         new = json.loads(json.dumps(base))
         new["args"] = args
         (new.get("installer") or {}).pop("tuned", None)
+        if fam == "llama":                                  # (tuned by itself: not again after this)
+            new.setdefault("installer", {})["no_auto_tune"] = True
         try:
             import setup as SU
             if undo:                                    # (this PC's tuning: the values put back, so a setup keeps them)
@@ -3913,6 +3916,32 @@ class Service:
                  if out["changed"] else " (nothing changed)"), flush=True)
         return {**out, "running": running, "restarts": restarts}
 
+    def give_way(self) -> bool:
+        """A request came while the model is being tuned: whether the tuning stops for it (one that started by itself);
+        the request then waits for the model to load again, as after an unload."""
+        with self.tune_lock:
+            if not self.tune_auto or not self.tune_state:
+                return False
+            ev = self.tune_cancel
+        if ev is not None and not ev.is_set():
+            print("[mantissa] the tuning stops for a request; it runs again when the model is idle", flush=True)
+            self.gave_way = True
+            ev.set()
+        return True
+
+    def auto_tune(self, idle_for: float = 0) -> bool:
+        """(LlamaService: a model tuned by itself.  Mantissa's own engines are tuned when asked.)"""
+        return False
+
+    def _no_auto_tune(self) -> None:
+        """The tuning that started by itself was cancelled: this model is not tuned again unless asked."""
+        p = Path(self.config_path)
+        cfg = models.read(p)
+        if cfg:
+            new = json.loads(json.dumps(cfg))
+            new.setdefault("installer", {})["no_auto_tune"] = True
+            models._commit(p, cfg, new)
+
     def tuning(self) -> bool:
         """Whether in-process tuning is actively running (or cancelling / saving)."""
         with self.tune_lock:
@@ -3931,6 +3960,8 @@ class Service:
 
     def cancel_tuning(self) -> dict:
         """Request a clean cancellation of the active in-process tuning; previous settings stay untouched."""
+        if self.tune_auto and self.tuning():
+            self._no_auto_tune()
         with self.tune_lock:
             if not self.tune_state or self.tune_state.get("phase") not in ("running", "saving", "cancelling"):
                 return {"cancelling": False, "tuning": None}
@@ -3945,16 +3976,17 @@ class Service:
         print("[mantissa] tuning cancel requested by the user", flush=True)
         return {"cancelling": True, "tuning": self.tune_snapshot()}
 
-    def tune_model(self, name) -> dict:
+    def tune_model(self, name, auto: bool = False) -> dict:
         """The Models page's Tune for this PC: runs calibration in-process so the Models page and chats stay visible
         behind the live overlay.  Unloads the active engine to free GPU/RAM, measures every step cleanly without a
-        timeout cutoff (or stops safely on cancel), saves the fastest settings, and reloads the model if it was loaded."""
+        timeout cutoff (or stops safely on cancel), saves the fastest settings, and reloads the model if it was loaded.
+        auto: started by itself (LlamaService.auto_tune), it stops for the first request that comes."""
         p = self._model_path(name)
         if not self._is_running(p):
             raise ValueError(f"{p.name} is not the model running now: switch to it, then tune it")
         cfg = models.read(p)
         fam = models.family(cfg) if cfg else ""
-        if not cfg or fam not in ("qwen", "gemma4", "ik2"):
+        if not cfg or fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         self._restart_busy()
         import calibrate as CAL
@@ -3964,9 +3996,10 @@ class Service:
         model_title = self.model_label or cfg.get("model_name") or p.name
         cancel_ev = threading.Event()
         with self.tune_lock:
-            self.tune_cancel = cancel_ev
+            self.tune_cancel, self.tune_auto = cancel_ev, auto
             self.tune_state = {
                 "phase": "running",
+                "auto": auto,
                 "file": p.name,
                 "model": model_title,
                 "step_index": 1,
@@ -4026,8 +4059,8 @@ class Service:
                     self.tune_state["steps"][0]["detail"] = "Loading the model…"
                     self.tune_state["detail"] = "Loading the model…"
             try:
-                ok = bool(SU.calibrate_config(p, on_progress=_on_progress, cancel=cancel_ev, budget_s=None,
-                                              drafters=True))
+                ok = bool(SU.calibrate_config(p, on_progress=_on_progress, cancel=cancel_ev,
+                                              budget_s=AUTO_TUNE_S if self.tune_auto else None, drafters=True))
             except Exception as e:  # noqa: BLE001
                 err = str(e)
             self._tuned_hit = None
@@ -4037,7 +4070,8 @@ class Service:
                 err = tuned_rec.get("failed") or "Tuning did not finish"
             if new_cfg and getattr(self.engine, "spawn", None):
                 exe, _, cwd, log, env = self.engine.spawn
-                self.engine.spawn = (exe, engine_args(new_cfg), cwd, log, env)
+                args = models.llama_args(new_cfg) if models.family(new_cfg) == "llama" else engine_args(new_cfg)
+                self.engine.spawn = (exe, args, cwd, log, env)
             if was_loaded and not self.stopping and hasattr(self.engine, "restart"):
                 reload_msg = ("Reloading previous model…" if (cancel_ev.is_set() or err)
                               else "Reloading model with new settings…")
@@ -6330,12 +6364,20 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 def _spawn_llama(cmd, **kw):
     proc = subprocess.Popen(cmd, **kw, **own_signal_group())
     track_spawned(proc)
+    end_with_server(proc)                               # (Mantissa's engines see their input close; llama-server does not)
     return proc
 
 
 llamacpp.LlamaEngine.popen = staticmethod(_spawn_llama)
 llamacpp.LlamaEngine.open_log = staticmethod(lambda path: open_log(path, encoding="utf-8"))
 llamacpp.LlamaEngine.gpu_release = staticmethod(wait_gpu_release)
+
+
+TUNED_FAMILIES = ("qwen", "gemma4", "ik2", "llama")
+AUTO_TUNE_S = 300                       # a tuning that starts by itself: past this the rest stays at its defaults
+AUTO_TUNE_IDLE_S = 120                  # ... and how long the model has been idle before it does
+AUTO_TUNE_GPU_BUSY = 25                 # ... and the GPU's load (%) that says another program is using it
+AUTO_TUNE_AGAIN_S = 900                 # ... and after it stopped for a request
 
 
 class LlamaService(Service):
@@ -6347,10 +6389,79 @@ class LlamaService(Service):
 
     def __init__(self, engine, *args, **kw):
         super().__init__(engine, llamacpp.LlamaTok(engine), llamacpp.LlamaTemplate(engine), *args, **kw)
+        self.gave_way, self.tune_after = False, 0.0     # (auto_tune: it stopped for a request; not before this time)
         self.think_end_id = -1                          # (a thinking budget works: llama.cpp closes the reasoning)
 
     def reads_pictures(self) -> bool:
         return self.engine.pictures
+
+    # ---- tuned by itself: llama.cpp's own choices are the same for every PC, so each model is measured once here
+    def needs_tuning(self) -> bool:
+        """Whether the running model was never tuned on this PC with its context and images: not when its settings were
+        put in by hand, nor after the user cancelled or reset a tuning."""
+        if not self.config_path or os.environ.get("MANTISSA_AUTO_TUNE", "1").strip().lower() in ("0", "off", "no", "false"):
+            return False
+        cfg = models.read(Path(self.config_path)) or {}
+        inst = cfg.get("installer") or {}
+        tuned = inst.get("tuned") or {}
+        import calibrate as CAL
+        if inst.get("no_auto_tune") or (not tuned and not CAL.at_defaults(cfg.get("args") or [], "llama")):
+            return False
+        import setup as SU
+        return not tuned or bool(tuned.get("key")) and tuned["key"] != SU.hardware_key(cfg)
+
+    def auto_tune(self, idle_for: float = 0) -> bool:
+        """Start the tuning by itself: the model loaded, nothing running or waiting, idle for that long, no download.
+        True when it started."""
+        if not self.engine.alive() or self.tuning() or self.stopping:
+            return False
+        now = time.time()
+        if now - (self.last_request_at or self.started_at) < idle_for or now < self.tune_after:
+            return False
+        with self.status_lock:
+            if self.status.get("busy") or self.status.get("queued") or self.active:
+                return False
+        if self._pc_busy(gpu=idle_for > 0):            # (just loaded: the load is what the GPU shows)
+            self.tune_after = now + 300
+            return False
+        try:
+            if not self.needs_tuning():
+                self.tune_after = float("inf")              # (nothing to do: a changed setting starts Mantissa again)
+                return False
+            self.tune_model(Path(self.config_path).name, auto=True)
+        except Exception as e:  # noqa: BLE001 - a download, an update: tried again later
+            print(f"[mantissa] not tuned for this PC yet: {e}", flush=True)
+            self.tune_after = now + 300
+            return False
+        return True
+
+    def _pc_busy(self, gpu: bool) -> bool:
+        """A tuning would measure something else: a game or another program on the GPU, or a laptop on its battery."""
+        now = getattr(getattr(self, "telemetry", None), "now", None) or {}
+        if gpu and (now.get("gpu_util") or 0) > AUTO_TUNE_GPU_BUSY:
+            return True
+        try:
+            import psutil
+            power = psutil.sensors_battery()
+            return power is not None and power.power_plugged is False
+        except Exception:  # noqa: BLE001 - psutil is optional, and not every PC has the reading
+            return False
+
+    def _run_live_tune(self, p, cancel_ev):
+        super()._run_live_tune(p, cancel_ev)
+        if self.gave_way:
+            self.gave_way, self.tune_after = False, time.time() + AUTO_TUNE_AGAIN_S
+            with self.tune_lock:
+                self.tune_state = None                      # (nobody cancelled it: nothing to say)
+
+    def start_idle_unload(self):
+        super().start_idle_unload()
+
+        def loop():
+            while not self.stopping:
+                time.sleep(15)
+                self.auto_tune(AUTO_TUNE_IDLE_S)
+        threading.Thread(target=loop, daemon=True).start()
 
     def check_request(self, req: dict) -> None:
         check_request_sampling(req)
@@ -6396,6 +6507,8 @@ class LlamaService(Service):
 
     def _loaded(self, cancel=None):
         """The model loaded: its tokenizer and template are llama.cpp's to read, so a prompt needs it."""
+        if self.tuning():
+            self.give_way()
         if not self.engine.alive():
             with self._turn([False, False], cancel, units=None):
                 if cancel is not None and cancel.is_set():
@@ -7735,6 +7848,7 @@ def make_handler(svc: Service):
                 return
             finally:
                 svc.fifo.release()
+            svc.auto_tune()                                 # (a model never tuned here: measured now, the page shows it)
             self._json(200, {"model": name, "status": {"value": "loaded"}})
 
         # ------------------------------------------------------------ the model API (serve/model_api.py)
@@ -9086,7 +9200,7 @@ def make_handler(svc: Service):
                     self._json(200, svc.detokenize(req))
                     return
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and (
-                        svc.reloading() or svc.updater.busy() or svc.tuning()):
+                        svc.reloading() or svc.updater.busy() or (svc.tuning() and not svc.give_way())):
                     # a context change is reloading the model, Mantissa is updating, or live tuning is running
                     why = ("Mantissa is updating and starts again in a few minutes" if svc.updater.busy() else
                            "Mantissa is tuning this model for this PC; try again when it is done" if svc.tuning() else
@@ -10079,6 +10193,41 @@ def own_signal_group() -> dict:
     return {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
 
 
+_JOB = None                             # Windows: the job every end_with_server program is in, while this server runs
+
+
+def end_with_server(proc) -> None:
+    """Windows: `proc` ends when this server does, however that happens (Task Manager, a crash), and gives its GPU memory
+    back: it joins a job whose last handle is this server's.  Elsewhere the server's own end closes it (end_spawned)."""
+    global _JOB
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+
+        class Limits(ctypes.Structure):                 # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wintypes.DWORD),
+                        ("min_set", ctypes.c_size_t), ("max_set", ctypes.c_size_t), ("processes", wintypes.DWORD),
+                        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD),
+                        ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+        if _JOB is None:
+            job = k32.CreateJobObjectW(None, None)
+            limits = Limits(flags=0x2000)               # KILL_ON_JOB_CLOSE
+            if not job or not k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            _JOB = job
+        if not k32.AssignProcessToJobObject(_JOB, int(proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    except Exception as e:  # noqa: BLE001 - it runs all the same, and a usual end closes it
+        print(f"[mantissa] the engine is not tied to this server's end: {e}", flush=True)
+
+
 def track_spawned(proc) -> None:
     """Register a program the server started (engine.stop / close still end it the usual way)."""
     _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
@@ -10406,6 +10555,13 @@ def main() -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "mantissa"
     mantissa_names.alias_env(os.environ)   # (MANTISSA_* settings under the names the code and the engine read)
+    if a.config and a.engine == "mantissa" and models.family(models.read(Path(a.config))) == "llama":
+        try:                                            # (tuned here before, with this context and images: as it was)
+            import setup as SU
+            if SU.reuse_calibration(Path(a.config)):
+                print("[mantissa] the settings an earlier tuning found for this PC are back", flush=True)
+        except Exception as e:  # noqa: BLE001 - the config runs as it is
+            print(f"[mantissa] the earlier tuning was not read: {e}", flush=True)
     cfg = mantissa_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
     apply_server_env(cfg)
     with contextlib.suppress(Exception):                # (earlier runs' picture folders, a day old and their server gone)
@@ -10485,9 +10641,8 @@ def main() -> int:
         llama_args = engine_args(cfg)
         if on_llama:                                    # (llama.cpp reads the pictures itself, on the same GPU)
             mm = str((vcfg or {}).get("mmproj") or "")
-            if mm and Path(mm).is_file():
-                llama_args = llama_args + ["--mmproj", mm]
-            elif mm:
+            llama_args = models.llama_args(cfg)
+            if mm and not Path(mm).is_file():
                 print(f"[mantissa] images: off - {mm} is not here (run setup again)", flush=True)
             vcfg = None
         if vcfg and not gemma4_vision_ok(cfg):

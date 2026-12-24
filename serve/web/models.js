@@ -435,6 +435,7 @@ function showTuneResult(m, again = false) {
     } else if (t.tok_s) {
       body += `<p><b>${fmt(t.tok_s, 1)} tok/s</b> with the default settings, measured on short answers.</p>`;
     }
+    if (t.read_tok_s) body += `<p>Prompts are read at <b>${fmt(t.read_tok_s, 0)} tok/s</b>, ${pct(t.read_gain).slice(1)} faster.</p>`;
     const changed = t.changed || [];
     body += changed.length
       ? "<p>What changed:</p><table><thead><tr><th>Setting</th><th>Before</th><th>Now</th></tr></thead><tbody>" +
@@ -444,7 +445,7 @@ function showTuneResult(m, again = false) {
     const tried = t.tried || [];
     if (tried.length) {
       body += "<p>What was tried, against the defaults:</p><table><tbody>" +
-        tried.map((x) => `<tr><td>${esc(x.what)}</td><td>${pct(x.gain)}</td></tr>`).join("") + "</tbody></table>";
+        tried.map((x) => `<tr><td>${esc(x.what)}</td><td>${x.gain === null ? "did not run" : pct(x.gain)}</td></tr>`).join("") + "</tbody></table>";
     }
     const c = t.confirm;
     if (c) {
@@ -1551,7 +1552,7 @@ function ModelGroup({g, open}) {
       <div class="mdl-acts">
         ${m.running ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
         ${tab("engine", "sliders", "Engine settings", !m.ok)}${tab("overview", "info", "Details")}${tab("storage", "disk", "Storage")}
-        ${m.running && ["qwen", "gemma4", "ik2"].includes(m.family) ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
+        ${m.running && ["qwen", "gemma4", "ik2", "llama"].includes(m.family) ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
           disabled=${!!r || isTuning() || !!busyWord()} title=${tunedLine()} onClick=${() => tuneOrResult(m)}><${Icon} name="gauge" sm/>Tune for this PC</button>` : null}
         ${m.running && MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!busyWord() || isTuning()}
           onClick=${() => loadOrUnload(MS.data.loaded ? "unload" : "load")}><${Icon} name=${MS.data.loaded ? "stop" : "refresh"} sm/>${MS.data.loaded ? "Unload" : "Load"}</button>` : null}
@@ -1596,7 +1597,7 @@ function TuneDialog() {
         <div class="mdl-tune__top">
           <div class="mdl-tune__titles">
             <h2 id="mdl-tune-title">Tuning ${shortModel} for this PC</h2>
-            <p>Testing each option cleanly with no time cutoff. Your chats stay safe.</p>
+            <p>${t.auto ? "This happens once per model. A new question stops it and gets its answer." : "Testing each option cleanly with no time cutoff. Your chats stay safe."}</p>
           </div>
           <div class="mdl-tune__topacts">
             <span class=${`mdl-tune__pill${pillCls}`} role="status">${pillTxt}</span>

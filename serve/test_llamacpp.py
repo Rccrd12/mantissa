@@ -31,6 +31,9 @@ def fake(argv: list) -> int:
     if Path(opt("--model")).read_bytes() == b"bad":
         print("0.00.001 E llama_model_load: error loading model: unknown model architecture: 'bad'", flush=True)
         return 1
+    if "--override-tensor" in argv and (Path(opt("--model")).parent / "full").exists():
+        print("0.00.001 E ggml_backend_cuda: failed to allocate CUDA0 buffer: out of memory", flush=True)
+        return 1
     if (Path(opt("--model")).parent / "broken").exists():
         return 3
     if "--mmproj" in argv and Path(opt("--mmproj")).read_bytes() == b"bad":
@@ -229,6 +232,137 @@ class OnLlama(unittest.TestCase):
         s, b = self.chat("hi", reasoning_effort="none")
         self.assertFalse(b["choices"][0]["message"].get("reasoning_content"))
         self.assertEqual(self.svc.history[-1]["finish"], "stop")
+
+    def test_weights_placed_for_the_cpu(self):
+        """--cpu-weights: the output head, then the feed-forward matrices, those a CPU is quick at first."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_gguf_inspect import header
+
+        def gguf(name, tensors):
+            raw = header({"general.architecture": "llama"}, tensors)
+            p = self.d / name
+            p.write_bytes(raw + b"\0" * (-len(raw) % 32 + (len(tensors) << 20)))     # (1 MiB each)
+            return str(p)
+        row = [("token_embd.weight", [64, 64], "Q4_K"), ("output.weight", [64, 64], "Q6_K")]
+        for i, kind in enumerate(("Q4_K", "BF16", "Q6_K")):
+            row += [(f"blk.{i}.{part}.weight", [64, 64], kind) for part in ("attn_q", "ffn_up", "ffn_down")]
+        m = gguf("dense.gguf", row)
+        self.assertEqual(L.on_cpu(m, 1), r"^output\.weight=CPU")
+        self.assertEqual(L.on_cpu(m, 5), r"^output\.weight=CPU,blk\.(0|2)\.ffn_down\.weight=CPU,blk\.(0|2)\.ffn_up\.weight=CPU")
+        self.assertIsNone(L.on_cpu(m, 50))                              # (more than there is)
+        self.assertIsNone(L.on_cpu(gguf("moe.gguf", [*row, ("blk.0.ffn_up_exps.weight", [64, 64], "Q4_K")]), 1))
+        self.assertIsNone(L.on_cpu(str(self.gguf), 1))
+        eng = Engine(self.engine.spawn[0], ["--model", m, "--max-context", "4096", "--cpu-weights", "1", "--threads", "3"],
+                     log=str(self.d / "log2"))
+        self.addCleanup(eng.close)
+        cmd = eng.command()
+        self.assertIn(["--fit", "off", "--gpu-layers", "all", "--override-tensor", r"^output\.weight=CPU"],
+                      [cmd[i:i + 6] for i in range(len(cmd))])
+        self.assertNotIn("--cpu-weights", cmd)
+        (self.d / "full").touch()                                       # another program took the VRAM meanwhile
+        eng.lenient = False
+        with self.assertRaisesRegex(RuntimeError, "out of memory"):
+            eng.restart()
+        eng.lenient = True
+        eng.restart()
+        self.assertTrue(eng.alive())
+        self.assertEqual(eng.spawn[1][2:], ["--max-context", "4096", "--threads", "3"])
+
+    def tunable(self, **installer):
+        """The service with its config on disk, and a tuning that only waits to be stopped or let through."""
+        import setup as SU
+        p = self.d / "mantissa-m.json"
+        p.write_text(json.dumps({"exe": self.engine.spawn[0], "args": self.engine.spawn[1], "model_name": "m",
+                                 "installer": {"family": "llama", **installer}}))
+        self.svc.config_path, self.svc.model_management = str(p), True
+        self.began, self.go, self.budget = threading.Event(), threading.Event(), None
+
+        def tune(path, on_progress=None, cancel=None, budget_s=None, drafters=False):
+            self.budget = budget_s
+            self.began.set()
+            while not cancel.is_set() and not self.go.wait(0.02):
+                pass
+            if cancel.is_set():
+                return False
+            cfg = json.loads(path.read_text())
+            cfg["args"] += ["--ubatch-size", "1024"]
+            cfg["installer"]["tuned"] = {"settings": {"--ubatch-size": "1024"}, "key": "here"}
+            path.write_text(json.dumps(cfg))
+            return True
+        for name, new in {"calibrate_config": tune, "hardware_key": lambda cfg: "here"}.items():
+            m = mock.patch.object(SU, name, new)
+            m.start()
+            self.addCleanup(m.stop)
+        for on, name, new in ((self.svc, "_pc_busy", lambda gpu: False), (SV, "wait_gpu_release", lambda pid: None)):
+            m = mock.patch.object(on, name, new)
+            m.start()
+            self.addCleanup(m.stop)
+        self.addCleanup(self.go.set)
+        return p
+
+    def tuned(self):
+        for _ in range(200):
+            if not self.svc.tuning() and self.engine.alive():
+                return self.svc.tune_snapshot()
+            time.sleep(0.05)
+        self.fail("the tuning did not end")
+
+    def test_a_model_is_tuned_when_it_loads(self):
+        p = self.tunable()
+        self.engine.close()
+        self.assertEqual(self.req("/models/load", {})[0], 200)
+        self.assertTrue(self.svc.tuning())
+        self.assertTrue(self.began.wait(5))
+        self.assertEqual(self.budget, SV.AUTO_TUNE_S)
+        self.go.set()
+        self.assertEqual(self.tuned()["phase"], "done")
+        self.assertIn("--ubatch-size", self.engine.spawn[1])            # (running with what it found)
+        self.svc.tune_after = 0
+        self.assertFalse(self.svc.auto_tune())                          # (once)
+        s, _ = self.req("/api/models/tune-reset", {"file": p.name})
+        self.assertEqual(s, 200)
+        self.assertEqual(json.loads(p.read_text())["args"], self.engine.spawn[1][:-2])
+        self.svc.tune_after = 0
+        self.assertFalse(self.svc.auto_tune())                          # (reset: only when asked)
+
+    def test_a_request_stops_the_automatic_tuning(self):
+        p = self.tunable()
+        self.assertFalse(self.svc.auto_tune(3600))                      # (not idle for that long)
+        self.assertTrue(self.svc.auto_tune())
+        self.assertTrue(self.began.wait(5))
+        s, b = self.chat("hi")
+        self.assertEqual((s, b["choices"][0]["message"]["content"]), (200, "Hello!"))
+        self.assertIsNone(self.tuned())
+        self.assertNotIn("no_auto_tune", json.loads(p.read_text())["installer"])
+        self.assertFalse(self.svc.auto_tune())                          # (not again at once)
+        self.svc.tune_after = 0
+        self.assertTrue(self.svc.auto_tune())
+
+    def test_a_tuning_cancelled_or_asked_for(self):
+        p = self.tunable()
+        self.assertTrue(self.svc.auto_tune())
+        self.assertEqual(self.req("/api/models/tune/cancel", {})[0], 200)
+        self.assertEqual(self.tuned()["phase"], "cancelled")
+        self.svc.tune_after = 0
+        self.assertFalse(self.svc.auto_tune())
+        self.began.clear()
+        self.assertEqual(self.req("/api/models/tune", {"file": p.name})[0], 202)   # (asked for: it still runs)
+        self.assertTrue(self.began.wait(5))
+        self.assertIsNone(self.budget)
+        self.assertEqual(self.chat("hi")[0], 503)
+        self.go.set()
+        self.assertEqual(self.tuned()["phase"], "done")
+
+    def test_not_tuned_by_itself(self):
+        for args, installer in (([], {"tuned": {"key": "here"}}), ([], {"tuned": {"failed": "x"}}), (["--threads", "4"], {})):
+            p = self.tunable(**installer)
+            cfg = json.loads(p.read_text())
+            p.write_text(json.dumps({**cfg, "args": cfg["args"] + args}))
+            self.svc.tune_after = 0
+            self.assertFalse(self.svc.auto_tune(), installer)
+        self.tunable(tuned={"key": "another PC"})
+        self.svc.tune_after = 0
+        self.assertTrue(self.svc.needs_tuning())
 
     def test_a_stream_and_anthropics_api(self):
         s, raw = self.chat("hi", stream=True)
