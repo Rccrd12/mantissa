@@ -75,8 +75,6 @@ void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* s
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width n_ff_shexp)
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
-/// h16[n, r] = fp16(silu(gu[n, r]) * gu[n, FF + r])   (FF = n_ff; the grouped WMMA products' gate|up rows -> FP16 H)
-void swiglu_split(const float* gu, uint16_t* h16, int64_t n, void* stream);
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
@@ -107,8 +105,6 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
-/// y = fp32(fp16(x)): what an FP16 store of x would read back (the FP16 indexer-key experiment)
-void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 

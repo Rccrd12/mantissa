@@ -73,38 +73,21 @@ bool dequant_row(int type, const uint8_t* row, int n, float* out);
 /// The scalar version, for the test.
 bool rows_scalar(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
 
-/// Whether this CPU has WAITPKG (umonitor / umwait: a core waits for a write to a cache line in a light sleep and wakes
-/// within a microsecond or so, where a spin keeps it at full power)
-bool has_umwait();
-/// Waits in umwait's light sleep while *addr is `seen`, at most about `us` microseconds (false: no WAITPKG, nothing
-/// waited).  A write by another core or by the GPU over PCIe to the line ends the wait.
-bool umwait_while(const volatile uint32_t* addr, uint32_t seen, int us);
-
 /// A parallel for over [0, n): the workers and the caller take items from one counter; returns when all are done.
 class Pool {
 public:
-    /// pin (Windows): each worker tied to one core, the fastest first - the cores with an L3, then the higher
-    /// EfficiencyClass (a Core Ultra's P-cores, then its E-cores; its low-power E-cores, outside the L3, last) - so
-    /// a phase does not wait on a worker the OS put on a slow core; pin_caller() ties the calling thread to the first.
-    explicit Pool(int threads, bool pin = false);
+    explicit Pool(int threads);
     ~Pool();
     int size() const { return (int) th_.size() + 1; }
     /// first: run by the caller once the workers have the batch, before it takes items itself (work of its own that
     /// they need not wait for, as the GPU's launches)
     void run(int n, const std::function<void(int)>& f, const std::function<void()>* first = nullptr);
-    void pin_caller() { pin_to(0); }
     /// how long an idle worker spins for the next batch before it sleeps.  50 us covers a layer's next phase, 2 ms the
-    /// next layer (~0.5 ms later) too: better where the workers are not pinned
+    /// next layer (~0.5 ms later) too
     void set_spin_us(int us) { spin_us_.store(us); }
-    /// with WAITPKG: an idle worker waits this long for the next batch in umwait's light sleep instead of the spin
-    /// (0: the spin, as before), so the workers can wait out a layer's gap without the spin's power
-    void set_wait_us(int us) { wait_us_.store(us); }
-    const std::vector<int>& cores() const { return cores_; }
 
 private:
     void work();
-    void pin_to(int k);
-    std::vector<int> cores_;
     int take(unsigned g, int n);
     std::vector<std::thread> th_;
     // (atomic: a worker late from the last batch may read them as the next is set; take() then gives it nothing)
@@ -115,7 +98,6 @@ private:
     std::atomic<unsigned> gen_{0};
     std::atomic<int> sleeping_{0};
     std::atomic<int> spin_us_{50};
-    std::atomic<int> wait_us_{0};
     std::atomic<bool> stop_{false};
 };
 

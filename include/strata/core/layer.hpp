@@ -217,8 +217,7 @@ struct QsaState {
     /// are NVFP4 - E2M1 codes with an E4M3 scale every 16 values, the format Qwen4 was trained for.
     bool kv_nvfp4 = false;
     /// K and V are stored after kv_q4.hpp's Hadamard rotation (so q is rotated before the attention and the
-    /// output back after it): q4_0 always, NVFP4 only with MANTISSA_KV_NVFP4_ROTATE=1. (K8V4 rotates V only:
-    /// kv_hybrid.)
+    /// output back after it): q4_0 always, NVFP4 never. (K8V4 rotates V only: kv_hybrid.)
     bool kv_rotate = false;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's

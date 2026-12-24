@@ -205,10 +205,6 @@ What I tried that didn't help:
   it is ([#2](https://github.com/alesha-pro/maya-inkling-mini/issues/2)).
 * The float64 reference `ref/inkling2.py` agrees with llama.cpp on 47 of 47 top tokens, and the engine with the reference on 45 to 46 of 47.
 
-## What else is in the tree
-
-The branch also carries experimental code that the configs above leave off: a 1,048,576 token context with experts swapped between RAM and VRAM (about 9 tok/s at that depth), a CPU lane for expert products on AVX2 hosts and verified copying of text from the prompt for edits (`IK2_SUFFIX`, which the drafter replaces). They are described in [INKLING2.md](INKLING2.md), section 8.
-
 ## Credits
 
 [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith and the Maya contributors is the base, and this engine began as the Inkling 2 Small engine of Maya's pull requests #981 and #1079. [Strata](https://github.com/Niko1221/Strata) by Niko1221 is where Project Maya came from. The model is by [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini), the GGUF by [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), ggml and `mtmd` by the llama.cpp authors. The Windows / CUDA 13 build and two-GPU expert parallel are by [@cobra91](https://github.com/cobra91), Windows MSVC hardening by [@PrasoonPratham](https://github.com/PrasoonPratham) (#3), the 8 GB card path by [@ImagineNotChetng](https://github.com/ImagineNotChetng) (#4), `--parallel` continuous batching by [@joeldeteves](https://github.com/joeldeteves) (#5), and Windows `serve_multi` plus `IK2_SLOT_KEEP` conversation caching by [@mkultraware](https://github.com/mkultraware) (#10, #11).
