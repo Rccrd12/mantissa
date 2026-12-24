@@ -28,8 +28,9 @@ constexpr float kSeedTokens = 30.0f;    // ... and how many tokens of an answer 
 constexpr float kMinCount = 2.0f;       // an expert picked less than this is not worth a copy
 constexpr float kMinGain = 1.5f;        // nor one whose count is less than this above the resident one's
 constexpr float kLentGain = 0.5f;       // a borrowed slot is filled in any case: only a tie keeps its old expert
-constexpr int kSwaps = 48;              // copies a round at least, with every expert in RAM
-constexpr int kFirstSwaps = 96;         // ... and in an answer's first kFirstRounds rounds, when most are missing
+constexpr int kRoundMiB = 55;           // copied a round, with every expert in RAM: ~5 ms of the link, most of it beside the
+                                        // drafting (48 experts of the IQ3_XXS pack, ~25 of a Q4 one)
+constexpr int kFirstMiB = 110;          // ... and in an answer's first kFirstRounds rounds, when most are missing
 constexpr int kFirstRounds = 10;
 
 struct Swap {

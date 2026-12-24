@@ -345,7 +345,7 @@ struct Options {
     double pcie_auto_frac = 0.0, pcie_link_gbps = 0.0;
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts); more with every expert in RAM
-    /// (expert_tier.hpp's kSwaps).  0 = static residency.
+    /// (expert_tier.hpp's kRoundMiB).  0 = static residency.
     int adapt_every = 4;
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
@@ -1348,9 +1348,12 @@ struct TierRule {
         count = &usage;
         n_expert = g.n_expert;
         whole = all_in_ram;
-        most = (size_t) (whole ? std::max(swaps, tier::kSwaps) : swaps);
-        most_first = whole ? std::max(most, (size_t) tier::kFirstSwaps) : most;
         const auto& lay = strata::kernels::cpu::expert_layout();
+        uint64_t bytes = 0;   // of one expert of each layer
+        for (int64_t l = 0; l < g.n_layers; ++l) bytes += lay.blob_bytes(l);
+        const auto fit = [&](int mib) { return (size_t) (((uint64_t) mib << 20) * (uint64_t) g.n_layers / std::max<uint64_t>(bytes, 1)); };
+        most = whole ? std::max((size_t) swaps, fit(tier::kRoundMiB)) : (size_t) swaps;
+        most_first = whole ? std::max(most, fit(tier::kFirstMiB)) : most;
         group.resize((size_t) g.n_layers);
         for (int64_t l = 0; l < g.n_layers; ++l) {
             group[(size_t) l] = (int32_t) l;
