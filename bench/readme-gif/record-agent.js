@@ -19,6 +19,8 @@ const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf
   const b = await pw.chromium.launch({ channel: CHANNEL === 'none' ? undefined : CHANNEL, headless: true,
     args: [`--force-device-scale-factor=${SCALE}`, '--lang=en-US'] });
   const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: SCALE, colorScheme: 'dark', locale: 'en-US' });
+  // Same chats everywhere stays out of the take: this PC's chat titles would show in the sidebar, and the take in the app's
+  await ctx.route((u) => u.pathname.startsWith('/api/sync'), (r) => r.fulfill({ json: { on: false } }));
   const p = await ctx.newPage();
   await p.goto(url); await p.waitForSelector('#composer-input', { timeout: 120000 });
   await p.getByText('Ready', { exact: true }).first().waitFor({ timeout: 600000 });
