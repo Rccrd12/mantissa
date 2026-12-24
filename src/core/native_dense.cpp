@@ -23,7 +23,8 @@ namespace {
 // weight instead of 2 (~320 MB less VRAM and dense traffic per token on Qwen4 35B-A3B), and the file's exact values.
 // Read by the fused hyper-connection kernels (fused_gr.cu, WQ8) and, for prompts, dequantized to BF16 per chunk.
 // Field tests: +5-6 tok/s decode and 1354 expert slots instead of 1187 on 8 GB, more prompt speed too on 6 GB.
-// The program turns it off (native_dense_set_hc) for the modes without the fused read (--gpu-stages, layer dumps, stage timing), which only take BF16 weights.
+// The program turns it off (native_dense_set_hc) for the canonical pack, whose hyper-connection read only takes
+// BF16 weights.
 bool is_hc_weight(const std::string& name) {
     return name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_attn_up.weight") ||
            name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_down.weight") ||

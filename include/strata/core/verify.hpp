@@ -152,9 +152,6 @@ public:
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
-    /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
-    /// of the other (default on).  Set before the first `run`.
-    void set_split(bool on) { split_ = on; }
     /// the pool never plans a PCIe share (--pcie-frac 0, the DFlash 2 default): the window leaves out that path - the
     /// copy kernel and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. The windows are
     /// captured once with the path and once without, each at its first use, so it can change from a window to the next.
@@ -235,7 +232,7 @@ private:
     /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (after them on
     /// the window's stream when it cannot be had); fork / join per group, and the copy's block count (1 a multiprocessor).
     cudaStream_t side_ = nullptr;
-    cudaEvent_t ev_fork_[2] = {}, ev_join_[2] = {};
+    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     int side_blocks_ = 0;
     bool commit_pending_ = false;
 
@@ -264,9 +261,6 @@ private:
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
-    void set_plan_slot(int grp);
-    bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
-    int groups_[9] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
 
     // device

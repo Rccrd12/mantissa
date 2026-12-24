@@ -5,7 +5,7 @@
 //
 //   * The weights other than the routed experts on the GPU as the GGUF stores them, multiplied by native_mmvq
 //     (Q8_0, the K types, Q4_1 / Q5_1 ...; F32 / F16 / BF16 by a plain kernel here).
-//   * The routed experts in pinned host memory, and a cache of them in VRAM (--cache-gb; --policy lfu: the least used out);
+//   * The routed experts in pinned host memory, and a cache of them in VRAM (--cache-gb; the least used out);
 //     --cache-gb 0 reads them over PCIe where they are (mapped host memory).
 //   * A token at a time, prompt included.  The router's top 8 are picked on the host (the expert to copy is a host
 //     decision anyway).  The KV cache in F16: the sliding layers' a ring of the window's 1024 positions, the full
@@ -1575,7 +1575,8 @@ struct Engine {
     std::unique_ptr<g4cpu::Pool> pool;
     static constexpr int kLaneSpin = 2000;   // (us: longer than a layer's gap, so the lane's threads sleep only after a pass)
     bool lane_on = true;    // a request's cpu_lane=0 (tools/calibrate.py): this request's misses copied, not computed
-    int cpu_max_t = 4, admit_per_layer = 2;
+    int cpu_max_t = 4;
+    static constexpr int admit_per_layer = 2;
     // A prompt's pass of more than cpu_max_t tokens (up to `chunk`, not a big pass): the experts missing from the cache
     // that few of its tokens picked go to the CPU lane too, while the others are copied - the fewest tokens first,
     // as long as the lane's estimated time stays under the copies' left (a copy: an expert's bytes at the link's
@@ -1590,12 +1591,6 @@ struct Engine {
     // --overlap 1 (the default): a layer's missing experts are copied on the copy stream, all queued at once, while the
     // compute stream does the cached ones first (0: each copied on the compute stream just before it is used)
     bool overlap = true;
-    // --prefetch K: in a token's pass, layer L + 1's router applied to layer L's input guesses its experts; the K
-    // likeliest that are not cached are copied behind layer L's own copies, so they land during layer L's experts and
-    // layer L + 1's attention instead of after its router.  0: off.
-    int prefetch = 0;
-    long pf_copied = 0, pf_used = 0;
-    std::vector<int> pf_keys;           // the experts guessed for the next layer and copied
     cudaStream_t cs = nullptr;                 // the cache's admissions
     std::vector<cudaEvent_t> slot_ev;          // a slot's admission copy, done
     std::vector<char> slot_pending;
@@ -2551,7 +2546,7 @@ struct Engine {
         act_wide_mla = std::max(wide, wide_mla);
         int kvmax = 0;
         for (const Layer& l : L) kvmax = std::max(kvmax, l.Hk * l.D);
-        // each as wide as what it holds (a pass of chunk rows; rl one row more, --prefetch's guess): at passes of 256,
+        // each as wide as what it holds (a pass of chunk rows): at passes of 256,
         // 64 MB rather than 184 at the widest for all - the rest goes to the expert cache
         act_qmax = qmax;
         act_kvmax = kvmax;
@@ -2561,8 +2556,8 @@ struct Engine {
             CK(cudaMalloc(b, (size_t) chunk * w * 4));
             act_bytes += (size_t) chunk * w * 4;
         }
-        CK(cudaMalloc(&rl, (size_t) (chunk + 1) * c.n_expert * 4));
-        act_bytes += (size_t) (chunk + 1) * c.n_expert * 4;
+        CK(cudaMalloc(&rl, (size_t) chunk * c.n_expert * 4));
+        act_bytes += (size_t) chunk * c.n_expert * 4;
         CK(cudaMalloc(&logits, (size_t) logit_rows * c.n_vocab * 4));
         CK(cudaMalloc(&q8, k::native_q8_1_bytes(((act_wide_mla + 255) / 256) * 256, 8)));
         mm_init(chunk, act_wide_mla);
@@ -2590,7 +2585,7 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_TOPK_CHECK")) topk_check = std::atoi(v) != 0;
         // (the host's side of a pass: as many rows as the biggest prompt pass may take)
         const int hrows = std::max(chunk, pchunk < 0 ? kBigMax : pchunk);
-        CK(cudaHostAlloc(&h_rl, (size_t) (hrows + 1) * c.n_expert * 4, 0));   // (+1: --prefetch's guess)
+        CK(cudaHostAlloc(&h_rl, (size_t) hrows * c.n_expert * 4, 0));
         CK(cudaHostAlloc(&h_embd, (size_t) hrows * c.n_embd * 4, cudaHostAllocMapped));
         CK(cudaHostGetDevicePointer((void**) &h_embd_d, h_embd, 0));
         CK(cudaHostAlloc(&h_rows, (size_t) hrows * c.n_used * 4, cudaHostAllocMapped));
@@ -2748,13 +2743,11 @@ struct Engine {
         if (std::getenv("MANTISSA_G4_LANE_BENCH")) lane_bench();
     }
 
-    // --policy lfu (the default; measured on an RTX 5060 at 6.7 GB/s: decode +1.5 to +14% over lru on four kinds of
-    // prompt, prefill +21%): the slot to give up is the one whose expert has the least use, counted with a decay (x0.98 a pass:
-    // a growing increment, renormalized before it overflows) - tools/gemma4/cache_sim.py's lfu.  An expert the
-    // current layer has touched is never the one (its weights are about to be read).  lru (the default): the least
-    // recently used.
-    bool lfu = true;
-    double lfu_decay = 0.98;            // --lfu-decay
+    // The slot to give up is the one whose expert has the least use, counted with a decay (x0.98 a pass: a growing
+    // increment, renormalized before it overflows) - tools/gemma4/cache_sim.py's lfu (measured on an RTX 5060 at 6.7
+    // GB/s: decode +1.5 to +14% over the least recently used on four kinds of prompt, prefill +21%).  An expert the
+    // current layer has touched is never the one (its weights are about to be read).
+    static constexpr double lfu_decay = 0.98;
     std::vector<double> score;          // [layer * n_expert + e]
     std::vector<long> touched;          // the layer pass that last touched a key
     double score_inc = 1.0;
@@ -2769,11 +2762,11 @@ struct Engine {
     // the experts it used most (settle)
     void count_prompt(int key, int n, int T) {
         if (score.empty()) { score.assign((size_t) c.n_layers * c.n_expert, 0.0); touched.assign(score.size(), -1); }
-        const double passes = lfu_decay < 1.0 ? (1.0 - std::pow(lfu_decay, T)) / (1.0 - lfu_decay) : (double) T;
+        const double passes = (1.0 - std::pow(lfu_decay, T)) / (1.0 - lfu_decay);
         score[key] += score_inc * n / T * passes;
     }
     void next_pass(int n = 1) {
-        score_inc /= std::max(1e-90, std::pow(lfu_decay, n));   // (a long pass with a low --lfu-decay: not down to 0)
+        score_inc /= std::pow(lfu_decay, n);
         if (score_inc > 1e200) {
             for (double& v : score) v /= score_inc;
             score_inc = 1.0;
@@ -2796,7 +2789,7 @@ struct Engine {
     bool big = false;         // a big pass is running
     int act_qmax = 0, act_kvmax = 0, act_wide = 0, act_wide_mla = 0;
     std::vector<std::pair<float**, int>> act_bufs() {
-        // each as wide as what it holds (a pass of chunk rows; rl one row more, --prefetch's guess): at passes of 256,
+        // each as wide as what it holds (a pass of chunk rows): at passes of 256,
         // 64 MB rather than 184 at the widest for all - the rest goes to the expert cache
         return {{&h, c.n_embd}, {&x, c.n_embd}, {&q, act_qmax}, {&kk, act_kvmax}, {&vv, act_kvmax}, {&att, act_qmax},
                 {&o, c.n_embd}, {&a, c.n_embd}, {&y, c.n_embd}, {&g1, c.n_ff}, {&u1, c.n_ff}, {&m1, c.n_ff},
@@ -2816,7 +2809,7 @@ struct Engine {
             void* p = take((size_t) R * w * 4);
             if (base) *b = (float*) p;
         }
-        void* p = take((size_t) (R + 1) * c.n_expert * 4);
+        void* p = take((size_t) R * c.n_expert * 4);
         if (base) rl = (float*) p;
         p = take((size_t) R * c.n_used * 4);
         if (base) d_rows = (int*) p;
@@ -3038,7 +3031,6 @@ struct Engine {
             CK(cudaMemcpyAsync(big_x_small, x, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
             CK(cudaMemcpyAsync(big_h_small, h + (size_t) (T - 1) * c.n_embd, (size_t) c.n_embd * 4,
                                cudaMemcpyDeviceToDevice, s));
-            last_rows_off = 0;
         }
         const std::vector<void**> ps = big_ptrs();
         for (size_t i = 0; i < ps.size(); ++i) *ps[i] = big_saved[i];
@@ -3136,7 +3128,7 @@ struct Engine {
         if (take) free_slots.erase(free_slots.begin() + pick);
         return sl;
     }
-    // a slot for key: a free one, else the least used (lfu) or least recently used one's - of key's class if it has
+    // a slot for key: a free one, else the least used one's (nothing counted yet: the least recently used one's) - of key's class if it has
     // one not touched by this layer, else of a larger class
     int take_slot(int key, int force = -1) {
         int slot;
@@ -3148,7 +3140,7 @@ struct Engine {
             where.erase(old);
             slot = force;
         } else if ((slot = free_for(key, true)) >= 0) {
-        } else if (lfu && !score.empty()) {
+        } else if (!score.empty()) {
             int own = -1, up = -1;   // the least used of key's class, of the larger ones
             for (int sl = 0; sl < n_slots; ++sl) {
                 const int k2 = slot_key[sl];
@@ -3179,7 +3171,7 @@ struct Engine {
         slot_key[slot] = key;
         return slot;
     }
-    // dev_learn's victim for an expert of layer li under lfu: the least used slot that holds it (none: -1)
+    // dev_learn's victim for an expert of layer li: the least used slot that holds it (none: -1)
     int lfu_victim(int li) const {
         int best = -1;
         for (int sl = 0; sl < n_slots; ++sl) {
@@ -3316,7 +3308,7 @@ struct Engine {
             CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cs));
             CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cs));
             slot_pads(sl, l, cs);
-            lru.push_back(key);   // (the least counted the first to go, as lfu would have it)
+            lru.push_back(key);   // (the least counted the first to go)
             where[key] = {sl, std::prev(lru.end())};
             slot_key[sl] = key;
             ++put;
@@ -3799,7 +3791,7 @@ struct Engine {
     }
 
     // ---- dev_pass: a decode pass's experts with no stop on the host (the kernels above k_route_dev) -----------------
-    // The cache learns between passes: the choices a pass logged are counted (--policy), and up to admit_per_layer of
+    // The cache learns between passes: the choices a pass logged are counted, and up to admit_per_layer of
     // each layer's experts it computed on the CPU are copied into the cache on the copy stream; a slot whose copy has
     // not landed is left out of the next pass's table (its expert computed on the CPU once more), so no pass waits
     // for a copy.
@@ -3874,7 +3866,7 @@ struct Engine {
     bool lane_skip = false;
     // A copy into the cache costs the link and host memory's bandwidth that the CPU lane reads with: one admitted at
     // the decode's every miss (2 a layer, 60 a token) churns a cache that holds a seventh of the experts.  So an
-    // expert comes in only when its use (--policy lfu's score) is dev_gain times the one it would push out (always into
+    // expert comes in only when its use (its score) is dev_gain times the one it would push out (always into
     // a free slot), and at most dev_admit_max a pass (MANTISSA_G4_ADMIT_MAX; 0: a run that repeats).
     static constexpr double dev_gain = 1.5;
     int dev_admit_max = 16;   // (8 to 16: 54 -> 57% from the cache; with MTP 32 -> 33.4 tok/s on the RTX 5070 Laptop)
@@ -4036,7 +4028,7 @@ struct Engine {
     // a prompt is read: the experts it used most into the cache, in its free slots (those the pass borrowed too) and in
     // the place of ones used less.  On the copy stream: the answer's first tokens find those that have landed
     void settle() {
-        if (!lfu || score.empty() || n_slots == 0 || !cs) return;
+        if (score.empty() || n_slots == 0 || !cs) return;
         std::vector<int> keys;
         for (int li = 0; li < n_trunk; ++li)
             for (int e = 0; e < c.n_expert && !L[li].dense; ++e)
@@ -4077,27 +4069,24 @@ struct Engine {
                     if (!seen) uniq[nu++] = ids[i];
                 }
                 std::sort(uniq, uniq + nu);
-                if (lfu)
-                    for (int j = 0; j < nu; ++j) count_use(li * c.n_expert + uniq[j]);
+                for (int j = 0; j < nu; ++j) count_use(li * c.n_expert + uniq[j]);
                 for (int j = 0; j < nu; ++j) {
                     const int key = li * c.n_expert + uniq[j];
                     const bool was = tab_now[key] != 0;
                     ++(was ? dev_gpu : dev_cpu);
-                    // (lfu: the last use's order, which lookup keeps, is a prompt's; here it was a tenth of a millisecond)
-                    if (lfu ? where.count(key) != 0 : lookup(key) >= 0) { if (was) ++hits; continue; }
+                    // (not lookup: the last use's order it keeps is a prompt's; here it was a tenth of a millisecond)
+                    if (where.count(key) != 0) { if (was) ++hits; continue; }
                     learn_cand.push_back(key);
                 }
             }
             // the CPU's experts most used first over all layers: in the layers' order, dev_admit_max went to the
             // first few layers and the last ones never learned (tools/gemma4/cache_sim.py --lane: 37 -> 48% hits)
-            if (lfu)
-                std::stable_sort(learn_cand.begin(), learn_cand.end(),
-                                 [&](int a, int b) { return score[a] > score[b]; });
+            std::stable_sort(learn_cand.begin(), learn_cand.end(), [&](int a, int b) { return score[a] > score[b]; });
             ++epoch;   // (a victim may be any slot but one admitted here)
             learn_adm.assign(c.n_layers, 0);
             // slots of one size: the victims are the same for every layer, so found at once, the least used
             // first (looking through a thousand slots for each candidate was half of the time between two passes)
-            const bool one_size = lfu && cls_size.size() <= 1;
+            const bool one_size = cls_size.size() <= 1;
             size_t nv = 0;
             learn_vict.clear();
             if (one_size && !learn_cand.empty()) {
@@ -4117,7 +4106,7 @@ struct Engine {
                 if (adm_all >= dev_admit_max) { dev_skipped += (long) (learn_cand.size() - ci); break; }
                 if (learn_adm[li] >= admit_per_layer) { ++dev_skipped; continue; }
                 int v = -1;
-                if (lfu && free_for(key, false) < 0) {
+                if (free_for(key, false) < 0) {
                     v = one_size ? (nv < learn_vict.size() ? learn_vict[nv] : -1) : lfu_victim(li);
                     if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) {
                         if (one_size) { dev_skipped += (long) (learn_cand.size() - ci); break; }   // (the rest are used less)
@@ -4209,7 +4198,7 @@ struct Engine {
     // T tokens (at most `chunk`) at positions pos0 .. pos0 + T - 1, layer by layer.  The logits (softcapped) of the last
     // token - of every token when all_logits (T at most logit_rows) - left in h_logits.
     void forward(const int* toks, int T, int pos0, bool want_logits, bool all_logits = false) {
-        if (lfu && nx_mode == 0) next_pass(T > cpu_max_t ? T : 1);   // (an MTP guess is not a pass of the model's)
+        if (nx_mode == 0) next_pass(T > cpu_max_t ? T : 1);   // (an MTP guess is not a pass of the model's)
         const bool big_pass = T > chunk;
         if (T < 1 || T > (pchunk > 0 && !all_logits ? std::max(chunk, pchunk) : chunk))
             die("a pass of " + std::to_string(T) + " tokens");
@@ -4250,7 +4239,7 @@ struct Engine {
                 rows(0, T);
         }
         // (a decode pass: its experts picked on the GPU, the ones not cached on the CPU while it runs - dev_learn)
-        const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && prefetch == 0 && nx_mode == 0;
+        const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && nx_mode == 0;
         if (nx_mode == 1 && T != 1) die("an MTP guess of more than one token");
         if (dev_ok) dev_learn();
         if (dev_pass) {
@@ -4445,21 +4434,12 @@ struct Engine {
             }
             // the router: softmax over its logits, the top n_used renormalized (norm_topk) - on the host.  Gemma 4's
             // reads rms(a) / sqrt(n_embd) * scale; a plain MoE's the FFN's normed input, which is the experts' too
-            auto router_in = [&](const Layer& rl_, float* dst, int rows) {
-                if (c.gemma) rms(a, rl_.router_scale, dst, E, rows, 1.0f / std::sqrt((float) E));
-                else rms(a, rl_.ffn_norm, dst, E, rows);
-            };
             chk_what = "router";
-            if (!fuse_norms) router_in(l, rt, T);
+            if (c.gemma && !fuse_norms) rms(a, l.router_scale, rt, E, T, 1.0f / std::sqrt((float) E));
+            else if (!fuse_norms) rms(a, l.ffn_norm, rt, E, T);
             mv(l.router, rt, rl, T);
             chk_what = "experts";
             if (!c.gemma) CK(cudaMemcpyAsync(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, s));   // (the experts')
-            const bool guess = prefetch > 0 && T == 1 && n_slots > 0 && overlap && li + 1 < l_to && !L[li + 1].dense;
-            if (guess) {
-                router_in(L[li + 1], rt, 1);
-                mv(L[li + 1].router, rt, rl + c.n_expert, 1);
-                CK(cudaMemcpyAsync(h_rl + c.n_expert, rl + c.n_expert, (size_t) c.n_expert * 4, cudaMemcpyDeviceToHost, s));
-            }
             if (c.gemma && !fuse_norms) rms(a, l.pre_ffw2, z, E, T);
             // the shared experts (a plain MoE's), on the experts' input: in a dev pass while the CPU computes its experts
             auto shared_experts = [&] {
@@ -4612,16 +4592,12 @@ struct Engine {
                 // takes their slot), and the copies of the others queued at once on the copy stream behind them
                 std::vector<int> order;
                 ++epoch;
-                for (int k : pf_keys)
-                    if (off[k % c.n_expert + 1] > off[k % c.n_expert]) ++pf_used;
-                pf_keys.clear();
-                if (lfu)
-                    for (int e = 0; e < c.n_expert; ++e) {
-                        const int n = off[e + 1] - off[e];
-                        if (n == 0) continue;
-                        if (T > cpu_max_t) count_prompt(li * c.n_expert + e, n, T);
-                        else count_use(li * c.n_expert + e);
-                    }
+                for (int e = 0; e < c.n_expert; ++e) {
+                    const int n = off[e + 1] - off[e];
+                    if (n == 0) continue;
+                    if (T > cpu_max_t) count_prompt(li * c.n_expert + e, n, T);
+                    else count_use(li * c.n_expert + e);
+                }
                 // a big pass uses nearly every expert of a layer: the next layer's, all of them, copied behind this
                 // layer's (this layer's are touched now, so none of these copies takes their slots) and behind what the
                 // compute stream had before this layer's experts (ev_next: the last readers of the slots taken)
@@ -4633,12 +4609,11 @@ struct Engine {
                         if (!where.count(key)) next.push_back(key);
                         else if (!touched.empty()) touched[key] = epoch;
                     }
-                    if (grouping && lfu && !score.empty())   // (as the misses: the likely busiest first)
+                    if (grouping && !score.empty())   // (as the misses: the likely busiest first)
                         std::stable_sort(next.begin(), next.end(), [&](int a2, int b2) { return score[a2] > score[b2]; });
                     for (int key : next) {
                         admit(li + 1, key % c.n_expert, ev_next);
                         --admitted;
-                        ++pf_copied;
                     }
                     if (!next.empty()) copies_go();
                 };
@@ -4671,23 +4646,6 @@ struct Engine {
                         CK(cudaEventRecord(ev_next, s));
                         next_later = grouping && l.grp_stride > 0;
                         if (!next_later) prefetch_next();
-                    }
-                    if (guess) {
-                        // the next layer's likeliest experts, behind this layer's copies
-                        const float* r = h_rl + c.n_expert;
-                        std::vector<int> ix(c.n_expert);
-                        for (int e = 0; e < c.n_expert; ++e) ix[e] = e;
-                        std::partial_sort(ix.begin(), ix.begin() + prefetch, ix.end(), [&](int i, int j) { return r[i] > r[j]; });
-                        bool rec = miss.empty();
-                        for (int j = 0; j < prefetch; ++j) {
-                            const int key = (li + 1) * c.n_expert + ix[j];
-                            if (where.count(key)) { if (!touched.empty()) touched[key] = epoch; continue; }
-                            if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
-                            admit(li + 1, ix[j], ev_now);
-                            --admitted;
-                            ++pf_copied;
-                            pf_keys.push_back(key);
-                        }
                     }
                 } else {
                     for (int e = 0; e < c.n_expert; ++e) order.push_back(e);
@@ -4801,7 +4759,7 @@ struct Engine {
             rms(hin, nx_mode == 1 ? nx_onorm : out_norm, x, E, rows);
             mv(nx_mode == 1 ? nx_head : head, x, logits, rows);
             if (nx_mode == 1)   // (the next guess starts from this one's state: after the head's norm, as llama.cpp)
-                CK(cudaMemcpyAsync(bb, m_next_post ? x : hin, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+                CK(cudaMemcpyAsync(bb, x, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
             if (lite_now && lite == 1) {   // (greedy: each row's best on the GPU, its index the only copy back)
                 best_tokens(logits, rows, d_amax, nx_mode == 1 ? d_aprob : nullptr, 0.0f);
@@ -4847,7 +4805,6 @@ struct Engine {
         if (nx && nx_mode == 0) nx_catch_up(T, pos0, layers);
         if (dev_pass) log_T = T;
         if (want_logits) {
-            last_rows_off = T - rows;
             last_lite = lite_now ? lite : 0;
             CK(cudaStreamSynchronize(s));
             if (topk_check && !lite_now && rows <= logit_rows)
@@ -4896,11 +4853,6 @@ struct Engine {
     const float *m_out_norm = nullptr, *m_rope_freqs = nullptr;
     int mE = 0, m_rot_full = 0, m_rot_swa = 0, m_window = 0;
     double m_base_full = 0, m_base_swa = 0;
-    // --mtp-next pre|post: post_projection reads the layers' output before (pre) or after (post, default) the final norm
-    bool m_next_post = true;
-    // --mtp-h pre|post: the target's hidden state the drafter starts from, before or after (default) its final norm
-    bool m_h_post = true;
-    int last_rows_off = 0;               // the last pass's logits rows: rows T - rows .. T - 1 of h
     float *m_in = nullptr, *m_x = nullptr, *m_y = nullptr, *m_q = nullptr, *m_att = nullptr, *m_o = nullptr,
           *m_a = nullptr, *m_g = nullptr, *m_u = nullptr, *m_m = nullptr, *m_f = nullptr, *m_logits = nullptr;
     float* bb = nullptr;                 // the hidden state (n_embd of the target) the next guess starts from
@@ -5208,7 +5160,7 @@ struct Engine {
             mv(m_head, m_y, m_logits);
             best_tokens(m_logits, 1, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
             if (prof) { CK(cudaEventRecord(m_pev[3 * i + 2], s)); ran = i + 1; }
-            mv(m_post, m_next_post ? m_y : m_x, bb);
+            mv(m_post, m_y, bb);
             if (on_dev) continue;
             CK(cudaMemcpyAsync(h_tok + i, d_tok + i, 4, cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(h_p + i, d_p + i, 4, cudaMemcpyDeviceToHost, s));
@@ -5247,8 +5199,7 @@ struct Engine {
     // bb = the target's final hidden state (after its final norm) of a row of the last pass's logits
     void keep_hidden(int row) {
         if (nx) return;   // (the MTP block's state is the catch-up's, nx_keep)
-        const float* src = m_h_post ? x + (size_t) row * c.n_embd : h + (size_t) (last_rows_off + row) * c.n_embd;
-        if (bb) CK(cudaMemcpyAsync(bb, src, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
+        if (bb) CK(cudaMemcpyAsync(bb, x + (size_t) row * c.n_embd, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
     }
     int argmax_row(int row) const {
         if (last_lite == 1) return h_amax[row];
@@ -5359,11 +5310,8 @@ struct LookupGate {
 int main(int argc, char** argv) {
     strata::platform::no_power_throttling();
     std::string model, tokens, dump, trace;
-    int gen = 0, max_ctx = 4096, chunk = 256, cpu_threads = -1, cpu_max_t = 4, admit_n = 2, prompt_chunk = -1;
+    int gen = 0, max_ctx = 4096, chunk = 256, cpu_threads = -1, prompt_chunk = -1;
     bool overlap = true, attn_blocks = false, any_arch = false;
-    std::string policy = "lfu";
-    double lfu_decay = 0.98;
-    int prefetch_n = 0;
     double cache_gb = -1;
     std::string mtp;
     // (Gemma 4 26B-A4B on the RTX 5070 Laptop, min-p 0.6, 3 prompts x 4 answers: k 2 59 tok/s, k 3 64, k 4 68, with 82, 79
@@ -5380,7 +5328,6 @@ int main(int argc, char** argv) {
     // --suffix: on with --serve (3) unless 0; a --tokens run drafts only when asked, so its tokens are one pass each
     int suffix_min = -1, suffix_k = 3;
     float mtp_min_p = 0.6f;
-    bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false, vision = false;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
@@ -5402,13 +5349,8 @@ int main(int argc, char** argv) {
         else if (a == "--chunk") chunk = std::max(1, std::atoi(next().c_str()));
         else if (a == "--prompt-chunk") prompt_chunk = std::max(-1, std::atoi(next().c_str()));
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
-        else if (a == "--cpu-max-tokens") cpu_max_t = std::max(1, std::atoi(next().c_str()));
-        else if (a == "--admit") admit_n = std::max(0, std::atoi(next().c_str()));
         else if (a == "--overlap") overlap = std::atoi(next().c_str()) != 0;
         else if (a == "--attn-blocks") attn_blocks = std::atoi(next().c_str()) != 0;
-        else if (a == "--prefetch") prefetch_n = std::max(0, std::min(32, std::atoi(next().c_str())));
-        else if (a == "--lfu-decay") lfu_decay = std::min(0.9999, std::max(0.5, std::atof(next().c_str())));
-        else if (a == "--policy") { policy = next(); if (policy != "lru" && policy != "lfu") die("--policy lru|lfu"); }
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--mtp") mtp = next();
         else if (a == "--arch-untested") any_arch = true;
@@ -5421,13 +5363,16 @@ int main(int argc, char** argv) {
         }
         else if (a == "--suffix-k") suffix_k = std::max(1, std::min(8, std::atoi(next().c_str())));
         else if (a == "--mtp-min-p") mtp_min_p = (float) std::atof(next().c_str());
-        else if (a == "--mtp-h") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-h pre|post"); mtp_h_post = v == "post"; }
-        else if (a == "--mtp-next") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-next pre|post"); mtp_next_post = v == "post"; }
+        else if (a == "--admit" || a == "--cpu-max-tokens" || a == "--lfu-decay" || a == "--policy" || a == "--prefetch" ||
+                 a == "--mtp-h" || a == "--mtp-next") {   // options that are gone: a config that still gives one starts
+            next();
+            std::fprintf(stderr, "mantissa-gemma4: %s no longer exists, ignored\n", a.c_str());
+        }
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
                       "                [--prompt-chunk N (a prompt's passes without pictures; -1 the largest that fits, 0 chunk's)]\n"
-                      "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
+                      "                [--cpu-threads N (0: no CPU lane)]\n"
                       "                [--arch-untested (INFO arch_checked=0: --serve's PPL SKIP IDS lets the server check it)]\n"
                       "                [--mtp ASSISTANT.gguf [--mtp-k 4] [--mtp-min-p 0.6]] [--suffix 3 (0: off)] [--suffix-k 3]\n"
                       "                [--mtp-nextn 0|1|MTP.gguf (the GGUF's own MTP block as the drafter, or an MTP-only GGUF's; off by default)]\n"
@@ -5447,20 +5392,14 @@ int main(int argc, char** argv) {
     if (suffix_min < 0) suffix_min = serve ? 3 : 0;
     if (!mtp.empty()) suffix_min = 0;
     if (suffix_min == 0) suffix_k = 0;
-    e.cpu_max_t = std::max(cpu_max_t, (mtp.empty() ? 0 : mtp_k) + 1);
+    e.cpu_max_t = std::max(e.cpu_max_t, (mtp.empty() ? 0 : mtp_k) + 1);
     e.cpu_max_t = std::max(e.cpu_max_t, suffix_k + 1);
     e.nextn_want = mtp_nextn && mtp.empty() && dump.empty();
     if (e.nextn_want) e.cpu_max_t = std::max(e.cpu_max_t, mtp_k + 1);
     e.nextn_file = nextn_file;
-    e.admit_per_layer = admit_n;
     e.overlap = overlap;
     e.attn_blocks = attn_blocks;
-    e.prefetch = prefetch_n;
-    e.lfu = policy == "lfu";
-    e.lfu_decay = lfu_decay;
     e.logit_rows = dump.empty() ? (mtp.empty() ? std::max(suffix_k, e.nextn_want ? mtp_k : 0) + 1 : mtp_k + 1) : chunk;
-    e.m_next_post = mtp_next_post;
-    e.m_h_post = mtp_h_post;
     e.m_min_p = mtp_min_p;
     LookupGate look(std::max(suffix_k, e.nextn_want ? mtp_k : 0) + 1);
     e.any_arch = any_arch;
@@ -5620,9 +5559,6 @@ int main(int argc, char** argv) {
             std::printf("mtp: %ld passes, %ld guesses, %ld kept (%.1f%%), %.2f tokens a pass; drafting %.2f s\n",
                         e.m_rounds, e.m_drafted, e.m_accepted, 100.0 * e.m_accepted / std::max(1L, e.m_drafted),
                         (double) (out.size() - 1) / std::max(1L, e.m_rounds), e.m_time);
-        if (e.prefetch > 0)
-            std::printf("prefetch: %ld experts copied ahead, %ld of them used by their layer (%.1f%%)\n", e.pf_copied,
-                        e.pf_used, 100.0 * e.pf_used / std::max(1L, e.pf_copied));
         if (e.chk == 1) std::printf("check: %ld compared, %ld differ\n", e.chk_n, e.chk_bad);
         if (e.chk == 1 && e.chk_mla[0].n > 0)
             std::printf("check: MLA, largest difference over largest value, mean and worst: the attention from the same "
