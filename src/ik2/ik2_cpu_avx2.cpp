@@ -281,11 +281,8 @@ void rows_i16_avx2(const uint8_t* W, int K, int r0, int r1, const Act64* q, floa
 }
 }  // namespace
 
-bool i16_vnni() {   // (IK2_LANE_VNNI=0: the form without vpdpbusd, the same bits)
-    static const bool on = [] {
-        const char* v = std::getenv("IK2_LANE_VNNI");
-        return cpu_vnni() && !(v && *v && std::atoi(v) == 0);
-    }();
+bool i16_vnni() {   // (without it the form that has no vpdpbusd: the same bits)
+    static const bool on = cpu_vnni();
     return on;
 }
 

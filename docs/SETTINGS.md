@@ -429,10 +429,8 @@ in VRAM to the GPU after each layer's routing, and the CPU lane that computes th
 the ones with the fewest tokens, since a copy costs the same for one token as for a hundred, and the GPU the others. How
 many it takes is worked out for each layer from what the two sides measured on the layers before, so that they end
 together. The idea is [Strata](https://github.com/niko1221/strata)'s CPU share (MIT). The CPU rounds differently from the
-GPU, as in decode, so the last digits move. `MANTISSA_PREFILL_CPU=0` leaves every expert to the GPU, as before;
-`MANTISSA_PREFILL_CPU_ROWS=n` (64) is the most tokens of an expert the CPU takes, and `MANTISSA_PREFILL_STREAM_MIN=n`
-(2048, from 1024 to 8192) the size from which a chunk streams every expert instead. MMQ's tiles in a launch of several
-experts are as wide as suits them all; `MANTISSA_PREFILL_TILES=0`: as the one with the most tokens, as before.
+GPU, as in decode, so the last digits move. `MANTISSA_PREFILL_CPU=0` leaves every expert to the GPU, as before.
+MMQ's tiles in a launch of several experts are as wide as suits them all, not only the one with the most tokens.
 
 **Reading a prompt: two queries a block in the attention.** With 8 query heads a KV head (Qwen4 35B-A3B) the NVFP4
 prompt attention filled 8 of its tensor-core products' 16 rows; it now takes two neighbouring queries a block over the
@@ -472,11 +470,6 @@ Its flags and switches for reading a prompt:
 | `--chunk N` | 256 | the passes of a prompt with pictures (a picture's tokens all in one pass) and of `--dump`; with `--prompt-chunk 0`, every prompt's |
 | `MANTISSA_G4_MMQ` | on | a pass of 16 tokens or more multiplies its quantized weights with llama.cpp's MMQ kernels (int8 tensor cores) and its F32 / F16 / BF16 ones (the router) with cuBLAS, instead of the decode's kernels 8 tokens at a time. `0`: the decode's kernels for every pass, as before 2.0.1 |
 | `MANTISSA_G4_ATTN_TC` | 2 | a pass of 16 tokens or more computes its attention on tensor cores (heads of 64 to 512, and MLA's latent space); each query is multiplied as two FP16 halves, so the scores stay within 3e-4 of the FP32 kernel's. `1`: the kernel before it, two passes over the keys, for the cards older than the RTX 30 series. `0`: the FP32 kernel |
-| `MANTISSA_G4_ATTN_LO` | on | MLA only: `0` multiplies each query as one FP16 number |
-| `MANTISSA_G4_GROUP` | 16 | in a pass of 16 tokens or more, the experts a launch runs together, up to 32. `0`: one at a time |
-| `MANTISSA_G4_TILE_PLAN` | on | the experts of a launch are chosen alike in tokens, so MMQ's tiles fit them all. `0`: neighbours, with tiles for the busiest |
-| `MANTISSA_MMQ_BENCH` | none | a measuring aid: `type:rows:cols[,...]` times MMQ's products by tile width at the start, then exits |
-| `MANTISSA_G4_PROMPT_LEARN` | on | a prompt's experts are counted by how many of its tokens use them, and those used most go into the cache once it is read. `0`: once a pass, and the cache fills as the answer goes |
 | `MANTISSA_G4_BIG_PREFETCH` | on | in a pass bigger than `--chunk`, the next layer's experts are copied while this layer's run (2.6% faster on a 6,900-token prompt with 2.0.2). `0`: off |
 | `MANTISSA_G4_CHECK` | off | a debugging aid, slow: every product and attention of a pass of 16 tokens or more is done again the old way and compared; the ones that differ by more than `MANTISSA_G4_CHECK_TOL` (0.02) of their largest value, or hold a NaN, are printed |
 
@@ -507,7 +500,7 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_FUSE_NORMS`, `MANTISSA_G4_FUSE_QKV` | on | the norms around the feed-forward, and the q/k/v norms with rope and the KV store, each in fewer launches |
 | `MANTISSA_G4_ATTN_DEC`, `MANTISSA_G4_ATTN_SPLIT` | 2, on | the decode attention: `2`, the prompt's tensor-core kernel with the keys split over blocks, which reads once what the heads and the pass's tokens share; `1`, a kernel that reads it once a head and token; `0`, the first one. `MANTISSA_G4_ATTN_SPLIT=0`: the keys not split |
 | `--attn-blocks 1` | off | every layer's attention through the shared GQA block (src/blocks). Without it the engine's own kernels run every model whose layers they take: Q / K norms or none, NEOX or NORM rope or none, V as wide as K, a learned sink a head or none (Flint, gpt-oss); another model takes the block by itself and says why at start |
-| `--suffix N`, `--suffix-k K` | 3 with `--serve`, 3 | the suffix drafter, without `--mtp`: when the conversation's last N tokens or more appeared earlier, the K tokens that followed them are guessed and checked in one pass with the next token. It costs nothing when there is no match, and how many of the K are checked follows how often guesses after such a match held and what a round of that many tokens takes (`MANTISSA_G4_SUFFIX_ADAPT=0`: always all). `--suffix 0`: off; a request's `suffix=0` or `spec=1`: off for it. A `--tokens` run drafts only with `--suffix N` |
+| `--suffix N`, `--suffix-k K` | 3 with `--serve`, 3 | the suffix drafter, without `--mtp`: when the conversation's last N tokens or more appeared earlier, the K tokens that followed them are guessed and checked in one pass with the next token. It costs nothing when there is no match, and how many of the K are checked follows how often guesses after such a match held and what a round of that many tokens takes. `--suffix 0`: off; a request's `suffix=0` or `spec=1`: off for it. A `--tokens` run drafts only with `--suffix N` |
 | `--mtp-nextn 0\|1\|FILE` | 1 with `--serve` | a model whose GGUF carries its own MTP block (`nextn_predict_layers`: GLM-4.7-Flash, DeepSeek V3, Ling 2) drafts with it: the block runs as one more layer, its experts in the same cache, its KV cache kept up after every pass, and its guesses are checked as the suffix drafter's are. It drafts when the suffix drafter has no match. `0`: off; a request's `mtp=0` or `spec=1`: off for it. A GGUF quantized without its block, as unsloth's GLM-4.7-Flash, takes it from an MTP-only GGUF: `--mtp-nextn GLM-4.7-Flash-MTP-only-Q8_0.gguf`. A `--tokens` run drafts only with `--mtp-nextn 1` or a file |
 | `--mtp-k N`, `MANTISSA_G4_MTP_ADAPT` | 4, off | the most guesses a round. `MANTISSA_G4_MTP_ADAPT=1`: each round drafts 0 to N, the count that commits the most tokens a second on this text; slower than always N on the laptop measured |
 | `--mtp-min-p P`, `MANTISSA_G4_MTP_LOG` | 0.6, off | a guess the drafter gives less than this chance ends the round, the first aside. `MANTISSA_G4_MTP_LOG=1`: a line a round on the log, with its time, the tokens it kept and each guess's chance |
@@ -517,8 +510,7 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_MTP_SPLIT` | on | a drafter guess's attention spread over the GPU: 1.95 ms a guess instead of 3.4 at 2,600 tokens, and it no longer slows down as the conversation grows. `0`: one block a head |
 | `MANTISSA_G4_LITE_LOGITS` | on | greedy picks its token on the GPU and sampling gets its 64 best logits from it, instead of every logit on the host |
 | `MANTISSA_G4_PCIE_SHARE` | off | the share of a layer's missing experts the GPU reads over PCIe while the CPU computes the rest; slower on the laptops measured, 0.3 with the drafter 28 tok/s against 42 |
-| `MANTISSA_G4_PCIE_COPY`, `MANTISSA_G4_PCIE_SIDE`, `MANTISSA_G4_PCIE_MAX`, `MANTISSA_G4_PCIE_BLOCKS` | on, on, 8, the GPU's SMs | with `MANTISSA_G4_PCIE_SHARE`: the GPU copies those experts whole before it runs them, beside the cached ones, at most this many a layer, with this many blocks a copy. `0`: read in place, or in line after the cached ones |
-| `MANTISSA_G4_PICK_LANE` | on | a prompt's experts are picked on the CPU lane's threads. `0`: on one thread |
+| `MANTISSA_G4_PCIE_MAX` | 8 | with `MANTISSA_G4_PCIE_SHARE`: the most experts a layer reads that way, copied whole before the GPU runs them, beside the cached ones |
 | `MANTISSA_G4_LANE_BENCH`, `MANTISSA_G4_VRAM_INFO`, `MANTISSA_G4_TOPK_CHECK`, `MANTISSA_G4_MTP_PROF`, `MANTISSA_G4_CACHE_CHECK` | off | diagnostics: the CPU lane's speed at load, where VRAM goes, the GPU's 64 best logits against the host's, a drafter guess's GPU time and its head's share, every cached expert compared with its host copy after the load and each answer |
 | `MANTISSA_G4_LANE_SKIP` | off | a timing test only, with wrong text: the CPU lane returns zeros |
 
@@ -554,8 +546,6 @@ Engine flags: `--max-context N` (262144), `--parallel N` (1: up to 8 concurrent 
 | `IK2_CPU_Q8` | off | `1`: with `IK2_CPU`, missing Q8_0 experts (UD-Q4_K_XL's layers 20 to 23) are computed on the CPU too, not only NVFP4 ones |
 | `IK2_LAZY_CPU` | off | `1`: with `IK2_CPU`, an expert still arriving from a background (lazy) copy is computed on the CPU instead of the GPU waiting for it |
 | `IK2_LAZY_MAX`, `IK2_LAZY_PER` | 0, 0 (no limit) | the background copies in flight (batches) and the copies started in one layer visit; past either, a miss is only computed on the CPU. For a narrow PCIe link (8 GB laptop config: 2 and 1) |
-| `IK2_LANE_I16` | on with AVX2 | the CPU computes the NVFP4 experts with 16-bit integer activations. `0`: in floating point, as before |
-| `IK2_TABLES_DMA` | off | `1`: a layer's small tables go to the GPU on the copy engine, behind the experts being copied, as before; by default a kernel reads them from host memory |
 | `IK2_BIG_POOL_SLOTS` | off | a field test: the expert cache's pool of the biggest slots (UD-Q4_K_XL's Q8_0 experts of layers 20-23, visited once a token) holds at most N slots (32 at least), its VRAM given to the NVFP4 pool; its misses go to the CPU lane. 8 GB laptop, 5,500-token prompt: `64` decoded 33.9-36.3 tok/s against 34.5 (736 NVFP4 slots instead of 585), prompts 1% slower; the answers change after ~150 tokens (the CPU lane's sums in another order) |
 | `IK2_LAZY_STREAM` | off | `1`: the background copies on a stream of their own |
 | `IK2_ROOM_MIB` | 2048 (256 when every expert stays in VRAM) | the VRAM left free beside the expert cache at load; `auto`: 256 when the cache follows the GPU's free memory (`IK2_VRAM_FOLLOW`), else `IK2_ROOM_DISPLAY_MIB` (384) when a monitor is on the GPU (NVML's display active), 256 when none is |

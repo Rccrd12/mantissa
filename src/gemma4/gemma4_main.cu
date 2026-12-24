@@ -1564,7 +1564,7 @@ struct Engine {
     float *h_wts = nullptr, *h_wts_d = nullptr;
     // A prompt pass's experts run group_n at a time (group_experts): gathered from their slots side by side into g_stage,
     // one MMQ launch for their gate / up products and one for their down's, instead of 7 launches an expert, each too
-    // small to fill the GPU.  MANTISSA_G4_GROUP: the experts a launch, up to 32; 0 or 1: one at a time, as before
+    // small to fill the GPU
     int group_n = 16;
     size_t group_stride = 0;          // the widest layer's grp_stride
     int grp_borrow = 0;               // the slots a pass of `chunk` tokens or fewer lends for it; 0: no groups in those
@@ -1929,12 +1929,12 @@ struct Engine {
         return use_mmq && use_blas && prompt_attn_on() == 2 && at.kv_lora_rank == 512 &&
                (at.head_rope == 32 || at.head_rope == 64);
     }
-    template <int DR, bool LO>
+    template <int DR>
     void mla_attn(const MlaRows& r, const strata::blocks::MlaCache& mc, int H, int n, int pos0) {
         int hb = 1;
         while (hb < g4pa::NQ && H % (2 * hb) == 0) hb *= 2;
         const int tb = g4pa::NQ / hb;
-        g4pa::k_prompt_attn<512, DR, LO><<<dim3((n + tb - 1) / tb, H / hb), 256, sizeof(g4pa::Smem<8, DR>), s>>>(
+        g4pa::k_prompt_attn<512, DR, true><<<dim3((n + tb - 1) / tb, H / hb), 256, sizeof(g4pa::Smem<8, DR>), s>>>(
             {r.qlat, 512, (size_t) n * 512}, (const uint16_t*) mc.latent, nullptr, {r.olat, 512, (size_t) n * 512}, n, H, 1,
             hb, pos0, 0, mc.slots, nullptr, {r.q2, DR, (size_t) n * DR}, (const uint16_t*) mc.k_rope);
     }
@@ -1982,8 +1982,8 @@ struct Engine {
                                       l.mc.slots, inv, at.rope.neox);
             k_mla_q<<<n, TB, 0, s>>>(r.q, r.qn, r.q2, n, H, nope, rope, p0, scale, inv, at.rope.neox);
             by_head(w.k_b, R, nope, r.qn, r.qlat, n, &scale);
-            if (rope == 64) attn_lo ? mla_attn<64, true>(r, l.mc, H, n, p0) : mla_attn<64, false>(r, l.mc, H, n, p0);
-            else attn_lo ? mla_attn<32, true>(r, l.mc, H, n, p0) : mla_attn<32, false>(r, l.mc, H, n, p0);
+            if (rope == 64) mla_attn<64>(r, l.mc, H, n, p0);
+            else mla_attn<32>(r, l.mc, H, n, p0);
             const size_t nl = (size_t) n * H * R;
             k_to_f16<<<(unsigned) ((nl + TB - 1) / TB), TB, 0, s>>>(r.olat, (__half*) r.q, nl);
             by_head(w.v_b, Dv, R, (const __half*) r.q, r.qlat, n, &one);
@@ -2064,7 +2064,6 @@ struct Engine {
                                        nullptr, q2, mc.k_rope);
         return false;
     }
-    bool attn_lo = true;   // MANTISSA_G4_ATTN_LO=0: MLA's queries as one FP16 rounding, not two halves
     template <int D>
     bool attn_tc_d(const float* qq, const Layer& l, float* out, int T, int pos0) {
         static int ok = -1;   // (per D: the shared memory asked for once)
@@ -2105,7 +2104,6 @@ struct Engine {
                                      attn_prompt_ready<64, false>() && attn_prompt_ready<0, true, true>() &&
                                      attn_prompt_ready<32, true, true>() && attn_prompt_ready<64, true, true>()
                                  ? 2 : 1;
-            if (const char* v = std::getenv("MANTISSA_G4_ATTN_LO")) attn_lo = std::atoi(v) != 0;
         }
         return attn_tc_on;
     }
@@ -2641,9 +2639,6 @@ struct Engine {
         CK(cudaHostAlloc(&h_wts, (size_t) hrows * c.n_used * 4, cudaHostAllocMapped));
         CK(cudaHostGetDevicePointer((void**) &h_rows_d, h_rows, 0));
         CK(cudaHostGetDevicePointer((void**) &h_wts_d, h_wts, 0));
-        if (const char* v = std::getenv("MANTISSA_G4_PROMPT_LEARN")) prompt_learn = std::atoi(v) != 0;
-        if (const char* v = std::getenv("MANTISSA_G4_TILE_PLAN")) tile_plan = std::atoi(v) != 0;
-        if (const char* v = std::getenv("MANTISSA_G4_GROUP")) group_n = std::max(0, std::min(GROUP_MAX, std::atoi(v)));
         if (!use_mmq || !mm_quant || !mm_experts) group_n = 0;
         if (group_n > 1) {
             for (const Layer& l : L) group_stride = std::max(group_stride, l.grp_stride);
@@ -2731,7 +2726,6 @@ struct Engine {
                                                                 c.rot_swa / 2 <= 256 && c.rot_full / 2 <= 256)
             CK(cudaMalloc(&rope_tab, (size_t) 2 * cpu_max_t * 256 * sizeof(double2)));
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
-        if (const char* v = std::getenv("MANTISSA_G4_PICK_LANE")) pick_lane = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_LANE_FUSE")) lane_fuse = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_LANE_ONE")) lane_one = std::atoi(v) != 0;
         if (pool)
@@ -2832,8 +2826,7 @@ struct Engine {
     // A prompt's pass counts as its tokens would one at a time: an expert n of its T tokens picked gets n / T a token,
     // the earlier counts fading T times. Counted once a pass, all of a layer's experts came out of a long prompt equal,
     // and the answer began with whatever the last layers had left in the cache. Once the prompt is read the cache takes
-    // the experts it used most (settle).  MANTISSA_G4_PROMPT_LEARN=0: neither
-    bool prompt_learn = true;
+    // the experts it used most (settle)
     void count_prompt(int key, int n, int T) {
         if (score.empty()) { score.assign((size_t) c.n_layers * c.n_expert, 0.0); touched.assign(score.size(), -1); }
         const double passes = lfu_decay < 1.0 ? (1.0 - std::pow(lfu_decay, T)) / (1.0 - lfu_decay) : (double) T;
@@ -3523,8 +3516,6 @@ struct Engine {
     // prompt pass: their weighted outputs into moe, up to group_n of them a launch (at most T rows: what the buffers
     // hold).  The first n_here are in the cache, the others on their way in this order: the first ones, then each
     // group_n of the others, sorted by their tokens and cut into launches of experts alike (tile_groups.hpp).
-    // MANTISSA_G4_TILE_PLAN=0: group_n neighbours, tiles for the busiest
-    bool tile_plan = true;
     void group_experts(int li, std::vector<int> es, int n_here, const std::vector<int>& off, int T) {
 #if defined(G4_MMQ)
         namespace mq = strata::prefill::mmq;
@@ -3533,7 +3524,7 @@ struct Engine {
         struct Group { int i0, n, at, rows, most, bnd, tok, n_tok, tile; };
         std::vector<Group> groups;
         int np = 0;
-        for (int i0 = 0, i1 = 0; i0 < (int) es.size() && tile_plan; i0 = i1) {
+        for (int i0 = 0, i1 = 0; i0 < (int) es.size(); i0 = i1) {
             i1 = i0 < n_here ? n_here : std::min((int) es.size(), i0 + group_n);
             std::stable_sort(es.begin() + i0, es.begin() + i1,
                              [&](int a2, int b2) { return off[a2 + 1] - off[a2] > off[b2 + 1] - off[b2]; });
@@ -3545,16 +3536,6 @@ struct Engine {
                 np += g.rows;
                 groups.push_back(g);
             }
-        }
-        for (int i = 0; i < (int) es.size() && !tile_plan; ++i) {
-            const int n = off[es[i] + 1] - off[es[i]];
-            if (groups.empty() || groups.back().n >= group_n || groups.back().rows + n > T)
-                groups.push_back({i, 0, np, 0, 0, 0, 0, 0, 0});
-            Group& g = groups.back();
-            ++g.n;
-            g.rows += n;
-            g.most = std::max(g.most, n);
-            np += n;
         }
         // h_grp: np tokens in the groups' order, np rows and np weights by token, then each group's bounds, tokens and
         // first rows
@@ -3954,20 +3935,18 @@ struct Engine {
     // Laptop a kernel's reads of mapped memory ran at ~8 GB/s, a third of a copy's, so 0.3 took decode from 30 to 19.5
     // tok/s - the CPU computes an expert faster than the GPU reads it that way.  That was with the matmuls reading them
     // in place; now k_stage_experts copies them into VRAM first (stage, n_stage slots of slot_bytes), beside the
-    // layer's cached experts on a stream of its own.  MANTISSA_G4_PCIE_COPY=0: in place, as before;
-    // MANTISSA_G4_PCIE_SIDE=0: the copy in line, after the cached experts; MANTISSA_G4_PCIE_BLOCKS=N: its blocks.
+    // layer's cached experts on a stream of its own.
     float pcie_frac = 0.0f;
     int pcie_max = 8;
     uint8_t* stage = nullptr;
     int n_stage = 0, stage_blocks = 0;
     int32_t* d_sid = nullptr;
-    cudaStream_t ss = nullptr;   // (null: in line)
+    cudaStream_t ss = nullptr;
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     // before the cache is sized: the staging slots' VRAM, when a decode pass may read experts over PCIe
     void stage_init() {
         if (const char* v = std::getenv("MANTISSA_G4_PCIE_SHARE")) pcie_frac = (float) std::max(0.0, std::min(1.0, std::atof(v)));
         if (const char* v = std::getenv("MANTISSA_G4_PCIE_MAX")) pcie_max = std::max(0, std::atoi(v));
-        if (const char* v = std::getenv("MANTISSA_G4_PCIE_COPY"); v && std::atoi(v) == 0) return;
         bool gpu_only = false;   // (a layer the CPU lane does not compute: all its missing experts come this way)
         for (const Layer& l : L) gpu_only |= !l.dense && l.pinned && !lane_types(l);
         const int n = std::max(pcie_frac > 0 ? pcie_max : 0, gpu_only ? 2 * c.n_used : 0);
@@ -3982,15 +3961,12 @@ struct Engine {
         int dev = 0;
         CK(cudaGetDevice(&dev));
         CK(cudaDeviceGetAttribute(&stage_blocks, cudaDevAttrMultiProcessorCount, dev));
-        if (const char* v = std::getenv("MANTISSA_G4_PCIE_BLOCKS")) stage_blocks = std::atoi(v);
         stage_blocks = std::max(1, stage_blocks);
-        if (const char* v = std::getenv("MANTISSA_G4_PCIE_SIDE"); !v || std::atoi(v) != 0) {
-            CK(cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking));
-            CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
-        }
-        std::fprintf(stderr, "gemma4: experts off the card copied over PCIe into %d staging slots (%.0f MiB)%s\n", n,
-                     (double) n * slot_bytes / 1048576.0, ss ? ", beside the cached ones" : "");
+        CK(cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
+        std::fprintf(stderr, "gemma4: experts off the card copied over PCIe into %d staging slots (%.0f MiB), beside the cached ones\n", n,
+                     (double) n * slot_bytes / 1048576.0);
     }
     // the CPU lane computes the layer's experts' types (MXFP4 has a CPU kernel now, mantissa-nemochonk's; here its
     // experts stay on the GPU as before, until the lane is measured on a model with them)
@@ -4028,7 +4004,6 @@ struct Engine {
     // MANTISSA_G4_LANE_SKIP=1, for timing only: the CPU lane's experts skipped (their sum zero, the text wrong) - what
     // a token costs the GPU alone
     bool lane_skip = false;
-    bool pick_lane = true;   // a prompt's experts picked on the CPU lane's threads (MANTISSA_G4_PICK_LANE)
     // A copy into the cache costs the link and host memory's bandwidth that the CPU lane reads with: one admitted at
     // the decode's every miss (2 a layer, 60 a token) churns a cache that holds a seventh of the experts.  So an
     // expert comes in only when its use (--policy lfu's score) is dev_gain times the one it would push out (always into
@@ -4204,7 +4179,7 @@ struct Engine {
     // a prompt is read: the experts it used most into the cache, in its free slots (those the pass borrowed too) and in
     // the place of ones used less.  On the copy stream: the answer's first tokens find those that have landed
     void settle() {
-        if (!prompt_learn || !lfu || score.empty() || n_slots == 0 || !cs) return;
+        if (!lfu || score.empty() || n_slots == 0 || !cs) return;
         std::vector<int> keys;
         for (int li = 0; li < n_trunk; ++li)
             for (int e = 0; e < c.n_expert && !L[li].dense; ++e)
@@ -4392,7 +4367,7 @@ struct Engine {
     // T tokens (at most `chunk`) at positions pos0 .. pos0 + T - 1, layer by layer.  The logits (softcapped) of the last
     // token - of every token when all_logits (T at most logit_rows) - left in h_logits.
     void forward(const int* toks, int T, int pos0, bool want_logits, bool all_logits = false) {
-        if (lfu && nx_mode == 0) next_pass(prompt_learn && T > cpu_max_t ? T : 1);   // (an MTP guess is not a pass of the model's)
+        if (lfu && nx_mode == 0) next_pass(T > cpu_max_t ? T : 1);   // (an MTP guess is not a pass of the model's)
         const bool big_pass = T > chunk;
         if (T < 1 || T > (pchunk > 0 && !all_logits ? std::max(chunk, pchunk) : chunk))
             die("a pass of " + std::to_string(T) + " tokens");
@@ -4735,9 +4710,9 @@ struct Engine {
                 }
                 };
                 // a prompt's on the CPU lane's threads, 32 tokens an item: on one thread 4,096 tokens x 128 experts
-                // took 7.6 ms a layer with the GPU waiting.  MANTISSA_G4_PICK_LANE=0: on this thread, as before
+                // took 7.6 ms a layer with the GPU waiting
                 constexpr int kPick = 32;
-                if (pool && pick_lane && T > 2 * kPick)
+                if (pool && T > 2 * kPick)
                     pool->run((T + kPick - 1) / kPick, [&](int i) { pick(i * kPick, std::min(T, (i + 1) * kPick)); });
                 else
                     pick(0, T);
@@ -4803,7 +4778,7 @@ struct Engine {
                     for (int e = 0; e < c.n_expert; ++e) {
                         const int n = off[e + 1] - off[e];
                         if (n == 0) continue;
-                        if (prompt_learn && T > cpu_max_t) count_prompt(li * c.n_expert + e, n, T);
+                        if (T > cpu_max_t) count_prompt(li * c.n_expert + e, n, T);
                         else count_use(li * c.n_expert + e);
                     }
                 // a big pass uses nearly every expert of a layer: the next layer's, all of them, copied behind this
@@ -5570,21 +5545,17 @@ struct DraftPolicy {
 // How many of the suffix drafter's guesses are worth checking: the Qwen4 engine's policy, from how often guesses after
 // a match of that length held and what a round of that many tokens takes.  On GLM-4.7-Flash (RTX 5070 Laptop) always 3
 // gave 11% on a text that repeats itself (2 of 3 kept) and cost 3-5% on code and prose (1 in 3).
-// MANTISSA_G4_SUFFIX_ADAPT=0: always all of them.
 struct LookupGate {
     static constexpr int kRetry = 12;   // refused this many times in a row, one guess is tried: the text may have changed
     static constexpr int kProbes = 3;   // the first rounds of all the guesses, then of one: what each takes, before deciding
     strata::spec::DraftPolicy pol;
-    bool on = true;
     int refused = 0;
     double plain_ms = 0;   // a round without the lookup's guesses, lately
     int seen[strata::spec::DraftPolicy::kMaxT + 1] = {};
-    explicit LookupGate(int max_t) : pol(max_t) {
-        if (const char* v = std::getenv("MANTISSA_G4_SUFFIX_ADAPT")) on = std::atoi(v) != 0;
-    }
+    explicit LookupGate(int max_t) : pol(max_t) {}
     // of ks guesses after a match of `match` tokens, how many to check in place of a round of t tokens
     int pick(int ks, int match, int t) {
-        if (!on || ks <= 0) return ks;
+        if (ks <= 0) return ks;
         if (seen[std::min(ks + 1, strata::spec::DraftPolicy::kMaxT)] < kProbes) return ks;
         if (seen[2] < kProbes) return 1;
         const auto p = pol.choose(t, ks, match);
@@ -5634,18 +5605,6 @@ int main(int argc, char** argv) {
     bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false, vision = false;
     std::vector<int> eos;
-#if defined(G4_MMQ)
-    // MANTISSA_MMQ_BENCH=type:rows:cols[,...]: the time of the prompt's products by the width of their tiles, and out
-    if (const char* v = std::getenv("MANTISSA_MMQ_BENCH")) {
-        strata::prefill::mmq::set_whole_tiles(true);
-        int t = 0, r = 0, k = 0, used = 0;
-        for (const char* q = v; std::sscanf(q, "%d:%d:%d%n", &t, &r, &k, &used) == 3; q += used + (q[used] == ',')) {
-            strata::prefill::mmq::bench(t, r, k);
-            if (!q[used]) break;
-        }
-        return 0;
-    }
-#endif
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {

@@ -329,11 +329,7 @@ void nvfp4_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* 
 
 bool lane_i16() {
 #if defined(IK2_CPU_AVX2)
-    static const bool on = [] {
-        const char* v = std::getenv("IK2_LANE_I16");
-        if (v && *v) return std::atoi(v) != 0 && has_avx2();
-        return has_avx2();   // (faster than the AVX-512 F32 rows too: 11.5 -> 22 GB/s, 4 cores of a Sapphire Rapids)
-    }();
+    static const bool on = has_avx2();   // (faster than the AVX-512 F32 rows too: 11.5 -> 22 GB/s, 4 cores of a Sapphire Rapids)
     return on;
 #else
     return false;

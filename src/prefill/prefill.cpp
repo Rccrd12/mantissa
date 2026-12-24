@@ -101,20 +101,14 @@ bool set_geo(const core::ModelGeometry& g, int64_t k, std::string& err) {
 }
 // plan v0.3 P6: staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) strata::kernels::cpu::expert_layout().max_blob; }
-constexpr int STAGE = 8;           // host->device expert staging ring (chunks below stream_all_min())
+constexpr int STAGE = 8;           // host->device expert staging ring (chunks below STREAM_ALL_MIN)
 // Step 3: from this chunk size on, every non-resident expert of every layer streams in a fixed order through a
 // RING_MAX-slot ring (nearly all 512 are routed at such a chunk), so the copy engine keeps working through the
 // attention halves instead of waiting for each layer's routing.
 constexpr int RING_MAX = 512;           // the arrays; the ring itself is ring_slots()
-// MANTISSA_PREFILL_STREAM_MIN: another size.  Below it a layer's experts are copied after its routing, only the picked
-// ones, and the CPU lane may take some (set_cpu_pool).
-int64_t stream_all_min() {
-    static const int64_t v = [] {
-        const char* e = std::getenv("MANTISSA_PREFILL_STREAM_MIN");
-        return e != nullptr ? std::clamp<int64_t>((int64_t) std::atoll(e), 1024, 8192) : (int64_t) 2048;
-    }();
-    return v;
-}
+// Below it a layer's experts are copied after its routing, only the picked ones, and the CPU lane may take some
+// (set_cpu_pool).
+constexpr int64_t STREAM_ALL_MIN = 2048;
 double g_pinned_share = 1.0;
 // The streamed ring: 384 slots when (nearly) every streamed expert is DMA'd from pinned RAM - measured on Q2_0,
 // 8192-token chunks: 96 slots 1153 tok/s, 384 1294 (the next layer's experts arrive during its attention half) -
@@ -129,7 +123,7 @@ inline int ring_slots(size_t T) {
     const char* v = std::getenv("MANTISSA_PREFILL_RING");
     const int r = v ? std::atoi(v) : (g_pinned_share >= 0.9 ? 384 : dg_wanted() ? 144 : 96);
     const int big = r < 16 ? 16 : r > RING_MAX ? RING_MAX : r;
-    return (int64_t) T >= stream_all_min() ? big : STAGE;
+    return (int64_t) T >= STREAM_ALL_MIN ? big : STAGE;
 }
 // The ring's block: its slots plus room for the tails of the direct groups' buffers (one gate/up and one down tail
 // for at most a group per 8 slots).  Counted the same way by `carve` and `bytes_needed`.
@@ -607,12 +601,8 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
 // Step 2b: which layers' experts go through MMQ (both weight types covered; the Strata Q2_0 pack always - its blob
 // is converted to GGUF Q2_0 blocks on the gather), whether any layer keeps the FP16 path (IQ1_M), and the largest
 // gate/up and down matrices a group buffer slot holds.  MANTISSA_PREFILL_MMQ=0: the FP16 path everywhere (the A/B).
-// The tiles of a launch over n experts as wide as suits them all, not the busiest alone (tile_groups.hpp).
-// MANTISSA_PREFILL_TILES=0: the busiest's
-int tile_of(const int* rows, int n) {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_PREFILL_TILES"); return v == nullptr || v[0] != '0'; }();
-    return on && n > 0 ? tiles::width(rows, n) : 0;
-}
+// The tiles of a launch over n experts as wide as suits them all, not the busiest alone (tile_groups.hpp)
+int tile_of(const int* rows, int n) { return n > 0 ? tiles::width(rows, n) : 0; }
 constexpr int MMQ_GROUP = 16;                  // experts per MMQ launch (the gather is per expert, as blobs arrive)
 // MMQ reads up to one 256-value tile past a matrix's last row when the row length is not a multiple of it (the down
 // product: 640 values).  Those bytes meet zero activations, which is harmless only if they decode to finite numbers -
@@ -712,7 +702,7 @@ bool fused_any() {
     for (char c : fused_plan()) if (c) return true;
     return false;
 }
-// The direct groups: on the streamed path (chunks of stream_all_min() tokens or more), each MMQ launch reads a group
+// The direct groups: on the streamed path (chunks of STREAM_ALL_MIN tokens or more), each MMQ launch reads a group
 // of dg_group() consecutive expert ids from a buffer the copy stream fills straight from the host, gate/up and down
 // each where MMQ looks for them - instead of a ring slot per expert and a device copy of every blob into the group
 // buffer (the 'dequant' phase: 2.2 s of a 32K prompt's 18 s on an RTX 5070 Laptop, UD-IQ4_XS).  Every layer must be
@@ -739,7 +729,7 @@ bool dg_wanted() {
     return fmt_ok && !wmma_buffers();
 }
 // Every layer MMQ would take runs Strata's fused kernels at a streamed chunk (fused_plan): MMQ's buffers then serve only a
-// chunk under stream_all_min() (a short last one), and the fused kernels' own data (int8 activations a token, int8 H a
+// chunk under STREAM_ALL_MIN (a short last one), and the fused kernels' own data (int8 activations a token, int8 H a
 // routed row) is far smaller than MMQ's q8_1 rows a routed row and FP32 H - what lets the chunk grow.  One CUDA device
 // only: fused_plan is asked on the prompt path's device, and with one card the sizing (bytes_needed, before init) and
 // init ask the same one.  MANTISSA_PREFILL_FUSED_BUFS=0: MMQ's sizes at every chunk (the A/B).
@@ -756,7 +746,7 @@ bool fused_bufs(size_t T) {
             if (mp.layer[l] && !fused_layer((int64_t) l)) return false;
         return true;
     }();
-    return on && (int64_t) T >= stream_all_min();
+    return on && (int64_t) T >= STREAM_ALL_MIN;
 #else
     (void) T;
     return false;
@@ -767,7 +757,7 @@ MmqBufs mmq_bufs(size_t T) {
     if (!fused_bufs(T))
         return {mmq::q8_bytes((int64_t) (T * K), N), T * K * FF, mmq::q8_bytes((int64_t) (T * K), FF)};
 #if defined(STRATA_PREFILL_FUSED)
-    const size_t qt = (size_t) stream_all_min() - 1;   // MMQ's rows: a chunk under stream_all_min()
+    const size_t qt = (size_t) STREAM_ALL_MIN - 1;   // MMQ's rows: a chunk under STREAM_ALL_MIN
     return {std::max(mmq::q8_bytes((int64_t) (qt * K), N), mfused::act_bytes((int64_t) T, N)),
             std::max(qt * K * FF, (mfused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
             mmq::q8_bytes((int64_t) (qt * K), FF)};
@@ -777,11 +767,11 @@ MmqBufs mmq_bufs(size_t T) {
 }
 // GU, in floats: the FP16 fallback's gate/up of ONE expert (it gathers, multiplies and frees its rows expert by
 // expert: at most a row a token), MMQ's and the WMMA path's of the layer's routed rows (MMQ only under
-// stream_all_min() when the fused kernels take the streamed chunks), and the fused kernels' grouping tables.
+// STREAM_ALL_MIN when the fused kernels take the streamed chunks), and the fused kernels' grouping tables.
 size_t gu_floats(size_t T, int64_t n_expert) {
     const MmqPlan& mp = mmq_plan();
     size_t f = mp.fallback ? T * 2 * FF : 0;
-    if (mp.any) f = std::max(f, (fused_bufs(T) ? (size_t) (stream_all_min() - 1) : T) * K * 2 * FF);
+    if (mp.any) f = std::max(f, (fused_bufs(T) ? (size_t) (STREAM_ALL_MIN - 1) : T) * K * 2 * FF);
 #if defined(STRATA_PREFILL_FUSED)
     if (fused_any()) f = std::max(f, (mfused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4);
 #else
@@ -1080,7 +1070,7 @@ int64_t Prefill::equal_cut(int64_t n, int64_t c) {
     static const bool off = [] { const char* v = std::getenv("MANTISSA_PREFILL_EQUAL"); return v != nullptr && v[0] == '0'; }();
     if (off || c <= 0 || n <= c) return c;
     const int64_t cnt = (n + c - 1) / c, per = (n + cnt - 1) / cnt, last = n - (cnt - 1) * per;
-    if (per > c || last < stream_all_min() || last <= 0) return c;
+    if (per > c || last < STREAM_ALL_MIN || last <= 0) return c;
     if (c >= 8192 && per < (cnt == 2 ? 5400 : 6144)) return c;
     return per;
 }
@@ -1560,9 +1550,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                            m.region_bytes / ((uint64_t) (3 * D + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     // The chunks this call reads: Strata's equal cut (its include/strata/prefill/equal_cut_rule.hpp, MIT): a prompt
     // longer than the chunk is read in n = ceil(tokens / chunk) chunks of EQUAL size instead of full chunks and a short
-    // remainder, which (under stream_all_min()) takes the slow per-expert path and costs close to a full pass over the
+    // remainder, which (under STREAM_ALL_MIN) takes the slow per-expert path and costs close to a full pass over the
     // experts: 5,499 tokens at 4096 as 2 x 2,750, not 4,096 + 1,403 (whose short chunk made 4096 19% slower than auto at
-    // 5.5K on the RTX 5070 Laptop).  Kept as before: a cut whose last chunk would still be under stream_all_min(), a layer
+    // 5.5K on the RTX 5070 Laptop).  Kept as before: a cut whose last chunk would still be under STREAM_ALL_MIN, a layer
     // split (one stage after another; Strata measured the equal cut 25% slower there), and with a chunk of 8,192 or more
     // equal chunks under 5,400 (two) or 6,144 (three or more), Strata's measured minimums.  MANTISSA_PREFILL_EQUAL=0: as
     // before everywhere (the A/B).
@@ -1694,18 +1684,15 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
-        const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+        const bool stream_all = m.ring > STAGE && T >= STREAM_ALL_MIN && m.src != nullptr;
         // the CPU lane beside the GPU in a chunk that copies its experts after the routing (set_cpu_pool)
-        static const int share_rows = [] {   // the most rows of one expert the lane takes; MANTISSA_PREFILL_CPU=0: none
-            const char* on = std::getenv("MANTISSA_PREFILL_CPU");
-            if (on != nullptr && on[0] == '0') return 0;
-            const char* v = std::getenv("MANTISSA_PREFILL_CPU_ROWS");
-            return v != nullptr ? std::max(0, std::atoi(v)) : cpu_share::Limits{}.rows_each;
+        static const bool share_env = [] {   // (MANTISSA_PREFILL_CPU=0: the GPU alone)
+            const char* v = std::getenv("MANTISSA_PREFILL_CPU");
+            return v == nullptr || v[0] != '0';
         }();
         cpu_share::Limits share_lim;
-        share_lim.rows_each = share_rows;
         share_lim.rows_layer = std::min<int64_t>(share_lim.rows_layer, T * K);
-        const bool share_on = cpu_pool_ != nullptr && cpu_pool_->workers() > 1 && share_rows > 0 && !stream_all && lay0.native &&
+        const bool share_on = cpu_pool_ != nullptr && cpu_pool_->workers() > 1 && share_env && !stream_all && lay0.native &&
                               m.src != nullptr && LB == 0 && LE == g.n_layers && m.share_ready(T, share_lim.rows_layer);
         struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; int32_t grp = 0; };
         std::vector<StreamEntry> seq;

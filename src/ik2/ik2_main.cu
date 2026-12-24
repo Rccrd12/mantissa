@@ -2545,7 +2545,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
 
 // Small arrays of 4-byte values from pinned host memory to the device on the compute stream, read by a kernel: on the copy
 // engine they waited for the copies of experts queued before them - a prompt layer's misses and the next layer's, a
-// token's admissions - and the experts already in VRAM with them.  IK2_TABLES_DMA=1: copies, as before.
+// token's admissions - and the experts already in VRAM with them.
 struct TableCopies {
     static constexpr int kMax = 5;
     const uint32_t* from[kMax] = {};
@@ -2558,13 +2558,7 @@ __global__ void tables_in_kernel(TableCopies t, int S) {
         for (int q = 0; q < t.n; ++q) t.to[q][i] = __ldcv(t.from[q] + i);
 }
 void tables_in(const TableCopies& t, int S) {   // (S values of each)
-    static const bool dma = getenv("IK2_TABLES_DMA") && std::atoi(getenv("IK2_TABLES_DMA"));
-    if (!dma) {
-        tables_in_kernel<<<std::min((S + 255) / 256, 64), 256, 0, g_s>>>(t, S);
-        return;
-    }
-    for (int q = 0; q < t.n; ++q)
-        CU(cudaMemcpyAsync(t.to[q], t.from[q], (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+    tables_in_kernel<<<std::min((S + 255) / 256, 64), 256, 0, g_s>>>(t, S);
 }
 void table_in(void* d, const void* h, int S) {
     TableCopies t;
