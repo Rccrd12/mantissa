@@ -1,6 +1,6 @@
 # Inkling 2 Mini on one RTX 3090: the guide
 
-`mantissa-ik2` runs [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with every weight in the VRAM of one 24 GB card. This page is how to build and run it, what speed to expect, and how it works. The engine's design notes, with the model's exact arithmetic, are in [INKLING2.md](INKLING2.md) (section 8 is Mini).
+`mantissa-ik2` runs [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with every weight in the VRAM of one 24 GB card. This page is how to build and run it, and how it works. The engine's design notes, with the model's exact arithmetic, are in [INKLING2.md](INKLING2.md) (section 8 is Mini).
 
 ## Quick start
 
@@ -74,8 +74,8 @@ All 5 configs are in [`docs/inkling2-mini/`](inkling2-mini/). For details on the
 | `ik2-mini-8gb.json` | 16,384 | no | none | ~7 GiB (experts in host RAM) |
 
 **Check that every expert stays in VRAM.** The VRAM column is with nothing else on the card. If another program
-holds some of it, the configs above may not fit, and then the experts stay in host memory and decode runs at 50
-to 80 tok/s instead of 125. The engine says so when it starts, and the server prints the line:
+holds some of it, the configs above may not fit, and then the experts stay in host memory and decode runs at
+about half speed. The engine says so when it starts, and the server prints the line:
 
     [mantissa] mantissa-ik2: 22.3 GiB of VRAM free, 22.7 GiB needed: the experts stay in host memory and decode runs at about
     half speed. --max-context 200704 or lower keeps them all in VRAM
@@ -92,30 +92,22 @@ The `env` block in the configs:
 | `IK2_KV=fp8` | The KV cache in FP8 (E4M3). Half the bytes of FP16, and the faster one deep in a context |
 | `IK2_GATE_BF16=1`, `IK2_GATE_TILE=64` | The loop's gate weights kept as the 16 bits they really are, a fixed block shape for their kernel |
 | `IK2_Q8_UNROLL=1` | Dense Q8 kernels compiled for this model's widths |
-| `IK2_BATCH_PREFILL=1` | Experts of a prompt chunk handled in batches: about 6% faster prefill |
+| `IK2_BATCH_PREFILL=1` | Experts of a prompt chunk handled in batches: faster prefill |
 | `IK2_DRAFT_CTX=65536` | The drafter's global layer sees the last 65,536 positions (default: the whole context, which needs 1 GiB more at 262K) |
 
 With `--draft` the engine decides every step whether to draft. A window of B tokens is worth (1 - a^B) / (1 - a) tokens, where a is how often recent drafts were accepted; it drafts when that, over the window's measured time, beats a plain token's time, and after 8 plain tokens it drafts once to look again. The widest window is 5 tokens.
 
 **Concurrent requests (`--parallel N`).** Passing `--parallel N` (`2` to `8`, single GPU, non-managed KV) in the config's `args` serves up to `N` requests at once (`READY ... multi=N`, `INFO ... parallel=N`). The 8 global-attention visits share one paged KV pool of `--max-context` tokens (256-token pages, reused across turns by prefix match and evicted LRU from idle slots when needed); waiting requests queue until a slot and pages are free. Each extra slot adds its own sliding-window KV ring (~240 MiB at `--chunk 2048` or ~120 MiB at `--chunk 512`, FP8) plus ~48 MiB for the multi-slot CUDA graphs. On a 24 GB card, `--parallel 4` at 262,144 tokens stays resident without a drafter; with `--draft`, use `--chunk 512` and `IK2_DRAFT_CTX=8192` (or lower `--max-context` as the startup note suggests). When only one slot is decoding, `--draft` still speculates on that slot; when 2 or more decode together, they share one batched CUDA graph per batch size.
 
-**Keeping conversations in host RAM (`IK2_SLOT_KEEP`).** On the default `--parallel 1` path, `IK2_SLOT_KEEP` (default `8`, `0` to turn off) parks a displaced conversation of 2,048+ tokens in host RAM before another request (for example an agent's side summary, sub-agent, or image caption) overwrites VRAM. It saves the global KV rows, sliding windows, conv histories, and drafter context (`IK2_SLOT_RAM_GB` caps memory; default is half of free RAM above a 4 GiB reserve). When the original conversation comes back, its prefix is copied back instead of re-prefilled: on an RTX 4090, a 54.5K-token chat takes 1.15 GiB of RAM and restores in ~70 ms (turn in 0.5 to 0.7 s against 12.6 s to re-read the prompt) with identical greedy tokens and full drafter speed.
+**Keeping conversations in host RAM (`IK2_SLOT_KEEP`).** On the default `--parallel 1` path, `IK2_SLOT_KEEP` (default `8`, `0` to turn off) parks a displaced conversation of 2,048+ tokens in host RAM before another request (for example an agent's side summary, sub-agent, or image caption) overwrites VRAM. It saves the global KV rows, sliding windows, conv histories, and drafter context (`IK2_SLOT_RAM_GB` caps memory; default is half of free RAM above a 4 GiB reserve). When the original conversation comes back, its prefix is copied back instead of re-prefilled: on an RTX 4090, a 54.5K-token chat takes 1.15 GiB of RAM and comes back without re-reading the prompt, with identical greedy tokens and full drafter speed.
 
 Every setting is listed in [SETTINGS.md](SETTINGS.md).
 
 ## Numbers
 
-One RTX 3090 (GPU 3 of 4, the others idle) at a 300 W power limit, driver 610.43, the `gpu-unlock` kernel module loaded, AMD EPYC 7642, Ubuntu 22.04. Unsloth `UD-Q4_K_XL`, FP8 KV, context 344,064, greedy. Each row is a cold start: the prompt is read from scratch, then the engine generates.
+This path isn't measured with the current engine yet. The original project's figures on an RTX 3090, from November 2026, are in the [archive](../bench/archive/other-figures.md#docsinkling2-minimd).
 
-| Prompt, tokens | Prefill, tok/s | Decode after it, tok/s |
-|---:|---:|---:|
-| 47 | 187 | 128.7 |
-| 4,096 | 2,742 | 124.2 |
-| 63,981 (a real document) | 2,361 | 105.6 |
-| 127,910 (a real document) | 2,079 | 90.6 |
-| 340,000 | 1,473 | 62.3 |
-
-The command behind every row:
+To measure it on your card:
 
 ```bash
 IK2_KV=fp8 IK2_GATE_TILE=64 IK2_GATE_BF16=1 IK2_Q8_UNROLL=1 IK2_BATCH_PREFILL=1 CUDA_VISIBLE_DEVICES=3 \
@@ -124,17 +116,7 @@ IK2_KV=fp8 IK2_GATE_TILE=64 IK2_GATE_BF16=1 IK2_Q8_UNROLL=1 IK2_BATCH_PREFILL=1 
 
 `IDS.txt` is a comma separated list of token ids. Run the CLI with `--ctx`: without it the engine doesn't keep every expert in VRAM and takes its slower general path.
 
-Through the HTTP server, one client, no drafter: a new story 129.5 tok/s, new Python code at temperature 0.7 127.2 tok/s. A chat turn of 12 new tokens is read in 56 ms.
-
-With the drafter (context 262,144, `IK2_DRAFT_CTX=65536`, the same card), against plain decode on the same build:
-
-| Text | Prompt, tokens | Plain, tok/s | Drafter, tok/s | Tokens per window | Plain tokens left |
-|---|---:|---:|---:|---:|---:|
-| Prose | 42 | 126.0 | 131.1 | 2.63 | 241 of 383 |
-| New code | 51 | 125.5 | 148.7 | 2.93 | 99 |
-| Editing a document | 512 | 123.7 | 211.6 | 4.36 | 17 |
-| Copying code | 512 | 124.0 | 188.1 | 3.71 | 1 |
-| A real document | 63,981 | 103.6 | 124.8 | 3.27 | 49 |
+With the drafter:
 
 ```bash
 IK2_KV=fp8 IK2_GATE_TILE=64 IK2_GATE_BF16=1 IK2_Q8_UNROLL=1 IK2_BATCH_PREFILL=1 IK2_DRAFT_CTX=65536 \
@@ -142,28 +124,22 @@ IK2_KV=fp8 IK2_GATE_TILE=64 IK2_GATE_BF16=1 IK2_Q8_UNROLL=1 IK2_BATCH_PREFILL=1 
   --draft models/mtp.safetensors
 ```
 
-Through the server new code runs at 182 to 207 tok/s greedy and about 205 at temperature 0.7. A coding agent (DeepSeek Harness) writing a 3-file landing page wrote its files at 150 to 167 tok/s.
-
-With `--parallel 4` through the server (262,144 context, FP8 KV, no drafter), 4 concurrent 300-token prompts decode at ~205 tok/s aggregate against ~120 tok/s solo. On a batch of 96 GSM8K prompts end-to-end (including uncached prefills), 4 concurrent requests finish in 239.6 s (127.7 tok/s) against 393.1 s (78.2 tok/s) with `--parallel 1`.
-
-llama.cpp `b12590` with the Inkling 2 pull requests, same card and file: 57.0 tok/s decode and 1,052 tok/s prefill of 4,096 tokens; 65,536 tokens deep 42.7 and 630.
-
 Decode slows down with depth for a physical reason. 8 of the 48 layer visits attend over the full prefix, so every new token reads 16 KB of cache per token of context: 5.4 GB at 340K, on top of the 3.7 GB of weights.
 
 ## An 8 GB card
 
-[`ik2-mini-8gb.json`](inkling2-mini/ik2-mini-8gb.json) runs the same file on a card that holds a quarter of the experts. The experts stay in pinned host memory (14.7 GiB of RAM), the GPU keeps a 3.8 GiB cache of them, and the CPU computes each missing expert from host memory while the GPU runs the cached ones. Measured on a laptop with an RTX 5070 Laptop GPU (8 GB, PCIe 4.0 x8), a Ryzen 9 270 (AVX-512) and DDR5 that reads at 58 GB/s: 40 to 43 tok/s through the server on five chat prompts of 500 to 600 tokens, at a 16,384 token context. llama.cpp with its experts on the CPU gets 12.5 tok/s on the same laptop.
+[`ik2-mini-8gb.json`](inkling2-mini/ik2-mini-8gb.json) runs the same file on a card that holds a quarter of the experts. The experts stay in pinned host memory (14.7 GiB of RAM), the GPU keeps a 3.8 GiB cache of them, and the CPU computes each missing expert from host memory while the GPU runs the cached ones. The speeds measured on an 8 GB laptop are in [the full guide](models/inkling-2-mini.md#benchmarks).
 
 | Setting | What it does |
 |---|---|
-| `IK2_ROOM_MIB=auto` | The VRAM left free beside the cache at load: 256 MiB instead of 2 GiB. The cache then follows what the GPU has free (`IK2_VRAM_FOLLOW`, on by default): a monitor on the GPU takes more VRAM as windows open on it, and once the GPU is full Windows moves some of the engine's buffers into host memory, or all of it out of VRAM between requests, without a word (10 to 25 tok/s instead of 35 to 38 on an RTX 5070 Laptop with a 4K monitor on its HDMI port). The cache gives back VRAM to keep 400 MiB free and takes it again when the room comes back. Without that (`IK2_VRAM_FOLLOW=0`, or no NVML) `auto` leaves 384 MiB when a monitor is on the GPU. A number sets the margin itself |
+| `IK2_ROOM_MIB=auto` | The VRAM left free beside the cache at load: 256 MiB instead of 2 GiB. The cache then follows what the GPU has free (`IK2_VRAM_FOLLOW`, on by default): a monitor on the GPU takes more VRAM as windows open on it, and once the GPU is full Windows moves some of the engine's buffers into host memory, or all of it out of VRAM between requests, without a word, and the answers slow down. The cache gives back VRAM to keep 400 MiB free and takes it again when the room comes back. Without that (`IK2_VRAM_FOLLOW=0`, or no NVML) `auto` leaves 384 MiB when a monitor is on the GPU. A number sets the margin itself |
 | `IK2_DENSE=q8` | The dense weights as the GGUF's Q8_0 blocks: half the VRAM of the FP16 copy, which leaves more room for the cache |
 | `IK2_UP_MS=5` | A copy over PCIe priced so high that the CPU computes every miss. A narrow link stalls the GPU on each copy |
 | `IK2_CPU_Q8=1` | The CPU computes the Q8_0 experts of layers 20 to 23 too. Without it, a miss there waits for an 8 MB copy |
 | `IK2_LAZY_CPU=1` | An expert still arriving from a background copy goes to the CPU, so the GPU does not wait for it |
-| `IK2_LAZY_MAX=2`, `IK2_LAZY_PER=1` | At most 2 background copies in flight and 1 started per layer visit. The cache still follows the text: 84% hits against 49% with no copies |
+| `IK2_LAZY_MAX=2`, `IK2_LAZY_PER=1` | At most 2 background copies in flight and 1 started per layer visit. The cache still follows the text |
 
-The limits on that laptop: the CPU computes a miss at 37 to 41 GB/s of the 58 GB/s the RAM gives, and the GPU kernels of a token take about 15 ms. A longer context leaves less VRAM for the cache, so 32,768 tokens give about 36 tok/s and 65,536 about 32.
+A longer context leaves less VRAM for the cache, so it is slower.
 
 ## How it works
 
@@ -173,24 +149,24 @@ Inkling 2 Mini is a 26B MoE: 24 layers of weights, 128 experts each (8 per token
 
 **NVFP4 without FP4 hardware.** The experts of layers 0 to 19 are 4-bit codes with one scale per 16 values. The kernel loads the codes straight from VRAM, turns them into FP16 in registers (a code times its scale is exact in FP16) and hands them to the tensor cores, which sum in FP32. No decoded copy is ever stored. The input goes in as 2 FP16 parts in 2 of the 8 tensor core columns, which costs nothing and gives back the precision of an FP32 input.
 
-**Weights in flight.** The first tensor core kernel was slower than the scalar one: 100 tok/s against 118. A warp waits for a block's bytes before it asks for the next ones, so the speed of a kernel here is set by how many bytes are requested at once. With 8 warps on the same 16 rows, each taking its own stride of the row, the same code runs at 745 GB/s.
+**Weights in flight.** The first tensor core kernel was slower than the scalar one. A warp waits for a block's bytes before it asks for the next ones, so the speed of a kernel here is set by how many bytes are requested at once. With 8 warps on the same 16 rows, each taking its own stride of the row, the same code runs at 745 GB/s.
 
 **Attention at memory speed.** A token's attention runs on the tensor cores, a warp at a time straight from the cache into registers: 846 GB/s over an FP16 cache, 776 GB/s over FP8.
 
 **Fewer launches.** Every kernel launch costs 2 µs or more whatever it does. Convs ride the products before them, a looped layer's q, k and v products are one launch, the loop's messages for all 12 core layers are one launch per pass: 1,404 launches per token became 781.
 
-**The drafter's window.** Thinking Machines' drafter (3 layers, fed by the model's stream at visits 5, 23 and 41 and its final hidden) guesses the next tokens, and the model checks the anchor and the guesses in one pass. That pass has its own path: positions read from the device, the window's expert picks grouped on the GPU so an expert is read once for all the tokens that picked it (5 tokens read 2.7 times one token's experts, not 5), the attention reading each key once for the window's queries, the short convs' histories recorded and rolled back in one launch for the rejected tokens, one CUDA graph per window size. 5 tokens cost 15.6 ms against 7.8 ms for one, and 40.8 ms through the general prompt path. Sampled output stays exact: a guess is accepted with the model's probability of it, otherwise the model's distribution without it is sampled.
+**The drafter's window.** Thinking Machines' drafter (3 layers, fed by the model's stream at visits 5, 23 and 41 and its final hidden) guesses the next tokens, and the model checks the anchor and the guesses in one pass. That pass has its own path: positions read from the device, the window's expert picks grouped on the GPU so an expert is read once for all the tokens that picked it (5 tokens read 2.7 times one token's experts, not 5), the attention reading each key once for the window's queries, the short convs' histories recorded and rolled back in one launch for the rejected tokens, one CUDA graph per window size. 5 tokens cost about twice one token's time. Sampled output stays exact: a guess is accepted with the model's probability of it, otherwise the model's distribution without it is sampled.
 
 **Prefill** decodes the experts a chunk needs to FP16 and runs cuBLAS GEMMs, with a flash attention kernel that reads the FP8 cache. Short prompts up to 96 tokens take a path that reads each expert once for up to 8 of its tokens.
 
 What I tried that didn't help:
 
-* **The drafter through the general prompt path.** A window of 5 cost 41 ms there (the expert groups built on the host, a sync per layer): code 66 tok/s. It needed the window path above.
+* **The drafter through the general prompt path.** A window of 5 cost over twice as much there (the expert groups built on the host, a sync per layer). It needed the window path above.
 * **A drafter context cut to the last 16K positions.** Faster drafting on long contexts, but on a 64K document 2.24 tokens per window against 3.07 with the whole context.
 * **A vocabulary shortlist in the drafter's Markov head.** The same time, fewer tokens accepted.
 * **Skipping V reads for small attention weights.** The model's global attention is spread out: 0.0% of the steps could be skipped on a real 64K text.
 * **Asking for more bytes ahead in the dense Q8 kernels.** They already run at 715 GB/s, the memory's limit.
-* **Approximating the expert input with 2 int8 parts and DP4A.** 125 tok/s, but 71 of 96 on GSM8K against 73.
+* **Approximating the expert input with 2 int8 parts and DP4A.** No faster, and 71 of 96 on GSM8K against 73.
 
 ## Quality
 

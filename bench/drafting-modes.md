@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B: the four Drafting settings, side by side
 
-The protocol for the README's drafting chart: decode speed with each of the app's Drafting settings, on the same
+The protocol for the [Qwen4 guide's](../docs/models/qwen4-35b-a3b.md#drafting) drafting chart: decode speed with each of the app's Drafting settings, on the same
 laptop, quant and engine, the settings interleaved.
 
 | Setting | What the engine runs (as `serve/models.py` writes it) | Bench arm |
