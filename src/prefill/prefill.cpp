@@ -1,7 +1,6 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/mtp.hpp"
-#include "strata/core/picks_trace.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
 
@@ -2248,12 +2247,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         const int64_t w = std::min<int64_t>(T, core::tier::kPromptTokens);
                         cudaMemcpyAsync(m.picks_host + (size_t) l * picks_row, m.ids + (size_t) ((T - w) * K), (size_t) (w * K) * 4,
                                         cudaMemcpyDeviceToHost, m.cs);
-                    }
-                    if (core::picks::file() != nullptr) {
-                        std::vector<int32_t> h((size_t) (T * K));
-                        cudaMemcpyAsync(h.data(), m.ids, h.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaStreamSynchronize(m.cs);
-                        core::picks::ids(1, (int32_t) l, (int32_t) T, h.data(), h.size());
                     }
                     // the shared expert and its scalar gate
                     // the shared expert stays on the FP16 path: its 512-row products measured no faster on MMQ

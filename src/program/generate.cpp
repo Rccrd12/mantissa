@@ -56,7 +56,6 @@
 #include "strata/program/conv_cache.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_switch.hpp"
-#include "strata/core/picks_trace.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dense_tc.hpp"
@@ -6283,13 +6282,6 @@ int main(int argc, char** argv) {
                                from_gguf ? gguf_src.prefetch_used() : 0};
             };
             const DecSnap ds0 = dec_snap();
-            if (strata::core::picks::file() != nullptr) {   // (temporary: bench/sim_qwen_cache.py)
-                std::vector<uint8_t> in(host_res.size());
-                for (size_t i = 0; i < in.size(); ++i) in[i] = host_res[i] >= 0;
-                strata::core::picks::put(6, (int32_t) n, (int32_t) resume, nullptr, 0);
-                strata::core::picks::put(2, (int32_t) xcache.slots(), 0, in.data(), in.size());
-                strata::core::picks::put(3, 0, 0, drive.d.usage.data(), drive.d.usage.size() * sizeof(float));
-            }
             double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
             // (MANTISSA_DECODE_TIMING: the commit/emit part, by step - the drafter's context, its next block, the
             // verifier's commit, the tokens out)
@@ -6424,7 +6416,6 @@ int main(int argc, char** argv) {
                         }
                 }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
-                strata::core::picks::put(5, a, T, nullptr, 0);
                 tier.round(a + 1);
                 const Clock::time_point tw1 = Clock::now();
                 // The adaptive tier's host work (ranking, its copies' submission) runs while the GPU commits and drafts.
