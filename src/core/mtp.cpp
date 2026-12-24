@@ -739,8 +739,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
 }
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
-                       float* probs, float min_p, int* n_drafts) {
-    return draft_launch(T, tokens, p, a, err) && draft_collect(drafts, err, probs, min_p, n_drafts);
+                       float* probs, const More& more) {
+    return draft_launch(T, tokens, p, a, err) && draft_collect(drafts, err, probs, more);
 }
 
 bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err, cudaEvent_t after) {
@@ -780,7 +780,7 @@ bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, st
     return true;
 }
 
-bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, float min_p, int* n_drafts) {
+bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, const More& more) {
     const OnDevice on_device(device_);
     if (!pend_) { err = "mtp: no draft in flight"; return false; }
     pend_ = false;
@@ -799,11 +799,10 @@ bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, 
         for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
     };
     drafts[0] = ((volatile int32_t*) h_out_)[0];
-    float pj = ((volatile float*) h_prob_)[0];
-    if (probs) probs[0] = pj;
+    if (probs) probs[0] = ((volatile float*) h_prob_)[0];
     int n = 1;
-    // the chain continues while the last draft is likely enough to be verified
-    for (int j = 1; j < std::min(max_t_ - 1, max_drafts_) && pj >= min_p; ++j) {
+    // the chain continues while its drafts are likely enough for another one to be verified
+    for (int j = 1; j < std::min(max_t_ - 1, max_drafts_) && (!more || more(h_prob_, j)); ++j) {
         if (!capture_step(j, err)) return false;
         put(max_t_ + j - 1, p + a + j);
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -812,19 +811,17 @@ bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, 
             return false;
         }
         drafts[j] = ((volatile int32_t*) h_out_)[j];
-        pj = ((volatile float*) h_prob_)[j];
-        if (probs) probs[j] = pj;
+        if (probs) probs[j] = ((volatile float*) h_prob_)[j];
         ++n;
     }
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
-    if (n_drafts) *n_drafts = n;
     ms_draft += ms_since(pend_t0_);
     ++rounds;
     return true;
 }
 
 bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
-                             float* probs, float min_p, int* n_drafts) {
+                             float* probs, const More& more) {
     const OnDevice on_device(device_);
     if (!qsa_kv_host_reserve(st_, cell + T + 1, err)) return false;   // a growing KV copy
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
@@ -836,7 +833,7 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
             return false;
         }
     std::vector<int32_t> toks((size_t) T, token);
-    return draft(T, toks.data(), cell, 0, drafts, err, probs, min_p, n_drafts);
+    return draft(T, toks.data(), cell, 0, drafts, err, probs, more);
 }
 
 }  // namespace strata::core

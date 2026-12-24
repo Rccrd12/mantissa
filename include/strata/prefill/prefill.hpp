@@ -10,6 +10,7 @@
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
 
+#include "strata/core/expert_tier.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
@@ -32,11 +33,14 @@ struct PrefillStats {
     int64_t experts_streamed = 0;   ///< expert blobs copied host -> device
     int64_t experts_dma = 0;        ///< ...of which straight from the pinned arena (no CPU copy)
     int64_t experts_resident = 0;   ///< expert-layer groups served from the VRAM tier
+    int64_t experts_cpu = 0;        ///< experts of a short chunk computed by the CPU lane (set_cpu_pool)
+    double ms_experts_cpu = 0;      ///< ...and its time on them, beside the GPU's
     double ms_ple = 0;
 };
 
 }  // namespace strata::prefill
 namespace strata::core { class MtpDrafter; }
+namespace strata::kernels::cpu { class ExpertPool; }
 namespace strata::prefill {
 
 class Prefill {
@@ -65,6 +69,11 @@ public:
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
     int64_t chunk() const;
 
+    /// The decode's CPU lane, idle while a prompt is read: in a chunk whose experts are copied after its routing (a short
+    /// one) it computes the missing experts with the fewest rows, the GPU the others (cpu_share.hpp).  One GPU stage
+    /// only; null (the default) or MANTISSA_PREFILL_CPU=0: every expert on the GPU.  The pool must outlive the runs.
+    void set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
+
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all).  Sizes the streamed
     /// ring (a big one only pays when the copy engine, not the host copies, is the limit); set before bytes_needed.
     static void set_pinned_share(double share);
@@ -82,6 +91,11 @@ public:
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 
     const PrefillStats& stats() const { return stats_; }
+
+    /// Which experts the last tokens of the chunks read since `picks().clear()` were routed to (expert_tier.hpp); counted
+    /// only once `count_picks` was called, before the first run.  A layer split counts none.
+    void count_picks(int64_t n_layers, int64_t n_expert) { picks_.count.assign((size_t) (n_layers * n_expert), 0.0f); }
+    core::tier::PromptPicks& picks() { return picks_; }
 
     /// Plan v0.3 P6: called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
@@ -125,12 +139,14 @@ private:
     std::vector<int> df_targets_;
     bool df_output_ = false;
     Prefill* next_ = nullptr;
+    kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool drain_pipe(std::string& err);  // waits for the chunks handed on to the later stages
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     struct Impl;
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
+    core::tier::PromptPicks picks_;
 };
 
 }  // namespace strata::prefill

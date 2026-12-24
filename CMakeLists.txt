@@ -275,6 +275,50 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/idle_gate_test.cpp")
   add_test(NAME idle_gate_test COMMAND idle_gate_test)
 endif()
 
+# ---- ik2_cpu_test ----------------------------------------------------------
+# mantissa-ik2's CPU lane (src/ik2/ik2_cpu*.cpp) on synthetic NVFP4 experts, host code only: the rows with the 16-bit
+# activation against the scalar ones, a batch through the pool.  "ik2_cpu_test bench [threads]" measures its speed.
+if(STRATA_CPU_X86 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ik2_cpu_test.cpp")
+  add_executable(ik2_cpu_test EXCLUDE_FROM_ALL tests/ik2_cpu_test.cpp src/ik2/ik2_cpu.cpp src/ik2/ik2_cpu_avx2.cpp)
+  target_compile_definitions(ik2_cpu_test PRIVATE IK2_CPU_AVX2=1)
+  set_source_files_properties(src/ik2/ik2_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS
+                              "$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>")
+  target_link_libraries(ik2_cpu_test PRIVATE strata_warnings)
+  find_package(Threads)
+  if(Threads_FOUND)
+    target_link_libraries(ik2_cpu_test PRIVATE Threads::Threads)
+  endif()
+  add_test(NAME ik2_cpu_test COMMAND ik2_cpu_test)
+  set_tests_properties(ik2_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# ---- nemochonk_read_ahead_test ----------------------------------------------
+# What mantissa-nemochonk's prompt asks of the file, and how its cache forgets a prompt (src/nemochonk/read_ahead.hpp):
+# host code only.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_read_ahead_test.cpp")
+  add_executable(nemochonk_read_ahead_test EXCLUDE_FROM_ALL tests/nemochonk_read_ahead_test.cpp)
+  target_include_directories(nemochonk_read_ahead_test PRIVATE src/nemochonk)
+  target_link_libraries(nemochonk_read_ahead_test PRIVATE strata_warnings)
+  find_package(Threads)
+  if(Threads_FOUND)
+    target_link_libraries(nemochonk_read_ahead_test PRIVATE Threads::Threads)
+  endif()
+  add_test(NAME nemochonk_read_ahead_test COMMAND nemochonk_read_ahead_test)
+endif()
+
+# ---- nemochonk_prompt_kernels_test -------------------------------------------
+# mantissa-nemochonk's kernels for a prompt (src/nemochonk/prompt_kernels.cuh), a block's threads emulated on the CPU.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_prompt_kernels_test.cpp")
+  find_package(Threads)
+  if(Threads_FOUND)
+    add_executable(nemochonk_prompt_kernels_test EXCLUDE_FROM_ALL tests/nemochonk_prompt_kernels_test.cpp)
+    target_include_directories(nemochonk_prompt_kernels_test PRIVATE src/nemochonk)
+    target_compile_features(nemochonk_prompt_kernels_test PRIVATE cxx_std_20)
+    target_link_libraries(nemochonk_prompt_kernels_test PRIVATE Threads::Threads)
+    add_test(NAME nemochonk_prompt_kernels_test COMMAND nemochonk_prompt_kernels_test)
+  endif()
+endif()
+
 # ---- strata_plan ----------------------------------------------------------
 # Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
 # whole point of P1.S9 is that the decision is arithmetic you can check by hand.
@@ -649,7 +693,7 @@ if(STRATA_ENABLE_CUDA)
   if(STRATA_ENABLE_CUDA)
     # (the CPU lane's kernels, gemma4_cpu.cpp, with AVX2 on that file only: main checks the CPU before using them)
     add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/gemma4/gemma4_cpu.cpp src/core/model_spec.cpp
-                   src/spec/suffix_drafter.cpp)
+                   src/spec/suffix_drafter.cpp src/spec/draft_policy.cpp)
     target_include_directories(mantissa-gemma4 PRIVATE include src/gemma4 ${_strata_gpu_include_directories})
     target_link_libraries(mantissa-gemma4 PRIVATE strata_blocks strata_kernels ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target} Threads::Threads)
     if(MSVC)
@@ -1003,6 +1047,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(draft_switch_test src/spec/draft_switch_test.cpp)
   target_link_libraries(draft_switch_test PRIVATE strata_spec)
   add_test(NAME draft_switch_test COMMAND draft_switch_test)
+  # the MTP's window: its stated chances put right, a row's ms measured (header-only)
+  add_executable(mtp_window_test src/spec/mtp_window_test.cpp)
+  target_link_libraries(mtp_window_test PRIVATE strata_spec)
+  add_test(NAME mtp_window_test COMMAND mtp_window_test)
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)
@@ -1012,6 +1060,29 @@ if(STRATA_BUILD_TESTS)
   add_executable(prefill_failure_test src/prefill/failure_test.cpp)
   target_include_directories(prefill_failure_test PRIVATE include)
   add_test(NAME prefill_failure_test COMMAND prefill_failure_test)
+  # which experts of a short prompt the CPU lane takes (header-only)
+  add_executable(prefill_cpu_share_test src/prefill/cpu_share_test.cpp)
+  target_include_directories(prefill_cpu_share_test PRIVATE include)
+  target_link_libraries(prefill_cpu_share_test PRIVATE Threads::Threads)
+  add_test(NAME prefill_cpu_share_test COMMAND prefill_cpu_share_test)
+  # which experts the VRAM cache takes while an answer is written (header-only)
+  add_executable(expert_tier_test src/core/expert_tier_test.cpp)
+  target_include_directories(expert_tier_test PRIVATE include)
+  add_test(NAME expert_tier_test COMMAND expert_tier_test)
+  # which experts of a prompt share a launch, and its tiles' width (header-only)
+  add_executable(prefill_tile_groups_test src/prefill/tile_groups_test.cpp)
+  target_include_directories(prefill_tile_groups_test PRIVATE include)
+  add_test(NAME prefill_tile_groups_test COMMAND prefill_tile_groups_test)
+  # the prompt attention's CUDA kernel run on the CPU, its threads as fibers (ucontext) and its halves as _Float16
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles("#include <ucontext.h>
+    int main(int c, char**) { ucontext_t u; _Float16 v = (_Float16) c; return getcontext(&u) + (int) v; }" STRATA_HAS_FIBERS_F16)
+  if(STRATA_HAS_FIBERS_F16)
+    add_executable(gemma4_prompt_attn_test src/gemma4/prompt_attn_test.cpp)
+    target_include_directories(gemma4_prompt_attn_test PRIVATE src/gemma4)
+    target_compile_options(gemma4_prompt_attn_test PRIVATE -Wno-unknown-pragmas)
+    add_test(NAME gemma4_prompt_attn_test COMMAND gemma4_prompt_attn_test)
+  endif()
 endif()
 
 set(_strata_cpu_sources src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp)
