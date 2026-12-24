@@ -13,6 +13,7 @@ import queue
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -20,6 +21,10 @@ from pathlib import Path
 
 FIT_TARGET_MIB = 256      # the VRAM left free beside the image encoder's own (LlamaEngine.command)
 CACHE_RAM_MIB = 2048                    # the RAM kept for earlier chats' prompts, so going back to one is not read again
+CPU_WEIGHTS = "--cpu-weights"           # Mantissa's own flag: every layer on the GPU but this many MiB of weights (on_cpu)
+TUNED = (CPU_WEIGHTS, "--fit-target", "--ubatch-size")   # what a tuning sets that takes VRAM (LlamaEngine.restart)
+# the types a CPU computes at the most bytes a second: no codebook to look up
+QUICK_ON_CPU = {"Q2_0", "Q2_K", "Q3_K", "IQ4_XS", "Q4_K", "Q4_0", "Q5_K", "Q6_K", "Q8_0"}
 OVERFLOW = "exceed_context_size_error"
 
 
@@ -59,6 +64,45 @@ def flag(args: list, name: str) -> str | None:
     return str(args[args.index(name) + 1]) if name in args[:-1] else None
 
 
+def on_cpu(model: str, mib: int) -> str | None:
+    """llama.cpp's --override-tensor for a dense model that is larger than the VRAM: `mib` MiB of its weights computed by
+    the CPU, all the rest by the GPU.  First the output head, then the feed-forward matrices, those a CPU is quickest at
+    first: a layer moved whole takes its attention and its cache along, which the GPU computes much faster.  None: a
+    model with experts, whose place llama.cpp chooses well itself, or a file that can't be read."""
+    from gguf_inspect import shard_names
+    from gguf_reader import GGUFFile
+    found = []
+    try:
+        for shard in shard_names(str(model)):
+            f = GGUFFile(Path(shard))
+            ends = {t.offset: 0 for t in f.tensors}
+            for a, b in zip(sorted(ends), [*sorted(ends)[1:], os.path.getsize(shard) - f.data_start]):
+                ends[a] = b - a
+            for t in f.tensors:
+                if "_exps" in t.name:
+                    return None
+                m = re.fullmatch(r"(?:blk\.(\d+)\.(ffn_(?:gate|up|down))|output)\.weight", t.name)
+                if m:
+                    size = ends[t.offset]
+                    found.append((bool(m[1]), t.type_name not in QUICK_ON_CPU, -size / t.elements, int(m[1] or 0), m[2], size))
+    except (OSError, ValueError, KeyError, struct.error):
+        return None
+    left, layers, out = mib * 2**20, {}, []
+    for layered, slow, _, layer, part, size in sorted(found):
+        if left <= 0:
+            break
+        if layered:
+            layers.setdefault(part, []).append(layer)
+        elif slow:
+            continue
+        else:
+            out.append(r"^output\.weight=CPU")
+        left -= size
+    if left > 0:                                        # (more than the feed-forward matrices: whole layers, then)
+        return None
+    return ",".join(out + [rf"blk\.({'|'.join(map(str, sorted(v)))})\.{p}\.weight=CPU" for p, v in sorted(layers.items())])
+
+
 class LlamaEngine:
     """One llama-server process with the model loaded.  The config's arguments are Mantissa's (--model,
     --max-context); any other goes to llama-server as it is."""
@@ -76,6 +120,7 @@ class LlamaEngine:
         self.log_path = log
         self.proc = None
         self.ended, self.end_reason = True, ""
+        self.lenient = True                             # (False: a tuning measures the settings it gives, or none)
         ctx = flag(self.spawn[1], "--max-context") or ""
         self.max_context = int(ctx) if ctx.isdigit() else 0
         self.pictures = bool(flag(self.spawn[1], "--mmproj"))   # (the model's image encoder: llama.cpp runs it itself)
@@ -108,6 +153,10 @@ class LlamaEngine:
                 continue
             rest.append(args[i])
             i += 1
+        if CPU_WEIGHTS in rest[:-1]:
+            i = rest.index(CPU_WEIGHTS)
+            place = on_cpu(self.model_path, int(rest[i + 1]))
+            rest[i:i + 2] = ["--fit", "off", "--gpu-layers", "all", "--override-tensor", place] if place else []
         ctx = flag(args, "--max-context")
         # llama.cpp keeps 1 GiB of the VRAM free, and with an image encoder its largest use on top: with both, 5 of
         # Qwen3.5-9B's 33 layers stayed on the CPU of an 8 GB card that holds them all (30 tok/s for 58), and the least
@@ -120,10 +169,15 @@ class LlamaEngine:
 
     def restart(self):
         """Start llama-server and wait until the model is loaded; RuntimeError, with its last words, when it ends first.
-        An image encoder it cannot load does not keep the model from running: it starts without, text only."""
+        An image encoder it cannot load does not keep the model from running: it starts without, text only.  Nor do the
+        settings of a tuning (TUNED), measured with more VRAM free than now: out of memory, it starts without them."""
+        if self.proc is not None and self.proc.poll() not in (None, 0) and self._out_of_memory():
+            self._untuned()
         try:
             self._start()
         except RuntimeError:
+            if self._out_of_memory() and self._untuned():
+                return self.restart()
             if not self.pictures or not re.search(r"mmproj|mtmd|clip|projector", self._log_tail(), re.I):
                 raise
             print("[mantissa] images: llama.cpp could not load the image encoder - the model reads text only", flush=True)
@@ -131,6 +185,24 @@ class LlamaEngine:
             i = args.index("--mmproj")
             self.spawn, self.pictures = (exe, args[:i] + args[i + 2:], *more), False
             self._start()
+
+    def _out_of_memory(self) -> bool:
+        return bool(re.search(r"out of memory|unable to allocate|failed to allocate", self._log_tail(), re.I))
+
+    def _untuned(self) -> bool:
+        """The tuning's settings that take VRAM left out until Mantissa starts again; False: there were none."""
+        exe, args, *more = self.spawn
+        kept, i = list(args), 0
+        while i < len(kept):
+            if kept[i] in TUNED:
+                del kept[i:i + 2]
+            else:
+                i += 1
+        if not self.lenient or kept == list(args):
+            return False
+        print("[mantissa] less GPU memory is free than when this model was tuned: llama.cpp chooses for itself now", flush=True)
+        self.spawn = (exe, kept, *more)
+        return True
 
     def _start(self):
         if self.proc is not None:
@@ -219,6 +291,10 @@ class LlamaEngine:
                 return f.read().decode("utf-8", "replace")
         except (OSError, TypeError, AttributeError, ValueError):
             return ""
+
+    def start_log(self) -> str:
+        """This start's log, whole."""
+        return self._log_tail(16 << 20)
 
     def last_error(self) -> str:
         """Why it ended, in its log's own words: out of memory first, else the first error line of the last lines."""

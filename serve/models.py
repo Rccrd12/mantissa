@@ -56,6 +56,12 @@ MISTRAL5_KEYS = ("context", "images", "gpus", "env", "draft")   # (mantissa-nemo
 
 
 # ------------------------------------------------------------------ the engine's arguments
+def llama_args(cfg: dict) -> list:
+    """What llama.cpp starts with: the config's arguments and the model's image encoder, when it is here."""
+    mm = str((cfg.get("vision") or {}).get("mmproj") or "")
+    return [str(a) for a in cfg.get("args") or []] + (["--mmproj", mm] if mm and Path(mm).is_file() else [])
+
+
 def flag(args: list, name: str, default=None):
     """The value after `name` in the arguments, else `default`."""
     args = [str(a) for a in args]
