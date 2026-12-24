@@ -235,8 +235,7 @@ half the experts', half the dense) and its launches - each 2 us and more whateve
 A prompt goes the cache path's way with every expert a hit; the attention's flash kernel reads an FP8 cache too
 (the tile's bytes by `cp.async`, FP16 of them in shared memory), and a looped layer's gates are cuBLAS products
 over a chunk. A short prompt - a chat turn, up to 96 tokens - has its experts read by groups, an
-expert's blocks once for up to 8 of its tokens, instead of decoded to FP16 for a GEMM: 12 new tokens take 56 ms
-(were 118).
+expert's blocks once for up to 8 of its tokens, instead of decoded to FP16 for a GEMM.
 
 **Context.** The eight visits of the layers without a window keep 32 KB a token in FP16, 16 KB in FP8. With an FP8
 cache every expert stays in VRAM up to `--max-context 352256` (text only; 22.3 GiB at 262,144), and 262,144 fits
@@ -248,7 +247,7 @@ flips codes of a 3-bit mantissa.
 **Pictures** go through `tools/vision`'s `mantissa-vision` built against a llama.cpp that has the Inkling 2 tower
 (`PROJECTOR_TYPE_INKLING2V`) and unsloth's `mmproj-BF16.gguf`: the server sends the encoder's rows with the request
 (`GENI`), the engine puts them in place of the image tokens (`--image-token`, 200054) without the embedding's norm.
-640 x 448 is 192 tokens and 22 ms.
+640 x 448 is 192 tokens.
 
 **The drafter** (`--draft mtp.safetensors`, the official DSpark checkpoint: 3 layers; its taps the stream at
 visits 5, 23 and 41 and the final hidden, `mtp_config.target_layer_ids`) drafts after the last chosen token, and the
@@ -256,8 +255,8 @@ model checks the window - the anchor and the drafts - in one go on the **block p
 token path for 2 .. 8 tokens, every position read from the device, the picks grouped by expert on the device (an
 expert's blocks read once for the tokens that picked it: 5 tokens need 2.7 times one token's experts, not 5), the
 attention a key's rows read once for the window's queries, the convs' histories and inputs recorded and taken back
-in one launch for the rejected tokens - one CUDA graph a window size. A window of 5 costs 15.6 ms against a token's
-7.8. Greedy keeps the agreeing drafts and the model's next token; sampling accepts a draft with the model's
+in one launch for the rejected tokens - one CUDA graph a window size. A window of 5 costs about twice
+a token's time. Greedy keeps the agreeing drafts and the model's next token; sampling accepts a draft with the model's
 probability of it and otherwise samples the model's distribution without it, which is the model's distribution
 exactly.
 
@@ -282,7 +281,7 @@ the model has no switch for its thinking, only the effort level, and at the lowe
 
 Not done: two GPUs with a loop (the engine refuses them), the loop in the layer-major prompt passes (off
 for a looped model), a second card for the KV cache (a million tokens is 16 GiB of it), the drafter's own launches
-as a graph (2-3 ms a step now).
+as a graph.
 
 ### Decode and prompt kernels on one 24 GB Ampere GPU
 

@@ -155,13 +155,13 @@ Inkling 2 Mini is a 26B MoE: 24 layers of weights, 128 experts each (8 per token
 
 **Fewer launches.** Every kernel launch costs 2 µs or more whatever it does. Convs ride the products before them, a looped layer's q, k and v products are one launch, the loop's messages for all 12 core layers are one launch per pass: 1,404 launches per token became 781.
 
-**The drafter's window.** Thinking Machines' drafter (3 layers, fed by the model's stream at visits 5, 23 and 41 and its final hidden) guesses the next tokens, and the model checks the anchor and the guesses in one pass. That pass has its own path: positions read from the device, the window's expert picks grouped on the GPU so an expert is read once for all the tokens that picked it (5 tokens read 2.7 times one token's experts, not 5), the attention reading each key once for the window's queries, the short convs' histories recorded and rolled back in one launch for the rejected tokens, one CUDA graph per window size. 5 tokens cost 15.6 ms against 7.8 ms for one, and 40.8 ms through the general prompt path. Sampled output stays exact: a guess is accepted with the model's probability of it, otherwise the model's distribution without it is sampled.
+**The drafter's window.** Thinking Machines' drafter (3 layers, fed by the model's stream at visits 5, 23 and 41 and its final hidden) guesses the next tokens, and the model checks the anchor and the guesses in one pass. That pass has its own path: positions read from the device, the window's expert picks grouped on the GPU so an expert is read once for all the tokens that picked it (5 tokens read 2.7 times one token's experts, not 5), the attention reading each key once for the window's queries, the short convs' histories recorded and rolled back in one launch for the rejected tokens, one CUDA graph per window size. 5 tokens cost about twice one token's time. Sampled output stays exact: a guess is accepted with the model's probability of it, otherwise the model's distribution without it is sampled.
 
 **Prefill** decodes the experts a chunk needs to FP16 and runs cuBLAS GEMMs, with a flash attention kernel that reads the FP8 cache. Short prompts up to 96 tokens take a path that reads each expert once for up to 8 of its tokens.
 
 What I tried that didn't help:
 
-* **The drafter through the general prompt path.** A window of 5 cost 41 ms there (the expert groups built on the host, a sync per layer). It needed the window path above.
+* **The drafter through the general prompt path.** A window of 5 cost over twice as much there (the expert groups built on the host, a sync per layer). It needed the window path above.
 * **A drafter context cut to the last 16K positions.** Faster drafting on long contexts, but on a 64K document 2.24 tokens per window against 3.07 with the whole context.
 * **A vocabulary shortlist in the drafter's Markov head.** The same time, fewer tokens accepted.
 * **Skipping V reads for small attention weights.** The model's global attention is spread out: 0.0% of the steps could be skipped on a real 64K text.

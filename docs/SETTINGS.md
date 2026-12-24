@@ -494,8 +494,8 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `--mtp-min-p P`, `MANTISSA_G4_MTP_LOG` | 0.6, off | a guess the drafter gives less than this chance ends the round, the first aside. `MANTISSA_G4_MTP_LOG=1`: a line a round on the log, with its time, the tokens it kept and each guess's chance |
 | `MANTISSA_G4_GIVEN=N` | off | a test, for a `--tokens` run with a drafter: the last N tokens are an answer already written, taken in place of the model's choices, so that two runs guess at the same text and the guesses they keep compare |
 | `MANTISSA_G4_MTP_DEV` | on | the MTP drafter's guesses of a round chain on the GPU, read back once at its end, with no stop on the host between them. `0`: a stop a guess |
-| `MANTISSA_G4_MTP_HEAD_Q4` | on | the MTP drafter's head in 4 bits instead of the file's 8: 0.65 ms a guess instead of 1.03, the same guesses kept. `0`: the file's |
-| `MANTISSA_G4_MTP_SPLIT` | on | a drafter guess's attention spread over the GPU: 1.95 ms a guess instead of 3.4 at 2,600 tokens, and it no longer slows down as the conversation grows. `0`: one block a head |
+| `MANTISSA_G4_MTP_HEAD_Q4` | on | the MTP drafter's head in 4 bits instead of the file's 8: a guess takes less time, and the same ones are kept. `0`: the file's |
+| `MANTISSA_G4_MTP_SPLIT` | on | a drafter guess's attention spread over the GPU: it is faster in a long chat, and no longer slows down as the conversation grows. `0`: one block a head |
 | `MANTISSA_G4_LITE_LOGITS` | on | greedy picks its token on the GPU and sampling gets its 64 best logits from it, instead of every logit on the host |
 | `MANTISSA_G4_LANE_BENCH`, `MANTISSA_G4_VRAM_INFO`, `MANTISSA_G4_TOPK_CHECK`, `MANTISSA_G4_MTP_PROF`, `MANTISSA_G4_CACHE_CHECK` | off | diagnostics: the CPU lane's speed at load, where VRAM goes, the GPU's 64 best logits against the host's, a drafter guess's GPU time and its head's share, every cached expert compared with its host copy after the load and each answer |
 | `MANTISSA_G4_LANE_SKIP` | off | a timing test only, with wrong text: the CPU lane returns zeros |
@@ -545,7 +545,7 @@ Engine flags: `--max-context N` (262144), `--parallel N` (1: up to 8 concurrent 
 | `IK2_VRAM_LOG` | off | `1`: the GPU's memory (used, free, this process's in host memory) on stderr at load, at each request's start, after its prompt, every 128 tokens and at its end |
 | `MANTISSA_BALLAST_MIB` | 0 | tests only: `mantissa` (Qwen4) takes this many MiB of VRAM before it loads and holds them until it ends, so a card acts as a smaller one (an 8 GB one with 2048 as a 6 GB one). `tools/tier_bench.py` sets it for each row; the setup, given it in `--env`, writes the settings of the card it leaves |
 | `IK2_WGMMA` | on | `0`: the mma.sync attention on Hopper too (the wgmma one needs a build with sm_90a) |
-| `IK2_ALLOC` | mmap + register | `hostalloc`: the experts' host memory by `cudaHostAlloc`, which pins ~3 GiB/s (load 110-190 s instead of ~50-75 s) |
+| `IK2_ALLOC` | mmap + register | `hostalloc`: the experts' host memory by `cudaHostAlloc`, which pins more slowly, so the model takes longer to load |
 | `IK2_HOST` | pinned; `mmap` when every expert stays in VRAM | `mmap`: the experts read through the page cache instead of pinned (for a host without the RAM: unusably slow from network storage). With every expert in VRAM they are copied there straight from the mapped files and no pinned copy is kept (Inkling-2-Mini loads in 3 s from the page cache) |
 | `IK2_FAST` | on when every expert fits in VRAM | the resident token path (docs/INKLING2.md 8): every expert in VRAM, a token's launches with nothing from the host between its embedding and its logits. `0`: tokens take the cache path |
 | `IK2_GRAPH` | on | `0`: the resident path's launches one by one instead of a CUDA graph a token (for profiling: nsys does not see inside a graph) |

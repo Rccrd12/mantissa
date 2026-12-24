@@ -443,3 +443,15 @@ What to expect: on an 8 GB RTX 5070 Laptop with 32 GB of RAM, Qwen4-35B-A3B GSQ-
 | **16 GB of RAM.** Part of the experts is read from the SSD as the answer needs them. | Expected: Qwen4 GSQ-RCO IQ3_XXS decodes 33-38 tok/s in a conversation there. Keep the model on an NVMe SSD, not a hard disk or a USB drive. [The numbers](../../docs/models/qwen4-35b-a3b.md#when-the-ram-is-short) |
 | **A long conversation.** Each token reads the whole context. | Expected: Qwen4 UD-IQ4_XS decodes 50-54 tok/s at 120K tokens. Start a new chat for a new task. |
 | **Drafting off.** | Set **Drafting** to Auto on the Models page. Without it the model writes one token at a time. |
+
+## The drafters on Heretic, from docs/MODELS.md
+
+On Heretic IQ4_XS they guess as many as on unsloth's UD-IQ4_XS (RTX 5060 8 GB, 2026-12-09, greedy, 256 tokens a
+prompt; tokens a round, the drafter's tokens plus the model's own):
+
+| Prompt | no drafter | MTP: Heretic / unsloth | DFlash 2: Heretic / unsloth | Heretic's own MTP layer |
+| --- | --- | --- | --- | --- |
+| code | 1.88 | 2.47 / 2.69 | 3.94 / 3.77 | 2.32 |
+| math | 1.89 | 2.66 / 2.64 | 4.44 / 4.59 | 2.39 |
+| chat | 1.57 | 1.80 / 1.83 | 1.90 / 1.77 | 1.66 |
+| async code | 1.86 | 2.53 / 2.49 | 3.58 / 3.67 | 2.34 |
