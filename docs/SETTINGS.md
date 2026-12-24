@@ -12,6 +12,7 @@ Most settings are a click away, and each one says what it does on screen:
 | **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded |
 | **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
 | **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question) |
+| **Settings** › Engines | Mantissa Engine's and llama.cpp's versions, and its update when a newer stable one is out ([more](MODELS.md#models-on-llamacpp)) |
 | **Settings** › Help | nothing to change: what looks wrong on this PC now, and for each usual problem the button that fixes it ([the long version](TROUBLESHOOTING.md)) |
 | A chat's **+** › Permissions, or the word left of Thinking | what the model's tools may do in that chat: **Chat** reads and makes a plan, changes nothing; **Ask** (the default) works freely on the copies and asks before a command uses the internet or an MCP tool acts; **Run** never asks. A copy goes back over your file only on your click, in every mode. An app that sends no `strata_permissions` keeps MCP tools as before, with no card |
 | **Settings** › Use on other devices | other devices on your Wi-Fi or Tailscale, their PIN, password or API key, and **Files on this PC**: whether a chat on another device may copy this PC's files into its folder (on, but only with a PIN, a password or the API key) |
@@ -44,7 +45,7 @@ A model's config (the JSON file the setup writes next to the engine) has three p
   Settings page also changes without a restart.
 
 Each model runs on its own engine: Qwen4-35B-A3B on `mantissa` (`src/program`), the Inkling models on `mantissa-ik2`
-(`src/ik2`). `build/mantissa --help` lists every flag of the first; the Inkling engine is tuned with `IK2_*` variables.
+(`src/ik2`), the models Mantissa has no engine for on [llama.cpp](MODELS.md#models-on-llamacpp). `build/mantissa --help` lists every flag of the first; the Inkling engine is tuned with `IK2_*` variables.
 
 ## Qwen4-35B-A3B
 

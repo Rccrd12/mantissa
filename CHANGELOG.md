@@ -14,6 +14,9 @@ changed is drawn, and the answers away from the screen cost nothing: in a 250-qu
 times as when the model runs on it, a letter shows in about 40 ms instead of 240, and an answer starts showing
 in about 1 s instead of 3.7.
 
+**A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
+showed 30 GB after a 34 GB download.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page

@@ -32,6 +32,9 @@ the quantization tools. The model weights are out of scope: they come from their
   - GitHub, when the web page asks whether a newer release exists (at most every six hours): the dashboard's
     update check. `MANTISSA_UPDATE_CHECK=0` turns it off. Updating from the page runs `git fetch` against your checkout's
     `origin`.
+  - GitHub, for llama.cpp: its official release when you add a model that runs on it, and then whether a newer stable
+    one exists (at most every six hours, off with the same variable). It is installed only when you click Update, each
+    file checked against the sha256 GitHub lists. Its server listens on `127.0.0.1`, with a new key at every start.
   - Addresses that you or your clients name: an `http(s)` image URL in a request, and the MCP servers you list in
     `"mcp_servers"` or `--mcp-config`.
   - We know of no other connection. Mantissa sends no usage data; your prompts and answers stay on the PC, and `./mantissa.sh --report` only writes `mantissa-report.txt`

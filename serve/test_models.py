@@ -760,6 +760,27 @@ class Delete(unittest.TestCase):
         self.assertEqual(m.stat().st_mtime, 1_700_000_000)  # (its config untouched)
         self.assertFalse((self.d / "Qwen4-35B-A3B" / "Q5").exists())
 
+    def test_an_mtp_drafter_beside_the_gguf(self):
+        # Mistral 5 Nano (Gemma 4 too): --model a GGUF, --mtp its drafter's file, the image encoder: all in its size,
+        # with Drafting off too ("mtp_off"); another quant's config in the folder keeps the drafter
+        folder = self.d / "NemoChonk"
+        folder.mkdir()
+        for n, size in (("m-UD-IQ2_XXS.gguf", 1000), ("mtp.gguf", 300), ("mmproj.gguf", 200)):
+            (folder / n).write_bytes(b"g" * size)
+        cfg = {"exe": "/b/mantissa-nemochonk", "args": ["--model", str(folder / "m-UD-IQ2_XXS.gguf"),
+                                                        "--mtp", str(folder / "mtp.gguf")],
+               "vision": {"mmproj": str(folder / "mmproj.gguf")},
+               "installer": {"family": "mistral5", "quant": "UD-IQ2_XXS", "models_dir": str(self.d)}}
+        off = {**cfg, "args": cfg["args"][:2], "mtp_off": str(folder / "mtp.gguf")}
+        self.assertEqual([M.folder_size(c) for c in (cfg, off)], [1500, 1500])
+        self.assertIn((folder / "mtp.gguf").resolve(), M.runs_from(off))
+        p, other = self.d / "mantissa-a.json", self.d / "mantissa-b.json"
+        p.write_text(json.dumps(cfg))
+        other.write_text(json.dumps(off))
+        self.assertEqual(M.delete_plan(self.d, p)["drafter_users"], [other.name])
+        # (Qwen's --mtp: a folder of its pack, counted with it)
+        self.assertIsNone(M.drafter_of({"args": ["--pack", "/m/pack", "--mtp", "/m/pack/mtp"]}))
+
     def test_what_another_model_shares_stays_and_is_named(self):
         # Q5's pack built in Q4's folder: the folder, Q4's GGUFs and the vision encoder both use stay
         folder = self.d / "Qwen4-35B-A3B"

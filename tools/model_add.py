@@ -11,8 +11,9 @@ tools/gguf_inspect.py says which engine runs its architecture - and is one of:
   * moe: another mixture-of-experts model the MoE engine (mantissa-gemma4, src/gemma4/gemma4_main.cu) composes from its
     blocks - checked against llama.cpp for qwen3moe and deepseek2 (MOE_CHECKED), any other only with --arch-untested
     ("untested": it may not start, or answer wrong) - prepared by mantissa.py's set_up_moe;
-  * refused: what is missing said (an architecture no engine runs, a block none composes, an expert type without a GPU
-    kernel, a tokenizer the server does not transcribe).
+  * llama: llama.cpp, the second engine (tools/llamacpp.py) - every model Mantissa's own engines do not run or were not
+    checked on, dense ones among them, of an architecture llama.cpp knows - prepared by the same set_up_moe;
+  * refused: what is missing said (an architecture llama.cpp does not know either, no chat template, a damaged file).
 
     python tools/model_add.py ORG/NAME              # a repository: its files, by quant
     python tools/model_add.py ORG/NAME:QUANT        # one of them: the verdict
@@ -29,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hf_quant  # noqa: E402
+import llamacpp  # noqa: E402
 import mantissa_quants as Q  # noqa: E402
 
 # the architectures with a setup of their own, by the family that sets them up
@@ -36,8 +38,11 @@ FAMILY_OF_ARCH = {"qwen4exp": "qwen", "gemma4": "gemma4", "inkling2": "ik2", "in
 FAMILY_SHOWN = {"qwen": "Qwen4-35B-A3B", "gemma4": "Gemma 4 26B-A4B", "ik2": "Inkling 2 Mini"}
 # the architectures besides Gemma 4 the MoE engine was checked on against llama.cpp (gemma4_main.cu's kChecked)
 MOE_CHECKED = ("qwen3moe", "deepseek2")
+# ... and the ones it was made to run fast without that check: they stay on it, "untested" (Flint 1.1)
+MOE_RUN = ("flint",)
 # the engine each family runs on, as users see it
-ENGINE_SHOWN = {"qwen": "Qwen4 engine", "gemma4": "MoE engine", "ik2": "Inkling engine", "moe": "MoE engine"}
+ENGINE_SHOWN = {"qwen": "Qwen4 engine", "gemma4": "MoE engine", "ik2": "Inkling engine", "moe": "MoE engine",
+                "llama": llamacpp.LABEL}
 REPO_RE = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+")
 HF_URL = re.compile(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([^/\s]+)/([^/\s?#]+)(?:/(?:blob|resolve|tree)/"
                     r"([^/\s?#]+)(?:/([^\s?#]+))?)?")
@@ -46,6 +51,9 @@ HF_URL = re.compile(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([^/\s
 NOT_MEASURED = "Not measured by Mantissa: it may run slower or answer worse than the listed files."
 UNTESTED = "Mantissa never ran this architecture: it may not start, or answer wrong."
 MOE_LIMITS = "Runs on the MoE engine, text only and without a drafter."
+LLAMA_LIMITS = "Runs on llama.cpp, text only."
+LLAMA_IMAGES = "Runs on llama.cpp and reads images."
+LLAMA_DOWNLOAD = "llama.cpp downloads with it once, about 0.7 GB."
 
 
 def parse(text: str) -> dict:
@@ -112,21 +120,52 @@ def tokenizer_problem(c: dict) -> str | None:
     return None
 
 
+def llama_problems(c: dict) -> list:
+    """What keeps llama.cpp from running a file, [] when it runs it."""
+    arch, tk = c.get("architecture"), c.get("tokenizer") or {}
+    out = []
+    if not llamacpp.runs(arch):
+        out.append(f"neither Mantissa nor llama.cpp runs the architecture {arch}")
+    if c.get("unknown_types"):
+        out.append("types the reader cannot size: " + ", ".join(sorted(c["unknown_types"])))
+    if not tk.get("model") or tk.get("model") == "none":
+        out.append("it has no tokenizer")
+    elif not tk.get("chat_template"):
+        out.append("it has no chat template")
+    return out
+
+
 def route(c: dict, shards: int = 1) -> dict:
-    """hf_quant's check of a file -> {"family" (qwen, gemma4, ik2, moe or None), "untested", "ok", "problems",
-    "warnings", "notes"}: which setup runs it, and what stops it."""
+    """hf_quant's check of a file -> {"family" (qwen, gemma4, ik2, moe, llama or None), "untested", "ok", "problems",
+    "warnings", "notes"}: which setup runs it, and what stops it.  Mantissa's own engine where it runs the file and was
+    checked or tuned on its architecture, else llama.cpp."""
+    own = own_route(c, shards)
+    if own["ok"] and (not own["untested"] or c.get("architecture") in MOE_RUN):
+        return own
+    problems = llama_problems(c)
+    if problems:                                        # (what the user can act on: their own model's engine's reasons)
+        if own["family"] is None:
+            own["problems"] = problems
+        return own
+    return {"family": "llama", "untested": False, "ok": True, "problems": [], "warnings": [],
+            "notes": [LLAMA_LIMITS] + ([] if llamacpp.installed() else [LLAMA_DOWNLOAD])}
+
+
+def own_route(c: dict, shards: int = 1) -> dict:
+    """route()'s answer among Mantissa's own engines."""
     arch = c.get("architecture")
     problems = list(c.get("problems") or [])
     warnings: list = []
     notes: list = []
-    family = FAMILY_OF_ARCH.get(arch)
+    dense = c.get("experts") == 0
+    family = None if dense else FAMILY_OF_ARCH.get(arch)   # (a dense Gemma 4: not the model its engine was written for)
     untested = False
-    if family is None and c.get("engine") and "MoE engine" in str(c["engine"]):
+    if family is None and not dense and c.get("engine") and "MoE engine" in str(c["engine"]):
         family = "moe"
         untested = arch not in MOE_CHECKED
     if family is None and not any("no Mantissa engine" in p for p in problems):
         problems.insert(0, f"no Mantissa engine runs the architecture {arch}")
-    if family is None and c.get("experts") == 0:
+    if family is None and dense:
         problems.append("it is a dense model, and Mantissa's engines run mixture-of-experts models")
     if family is None and c.get("blocks_new"):
         problems.append("blocks no engine has: " + ", ".join(c["blocks_new"]))
@@ -146,7 +185,7 @@ def route(c: dict, shards: int = 1) -> dict:
 
 
 def verdict(c: dict, *, repo: str | None = None, quant: str | None = None, path: str | None = None,
-            files: dict | None = None, gated: bool = False, unsloth_listed: bool = False) -> dict:
+            files: dict | None = None, gated: bool = False, unsloth_listed: bool = False, images: bool = False) -> dict:
     """The answer for one file: what it is, its size, the family that sets it up and the key the setup takes
     (--add-model's: ORG/NAME:QUANT, or the file's path), the problems and warnings."""
     r = route(c, len(files or {}) or 1)
@@ -155,6 +194,8 @@ def verdict(c: dict, *, repo: str | None = None, quant: str | None = None, path:
     if not unsloth_listed:
         w.insert(0, NOT_MEASURED)
     fam = r["family"]
+    if fam == "llama" and images:
+        r["notes"] = [LLAMA_IMAGES if n == LLAMA_LIMITS else n for n in r["notes"]]
     return {"kind": "file", "ok": r["ok"], "family": fam, "untested": r["untested"],
             "engine": ENGINE_SHOWN.get(fam), "name": shown_name(fam, c, repo, path),
             "file_name": model_name(c, repo, path), "architecture": c.get("architecture"),
@@ -184,16 +225,21 @@ def look(text: str, quant: str | None = None, opener=None) -> dict:
             raise ValueError(f"{first.name} is not a GGUF file Mantissa can read ({e})") from None
         shards = [Path(n) for n in GI.shard_names(str(first))]
         files = {s.name: [s.stat().st_size, None] for s in shards if s.exists()}
-        return verdict(c, path=str(first), files=files, unsloth_listed=False)
+        return verdict(c, path=str(first), files=files, unsloth_listed=False,
+                       images=bool(hf_quant.projector([x.name for x in first.parent.glob("*.gguf")])))
     repo, quant = src["repo"], quant or src["quant"]
     try:
         sha = hf_quant.commit(repo, "main", opener)
         gated = hf_quant.gated(repo, opener)
-        by = hf_quant.quants(hf_quant.tree(repo, sha, opener), repo)
+        tree = hf_quant.tree(repo, sha, opener)
+        by = hf_quant.quants(tree, repo)
     except SystemExit as e:
         raise ValueError(str(e)) from None
     except OSError as e:
         code = getattr(e, "code", None)
+        if code in (401, 403) and getattr(e, "token_refused", False):
+            raise ValueError(f"{repo} is gated, private or not there, and Hugging Face refused your token: "
+                             "set a new HF_TOKEN.") from None
         if code in (401, 403):
             raise ValueError(f"{repo} is gated or private: accept its terms on Hugging Face and set HF_TOKEN.") from None
         if code == 404:
@@ -214,7 +260,7 @@ def look(text: str, quant: str | None = None, opener=None) -> dict:
     except SystemExit as e:
         raise ValueError(str(e)) from None
     files = {f["path"].rsplit("/", 1)[-1]: [f["size"], f["sha256"]] for f in fs}
-    return verdict(c, repo=repo, quant=hit, files=files, gated=gated,
+    return verdict(c, repo=repo, quant=hit, files=files, gated=gated, images=bool(hf_quant.projector(tree, fs[0]["path"])),
                    unsloth_listed=repo.lower().startswith("unsloth/") and FAMILY_OF_ARCH.get(c.get("architecture"))
                    is not None)
 
