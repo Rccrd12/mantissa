@@ -56,6 +56,7 @@
 #include "strata/program/conv_cache.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_switch.hpp"
+#include "strata/spec/mtp_window.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dense_tc.hpp"
@@ -347,8 +348,9 @@ struct Options {
     /// (expert_tier.hpp's kRoundMiB).  0 = static residency.
     int adapt_every = 4;
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
-    /// this probability under the draft layer; 0 = always --spec-1 drafts.
-    double spec_min_p = 0.0;
+    /// this probability under the draft layer; 0 = always --spec-1 drafts; -1 = the engine sizes the MTP's windows
+    /// itself (strata/spec/mtp_window.hpp), and with --draft-switch, whose speeds were measured so, 0.5.
+    double spec_min_p = -1.0;
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
@@ -5200,6 +5202,7 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftSwitch::Speeds draft_speeds;   // --draft-switch: what each drafter writes on this PC, likewise
+        strata::spec::MtpWindow mtp_window;               // the MTP alone: how sure its guesses are, what a row costs, likewise
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
         // or more mantissa-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
@@ -6246,6 +6249,11 @@ int main(int argc, char** argv) {
             // --draft-switch: both drafters follow every committed token, and the faster one on text as predictable as this
             // drafts the next round (df_now: DFlash 2 drafted this one)
             const bool s_both = s_mtp && s_df;
+            const bool mtp_sized = s_mtp && !s_df && req_spec_min_p < 0.0;
+            const float min_p = (float) (req_spec_min_p < 0.0 ? 0.5 : req_spec_min_p);
+            const strata::core::MtpDrafter::More more = [&](const float* q, int n) {
+                return mtp_sized ? mtp_window.more(q, n) : q[n - 1] >= min_p;
+            };
             // (draft_start=1: the server knows the answer is JSON from its first token - response_format, no thinking)
             strata::spec::DraftSwitch dswitch(draft_speeds, req_draft_start == 1 ? strata::spec::DraftSwitch::kHeldJson
                                                                                  : strata::spec::DraftSwitch::kHeld);
@@ -6307,9 +6315,10 @@ int main(int argc, char** argv) {
             std::string wt_line;   // (MANTISSA_WINDOW_TRACE: this window's sizes as the policy saw them)
             while (!cancelled && produced_n < max_new) {
                 int T = S_mtp;
-                if (req_spec_min_p > 0.0) {
+                if (mtp_sized) T = mtp_window.rows(dprob.data(), S_mtp - 1);
+                else if (min_p > 0.0f) {
                     T = 1;
-                    while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
+                    while (T < S_mtp && dprob[(size_t) T - 1] >= min_p) ++T;
                 }
                 if (df_now) {   // the block drafter: the cost-aware window over its drafts
                     policy.set_context(p);
@@ -6529,10 +6538,10 @@ int main(int argc, char** argv) {
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
                 if (adapt_now && !adapt_on_thread) run_adapt();   // (the GPU commits and drafts meanwhile)
-                bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) req_spec_min_p)
+                if (mtp_sized && !from_sfx) mtp_window.guesses(dprob.data(), T - 1, a);
+                bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), more)
                                                  : !mtp_next || eos || produced_n >= max_new ||
-                                                       mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
-                                                                 (float) req_spec_min_p);
+                                                       mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), more);
                 // --draft-switch, DFlash 2 drafting next: the MTP's own cells still take the round's kept rows (its
                 // round reads them back as context), on its stream while the block runs on the verifier's
                 if (s_both && df_next && drafted && !eos && produced_n < max_new)
@@ -6573,6 +6582,7 @@ int main(int argc, char** argv) {
                     if (df_now && !from_sfx) policy.observe_cost(T, rms, cold);
                     // (--draft-switch: an MTP round's time is not the block drafter's window cost: its tokens only)
                     else policy.observe(from_sfx, T, a, sfx_match, s_both && !from_sfx ? 0.0 : rms);
+                    if (mtp_sized && !from_sfx) mtp_window.round(T, a + 1, cold ? 0.0 : rms);
                     // (a lookup window's guesses are not the drafter's; a capture's time says nothing of its rounds)
                     if (s_both && !from_sfx)
                         dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp, T, a,
@@ -7474,8 +7484,14 @@ int main(int argc, char** argv) {
         // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
         // generated token and the MTP's first cell); otherwise the token loop already did that.
         bool first_window = native_pack;
+        strata::spec::MtpWindow mtp_window;
+        const bool mtp_sized = use_mtp && !use_df && o.spec_min_p < 0.0;
+        const float min_p = (float) (o.spec_min_p < 0.0 ? 0.5 : o.spec_min_p);
+        const strata::core::MtpDrafter::More more = [&](const float* q, int n) {
+            return mtp_sized ? mtp_window.more(q, n) : q[n - 1] >= min_p;
+        };
         if (use_mtp && !first_window &&
-            !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p)) {
+            !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), more)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
@@ -7518,9 +7534,10 @@ int main(int argc, char** argv) {
         while ((int64_t) produced.size() < o.max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
-            if (use_mtp && o.spec_min_p > 0.0) {
+            if (mtp_sized) T = mtp_window.rows(dprob.data(), S_mtp - 1);
+            else if (use_mtp && min_p > 0.0f) {
                 T = 1;
-                while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
+                while (T < S_mtp && dprob[(size_t) T - 1] >= min_p) ++T;
             }
             if (df_now) {   // the cost-aware window over the block's drafts (or a fixed one)
                 policy.set_context(p);
@@ -7667,10 +7684,10 @@ int main(int argc, char** argv) {
             }
             const unsigned long long fr2 = fault_trace_on() ? fault_count() : 0;
             if (adapt_now && !adapt_on_thread) adapt_ok = adapt();   // (the GPU commits and drafts meanwhile)
-            bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) o.spec_min_p)
+            if (mtp_sized && !from_sfx) mtp_window.guesses(dprob.data(), T - 1, a);
+            bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), more)
                                  : !mtp_next || (int64_t) produced.size() >= o.max_new ||
-                                       mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
-                                                 (float) o.spec_min_p);
+                                       mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), more);
             // (--draft-switch, DFlash 2 drafting next: the MTP's cells still take the kept rows, as in the server's loop)
             if (use_both && df_next && drafted && (int64_t) produced.size() < o.max_new)
                 drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err);
@@ -7706,6 +7723,7 @@ int main(int argc, char** argv) {
             const bool cold = ver.captures() != caps0;
             if (timed_round && df_now && !from_sfx) policy.observe_cost(T, round_ms, cold);
             else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, use_both && !from_sfx ? 0.0 : round_ms);
+            if (timed_round && mtp_sized && !from_sfx) mtp_window.round(T, a + 1, cold ? 0.0 : round_ms);
             if (timed_round && use_both && !from_sfx)
                 dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp, T, a,
                                 cold ? 0.0 : round_ms);
@@ -7726,10 +7744,11 @@ int main(int argc, char** argv) {
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,
                     rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0);
-        if (o.spec_min_p > 0.0 || use_df) {
+        if (o.spec_min_p != 0.0 || use_df) {
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
-            std::printf("  (min draft probability %.2f)\n", o.spec_min_p);
+            if (o.spec_min_p > 0.0) std::printf("  (min draft probability %.2f)", o.spec_min_p);
+            std::printf("\n");
         }
         if (o.suffix_draft > 0)
             std::printf("%-24s %lld windows, drafts accepted %lld of %lld\n", "suffix drafts", (long long) sfx_windows,

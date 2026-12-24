@@ -256,7 +256,7 @@ def plan_for(family: str, info: dict, args: list[str] | None = None) -> Plan:
         return Plan(family, [], "--threads", int(_num(info, "threads", 0)) or None)
     knobs = [Knob("pcie_frac", "PCIe share", _num(info, "pcie_frac", 0.55), PCIE_FRACS,
                   lambda v: {"--pcie-frac": f"{v:.2f}"})]
-    if drafts_with_mtp(args):
+    if drafts_with_mtp(args) and _num(info, "spec_min_p", 0.5) >= 0:   # (-1: the engine sizes the windows by itself)
         knobs.append(Knob("spec_min_p", "draft floor", _num(info, "spec_min_p", 0.5), SPEC_MIN_PS,
                           lambda v: {"--spec-min-p": f"{v:.2f}"}))
     return Plan("qwen", knobs, "--pool-workers", int(_num(info, "pool_workers", 0)) or None, "CPU workers")
