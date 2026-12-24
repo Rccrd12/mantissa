@@ -722,7 +722,7 @@ def check_pc(a) -> dict:
 
     total, avail = mem_gb()
     ok(f"RAM: {total:.0f} GB, {avail:.0f} GB available now" +
-       ("" if total >= 60 else " - it runs with 32 GB; more RAM keeps more experts close and is faster"))
+       ("" if total >= 60 or MOE_SOURCE.get("family") == "llama" else " - it runs with 32 GB; more RAM keeps more experts close and is faster"))
     pf = S.page_file_gb()
     need_pf = int(vram + 8.999)   # the card's memory and the pinned RAM tier are both charged to RAM + page file
     if pf is not None and pf < need_pf:

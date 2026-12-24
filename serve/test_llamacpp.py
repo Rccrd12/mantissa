@@ -357,6 +357,17 @@ class OnLlama(unittest.TestCase):
         self.assertNotIn(self.engine.key, " ".join(self.engine.command()))
         self.assertIn("127.0.0.1", self.engine.command())
 
+    def test_the_vram_kept_free(self):
+        def target(*more):
+            exe, args, *rest = self.engine.spawn
+            with mock.patch.object(self.engine, "spawn", (exe, args + list(more), *rest)):
+                cmd = self.engine.command()
+            return cmd[cmd.index("--fit-target") + 1] if "--fit-target" in cmd else None
+        self.assertIsNone(target())                                   # (text only: llama.cpp's own margin)
+        self.assertEqual(target("--mmproj", "m"), "256")
+        self.assertEqual(target("--mmproj", "m", "--fit-target", "2048"), "2048")   # (the config's own)
+        self.assertIsNone(target("--mmproj", "m", "--fit", "off"))
+
     def test_a_context_change(self):
         self.svc.set_context(8192)
         for _ in range(200):

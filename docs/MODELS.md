@@ -228,10 +228,14 @@ The chats, the API, the tools, the Monitor and the model switch are the same. Wh
   call is not watched;
 - the chat template, the tokenizer and the tool calls are llama.cpp's, read from the GGUF;
 - the language correction, the PC tuning and `--bench` do not cover it;
+- as many layers as fit go to the GPU and the CPU runs the rest. With images on, Mantissa asks llama.cpp to leave less
+  VRAM unused (`--fit-target 256`); if another program needs that memory, a larger value in `"args"` gives it back;
 - the setup starts it at a 16K context: a dense model that leaves the VRAM slows down much more than a MoE one;
 - `"args"` in its config go to `llama-server` as they are, after `--model` and `--max-context`.
 
-Mantissa has not measured these models: their speed is llama.cpp's with its own defaults.
+Mantissa has not measured these models one by one: their speed is llama.cpp's. One was tried on an RTX 5070 Laptop (8 GB):
+Qwen3.5-9B Q4_K_M, images on and 16K of context, all on the GPU with 256 MiB, wrote at about 58 tok/s (46 after a prompt of
+12,000 tokens) and read that prompt at about 2,100.
 
 ## A model Mantissa does not run yet
 

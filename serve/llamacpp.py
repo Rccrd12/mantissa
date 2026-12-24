@@ -18,6 +18,7 @@ import threading
 import time
 from pathlib import Path
 
+FIT_TARGET_MIB = 256      # the VRAM left free beside the image encoder's own (LlamaEngine.command)
 CACHE_RAM_MIB = 2048                    # the RAM kept for earlier chats' prompts, so going back to one is not read again
 OVERFLOW = "exceed_context_size_error"
 
@@ -97,7 +98,7 @@ class LlamaEngine:
 
     # -------------------------------------------------------------------------------------------- the process
     def command(self) -> list:
-        """llama-server's command: every default is llama.cpp's own (it fits the model's layers to the free VRAM and
+        """llama-server's command: the defaults are llama.cpp's own but one, the VRAM it keeps free (it fits the model's layers to the free VRAM and
         keeps the rest on the CPU), one chat at a time, no page of its own, nothing downloaded."""
         exe, args, *_ = self.spawn
         rest, i = [], 0
@@ -108,6 +109,11 @@ class LlamaEngine:
             rest.append(args[i])
             i += 1
         ctx = flag(args, "--max-context")
+        # llama.cpp keeps 1 GiB of the VRAM free, and with an image encoder its largest use on top: with both, 5 of
+        # Qwen3.5-9B's 33 layers stayed on the CPU of an 8 GB card that holds them all (30 tok/s for 58), and the least
+        # free at any moment was 968 MiB. The encoder's part is margin enough: 256 MiB beside it.
+        if "--mmproj" in rest and not {"--fit", "-fit", "--fit-target", "-fitt"} & set(rest):
+            rest += ["--fit-target", str(FIT_TARGET_MIB)]
         return [exe, "--model", self.model_path, *(["--ctx-size", ctx] if ctx else []), "--parallel", "1",
                 "--host", "127.0.0.1", "--port", str(self.port), "--jinja", "--no-ui", "--offline",
                 "--cache-ram", str(CACHE_RAM_MIB), *rest]
