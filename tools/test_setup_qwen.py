@@ -703,7 +703,8 @@ class Qwen4(unittest.TestCase):
     def test_updated_mtp_layer_pinned(self):
         """2.0.1: Qwen's updated MTP layer, one Q8_0 file for every quant at a pinned commit (not a quant: its manifest
         is not named download_qwen4_35b*.json, which Lumo lists as quants); the drafter built from it drafts in windows
-        of 3; with DFlash 2 on the PC, DFlash 2 drafts alone (Drafting Auto stays on offer: the MTP is loaded)."""
+        of up to 8 by default, with DFlash 2 on the PC too (its flags wait in "dflash2_off": the Models page offers it).
+        A setup again keeps the drafter the config had; with the drafter of the layer before, DFlash 2 drafts."""
         m = mantissa.qwen_mtp_model()
         self.assertEqual((m["repo"], m["revision"], m["folder"], m["layer"]),
                          ("unsloth/Qwen4-35B-A3B-GGUF", "400b9113d44de8dfb8541a690aebbeaf8f597d3b", "MTP", "2026-12-07"))
@@ -726,23 +727,43 @@ class Qwen4(unittest.TestCase):
             p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
                                            None, Q4, d / "g2.gguf", None, "int8")
             args = json.loads(p.read_text())["args"]
-            self.assertEqual(args[args.index("--spec") + 1], "3")
-            self.assertEqual(args[args.index("--spec-min-p") + 1], "0.3")   # (its second draft only when likely)
+            self.assertEqual(args[args.index("--spec") + 1], "8")
+            self.assertNotIn("--spec-min-p", args)                          # (the engine sizes the windows)
             p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
                                            None, Q4, d / "g2.gguf", None, "int8", dflash2=self.d / "df")
         cfg = json.loads(p.read_text())
-        args = cfg["args"]   # (DFlash 2 alone: Auto's switches cost more than they gained, 2026-12-11)
+        args = cfg["args"]
         self.assertEqual((args[args.index("--spec") + 1], "--dflash2" in args, mantissa.DRAFT_SWITCH in args,
-                          "--mtp" in args), ("8", True, False, True))
-        self.assertNotIn("dflash2_off", cfg)
+                          "--mtp" in args), ("8", False, False, True))
+        self.assertEqual(cfg["dflash2_off"], ["--dflash2", str(self.d / "df")])
+
+        def again(change, dflash2=self.d / "df"):        # (the config changed on the Models page, then the setup again)
+            c = json.loads(p.read_text())
+            change(c)
+            p.write_text(json.dumps(c))
+            with patch.object(mantissa, "ROOT", self.d), \
+                    patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+                mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
+                                           None, Q4, d / "g2.gguf", None, "int8", dflash2=dflash2)
+            c = json.loads(p.read_text())
+            v = c["args"]
+            return ("--dflash2" in v, mantissa.DRAFT_SWITCH in v, v[v.index("--spec") + 1],
+                    v[v.index("--mtp-max-t") + 1] if "--mtp-max-t" in v else None, bool(c.get("dflash2_off")))
+        self.assertEqual(again(lambda c: c["args"].extend(["--mtp-max-t", "1"])), (False, False, "8", "1", True))   # Off
+        self.assertEqual(again(lambda c: mantissa.with_dflash2(c["args"], c.pop("dflash2_off"))),
+                         (True, False, "8", None, False))                                                       # DFlash 2
+        self.assertEqual(again(lambda c: c["args"].extend([mantissa.DRAFT_SWITCH, "--mtp-max-t", "3"])),
+                         (True, True, "8", "3", False))                                                         # Auto
+        p.unlink()
         self.assertEqual(mantissa.without_dflash2(["--mtp", str(pack / "mtp"), "--spec", "8", "--dflash2", "x",
                                                    mantissa.DRAFT_SWITCH]),
-                         ["--mtp", str(pack / "mtp"), "--spec", "3"])
+                         ["--mtp", str(pack / "mtp"), "--spec", "8"])
         (pack / "mtp" / Q.MTP_SOURCE).unlink()       # (the drafter of the model's own layer: windows of 2, no min-p)
         with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
             args = json.loads(mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536,
                                                          self.d, d, None, Q4, d / "g2.gguf", None, "int8").read_text())["args"]
         self.assertEqual((args[args.index("--spec") + 1], "--spec-min-p" in args), ("2", False))
+        self.assertEqual(again(lambda c: None), (True, False, "8", None, False))   # (DFlash 2 is faster than that one)
 
     def test_another_model_of_the_engine(self):
         """Qwen3.8-Flash-Next added from Hugging Face (its manifest's model): its own MTP layer pinned (unsloth's, the
@@ -937,6 +958,19 @@ class Qwen4(unittest.TestCase):
             if not kept:
                 c["args"] += c.pop("dflash2_off")         # (as the dashboard switches it on again)
                 p.write_text(json.dumps(c))
+        # the MTP drafting, DFlash 2 waiting: it takes its place only when it is 5% faster
+        for rates, kept in (([62.0, 60.0], False), ([50.0, 60.0], False), ([66.0, 60.0], True)):
+            c = json.loads(p.read_text())
+            c["dflash2_off"] = mantissa.dflash2_flags(c["args"]) or c["dflash2_off"]
+            c["args"] = mantissa.without_dflash2(c["args"])
+            p.write_text(json.dumps(c))
+            with patch.object(mantissa, "ROOT", self.d), patch.dict(sys.modules, {"strata_tokenizer": st}), \
+                    patch.object(mantissa, "qwen_decode_rate", side_effect=list(rates)), \
+                    patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
+                self.assertEqual(mantissa.qwen_dflash2_calibration(p), kept)
+            c = json.loads(p.read_text())
+            self.assertEqual(("--dflash2" in c["args"], c["args"][c["args"].index("--spec") + 1], "dflash2_off" in c),
+                             (kept, "8" if kept else "2", not kept))
 
 
 class RoutingProfile(unittest.TestCase):

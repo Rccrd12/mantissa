@@ -129,6 +129,8 @@ public:
     /// Plan v0.3 P6: the same for a native pack's layer (ggml-cpu arithmetic, `nact` activations).
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     static constexpr int kMaxSplitMulti = 96;
+    /// fn(ctx, i) for every i in [0, n) on the pool's threads (at most 65,535 items); returns when all have run.
+    void run_items(int n, void (*fn)(void* ctx, int i), void* ctx);
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -187,6 +189,8 @@ private:
     int n_ = 0;
     bool host_works_ = true;
     ExpertJob* jobs_ = nullptr;
+    void (*item_fn_)(void*, int) = nullptr;   ///< run_items' (mode 9)
+    void* item_ctx_ = nullptr;
     int njobs_ = 0;
     /// The host's own scratch when `host_works_`.  A separate object rather than a share of `scratch_[i]`,
     /// because a worker may own any index and the two must not be able to collide.

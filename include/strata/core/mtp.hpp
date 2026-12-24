@@ -27,6 +27,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -81,19 +82,20 @@ public:
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
     /// accepted row) for T-1 drafts at cells p+a+1 ...  `drafts` gets T-1 tokens.
+    /// `more(probs, n)`, asked after n drafts: is another one worth making?  (none given: always, up to T-1)
+    using More = std::function<bool(const float* probs, int n)>;
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
-               float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
+               float* probs = nullptr, const More& more = {});
 
     /// `draft` in two halves: the round graph queued (after `after`, an event of another stream, when given),
     /// then its outputs collected (the host waits here, and runs any chain steps).  The host can do its own work
     /// in between while the GPU drafts.
     bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err, cudaEvent_t after = nullptr);
-    bool draft_collect(int32_t* drafts, std::string& err, float* probs = nullptr, float min_p = 0.0f,
-                       int* n_drafts = nullptr);
+    bool draft_collect(int32_t* drafts, std::string& err, float* probs = nullptr, const More& more = {});
 
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
-                     float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
+                     float* probs = nullptr, const More& more = {});
 
     double ms_draft = 0, ms_prefill = 0;
     int64_t rounds = 0;

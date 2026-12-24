@@ -170,8 +170,8 @@ public:
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
     /// the pool never plans a PCIe share (--pcie-frac 0, the DFlash 2 default): the window leaves out that path - the
-    /// wait for flag B and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. A change
-    /// drops the captured windows, which are captured again at their next use (a request's own pcie_frac).
+    /// wait for flag B and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. The windows are
+    /// captured once with the path and once without, each at its first use, so it can change from a window to the next.
     /// MANTISSA_PCIE_GROUP_ALWAYS=1 keeps the path in every window, as before.
     void set_no_pcie(bool on);
     /// The host's residency table (n_layers x n_expert: a VRAM slot, or < 0), which the engine keeps current.  A window
@@ -242,7 +242,7 @@ private:
     int32_t last_tokens_[8] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
-    cudaGraphExec_t exec_[9] = {};
+    cudaGraphExec_t exec_[2][9] = {};    ///< by no_pcie_, then by the window's rows
     cudaGraphExec_t exec_ar_[9] = {};    ///< the all-resident windows (set_residency)
     const int32_t* host_res_ = nullptr;  ///< set_residency
     bool ar_said_ = false;               ///< the first all-resident window's line is printed

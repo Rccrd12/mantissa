@@ -9,6 +9,57 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.
+
+**Against llama.cpp's own expert cache**, b13654 tuned by its `moe-cache-tune.py`: Gemma 4, GLM-4.7-Flash, Inkling 2 Mini
+and Mistral 5 Nano write faster on every prompt measured, and Qwen4 35B A3B on all but Italian prose with DFlash 2, where
+the MTP drafter is ahead. All five read long prompts faster; llama.cpp reads some short ones faster with GLM. The tables
+are on each model's page.
+
+**Gemma 4, GLM-4.7-Flash and the other models of the MoE engine: long prompts 2.6 times as fast.** An 8,000-token prompt
+reads at 2,680 tok/s with Gemma 4 instead of 1,040: the attention reads the conversation once for all its heads, and the
+experts go to the GPU 16 at a time while the next layer's are copied. GLM-4.7-Flash keeps its speed after a long prompt,
+46 tok/s where it fell to 9. The drafter guesses up to 4 tokens a round and stops at an unlikely one, and the guesses
+taken from the conversation are as many as pay for themselves.
+
+**GLM-4.7-Flash and other files with an MTP block of their own no longer draft with it by default**: on 8 GB GLM writes 40
+tok/s with it and 51 without. `--mtp-nextn 1` turns it on.
+
+**Inkling 2 Mini writes about 10% faster**, with the same tokens: the CPU computes the NVFP4 experts with 16-bit
+integers.
+
+**Mistral 5 Nano reads an 8,000-token prompt in 7.5 s instead of 27**, and a short one in about 0.6 s instead of 1. A
+prompt is read in passes of up to 8,192 tokens (`NEMO_BATCH`), each expert crosses to the GPU once a pass, and the pass's
+buffers are lent by the expert cache. On unsloth's `UD-IQ2_XXS` it writes 35 tok/s against 28 of llama.cpp tuned, and the
+setup now gives the CPU part 8 threads instead of 12.
+
+**Qwen4 35B A3B reads a prompt of about 1,000 tokens 27% faster.** The CPU computes the experts with the fewest tokens
+while the GPU computes the others, as it already did while writing. `MANTISSA_PREFILL_CPU=0` turns it off.
+
+**Qwen4 35B A3B writes about 7% faster with DFlash 2 and 5% with the MTP**, with the same tokens: an answer starts with the
+experts its prompt used already in the GPU's cache, and the cache follows the text more closely while it is written. Code
+gained most, 106 to 120 tok/s; Italian prose gained nothing.
+
+**Qwen4 35B A3B's MTP drafter guesses up to 7 tokens a round instead of 2**, as many as pay on the text. Eight prompts
+write 92.8 tok/s on average with it, 89.9 with DFlash 2: it is ahead on prose, stories and chat, DFlash 2 on maths and long
+JSON. Saving a model's settings brings an older config to it.
+
+**Qwen4 35B A3B drafts with the MTP by default.** The two drafters are level on average, and the MTP is ahead where Qwen
+writes slowest: Italian prose at 72 tok/s instead of 62. DFlash 2 stays on the Models page, and the setup's Speed test
+picks it when it is at least 5% faster on the PC. A model already set up keeps the drafter it has.
+
+**Qwen4 35B A3B reads a message of about 60 tokens 9% faster**: part of its experts can cross to the GPU while it is
+read, when that is faster on the PC.
+
+**Drafting Auto chooses by how predictable the text is.** It was 10% faster than the old rule over nine prompts. With both
+drafters loaded a round still costs more than with one, so on text of one kind the right drafter alone is faster.
+
+**With Drafting on MTP or Off, Qwen4 35B A3B's expert cache filled a step late.** An expert that had just reached the GPU
+waited one more token before it was used.
+
+**Every engine asks Windows for full speed behind other windows**, as Qwen's already did: Windows runs a program whose
+windows are all in the background on the slow cores.
+
 **A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
 showed 30 GB after a 34 GB download.
 
