@@ -1,6 +1,6 @@
 // src/kernels/cpu/pool_native_test.cpp - a native pack's CPU experts through the pool (run_split_multi_native) against
-// the serial rows, bit for bit: the one-batch layer (gate/up parts, each expert's quantization by its last part, then
-// its down parts) and, with MANTISSA_POOL_FUSED=0, the three phases.  Random IQ3_XXS gate/up and IQ4_XS down blobs at
+// the serial rows, bit for bit: one batch a layer (gate/up parts, each expert's quantization by its last part, then its
+// down parts).  Random IQ3_XXS gate/up and IQ4_XS down blobs at
 // Qwen4 35B-A3B's width (2048 x 512), every batch size from 1 to 12 experts and 1 to 8 tokens each, thousands of
 // layers, with workers that sleep between them (a short spin before sleep).  Synthetic, CPU only.
 #include "strata/kernels/cpu/pool.hpp"
@@ -103,8 +103,6 @@ int main(int argc, char** argv) {
                 }
             }
     }
-    const char* fused = std::getenv("MANTISSA_POOL_FUSED");
-    std::printf("pool_native_test: %lld token rows over %d layers, %lld differ (%s)\n", checked, layers, bad,
-                fused && fused[0] == '0' ? "three phases" : "one batch a layer");
+    std::printf("pool_native_test: %lld token rows over %d layers, %lld differ\n", checked, layers, bad);
     return bad == 0 ? 0 : 1;
 }

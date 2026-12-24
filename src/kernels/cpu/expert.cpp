@@ -153,21 +153,14 @@ inline __m256i block_dot(const uint8_t* codes, const int8_t* xq) {
                                _mm256_load_si256((const __m256i*) xq));
 }
 
-inline float hsum_ps(__m256 v) {
-    const __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-    return _mm_cvtss_f32(_mm_hadd_ps(_mm_hadd_ps(s, s), s));
-}
-
 // ================================ plan v0.3 P6: the row dot in 512-bit lanes ================================
 //
-// The 256-bit row dot below spent ~12 cycles per 64-weight block: two unpacks, two VNNI dots, two converts, two
-// scalar scale products broadcast into two FMAs, an fp16 conversion and a scalar correction - compute-bound at
-// ~39 GB/s while the machine streams 52.  Here a block is ONE unpack (16 code bytes -> 64 codes), ONE VNNI dot
+// A 256-bit row dot spent ~12 cycles per 64-weight block: two unpacks, two VNNI dots, two converts, two scalar scale
+// products broadcast into two FMAs, an fp16 conversion and a scalar correction - compute-bound at ~39 GB/s while the
+// machine streams 52.  Here a block is ONE unpack (16 code bytes -> 64 codes), ONE VNNI dot
 // over 64 activations, ONE convert and ONE FMA whose per-chunk scales come from a permute of a vector of scale
 // products built for eight blocks at a time; the weight-independent correction is one FMA per eight blocks.
-// The sum order differs from the 256-bit kernel (last-bit differences); the verify window and plain decode both
-// use this kernel, so speculative decode still reproduces plain decode exactly.
-static const bool kZmm = std::getenv("MANTISSA_CPU_YMM") == nullptr;
+// The verify window and plain decode both use this kernel, so speculative decode reproduces plain decode exactly.
 
 inline __m512i unpack64_q2_0(const uint8_t* codes) {
     const __m128i packed = _mm_loadu_si128((const __m128i*) codes);          // 8 u16 = 64 codes
@@ -188,7 +181,15 @@ inline void scales8(const uint8_t* wscales, const ActQ& a, int b0, int nb, __m51
     p = _mm512_mul_ps(dd, _mm512_maskz_loadu_ps(m16, a.scale + 2 * b0));
 }
 
-inline float row_dot_z(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks) {
+/// One weight row against a quantized activation.
+///
+///     sum_j (c_j - 1) d_w xhat_j d_x  ==  d_w * ( d_x*sum(c*xhat) - d_x*sum(xhat) )
+///
+/// split per 32-chunk because `d_x` changes at the chunk boundary while `d_w` does not.
+///
+/// The accumulator stays a FLOAT VECTOR for the whole row and is reduced once at the end: reducing per 64-weight
+/// block costs far more than the dot products themselves.
+inline float row_dot(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks) {
     __m512 acc = _mm512_setzero_ps(), corr = _mm512_setzero_ps();
     const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
     for (int b0 = 0; b0 < nblocks; b0 += 8) {
@@ -208,8 +209,10 @@ inline float row_dot_z(const uint8_t* codes, const uint8_t* scales, const ActQ& 
     return _mm512_reduce_add_ps(acc) - _mm512_reduce_add_ps(corr);
 }
 
+/// `row_dot` for NT activations at once: the codes of each block are unpacked once, and each token's
+/// accumulator sees exactly the operations `row_dot` would apply to it, in the same order.
 template<int NT>
-inline void row_dot_multi_z(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
+inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
                             float* res) {
     __m512 acc[NT], corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm512_setzero_ps(); corr[t] = _mm512_setzero_ps(); }
@@ -237,36 +240,10 @@ inline void row_dot_multi_z(const uint8_t* codes, const uint8_t* scales, const A
     for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(acc[t]) - _mm512_reduce_add_ps(corr[t]);
 }
 
-/// One weight row against a quantized activation.
-///
-///     sum_j (c_j - 1) d_w xhat_j d_x  ==  d_w * ( d_x*sum(c*xhat) - d_x*sum(xhat) )
-///
-/// split per 32-chunk because `d_x` changes at the chunk boundary while `d_w` does not.
-///
-/// The accumulator stays a FLOAT VECTOR for the whole row and is reduced once at the end.  Reducing per
-/// 64-weight block (two 8-lane horizontal sums: a store plus 16 scalar adds) cost far more than the dot
-/// products themselves - it made the kernel compute-bound at 21 GB/s instead of DRAM-bound at 32.
-inline float row_dot(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks) {
-    if (kZmm) return row_dot_z(codes, scales, a, nblocks);
-    __m256 acc = _mm256_setzero_ps();
-    // The -sum(xhat) term is a SCALAR: broadcasting it into all 8 lanes and letting hsum_ps add them would
-    // apply it eight times per block.
-    float corr = 0.f;
-    for (int b = 0; b < nblocks; ++b) {
-        const float d = h2f(scales + 2 * b);
-        const __m256 slo = _mm256_cvtepi32_ps(block_dot(codes + b * 16, a.q + b * QK));
-        const __m256 shi = _mm256_cvtepi32_ps(block_dot(codes + b * 16 + 8, a.q + b * QK + QKA));
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(d * a.scale[2 * b]), slo, acc);
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(d * a.scale[2 * b + 1]), shi, acc);
-        corr += d * (a.hx[2 * b] + a.hx[2 * b + 1]);
-    }
-    return hsum_ps(acc) - corr;
-}
-
 // VNNI's integer partial sums are exact. Remove the Q2_0 code offset BEFORE
 // conversion to float, then follow the pinned generic CPU dot's two-chunk and
 // per-64-block reduction. Its x86 type trait selects this generic reduction even
-// in the AVX-512 oracle build. The legacy eight-lane FP32 reduction above has a
+// in the AVX-512 oracle build. The kernels' FP32 reduction above has a
 // different rounding order and remains the default.
 inline int chunk_dot_oracle(const uint8_t* codes, const int8_t* q, int sum) {
     const __m256i lanes = block_dot(codes, q);
@@ -287,33 +264,6 @@ inline float row_dot_oracle(const uint8_t* codes, const uint8_t* scales, const A
         result += h2f(scales + 2 * b) * block;
     }
     return result;
-}
-
-/// `row_dot` for NT activations at once: the codes of each block are unpacked once, and each token's
-/// accumulator sees exactly the operations `row_dot` would apply to it, in the same order.
-template<int NT>
-inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
-                          float* res) {
-    if (kZmm) { row_dot_multi_z<NT>(codes, scales, a, nblocks, res); return; }
-    __m256 acc[NT];
-    float corr[NT];
-    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); corr[t] = 0.f; }
-    for (int b = 0; b < nblocks; ++b) {
-        const float d = h2f(scales + 2 * b);
-        const __m256i lo = unpack_q2_0(codes + b * 16);
-        const __m256i hi = unpack_q2_0(codes + b * 16 + 8);
-        for (int t = 0; t < NT; ++t) {
-            const __m256 slo = _mm256_cvtepi32_ps(
-                dpbusd256(_mm256_setzero_si256(), lo, _mm256_load_si256((const __m256i*) (a[t]->q + b * QK))));
-            const __m256 shi = _mm256_cvtepi32_ps(
-                dpbusd256(_mm256_setzero_si256(), hi,
-                                    _mm256_load_si256((const __m256i*) (a[t]->q + b * QK + QKA))));
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * a[t]->scale[2 * b]), slo, acc[t]);
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * a[t]->scale[2 * b + 1]), shi, acc[t]);
-            corr[t] += d * (a[t]->hx[2 * b] + a[t]->hx[2 * b + 1]);
-        }
-    }
-    for (int t = 0; t < NT; ++t) res[t] = hsum_ps(acc[t]) - corr[t];
 }
 
 template<int NT>

@@ -60,7 +60,6 @@
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dense_tc.hpp"
-#include "strata/platform/env_switch.hpp"
 #include "strata/core/progress.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
@@ -130,12 +129,6 @@ void err_line(const char* fmt, ...) {
 #else
     (void) !write(fileno(stderr), buf, len);
 #endif
-}
-
-// perf-review D-4: the lent slots are refilled with queued copies and one wait; MANTISSA_REFILL_BLOCKING=1 waits on each
-bool refill_blocking() {
-    static const bool v = std::getenv("MANTISSA_REFILL_BLOCKING") != nullptr;
-    return v;
 }
 
 // The bytes the on-demand vision encoder needs on the first GPU (what the server measured, MANTISSA_VISION_LEND_MB
@@ -662,12 +655,6 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
     return true;
 }
 
-// The on/off rule's off state with the CPU faster than the link: the balance share rather than none (PcieAuto::step).
-// MANTISSA_PCIE_SPLIT=0: none, as 2.0.4.
-bool pcie_split_on() {
-    static const bool v = [] { const char* e = std::getenv("MANTISSA_PCIE_SPLIT"); return !(e != nullptr && *e != '\0' && std::atoi(e) == 0); }();
-    return v;
-}
 // The PCIe share of the missed experts for a link measured at `gbps` (Strata #485, MIT): `base` (the share measured on
 // x16 links) from 20 GB/s up, base x bw / 26 below that, none under 4 GB/s (an x1 link).
 double pcie_frac_for_gbps(double gbps, double base) {
@@ -708,7 +695,7 @@ struct ReadShare {
 // and the CPU then split the misses): it is taken under 1.15x the link.
 // With the experts from the GGUF and a RAM tier that holds only part of them (16 GB PCs), decoding starts WITH the
 // share: the policy needs ~128 windows to take it and a short answer ends before (the 16 GB laptop runs, struct: 50.9
-// tok/s at 0 for all 79 rounds, 59-62 with 0.75-0.9; the pool 121 -> 71 ms a round).  MANTISSA_PCIE_START_ON=0: at 0.
+// tok/s at 0 for all 79 rounds, 59-62 with 0.75-0.9; the pool 121 -> 71 ms a round).
 struct PcieAuto {
     bool active = false, on = false;
     double frac = 0.0, link = 0.0, ms0 = 0.0;
@@ -773,8 +760,7 @@ struct PcieAuto {
         // 285H), Qwen4 35B UD-Q4_K_XL, tools/ab_engine.py, 4 runs each: 69.0 tok/s at 0 (58.8-76.6), 79.6 with the split
         // at 0.25 (78.7-80.3); llama.cpp's llama-bench on the same file 21-30 tok/s.  A pack whose CPU reads under the
         // link (IQ3_XXS) keeps the on/off rule's share as before: balance's 0.65-0.75 there measured 74-85 against 88-98.
-        // MANTISSA_PCIE_SPLIT=0: none, as before.
-        const double s = !on && pcie_split_on() && best >= 1.15 * link ? balance(link, best) : 0.0;
+        const double s = !on && best >= 1.15 * link ? balance(link, best) : 0.0;
         if (std::fabs(s - split) >= 0.025) {
             split = s;
             moved = true;
@@ -791,8 +777,6 @@ struct PcieAuto {
 
 /// Whether decoding starts with the PCIe share on (PcieAuto::start's start_on): the RAM tier holds part of the experts.
 bool pcie_start_on(bool from_gguf, int64_t resident, int64_t all) {
-    const char* v = std::getenv("MANTISSA_PCIE_START_ON");
-    if (v != nullptr && v[0] == '0') return false;
     return from_gguf && resident < all;
 }
 
@@ -944,13 +928,6 @@ struct GpuStage {
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
-
-/// MANTISSA_LOOKUP_ALONE (on by default): with drafting off, prompt lookup drafts on its own (see where `o.spec` is
-/// widened for it).  0: the lookup only where the MTP's first guess agrees, as before.
-bool lookup_alone_wanted() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_LOOKUP_ALONE"); return v == nullptr || std::atoi(v) != 0; }();
-    return on;
-}
 
 /// The longest prompt-lookup window: 2 tokens more than the MTP's.  The draft policy still takes a long window only
 /// where it pays.
@@ -1266,7 +1243,7 @@ void mem_regions_report() {
 // used to leave the arriving expert in RAM twice and the evicted one nowhere but the SSD - ~10,000 swaps in 1,200
 // tokens wore the tiers down to a copy and a gap.  Now the evicted expert's bytes are copied off the card into a
 // staging row before the arriving one overwrites its slot (the same stream, so in order), and once the copies have
-// landed they go into the arriving expert's RAM slot (one layer, one size).  MANTISSA_HANDOVER=0: off.
+// landed they go into the arriving expert's RAM slot (one layer, one size).
 struct HandOver {
     struct Row { int32_t layer, from, to; };
     std::vector<Row> rows;
@@ -1274,8 +1251,7 @@ struct HandOver {
     size_t row = 0, cap = 0;
     int64_t done = 0;
     bool open(bool from_gguf, int swaps, uint64_t max_blob) {
-        const char* v = std::getenv("MANTISSA_HANDOVER");
-        if (!from_gguf || swaps <= 0 || max_blob == 0 || (v != nullptr && v[0] == '0')) return false;
+        if (!from_gguf || swaps <= 0 || max_blob == 0) return false;
         row = (size_t) ((max_blob + 4095) & ~uint64_t{4095});
         cap = (size_t) swaps;
         if (cudaHostAlloc((void**) &stage, row * cap, cudaHostAllocPortable) != cudaSuccess) {
@@ -1701,7 +1677,7 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
 // slow - the RTX 5070 Laptop's Gen5 x8 link read 16.6 GB/s here where Strata's probe of the same link read 22.9 and
 // gpu_limits.cu 24.7, and the low reading set the share (0.35 instead of 0.55).  A disturbance only ever slows a copy,
 // so the same 1 GiB is copied as four bursts of 256 MiB, timed one by one, and the fastest is the link's figure.
-// `samples`, when given, gets every burst's reading for the log.  MANTISSA_PCIE_PROBE=mean: the one 1 GiB reading.
+// `samples`, when given, gets every burst's reading for the log.
 double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     constexpr size_t kBytes = 256ull << 20;
     constexpr int kBursts = 4;
@@ -1729,20 +1705,17 @@ double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
         for (int b = 0; b < kBursts && ok; ++b) ok = cudaEventElapsedTime(&ms[b], ev[b], ev[b + 1]) == cudaSuccess;
     }
     for (int i = 0; i < n_ev; ++i) cudaEventDestroy(ev[i]);
-    static const bool mean = [] { const char* v = std::getenv("MANTISSA_PCIE_PROBE"); return v && std::strcmp(v, "mean") == 0; }();
-    double bw = -1.0, total_ms = 0.0;
+    double bw = -1.0;
     if (samples != nullptr) samples->clear();
     for (int b = 0; b < kBursts && ok; ++b) {
         const double sb = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
         bw = std::max(bw, sb);
-        total_ms += ms[b];
         if (samples != nullptr) {
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%s%.1f", b == 0 ? "" : " ", sb);
             *samples += buf;
         }
     }
-    if (ok && mean && total_ms > 0.01) bw = (double) kBursts * (double) kBytes / (total_ms * 1e-3) / 1e9;
     if (!ok) (void) cudaGetLastError();
     cudaFree(d);
     cudaFreeHost(h);
@@ -2216,8 +2189,7 @@ int main(int argc, char** argv) {
     // the policy finds it pays, and its windows go up to 8 tokens.  The verifier
     // checks every draft, so the same tokens: on the A100 as a 24 GB card, windows up to 8, 112.2 / 117.9 tok/s (mixed /
     // code) instead of 108.8 / 114.2, the same answers.  (The app's Drafting off runs --spec 3, which gave 5.)
-    // MANTISSA_LOOKUP_ALONE=0: as before.
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 1 && o.dflash2.empty() && lookup_alone_wanted())
+    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 1 && o.dflash2.empty())
         o.spec = 8;   // kVerifyMaxT
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
@@ -2426,8 +2398,8 @@ int main(int argc, char** argv) {
             // whether the share pays depends on how fast the CPU computes this pack's experts: on the laptop the
             // IQ3_XXS pack's rows run at 18-21 GB/s against a 21-25 GB/s link (0.55: JSON 142 -> 170 tok/s), the
             // UD-IQ4_XS pack's at 43-46 GB/s (0.55: 150 -> 131).  So decoding starts at 0 and the CPU's row speed,
-            // measured over the first windows, decides (PcieAuto); MANTISSA_PCIE_AUTO=0 takes the share at once.
-            if (tc_room && o.pcie_frac > 0.0 && (std::getenv("MANTISSA_PCIE_AUTO") == nullptr || strata::platform::env_switch("MANTISSA_PCIE_AUTO"))) {
+            // measured over the first windows, decides (PcieAuto).
+            if (tc_room && o.pcie_frac > 0.0) {
                 o.pcie_auto = true;
                 o.pcie_auto_frac = o.pcie_frac;
                 o.pcie_link_gbps = bw;
@@ -2970,7 +2942,7 @@ int main(int argc, char** argv) {
     if (from_gguf) {
         // the misses read unbuffered on Windows too (Linux always tries O_DIRECT): through the mapping they went into
         // the page cache and the working set, which a 16 GB PC has no room for - the RAM tier is the cache; the 16 GB
-        // runs on the laptop were all measured so.  MANTISSA_EXPERT_DIRECT=0: through the mapping.
+        // runs on the laptop were all measured so.
         gguf_src.prefer_unbuffered(true);
         if (!gguf_src.open(o.native_preset, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::MAXT * K, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
@@ -4438,13 +4410,12 @@ int main(int argc, char** argv) {
             };
             // The largest chunk on a 256-token grid between two of kAutoChunks (Basalt sizes its chunk the same way):
             // the list alone fell from 6144 to 4096 on the 8 GB laptop once #137 left room for the drafter (2,622
-            // slots, not 2,924), and 21K-token prompts read 4.6% slower.  MANTISSA_PREFILL_GRID=0: the list (the A/B).
-            static const bool grid = [] { const char* v = std::getenv("MANTISSA_PREFILL_GRID"); return v == nullptr || v[0] != '0'; }();
+            // slots, not 2,924), and 21K-token prompts read 4.6% slower.
             for (size_t i = 0; i < sizeof kAutoChunks / sizeof kAutoChunks[0]; ++i) {
                 const int64_t c = kAutoChunks[i];
                 int64_t k = 0;
                 if (!fits(c, k)) continue;
-                if (grid && i > 0) {   // c fits and the one above does not: the grid steps between them, from the top
+                if (i > 0) {   // c fits and the one above does not: the grid steps between them, from the top
                     for (int64_t t = kAutoChunks[i - 1] - 256; t > c; t -= 256) {
                         int64_t kt = 0;
                         if (fits(t, kt)) { chunk = t; return kt; }
@@ -5134,11 +5105,11 @@ int main(int argc, char** argv) {
         const int S = o.spec;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
         if (S_mtp < S && s_mtp) mtp.set_max_drafts(S_mtp - 1);
-        // drafting off with MANTISSA_LOOKUP_ALONE=1: no MTP round, the lookup alone (o.spec widened for it above)
-        const bool lookup_alone = s_mtp && !s_df && S_mtp == 1 && o.suffix_draft > 0 && lookup_alone_wanted();
+        // drafting off: no MTP round, the lookup alone (o.spec widened for it above)
+        const bool lookup_alone = s_mtp && !s_df && S_mtp == 1 && o.suffix_draft > 0;
         if (lookup_alone)
-            std::fprintf(stderr, "mantissa serve: drafting off: prompt lookup drafts alone, windows up to %d tokens "
-                                 "(MANTISSA_LOOKUP_ALONE)\n", S);
+            std::fprintf(stderr, "mantissa serve: drafting off: prompt lookup drafts alone, windows up to %d tokens\n",
+                         S);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftSwitch::Speeds draft_speeds;   // --draft-switch: what each drafter writes on this PC, likewise
@@ -5162,7 +5133,7 @@ int main(int argc, char** argv) {
                 const int64_t l = i / g.n_expert, ex = i % g.n_expert;
                 const uint8_t* b = srcp->blob(l, ex);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
-                const bool blocking = refill_blocking() || !srcp->stable(l, ex);
+                const bool blocking = !srcp->stable(l, ex);
                 if (b == nullptr || !(blocking ? xcache.fill_slot_blocking(slot, b, e, nb)
                                                : xcache.fill_slot_queued(slot, b, e, nb))) {
                     filled = false;
@@ -5923,11 +5894,11 @@ int main(int argc, char** argv) {
                 tier.refill(sp.picks(), lent_now, host_res, *srcp);
                 if (lent_now.empty()) return true;
                 tr("refill start", (long long) lent_now.size());
-                for (const auto& [i, slot] : lent_now) {   // D-4: queued, one wait (MANTISSA_REFILL_BLOCKING=1: each)
+                for (const auto& [i, slot] : lent_now) {   // queued, one wait
                     const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
                     const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
                     // (an expert staged from the model file: its ring slot is reused - copied and waited for)
-                    const bool blocking = refill_blocking() || !srcp->stable(i / g.n_expert, i % g.n_expert);
+                    const bool blocking = !srcp->stable(i / g.n_expert, i % g.n_expert);
                     if (b == nullptr || !(blocking ? xcache.fill_slot_blocking(slot, b, e, nb)
                                                    : xcache.fill_slot_queued(slot, b, e, nb)))
                         return false;
@@ -6245,7 +6216,7 @@ int main(int argc, char** argv) {
                                from_gguf ? gguf_src.sync_reads() : 0};
             };
             const DecSnap ds0 = dec_snap();
-            double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
+            double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_adapt = 0;
             // (MANTISSA_DECODE_TIMING: the commit/emit part, by step - the drafter's context, its next block, the
             // verifier's commit, the tokens out)
             double dt_dfc = 0, dt_dfd = 0, dt_vc = 0;
@@ -6383,19 +6354,10 @@ int main(int argc, char** argv) {
                 tier.round(a + 1);
                 const Clock::time_point tw1 = Clock::now();
                 // The adaptive tier's host work (ranking, its copies' submission) runs while the GPU commits and drafts.
-                // On the host thread by default, between queuing the draft and collecting it: on its own thread it
-                // waited ~5 ms a window to be scheduled beside the spinning expert pool (round 2 of the 65 tok/s
-                // pass: the thread ran 2.4 ms, the join waited 5.4).  MANTISSA_ADAPT_THREAD=1: its own thread, as before.
-                static const bool adapt_on_thread = [] { const char* v = std::getenv("MANTISSA_ADAPT_THREAD"); return v != nullptr && std::atoi(v) != 0; }();
-                std::thread adapt_thr;
+                // On the host thread, between queuing the draft and collecting it: on its own thread it waited ~5 ms a
+                // window to be scheduled beside the spinning expert pool (the thread ran 2.4 ms, the join waited 5.4).
                 bool adapt_ok = true;
                 const bool adapt_now = !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0;
-                auto run_adapt = [&] {
-                    const Clock::time_point ta = Clock::now();
-                    adapt_ok = adapt();
-                    dt_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
-                };
-                if (adapt_now && adapt_on_thread) adapt_thr = std::thread(run_adapt);
                 // (the tokens this window will emit, worked out first: the draft is queued behind the commit before
                 // the host prints them, so the GPU commits and drafts while the host writes the stream)
                 bool will_draft = true;
@@ -6424,18 +6386,16 @@ int main(int argc, char** argv) {
                     tc1 = Clock::now();
                     if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                     if (!ok) {
-                        if (adapt_thr.joinable()) adapt_thr.join();
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
                 }
-                const bool defer = will_draft && (s_mtp || s_df) && strata::core::Verifier::defer_enabled();
+                const bool defer = will_draft && (s_mtp || s_df);
                 const Clock::time_point tc2 = Clock::now();
                 if (s_df) { dt_dfc += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
                             dt_dfd += std::chrono::duration<double, std::milli>(tc2 - tc1).count(); }
                 if (!ver.commit(a + 1, err, defer) ||
                     (defer && mtp_next && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
-                    if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     std::fflush(stdout);
                     if (cuda_context_broken(err)) return 1;
@@ -6492,7 +6452,11 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
-                if (adapt_now && !adapt_on_thread) run_adapt();   // (the GPU commits and drafts meanwhile)
+                if (adapt_now) {   // (the GPU commits and drafts meanwhile)
+                    const Clock::time_point ta = Clock::now();
+                    adapt_ok = adapt();
+                    dt_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+                }
                 if (mtp_sized && !from_sfx) mtp_window.guesses(dprob.data(), T - 1, a);
                 bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), more)
                                                  : !mtp_next || eos || produced_n >= max_new ||
@@ -6515,11 +6479,6 @@ int main(int argc, char** argv) {
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += T;
-                }
-                {
-                    const Clock::time_point tj = Clock::now();
-                    if (adapt_thr.joinable()) adapt_thr.join();
-                    dt_join += std::chrono::duration<double, std::milli>(Clock::now() - tj).count();
                 }
                 // between two windows, no expert pointer out: the arena gives RAM back / takes it again if it must
                 if (srcp == &arena_src) arena_src.maintain();
@@ -6652,12 +6611,10 @@ int main(int argc, char** argv) {
                              (double) (d1.installed - ds0.installed) / w, (double) (d1.sync_reads - ds0.sync_reads) / w,
                              dt_commit / w, dt_dfc / w, dt_dfd / w, dt_vc / w,
                              (dt_commit - dt_dfc - dt_dfd - dt_vc) / w);
-                std::fprintf(stderr, "mantissa decode timing: between windows %.2f ms/window (of it, waiting for the adaptive "
-                                     "tier %.2f); the adaptive tier's thread ran %.2f ms/window and swapped in %.1f experts "
-                                     "(%lld at the prompt's refill); commit deferred: %s\n",
-                             (decode_ms - dt_run - dt_commit - dt_draft) / w, dt_join / w, dt_adapt / w,
-                             (double) tier.copied / w, (long long) tier.moved,
-                             strata::core::Verifier::defer_enabled() ? "yes" : "no");
+                std::fprintf(stderr, "mantissa decode timing: between windows %.2f ms/window; the adaptive tier ran "
+                                     "%.2f ms/window and swapped in %.1f experts (%lld at the prompt's refill)\n",
+                             (decode_ms - dt_run - dt_commit - dt_draft) / w, dt_adapt / w, (double) tier.copied / w,
+                             (long long) tier.moved);
                 if (srcp == &arena_src && arena_src.spill_armed())
                     std::fprintf(stderr, "mantissa decode timing: RAM free %.2f GiB; experts given back to the OS now %lld "
                                          "(%.2f GiB), read from the SSD %.2f per window (%lld this request), RAM-short "
@@ -6985,10 +6942,10 @@ int main(int argc, char** argv) {
         tier.refill(prefill.picks(), lent, host_res, *srcp);
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
-            for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (MANTISSA_REFILL_BLOCKING=1: each)
+            for (const auto& [i, slot] : lent) {   // queued, one wait
                 const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
-                const bool blocking = refill_blocking() || !srcp->stable(i / g.n_expert, i % g.n_expert);
+                const bool blocking = !srcp->stable(i / g.n_expert, i % g.n_expert);
                 if (b == nullptr || !(blocking ? xcache.fill_slot_blocking(slot, b, err, nb)
                                                : xcache.fill_slot_queued(slot, b, err, nb))) {
                     std::fprintf(stderr, "mantissa generate: refilling a lent slot failed: %s\n", err.c_str());
@@ -7547,16 +7504,13 @@ int main(int argc, char** argv) {
                 mem_mark("the first verify window");
             }
             if (rounds == 8) mem_mark("8 verify windows");
-            // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
-            // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             const unsigned long long fr1 = fault_trace_on() ? fault_count() : 0;
             if (fault_trace_on()) faults_window += fr1 - fr0;
-            // (on the host thread between queuing the draft and collecting it; MANTISSA_ADAPT_THREAD=1: its own thread)
-            static const bool adapt_on_thread = [] { const char* v = std::getenv("MANTISSA_ADAPT_THREAD"); return v != nullptr && std::atoi(v) != 0; }();
-            std::thread adapt_thr;
+            // the adaptive tier's host work (ranking, copy submission) runs between queuing the draft and collecting it,
+            // while the GPU commits and drafts; it touches only the residency tables, which nothing reads until the next
+            // window
             bool adapt_ok = true;
             const bool adapt_now = !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0;
-            if (adapt_now && adapt_on_thread) adapt_thr = std::thread([&] { adapt_ok = adapt(); });
             bool will_draft = use_mtp || use_df;   // (worked out first: the draft is queued behind a deferred commit)
             {
                 size_t n_out = produced.size();
@@ -7568,7 +7522,7 @@ int main(int argc, char** argv) {
                 }
                 will_draft = will_draft && !eos_pre && (int64_t) n_out < o.max_new;
             }
-            const bool defer = will_draft && strata::core::Verifier::defer_enabled();
+            const bool defer = will_draft;
             // --dflash2: the kept rows join the drafter's context and its block from the new token goes out first, ahead
             // of the verifier's commit (which it does not read) and of the adaptive tier's host work: take() below
             // waits for the block alone (Basalt orders them so; the tier's ~3.5 ms a round ran before the block)
@@ -7584,14 +7538,12 @@ int main(int argc, char** argv) {
                 if (df_prof) cudaEventRecord(df_ev[2], ver.stream());
                 df_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
                 if (!ok) {
-                    if (adapt_thr.joinable()) adapt_thr.join();
                     std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
                     return 1;
                 }
             }
             if (!ver.commit(a + 1, err, defer) ||
                 (defer && mtp_next && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
-                if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
                 return 1;
             }
@@ -7618,17 +7570,15 @@ int main(int argc, char** argv) {
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
             }
             if (!dump_window(p, (int) (produced.size() - produced0))) {
-                if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
                 return 1;
             }
             if (eos) {
-                if (adapt_thr.joinable()) adapt_thr.join();
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
             const unsigned long long fr2 = fault_trace_on() ? fault_count() : 0;
-            if (adapt_now && !adapt_on_thread) adapt_ok = adapt();   // (the GPU commits and drafts meanwhile)
+            if (adapt_now) adapt_ok = adapt();   // (the GPU commits and drafts meanwhile)
             if (mtp_sized && !from_sfx) mtp_window.guesses(dprob.data(), T - 1, a);
             bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), more)
                                  : !mtp_next || (int64_t) produced.size() >= o.max_new ||
@@ -7649,7 +7599,6 @@ int main(int argc, char** argv) {
                     ++df_prof_n;
                 }
             }
-            if (adapt_thr.joinable()) adapt_thr.join();
             if (srcp == &arena_src) arena_src.maintain();   // (between two windows: see the server loop)
             if (fault_trace_on()) {
                 fr_prev = fault_count();

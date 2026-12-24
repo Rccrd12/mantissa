@@ -117,7 +117,6 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_BATCH`: the tokens of a prompt read in one pass, 256 by default; the setup writes 8192, which read an 8,026-token prompt in 8.7 s on the laptop against 11.6 with 2048.
 - `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.
 - `NEMO_DENSE_Q=5`: the dense layers on the GPU in Q5_0 instead of Q8_0, which leaves room for twice the experts: 19.6 tok/s against 16.8 on the laptop, perplexity 1.2-1.6% higher on code and technical prose. The config sets it; `4` loses about 9%.
-- `NEMO_ATTN_IDX=0`: attention over every past position instead of only the 2,048 the indexer keeps; slower past 16K, 201 tok/s reading a 64K prompt against 324.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, one every 128 generated tokens, 0 for none.

@@ -1,10 +1,11 @@
-// src/prefill/pf_hc_gdn_parity.cu - the prompt path's kernels taken from Strata, against the ones they replace, on the
-// card it runs on (Qwen4 35B-A3B's sizes):
-//   - the GDN recurrence: the pipelined and key-head kernels against the columns kernel, the warp norm against the
-//     block norm - all must be the same bits (state, FP16 output);
+// src/prefill/pf_hc_gdn_parity.cu - the prompt path's kernels against each other on the card it runs on (Qwen4
+// 35B-A3B's sizes):
+//   - the GDN conv: a chunk in one call (the tiled conv with the q/k norm folded in) against the same tokens in calls of
+//     at most 64 (the serial conv, then the norm) - the same bits (output, history);
+//   - the GDN recurrence: the key-head kernel against the columns one - the same bits (state, FP16 output);
 //   - the hyper-connection read: gr_upmix (the up GEMM and the mix in one kernel) against cuBLAS's up GEMM + gr_mix_r.
 //     The same bits where cuBLAS sums K in the kernel's order; anything else is reported (elements apart, the largest
-//     difference) and fails, so MANTISSA_HC_UPMIX's default is decided by this run on the card.
+//     difference) and fails.
 //
 //   pf_hc_gdn_parity            the checks (exit 0: all the same bits; 1: a difference; 77: no CUDA sm_80+ card)
 //   pf_hc_gdn_parity --bench    and the timings of each pair at 1,024 / 4,096 / 6,144 tokens
@@ -71,7 +72,7 @@ float ms_of(cudaEvent_t a, cudaEvent_t b) {
     return t;
 }
 
-// ---- GDN conv: the fused conv + q/k L2 norm against the two kernels (the same bits)
+// ---- GDN conv: one call against calls of at most 64 tokens (the same bits)
 int check_conv(cudaStream_t cs, std::mt19937& rng, bool bench) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     int fails = 0;
@@ -86,19 +87,20 @@ int check_conv(cudaStream_t cs, std::mt19937& rng, bool bench) {
         cudaEvent_t e0, e1, e2;
         cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
         const int reps = bench ? 20 : 1;
-        prefill::gdn_conv_force_l2(2);
         cudaEventRecord(e0, cs);
-        for (int r = 0; r < reps; ++r) { up(hs2, hist); prefill::gdn_conv(hs2, dq, dw, h2, T, 1e-6f, cs); }
+        for (int r = 0; r < reps; ++r) {
+            up(hs2, hist);
+            for (int64_t t = 0; t < T; t += 64)
+                prefill::gdn_conv(hs2, dq + t * C, dw, h2 + t * C, std::min<int64_t>(64, T - t), 1e-6f, cs);
+        }
         cudaEventRecord(e1, cs);
-        prefill::gdn_conv_force_l2(1);
         for (int r = 0; r < reps; ++r) { up(hs1, hist); prefill::gdn_conv(hs1, dq, dw, h1, T, 1e-6f, cs); }
         cudaEventRecord(e2, cs);
         CK(cudaStreamSynchronize(cs));
-        prefill::gdn_conv_force_l2(0);
         const auto a = down(h1, qkv.size()), b = down(h2, qkv.size());
         const auto ha = down(hs1, hist.size()), hb = down(hs2, hist.size());
         const int64_t d = differ(a, b), dh = differ(ha, hb);
-        std::printf("%s conv+l2 T=%-5lld fused vs two kernels: h %lld of %zu apart, history %lld apart",
+        std::printf("%s conv+l2 T=%-5lld one call vs 64 tokens a call: h %lld of %zu apart, history %lld apart",
                     d || dh ? "FAIL" : "ok  ", (long long) T, (long long) d, a.size(), (long long) dh);
         if (bench) std::printf("; %.3f -> %.3f ms (with the history upload)", ms_of(e0, e1) / reps, ms_of(e1, e2) / reps);
         std::printf("\n");
@@ -143,10 +145,10 @@ struct GdnOut {
     std::vector<float> state;
     std::vector<uint16_t> y16;
 };
-GdnOut gdn_run(const GdnIn& in, int64_t T, int rec, int norm, float* state, float* y, uint16_t* y16, cudaStream_t cs,
+GdnOut gdn_run(const GdnIn& in, int64_t T, int rec, float* state, float* y, uint16_t* y16, cudaStream_t cs,
                float* ms = nullptr, int reps = 1) {
     const size_t sn = (size_t) (S * HV * S);
-    prefill::gdn_recurrence_force(rec, norm);
+    prefill::gdn_recurrence_force(rec);
     cudaEvent_t a, b;
     cudaEventCreate(&a);
     cudaEventCreate(&b);
@@ -163,7 +165,7 @@ GdnOut gdn_run(const GdnIn& in, int64_t T, int rec, int norm, float* state, floa
     if (ms) *ms = best;
     cudaEventDestroy(a);
     cudaEventDestroy(b);
-    prefill::gdn_recurrence_force(0, 0);
+    prefill::gdn_recurrence_force(0);
     return {down(state, sn), down(y16, (size_t) (T * HV * S))};
 }
 
@@ -201,16 +203,12 @@ int check_gdn(cudaStream_t cs, std::mt19937& rng, bool bench) {
         float* state = dev<float>((size_t) (S * HV * S));
         float* y = dev<float>((size_t) (T * HV * S));
         uint16_t* y16 = dev<uint16_t>((size_t) (T * HV * S));
-        const GdnOut ref = gdn_run(in, T, 2, 1, state, y, y16, cs);
-        struct { int rec, norm; const char* name; } arms[] = {{3, 1, "pipelined"}, {4, 1, "key heads"}, {2, 2, "warp norm"},
-                                                             {4, 2, "key heads + warp norm"}, {1, 1, "a block per head"}};
-        for (const auto& a : arms) {
-            const GdnOut got = gdn_run(in, T, a.rec, a.norm, state, y, y16, cs);
-            const int64_t ds = differ(ref.state, got.state), dy = differ(ref.y16, got.y16);
-            if (ds || dy) ++fails;
-            std::printf("%s gdn T=%-5lld %-22s state %lld of %zu apart, y16 %lld of %zu apart\n", ds || dy ? "FAIL" : "ok  ",
-                        (long long) T, a.name, (long long) ds, ref.state.size(), (long long) dy, ref.y16.size());
-        }
+        const GdnOut ref = gdn_run(in, T, 1, state, y, y16, cs), got = gdn_run(in, T, 2, state, y, y16, cs);
+        const int64_t ds = differ(ref.state, got.state), dy = differ(ref.y16, got.y16);
+        if (ds || dy) ++fails;
+        std::printf("%s gdn T=%-5lld key heads vs columns: state %lld of %zu apart, y16 %lld of %zu apart\n",
+                    ds || dy ? "FAIL" : "ok  ", (long long) T, (long long) ds, ref.state.size(), (long long) dy,
+                    ref.y16.size());
         cudaFree(in.h); cudaFree(in.gate); cudaFree(in.beta); cudaFree(in.z); cudaFree(in.gamma); cudaFree(in.state0);
         cudaFree(state); cudaFree(y); cudaFree(y16);
     }
@@ -220,13 +218,11 @@ int check_gdn(cudaStream_t cs, std::mt19937& rng, bool bench) {
             float* state = dev<float>((size_t) (S * HV * S));
             float* y = dev<float>((size_t) (T * HV * S));
             uint16_t* y16 = dev<uint16_t>((size_t) (T * HV * S));
-            float t_cols = 0, t_pipe = 0, t_kh = 0, t_khw = 0;
-            gdn_run(in, T, 2, 1, state, y, y16, cs, &t_cols, 5);
-            gdn_run(in, T, 3, 1, state, y, y16, cs, &t_pipe, 5);
-            gdn_run(in, T, 4, 1, state, y, y16, cs, &t_kh, 5);
-            gdn_run(in, T, 4, 2, state, y, y16, cs, &t_khw, 5);
-            std::printf("bench gdn T=%lld (one layer, recurrence + norm): columns %.3f ms, pipelined %.3f, key heads %.3f, "
-                        "key heads + warp norm %.3f (%.2fx)\n", (long long) T, t_cols, t_pipe, t_kh, t_khw, t_cols / t_khw);
+            float t_cols = 0, t_kh = 0;
+            gdn_run(in, T, 1, state, y, y16, cs, &t_cols, 5);
+            gdn_run(in, T, 2, state, y, y16, cs, &t_kh, 5);
+            std::printf("bench gdn T=%lld (one layer, recurrence + norm): columns %.3f ms, key heads %.3f (%.2fx)\n",
+                        (long long) T, t_cols, t_kh, t_cols / t_kh);
             cudaFree(in.h); cudaFree(in.gate); cudaFree(in.beta); cudaFree(in.z); cudaFree(in.gamma); cudaFree(in.state0);
             cudaFree(state); cudaFree(y); cudaFree(y16);
         }

@@ -121,8 +121,7 @@ public:
         df_taps_ = taps; df_ld_ = ld; df_targets_ = targets; df_output_ = output;
         if (next_) next_->set_dflash2_taps(taps, ld, targets, output);
     }
-    /// The drafter's commit of every window row inside the window's graph (on by default, MANTISSA_DFLASH2_EARLY=0 off; after
-    /// Basalt's early commit): on a stream forked once the last tap is copied, so it runs beside the last layers (their waits for the
+    /// The drafter's commit of every window row inside the window's graph (after Basalt's early commit): on a stream forked once the last tap is copied, so it runs beside the last layers (their waits for the
     /// CPU's experts) and the head, and joined before the window ends.  After such a window `taps_committed()` is true
     /// and the engine books the rows it keeps (Dflash2Drafter::book) instead of committing them.  One stage, one token
     /// group; set after set_dflash2_taps, before the first `run`.
@@ -136,10 +135,9 @@ public:
     bool commit(int n_keep, std::string& err, bool defer = false);
     /// `defer`: the commit graph is launched but not waited for (one host sync less a round).  The next `run`
     /// waits for it; so does `finish_commit`.  `commit_event` is recorded after it, for a stream that must follow
-    /// it (the MTP drafter's round).  MANTISSA_COMMIT_DEFER=0 turns deferring off (an A/B arm).
+    /// it (the MTP drafter's round).
     bool finish_commit(std::string& err);
     cudaEvent_t commit_event() const { return commit_pending_ ? commit_ev_ : nullptr; }
-    static bool defer_enabled();
 
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
@@ -166,14 +164,14 @@ public:
     /// doorbell, no host work between the layers (Strata's and Basalt's zero-doorbell window).  The same experts on
     /// the GPU as the doorbell window, so the same tokens.  A table with a hole (a smaller card, slots lent to the
     /// prompt or the picture encoder, a swap in flight) keeps the doorbell window.  One GPU, the whole model only
-    /// (a layer split keeps the doorbell window).  MANTISSA_VERIFY_ALL_RESIDENT=0: never.  Null (the default): never.
+    /// (a layer split keeps the doorbell window).  Null (the default): never.
     void set_residency(const int32_t* host_res) { host_res_ = host_res; }
     /// Windows run by the all-resident graph so far (the rest of `windows` rang the host).
     int64_t windows_ar = 0;
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
-    /// The host's wait for the n-gram table's rows after the launch (MANTISSA_PLE_OVERLAP, on by default: the window
-    /// starts while they are read, and layer 1 waits for them); before it, their wait was part of `ms_host`.
+    /// The host's wait for the n-gram table's rows after the launch (the window starts while they are read, and layer 1
+    /// waits for them).
     double ms_ple = 0;
     int64_t windows = 0;
     /// MANTISSA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
@@ -234,8 +232,8 @@ private:
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   ///< resident_plan's flag (mapped)
     cudaGraphExec_t commit_exec_ = nullptr;
     cudaEvent_t commit_ev_ = nullptr;   ///< recorded after a deferred commit
-    /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (MANTISSA_PCIE_SIDE=0: after
-    /// them on the window's stream); fork / join per group, and the copy's block count (1 a multiprocessor).
+    /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (after them on
+    /// the window's stream when it cannot be had); fork / join per group, and the copy's block count (1 a multiprocessor).
     cudaStream_t side_ = nullptr;
     cudaEvent_t ev_fork_[2] = {}, ev_join_[2] = {};
     int side_blocks_ = 0;
@@ -247,7 +245,7 @@ private:
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
-    uint32_t* h_pleflag_ = nullptr; uint32_t* m_pleflag_ = nullptr;   // 1: the rows are in h_ple_ (MANTISSA_PLE_OVERLAP)
+    uint32_t* h_pleflag_ = nullptr; uint32_t* m_pleflag_ = nullptr;   // 1: the rows are in h_ple_
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
