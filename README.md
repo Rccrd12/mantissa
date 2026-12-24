@@ -49,7 +49,7 @@ The Drafting settings on the same laptop and file on 2026-12-12, warm starts as 
 
 DFlash 2 has the best mean and falls at most 8% behind the best setting, on prose. **[Drafting →](docs/models/qwen4-35b-a3b.md#drafting)**
 
-Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–44 tok/s, about twice llama.cpp's best.
+Inkling 2 Mini UD-Q4_K_XL on the same laptop: 43–49 tok/s at 32K, about 1.5× llama.cpp b13654 with its expert cache tuned; 34–44 tok/s at 128K on 2026-12-12. Gemma 4 26B-A4B with its MTP drafter: 72–94 tok/s against 59–74 ([details](docs/models/other-models.md#what-runs)).
 
 ### On 12, 16 and 24 GB cards
 
@@ -107,7 +107,7 @@ The first run checks the PC, builds the engines, asks before every download and 
 
 ### Inkling 2 Mini
 
-[Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–44 tok/s on the laptop, about twice llama.cpp's best, and 22–27 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
+[Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–44 tok/s on the laptop at 128K, 43–49 at 32K, about 1.5× tuned llama.cpp, and 22–27 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
 
 ### Other models
 
@@ -136,7 +136,7 @@ Mantissa is made by Riccardo Gentili ([@Rccrd12](https://github.com/Rccrd12)), b
 
 The Inkling engine is based on [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built the Inkling engine for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered back to Project Maya in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
 
-The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/`, and its GDN recurrence and fused hyper-connection read are ported from Strata's kernels in `src/prefill/kernels.cu` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT).
+The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/`, and its GDN recurrence and fused hyper-connection read are ported from Strata's kernels in `src/prefill/kernels.cu` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT). Giving the CPU part of a short prompt's experts is Strata's idea too, written anew here.
 
 The Qwen4 decode window's dense projections on int8 tensor cores and its PCIe rules (a share only on layers with 4 or more misses, the experts with the most tokens first) come from [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT).
 

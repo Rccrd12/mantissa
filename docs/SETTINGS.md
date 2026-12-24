@@ -477,7 +477,7 @@ Its flags and switches for reading a prompt:
 | `MANTISSA_G4_TILE_PLAN` | on | the experts of a launch are chosen alike in tokens, so MMQ's tiles fit them all. `0`: neighbours, with tiles for the busiest |
 | `MANTISSA_MMQ_BENCH` | none | a measuring aid: `type:rows:cols[,...]` times MMQ's products by tile width at the start, then exits |
 | `MANTISSA_G4_PROMPT_LEARN` | on | a prompt's experts are counted by how many of its tokens use them, and those used most go into the cache once it is read. `0`: once a pass, and the cache fills as the answer goes |
-| `MANTISSA_G4_BIG_PREFETCH` | on | in a pass bigger than `--chunk`, the next layer's experts are copied while this layer's run (6,900 tokens: 946 tok/s, 922 without). `0`: off |
+| `MANTISSA_G4_BIG_PREFETCH` | on | in a pass bigger than `--chunk`, the next layer's experts are copied while this layer's run (2.6% faster on a 6,900-token prompt with 2.0.2). `0`: off |
 | `MANTISSA_G4_CHECK` | off | a debugging aid, slow: every product and attention of a pass of 16 tokens or more is done again the old way and compared; the ones that differ by more than `MANTISSA_G4_CHECK_TOL` (0.02) of their largest value, or hold a NaN, are printed |
 
 Its switches for generating, all on by default unless the table says otherwise; each turns a part off to compare:
