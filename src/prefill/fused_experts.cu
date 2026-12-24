@@ -31,13 +31,19 @@ bool wanted() {
     static const bool on = [] {
         const char* v = std::getenv("MANTISSA_PF_FUSED");
         if (v != nullptr && v[0] == '0') return false;
-        if (std::getenv("STRATA_PF_FUSED") == nullptr) {
+        const auto set = [](const char* name, const char* value) {
+            if (std::getenv(name) != nullptr) return;
 #if defined(_WIN32)
-            _putenv_s("STRATA_PF_FUSED", "1");
+            _putenv_s(name, value);
 #else
-            setenv("STRATA_PF_FUSED", "1", 0);
+            setenv(name, value, 0);
 #endif
-        }
+        };
+        set("STRATA_PF_FUSED", "1");
+        // Gyro's trellis experts of four weights a step too, on every card they run on (Gyro-M-fast on an RTX 5070 Laptop:
+        // prompts 29% faster than through MMQ); MANTISSA_PF_FUSED_TQ=0: MMQ
+        const char* tq = std::getenv("MANTISSA_PF_FUSED_TQ");
+        set("STRATA_PF_FUSED_TQ", tq != nullptr ? tq : "1");
         return true;
     }();
     return on;
@@ -61,6 +67,8 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src, void* stream) {
     F::group(ids, n, k, n_expert, scratch, slot, src, stream);
 }
+
+void rotate_down(const float* signs) { F::set_down_rotation(signs != nullptr, signs); }
 
 void experts(const Batch& b, const Geom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
              const int32_t* src, void* ha, float* dm, void* stream) {

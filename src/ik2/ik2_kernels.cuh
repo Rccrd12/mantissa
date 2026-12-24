@@ -414,6 +414,8 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 
 /// ggml type ids of the blocks these decode.
 constexpr int kQ8_0 = 8, kQ5_K = 13, kQ6_K = 14, kIQ3_XXS = 18, kIQ4_XS = 23, kNVFP4 = 40;
+/// AgentionAI's Gyro experts: 128 values by a trellis, 34 bytes (src/kernels/cuda/tq_lane.cuh).  On the device only.
+constexpr int kTQ2_T = 144;
 // the other types unsloth's quants hold (decode_value's generic path: correct everywhere, the fast kernels are the
 // six above)
 constexpr int kQ4_0 = 2, kQ4_1 = 3, kQ5_0 = 6, kQ5_1 = 7, kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kIQ2_XXS = 16,
@@ -426,6 +428,15 @@ size_t block_bytes(int type);
 /// n values (a multiple of the block's) of `type` blocks -> FP16 (nearest; NVFP4: exact) or F32.
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s);
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s);
+/// The signs of a Gyro file's rotation (strata/artifact/hadamard.hpp) of rows of n values, a bit a value (1: -1), by value
+/// in a launch's arguments: no device copy to keep.
+struct RowSigns {
+    int n = 0;
+    uint32_t neg[128] = {};   // (rows of up to 4096)
+};
+/// y [rows][n] = the rows of x rotated: each 128 values H (s x).  y may be x.
+void rotate_rows(const float* x, const RowSigns& sg, int rows, float* y, cudaStream_t s);
+void rotate_rows_f16(const uint16_t* x, const RowSigns& sg, int rows, uint16_t* y, cudaStream_t s);
 /// ... on the host (the reference of the tests, and the embedding's rows).
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out);
 

@@ -62,6 +62,16 @@ uint64_t ram_bytes() {
 #endif
 }
 
+void drop_mapped(const void* p, size_t n) {
+#if defined(_WIN32)
+    const uintptr_t pg = 4096, a = ((uintptr_t) p + pg - 1) / pg * pg, b = ((uintptr_t) p + n) / pg * pg;
+    if (b > a) (void) VirtualUnlock((LPVOID) a, (SIZE_T) (b - a));   // (pages not locked: out of the working set, and an error)
+#else
+    (void) p;
+    (void) n;
+#endif
+}
+
 bool available() {
 #if !defined(__AVX2__)
     return false;
@@ -323,7 +333,7 @@ static int block_of(int type, int& bytes) {
     case 14: e = 256; bytes = 210; break;
     case 23: e = 256; bytes = 136; break;
     case 39: e = 32; bytes = 17; break;
-    case 144: case 145: case 146: case 150: case 151:
+    case 144: case 145: case 146: case 147: case 148: case 149: case 150: case 151:
         e = strata::kernels::cpu::tq::kBlock;
         bytes = (int) strata::kernels::cpu::tq::block_bytes(type);
         break;
@@ -364,7 +374,7 @@ static bool dequant_block(int type, const uint8_t* p, float* out, int e) {
         }
         return true;
     }
-    case 144: case 145: case 146: case 150: case 151: {   // Gyro's trellis types
+    case 144: case 145: case 146: case 147: case 148: case 149: case 150: case 151: {   // Gyro's trellis types
         int8_t w[kernels::cpu::tq::kBlock];
         kernels::cpu::tq::decode_block(type, p, w);
         const float d = fp16_to_fp32(read_u16(p)) * kernels::cpu::tq::kScale;
@@ -1095,12 +1105,15 @@ void Pool::work() {
         }
     }
 }
-void Pool::run(int n, const std::function<void(int)>& f) {
-    if (n <= 0) return;
+void Pool::run(int n, const std::function<void(int)>& f, const std::function<void()>* first) {
+    if (n <= 0) {
+        if (first) (*first)();
+        return;
+    }
     if (n > (int) kIdxMask) {   // (more items than a word counts: in slices)
         for (int a = 0; a < n; a += (int) kIdxMask) {
             const int b = std::min(n, a + (int) kIdxMask);
-            run(b - a, [&](int i) { f(a + i); });
+            run(b - a, [&](int i) { f(a + i); }, a == 0 ? first : nullptr);
         }
         return;
     }
@@ -1113,6 +1126,7 @@ void Pool::run(int n, const std::function<void(int)>& f) {
     next_.store(batch_word(g, n));
     gen_.store(g, std::memory_order_seq_cst);
     if (sleeping_.load(std::memory_order_seq_cst)) gen_.notify_all();
+    if (first) (*first)();
     for (int i; (i = take(g, n)) >= 0;) {
         f(i);
         done_.fetch_add(1, std::memory_order_release);

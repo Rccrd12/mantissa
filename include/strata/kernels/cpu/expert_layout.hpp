@@ -10,8 +10,13 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
+
+namespace strata {
+struct Hadamard;   // strata/artifact/hadamard.hpp
+}
 
 namespace strata::kernels::cpu {
 
@@ -26,6 +31,7 @@ struct ExpertLayout {
     /// Per layer, the GGUF file (a name beside the --native shard) that holds its experts when the model's
     /// shards split the layers (Swift's GGUFs: layers 13-47 in shard 2).  Empty = the --native shard itself.
     std::vector<std::string> gguf_file;
+    std::map<int, std::vector<float>> signs;   ///< a Gyro file's rotation: the signs NativeFmt points at, by width
     uint64_t max_blob = BLOB;
     uint64_t total = 0;                   ///< experts.bin size
 
@@ -73,5 +79,8 @@ void act_quant_any(const float* x, int n, ActQ& a);
 const ExpertLayout& expert_layout();
 /// Reads `<pack_dir>/native_experts.txt` when it exists (a native pack), else sets the canonical layout.
 bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
+/// The rotation the model's GGUF declares, into the loaded layout's formats (none declared: nothing changes).  False
+/// where the file rotates a matrix this engine reads plainly: only the routed experts' inputs are rotated.
+bool expert_layout_rotation(const strata::Hadamard& h, std::string& err);
 
 }  // namespace strata::kernels::cpu

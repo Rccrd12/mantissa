@@ -151,8 +151,9 @@ Verifier::~Verifier() {
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     if (cs_) cudaStreamSynchronize(cs_);
-    for (auto& e : exec_)
-        if (e) cudaGraphExecDestroy(e);
+    for (auto& with : exec_)
+        for (auto& e : with)
+            if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_ar_)
         if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
@@ -302,6 +303,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
+        for (const auto& [n, sg] : strata::kernels::cpu::expert_layout().signs) (void) strata::kernels::rotation_signs(sg.data(), n);
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
@@ -825,7 +827,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             }
         }
         if (strata::kernels::cpu::expert_layout().native)
-            quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            rotate_quantize_q8_1_rows(xm, rotation_signs(strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_signs, N), n, N,
+                                      nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
         else
             quantize_q8_0_scaled(xm, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N, cs);
         stamp(l, 18, grp);
@@ -863,7 +866,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
-                const NativeExpertLayout L = native_expert_layout(f.gu_type, f.u_type, f.d_type, f.n_embd, f.n_ff);
+                NativeExpertLayout L = native_expert_layout(f.gu_type, f.u_type, f.d_type, f.n_embd, f.n_ff);
+                L.h_signs = rotation_signs(f.d_signs, f.n_ff);
                 return native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,   // false, no std::exit
                                              nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, out, cs);
             } else {
@@ -1040,17 +1044,7 @@ std::string Verifier::profile_report() {
 
 void Verifier::set_no_pcie(bool on) {
     static const bool keep = strata::platform::env_switch("MANTISSA_PCIE_GROUP_ALWAYS");
-    on = on && !keep;
-    if (on == no_pcie_) return;
-    no_pcie_ = on;
-    // the windows captured with the other choice are captured again at their next use
-    if (device_ >= 0) cudaSetDevice(device_);
-    if (cs_) cudaStreamSynchronize(cs_);   // (between requests: a deferred commit may still run)
-    for (cudaGraphExec_t& e : exec_)
-        if (e != nullptr) {
-            cudaGraphExecDestroy(e);
-            e = nullptr;
-        }
+    no_pcie_ = on && !keep;
 }
 
 void Verifier::set_dflash2_commit(TapCommitFn fn, void* ctx) {
@@ -1073,7 +1067,7 @@ void Verifier::set_dflash2_commit(TapCommitFn fn, void* ctx) {
 }
 
 bool Verifier::capture(int T, bool ar, std::string& err) {
-    cudaGraphExec_t& exec = ar ? exec_ar_[T] : exec_[T];
+    cudaGraphExec_t& exec = ar ? exec_ar_[T] : exec_[no_pcie_][T];
     if (exec != nullptr) return true;
     ++captures_;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -1295,7 +1289,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_ple += ms_since(tp);
     };
     struct PleGuard { decltype(release_ple)& f; ~PleGuard() { f(); } } ple_guard{release_ple};
-    const cudaError_t le = cudaGraphLaunch(ar ? exec_ar_[T] : exec_[T], cs_);
+    const cudaError_t le = cudaGraphLaunch(ar ? exec_ar_[T] : exec_[no_pcie_][T], cs_);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     VDBG("launched\n");

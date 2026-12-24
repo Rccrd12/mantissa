@@ -37,9 +37,10 @@ takes 20-40 minutes plus the download:
 7. **pictures**: compiles the image encoder (10-20 minutes, once) and fetches the vision tower (0.9 GB, shown and
    asked first); `--no-vision` skips it;
 8. **Qwen4-35B-A3B's DFlash 2 drafter** (RadixArk/Qwen4-35B-A3B-Dflash2, 0.8 GB, shown and asked first, sha256-checked):
-   it drafts up to 8 tokens at once, on one GPU; `--no-dflash2` skips it. It drafts alone by default; the MTP drafter
-   built from Qwen's updated layer stays installed, and Drafting on the Models page offers it alone or Drafting Auto
-   (`--draft-switch`), which takes turns between the two by the text as it is written;
+   it drafts up to 8 tokens at once, on one GPU; `--no-dflash2` skips it. The MTP drafter built from Qwen's updated
+   layer drafts by default, and DFlash 2 takes its place when step 9 measures it at least 5% faster. Drafting on the
+   Models page switches to it by hand, or to Drafting Auto (`--draft-switch`), which takes turns between the two by the
+   text as it is written. With a drafter built from the model's own layer (`--mtp-from-model`) DFlash 2 drafts;
 9. writes `mantissa-<model>.json` and `run-mantissa-<model>.sh`, offers to measure whether the drafter makes answers faster
    on this PC (1-2 minutes, 54 s on an RTX 5070 Laptop; `--drafting on|off` chooses without measuring), and starts the dashboard.
 
@@ -120,7 +121,7 @@ WantedBy=multi-user.target
 | `--check` | only check this PC and exit |
 | `--yes` | take the recommended answers (the model download still needs `--download-model`) |
 | `--no-start` | set up, but do not start the dashboard |
-| `--qwen-quant KEY` | which GGUF of Qwen4-35B-A3B, without asking: `qwen4-35b-gsq-iq3_xxs` (ISTA-DASLab's GSQ-RCO IQ3_XXS, the least RAM and the choice under 10 GB of VRAM), or one of unsloth's from `qwen4-35b-iq3_xxs` to `qwen4-35b-q5_k_m`, `qwen4-35b` = UD-Q4_K_S ([MODELS.md](MODELS.md#qwen4-35b-a3b)) |
+| `--qwen-quant KEY` | which GGUF of Qwen4-35B-A3B, without asking: `qwen4-35b-gsq-iq3_xxs` (ISTA-DASLab's GSQ-RCO IQ3_XXS, the choice under 10 GB of VRAM), `qwen4-35b-gyro-m-fast` or `qwen4-35b-gyro-l-fast` (AgentionAI's), or one of unsloth's from `qwen4-35b-iq3_xxs` to `qwen4-35b-q5_k_m`, `qwen4-35b` = UD-Q4_K_S ([MODELS.md](MODELS.md#qwen4-35b-a3b)) |
 | `--qwen-repo ORG/NAME` | Qwen4-35B-A3B's files from another Hugging Face repository than unsloth's: a fine-tune (an abliterated one, a Heretic) or someone's own quants; `--qwen-quant QUANT` picks one of its quants, else it is asked. The header is checked before the download ([MODELS.md](MODELS.md#files-of-anyone-elses)) |
 | `--qwen-gguf FILE` | a Qwen4-35B-A3B GGUF already on this PC (its first shard, when split), used where it is: the header checked, the sha256 read once, the pack written beside it |
 | `--gemma4-repo ORG/NAME` / `--inkling-repo ORG/NAME` | Gemma 4 26B-A4B's or Inkling 2 Mini's file from another Hugging Face repository than unsloth's; `--gemma4-quant` / `--inkling-quant` picks one of its quants, else it is asked. The header is checked before the download ([MODELS.md](MODELS.md#anyone-elses-inkling-2-mini-and-gemma-4-files)) |
@@ -135,7 +136,7 @@ WantedBy=multi-user.target
 | `--vram-reserve-mib N` | the VRAM left free beside the expert cache (default 900 up to 6 GB, 700 for 8-14 GB, 1200 from 16 GB) |
 | `--env KEY=VALUE` | an engine setting kept in the config ([SETTINGS.md](SETTINGS.md)) |
 | `--no-vision` | text only: no image encoder |
-| `--no-dflash2` | Qwen4-35B-A3B: draft with the MTP drafter, not DFlash 2 (no 0.8 GB download) |
+| `--no-dflash2` | Qwen4-35B-A3B: the MTP drafter alone, without DFlash 2 beside it (no 0.8 GB download) |
 | `--mtp-from-model` | Qwen4-35B-A3B: build the MTP drafter from the MTP layer in the model's own file (the one before Qwen's 2026-12-07 update), not from the updated one (no 2.0 GB download) |
 | `--calibrate` | measure whether the MTP drafter decodes faster on this PC and keep the faster (`--drafting on\|off` chooses without measuring) |
 | `--port N`, `--host ADDR`, `--api-key KEY` | where the dashboard and the API listen (default `127.0.0.1:8080`), and the key they require |

@@ -165,11 +165,11 @@ QWEN4_NGRAM_TABLES = ("iq4_nl", "q8_0")
 QWEN4_NGRAM_Q8_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_ngram_q8_0.json"
 # Qwen's updated MTP layer (2026-12-07; tools/qwen/download_qwen4_mtp.json says what changed): one 2.0 GB file, the same
 # for every quant, in one folder of the models folder; the MTP drafter is built from it instead of from the layer in
-# the quant's shard 1, and drafts in windows of Q.QWEN4_MTP_SPEC (2 drafts) instead of 2
+# the quant's shard 1, and drafts in windows of up to Q.QWEN4_MTP_SPEC (7 drafts) instead of 2
 QWEN4_MTP_DIR = "Qwen4-35B-A3B-MTP"
 QWEN4_MTP_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_mtp.json"
 # The GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first
-# (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
+# (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, AgentionAI's Gyro ones, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
 # before the others) and its other Q3 and Q4 quants, each in tools/qwen/download_qwen4_35b_<key>.json
 # (Q.qwen4_manifest_name).  All are served under the same name; their second shard, the n-gram table, is the same file
 # in all of them (one sha256: linked, not downloaded again).
@@ -202,12 +202,14 @@ INKLING_CONFIG = "mantissa-inkling-2-mini"
 # on; any other of unsloth's (--inkling-quant, --model inkling-2-mini-<quant>, "Another file ...") is read from Hugging
 # Face, its header checked first (hf_another), and kept in INKLING_FOUND with its download form
 INKLING_QUANT = "UD-Q4_K_XL"                       # (the default: --inkling-quant, the installer record's quant)
-# (all three run end to end on an RTX 5060 8 GB, 63 GB of RAM: setup, --bench, a chat - decode tok/s)
+# (unsloth's run end to end on an RTX 5060 8 GB, 63 GB of RAM: setup, --bench, a chat - decode tok/s)
 INKLING_QUANTS = {
+    "Gyro-S": ("Inkling-2-Mini-Gyro-S.gguf", 7.73, "AgentionAI's, as small as UD-IQ1_S (41 tok/s on an RTX 5070 Laptop 8 GB), its quality not measured"),
     "UD-IQ1_S": ("Inkling-2-Mini-UD-IQ1_S.gguf", 7.76,
                  "the smallest, for a PC short of RAM: its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
     "UD-IQ1_M": ("Inkling-2-Mini-UD-IQ1_M.gguf", 8.02,
                  "very small, its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
+    "Gyro-M": ("Inkling-2-Mini-Gyro-M.gguf", 8.44, "AgentionAI's, as small as UD-IQ2_XXS (40 tok/s on an RTX 5070 Laptop 8 GB), its quality not measured"),
     "UD-IQ2_XXS": ("Inkling-2-Mini-UD-IQ2_XXS.gguf", 8.49, "very small, its answers worse (15 tok/s on an RTX 5060 8 GB)"),
     "UD-Q2_K_XL": ("Inkling-2-Mini-UD-Q2_K_XL.gguf", 9.14, "small, its answers worse (14 tok/s on an RTX 5060 8 GB)"),
     "UD-IQ3_XXS": ("Inkling-2-Mini-UD-IQ3_XXS.gguf", 11.66,
@@ -220,6 +222,13 @@ INKLING_QUANTS = {
                                                           "8 GB)"),
     INKLING_QUANT: (INKLING_FILE, INKLING_GB, "the file Mantissa runs Inkling 2 Mini from: its experts NVFP4, "
                                               "IQ3_XXS / IQ4_XS and Q5_K / Q6_K"),
+}
+# AgentionAI's Gyro quants, at one commit.  {quant: (bytes, sha256)}
+INKLING_GYRO_REPO = "agentionai/Inkling-2-Mini-Gyro-GGUF"
+INKLING_GYRO_REVISION = "2c0968a9221eac6642a41785e1037db48d9253f3"
+INKLING_GYRO = {
+    "Gyro-S": (7732436320, "67f16623cc8c282ffc24c5c6829a6f520b28dc188336ea68f3db08309baa059d"),
+    "Gyro-M": (8438455392, "a4926f08d00afca6ad4de456a2d0deec62aa0629c96c8f9c187df93984c758d3"),
 }
 INKLING_FOUND: dict = {}
 _inkling_forms: dict = {}
@@ -318,7 +327,8 @@ MISTRAL5_MIN_CC = 75
 MISTRAL5_CONTEXTS = [8192, 16384, 32768, 65536]
 MISTRAL5_DEFAULT_CONTEXT = 32768                    # (at 64K it no longer finds a long text's first file again)
 MISTRAL5_CONFIG = "mantissa-mistral-5-nano"
-MISTRAL5_ENV = {"NEMO_CPU_THREADS": "12", "NEMO_BATCH": "2048", "NEMO_DENSE_Q": "5"}
+MISTRAL5_ENV = {"NEMO_CPU_THREADS": "8", "NEMO_BATCH": "8192", "NEMO_DENSE_Q": "5"}
+MISTRAL5_OLD_ENV = {"NEMO_CPU_THREADS": "12", "NEMO_BATCH": "2048"}   # (what the setup wrote before: ours, not the user's)
 QWEN_STEPS_NO_9 = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing",
                    7: "Preparing", 8: "Preparing"}   # (the window's steps when the speed test is left out)
 # the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,
@@ -732,7 +742,7 @@ def check_pc(a) -> dict:
 
     total, avail = mem_gb()
     ok(f"RAM: {total:.0f} GB, {avail:.0f} GB available now" +
-       ("" if total >= 60 else " - it runs with 32 GB; more RAM keeps more experts close and is faster"))
+       ("" if total >= 60 or MOE_SOURCE.get("family") == "llama" else " - it runs with 32 GB; more RAM keeps more experts close and is faster"))
     pf = S.page_file_gb()
     need_pf = int(vram + 8.999)   # the card's memory and the pinned RAM tier are both charged to RAM + page file
     if pf is not None and pf < need_pf:
@@ -1907,7 +1917,7 @@ def keep_args(old: list, new: list, flags: tuple) -> list:
 
 
 def speed_calibration(cfg_path: Path, why: str = "") -> bool:
-    """The speed calibration: the DFlash 2 drafter against the MTP drafter when the config has it
+    """The speed calibration: the DFlash 2 drafter against the MTP drafter when the config has both
     (qwen_dflash2_calibration), then - when the MTP drafter is the one kept - the MTP drafter or none
     (qwen_draft_calibration), measured on this PC."""
     if qwen_dflash2_calibration(cfg_path):
@@ -1939,7 +1949,14 @@ def drafting_choice(a, drafter: str, minutes: str) -> str:
 
 DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights", "--dflash2-tap")   # (serve/models.py's)
 DRAFT_SWITCH = "--draft-switch"                    # Drafting Auto: the MTP and DFlash 2 take turns (serve/models.py's)
-DFLASH2_MARGIN = 0.05                              # the MTP drafter replaces DFlash 2 only when this much faster
+DRAFTER_MARGIN = 0.05                              # the other drafter replaces the config's only when this much faster
+
+
+def drop_flag(args: list, name: str) -> None:
+    """The flag `name` and its value out of args (in place)."""
+    if name in args[:-1]:
+        i = args.index(name)
+        del args[i:i + 2]
 
 
 def dflash2_flags(args: list) -> list:
@@ -1954,28 +1971,37 @@ def dflash2_flags(args: list) -> list:
 
 def without_dflash2(args: list) -> list:
     """args (in place) drafting with the MTP drafter instead of DFlash 2: none of its flags, the MTP drafter's windows
-    (--spec: Q.qwen4_mtp_spec - 3 from Qwen's updated MTP layer, 2 from the one before)."""
+    (--spec: Q.qwen4_mtp_spec - 8 from Qwen's updated MTP layer, 2 from the one before), without Drafting Auto's cap."""
+    if DRAFT_SWITCH in args:
+        drop_flag(args, "--mtp-max-t")
     if "--dflash2" in args[:-1] and "--spec" in args[:-1]:
         mtp = args[args.index("--mtp") + 1] if "--mtp" in args[:-1] else None
         args[args.index("--spec") + 1] = str(Q.qwen4_mtp_spec(mtp))
     for f in DFLASH2_FLAGS:
-        if f in args[:-1]:
-            i = args.index(f)
-            del args[i:i + 2]
+        drop_flag(args, f)
     while DRAFT_SWITCH in args:                        # (Drafting Auto needs DFlash 2)
         args.remove(DRAFT_SWITCH)
     return args
 
 
+def with_dflash2(args: list, flags: list) -> list:
+    """args (in place) drafting with DFlash 2 instead of the MTP drafter: its flags (a config's "dflash2_off") and its
+    windows."""
+    drop_flag(args, "--mtp-max-t")                     # (Drafting off: the MTP's)
+    if "--spec" in args[:-1]:
+        args[args.index("--spec") + 1] = str(QWEN4_DFLASH2_SPEC)
+    args += flags
+    return args
+
+
 def keep_drafting(cfg_path: Path, on: bool) -> None:
-    """The user's choice instead of the speed calibration: the config drafts with its MTP drafter (on) or not, and
+    """The user's choice instead of the speed calibration: the config drafts with its drafter (on) or not, and
     installer.mtp_calibration records the choice - so a start does not measure by itself (--calibrate measures any
     time)."""
     cfg = read_json(cfg_path)
     args = cfg.get("args") or []
-    if "--mtp-max-t" in args[:-1]:
-        i = args.index("--mtp-max-t")
-        del args[i:i + 2]
+    if not (on and DRAFT_SWITCH in args):              # (Drafting Auto's cap stays)
+        drop_flag(args, "--mtp-max-t")
     if "--mtp" not in args[:-1]:   # (the server needs the drafter loaded either way)
         args += ["--mtp", str(Path(args[args.index("--pack") + 1]) / "mtp")]
     if not on:
@@ -2008,6 +2034,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     model = (pack, "the pack") if pack is not None or gguf is None else (gguf, "the model file")
     for p, what in ((Path(cfg.get("exe", "")), "the engine"), model,
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
+        if what == "the tokenizer" and config_family(cfg) == "llama":   # (llama.cpp reads the GGUF's)
+            continue
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
@@ -2394,6 +2422,9 @@ def bench(cfg_path: Path, version: str) -> int:
     way the dashboard starts it.  Writes mantissa-bench.txt (--report includes it).  A few minutes."""
     import urllib.request
     cfg = read_json(cfg_path)
+    if config_family(cfg) == "llama":
+        fail("--bench measures Mantissa's own engines, and this model runs on llama.cpp",
+             "the Monitor shows its speed as it answers")
     port = cfg.get("port") or 8080
     try:
         urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2)
@@ -2556,7 +2587,7 @@ def set_up(a, prev: dict) -> Path | None:
         return pc_tuning(a, set_up_gemma4(a, of("gemma4"), pc, prev))
     if family == "mistral5":                           # (no PC tuning of its own yet)
         return set_up_mistral5(a, of("mistral5"), pc, prev)
-    if family == "moe":                                # (--add-model: another MoE model - no PC tuning of its own yet)
+    if family in ("moe", "llama"):                     # (--add-model: another model - no PC tuning of its own yet)
         return set_up_moe(a, {}, pc, prev)
     S.model_named(getattr(a, "qwen_shown", None) or QWEN_SHOWN)
     return pc_tuning(a, set_up_qwen(a, of("qwen"), pc, choosing))
@@ -2600,6 +2631,12 @@ def inkling_gpu(pc: dict) -> dict | None:
     for (sm_80 on), or None."""
     fit = [g for g in pc["gpus"] if int(g.get("arch") or 0) >= INKLING_MIN_CC and not g.get("unified_memory")]
     return max(fit, key=lambda g: g["vram_gb"]) if fit else None
+
+
+def llama_here(pc: dict) -> bool:
+    """Whether llama.cpp has a build for this PC and a GPU of it."""
+    import llamacpp
+    return llamacpp.unsupported() is None and any(int(g.get("arch") or 0) >= llamacpp.MIN_CC for g in pc["gpus"])
 
 
 def choose_family(a, prev: dict, pc: dict) -> str:
@@ -2804,7 +2841,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         "add_contexts": [{"value": c, "label": context_label(c), "note": None} for c in MOE_CONTEXTS],
         "add_context": MOE_DEFAULT_CONTEXT,
         "add_families": (["qwen"] if not tier["small"] else []) + (["ik2"] if g is not None else []) +
-                        (["gemma4", "moe"] if gem is not None else [])})
+                        (["gemma4", "moe"] if gem is not None else []) + (["llama"] if llama_here(pc) else [])})
     if not got:
         return None
     if got["model"] == "add":                          # (another model: as --add-model, its header read on the card)
@@ -2917,7 +2954,7 @@ def inkling_quant(a, prev: dict) -> str:
     keys = list(INKLING_QUANTS)
     mine = [before] if before and before not in keys else []
     default = keys.index(before) if before in keys else len(keys) if mine else keys.index(INKLING_QUANT)
-    pick = choose("Which file?", [f"{INKLING_SHOWN} in unsloth's GGUFs: a smaller one leaves more VRAM for the experts, "
+    pick = choose("Which file?", [f"{INKLING_SHOWN} in unsloth's and AgentionAI's GGUFs: a smaller one leaves more VRAM for the experts, "
                                   "a larger one answers a little better."],
                   [(f"{k}  {gb:.1f} GB", "recommended" if k == INKLING_QUANT else None, about)
                    for k, (_, gb, about) in INKLING_QUANTS.items()] +
@@ -2955,6 +2992,11 @@ def inkling_hf_form(quant: str) -> dict | None:
 def inkling_form(quant: str = INKLING_QUANT) -> dict:
     """Inkling 2 Mini's GGUF as offer_download's form: its bytes and sha256 from Hugging Face (inkling_hf_form; a file
     found there by inkling_another has its own), else unsloth's file at the repo's head, checked by its own header."""
+    if quant in INKLING_GYRO:
+        name, (size, sha) = inkling_files(quant)[0], INKLING_GYRO[quant]
+        return {"about": f"Inkling 2 Mini in AgentionAI's {quant} GGUF; Apache 2.0", "repo": INKLING_GYRO_REPO,
+                "revision": INKLING_GYRO_REVISION, "folder": "", "files": {name: size}, "sha256": {name: sha},
+                "download_gb": size / 1e9}
     form = _inkling_forms.get(quant) or inkling_hf_form(quant)
     if form is not None:
         _inkling_forms[quant] = form
@@ -3005,7 +3047,7 @@ def inkling_model_step(a, d: Path, quant: str = INKLING_QUANT) -> Path | None:
             fail(f"{mine['local']} is not a whole {INKLING_SHOWN} GGUF", "give the whole file")
         ok(f"{INKLING_SHOWN}: {mine['local'].stat().st_size / 1e9:.1f} GB, used where it is: {mine['local']}")
         return mine["local"]
-    d, repo = any_dir(d, quant), mine.get("repo") or INKLING_REPO
+    d, repo = any_dir(d, quant), mine.get("repo") or (INKLING_GYRO_REPO if quant in INKLING_GYRO else INKLING_REPO)
     gguf = d / name
     wanted = [{"key": name, "names": [name], "size": None}]
     verify = lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini"   # noqa: E731
@@ -3806,7 +3848,8 @@ def write_config_mistral5(a, g: dict, gguf: Path, tok: Path, ctx: int, models: P
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if old.get(k) is not None:
             cfg[k] = old[k]
-    cfg["env"] = {**MISTRAL5_ENV, **(old.get("env") or {}), **parse_env(a.env)}
+    kept = {k: v for k, v in (old.get("env") or {}).items() if MISTRAL5_OLD_ENV.get(k) != v}
+    cfg["env"] = {**MISTRAL5_ENV, **kept, **parse_env(a.env)}
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -4031,9 +4074,12 @@ def any_option_args(a, ap) -> None:
 #     llama.cpp, any other of its blocks with --arch-untested): set_up_moe below - downloaded pinned to the repository's
 #     commit and checked by sha256 (or used where it is), its tokenizer and chat template written from it, a config of its
 #     own, mantissa-<model>-<quant>.json; text only and without a drafter, not measured by Mantissa;
+#   * every other model llama.cpp runs (dense ones among them): the same set_up_moe, on llama.cpp's own release
+#     (tools/llamacpp.py: downloaded once into build-llama/), which reads the tokenizer and the template itself;
 #   * anything else: the setup stops, saying what is missing.
 MOE_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
 MOE_DEFAULT_CONTEXT = 32768
+DENSE_DEFAULT_CONTEXT = 16384   # (a dense model's layers and its context share the VRAM)
 MOE_SOURCE: dict = {}          # the model --add-model looked at: tools/model_add.py's verdict
 # the sampling a GGUF may carry (llama.cpp's general.sampling.*), as the config's sampling names it
 GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p": "top_p",
@@ -4070,7 +4116,7 @@ def add_model_look(source: str) -> dict:
 def add_model_said(v: dict) -> dict:
     """The model added, as the setup's output says it: what it is, its warnings."""
     ok(f"{v['file_name']}" + (f" {v['quant']}" if v.get("quant") else "") + f": {v['architecture']}, "
-       + (f"{v['size_gb']:.1f} GB, " if v.get("size_gb") else "") + f"its header checked - the {v['engine']} runs it")
+       + (f"{v['size_gb']:.1f} GB, " if v.get("size_gb") else "") + f"its header checked - {'' if v['family'] == 'llama' else 'the '}{v['engine']} runs it")
     for w in v["warnings"]:
         warn(w)
     for n in v.get("notes") or []:
@@ -4098,7 +4144,7 @@ def add_model_route(a, v: dict) -> None:
     else:
         MOE_SOURCE.clear()
         MOE_SOURCE.update(v)
-        a.family = "moe"
+        a.family = fam
 
 
 def add_model_args(a, ap) -> None:
@@ -4133,8 +4179,8 @@ def moe_form(v: dict) -> dict:
             "download_gb": sum(x[0] for x in m["files"].values()) / 1e9, **({"gated": True} if v.get("gated") else {})}
 
 
-def moe_sampling(gguf: Path) -> dict:
-    """The sampling the model's file names (general.sampling.*), else the MoE family's default."""
+def moe_sampling(gguf: Path, family: str = "moe") -> dict:
+    """The sampling the model's file names (general.sampling.*), else its family's default."""
     try:
         from gguf_reader import GGUFFile
         md = GGUFFile(gguf).metadata
@@ -4145,7 +4191,65 @@ def moe_sampling(gguf: Path) -> dict:
         x = md.get(k)
         if isinstance(x, (int, float)) and not isinstance(x, bool):
             own[name] = int(x) if name == "top_k" else round(float(x), 4)
-    return own or dict(Q.MODEL_DEFAULTS["moe"][0])
+    return own or dict(Q.MODEL_DEFAULTS[family][0])
+
+
+def llama_step(a) -> None:
+    """llama.cpp's step 4: its release, downloaded once and checked (tools/llamacpp.py)."""
+    import llamacpp
+    if not prebuilt():
+        tools_step(a)
+    step(4, "llama.cpp")
+
+    def at(done, total, i, n):
+        S.progress(f"llama.cpp, file {i + 1} of {n}: {done / 1e6:.0f} of {total / 1e6:.0f} MB", (i + done / total) / n if total else None)
+    try:
+        have = llamacpp.installed()
+        b = have or llamacpp.install(progress=at)
+    except llamacpp.Problem as e:
+        fail(str(e), "check the connection, and try again")
+    if not have:
+        S.progress()
+    ok(f"engine: llama.cpp {llamacpp.shown(b)}")
+
+
+def llama_vision_step(a, v: dict, d: Path, gguf: Path) -> dict | None:
+    """Step 7 for a model on llama.cpp (--no-vision: text only): its image encoder, the mmproj file its repository has
+    (downloaded into <model folder>/vision) or beside the GGUF on this PC, as the config's "vision" entry; None: none."""
+    if getattr(a, "no_vision", False):
+        return None
+    import hf_quant
+    if v.get("path"):
+        name = hf_quant.projector([x.name for x in gguf.parent.glob("*.gguf")])
+        f = gguf.parent / name if name else None
+        if f is None or MI.whole_gguf(f) is not None:
+            return None
+        step(7, "images (the vision encoder)")
+        ok(f"pictures: ON - {f.name}, used where it is")
+        return {"mmproj": str(f)}
+    try:
+        sha = hf_quant.commit(v["repo"])
+        tree = hf_quant.tree(v["repo"], sha)
+        mm = hf_quant.projector(tree, next((x["path"] for x in tree if x["path"].rsplit("/", 1)[-1] == gguf.name), ""))
+    except (OSError, ValueError, SystemExit) as e:
+        have = sorted((d / "vision").glob("*.gguf")) if (d / "vision").is_dir() else []
+        if have and MI.whole_gguf(have[0]) is None:
+            return {"mmproj": str(have[0])}
+        warn(f"the vision encoder could not be looked for ({e}): the model reads text only ({ME} --setup asks again)")
+        return None
+    if mm is None or not mm.get("sha256"):
+        return None
+    step(7, "images (the vision encoder)")
+    folder, _, name = mm["path"].rpartition("/")
+    f = d / "vision" / name
+    form = {"about": f"{v['file_name']}'s vision encoder (it lets the model read pictures)", "repo": v["repo"], "revision": sha,
+            "folder": folder, "files": {name: mm["size"]}, "sha256": {name: mm["sha256"]}, "download_gb": mm["size"] / 1e9,
+            "format": "mmproj", **({"gated": True} if v.get("gated") else {})}
+    if file_incomplete(form, f) and not offer_download(a, f"the vision encoder ({mm['size'] / 1e9:.1f} GB)", d / "vision", [f], form, addon=True):
+        warn(f"the vision encoder was not downloaded: the model reads text only ({ME} --setup asks again)")
+        return None
+    ok(f"pictures: ON - {name}")
+    return {"mmproj": str(f)}
 
 
 def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
@@ -4156,13 +4260,18 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
     v = MOE_SOURCE
     if not v:
         fail("no model to add", f"run {ME} --setup --add-model ORG/NAME:QUANT")
+    on_llama = v["family"] == "llama"                  # (llama.cpp, the second engine: no engine to compile, no
+                                                       #  tokenizer to write, every GPU chosen)
     name = v["file_name"]
     S.model_named(name)
     if in_window():
-        S.UI.plan(INKLING_STEPS)
+        S.UI.plan({**INKLING_STEPS, 7: "Download"} if on_llama and not getattr(a, "no_vision", False) else INKLING_STEPS)
     chose = pc is not None
     pc = pc or check_pc(a)                             # 1
     g = gemma4_gpu(pc)
+    if g is None and on_llama:
+        fail(f"{name} runs on llama.cpp, which needs an NVIDIA GPU from the RTX 20 series on (compute capability 7.5)",
+             "set up Qwen4-35B-A3B instead")
     if g is None:
         fail(f"{name} runs on Mantissa's MoE engine, which needs an NVIDIA GPU from the RTX 20 series on (compute "
              "capability 7.5)", "set up Qwen4-35B-A3B instead")
@@ -4176,7 +4285,8 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
     prev_ctx = int(old_args[old_args.index("--max-context") + 1]) if "--max-context" in old_args[:-1] else None
     trained = int(v.get("context_trained") or 0)
     contexts = [c for c in MOE_CONTEXTS if not trained or c <= trained] or [min(MOE_CONTEXTS)]
-    ctx = choose_context(a, prev_ctx, contexts, min(MOE_DEFAULT_CONTEXT, contexts[-1]))
+    ctx = choose_context(a, prev_ctx, contexts, min(DENSE_DEFAULT_CONTEXT if on_llama and not v.get("experts_gib") else
+                                                      MOE_DEFAULT_CONTEXT, contexts[-1]))
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
     other = (before or {}).get("installer") or {}
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
@@ -4187,7 +4297,10 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
         models = ask_models_dir(models, float(v.get("size_gb") or 0) + 1, folder)
     d = models / folder
     ok(f"model folder: {d}")
-    engine_step(a, pc, "mantissa-gemma4", g)           # (3), 4
+    if on_llama:
+        llama_step(a)                                  # (3), 4
+    else:
+        engine_step(a, pc, "mantissa-gemma4", g)       # (3), 4
     step(5, f"the model ({name})")                     # 5
     if local is not None:
         import gguf_inspect as GI
@@ -4206,9 +4319,10 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
                 return None
         gguf = shards[0]
         ok(f"{name}: {sum(s.stat().st_size for s in shards) / 1e9:.1f} GB" + ("" if in_window() else f" in {d}"))
-    step(6, "the tokenizer")                           # 6
     tok = d / "tokenizer"
-    if not (tok / "vocab.json").exists() or (local is not None and pack_stale(d, shards)):
+    if not on_llama:
+        step(6, "the tokenizer")                       # 6
+    if not on_llama and (not (tok / "vocab.json").exists() or (local is not None and pack_stale(d, shards))):
         say("  Writing the tokenizer and the chat template from the model file ...")
         import strata_tokenizer
         try:
@@ -4217,19 +4331,28 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
             fail(f"{name}'s tokenizer could not be read ({e})", "choose another model or file")
         if local is not None:
             stamp_pack(d, shards)
-    ok("tokenizer: written from the model file")
+    if not on_llama:
+        ok("tokenizer: written from the model file")
+    vision = llama_vision_step(a, v, d, gguf) if on_llama else None   # 7
     step(8, "the configuration" if in_window() else "the configuration and the start script")   # 8
     port = a.port or old.get("port") or 8080
     args = ["--model", str(gguf), "--max-context", str(ctx)] + (["--arch-untested"] if v.get("untested") else [])
-    for f in GEMMA4_KEPT_FLAGS:                        # (the Models page's engine settings, kept)
+    for f in () if on_llama else GEMMA4_KEPT_FLAGS:    # (the Models page's engine settings, kept)
         if f in old_args[:-1]:
             args += [f, old_args[old_args.index(f) + 1]]
-    sampling = moe_sampling(gguf)
-    inst = {"family": "moe", "quant": v["source"], "external": True, "shown": name,
+    sampling = moe_sampling(gguf, v["family"])
+    inst = {"family": v["family"], "quant": v["source"], "external": True, "shown": name,
             "architecture": v["architecture"], "untested": bool(v.get("untested")), "model_sampling": sampling}
     cfg = {"exe": str(GEMMA4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok), "model_name": Q.slug(name),
            "gpu": [g["index"]], "sampling": sampling, "reasoning_effort": Q.MODEL_DEFAULTS["moe"][1],
            "lib_dirs": [str(BUILD)], "port": port}
+    if on_llama:
+        import llamacpp
+        fit = [x["index"] for x in pc["gpus"] if int(x.get("arch") or 0) >= llamacpp.MIN_CC and not x.get("unified_memory")]
+        cfg = {"exe": str(llamacpp.exe()), "args": args, "cwd": str(ROOT), "model_name": Q.slug(name), "gpu": fit,
+               "sampling": sampling, "port": port}
+        if vision:                                      # (Images switched off on the Models page stays off)
+            cfg["vision_off" if old.get("vision_off") and not old.get("vision") else "vision"] = vision
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if (old.get(k) if old.get(k) is not None else (before or {}).get(k)) is not None:
             cfg[k] = old.get(k) if old.get(k) is not None else before[k]
@@ -4373,7 +4496,7 @@ def search_form(f: Path, m: dict) -> dict:
     repo, _ = (m.get("sources") or {}).get(hub) or (m.get("repo"), m.get("revision"))
     folder = ((m.get("source_folders") or {}).get(hub, m.get("folder", "")) if hub in (m.get("sources") or {})
               else m.get("folder", ""))
-    names = [f.name, hub] + (qwen_same_file(m["sha256"][f.name], f.name) if m.get("format") == "qwen-gguf" else [])
+    names = [f.name, hub, (m.get("hub_names") or {}).get(hub, hub)] + (qwen_same_file(m["sha256"][f.name], f.name) if m.get("format") == "qwen-gguf" else [])
     return {"key": str(f), "names": list(dict.fromkeys(names)), "size": m["files"][hub], "repo": repo,
             "folder": folder, "sha": m["sha256"][f.name], "dest": f, "loud": QWEN_SHOWN.lower() in f.name.lower()}
 
@@ -4818,7 +4941,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     """mantissa-qwen4-35b.json and its start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
     that holds the n-gram table (unsloth's shard 2), else the GGUF itself.  dflash2: the DFlash 2 drafter's folder -
-    it drafts in place of the MTP drafter, in windows of up to QWEN4_DFLASH2_SPEC tokens.  langfix: the language
+    switched off beside an MTP drafter of Qwen's updated layer ("dflash2_off": the Models page and the speed calibration
+    can put it on), drafting in place of one of the layer before.  langfix: the language
     correction's file (MANTISSA_LANGFIX in the config's env), None to run without it."""
     step(8, "the configuration" if in_window() else "the configuration and the start script")
     port = a.port or 8080
@@ -4827,11 +4951,18 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     profile = pack / "expert-profile.bin"
     tier = tier or qwen4_tier(max(0.0, qwen4_vram_gib(pc["gpus"]) - ballast_gib(a)))
     # the Qwen path: the pack, the model file for its native weights and its n-gram table, the MTP drafter's decode
-    # windows (Q.qwen4_mtp_spec: 3 tokens from Qwen's updated MTP layer, 2 from the one before) or DFlash 2's, where it
-    # measures faster (qwen_draft_calibration, qwen_dflash2_calibration), prompts in the tier's chunks, the expert cache
+    # windows (Q.qwen4_mtp_spec: 8 tokens from Qwen's updated MTP layer, 2 from the one before) or DFlash 2's, where it
+    # drafts (qwen_dflash2_calibration, qwen_draft_calibration measure them), prompts in the tier's chunks, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
     # qwen4_kv chose it: --kv-resident, the KV cells past QWEN4_KV_VRAM of the VRAM in pinned RAM; 4-bit, all in VRAM
-    spec = str(QWEN4_DFLASH2_SPEC if dflash2 else Q.qwen4_mtp_spec(pack / "mtp"))
+    # (2026-12-24: the MTP drafter drafts by default, DFlash 2 where the MTP is of the layer before.  Warm through the
+    #  server on the 8 GB laptop, GSQ-RCO IQ3_XXS, tok/s, MTP / DFlash 2: Italian prose 71.8 / 61.9, chat 84.9 / 79.0,
+    #  code 109.2 / 111.4, maths 109.9 / 117.3, long JSON 178.6 / 196.1; the geometric mean of 14 texts 98.8 / 97.1.  Level on
+    #  average, and the MTP is ahead where Qwen writes slowest.  Until then DFlash 2 alone, since 2026-12-11: the MTP
+    #  wrote 91.0 on six prompts, DFlash 2 107.2, and Auto, 105.4, lost about a round at each switch of drafter)
+    updated = bool(Q.mtp_source(pack / "mtp").get("layer"))
+    dflash2_on = bool(dflash2) and not updated and not old.get("dflash2_off")   # (switched off before: it stays off)
+    spec = str(QWEN4_DFLASH2_SPEC if dflash2_on else Q.qwen4_mtp_spec(pack / "mtp"))
     args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", spec, "--prefill",
             tier["prefill"], "--expert-cache", "auto", "--max-context", str(ctx), "--kv", kv] + QWEN4_ARGS + \
            ["--vram-reserve-mib", str(getattr(a, "vram_reserve_mib", None) if getattr(a, "vram_reserve_mib", None) is not None
@@ -4845,11 +4976,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
     if (pack / "mtp" / "dense.txt").exists():
         args += ["--mtp", str(pack / "mtp")]
-        # (the updated layer's 2-draft windows keep their second draft only when it is likely: Q.QWEN4_MTP_MIN_P.  The
-        #  engine reads it for the MTP's windows alone: DFlash 2 sizes its own)
-        if Q.mtp_source(pack / "mtp").get("layer"):
-            args += ["--spec-min-p", str(Q.QWEN4_MTP_MIN_P)]
-    if dflash2:                                        # (the engine then loads it instead of the MTP drafter)
+    if dflash2_on:                                     # (it drafts in place of the MTP drafter, which stays loaded)
         args += ["--dflash2", str(dflash2)]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
@@ -4865,6 +4992,9 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     kept = keep_args(old_args, args, ("--mtp-max-t", "--vram-reserve-mib", "--pool-workers",
                                       "--experts-from-gguf", "--ple-io", "--dflash2", "--dflash2-vocab",
                                       "--dflash2-t", "--dflash2-weights", "--dflash2-tap"))
+    if "--dflash2" in args[:-1] and DRAFT_SWITCH in old_args:   # (Drafting Auto: kept too)
+        args.append(DRAFT_SWITCH)
+        kept.append(DRAFT_SWITCH)
     inst = {"family": "qwen", "quant": QWEN_UNSLOTH[quant][0], "qwen_quant": quant,
             **({"shown": Q.qwen_model(quant)} if Q.qwen_model(quant) != Q.QWEN4_NAME else {})}   # (its own name)
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
@@ -4874,25 +5004,16 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"vision": vision} if vision else {})}
+    if dflash2 and not dflash2_on:
+        cfg["dflash2_off"] = ["--dflash2", str(dflash2)]
     for k in ("layer_split", "dflash2_off"):
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
     kept += keep_server_settings(cfg, old, a)
     port = cfg["port"]
-    # (2.0.1 until 2026-12-11: with the MTP drafter built from Qwen's updated MTP layer and DFlash 2 both on the PC,
-    #  the two took turns by the text - Drafting Auto, the engine's --draft-switch; the MTP's windows its own 3, the engine's default
-    #  there.  On the 8 GB laptop, GSQ-RCO IQ3_XXS, tok/s, new MTP (spec 3, min-p 0.3) / Auto / DFlash 2: code 79.3 /
-    #  81.1 / 68.4, chat 77.4 / 73.3 / 60.8, basalt-bench's conversation 78.6 / 75.5 / 81.0, prose 72.7 / 79.4 / 70.7,
-    #  structured output 103.3 / 147.8 / 158.2.  Drafting off (--mtp-max-t 1) is left as it is)
-    # (2026-12-11: DFlash 2 alone, not Auto, where both drafters are on the PC.  Warm through the server on the 8 GB
-    #  laptop, tok/s, Auto / DFlash 2 / MTP: chat 72.8 / 66.8 / 74.5, prose 79.1 / 74.1 / 81.6, conversation 82.5 /
-    #  86.2 / 80.9, code 95.3 / 106.0 / 97.6, math 123.4 / 129.6 / 97.3, structured output 179.0 / 180.5 / 114.0,
-    #  means 105.4 / 107.2 / 91.0: each switch of drafter costs about a round.  The MTP stays loaded, so the Models
-    #  page still offers Auto)
-    if "--dflash2" in args[:-1] and Q.mtp_source(pack / "mtp").get("layer") and \
-            not ("--mtp-max-t" in args[:-1] and args[args.index("--mtp-max-t") + 1] == "1"):
-        cfg.pop("dflash2_off", None)                   # (DFlash 2 drafts: nothing waits switched off)
+    if "--dflash2" in args[:-1]:                       # (DFlash 2 drafts: nothing waits switched off)
+        cfg.pop("dflash2_off", None)
     # (a test's MANTISSA_BALLAST_MIB lasts only as long as the setup that set it: a setup again without it gives the
     #  card its VRAM back)
     env = {k: v for k, v in (old.get("env") or {}).items() if k != N.read_as("MANTISSA_BALLAST_MIB")}
@@ -5035,17 +5156,19 @@ def profile_from_routing(cfg: dict, traces: list) -> bool:
 def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
     """The DFlash 2 drafter against the MTP drafter on this PC: the same answers (BENCH_TOPICS: two code questions and
     one in prose, greedy, 256 tokens each after a 96-token warm-up) decoded with each, the engine's own decode rate over
-    them all.  DFlash 2 is kept unless the MTP drafter is at least DFLASH2_MARGIN faster (a single short measure moves
-    by a few percent, and DFlash 2 gains the most on code, which agents write: measured on the 8 GB laptop 85-87
-    tok/s on code against 62.6, about the same as the MTP drafter on prose); else the config drafts with the MTP
-    drafter (DFlash 2's flags kept in "dflash2_off", for the dashboard) and True is not returned - the MTP calibration
-    then decides between it and none.  None: the config has no DFlash 2 drafter, or it could not be measured (the
-    reason said; the config is left as it was).  (Before 2.0.0: two answers of 192 tokens, one in prose, and the MTP
-    drafter kept as soon as it measured faster at all.)"""
+    them all.  The drafter the config drafts with stays unless the other is at least DRAFTER_MARGIN faster (a single
+    short measure moves by a few percent); DFlash 2's flags wait in "dflash2_off" while the MTP drafts, for the
+    dashboard.  True: DFlash 2 drafts.  False: the MTP - the MTP calibration then decides between it and none.  None:
+    the config has no DFlash 2 drafter, or it could not be measured (the reason said; the config is left as it was)."""
     cfg = read_json(cfg_path)
     args = list(cfg.get("args") or [])
-    if "--dflash2" not in args[:-1]:
+    was_on = "--dflash2" in args[:-1]
+    flags = dflash2_flags(args if was_on else list(cfg.get("dflash2_off") or []))
+    if not flags:
         return None
+    df_args = args if was_on else with_dflash2(list(args), flags)
+    mtp_args = without_dflash2(list(args))
+    drop_flag(mtp_args, "--mtp-max-t")                 # (Drafting off: measured on)
     sys.path.insert(0, str(ROOT / "tools"))
     import strata_tokenizer as ST
     tok = ST.Tokenizer.from_dir(Path(cfg["tokenizer"]))
@@ -5060,23 +5183,22 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
     with open(ROOT / "mantissa-dflash2-calibration.log", "w", encoding="utf-8") as log:
         try:
             dump0, trace0 = routing_trace(cfg, "dflash2")
-            df = qwen_decode_rate(dict(cfg, args=args), prompts[0], dump0, log, tuple(prompts[1:]), 256, 96, now)
+            df = qwen_decode_rate(dict(cfg, args=df_args), prompts[0], dump0, log, tuple(prompts[1:]), 256, 96, now)
             which[0] = 1
             dump1, trace1 = routing_trace(cfg, "mtp")
-            mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], dump1, log,
-                                   tuple(prompts[1:]), 256, 96, now)
+            mtp = qwen_decode_rate(dict(cfg, args=mtp_args), prompts[0], dump1, log, tuple(prompts[1:]), 256, 96, now)
         finally:
             S.progress(None)
     if profile_from_routing(cfg, [trace0, trace1]):    # (after both: each drafter measured from the same profile)
         say("  The expert profile: ranked by what these answers used.")
     if df is None or mtp is None:
         warn("the DFlash 2 drafter could not be measured (mantissa-dflash2-calibration.log says why): the config "
-             "keeps it")
+             f"keeps {'it' if was_on else 'the MTP drafter'}")
         return None
-    use = mtp < df * (1 + DFLASH2_MARGIN)
-    cfg["args"] = args if use else without_dflash2(list(args))
+    use = mtp < df * (1 + DRAFTER_MARGIN) if was_on else df >= mtp * (1 + DRAFTER_MARGIN)
+    cfg["args"] = df_args if use else mtp_args
     if not use:                                        # (its flags wait there: the dashboard's Drafting offers it still)
-        cfg["dflash2_off"] = dflash2_flags(args)
+        cfg["dflash2_off"] = flags
     else:
         cfg.pop("dflash2_off", None)
     cfg.setdefault("installer", {})["dflash2_calibration"] = {"dflash2": df, "mtp": mtp, "date": time.strftime("%Y-%m-%d")}
@@ -5207,6 +5329,12 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
             f.unlink(missing_ok=True)                  # else the next run finds it complete and fails here again
             fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
     if not vision_encoder_ready(a, pc, meta, llama):
+        return None
+    try:                                               # (Gyro's types stop the encoder's llama.cpp: the header alone)
+        import vision_vocab
+        gguf = vision_vocab.text_model(gguf, vd / Q.QWEN4_VISION_VOCAB)
+    except (OSError, ValueError) as e:
+        warn(f"the vision encoder's vocabulary file could not be written ({e}): the model reads text only")
         return None
     ok(f"pictures: ON - the vision encoder {VEXE} with {files[0].name} ({m['download_gb']:.1f} GB on the SSD); it "
        "starts only when a picture arrives, no VRAM kept for it")
@@ -5835,14 +5963,16 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
                                  ngram, resident, kv, tier, dflash2, langfix)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
-        dflash2 = "--dflash2" in (read_json(cfg_path).get("args") or [])[:-1]   # (the drafter the config drafts with)
-        how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "1-2")
+        written = read_json(cfg_path)
+        drafts = "--dflash2" in (written.get("args") or [])[:-1]   # (DFlash 2 drafts, or waits beside the MTP)
+        both = drafts or bool(written.get("dflash2_off"))
+        how = drafting_choice(a, "the DFlash 2 drafter" if drafts else "the MTP drafter", "1-2")
         if how != "measure":
             keep_drafting(cfg_path, how == "on")
         else:
             if S.UI is not None:
                 S.UI.step(9, "measuring the drafter" if in_window() else "speed calibration: " +
-                          ("DFlash 2, the MTP drafter or none" if dflash2 else "the MTP drafter or none"))
+                          ("the MTP drafter, DFlash 2 or none" if both else "the MTP drafter or none"))
             speed_calibration(cfg_path)
     return cfg_path
 
@@ -6006,7 +6136,7 @@ def main() -> int:
                                         "the pack is written inside it")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
                                                              "its files)")
-    ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: draft with the MTP drafter, not the "
+    ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: the MTP drafter alone, without the "
                                                               "DFlash 2 block drafter (saves its 0.8 GB download)")
     ap.add_argument("--mtp-from-model", action="store_true",
                     help="Qwen4-35B-A3B: build the MTP drafter from the MTP layer in the model's own file (the one before "

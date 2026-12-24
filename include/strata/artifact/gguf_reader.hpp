@@ -20,6 +20,8 @@
 //
 // Build: scripts/build_artifact.bat        Run: gguf_reader.exe <file.gguf> [--check]
 
+#include "strata/kernels/tq_types.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -108,12 +110,18 @@ inline const char* ggml_type_name(uint32_t t) {
         return "Q1_0";
     case 42:
         return "Q2_0";
-    case 144:   // Gyro's trellis types (AgentionAI; src/kernels/cpu/tq_rows.hpp)
+    case 144:   // Gyro's trellis types (AgentionAI; strata/kernels/tq_types.hpp)
         return "TQ2_T";
     case 145:
         return "TQK6";
     case 146:
         return "TQK7";
+    case 147:
+        return "TQP5";
+    case 148:
+        return "TQP6";
+    case 149:
+        return "TQP7";
     case 150:
         return "TQK5";
     case 151:
@@ -224,13 +232,16 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 64;
         bytes = 18;
         return true;
-    case 144:   // TQ2_T, TQK6, TQK7, TQK5, TQK4: an FP16 scale and 32 steps of 8, 6, 7, 5 or 4 bits
+    case 144:   // Gyro's: an FP16 scale and the trellis' steps
     case 145:
     case 146:
+    case 147:
+    case 148:
+    case 149:
     case 150:
     case 151:
         elems = 128;
-        bytes = t == 144 ? 34 : t == 145 ? 26 : t == 146 ? 30 : t == 150 ? 22 : 18;
+        bytes = kernels::tq_block_bytes((int) t);
         return true;
     default:
         return false;
@@ -277,11 +288,8 @@ inline uint64_t ggml_row_bytes(uint32_t type, uint64_t ne0) {
     case 29: be = 256; bb = 56; break;  // IQ1_M
     case 39: be = 32; bb = 17; break;   // MXFP4
     case 42: be = 64; bb = 18; break;   // Q2_0
-    case 144: be = 128; bb = 34; break; // TQ2_T
-    case 145: be = 128; bb = 26; break; // TQK6
-    case 146: be = 128; bb = 30; break; // TQK7
-    case 150: be = 128; bb = 22; break; // TQK5
-    case 151: be = 128; bb = 18; break; // TQK4
+    case 144: case 145: case 146: case 147: case 148: case 149: case 150: case 151:   // Gyro's
+        be = 128; bb = kernels::tq_block_bytes((int) type); break;
     default: return 0;
     }
     return ne0 % be ? 0 : ne0 / be * bb;

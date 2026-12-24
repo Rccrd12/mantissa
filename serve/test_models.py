@@ -428,7 +428,7 @@ class Page(Served):
         with mock.patch.object(SU, "calibrate_config", side_effect=fake_cancel_cal):
             s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
             self.assertEqual((s, b["live"], b["restarts"]), (202, True, False))
-            self.assertEqual(len(b["tuning"]["steps"]), 7)                    # (all Qwen steps shown from second 0)
+            self.assertEqual(len(b["tuning"]["steps"]), 6)                    # (all Qwen steps shown from second 0)
             self.assertTrue(entered.wait(5.0))
             s2, st = self.req("GET", "/api/models/tune/status")
             self.assertEqual((s2, st["phase"], st["step_index"]), (200, "running", 2))
@@ -493,7 +493,7 @@ class Page(Served):
         after = json.loads(self.cfg.read_text())
         self.assertNotIn("--pcie-frac", after["args"])
         self.assertNotIn("--pool-workers", after["args"])
-        self.assertEqual(M.flag(after["args"], "--spec-min-p"), "0.5")
+        self.assertIsNone(M.flag(after["args"], "--spec-min-p"))
         self.assertNotIn("tuned", after["installer"])
         self.assertTrue((self.d / (self.cfg.name + ".prev")).is_file())         # (the one before kept beside it)
         with mock.patch.object(SU, "forget_calibration", return_value=False):
@@ -519,7 +519,6 @@ class Page(Served):
         import threading
         import setup as SU
         cfg = json.loads(self.cfg.read_text())
-        cfg["args"] += ["--spec-min-p", "0.5"]
         cfg.setdefault("installer", {})["tuned"] = {
             "date": "2026-12-15", "time": 1, "settings": {},
             "changed": [{"flag": "--pcie-frac", "label": "PCIe share", "from": "0.35", "to": None}]}
@@ -759,6 +758,27 @@ class Delete(unittest.TestCase):
         self.assertIn("--draft", json.loads(m.read_text())["args"])
         self.assertEqual(m.stat().st_mtime, 1_700_000_000)  # (its config untouched)
         self.assertFalse((self.d / "Qwen4-35B-A3B" / "Q5").exists())
+
+    def test_an_mtp_drafter_beside_the_gguf(self):
+        # Mistral 5 Nano (Gemma 4 too): --model a GGUF, --mtp its drafter's file, the image encoder: all in its size,
+        # with Drafting off too ("mtp_off"); another quant's config in the folder keeps the drafter
+        folder = self.d / "NemoChonk"
+        folder.mkdir()
+        for n, size in (("m-UD-IQ2_XXS.gguf", 1000), ("mtp.gguf", 300), ("mmproj.gguf", 200)):
+            (folder / n).write_bytes(b"g" * size)
+        cfg = {"exe": "/b/mantissa-nemochonk", "args": ["--model", str(folder / "m-UD-IQ2_XXS.gguf"),
+                                                        "--mtp", str(folder / "mtp.gguf")],
+               "vision": {"mmproj": str(folder / "mmproj.gguf")},
+               "installer": {"family": "mistral5", "quant": "UD-IQ2_XXS", "models_dir": str(self.d)}}
+        off = {**cfg, "args": cfg["args"][:2], "mtp_off": str(folder / "mtp.gguf")}
+        self.assertEqual([M.folder_size(c) for c in (cfg, off)], [1500, 1500])
+        self.assertIn((folder / "mtp.gguf").resolve(), M.runs_from(off))
+        p, other = self.d / "mantissa-a.json", self.d / "mantissa-b.json"
+        p.write_text(json.dumps(cfg))
+        other.write_text(json.dumps(off))
+        self.assertEqual(M.delete_plan(self.d, p)["drafter_users"], [other.name])
+        # (Qwen's --mtp: a folder of its pack, counted with it)
+        self.assertIsNone(M.drafter_of({"args": ["--pack", "/m/pack", "--mtp", "/m/pack/mtp"]}))
 
     def test_what_another_model_shares_stays_and_is_named(self):
         # Q5's pack built in Q4's folder: the folder, Q4's GGUFs and the vision encoder both use stay
@@ -1134,7 +1154,7 @@ class Quants(Served):
         self.assertEqual(M.turbo_patch(cfg), {})                 # (Turbo leaves DFlash 2 as it is)
 
     def test_the_windows_follow_the_drafter(self):
-        """2.0.1: Drafting to and from DFlash 2 sets the windows - its 8, the MTP drafter's 2, or 3 when the drafter
+        """2.0.1: Drafting to and from DFlash 2 sets the windows - its 8, the MTP drafter's 2, or 5 when the drafter
         was built from Qwen's updated MTP layer (its record in <pack>/mtp); the file it was built from counts as used."""
         cfg = json.loads(self.cfg.read_text())
         cfg["args"] = M.set_flag(cfg["args"], "--spec", 8)
@@ -1146,10 +1166,13 @@ class Quants(Served):
         mtp = Path(M.flag(cfg["args"], "--mtp"))
         (mtp / "source.json").write_text(json.dumps({"file": head.name, "path": str(head), "layer": "2026-12-07"}))
         off = M.apply(cfg, {"draft": "mtp"})
-        self.assertEqual(M.flag(off["args"], "--spec"), "3")
+        self.assertEqual(M.flag(off["args"], "--spec"), "8")
         self.assertEqual(M.flag(M.apply(off, {"draft": "dflash2"})["args"], "--spec"), "8")
         hand = M.set_flag(off["args"], "--spec", 4)              # (a hand-set window stays while the drafter does)
         self.assertEqual(M.flag(M.apply({**off, "args": hand}, {"context": 32768})["args"], "--spec"), "4")
+        old = {**off, "args": M.set_flag(M.set_flag(off["args"], "--spec", 3), "--spec-min-p", 0.3)}
+        new = M.apply(old, {"context": 32768})["args"]           # (what an earlier setup wrote: the engine sizes the windows now)
+        self.assertEqual((M.flag(new, "--spec"), M.flag(new, "--spec-min-p")), ("8", None))
         self.assertIn(head.resolve(), M.runs_from(off))
         self.assertNotIn(str(head.parent), [i["path"] for i in M.leftovers(self.d)["items"]])
 
@@ -1173,7 +1196,7 @@ class Quants(Served):
         self.assertEqual(M.settings_of(df)["draft"], "dflash2")
         back = M.apply(auto, {"draft": "mtp"})
         self.assertNotIn(M.DRAFT_SWITCH, back["args"])
-        self.assertEqual((M.flag(back["args"], "--spec"), M.flag(back["args"], "--dflash2")), ("3", None))
+        self.assertEqual((M.flag(back["args"], "--spec"), M.flag(back["args"], "--dflash2")), ("8", None))
         self.assertTrue(back["dflash2_off"])
         self.assertEqual(M.settings_of(M.apply(back, {"draft": "auto"}))["draft"], "auto")
         self.assertEqual(M.flag(M.apply(auto, {"draft": "none"})["args"], "--mtp-max-t"), "1")
