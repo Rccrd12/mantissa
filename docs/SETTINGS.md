@@ -12,6 +12,7 @@ Most settings are a click away, and each one says what it does on screen:
 | **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded |
 | **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
 | **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question), and **Free the memory when idle** (Never): the model unloads after 5 minutes to an hour without a request, and the next message loads it again; **Keep the PC awake while it answers** (on, Windows): the PC doesn't go to sleep during an answer or in the two minutes after it, and the screen still turns off |
+| **Settings** › Engines | Mantissa Engine's and llama.cpp's versions, and its update when a newer stable one is out ([more](MODELS.md#models-on-llamacpp)) |
 | **Settings** › Appearance | the theme, the chats' **Text size** and **Chat width** (Normal), **Turn long pasted text into a file** (on: from 4,000 characters; Ctrl Shift V pastes it as text), and **Tell me when an answer is ready** (off): a notification while you are in another window |
 | **Settings** › Global instructions › **Questions** | on: when something only you can decide changes the work, the model may end its answer with up to three questions, each with options lettered A, B, C. A click answers; if you answer in words, the model says which option that was and its box lights. Off: the model isn't told how |
 | **Settings** › Help | nothing to change: what looks wrong on this PC now, and for each usual problem the button that fixes it ([the long version](TROUBLESHOOTING.md)) |
@@ -46,7 +47,7 @@ A model's config (the JSON file the setup writes next to the engine) has three p
   Settings page also changes without a restart.
 
 Each model runs on its own engine: Qwen4-35B-A3B on `mantissa` (`src/program`), the Inkling models on `mantissa-ik2`
-(`src/ik2`). `build/mantissa --help` lists every flag of the first; the Inkling engine is tuned with `IK2_*` variables.
+(`src/ik2`), the models Mantissa has no engine for on [llama.cpp](MODELS.md#models-on-llamacpp). `build/mantissa --help` lists every flag of the first; the Inkling engine is tuned with `IK2_*` variables.
 
 ## Qwen4-35B-A3B
 

@@ -1,0 +1,46 @@
+# llama.cpp, the second engine (tools/llamacpp.py, serve/llamacpp.py): the release Mantissa pins is downloaded, checked
+# and installed on a real Windows and a real Linux, and answers through Mantissa's server with a small dense model. The
+# runners have no GPU: the CUDA build runs on its CPU here.
+name: llamacpp
+
+on:
+  push:
+    paths: ["tools/llamacpp.py", "tools/smoke_llamacpp.py", "serve/llamacpp.py", ".github/workflows/llamacpp.yml"]
+  pull_request:
+    paths: ["tools/llamacpp.py", "tools/smoke_llamacpp.py", "serve/llamacpp.py", ".github/workflows/llamacpp.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The sha256 of the pinned release's files, as GitHub lists them
+        run: python tools/llamacpp.py --digests
+      - name: The latest stable release
+        run: python tools/llamacpp.py --check
+      - name: Install the pinned release
+        run: python tools/llamacpp.py
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 3cf03257f219afbe7334045ff7c6a06ac68c627d
+          path: third_party/llama.cpp
+          sparse-checkout: gguf-py
+      - name: A small dense model answers through Mantissa
+        run: |
+          python -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil "jsonschema>=4.18,<5"
+          python tools/smoke_llamacpp.py smoke

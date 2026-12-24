@@ -15,7 +15,7 @@ import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog,
         chatWidth, resetPrefs, savePrefs, setChatWidth, setTextSize, setTheme, textSize, themeChoice, thinkTitles, toast} from "./state.js";
 import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
         reloadWhenBack, speculationText,
-        budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
+        budgetError, loadEngines, loadThinkBudget, newerLlama, saveThinkBudget, loadTime, loadUpdate, updateLlama, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
 import {chatInstructions, clearBrowser, estimateTokens, pasteAsFile, setPasteAsFile, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
@@ -30,6 +30,7 @@ import {Help} from "./help.js";
 const GROUPS = [
   {label: "General", items: [{id: "general", label: "Appearance", icon: "settings"},
                              {id: "chat", label: "Chat defaults", icon: "gauge"},
+                             {id: "engines", label: "Engines", icon: "cpu"},
                              {id: "instr", label: "Global instructions", icon: "edit"},
                              {id: "tools", label: "Model tools", icon: "tool"}]},
   {label: "Connections", items: [{id: "connect", label: "Use in other apps", icon: "link"},
@@ -49,6 +50,7 @@ const FIND = {
   chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
         "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats " +
         "unload idle free memory vram ram awake sleep standby",
+  engines: "engines llama.cpp llamacpp backend runtime version update dense models qwen4 moe inkling mistral",
   instr: "system prompt instructions new chats built-in formulas math cards",
   connect: "connect your tools api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
@@ -93,6 +95,7 @@ function navState(id) {
   }
   if (id === "phone") return phoneState();
   if (id === "data") { const n = S.chats.length; return `${fmt(n)} chat${n === 1 ? "" : "s"}`; }
+  if (id === "engines") { const l = S.engines && S.engines.llama; return l && l.installed ? l.installed.shown : ""; }
   if (id === "about") return S.health.version ? `v${S.health.version}` : "";
   return "";
 }
@@ -101,6 +104,7 @@ function navState(id) {
 const INTRO = {
   general: () => "How Mantissa looks on this computer.",
   chat: () => `How ${modelName(S.health.model)} answers. Each model has its own.`,
+  engines: () => "What runs your models.",
   instr: () => "Every new chat starts with these. Change one chat's from its ⋯ menu.",
   connect: () => "Use Mantissa from any OpenAI- or Anthropic-compatible app.",
   phone: () => "Open Mantissa on your phone or another computer, at home or away. No cloud in between.",
@@ -152,7 +156,7 @@ const Custom = ({keys, onReset}) => {
 };
 
 // the engines by their INFO engine_kind
-const ENGINES = {qwen: "Qwen path", ik2: "Inkling 2"};
+const ENGINES = {qwen: "Qwen path", ik2: "Inkling 2", "llama.cpp": "llama.cpp"};
 
 // ------------------------------------------------------------------ General (Appearance)
 // the themes as miniatures of the app: a sidebar and a page on the ground, the page's lines and its coral button.  Their
@@ -1147,8 +1151,66 @@ function About() {
     ${log != null ? html`<pre class="report">${log}</pre>` : null}<//>`;
 }
 
+// ------------------------------------------------------------------ Engines
+const Running = () => html`<span class="pill pill--accent"><i class="status__dot"></i>In use</span>`;
+function LlamaCard({l}) {
+  const st = l.state, busy = st && st.state === "updating", have = l.installed, to = l.latest;
+  const when = l.checked ? new Date(l.checked * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "";
+  const again = (label) => html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => loadEngines(true)}>${label}</button>`;
+  const install = (label) => html`<button type="button" class="btn btn--primary btn--sm" onClick=${updateLlama}>${label}</button>`;
+  const notes = to && to.url ? html`<a class="btn btn--secondary btn--sm" href=${to.url} target="_blank" rel="noopener">What's new</a>` : null;
+  let tone = "", icon = "info", title, text = "", acts = null;
+  if (busy) {
+    tone = "accent"; icon = "download";
+    title = `Updating to ${st.to}…`;
+    text = st.phase === "installing" ? "The model loads again in a moment."
+      : st.total ? `Downloading ${fmt(st.got / 1e6)} of ${fmt(st.total / 1e6)} MB, file ${st.file} of ${st.files}.` : "Downloading…";
+  } else if (st && st.state === "failed" && l.newer) {
+    tone = "danger"; icon = "error";
+    title = "llama.cpp was not updated";
+    text = st.error || "";
+    acts = html`${notes}${install("Try again")}`;
+  } else if (l.newer) {
+    tone = "accent"; icon = "download";
+    title = `llama.cpp ${to.shown} is out`;
+    text = "Your models and chats stay.";
+    acts = html`${notes}${install("Update")}`;
+  } else if (!l.enabled) {
+    title = "Update checks are off";
+  } else if (l.error) {
+    icon = "warning";
+    title = "Couldn't check for updates";
+    text = `${l.error}.`;
+    acts = again("Try again");
+  } else if (to) {
+    tone = "ok"; icon = "check";
+    title = "Up to date";
+    text = when ? `Checked at ${when}.` : "";
+    acts = again("Check again");
+  } else {
+    title = "Checking for updates…";
+  }
+  return have ? html`<div class=${`update${tone ? ` update--${tone}` : ""}`} aria-live="polite"><${Icon} name=${icon}/>
+    <span class="update__text"><b>${title}</b>${text ? html`<span>${text}</span>` : null}</span>
+    ${acts ? html`<span class="update__acts">${acts}</span>` : null}</div>` : null;
+}
+function Engines() {
+  const E = S.engines;
+  useEffect(() => { loadEngines(); }, []);
+  if (!E) return html`<p class="set-note">Reading the engines…</p>`;
+  const l = E.llama;
+  return html`<${Group}>
+    <${Row} icon="mantissa" label="Mantissa Engine" cls="set-row--wrap" sub="Qwen, Inkling, Mistral and other MoE models">
+      ${E.mantissa.running ? html`<${Running}/>` : null}<span class="set-item__state num">v${E.mantissa.version}</span><//>
+    <${Row} icon="box" label="llama.cpp" cls="set-row--wrap" sub=${l.unsupported ? `${l.unsupported}.`
+      : l.installed ? "Every other model, dense ones too" : "Not installed. It downloads with the first model that needs it."}>
+      ${l.running ? html`<${Running}/>` : null}${l.installed ? html`<span class="set-item__state num" title=${`Build ${l.installed.tag}`}>${l.installed.shown}</span>` : null}<//>
+    <//>
+    <${LlamaCard} l=${l}/>`;
+}
+
 // ------------------------------------------------------------------ the dialog
-const BODIES = {general: General, chat: ChatDefaults, instr: Instructions, connect: Connect, phone: Phone,
+const BODIES = {general: General, chat: ChatDefaults, engines: Engines, instr: Instructions, connect: Connect, phone: Phone,
                 tools: Tools, usage: Usage, data: Data, help: Help, about: About};
 export function SettingsDialog() {
   const box = useRef(null), panel = useRef(null), body = useRef(null);
@@ -1184,6 +1246,7 @@ export function SettingsDialog() {
   };
   const Body = BODIES[sec], page = PAGES[sec];
   const newer = S.update && S.update.newer && !S.updateWatch && S.update.latest;
+  const llama = newerLlama();
   const acts = sec === "chat" ? html`<${Saved} on=${saved}/><${TurboButton}/>` : null;
   const closeBtn = (cls) => html`<button type="button" class=${`icon-btn set-close ${cls}`} aria-label="Close" onClick=${close}><${Icon} name="close"/></button>`;
   return html`<div class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) close(); }}>
@@ -1198,6 +1261,7 @@ export function SettingsDialog() {
             return html`<button type="button" class="set-item" aria-current=${cur ? "page" : undefined} onClick=${() => pick(s.id)}>
               <span class="set-item__tile" aria-hidden="true"><${Icon} name=${s.icon} sm/></span><span class="set-item__label">${s.label}</span>
               ${s.id === "about" && newer ? html`<span class="set-item__new" title="A new version is available"><i></i>v${S.update.latest.version}</span>`
+                : s.id === "engines" && llama ? html`<span class="set-item__new" title="A new version of llama.cpp is available"><i></i>${llama.shown}</span>`
                 : state ? html`<span class="set-item__state num">${state}</span>` : null}
               <${Icon} name="chevron-right" sm cls="set-item__chev"/></button>`;
           })}</div>`)}

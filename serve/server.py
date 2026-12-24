@@ -27,6 +27,7 @@ import atexit
 import collections
 import contextlib
 import dataclasses
+import functools
 import base64
 import bisect
 import hashlib
@@ -66,6 +67,7 @@ agent_mod = agent       # (inside _tool_loop, `agent` is the turn's serve.agent.
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
 from serve.awake import Awake  # noqa: E402  (the PC doesn't sleep in the middle of an answer)
 from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
+from serve import llamacpp  # noqa: E402  (the second engine, llama.cpp: LlamaService)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
@@ -76,7 +78,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             unmark_literals, LiteralMemo,
                             INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter,
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
-                            Gemma4Rewriter, MS_EOS, MS_THINK, MS_THINK_END)
+                            Gemma4Rewriter, MS_EOS, MS_THINK, MS_THINK_END, ToolCall)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
 from serve import zim  # noqa: E402  (the web app's offline library: ZIM files, an extra off until files are added)
@@ -88,6 +90,7 @@ from serve import mcp_script  # noqa: E402  (a server picked as a file: how to s
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
+import llamacpp as llama_release  # noqa: E402  (tools/) llama.cpp's release: what is installed, newer ones
 import mantissa_names  # noqa: E402  (tools/) the settings' names users see (MANTISSA_*) and the older ones the code reads
 import mantissa_privacy  # noqa: E402  (tools/) the report without the user's or PC's name, nor a secret
 import mantissa_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "Qwen4 35B-A3B · UD-Q4_K_S")
@@ -2854,6 +2857,7 @@ class Service:
         self.app_quit = None                             # (main: the stop, for Mantissa.exe's POST /api/app/quit)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MANTISSA_VERSION)             # About > Updates: a newer release, and updating to it
+        self.llama_updates = llama_release.Updates()     # Settings > Engines: the same for llama.cpp
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
         # encodes to its TEXT pieces, whose ids occur inside ordinary answers -
         # stopping on them would cut generation at any '<'.  Only single-token (real special) encodings count.
@@ -2892,7 +2896,11 @@ class Service:
         """Whether this model reads pictures: its vision encoder is running, or it is not loaded yet and its config
         has one (--start-unloaded: the encoder starts with the model, which a request with pictures loads).  A
         scanned PDF sent before the first load is pictures, as it is after it."""
-        return self.vision is not None or (self.standby is not None and self.standby_images)
+        return self.reads_pictures() or (self.standby is not None and self.standby_images)
+
+    def reads_pictures(self) -> bool:
+        """Whether a picture can be read now (LlamaService: llama.cpp has its own encoder)."""
+        return self.vision is not None
 
     def cjk_supported(self) -> bool:
         """Whether "block_cjk" works here: an engine that applies a logit bias (INFO logit_bias=1) and a vocabulary."""
@@ -3447,6 +3455,38 @@ class Service:
                 "kv_ram_gb": round(kv_ram / 2**30, 3) if kv_ram else None, **ram,
                 "vram_gb": info.get("vram_gb"), "vram_slots": info.get("vram_slots"), "reload": reload,
                 "load_s": getattr(self.engine, "load_s", None)}   # (the engine's last load: what a reload takes here)
+
+    def engines_info(self, force: bool = False) -> dict:
+        """GET /api/engines: Mantissa's engine (it comes and updates with Mantissa) and llama.cpp, with the newest
+        stable version of it (asked of GitHub at most every six hours; force: now)."""
+        on_llama = isinstance(self.engine, llamacpp.LlamaEngine)
+        return {"mantissa": {"version": MANTISSA_VERSION, "running": not on_llama},
+                "llama": {**self.llama_updates.check(force), "running": on_llama}}
+
+    def swap_llama(self, new: Path, old: Path) -> None:
+        """llama.cpp's update put in place: between two answers, with its server stopped (Windows keeps a running
+        program's files), and the model it ran loaded again.  When that fails, the version before comes back."""
+        home, engine = llama_release.HOME, self.engine
+        if not isinstance(engine, llamacpp.LlamaEngine):
+            llama_release.swap(new, home, old)
+            llama_release.remove(old)
+            return
+        with self.fifo:                                  # (the answer in flight finishes first; new requests wait)
+            loaded = engine.alive()
+            engine.close()
+            llama_release.swap(new, home, old)
+            engine.info["version"] = engine._version()
+            if loaded:
+                try:
+                    engine.restart()
+                except RuntimeError as e:
+                    engine.close()
+                    llama_release.swap(old, home, new)
+                    llama_release.remove(new)
+                    with contextlib.suppress(RuntimeError):   # (else the next request says why)
+                        engine.restart()
+                    raise llama_release.Problem(f"the model did not load with it, so the version before is back ({e})") from e
+        llama_release.remove(old)
 
     def set_context(self, n: int) -> dict:
         """Reload the engine with an n-token context (the dashboard's Context size), on a thread: after the request in
@@ -4679,7 +4719,7 @@ class Service:
         # the prompt the conversation cache already held (the Monitor's Context bar), from the engine's PP lines
         live["prompt_reused"] = progress[2] if s.get("busy") and progress and len(progress) > 2 else None
         engine = {"model": self.model, "model_label": self.model_label, "max_context": self.engine.max_context,
-                  "images": self.vision is not None,
+                  "images": self.reads_pictures(),
                   **dict(getattr(self.engine, "info", {}) or {}), "mantissa_version": MANTISSA_VERSION,
                   "trained_context": self.trained_context,
 }
@@ -4807,7 +4847,7 @@ class Service:
             return round(v / unit, digits) if isinstance(v, (int, float)) else None
 
         busy, ctx = bool(s.get("busy")), self.engine.max_context
-        images = self.vision is not None
+        images = self.reads_pictures()
         return {
             "service": "mantissa", "model": self.model,
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
@@ -6284,6 +6324,460 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
           f"max_tokens_raw={req.get('max_tokens')!r}/{req.get('max_completion_tokens')!r} "
           f"max_new={max_new} thinking={thinking} stream={bool(req.get('stream'))} "
           f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{preview!r}", flush=True)
+
+
+# ------------------------------------------------------------------------------------------------ llama.cpp's models
+def _spawn_llama(cmd, **kw):
+    proc = subprocess.Popen(cmd, **kw, **own_signal_group())
+    track_spawned(proc)
+    return proc
+
+
+llamacpp.LlamaEngine.popen = staticmethod(_spawn_llama)
+llamacpp.LlamaEngine.open_log = staticmethod(lambda path: open_log(path, encoding="utf-8"))
+llamacpp.LlamaEngine.gpu_release = staticmethod(wait_gpu_release)
+
+
+class LlamaService(Service):
+    """Service for a model that runs on llama.cpp (serve/llamacpp.py).  Every endpoint, the queue, the Monitor and the
+    app's tools are Service's; what differs is a request's middle: llama.cpp renders the chat, writes the answer and
+    reads its reasoning and tool calls, so prepare() makes a LlamaPrompt and _run() turns its stream into Events.
+    What works on token ids is not there with it: block_cjk, the saved chat start.  The loop guard reads the answer's
+    pieces instead (_guarded), and goes on by sending llama.cpp the answer so far to continue."""
+
+    def __init__(self, engine, *args, **kw):
+        super().__init__(engine, llamacpp.LlamaTok(engine), llamacpp.LlamaTemplate(engine), *args, **kw)
+        self.think_end_id = -1                          # (a thinking budget works: llama.cpp closes the reasoning)
+
+    def reads_pictures(self) -> bool:
+        return self.engine.pictures
+
+    def check_request(self, req: dict) -> None:
+        check_request_sampling(req)
+        bias = logit_bias_of(req.get("logit_bias"), None)
+        if "logit_bias" in req:
+            req["logit_bias"] = bias
+        ignore = req.get("ignore_eos")
+        if ignore is not None and not isinstance(ignore, bool):
+            raise ValueError("ignore_eos: true or false")
+        if ignore and not (req.get("max_completion_tokens") or req.get("max_tokens")):
+            raise ValueError("ignore_eos: needs max_tokens (the answer would run until the context is full)")
+        if logprobs_of(req) is not None and isinstance(req.get("top_logprobs"), str):
+            req["top_logprobs"] = logprobs_of(req)
+
+    @contextlib.contextmanager
+    def _llama_errors(self):
+        """llama.cpp's refusals and its end, as the server's own errors."""
+        try:
+            yield
+        except llamacpp.Refused as e:
+            if e.kind == llamacpp.OVERFLOW:
+                n = e.tokens or self.engine.max_context
+                raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt ({n} tokens) "
+                                      "leaves no room to answer in the context; the prompt is never truncated", n + 1,
+                                      self.engine.max_context) from e
+            if e.status == 503:
+                raise BadBody(503, "the model is starting; try again in a moment") from e
+            raise ValueError(f"llama.cpp: {e}") from e
+        except llamacpp.Gone as e:
+            raise EngineDied(str(e)) from e
+
+    def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
+        """The chat's token ids: llama.cpp renders the model's own template and reads its tokens."""
+        body = llamacpp.chat_body(messages, tools, kwargs, self.engine.caps)
+        with self._llama_errors():
+            text = self.engine.ask("/apply-template", body)["prompt"]
+            out = llamacpp.LlamaPrompt(self.tok.encode(text + suffix, parse_special=True, add_special=True))
+            if any(isinstance(m["content"], list) for m in body["messages"]):   # (pictures: a marker each in the text)
+                n = self.engine.ask("/v1/chat/completions/input_tokens", body)["input_tokens"]
+                out[:0] = [0] * max(0, n - len(out))
+        out.body = body
+        return out
+
+    def _loaded(self, cancel=None):
+        """The model loaded: its tokenizer and template are llama.cpp's to read, so a prompt needs it."""
+        if not self.engine.alive():
+            with self._turn([False, False], cancel, units=None):
+                if cancel is not None and cancel.is_set():
+                    raise ValueError("the request was cancelled")
+                self.ensure_engine()
+
+    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None, cjk=False):
+        media = media_of(messages)
+        if media and not self.images_on():
+            raise ValueError(f"{self.model} reads text only here: send the request without pictures or videos")
+        if any(kind == "video" for kind, _ in media):
+            raise ValueError(f"{self.model} reads pictures, not videos")
+        given = kwargs
+        if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
+            kwargs = {**kwargs, **effort_kwargs(self.default_effort)}
+        given["_prefill"], given["_blocked"], given["_start"] = "", None, None
+        self.embeddings.path = None
+        on, asked, force = self.loop_guard if guard is None else guard, messages, kwargs.get("_force_tool")
+        blocked = loop_guard.tool_blocked(messages) if on else {}
+        if on:                                          # (across turns: the same notes as Service.prepare)
+            noted = self._tool_repeat(messages)
+            if blocked and len(noted) == len(messages) and messages[-1].get("role") == "user" and loop_guard.go_on(messages[-1]):
+                noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
+            messages = self._collapse(messages) + noted[len(messages):]
+        self._loaded(cancel)
+        if media:
+            if not self.reads_pictures():               # (its encoder did not load: LlamaEngine.restart)
+                raise ValueError(f"{self.model} reads text only here: send the request without pictures or videos")
+            load = functools.lru_cache(maxsize=None)(lambda src: Vision.normalize(Vision.load(src)))
+            same = messages is asked
+            asked = llamacpp.with_pictures(asked, load)
+            messages = asked if same else llamacpp.with_pictures(messages, load)
+        try:
+            ids = self.render_ids(messages, tools, kwargs)
+        except EngineDied:                              # (it ended since the last request: started again, once)
+            self.engine.ended = True
+            self._loaded(cancel)
+            ids = self.render_ids(messages, tools, kwargs)
+        except ContextOverflow:
+            raise
+        except ValueError:                              # (a template that takes no message after a tool's result)
+            if messages is asked:
+                raise
+            messages, blocked = asked, {}
+            ids = self.render_ids(messages, tools, kwargs)
+        ids.messages, ids.tools, ids.kwargs = messages, tools, dict(kwargs)
+        if tools and force is None:
+            ids.blocked = blocked
+            if on and (blocked or loop_guard.echoes(asked)) and not loop_guard.answers_user(asked):
+                ids.said_before = loop_guard.said_before(asked)
+        room = self.context_room(len(ids))
+        if room < 1 or (not self.fit_max_tokens and max_new and max_new > room):
+            asked = f" + max tokens ({max_new}) exceeds the context" if room >= 1 else " leaves no room to answer in the context"
+            raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt ({len(ids)} tokens)"
+                                  f"{asked}; the prompt is never truncated", len(ids) + max(1, max_new or 0), len(ids) + room)
+        max_new = min(max_new, room) if max_new and max_new > 0 else room
+        off = (ids.body.get("chat_template_kwargs") or {}).get("enable_thinking") is False
+        return ids, not off, max_new
+
+    def tokenize(self, req: dict) -> dict:
+        self._loaded()
+        if "messages" in req:
+            return super().tokenize(req)
+        text = req.get("content", req.get("prompt"))
+        if not isinstance(text, str):
+            raise ValueError("tokenize needs content (or prompt) as a string, or messages")
+        ids = self.tok.encode(text, parse_special=req.get("parse_special", True) is not False,
+                              add_special=bool(req.get("add_special") or req.get("add_special_tokens")))
+        return {"tokens": ids, "count": len(ids), "max_model_len": self.engine.max_context}
+
+    def detokenize(self, req: dict) -> dict:
+        self._loaded()
+        return super().detokenize(req)
+
+    def count_tokens(self, req: dict, api: str = "openai") -> dict:
+        if self.engine.alive():
+            return super().count_tokens(req, api)
+        # (not loaded: the page's context meter must not load the model - about four characters a token)
+        text = req["text"] if isinstance(req.get("text"), str) and "messages" not in req else \
+            json.dumps(self.chat_prompt(req, api)[:2], ensure_ascii=False)
+        return {"tokens": len(text) // 4 + 1, "images": 0, "approximate": True, "max_context": self.engine.max_context}
+
+    def _run(self, ids, thinking, tools, max_new, sampling, cancel, turn=None) -> Iterator[tuple[str, object]]:
+        sampling = {**self.sampling_defaults, **self.shared, **{k: v for k, v in (sampling or {}).items() if v is not None}}
+        engine, stat = self.engine, RequestStat()
+        out = {"n": 0, "reasoned": 0, "written": 0, "finish": "length", "matched": None, "first": None, "calls": [], "loops": []}
+        finish, timings = None, None
+        hold, counted, queued, started = [False, False], False, True, time.time()
+        with self.status_lock:
+            self.status["queued"] += 1
+            if cancel is not None:
+                self.cancels.add(cancel)
+        try:
+            yield from self._queue_wait(hold, cancel)
+            with self._turn(hold, cancel):
+                with self.status_lock:
+                    self.status["queued"] -= 1
+                    queued = False
+                if cancel.is_set():
+                    yield "done", {"finish": "cancel", "completion_tokens": 0}
+                    return
+                if self.stopping:
+                    raise ValueError("the server is stopping: send the request again once the model is back")
+                self.ensure_engine()
+                with self.status_lock:
+                    started = time.time()
+                    self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
+                                       started=started, tool=None, tail="", max_tokens=max_new)
+                    self.latest_request = stat
+                    self.active += 1
+                    self.touch_telemetry()
+                    counted = hold[1] = True
+                    self.last_request_at = time.time()
+                engine.progress = None
+                answer = self._guarded(ids, thinking, max_new, sampling, cancel, turn, stat, out)
+                try:
+                    yield from answer
+                    finish = "cancel" if cancel.is_set() else out["finish"]
+                except EngineDied as e:
+                    finish = "error"
+                    print(f"[mantissa] {e}. {engine.death_note()} The next request starts the engine again.", flush=True)
+                    raise
+                except ValueError as e:
+                    finish = "error"
+                    print(f"[mantissa] the engine reported an error: {e}", flush=True)
+                    raise
+                finally:
+                    answer.close()
+        except GeneratorExit:
+            finish = "disconnect"
+            raise
+        finally:
+            last, written = merge_calls(out["calls"]), out["written"]
+            with self.status_lock:
+                self.cancels.discard(cancel)
+                self.current_requests.discard(stat)
+                if counted:
+                    timings = self._llama_finished(len(ids), written, last, finish or "error", started, out["first"], sampling,
+                                                   out["loops"])
+                if queued:
+                    self.status["queued"] -= 1
+                if hold[1]:
+                    hold[1] = False
+                    self.active -= 1
+                self.status["busy"] = self.active > 0
+            if counted and self.usage is not None:
+                self.usage.add(len(ids), last.get("reused") or 0, written, last.get("prompt_ms"), last.get("decode_ms"),
+                               last.get("generated"))
+        yield "done", {"finish": finish, "completion_tokens": written, "reasoning_tokens": min(out["reasoned"], written),
+                       "reused": last.get("reused") or 0, "timings": timings,
+                       "stop_sequence": out["matched"] if finish == "stop" else None}
+
+    def _guarded(self, ids, thinking, max_new, sampling, cancel, turn, stat, out) -> Iterator[tuple[str, object]]:
+        """The answer's events, with the loop guard (serve/loop_guard.py) on them as _sliced and _run have it on tokens:
+        it reads the pieces llama.cpp streams (a token each, nearly always).  A loop ends that request to llama.cpp, and
+        the next one carries the answer so far for it to continue: with the short repetition penalty, or its thinking
+        closed.  A call the guard blocks, and a turn that would end with nothing new, go on the same way, the server's
+        note after them.  A tool call's own text is not watched: llama.cpp cannot go on from inside one.  `out` is the
+        request's figures as they grow."""
+        guard_on = self._loop_guard_on(sampling)
+        blocked, seen = (ids.blocked, ids.said_before) if guard_on else ({}, None)
+        new_guard = lambda: loop_guard.LoopGuard() if guard_on else None  # noqa: E731
+        guard, smp, kwargs = new_guard(), sampling, ids.kwargs
+        more: list[dict] = []                           # what follows the request's messages: the server's notes
+        pieces: list[Event] = []                        # this turn's text, pieces[:sent] of it with the client
+        sent, lead, go_on = 0, "", None                 # (lead: the first words of its thinking, written for it)
+        kept, tries, answered, mute, join = 0, {}, False, False, None
+
+        def text(kind):
+            return "".join(ev.text for ev in pieces if ev.kind == kind)
+
+        def so_far(**extra):
+            return {"role": "assistant", "content": text("content"), "reasoning_content": lead + text("reasoning"), **extra}
+
+        def deliver(upto):
+            nonlocal sent, answered, join
+            while sent < upto:
+                ev = pieces[sent]
+                sent += 1
+                if ev.kind == "content":
+                    if join is not None:                # (after a note: the client's text goes on in a new paragraph)
+                        if not ev.text.strip("\n"):
+                            continue
+                        ev, join = dataclasses.replace(ev, text=join + ev.text.lstrip("\n")), None
+                    answered = True
+                yield "event", ev
+
+        while True:
+            left = max_new - out["written"]
+            smp_call, n_call = guard.sampling(smp, len(pieces), left) if guard is not None else (smp, left)
+            body = ids.body
+            if more or go_on:
+                body = llamacpp.chat_body(ids.messages + more + ([so_far()] if go_on else []), ids.tools, kwargs,
+                                          self.engine.caps, go_on)
+            body = {**body, **llamacpp.sampling_body(smp_call, client_stop_strings(smp_call), logprobs_asked(smp_call)),
+                    "max_tokens": n_call, "stream": True, "return_progress": True, "cache_prompt": True, "timings_per_token": True}
+            if ids.tools:
+                body.pop("response_format", None)       # (llama.cpp takes one or the other; the prompt asks for JSON)
+            if self.think_budget and thinking:
+                body["thinking_budget_tokens"] = max(1, self.think_budget - out["reasoned"])
+            calls: dict[int, dict] = {}                 # its tool calls, by llama.cpp's index
+            pending: list[Event] = []                   # ... held back while one could be a call the guard blocks
+            act, finish, last, chunks, before = None, "length", {}, 0, out["written"]
+            stream, said = self.engine.chat(body, cancel), time.time()
+            try:
+                with self._llama_errors():
+                    for c in stream:
+                        if c is None or "prompt_progress" in c:
+                            p = (c or {}).get("prompt_progress")
+                            if p and not out["calls"]:
+                                self.engine.progress = (p["processed"], p["total"], p["cache"], p["time_ms"])
+                            said = self._progress(said)
+                            yield "ping", p
+                            continue
+                        last = llamacpp.figures(c) or last
+                        choice = (c.get("choices") or [{}])[0]
+                        evs = [ev for ev in self._llama_events(choice, calls) if not (mute and ev.kind == "reasoning")]
+                        if evs:
+                            chunks += 1
+                            out["n"] += 1
+                            out["first"] = out["first"] or time.time()
+                            out["reasoned"] += evs[0].kind == "reasoning"
+                            self._note(out["n"], evs, stat)
+                            said = self._progress(said)
+                        out["written"] = before + (last.get("generated") or chunks)
+                        for ev in evs:
+                            if turn is not None and ev.text:
+                                turn.text({"reasoning": "thinking", "content": "answer"}.get(ev.kind, "tool call"), ev.text)
+                            if ev.kind not in ("reasoning", "content"):
+                                yield from deliver(len(pieces))
+                                if guard is not None:   # (a loop is never one across a call)
+                                    guard.det.reset()
+                                if blocked:
+                                    pending.append(ev)
+                                else:
+                                    yield "event", ev
+                                continue
+                            pieces.append(ev)
+                            if guard is not None and not calls:
+                                guard.in_think = ev.kind == "reasoning"
+                                act = guard.push((ev.kind, ev.text), out["written"])
+                                if act is not None:
+                                    break
+                            yield from deliver(len(pieces) - (guard.hold if guard is not None else 0))
+                        if act is not None:
+                            break                       # (stream.close(): llama.cpp stops writing)
+                        if choice.get("finish_reason"):
+                            finish = "length" if choice["finish_reason"] == "length" else "stop"
+                            out["matched"] = (c.get("__verbose") or {}).get("stopping_word") or None
+            except ValueError as e:
+                if not (more or go_on) or chunks:
+                    raise
+                if isinstance(e, ContextOverflow):      # (the server's notes filled the context)
+                    return
+                if lead:                                # (a template that takes no thinking to go on from: the note alone)
+                    lead, go_on = "", None
+                    continue
+                print(f"[mantissa] loop guard: this model's template cannot go on from a cut answer ({e}): it ends there", flush=True)
+                out["finish"] = "stop"
+                if not answered:
+                    yield "event", Event("content", LOOP_STOP_NOTE)
+                return
+            finally:
+                stream.close()
+                if last:
+                    out["calls"].append(last)
+            out["finish"] = finish
+            if cancel.is_set():
+                return
+            if act is not None:                         # a loop: what is kept, then on from there - or the end
+                del pieces[max(sent, len(pieces) - act.drop):]
+                self._loop_noted(act, out["written"])
+                out["loops"].append(act.describe())
+                if turn is not None:
+                    turn.note(f"loop guard: {act.describe()}")
+                yield from deliver(len(pieces))
+                if act.kind == loop_guard.STOP or self.stopping or out["written"] >= max_new:
+                    out["finish"] = "stop" if act.kind == loop_guard.STOP else "length"
+                    if act.kind == loop_guard.STOP and not answered:
+                        yield "event", Event("content", LOOP_STOP_NOTE)
+                    return
+                guard.resume([(ev.kind, ev.text) for ev in pieces], act)
+                go_on = "content" if act.kind == loop_guard.CLOSE_THINKING or text("content") else "reasoning_content"
+                continue
+            yield from deliver(len(pieces))
+            if finish == "length" and n_call < left and not calls and not self.stopping:
+                go_on = "content" if text("content") or not text("reasoning") else "reasoning_content"
+                if pieces:                              # (the penalty's stretch is over: the request's own sampling again)
+                    continue
+            done = self._llama_calls_done(calls)
+            key = (calls[0]["call"].name, loop_guard.args_key(calls[0]["call"].arguments)) if len(calls) == 1 and \
+                0 in calls and done[0].complete else None
+            if key in blocked and not self.stopping and out["written"] < max_new:
+                rep = blocked[key]                      # the call never goes out: the server answers it, and it goes on
+                tries[key] = tries.get(key, 0) + 1
+                self._tool_blocked(rep, tries[key])
+                more += [so_far(tool_calls=[{"function": {"name": key[0], "arguments": calls[0]["call"].arguments}}]),
+                         {"role": "tool", "content": loop_guard.block_result(rep)},
+                         {"role": "user", "content": loop_guard.block_note(rep)}]
+                smp = loop_guard.block_sampling(smp, tries[key])
+                steer = loop_guard.block_steer(rep, key[1], tries[key])
+            elif seen is not None and not calls and finish == "stop" and out["matched"] is None and \
+                    kept < loop_guard.KEEP_MAX and out["written"] < max_new and not self.stopping and \
+                    (not answered or loop_guard.stops_short(text("content"), seen)):
+                kept += 1                               # it would end the turn with nothing new: it goes on
+                self._kept_going(kept, text("content"))
+                more += [so_far(), {"role": "user", "content": loop_guard.KEEP_NOTE}]
+                smp = loop_guard.block_sampling(smp, kept)
+                steer = loop_guard.keep_steer(kept)
+                if answered:                            # (its thinking is not opened again under an answer already out)
+                    tail = text("content")
+                    join, mute = "\n\n"[len(tail) - len(tail.rstrip("\n")):] if tail.strip() else "", True
+                    kwargs = {**kwargs, "enable_thinking": False}
+            else:
+                for ev in pending + done:
+                    yield "event", ev
+                return
+            if turn is not None:
+                turn.note(f"loop guard: the server adds {more[-1]['content']!r}")
+            thinks = bool(text("reasoning")) and not mute
+            lead, go_on = (steer, "reasoning_content") if thinks else ("", None)
+            guard, pieces, sent = new_guard(), [], 0
+
+    @staticmethod
+    def _llama_events(choice: dict, calls: dict) -> list:
+        """One chunk's delta as Events; a tool call's pieces are kept in `calls` until the answer ends."""
+        d, evs = choice.get("delta") or {}, []
+        if d.get("reasoning_content"):
+            evs.append(Event("reasoning", d["reasoning_content"]))
+        if d.get("content"):
+            evs.append(Event("content", d["content"]))
+        lp = (choice.get("logprobs") or {}).get("content")
+        if lp and evs:
+            evs[-1].logprobs = lp
+        for t in d.get("tool_calls") or []:
+            fn, i = t.get("function") or {}, t.get("index") or 0
+            if i not in calls:
+                calls[i] = {"call": ToolCall(fn.get("name") or "", {}), "args": []}
+                evs.append(Event("tool_start", call=calls[i]["call"]))
+            if fn.get("arguments"):
+                calls[i]["args"].append(fn["arguments"])
+                evs.append(Event("tool_args", fn["arguments"], call=calls[i]["call"]))
+        return evs
+
+    @staticmethod
+    def _llama_calls_done(calls: dict) -> list:
+        evs = []
+        for c in calls.values():
+            try:
+                args = json.loads("".join(c["args"]) or "{}")
+                whole = isinstance(args, dict)
+            except ValueError:                          # (cut by the token limit or a stop)
+                args, whole = {}, False
+            c["call"].arguments = args if whole else {}
+            evs.append(Event("tool_call", call=c["call"], complete=whole))
+        return evs
+
+    def _llama_finished(self, n_prompt, n, last, finish, started, first, sampling, loops=()) -> dict | None:
+        """The Monitor's row, the totals and the timings of a request that had the engine (under status_lock)."""
+        rate = round(last["generated"] / (last["decode_ms"] / 1000), 1) if last.get("generated") and last.get("decode_ms") else None
+        read = n_prompt - (last.get("reused") or 0)
+        self.history.append({
+            "projection": None, "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
+            "api": sampling.get("_api"), "prefill_tok_s": round(read / (last["prompt_ms"] / 1000), 1)
+            if last.get("prompt_ms") and read > 0 else None,
+            "prompt_tokens": n_prompt, "reused": last.get("reused"), "output_tokens": n, "engine_generated": last.get("generated"),
+            "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"), "decode_tok_s": rate, "hit_rate": None,
+            "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
+            "spec_off": False, "loop_guard": list(loops) or None})
+        self._note_peak(rate, n, started)
+        t = self.totals
+        for k, v in (("requests", 1), ("prompt_tokens", n_prompt), ("reused", last.get("reused") or 0), ("output_tokens", n),
+                     ("prompt_ms", last.get("prompt_ms") or 0.0), ("decode_ms", last.get("decode_ms") or 0.0)):
+            t[k] += v
+        timings = None
+        if last:
+            self.engine.last = last
+            timings = request_timings(n_prompt, n, last)
+            self.last_timings = dict(timings, at=int(time.time())) if timings else None
+        self.last_request_at = time.time()
+        print(f"[mantissa] done: {n} tokens in {time.time() - started:.0f} s ({rate or 0:.1f} tok/s) ({finish})", flush=True)
+        return timings
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
@@ -8278,7 +8772,7 @@ def make_handler(svc: Service):
                                  "max_context": svc.engine.max_context, "model": svc.model,
                                  "max_text_file": text_file_limit(svc.engine.max_context),
                                  "model_label": svc.model_label,
-                                 "images": svc.vision is not None or (svc.standby is not None and svc.standby_images),
+                                 "images": svc.images_on(),
                                  "api_key": bool(svc.api_key), "defaults": rec,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities)
                                  "videos": isinstance(svc.vision, Vision),
@@ -8355,6 +8849,10 @@ def make_handler(svc: Service):
                 # folder can update itself
                 if self._authorized():
                     self._json(200, svc.updater.check(force="force=1" in self.path))
+            elif path == "/api/engines":
+                # Settings > Engines: the engines here, and a newer llama.cpp (?force=1 asks GitHub now)
+                if self._authorized():
+                    self._json(200, svc.engines_info(force="force=1" in self.path))
             elif path == "/api/report":
                 # the dashboard's Copy report: what an issue needs (the run config's secrets left out)
                 if self._authorized():
@@ -8543,6 +9041,15 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/update":
                     self._update()
+                    return
+                if path == "/api/engines":              # (update llama.cpp: only the app's own page)
+                    self._body()
+                    if not self._own_page("an engine can be updated"):
+                        return
+                    try:
+                        self._json(202, {"state": svc.llama_updates.start(svc.swap_llama)})
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return
                 if path == "/api/turbo":
                     self._turbo()
@@ -9939,9 +10446,10 @@ def main() -> int:
     globals()["TURN_TRACE"] = os.environ.get("MANTISSA_TURN_TRACE", "") not in ("", "0")
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
-    if a.engine == "mantissa" and not (tpath / "vocab.json").exists():
+    on_llama = a.engine == "mantissa" and models.family(cfg) == "llama"   # (llama.cpp reads the GGUF's tokenizer itself)
+    if a.engine == "mantissa" and not on_llama and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
+    if not on_llama and (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
         tok = ST.Tokenizer.from_dir(tpath)              # with the model's own pre-tokenizer (#27)
     # before the minutes of loading: a bad entry stops here.  The servers added in Settings > Tools are kept in
@@ -9974,6 +10482,14 @@ def main() -> int:
             print(f"[mantissa] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                   flush=True)
         vcfg = cfg.get("vision") or None
+        llama_args = engine_args(cfg)
+        if on_llama:                                    # (llama.cpp reads the pictures itself, on the same GPU)
+            mm = str((vcfg or {}).get("mmproj") or "")
+            if mm and Path(mm).is_file():
+                llama_args = llama_args + ["--mmproj", mm]
+            elif mm:
+                print(f"[mantissa] images: off - {mm} is not here (run setup again)", flush=True)
+            vcfg = None
         if vcfg and not gemma4_vision_ok(cfg):
             print(f"[mantissa] images: off - this engine ({Path(cfg['exe']).name}) reads text only (an update "
                   "brings the pictures; the config's \"vision\" is kept)", flush=True)
@@ -10045,8 +10561,8 @@ def main() -> int:
         if a.start_unloaded:
             # Mantissa for Windows (the app): the page opens at once, and the model loads when it is chosen - the Models
             # page's Load, or the first request; the vision encoder with it (Service.standby)
-            engine = StrataEngine.not_started(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"),
-                                              env=env)
+            start = functools.partial(llamacpp.LlamaEngine, start=False) if on_llama else StrataEngine.not_started
+            engine = start(cfg["exe"], llama_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
 
             def first_load():
                 exe, args_, cwd, log_, _ = engine.spawn
@@ -10060,7 +10576,8 @@ def main() -> int:
             engine_env = vision_before()
             print("loading the model (the first start takes a minute or two) ...", flush=True)
             t0 = time.time()
-            engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+            engine = (llamacpp.LlamaEngine if on_llama else StrataEngine)(
+                cfg["exe"], llama_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
             engine.t0 = t0
             vision_after(engine)
     else:
@@ -10068,11 +10585,11 @@ def main() -> int:
             "Thinking about it.</think>\n\nHello from the mock engine."],
             tok_s=float(os.environ.get("MANTISSA_MOCK_TOK_S") or 0) or None), None, {}
         first_load = None
-    svc = Service(engine, tok, template,
-                  model_name=cfg.get("model_name", "qwen4-35b-a3b"), vision=vision,
-                  sampling_defaults=sampling_defaults,
-                  fit_max_tokens=(a.fit_max_tokens if a.fit_max_tokens is not None
-                                  else cfg.get("fit_max_tokens") is not False))
+    make = LlamaService if on_llama else functools.partial(Service, tokenizer=tok, template=template)
+    svc = make(engine, model_name=cfg.get("model_name", "qwen4-35b-a3b"), vision=vision,
+               sampling_defaults=sampling_defaults,
+               fit_max_tokens=(a.fit_max_tokens if a.fit_max_tokens is not None
+                               else cfg.get("fit_max_tokens") is not False))
     if is_gemma4_engine(cfg) and cfg.get("arch_check") is not False:
         model = arch_check.model_of(cfg.get("args"))
         if model and not Path(model).is_absolute() and cfg.get("cwd"):
@@ -10080,7 +10597,7 @@ def main() -> int:
         svc.arch_check = arch_check.Check(model, str(cfg["exe"]), a.config)
     if first_load is not None:
         svc.standby, svc.unloaded = first_load, True
-        svc.standby_images = bool(vcfg)
+        svc.standby_images = bool(vcfg) or svc.reads_pictures()
         print("[mantissa] the model is not loaded: it loads when the Models page's Load, or a request, asks for it",
               flush=True)
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
@@ -10136,7 +10653,10 @@ def main() -> int:
     svc.awake = Awake.for_this_pc(svc.app_options().get("keep_awake") is not False)
     svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg, chosen=svc.app_options().get("idle_unload_s"))   # (the app's own, beside the config)
     args = [str(x) for x in cfg.get("args") or []]
-    if "--gguf" in args[:-1]:                          # the model's folder: the parent of the GGUF file
+    if on_llama:
+        svc.model_dir = Path(getattr(engine, "model_path", "")).resolve().parent
+        threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(cfg)), daemon=True).start()
+    elif "--gguf" in args[:-1]:                        # the model's folder: the parent of the GGUF file
         svc.model_dir = Path(args[args.index("--gguf") + 1]).resolve().parent
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(svc.model_dir)),
                          daemon=True).start()

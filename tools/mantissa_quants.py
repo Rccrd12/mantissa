@@ -15,9 +15,10 @@ import json
 import re
 from pathlib import Path
 
-FAMILIES = ("qwen", "ik2", "gemma4", "moe")
-MODEL = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B", "moe": "MoE"}
+FAMILIES = ("qwen", "ik2", "gemma4", "moe", "llama")
+MODEL = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B", "moe": "MoE", "llama": "llama.cpp"}
 SHOWN = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B", "moe": "MoE model",
+         "llama": "llama.cpp model",
          "mistral5": "Mistral-5-Nano"}   # the model's name on screen; its ids stay
 SEP = " · "
 
@@ -40,6 +41,8 @@ MODEL_DEFAULTS = {
     # Mistral 5 Nano (mantissa-nemochonk): Mistral's card - temperature 0.7, top_p 0.95; its thinking levels are low /
     # high / max and none turns it off, low the lightest
     "mistral5": ({"temperature": 0.7, "top_p": 0.95}, "low"),
+    # a model on llama.cpp: the sampling its GGUF names (as "moe"), else llama.cpp's own defaults
+    "llama": ({"temperature": 0.8, "top_p": 0.95, "top_k": 40, "min_p": 0.05}, "auto"),
 }
 # A quant with its own sampling or thinking level, keyed by (family, tier): none today
 QUANT_SAMPLING: dict = {}
@@ -52,7 +55,7 @@ def model_defaults(cfg: dict) -> tuple:
     key = model_key(cfg)
     sampling, effort = MODEL_DEFAULTS.get(key, MODEL_DEFAULTS["qwen"])
     own = (cfg.get("installer") or {}).get("model_sampling")
-    if key == "moe" and isinstance(own, dict) and own:   # (its file's own)
+    if key in ("moe", "llama") and isinstance(own, dict) and own:   # (its file's own)
         sampling = own
     return dict(QUANT_SAMPLING.get((key, tier_of(cfg)), sampling)), QUANT_EFFORT.get((key, tier_of(cfg)), effort)
 
@@ -447,9 +450,11 @@ def resolve(name: str, downloads=()) -> tuple | None:
 def family_of(cfg: dict) -> str:
     """"ik2" for an Inkling 2 config (mantissa-ik2), "gemma4" for a Gemma 4 one (mantissa-gemma4), "moe" for another
     mixture-of-experts model set up on mantissa-gemma4 (its installer record says so), "mistral5" for Mistral 5 Nano
-    (mantissa-nemochonk), else "qwen" (the `mantissa` engine's Qwen path)."""
+    (mantissa-nemochonk), "llama" for one llama.cpp runs, else "qwen" (the `mantissa` engine's Qwen path)."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
+    if inst.get("family") == "llama" or re.fullmatch(r"(?i)(?:.*[\\/])?llama-server(?:\.exe)?", str(cfg.get("exe", ""))):
+        return "llama"                                  # (llama.cpp, the second engine: tools/llamacpp.py)
     if inst.get("family") == "moe":                     # (another mixture-of-experts model on mantissa-gemma4)
         return "moe"
     if inst.get("family") == "gemma4" or exe.startswith("mantissa-gemma4"):
@@ -504,9 +509,9 @@ def config_label(cfg: dict) -> str | None:
     if _nemochonk(cfg):    # (Mistral 5 Nano: not a Qwen4 quant, so its own name, the config's model_name, as the page writes it)
         return None
     fam, key = family_of(cfg), config_key(cfg)
-    if fam == "moe":                                    # (its own name, from the setup)
+    if fam in ("moe", "llama"):                         # (its own name, from the setup)
         inst = cfg.get("installer") or {}
-        name = str(inst.get("shown") or cfg.get("model_name") or SHOWN["moe"])
+        name = str(inst.get("shown") or cfg.get("model_name") or SHOWN[fam])
         what = moe_label(key)
         return name + (SEP + what if what else "")
     if fam == "qwen":                                   # (another model on the Qwen4 engine: its own name)

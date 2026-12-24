@@ -22,6 +22,7 @@ import json
 import re
 import sys
 from struct import error as struct_error
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -33,6 +34,7 @@ API = "https://huggingface.co/api/models"
 UA = "mantissa-hf-quant"
 TIMEOUT = 30          # seconds a Hugging Face request may take (the setup's window waits on these)
 GIB = 1024 ** 3
+REFUSED = None        # the token Hugging Face answered 401 to (urlopen)
 # a quant's name at the end of a file's stem: unsloth's UD- dynamic quants, llama.cpp's types, the float ones, and a
 # publisher's own mix named the same way - letters, a digit, then "_" and more (synthetic0x's SMX4_L, SMX3_XL)
 QUANT_RE = re.compile(r"(?:^|[-_.])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4[A-Z0-9_]*|NVFP4[A-Z0-9_]*|"
@@ -59,11 +61,25 @@ def token() -> str | None:
 
 def urlopen(req):
     """urllib's urlopen with TIMEOUT, the user's token sent to huggingface.co itself only: never on to the CDN a file
-    redirects to (an unredirected header)."""
+    redirects to (an unredirected header).  A token Hugging Face refuses (expired, revoked: a 401 even for a public
+    repository) is left out from then on; an error after that has token_refused set."""
+    global REFUSED
     t = token()
-    if t and urllib.parse.urlsplit(req.full_url).hostname == "huggingface.co":
+    if t and t != REFUSED and urllib.parse.urlsplit(req.full_url).hostname == "huggingface.co":
         req.add_unredirected_header("Authorization", f"Bearer {t}")
-    return urllib.request.urlopen(req, timeout=TIMEOUT)
+        try:
+            return urllib.request.urlopen(req, timeout=TIMEOUT)
+        except urllib.error.HTTPError as e:
+            if e.code != 401:
+                raise
+            e.close()
+        REFUSED = t
+        req.remove_header("Authorization")
+    try:
+        return urllib.request.urlopen(req, timeout=TIMEOUT)
+    except urllib.error.HTTPError as e:
+        e.token_refused = bool(t) and t == REFUSED
+        raise
 
 
 def gated(repo: str, opener=None) -> bool:
@@ -152,6 +168,21 @@ def quants(files: list[dict], repo: str | None = None) -> dict[str, list[dict]]:
     for fs in by.values():
         fs.sort(key=lambda f: f["path"])
     return dict(sorted(by.items(), key=lambda kv: sum(f["size"] for f in kv[1])))
+
+
+def projector(files: list, beside: str = "") -> dict | str | None:
+    """The image encoder (llama.cpp's mmproj) among a repository's files (tree()'s) or a folder's file names: the F16
+    one first, of those in the model's own folder (`beside`: its path) or at the root; None: it has none."""
+    def path(f):
+        return f["path"] if isinstance(f, dict) else str(f)
+    folder = beside.rsplit("/", 1)[0] if "/" in beside else ""
+    found = [f for f in files if "mmproj" in path(f).rsplit("/", 1)[-1].lower() and path(f).lower().endswith(".gguf")
+             and (path(f).rsplit("/", 1)[0] if "/" in path(f) else "") in ("", folder)]
+
+    def rank(f):
+        name = path(f).rsplit("/", 1)[-1].lower()
+        return next((i for i, t in enumerate((r"(?<!b)f16", "bf16", "q8_0", "f32")) if re.search(t, name)), 4)
+    return min(found, key=lambda f: (rank(f), path(f))) if found else None
 
 
 def check(repo: str, sha: str, first: str, opener=None) -> dict:

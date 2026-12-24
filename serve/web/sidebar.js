@@ -3,6 +3,7 @@
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
 import {GIB, MOD, api, ctxfmt, dayGroup, fmt, gb, isPhone, modelName, relTime, store, tokfmt} from "./lib.js";
 import {S, confirmDialog, emit, toast} from "./state.js";
+import {newerLlama} from "./server.js";
 import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder, canCompact, compactChat} from "./chats.js";
 import {findCommands} from "./commands.js";
@@ -216,7 +217,7 @@ function StatusCard() {
 
 // drawer: the phone's chats (app.js's PhonePush), in the page whether open or not - shut, nothing in them is reached
 export function Sidebar({drawer, open}) {
-  const newer = S.update && S.update.newer && !S.updateWatch;
+  const newer = (S.update && S.update.newer && !S.updateWatch) || !!newerLlama();
   const head = useRef(null), nav = useRef(null);
   const shown = drawer && open;
   useEffect(() => {   // the phone's chats: the keyboard goes into them, and back to the Chats button when they close

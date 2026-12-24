@@ -4,7 +4,7 @@
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {inlineSprite, isPhone} from "./lib.js";
 import {S, applyScheme, applyTextSize, applyTheme, applyWidth, closeDialog, emit, toast, useStore} from "./state.js";
-import {announceUpdate, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
+import {announceEngines, announceUpdate, loadEngines, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
 import {startSync} from "./sync.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
         updateCtxMeter} from "./chats.js";
@@ -169,6 +169,9 @@ loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); sta
   loadZim();                                       // (the offline library, when the server has one)
   loadTurbo();                                     // (the Turbo button: on or off)
   loadUpdate().then((u) => announceUpdate(u));      // (Settings' dot, and the update card in the corner, when a new version is out)
+  const engines = () => loadEngines().then(announceEngines);   // (the same for llama.cpp, the second engine)
+  engines();
+  setInterval(engines, 6 * 3600 * 1000);
   resumePending(true);
   if (startQuestion) {
     if (S.current.messages.length) openChat(newChatObj());
