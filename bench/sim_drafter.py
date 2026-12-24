@@ -303,6 +303,107 @@ def table(data, skip, keep=0.9):
     return out
 
 
+class Timed(Known):
+    """Known's table, corrected by the rounds' times alone: what a round of each size took on the table's PC (`cost`)
+    against what it takes here.  The tokens say nothing about the PC, and a rule that picks a drafter when its text looks
+    good finds it worse than it looked."""
+
+    def __init__(self, g, keep, q0, n0, lead, cost, took, trust=2000.0, forget=0.999):
+        super().__init__(g, keep, q0, n0, lead)
+        self.cost, self.took, self.trust, self.forget = cost, took, trust, forget
+
+    def rate(self, d):
+        x, y = self.took[d]
+        return super().rate(d) * (x + self.trust) / (y + self.trust)
+
+    def observe(self, d, r, ms):
+        if ms > 0:
+            v, c = self.took[d], self.cost[d][min(r.T, 8)]
+            v[0], v[1] = v[0] * self.forget + c, v[1] * self.forget + min(ms, 4 * c)
+        super().observe(d, r, ms)
+
+
+class Both(Timed):
+    """Timed, each drafter's guesses counted apart: DFlash 2's later guesses fail more often than the MTP's two, so what each
+    drafter writes is known by the share of either's (`g[d][m]`: d's tok/s where m's guesses held so often)."""
+
+    def __init__(self, g, keep, q0, n0, lead, cost, took):
+        super().__init__(g, keep, q0, n0, lead, cost, took)
+        self.c = [[q0 * n0 / 2, (1 - q0) * n0 / 2], [q0 * n0 / 2, (1 - q0) * n0 / 2]]
+
+    def rate(self, d):
+        v = w = 0.0
+        for m in (MTP, DF):
+            n = sum(self.c[m])
+            x = min(max(self.c[m][0] / max(n, 1e-9), 0.0), 1.0) * 20 - 0.5
+            i = min(max(int(x), 0), 18)
+            f = min(max(x - i, 0.0), 1.0)
+            v += n * (self.g[d][m][i] * (1 - f) + self.g[d][m][i + 1] * f)
+            w += n
+        x, y = self.took[d]
+        return v / max(w, 1e-9) * (x + self.trust) / (y + self.trust)
+
+    def observe(self, d, r, ms):
+        super().observe(d, r, ms)
+        self.c = [[x * self.keep for x in c] for c in self.c]
+        self.c[d][0] += r.a
+        self.c[d][1] += r.a < r.T - 1
+
+
+def costs(data, skip):
+    """each drafter's median ms by the round's size, prompts but `skip`"""
+    out = []
+    for arm in ("mtp", "dflash2"):
+        by = defaultdict(list)
+        for k, rs in data.items():
+            if k[0] == arm and k[1] != skip:
+                for r in rs:
+                    if not (r.cold or r.sfx):
+                        by[min(r.T, 8)].append(r.ms)
+        med = {T: st.median(v) for T, v in by.items() if len(v) > 20}
+        out.append([med[min(med, key=lambda t: abs(t - T))] for T in range(9)])
+    return out
+
+
+def cross(data, skip, keep):
+    """[d][m]: d's tok/s by how often m's guesses had held up to there in the same prompt's trace, as table() counts it"""
+    names = ("mtp", "dflash2")
+    held = {}
+    for k, rs in data.items():
+        h = x = 0.0
+        at = []
+        for r in rs:
+            at.append(h / max(h + x, 1e-9))   # (before the round at r.p)
+            h, x = h * keep + r.a, x * keep + (r.a < r.T - 1)
+        held[k] = ([r.p for r in rs], at)
+    out = []
+    for d in names:
+        row = []
+        for m in names:
+            t, ms = [0.0] * 20, [0.0] * 20
+            for k, rs in data.items():
+                o = held.get((m, k[1], k[2]))
+                if k[0] != d or k[1] == skip or o is None:
+                    continue
+                for i, r in enumerate(rs):
+                    if i > 8 and not (r.cold or r.sfx) and r.p <= o[0][-1]:
+                        b = min(int(o[1][max(bisect.bisect_right(o[0], r.p) - 1, 0)] * 20), 19)
+                        t[b] += r.a + 1
+                        ms[b] += r.ms
+            g = []
+            for i in range(20):
+                j = range(max(i - 2, 0), min(i + 3, 20))
+                T, M = sum(t[n] for n in j), sum(ms[n] for n in j)
+                g.append(1000 * T / M if M > 500 else None)
+            known = [i for i, v in enumerate(g) if v]
+            g = [v if v else g[min(known, key=lambda j: abs(j - i))] for i, v in enumerate(g)]
+            for i in range(1, 20):
+                g[i] = max(g[i], g[i - 1])
+            row.append(g)
+        out.append(row)
+    return out
+
+
 class Window:   # the MTP's window by what its guesses' chances came to so far and what each size costs
     def __init__(self, prior=4.0, decay=0.995, step=None):
         self.prior, self.decay, self.step = prior, decay, step
@@ -393,7 +494,8 @@ def main():
     data = load(sys.argv[1])
     prompts = sorted({k[1] for k in data})
     rounds = sorted({k[2] for k in data})
-    extra = [float(x) for x in (sys.argv[2].split(",") if len(sys.argv) > 2 else (0.55, 0.0))]
+    more = [a for a in sys.argv[2:] if not a.startswith("--")]
+    extra = [float(x) for x in (more[0].split(",") if more else (0.55, 0.0))]
     shifts = [(0, 0), (1, 0), (0, 1), (2, 2)]
     print("answers", len(data), "| both loaded, ms a round more:", extra)
     for k in (0.85, 0.9, 0.94):
@@ -401,11 +503,11 @@ def main():
             print(f"tok/s by how often a guess holds (keep {k}), steps of .05 from 0, {d}:", " ".join(f"{v:.0f}" for v in g))
     loo = {(p, k): table(data, p, k) for p in prompts for k in (0.85, 0.9, 0.94)}
 
-    def show(name, make, scale=(1.0, 1.0), quiet=False, fixed=False):
+    def show(name, make, scale=(1.0, 1.0), quiet=False, fixed=False, base=None):
         rows, losses, sws = [], [], []
         for limit in (200, 700):
             row, sw = run_all(data, prompts, rounds, make, [0.0, 0.0] if fixed else extra, limit, shifts, scale)
-            losses.append(100 * sum(1 - v / b for v, b in zip(row, base[limit])) / len(row))
+            losses.append(100 * sum(1 - v / b for v, b in zip(row, (base or here)[limit])) / len(row))
             rows.append(row)
             sws.append(sw)
         if not quiet:
@@ -419,7 +521,9 @@ def main():
             out[limit] = [max(v) for v in zip(*rows)]
         return out
 
-    base = bases((1.0, 1.0))
+    here = bases((1.0, 1.0))
+    if "--timed" in sys.argv:
+        return timed(data, prompts, show, bases)
     print("\nprompts:", " ".join(prompts), "; first 200 tokens || first 700; loss against the better drafter alone, prompt by prompt")
     show("mtp alone", lambda p: Fixed(MTP), fixed=True)
     show("dflash2 alone", lambda p: Fixed(DF), fixed=True)
@@ -443,7 +547,7 @@ def main():
     show(f"known {top}", lambda p: Known(loo[(p, top[0])], *top))
     print("\nanother card: a drafter's rounds faster or slower than the table's (x MTP, x DFlash 2); mtp, df, today, today from df, rates, the table as it is, corrected as it goes, with tries")
     for scale in ((1.0, 1.0), (1.0, 0.8), (1.0, 1.25), (0.8, 1.0)):
-        base = bases(scale)
+        here = bases(scale)
         speed = [[0.0, 0.0], [0.0, 0.0]]
         speed2 = [[0.0, 0.0], [0.0, 0.0]]
         out = [show("", lambda p: Fixed(MTP), scale, True, True), show("", lambda p: Fixed(DF), scale, True, True), show("", lambda p: Today(), scale, True),
@@ -452,6 +556,39 @@ def main():
                show("", lambda p: Known(loo[(p, top[0])], *top, speed=speed2, tries=64), scale, True)]
         print(f"  {scale}: " + "  ".join(f"{a:.1f}/{b:.1f}" for a, b in out), " | learnt:", " ".join(f"{(t + 100) / (w + 100):.2f}" for t, w in speed),
               "|", " ".join(f"{(t + 100) / (w + 100):.2f}" for t, w in speed2))
+
+
+def timed(data, prompts, show, bases):
+    """the rules corrected by the rounds' times: the loss at 200 / 700 tokens on this PC, and where a drafter is slower"""
+    scales = ((1.0, 1.0), (1.0, 0.8), (1.0, 1.25), (0.8, 1.0), (1.25, 1.25), (0.6, 1.0))
+    cost = {p: costs(data, p) for p in prompts}
+    print("\nms by a round's size, 1..8: MTP", " ".join(f"{v:.1f}" for v in costs(data, None)[0][1:4]), "| DFlash 2",
+          " ".join(f"{v:.1f}" for v in costs(data, None)[1][1:]))
+    print("a drafter's rounds x MTP, x DFlash 2:", "  ".join(str(s) for s in scales))
+    base0 = {s: bases(s) for s in scales}
+
+    def line(name, make):
+        out = []
+        for s in scales:
+            took = [[0.0, 0.0], [0.0, 0.0]]
+            out.append(show("", lambda p: make(p, took), s, True, base=base0[s]))
+        print(f"{name:44s} " + "  ".join(f"{a:4.1f}/{b:4.1f}" for a, b in out) + f" | mean of the first {(out[0][0] + out[0][1]) / 2:.2f}, of all "
+              f"{sum(a + b for a, b in out) / 2 / len(out):.2f}")
+
+    for keep in (0.9, 0.94, 0.96, 0.98):
+        g1 = {p: table(data, p, keep) for p in prompts}
+        g2 = {p: cross(data, p, keep) for p in prompts}
+        for q0, n0 in ((0.8, 6),) if keep != 0.96 else ((0.7, 6), (0.8, 6), (0.8, 12), (0.8, 20)):
+            for lead in (0.0, 0.03, 0.07, 0.1):
+                a = (keep, q0, n0, lead)
+                if lead == 0.07:
+                    line(f"table alone {a}", lambda p, t: Known(g1[p], *a))
+                line(f"timed {a}", lambda p, t: Timed(g1[p], *a, cost[p], t))
+                line(f"timed, counted apart {a}", lambda p, t: Both(g2[p], *a, cost[p], t))
+    for keep in (0.94, 0.96):
+        for d, row in zip(("MTP", "DFlash 2"), cross(data, None, keep)):
+            for m, g in zip(("the MTP's", "DFlash 2's"), row):
+                print(f"keep {keep}, {d} by how often {m} guesses held:", " ".join(f"{v:.0f}" for v in g))
 
 
 if __name__ == "__main__":
