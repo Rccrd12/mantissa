@@ -1,6 +1,5 @@
 // src/kernels/cuda/kv_q8.cu - see include/strata/kernels/kv_q8.hpp.
 #include "strata/kernels/kv_q8.hpp"
-#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
@@ -33,7 +32,6 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
                                     int head_dim, int page_size, KvHostPools host) {
-    STRATA_PDL_ENTRY();
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const bool is_v = blockIdx.z == 1;
@@ -73,7 +71,6 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
-    STRATA_PDL_ENTRY();
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 4;
     const long long total = n_ids * kv_heads * per;
@@ -108,8 +105,10 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
                        const KvHostPools* host) {
     validate(s, "kv_append_q8");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
-    strata::kernels::pdl::launch(kv_append_q8_kernel, grid, KV_Q8_GROUP, 0, (cudaStream_t) stream, k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{});
+    kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(k_q, v_q, k_scale, v_scale, page_table, step,
+                                                                         kcur, vcur, (int) s.n_head_kv,
+                                                                         (int) s.head_dim, (int) s.page_size,
+                                                                         host ? *host : KvHostPools{});
     check("kv_append_q8 launch");
 }
 
@@ -120,8 +119,9 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
     if (max_ids <= 0) return;
     const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
     const unsigned blocks = (unsigned) ((total + 255) / 256);
-    strata::kernels::pdl::launch(kv_gather_q8_kernel, blocks, 256, 0, (cudaStream_t) stream, k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        k_scratch, v_scratch);
+    kv_gather_q8_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(k_q, v_q, k_scale, v_scale, page_table, ids, step,
+                                                                   (int) s.n_head_kv, (int) s.head_dim,
+                                                                   (int) s.page_size, k_scratch, v_scratch);
     check("kv_gather_q8 launch");
 }
 

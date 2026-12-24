@@ -418,7 +418,6 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
-                          src/kernels/cuda/pdl.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -467,17 +466,6 @@ if(STRATA_ENABLE_CUDA)
     add_executable(qsa_prompt_attn_parity src/kernels/qsa_prompt_attn_parity.cpp)
     target_include_directories(qsa_prompt_attn_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-  endif()
-  # the Volta grouped-WMMA prompt experts (MANTISSA_PF_WMMA) against a double reference over the same FP16 weights
-  # (GPU, synthetic, no model); skips with 77 below sm_70
-  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-    add_executable(pf_wmma_parity src/kernels/pf_wmma_parity.cpp)
-    target_include_directories(pf_wmma_parity PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(pf_wmma_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-    add_test(NAME pf_wmma_parity COMMAND pf_wmma_parity)
-    # (its double reference is the long part: ~1 min on a 3 GHz desktop CPU since it reads the FP16 values once;
-    # the bound leaves room for a slower CPU under ctest -j)
-    set_tests_properties(pf_wmma_parity PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
   endif()
   # the VRAM experts with several tokens a group (a weight row read once for 2 or 4 of them) against each token in a
   # group of its own, bit for bit, every expert format (GPU, synthetic, no model); skips with 77 without a GPU
@@ -642,7 +630,7 @@ if(STRATA_ENABLE_CUDA)
     target_include_directories(ik2_kernels PUBLIC ${_strata_gpu_include_directories} src/ik2)
     target_include_directories(ik2_kernels PRIVATE include)
     target_link_libraries(ik2_kernels PUBLIC ${_strata_gpu_runtime_target})
-    # the engine: the experts in pinned host memory, a cache of them in VRAM; one GPU, or two (IK2_EP=1 / IK2_TP=1)
+    # the engine: the experts in pinned host memory, a cache of them in VRAM; one GPU, or two (IK2_EP=1)
     add_executable(mantissa-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp)
     if(MSVC)
       target_compile_options(ik2_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
@@ -660,15 +648,6 @@ if(STRATA_ENABLE_CUDA)
         set_source_files_properties(src/ik2/ik2_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
       endif()
       set_property(SOURCE src/ik2/ik2_cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS IK2_CPU_AVX2=1)
-    endif()
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-      find_package(OpenMP QUIET COMPONENTS CXX)
-      if(OpenMP_CXX_FOUND)
-        target_sources(mantissa-ik2 PRIVATE src/ik2/ik2_cpu_deep.cpp)
-        set_source_files_properties(src/ik2/ik2_cpu_deep.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
-        target_compile_definitions(mantissa-ik2 PRIVATE IK2_HOST_AVX2=1)
-        target_link_libraries(mantissa-ik2 PRIVATE OpenMP::OpenMP_CXX)
-      endif()
     endif()
     target_include_directories(mantissa-ik2 PRIVATE include)
     target_link_libraries(mantissa-ik2 PRIVATE ik2_kernels ${_strata_gpu_blas_target} Threads::Threads ${CMAKE_DL_LIBS})

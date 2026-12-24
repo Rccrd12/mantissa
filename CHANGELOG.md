@@ -98,6 +98,11 @@ added later from the same place. One that another quant of the model already has
 **Another quant of Gemma 4 or Inkling 2 Mini is set up beside the first**, with a config of its own. It took the first
 one's place.
 
+**60 experimental switches are gone from the engines, with the code behind them**: 18 for Qwen, 18 for Inkling, 18 for
+Mistral and 6 for Gemma 4 and the models that share its engine. They were tries that stayed off because they were no
+faster, or changed the answers. None was in the app or in a config the setup writes, and the answers are the same. A
+config that still sets one of them starts as before: the name is ignored.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page

@@ -2,8 +2,8 @@
 // pool's plan (expert_source.cpp, the GPU share when every routed expert is resident), word for word (GPU, synthetic).
 //
 // Routed ids with repeats (T tokens x K, a few hot experts), slots by index or by per-slot offsets, both plan widths
-// the windows use; then the two ways a plan can fail: E-6's (skip given: *skip = 0, the plan left to the host) and the
-// all-resident window's (skip null: an empty plan and *plan_err = 1).  Exits 77 (skipped) without a GPU.
+// the windows use; then a routed expert that is not resident (an empty plan and *plan_err = 1).  Exits 77 (skipped)
+// without a GPU.
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -64,13 +64,12 @@ int main() {
     for (int s = 0; s < NSLOT; ++s) off[s] = (unsigned long long) s * blob + (unsigned long long) (s % 7) * 4096;
     int32_t *d_ids = nullptr, *d_res = nullptr, *d_pl = nullptr;
     unsigned long long* d_off = nullptr;
-    uint32_t *d_skip = nullptr, *h_err = nullptr, *m_err = nullptr;
+    uint32_t *h_err = nullptr, *m_err = nullptr;
     const int64_t capx_max = 8 * 10;
     CK(cudaMalloc(&d_ids, 128 * 4));
     CK(cudaMalloc(&d_res, NE * 4));
     CK(cudaMalloc(&d_pl, words_of(capx_max) * 4 + 64));
     CK(cudaMalloc(&d_off, NSLOT * 8));
-    CK(cudaMalloc(&d_skip, 64));
     CK(cudaHostAlloc((void**) &h_err, 64, cudaHostAllocMapped));
     CK(cudaHostGetDevicePointer((void**) &m_err, h_err, 0));
     CK(cudaMemcpy(d_off, off.data(), NSLOT * 8, cudaMemcpyHostToDevice));
@@ -93,26 +92,22 @@ int main() {
                 CK(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice));
                 CK(cudaMemcpy(d_res, res.data(), NE * 4, cudaMemcpyHostToDevice));
                 CK(cudaMemcpy(d_pl, got.data(), got.size() * 4, cudaMemcpyHostToDevice));
-                CK(cudaMemset(d_skip, 0, 64));
-                const bool with_skip = (rep % 4) == 1;
                 strata::kernels::resident_plan(d_ids, n, k, d_res, NE, base, by_off ? d_off : nullptr, (long long) blob,
-                                               d_pl, capx, with_skip ? d_skip : nullptr, 5u, nullptr, m_err);
+                                               d_pl, capx, nullptr, m_err);
                 CK(cudaDeviceSynchronize());
                 CK(cudaMemcpy(got.data(), d_pl, got.size() * 4, cudaMemcpyDeviceToHost));
-                uint32_t skip = 0;
-                CK(cudaMemcpy(&skip, d_skip, 4, cudaMemcpyDeviceToHost));
                 ++cases;
-                bool ok = got == want && (!with_skip || skip == 5u);
+                const bool ok = got == want;
                 if (!ok && fails < 5) {
                     size_t w = 0;
                     while (w < got.size() && got[w] == want[w]) ++w;
-                    std::printf("FAIL k=%d T=%d rep=%d: first difference at word %zu (%d, host %d), skip %u\n", k, T, rep, w,
-                                w < got.size() ? got[w] : 0, w < want.size() ? want[w] : 0, skip);
+                    std::printf("FAIL k=%d T=%d rep=%d: first difference at word %zu (%d, host %d)\n", k, T, rep, w,
+                                w < got.size() ? got[w] : 0, w < want.size() ? want[w] : 0);
                 }
                 fails += !ok;
             }
     // a routed expert not resident
-    for (int with_skip = 0; with_skip < 2; ++with_skip) {
+    {
         const int k = 8, n = 64;
         const int64_t capx = 64;
         std::vector<int32_t> res(NE, 3), ids(n);
@@ -122,21 +117,14 @@ int main() {
         CK(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_res, res.data(), NE * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_pl, pl.data(), pl.size() * 4, cudaMemcpyHostToDevice));
-        const uint32_t seven = 7u;
-        CK(cudaMemcpy(d_skip, &seven, 4, cudaMemcpyHostToDevice));
         *(volatile uint32_t*) h_err = 0;
-        strata::kernels::resident_plan(d_ids, n, k, d_res, NE, base, nullptr, (long long) blob, d_pl, capx,
-                                       with_skip ? d_skip : nullptr, 5u, nullptr, m_err);
+        strata::kernels::resident_plan(d_ids, n, k, d_res, NE, base, nullptr, (long long) blob, d_pl, capx, nullptr, m_err);
         CK(cudaDeviceSynchronize());
         CK(cudaMemcpy(pl.data(), d_pl, 3 * 4, cudaMemcpyDeviceToHost));
-        uint32_t skip = 0;
-        CK(cudaMemcpy(&skip, d_skip, 4, cudaMemcpyDeviceToHost));
         const uint32_t perr = *(volatile uint32_t*) h_err;
-        const bool ok = with_skip ? (skip == 0 && perr == 0 && pl[0] == 9)
-                                  : (skip == 7u && perr == 1 && pl[0] == 0 && pl[1] == 0 && pl[2] == 0);
+        const bool ok = perr == 1 && pl[0] == 0 && pl[1] == 0 && pl[2] == 0;
         ++cases;
-        if (!ok) std::printf("FAIL a missing expert, skip %s: skip %u, plan_err %u, counts %d %d %d\n",
-                             with_skip ? "given" : "null", skip, perr, pl[0], pl[1], pl[2]);
+        if (!ok) std::printf("FAIL a missing expert: plan_err %u, counts %d %d %d\n", perr, pl[0], pl[1], pl[2]);
         fails += !ok;
     }
     std::printf("resident_plan: %d of %d cases as the host's plan\n", cases - fails, cases);

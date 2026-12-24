@@ -504,10 +504,6 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
-    // A/B only: MANTISSA_KV_RING_OFF keeps the drafter fully resident, MANTISSA_KV_MAIN_OFF the main layers
-    static const bool ring_off = std::getenv("MANTISSA_KV_RING_OFF") != nullptr;
-    static const bool main_off = std::getenv("MANTISSA_KV_MAIN_OFF") != nullptr;
-    if (ring_cells > 0 ? ring_off : main_off) return p;
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
@@ -720,7 +716,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_int8 = g_kv_int8 && !g_kv_q4;
     st.kv_q4 = g_kv_q4;
     st.kv_nvfp4 = g_kv_q4 && g_kv_nvfp4;
-    st.kv_rotate = st.kv_q4 && (!st.kv_nvfp4 || strata::kernels::kv_nvfp4_rotate_env());
+    st.kv_rotate = st.kv_q4 && !st.kv_nvfp4;
     // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
     // mtp.cpp). Streamed mode is refused outright; generate.cpp validates it too, this is the backstop.
     if (g_kv_hybrid && ring_cells <= 0) {
@@ -1139,7 +1135,7 @@ if (st.kv_hybrid) {
     kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, st.step, b.kcur, b.kcur, s, stream, nullptr);   // mode 0: no host mirror
     strata::kernels::kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, st.step, b.vcur, b.vcur, s, stream, nullptr);
 } else if (st.kv_q4) {
-    if (st.kv_rotate) {   // Q4_0: rotated K and V (kv_q4.hpp); NVFP4 only with MANTISSA_KV_NVFP4_ROTATE=1
+    if (st.kv_rotate) {   // Q4_0: rotated K and V (kv_q4.hpp); NVFP4 isn't
         strata::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);
         strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
     }

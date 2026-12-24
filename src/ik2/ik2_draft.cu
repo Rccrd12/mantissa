@@ -153,8 +153,6 @@ struct Drafter {
     int n_rows = 0;
     const int8_t* head_q8 = nullptr;      // the target's head as planar Q8_0 (set_head_q8): the base logits through it
     const uint16_t* head_q8d = nullptr;
-    int* shortlist = nullptr;
-    float* shortlist_scores = nullptr;
     cublasHandle_t blas;
     cudaStream_t s;
     size_t vram = 0;
@@ -197,41 +195,6 @@ __global__ void pack_f16_strided_kernel(const float* src, int m, int n_rows, int
     const int r = blockIdx.y;
     if (i < m) dst[(size_t) r * n_rows + r0 + i] = __half_as_ushort(__float2half_rn(src[(size_t) r * m + i]));
 }
-
-// Each warp keeps the strongest base candidate among 32 vocabulary entries.
-// Only the drafter uses this shortlist; the target still verifies the full vocabulary.
-__global__ void draft_shortlist(const float* base, int ld, int vocab, int stride, int* picks) {
-    const int token = blockIdx.x * blockDim.x + threadIdx.x;
-    const int row = blockIdx.y;
-    float val = token < vocab ? base[(size_t)row * ld + token] : -INFINITY;
-    int idx = token;
-    for (int step = 16; step; step >>= 1) {
-        float v = __shfl_down_sync(0xffffffff, val, step);
-        int j = __shfl_down_sync(0xffffffff, idx, step);
-        if (v > val || (v == val && j < idx)) val = v, idx = j;
-    }
-    if (!(threadIdx.x & 31) && token < vocab) picks[row * stride + token / 32] = idx;
-}
-__global__ void fold_vocab_rows(const float* src, int m, int r0, int R, uint16_t* dst) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < m * R) {
-        const int i = idx / R, r = idx % R;
-        dst[(size_t)(r0 + i) * R + r] = __half_as_ushort(__float2half_rn(src[(size_t)r * m + i]));
-    }
-}
-__global__ void shortlist_gemv(const int* ids, int n, const uint16_t* W, const float* x, const float* base,
-                               const uint16_t* bias, int R, float* scores) {
-    const int lane = threadIdx.x & 31;
-    const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    if (i >= n) return;
-    const int token = ids[i];
-    float dot = 0.0f;
-    for (int r = lane; r < R; r += 32)
-        dot = fmaf(__half2float(__ushort_as_half(W[(size_t)token * R + r])), x[r], dot);
-    for (int step = 16; step; step >>= 1) dot += __shfl_down_sync(0xffffffff, dot, step);
-    if (lane == 0) scores[i] = dot + base[token] + __half2float(__ushort_as_half(bias[token]));
-}
-__global__ void shortlist_pick(int* out, const int* ids) { *out = ids[*out]; }
 
 uint16_t* up16(Drafter* d, const std::vector<uint16_t>& v) {
     uint16_t* p = dalloc<uint16_t>(v.size());
@@ -406,11 +369,6 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
 void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
     const int C = d->C, R = d->R;
     d->n_rows = n_rows;
-    if (getenv("IK2_DRAFT_SHORTLIST") && atoi(getenv("IK2_DRAFT_SHORTLIST"))) {
-        const int stride = (n_rows + 31) / 32;
-        d->shortlist = dalloc<int>((kBlock - 1) * stride);
-        d->shortlist_scores = dalloc<float>(stride);
-    }
     // fold_w [R][n_rows] = (lm . hidden_out)^T, fold_b [n_rows] = lm . b (stored as FP16 to halve Markov traffic).
     // Compute chunked in F32 (like inkling2_mtp.py's 4096-row double() fold) so BF16 hout_w/b never underflow FP16
     // before the C=4608 inner product, then round once to FP16.
@@ -435,10 +393,7 @@ void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
         f16_to_f32_kernel<<<(unsigned) ((elems + 255) / 256), 256, 0, d->s>>>(lm_f16 + (size_t) r0 * C, elems, dlm);
         cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
         cb(cublasSgemv(d->blas, CUBLAS_OP_T, C, m, &one, dlm, C, dhb, 1, &zero, dfb, 1), "fold b");
-        if (d->shortlist)
-            fold_vocab_rows<<<(m * R + 255) / 256, 256, 0, d->s>>>(dfw, m, r0, R, d->fold_w);
-        else
-            pack_f16_strided_kernel<<<dim3((unsigned) ((m + 255) / 256), (unsigned) R), 256, 0, d->s>>>(
+        pack_f16_strided_kernel<<<dim3((unsigned) ((m + 255) / 256), (unsigned) R), 256, 0, d->s>>>(
             dfw, m, n_rows, r0, d->fold_w);
         k::to_f16(dfb, (size_t) m, d->fold_b + r0, d->s);
     }
@@ -504,10 +459,6 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
         k::q8_tile(d->head_q8, d->head_q8d, n_rows, C, (const uint16_t*) d->x16, proposals, d->base, n_rows, d->s);
     else
         gemm_h(d, lm_f16, n_rows, C, d->x16, proposals, d->base, n_rows);
-    const int shortlist_n = (n_vocab + 31) / 32;
-    if (d->shortlist)
-        draft_shortlist<<<dim3((n_vocab + 127) / 128, proposals), 128, 0, d->s>>>(
-            d->base, n_rows, n_vocab, shortlist_n, d->shortlist);
     // the Markov head, a token at a time (note: k::rnn_gates keeps state/latent in F32 whereas SGLang mtp.py
     // rounds intermediate gate/tanh ops to BF16; fused argmax_gemv_f16 reads FP16 fold_w/fold_b + F32 base/latent)
     cu(cudaMemsetAsync(d->state, 0, d->R * 4, d->s), "state");
@@ -515,16 +466,8 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
         k::rnn_inputs(d->state, d->w1, d->toks + t, d->h + (size_t) (t + 1) * C, d->f_rnn, d->R, C, d->rnn_in, d->s);
         gemm_bf(d, d->rnn_w, 3 * d->R, 2 * d->R + 2 * C, d->rnn_in, 1, d->proj, 3 * d->R);
         k::rnn_gates(d->proj, d->rnn_b, d->R, d->state, d->latent, d->s);
-        if (d->shortlist) {
-            const int* ids = d->shortlist + t * shortlist_n;
-            shortlist_gemv<<<(shortlist_n + 3) / 4, 128, 0, d->s>>>(ids, shortlist_n, d->fold_w, d->latent,
-                d->base + (size_t)t * n_rows, d->fold_b, d->R, d->shortlist_scores);
-            k::argmax_sum(d->shortlist_scores, nullptr, nullptr, shortlist_n, d->toks + t + 1, d->s);
-            shortlist_pick<<<1, 1, 0, d->s>>>(d->toks + t + 1, ids);
-        } else {
-            k::argmax_gemv_f16(d->fold_w, n_rows, d->latent, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
+        k::argmax_gemv_f16(d->fold_w, n_rows, d->latent, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
                            d->toks + t + 1, d->s);
-        }
     }
     cu(cudaMemcpyAsync(d->h_out, d->toks + 1, proposals * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
     cu(cudaStreamSynchronize(d->s), "propose");
