@@ -7,6 +7,35 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.
+
+**Gemma 4, GLM-4.7-Flash and Inkling 2 Mini against llama.cpp's own expert cache**, b13654 tuned by its
+`moe-cache-tune.py`: Mantissa was ahead on every prompt, reading and writing. The tables are on each model's page.
+
+**Gemma 4, GLM-4.7-Flash and the other models of the MoE engine: long prompts 2.6 times as fast.** An 8,000-token prompt
+reads at 2,680 tok/s with Gemma 4 instead of 1,040: the attention reads the conversation once for all its heads, and the
+experts go to the GPU 16 at a time while the next layer's are copied. GLM-4.7-Flash keeps its speed after a long prompt,
+46 tok/s where it fell to 9. The drafter guesses up to 4 tokens a round and stops at an unlikely one, and the guesses
+taken from the conversation are as many as pay for themselves.
+
+**Inkling 2 Mini writes about 10% faster**, with the same tokens: the CPU computes the NVFP4 experts with 16-bit
+integers.
+
+**Mistral 5 Nano reads an 8,000-token prompt in 7.5 s instead of 27**, and a short one in about 0.6 s instead of 1. A
+prompt is read in passes of up to 8,192 tokens (`NEMO_BATCH`), each expert crosses to the GPU once a pass, and the pass's
+buffers are lent by the expert cache.
+
+**Qwen4 35B A3B reads a prompt of about 1,000 tokens 27% faster.** The CPU computes the experts with the fewest tokens
+while the GPU computes the others, as it already did while writing. `MANTISSA_PREFILL_CPU=0` turns it off.
+
+**With Drafting on MTP or Off, Qwen4 35B A3B's expert cache filled a step late.** An expert that had just reached the GPU
+waited one more token before it was used.
+
+**Every engine asks Windows for full speed behind other windows**, as Qwen's already did: Windows runs a program whose
+windows are all in the background on the slow cores.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page
