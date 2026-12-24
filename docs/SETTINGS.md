@@ -138,7 +138,7 @@ It starts llama.cpp with each value and measures the same answers and prompts:
   With images on it is 256 from the start, beside the room the image encoder needs;
 - `--threads`: two cores less than llama.cpp's own, two thirds and half of them, when part of the model is still on the CPU;
 - `--ubatch-size`, how many tokens of a prompt it reads at once (512 by default): 1024 and 2048, kept only when prompts are
-  read at least 10% faster and answers are not slower.
+  read at least 10% faster and answers are not slower. Not with `--cpu-weights`: the VRAM it takes is needed there.
 
 What wins is measured again against the defaults, and stays only when it wins both times. None of them changes what the
 model writes. It takes one to five minutes. The result is kept for this PC, the context and images: a change of one of

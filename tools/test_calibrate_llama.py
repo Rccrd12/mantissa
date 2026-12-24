@@ -87,7 +87,7 @@ class Measure(unittest.TestCase):
             res, starts = tune(speed)
         self.assertEqual(res["settings"], {"--cpu-weights": "3342"})    # (3982, with 384 MiB kept free and not 1024)
         self.assertEqual(res["report"]["gain"], 1.333)
-        self.assertFalse([s for s in starts if "--fit-target" in s])
+        self.assertFalse([s for s in starts if "--fit-target" in s or "--ubatch-size" in s])
         self.assertEqual([s["--threads"] for s in starts if "--threads" in s], [10])   # (slower: fewer are not tried)
 
     def test_threads_with_the_model_split(self):

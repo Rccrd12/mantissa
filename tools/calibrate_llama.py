@@ -247,7 +247,10 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
             state="skip")
 
     threads = [] if best.whole or not best.threads else thread_values(best.threads)
-    todo[0] = len(threads) + len(UBATCHES) + 2
+    # a larger batch takes VRAM: with the weights placed by Mantissa it would be the VRAM kept free, and llama.cpp ran out
+    # of it on 8 GB with 2048 and was 100 MiB from it with 1024
+    ubatches = [u for u in UBATCHES if u <= bench.n_read] if PLACE not in chosen else []
+    todo[0] = len(threads) + len(ubatches) + 2
     begin("threads")
     before["threads"] = best
     if threads:
@@ -257,7 +260,10 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
 
     begin("ubatch")
     before["ubatch"] = best
-    try_values("ubatch", UBATCH, [u for u in UBATCHES if u <= bench.n_read], reads_faster, "read")
+    if ubatches:
+        try_values("ubatch", UBATCH, ubatches, reads_faster, "read")
+    else:
+        end("ubatch", "The VRAM holds weights instead" if PLACE in chosen else "Skipped", state="skip")
 
     write_gain, last = 1.0, base_run
     if chosen:
