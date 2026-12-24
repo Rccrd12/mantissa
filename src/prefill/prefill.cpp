@@ -135,20 +135,9 @@ inline uint64_t ring_bytes(int ring) {
 constexpr int DG_GROUP = 16;
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 
-// F-1: MANTISSA_GR_UNFUSED=1 keeps the FP32 copy of the normalized rows (gr_norm + gr_mix), the A/B arm
-inline bool gr_unfused() {
-    static const bool v = [] { const char* e = std::getenv("MANTISSA_GR_UNFUSED"); return e && e[0] == '1'; }();
-    return v;
-}
-
-// The hyper-connection read's up projection and its mix as one kernel (gr_upmix, Strata's STRATA_HC_UPMIX, on by default
-// on NVIDIA there): the T x 4 n_embd FP32 `gated` is neither written nor read back.  On chunks of
-// HC_UPMIX_MIN_T tokens or more: below that cuBLAS's up GEMM takes another kernel, rounding-level apart.
-// MANTISSA_HC_UPMIX=0: the GEMM and gr_mix_r as before (the A/B; pf_hc_gdn_parity compares the two on the card).
-inline bool hc_upmix() {
-    static const bool v = [] { const char* e = std::getenv("MANTISSA_HC_UPMIX"); return e == nullptr || e[0] != '0'; }();
-    return v;
-}
+// The hyper-connection read's up projection and its mix as one kernel (gr_upmix, from Strata): the T x 4 n_embd FP32
+// `gated` is neither written nor read back.  On chunks of HC_UPMIX_MIN_T tokens or more: below that cuBLAS's up GEMM
+// takes another kernel, rounding-level apart (the GEMM and gr_mix_r then, and on cards before sm_80).
 constexpr int64_t HC_UPMIX_MIN_T = 33;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -318,7 +307,7 @@ struct Prefill::Impl {
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
-    float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+    float *emb = nullptr, *R = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
@@ -348,7 +337,7 @@ struct Prefill::Impl {
     void *Xq = nullptr, *Hq = nullptr;
     float* H = nullptr;
     int32_t *ids_identity = nullptr, *bounds_dev = nullptr;
-    int32_t* dense_bounds = nullptr;          // MANTISSA_PF_DENSE_MMQ: one product's bounds (dense_mmq)
+    int32_t* dense_bounds = nullptr;          // one product's bounds (dense_mmq)
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
     std::vector<int32_t> bounds_host;
     std::unique_ptr<mmq::Context> mmq_ctx;
@@ -356,7 +345,7 @@ struct Prefill::Impl {
     // The grouping tables in mapped pinned memory, [ids | slot | src] of T_max * K each, then the MMQ bounds: kernels
     // read and write them in place.  A cudaMemcpyAsync of them queues behind the expert blobs the copy stream already
     // holds (up to `ring` of them, ~70 us each), and the GPU idles meanwhile - measured 4.2 s of a 128K prompt's
-    // 70 s at the default ring, 0.7 s with a 16-slot one.  MANTISSA_GROUP_COPY=1: the copies (the A/B arm).
+    // 70 s at the default ring, 0.7 s with a 16-slot one.  Null when the pinned memory is refused: the copies.
     int32_t* grp_host = nullptr;
     int32_t* grp_dev = nullptr;          // its device alias
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
@@ -658,11 +647,8 @@ bool fused_any() {
 // buffer (the 'dequant' phase: 2.2 s of a 32K prompt's 18 s on an RTX 5070 Laptop, UD-IQ4_XS).  Every layer must be
 // on MMQ in one GGUF-native format pair whose blob is [gate | up | down] as MMQ reads it, with rows of whole 256-value
 // tiles (MMQ then reads nothing past an expert's matrix, so a group's unused places can hold anything).
-// MANTISSA_PREFILL_DIRECT=0: the slots and the gather (the A/B arm).
 bool dg_wanted() {
     static const bool fmt_ok = [] {
-        const char* e = std::getenv("MANTISSA_PREFILL_DIRECT");
-        if (e && std::atoi(e) == 0) return false;
         // (the fused kernels read each expert from a ring slot, which the direct groups' buffers replace)
         if (fused_any()) return false;
         const MmqPlan& mp = mmq_plan();
@@ -682,12 +668,10 @@ bool dg_wanted() {
 // chunk under STREAM_ALL_MIN (a short last one), and the fused kernels' own data (int8 activations a token, int8 H a
 // routed row) is far smaller than MMQ's q8_1 rows a routed row and FP32 H - what lets the chunk grow.  One CUDA device
 // only: fused_plan is asked on the prompt path's device, and with one card the sizing (bytes_needed, before init) and
-// init ask the same one.  MANTISSA_PREFILL_FUSED_BUFS=0: MMQ's sizes at every chunk (the A/B).
+// init ask the same one.
 bool fused_bufs(size_t T) {
 #if defined(STRATA_PREFILL_FUSED)
     static const bool on = [] {
-        const char* e = std::getenv("MANTISSA_PREFILL_FUSED_BUFS");
-        if (e != nullptr && e[0] == '0') return false;
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n != 1) { cudaGetLastError(); return false; }
         const MmqPlan& mp = mmq_plan();
@@ -840,8 +824,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
     {
         const size_t need = 3 * T * K + (size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2));
-        const char* gc = std::getenv("MANTISSA_GROUP_COPY");
-        if (m.grp_n < need && !(gc && gc[0] == '1')) {
+        if (m.grp_n < need) {
             if (m.grp_host) cudaFreeHost(m.grp_host);
             m.grp_host = m.grp_dev = nullptr;
             m.grp_n = m.grp_tk = 0;
@@ -906,7 +889,6 @@ bool Prefill::carve(size_t T, void* alloc) {
     core::SessionState& ss = *m.ss;
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
-    m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
     m.xn16 = o.take<uint16_t>(T * D, ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
     m.inj = o.take<float>(T * HC, ok);   // (gated: in the region, below)
@@ -1054,9 +1036,8 @@ int64_t Prefill::chunk() const { return impl_->T; }
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err) {
     Impl& m = *impl_;
-    static const bool off = [] { const char* v = std::getenv("MANTISSA_MTP_BATCH"); return v != nullptr && v[0] == '0'; }();
     core::QsaState& st = mtp.kv_state_rw();
-    if (off || n <= 0 || m.g == nullptr || m.region == nullptr || st.kv_mode != 0 || st.kv_hybrid ||
+    if (n <= 0 || m.g == nullptr || m.region == nullptr || st.kv_mode != 0 || st.kv_hybrid ||
         mtp.device() != m.device)
         return false;
     const auto t0 = Clock::now();
@@ -1085,9 +1066,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
     // mixed_h, K and V (KV each), the token id
     // E-9: the drafter's Q8_0 matrices through Q8_1 x Q8_0 MMQ - its own pass's integer dot products (mmvq), so
-    // its K/V stay close to what the drafter computes itself; MANTISSA_MTP_BATCH_F16=1: FP16 GEMMs (the A/B)
-    static const bool f16_only = [] { const char* v = std::getenv("MANTISSA_MTP_BATCH_F16"); return v && v[0] == '1'; }();
-    const bool q8 = !f16_only && mmq::built() && mmq::supported(kQ8_0);
+    // its K/V stay close to what the drafter computes itself (FP16 GEMMs without MMQ)
+    const bool q8 = mmq::built() && mmq::supported(kQ8_0);
     const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 4 * g.hc : 0);
     const int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
@@ -1212,10 +1192,8 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
-    // `carve`'s order: emb, R, xn (only unfused), the row scales, xn16, lo, lo16, inj, mixed, its images, bo (gated is
-    // in the region).  Counting xn always overstated a chunk's bytes by T x 4 n_embd floats and made the auto chunk smaller.
+    // `carve`'s order: emb, R, the row scales, xn16, lo, lo16, inj, mixed, its images, bo (gated is in the region)
     f(T * N); f(T * D);
-    if (gr_unfused()) f(T * D);
     f(T * HC); o.take<uint16_t>(T * D, ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
@@ -1262,7 +1240,7 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     return true;
 }
 
-// The hyper-connection weights: the pack's BF16 copy, or (MANTISSA_HC_NATIVE) the GGUF's Q8_0 blocks dequantized to
+// The hyper-connection weights: the pack's BF16 copy, or the GGUF's Q8_0 blocks dequantized to
 // BF16 per chunk - the same BF16 values `iq_pack.py --compat-bf16` writes, so either way the product is the same.
 bool hc_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
              std::string& err) {
@@ -1278,11 +1256,6 @@ bool hc_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, in
 // 0.7.2 moved its Q8_0 dense products the same way.  Projections that read the same rows share one rounding; the rows
 // go in slices whose q8_1 image fits the dense scratch.  On the 8 GB laptop (GSQ-RCO IQ3_XXS): 21K-token prompts
 // +4.4%, 6K +5.8%.  The shared expert (512 rows) and the hyper-connection products measured no faster: they stay.
-// MANTISSA_PF_DENSE_MMQ=0: the FP16 path for every projection (the A/B).
-bool dense_mmq_wanted() {
-    static const bool v = [] { const char* e = std::getenv("MANTISSA_PF_DENSE_MMQ"); return e == nullptr || e[0] != '0'; }();
-    return v;
-}
 struct DenseQ8 {
     mmq::Context* ctx = nullptr;
     uint8_t* scratch = nullptr;      // the Gemm's dequant scratch
@@ -1448,9 +1421,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, m.T * K + (int64_t) MMQ_IDS_PAD, m.cs);
-    // the dense projections through MMQ (dense_mmq) unless MANTISSA_PF_DENSE_MMQ=0, else the FP16 path
+    // the dense projections through MMQ (dense_mmq) where it is built, else the FP16 path
     DenseQ8 dq;
-    if (dense_mmq_wanted() && mmq::built() && m.ids_identity != nullptr && m.mmq_ctx) {
+    if (mmq::built() && m.ids_identity != nullptr && m.mmq_ctx) {
         if (m.dense_bounds == nullptr && cudaMalloc((void**) &m.dense_bounds, 16) == cudaSuccess)
             m.owned.push_back(m.dense_bounds);
         dq.ctx = m.mmq_ctx.get();
@@ -1460,7 +1433,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         dq.bounds = m.dense_bounds;
         dq.stream = m.cs;
         if (static bool said = false; !said && (said = true))
-            std::fprintf(stderr, "mantissa prefill: dense projections on MMQ (int8 tensor cores; MANTISSA_PF_DENSE_MMQ=0: FP16)\n");
+            std::fprintf(stderr, "mantissa prefill: dense projections on MMQ (int8 tensor cores)\n");
     }
     // a native projection, or several over the same rows: MMQ when dense_mmq takes them, else each on the FP16 path
     auto nproj = [&](const uint16_t* X, int64_t T, std::initializer_list<std::pair<const core::WeightRef*, float*>> outs,
@@ -1478,13 +1451,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // after this one is read on a thread while the GPU runs this one, into the other of two buffers.  The rows
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
     const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
-    // the PLE block batched over the chunk: the pinned postops and a BF16 or GGUF-native key (else token by token);
-    // MANTISSA_PLE_BATCH=0 keeps the per-token block (the A/B)
-    static const bool ple_batch_env = [] {
-        const char* v = std::getenv("MANTISSA_PLE_BATCH");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    const bool ple_batch = ple_on && ple_batch_env && strata::kernels::ple_native_postops_enabled() &&
+    // the PLE block batched over the chunk: the pinned postops and a BF16 or GGUF-native key (else token by token)
+    const bool ple_batch = ple_on && strata::kernels::ple_native_postops_enabled() &&
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * D + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     // The chunks this call reads: Strata's equal cut (its include/strata/prefill/equal_cut_rule.hpp, MIT): a prompt
@@ -1617,9 +1585,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             stats_.ms_ple += ms_since(tp);
             return true;
         };
-        // MANTISSA_PLE_BESIDE=0: the rows land before layer 0, as before (the A/B)
-        static const bool ple_beside = [] { const char* v = std::getenv("MANTISSA_PLE_BESIDE"); return v == nullptr || v[0] != '0'; }();
-        if (!ple_beside && !ple_land()) return false;
         for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
         // ---- the QSA step records of every position in the chunk
         for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
@@ -1645,15 +1610,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; int32_t grp = 0; };
         std::vector<StreamEntry> seq;
         std::vector<size_t> seq_start;
-        size_t issued = 0, consumed = 0;
-        // D-5's issuer thread (below); the direct groups need it (their waits are on the host side of the thread)
-        static const bool issuer_on = [] {
-            const char* v = std::getenv("MANTISSA_PREFILL_ISSUER");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
         // the direct groups: group G = (l - LB) * dg_groups + e / dg_size, in buffer G % dg_n; dg_end[G] is one past
         // its last streamed entry (0: none - a group of resident experts only)
-        const bool dg = stream_all && m.dg_n > 0 && issuer_on;
+        const bool dg = stream_all && m.dg_n > 0;
         const int64_t dg_groups = dg ? (m.g->n_expert + m.dg_size - 1) / m.dg_size : 0;
         std::vector<size_t> dg_end(dg ? (size_t) ((LE - LB) * dg_groups) : 0, 0);
         bool dg_live0[RING_MAX] = {};   // the buffers' state at this chunk's start, for the issuer thread
@@ -1704,33 +1663,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             Stager* st;
             ~StagerDone() { if (st) st->finish(); }
         } chunk_stager_done{stream_all ? m.stager.get() : nullptr};
-        auto issue_until = [&](size_t limit) {
-            limit = std::min(limit, seq.size());
-            while (issued < limit) {
-                const StreamEntry& en = seq[issued];
-                const int sl = (int) (issued % (size_t) m.ring);
-                const auto th = Clock::now();
-                const size_t bytes = (size_t) lay0.blob_bytes(en.l);
-                if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[sl], 0);
-                if (en.job < 0) {
-                    cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
-                    ++stats_.experts_dma;
-                } else {
-                    const uint8_t* hb = m.stager->wait(en.job);
-                    cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                    m.stager->issued_one(en.job, m.copy);
-                }
-                cudaEventRecord(m.copied[sl], m.copy);
-                m.stage_live[sl] = true;
-                stats_.ms_experts_host += ms_since(th);
-                ++stats_.experts_streamed;
-                ++issued;
-            }
-        };
         // D-5: the stream is issued by its own host thread, so the thread launching the layers' kernels never waits
         // behind a host copy of an unpinned blob (that wait left the GPU idle: the 'wait copy' / 'dequant' time of the
         // i-quant prompts).  The same copies in the same order into the same slots, and a slot is refilled only once
-        // the compute stream has recorded that it is done with it: the same results.  MANTISSA_PREFILL_ISSUER=0: inline.
+        // the compute stream has recorded that it is done with it: the same results.
         std::atomic<size_t> a_issued{0}, a_consumed{0};
         std::atomic<int64_t> a_groups{0};   // the direct groups the products have released (their `used` recorded)
         std::atomic<bool> a_stop{false};
@@ -1742,7 +1678,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             std::thread* t;
             ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
         } issuer_join{&a_stop, &issuer};
-        const bool threaded_issue = stream_all && issuer_on;
         if (dg) {
             // the direct groups' copies: group G's experts into buffer G % dg_n once the products released group
             // G - dg_n there (its `used` event is recorded before a_groups passes it), gate/up and down each to its
@@ -1779,7 +1714,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     a_issued.store(idx + 1, std::memory_order_release);
                 }
             });
-        } else if (threaded_issue) {
+        } else if (stream_all) {
             issuer = std::thread([&] {
                 const core::OnDevice od(m.device);
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
@@ -1807,18 +1742,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     a_issued.store(idx + 1, std::memory_order_release);
                 }
             });
-        } else if (stream_all) {
-            issue_until((size_t) m.ring);   // layer 0's first experts, behind the embedding and the PLE
         }
-        // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
+        // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then its slot is given back
         auto wait_issued = [&](size_t k) {
-            if (!threaded_issue) return;
             while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
         };
-        auto give_back = [&](size_t upto) {
-            if (threaded_issue) a_consumed.store(upto, std::memory_order_release);
-            else issue_until(upto + (size_t) m.ring);
-        };
+        auto give_back = [&](size_t upto) { a_consumed.store(upto, std::memory_order_release); };
         host_setup_ms += ms_since(tsetup);
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
         for (int64_t l = LB; l < LE; ++l) {
@@ -1886,8 +1815,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
                 pt.mark(kPfHc, cs);
-                if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs);
-                else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
+                if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
                 normed = false;
                 pt.mark(kPfHcDown, cs);
                 // (the down and inject products stay on BF16 cuBLAS: on MMQ, from the BF16 rows, they were 78 ms slower at
@@ -1900,8 +1828,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 if (half == 0 && df_taps_ != nullptr && !df_output_)
                     for (size_t k = 0; k < df_targets_.size(); ++k) tap_here = tap_here || (int64_t) df_targets_[k] + 1 == l;
                 bool upmixed = false;
-                if (hc_upmix() && !gr_unfused() && T >= HC_UPMIX_MIN_T && wu->ne0 == LR && wu->ne1 == D) {
-                    // the up weight in BF16: the pack's copy, or (MANTISSA_HC_NATIVE) the GGUF's Q8_0 blocks dequantized
+                if (T >= HC_UPMIX_MIN_T && wu->ne0 == LR && wu->ne1 == D) {
+                    // the up weight in BF16: the pack's copy, or the GGUF's Q8_0 blocks dequantized
                     // into the GEMM scratch as hc_proj does, the same values
                     const uint16_t* wu16 = nullptr;
                     if (!core::hc_q8(wu)) {
@@ -1918,12 +1846,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 pt.mark(kPfHcInj, cs);
                 if (!hc_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
                 pt.mark(kPfHcMix, cs);
-                if (upmixed) {
-                } else if (gr_unfused()) {
-                    gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
-                } else {
-                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
-                }
+                if (!upmixed) gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
                 if (tap_here)   // --dflash2: the chunk's last rows of a target layer's tap
                     for (size_t k = 0; k < df_targets_.size(); ++k)
                         if ((int64_t) df_targets_[k] + 1 == l) {
@@ -2018,20 +1941,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
-                    // the queries below read it only after the whole chunk is appended). MANTISSA_INDEXER_PER_TOKEN=1: the old
+                    // the queries below read it only after the whole chunk is appended)
                     try {
-                        static const bool per_token = std::getenv("MANTISSA_INDEXER_PER_TOKEN") != nullptr;
-                        if (!per_token) {
-                            strata::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
-                                                                             EPS, ib, s, st.max_cells,
-                                                                             (float) strata::kernels::qsa_freq_base(), m.cs);
-                        }
-                        for (int64_t t = 0; per_token && t < T; ++t) {
-                            const int32_t* step_t = m.steps_dev + t * strata::kernels::kStepCount;
-                            strata::kernels::native_qsa_indexer_append(m.idx_raw + t * 128, step_t + strata::kernels::kStepPos, 0,
-                                                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                                       (float) strata::kernels::qsa_freq_base(), m.cs);
-                        }
+                        strata::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data, EPS, ib, s,
+                                                                         st.max_cells, (float) strata::kernels::qsa_freq_base(),
+                                                                         m.cs);
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                     pt.mark(kPfQsaSel, cs);
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
@@ -2040,11 +1954,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
                                                                                 strata::kernels::kStepNBid)] + 1;
-                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise); MANTISSA_SELECT_OLD=1: the warp kernel
-                        static const bool old_sel = std::getenv("MANTISSA_SELECT_OLD") != nullptr;
-                        if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
-                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                             m.cs, active))
+                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise), else the warp kernel
+                        if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+                                                                  m.max_blocks, s, m.sel_scores, m.cs, active))
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
@@ -2054,12 +1966,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                                                        : core::qsa_attn_pools(st);
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
-                    // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or MANTISSA_PROMPT_ATTN_OLD=1: the
+                    // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV: the
                     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
                     // V dequantized from its q4_0 blocks to fp16 at gather)
-                    static const bool old_attn = std::getenv("MANTISSA_PROMPT_ATTN_OLD") != nullptr;
-                    if (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                            m.attn, T, m.cs))
+                    if (!strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                             const int64_t nb = std::min(m.attn_batch, T - t0);
                             strata::kernels::qsa_decode_attn_batch(m.q + t0 * QA, pools, m.sel_ids + t0 * m.cap,
@@ -2163,10 +2073,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                             pt.mark(kPfGemmGU, cs);
                             mfused::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             for (size_t kk = k0; kk < k; ++kk) cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
-                            if (k > k0) {
-                                consumed = k;
-                                give_back(consumed);
-                            }
+                            if (k > k0) give_back(k);
                         }
                         mfused::rotate_down(nullptr);
 #endif
@@ -2521,8 +2428,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                 auto release_to = [&](int32_t e_stop) {
                                     while (k < kend && seq[k].e < e_stop) {
                                         cudaEventRecord(m.used[k % (size_t) m.ring], m.cs);
-                                        consumed = ++k;
-                                        give_back(consumed);
+                                        give_back(++k);
                                     }
                                 };
                                 for (size_t j = 0; j < order.size(); ++j) {
@@ -2534,8 +2440,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                         wait_issued(k);
                                         cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
                                         if (!compute(j, m.stage_dev[sl], sl)) return false;
-                                        consumed = ++k;
-                                        give_back(consumed);
+                                        give_back(++k);
                                     } else {
                                         ++stats_.experts_resident;
                                         if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1)) return false;
@@ -2594,7 +2499,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 // control vector)
                 pt.mark(kPfHcWrite, cs);
                 const int64_t nl = half == 0 ? l : l + 1;
-                const bool fuse = !gr_unfused() && nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+                const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
                                   !(half == 1 && strata::kernels::cvec().covers(l));
                 const core::WeightRef* wnn = nullptr;
                 if (fuse) {

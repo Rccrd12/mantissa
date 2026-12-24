@@ -1,4 +1,4 @@
-// src/kernels/fused_gr_q8_parity.cpp - the fused hyper-connection read with Q8_0 weights (MANTISSA_HC_NATIVE=1).
+// src/kernels/fused_gr_q8_parity.cpp - the fused hyper-connection read with Q8_0 weights.
 //
 // Three checks per instance (2048/256 for Qwen4 35B-A3B, 2560/320), each with the previous half's write folded in
 // and without:
@@ -176,11 +176,10 @@ int run(int N, int LR) {
         const strata::kernels::FusedGrChoice saved = strata::kernels::fused_gr_choice();
         std::vector<strata::kernels::FusedGrChoice> choices;
         choices.push_back(saved);
-        for (int v = 0; v < 8; ++v) {
-            const int dn[] = {0, 1, 2, 4, 0, 0, 0, 0}, upv[] = {0, 0, 0, 0, 4, 8, 16, 0};
+        for (int v = 0; v < 7; ++v) {
+            const int dn[] = {0, 1, 2, 4, 0, 0, 0}, upv[] = {0, 0, 0, 0, 4, 8, 16};
             strata::kernels::FusedGrChoice c{};
             for (int k = 0; k < T; ++k) { c.down[k] = dn[v]; c.up[k] = upv[v]; }
-            c.norm = v == 7;
             choices.push_back(c);
         }
         for (const auto& ch : choices)
@@ -207,8 +206,8 @@ int run(int N, int LR) {
                 }
             }
             if (!same) {
-                std::printf("  %d/%d %s Q8_0 multi T=%d (down %d, up %d, norm %d) differs from the single-token calls *** FAIL ***\n",
-                            N, LR, apply ? "apply" : "plain", n, ch.down[n - 1], ch.up[n - 1], ch.norm);
+                std::printf("  %d/%d %s Q8_0 multi T=%d (down %d, up %d) differs from the single-token calls *** FAIL ***\n",
+                            N, LR, apply ? "apply" : "plain", n, ch.down[n - 1], ch.up[n - 1]);
                 ++bad;
             }
         }
@@ -235,7 +234,7 @@ int run(int N, int LR) {
         reference(N, LR, R0, false, bo0, inj0, wn, bf(dqd), bf(dqu), bf(dqi), eps, bm, bj);
         std::vector<float> bmf(bm.begin(), bm.end());
         const double e = rel(wm, bmf);
-        std::printf("  %d/%d BF16 copy vs exact Q8_0 (what MANTISSA_HC_NATIVE changes): mixed %.2e (%s the tolerance)\n",
+        std::printf("  %d/%d BF16 copy vs exact Q8_0 (what serving the blocks changes): mixed %.2e (%s the tolerance)\n",
                     N, LR, e, e > 3e-4 ? "well above" : "*** NOT above ***");
         bad += !(e > 3e-4);
     }

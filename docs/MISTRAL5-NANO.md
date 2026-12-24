@@ -183,7 +183,7 @@ not fit in RAM is paged in from the SSD by Windows.
   threads sleep on the work counter itself, e15c03f); threads **not pinned** to cores (section 7.1).
 - The activation and the requantization of activations are fused into the up projection's tasks.
 - Expert pages are requested from Windows ahead of use: as soon as the router picks them, and a guess for the next
-  layer (`NEMO_GEN_PREFETCH`). Since 19 December the requests for a token's experts are spread over 4
+  layer. Since 19 December the requests for a token's experts are spread over 4
   threads instead of one call (b8eef68), 4-10% faster on code (section 6.1).
 
 ### 4.3 Prefill
@@ -211,9 +211,8 @@ one asks only for its own picks.
 
 - The 32 DeltaProduct layers run from a **CUDA graph** recorded once and replayed each token.
 - All cached experts of a layer run in **one launch per matrix product**.
-- Router outputs, latent activations and partial sums live in **mapped host memory**, so no explicit copies are issued
-  (`NEMO_MAPPED`).
-- **Attention is computed only over the 2,048 positions the indexer selects** (`NEMO_ATTN_IDX`, fae5f60). PR 35028,
+- Router outputs, latent activations and partial sums live in **mapped host memory**, so no explicit copies are issued.
+- **Attention is computed only over the 2,048 positions the indexer selects** (fae5f60). PR 35028,
   like our first version, scores the whole context and masks the rest. Three kernels implement it: one compacts the
   selected positions into a list (prefix sum with warp ballots; below 2,048 positions it takes all of them in order),
   two compute scores and outputs over that list. The top-k selects exactly 2,048 positions (radix select), so the
@@ -380,7 +379,7 @@ first file.
 Neither engine retrieves the first file at 32K or beyond on this file. We attribute this to the model (a preview, at
 2 bits) rather than to either engine, and the default context stops at 32K although 128K loads. Unsloth's file, with a
 much lower perplexity, may do better; we have not tested it. In one 16K greedy case, top-k attention repeated a sentence
-that full attention did not; `NEMO_ATTN_IDX=0` restores full attention.
+that full attention did not.
 
 ## 7. Where the time goes
 
@@ -763,10 +762,7 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | **`NEMO_BATCH`** | 256; **8192** | prompt tokens per pass, up to 16384 |
 | `NEMO_ROWS` | 512 | prefill: tokens of a pass a dense product takes at a time |
 | **`NEMO_DENSE_Q`** | Q8_0; **5** | dense weights in VRAM as Q5_0 (5) or Q4_0 (4) |
-| `NEMO_ATTN_IDX` | on | attention over the indexer's top-k only; 0 for full |
-| `NEMO_GEN_PREFETCH` | on | request the lane's experts as soon as they are picked |
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ; `1`, with `NEMO_ADMIT_ASYNC=0`, for two runs that write the same tokens |
-| `NEMO_MAPPED` | on | router and sums in mapped host memory |
 | `NEMO_ADMIT_ASYNC` | on | cache admissions on a background thread |
 | `NEMO_MTP_DRAFT` | 2 | drafts per step with `--mtp`, 1 to 3 |
 | `NEMO_CKPT` | 8 | recurrent-state snapshots kept, one every 128 decoded tokens; 0 for none |

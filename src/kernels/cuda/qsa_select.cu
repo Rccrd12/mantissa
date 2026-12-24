@@ -481,8 +481,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-    static const bool per_query = std::getenv("MANTISSA_QSA_SCORES_PER_QUERY") != nullptr;   // the old grid, for A/B
-    if (nq <= SCORE_MULTI && !per_query) {
+    if (nq <= SCORE_MULTI) {
         block_scores_multi_kernel<<<(unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
             pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
     } else {
@@ -549,11 +548,10 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream) {
-    // keys in registers when every query's blocks fit (contexts up to ~135K cells); the same ids. MANTISSA_TOPK_OLD=1:
-    // the kernel that reads them from memory on every pass
-    static const bool old = std::getenv("MANTISSA_TOPK_OLD") != nullptr;
+    // keys in registers when every query's blocks fit (contexts up to ~135K cells); the same ids; past
+    // that, the kernel that reads them from memory on every pass
     if (nq <= 0) return;
-    if (old || max_blocks > (int64_t) TK_T * TK_PER) {
+    if (max_blocks > (int64_t) TK_T * TK_PER) {
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
         return;
     }

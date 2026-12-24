@@ -1,7 +1,7 @@
 // src/kernels/dflash2_attn_parity.cpp - the DFlash 2 drafter's window attention (dflash2::window_attn) against a CPU
-// reference in double: random queries, a ring of fp16 keys and values that wraps, blocks of 1-8 rows, causal or not,
+// reference in double: random queries, a ring of fp16 keys and values that wraps, blocks of 1-8 rows and of 16, causal or not,
 // short and full windows, the ring's first position (pos_dev[1]) above 0, positions given by value and on the device.
-// MANTISSA_DFLASH2_ATTN=0 checks the kernel of before.  Exits 77 (skipped) without a GPU.
+// 16 rows of 8 heads a key head take the kernel of a block per row and head.  Exits 77 (skipped) without a GPU.
 #include "strata/kernels/dflash2.hpp"
 
 #include <cuda_fp16.h>
@@ -35,7 +35,7 @@ int main() {
     for (const Shape sh : {Shape{32, 4}, Shape{16, 2}, Shape{8, 8}})
         for (const int64_t window : {(int64_t) 64, (int64_t) 2048})
             for (int rep = 0; rep < 24; ++rep) {
-                const int T = 1 + rep % 8;
+                const int T = rep >= 22 ? 16 : 1 + rep % 8;
                 const bool causal = (rep & 8) != 0;
                 const int64_t cap = window + 64;
                 // the block's first position: inside the first window, past it, or far past it (the ring wraps)

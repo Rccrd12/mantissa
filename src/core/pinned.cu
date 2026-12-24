@@ -57,8 +57,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note) {
     // MEM_LARGE_PAGES needs SeLockMemoryPrivilege; a normal account does not have it and VirtualAlloc then
     // fails with ERROR_PRIVILEGE_NOT_HELD.  That is the EXPECTED outcome on a desktop, not an error.
     SIZE_T large = GetLargePageMinimum();
-    // A/B switch: MANTISSA_NO_LARGEPAGES=1 skips the large-page attempt, same run, same boot.
-    if (large > 0 && std::getenv("MANTISSA_NO_LARGEPAGES") == nullptr) {
+    if (large > 0) {
         // MEM_LARGE_PAGES requires the allocation size to be an exact multiple of the large page size -
         // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
         // Round up: the slack is under 2 MB and the tail stays unused.
@@ -75,8 +74,6 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note) {
         note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B (GetLargePageMinimum=" +
                std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
                std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
-    } else if (std::getenv("MANTISSA_NO_LARGEPAGES") != nullptr) {
-        note = "large pages skipped (MANTISSA_NO_LARGEPAGES); using 4 KB pages";
     } else {
         note = "this system has no large-page minimum; using 4 KB pages";
     }
@@ -171,33 +168,12 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                              "cudaHostRegister of the whole arena FAILED (" + std::string(cudaGetErrorString(e)) + "); ") +
                    std::to_string(registered_slices) + " slices pinned (" + std::to_string(registered_bytes >> 30) +
                    " GiB); " + note;
-            const char* env = std::getenv("MANTISSA_ARENA_LOCK");
-            if (env != nullptr && std::string(env) == "all") {
-                // MANTISSA_ARENA_LOCK=all: the registered slices too.  Under WDDM a cudaHostRegister'd page can leave
-                // the working set (a 128K run on the 32 GB laptop went from 18.4 to 7.6 GB of working set with 12 GiB
-                // of the arena registered), and the CPU pool then soft-faults it back; a VirtualLock'd page cannot.
-                // Windows caps the working-set minimum (18.9 GB was refused with 1450 on the 32 GB laptop, 6 GB is
-                // granted): the largest tail of the arena it allows, 1 GiB less per try, down to the unregistered part
-                const uint64_t gib = 1ull << 30, floor_n = bytes - registered_bytes;
-                strata::platform::LockResult lr;
-                for (uint64_t n = bytes;; n = n > floor_n + gib ? n - gib : floor_n) {
-                    lr = strata::platform::lock_resident((uint8_t*) base + (bytes - n), n);
-                    if (lr.locked_bytes > 0 || n <= floor_n) {
-                        locked_off = bytes - n;
-                        break;
-                    }
-                }
+            if (registered_bytes < bytes) {
+                const strata::platform::LockResult lr =
+                    strata::platform::lock_resident((uint8_t*) base + registered_bytes, bytes - registered_bytes);
                 locked_bytes = lr.locked_bytes;
-                note = lr.note + " (the arena's last " + std::to_string((unsigned long long) ((bytes - locked_off) >> 20)) +
-                       " MiB, MANTISSA_ARENA_LOCK=all); " + note;
-            } else if (registered_bytes < bytes) {
-                if (env == nullptr || std::string(env) != "0") {
-                    const strata::platform::LockResult lr =
-                        strata::platform::lock_resident((uint8_t*) base + registered_bytes, bytes - registered_bytes);
-                    locked_bytes = lr.locked_bytes;
-                    locked_off = registered_bytes;
-                    note = lr.note + "; " + note;
-                }
+                locked_off = registered_bytes;
+                note = lr.note + "; " + note;
             }
         } else {
             note = std::string("cudaHostRegister FAILED (") + cudaGetErrorString(e) +
@@ -216,15 +192,10 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             (void) cudaGetLastError();
             // Plan v0.3 P0.1: keep it RESIDENT instead. Unpinned, Windows trims the arena under memory pressure
             // and the CPU pool's rate then depends on the OS; locking it through the working set needs no
-            // special privilege. MANTISSA_ARENA_LOCK=0 is the A/B arm.
-            const char* env = std::getenv("MANTISSA_ARENA_LOCK");
-            if (env == nullptr || std::string(env) != "0") {
-                const strata::platform::LockResult lr = strata::platform::lock_resident(base, bytes);
-                locked_bytes = lr.locked_bytes;
-                note = lr.note + "; " + note;
-            } else {
-                note = "arena lock disabled (MANTISSA_ARENA_LOCK=0); " + note;
-            }
+            // special privilege.
+            const strata::platform::LockResult lr = strata::platform::lock_resident(base, bytes);
+            locked_bytes = lr.locked_bytes;
+            note = lr.note + "; " + note;
         }
     }
 }

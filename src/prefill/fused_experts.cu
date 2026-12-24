@@ -41,9 +41,8 @@ bool wanted() {
         };
         set("STRATA_PF_FUSED", "1");
         // Gyro's trellis experts of four weights a step too, on every card they run on (Gyro-M-fast on an RTX 5070 Laptop:
-        // prompts 29% faster than through MMQ); MANTISSA_PF_FUSED_TQ=0: MMQ
-        const char* tq = std::getenv("MANTISSA_PF_FUSED_TQ");
-        set("STRATA_PF_FUSED_TQ", tq != nullptr ? tq : "1");
+        // prompts 29% faster than through MMQ)
+        set("STRATA_PF_FUSED_TQ", "1");
         return true;
     }();
     return on;

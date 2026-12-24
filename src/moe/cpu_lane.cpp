@@ -211,17 +211,11 @@ static row4::Kernel row4_kernel(int type) {
 #endif
 
 // a type the multi-token rows take: Q5_K and the i-quants of 256-value blocks (Q4_K and IQ4_XS keep this file's own,
-// measured on the laptop; MANTISSA_G4_LANE_IQ256=1 sends them there too, =0 none)
-static int iq256_mode() {
-    static const int m = [] { const char* v = std::getenv("MANTISSA_G4_LANE_IQ256"); return v ? std::atoi(v) : -1; }();
-    return m;
-}
+// measured on the laptop)
 static bool iq256_take(int type) {
 #if defined(G4_HAVE_IQ256)
-    if (iq256_mode() == 0) return false;
     switch (type) {
     case 13: case 16: case 17: case 18: case 21: case 22: case 29: return true;
-    case 12: case 23: return iq256_mode() == 1;
     default: return false;
     }
 #else
