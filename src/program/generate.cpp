@@ -1387,8 +1387,9 @@ struct TierRule {
         }
     }
 
-    /// A round kept `kept` tokens.
+    /// A round kept `kept` tokens (or a window read that many of the prompt).
     void round(int64_t kept) { tokens += kept; ++rounds; }
+    void read(int64_t n) { tokens += n; }
 
     /// The swaps worth making now, best first.
     std::vector<strata::core::tier::Swap> swaps(const std::vector<int32_t>& res) {
@@ -5931,6 +5932,7 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
+                    apply_pending(true);
                     if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
@@ -5938,6 +5940,11 @@ int main(int argc, char** argv) {
                     if (!ver.commit(T, e) || (s_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)) ||
                         (s_df && !df_keep(dflash2, ver, T, q, win.data(), ver.stream(), e)))
                         return false;
+                    // (the expert cache follows the text as it is read, so the answer finds its experts there)
+                    if (tier.on()) {
+                        tier.read(T);
+                        if (!adapt()) { e = "an adaptive refill failed"; return false; }
+                    }
                     q += T;
                 }
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
@@ -5984,6 +5991,7 @@ int main(int argc, char** argv) {
                     if (want <= lent_chunk) return true;
                     if (!refill(e)) return false;
                 }
+                apply_pending(true);   // (no swap of a window's may still be copying into the slots about to go)
                 int64_t slots = lend_slots(want);
                 if (slots <= 0 || slots > xcache.slots() - lend_first) {
                     e = "prefill: request-sized buffers exceed the configured lend region";
