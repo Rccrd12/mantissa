@@ -63,6 +63,10 @@ windows are all in the background on the slow cores.
 **A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
 showed 30 GB after a 34 GB download.
 
+**36 experimental switches are gone from the Qwen and Inkling engines, with the code behind them.** They were tries that
+stayed off because they were no faster, or changed the answers. None was in the app or in a config the setup writes, and
+the answers are the same. A config that still sets one of them starts as before: the name is ignored.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page

@@ -30,9 +30,7 @@ SRC_EXT = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cu", ".cu
 
 # --- check 1 --------------------------------------------------------------------------------------------------------
 MSVC_SKIP_DIRS: tuple = ()
-MSVC_SKIP_FILES = {
-    "src/ik2/ik2_cpu_deep.cpp": "CMakeLists.txt builds it only with GCC / Clang (CMAKE_CXX_COMPILER_ID MATCHES GNU|Clang)",
-}
+MSVC_SKIP_FILES: dict = {}
 # taken by nvcc 12.8 (host and device code) and cl.exe 19.44 alike
 ALLOWED_BUILTINS = {"__builtin_bit_cast", "__builtin_addressof", "__builtin_offsetof", "__builtin_huge_val",
                     "__builtin_huge_valf", "__builtin_nan", "__builtin_nanf"}
