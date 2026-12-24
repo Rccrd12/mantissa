@@ -3090,15 +3090,30 @@ def inkling_tokenizer_step(d: Path, gguf: Path) -> Path:
     return tok / "tokenizer"
 
 
+def quant_config(stem: str, quant: str) -> tuple:
+    """(the config a setup of `quant` writes, what the config before says): one config a quant, so a second quant of a
+    model doesn't take the first one's place - `stem`.json for the first set up and while it runs that quant,
+    `stem`-<quant>.json for another.  A quant set up for the first time starts from the model's config, but for its
+    drafter switched off: this setup says whether it drafts."""
+    src = ANY_SOURCES.get(quant)                       # (anyone else's: its repository or its file's name)
+    tag = "-".join([src["dir"], *([quant.rpartition(":")[2]] if src.get("repo") else [])]) if src else quant
+    first = ROOT / f"{stem}.json"
+    own = ROOT / f"{stem}-{Q.slug(tag.lower().removeprefix('ud-'))}.json"
+    model = read_json(first)
+    have = (model.get("installer") or {}).get("quant")
+    if not model or have == quant or (have is None and not own.is_file()):
+        return first, model
+    return own, read_json(own) or {k: v for k, v in model.items() if k != "mtp_off"}
+
+
 def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
                          quant: str = INKLING_QUANT) -> Path:
-    """mantissa-inkling-2-mini.json (and its start script): the engine with its own settings for the card, the context,
-    the GPU; what the config before says that this setup does not ask (the server's address and key, engine
-    settings set by hand) kept."""
+    """mantissa-inkling-2-mini.json (and its start script), one for each quant (quant_config): the engine with its own
+    settings for the card, the context, the GPU; what the config before says that this setup does not ask (the server's
+    address and key, engine settings set by hand) kept."""
     step(8, "the configuration" if in_window() else "the configuration and the start script")
     port = a.port or 8080
-    cfg_path = ROOT / f"{INKLING_CONFIG}.json"
-    old = read_json(cfg_path)
+    cfg_path, old = quant_config(INKLING_CONFIG, quant)
     inst = {"family": "ik2", "quant": quant, **({"external": True} if quant in ANY_SOURCES else {})}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(IK2_EXE), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
@@ -3579,13 +3594,13 @@ def gemma4_vision_step(a, d: Path, gguf: Path, pc: dict | None = None, llama: Pa
 
 def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
                         quant: str = GEMMA4_QUANT, vision: dict | None = None, mtp: Path | None = None) -> Path:
-    """mantissa-gemma-4-26b-a4b.json (and its start script): mantissa-gemma4 on the GGUF with the context, on the GPU
-    (its expert cache, chunk and CPU lane its own: the Models page sets them); what the config before says that this
-    setup does not ask (the server's address and key, engine settings set by hand) kept."""
+    """mantissa-gemma-4-26b-a4b.json (and its start script), one for each quant (quant_config): mantissa-gemma4 on the
+    GGUF with the context, on the GPU (its expert cache, chunk and CPU lane its own: the Models page sets them); what
+    the config before says that this setup does not ask (the server's address and key, engine settings set by hand)
+    kept."""
     step(8, "the configuration" if in_window() else "the configuration and the start script")
     port = a.port or 8080
-    cfg_path = ROOT / f"{GEMMA4_CONFIG}.json"
-    old = read_json(cfg_path)
+    cfg_path, old = quant_config(GEMMA4_CONFIG, quant)
     inst = {"family": "gemma4", "quant": quant, **({"external": True} if quant in ANY_SOURCES else {})}
     sampling, effort = Q.model_defaults({"installer": inst})
     args = ["--model", str(gguf), "--max-context", str(ctx)]

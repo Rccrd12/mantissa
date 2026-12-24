@@ -142,7 +142,7 @@ a:hover { color: var(--st-ink); }
 [data-theme="light"] .btn--primary .kbd > kbd { background: rgba(255, 255, 255, .18); border-color: rgba(0, 0, 0, .15); }
 
 /* ---------------------------------------------------------------- menus */
-.menu { position: fixed; z-index: 70; min-width: 200px; max-height: min(70vh, 520px); overflow-y: auto;
+.menu { position: fixed; z-index: 70; min-width: 200px; max-width: calc(100vw - 16px); max-height: min(70vh, 520px); overflow-y: auto;
         display: flex; flex-direction: column; gap: 1px; padding: 5px; border-radius: var(--mt-r-card, 12px); border: 1px solid var(--mt-edge);
         background: var(--st-surface); box-shadow: 0 16px 40px rgba(0, 0, 0, .5);
         font-weight: 500; transform-origin: top center; animation: pop 160ms var(--mt-ease-out, var(--st-ease)); }   /* (its own weight: not the bold of the open chat's row) */
