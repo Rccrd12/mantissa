@@ -83,7 +83,8 @@ function saidDeleted(x) {
 const shownOf = (m) => m.shown || modelName(m.model);
 const titleOf = (m) => `${shownOf(m)} ${m.quant}`;
 const DRAFTS = {auto: "Auto", dflash2: "DFlash 2", mtp: "MTP", none: "off"};
-const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
+// (a weight always with its one decimal: 7.7 and 8.4 GB were both "8 GB")
+const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, 1)} GB` : null);
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
   return d && !Number.isNaN(d.getTime()) ? `set up ${d.toLocaleDateString([], {month: "short", day: "numeric"})}` : null;
@@ -844,7 +845,7 @@ function Editor({m}) {
 // ------------------------------------------------------------------ deleting a model (POST /api/models/delete)
 // MS.del: the dialog ({m, plan: what its files are (a dry run), files: the box ticked, then: the model to switch to
 // when m is the one running, busy, err, from: the button}); MS.gone: what was deleted, said at the top of the page
-const bytes = (b) => (b >= 1e9 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : b >= 1e6 ? `${fmt(b / 1e6)} MB`
+const bytes = (b) => (b >= 1e9 ? `${fmt(b / 1e9, 1)} GB` : b >= 1e6 ? `${fmt(b / 1e6)} MB`
   : b >= 1e3 ? `${fmt(b / 1e3)} KB` : `${fmt(b || 0)} bytes`);
 const nameOf = (file) => { const x = MS.data && MS.data.models.find((m) => m.file === file); return x ? titleOf(x) : file; };
 const and = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}` : xs[0] || "");
@@ -1150,7 +1151,7 @@ function Download() {
     return html`<div class="mdl-row mdl-row--dl" key=${c.id}><div class="mdl-row__line">
       <span class="mdl-row__main"><span class="mdl-row__ic"><${Icon} name="download" sm/></span>
         <span class="mdl-row__name"><b title=${c.name}>${c.name}</b><span>${[c.group === "other" && c.by ? `by ${c.by}` : "", c.note || ""].filter(Boolean).join(" · ")}</span></span></span>
-      <span class="mdl-c"><i class="mdl-k">Size </i>${c.size_gb ? html`<${Mn} v=${c.size_gb} unit="GB"/>` : "–"}</span>
+      <span class="mdl-c"><i class="mdl-k">Size </i>${c.size_gb ? html`<${Mn} v=${c.size_gb} d=${1} unit="GB"/>` : "–"}</span>
       <span class="mdl-prog">${mine ? html`<span class=${`mdl-prog__bar${p.state === "error" ? " is-error" : ""}`} role=${busy ? "progressbar" : "alert"} aria-valuemin="0" aria-valuemax="100"
             aria-valuenow=${pct == null ? undefined : pct} aria-label=${`Downloading ${c.name}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></span>
           <span class="mdl-prog__txt num">${p.state === "error" ? `It stopped: ${p.error}`
@@ -1412,7 +1413,7 @@ function madeBy(label) {
   const [first, ...rest] = String(label || "").split(" ");
   return rest.length && makers.has(first) ? {quant: rest.join(" "), by: first} : {quant: String(label || ""), by: null};
 }
-const gb = (b) => (b >= 1e8 ? html`<${Mn} v=${b / 1e9} d=${b < 1e10 ? 1 : 0} unit="GB"/>` : "–");
+const gb = (b) => (b >= 1e8 ? html`<${Mn} v=${b / 1e9} d=${1} unit="GB"/>` : "–");
 
 // a quant's line under its model: what it is, its size, and what can be done with it (In use / Switch to this /
 // Download), in the grid's columns
@@ -1459,7 +1460,7 @@ function Quants({g}) {
   const dl = (c) => {
     const pct = mine(c) ? pullPct(p) : null;
     return html`<${QuantLine} key=${c.id} cls=" mdl-q--dl" name=${quantOf(c)} label=${`${g.name} ${quantOf(c)}, to download`}
-      size=${c.size_gb ? html`<${Mn} v=${c.size_gb} unit="GB"/>` : "–"} sub=${c.note || null}
+      size=${c.size_gb ? html`<${Mn} v=${c.size_gb} d=${1} unit="GB"/>` : "–"} sub=${c.note || null}
       mid=${mine(c) ? html`<span class="mdl-prog"><span class=${`mdl-prog__bar${p.state === "error" ? " is-error" : ""}`} role=${busy ? "progressbar" : "alert"}
             aria-valuemin="0" aria-valuemax="100" aria-valuenow=${pct == null ? undefined : pct} aria-label=${`Downloading ${quantOf(c)}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></span>
           <span class="mdl-prog__txt num">${p.state === "error" ? `It stopped: ${p.error}`

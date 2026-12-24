@@ -80,6 +80,9 @@ in about 1.4 s instead of 3.
 **A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
 showed 30 GB after a 34 GB download.
 
+**The Models page shows every size with one decimal.** Inkling 2 Mini's Gyro-S and Gyro-M, 7.7 and 8.4 GB, both read
+8 GB.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page
