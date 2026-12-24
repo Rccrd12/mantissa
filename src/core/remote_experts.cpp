@@ -86,9 +86,8 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
     }
     // The layer waits for this GPU on the CPU pool's critical path: spin instead of sleeping, whose wake-up
     // costs more than a small expert batch takes (measured: ~0.3 ms per round trip on Windows).  Only possible
-    // before the device's context exists, so first thing; MANTISSA_REMOTE_SPIN=0 keeps the driver's default.
-    const char* spin = std::getenv("MANTISSA_REMOTE_SPIN");
-    if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
+    // before the device's context exists, so first thing.
+    cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
     cudaGetLastError();
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
@@ -210,10 +209,8 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     if (!allocated) { close(); return false; }
     for (const auto& [n, sg] : strata::kernels::cpu::expert_layout().signs) (void) strata::kernels::rotation_signs(sg.data(), n);
     // Zero-copy: the helper reads its input from, and writes its compact rows into, the pinned host buffers
-    // directly - two copies fewer per layer, each of which is a PCIe round trip.  MANTISSA_REMOTE_ZEROCOPY=0 copies.
-    const char* zc = std::getenv("MANTISSA_REMOTE_ZEROCOPY");
-    zero_copy_ = !(zc && zc[0] == '0') &&
-                 cudaHostGetDevicePointer((void**) &z_x_, h_x_, 0) == cudaSuccess &&
+    // directly - two copies fewer per layer, each of which is a PCIe round trip.
+    zero_copy_ = cudaHostGetDevicePointer((void**) &z_x_, h_x_, 0) == cudaSuccess &&
                  cudaHostGetDevicePointer((void**) &z_out_, h_out_, 0) == cudaSuccess;
     cudaGetLastError();
     auto* meta = (RemoteMeta*) d_meta_;

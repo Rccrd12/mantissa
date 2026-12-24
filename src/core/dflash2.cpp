@@ -544,7 +544,6 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
                  c_.layers, c_.block, c_.window, tl.c_str(), tap_output_ ? "their output" : "the next layer's block input",
                  c_.causal ? "causal" : "bidirectional",
                  (double) held_ / 1048576.0, bf16_ ? "BF16" : q4_ ? "Q4_0" : "Q8_0", (double) c_.vocab * c_.rank * 4 / 1048576.0);
-    if (const char* v = std::getenv("MANTISSA_DFLASH2_GRAPH")) graph_off_ = std::atoi(v) == 0;
     loaded_ = true;
     return true;
 }

@@ -7,7 +7,7 @@
 #include "strata/kernels/cpu/iq_avx512_one.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/lane_row4.hpp"   // MANTISSA_LANE_ROW4 lane hooks
+#include "strata/kernels/cpu/lane_row4.hpp"   // the lane hooks
 #include "strata/artifact/hadamard.hpp"
 #include "tq_native.hpp"
 
@@ -107,11 +107,6 @@ bool rows_match_ggml(RowsFn fn, int type, std::initializer_list<int> nts = {2, 5
 }
 
 RowsFn pick_rows(int type) {
-    static const bool on = [] {
-        const char* v = std::getenv("MANTISSA_CPU_MT");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    if (!on) return nullptr;
     init_once();
     // AVX-512 where cpu_avx512_ok() (VNNI and VBMI: Ice Lake / Zen 4 and later, which run 512-bit integer code at
     // full clock); on a Skylake-SP Xeon 6152 the AVX-2 rows were 7-13% faster (2-16 tokens)
@@ -154,14 +149,8 @@ RowsFn exact_rows(int type) {
 // CPU, like ggml-cpu's own dot (it has no AVX-512 form for these). IQ1_M and IQ2_XS use the same exact AVX2 row backend
 // in both modes, their grid / scale / delta decode kept off the shuffle port (ggml's is bound by it on Broadwell). IQ2_XXS (a gate/up type) first tries the
 // AVX-512 rows of iq_avx512_one.cpp (VBMI + BMI2: the grid as 2-bit codes in registers, the signs by pdep), checked
-// the same way.  MANTISSA_CPU_1T=0 keeps ggml's dot, MANTISSA_NO_IQ512 the AVX-2 rows.
+// the same way.  MANTISSA_NO_IQ512 keeps the AVX-2 rows.
 RowsFn pick_rows1(int type) {
-    static const bool on = [] {
-        const char* mt = std::getenv("MANTISSA_CPU_MT");
-        const char* v = std::getenv("MANTISSA_CPU_1T");
-        return (mt == nullptr || std::atoi(mt) != 0) && (v == nullptr || std::atoi(v) != 0);
-    }();
-    if (!on) return nullptr;
     if (std::getenv("MANTISSA_NO_IQ512") == nullptr && iq512_one_supported(type)) {
         init_once();
         if (rows_match_ggml(iq512_one_rows, type, {1}, 306)) return iq512_one_rows;
@@ -408,7 +397,7 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate_base, const ui
             return;
         }
     }
-    if (nt == 1 && lane_row4_gu(f, gate_base, up_base, act[0], ff[0], r0, r1, swiglu_limit)) return;   // MANTISSA_LANE_ROW4
+    if (nt == 1 && lane_row4_gu(f, gate_base, up_base, act[0], ff[0], r0, r1, swiglu_limit)) return;
     const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = gate_base + (size_t) r * f.gu_row;
@@ -437,7 +426,7 @@ void native_down_rows_split(const NativeFmt& f, const uint8_t* down_base, const 
             return;
         }
     }
-    if (nt == 1 && lane_row4_down(f, down_base, hq[0], out[0], r0, r1)) return;   // MANTISSA_LANE_ROW4
+    if (nt == 1 && lane_row4_down(f, down_base, hq[0], out[0], r0, r1)) return;
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     const int n = (int) f.n_ff;
     for (int r = r0; r < r1; ++r) {
@@ -453,11 +442,11 @@ void native_down_rows_split(const NativeFmt& f, const uint8_t* down_base, const 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
-    // block instead of once per token; ggml-cpu's dot is single-token.  MANTISSA_NO_IQ4NL falls back to it.
+    // block instead of once per token; ggml-cpu's dot is single-token.
 #if defined(__x86_64__) || defined(_M_X64)
-    static const bool iq4nl_mt = std::getenv("MANTISSA_NO_IQ4NL") == nullptr;
+    constexpr bool iq4nl_mt = true;
 #else
-    static const bool iq4nl_mt = false;
+    constexpr bool iq4nl_mt = false;
 #endif
     if (nt >= 2 && f.d_type == 20 && iq4nl_mt) {
         iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);

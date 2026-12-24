@@ -118,7 +118,7 @@ With GSQ-RCO IQ3_XXS and a 4-bit KV cache in both engines, measured against llam
 
 GSQ-RCO IQ3_XXS's experts take 11.3 GiB, so a 16 GB PC holds part of them. The part in RAM is a cache that follows the conversation: an expert neither the GPU nor the RAM holds is read from the SSD into the slot of its layer's least recently used one, and an expert the GPU's adaptive tier evicts takes the RAM slot of the one it brings in. With part of the experts in RAM the GPU also takes a share of the missing ones over PCIe from the first answer.
 
-A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts. The engine chooses how much on its own: the RAM available when it starts, less what Windows keeps free. `MANTISSA_EXPERT_RAM_GB` sets it by hand, `MANTISSA_RAM_LRU=0` keeps the old fixed set and `MANTISSA_PCIE_START_ON=0` starts without the PCIe share.
+A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts. The engine chooses how much on its own: the RAM available when it starts, less what Windows keeps free. `MANTISSA_EXPERT_RAM_GB` sets it by hand.
 
 Contexts up to 1M run there too, with 32K cells per layer in VRAM and the rest of the KV cache in RAM (`--kv-streaming on`). The KV cache's RAM grows with the context, so the experts get less of it, and past 256K prompts are read in smaller chunks.
 

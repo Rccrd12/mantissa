@@ -652,12 +652,10 @@ cublasHandle_t g_blas;
 cudaStream_t g_s;
 cudaStream_t g_cs;          // the experts' copies of the token path, beside the compute stream
 cudaEvent_t g_ev;
-bool g_overlap = true;      // IK2_OVERLAP=0: the copies on the compute stream, before the experts
 // The CPU lane (IK2_CPU=1: on): a missing NVFP4 expert computed in host memory by the pool while the others' blocks
 // are copied; its own blocks follow on the copy stream without being waited for ("lazy"), so it is in VRAM next time.
 ik2::cpu::Pool* g_pool = nullptr;
 double g_hp[4] = {};   // IK2_HOSTPROF: one-token forward()s: host time in the route syncs, the CPU lane waits, all, calls
-bool g_lane_batch = !getenv("IK2_LANE_BATCH") || std::atoi(getenv("IK2_LANE_BATCH"));   // see forward()
 double g_t_cpu_f[2] = {0.5e-3, 1.0e-3};   // seconds an expert on the pool, NVFP4 and Q8_0 (measured as it runs)
 double& g_t_cpu = g_t_cpu_f[0];
 bool g_cpu_q8 = false;                     // IK2_CPU_Q8=1: Q8_0 experts on the CPU lane too
@@ -667,7 +665,6 @@ double g_cpu_busy = 0;   // the CPU lane's batches: their time in all, how many
 long g_cpu_batches = 0;
 bool g_lazy_cpu = false;   // IK2_LAZY_CPU=1: an expert still arriving from a lazy copy computed on the CPU
 int g_lazy_max = 0, g_lazy_per = 0;   // IK2_LAZY_MAX, IK2_LAZY_PER: lazy batches in flight, lazy copies a call (0: any)
-bool g_cpu_lazy = true;   // IK2_CPU_LAZY=0: a CPU-computed expert is not copied in afterwards (the link carries less)
 constexpr int kRing = 256;
 cudaEvent_t g_ring[kRing];                   // a lazy batch's end on the copy stream, by sequence number
 uint64_t g_seq_next = 1, g_seq_done = 0;
@@ -677,7 +674,6 @@ void lazy_poll() {
 
 // IK2_PROF=1: the stream waited for at each phase's end, its time added to the phase (slower, but where it goes)
 bool g_prof = false;
-bool g_mv = true;   // IK2_MV=0: a few tokens' experts through the FP16 GEMMs too
 // How often each expert is picked by a token (prefill and decode), [n_layer * E]: IK2_POP_OUT=FILE writes it at
 // the end (int32 n_layer, int32 E, then uint64 counts); IK2_WARM=FILE fills the expert cache with the most picked
 // experts at load, so the first requests do not start from an empty cache.
@@ -708,10 +704,9 @@ cudaEvent_t g_ep_x, g_ep_cp[2], g_ep_done;
 // they are picked, so the two GPUs' shares come out as asked; without it by a hash of the expert.
 std::vector<uint8_t> g_ep_own;
 inline int ep_owner(int l, int e) { return g_ep_own[(size_t) l * g_pop_E_ep + e]; }
-bool g_flash = true;   // IK2_FLASH=0: the prefill's attention (FP16 KV) through the logits in memory and cuBLAS, not fused
 int g_n_sm = 0;
-bool g_group = true;   // IK2_GROUP=0: 2 .. 8 tokens' experts a slot at a time, their attention a head at a time
-bool g_group_exp = true, g_group_attn = true;   // (IK2_GROUP=1: the experts grouped only, 2: the attention only)
+// 2 .. 8 tokens' experts and attention heads grouped (off only while IK2_VERIFY_CHECK compares them with the ungrouped)
+bool g_group_exp = true, g_group_attn = true;
 FILE* g_trace = nullptr;   // IK2_TRACE=FILE: each layer's picks, records of int32 (layer, T, K, T x K experts)
 struct Prof {
     double attn = 0, route = 0, upload = 0, experts = 0, rest = 0;
@@ -1249,7 +1244,7 @@ struct ExpertCache {
     std::vector<int> loc;              // l * E + e -> slot in pools[layer_pool[l]], or -1
     std::vector<uint64_t> ghost_at;    // l * E + e -> ghost_seq when evicted in decode (0: none)
     int last_handle = -1;
-    bool scan = false;   // a long prefill's pass (evict_scan; IK2_SCAN=0: off)
+    bool scan = false;   // a long prefill's pass (evict_scan)
     int core0 = 0, core1 = 0;   // looped core [core0, core1): evict_scan keeps these ahead of non-looped layers
     uint64_t tick = 0, hits = 0, misses = 0, bytes_up = 0;
     double t_up = 0;
@@ -1776,10 +1771,9 @@ struct Work {
     std::vector<uint64_t> use_tot;   // [layer] their sum
     float* wtr = nullptr;        // [S] the routing weight of each expert-sorted row
     float* wtr_h[2] = {nullptr, nullptr};
-    // prefill attention: the relative bias of up to kRelbRows queries x heads, [rows * H][extent] (IK2_RELB=0: off)
+    // prefill attention: the relative bias of up to kRelbRows queries x heads, [rows * H][extent]
     static constexpr int kRelbRows = 512;
     float* relb = nullptr;
-    int relb_ext = 0;
     uint16_t* lg16 = nullptr;   // the prefill attention's probabilities (FP16, lg_cap of them; aliases gu32)
     size_t gu32_bytes = 0;   // (gu32's size: a lent scratch only replaces it when it needs more)
     int T_host = 0;          // tokens the pinned host staging (pos_h, route_h, gidx_h, ..) holds
@@ -2248,7 +2242,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             k::attn_decode_f16(q_p, r_p, sink_p, Ly.kc, Ly.vc, attn_kv_cap, c.H, c.KV, c.D, k0, nk, pos0, qk_scale,
                                Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s, Ly.page_table);
         }
-    } else if (T <= 8 && g_group && g_group_attn) {
+    } else if (T <= 8 && g_group_attn) {
         if (g_kv_fp8) {
             k::attn_multi_fp8(q_p, r_p, sink_p, Ly.kc8, Ly.vc8, attn_kv_cap, T, c.H, c.KV, k0, nk, pos0,
                               qk_scale * k_inv, v_inv, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s,
@@ -2263,19 +2257,14 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         const int GQA = c.H / c.KV;
         // softmax rows (with the relative bias and the sink) -> lg16: the bias as one small GEMM (K = d_rel) first
         auto attn_probs = [&](int Tq, int nk_s, int ts, int k0_s) {
-            if (W.relb && extent <= W.relb_ext) {
-                const float one_f = 1.0f, zero_f = 0.0f;
-                CB(cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, extent, Tq * c.H, c.d_rel, &one_f, Ly.rel_proj,
-                                CUDA_R_32F, c.d_rel, r_p + (size_t) ts * HR, CUDA_R_32F, c.d_rel, &zero_f, W.relb,
-                                CUDA_R_32F, extent, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
-                k::attn_probs_bias_f16(W.lg, lg16, c.H, Tq, nk_s, pos0 + ts, k0_s, qk_scale, W.relb, extent, window,
-                                       sink_p + (size_t) ts * c.H, g_s);
-            } else {
-                k::attn_probs_f16(W.lg, lg16, c.H, Tq, nk_s, pos0 + ts, k0_s, qk_scale, r_p + (size_t) ts * HR,
-                                  c.d_rel, Ly.rel_proj, extent, window, sink_p + (size_t) ts * c.H, g_s);
-            }
+            const float one_f = 1.0f, zero_f = 0.0f;
+            CB(cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, extent, Tq * c.H, c.d_rel, &one_f, Ly.rel_proj,
+                            CUDA_R_32F, c.d_rel, r_p + (size_t) ts * HR, CUDA_R_32F, c.d_rel, &zero_f, W.relb,
+                            CUDA_R_32F, extent, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+            k::attn_probs_bias_f16(W.lg, lg16, c.H, Tq, nk_s, pos0 + ts, k0_s, qk_scale, W.relb, extent, window,
+                                   sink_p + (size_t) ts * c.H, g_s);
         };
-        if ((g_flash || Ly.page_table) && c.D == 128 && W.relb && extent <= W.relb_ext) {
+        if (c.D == 128) {
             if (!g_n_sm) CU(cudaDeviceGetAttribute(&g_n_sm, cudaDevAttrMultiProcessorCount, Ly.dev));
             for (int ts = 0; ts < T; ts += Work::kRelbRows) {
                 const int Tq = std::min(Work::kRelbRows, T - ts);
@@ -2299,8 +2288,8 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         for (int ts = 0; ts < T;) {
             const int k0_s = Ly.sliding ? std::max(0, pos0 + ts - c.window + 1) : 0;
             const int nk_ub = pos0 + T - k0_s;
-            int Tq = std::max(1, std::min(T - ts, (int) (W.lg_cap / ((size_t) c.H * nk_ub))));
-            if (W.relb) Tq = std::min(Tq, Work::kRelbRows);
+            const int Tq = std::min(Work::kRelbRows,
+                                    std::max(1, std::min(T - ts, (int) (W.lg_cap / ((size_t) c.H * nk_ub)))));
             const int nk_s = pos0 + ts + Tq - k0_s;
             const long long qn = (long long) Tq * nk_s;
             if (g_kv_fp8) {
@@ -2416,8 +2405,7 @@ void table_in(void* d, const void* h, int S) {
 void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work* Wpop = nullptr, int own = -1, int ahead = 1) {
     const int pr = ((l % Work::kPfRing) + Work::kPfRing) % Work::kPfRing;
     W.pf_layers[pr] = -1;
-    if (getenv("IK2_PREFETCH") && !std::atoi(getenv("IK2_PREFETCH"))) return;
-    if (!g_overlap || g_prof || l >= M.c.n_layer || (!g_ep && M.L[l].dev != g_cur)) return;
+    if (g_prof || l >= M.c.n_layer || (!g_ep && M.L[l].dev != g_cur)) return;
     const Work& U = Wpop ? *Wpop : W;   // (whose picks so far: under EP, GPU 0's)
     const int E = M.c.E, pi = EC.layer_pool[l];
     if (pi < 0 || EC.pools[pi].n_active < (ahead + 1) * E + 16) return;
@@ -2517,7 +2505,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, uint16_t* xq16, co
     // the experts on a GPU: d -1 all of them (one GPU), else the ones it owns (IK2_EP), into X.tmp
     auto exec = [&](int d, Work& X, ExpertCache& XC, const uint16_t* xin) {
         const uint64_t tick = ++XC.tick;
-        const cudaStream_t cst = g_overlap && !g_prof ? g_cs : g_s;
+        const cudaStream_t cst = g_prof ? g_s : g_cs;
         X.hit_exps.clear();
         X.miss_exps.clear();
         const double tu = now();
@@ -2526,13 +2514,11 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, uint16_t* xq16, co
         int n_used = 0;
         for (int e = 0; e < c.E; ++e) n_used += W.cnt[e] && (d < 0 || ep_owner(l, e) == d);
         const int grp_cap = XC.pools[XC.layer_pool[l]].n_active - 2;
-        // Also in groups (IK2_GROUP_ALWAYS, on by default) a pool that holds the layer's experts but not two layers'
-        // (prefetch_layer's need), where it makes two groups of 8 or more: an NVIDIA L4 with 5.6 GiB free (181 slots
+        // Also in groups a pool that holds the layer's experts but not two layers' (prefetch_layer's need), where it makes two groups of 8 or more: an NVIDIA L4 with 5.6 GiB free (181 slots
         // kept beside a lent chunk) read 5,500 tokens at 772 tok/s in one group, with 5.3 GiB (109 slots, groups)
         // at 875 - the same chunks, 51-52 GiB copied either way.  The same sums in the same order.
-        static const bool grp_always = !(getenv("IK2_GROUP_ALWAYS") && !std::atoi(getenv("IK2_GROUP_ALWAYS")));
         const bool grouped = n_used > grp_cap ||
-                             (grp_always && cst != g_s && d < 0 && grp_cap / 2 >= 8 && n_used > grp_cap / 2 &&
+                             (cst != g_s && d < 0 && grp_cap / 2 >= 8 && n_used > grp_cap / 2 &&
                               XC.pools[XC.layer_pool[l]].n_active < 2 * c.E + 16 && T * c.K >= 4 * c.E);
         for (int e = 0; e < c.E && !grouped; ++e) {
             if (!W.cnt[e] || (d >= 0 && ep_owner(l, e) != d)) {
@@ -2625,17 +2611,16 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, uint16_t* xq16, co
             // The layer's experts in index order, as many a group as the pool can pin (its slots but 2), a tick each:
             // the same sums in the same order as one group.  A group's misses are copied into slots the group before
             // may still be reading, so the copy stream first waits for that group's GEMMs.
-            // Two at a time (IK2_GROUP_PP, on by default where a group still holds 8 experts): groups of half that, a
+            // Two at a time (where a group still holds 8 experts): groups of half that, a
             // group's misses never put in the slots of the group before (guard_t: its tick), so the copy stream waits
             // only for the GEMMs of the group two back and copies a group in while the one before computes.  With
             // one group at a time the link stood idle at every group's end until its last GEMMs were done - with a
             // pool that lends all but a miss batch's slots and 2 (chunk_lend_begin), every 24 experts.
             static cudaEvent_t done_ev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
-            static const bool pp_on = !(getenv("IK2_GROUP_PP") && !std::atoi(getenv("IK2_GROUP_PP")));
             cudaEvent_t* gev = done_ev[d < 0 ? 0 : d];
             for (int i = 0; i < 2; ++i)
                 if (!gev[i]) CU(cudaEventCreateWithFlags(&gev[i], cudaEventDisableTiming));
-            const bool pp = pp_on && cst != g_s && grp_cap / 2 >= 8;
+            const bool pp = cst != g_s && grp_cap / 2 >= 8;
             const int cap = std::max(1, pp ? grp_cap / 2 : grp_cap);
             std::vector<int> grp, gmiss;
             int g = 0;
@@ -2779,12 +2764,11 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
 // embedding and its logits: no routing round trip a layer, no table upload.  The position is read on the device too
 // (W.pos), so a token's launches do not change from one token to the next and are replayed as one CUDA graph.  The
 // dense weights are the GGUF's blocks (IK2_DENSE=q8, the default when the experts fit), one product a launch.
-bool g_fast = false;        // set at load: every expert resident, one GPU, the dense weights as blocks (IK2_FAST=0: no)
+bool g_fast = false;        // set at load: every expert resident, one GPU, the dense weights as blocks
 bool g_fast_want = false;
 bool g_graph = true;        // IK2_GRAPH=0: the resident path's launches one by one
-bool g_block = true;        // IK2_BLOCK=0: a verify window through forward() instead of the block path
-int g_attn_mma = 1;         // a token's attention on the tensor cores (IK2_ATTN_MMA=0: the scalar kernels; 2: the
-                            // layers without a window only)
+bool g_attn_mma = true;     // a token's attention on the tensor cores, else the scalar kernels (heads of another width,
+                            // the token graph: tg_init)
 int g_mma_split = 1;        // its blocks a K / V head (k::attn_decode_mma_blocks: the device filled once)
 struct FastGraph {
     cudaGraph_t graph = nullptr;
@@ -2812,7 +2796,7 @@ bool graph_exec(FastGraph& G) {
 FastGraph g_fgraph[4];   // by OutMode (single active slot, evicted on slot switch)
 int g_fgraph_slot = -1;
 
-// ---- the token graph (IK2_TOKEN_GRAPH, the default with the CPU lane): a token of the cache path - experts in host
+// ---- the token graph: a token of the cache path - experts in host
 // memory, a VRAM cache of them - as one CUDA graph, the resident path's launches, its experts the cached ones.  At
 // each visit the GPU writes its picks and the MoE's input to mapped host memory and raises a flag; the host, waiting
 // on that flag, computes the picks not in the cache on the CPU lane, writes their rows to mapped memory and raises
@@ -2861,7 +2845,7 @@ struct TgState {
     uint64_t tokens = 0, hits = 0, misses = 0, copies = 0, recorded = 0;
     double t_route = 0, t_cpu = 0, t_all = 0;
 } g_tg;
-int g_token_graph = 1;     // IK2_TOKEN_GRAPH=0: forward()'s path for every token
+bool g_token_graph = true;   // off (forward()'s path for every token) once the card had no memory for one
 bool g_tg_cap = false;     // fast_token_launches records the token graph's launches (the cache path's experts)
 
 __global__ void tg_publish_kernel(const int* __restrict__ top, const uint8_t* const* __restrict__ blob,
@@ -3059,9 +3043,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int slot = 0) {
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
         const int P = Ly.sliding ? P_sl : P_full;
-        // the attention on the tensor cores, from an FP16 copy of q (IK2_ATTN_MMA=0: the scalar kernels - a layer
-        // without a window, its keys the whole context, is bound by their arithmetic)
-        const bool mma = g_attn_mma == 1 || (g_attn_mma == 2 && !Ly.sliding);
+        // the attention on the tensor cores, from an FP16 copy of q (a layer without a window, its keys the whole
+        // context, is bound by the scalar kernels' arithmetic)
+        const bool mma = g_attn_mma;
         const int ring = Ly.sliding ? Ly.kv_cap : 0;
         const int ns = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
         uint16_t* q16 = mma ? W.x16 : nullptr;
@@ -3121,8 +3105,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int slot = 0) {
         k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + c.K);
-        static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
-        const bool exp_tc = exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+        const bool exp_tc = k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
         k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1],
                        Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
                        exp_tc ? (uint16_t*) W.gu32 : nullptr);
@@ -3288,9 +3271,9 @@ bool tg_init(Model& M) {
     g_tg.seq_d = dalloc<unsigned>(1);
     CU(cudaMemset(g_tg.seq_d, 0, 4));
     ExpertCache& EC = dev_cache(0);
-    // a token's attention: the scalar kernels (IK2_ATTN_MMA unset) - on this path, at a long context, the tensor
+    // a token's attention: the scalar kernels - on this path, at a long context, the tensor
     // cores' were slower (64K, 5.5K tokens in: 33.4 against 36.6 tok/s on an RTX 5070 Laptop)
-    if (!getenv("IK2_ATTN_MMA")) g_attn_mma = 0;
+    g_attn_mma = false;
     // staging: the layers whose host experts the device can read (registered, laid out as slots)
     g_tg.hdev.assign(c.n_layer, nullptr);
     int staged_layers = 0;
@@ -3832,7 +3815,7 @@ bool tg_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& 
             CU(cudaGraphDestroy(gr));
             if (ie != cudaErrorMemoryAllocation) CU(ie);
             note("token graph: off (no VRAM to instantiate it): the tokens run without it");
-            g_token_graph = 0;
+            g_token_graph = false;
             return false;
         }
         CU(cudaGraphDestroy(gr));
@@ -4676,8 +4659,8 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, m - 1);
 }
 
-// forward()'s graphs of a token's visits (IK2_LAYER_GRAPH), by visit
-int g_layer_graph = 1;
+// forward()'s graphs of a token's visits, by visit: off once the card had no memory for one
+bool g_layer_graph = true;
 struct LayerGraph {
     cudaGraphExec_t exec = nullptr;
     uint64_t key = 0;                 // what its launches point at (recorded again when it changes)
@@ -4703,7 +4686,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out, slot);
         return;
     }
-    // the cache path's tokens as one graph each (IK2_TOKEN_GRAPH=0: as below)
+    // the cache path's tokens as one graph each
     if (g_token_graph && T == 1 && slot == 0 && dump.empty() && !g_prof && !g_rec && !g_trace && g_pop.empty() &&
         g_img.at(pos0) < 0 && tg_init(M) && tg_token(M, tok[0], pos0, out_mode, logits_out, argmax_out))
         return;
@@ -4740,12 +4723,11 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     };
 
     int nb_pre = 0, n_bank = 0;   // (a looped core: the blocks before it, the states of the pass before's bank)
-    // IK2_LAYER_GRAPH (1: on, the default): a token's visits each a recorded graph; 2: the same launches (the position
-    // read on the device) one by one, to check the graphs against; 0: as before
-    const bool layer_graph = g_layer_graph == 1 && T == 1 && dump.empty() && !g_prof && g_dev.size() == 1 &&
+    // a token's visits each a recorded graph
+    const bool layer_graph = g_layer_graph && T == 1 && dump.empty() && !g_prof && g_dev.size() == 1 &&
                              !g_ep && g_img.at(pos0) < 0;
     g_attn_at = g_layer_graph && T == 1 && dump.empty() && !g_prof && g_dev.size() == 1 && !g_ep;
-    const bool pf_fwd = T > 1 && !g_fast && !g_ep && g_overlap && !g_prof && g_dev.size() == 1 &&
+    const bool pf_fwd = T > 1 && !g_fast && !g_ep && !g_prof && g_dev.size() == 1 &&
                         (size_t) T * c.K >= (size_t) 8 * c.E;
     struct ScanGuard {
         ExpertCache* ec = nullptr;
@@ -4754,7 +4736,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     if (pf_fwd) {
         EC.core0 = c.n_pass > 1 ? c.core0 : 0;
         EC.core1 = c.n_pass > 1 ? c.core1 : 0;
-        EC.scan = !(getenv("IK2_SCAN") && !std::atoi(getenv("IK2_SCAN")));
+        EC.scan = true;
         scan_guard.ec = &EC;
         if (!M.V.empty()) prefetch_layer(M, M.V[0].l, W, EC, T, nullptr, -1, 1);
     }
@@ -4778,7 +4760,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         g_pf.start();
         // (Q8_0 experts too with IK2_CPU_Q8=1: the last layers of unsloth's UD-Q4_K_XL)
         const bool lane_q8 = g_cpu_q8 && Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 && Ly.ty[2] == k::kQ8_0;
-        const bool cpu_lane = g_pool && g_overlap && !g_prof && T <= 8 &&
+        const bool cpu_lane = g_pool && !g_prof && T <= 8 &&
                               (lane_q8 || (Ly.ty[0] == k::kNVFP4 && Ly.ty[1] == k::kNVFP4 && Ly.ty[2] == k::kNVFP4));
         double& t_cpu = g_t_cpu_f[lane_q8 ? 1 : 0];
         const double t_up = lane_q8 ? g_t_up * (34.0 / 32.0) / (36.0 / 64.0) : g_t_up;   // (the blocks' bytes a value)
@@ -4879,7 +4861,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     // the token graph already off: this visit and every one after launched one by one)
                     cudaGetLastError();
                     G.exec = nullptr;
-                    g_layer_graph = 0;
+                    g_layer_graph = false;
                     note("layer graphs: off (no VRAM to instantiate them): the visits run without them");
                     nb = nb0, nb_pre = nb_pre0, n_bank = n_bank0, msg = msg0;
                     visit_launches();
@@ -4909,7 +4891,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             std::fwrite(hdr, 4, 3, g_trace);
             std::fwrite(top, 4, S, g_trace);
         }
-        if (g_ep && T == 1 && g_overlap && !g_prof) {
+        if (g_ep && T == 1 && !g_prof) {
             const double te0 = now();
             const int F = c.F;
             int row_of[16], n_d[2] = {0, 0};
@@ -5057,7 +5039,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
-        if (g_mv && S <= 64) {
+        if (S <= 64) {
             const double te0 = now();
             // the token path: each slot (token t's pick i) its expert's blob straight from the cache
             // The slots already in VRAM first, then the ones copied in now: the first group's experts run while the
@@ -5066,7 +5048,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             int tk[64], id[64];
             float sg[64], su[64], wt[64];
             const uint64_t tick = ++EC.tick;
-            const cudaStream_t cst = g_overlap && !g_prof ? g_cs : g_s;
+            const cudaStream_t cst = g_prof ? g_s : g_cs;
             const uint8_t* where[64];
             char late[64] = {};
             int slot_of[64];
@@ -5103,7 +5085,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     late[i] = 2, acc_cpu += t_cpu;
                     // (IK2_LAZY_MAX / IK2_LAZY_PER: at most that many lazy batches in flight and copies a call, so
                     //  a narrow link is not queued up with them; past either the expert is only computed)
-                    const bool lazy_ok = g_cpu_lazy && (g_lazy_max <= 0 || (int) (g_seq_next - 1 - g_seq_done) < g_lazy_max) &&
+                    const bool lazy_ok = (g_lazy_max <= 0 || (int) (g_seq_next - 1 - g_seq_done) < g_lazy_max) &&
                                          (g_lazy_per <= 0 || n_lazy < g_lazy_per);
                     if (lazy_ok) {   // a slot for its blocks, copied in afterwards
                         where[i] = EC.get(Ly, l, e, tick, cst, nullptr, false, false);
@@ -5168,11 +5150,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     J.sg = sg[p], J.su = su[p];
                     J.q8 = lane_q8;
                     J.y = yh + (size_t) (p - nh - nw) * C;
-                    if (!g_lane_batch) ik2::cpu::post_expert(*g_pool, &J, C, c.F, c.gate_cap, c.up_cap);
                 }
             }
-            // (IK2_LANE_BATCH=1, the default: the call's experts as one batch of row chunks - pool.run_experts)
-            if (g_lane_batch && n_jobs > 0) g_pool->run_experts(jobs, n_jobs, C, c.F, c.gate_cap, c.up_cap);
+            if (n_jobs > 0) g_pool->run_experts(jobs, n_jobs, C, c.F, c.gate_cap, c.up_cap);
             g_n_cpu += n_jobs, g_n_wait += nw;
             // the groups: a part's (0: in VRAM, 1: waited for) slots by expert, each expert's blocks read once
             int ng[2] = {0, 0};
@@ -5232,9 +5212,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             const float* psu = (const float*) (pk_d + 1280);
             const float* pwt = (const float*) (pk_d + 1536);
             const int F = c.F;
-            // (one token: its NVFP4 experts on the tensor cores, as the resident path runs them; IK2_EXPERT_MMA=0: no)
-            static const int exp_mma_c = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
-            const bool tc = exp_mma_c && T == 1 && nh + nw > 0 && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F);
+            // (one token: its NVFP4 experts on the tensor cores, as the resident path runs them)
+            const bool tc = T == 1 && nh + nw > 0 && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F);
             if (tc) k::to_f16_limbs(W.xq, C, (uint16_t*) W.gu32, g_s);
             const float* xe = nh + nw > 0 ? expert_x(Ly, W.xq, T, W.gu32, g_s) : W.xq;
             for (int part = 0; part < 2; ++part) {
@@ -5248,7 +5227,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                                         W.y32 + (size_t) p0 * C, g_s);
                     continue;
                 }
-                if (g_group && g_group_exp && T > 1) {
+                if (g_group_exp && T > 1) {
                     const int g0 = part ? ng[0] : 0, gc = ng[part];
                     k::experts_gate_up_swiglu_g(pgb + g0, pgn + g0, pgt + (size_t) g0 * k::kGroupMax,
                                                 pgr + (size_t) g0 * k::kGroupMax, gc, Ly.ty[0], Ly.ty[1], Ly.eb[0],
@@ -5292,7 +5271,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
 // Layer-major super-chunk prefill (single GPU, no dump, no drafter):
 // A long prompt in fewer passes: the prefill scratch for a pass of T tokens (~256 KB a token) is lent by the expert
 // cache (ExpertCache::lend), which a long prefill streams through anyway, and given back afterwards - so the passes
-// can be as long as the cache allows without the decode's cache being smaller (IK2_BORROW=0: off).
+// can be as long as the cache allows without the decode's cache being smaller.
 struct BigScratch {
     int pool = -1, T_sup = 0;
     size_t blk_ld = 0;
@@ -5351,11 +5330,11 @@ size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_
 // Tokens a pass for a prompt of n new tokens: W.T_sup, or more with a lent scratch (then big_end gives it back).
 int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigScratch& bs) {
     bs.pool = -1;
-    if (W.T_sup <= 0 || g_ep || (getenv("IK2_BORROW") && !std::atoi(getenv("IK2_BORROW")))) return W.T_sup;
+    if (W.T_sup <= 0 || g_ep) return W.T_sup;
     const Config& c = M.c;
     // the attention's scratch for 256 queries against the whole context: few, large GEMMs (the default ~400 MB left
     // room for only ~20 queries a step at 100k tokens) - also lent for a short prompt at the end of a long context
-    const size_t lg_want = (g_flash && !g_kv_fp8 && c.D == 128) ? 0 : (size_t) c.H * 256 * (size_t) ctx_end;
+    const size_t lg_want = (!g_kv_fp8 && c.D == 128) ? 0 : (size_t) c.H * 256 * (size_t) ctx_end;
     const bool long_ctx = lg_want > W.lg_cap;
     if (n <= W.T_sup && !long_ctx) return W.T_sup;
     int p = -1;
@@ -5603,7 +5582,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     // (enough tokens that a layer uses most of its experts; below, the misses copied after the routing cost less than
     // prefetching experts that turn out unused - a 119-token turn took 3.4 s with 2E, 1.9 s without)
     const bool pf = (size_t) T * c.K >= (size_t) 8 * c.E;
-    EC.scan = pf && !(getenv("IK2_SCAN") && !std::atoi(getenv("IK2_SCAN")));
+    EC.scan = pf;
     if (g_ep) dev_cache(1).scan = EC.scan;
     // (under EP each GPU prefetches the experts it owns, by GPU 0's picks so far)
     // One layer ahead: two or three layers in flight cost more than they hide - their slots squeeze the cache (2x RTX
@@ -5805,15 +5784,6 @@ int main(int argc, char** argv) {
         else die("unknown argument " + a);
     }
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
-    g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
-    g_mv = !getenv("IK2_MV") || std::atoi(getenv("IK2_MV"));
-    if (getenv("IK2_LAYER_GRAPH")) g_layer_graph = std::atoi(getenv("IK2_LAYER_GRAPH"));
-    if (getenv("IK2_TOKEN_GRAPH")) g_token_graph = std::atoi(getenv("IK2_TOKEN_GRAPH"));
-    g_group = !getenv("IK2_GROUP") || std::atoi(getenv("IK2_GROUP"));
-    if (getenv("IK2_GROUP")) {
-        const int v = std::atoi(getenv("IK2_GROUP"));
-        g_group_exp = v == 1 || v >= 3, g_group_attn = v >= 2;
-    }
     g_dense_q8 = getenv("IK2_DENSE") && std::string(getenv("IK2_DENSE")) == "q8";
     if (getenv("IK2_KV")) {
         const std::string kv = getenv("IK2_KV");
@@ -6152,7 +6122,6 @@ int main(int argc, char** argv) {
         std::printf("expert parallel over 2 GPUs (peer access %s)\n", p01 && p10 ? "on" : "off: copies through the host");
     }
     use_dev(0);
-    g_overlap = !getenv("IK2_OVERLAP") || std::atoi(getenv("IK2_OVERLAP"));
     for (auto& e : g_ring) CU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     // (off by default: on an RTX PRO 6000 node's Xeon 6737P an NVFP4 expert takes 0.73 ms on 7 threads against 0.33 ms
     //  over PCIe, and the lane measured 16.4 against 16.8 tok/s - IK2_CPU=1 to try it)
@@ -6165,7 +6134,6 @@ int main(int argc, char** argv) {
              ", GPUs " + std::to_string(n_gpu) + "): every missing expert is copied over PCIe");
     if (getenv("IK2_CPU_Q8")) g_cpu_q8 = std::atoi(getenv("IK2_CPU_Q8")) != 0;
     if (getenv("IK2_UP_MS")) g_t_up = std::atof(getenv("IK2_UP_MS")) * 1e-3;
-    g_cpu_lazy = !getenv("IK2_CPU_LAZY") || std::atoi(getenv("IK2_CPU_LAZY"));
     g_lazy_cpu = getenv("IK2_LAZY_CPU") && std::atoi(getenv("IK2_LAZY_CPU"));
     g_lazy_max = getenv("IK2_LAZY_MAX") ? std::atoi(getenv("IK2_LAZY_MAX")) : 0;
     g_lazy_per = getenv("IK2_LAZY_PER") ? std::atoi(getenv("IK2_LAZY_PER")) : 0;
@@ -6174,10 +6142,9 @@ int main(int argc, char** argv) {
     // Do the experts all fit in VRAM beside the dense weights and the K / V cache (Inkling-2-Mini's 14.7 GiB on a 24 GB
     // card)?  Then they all stay there: the dense weights are kept as the GGUF's blocks unless IK2_DENSE says otherwise
     // (half an FP16 copy's bytes, a token's products straight over them) and tokens take the resident path
-    // (IK2_FAST=0: off; IK2_GRAPH=0: its launches one by one instead of a CUDA graph a token).
+    // (IK2_GRAPH=0: its launches one by one instead of a CUDA graph a token).
     g_graph = !(getenv("IK2_GRAPH") && !std::atoi(getenv("IK2_GRAPH")));
-    g_block = !(getenv("IK2_BLOCK") && !std::atoi(getenv("IK2_BLOCK")));
-    g_attn_mma = c.D == 128 && c.H / c.KV <= 8 ? (getenv("IK2_ATTN_MMA") ? std::atoi(getenv("IK2_ATTN_MMA")) : 1) : 0;
+    g_attn_mma = c.D == 128 && c.H / c.KV <= 8;
     g_mma_split = k::attn_decode_mma_blocks(c.KV);
     if (g_parallel > 1 && n_gpu > 1) die("--parallel > 1 requires --gpus 1");
     if (n_gpu == 1 && !g_pool) {
@@ -6230,12 +6197,12 @@ int main(int argc, char** argv) {
         const bool fits = exp_b + dense_b + kv_b + par_fixed + draft_b + (size_t) ctx * draft_tok + reserve <= fr0 &&
                           exp_b <= (size_t) (cache_gb * 1073741824.0);
         if (fits && !getenv("IK2_DENSE")) g_dense_q8 = true;
-        g_fast_want = fits && g_dense_q8 && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")));
+        g_fast_want = fits && g_dense_q8;
         std::printf("experts %.1f GiB, dense weights %.1f GiB as blocks, K / V cache %.1f GiB%s, %.1f GiB free: %s\n",
                     exp_b / 1073741824.0, dense_b / 1073741824.0, kv_b / 1073741824.0,
                     draft_path.empty() ? "" : (", the drafter " + fmt_gib(draft_b + (size_t) ctx * draft_tok)).c_str(),
                     fr0 / 1073741824.0, fits ? "every expert stays in VRAM" : "the experts in host memory, a cache of them in VRAM");
-        if (!fits && exp_b <= (size_t) (cache_gb * 1073741824.0) && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")))) {
+        if (!fits && exp_b <= (size_t) (cache_gb * 1073741824.0)) {
             // the largest context (a multiple of 4096) that would keep every expert in VRAM, if any
             // (half a GiB more than the estimate: what the dense weights, the work buffers and the drafter take in the
             //  end ran up to a quarter of a GiB past it on a 3090 with another process holding 1 GB of it)
@@ -6674,10 +6641,10 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     } else {
         // Pinned host memory: anonymous mappings read into and then registered with CUDA, a layer as soon as its
-        // reads are done (323 GiB in ~60 s from VAST); IK2_ALLOC=hostalloc: cudaHostAlloc instead, which pins at
+        // reads are done (323 GiB in ~60 s from VAST); where the system refuses them, cudaHostAlloc, which pins at
         // ~3 GiB/s (the driver serializes it; 110-190 s)
-        bool use_mmap_reg = !(getenv("IK2_ALLOC") && std::string(getenv("IK2_ALLOC")) == "hostalloc");
-        if (use_mmap_reg) {
+        bool use_mmap_reg = true;
+        {
             const size_t probe_bytes = 2ULL << 20;
             void* mp = ik2_anon_alloc(probe_bytes);
             if (!mp) {
@@ -6883,17 +6850,14 @@ int main(int argc, char** argv) {
     W.dyn =
         dalloc<float>(2 * Tm * c.KV * 4); // (a full layer's dynamic taps: k's, and on the resident path v's beside)
     W.lg_cap = std::max((size_t) 8 * c.H * (size_t) ctx + (size_t) 8 * c.H * 128 * 130, (size_t) 64 << 20);
-    const bool flash_only = g_flash && c.D == 128 && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
+    const bool flash_only = c.D == 128;
     if (flash_only && g_fast_want) W.lg_cap = std::max((size_t)64 << 20, (size_t)8 * c.H * 128 * 130);
     W.lg = dalloc<float>(W.lg_cap);
     W.blocks = dalloc<float>((size_t)(c.n_layer / c.block + 1) * T_buf * C);
     W.x16 = dalloc<uint16_t>(Tm * std::max(C, HD)), W.xk16 = dalloc<uint16_t>(Tm * C),
     W.xv16 = dalloc<uint16_t>(Tm * C);
     if (W.T_sup > 0 || g_ep) W.xq16_sup = dalloc<uint16_t>(T_buf * C);
-    if (!getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"))) {
-        W.relb_ext = std::max(c.extent, c.extent_swa);
-        W.relb = dalloc<float>((size_t)Work::kRelbRows * c.H * W.relb_ext);
-    }
+    W.relb = dalloc<float>((size_t)Work::kRelbRows * c.H * std::max(c.extent, c.extent_swa));
     if (g_kv_fp8 && !(flash_only && g_fast_want)) {
         W.kv_tmp_cap = std::min(ctx, 32768);
         W.kv_k16 = dalloc<uint16_t>((size_t)W.kv_tmp_cap * KD);
@@ -7712,11 +7676,10 @@ int main(int argc, char** argv) {
             }
         };
 
-        const bool use_cand = !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
         const int slots_check = getenv("IK2_SLOTS_CHECK") ? std::atoi(getenv("IK2_SLOTS_CHECK")) : 0;
         int slots_checked = 0;
         SpecCtl sctl;
-        const bool spec_on = drafter && g_fast && g_block;
+        const bool spec_on = drafter && g_fast;
         int pf_rr = 0;
 
         while (true) {
@@ -7889,7 +7852,7 @@ int main(int argc, char** argv) {
                         r.emitted = false;
                     } else {
                         const double ts = now();
-                        const OutMode om = r.temp <= 0 ? OutMode::kArgmax : (use_cand ? OutMode::kCand : OutMode::kLogits);
+                        const OutMode om = r.temp <= 0 ? OutMode::kArgmax : OutMode::kCand;
                         std::vector<float> lo;
                         std::vector<int> ag;
                         g_cand.n = -1;
@@ -7991,7 +7954,7 @@ int main(int argc, char** argv) {
                             std::fflush(stderr);
                             ++slots_checked;
                         } else {
-                        const OutMode om = any_sample ? (use_cand ? OutMode::kCand : OutMode::kLogits) : OutMode::kArgmax;
+                        const OutMode om = any_sample ? OutMode::kCand : OutMode::kArgmax;
                         std::vector<float> lo;
                         std::vector<int> ag;
                         fast_slots(M, toks.data(), poss.data(), sids.data(), B, om, lo, &ag);
@@ -7999,10 +7962,8 @@ int main(int argc, char** argv) {
                             Req& r = *dec_ok[b];
                             slots[r.slot].hist.push_back(r.pending_tok);
                             if (r.temp <= 0) {
-                                r.pending_tok = (om == OutMode::kLogits)
-                                                    ? pick_row(lo.data() + (size_t) b * c.n_vocab, r)
-                                                    : ag[b];
-                            } else if (om == OutMode::kCand) {
+                                r.pending_tok = ag[b];
+                            } else {
                                 std::vector<std::pair<float, int>> cd;
                                 if (block_cands(M, b, cd)) {
                                     r.pending_tok = pick_top_r(cd, r);
@@ -8012,8 +7973,6 @@ int main(int argc, char** argv) {
                                                   (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost));
                                     r.pending_tok = pick_row(row.data(), r);
                                 }
-                            } else {
-                                r.pending_tok = pick_row(lo.data() + (size_t) b * c.n_vocab, r);
                             }
                             r.emitted = false;
                         }
@@ -8384,7 +8343,7 @@ int main(int argc, char** argv) {
         std::mt19937_64 rng(1234);
         // speculative decoding (--draft, the resident path): the controller decides each step
         SpecCtl sctl;
-        const bool spec_on = drafter && g_fast && g_block;
+        const bool spec_on = drafter && g_fast;
         while (next_line(line)) {
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
@@ -8712,8 +8671,6 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < g_cand.n; ++i) cd[i] = {g_cand.val[i], g_cand.idx[i]};
                 return pick_top(cd);
             };
-            // IK2_CAND=0: sampling takes the whole vocabulary's logits from the device every token
-            const bool use_cand = !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
             bool cand = false;   // the last token's logits came as candidates (g_cand), not in `last`
             const char* reason = "length";
             int n_out = 0, follow_at = 32;
@@ -8779,9 +8736,8 @@ int main(int argc, char** argv) {
                     last.clear();
                 } else {
                     std::vector<float> lo;
-                    forward(M, &tok, 1, (int) hist.size(), false, use_cand ? OutMode::kCand : OutMode::kLogits,
-                            std::string(), lo, nullptr, t_exp);
-                    cand = use_cand && g_cand.n >= 0;
+                    forward(M, &tok, 1, (int) hist.size(), false, OutMode::kCand, std::string(), lo, nullptr, t_exp);
+                    cand = g_cand.n >= 0;
                     last = std::move(lo);
                 }
                 if (spec_on) {   // (the drafter's context for the token: its taps, row 0)
@@ -8950,7 +8906,7 @@ int main(int argc, char** argv) {
                     100.0 * agree / std::max<size_t>(1, std::min<size_t>(force.size(), out.size())));
 
     SpecCtl ctl;
-    if (drafter && g_fast && g_block) {
+    if (drafter && g_fast) {
         // (the resident path: the controller picks plain tokens or a window; greedy, as the CLI's generation is)
         int anchor = first_best, P = (int) prompt.size();
         out.push_back(anchor);
@@ -9002,7 +8958,7 @@ int main(int argc, char** argv) {
             logits.clear();
             std::vector<int> ag;
             const bool need_logits = n_steps < verify_check || margin_check;
-            const bool use_block = g_fast && g_block && !need_logits;
+            const bool use_block = g_fast && !need_logits;
             if (use_block && n_steps < block_check) {
                 // (IK2_BLOCK_CHECK=n: the first n windows through both paths, their logits compared; forward()'s
                 //  then taken)

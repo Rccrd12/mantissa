@@ -893,13 +893,11 @@ __global__ void __launch_bounds__(128) mmvq_experts_kernel(MvPtrs w, size_t row_
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 
 /// A weight row against a group's entries NC at a time (from e, while NC remain): the row is read once for the NC
-/// tokens instead of once per token.  Returns the first entry left.  wide = 0 (MANTISSA_HIT_MULTI=0) keeps the
-/// one-token-at-a-time loop; the sums are bit-identical either way.
+/// tokens instead of once per token, the same sums.  Returns the first entry left.
 template<int TG, int NC>
 __device__ __forceinline__ int hit_rows(const uint8_t* wr, const block_q8_1* xq, int xb, int nb, int lane,
-                                        const int32_t* ent_tok, int e, int e1, int wide, float* dst, int64_t n_ff,
+                                        const int32_t* ent_tok, int e, int e1, float* dst, int64_t n_ff,
                                         int r, const uint32_t* grid) {
-    if (!wide) return e;
     for (; e + NC <= e1; e += NC) {
         const block_q8_1* xs[NC];
         float s[NC];
@@ -920,11 +918,11 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
                                                         const int32_t* __restrict__ n_groups,
                                                         const int32_t* __restrict__ ent_tok,
                                                         const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                        float* __restrict__ gate, float* __restrict__ up, int wide) {
+                                                        float* __restrict__ gate, float* __restrict__ up) {
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     __shared__ uint32_t grid_buf[kStageGrid<TG> ? 256 : 1];
-    const uint32_t* grid = wide ? stage_grid<TG>(grid_buf) : nullptr;   // (before any thread of the block returns)
+    const uint32_t* grid = stage_grid<TG>(grid_buf);   // (before any thread of the block returns)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
     if (row >= 2 * L.n_ff) return;
@@ -936,9 +934,9 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {   // the group stride (gridDim.y <= the groups a call can have)
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e1 = grp_start[g + 1];
-        int e = hit_rows<TG, 4>(wr, xq, xb, nb, lane, ent_tok, grp_start[g], e1, wide, dst, L.n_ff, r, grid);
-        if (e + 3 == e1) e = hit_rows<TG, 3>(wr, xq, xb, nb, lane, ent_tok, e, e1, wide, dst, L.n_ff, r, grid);
-        e = hit_rows<TG, 2>(wr, xq, xb, nb, lane, ent_tok, e, e1, wide, dst, L.n_ff, r, grid);
+        int e = hit_rows<TG, 4>(wr, xq, xb, nb, lane, ent_tok, grp_start[g], e1, dst, L.n_ff, r, grid);
+        if (e + 3 == e1) e = hit_rows<TG, 3>(wr, xq, xb, nb, lane, ent_tok, e, e1, dst, L.n_ff, r, grid);
+        e = hit_rows<TG, 2>(wr, xq, xb, nb, lane, ent_tok, e, e1, dst, L.n_ff, r, grid);
         for (; e < e1; ++e) {
             const float s = row_dot<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane);
             if (lane == 0) dst[(size_t) e * L.n_ff + r] = s;
@@ -954,11 +952,11 @@ __global__ void __launch_bounds__(256) native_gu_half_kernel(const unsigned long
                                                              const int32_t* __restrict__ n_groups,
                                                              const int32_t* __restrict__ ent_tok,
                                                              const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                             float* __restrict__ dst, int wide) {
+                                                             float* __restrict__ dst) {
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     __shared__ uint32_t grid_buf[kStageGrid<TG> ? 256 : 1];
-    const uint32_t* grid = wide ? stage_grid<TG>(grid_buf) : nullptr;
+    const uint32_t* grid = stage_grid<TG>(grid_buf);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * GU_ROWS + warp;              // 0 .. n_ff
     if (r >= L.n_ff) return;
@@ -967,9 +965,9 @@ __global__ void __launch_bounds__(256) native_gu_half_kernel(const unsigned long
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e1 = grp_start[g + 1];
-        int e = hit_rows<TG, 4>(wr, xq, xb, nb, lane, ent_tok, grp_start[g], e1, wide, dst, L.n_ff, r, grid);
-        if (e + 3 == e1) e = hit_rows<TG, 3>(wr, xq, xb, nb, lane, ent_tok, e, e1, wide, dst, L.n_ff, r, grid);
-        e = hit_rows<TG, 2>(wr, xq, xb, nb, lane, ent_tok, e, e1, wide, dst, L.n_ff, r, grid);
+        int e = hit_rows<TG, 4>(wr, xq, xb, nb, lane, ent_tok, grp_start[g], e1, dst, L.n_ff, r, grid);
+        if (e + 3 == e1) e = hit_rows<TG, 3>(wr, xq, xb, nb, lane, ent_tok, e, e1, dst, L.n_ff, r, grid);
+        e = hit_rows<TG, 2>(wr, xq, xb, nb, lane, ent_tok, e, e1, dst, L.n_ff, r, grid);
         for (; e < e1; ++e) {
             const float s = row_dot<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane);
             if (lane == 0) dst[(size_t) e * L.n_ff + r] = s;
@@ -980,9 +978,9 @@ __global__ void __launch_bounds__(256) native_gu_half_kernel(const unsigned long
 template<bool UP>
 bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                     const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
-                    float* dst, int wide) {
+                    float* dst) {
 #define MANTISSA_GU_HALF(T) case T: native_gu_half_kernel<T, UP><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, \
-                                                                                  ent_tok, X, L, dst, wide); return true;
+                                                                                  ent_tok, X, L, dst); return true;
     switch (ty) {
         MANTISSA_GU_HALF(10) MANTISSA_GU_HALF(11) MANTISSA_GU_HALF(12) MANTISSA_GU_HALF(13) MANTISSA_GU_HALF(14)
         MANTISSA_GU_HALF(16) MANTISSA_GU_HALF(17) MANTISSA_GU_HALF(18) MANTISSA_GU_HALF(19) MANTISSA_GU_HALF(20)
@@ -999,27 +997,6 @@ bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long*
 // ggml_gelu's tanh form, as mantissa-gemma4's experts take it: 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))
 __device__ __forceinline__ float gelu_tanh_f(float x) {
     return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
-}
-
-__global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
-                                      float limit, long long n, int gelu) {
-    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    if (gelu) {   // (Gemma 4's experts: gelu(gate) * up, no limit)
-        h[i] = gelu_tanh_f(gate[i]) * up[i];
-        return;
-    }
-    // limit = +inf is the plain unclamped path (qwen4exp, __expf); a finite limit is a clamped
-    // swiglu, which needs the precise expf - its parity tolerance is tighter than the
-    // intrinsic's argument-scaled error at the |g| ~ 30 the model's gates reach
-    if (limit == INFINITY) {
-        const float g = gate[i];
-        h[i] = (g / (1.0f + __expf(-g))) * up[i];
-        return;
-    }
-    const float g = fminf(gate[i], limit);
-    const float u = fminf(fmaxf(up[i], -limit), limit);
-    h[i] = (g / (1.0f + expf(-g))) * u;
 }
 
 // A group's down rows NC entries at a time (from e, while NC remain): its entries' rows are contiguous in hq.
@@ -1089,11 +1066,11 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
                                                           const int32_t* __restrict__ n_groups,
                                                           const int32_t* __restrict__ ent_dst,
                                                           const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                          float* __restrict__ out, int wide, int h16) {
+                                                          float* __restrict__ out, int h16) {
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     __shared__ uint32_t grid_buf[kStageGrid<TD> ? 256 : 1];
-    const uint32_t* grid = wide ? stage_grid<TD>(grid_buf) : nullptr;
+    const uint32_t* grid = stage_grid<TD>(grid_buf);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (h16) {   // 16 rows a block, two a warp (the caller checked the row is 16 calls)
         const int r = blockIdx.x * 16 + warp * 2 + (lane >> 4), t = lane & 15;
@@ -1106,12 +1083,10 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
             const uint8_t* wr = grp_dptr ? (const uint8_t*) grp_dptr[g] + (w_off - L.down_off) : (const uint8_t*) grp_ptr[g] + w_off;
             const int e1 = grp_start[g + 1];
             int e = grp_start[g];
-            if (wide) {
-                e = down_rows_h16<TD, 4>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, grid);
-                if (e + 3 == e1) e = down_rows_h16<TD, 3>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, grid);
-                e = down_rows_h16<TD, 2>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, grid);
-            }
-            e = down_rows_h16<TD, 1>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, wide ? grid : nullptr);
+            e = down_rows_h16<TD, 4>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, grid);
+            if (e + 3 == e1) e = down_rows_h16<TD, 3>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, grid);
+            e = down_rows_h16<TD, 2>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, grid);
+            e = down_rows_h16<TD, 1>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, grid);
         }
         return;
     }
@@ -1122,12 +1097,10 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const uint8_t* wr = grp_dptr ? (const uint8_t*) grp_dptr[g] + (w_off - L.down_off) : (const uint8_t*) grp_ptr[g] + w_off;
         const int e1 = grp_start[g + 1];
-        int e = grp_start[g];
-        if (wide) {   // 4, a last 3, then 2 at a time
-            e = down_rows<TD, 4>(wr, hq, hb, nb, lane, ent_dst, e, e1, out, L.n_embd, r, grid);
-            if (e + 3 == e1) e = down_rows<TD, 3>(wr, hq, hb, nb, lane, ent_dst, e, e1, out, L.n_embd, r, grid);
-            e = down_rows<TD, 2>(wr, hq, hb, nb, lane, ent_dst, e, e1, out, L.n_embd, r, grid);
-        }
+        // 4, a last 3, then 2 at a time
+        int e = down_rows<TD, 4>(wr, hq, hb, nb, lane, ent_dst, grp_start[g], e1, out, L.n_embd, r, grid);
+        if (e + 3 == e1) e = down_rows<TD, 3>(wr, hq, hb, nb, lane, ent_dst, e, e1, out, L.n_embd, r, grid);
+        e = down_rows<TD, 2>(wr, hq, hb, nb, lane, ent_dst, e, e1, out, L.n_embd, r, grid);
         for (; e < e1; ++e) {
             const float s = row_dot<TD>(wr, hq + (size_t) e * hb, nb, lane);
             if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s;
@@ -1153,8 +1126,10 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
     if (iqs == 0) y[ib].ds = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
 }
 
-// swiglu_entries_kernel and quantize_q8_1_kernel in one, over the entries the groups use (grp_start[n_groups] of the
-// cap_entries the launch covers): the same h, in a register instead of a round trip, so the same q8_1 bits.
+// h = act(gate) * up and its q8_1 blocks in one, over the entries the groups use (grp_start[n_groups] of the cap_entries
+// the launch covers).  gelu: Gemma 4's experts, no limit.  limit = +inf is the plain unclamped swiglu (qwen4exp, __expf); a
+// finite limit is a clamped one, which needs the precise expf - its parity tolerance is tighter than the intrinsic's
+// argument-scaled error at the |g| ~ 30 the model's gates reach.
 __global__ void swiglu_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                            block_q8_1* __restrict__ y, float limit, const int32_t* __restrict__ grp_start,
                                            const int32_t* __restrict__ n_groups, int n_ff, long long cap, int gelu) {
@@ -1957,13 +1932,7 @@ void iq_dequant_gu_f16_mixed(int gate_type, int up_type, const void* gate, const
 // the grouped kernels' block rows (Basalt's)
 constexpr int kHitGridRows = 24;
 
-// MANTISSA_EXPERT_FUSE=0: swiglu and the q8_1 quantize as two kernels over every possible entry again (A/B runs)
-static bool expert_fuse() {
-    static const bool on = [] { const char* e = std::getenv("MANTISSA_EXPERT_FUSE"); return !(e && e[0] == '0'); }();
-    return on;
-}
-
-// The down rows that take two a warp (row_dot_h16): 16 calls a row.  MANTISSA_DOWN_H16=0: a warp a row (A/B runs).
+// The down rows that take two a warp (row_dot_h16): 16 calls a row.
 static int down_calls(int t, int64_t n_ff) {
     switch (t) {
         case 2: case 3: case 6: case 7: case 20: case 39: return (int) (n_ff / 32) * 2;
@@ -1976,22 +1945,12 @@ static int down_calls(int t, int64_t n_ff) {
     }
 }
 static bool down_h16(const NativeExpertLayout& L) {
-    static const bool on = [] { const char* e = std::getenv("MANTISSA_DOWN_H16"); return !(e && e[0] == '0'); }();
-    return on && L.n_ff % 256 == 0 && down_calls(L.d_type, L.n_ff) == 16;
-}
-
-// MANTISSA_HIT_MULTI=0: a group's entries one at a time again (each re-reading the weight row), for A/B runs
-static bool hit_multi() {
-    static const bool on = [] {
-        const char* e = std::getenv("MANTISSA_HIT_MULTI");
-        return !(e && e[0] == '0');
-    }();
-    return on;
+    return L.n_ff % 256 == 0 && down_calls(L.d_type, L.n_ff) == 16;
 }
 
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
     const size_t f = (size_t) cap * (size_t) n_ff * sizeof(float);
-    return 3 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
+    return 2 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
 }
 
 bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
@@ -2009,18 +1968,16 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         std::fprintf(stderr, "native_expert_grouped: no kernel for gate/up type %d, down type %d\n", L.gu_type, L.d_type);
         return false;
     }
-    if (L.h_signs != nullptr && L.n_ff % 128 != 0) {
-        std::fprintf(stderr, "native_expert_grouped: rotated down rows of %lld values\n", (long long) L.n_ff);
+    if (L.n_ff % 32 != 0 || (L.h_signs != nullptr && L.n_ff % 128 != 0)) {
+        std::fprintf(stderr, "native_expert_grouped: down rows of %lld values\n", (long long) L.n_ff);
         return false;
     }
     if (cap_groups <= 0 || cap_entries <= 0) return true;
     cudaStream_t s = (cudaStream_t) stream;
-    const int wide = hit_multi() ? 1 : 0;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
     float* gate = (float*) scratch;
     float* up = (float*) ((uint8_t*) scratch + fa);
-    float* h = (float*) ((uint8_t*) scratch + 2 * fa);
-    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 2 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     // block rows: at most kHitGridRows (the kernels stride over the groups past it), where every possible group had
     // its own (cap_groups: a verify window's 64, most of them empty, each block row cap x (2 n_ff + n_embd) / 8 blocks
@@ -2031,73 +1988,43 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         // a mixed layer: the gate rows by their type, the up rows by theirs (two launches, the same products)
         const dim3 gh((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
         if (!has_kernel(L.u_type) || L.gu_type == 42 || L.u_type == 42 ||
-            !launch_gu_half<false>(L.gu_type, gh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, wide) ||
-            !launch_gu_half<true>(L.u_type, gh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, up, wide)) {
+            !launch_gu_half<false>(L.gu_type, gh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate) ||
+            !launch_gu_half<true>(L.u_type, gh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, up)) {
             std::fprintf(stderr, "native_expert_grouped: no kernel for gate type %d with up type %d\n", L.gu_type,
                          L.u_type);
             return false;
         }
     } else switch (L.gu_type) {
-        case 16: native_gu_kernel<16><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 17: native_gu_kernel<17><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 18: native_gu_kernel<18><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 21: native_gu_kernel<21><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 22: native_gu_kernel<22><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 23: native_gu_kernel<23><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 29: native_gu_kernel<29><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 19: native_gu_kernel<19><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 42: native_gu_kernel<42><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 10: native_gu_kernel<10><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 11: native_gu_kernel<11><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 12: native_gu_kernel<12><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 13: native_gu_kernel<13><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 14: native_gu_kernel<14><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 20: native_gu_kernel<20><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 2: native_gu_kernel<2><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                        wide); break;
-        case 3: native_gu_kernel<3><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                        wide); break;
-        case 6: native_gu_kernel<6><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                        wide); break;
-        case 7: native_gu_kernel<7><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                        wide); break;
-        case 8: native_gu_kernel<8><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                        wide); break;
-        case 39: native_gu_kernel<39><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 30: native_gu_kernel<30><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                          wide); break;
-        case 144: native_gu_kernel<144><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                            wide); break;
-        case 145: native_gu_kernel<145><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                            wide); break;
-        case 146: native_gu_kernel<146><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                            wide); break;
-        case 147: native_gu_kernel<147><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                            wide); break;
-        case 148: native_gu_kernel<148><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                            wide); break;
-        case 149: native_gu_kernel<149><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                            wide); break;
-        case 150: native_gu_kernel<150><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                            wide); break;
-        case 151: native_gu_kernel<151><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
-                                                            wide); break;
+        case 16: native_gu_kernel<16><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 17: native_gu_kernel<17><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 18: native_gu_kernel<18><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 21: native_gu_kernel<21><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 22: native_gu_kernel<22><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 23: native_gu_kernel<23><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 29: native_gu_kernel<29><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 19: native_gu_kernel<19><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 42: native_gu_kernel<42><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 10: native_gu_kernel<10><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 11: native_gu_kernel<11><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 12: native_gu_kernel<12><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 13: native_gu_kernel<13><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 14: native_gu_kernel<14><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 20: native_gu_kernel<20><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 2: native_gu_kernel<2><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 3: native_gu_kernel<3><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 6: native_gu_kernel<6><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 7: native_gu_kernel<7><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 8: native_gu_kernel<8><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 39: native_gu_kernel<39><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 30: native_gu_kernel<30><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 144: native_gu_kernel<144><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 145: native_gu_kernel<145><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 146: native_gu_kernel<146><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 147: native_gu_kernel<147><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 148: native_gu_kernel<148><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 149: native_gu_kernel<149><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 150: native_gu_kernel<150><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 151: native_gu_kernel<151><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); return false;
     }
     check("native_expert_grouped/gu");
@@ -2105,77 +2032,73 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (L.h_signs != nullptr) {   // (Gyro: the down rows want h rotated)
         swiglu_rotate_q8_1_entries_kernel<<<(unsigned) ((nh + 1023) / 1024), 256, 0, s>>>(
             gate, up, L.h_signs, hq, swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh, gelu ? 1 : 0);
-    } else if (expert_fuse() && L.n_ff % 32 == 0) {
+    } else {
         swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
             gate, up, hq, swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh, gelu ? 1 : 0);
-    } else {
-        swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, swiglu_limit, nh,
-                                                                            gelu ? 1 : 0);
-        quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
     }
     const int h16 = down_h16(L) ? 1 : 0;
     const dim3 gd((unsigned) (h16 ? (L.n_embd + 15) / 16 : (L.n_embd + 7) / 8), (unsigned) gy);
     switch (L.d_type) {
         case 6: native_down_kernel<6><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                         wide, h16); break;
+                                                         h16); break;
         case 2: native_down_kernel<2><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                         wide, h16); break;
+                                                         h16); break;
         case 3: native_down_kernel<3><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                         wide, h16); break;
+                                                         h16); break;
         case 7: native_down_kernel<7><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                         wide, h16); break;
+                                                         h16); break;
         case 8: native_down_kernel<8><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                         wide, h16); break;
+                                                         h16); break;
         case 39: native_down_kernel<39><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 30: native_down_kernel<30><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 18: native_down_kernel<18><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 20: native_down_kernel<20><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 23: native_down_kernel<23><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 42: native_down_kernel<42><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 10: native_down_kernel<10><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 11: native_down_kernel<11><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 12: native_down_kernel<12><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 13: native_down_kernel<13><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 14: native_down_kernel<14><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 16: native_down_kernel<16><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 17: native_down_kernel<17><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 19: native_down_kernel<19><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 21: native_down_kernel<21><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 22: native_down_kernel<22><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 29: native_down_kernel<29><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
-                                                           wide, h16); break;
+                                                           h16); break;
         case 144: native_down_kernel<144><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L,
-                                                             out, wide, h16); break;
+                                                             out, h16); break;
         case 145: native_down_kernel<145><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L,
-                                                             out, wide, h16); break;
+                                                             out, h16); break;
         case 146: native_down_kernel<146><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L,
-                                                             out, wide, h16); break;
+                                                             out, h16); break;
         case 147: native_down_kernel<147><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L,
-                                                             out, wide, h16); break;
+                                                             out, h16); break;
         case 148: native_down_kernel<148><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L,
-                                                             out, wide, h16); break;
+                                                             out, h16); break;
         case 149: native_down_kernel<149><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L,
-                                                             out, wide, h16); break;
+                                                             out, h16); break;
         case 150: native_down_kernel<150><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L,
-                                                             out, wide, h16); break;
+                                                             out, h16); break;
         case 151: native_down_kernel<151><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L,
-                                                             out, wide, h16); break;
+                                                             out, h16); break;
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); return false;
     }
     check("native_expert_grouped/down");

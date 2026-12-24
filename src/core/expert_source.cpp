@@ -51,16 +51,6 @@ namespace strata::core {
 // a verify window's layer sends a PCIe share only with this many misses or more (as Basalt's batch windows)
 static constexpr int kPcieMinMiss = 4;
 
-// MANTISSA_PCIE_BY_ROWS=0: a verify window's PCIe share is its last misses in routing order (before 2.0.1), not the
-// ones with the most rows
-static bool pcie_by_rows() {
-    static const bool on = [] {
-        const char* v = std::getenv("MANTISSA_PCIE_BY_ROWS");
-        return !(v != nullptr && v[0] == '0');
-    }();
-    return on;
-}
-
 namespace detail {
 
 int pick_reads_at_once(const std::vector<int>& counts, const std::vector<double>& mbps, double tol) {
@@ -942,12 +932,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // as Basalt's batch windows: only a layer with kPcieMinMiss or more misses sends a share over PCIe (a
         // layer with fewer leaves the CPU little to save, and the card waits for the copies all the same)
         const int m = pcie_ok && nmiss >= kPcieMinMiss ? (nmiss * d.pcie_num) >> 8 : 0;
-        // which misses cross: by default the m with the most rows in the window (after Basalt's bus_by_rows, MIT): their
-        // weights cross once and the card computes all their rows, where the pool's time a missed expert hardly depends
-        // on its rows.  MANTISSA_PCIE_BY_ROWS=0: the last m in routing order, as before.
+        // which misses cross: the m with the most rows in the window (after Basalt's bus_by_rows, MIT): their weights
+        // cross once and the card computes all their rows, where the pool's time a missed expert hardly depends on its
+        // rows
         uint8_t by_rows[128] = {};
-        const bool rows_first = m > 0 && pcie_by_rows();
-        if (rows_first) {
+        if (m > 0) {
             int cand[128], rows[128], nc = 0;
             for (int q = 0; q < nd; ++q) {
                 const int64_t i0 = distinct[q];
@@ -966,7 +955,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::stable_sort(order, order + nc, [&](int a, int b) { return rows[a] > rows[b]; });
             for (int j = 0; j < nc && j < m; ++j) by_rows[cand[order[j]]] = 1;
         }
-        int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
+        int groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         int64_t pcie_i0[64];
         for (int q = 0; q < nd; ++q) {
@@ -981,7 +970,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else {
-                    if ((rows_first ? by_rows[q] != 0 : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64 &&
+                    if (by_rows[q] != 0 && fetches < P.staging_cap && fetches < 64 &&
                         d.src->stable(d.layers, e) && d.src->pinned(d.layers, e)) {   // (not one still being read)
                         if (d.src->blob(d.layers, e) != nullptr) {
                             kd = 1;
@@ -989,7 +978,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                             ++fetches;
                         }
                     }
-                    ++miss_rank;
                 }
             }
             for (int64_t i = i0; i < n; ++i)
@@ -1494,11 +1482,10 @@ uint64_t total_memory_bytes() {
 // count.  It belongs to the drive, not the CPU: an NVMe reads ~10% faster with 8 slices in
 // flight than with 3, a USB disk gains nothing past 2.  Measured once (~1 s: 2, 4, 8 and 16 threads reading
 // `piece`-sized slices at random places of the file, twice over, interleaved) and cached per drive in
-// <XDG_CONFIG_HOME or ~/.config>/mantissa/drive-reads.txt; MANTISSA_EXPERT_DRIVE_PROBE=0 skips it.  0: not measured
+// <XDG_CONFIG_HOME or ~/.config>/mantissa/drive-reads.txt.  0: not measured
 // (the caller keeps its own count).
 int drive_reads_at_once(int dfd, uint64_t file_bytes, uint64_t piece, std::string& said) {
-    const char* off = std::getenv("MANTISSA_EXPERT_DRIVE_PROBE");
-    if ((off != nullptr && std::atoi(off) == 0) || dfd < 0) return 0;
+    if (dfd < 0) return 0;
     struct stat st{};
     if (::fstat(dfd, &st) != 0) return 0;
     piece = std::max<uint64_t>(65536, (piece + 4095) & ~uint64_t{4095});
@@ -1787,27 +1774,23 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
             m.base = (const uint8_t*) view;
             m.bytes = (uint64_t) sz.QuadPart;
             // the misses read unbuffered (FILE_FLAG_NO_BUFFERING), a slice per read, many at once, when the caller
-            // asks (the arena's spill: the RAM is short, so the page cache must not grow) or MANTISSA_EXPERT_DIRECT=1
-            {
-                const char* dv = std::getenv("MANTISSA_EXPERT_DIRECT");
-                const bool want = dv != nullptr ? std::atoi(dv) != 0 : want_direct_;
-                if (want) {
-                    HANDLE d = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                           FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
-                    if (d != INVALID_HANDLE_VALUE) {
-                        void* probe = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-                        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                        OVERLAPPED ov{};
-                        ov.hEvent = ev;
-                        DWORD got = 0;
-                        bool ok = probe != nullptr && ev != nullptr;
-                        if (ok && !ReadFile(d, probe, 4096, nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) ok = false;
-                        if (ok && (!GetOverlappedResult(d, &ov, &got, TRUE) || got != 4096)) ok = false;
-                        if (probe != nullptr) VirtualFree(probe, 0, MEM_RELEASE);
-                        if (ev != nullptr) CloseHandle(ev);
-                        if (ok) m.dfile = d;
-                        else CloseHandle(d);
-                    }
+            // asks (the arena's spill: the RAM is short, so the page cache must not grow)
+            if (want_direct_) {
+                HANDLE d = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                       FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+                if (d != INVALID_HANDLE_VALUE) {
+                    void* probe = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                    OVERLAPPED ov{};
+                    ov.hEvent = ev;
+                    DWORD got = 0;
+                    bool ok = probe != nullptr && ev != nullptr;
+                    if (ok && !ReadFile(d, probe, 4096, nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) ok = false;
+                    if (ok && (!GetOverlappedResult(d, &ov, &got, TRUE) || got != 4096)) ok = false;
+                    if (probe != nullptr) VirtualFree(probe, 0, MEM_RELEASE);
+                    if (ev != nullptr) CloseHandle(ev);
+                    if (ok) m.dfile = d;
+                    else CloseHandle(d);
                 }
             }
 #else
@@ -1827,18 +1810,15 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
 #if defined(__linux__) && defined(O_DIRECT)
             // the misses are read unbuffered, a slice per read, many at once: through the mapping a miss is a run of
             // 4 KB page faults and the file cache (small beside a model this size) churns the RAM the experts need.
-            // MANTISSA_EXPERT_DIRECT=0 turns it off; a file system that refuses O_DIRECT keeps the mapping.
-            const char* dv = std::getenv("MANTISSA_EXPERT_DIRECT");
-            if (dv == nullptr || std::atoi(dv) != 0) {
-                const int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-                void* probe = nullptr;
-                if (dfd >= 0 && posix_memalign(&probe, 4096, 4096) == 0) {
-                    if (::pread(dfd, probe, 4096, 0) == 4096) m.dfd = dfd;
-                    else ::close(dfd);
-                    std::free(probe);
-                } else if (dfd >= 0) {
-                    ::close(dfd);
-                }
+            // A file system that refuses O_DIRECT keeps the mapping.
+            const int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+            void* probe = nullptr;
+            if (dfd >= 0 && posix_memalign(&probe, 4096, 4096) == 0) {
+                if (::pread(dfd, probe, 4096, 0) == 4096) m.dfd = dfd;
+                else ::close(dfd);
+                std::free(probe);
+            } else if (dfd >= 0) {
+                ::close(dfd);
             }
 #endif
 #endif
@@ -1953,14 +1933,10 @@ namespace {
 // not locked does exactly that; they stay in the standby list, so a second read is still a soft fault).  Without it a
 // mapped view keeps every page it was read through: on the 8 GB laptop capped as a 16 GB PC the RAM tier's fill took
 // the working set from 1.8 to 12 GiB for 5 GiB of experts, and the misses read through the mapping filled the rest.
-// Elsewhere the page cache is not charged to the process.  MANTISSA_MAP_TRIM=0: off.
+// Elsewhere the page cache is not charged to the process.
 void release_mapped(const uint8_t* p, uint64_t n) {
 #if defined(_WIN32)
-    static const bool on = [] {
-        const char* v = std::getenv("MANTISSA_MAP_TRIM");
-        return !(v != nullptr && v[0] == '0');
-    }();
-    if (!on || p == nullptr || n == 0) return;
+    if (p == nullptr || n == 0) return;
     const uintptr_t a0 = (uintptr_t) p & ~(uintptr_t) 4095;
     const uintptr_t a1 = ((uintptr_t) p + (uintptr_t) n + 4095) & ~(uintptr_t) 4095;
     (void) VirtualUnlock((LPVOID) a0, (SIZE_T) (a1 - a0));   // (ERROR_NOT_LOCKED is the expected answer)
@@ -2216,11 +2192,10 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
     // expert it lacks takes the slot of its layer's least recently routed one - the tier follows the conversation as
     // the VRAM tier does, and the SSD reads only what neither holds (the offline replay of the 16 GB runs: 4-5 GiB of
     // tier then reads almost nothing from the SSD, where the fixed profile read 120-130 experts a round).
-    // MANTISSA_RAM_LRU=0: the fixed tier, as before.  Its first victims are the profile's coldest.
+    // Its first victims are the profile's coldest.
     {
-        const char* v = std::getenv("MANTISSA_RAM_LRU");
         const size_t N = (size_t) (n_layers_ * n_expert_);
-        lru_ = at > 0 && st_ != nullptr && n < n_layers_ * n_expert_ && !(v != nullptr && v[0] == '0');
+        lru_ = at > 0 && st_ != nullptr && n < n_layers_ * n_expert_;
         if (lru_) {
             inst_off_.assign(N, kNone);
             inst_busy_ = std::make_unique<std::atomic<int>[]>(N);
