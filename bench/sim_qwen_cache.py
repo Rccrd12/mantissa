@@ -86,6 +86,8 @@ def one(job):
     if trace not in CACHE:
         CACHE[trace] = load(trace)
     n, reused, R, U, prompt, rounds = CACHE[trace][i]
+    if rule.get("chat"):   # what the last answer left counts only in the same conversation
+        rule = dict(rule, old=1.0 if reused > 40 and i > 0 and reused >= CACHE[trace][i - 1][0] - 16 else rule["chat"] - 1)
     R, U = R.copy(), U.copy()
     NL = R.shape[0]
     dec = rule.get("dec", 0.7 ** 0.25)
@@ -101,7 +103,13 @@ def one(job):
             np.add.at(P[l], prompt[l].ravel(), np.repeat(w, prompt.shape[2]))
         P *= rule["seed"] / w.sum()   # (counts in `seed` tokens like the prompt's)
         U = (U * rule.get("old", 1.0) + P).astype(np.float32)
-        a, b = swaps(R, U, rule.get("sminu", 0.0), rule.get("sgain", 0.5), rule.get("max", 10 ** 9), across)
+        S = U
+        if "lent" in rule:   # only the slots the prompt borrowed (any of them) take other experts, at no cost
+            on = np.flatnonzero(R.ravel())
+            keep = np.random.default_rng(i).permutation(on)[rule["lent"]:]
+            S = U.copy()
+            S.ravel()[keep] = np.inf
+        a, b = swaps(R, S, rule.get("sminu", 0.0), rule.get("sgain", 0.5), rule.get("max", 10 ** 9), across)
         R.ravel()[a] = False
         R.ravel()[b] = True
         pre = len(a)
@@ -141,7 +149,7 @@ def one(job):
         if rule.get("once"):
             c = np.minimum(c, 1.0)
         U += c
-        a, b = swaps(R, U + rule["fast"] * fast if rule.get("fast") else U, minu, gain, cap, across)
+        a, b = swaps(R, U + rule["fast"] * fast if rule.get("fast") else U, minu, gain, rule["cap0"] if nr <= rule.get("r0", 0) else cap, across)
         R.ravel()[a] = False
         R.ravel()[b] = True
         copies += len(a)
@@ -159,6 +167,7 @@ def main():
     ap.add_argument("traces", nargs="+")
     ap.add_argument("--tokens", type=int, default=200)
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2))
+    ap.add_argument("--engine", action="store_true", help="the rules as the engine can run them")
     a = ap.parse_args()
     rules = [("today", {})]
     rules += [(f"decay a round {d}", {"dec": d}) for d in (0.8, 0.87, 0.94, 0.96, 0.975, 0.985)]
@@ -177,6 +186,21 @@ def main():
     rules.append(("prompt 30/512/1/0.5, at most 800", dict(seed=30, span=512, old=1.0, sgain=0.5, max=800)))
     for t, g, c in ((0.98, 0.5, 24), (0.98, 0.5, 48), (0.98, 1.0, 24), (0.99, 1.0, 24)):
         rules.append((f"prompt 30/512/1/0.5, a kept token {t}, gain {g} count 1, {c}", dict(seed=30, span=512, old=1.0, sgain=0.5, tok=t, gain=g, minu=1.0, cap=c)))
+    if a.engine:
+        base = dict(seed=30, span=512, old=1.0, sgain=0.5, tok=0.97)
+        rules = [("today", {}), ("a kept token .97", {"tok": 0.97})]
+        for lent in (0, 400, 1200):
+            for cap in (24, 48, 96):
+                rules.append((f"seed, {lent} lent, {cap} copies", dict(base, lent=lent, cap=cap)))
+            rules.append((f"seed, {lent} lent, 96 copies 10 rounds, then 24", dict(base, lent=lent, cap=24, cap0=96, r0=10)))
+            rules.append((f"seed, {lent} lent, 96 copies 10 rounds, then 48", dict(base, lent=lent, cap=48, cap0=96, r0=10)))
+        b = dict(base, lent=400, cap=48, cap0=96, r0=10)
+        for n, x in (("across layers", dict(across=True)), ("count 1 gain .5", dict(minu=1.0, gain=0.5)), ("count 1 gain 1", dict(minu=1.0, gain=1.0)),
+                     ("count 1.5 gain 1", dict(minu=1.5, gain=1.0)), ("seed 12", dict(seed=12)), ("seed 60", dict(seed=60)), ("old 0", dict(old=0.0)),
+                     ("old .3", dict(old=0.3)), ("old 0 in a new chat", dict(chat=1.0)), ("old .3 in a new chat", dict(chat=1.3)), ("span 128", dict(span=128)),
+                     ("span 2048", dict(span=2048)), ("a kept token .96", dict(tok=0.96)), ("a kept token .98", dict(tok=0.98)),
+                     ("across, count 1 gain 1, old 0 in a new chat", dict(across=True, minu=1.0, gain=1.0, chat=1.0))):
+            rules.append((f"400 lent, 96 x 10, 48; {n}", dict(b, **x)))
     rules.append(("the best possible, by layer", {"best": 1}))
     with ProcessPoolExecutor(a.jobs) as ex:
         for t in a.traces:
