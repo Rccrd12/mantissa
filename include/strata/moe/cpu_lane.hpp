@@ -1,5 +1,6 @@
-// src/gemma4/gemma4_cpu.hpp - mantissa-gemma4's CPU lane: a routed expert that is not in the VRAM cache computed by the
-// CPU from host memory (RAM reads at 50+ GB/s where PCIe 4.0 x8 moves ~13), while the GPU runs the cached ones.
+// include/strata/moe/cpu_lane.hpp - the CPU lane: a routed expert that is not in the VRAM cache computed by the CPU from
+// host memory (RAM reads at 50+ GB/s where PCIe 4.0 x8 moves ~13), while the GPU runs the cached ones.  mantissa-gemma4's
+// first, now also mantissa-nemochonk's.
 //
 // The activations are quantized to int8 in blocks of 32 (a float scale and the block's float sum each), the weights
 // read as the GGUF stores them: AVX2 integer dots for Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS
@@ -16,7 +17,7 @@
 #include <thread>
 #include <vector>
 
-namespace g4cpu {
+namespace strata::moe::cpu {
 
 /// Whether this CPU runs the AVX2 kernels (AVX2, FMA, F16C); without them the lane is off.
 bool available();
@@ -118,4 +119,4 @@ private:
     std::atomic<bool> stop_{false};
 };
 
-}  // namespace g4cpu
+}  // namespace strata::moe::cpu

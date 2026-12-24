@@ -1,5 +1,5 @@
-// file_read.hpp - an expert's bytes from the model's file straight into a buffer, for the threads that fill a prompt's
-// pinned buffers (nemochonk_main.cu's moe_grouped).  Host code only: tests/nemochonk_read_ahead_test.cpp runs it.
+// include/strata/moe/file_read.hpp - an expert's bytes from the model's file straight into a buffer, for the threads that
+// fill a prompt's pinned buffers (nemochonk_main.cu's moe_grouped).  Host code only: tests/moe/read_ahead_test.cpp runs it.
 //
 // The mapped file gives the same bytes, a page fault for every 4 KB the process hasn't touched, also for pages the
 // system has in RAM: 8 threads copied experts at 5.7 GB/s so, 0.7 each.  A read through the system's file cache finds
@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-namespace nemo {
+namespace strata::moe {
 
 // a file open once a thread: on Windows reads of one synchronous handle wait for each other
 class FileReads {
@@ -96,4 +96,4 @@ private:
     size_t n_files_ = 0;
 };
 
-}  // namespace nemo
+}  // namespace strata::moe
