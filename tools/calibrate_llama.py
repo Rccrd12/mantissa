@@ -1,7 +1,7 @@
 """Tune llama.cpp for this PC (tools/calibrate.py's run, for a model that runs on llama.cpp).
 
-Nothing here changes what the model writes, only how fast: the VRAM llama.cpp keeps free (less of it, more layers on the
-GPU), the CPU threads for the layers left on the CPU, and the tokens it reads at once.  Each of them is a start option,
+Nothing here changes what the model writes, only how fast: what goes on the GPU (llama.cpp's --fit-target, or for a dense
+model larger than the VRAM the weights serve/llamacpp.py's on_cpu picks for the CPU), the CPU threads for the layers left on the CPU, and the tokens it reads at once.  Each of them is a start option,
 so each value is a start of llama-server, with the same prompts every time.  llama.cpp's own choices come first and
 again at the end: a value is kept only when it wins against both, so a PC that warms up or slows down keeps the defaults.
 
@@ -14,8 +14,11 @@ import time
 
 import calibrate as CAL
 
-FIT, THREADS, UBATCH = "--fit-target", "--threads", "--ubatch-size"
+PLACE, FIT, THREADS, UBATCH = "--cpu-weights", "--fit-target", "--threads", "--ubatch-size"
+OWN_FIT = 1024                      # llama.cpp's own
+PLACE_FREE = 384                    # MiB kept free when Mantissa places the weights
 FIT_TARGETS = (512, 256)            # MiB of VRAM kept free (llama.cpp's own: 1024)
+WRITERS = (PLACE, FIT, THREADS)     # what makes the answers faster; UBATCH is for the prompts
 UBATCHES = (1024, 2048)             # tokens read at once (llama.cpp's own: 512)
 MIN_READ_GAIN = 0.10                # reading must be this much faster for a larger batch, which takes VRAM
 MAX_WRITE_LOSS = 0.02               # ... with the answers no slower than this
@@ -24,13 +27,15 @@ WRITE_TOKENS, READ_TOKENS, READS = (24, 128), (2048, 4096), 3
 LOADING = "Loading the model…"
 FITS = re.compile(r"free device memory, no changes needed|can be met on all devices, no changes needed")
 ON_GPU = re.compile(r"MiB of (?:free )?device memory")
+TOO_LARGE = re.compile(r"cannot meet free memory target of \d+ MiB, need to reduce device memory by (\d+) MiB")
 THREADS_SAID = re.compile(r"n_threads\s*=\s*(\d+)")
 
 
 class Run:
     """One start of the engine measured: the speed of each answer and of each prompt read, in tokens per second."""
-    def __init__(self, write, read, whole, threads, gpu):
+    def __init__(self, write, read, whole, threads, gpu, over):
         self.write, self.read, self.whole, self.threads, self.gpu = write, read, whole, threads, gpu
+        self.over = over                # the MiB that did not fit beside the VRAM kept free
 
     @property
     def tok_s(self) -> float:
@@ -40,6 +45,16 @@ class Run:
 def whole_on_gpu(log: str) -> bool:
     """Whether llama.cpp's log (--log-verbosity 4) says the model fits the GPU as it is, with nothing left on the CPU."""
     return bool(FITS.search(log))
+
+
+def can_place(args: list, mib: int) -> bool:
+    from serve.llamacpp import flag, on_cpu
+    return bool(on_cpu(flag(args, "--model") or "", mib))
+
+
+def thread_values(own: int) -> list:
+    """Fewer threads than llama.cpp's own, one a core: two cores left to the rest of the PC, a third of them, half."""
+    return [t for t in dict.fromkeys((own - 2, *CAL.worker_candidates(own)[1:])) if 2 <= t < own]
 
 
 def words(seed: int, n: int) -> str:
@@ -65,6 +80,7 @@ class Bench:
     def run(self, eng) -> Run:
         log = eng.start_log()
         said = THREADS_SAID.search(log)
+        large = TOO_LARGE.search(log)
         first = self.ask(eng, CAL.PROMPTS[0], 16)           # (the first answer of a start is slower: not counted)
         if self.n_write is None:
             low, high = WRITE_TOKENS
@@ -75,7 +91,7 @@ class Bench:
         write = [self.ask(eng, p, self.n_write)["predicted_per_second"] for p in CAL.PROMPTS]
         read = [self.ask(eng, self.tokens(eng, i + 1, self.n_read), 1)["prompt_per_second"] for i in range(READS)]
         return Run(write, read, whole_on_gpu(log), int(said.group(1)) if said else None,
-                   bool(ON_GPU.search(log)))
+                   bool(ON_GPU.search(log)), int(large.group(1)) if large else 0)
 
     @staticmethod
     def tokens(eng, seed: int, n: int) -> list:
@@ -188,6 +204,9 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
                 if shown == "write":
                     seen["best_gain"] = round(CAL.gain(CAL.ratios(base_run.write, r.write)), 4)
                     seen["best_tok_s"], seen["best_label"] = round(r.tok_s, 1), named(chosen)
+            elif flag == THREADS and r is not None and writes_faster(best, r):
+                todo[0] = max(0, todo[0] - (len(values) - i - 1))
+                break                                       # (slower already: fewer still would be too)
         end(sid, f"Best: {won}" if won is not None else "Default fastest", positive=won is not None)
 
     def writes_faster(new, old):
@@ -205,18 +224,29 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
     seen["baseline_tok_s"] = seen["best_tok_s"] = round(base_run.tok_s, 1)
     end("baseline", f"{base_run.tok_s:.1f} tok/s")
 
+    # a dense model that does not fit: every layer on the GPU, and what is too much computed by the CPU.  (With images on
+    # the encoder's room is in what was too much already.)
+    images = "--mmproj" in args
+    place = base_run.over - (0 if images else OWN_FIT - PLACE_FREE)
+    if base_run.whole or base_run.over <= 0 or place <= 0 or not can_place(args, place):
+        place = 0
     # with an image encoder the VRAM kept free is as small as it can be (llamacpp.FIT_TARGET_MIB)
-    fits = () if base_run.whole or not base_run.gpu or "--mmproj" in args else FIT_TARGETS
-    todo[0] -= len(FIT_TARGETS) - len(fits)
+    fits = () if base_run.whole or not base_run.gpu or images else FIT_TARGETS
+    todo[0] += bool(place) - (len(FIT_TARGETS) - len(fits))
     begin("fit")
     before["fit"] = best
-    if fits:
+    if place:
+        try_values("fit", PLACE, [place], writes_faster, "write")
+        todo[0] -= len(fits) if PLACE in chosen else 0
+    if fits and PLACE not in chosen:
         try_values("fit", FIT, fits, writes_faster, "write")
+    elif place:
+        pass
     else:
         end("fit", "The whole model is on the GPU" if base_run.whole else "Already the least" if base_run.gpu else "No GPU",
             state="skip")
 
-    threads = [] if best.whole or not best.threads else CAL.worker_candidates(best.threads)[1:]
+    threads = [] if best.whole or not best.threads else thread_values(best.threads)
     todo[0] = len(threads) + len(UBATCHES) + 2
     begin("threads")
     before["threads"] = best
@@ -240,17 +270,18 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
         r = [x for a, b in rounds for x in CAL.ratios(a.read, b.read)]
         kept = dict(chosen)
         if not CAL.sure_gain(w):                            # the settings for writing go together
-            kept.pop(FIT, None), kept.pop(THREADS, None)
+            for f in WRITERS:
+                kept.pop(f, None)
         if not (CAL.sure_gain(r, MIN_READ_GAIN) and CAL.gain(w) >= 1 - MAX_WRITE_LOSS):
             kept.pop(UBATCH, None)
         # (a larger batch chosen with more layers on the GPU was not measured without them)
         if UBATCH in kept and len(kept) != len(chosen):
             kept = {}
-        write_only = FIT in chosen or THREADS in chosen
+        write_only = any(f in chosen for f in WRITERS)
         report["confirm"] = {"what": named(chosen), "kept": bool(kept),
                              "rounds": [round(CAL.gain(CAL.ratios(a.write, b.write) if write_only else
                                                        CAL.ratios(a.read, b.read)), 3) for a, b in rounds]}
-        if FIT in kept or THREADS in kept:
+        if any(f in kept for f in WRITERS):
             write_gain = CAL.gain(w)
         if UBATCH in kept:
             report["read_tok_s"], report["read_gain"] = round(statistics.median(again.read)), round(CAL.gain(r), 3)

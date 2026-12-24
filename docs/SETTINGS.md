@@ -130,9 +130,13 @@ another program using the GPU and for a laptop on its battery. A question, from 
 is answered; it runs again later. **Cancel tuning** stops it for good, until you press Tune for this PC.
 
 It starts llama.cpp with each value and measures the same answers and prompts:
-- `--fit-target`, the VRAM llama.cpp keeps free (1024 MiB by default): 512 and 256, when part of the model is on the CPU.
+- `--cpu-weights`, for a dense model larger than the VRAM: every layer on the GPU but this many MiB, the output head and
+  the feed-forward matrices a CPU computes fastest. Mantissa writes them as llama.cpp's `--override-tensor`. If less
+  VRAM is free at a later start and the model runs out of it, it starts again with llama.cpp's own choice;
+- `--fit-target`, the VRAM llama.cpp keeps free (1024 MiB by default): 512 and 256, when part of the model is on the CPU
+  and `--cpu-weights` did not help.
   With images on it is 256 from the start, beside the room the image encoder needs;
-- `--threads`: two thirds and half of the CPU's cores, when part of the model is still on the CPU;
+- `--threads`: two cores less than llama.cpp's own, two thirds and half of them, when part of the model is still on the CPU;
 - `--ubatch-size`, how many tokens of a prompt it reads at once (512 by default): 1024 and 2048, kept only when prompts are
   read at least 10% faster and answers are not slower.
 

@@ -35,7 +35,8 @@ class Engine:
 
     def start_log(self):
         return ("system_info: n_threads = 12 (n_threads_batch = 12) / 24\n"
-                "projected to use 7000 MiB of device memory vs. 6800 MiB of free device memory\n"
+                "projected to use 9971 MiB of device memory vs. 7013 MiB of free device memory\n"
+                + ("" if self.whole else "cannot meet free memory target of 1024 MiB, need to reduce device memory by 3982 MiB\n")
                 + ("will leave 1100 >= 1024 MiB of free device memory, no changes needed\n" if self.whole else ""))
 
     def ask(self, path, body):
@@ -76,6 +77,18 @@ class Measure(unittest.TestCase):
         self.assertEqual(res["report"]["gain"], 1.9)
         self.assertEqual((res["report"]["default_tok_s"], res["report"]["tok_s"]), (30, 57))
         self.assertEqual(starts[-2:], [{"--fit-target": 256}, {}])      # (confirmed against the defaults)
+
+    def test_a_dense_model_larger_than_the_vram(self):
+        """Muse Glimmer 1.5 30B on 8 GB, as measured by hand: the weights placed by Mantissa, then the threads."""
+        def speed(s):
+            by = {6: 7.6, 8: 8.8, 10: 9.6, 12: 10}[s.get("--threads", 12)]
+            return (by if s.get("--cpu-weights") else 7.5), 500, False
+        with mock.patch.object(CL, "can_place", lambda args, mib: True):
+            res, starts = tune(speed)
+        self.assertEqual(res["settings"], {"--cpu-weights": "3342"})    # (3982, with 384 MiB kept free and not 1024)
+        self.assertEqual(res["report"]["gain"], 1.333)
+        self.assertFalse([s for s in starts if "--fit-target" in s])
+        self.assertEqual([s["--threads"] for s in starts if "--threads" in s], [10])   # (slower: fewer are not tried)
 
     def test_threads_with_the_model_split(self):
         res, _ = tune(lambda s: (12 if s.get("--threads") == 8 else 10, 300, False), [*ARGS, "--mmproj", "p.gguf"])

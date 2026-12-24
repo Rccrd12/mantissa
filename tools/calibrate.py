@@ -291,8 +291,10 @@ def run(cfg: dict, say=print, start_engine=None, on_progress=None, cancel: threa
 
         def start_engine(args):
             if family_of(cfg) == "llama":
-                return llamacpp.LlamaEngine(cfg["exe"], [*args, "--log-verbosity", "4"], cwd=cfg.get("cwd"),
-                                            log=cfg.get("log"), env=child_env(cfg), start=False)
+                eng = llamacpp.LlamaEngine(cfg["exe"], [*args, "--log-verbosity", "4"], cwd=cfg.get("cwd"),
+                                           log=cfg.get("log"), env=child_env(cfg), start=False)
+                eng.lenient = False
+                return eng
             return StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg))
     from serve import models
     family = models.family(cfg)
@@ -336,7 +338,7 @@ def initial_steps(family: str = "qwen", prep_detail: str = "Loading the model…
     elif family == "llama":
         steps += [
             row("baseline", "Measure baseline (defaults)"),
-            row("fit", "Test the VRAM kept free"),
+            row("fit", "Test what goes on the GPU"),
             row("threads", "Test CPU threads"),
             row("ubatch", "Test the prompt batch"),
             row("confirm", "Confirm winner vs defaults"),
@@ -875,14 +877,14 @@ DEFAULTS = {
     "qwen": {"--pcie-frac": None, "--spec-min-p": None, "--pool-workers": None},
     "gemma4": {"--cpu-threads": None, "--mtp-min-p": None},
     "ik2": {"--threads": None},
-    "llama": {"--fit-target": None, "--threads": None, "--ubatch-size": None},
+    "llama": {"--cpu-weights": None, "--fit-target": None, "--threads": None, "--ubatch-size": None},
 }
 
 
 # what the Models page calls them
 LABELS = {"--pcie-frac": "PCIe share", "--spec-min-p": "Draft floor", "--pool-workers": "CPU workers",
           "--cpu-threads": "CPU lane threads", "--mtp-min-p": "MTP floor", "--threads": "CPU threads",
-          "--fit-target": "VRAM kept free", "--ubatch-size": "Prompt batch"}
+          "--fit-target": "VRAM kept free", "--cpu-weights": "MiB on the CPU", "--ubatch-size": "Prompt batch"}
 
 
 def tuning_of(args: list[str], family: str = "qwen") -> dict:

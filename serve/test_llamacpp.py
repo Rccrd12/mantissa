@@ -31,6 +31,9 @@ def fake(argv: list) -> int:
     if Path(opt("--model")).read_bytes() == b"bad":
         print("0.00.001 E llama_model_load: error loading model: unknown model architecture: 'bad'", flush=True)
         return 1
+    if "--override-tensor" in argv and (Path(opt("--model")).parent / "full").exists():
+        print("0.00.001 E ggml_backend_cuda: failed to allocate CUDA0 buffer: out of memory", flush=True)
+        return 1
     if (Path(opt("--model")).parent / "broken").exists():
         return 3
     if "--mmproj" in argv and Path(opt("--mmproj")).read_bytes() == b"bad":
@@ -229,6 +232,41 @@ class OnLlama(unittest.TestCase):
         s, b = self.chat("hi", reasoning_effort="none")
         self.assertFalse(b["choices"][0]["message"].get("reasoning_content"))
         self.assertEqual(self.svc.history[-1]["finish"], "stop")
+
+    def test_weights_placed_for_the_cpu(self):
+        """--cpu-weights: the output head, then the feed-forward matrices, those a CPU is quick at first."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_gguf_inspect import header
+
+        def gguf(name, tensors):
+            raw = header({"general.architecture": "llama"}, tensors)
+            p = self.d / name
+            p.write_bytes(raw + b"\0" * (-len(raw) % 32 + (len(tensors) << 20)))     # (1 MiB each)
+            return str(p)
+        row = [("token_embd.weight", [64, 64], "Q4_K"), ("output.weight", [64, 64], "Q6_K")]
+        for i, kind in enumerate(("Q4_K", "BF16", "Q6_K")):
+            row += [(f"blk.{i}.{part}.weight", [64, 64], kind) for part in ("attn_q", "ffn_up", "ffn_down")]
+        m = gguf("dense.gguf", row)
+        self.assertEqual(L.on_cpu(m, 1), r"^output\.weight=CPU")
+        self.assertEqual(L.on_cpu(m, 5), r"^output\.weight=CPU,blk\.(0|2)\.ffn_down\.weight=CPU,blk\.(0|2)\.ffn_up\.weight=CPU")
+        self.assertIsNone(L.on_cpu(m, 50))                              # (more than there is)
+        self.assertIsNone(L.on_cpu(gguf("moe.gguf", [*row, ("blk.0.ffn_up_exps.weight", [64, 64], "Q4_K")]), 1))
+        self.assertIsNone(L.on_cpu(str(self.gguf), 1))
+        eng = Engine(self.engine.spawn[0], ["--model", m, "--max-context", "4096", "--cpu-weights", "1", "--threads", "3"],
+                     log=str(self.d / "log2"))
+        self.addCleanup(eng.close)
+        cmd = eng.command()
+        self.assertIn(["--fit", "off", "--gpu-layers", "all", "--override-tensor", r"^output\.weight=CPU"],
+                      [cmd[i:i + 6] for i in range(len(cmd))])
+        self.assertNotIn("--cpu-weights", cmd)
+        (self.d / "full").touch()                                       # another program took the VRAM meanwhile
+        eng.lenient = False
+        with self.assertRaisesRegex(RuntimeError, "out of memory"):
+            eng.restart()
+        eng.lenient = True
+        eng.restart()
+        self.assertTrue(eng.alive())
+        self.assertEqual(eng.spawn[1][2:], ["--max-context", "4096", "--threads", "3"])
 
     def tunable(self, **installer):
         """The service with its config on disk, and a tuning that only waits to be stopped or let through."""
