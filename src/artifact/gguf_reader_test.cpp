@@ -4,7 +4,8 @@
 //   1. two tensors with distinct names: the file opens and find() sees both;
 //   2. the same name twice: refused at open, and the error names the tensor and the file - GGUF has no
 //      index to say which of the two a name means, and find() is first-match, so the alternative is a
-//      lookup that silently picks by position.
+//      lookup that silently picks by position;
+//   3. a tensor written with all four dimensions, [8, 1, 1, 1]: the trailing ones are dropped, as llama.cpp does.
 //
 // The fixture is a minimal GGUF v3 written here (header, no metadata, two F32[8] tensors, 32-byte
 // alignment), so the test needs neither gguf-py nor a shard.  The file is closed before it is removed:
@@ -37,7 +38,8 @@ void put_str(std::vector<uint8_t>& b, const std::string& s) {
 }
 
 // A GGUF v3 file of F32[8] tensors named `names`, laid out 32 bytes apart from a 32-byte-aligned data start.
-std::filesystem::path write_gguf(const std::vector<std::string>& names) {
+// With `ones`, each carries that many trailing dimensions of 1.
+std::filesystem::path write_gguf(const std::vector<std::string>& names, uint32_t ones = 0) {
     std::vector<uint8_t> b;
     put<uint32_t>(b, 0x46554747u);   // "GGUF"
     put<uint32_t>(b, 3);
@@ -45,8 +47,9 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names) {
     put<uint64_t>(b, 0);             // n_kv
     for (size_t i = 0; i < names.size(); ++i) {
         put_str(b, names[i]);
-        put<uint32_t>(b, 1);         // n_dims
+        put<uint32_t>(b, 1 + ones);  // n_dims
         put<uint64_t>(b, 8);
+        for (uint32_t d = 0; d < ones; ++d) put<uint64_t>(b, 1);
         put<uint32_t>(b, 0);         // F32
         put<uint64_t>(b, 32 * i);    // offset from data_start
     }
@@ -87,6 +90,19 @@ int main() {
         check(err.find("blk.0.attn_q.weight") != std::string::npos, "  the error names the tensor");
         check(err.find(path.filename().string()) != std::string::npos, "  the error names the file");
         if (!err.empty()) std::printf("  (%s)\n", err.c_str());
+    }
+    {
+        const auto path = write_gguf({"output_norm.weight", "blk.0.attn_norm.weight"}, 3);
+        bool one_d = false;
+        try {
+            strata::GgufFile g(path.string());
+            const auto* t = g.find("blk.0.attn_norm.weight");
+            one_d = t && t->shape == std::vector<uint64_t>{8} && t->offset == 32;
+        } catch (const std::exception& e) {
+            std::printf("  (%s)\n", e.what());
+        }
+        std::filesystem::remove(path);
+        check(one_d, "four dimensions written, three of them 1: the shape has one");
     }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

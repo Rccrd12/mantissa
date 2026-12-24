@@ -29,10 +29,16 @@ enum class AttnKind : uint8_t {
     Mla,             ///< multi-head latent attention (DeepSeek's): a compressed KV row per token
     GatedDeltaNet,   ///< linear attention with a recurrent state (Qwen3.8 / Qwen4's GDN layers)
     Qsa,             ///< full attention with a block-sparse indexer (Qwen4's)
+    Mamba2,          ///< a Mamba-2 state-space mixer (Nemotron 3's): a recurrent state, no K / V
     Custom,          ///< an architecture's own attention (Inkling's relative bias): its engine's
 };
 enum class FfnKind : uint8_t { None, Dense, Moe };
-enum class Activation : uint8_t { SwiGlu, GeluTanh, Custom };
+enum class Activation : uint8_t {
+    SwiGlu,
+    GeluTanh,
+    ReluSquared,     ///< relu(up)^2, no gate (Nemotron's)
+    Custom,
+};
 enum class Gating : uint8_t { Softmax, Sigmoid };
 
 struct RopeSpec {
@@ -56,6 +62,8 @@ struct AttnSpec {
     float scale = 0;               ///< the logits' scale (0: 1 / sqrt(head_k))
     // MLA
     int q_lora_rank = 0, kv_lora_rank = 0, head_rope = 0;   ///< head_k = head_nope + head_rope
+    // Mamba-2 (n_head: its heads, d_inner / n_head values each)
+    int d_inner = 0, d_state = 0, d_conv = 0, n_group = 0;
 };
 
 struct FfnSpec {
@@ -68,12 +76,14 @@ struct FfnSpec {
     bool norm_topk = true;         ///< the picked experts' weights renormalised to 1
     bool expert_bias = false;      ///< a per-expert bias on the router's scores (DeepSeek V3's exp_probs_b)
     bool gate_up_fused = false;    ///< gate and up in one tensor (ffn_gate_up_exps)
+    bool latent = false;           ///< the experts in a narrower space, between two projections (ffn_latent_down / up)
     float weights_scale = 1.0f;    ///< the routed experts' sum scaled (expert_weights_scale)
     /// group-limited routing (expert_group_count / expert_group_used_count; DeepSeek V3, Ling 2): the experts in
     /// n_group groups, only those of the n_group_used groups whose two best scores sum highest picked (0: none)
     int n_group = 0, n_group_used = 0;
 };
 
+/// (Nemotron's layers are one or the other: a mixer without a feed-forward, or a feed-forward without a mixer)
 struct LayerSpec {
     AttnSpec attn;
     FfnSpec ffn;

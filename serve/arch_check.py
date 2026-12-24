@@ -1,7 +1,7 @@
 """The first-load check of a model whose architecture the MoE engine (mantissa-gemma4) was not checked on.
 
-The engine runs gemma4, qwen3moe and deepseek2 as checked against llama.cpp; another MoE whose layers are all of kinds it
-composes runs with --arch-untested and says so in its INFO line (arch_checked=0).  A piece it reads wrong - a norm in the
+The engine runs gemma4, qwen3moe, deepseek2 and nemotron_h_moe as checked against llama.cpp; another MoE whose layers are
+all of kinds it composes runs with --arch-untested and says so in its INFO line (arch_checked=0).  A piece it reads wrong - a norm in the
 wrong place, a rope of the wrong kind - does not crash it: the model answers nonsense.  So at that model's first load the
 server has the engine score a fixed text (arch_check.txt, English, Italian and code; the engine's PPL command): a working
 model predicts it well, a broken one far worse than any working model does.  A model that fails is not served, with a

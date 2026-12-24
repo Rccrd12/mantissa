@@ -9,7 +9,8 @@
 //   3. a Qwen3-MoE-shaped model: plain GQA on every layer, q/k norms, 8 of 128 experts and no shared one;
 //   4. a DeepSeek-V3-shaped model: MLA (q and kv ranks), three dense layers first, then sigmoid-gated experts with a
 //      bias, picked in 4 of 8 groups, and a shared expert;
-//   5. a file with no layer this reader knows is refused, saying so.
+//   5. a Nemotron-3-Nano-shaped model: Mamba-2, attention without rope and gateless experts, each a layer of its own;
+//   6. a file with no layer this reader knows is refused, saying so.
 #include "strata/core/model_spec.hpp"
 
 #include <cstdint>
@@ -337,7 +338,69 @@ int main() {
         }
         std::printf("%s", describe(s).c_str());
     }
-    {   // 5. nothing this reader knows
+    {   // 5. Nemotron-3-Nano-shaped: a layer is a mixer or a feed-forward, never both
+        const int L = 5, E = 2688;
+        std::vector<Kv> kv = {S("general.architecture", "nemotron_h_moe"), U("nemotron_h_moe.block_count", L),
+                              U("nemotron_h_moe.embedding_length", E),
+                              A("nemotron_h_moe.feed_forward_length", {0, 1856, 0, 1856, 1856}),
+                              U("nemotron_h_moe.attention.head_count", 32),
+                              A("nemotron_h_moe.attention.head_count_kv", {0, 0, 2, 0, 0}),
+                              U("nemotron_h_moe.attention.key_length", 128), U("nemotron_h_moe.attention.value_length", 128),
+                              F("nemotron_h_moe.attention.layer_norm_rms_epsilon", 1e-5),
+                              U("nemotron_h_moe.rope.dimension_count", 84), F("nemotron_h_moe.rope.freq_base", 1e4),
+                              U("nemotron_h_moe.ssm.conv_kernel", 4), U("nemotron_h_moe.ssm.state_size", 128),
+                              U("nemotron_h_moe.ssm.group_count", 8), U("nemotron_h_moe.ssm.inner_size", 4096),
+                              U("nemotron_h_moe.expert_count", 128), U("nemotron_h_moe.expert_used_count", 6),
+                              U("nemotron_h_moe.expert_feed_forward_length", 1856),
+                              U("nemotron_h_moe.expert_shared_feed_forward_length", 3712),
+                              U("nemotron_h_moe.expert_shared_count", 1), F("nemotron_h_moe.expert_weights_scale", 2.5)};
+        std::vector<T> ts = {{"token_embd.weight", {E, 131072}}, {"output.weight", {E, 131072}}};
+        for (int l = 0; l < L; ++l) {
+            blk(ts, l, "attn_norm", {E});
+            if (l == 0) {
+                blk(ts, l, "ssm_in", {E, 10304});
+                blk(ts, l, "ssm_conv1d", {4, 6144});
+                ts.push_back({"blk.0.ssm_conv1d.bias", {6144}});
+                ts.push_back({"blk.0.ssm_dt.bias", {64}});
+                ts.push_back({"blk.0.ssm_a", {1, 64}});
+                ts.push_back({"blk.0.ssm_d", {1, 64}});
+                blk(ts, l, "ssm_norm", {512, 8});
+                blk(ts, l, "ssm_out", {4096, E});
+            } else if (l == 2) {
+                blk(ts, l, "attn_q", {E, 4096});
+                blk(ts, l, "attn_k", {E, 256});
+                blk(ts, l, "attn_v", {E, 256});
+                blk(ts, l, "attn_output", {4096, E});
+            } else {
+                blk(ts, l, "ffn_gate_inp", {E, 128});
+                ts.push_back({"blk." + std::to_string(l) + ".exp_probs_b.bias", {128}});
+                blk(ts, l, "ffn_up_exps", {E, 1856, 128});
+                blk(ts, l, "ffn_down_exps", {1856, E, 128});
+                blk(ts, l, "ffn_up_shexp", {E, 3712});
+                blk(ts, l, "ffn_down_shexp", {3712, E});
+                if (l == 4) blk(ts, l, "ffn_latent_down", {E, 1024});
+            }
+        }
+        bool ok; std::string err;
+        const ModelSpec s = read(kv, ts, "strata_spec_nemotron.gguf", ok, err);
+        check(ok, "Nemotron 3 Nano is read" + (ok ? std::string() : ": " + err));
+        if (ok) {
+            const AttnSpec& m = s.layers[0].attn;
+            check(m.kind == AttnKind::Mamba2 && m.n_head == 64 && m.d_inner == 4096 && m.d_state == 128 && m.d_conv == 4 &&
+                  m.n_group == 8 && s.layers[0].ffn.kind == FfnKind::None,
+                  "a Mamba-2 layer: 64 heads of 64, state 128, convolution 4, 8 groups, no feed-forward");
+            const AttnSpec& a = s.layers[2].attn;
+            check(a.kind == AttnKind::Full && a.n_head == 32 && a.n_head_kv == 2 && a.head_k == 128 && a.rope.n_rot == 0 &&
+                  s.layers[2].ffn.kind == FfnKind::None, "an attention layer: 32 / 2 heads of 128, no rope, no feed-forward");
+            const FfnSpec& f = s.layers[1].ffn;
+            check(s.layers[1].attn.kind == AttnKind::None && f.kind == FfnKind::Moe && f.n_used == 6 && f.n_ff_exp == 1856 &&
+                  f.n_ff_shexp == 3712 && f.act == Activation::ReluSquared && f.gating == Gating::Sigmoid && f.expert_bias &&
+                  !f.latent, "an expert layer without a mixer: 6 of 128 experts and a shared one, relu squared, no gate");
+            check(s.layers[4].ffn.latent, "experts between two projections are marked (ffn_latent_down)");
+        }
+        std::printf("%s", describe(s).c_str());
+    }
+    {   // 6. nothing this reader knows
         std::vector<Kv> kv = {S("general.architecture", "mystery"), U("mystery.block_count", 2),
                               U("mystery.embedding_length", 64)};
         std::vector<T> ts = {{"blk.0.foo.weight", {64}}, {"blk.1.foo.weight", {64}}};

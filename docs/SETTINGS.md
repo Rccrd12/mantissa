@@ -450,10 +450,11 @@ the hyper-connection read in its parts and its write on a line of their own.
 
 ## The MoE engine
 
-`mantissa-gemma4` runs the mixture-of-experts models its ModelSpec composes. Gemma 4, Qwen3 MoE (`qwen3moe`) and
-DeepSeek 2 (`deepseek2`: GLM-4.7-Flash) were checked against llama.cpp token by token; another architecture whose
-layers are all of the kinds it composes runs too (`--arch-untested`, which the server adds), and the server checks it at
-its first load: the engine scores a fixed text of about 500 tokens in English, Italian and code (`serve/arch_check.txt`,
+`mantissa-gemma4` runs the mixture-of-experts models its ModelSpec composes. Gemma 4, Qwen3 MoE (`qwen3moe`),
+DeepSeek 2 (`deepseek2`: GLM-4.7-Flash) and Nemotron 3 (`nemotron_h_moe`: Cascade-3 30B-A3B) were checked against
+llama.cpp token by token; another architecture whose layers are all of the kinds it composes runs too
+(`--arch-untested`, which the server adds), and the server checks it at its first load: the engine scores a fixed text of
+about 500 tokens in English, Italian and code (`serve/arch_check.txt`,
 the engine's `PPL` command, a few seconds), and a model that predicts it far worse than a working model does
 (perplexity above 60, or fewer than 25 % of its tokens its best guess) is not served: a request gets "Mantissa does not
 run this model correctly yet, so it was not loaded." The verdict is kept beside the run config

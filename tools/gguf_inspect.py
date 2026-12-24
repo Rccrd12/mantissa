@@ -60,6 +60,7 @@ BLOCKS: dict[str, dict] = {
             "where": "src/blocks/attn_blocks.cu gqa_forward with a window (and Gemma 4's own kernels)"},
     "inkling_attn": {"label": "Inkling attention (relative bias, sinks, sliding window, convs)", "status": "ik2",
                      "where": "src/ik2"},
+    "mamba2": {"label": "Mamba-2 state-space mixer", "status": "moe", "where": "src/blocks/mamba2.cu"},
     "ssm": {"label": "a state-space mixer of another kind (Mamba-like)", "status": "new", "where": ""},
     "mixer?": {"label": "a token mixer not recognised", "status": "new", "where": ""},
     # the feed-forward
@@ -68,6 +69,10 @@ BLOCKS: dict[str, dict] = {
                      "src/kernels/cpu, native_mmvq.cu)"},
     "moe_gate_up": {"label": "routed experts, gate and up in one tensor", "status": "moe",
                     "where": "src/gemma4 and src/ik2 (the Qwen4 engine refuses it: src/core/layout.cpp)"},
+    "moe_gateless": {"label": "routed experts without a gate (relu squared)", "status": "moe",
+                     "where": "src/gemma4 (Nemotron 3's experts)"},
+    "moe_projected": {"label": "routed experts between two projections (ffn_latent_down / up)", "status": "new",
+                      "where": ""},
     "moe_latent": {"label": "routed experts in a latent space (ffn_routed_up / down)", "status": "removed",
                    "where": "hy_v4_flash: src/hy4"},
     "dense_ffn": {"label": "dense SwiGLU feed-forward", "status": "moe",
@@ -97,11 +102,12 @@ ENGINES = {"qwen4exp": "mantissa (src/program, the Qwen4 engine)",
            "inkling2": "mantissa-ik2 (src/ik2)", "inkling2_loop": "mantissa-ik2 (src/ik2)",
            "gemma4": "mantissa-gemma4 (src/gemma4, the MoE engine: Gemma 4's mixture-of-experts models)",
            "qwen3moe": "mantissa-gemma4 (src/gemma4, the MoE engine: checked on Qwen3-30B-A3B)",
-           "deepseek2": "mantissa-gemma4 (src/gemma4, the MoE engine: checked on GLM-4.7-Flash)"}
+           "deepseek2": "mantissa-gemma4 (src/gemma4, the MoE engine: checked on GLM-4.7-Flash)",
+           "nemotron_h_moe": "mantissa-gemma4 (src/gemma4, the MoE engine: checked on Nemotron-Labs-Cascade-3-30B-A3B)"}
 # the blocks the MoE engine (src/gemma4/gemma4_main.cu) composes a layer from, read from the ModelSpec: a mixture-of-
 # experts model of another architecture made only of these runs there with --arch-untested
-MOE_ENGINE_BLOCKS = {"gqa", "swa", "mla", "moe", "moe_gate_up", "shexp", "dense_ffn", "dense_beside_moe", "softcap",
-                     "router_softmax", "router_sigmoid"}
+MOE_ENGINE_BLOCKS = {"gqa", "swa", "mla", "mamba2", "moe", "moe_gate_up", "moe_gateless", "shexp", "dense_ffn",
+                     "dense_beside_moe", "softcap", "router_softmax", "router_sigmoid"}
 
 # qwen4exp: the values the Qwen4 engine's kernels compile in (src/core/layout.cpp geometry_from_gguf refuses others)
 QWEN4EXP_FIXED = (("attention.layer_norm_rms_epsilon", 1e-6, 1e-9), ("rope.freq_base", 1e7, 0.5),
@@ -244,12 +250,19 @@ def has(s: set[str], *prefixes: str) -> bool:
     return all(any(t == p or t.startswith(p) for t in s) for p in prefixes)
 
 
+def rest(s: set[str], *prefixes: str) -> set[str]:
+    """The tensors besides the norms and the ones of `prefixes`."""
+    return {t for t in s if "norm" not in t and not t.startswith(prefixes)}
+
+
 def mixer_of(s: set[str]) -> str:
     if has(s, "ssm_f_a"):
         return "kda"
     if any(t.startswith("ssm_conv1d") for t in s) and any(t.startswith(x) for t in s
                                                          for x in ("ssm_beta", "ssm_ba", "ssm_alpha")):
         return "gdn"
+    if has(s, "ssm_in", "ssm_conv1d", "ssm_norm"):       # (Mamba-1 has no norm)
+        return "mamba2"
     if any(t.startswith("ssm_") for t in s):
         return "ssm"
     indexer = any(t.startswith("indexer") for t in s)
@@ -261,18 +274,24 @@ def mixer_of(s: set[str]) -> str:
         if indexer:
             return "qsa" if has(s, "indexer.q_proj", "indexer.k_proj") else "gqa+indexer"
         return "gqa"
+    if s and not rest(s, "ffn_", "exp_probs_b"):         # (Nemotron 3: a layer is a mixer or a feed-forward alone)
+        return "none"
     return "mixer?"
 
 
-def ffn_of(s: set[str]) -> str:
+def ffn_of(s: set[str], arch: str = "") -> str:
     if has(s, "ffn_gate_up_exps"):
         return "moe_gate_up"
     if has(s, "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"):
         return "moe"
     if has(s, "ffn_routed_up"):
         return "moe_latent"
-    if {"ffn_up", "ffn_down"} <= s:
+    if has(s, "ffn_up_exps", "ffn_down_exps") and arch.startswith("nemotron_h"):
+        return "moe_projected" if has(s, "ffn_latent_down") or has(s, "ffn_latent_up") else "moe_gateless"
+    if {"ffn_gate", "ffn_up", "ffn_down"} <= s:
         return "dense_ffn"
+    if s and not rest(s, "attn_", "ssm_"):
+        return "none"
     return "ffn?"
 
 
@@ -368,7 +387,7 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         m_ = mixer_of(s)
         if m_ == "gqa" and is_swa(il):
             m_ = "swa"
-        kinds.append((m_, ffn_of(s), tuple(extras_of(s, am))))
+        kinds.append((m_, ffn_of(s, arch), tuple(extras_of(s, am))))
     groups: list[dict] = []          # one per kind of layer, in the order each first appears
     for il, k in enumerate(kinds):
         g = next((g for g in groups if g["kind"] == k), None)
@@ -379,10 +398,9 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
     used_extra = {"loop"} if any(k.startswith("loop.") for k in am) else set()
     used = Counter()
     for m_, f_, ex in kinds:
-        used[m_] += 1
-        used[f_] += 1
-        for e in ex:
-            used[e] += 1
+        for b in (m_, f_, *ex):
+            if b != "none":
+                used[b] += 1
     for e in used_extra:
         used[e] += n_layers
     if first_num(am.get("final_logit_softcapping")) or first_num(am.get("attn_logit_softcapping")):
@@ -401,10 +419,11 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
     # experts and the KV cache
     n_expert = int(first_num(am.get("expert_count")) or 0)
     k_used = int(first_num(am.get("expert_used_count")) or 0)
-    moe_layers = [il for il in range(n_layers) if kinds[il][1] in ("moe", "moe_gate_up", "moe_latent")]
+    moe_layers = [il for il in range(n_layers) if kinds[il][1].startswith("moe")]
     expert_avg = (bytes_by["experts"] / (n_expert * len(moe_layers))) if n_expert and moe_layers else 0.0
     # the KV cache: INT8 with an FP16 scale a 64 values (1.06 B a value); MLA's latent row in FP16; a sliding-window
-    # layer holds its window at most; a layer without attn_v uses its keys as values (one row)
+    # layer holds its window at most; a layer without attn_v uses its keys as values (one row); a Mamba-2 layer holds one
+    # FP32 state whatever the context
     hkv_meta = am.get("attention.head_count_kv")
     n_head = first_num(am.get("attention.head_count")) or 0
     key_len = first_num(am.get("attention.key_length")) or 0
@@ -429,6 +448,8 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
                 v_ = 0
             row = int(hkv * (k_ + v_) * 1.06)
         else:
+            if m_ == "mamba2":
+                kv_ctx += 4 * (first_num(am.get("ssm.inner_size")) or 0) * (first_num(am.get("ssm.state_size")) or 0)
             continue
         kv_tok += row
         kv_ctx += row * (min(context, window) if m_ == "swa" else context)
@@ -475,6 +496,8 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         report["engine"] = None                       # (mantissa-gemma4 runs the mixture-of-experts ones only)
     if arch == "gemma4" and first_num(am.get("embedding_length_per_layer_input")):
         report["engine"] = None                       # (per-layer embeddings, E2B / E4B: gemma4_main.cu refuses them)
+    if arch == "nemotron_h_moe" and not {b["block"] for b in blocks} <= MOE_ENGINE_BLOCKS:
+        report["engine"] = None                       # (its larger models' experts sit between two projections)
     if report["engine"] is None and n_expert and arch not in ENGINES and {b["block"] for b in blocks} <= MOE_ENGINE_BLOCKS:
         report["engine"] = ("mantissa-gemma4 --arch-untested (the MoE engine: every block is one it composes; " + str(arch) +
                             " not checked against llama.cpp yet: the server checks it at its first load, serve/arch_check.py)")

@@ -9,7 +9,7 @@ tools/gguf_inspect.py says which engine runs its architecture - and is one of:
   * qwen, gemma4, ik2: Qwen4-35B-A3B, Gemma 4 26B-A4B, Inkling 2 Mini - their own setup, as --qwen-repo / --gemma4-repo /
     --inkling-repo (or -gguf) would run it: unsloth's files and anyone else's alike;
   * moe: another mixture-of-experts model the MoE engine (mantissa-gemma4, src/gemma4/gemma4_main.cu) composes from its
-    blocks - checked against llama.cpp for qwen3moe and deepseek2 (MOE_CHECKED), any other only with --arch-untested
+    blocks - checked against llama.cpp for qwen3moe, deepseek2 and nemotron_h_moe (MOE_CHECKED), any other only with --arch-untested
     ("untested": it may not start, or answer wrong) - prepared by mantissa.py's set_up_moe;
   * llama: llama.cpp, the second engine (tools/llamacpp.py) - every model Mantissa's own engines do not run or were not
     checked on, dense ones among them, of an architecture llama.cpp knows - prepared by the same set_up_moe;
@@ -37,7 +37,7 @@ import mantissa_quants as Q  # noqa: E402
 FAMILY_OF_ARCH = {"qwen4exp": "qwen", "gemma4": "gemma4", "inkling2": "ik2", "inkling2_loop": "ik2"}
 FAMILY_SHOWN = {"qwen": "Qwen4-35B-A3B", "gemma4": "Gemma 4 26B-A4B", "ik2": "Inkling 2 Mini"}
 # the architectures besides Gemma 4 the MoE engine was checked on against llama.cpp (gemma4_main.cu's kChecked)
-MOE_CHECKED = ("qwen3moe", "deepseek2")
+MOE_CHECKED = ("qwen3moe", "deepseek2", "nemotron_h_moe")
 # ... and the ones it was made to run fast without that check: they stay on it, "untested" (Flint 1.1)
 MOE_RUN = ("flint",)
 # the engine each family runs on, as users see it
