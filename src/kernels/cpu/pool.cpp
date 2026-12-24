@@ -214,12 +214,6 @@ bool park_wait() {
 constexpr int kTasksPerThread = 3;
 // The fused batch's: Basalt's AVX-2 value (its quarter-size tail parts keep the claims few enough).
 constexpr int kFusedTasksPerThread = 8;
-// MANTISSA_POOL_FUSED=0: a native layer's CPU experts in three phases (gate/up rows, the quantization on the host, down
-// rows) as before 2.0.1, instead of one batch where each expert's down rows follow its own gate/up rows (the A/B arm).
-bool pool_fused() {
-    static const bool v = [] { const char* e = std::getenv("MANTISSA_POOL_FUSED"); return !(e && e[0] == '0'); }();
-    return v;
-}
 // MANTISSA_POOL_TAIL=1: where a slow pool phase lost its time (the GPU waits on the slowest task of every layer's
 // phase).  Each task's thread, start and end are recorded; every 4096 phases one line gives the phase time's
 // percentiles and, for the phases over 100 us, whether the slowest thread was held MID-TASK (its task ran more
@@ -473,17 +467,6 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             }
         } else if (mode_ == 9) {
             item_fn_(item_ctx_, (int) i);
-        } else if (mode_ >= 5) {
-            // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows
-            const int per = (int) (mode_ == 5 ? nfmt_->n_ff : nfmt_->n_embd);   // (the model's sizes, not cpu::H/FF)
-            const int64_t g0 = mrows_ * (int64_t) i / mtasks_, g1 = mrows_ * (int64_t) (i + 1) / mtasks_;
-            for (int64_t r = g0; r < g1;) {
-                const int e = (int) (r / per), r0 = (int) (r % per);
-                const int r1 = (int) std::min<int64_t>(per, r0 + (g1 - r));
-                if (mode_ == 5) native_gu_range(e, r0, r1);
-                else native_down_range(e, r0, r1);
-                r += r1 - r0;
-            }
         } else {
             // plan v0.3 P6: an equal range of the phase's rows across ALL its experts (a range may span two)
             const int per = mode_ == 3 ? FF : H;
@@ -722,43 +705,24 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
         nfmt_ = &f;
-        if (pool_fused() && n_ > 1) {
-            // one batch for the layer; the parts follow the two projections' shares of the bytes, and the batch's
-            // time is shared out the same way (the three steps overlap, so they are not timed apart)
-            const double gu_share = (double) f.down_off / (double) f.bytes;
-            constexpr int tpt = kFusedTasksPerThread;
-            fused_n_ = nb;
-            fused_tail_ = threads;
-            fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
-            fused_d_parts_ = (std::min)((int) f.n_embd,
-                                        (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
-            for (int e = 0; e < nb; ++e) {
-                fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
-                fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
-            }
-            const int tasks = nb * (fused_gu_parts_ + fused_d_parts_);
-            if (tasks <= 0xffff) {
-                const auto a = std::chrono::steady_clock::now();
-                run_phase(8, tasks);   // (begin_batch's release publishes the counters above)
-                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
-                ms_multi_gu += ms * gu_share;
-                ms_multi_down += ms * (1.0 - gu_share);
-                continue;
-            }
+        // one batch for the layer; the parts follow the two projections' shares of the bytes, and the batch's time is
+        // shared out the same way (the steps overlap, so they are not timed apart)
+        const double gu_share = (double) f.down_off / (double) f.bytes;
+        constexpr int tpt = kFusedTasksPerThread;
+        fused_n_ = nb;
+        fused_tail_ = threads;
+        fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
+        fused_d_parts_ = (std::min)((int) f.n_embd,
+                                    (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
+        for (int e = 0; e < nb; ++e) {
+            fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
+            fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
         }
-        mtasks_ = kTasksPerThread * threads;
-        mrows_ = (int64_t) nb * f.n_ff;
         const auto a = std::chrono::steady_clock::now();
-        run_phase(5, mtasks_);
-        const auto b = std::chrono::steady_clock::now();
-        for (int e = 0; e < nb; ++e) native_quantize(e);
-        const auto c = std::chrono::steady_clock::now();
-        mrows_ = (int64_t) nb * f.n_embd;
-        run_phase(6, mtasks_);
-        const auto d = std::chrono::steady_clock::now();
-        ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_multi_q += std::chrono::duration<double, std::milli>(c - b).count();
-        ms_multi_down += std::chrono::duration<double, std::milli>(d - c).count();
+        run_phase(8, nb * (fused_gu_parts_ + fused_d_parts_));   // (begin_batch's release publishes the counters above)
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+        ms_multi_gu += ms * gu_share;
+        ms_multi_down += ms * (1.0 - gu_share);
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;

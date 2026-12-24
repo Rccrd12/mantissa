@@ -228,7 +228,7 @@ the messages left out the KL is 0.56.
 Q8_0 blocks (taken apart: the values and the scales each on their own, `mv_q8p`), so on a 24 GB card every expert
 stays in VRAM and a token needs nothing from the host between its embedding and its logits: an expert's blocks are
 found on the device (a table of pointers, `route_token`), the position is read on the device, no cuBLAS, no
-synchronisation - and a token's launches replay as one CUDA graph (`IK2_FAST`, `IK2_GRAPH`). The experts are copied
+synchronisation - and a token's launches replay as one CUDA graph (`IK2_GRAPH`). The experts are copied
 to VRAM straight from the mapped files (a reload takes 3 s). What a token costs then is its weights' bytes (3.7 GB:
 half the experts', half the dense) and its launches - each 2 us and more whatever it does - so:
 

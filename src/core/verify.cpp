@@ -23,7 +23,6 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_tc.hpp"
-#include "strata/platform/env_switch.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -338,8 +337,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // It runs beside the layer's VRAM groups: the copy waits on the link, the groups on VRAM, so
     // the two overlap (one after the other, the window waited ~7 ms for the copies on the laptop).  The copy takes SMs
     // from the groups: on the laptop (JSON, IQ3_XXS) a window's experts + copy wait 17.6 ms in line, 15.7 with 2 blocks
-    // a multiprocessor, 15.0 with 1, 16.5 with a third of one - 1 a multiprocessor.  MANTISSA_PCIE_SIDE=0: in line.
-    if (std::getenv("MANTISSA_PCIE_SIDE") == nullptr || std::atoi(std::getenv("MANTISSA_PCIE_SIDE")) != 0) {
+    // a multiprocessor, 15.0 with 1, 16.5 with a third of one - 1 a multiprocessor.
+    {
         int dev = 0, sms = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
@@ -399,14 +398,9 @@ bool Verifier::read_head_logits(int rows, float* host, std::string& err) {
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
-// MANTISSA_PLE_OVERLAP (on by default): the window is launched while its n-gram rows are still being read, and the
-// GPU waits for them only at layer 1, which uses them - the embedding and layer 0 hide the read.  0: the rows are read
-// before the launch, as before.  The same rows either way, so the same bits.
-static bool ple_overlap() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_PLE_OVERLAP"); return v == nullptr || std::atoi(v) != 0; }();
-    return on;
-}
-
+//
+// The window is launched while its n-gram rows are still being read, and the GPU waits for them only at layer 1, which
+// uses them: the embedding and layer 0 hide the read.
 bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -424,16 +418,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     const int G = (split_ && T >= 2) ? 2 : 1;
-    static const bool dec_batch = [] { const char* v = std::getenv("MANTISSA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     groups_[T] = G;
     // the drafter's commit of the window's rows inside this graph (set_dflash2_commit), forked after the last tap
     int64_t tap_last = -1;
     for (int x : df_targets_) tap_last = std::max<int64_t>(tap_last, (int64_t) x + 1);
-    static const bool early_on = [] { const char* v = std::getenv("MANTISSA_DFLASH2_EARLY"); return v == nullptr || std::atoi(v) != 0; }();
-    const bool tap_fork = early_on && tapc_fn_ != nullptr && tap_cs_ != nullptr && df_taps_ != nullptr && G == 1 &&
-                          lb_ == 0 && le_ == g.n_layers && tap_last >= 1 && tap_last < le_;
+    const bool tap_fork = tapc_fn_ != nullptr && tap_cs_ != nullptr && df_taps_ != nullptr && G == 1 && lb_ == 0 &&
+                          le_ == g.n_layers && tap_last >= 1 && tap_last < le_;
     bool tap_forked = false;
     tapc_graph_[ar ? 1 : 0][T] = false;
 
@@ -444,9 +436,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
-    // (MANTISSA_PLE_OVERLAP: the n-gram rows come in at layer 1, where they are used, once the host has them)
-    const bool ple_late = ple_on && ple_overlap();
-    if (ple_on && !ple_late) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+    // (the n-gram rows come in at layer 1, where they are used, once the host has them)
 
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
@@ -500,7 +490,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             wi[h] = need(v, (std::string(pfx[h]) + "inject.weight").c_str(), err);
             if (!wn[h] || !wd[h] || !wu[h] || !wi[h]) return false;
             if (hc_q8(wu[h]) != hc_q8(wd[h]) || hc_q8(wi[h]) != hc_q8(wd[h])) {
-                err = "verify: " + v.name(pfx[h]) + "{down,up,inject} are partly Q8_0 and partly BF16 (MANTISSA_HC_NATIVE)";
+                err = "verify: " + v.name(pfx[h]) + "{down,up,inject} are partly Q8_0 and partly BF16";
                 return false;
             }
         }
@@ -513,7 +503,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                     strata::kernels::dflash2::tap_mean(Rt(tb), HC * N, pending ? bo_ + tb * N : nullptr, N, inj2_ + tb * HC,
                                                        HC, df_taps_ + (size_t) tb * df_ld_ + k * N, df_ld_, n, N, (int) HC, cs);
         if (l == 1 && ple_on) {
-            if (ple_late && tb == 0) {
+            if (tb == 0) {
                 wait_flag_ge(m_pleflag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
@@ -621,10 +611,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 };
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
-                // window's rows each - row-wise identical arithmetic (MANTISSA_DEC_BATCH=0: token by token)
-                // (the 4-bit KV too: its query rotation is per row, so one launch over the window's rows is the
-                // per-token launches' arithmetic - before, the Qwen4 setup's default past 20K ran token by token here)
-                const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled();
+                // window's rows each - row-wise identical arithmetic
+                // (the 4-bit KV too: its query rotation is per row)
+                const bool qb = n > 1 && native_qsa_enabled() && native_rope_enabled();
                 native_quantize_q8_1(xm, xq_, (int) N, n, cs);
                 if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, cs);
                 else for (int t = tb; t < te; ++t)
@@ -733,9 +722,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         stamp(l, 16, grp);
         gr_read_group(1, true, inj_, inj2_);
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
-        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (MANTISSA_DEC_BATCH=0: old)
+        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && native_router_supported(NE, K)) {
+        if (n > 1 && w_router != nullptr && native_router_enabled() && native_router_supported(NE, K)) {
             try {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
@@ -768,8 +757,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
             nsw.q8_1 = xq_;
-            if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, cs);   // contiguous rows
-            else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, cs);
+            f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, cs);   // contiguous rows
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs);
@@ -864,14 +852,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             stamp(l, 22, grp);
             wait_flag_ge(m_flag_, ring, cs);                   // the CPU's share is in the mapped rows
             stamp(l, 23, grp);
-            if (dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
-                copy_rows_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                      p_dst, p_counts + 1, cs);
-            else
-                copy_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+            // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
+            copy_rows_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N, p_dst,
+                                  p_counts + 1, cs);
             moe_hit_add(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
-        if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
+        if (n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
             try {
                 native_moe_combine_multi(parts_ + (size_t) tb * K * N, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
@@ -1133,11 +1119,7 @@ bool Verifier::capture_commit(std::string& err) {
 }
 
 bool Verifier::all_resident_now() {
-    static const bool off = [] {
-        const char* v = std::getenv("MANTISSA_VERIFY_ALL_RESIDENT");
-        return v != nullptr && std::atoi(v) == 0;
-    }();
-    if (off || ar_broken_ || host_res_ == nullptr || g_ == nullptr || lb_ != 0 || le_ != g_->n_layers || next_ != nullptr)
+    if (ar_broken_ || host_res_ == nullptr || g_ == nullptr || lb_ != 0 || le_ != g_->n_layers || next_ != nullptr)
         return false;
     if (hits_.slot_off != nullptr && slot_off_d_ == nullptr) return false;
     // ~10K entries, stopping at the first hole: a few microseconds a window, before the launch
@@ -1181,10 +1163,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             prev[0] = prev[1];
             prev[1] = tokens[t];
         }
-        if (ple_overlap() ? !ss.ple.table->issue_batch(rows, (size_t) T, err)
-                          : !ss.ple.table->gather_batch(rows, (size_t) T, h_ple_, err)) return false;
+        if (!ss.ple.table->issue_batch(rows, (size_t) T, err)) return false;
     }
-    const bool ple_late = ss.ple.ready() && ple_stage() && ple_overlap();
+    const bool ple_late = ss.ple.ready() && ple_stage();
     *(volatile uint32_t*) h_pleflag_ = 0;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
@@ -1280,14 +1261,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // an expert the host's table holds was not in the device's: the window's experts did not run.  Cannot
             // happen while the engine uploads the table with every change; from now on every window rings the host.
             ar_broken_ = true;
-            err = "verify: the all-resident window met an expert the device's table does not hold "
-                  "(MANTISSA_VERIFY_ALL_RESIDENT=0 turns that window off)";
+            err = "verify: the all-resident window met an expert the device's table does not hold";
             return false;
         }
         if (!ar_said_) {
             ar_said_ = true;
-            std::fprintf(stderr, "mantissa verify: every expert in VRAM: the windows run without the host between layers "
-                                 "(MANTISSA_VERIFY_ALL_RESIDENT=0: off)\n");
+            std::fprintf(stderr, "mantissa verify: every expert in VRAM: the windows run without the host between layers\n");
         }
     }
     if (prof_on_ && G == 1) {       // the window's GPU stage stamps
@@ -1378,11 +1357,6 @@ void Verifier::publish_plan(void* ctx) {
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
 }
 
-bool Verifier::defer_enabled() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_COMMIT_DEFER"); return v == nullptr || std::atoi(v) != 0; }();
-    return on;
-}
-
 bool Verifier::commit(int n_keep, std::string& err, bool defer) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
@@ -1395,7 +1369,7 @@ bool Verifier::commit(int n_keep, std::string& err, bool defer) {
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     // a layer split's stages each commit their own layers: only the last (single) stage defers
-    defer = defer && next_ == nullptr && defer_enabled();
+    defer = defer && next_ == nullptr;
     if (defer && commit_ev_ == nullptr && cudaEventCreateWithFlags(&commit_ev_, cudaEventDisableTiming) != cudaSuccess) {
         commit_ev_ = nullptr;
         defer = false;

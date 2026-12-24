@@ -557,7 +557,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 // between 64K and 128K holding or not.  Grown, each pool is a reserved range of addresses (CUDA's virtual memory
 // management, located on the host) backed from its start as the sequence reaches it, in steps of kGrowCells, so
 // the copy's addresses - captured by the graphs, identity layout - never change.  Where the driver has no host
-// location for it (attribute 141) the copy is pinned whole, as before.  MANTISSA_KV_GROW=0 pins it whole.
+// location for it (attribute 141) the copy is pinned whole, as before.
 namespace {
 constexpr int64_t kGrowCells = 8192;   // the cells mapped past the ones asked for, and the step
 
@@ -619,7 +619,6 @@ uint64_t round_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 // Whether the host copies grow, decided once (the first streamed state): the reason when they do not.
 const char* grow_refusal(int dev, CUmemAllocationProp& prop, CUmemAccessDesc& acc, size_t& gran) {
-    if (const char* e = std::getenv("MANTISSA_KV_GROW"); e && e[0] == '0') return "MANTISSA_KV_GROW=0";
     const HostVmm& v = host_vmm();
     if (!v.ok) return "the driver has no virtual memory API";
     CUdevice cd = 0;
@@ -1438,15 +1437,14 @@ const char* pre[2] = {"hc_attn_", "hc_ffn_"};    const WeightRef* w_norm[2];    
 // The GR weights are BF16 and the arena holds them re-rounded to 2 B/elem.  `gr_read` wants exactly
 // that; handing it f32 bytes would walk 2x the tensor inside the arena without faulting.
 if (w_down[h]->kind != WeightKind::Bf16InF32 || w_up[h]->kind != WeightKind::Bf16InF32 ||            w_inject[h]->kind != WeightKind::Bf16InF32 || w_norm[h]->kind != WeightKind::F32) {            err = v.name(pre[h]) + "has the wrong engine forms (norm must be F32, the other three bf16)";            return false;        }
-        // MANTISSA_HC_NATIVE: the three are the GGUF's Q8_0 blocks - all three or none, and only the fused read takes them
+        // the three may be the GGUF's Q8_0 blocks - all three or none, and only the fused read takes them
         const bool q8 = hc_q8(w_down[h]);
         if (hc_q8(w_up[h]) != q8 || hc_q8(w_inject[h]) != q8) {
-            err = v.name(pre[h]) + "{down,up,inject}: some are served as Q8_0 and some as BF16 (MANTISSA_HC_NATIVE)";
+            err = v.name(pre[h]) + "{down,up,inject}: some are served as Q8_0 and some as BF16";
             return false;
         }
         if (q8 && !fused) {
-            err = v.name(pre[h]) + "{down,up,inject} are Q8_0 (MANTISSA_HC_NATIVE), which only the fused hyper-connection "
-                  "read takes - set MANTISSA_HC_NATIVE=0 for this mode";
+            err = v.name(pre[h]) + "{down,up,inject} are Q8_0, which only the fused hyper-connection read takes";
             return false;
         }
     }

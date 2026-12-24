@@ -606,7 +606,6 @@ public:
     const std::string& note() const { return note_; }
     double load_seconds() const { return load_seconds_; }
     /// Before open: read the misses unbuffered on Windows too (FILE_FLAG_NO_BUFFERING; Linux always tries O_DIRECT).
-    /// MANTISSA_EXPERT_DIRECT=1 asks for it as well, =0 refuses it everywhere.
     void prefer_unbuffered(bool on) { want_direct_ = on; }
     bool unbuffered() const { return direct_; }
     /// The expert's blob into `dst`, read unbuffered when the source can (else through the mapping).  Thread-safe.
@@ -619,7 +618,7 @@ public:
     /// so VRAM and RAM never hold the same expert and none is lost to the SSD.  False (nothing changed) unless `from`
     /// is resident and `to` is not.
     bool hand_over(int64_t layer, int64_t from, int64_t to);
-    /// The RAM tier as a cache (on unless MANTISSA_RAM_LRU=0, with stagers): a routed expert it lacks is read into
+    /// The RAM tier as a cache (with stagers): a routed expert it lacks is read into
     /// the slot of the same layer's least recently routed one, so the tier follows the routing.  `hold` keeps a pair
     /// from being chosen (a copy from its slot to the GPU is queued) until `release_held`.
     void hold(int64_t layer, int64_t expert);

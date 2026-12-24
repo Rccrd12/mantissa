@@ -108,6 +108,11 @@ and 6 of Gemma 4 and the models that share its engine. They were internal sizes,
 not worth changing. `--pcie-mode` goes too: a config that has it still starts, and the engine says it is ignored. Reading
 a missing expert with the card's copy engine went with it. `NEMO_CKPT=0` now turns off every checkpoint of a Mistral chat.
 
+**120 ways back to older code paths are gone too**: 72 of Qwen, 21 of Inkling, 19 of Gemma 4 and the models that share its
+engine, 8 of Mistral. Each brought back what a faster path had replaced, to compare the two. The paths the engines took
+are the ones that stay, and what still runs on other cards or short prompts stays with them. `NEMO_MMQ_MIN` and
+`NEMO_ADMIT_ASYNC` stay for tests: with them two runs of Mistral write the same tokens.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page
