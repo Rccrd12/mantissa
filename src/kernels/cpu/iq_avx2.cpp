@@ -40,13 +40,22 @@ namespace {
 
 std::atomic<bool> q5k_fused{true};   // see iq_avx512.cpp
 
-inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
-inline uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
-inline uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
-inline uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
+// The helpers every row's inner loop is made of, inlined whatever the compiler thinks: GCC left the decode of a 32-value
+// half as a call inside the AVX-VNNI rows (another target attribute than theirs), a call and three vectors through
+// memory for every 32 weights - IQ2_S at one token three times slower than the older 4-row kernel.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define IQ256_INLINE __forceinline
+#else
+#define IQ256_INLINE inline __attribute__((always_inline))
+#endif
+
+IQ256_INLINE float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
+IQ256_INLINE uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
+IQ256_INLINE uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
+IQ256_INLINE uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 
 // 32 sign bits -> 32 bytes of -1 (bit set) / +1: ggml's bit_selector pattern, shared by all tokens.
-inline __m256i sgn_vec(uint32_t m) {
+IQ256_INLINE __m256i sgn_vec(uint32_t m) {
     const __m128i bm = _mm_set1_epi32((int) m);
     const __m128i lo = _mm_shuffle_epi8(bm, _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1));
     const __m128i hi = _mm_shuffle_epi8(bm, _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
@@ -61,12 +70,12 @@ inline __m256i sgn_vec(uint32_t m) {
 
 // The two 16-value scales of one 32-value half (IQ2_XS, IQ2_S): int16 lanes 0-7 = a (values 0-15),
 // 8-15 = b (values 16-31).  NOT a broadcast dword [a,b] - that would alternate the scales lane by lane.
-inline __m256i sc16(int a, int b) {
+IQ256_INLINE __m256i sc16(int a, int b) {
     return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi16((short) a)),
                                    _mm_set1_epi16((short) b), 1);
 }
 // One scale for the whole 32-value half (IQ2_XXS, IQ3_XXS, IQ3_S).
-inline __m256i sc32(int s) { return _mm256_set1_epi16(s); }
+IQ256_INLINE __m256i sc32(int s) { return _mm256_set1_epi16(s); }
 
 // sc16_4[k] = sc16(2 (k & 15) + 1, 2 (k >> 4) + 1) (IQ2_XS's scale byte k), as a table: one load instead of sc16's
 // broadcasts and insert (all on port 5, Haswell / Broadwell's only shuffle port).  constexpr, as sc8_3: this TU is
@@ -77,14 +86,14 @@ struct Sc16Tab {
         for (int k = 0; k < 256; ++k)
             for (int l = 0; l < 16; ++l) v[k][l] = (int16_t) (2 * ((l < 8 ? k : k >> 4) & 15) + 1);
     }
-    __m256i operator[](unsigned k) const { return _mm256_load_si256((const __m256i*) v[k]); }
+    IQ256_INLINE __m256i operator[](unsigned k) const { return _mm256_load_si256((const __m256i*) v[k]); }
 };
 constexpr Sc16Tab sc16_4;
 
 // qwords t[a] t[b] t[c] t[d] without the shuffle port: broadcast loads put together by dword blends (p015), not
 // set_epi64x's inserts (ds4_iq_cpu.cpp's tab4)
-inline __m256i bq(const uint64_t* p) { return _mm256_castpd_si256(_mm256_broadcast_sd((const double*) p)); }
-inline __m256i tab4(const uint64_t* t, unsigned a, unsigned b, unsigned c, unsigned d) {
+IQ256_INLINE __m256i bq(const uint64_t* p) { return _mm256_castpd_si256(_mm256_broadcast_sd((const double*) p)); }
+IQ256_INLINE __m256i tab4(const uint64_t* t, unsigned a, unsigned b, unsigned c, unsigned d) {
     return _mm256_blend_epi32(_mm256_blend_epi32(bq(t + a), bq(t + b), 0x0C),
                               _mm256_blend_epi32(bq(t + c), bq(t + d), 0xC0), 0xF0);
 }
@@ -94,7 +103,7 @@ inline __m256i tab4(const uint64_t* t, unsigned a, unsigned b, unsigned c, unsig
 // 16-entry pshufb table on the xor of its two nibbles), a byte shuffle spreads each index over its 8 values and the
 // bit selector picks each value's bit.  The vector ksigns_iq2xs gives (ggml's keven_signs_q2xs), without the four
 // table loads and the set_epi64x of every half.
-inline __m256i sgn7_vec(uint32_t w) {
+IQ256_INLINE __m256i sgn7_vec(uint32_t w) {
     const __m256i shifts = _mm256_setr_epi32(0, 0, 7, 7, 14, 14, 21, 21);
     const __m256i spread = _mm256_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
                                             0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12);
@@ -109,7 +118,7 @@ inline __m256i sgn7_vec(uint32_t w) {
 }
 
 // ggml's hsum_float_8: the same additions in the same order (the exact kernels)
-inline float hsum_ggml(__m256 x) {
+IQ256_INLINE float hsum_ggml(__m256 x) {
     __m128 r = _mm256_extractf128_ps(x, 1);
     r = _mm_add_ps(r, _mm256_castps256_ps128(x));
     r = _mm_add_ps(r, _mm_movehl_ps(r, r));
@@ -131,7 +140,7 @@ template <int TY> struct Fmt32;
 template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
     static constexpr int bytes = 66;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    static IQ256_INLINE void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const uint32_t w0 = u32(q), w1 = u32(q + 4);
         g = _mm256_set_epi64x((long long) iq2xxs_grid[w0 >> 24], (long long) iq2xxs_grid[(w0 >> 16) & 255],
@@ -144,7 +153,7 @@ template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
 template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bit sign index), scales[8]
     static constexpr int bytes = 74;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    static IQ256_INLINE void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         uint16_t v[8];
         std::memcpy(v, b + 2 + 16 * j, 16);
         const int o = 4 * half;
@@ -161,25 +170,20 @@ template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-
 template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
-        const uint8_t* qs = b + 2 + 8 * j;
-        const uint8_t h = b[66 + 2 * j + half];
-        const int o = 4 * half;
-        g = _mm256_set_epi64x((long long) iq2s_grid[qs[o + 3] | ((h << 2) & 0x300)],
-                              (long long) iq2s_grid[qs[o + 2] | ((h << 4) & 0x300)],
-                              (long long) iq2s_grid[qs[o + 1] | ((h << 6) & 0x300)],
-                              (long long) iq2s_grid[qs[o] | ((h << 8) & 0x300)]);
-        const uint64_t m = u64(b + 2 + 32 + 8 * j);
-        sgn = sgn_vec(half ? (uint32_t) (m >> 32) : (uint32_t) m);
-        const uint8_t sb = b[74 + 2 * j + half];
-        sc = sc16(2 * (sb & 15) + 1, 2 * (sb >> 4) + 1);
+    static IQ256_INLINE void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+        const uint8_t* qs = b + 2 + 8 * j + 4 * half;
+        const unsigned h = b[66 + 2 * j + half];
+        g = tab4(iq2s_grid, qs[0] | ((h << 8) & 0x300), qs[1] | ((h << 6) & 0x300), qs[2] | ((h << 4) & 0x300),
+                 qs[3] | ((h << 2) & 0x300));
+        sgn = sgn_vec(u32(b + 2 + 32 + 8 * j + 4 * half));
+        sc = sc16_4[b[74 + 2 * j + half]];
     }
 };
 
 template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    static IQ256_INLINE void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         g = _mm256_set_epi32((int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
                              (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
@@ -192,7 +196,7 @@ template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 
 template <> struct Fmt32<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    static IQ256_INLINE void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const uint32_t h = b[66 + 2 * j + half];
 #define G3(k) (int) iq3s_grid[q[k] | (((h >> k) & 1u) << 8)]
@@ -204,7 +208,7 @@ template <> struct Fmt32<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4
         sc = sc32(half ? 2 * (s >> 4) + 1 : 2 * (s & 15) + 1);
     }
     // the same with the eight grid rows by one vpgatherdd (row_dot_vnni: CPUs with AVX-VNNI, whose gathers are fast)
-    static inline void decode_g(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    static IQ256_INLINE void decode_g(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const __m256i shl = _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1);
         const __m256i ix = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) q)),
@@ -220,7 +224,7 @@ template <> struct Fmt32<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4
 template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h u16, scales_l[4], qs[128] (kvalues_iq4nl nibbles)
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
-    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    static IQ256_INLINE void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const int ib = 2 * j + half;   // the 32-value chunk: 16 bytes, low nibbles values 0-15, high 16-31
         const __m128i q = _mm_loadu_si128((const __m128i*) (b + 8 + 16 * ib));
         const __m128i lut = _mm_loadu_si128((const __m128i*) kvalues_iq4nl), m4 = _mm_set1_epi8(0x0f);
@@ -736,7 +740,7 @@ struct Sc8Tab {
         for (int k = 0; k < 64; ++k)
             for (int l = 0; l < 32; ++l) v[k][l] = (int8_t) (2 * ((l < 16 ? k : k >> 3) & 7) + 1);
     }
-    __m256i operator[](unsigned k) const { return _mm256_load_si256((const __m256i*) v[k]); }
+    IQ256_INLINE __m256i operator[](unsigned k) const { return _mm256_load_si256((const __m256i*) v[k]); }
 };
 constexpr Sc8Tab sc8_3;
 

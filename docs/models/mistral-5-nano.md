@@ -34,6 +34,16 @@ On the same code prompt, 300 tokens greedy, three runs each, interleaved: Mantis
 
 At long contexts, 120 tokens greedy: the answer comes at 24.3 tok/s at 4K, 21.9 at 16K, 24.2 at 32K and 23.3 at 64K; llama.cpp gives 331 / 22.0 tok/s at 32K and 363 / 24.4 at 64K. At 32K and 64K neither finds the first file of a long text again, so the config stops at 32K.
 
+**unsloth's `UD-IQ2_XXS` against llama.cpp's own expert cache**, 2026-12-24: b13654 with `--moe-cache-fit`, the CPU share it does best with and no MTP, which slowed it by 26%; Mantissa as the setup runs it. Greedy answers, medians of 2 runs taking turns, in tok/s:
+
+| | Mantissa | llama.cpp b13654, tuned |
+|---|---:|---:|
+| Writing: code / prose / thinking | **33** / **34** / **38** | 27 / 29 / 28 |
+| Writing after an 8,000-token prompt | **35** | 28 |
+| Reading that prompt | **1,123** | 407 |
+
+Both fill the 32 GB of RAM to the last few hundred MB, so with other programs open either can be slower.
+
 `IQ2_S` fits in RAM; `MXFP4_MOE` doesn't, and the experts left out are read from the SSD. AtomicChat's `IQ2_S` loses too much: on the same 760-token text its perplexity is 17.3 in llama.cpp PR 35028 and 17.4 in Mantissa, against 3.6 and 3.5 for `MXFP4_MOE`, and in chat its thinking falls into loops. Use `MXFP4_MOE` for answers you need, and check a new quant with `llama-perplexity` before trusting it.
 
 How it runs: the experts the GPU's cache holds run there, the others on the CPU from RAM (the CPU lane), and the cache keeps the most picked. The prompt goes in batches of 256 tokens, each expert run once for all the tokens that picked it. A generated token's fixed work is replayed from CUDA graphs.
@@ -95,8 +105,8 @@ It guesses up to two tokens a step, only while the head gives its guess a probab
 
 The engine reads a few environment variables, through the config's `env`:
 
-- `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; 12 was best for `IQ2_XXS` on the laptop, 8 for `IQ2_S`.
-- `NEMO_BATCH`: a prompt's batch, 256 by default; 2048 read prompts fastest on the laptop.
+- `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; the setup writes 8, the best on the laptop (6 P-cores and 8 E-cores).
+- `NEMO_BATCH`: the tokens of a prompt read in one pass, 256 by default; the setup writes 8192, which read an 8,026-token prompt in 8.7 s on the laptop against 11.6 with 2048.
 - `NEMO_CPU_PIN=1`: each lane thread tied to one core; off by default, because a thread whose core Windows gave to something else held up the whole layer.
 - `NEMO_PF_THREADS`: the threads that ask the SSD for a token's experts, 4 by default; on the laptop 4 were 4-10% faster than one call, 6, 8 and 12 no faster.
 - `NEMO_GUESS`: the next layer's experts a generated token asks of the file cache ahead, 10 by default, 0 for none.

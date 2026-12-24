@@ -38,7 +38,7 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 | **Inkling 2 Mini** | Inkling | Measured from 4 to 24 GB ([guide](inkling-2-mini.md)) |
 | **Gemma 4 26B-A4B** | MoE | With pictures and its MTP drafter; not offered by the Windows app yet |
 | **Qwen3 MoE**: Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B | MoE | Checked against llama.cpp token by token |
-| **DeepSeek 2**: GLM-4.7-Flash, DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes | MoE | Checked against llama.cpp token by token; drafts with the GGUF's own MTP block |
+| **DeepSeek 2**: GLM-4.7-Flash, DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes | MoE | Checked against llama.cpp token by token; can draft with the GGUF's own MTP block, `--mtp-nextn 1`, slower on 8 GB |
 | **Flint 1.1** | MoE | Runs after a check at its first load |
 | **Dense models** and other MoE models | [llama.cpp](../MODELS.md#models-on-llamacpp) | With pictures when the model reads them, at llama.cpp's own speed; not measured by Mantissa |
 | **Qwen3.8-Flash-Next** | Qwen4 | From the Models page, bigger than the RAM ([below](#qwen38-flash-next-larger-than-the-ram)); not measured through the setup yet |
@@ -46,7 +46,16 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 
 **The first-load check.** A model of an architecture Mantissa never ran is set up with a warning that it may not start or may answer wrong. When it first loads, the engine scores a short text of about 500 tokens in English, Italian and code; a model it computes wrong predicts that text badly, a perplexity above 60 or fewer than a quarter of its tokens guessed, and is not served. The verdict is kept, so the check runs once per model file.
 
-**What is measured.** On the 8 GB laptop of the other guides, 2.0.2 reads Gemma 4's prompts on tensor cores, a 6,900-token prompt at 946 tok/s against 173 with 2.0.1; Flint 1.1 reads a 163-token prompt at 91 tok/s instead of 47; Qwen3-30B-A3B and GLM-4.7-Flash read prompts up to 1.35× faster. The models of the MoE engine aren't measured against other engines yet, so their files say "not measured by Mantissa".
+**What is measured.** On the 8 GB laptop of the other guides, 2026-12-23, against llama.cpp b13654 with its own expert cache, tuned by its `moe-cache-tune.py`. A 32K context, 200 greedy tokens an answer, the engines taking turns, unsloth's `UD-Q4_K_XL` of each model, in tok/s:
+
+| | Mantissa | llama.cpp, tuned |
+|---|---:|---:|
+| **Gemma 4 26B-A4B**, its MTP drafter in both: code / thinking / after an 8,000-token prompt | **80** / **94** / **72** | 64 / 74 / 59 |
+| Reading that prompt | **2,678** | 1,328 |
+| **GLM-4.7-Flash**, no drafter in either: code / prose / thinking / after an 8,000-token prompt | **49** / **50** / **49** / **46** | 35 / 38 / 36 / 35 |
+| Reading that prompt | **1,206** | 1,038 |
+
+Gemma's rows are medians of 3 runs, GLM's means of 2; Mantissa was ahead in every pair of runs. Speeds move by 10-18% from one session to the next, so compare only within the table. Qwen3-30B-A3B and Flint 1.1 aren't measured against other engines yet, and the MoE engine's files say "not measured by Mantissa".
 
 ## What doesn't run, and why
 
@@ -66,7 +75,8 @@ A 26B or 30B mixture of experts in 4 bits has 15–20 GB of experts, more than a
 
 * **The experts live in RAM, and the card keeps a cache of the ones in use.** After each step the experts used most take the place of ones used less, so the cache follows the conversation, and the next start begins with the experts this PC used most.
 * **The CPU computes the experts the card doesn't hold**, from RAM, while the GPU runs the rest of the layer; the Qwen4 engine also copies a share of them over PCIe.
-* **Prompts are read in big passes**, up to 4,096 tokens at a time on the MoE engine, so each layer's experts are copied to the card once for the whole pass, and the next layer's while this one runs.
+* **Prompts are read in big passes**, up to 4,096 tokens at a time on the MoE engine, so each layer's experts are copied to the card once for the whole pass, and the next layer's while this one runs. Experts go to the GPU 16 a launch, grouped by how many tokens picked them.
+* **The attention reads the conversation once.** Reading a prompt or writing, the heads and tokens that share keys and values go through them together on tensor cores, so an answer slows down little after a long prompt.
 * **Drafting.** A drafter guesses the next tokens and the model checks them all in one step, so the answer is the model's own. On the MoE engine the models whose GGUF carries an MTP block draft with it, and every model drafts from the conversation when it repeats something written before.
 
 ## Qwen3.8-Flash-Next, larger than the RAM

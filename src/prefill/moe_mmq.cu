@@ -277,7 +277,7 @@ void Context::run(const Product& p, void* stream) {
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
                         1, 1, 0, 0, 0,
-                        p.max_rows, p.max_rows};
+                        p.max_rows, p.tile_rows > 0 ? p.tile_rows : p.max_rows};
     dispatch(*(ggml_backend_cuda_context*) ctx_, a, (cudaStream_t) stream);
 }
 
@@ -307,7 +307,7 @@ void Context::run_glu(const Product& p, float limit, void* stream) {
                   p.w_cols, n_ff, p.total_rows, bpr, p.total_rows, p.ld_dst,
                   p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
                   1, 1, 0, 0, 0,
-                  p.max_rows, p.max_rows};
+                  p.max_rows, p.tile_rows > 0 ? p.tile_rows : p.max_rows};
     a.x_gate = (const char*) p.w;
     a.glu_limit = limit;
     dispatch(*(ggml_backend_cuda_context*) ctx_, a, (cudaStream_t) stream);

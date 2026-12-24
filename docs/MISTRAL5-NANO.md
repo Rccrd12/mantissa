@@ -191,12 +191,21 @@ not fit in RAM is paged in from the SSD by Windows.
 llama.cpp at the default `-ub 512` computes prompt experts on the CPU too; at `-ub 2048` it copies experts to the GPU
 for large batches.
 
-Mantissa processes the prompt in batches of up to 2,048 tokens (`NEMO_BATCH`) and, in each layer, **groups the batch's
-tokens by expert**: each expert crosses PCIe once per batch and runs on the GPU through llama.cpp's MMQ kernels for all
-tokens that selected it. Experts reach the GPU through a ring of pinned bounce buffers filled by 8 threads while the
-GPU computes earlier ones, and the next layers' experts are read ahead from disk (`NEMO_PREFETCH`). The dense work of
-the whole batch is issued in a few kernel launches, down from about 680 launches per prompt token in the first
-version, and the indexer's top-k runs on the GPU.
+Mantissa processes the prompt in passes of up to 8,192 tokens (`NEMO_BATCH`) and, in each layer, **groups the pass's
+tokens by expert**: each expert crosses PCIe once per pass and runs on the GPU through llama.cpp's MMQ kernels for all
+tokens that selected it, up to 8 experts a launch. Experts reach the GPU through a ring of pinned bounce
+buffers filled by 8 threads while the GPU computes earlier ones, on a stream of their own, and the
+next layers' experts are read ahead from disk (`NEMO_PREFETCH`) when the pass picks most of a layer's experts; a shorter
+one asks only for its own picks.
+
+- **A layer's router goes first**: the host has the picks, and reads and copies experts, while the
+  GPU runs the layer's mixer.
+- **A pass can be long** (`NEMO_BATCH`, up to 16,384): only the experts see all of it at once. The mixers and the dense
+  products take it 512 tokens at a time (`NEMO_ROWS`), since their buffers need three times the VRAM a token.
+- **Its buffers are lent by the expert cache**: they lie over the cache's last slots while the prompt is
+  read, and the slots take the experts picked most once it ends, so they cost the answer nothing.
+- The recurrence, the routers and the attention have kernels of their own for a prompt: the
+  recurrence keeps its state in registers from one token to the next, and the attention's take 16 heads a block.
 
 ### 4.4 Decode, GPU side
 
@@ -226,6 +235,10 @@ prompt's experts outnumbered those of the answer, and an expert the answer neede
 280 experts ran on the GPU after a 4K prompt, against about 148 after a short one. The counts are now shifted right
 once a prompt is read (`NEMO_FREQ_SHIFT=8`) and halved every 128 generated tokens (`NEMO_FREQ_HALF`), and a token may
 admit 16 experts instead of 8 (`NEMO_ADMIT`). Section 6.3 gives the effect.
+
+Until 23 December only the command line shifted the counts: `--serve`, which the app runs, skipped that step. Both do it
+now, and a prompt under 4,096 tokens shifts them less, by log2(tokens / 16), so a short message doesn't wipe what the
+conversation has taught the cache. Its own effect wasn't measured.
 
 ### 4.7 Pictures
 
@@ -300,8 +313,9 @@ expert cache for **+17%** decode. Q4_0 adds 2% more speed for a much larger qual
 file.
 
 **Lane threads** (`NEMO_CPU_THREADS`, AtomicChat's file): 8 → 20.57, 9 → 19.79, 10 → 20.48, 12 → 19.54,
-16 → 11.92 tok/s. 8 to 12 are within noise; at 16 the low-power E-cores join and every layer waits for them. The
-default is 12.
+16 → 11.92 tok/s. 8 to 12 are within noise; at 16 the low-power E-cores join and every layer waits for them. On
+`UD-IQ2_XXS`, 2026-12-24, two runs of four prompts, 8 against 12: writing 35.0 tok/s against 34.0 on average, reading a short
+prompt 9-30% faster and one of 8,000 tokens 4%. The setup writes 8 since then, 12 before.
 
 ### 6.2 Prefill
 
@@ -744,8 +758,9 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 
 | Variable | Default | Effect |
 |---|---|---|
-| **`NEMO_CPU_THREADS`** | P-cores; **12** | CPU lane threads |
-| **`NEMO_BATCH`** | 256; **2048** | prompt tokens per batch, up to 4096 |
+| **`NEMO_CPU_THREADS`** | P-cores; **8** | CPU lane threads |
+| **`NEMO_BATCH`** | 256; **8192** | prompt tokens per pass, up to 16384 |
+| `NEMO_ROWS` | 512 | prefill: tokens of a pass a dense product takes at a time |
 | **`NEMO_DENSE_Q`** | Q8_0; **5** | dense weights in VRAM as Q5_0 (5) or Q4_0 (4) |
 | `NEMO_ATTN_IDX` | on | attention over the indexer's top-k only; 0 for full |
 | `NEMO_RAM_FREE` | off | drop RAM pages of weights already in VRAM |
@@ -757,13 +772,14 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_MTP_PAUSE_AFTER` | 4 | steps in a row that gave one token before the head rests; 0 never |
 | `NEMO_MTP_PAUSE` | 16 | tokens the head rests |
 | `NEMO_MTP_VOCAB` | 32768 | with `--mtp`, the vocabulary's first rows the head guesses among; 0 all |
-| `NEMO_PREFETCH` | on | prefill: read the next layers' experts ahead |
+| `NEMO_PREFETCH` | 2 | prefill: MoE layers whose experts are read ahead; 0 for none |
 | `NEMO_PCH` | 256 | prefill: tokens per pass in the mixers |
 | `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |
+| `NEMO_RING` | a layer's, 32 | prefill: experts on the GPU at a time, copied or waiting to run; by default a layer's in a pass of 1,024 tokens or more, where the cache lends the room |
 | `NEMO_MAPPED` | on | router and sums in mapped host memory |
 | `NEMO_ADMIT_ASYNC` | on | cache admissions on a background thread |
 | `NEMO_ADMIT` | 16 | experts a generated token may admit to the cache |
-| `NEMO_FREQ_SHIFT` | 8 | pick counts shifted right once a prompt is read (31 clears them) |
+| `NEMO_FREQ_SHIFT` | 8 | pick counts shifted right once a prompt is read, less for a prompt under 4,096 tokens (31 clears them) |
 | `NEMO_FREQ_HALF` | 128 | generated tokens between two halvings of the pick counts |
 | `NEMO_GEN_MMQ` | off | MMQ for the decoded token |
 | `NEMO_SPLIT`, `NEMO_SPLIT_MAX` | off | split lane experts with the GPU |

@@ -71,6 +71,16 @@ What it says:
 * **Reading prompts:** 2.0–2.6× tuned llama.cpp at 128K. On 2026-12-02 llama.cpp b12858 read the two prompts at 851 and 880 tok/s with `-ub 2048`; b13171 asks 2.7 GB of VRAM for that prompt buffer and doesn't start with it even with one looped layer on the GPU, so it reads in steps of 1,024 tokens. Its decode is a little faster than b12858's 17.1 / 18.3 / 16.6.
 * **With a 16K context**, on 2026-12-02 with b12858, llama.cpp fit more experts on the card and got closer: its best settings decode at 20–22 tok/s on UD-Q3_K_XL and UD-Q4_K_XL, and read the 5,500-token prompt at 906–1,004 tok/s, a tie. Mantissa wasn't run at 16K.
 
+**At a 32K context, against llama.cpp's own expert cache**, on 2026-12-23: b13654 with `--moe-cache-fit` and the CPU share its tuner measured best, 200 greedy tokens, no drafter, medians of 3 runs taking turns, in tok/s:
+
+| | Mantissa | llama.cpp b13654, tuned |
+|---|---:|---:|
+| Writing: code / prose / thinking | **43** / **47** / **49** | 29 / 30 / 31 |
+| Writing after an 8,000-token prompt | **43** | 28 |
+| Reading that prompt | **1,282** | 728 |
+
+The CPU now computes the NVFP4 experts with 16-bit integers, about 10% more writing speed on the same laptop with the same answers, token for token.
+
 The 2026-12-02 rows, UD-Q3_K_XL, Unsloth Studio with its drafter on and llama.cpp's own LRU expert cache among them, are in the [bench notes](../../bench/inkling2-mini/README.md).
 
 ### Drafting
