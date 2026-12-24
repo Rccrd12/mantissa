@@ -13,7 +13,7 @@ import {setTurbo} from "./turbo.js";
 
 // [its name on the page, the page, its icon, other words that find it, when it is there, the heading it is under when the
 // page doesn't name it]
-const PAGES = {general: "Appearance", chat: "Chat defaults", instr: "Global instructions", tools: "Model tools", connect: "Use in other apps",
+const PAGES = {general: "Appearance", chat: "Chat defaults", engines: "Engines", instr: "Global instructions", tools: "Model tools", connect: "Use in other apps",
                phone: "Use on other devices", usage: "Usage", data: "Data and privacy", help: "Help", about: "About and updates"};
 const SETTINGS = [
   ["Theme", "general", "sun", "dark light colours look night"],
