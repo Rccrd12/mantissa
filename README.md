@@ -15,8 +15,8 @@
 <a href="docs/TROUBLESHOOTING.md"><b>Didn't work as expected?</b></a>
 </p>
 
-<p align="center"><img src="docs/media/mantissa-demo.gif" width="960" alt="Mantissa's chat with Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an 8 GB laptop GPU: a plan, expenses.csv and a Python script written at about 100 tok/s, the script run in the sandbox, and the bar chart page it wrote opening in the Preview"><br>
-<sub>Real time, not sped up: Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop (8 GB) with 32 GB of RAM, Mantissa 2.1.0 with its default settings, Thinking Off, recorded 2026-12-18.</sub></p>
+<p align="center"><img src="docs/media/mantissa-demo.gif" width="960" alt="Mantissa's chat with Qwen4-35B-A3B Gyro-M on an 8 GB laptop GPU: the model writes expenses.csv and a Python script, runs it in the sandbox, fixes the script's error and runs it again, and the bar chart page it made opens in the Preview, at 113 tok/s for the whole answer"><br>
+<sub>Real time, not sped up: Qwen4-35B-A3B Gyro-M on an RTX 5070 Laptop (8 GB) with 32 GB of RAM, the app's default settings, Thinking Off, recorded 2026-12-24.</sub></p>
 
 ## Why Mantissa
 

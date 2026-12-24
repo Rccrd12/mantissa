@@ -1,24 +1,24 @@
 # How the README's GIF is recorded
 
-The take in `docs/media/mantissa-demo.gif` (2026-12-18, Mantissa 2.1.0, take 7 of that day) was recorded with
-`record-agent.js` on the laptop the README measures, against the app as Riccardo runs it (port 8080), Qwen4-35B-A3B
-GSQ-RCO IQ3_XXS, the app's default settings, Thinking Off, the chat's permissions Ask. The engine was idle before the
-take and no other chat ran during it; node and Edge at BelowNormal priority.
+The take in `docs/media/mantissa-demo.gif` (2026-12-24, Mantissa 2.1.0 with the engine of `local-build` daccae3f, take 17)
+was recorded with `record-agent.js` on the laptop the README measures (RTX 5070 Laptop 8 GB, 32 GB of RAM), against the
+installed app on port 8080: Qwen4-35B-A3B AgentionAI Gyro-M-fast, the app's default settings, a 128K context, MTP
+drafting, Thinking Off, the chat's permissions Ask. Nothing else used the GPU; node and Edge at BelowNormal priority. It
+lasts 18 s in real time, neither sped up nor cut.
 
-**Prompt.** `Make expenses.csv with a month of sample expenses and a Python script that writes chart.html: a dark SVG
-chart with a tall vertical bar per category filling the window, data as JSON. Run it.` The model planned, wrote the two
-files (2,382 tokens at 101 tok/s), ran the script in the sandbox with no card (an offline command in Ask), checked it,
-and the page opened by itself in the Preview; the page showed 94 tok/s for the whole answer, 66% of the drafts kept.
+**Prompt.** `Make expenses.csv with five sample expenses, then write and run a short Python script that writes chart.html: a dark page with a full-height SVG bar chart (viewBox 0 0 500 700, 60px margin top and bottom), one wide bar per category rising from the bottom, 18px values on top and short names below, data as JSON. Keep the answer to one sentence.`
+It is already in the box and only Enter is pressed. The model wrote the two files, ran the script in the sandbox with no card
+(an offline command in Ask), got an exit code 1, fixed the script and ran it again, and the page opened by itself in the
+Preview. The page shows 909 tokens at 113 tok/s for the whole answer; its rounds ran at 64 to 144 tok/s, the script's 622
+tokens at 116; 673 of 821 drafts kept.
 
-**What went wrong before it.** A scene with `pip install matplotlib` hit a sandbox bug (pip couldn't read the wheel it
-had downloaded) and is not usable until that is fixed; it would also show the only Allow card a command in Ask gets. The
-model also wrote a page that fetched its data from the wrong folder, one with Python tuples in its JavaScript, and one
-with bars a few pixels wide: the prompt asks for JSON and tall bars for that reason.
+**The other takes.** Ten takes that day (8 to 17), the prompt changed between them. The others had a chart cut at the sides,
+low bars, an empty page, bars hanging from the top, names over each other or a personal path in a command: the prompt gives
+the chart's size and margins for that reason. Look at every frame before a take goes in the README.
 
-**Capture** (`record-agent.js`). As below, a CDP screencast at 1920x1200, but every frame is kept while the prompt is
-typed (each keystroke waits for its frame, nothing else runs then), so `synth_typing.py` isn't needed; once the prompt is
-sent the screencast keeps one frame in four. The script waits for the answer, clicks Allow on any command card, and
-holds the Preview for 7 s (it opens the page the script made when the Preview didn't open by itself).
+**Capture** (`record-agent.js`). Edge headless, a CDP screencast in PNG at 1920x1200 that keeps one frame in four, so the
+capture leaves the CPU to the engine. The script answers `/api/sync` itself, so the PC's own chats never show in the sidebar
+and the take is not copied to the app. It clicks Allow on a command's card, if one shows, and holds the Preview for 4 s.
 
 **Assembly.** `python3 concat.py OUT`, then the ffmpeg line at the end of this file.
 
