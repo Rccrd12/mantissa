@@ -4,21 +4,19 @@
 // counts take the slots of the resident ones with the lowest: `plan` says which.  The counts fade by the tokens
 // written (kFade a token), so a drafter's rounds and one-token rounds remember the same stretch of text.
 //
-// A prompt says a lot about the answer's experts, and until 2.1.0 its picks were not counted at all: an answer started
-// with the experts of the one before it, and learned its own at 24 a round.  Now the last kPromptTokens tokens of a
-// prompt are counted (Prefill::picks), scaled to kSeedTokens tokens' worth of picks, and the slots the prompt path
-// borrowed for its buffers, which have to be filled again anyway, take the experts it used most.  On an RTX 5070
-// Laptop 8 GB (Qwen4 35B GSQ-RCO IQ3_XXS, 16 answers of 300 tokens replayed under both rules) code after an answer in
-// Italian finds 75% of its experts in VRAM instead of 63, over all the answers 86 instead of 83.
+// A prompt says a lot about the answer's experts, and until 2.1.0 its picks were not counted: an answer started with
+// the experts of the one before it, and learned its own at 24 a round.  Now the last kPromptTokens tokens of a prompt
+// are counted (Prefill::picks), scaled to kSeedTokens tokens' worth of picks, the slots the prompt path borrowed for
+// its buffers, which have to be filled again anyway, take the experts it used most, and the first rounds may copy more.
+// With every expert in RAM a slot goes to any layer whose experts have its size.  The RTX 5070 Laptop 8 GB, Qwen4 35B
+// GSQ-RCO IQ3_XXS, seven prompts, medians of 3: 93.1 tok/s instead of 86.8 with DFlash 2, 91.9 instead of 87.6 with the
+// MTP, 65.2 instead of 63.7 without a drafter; code gains 5-13%, prose, 92% of whose experts were in VRAM already, none.
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -30,15 +28,9 @@ constexpr float kSeedTokens = 30.0f;    // ... and how many tokens of an answer 
 constexpr float kMinCount = 2.0f;       // an expert picked less than this is not worth a copy
 constexpr float kMinGain = 1.5f;        // nor one whose count is less than this above the resident one's
 constexpr float kLentGain = 0.5f;       // a borrowed slot is filled in any case: only a tie keeps its old expert
-constexpr int kFirstSwaps = 96;         // copies a round in an answer's first kFirstRounds rounds, when most are missing
+constexpr int kSwaps = 48;              // copies a round at least, with every expert in RAM
+constexpr int kFirstSwaps = 96;         // ... and in an answer's first kFirstRounds rounds, when most are missing
 constexpr int kFirstRounds = 10;
-
-/// TEMPORARY, for the measurements: MANTISSA_TIER="name=value,..." in place of a constant above.
-inline double knob(const char* name, double value) {
-    static const std::string all = [] { const char* v = std::getenv("MANTISSA_TIER"); return "," + std::string(v ? v : ""); }();
-    const size_t at = all.find("," + std::string(name) + "=");
-    return at == std::string::npos ? value : std::atof(all.c_str() + at + std::strlen(name) + 2);
-}
 
 struct Swap {
     float gain;        // the arriving expert's count less the leaving one's

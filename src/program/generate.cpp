@@ -344,7 +344,8 @@ struct Options {
     bool pcie_auto = false;
     double pcie_auto_frac = 0.0, pcie_link_gbps = 0.0;
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
-    /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
+    /// the VRAM tier in place of the least-routed resident ones (decayed counts); more with every expert in RAM
+    /// (expert_tier.hpp's kSwaps).  0 = static residency.
     int adapt_every = 4;
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
@@ -1347,13 +1348,13 @@ struct TierRule {
         count = &usage;
         n_expert = g.n_expert;
         whole = all_in_ram;
-        most = (size_t) tier::knob("swaps", swaps);
-        most_first = whole ? std::max(most, (size_t) (tier::knob("first", tier::kFirstSwaps))) : most;
+        most = (size_t) (whole ? std::max(swaps, tier::kSwaps) : swaps);
+        most_first = whole ? std::max(most, (size_t) tier::kFirstSwaps) : most;
         const auto& lay = strata::kernels::cpu::expert_layout();
         group.resize((size_t) g.n_layers);
         for (int64_t l = 0; l < g.n_layers; ++l) {
             group[(size_t) l] = (int32_t) l;
-            for (int64_t k = 0; whole && tier::knob("across", 1) > 0 && k < l; ++k)
+            for (int64_t k = 0; whole && k < l; ++k)
                 if (lay.blob_bytes(k) == lay.blob_bytes(l)) { group[(size_t) l] = group[(size_t) k]; break; }
         }
     }
@@ -1361,7 +1362,7 @@ struct TierRule {
 
     /// A request starts, `reused` of its prompt's tokens already read: another conversation's experts say nothing about it.
     void request(int64_t prompt, int64_t reused) {
-        if (on() && reused + 16 < last_prompt && strata::core::tier::knob("chat", 1) > 0) std::fill(count->begin(), count->end(), 0.0f);
+        if (on() && reused + 16 < last_prompt) std::fill(count->begin(), count->end(), 0.0f);
         last_prompt = prompt;
         rounds = tokens = copied = moved = 0;
     }
@@ -1372,9 +1373,8 @@ struct TierRule {
                 const strata::core::ExpertSource& src) {
         namespace tier = strata::core::tier;
         if (!on() || picks.weight <= 0.0) return;
-        if (tier::knob("seed", 1) <= 0) { picks.clear(); return; }
         picks.seed(*count);
-        if (!whole || tier::knob("lent", 1) <= 0) return;
+        if (!whole) return;
         std::vector<int32_t> at(res.size(), -2);
         for (size_t k = 0; k < lent.size(); ++k) {
             const int32_t i = lent[k].first;
@@ -1395,8 +1395,8 @@ struct TierRule {
     std::vector<strata::core::tier::Swap> swaps(const std::vector<int32_t>& res) {
         namespace tier = strata::core::tier;
         std::vector<tier::Swap> s =
-            tier::plan(*count, group, (int) n_expert, [&](size_t i) { return res[i] < 0 ? 1 : -1; }, (float) tier::knob("count", tier::kMinCount),
-                       (float) tier::knob("gain", tier::kMinGain), rounds <= tier::knob("rounds", tier::kFirstRounds) ? most_first : most);
+            tier::plan(*count, group, (int) n_expert, [&](size_t i) { return res[i] < 0 ? 1 : -1; }, tier::kMinCount, tier::kMinGain,
+                       rounds <= tier::kFirstRounds ? most_first : most);
         copied += (int64_t) s.size();
         return s;
     }
