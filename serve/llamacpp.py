@@ -13,6 +13,7 @@ import queue
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -84,7 +85,7 @@ def on_cpu(model: str, mib: int) -> str | None:
                 if m:
                     size = ends[t.offset]
                     found.append((bool(m[1]), t.type_name not in QUICK_ON_CPU, -size / t.elements, int(m[1] or 0), m[2], size))
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, struct.error):
         return None
     left, layers, out = mib * 2**20, {}, []
     for layered, slow, _, layer, part, size in sorted(found):
