@@ -21,6 +21,7 @@
 #include "strata/core/model_spec.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <cstdint>
 
 struct CUstream_st;
@@ -75,6 +76,19 @@ struct MlaCache {
     int slots = 0;
 };
 
+/// mla_forward's attention alone, for a check of another path's: the products of the query [T][n_head * head_k] and of
+/// the KV [T][kv_lora_rank + head_rope] (before its norm and the ropes) read from here, the heads' values
+/// [T][n_head * head_v] written here, and neither w.o nor `out` used.
+struct MlaGiven {
+    const float *q = nullptr, *kva = nullptr;
+    float* values = nullptr;
+};
+
+/// The attention in MLA's latent space by an engine's own kernel: from the queries [T][n_head][kv_lora_rank] and their
+/// rope parts (rows n_head * head_k and head_k apart), both unscaled, over the cache, to the latent values
+/// [T][n_head][kv_lora_rank]; false: the block's.
+using MlaAttention = std::function<bool(const float* qlat, const float* qrope, float* olat, float scale)>;
+
 /// Bytes of scratch a forward of up to `max_t` tokens needs (one buffer, reused by both kinds).
 std::size_t gqa_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t);
 std::size_t mla_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t);
@@ -86,7 +100,8 @@ std::size_t mla_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t);
 bool gqa_forward(const core::AttnSpec& a, int n_embd, float eps, float attn_softcap, const GqaWeights& w, GqaCache& c,
                  const float* x, float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos = nullptr);
 bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeights& w, MlaCache& c, const float* x,
-                 float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos = nullptr);
+                 float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos = nullptr,
+                 const MlaGiven* given = nullptr, const MlaAttention& attn = {});
 
 /// y [T][n_out] = W x [T][n_in] (the blocks' own projection; exposed for engines and tests).  `q8` scratch: at least
 /// native_q8_1_bytes(n_in, T) for a quantized W.

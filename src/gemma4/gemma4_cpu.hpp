@@ -28,6 +28,10 @@ int perf_cores();
 /// The PC's RAM in bytes, 0 when it can't be read.
 uint64_t ram_bytes();
 
+/// The whole pages of [p, p + n), a file's mapping already copied elsewhere, out of this process's memory: Windows counts
+/// them as taken until then, and other programs find no RAM.  They stay in its file cache.  Elsewhere nothing to do.
+void drop_mapped(const void* p, size_t n);
+
 /// x quantized in blocks of 32: q[i], d[b] (x ~ d q), sum[b] (the block's sum of x, unquantized)
 struct Q8 {
     std::vector<int8_t> q;
@@ -84,11 +88,12 @@ public:
     explicit Pool(int threads, bool pin = false);
     ~Pool();
     int size() const { return (int) th_.size() + 1; }
-    void run(int n, const std::function<void(int)>& f);
+    /// first: run by the caller once the workers have the batch, before it takes items itself (work of its own that
+    /// they need not wait for, as the GPU's launches)
+    void run(int n, const std::function<void(int)>& f, const std::function<void()>* first = nullptr);
     void pin_caller() { pin_to(0); }
-    /// how long an idle worker spins for the next batch before it sleeps: long enough for a layer's next phase, not
-    /// for the next layer (~0.5 ms later) - on a laptop the spinning cores took the power the others ran on (3 ms:
-    /// 31 -> 29 tok/s on a Core Ultra 9 285H)
+    /// how long an idle worker spins for the next batch before it sleeps.  50 us covers a layer's next phase, 2 ms the
+    /// next layer (~0.5 ms later) too: better where the workers are not pinned
     void set_spin_us(int us) { spin_us_.store(us); }
     /// with WAITPKG: an idle worker waits this long for the next batch in umwait's light sleep instead of the spin
     /// (0: the spin, as before), so the workers can wait out a layer's gap without the spin's power

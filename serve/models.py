@@ -409,14 +409,17 @@ def apply(cfg: dict, settings: dict) -> dict:
         if qwen_mtp(cfg) is not None:   # (loaded either way - the server needs it; "none" keeps its drafts off)
             args = set_flag(args, "--mtp", qwen_mtp(cfg))
         # the windows follow the drafter when Drafting goes to or from DFlash 2 (alone or switched): its block of 8, the
-        # MTP drafter's own (3 from Qwen's updated MTP layer, 2 from the one before) - DFlash 2's 8 left behind made
-        # the MTP draft 7 tokens a round.  Auto: DFlash 2's 8, the MTP's rounds capped at its own (--mtp-max-t)
+        # MTP drafter's own (8 from Qwen's updated MTP layer, 2 from the one before).  Auto: DFlash 2's 8, the MTP's rounds
+        # capped at QWEN4_AUTO_MTP_SPEC (--mtp-max-t).  A --spec-min-p is what the setup wrote before the engine sized the
+        # MTP's windows itself: it goes, and the windows of then with it
         block = ("dflash2", "auto")
         mtp_spec = mantissa_quants.qwen4_mtp_spec(qwen_mtp(cfg)) if qwen_mtp(cfg) is not None else None
-        if (settings_of(cfg)["draft"] in block) != (s["draft"] in block) and flag(args, "--spec") is not None:
+        dated = flag(args, "--spec-min-p") is not None
+        args = drop_flag(args, "--spec-min-p")
+        if (dated or (settings_of(cfg)["draft"] in block) != (s["draft"] in block)) and flag(args, "--spec") is not None:
             args = set_flag(args, "--spec", mantissa_quants.QWEN4_DFLASH2_SPEC if s["draft"] in block else mtp_spec)
         args = drop_flag(args, "--mtp-max-t") if s["draft"] in ("mtp", "dflash2") else \
-            set_flag(args, "--mtp-max-t", mtp_spec if s["draft"] == "auto" else 1)
+            set_flag(args, "--mtp-max-t", min(mtp_spec, mantissa_quants.QWEN4_AUTO_MTP_SPEC) if s["draft"] == "auto" else 1)
         args = [a for a in args if a != DRAFT_SWITCH]
         df = dflash2_args(args) or list(out.get("dflash2_off") or [])
         for f in DFLASH2_FLAGS:

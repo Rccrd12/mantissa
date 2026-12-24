@@ -103,9 +103,9 @@ take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on
 
 - **Experts:** 40 layers of 256, 8 a token. They sit in RAM (18 GiB in UD-Q4_K_S); the ones a conversation uses most stay in VRAM,
   and the rest are computed on the CPU or copied over PCIe, as the engine measures at start.
-- **Drafting:** Auto by default: two drafters take turns by the text, the MTP drafter the setup builds (from the layer
+- **Drafting:** the MTP drafter by default, which the setup builds (from the layer
   Qwen updated on 2026-12-07, or from the GGUF's own MTP block: `tools/mtp_from_gguf.py`, its experts requantized to 2
-  bits) and RadixArk's DFlash 2 (0.8 GB, asked before the download). Without DFlash 2 the MTP drafter works alone.
+  bits). RadixArk's DFlash 2 (0.8 GB, asked before the download) can draft in its place, or take turns with it (Auto).
   Every draft is checked by the model, so the answer is the same with or without it.
 - **Context:** 16K to 256K; by default 32K up to 6 GB of VRAM, 64K for 8-12 GB, 128K from 16 GB. The KV cache is INT8 while it fits in VRAM (about 20K tokens on 8 GB), then 4-bit and
   all in VRAM up to 128K on 8 GB (NVFP4 on the RTX 50 series, q4_0 on the others), then INT8 streamed from pinned RAM.
