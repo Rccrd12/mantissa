@@ -20,46 +20,28 @@ struct Group {
     int i0 = 0, n = 0;                 // its experts: the first one's place in the list, how many
     int at = 0, rows = 0;              // its rows: the first of all the groups', how many
     int most = 0;                      // the rows of its busiest expert
-    int tile = 0;                      // the width of MMQ's tiles (tile_groups.hpp), 0: the busiest expert's own
+    int tile = 0;                      // the width of MMQ's tiles (tile_groups.hpp)
     int bnd = 0, tok = 0, n_tok = 0;   // in group_tables' ints: the experts' bounds; its tokens, then their first rows
     int place = 0;                     // for the engine: where the experts' weights are
 };
 
 // The experts i0 .. i1 - 1 of the list, rows[i] their rows, into launches of at most group_n experts and rows_max rows (one
-// expert may have more), after the ones `out` has.  alike: cut where the tiles cost least (sort the experts by their rows
-// first); else neighbours until the launch is full, tiles for the busiest, going on with out's last launch
-inline void add_groups(std::vector<Group>& out, const std::vector<int>& rows, int i0, int i1, int group_n, int rows_max, bool alike) {
+// expert may have more), cut where the tiles cost least (sort the experts by their rows first), after the ones `out` has
+inline void add_groups(std::vector<Group>& out, const std::vector<int>& rows, int i0, int i1, int group_n, int rows_max) {
     int at = out.empty() ? 0 : out.back().at + out.back().rows;
-    if (alike) {
-        const std::vector<int> part(rows.begin() + i0, rows.begin() + i1);
-        for (const auto& q : strata::prefill::tiles::plan(part, group_n, rows_max)) {
-            Group g;
-            g.i0 = i0 + q.first;
-            g.n = q.n;
-            g.at = at;
-            g.tile = q.j;
-            for (int i = g.i0; i < g.i0 + g.n; ++i) {
-                g.rows += rows[(size_t) i];
-                g.most = std::max(g.most, rows[(size_t) i]);
-            }
-            at += g.rows;
-            out.push_back(g);
+    const std::vector<int> part(rows.begin() + i0, rows.begin() + i1);
+    for (const auto& q : strata::prefill::tiles::plan(part, group_n, rows_max)) {
+        Group g;
+        g.i0 = i0 + q.first;
+        g.n = q.n;
+        g.at = at;
+        g.tile = q.j;
+        for (int i = g.i0; i < g.i0 + g.n; ++i) {
+            g.rows += rows[(size_t) i];
+            g.most = std::max(g.most, rows[(size_t) i]);
         }
-        return;
-    }
-    for (int i = i0; i < i1; ++i) {
-        const int n = rows[(size_t) i];
-        if (out.empty() || out.back().n >= group_n || out.back().rows + n > rows_max) {
-            Group g;
-            g.i0 = i;
-            g.at = at;
-            out.push_back(g);
-        }
-        Group& g = out.back();
-        ++g.n;
-        g.rows += n;
-        g.most = std::max(g.most, n);
-        at += n;
+        at += g.rows;
+        out.push_back(g);
     }
 }
 

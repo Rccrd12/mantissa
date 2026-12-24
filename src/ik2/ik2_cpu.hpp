@@ -34,8 +34,7 @@ struct alignas(64) Act64 {
 
 struct ExpertJob;
 
-/// Whether run_experts takes the NVFP4 rows with the 16-bit activation: on every CPU with AVX2 (IK2_LANE_I16=0 keeps the
-/// F32 rows).
+/// Whether run_experts takes the NVFP4 rows with the 16-bit activation: on every CPU with AVX2
 bool lane_i16();
 
 /// Worker threads taking tasks in order; wait(): until every task posted so far (and the ones they posted) is done.

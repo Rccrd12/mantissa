@@ -5,9 +5,6 @@ measured on (RTX 5070 Laptop, Core Ultra 9 285H, 32 GB), not always for another 
   Qwen4 (mantissa)
     --pcie-frac     the share of the experts missing from VRAM that are copied over PCIe and run on the GPU instead of
                     on the CPU.  A fast PCIe link and a slow CPU want more; a laptop's x8 link or a fast CPU want less.
-    --spec-min-p    how sure the draft layer must be to extend a verify window by another guess.  A slower CPU pays
-                    more per extra window row (more experts per window), so it wants a higher floor.  Only the MTP
-                    drafter reads it: with DFlash 2 drafting alone it is not measured (its result would be noise).
     the drafter     DFlash 2 (or Auto) against the MTP drafter, from the Models page only (the setup measures it in its
                     own speed calibration): a restart each, the current one measured before and after the other, and
                     the other kept only when it beats both by more than DRAFT_MARGIN, for sure.  On an RTX 30 card
@@ -54,7 +51,6 @@ DRAFT_MARGIN = 0.05                # the other drafter must beat the current one
 DRAFT_NAMES = {"dflash2": "DFlash 2", "auto": "Auto", "mtp": "MTP", "none": "off"}
 DRAFT_KEY = "drafting"             # a tuning's change of drafter, in installer.tuned.changed (not an engine flag)
 PCIE_FRACS = (0.0, 0.35, 0.55, 0.75)             # Qwen4
-SPEC_MIN_PS = (0.3, 0.5, 0.7)
 GEMMA_MTP_MIN_PS = (0.4, 0.6, 0.8)                # Gemma 4's MTP drafter
 SWEEP_PAIRS = 2                    # each value against the default, twice (once each going first)
 CONFIRM_ROUNDS = 3                 # the best value against the default again: it must win every round
@@ -226,19 +222,8 @@ def _num(info: dict, key: str, default: float) -> float:
         return default
 
 
-def drafts_with_mtp(args: list[str] | None) -> bool:
-    """Whether the Qwen engine's MTP drafter drafts with these arguments (alone, or in turns with DFlash 2): the draft
-    floor (--spec-min-p) is read by it alone.  Without the arguments: yes, as before."""
-    if args is None:
-        return True
-    if arg_value(args, "--mtp-max-t") == "1":           # (Drafting off: the MTP stays loaded, its drafts don't run)
-        return False
-    return "--dflash2" not in args or "--draft-switch" in args
-
-
-def plan_for(family: str, info: dict, args: list[str] | None = None) -> Plan:
-    """Qwen4 (mantissa): the PCIe share and the draft floor per request (the floor only while the MTP drafter drafts:
-    DFlash 2 alone never reads it), the expert pool's workers by restart.
+def plan_for(family: str, info: dict) -> Plan:
+    """Qwen4 (mantissa): the PCIe share per request, the expert pool's workers by restart.
     Gemma 4 (mantissa-gemma4): the CPU lane on or off and the MTP drafter's floor per request, the lane's threads by
     restart (only while the lane stays on).  Inkling (mantissa-ik2): its CPU threads by restart."""
     tune = set(str(info.get("tune") or "").split(","))
@@ -256,9 +241,6 @@ def plan_for(family: str, info: dict, args: list[str] | None = None) -> Plan:
         return Plan(family, [], "--threads", int(_num(info, "threads", 0)) or None)
     knobs = [Knob("pcie_frac", "PCIe share", _num(info, "pcie_frac", 0.55), PCIE_FRACS,
                   lambda v: {"--pcie-frac": f"{v:.2f}"})]
-    if drafts_with_mtp(args):
-        knobs.append(Knob("spec_min_p", "draft floor", _num(info, "spec_min_p", 0.5), SPEC_MIN_PS,
-                          lambda v: {"--spec-min-p": f"{v:.2f}"}))
     return Plan("qwen", knobs, "--pool-workers", int(_num(info, "pool_workers", 0)) or None, "CPU workers")
 
 
@@ -332,7 +314,6 @@ def initial_steps(family: str = "qwen", prep_detail: str = "Loading the model…
             row("baseline", "Measure baseline (defaults)"),
         ] + ([row("drafter", "Compare drafters")] if drafter else []) + [
             row("knob_pcie_frac", "Test PCIe share"),
-            row("knob_spec_min_p", "Test draft floor"),
             row("confirm", f"Confirm winner vs defaults ({CONFIRM_ROUNDS} rounds)"),
             row("threads", "Test CPU workers"),
             row("save", "Save fastest settings & reload model"),
@@ -485,7 +466,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
     live = [eng]                                       # the engine running now (the drafter step restarts it)
     load_s_est[0] = max(1.0, (clock() - t_load0) if on_progress is not None else 1.0)
     base_rate = None
-    plan = plan_for(family, dict(getattr(eng, "info", {}) or {}), base_args)
+    plan = plan_for(family, dict(getattr(eng, "info", {}) or {}))
     dflt = {k.key: k.default for k in plan.knobs}
     chosen = dict(dflt)
     name = lambda t: "/".join(f"{t[k]:g}" for k in t) or "-"   # noqa: E731
@@ -633,8 +614,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                     say(f"    {oth_n} drafter: {100 * (g_d - 1):+.1f}% against {cur_n}"
                         f" -> {'kept' if kept_d else 'not kept'}")
                     if kept_d:
-                        # the knobs are measured with the drafter kept: its own engine, its own plan (the MTP reads
-                        # the draft floor, DFlash 2 does not)
+                        # the knobs are measured with the drafter kept: its own engine
                         draft_kept = drafter["other"]
                         gain_all = g_d
                         close(live[0])
@@ -642,7 +622,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                         base_args = alt_args
                         s = Session(live[0], ids_list, cancel=cancel)
                         timed_rates(s)
-                        plan = plan_for(family, dict(getattr(live[0], "info", {}) or {}), base_args)
+                        plan = plan_for(family, dict(getattr(live[0], "info", {}) or {}))
                         dflt = {k.key: k.default for k in plan.knobs}
                         chosen = dict(dflt)
                         report["default"] = {**dflt, **({plan.restart_flag: plan.restart_default}
@@ -876,7 +856,7 @@ def close(eng):
 
 # what a calibration may set, per engine, and the product default each goes back to (None: the engine's own choice)
 DEFAULTS = {
-    "qwen": {"--pcie-frac": None, "--spec-min-p": "0.5", "--pool-workers": None},
+    "qwen": {"--pcie-frac": None, "--spec-min-p": None, "--pool-workers": None},
     "gemma4": {"--cpu-threads": None, "--mtp-min-p": None},
     "ik2": {"--threads": None},
 }
@@ -899,8 +879,7 @@ def at_defaults(args: list[str], family: str = "qwen") -> bool:
 
 def apply(args: list[str], settings: dict, family: str = "qwen") -> list[str]:
     """`args` with the calibrated settings; a setting the calibration did not change goes back to the product
-    default (Qwen4: setup's --spec-min-p 0.5, the engine's own PCIe share and worker count; Gemma 4 and Inkling: the
-    engine's own), so an older calibration's values never linger."""
+    default (the engine's own choice), so an older calibration's values never linger."""
     out = list(args)
     for flag, default in DEFAULTS.get(family, DEFAULTS["qwen"]).items():
         out = with_arg(out, flag, settings.get(flag, default))

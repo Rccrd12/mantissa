@@ -87,10 +87,6 @@ private:
 bool set_whole_tiles(bool on);
 bool whole_tiles();
 
-/// The GPU's time for launches of 1 and 16 experts of [rows, cols] in `ggml_type`, a tile of each width an expert,
-/// printed: what tile_groups.hpp's costs come from (MANTISSA_MMQ_BENCH in mantissa-gemma4)
-void bench(int ggml_type, int64_t rows, int64_t cols);
-
 /// The products Context::run refused without a launch since the process started (the first 8 are also
 /// printed): an expert_bytes that is not a whole number of the type's blocks.  prefill.cpp's strides are whole blocks
 /// by construction (matrix_bytes).

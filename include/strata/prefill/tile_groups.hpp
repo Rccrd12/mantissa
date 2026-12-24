@@ -15,7 +15,7 @@ namespace strata::prefill::tiles {
 constexpr int J_MAX = 128, J_STEP = 8, J_N = J_MAX / J_STEP;
 
 // Costs in rows of one expert multiplied: `tile` reading the weights once more for a tile of any width, `launch` a group's
-// own kernels.  Measured with MANTISSA_MMQ_BENCH on an RTX 5070 Laptop: a tile 34 to 66 rows and a launch 110 to 160,
+// own kernels.  Measured on an RTX 5070 Laptop: a tile 34 to 66 rows and a launch 110 to 160,
 // by the type and shape (Gemma 4's Q4_K the dearest tiles, Mistral's IQ2_XXS the cheapest)
 struct Cost {
     double tile = 48, launch = 128;

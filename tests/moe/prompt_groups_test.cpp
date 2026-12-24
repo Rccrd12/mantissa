@@ -77,8 +77,8 @@ int main() {
     {
         const Pass p{3, {2, 3}, {0, 2, 0, 1, 2}, {1, 2, 3, 4, 5}};
         std::vector<Group> g;
-        add_groups(g, p.rows, 0, 2, 16, 16, false);
-        CHECK(g.size() == 1 && g[0].n == 2 && g[0].rows == 5 && g[0].most == 3 && g[0].tile == 0);
+        add_groups(g, p.rows, 0, 2, 16, 16);
+        CHECK(g.size() == 1 && g[0].n == 2 && g[0].rows == 5 && g[0].most == 3 && g[0].tile == 8);
         std::vector<int> row(5), ints(16);
         std::vector<float> wt(5);
         CHECK(group_tables(g, p.rows, p.T, p.tok.data(), p.wt.data(), row.data(), wt.data(), ints.data()) == 10);
@@ -87,32 +87,26 @@ int main() {
         CHECK((row == std::vector<int>{0, 2, 1, 4, 3}));
         CHECK((wt == std::vector<float>{1, 3, 2, 5, 4}));
     }
-    // neighbours: full at group_n experts or rows_max rows, an expert with more alone; the next call goes on
-    {
-        const std::vector<int> rows{5, 5, 5, 30, 1, 1, 1, 1};
-        std::vector<Group> g;
-        add_groups(g, rows, 0, 5, 3, 12, false);
-        CHECK(g.size() == 4 && g[0].n == 2 && g[1].n == 1 && g[2].n == 1 && g[2].rows == 30 && g[3].n == 1);
-        add_groups(g, rows, 5, 8, 3, 12, false);
-        CHECK(g.size() == 5 && g[3].n == 3 && g[4].n == 1 && g[4].i0 == 7 && g[4].at == 48);
-    }
-    // alike: a call's experts are never in a launch with another's, tiles of a width MMQ has
+    // a call's experts are never in a launch with another's; tiles of a width MMQ has; an expert with too many rows alone
     {
         const std::vector<int> rows{90, 80, 9, 8, 90, 7};
         std::vector<Group> g;
-        add_groups(g, rows, 0, 4, 16, 256, true);
+        add_groups(g, rows, 0, 4, 16, 256);
         const size_t n = g.size();
-        add_groups(g, rows, 4, 6, 16, 256, true);
+        add_groups(g, rows, 4, 6, 16, 256);
         CHECK(n >= 1 && g.size() > n && g[n].i0 == 4 && g[n].at == 187);
         for (const Group& q : g) CHECK(q.tile >= 8 && q.tile <= 128 && q.tile % 8 == 0);
-        add_groups(g, rows, 6, 6, 16, 256, true);   // (no experts: nothing)
+        add_groups(g, rows, 6, 6, 16, 256);   // (no experts: nothing)
         CHECK(g.back().i0 + g.back().n == 6);
+        g.clear();
+        add_groups(g, {300, 5, 5, 5}, 0, 4, 2, 256);
+        CHECK(g.size() == 3 && g[0].n == 1 && g[0].rows == 300);
     }
     // an expert alone without tables, when the engine runs it by itself
     {
         const Pass p{4, {4, 1, 1}, {0, 1, 2, 3, 2, 2}, {1, 1, 1, 1, 2, 3}};
         std::vector<Group> g;
-        add_groups(g, p.rows, 0, 3, 2, 4, false);
+        add_groups(g, p.rows, 0, 3, 2, 4);
         CHECK(g.size() == 2 && g[0].n == 1 && g[1].n == 2);
         std::vector<int> row(6, -1), ints(16, -1);
         std::vector<float> wt(6, -1.0f);
@@ -123,12 +117,10 @@ int main() {
     for (int it = 0; it < 400; ++it) {
         const Pass p = random_pass(r, 1 + (int) (r() % 200), 1 + (int) (r() % 60));
         const int n = (int) p.rows.size(), group_n = 1 + (int) (r() % 32), rows_max = 1 + (int) (r() % 400), cut = (int) (r() % (unsigned) (n + 1));
-        for (const bool alike : {true, false}) {
-            std::vector<Group> g;
-            add_groups(g, p.rows, 0, cut, group_n, rows_max, alike);
-            add_groups(g, p.rows, cut, n, group_n, rows_max, alike);
-            check(p, std::move(g), group_n, rows_max);
-        }
+        std::vector<Group> g;
+        add_groups(g, p.rows, 0, cut, group_n, rows_max);
+        add_groups(g, p.rows, cut, n, group_n, rows_max);
+        check(p, std::move(g), group_n, rows_max);
     }
     std::printf(fails ? "%d checks failed\n" : "moe_prompt_groups_test: all checks passed\n", fails);
     return fails ? 1 : 0;
