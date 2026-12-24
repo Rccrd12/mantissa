@@ -11,8 +11,10 @@ repository's git history and on Project Maya's releases page.
 
 The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.
 
-**Gemma 4, GLM-4.7-Flash and Inkling 2 Mini against llama.cpp's own expert cache**, b13654 tuned by its
-`moe-cache-tune.py`: Mantissa was ahead on every prompt, reading and writing. The tables are on each model's page.
+**Against llama.cpp's own expert cache**, b13654 tuned by its `moe-cache-tune.py`: Gemma 4, GLM-4.7-Flash, Inkling 2 Mini
+and Mistral 5 Nano write faster on every prompt measured, and Qwen4 35B A3B on all but Italian prose with DFlash 2, where
+the MTP drafter is ahead. All five read long prompts faster; llama.cpp reads some short ones faster with GLM. The tables
+are on each model's page.
 
 **Gemma 4, GLM-4.7-Flash and the other models of the MoE engine: long prompts 2.6 times as fast.** An 8,000-token prompt
 reads at 2,680 tok/s with Gemma 4 instead of 1,040: the attention reads the conversation once for all its heads, and the
