@@ -1003,7 +1003,7 @@ def demo_body(fast: float = 1.0):
         "measure_label": "Measure the speed at the end",
         "tune_label": TUNE_LABEL, "tune_about": TUNE_ABOUT,
         "add_contexts": ctx(["8K", "16K", "32K", "64K", "128K", "256K"], None), "add_context": 32768,
-        "add_families": ["qwen", "ik2", "gemma4", "moe"],
+        "add_families": ["qwen", "ik2", "gemma4", "moe", "llama"],
         "measure_about": "1-2 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
                          "it uses DFlash 2."})
     if got is None:

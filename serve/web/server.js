@@ -433,6 +433,45 @@ export async function loadUpdate(force = false) {
 }
 import {store} from "./lib.js";
 
+// Settings > Engines: Mantissa's engines and llama.cpp, with a newer version of it.  The server asks GitHub at most every six
+// hours; the page asks the server when it opens and as often while it stays open (app.js), and follows an update as it runs
+let enginesTimer = 0;
+export async function loadEngines(force = false) {
+  try {
+    const r = await fetch(force ? "api/engines?force=1" : "api/engines", {headers: headers()});
+    if (r.ok) S.engines = await r.json();
+  } catch (e) { /* (the server away for a moment: what the page knew stays) */ }
+  emit();
+  const st = llamaState();
+  clearTimeout(enginesTimer);
+  if (st && st.state === "updating") enginesTimer = setTimeout(followEngines, 1000);
+  return S.engines;
+}
+export const llamaState = () => S.engines && S.engines.llama && S.engines.llama.state;
+async function followEngines() {
+  await loadEngines();
+  const st = llamaState();
+  if (st && st.state === "done") toast("success", `llama.cpp ${st.to} is installed`);
+  if (st && st.state === "failed") toast("error", "llama.cpp was not updated", st.error || "", 9000);
+}
+// the version to install, while there is one and nothing installs it already
+export function newerLlama() {
+  const l = S.engines && S.engines.llama;
+  return l && l.newer && l.latest && !(l.state && l.state.state === "updating") ? l.latest : null;
+}
+// a newer llama.cpp said once, in a corner note that opens Settings > Engines (its dot there stays)
+export function announceEngines() {
+  const v = newerLlama();
+  if (!v || store.get("engine-told") === v.tag) return;
+  store.set("engine-told", v.tag);
+  toast("info", `llama.cpp ${v.shown} is out`, "", 9000, {label: "See it", run: () => { S.settings = "engines"; emit(); }});
+}
+export async function updateLlama() {
+  try { await api("api/engines", {method: "POST", body: {}}); }
+  catch (e) { toast("error", "The update did not start", e.message, 6000); }
+  loadEngines();
+}
+
 // a new version out: the update card in the top right corner when the page opens (update-card.js), with Update where
 // Mantissa can update itself (the Windows app: it downloads and installs the new installer by itself).  Later folds it
 // into a pill beside it, for that version from then on.

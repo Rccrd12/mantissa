@@ -6,8 +6,8 @@ laptop, quant and engine, the settings interleaved.
 | Setting | What the engine runs (as `serve/models.py` writes it) | Bench arm |
 |---|---|---|
 | **Auto** | DFlash 2 and the MTP drafter, each round drafted by the faster one on text as predictable as this (`--draft-switch`, `--spec 8`, the MTP's rounds up to 3 with min-p 0.5) | `auto` |
-| **DFlash 2** (the default when both drafters are on the PC, since 2026-12-11) | the block drafter alone, windows up to 8 (`--dflash2`, `--spec 8`) | `df` |
-| **MTP** | the MTP drafter from Qwen's updated layer, as many drafts a round as pay, up to 4 (`--spec 5`; 2 when likely, `--spec 3 --spec-min-p 0.3`, until 2026-12-23) | `mtp3p` |
+| **DFlash 2** (the default from 2026-12-11 to 2026-12-23) | the block drafter alone, windows up to 8 (`--dflash2`, `--spec 8`) | `df` |
+| **MTP** (the default since 2026-12-24) | the MTP drafter from Qwen's updated layer, as many drafts a round as pay, up to 7 (`--spec 8`; 2 when likely, `--spec 3 --spec-min-p 0.3`, until 2026-12-23) | `mtp3p` |
 | **Off** | the MTP drafter loaded, its windows capped at 1 token (`--mtp-max-t 1`) | `off` |
 
 The prompts, each with every setting in turn, three cycles (medians):
@@ -42,6 +42,50 @@ model, and `bstruct` writes up to 8,192 tokens. `drafting-warm\results.json` hol
 any cold start, and each start's server log is beside them.
 
 ## The results
+
+2026-12-24, `6c480a1` (after 2.1.0: the expert cache starting from the prompt's experts, the MTP's rounds sized by the
+engine, Auto's rule below), the same config, laptop and protocol, a 64K context with the NVFP4 KV cache. The MTP ran with
+`--spec 9`, whose rounds are the same as the app's 8. 20 starts, every one warm, none failed; a fifth arm, the MTP held to 4
+drafts a round, took turns with them. Medians of 3 in tok/s, the three runs in their order:
+
+| Prompt | Auto | MTP | DFlash 2 | Off | MTP, up to 4 drafts |
+|---|---:|---:|---:|---:|---:|
+| `code` | 113.9 (113.6/113.9/117.4) | **122.0** (117.2/122.0/123.8) | 119.3 (122.0/119.3/119.2) | 61.9 (61.2/62.4/61.9) | 115.4 |
+| `chat` | 81.3 (81.3/85.3/77.6) | **84.8** (86.8/84.8/84.1) | 75.3 (75.3/77.5/75.3) | 63.6 (63.6/63.0/64.0) | 85.4 |
+| `math` | 132.3 (127.0/132.3/137.3) | 116.9 (116.9/116.2/123.4) | **137.2** (137.2/138.0/130.8) | 63.9 (64.3/62.7/63.9) | 125.9 |
+| `bconv` | 94.9 (94.9/86.7/96.4) | 91.6 (88.6/91.6/93.1) | **95.3** (96.8/95.3/88.7) | 64.7 (64.7/61.1/64.8) | 90.9 |
+| `bprose` | 82.0 (89.8/81.8/82.0) | **87.4** (86.7/87.4/88.6) | 80.9 (80.9/78.5/82.2) | 66.2 (65.2/66.2/67.2) | 87.9 |
+| `bstruct` | 187.8 (193.9/184.5/187.8) | 178.7 (181.2/177.4/178.7) | **196.2** (196.2/196.2/183.7) | 91.4 (97.4/91.4/88.3) | 159.4 |
+| **Mean** | 115.4 | 113.6 | **117.4** | 68.6 | 110.8 |
+| **Worst prompt against its best** | 6.6% (`code`) | 15% (`math`) | 11% (`chat`) | 53% (`math`) | |
+
+Since 2026-12-12 the MTP is 22% faster on average, Auto 11% and DFlash 2 10%. The three are now within 3% of each other:
+what they differ in is the text.
+
+### Eight more prompts, with llama.cpp beside them
+
+2026-12-24, `6c480a1`, a 32K context, 300 greedy tokens, 3 rounds with the arms taking turns, each a new start of the
+engine. llama.cpp b13654 with its own expert cache (`--moe-cache-fit`), the CPU share it does best with (0) and no MTP, which
+slows it on average; and as it comes, with the model and the context alone. Medians in tok/s:
+
+| Prompt | MTP | Auto | DFlash 2 | llama.cpp, tuned | llama.cpp as it comes |
+|---|---:|---:|---:|---:|---:|
+| Code | 108.9 | 105.8 | **111.4** | 62.4 | 30.6 |
+| Prose, in Italian | **71.8** | 69.8 | 61.9 | 65.0 | 31.4 |
+| Chat | **85.3** | 81.1 | 79.0 | 63.8 | 32.0 |
+| A story | 72.4 | **72.9** | 69.8 | 65.3 | 31.4 |
+| JSON | **114.6** | 111.5 | 108.3 | 64.1 | 31.2 |
+| Maths | 110.3 | 108.2 | **117.3** | 63.5 | 31.3 |
+| After a 6,300-token prompt | **95.9** | 91.1 | 89.1 | 60.5 | 31.8 |
+| Prose, then code, then JSON | **83.0** | 78.0 | 82.7 | 63.7 | 31.8 |
+| **Mean** | **92.8** | 89.8 | 89.9 | 63.5 | 31.4 |
+| Reading the 6,300 tokens | 2,442 | 2,365 | 2,393 | 1,179 | 535 |
+| Most VRAM used, MB | 6,334 | 6,376 | 6,310 | 7,308 | 6,196 |
+
+Over the fourteen prompts of the two tables the MTP has the best geometric mean, 99 tok/s against 97 with the others. It is
+the default from here on: level on average, and ahead where Qwen writes slowest, prose and chat.
+
+### 2026-12-12
 
 2026-12-12, Mantissa 2.0.2 dev (`86d3670`, main after #135), the same config, laptop and protocol. 16 starts, every one
 warm, none failed. Medians of 3 in tok/s, the three runs in their order:

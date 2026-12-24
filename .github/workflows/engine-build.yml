@@ -1,14 +1,17 @@
-# The engine's CUDA build on a runner with no GPU (CUDA 13.5 from NVIDIA's pip wheels): the `mantissa` engine and the
-# NVFP4 KV and language correction parity tests compile for Turing (sm_75) and the RTX 50 series (sm_120f), the NVFP4
-# codec's and the language correction's host tests run, and the Blackwell build is checked to carry the FP4
-# instructions. The GPU tests still run on the maintainers' machines before a merge (CONTRIBUTING.md).
+# The engines' CUDA build on a runner with no GPU (CUDA 13.5 from NVIDIA's pip wheels): every engine of CMakeLists.txt
+# (Qwen4's `mantissa`, Inkling's `mantissa-ik2`, Gemma 4's `mantissa-gemma4`, Mistral 5 Nano's `mantissa-nemochonk`, and
+# the next ones by themselves) and the NVFP4 KV and language correction parity tests compile for Turing (sm_75) and the
+# RTX 50 series (sm_120f; Inkling's for the RTX 50 only, it starts at sm_80), the NVFP4 codec's and the language
+# correction's host tests run, and the Blackwell build is checked to carry the FP4 instructions. Linux only: the Windows
+# programs are windows-release.yml's. The GPU tests still run on the maintainers' machines before a merge
+# (CONTRIBUTING.md).
 name: engine build
 
 on:
   push:
-    paths: ["src/**", "include/**", "tests/**", "CMakeLists.txt", "third_party/ggml/**", ".github/workflows/engine-build.yml"]
+    paths: ["src/**", "include/**", "tests/**", "CMakeLists.txt", "third_party/ggml/**", "third_party/strata_fused/**", ".github/workflows/engine-build.yml"]
   pull_request:
-    paths: ["src/**", "include/**", "tests/**", "CMakeLists.txt", "third_party/ggml/**", ".github/workflows/engine-build.yml"]
+    paths: ["src/**", "include/**", "tests/**", "CMakeLists.txt", "third_party/ggml/**", "third_party/strata_fused/**", ".github/workflows/engine-build.yml"]
   workflow_dispatch:
 
 permissions:
@@ -56,5 +59,16 @@ jobs:
             -DCMAKE_CUDA_COMPILER="$CU/bin/nvcc" -DCUDAToolkit_ROOT="$CU" "-DCMAKE_CUDA_ARCHITECTURES=75;120" \
             | tee "$RUNNER_TEMP/configure.log"
           grep -q "120f-real" "$RUNNER_TEMP/configure.log"
-      - name: Build the engine, the NVFP4 tests and the language correction's
-        run: cmake --build build --target mantissa kv_nvfp4_parity kv_nvfp4_codec_test langfix_parity -j "$(nproc)"
+      # (all of them at once, going on after an error; then each by name, so a red check says which engines are broken)
+      - name: Build every engine
+        run: |
+          engines=$(grep -oP '^\s*add_executable\(\Kmantissa[\w-]*' CMakeLists.txt)
+          echo "engines:" $engines
+          cmake --build build --target $engines -j "$(nproc)" -- -k || true
+          failed=0
+          for e in $engines; do
+            cmake --build build --target "$e" -j "$(nproc)" || { echo "::error::$e does not compile"; failed=1; }
+          done
+          exit $failed
+      - name: Build the NVFP4 tests and the language correction's
+        run: cmake --build build --target kv_nvfp4_parity kv_nvfp4_codec_test langfix_parity -j "$(nproc)"

@@ -759,6 +759,27 @@ class Delete(unittest.TestCase):
         self.assertEqual(m.stat().st_mtime, 1_700_000_000)  # (its config untouched)
         self.assertFalse((self.d / "Qwen4-35B-A3B" / "Q5").exists())
 
+    def test_an_mtp_drafter_beside_the_gguf(self):
+        # Mistral 5 Nano (Gemma 4 too): --model a GGUF, --mtp its drafter's file, the image encoder: all in its size,
+        # with Drafting off too ("mtp_off"); another quant's config in the folder keeps the drafter
+        folder = self.d / "NemoChonk"
+        folder.mkdir()
+        for n, size in (("m-UD-IQ2_XXS.gguf", 1000), ("mtp.gguf", 300), ("mmproj.gguf", 200)):
+            (folder / n).write_bytes(b"g" * size)
+        cfg = {"exe": "/b/mantissa-nemochonk", "args": ["--model", str(folder / "m-UD-IQ2_XXS.gguf"),
+                                                        "--mtp", str(folder / "mtp.gguf")],
+               "vision": {"mmproj": str(folder / "mmproj.gguf")},
+               "installer": {"family": "mistral5", "quant": "UD-IQ2_XXS", "models_dir": str(self.d)}}
+        off = {**cfg, "args": cfg["args"][:2], "mtp_off": str(folder / "mtp.gguf")}
+        self.assertEqual([M.folder_size(c) for c in (cfg, off)], [1500, 1500])
+        self.assertIn((folder / "mtp.gguf").resolve(), M.runs_from(off))
+        p, other = self.d / "mantissa-a.json", self.d / "mantissa-b.json"
+        p.write_text(json.dumps(cfg))
+        other.write_text(json.dumps(off))
+        self.assertEqual(M.delete_plan(self.d, p)["drafter_users"], [other.name])
+        # (Qwen's --mtp: a folder of its pack, counted with it)
+        self.assertIsNone(M.drafter_of({"args": ["--pack", "/m/pack", "--mtp", "/m/pack/mtp"]}))
+
     def test_what_another_model_shares_stays_and_is_named(self):
         # Q5's pack built in Q4's folder: the folder, Q4's GGUFs and the vision encoder both use stay
         folder = self.d / "Qwen4-35B-A3B"
@@ -1145,13 +1166,13 @@ class Quants(Served):
         mtp = Path(M.flag(cfg["args"], "--mtp"))
         (mtp / "source.json").write_text(json.dumps({"file": head.name, "path": str(head), "layer": "2026-12-07"}))
         off = M.apply(cfg, {"draft": "mtp"})
-        self.assertEqual(M.flag(off["args"], "--spec"), "5")
+        self.assertEqual(M.flag(off["args"], "--spec"), "8")
         self.assertEqual(M.flag(M.apply(off, {"draft": "dflash2"})["args"], "--spec"), "8")
         hand = M.set_flag(off["args"], "--spec", 4)              # (a hand-set window stays while the drafter does)
         self.assertEqual(M.flag(M.apply({**off, "args": hand}, {"context": 32768})["args"], "--spec"), "4")
         old = {**off, "args": M.set_flag(M.set_flag(off["args"], "--spec", 3), "--spec-min-p", 0.3)}
         new = M.apply(old, {"context": 32768})["args"]           # (what an earlier setup wrote: the engine sizes the windows now)
-        self.assertEqual((M.flag(new, "--spec"), M.flag(new, "--spec-min-p")), ("5", None))
+        self.assertEqual((M.flag(new, "--spec"), M.flag(new, "--spec-min-p")), ("8", None))
         self.assertIn(head.resolve(), M.runs_from(off))
         self.assertNotIn(str(head.parent), [i["path"] for i in M.leftovers(self.d)["items"]])
 
@@ -1175,7 +1196,7 @@ class Quants(Served):
         self.assertEqual(M.settings_of(df)["draft"], "dflash2")
         back = M.apply(auto, {"draft": "mtp"})
         self.assertNotIn(M.DRAFT_SWITCH, back["args"])
-        self.assertEqual((M.flag(back["args"], "--spec"), M.flag(back["args"], "--dflash2")), ("5", None))
+        self.assertEqual((M.flag(back["args"], "--spec"), M.flag(back["args"], "--dflash2")), ("8", None))
         self.assertTrue(back["dflash2_off"])
         self.assertEqual(M.settings_of(M.apply(back, {"draft": "auto"}))["draft"], "auto")
         self.assertEqual(M.flag(M.apply(auto, {"draft": "none"})["args"], "--mtp-max-t"), "1")

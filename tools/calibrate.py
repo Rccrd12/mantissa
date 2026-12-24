@@ -47,7 +47,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
 MIN_GAIN = 0.03                    # a setting must beat the default by this much to be kept
-DRAFT_MARGIN = 0.05                # the other drafter must beat the current one by this much (mantissa.py's DFLASH2_MARGIN)
+DRAFT_MARGIN = 0.05                # the other drafter must beat the current one by this much (mantissa.py's DRAFTER_MARGIN)
 DRAFT_NAMES = {"dflash2": "DFlash 2", "auto": "Auto", "mtp": "MTP", "none": "off"}
 DRAFT_KEY = "drafting"             # a tuning's change of drafter, in installer.tuned.changed (not an engine flag)
 PCIE_FRACS = (0.0, 0.35, 0.55, 0.75)             # Qwen4

@@ -1,6 +1,6 @@
 """tools/model_add.py: what was typed, and the verdict on header-only GGUFs written here (test_gguf_inspect's) - a
-Qwen3-MoE-shaped file goes to the MoE engine, a DeepSeek-shaped one of another name too but untested, a dense model is
-refused, a tokenizer the server does not read is said; a repository read through a fake Hugging Face.  No network.
+Qwen3-MoE-shaped file goes to the MoE engine; what Mantissa's own engines do not run, or were not checked on - a dense
+model, another architecture, another tokenizer - to llama.cpp, and what neither runs is refused saying why; a repository read through a fake Hugging Face.  No network.
 
     python -m unittest tools.test_model_add
 """
@@ -13,6 +13,7 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -95,22 +96,35 @@ class Verdict(unittest.TestCase):
         self.assertEqual(v["notes"], [MA.MOE_LIMITS])
         self.assertEqual(v["source"], str(self.dir / "m.gguf"))
 
-    def test_another_architecture_of_the_moe_engines_blocks_is_untested(self):
-        meta, t = deepseek_like()
-        v = MA.look(self.file(with_tokenizer(meta, pre="deepseek-v3"), t))
+    def goes_to_llama(self, v):
         self.assertTrue(v["ok"], v["problems"])
-        self.assertEqual((v["family"], v["untested"]), ("moe", True))
+        self.assertEqual((v["family"], v["engine"], v["untested"], v["warnings"]), ("llama", "llama.cpp", False, [MA.NOT_MEASURED]))
+        self.assertIn(MA.LLAMA_LIMITS, v["notes"])
+
+    def test_an_architecture_the_moe_engine_was_not_checked_on_goes_to_llama_cpp(self):
+        meta, t = deepseek_like()
+        self.goes_to_llama(MA.look(self.file(with_tokenizer(meta, pre="deepseek-v3"), t)))
+        with patch.object(MA.llamacpp, "ARCHS", frozenset()):                     # (llama.cpp has not got it either)
+            v = MA.look(self.file(with_tokenizer(meta, pre="deepseek-v3"), t))
+        self.assertEqual((v["ok"], v["family"], v["untested"]), (True, "moe", True))
         self.assertIn(MA.UNTESTED, v["warnings"])
 
-    def test_a_tokenizer_the_server_does_not_read_is_what_is_missing(self):
+    def test_flint_stays_on_the_moe_engine(self):
         meta, t = qwen3moe()
-        v = MA.look(self.file(dict(meta, **{"tokenizer.ggml.pre": "llama-bpe"}), t))
-        self.assertFalse(v["ok"])
-        self.assertTrue(any("llama-bpe" in p for p in v["problems"]), v["problems"])
-        self.assertEqual(v["warnings"], [])
+        meta = {k.replace("qwen3moe.", "flint."): v for k, v in meta.items()}
+        v = MA.look(self.file(dict(meta, **{"general.architecture": "flint", "tokenizer.ggml.pre": "flint"}), t))
+        self.assertEqual((v["ok"], v["family"], v["untested"]), (True, "moe", True), v["problems"])
+
+    def test_a_tokenizer_mantissa_does_not_read_goes_to_llama_cpp(self):
         meta, t = qwen3moe()
-        v = MA.look(self.file(dict(meta, **{"tokenizer.ggml.model": "llama"}), t))
-        self.assertTrue(any("kind Mantissa does not read" in p for p in v["problems"]), v["problems"])
+        self.goes_to_llama(MA.look(self.file(dict(meta, **{"tokenizer.ggml.pre": "llama-bpe"}), t)))
+        self.goes_to_llama(MA.look(self.file(dict(meta, **{"tokenizer.ggml.model": "llama"}), t)))
+        with patch.object(MA.llamacpp, "ARCHS", frozenset()):
+            v = MA.look(self.file(dict(meta, **{"tokenizer.ggml.pre": "llama-bpe"}), t))
+            self.assertFalse(v["ok"])
+            self.assertTrue(any("llama-bpe" in p for p in v["problems"]), v["problems"])
+            v = MA.look(self.file(dict(meta, **{"tokenizer.ggml.model": "llama"}), t))
+            self.assertTrue(any("kind Mantissa does not read" in p for p in v["problems"]), v["problems"])
 
     def test_no_chat_template_is_refused(self):
         meta, t = qwen3moe()
@@ -118,12 +132,22 @@ class Verdict(unittest.TestCase):
         v = MA.look(self.file(meta, t))
         self.assertIn("it has no chat template", v["problems"])
 
-    def test_a_dense_model_is_refused_saying_why(self):
-        v = MA.look(self.file(*dense()))
-        self.assertFalse(v["ok"])
-        self.assertIsNone(v["family"])
-        self.assertTrue(any("no Mantissa engine runs the architecture llama" in p for p in v["problems"]), v["problems"])
-        self.assertTrue(any("dense model" in p for p in v["problems"]), v["problems"])
+    def test_a_dense_model_goes_to_llama_cpp(self):
+        meta, t = dense()
+        with patch.object(MA.llamacpp, "installed", return_value=None):
+            v = MA.look(self.file(meta, t))
+        self.goes_to_llama(v)
+        self.assertIn(MA.LLAMA_DOWNLOAD, v["notes"])
+        with patch.object(MA.llamacpp, "installed", return_value={"tag": "b1"}):
+            self.assertNotIn(MA.LLAMA_DOWNLOAD, MA.look(self.file(meta, t))["notes"])
+
+    def test_what_neither_runs_is_refused_saying_why(self):
+        meta, t = dense()
+        v = MA.look(self.file(dict(meta, **{"general.architecture": "newthing"}), t))
+        self.assertEqual((v["ok"], v["family"]), (False, None))
+        self.assertIn("neither Mantissa nor llama.cpp runs the architecture newthing", v["problems"])
+        meta.pop("tokenizer.chat_template")
+        self.assertIn("it has no chat template", MA.look(self.file(meta, t))["problems"])
 
     def test_qwen4exp_goes_to_its_own_setup(self):
         meta, t = qwen4exp(n_layers=40)
@@ -225,6 +249,40 @@ class Repository(unittest.TestCase):
         self.assertEqual((v["family"], v["quant"], v["source"]),
                          ("moe", "Q4_K_M", "someone/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M"))
         self.assertEqual(v["name"], "Qwen3-30B-A3B-Instruct-2507")
+
+    def test_a_model_on_llama_cpp_says_whether_it_reads_images(self):
+        name, (meta, t) = "Llama-9-8B-Q4_K_M.gguf", dense()
+        for files, note in (({}, MA.LLAMA_LIMITS), ({"mmproj-BF16.gguf": b"x", "mmproj-F16.gguf": b"x"}, MA.LLAMA_IMAGES)):
+            v = MA.look("someone/Llama-9-8B-GGUF:Q4_K_M", opener=FakeHF("someone/Llama-9-8B-GGUF", {
+                name: header(meta, t), **files}))
+            self.assertEqual((v["family"], [n for n in v["notes"] if n in (MA.LLAMA_LIMITS, MA.LLAMA_IMAGES)]),
+                             ("llama", [note]))
+
+    def test_the_image_encoder_of_a_repository(self):
+        P = MA.hf_quant.projector
+        self.assertEqual(P(["mmproj-BF16.gguf", "mmproj-F16.gguf", "mmproj-F32.gguf", "m-F16.gguf"]), "mmproj-F16.gguf")
+        self.assertEqual(P(["mmproj-F32.gguf", "mmproj-BF16.gguf"]), "mmproj-BF16.gguf")
+        self.assertEqual(P(["other/mmproj-F16.gguf", "Q4/mmproj-Q8_0.gguf"], "Q4/m.gguf"), "Q4/mmproj-Q8_0.gguf")
+        self.assertIsNone(P(["m-F16.gguf"]))
+
+    def test_an_expired_token_is_left_out(self):
+        H, sent = MA.hf_quant, []
+
+        def hub(private):
+            def answer(req, timeout=None):
+                sent.append(req.get_header("Authorization"))
+                if sent[-1] or private:
+                    raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b""))
+                return self.hf(req)
+            return answer
+        with patch.dict("os.environ", {"HF_TOKEN": "old"}), patch.object(H, "REFUSED", None):
+            with patch.object(H.urllib.request, "urlopen", hub(False)):
+                v = MA.look("someone/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M")
+            self.assertTrue(v["ok"], v["problems"])
+            self.assertEqual([a for a in sent if a], ["Bearer old"])                  # (tried once, then left out)
+            with patch.object(H.urllib.request, "urlopen", hub(True)), self.assertRaises(ValueError) as e:
+                MA.look("someone/private-GGUF:Q4_K_M")
+            self.assertIn("refused your token", str(e.exception))
 
     def test_a_quant_it_does_not_have(self):
         with self.assertRaises(ValueError) as e:
