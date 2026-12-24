@@ -1,6 +1,7 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/picks_trace.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
 
@@ -2232,6 +2233,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs);
+                    if (core::picks::file() != nullptr) {
+                        std::vector<int32_t> h((size_t) (T * K));
+                        cudaMemcpyAsync(h.data(), m.ids, h.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaStreamSynchronize(m.cs);
+                        core::picks::ids(1, (int32_t) l, (int32_t) T, h.data(), h.size());
+                    }
                     // the shared expert and its scalar gate
                     // the shared expert stays on the FP16 path: its 512-row products measured no faster on MMQ
                     if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
