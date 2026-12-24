@@ -36,7 +36,7 @@ Five models on one laptop: an RTX 5070 Laptop with 8 GB, 32 GB of RAM and a Core
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md#against-llamacpp), GSQ-RCO IQ3_XXS | **109** / 62 | **96** / 61 | **2,442** / 1,179 |
 | [Gemma 4 26B-A4B](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **80** / 64 | **72** / 59 | **2,678** / 1,328 |
 | [GLM-4.7-Flash](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **49** / 35 | **46** / 35 | **1,206** / 1,038 |
-| [Inkling 2 Mini](docs/models/inkling-2-mini.md#against-other-engines), UD-Q4_K_XL | **43** / 29 | **43** / 28 | **1,282** / 728 |
+| [Inkling 2 Mini](docs/models/inkling-2-mini.md#against-llamacpp), UD-Q4_K_XL | **43** / 29 | **43** / 28 | **1,282** / 728 |
 | [Mistral 5 Nano](docs/models/mistral-5-nano.md#what-to-expect), UD-IQ2_XXS | **33** / 27 | **35** / 28 | **1,123** / 407 |
 
 Measured on 2026-12-23 and 24 with the engines after 2.1.0. The long prompt is 6,300 tokens for Qwen4 and 8,000 for the others. Answers are greedy, 200 to 300 tokens; the figures are medians of 2 or 3 runs, means of 2 for GLM.
@@ -48,7 +48,7 @@ Measured on 2026-12-23 and 24 with the engines after 2.1.0. The long prompt is 6
 
 <p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 32K context, both engines on the same file: after a 6,300-token prompt Mantissa writes at 95.9 tok/s with the MTP drafter and llama.cpp b13654 with its expert cache tuned at 60.5; they read that prompt at 2,442 and 1,179 tok/s"></a></p>
 
-**Other cards, measured with earlier engines:** [Qwen4 from 6 to 96 GB](docs/models/qwen4-35b-a3b.md#on-other-card-sizes) and [Inkling 2 Mini from 4 to 24 GB](docs/models/inkling-2-mini.md#on-other-card-sizes).
+Only this laptop is measured with the current engines. Speeds from other cards and earlier engines are in the [archive](bench/archive/README.md).
 
 ## Quality
 

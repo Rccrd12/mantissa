@@ -34,8 +34,8 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 
 | Model | Engine | Status |
 |---|---|---|
-| **Qwen4-35B-A3B** | Qwen4 | The main model, measured on every release ([guide](qwen4-35b-a3b.md)) |
-| **Inkling 2 Mini** | Inkling | Measured from 4 to 24 GB ([guide](inkling-2-mini.md)) |
+| **Qwen4-35B-A3B** | Qwen4 | The main model ([guide](qwen4-35b-a3b.md)) |
+| **Inkling 2 Mini** | Inkling | From 4 to 24 GB ([guide](inkling-2-mini.md)) |
 | **Gemma 4 26B-A4B** | MoE | With pictures and its MTP drafter; not offered by the Windows app yet |
 | **Qwen3 MoE**: Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B | MoE | Checked against llama.cpp token by token |
 | **DeepSeek 2**: GLM-4.7-Flash, DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes | MoE | Checked against llama.cpp token by token; can draft with the GGUF's own MTP block, `--mtp-nextn 1`, slower on 8 GB |
@@ -83,18 +83,9 @@ A 26B or 30B mixture of experts in 4 bits has 15–20 GB of experts, more than a
 
 Qwen3.8-Flash-Next is a 48-layer mixture of 512 experts that runs on the Qwen4 engine. ISTA-DASLab's GSQ-RCO IQ2_XS is 68 GB, 33 GB of them experts. On the laptop with 31 GB of RAM the card keeps about 1.3 GiB of experts and the RAM 17 GiB, and the rest is read from the SSD as the conversation needs it.
 
-2026-12-11, greedy, thinking off, an 8K context; a 32-token short answer, 256 tokens of chat and of code, a 164-token repeat and a 64-token edit, each the first time it is asked, in tok/s:
+It isn't measured with the current engine yet: the tables of 2026-12-11 are in the [archive](../../bench/archive/other-figures.md#docsmodelsother-modelsmd). A question asked a second time runs faster, because the experts it routes are already in the VRAM and the RAM. The setup ranks the first start's experts by what its drafter measurement routed, and the PC learns the rest as you use it.
 
-| Qwen3.8-Flash-Next | Short / chat / code / repeat / edit | Reading a prompt | Least free RAM |
-|---|---:|---:|---:|
-| **Mantissa**, GSQ-RCO IQ2_XS, MTP drafter | **12.8** / **15.4** / 18.5 / 18.1 / 10.0 | **42–48** | 1.1–2.9 GB |
-| Mantissa, GSQ-RCO IQ2_XS, DFlash 2 | 10.8 / 10.6 / **19.0** / **19.7** / 10.2 | | |
-| Mantissa, Unsloth UD-IQ2_XS, MTP drafter | 5.8 / 8.0 / 11.5 / 12.2 / 7.1 | | |
-| llama.cpp, Unsloth UD-IQ2_XS | 5.8 / 10.4 / 10.4 / 9.4 / **10.9** | 5.5–6.3 | 0.1–1.3 GB |
-
-The same question asked a second time runs faster, 20–30 tok/s, because the experts it routes are already in the VRAM and the RAM: that is not what a new conversation sees. In the app, 2.0.4 started at about 12 tok/s, with an expert profile that did not know which experts the model uses; after Tune for this PC and with the experts the PC learned, a chat ran at 17.8 tok/s. From 2.0.5 the setup ranks the profile by what its drafter measurement routed, so the first start begins with the experts the model uses.
-
-GSQ-RCO IQ2_XS is run here as Strata's tools pack it, with their expert profile and MTP layer; Unsloth's UD-IQ2_XS is 76 GB with 39.4 GB of experts. Each arm ran once, so these numbers are rough. In 2.0.2 a pack whose experts the RAM can't hold reads them in tiers, VRAM, then RAM, then the SSD, instead of loading them all; the card leaves room for the drafter; and DFlash 2 reads the layer Qwen3.8's drafter was trained on ([CHANGELOG.md](../../CHANGELOG.md)).
+Unsloth's UD-IQ2_XS runs too: 76 GB, with 39.4 GB of experts. A pack whose experts the RAM can't hold reads them in tiers, VRAM, then RAM, then the SSD, instead of loading them all; the card leaves room for the drafter; and DFlash 2 reads the layer Qwen3.8's drafter was trained on ([CHANGELOG.md](../../CHANGELOG.md)).
 
 ## When a new model comes out
 

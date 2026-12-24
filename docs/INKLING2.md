@@ -168,21 +168,10 @@ To run it (no setup in `mantissa.py` yet):
     EOF
     python serve/server.py --engine mantissa --config ik2.json
 
-### 6.1 Measured
+### 6.1 Checked against the reference
 
-UD-Q4_K_XL, KV in FP16, the experts in pinned host memory, PCIe 5:
-
-| | H200 (141 GB) | RTX PRO 6000 (96 GB) | 2x RTX PRO 6000, `IK2_EP=1` |
-| --- | --- | --- | --- |
-| Expert cache | ~114 GiB | ~67 GiB | one on each GPU |
-| Decode | 35-36 tok/s (`IK2_CPU=1`: 36.2) | 22 tok/s | 42 tok/s |
-| A 21.8k-token prompt, fresh | 5.9 s | 7.7-8.0 s | 7.25-7.8 s |
-| A 105k-token prompt | 19.3 s | | |
-
-(Two GPUs read a prompt hardly faster: nsys shows each idle over a third of the time, waiting on its copies - the
-link is busy only 61% - with the host's per-layer work between them. Decode nearly doubles.)
-
-UD-Q3_K_XL on the H200: decode 44.6 tok/s (its experts are smaller: fewer misses, more of them cached).
+Its speed isn't measured with the current engine yet; the figures of November 2026, on an H200 and on RTX PRO 6000s, are in
+the [archive](../bench/archive/other-figures.md#docsinkling2md).
 
 Against `ref/inkling2.py` (float64) over the same GGUF, 48 tokens: layers 0-5 within 3e-4 relative, every top-1
 token the same, KL mean 8.5e-4 (max 7.2e-3). With `IK2_KV=fp8` 5 of the 48 top-1 tokens differ (KL mean 8.3e-3):
@@ -193,8 +182,9 @@ experts there - so FP16 is the default.
 expert decodes and their softcapped SwiGLU) to a double-precision reference on the CPU; no model needed.
 
 What did not help (kept out): prefetching two or three layers ahead, or before the routing round trip (both crowd
-the cache: a 21.8k prompt on an RTX PRO 6000 went 8.05 -> 9.7 s); predicting the next layer's experts from this
-layer's input (46% precise); tensor parallel experts (42.8 vs EP's 41.3 tok/s but slower prompts); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 costs ~260 ms).
+the cache); predicting the next layer's experts from this
+layer's input (46% precise); tensor parallel experts (slower prompts); the drafter (`--draft`: verifying a
+window costs more than it saves).
 
 ## 7. Next
 
@@ -248,20 +238,9 @@ over a chunk. A short prompt - a chat turn, up to 96 tokens (`IK2_RG_SLOTS`) - h
 expert's blocks once for up to 8 of its tokens, instead of decoded to FP16 for a GEMM: 12 new tokens take 56 ms
 (were 118).
 
-**Measured**, one RTX 3090 (24 GB, 300 W), UD-Q4_K_XL, tok/s:
-
-| | llama.cpp b12590 | `mantissa-ik2`, FP16 cache | FP8 cache |
-| --- | --- | --- | --- |
-| A token, 47 tokens deep | 57 | 112 | 110 |
-| 4,096 deep | | 106 | 107 |
-| 65,536 deep | | 84 | 91 |
-| 131,072 deep (context 262,144) | | | 81 |
-| A prompt of 4,096 / 65,536 tokens | 1052 / - | 2526 / 2499 | 2504 / 2387 |
-| Sampling at temperature 1 | | 110 | |
-
 **Context.** The eight visits of the layers without a window keep 32 KB a token in FP16, 16 KB in FP8. With an FP8
 cache every expert stays in VRAM up to `--max-context 352256` (text only; 22.3 GiB at 262,144), and 262,144 fits
-beside the image encoder. Past that the engine falls back to the cache path (64 tok/s). An FP8 cache is as far
+beside the image encoder. Past that the engine falls back to the cache path, which is slower. An FP8 cache is as far
 from the FP16 logits whichever kernels read it (KL 1.9e-3 on the tensor cores, 2.0e-3 scalar, over 199 forced
 tokens; FP16 on the tensor cores 2.2e-5) - but any two FP8 runs part within a few tokens: a difference of 1e-5
 flips codes of a 3-bit mantissa.
@@ -285,8 +264,7 @@ exactly.
 Whether a window pays depends on the text: the drafts are taken 1.8 tokens a step in prose, 3 in new code, 4.3 in a
 document's edit. A controller decides each step (`SpecCtl`): a window of B's expected tokens, (1 - a^B) / (1 - a)
 with a the recent acceptance, over its measured time, against a plain token's; after 8 plain tokens it drafts once
-to look again. One RTX 3090, greedy, against plain decode: prose 131 / 127 tok/s, new code 162 / 126, an edit 213 /
-124; through the server new code 207 tok/s, at temperature 0.7 209. The drafter's context: its windowed layers a
+to look again. The drafter's context: its windowed layers a
 ring of 2048 rows, the layer without a window the whole context in FP16 (`IK2_DRAFT_CTX` caps it: a 64K document
 continues at 3.07 tokens a step with the whole context, 2.24 with the last 16K).
 
