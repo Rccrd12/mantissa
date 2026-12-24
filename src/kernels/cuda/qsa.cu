@@ -41,7 +41,6 @@
 //    BIT-EXACT assertion plus a full-precision probe of the intermediate found it.  That is the strongest
 //    argument in this file for keeping both.
 #include "strata/kernels/qsa.hpp"
-#include "strata/kernels/pdl.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -123,7 +122,6 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                  const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
                                  int head_dim, int page_size, KvHostPools host) {
-    STRATA_PDL_ENTRY();
     const long long pos = (long long) __ldg(step + kStepPos);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kv_heads * head_dim) return;
@@ -159,7 +157,6 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
                                           float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                                           int idx_dim, int r, int n_rot, const float* __restrict__ cos_tab,
                                           const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab) {
-    STRATA_PDL_ENTRY();
     extern __shared__ double s_mean[];   // idx_dim doubles
     const int d = threadIdx.x;
     const int pos = (int) __ldg(pos_dev);
@@ -244,7 +241,6 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
                                  const float* __restrict__ q_idx, const float* __restrict__ bias,
                                  int idx_n_head, int idx_dim, long long r,
                                  const int32_t* __restrict__ step, float* __restrict__ cell_scores) {
-    STRATA_PDL_ENTRY();
     const long long n_bid = (long long) __ldg(step + kStepNBid);
     const long long n_kv = (long long) __ldg(step + kStepNKv);
     __shared__ double s_dot[32];
@@ -301,7 +297,6 @@ constexpr int TOPK_THREADS = 256;
 
 __global__ void topk_kernel(const float* __restrict__ scores, const int32_t* __restrict__ step,
                            int* __restrict__ out_ids) {
-    STRATA_PDL_ENTRY();
     const long long n_kv = (long long) __ldg(step + kStepNKv);
     const long long width = (long long) __ldg(step + kStepWidth);
     __shared__ int s_a[TOPK_THREADS];
@@ -403,7 +398,6 @@ __global__ void kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                 const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                 uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
-    STRATA_PDL_ENTRY();
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 4;                       // 4 halfs per uint2
     const long long total = n_ids * kv_heads * per;
@@ -437,7 +431,6 @@ __global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* _
                                   const uint16_t* __restrict__ v_scratch, const int32_t* __restrict__ step,
                                  int n_head, int n_head_kv, int head_dim,
                                  float* __restrict__ attn, float* __restrict__ weights) {
-    STRATA_PDL_ENTRY();
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     extern __shared__ float s_w[];       // CAPACITY floats (scores, then weights) + 32 for the reductions
     float* red = s_w;                    // red[0..31] live past the scores/weights: see the launch
@@ -510,7 +503,6 @@ __global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* _
 
 __global__ void qsa_gate_apply_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
                                       int n_head, int head_dim, uint16_t* __restrict__ out) {
-    STRATA_PDL_ENTRY();
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= (long long) n_head * head_dim) return;
     const int h = (int) (i / head_dim), d = (int) (i % head_dim);
@@ -597,7 +589,8 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
     if (step == nullptr) fail("kv_append: step is null");
     // The grid is the head x dim count, which is a CONSTANT - `kv_append` writes one cell.
     const long long n = s.n_head_kv * s.head_dim;
-    strata::kernels::pdl::launch(kv_append_kernel, grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream, k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+    kv_append_kernel<<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
+        k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
         host ? *host : KvHostPools{});
     check_launch("kv_append");
     if (stream == nullptr) check_sync("kv_append");
@@ -611,7 +604,8 @@ void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, 
     // THE GRID IS `max_blocks`, A CONSTANT - not this token's `n_bid + 1`.  The kernel returns for
     // `b > n_bid`, so the surplus blocks cost a launch and nothing else.
     const int threads = 32 * (int) s.idx_n_head;
-    strata::kernels::pdl::launch(qsa_index_kernel, (unsigned) max_blocks, threads, 0, (cudaStream_t) stream, pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step, cell_scores);
+    qsa_index_kernel<<<(unsigned) max_blocks, threads, 0, (cudaStream_t) stream>>>(
+        pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step, cell_scores);
     check_launch("qsa_index");
     if (stream == nullptr) check_sync("qsa_index");
 }
@@ -630,7 +624,7 @@ void topk_512_step(const float* cell_scores, const QsaShapes& s, int64_t cap, co
         std::exit(1);
     }
     // One block, so the launch is already constant; the kernel reads `n_kv` and `width` from `step`.
-    strata::kernels::pdl::launch(topk_kernel, 1, TOPK_THREADS, 0, (cudaStream_t) stream, cell_scores, step, ids);
+    topk_kernel<<<1, TOPK_THREADS, 0, (cudaStream_t) stream>>>(cell_scores, step, ids);
     check_launch("topk_512");
     if (stream == nullptr) check_sync("topk_512");
 }
@@ -644,8 +638,9 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
     // THE GRID IS THE CAPACITY.  The kernel reads the real `n_ids` from `step` and its `if (i >= total) return;`
     // guard leaves the surplus threads idle.
     const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
-    strata::kernels::pdl::launch(kv_gather_kernel, grid_for(total, 256), 256, 0, (cudaStream_t) stream, k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        k_scratch, v_scratch);
+    kv_gather_kernel<<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(k_pool, v_pool, page_table, ids, step,
+                                                                              (int) s.n_head_kv, (int) s.head_dim,
+                                                                              (int) s.page_size, k_scratch, v_scratch);
     check_launch("kv_gather");
     if (stream == nullptr) check_sync("kv_gather");
 }
@@ -683,7 +678,8 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
         }
         s_configured = smem;
     }
-    strata::kernels::pdl::launch(qsa_attend_kernel, (unsigned) s.n_head, (unsigned) s.head_dim, smem, (cudaStream_t) stream, q, k_scratch, v_scratch, step, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, attn, weights);
+    qsa_attend_kernel<<<(unsigned) s.n_head, (unsigned) s.head_dim, smem, (cudaStream_t) stream>>>(
+        q, k_scratch, v_scratch, step, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, attn, weights);
     check_launch("qsa_attend");
     if (stream == nullptr) check_sync("qsa_attend");
 }
@@ -725,8 +721,11 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The
     // arguments here are identical for every token, which is the property a CUDA graph needs: this function can
     // be captured and replayed, and the position arrives through `pos_dev` like every other kernel's data.
-    strata::kernels::pdl::launch(indexer_key_append_kernel, 1, threads, smem, (cudaStream_t) stream, raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
-        (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
+    indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(raw, pos_dev, (int) pos_base, w_k_norm, eps,
+                                                                           b.tail, b.dead, b.pooled, b.block_pos,
+                                                                           (int) s.idx_dim, (int) s.idx_block,
+                                                                           (int) s.n_rot, cos_tab, sin_tab,
+                                                                           mrope_table());
     check_launch("indexer_key_append");
     if (stream == nullptr) check_sync("indexer_key_append");
 }
@@ -785,7 +784,6 @@ void qsa_attend(const float* q, const uint16_t* k_scratch, const uint16_t* v_scr
 /// whose weight is a K-quant needs the f32 form.  Identical arithmetic up to the last step.
 __global__ void qsa_gate_apply_f32_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
                                           int n_head, int head_dim, float* __restrict__ out) {
-    STRATA_PDL_ENTRY();
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= (long long) n_head * head_dim) return;
     const int h = (int) (i / head_dim), d = (int) (i % head_dim);
@@ -797,8 +795,8 @@ __global__ void qsa_gate_apply_f32_kernel(const float* __restrict__ attn, const 
 void qsa_gate_apply_f32(const float* attn, const float* q_full, const QsaShapes& s, float* out, void* stream) {
     validate(s, "qsa_gate_apply_f32");
     const long long n = s.n_head * s.head_dim;
-    strata::kernels::pdl::launch(qsa_gate_apply_f32_kernel, grid_for(n, 256), 256, 0, (cudaStream_t) stream, attn, q_full, (int) s.n_head,
-                                                                                  (int) s.head_dim, out);
+    qsa_gate_apply_f32_kernel<<<grid_for(n, 256), 256, 0, (cudaStream_t) stream>>>(
+        attn, q_full, (int) s.n_head, (int) s.head_dim, out);
     check_launch("qsa_gate_apply_f32");
     if (stream == nullptr) check_sync("qsa_gate_apply_f32");
 }
@@ -806,8 +804,8 @@ void qsa_gate_apply_f32(const float* attn, const float* q_full, const QsaShapes&
 void qsa_gate_apply(const float* attn, const float* q_full, const QsaShapes& s, uint16_t* out, void* stream) {
     validate(s, "qsa_gate_apply");
     const long long n = s.n_head * s.head_dim;
-    strata::kernels::pdl::launch(qsa_gate_apply_kernel, grid_for(n, 256), 256, 0, (cudaStream_t) stream, attn, q_full, (int) s.n_head,
-                                                                              (int) s.head_dim, out);
+    qsa_gate_apply_kernel<<<grid_for(n, 256), 256, 0, (cudaStream_t) stream>>>(
+        attn, q_full, (int) s.n_head, (int) s.head_dim, out);
     check_launch("qsa_gate_apply");
     if (stream == nullptr) check_sync("qsa_gate_apply");
 }

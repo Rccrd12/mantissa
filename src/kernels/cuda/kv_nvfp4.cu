@@ -1,6 +1,5 @@
 // src/kernels/cuda/kv_nvfp4.cu - see include/strata/kernels/kv_nvfp4.hpp. NVFP4 KV: append and gather.
 #include "strata/kernels/kv_nvfp4.hpp"
-#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "nvfp4.cuh"
 
@@ -46,7 +45,6 @@ __global__ void kv_append_nvfp4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __re
                                        const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                        const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
                                        int page_size, KvHostPools host) {
-    STRATA_PDL_ENTRY();
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, lane = threadIdx.x;
     const bool is_v = blockIdx.y == 1;
@@ -64,7 +62,6 @@ __global__ void kv_append_nvfp4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t
                                              const int32_t* __restrict__ table, int64_t pos0,
                                              const float* __restrict__ K, const float* __restrict__ V, int kv_heads,
                                              int page_size, KvHostPools host, KvHostPools stage) {
-    STRATA_PDL_ENTRY();
     const long long t = blockIdx.x;
     const long long pos = pos0 + t;
     const int h = blockIdx.y, lane = threadIdx.x;
@@ -83,7 +80,6 @@ __global__ void kv_gather_nvfp4_kernel(const uint8_t* __restrict__ k_q4, const u
                                        const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                        const int32_t* __restrict__ step, int kv_heads, int page_size,
                                        uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
-    STRATA_PDL_ENTRY();
     const long long n_rows = (long long) __ldg(step + kStepWidth) * kv_heads;
     const long long r = (long long) blockIdx.x * blockDim.y + threadIdx.y;
     if (r >= n_rows) return;
@@ -116,21 +112,12 @@ void need_256(const QsaShapes& s, const char* what) {
 
 }  // namespace
 
-bool kv_nvfp4_rotate_env() {
-    static const bool on = [] {
-        const char* e = std::getenv("MANTISSA_KV_NVFP4_ROTATE");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-    }();
-    return on;
-}
-
 void kv_append_nvfp4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
                           const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                           const KvHostPools* host) {
     need_256(s, "kv_append_nvfp4");
-    strata::kernels::pdl::launch(kv_append_nvfp4_kernel, dim3((unsigned) s.n_head_kv, 2), 32, 0, (cudaStream_t) stream,
-                                 k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.page_size,
-                                 host ? *host : KvHostPools{});
+    kv_append_nvfp4_kernel<<<dim3((unsigned) s.n_head_kv, 2), 32, 0, (cudaStream_t) stream>>>(
+        k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.page_size, host ? *host : KvHostPools{});
     check("kv_append_nvfp4 launch");
 }
 
@@ -140,9 +127,10 @@ void kv_append_nvfp4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, in
     if (T <= 0) return;
     need_256(s, "kv_append_nvfp4");
     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, 2);
-    strata::kernels::pdl::launch(kv_append_nvfp4_batch_kernel, grid, 32, 0, (cudaStream_t) stream, k_q4, v_q4,
-                                 page_table, pos0, K, V, (int) s.n_head_kv, (int) s.page_size,
-                                 host ? *host : KvHostPools{}, stage ? *stage : KvHostPools{});
+    kv_append_nvfp4_batch_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(k_q4, v_q4, page_table, pos0, K, V,
+                                                                         (int) s.n_head_kv, (int) s.page_size,
+                                                                         host ? *host : KvHostPools{},
+                                                                         stage ? *stage : KvHostPools{});
     check("kv_append_nvfp4 batch launch");
 }
 
@@ -154,9 +142,8 @@ void kv_gather_nvfp4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_
     const int rows_per_block = 4;
     const int64_t rows = max_ids * s.n_head_kv;
     const unsigned blocks = (unsigned) ((rows + rows_per_block - 1) / rows_per_block);
-    strata::kernels::pdl::launch(kv_gather_nvfp4_kernel, dim3(blocks), dim3(32, rows_per_block), 0,
-                                 (cudaStream_t) stream, k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv,
-                                 (int) s.page_size, k_scratch, v_scratch);
+    kv_gather_nvfp4_kernel<<<dim3(blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+        k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.page_size, k_scratch, v_scratch);
     check("kv_gather_nvfp4 launch");
 }
 

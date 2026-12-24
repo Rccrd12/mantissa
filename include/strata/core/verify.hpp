@@ -41,9 +41,6 @@ class NativeHead;
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                              int64_t layer);
-/// The expert source's read-ahead: the experts the next layer's router is expected to pick (ids, n of them), so the
-/// ones on the drive can be read while this layer runs.  Called with run()'s `user`.
-using PrefetchFn = void (*)(void* user, int64_t layer, const int32_t* ids, int64_t n);
 /// The DFlash 2 drafter's commit of a window's tap rows, recorded into the window's graph (Verifier::set_dflash2_commit):
 /// rows [0, n) at positions *pos_dev onwards, queued on `s`.
 using TapCommitFn = bool (*)(void* ctx, int n, const int32_t* pos_dev, cudaStream_t s, std::string& err);
@@ -51,8 +48,8 @@ using TapCommitFn = bool (*)(void* ctx, int n, const int32_t* pos_dev, cudaStrea
 struct VerifyHits {
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
     const uint8_t* cache_base = nullptr; ///< slot 0 of the VRAM expert arena
-    const uint64_t* slot_off = nullptr;   ///< E-6: host per-slot offsets when slots differ in size (null: slot * blob)
-    int64_t n_slots = 0;                  ///< E-6: how many (for the device copy)
+    const uint64_t* slot_off = nullptr;   ///< host per-slot offsets when slots differ in size (null: slot * blob)
+    int64_t n_slots = 0;                  ///< how many (for the device copy)
     int64_t blob = 0;
 };
 
@@ -131,10 +128,6 @@ public:
     /// group; set after set_dflash2_taps, before the first `run`.
     void set_dflash2_commit(TapCommitFn fn, void* ctx);
     bool taps_committed() const { return tapc_last_; }
-    /// Read-ahead (MANTISSA_EXPERT_PREFETCH=1, off by default): each window layer also scores its rows with the next
-    /// layer's router, and before the CPU's experts of layer l the host hands that guess for l + 1 to `fn`.  Set before
-    /// the first `run` (the windows' graphs carry the scoring); one stage only.
-    void set_prefetch(PrefetchFn fn) { prefetch_ = fn; }
     cudaStream_t stream() const { return cs_; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
@@ -172,8 +165,7 @@ public:
     /// the pool never plans a PCIe share (--pcie-frac 0, the DFlash 2 default): the window leaves out that path - the
     /// wait for flag B and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. The windows are
     /// captured once with the path and once without, each at its first use, so it can change from a window to the next.
-    /// MANTISSA_PCIE_GROUP_ALWAYS=1 keeps the path in every window, as before.
-    void set_no_pcie(bool on);
+    void set_no_pcie(bool on) { no_pcie_ = on; }
     /// The host's residency table (n_layers x n_expert: a VRAM slot, or < 0), which the engine keeps current.  A window
     /// that starts with every expert in it resident runs the all-resident graph: the plan built on the device, no
     /// doorbell, no host work between the layers (Strata's and Basalt's zero-doorbell window).  The same experts on
@@ -207,9 +199,7 @@ private:
     bool head_sampling_ = true;          ///< set_head_sampling
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     bool no_pcie_ = false;                ///< set_no_pcie: the windows are captured without the PCIe share's path
-    bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (MANTISSA_VERIFY_DEVICE_PLAN)
-    uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
-    unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
+    unsigned long long* slot_off_d_ = nullptr;   ///< the slot offsets on the device (the all-resident window's plan)
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
@@ -238,7 +228,6 @@ private:
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int64_t next_pos_ = -1;   ///< where a window that continues the last committed one starts (-1: none yet)
     int32_t last_tokens_[8] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
@@ -267,17 +256,12 @@ private:
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
-    int32_t* h_pred_ = nullptr;  int32_t* m_pred_ = nullptr;    // T * k: the next layer's expected experts
-    PrefetchFn prefetch_ = nullptr;
     TapCommitFn tapc_fn_ = nullptr;       ///< set_dflash2_commit
     void* tapc_ctx_ = nullptr;
     cudaStream_t tap_cs_ = nullptr;
     cudaEvent_t ev_tap_fork_ = nullptr, ev_tap_join_ = nullptr;
     bool tapc_graph_[2][9] = {};          ///< [all-resident][T]: the window's graph commits the drafter's rows
     bool tapc_last_ = false;
-    std::vector<uint8_t> pred_layer_;   ///< per layer: its window scores the next layer's router (set while recording)
-    int32_t* pred_ids_ = nullptr;
-    float *pred_w_ = nullptr, *pred_logits_ = nullptr;
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;

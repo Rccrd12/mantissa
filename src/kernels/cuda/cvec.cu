@@ -1,6 +1,5 @@
 // src/kernels/cuda/cvec.cu - see include/strata/kernels/cvec.hpp.
 #include "strata/kernels/cvec.hpp"
-#include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -48,7 +47,6 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
                             const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                             const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
                             int64_t inj_ld, int write) {
-    STRATA_PDL_ENTRY();
     const int c = blockIdx.x;
     const int64_t t = blockIdx.y;
     float* r = R + t * r_ld + (int64_t) c * n;
@@ -159,9 +157,9 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
     const dim3 grid((unsigned) g_cvec.hc, (unsigned) T);
-    strata::kernels::pdl::launch(cvec_kernel, grid, THREADS, 0, (cudaStream_t) stream, R, t.dir, t.s, t.on, g_cvec.mode, layer,
-                                                            (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
-                                                            inj, inj_ld, write ? 1 : 0);
+    cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
+                                                             (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld, inj,
+                                                             inj_ld, write ? 1 : 0);
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
 }
 
