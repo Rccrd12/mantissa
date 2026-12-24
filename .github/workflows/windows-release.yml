@@ -39,9 +39,9 @@ permissions:
 env:
   CUDA_VERSION: ${{ github.event.inputs.cuda || '13.5.0' }}
   # Gemma 4 26B-A4B in Mantissa for Windows: "true" puts mantissa-gemma4.exe in the folder, and with it the setup and the
-  # Models page offer Gemma 4 (mantissa.py, serve/model_pull.py: only where its engine is).  Off for 2.0.1: Gemma 4 is
-  # not ready to be offered yet.  Its engine is still built, so the build stays checked.
-  SHIP_GEMMA4: "false"
+  # Models page offer Gemma 4 (mantissa.py, serve/model_pull.py: only where its engine is), and Add a model takes the
+  # other models of the MoE engine (GLM-4.7-Flash ...).  Off from 2.0.1 to 2.1.0; "false" leaves the engine out again.
+  SHIP_GEMMA4: "true"
   # the release's tag: a pushed tag v*, or "Run workflow" with release_tag (the tag is made when the draft is published)
   RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.release_tag || '' }}
   CUDA_ARCHS: "80-real;86-real;89-real;120"
