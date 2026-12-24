@@ -663,27 +663,17 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
     return true;
 }
 
-// The PCIe share of the missed experts for a link measured at `gbps` (Strata #485, MIT): `base` (the share measured on
-// x16 links) from 20 GB/s up, and below that in proportion to the bandwidth.  Continuous: before, 19.9 GB/s gave 0.42
-// and 20.0 the full 0.55, so a reading near the edge moved the share by a quarter of its range; under 4 GB/s (an x1
-// link) none of the misses go over it.
-// MANTISSA_PCIE_RULE=balance (opt-in until measured on the laptop): Strata's continuous share here, and PcieAuto's
-// balance rule (link / (link + k x the CPU pool's rate), for every drafter's windows) in place of the on/off one.
-// Unset: the rules of 2.0.1 (base x bw / 26 under 20 GB/s; on/off at the probe's share), with the better probe.
-bool pcie_rule_onoff() {
-    static const bool v = [] { const char* e = std::getenv("MANTISSA_PCIE_RULE"); return !(e != nullptr && std::strcmp(e, "balance") == 0); }();
-    return v;
-}
 // The on/off rule's off state with the CPU faster than the link: the balance share rather than none (PcieAuto::step).
 // MANTISSA_PCIE_SPLIT=0: none, as 2.0.4.
 bool pcie_split_on() {
     static const bool v = [] { const char* e = std::getenv("MANTISSA_PCIE_SPLIT"); return !(e != nullptr && *e != '\0' && std::atoi(e) == 0); }();
     return v;
 }
+// The PCIe share of the missed experts for a link measured at `gbps` (Strata #485, MIT): `base` (the share measured on
+// x16 links) from 20 GB/s up, base x bw / 26 below that, none under 4 GB/s (an x1 link).
 double pcie_frac_for_gbps(double gbps, double base) {
     if (gbps <= 0.0) return base;
-    if (pcie_rule_onoff()) return gbps >= 20.0 ? base : gbps < 4.0 ? 0.0 : std::min(base, std::max(0.05, base * (gbps / 26.0)));
-    return gbps < 4.0 ? 0.0 : base * std::min(1.0, gbps / 20.0);
+    return gbps >= 20.0 ? base : gbps < 4.0 ? 0.0 : std::min(base, std::max(0.05, base * (gbps / 26.0)));
 }
 
 // A short prompt's windows are as wide as they get, so more experts a layer are missing than while an answer is written, and
@@ -726,7 +716,7 @@ struct PcieAuto {
     double best = 0.0;   ///< the CPU's fastest period without the share: what it can do when nothing else holds it back
     double split = 0.0;  ///< off, with the CPU the faster: the share the link still takes (0: none)
     int64_t b0 = 0;
-    int windows = 0, agree = 0, changes = 0, updates = 0;
+    int windows = 0, agree = 0, changes = 0;
     /// `start_on`: the share from the first window (the policy still measures, and drops it if the CPU is the faster).
     void start(bool use, double f, double gbps, const strata::kernels::cpu::ExpertPool& pool, bool start_on = false) {
         active = use;
@@ -734,7 +724,7 @@ struct PcieAuto {
         frac = f;
         link = gbps;
         best = split = 0.0;
-        agree = changes = updates = 0;
+        agree = changes = 0;
         mark(pool);
     }
     void mark(const strata::kernels::cpu::ExpertPool& pool) {
@@ -755,26 +745,6 @@ struct PcieAuto {
     /// After a timed window: +1 take the share now (at `frac`), -1 drop it, 0 keep things as they are.
     int step(const strata::kernels::cpu::ExpertPool& pool) {
         if (!active) return 0;
-        if (!pcie_rule_onoff()) {
-            // three readings at most, the first early (16 windows, 256 MiB of the CPU's rows), the next two over 48
-            // windows and 1 GiB each, so a noisy stretch cannot keep moving the share
-            ++windows;
-            if (windows < (updates == 0 ? 16 : 48)) return 0;
-            const double ms = pool.ms_multi_gu + pool.ms_multi_down - ms0;
-            const int64_t b = pool.multi_bytes - b0;
-            if (b < (updates == 0 ? (int64_t) 256 << 20 : (int64_t) 1 << 30) || !(ms > 0.0)) return 0;
-            mark(pool);
-            const double cpu = (double) b / 1e6 / ms;
-            const double f = balance(link, cpu);
-            if (++updates >= 3) active = false;
-            const bool change = !on || std::fabs(f - frac) >= 0.025;
-            std::fprintf(stderr, "mantissa generate: the CPU's expert rows %.1f GB/s, the link %.1f GB/s: pcie_frac %.2f%s\n",
-                         cpu, link, change ? f : frac, active ? "" : " (the last reading)");
-            if (!change) return 0;
-            frac = f;
-            on = true;
-            return 1;
-        }
         if (++windows < 48) return 0;
         const double ms = pool.ms_multi_gu + pool.ms_multi_down - ms0;
         const int64_t b = pool.multi_bytes - b0;
@@ -824,7 +794,6 @@ struct PcieAuto {
 bool pcie_start_on(bool from_gguf, int64_t resident, int64_t all) {
     const char* v = std::getenv("MANTISSA_PCIE_START_ON");
     if (v != nullptr && v[0] == '0') return false;
-    if (!pcie_rule_onoff()) return true;   // the balance rule starts with the probe's share, as Strata does
     return from_gguf && resident < all;
 }
 
@@ -886,12 +855,6 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
         std::fwrite(ids, sizeof(int32_t), (size_t) k, t->routing);
         std::fwrite(weights, sizeof(float), (size_t) k, t->routing);
     }
-}
-
-/// The verifier's guess of the next layer's experts: their reads from the file start while this layer computes.
-void drive_prefetch(void* user, int64_t layer, const int32_t* ids, int64_t n) {
-    Drive* t = (Drive*) user;
-    if (t->d.src != nullptr) t->d.src->prefetch(layer, ids, n);
 }
 
 /// The DFlash 2 drafter's commit of a window's rows, recorded in the window's graph (Verifier::set_dflash2_commit).
@@ -2440,9 +2403,7 @@ int main(int argc, char** argv) {
     // CPU's experts, and a share of them over PCIe pays: the laptop (RTX 5070 Laptop, JSON, IQ3_XXS, --dflash2) 154 ->
     // 163 tok/s at 0.55 with the copy kernel, the CPU wait 10.5 -> 1.5 ms a window; prose and chat even.  The share
     // and the link probe below as for MANTISSA_PCIE_FRAC_NATIVE=0.55; --pcie-frac sets it.
-    // 2.0.2: with the balance rule (PcieAuto, below) the share follows the CPU pool's measured speed whatever drafts the
-    // windows, as Strata's does: the MTP's and the plain windows take it too, not DFlash 2's only.
-    const bool tc_room = native_pack && (!o.dflash2.empty() || !pcie_rule_onoff()) && strata::kernels::dense_tc_mask() != 0 &&
+    const bool tc_room = native_pack && !o.dflash2.empty() && strata::kernels::dense_tc_mask() != 0 &&
                          std::getenv("MANTISSA_PCIE_FRAC_NATIVE") == nullptr;
     if (o.pcie_frac < 0.0 && !o.dflash2.empty() && !tc_room) {
         // --dflash2's windows run 5-8 rows: on Riccardo's RTX 5070 Laptop (round 5, the async prompt) reading a share
@@ -2484,15 +2445,9 @@ int main(int argc, char** argv) {
                 o.pcie_auto = true;
                 o.pcie_auto_frac = o.pcie_frac;
                 o.pcie_link_gbps = bw;
-                if (pcie_rule_onoff()) {
-                    o.pcie_frac = 0.0;
-                    std::fprintf(stderr, "mantissa generate: pcie_frac 0 until the CPU's row speed is measured (%.2f if it is "
-                                         "under the link's %.1f GB/s)\n", o.pcie_auto_frac, bw);
-                } else {
-                    std::fprintf(stderr, "mantissa generate: pcie_frac %.2f from the first window, then link / (link + k x the "
-                                         "CPU pool's rate) as measured (MANTISSA_PCIE_RULE=balance)\n",
-                                 o.pcie_frac);
-                }
+                o.pcie_frac = 0.0;
+                std::fprintf(stderr, "mantissa generate: pcie_frac 0 until the CPU's row speed is measured (%.2f if it is "
+                                     "under the link's %.1f GB/s)\n", o.pcie_auto_frac, bw);
             }
         } else {
             o.pcie_frac = base;
@@ -4643,7 +4598,7 @@ int main(int argc, char** argv) {
         vh.d_res = thits.d_res;
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
-        vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
+        vh.slot_off = xcache.slot_offsets();   // the pointers of the plan built on the device
         vh.n_slots = xcache.slots();
         // Layer split: `ver` runs layers [0, K1) and hands its residual to the next stage's verifier, and so on; the
         // last runs the head.  The hand-offs are mapped pinned memory, portable: a stage on another GPU reads it.
@@ -4719,7 +4674,6 @@ int main(int argc, char** argv) {
         // every expert in VRAM (a card that holds the model): the windows plan on the device and never ring the host
         // (the verifier reads the table before each window; one GPU, the whole model only)
         if (!host_res.empty()) ver.set_residency(host_res.data());
-        if (from_gguf && n_stages == 1) ver.set_prefetch(&drive_prefetch);   // (the pool's user is &drive)
         if (s_df) {   // the windows and the prompt chunks write the block drafter's taps
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
             ver.set_dflash2_commit(&df_tap_commit, &dflash2);
@@ -5177,8 +5131,7 @@ int main(int argc, char** argv) {
             }
         }
         if (o.kv == "nvfp4")
-            std::fprintf(stderr, "mantissa: KV cache in NVFP4 (%s), %s\n",
-                         strata::kernels::kv_nvfp4_rotate_env() ? "rotated: MANTISSA_KV_NVFP4_ROTATE" : "unrotated",
+            std::fprintf(stderr, "mantissa: KV cache in NVFP4, %s\n",
                          strata::kernels::kv_nvfp4_native() ? "the GPU's FP4 instructions"
                                                             : "FP4 conversions in software (this GPU or this build "
                                                               "has no FP4 instructions)");
@@ -6320,15 +6273,14 @@ int main(int argc, char** argv) {
             static const bool dec_timing = std::getenv("MANTISSA_DECODE_TIMING") != nullptr;
             struct DecSnap {
                 double wait, pool, host, plan, actq, jobs, run, begin, publish, blob;
-                int64_t misses, entries, hits, pcie, staged, installed, sync_reads, guessed, guessed_used;
+                int64_t misses, entries, hits, pcie, staged, installed, sync_reads;
             };
             auto dec_snap = [&]() {
                 return DecSnap{ver.ms_wait, ver.ms_pool, ver.ms_host, drive.d.ms_plan, drive.d.ms_actq, drive.d.ms_jobs,
                                drive.d.ms_run, drive.d.ms_begin, drive.d.ms_publish, drive.d.ms_blob,
                                drive.d.multi_misses, drive.d.multi_entries, drive.d.cache_hits, drive.d.pcie_experts,
                                from_gguf ? gguf_src.staged() : 0, from_gguf ? gguf_src.installed() : 0,
-                               from_gguf ? gguf_src.sync_reads() : 0, from_gguf ? gguf_src.prefetched() : 0,
-                               from_gguf ? gguf_src.prefetch_used() : 0};
+                               from_gguf ? gguf_src.sync_reads() : 0};
             };
             const DecSnap ds0 = dec_snap();
             double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
@@ -6738,10 +6690,6 @@ int main(int argc, char** argv) {
                              (double) (d1.installed - ds0.installed) / w, (double) (d1.sync_reads - ds0.sync_reads) / w,
                              dt_commit / w, dt_dfc / w, dt_dfd / w, dt_vc / w,
                              (dt_commit - dt_dfc - dt_dfd - dt_vc) / w);
-                if (d1.guessed > ds0.guessed)
-                    std::fprintf(stderr, "mantissa decode timing: read ahead %.2f experts per window, %.0f%% of them routed\n",
-                                 (double) (d1.guessed - ds0.guessed) / w,
-                                 100.0 * (double) (d1.guessed_used - ds0.guessed_used) / (double) (d1.guessed - ds0.guessed));
                 std::fprintf(stderr, "mantissa decode timing: between windows %.2f ms/window (of it, waiting for the adaptive "
                                      "tier %.2f); the adaptive tier's thread ran %.2f ms/window and swapped in %.1f experts "
                                      "(%lld at the prompt's refill); commit deferred: %s\n",
@@ -7354,14 +7302,13 @@ int main(int argc, char** argv) {
         vh.d_res = thits.d_res;
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
-        vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
+        vh.slot_off = xcache.slot_offsets();   // the pointers of the plan built on the device
         vh.n_slots = xcache.slots();
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
         if (!host_res.empty()) ver.set_residency(host_res.data());   // (the all-resident window, as the server's)
-        if (from_gguf) ver.set_prefetch(&drive_prefetch);
         const bool use_mtp = !o.mtp.empty();
         const bool use_df = dflash2.on();
         // --draft-switch: both drafters follow every committed token; df_now: DFlash 2 drafted this round's window
@@ -7840,10 +7787,6 @@ int main(int argc, char** argv) {
                         (double) (gguf_src.staged() + gguf_src.installed()) / (double) rounds,
                         (long long) gguf_src.installed(), (long long) gguf_src.sync_reads(),
                         (long long) gguf_src.no_victim(), (long long) handover.done);
-        if (rounds > 0 && from_gguf && gguf_src.prefetched() > 0)
-            std::printf("%-24s %lld experts read ahead of their layer, %.0f%% of them routed\n", "read-ahead",
-                        (long long) gguf_src.prefetched(),
-                        100.0 * (double) gguf_src.prefetch_used() / (double) gguf_src.prefetched());
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),

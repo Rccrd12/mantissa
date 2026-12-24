@@ -575,7 +575,7 @@ guesses on code; verifying only guesses whose experts are already cached on the 
 | Freeing RAM pages of weights already in VRAM | `NEMO_RAM_FREE` | 15% fewer SSD reads, same speed (17.9 vs 18.1) | page-fault latency matters, not volume |
 | Splitting lane experts with the GPU | `NEMO_SPLIT` | slower | copying costs more than computing on the CPU |
 | MMQ for the decoded token | `NEMO_GEN_MMQ` | slower | MMQ pays off only with many tokens |
-| IQ2 grid via gathers | `MANTISSA_IQ2_VAR=3` | no gain | – |
+| IQ2 grid via gathers | – | no gain | – |
 | Longer spin, or `umwait` | – | 21.4-25.2, within noise | – |
 | Choosing admissions during GPU work | ff483fa | 21.05 vs 21.33 | reverted (066a7d1) |
 | Threads pinned to cores | `NEMO_CPU_PIN` | -16% | section 7.1 |

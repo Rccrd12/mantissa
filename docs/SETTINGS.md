@@ -56,7 +56,7 @@ What the setup writes into the config's `"args"`, and why:
 | `--max-context N` | by the VRAM | the context; the setup offers 16K to 256K and recommends 32K up to 6 GB of VRAM, 64K for 8-12 GB, 128K from 16 GB. Past 3% of the VRAM (20K tokens on an 8 GB card) the KV cache goes 4-bit and stays all in VRAM (`--kv q4_0 --kv-streaming off`, `--kv nvfp4` on the RTX 50 series) while that takes at most 12% of the VRAM (128K on 8 GB); a longer context keeps INT8 and streams the cells past 3% from pinned RAM (`--kv-resident`). A context changed later in the app is placed by the same rule, in the KV format the config has |
 | `--kv int8` | int8 | the KV cache in INT8 with an FP16 scale every 64 values: the attention runs as fast as with FP16 and leaves half that VRAM to experts |
 | `--kv q4_0` | past 20K on 8 GB | the KV cache in 4 bits after a Hadamard rotation, all in VRAM. Measured on the 8 GB laptop at 120K against INT8 streamed: the same decode speed, prompts 9-13% slower (fewer expert slots), over 1 GB of RAM left free instead of under 100 MB, and the same needle-in-a-haystack score (12/12, needles at 5-95% of the context) |
-| `--kv nvfp4` | the 4 bits on RTX 50 | the KV cache in NVFP4, the 4-bit format Qwen4 was trained for (vLLM serves it with `--kv-cache-dtype nvfp4`): every value an E2M1 code, an E4M3 scale every 16 values, no rotation; the same VRAM as `q4_0` and the same streaming. The GPU's FP4 instructions on the RTX 50 series (an engine built with CUDA 13), the same bits in software on the other cards. Where the setup goes 4-bit it writes `nvfp4` on the RTX 50 series, `q4_0` on the others. Measured on the 8 GB laptop at 32-128K against `q4_0`: needle-in-a-haystack 9/9 both, Italian errors 10.1 vs 9.4 per 1,000 words (within the noise), prompts 0-2% faster, decode the same. `MANTISSA_KV_NVFP4_ROTATE=1` adds `q4_0`'s rotation |
+| `--kv nvfp4` | the 4 bits on RTX 50 | the KV cache in NVFP4, the 4-bit format Qwen4 was trained for (vLLM serves it with `--kv-cache-dtype nvfp4`): every value an E2M1 code, an E4M3 scale every 16 values, no rotation; the same VRAM as `q4_0` and the same streaming. The GPU's FP4 instructions on the RTX 50 series (an engine built with CUDA 13), the same bits in software on the other cards. Where the setup goes 4-bit it writes `nvfp4` on the RTX 50 series, `q4_0` on the others. Measured on the 8 GB laptop at 32-128K against `q4_0`: needle-in-a-haystack 9/9 both, Italian errors 10.1 vs 9.4 per 1,000 words (within the noise), prompts 0-2% faster, decode the same. |
 | `--expert-cache auto` | auto | the experts kept in VRAM: the free VRAM less the reserve. The rest are computed on the CPU from RAM (on the 8 GB laptop that decoded 69-70 tok/s against 65 when a share went over PCIe; `--pcie-frac N` sends one) |
 | `--vram-reserve-mib N` | the setup writes 900 up to 7 GiB of VRAM, 700 up to 14.5 GiB, 1200 above (the engine alone: 700) | the VRAM left free beside the expert cache. On an 8 GB laptop 1200 decodes like 700, and a 128K prompt once ran the card out of memory with 700. On a 6 GB card 900 leaves ~160 more experts in VRAM (not measured yet). A new setup keeps a value set by hand, not the 1200 earlier setups wrote |
 | `--expert-profile P` | the pack's `expert-profile.bin` | which experts start in VRAM; `tools/make_profile.py` writes one from your own routing traces (`--dump-routing`) |
@@ -348,7 +348,7 @@ is read before every window, so a card that lends slots to a long prompt or to t
 in, takes the window of before until the table is whole again; a layer split keeps it always. The engine prints
 `every expert in VRAM: the windows run without the host between layers` the first time, and the decode timing line
 counts the windows that did. `MANTISSA_VERIFY_ALL_RESIDENT=0` turns it off (an A/B arm). The plan built on the GPU
-(this window's, and `MANTISSA_VERIFY_DEVICE_PLAN=1`'s) takes a thread an entry instead of one thread for the layer.
+takes a thread an entry instead of one thread for the layer.
 
 **The CPU's i-quant rows on AVX-VNNI.** On a CPU with AVX-VNNI (Intel Core 12th gen and Core Ultra, AMD Zen 5) the
 IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS expert rows add each token's products with one `vpdpwssd`, as the K-quant
@@ -367,16 +367,6 @@ puts a newline after its opening bracket, then writes the same items). On the la
 default on compute capability 12.x (the RTX 50, where it was measured); `MANTISSA_DENSE_TC=1` takes it on 9.0 and
 newer, `=0` turns it off. `MANTISSA_DENSE_TC_MASK` picks the projections (1 GDN qkv, 2 GDN z, 4 GDN out, 8 QSA q, 16
 QSA out, 64 the output head; default 95, all).
-
-**RTX 50: the kernels launched as programmatic dependents (off by default).** `MANTISSA_PDL=1` launches the decode
-window's kernels, about a thousand in a row, with programmatic dependent launch on a GPU of compute capability 9.0 or
-newer (among consumer cards only the RTX 50 series): each one is scheduled while the one before it finishes and waits
-on the GPU for its results, instead of being scheduled only after it. Every token comes out the same. On an RTX 5070
-Laptop (WDDM, Qwen4 35B, basalt-bench's prompts) it measured the same speed within the noise, because the window waits
-on the CPU's experts rather than on the gaps between kernels, so it stays off; it may help where the experts all sit
-in VRAM. The start prints `programmatic dependent launch on`. It needs CUDA 12.3 or newer, runtime and driver.
-`tools/dflash2_bench.py --pdl-ab` measures it against the launches of before, in turns, and checks that both write
-the same tokens.
 
 **The hyper-connection weights** (`hc_*`, 240 small matrices) are read straight from the GGUF's Q8_0 blocks instead
 of the pack's BF16 copy: about 320 MB of VRAM goes to the expert cache instead (on the 8 GB laptop 1354 slots instead

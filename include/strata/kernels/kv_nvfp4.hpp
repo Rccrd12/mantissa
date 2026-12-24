@@ -12,7 +12,7 @@
 // So an NVFP4 state is a q4 state (QsaState::kv_q4, the k_q4 / v_q4 pools, kKvQ4 for the block movers, the same
 // KV streaming and MTP ring) with QsaState::kv_nvfp4 set: only the append, the gather and the attention's reads
 // differ. Unlike q4_0, K and V are stored as the model computed them - the format it was trained for - with no
-// Hadamard rotation (MANTISSA_KV_NVFP4_ROTATE=1 adds q4_0's rotation, to compare).
+// Hadamard rotation.
 //
 // Quantization of one block of 16, the same on every GPU:
 //     s  = e4m3(amax / 6)          (round to nearest even, saturated at 448; amax = the largest |x| of the block)
@@ -107,10 +107,6 @@ inline float decode(const uint8_t* row, int head_dim, int d) {
 }
 
 }  // namespace nvfp4_ref
-
-/// `--kv nvfp4`: the engine's global switches (layer.cpp) read this to decide whether K / V / q / the output are
-/// rotated; true only with MANTISSA_KV_NVFP4_ROTATE=1.
-bool kv_nvfp4_rotate_env();
 
 /// Append the cell at step[kStepPos]. With a host copy (KV streaming) it is written there too, and to VRAM only if
 /// its block is resident (kv_q4.hpp's rules, the same KvHostPools k_q4 / v_q4 fields).

@@ -416,7 +416,6 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
-                          src/kernels/cuda/pdl.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -465,17 +464,6 @@ if(STRATA_ENABLE_CUDA)
     add_executable(qsa_prompt_attn_parity src/kernels/qsa_prompt_attn_parity.cpp)
     target_include_directories(qsa_prompt_attn_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-  endif()
-  # the Volta grouped-WMMA prompt experts (MANTISSA_PF_WMMA) against a double reference over the same FP16 weights
-  # (GPU, synthetic, no model); skips with 77 below sm_70
-  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-    add_executable(pf_wmma_parity src/kernels/pf_wmma_parity.cpp)
-    target_include_directories(pf_wmma_parity PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(pf_wmma_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-    add_test(NAME pf_wmma_parity COMMAND pf_wmma_parity)
-    # (its double reference is the long part: ~1 min on a 3 GHz desktop CPU since it reads the FP16 values once;
-    # the bound leaves room for a slower CPU under ctest -j)
-    set_tests_properties(pf_wmma_parity PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
   endif()
   # the VRAM experts with several tokens a group (a weight row read once for 2 or 4 of them) against each token in a
   # group of its own, bit for bit, every expert format (GPU, synthetic, no model); skips with 77 without a GPU

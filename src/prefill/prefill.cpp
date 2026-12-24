@@ -515,18 +515,10 @@ void Prefill::Impl::lane_experts(strata::kernels::cpu::ExpertPool& pool, const s
 
 namespace {
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
-// MANTISSA_KV_STAGE_OWN (A/B only): the staging pool gets its own allocation instead of borrowed expert slots, so a
-// streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
-// rounds differently: without this an A/B compares two expert placements as well as two KV placements)
-bool stage_own() { static const bool v = std::getenv("MANTISSA_KV_STAGE_OWN") != nullptr; return v; }
-void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
+void take_stage(Alloc& o, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[0];
     if (q0.kv_mode != 1) return;
-    if (stage_own() && o_borrowed.count_only) return;
-    Alloc own;
-    own.owned = o_borrowed.owned;
-    Alloc& o = stage_own() ? own : o_borrowed;
     const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
     if (q0.kv_q4) {
         st.k_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
@@ -647,37 +639,6 @@ const MmqPlan& mmq_plan() {
     }();
     return plan;
 }
-// The Volta grouped-WMMA prompt experts (MANTISSA_PF_WMMA): requested, this pack's layers all in the kernel's format
-// set (gate/up IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS, down IQ4_NL / Q2_0 - the 640-column down needs a block size that
-// divides it), and the current device strict Volta (sm_70).  When on, the MoE products skip the q8_1 quantization:
-// the activations stay FP16 (mixed_h, gathered by src; H reused as FP16), so Xq and Hq are not sized and H is a
-// view of xn16 (T * D uint16 >= T * 640).
-bool wmma_buffers() {
-    static const bool covered = [] {
-        const char* e = std::getenv("MANTISSA_PF_WMMA");
-        if (!e || std::atoi(e) == 0 || !mmq_plan().any || mmq_plan().fallback) return false;
-        const auto& lay = strata::kernels::cpu::expert_layout();
-        if (!lay.native || lay.fmt.empty()) return false;
-        for (const auto& f : lay.fmt)
-            if ((f.gu_type != 18 && f.gu_type != 21 && f.gu_type != 22 && f.gu_type != 23) ||
-                (f.d_type != 20 && f.d_type != 42)) return false;
-        return true;
-    }();
-    if (!covered) return false;
-    static thread_local int cached_device = -1;
-    static thread_local bool volta = false;
-    int device = -1;
-    if (cudaGetDevice(&device) != cudaSuccess) return false;
-    if (device != cached_device) {
-        int major = 0, minor = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) return false;
-        volta = major == 7 && minor == 0;
-        cached_device = device;
-        if (volta) std::fprintf(stderr, "prefill: Volta grouped-WMMA prompt experts on (CUDA%d)\n", device);
-    }
-    return volta;
-}
 // The layers whose routed experts take Strata's fused int8 kernels (fused_experts.hpp) on the streamed walk: a native
 // pack's layer of the kernels' shape whose gate/up and down formats they cover on this card (never IQ1_M, never a
 // mixed layer), with MMQ's buffers sized (they hold the kernels' data).  MANTISSA_PF_FUSED=0: none (MMQ, the A/B).
@@ -687,7 +648,7 @@ const std::vector<char>& fused_plan() {
         const auto& lay = strata::kernels::cpu::expert_layout();
         std::vector<char> p(lay.native ? lay.fmt.size() : 0, 0);
 #if defined(STRATA_PREFILL_FUSED)
-        if (!mmq_plan().any || wmma_buffers()) return p;
+        if (!mmq_plan().any) return p;
         for (size_t l = 0; l < p.size(); ++l) {
             const auto& f = lay.fmt[l];
             // (a rotated layer only of the trellis types: the kernels rotate H for no others)
@@ -728,7 +689,7 @@ bool dg_wanted() {
         }
         return true;
     }();
-    return fmt_ok && !wmma_buffers();
+    return fmt_ok;
 }
 // Every layer MMQ would take runs Strata's fused kernels at a streamed chunk (fused_plan): MMQ's buffers then serve only a
 // chunk under STREAM_ALL_MIN (a short last one), and the fused kernels' own data (int8 activations a token, int8 H a
@@ -743,7 +704,7 @@ bool fused_bufs(size_t T) {
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n != 1) { cudaGetLastError(); return false; }
         const MmqPlan& mp = mmq_plan();
-        if (!mp.any || wmma_buffers() || dg_wanted()) return false;
+        if (!mp.any || dg_wanted()) return false;
         for (size_t l = 0; l < mp.layer.size(); ++l)
             if (mp.layer[l] && !fused_layer((int64_t) l)) return false;
         return true;
@@ -768,8 +729,8 @@ MmqBufs mmq_bufs(size_t T) {
 #endif
 }
 // GU, in floats: the FP16 fallback's gate/up of ONE expert (it gathers, multiplies and frees its rows expert by
-// expert: at most a row a token), MMQ's and the WMMA path's of the layer's routed rows (MMQ only under
-// STREAM_ALL_MIN when the fused kernels take the streamed chunks), and the fused kernels' grouping tables.
+// expert: at most a row a token), MMQ's of the layer's routed rows (only under STREAM_ALL_MIN
+// when the fused kernels take the streamed chunks), and the fused kernels' grouping tables.
 size_t gu_floats(size_t T, int64_t n_expert) {
     const MmqPlan& mp = mmq_plan();
     size_t f = mp.fallback ? T * 2 * FF : 0;
@@ -783,8 +744,6 @@ size_t gu_floats(size_t T, int64_t n_expert) {
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     const MmqPlan& mp = mmq_plan();
-    const bool wmma = wmma_buffers();
-    // (the WMMA path's H is a view of xn16: T * D uint16 must cover T * K * FF floats - init refuses it otherwise)
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
@@ -793,7 +752,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     if (mp.fallback) a.take<uint16_t>(T * FF, ok);
     a.take<float>(T * K * N, ok); a.take<float>(T * SFF, ok);
     a.take<float>(T * SFF, ok); a.take<uint16_t>(T * SFF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
-    if (mp.any && !wmma) {
+    if (mp.any) {
         const MmqBufs mb = mmq_bufs(T);
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h_floats, ok);
@@ -825,19 +784,14 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
               "(GGUF) pack";
         return false;
     }
-    if (wmma_buffers() && D < K * FF) {
-        err = "prefill: the WMMA path's H view (T x " + std::to_string(D) + " FP16) cannot hold T x " +
-              std::to_string(K) + " x " + std::to_string(FF) + " floats";
-        return false;
-    }
     cudaGetDevice(&m.device);
     for (const auto& [n, sg] : strata::kernels::cpu::expert_layout().signs) (void) strata::kernels::rotation_signs(sg.data(), n);
     for (size_t l = 0; l < strata::kernels::cpu::expert_layout().fmt.size(); ++l) {
         const auto& f = strata::kernels::cpu::expert_layout().fmt[l];
         const bool tq = strata::kernels::tq_supported(f.gu_type) || strata::kernels::tq_supported(f.u_type) || strata::kernels::tq_supported(f.d_type);
-        if ((tq || f.rotated()) && (!mmq_plan().layer[l] || wmma_buffers())) {
-            err = "prefill: layer " + std::to_string(l) + "'s Gyro experts are read only by the MMQ kernels (MANTISSA_PREFILL_MMQ=0, "
-                  "MANTISSA_PF_WMMA or a build without them turns those off)";
+        if ((tq || f.rotated()) && !mmq_plan().layer[l]) {
+            err = "prefill: layer " + std::to_string(l) + "'s Gyro experts are read only by the MMQ kernels "
+                  "(MANTISSA_PREFILL_MMQ=0 or a build without them turns those off)";
             return false;
         }
     }
@@ -1018,14 +972,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.sgate = c.take<float>(T * SFF, ok); m.sup = c.take<float>(T * SFF, ok); m.sh_h = c.take<uint16_t>(T * SFF, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
         if (mp.any) {
-            // the WMMA path keeps the activations FP16: no q8_1 row tables, and H is a view of xn16 (T * D uint16
-            // >= T * K * FF float).  The order and sizes must match moe_set_bytes exactly.
-            const bool wmma = wmma_buffers();
-            const MmqBufs mb = mmq_bufs(T);
-            m.Xq = wmma ? nullptr : c.take<uint8_t>(mb.xq, ok);
-            m.H = wmma ? reinterpret_cast<float*>(m.xn16) : c.take<float>(mb.h_floats, ok);
-            m.h_floats = wmma ? 0 : mb.h_floats;
-            m.Hq = wmma ? nullptr : c.take<uint8_t>(mb.hq, ok);
+            const MmqBufs mb = mmq_bufs(T);   // (the order and sizes must match moe_set_bytes exactly)
+            m.Xq = c.take<uint8_t>(mb.xq, ok);
+            m.H = c.take<float>(mb.h_floats, ok);
+            m.h_floats = mb.h_floats;
+            m.Hq = c.take<uint8_t>(mb.hq, ok);
         }
         if (base == nullptr) ok = false;
     }
@@ -2055,7 +2006,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
                                                       nullptr, staged ? &m.stage : nullptr);
                     } else if (st.kv_q4) {   // Q4_0 KV (kv_q4.hpp): rotated K and V, the queries below too, the output back
-                        if (st.kv_rotate) {   // (NVFP4, kv_nvfp4.hpp: unrotated unless MANTISSA_KV_NVFP4_ROTATE=1)
+                        if (st.kv_rotate) {   // (not NVFP4, kv_nvfp4.hpp)
                             strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         }
@@ -2112,91 +2063,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs);
-                    }
-                    // MANTISSA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
-                    // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
-                    if (static const bool ovl = std::getenv("MANTISSA_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
-                        std::vector<int32_t> ids((size_t) (T * m.cap));
-                        cudaMemcpyAsync(ids.data(), m.sel_ids, ids.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaStreamSynchronize(m.cs);
-                        double sum_w = 0, sum_u = 0;
-                        for (int64_t t0 = 0; t0 + 16 <= T; t0 += 16) {
-                            std::vector<int32_t> u;
-                            for (int64_t t = t0; t < t0 + 16; ++t) {
-                                const int64_t w = m.steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
-                                sum_w += (double) w;
-                                u.insert(u.end(), ids.begin() + t * m.cap, ids.begin() + t * m.cap + w);
-                            }
-                            std::sort(u.begin(), u.end());
-                            sum_u += (double) (std::unique(u.begin(), u.end()) - u.begin());
-                        }
-                        std::fprintf(stderr, "mantissa prefill: selection overlap at %lld: 16-query tiles read %.1f%% of the "
-                                             "cells one query at a time does\n", (long long) p0, sum_w > 0 ? 100.0 * sum_u / sum_w : 0.0);
-                    }
-                    // MANTISSA_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming
-                    // design's last question). Every query is selected again from the pooled keys and `dead` rounded
-                    // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
-                    // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
-                    if (static const bool f16chk = std::getenv("MANTISSA_IDX_FP16_CHECK") != nullptr; f16chk) {
-                        static float *pooled16 = nullptr, *dead16 = nullptr;
-                        static int32_t* ids16 = nullptr;
-                        static double shared = 0, cells = 0;
-                        static long long queries = 0, same = 0, sel_queries = 0;
-                        const int64_t rows = st.idx_pooled_rows;
-                        if (pooled16 == nullptr &&
-                            (cudaMalloc((void**) &pooled16, (size_t) rows * s.idx_dim * 4) != cudaSuccess ||
-                             cudaMalloc((void**) &dead16, (size_t) s.idx_dim * 4) != cudaSuccess ||
-                             cudaMalloc((void**) &ids16, (size_t) (m.T * m.cap) * 4) != cudaSuccess)) {
-                            err = "MANTISSA_IDX_FP16_CHECK: no room for its buffers";
-                            return false;
-                        }
-                        round_f16(st.idx_pooled, pooled16, rows * s.idx_dim, m.cs);
-                        round_f16(st.idx_dead, dead16, s.idx_dim, m.cs);
-                        for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-                            const int64_t nb = std::min(m.sel_batch, T - t0);
-                            const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
-                            strata::kernels::qsa_block_scores(pooled16, dead16, m.q_idx + t0 * 512, steps0, nb,
-                                                              m.max_blocks, s, m.sel_scores, m.cs);
-                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                            ids16 + t0 * m.cap, m.cs);
-                        }
-                        std::vector<int32_t> a((size_t) (T * m.cap)), b((size_t) (T * m.cap));
-                        cudaMemcpyAsync(a.data(), m.sel_ids, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaMemcpyAsync(b.data(), ids16, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaStreamSynchronize(m.cs);
-                        for (int64_t t = 0; t < T; ++t) {
-                            const int64_t w = m.steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
-                            const int32_t *x = a.data() + t * m.cap, *y = b.data() + t * m.cap;
-                            int64_t i = 0, j = 0, c = 0;
-                            while (i < w && j < w) {
-                                if (x[i] == y[j]) { ++c; ++i; ++j; } else if (x[i] < y[j]) ++i; else ++j;
-                            }
-                            ++queries;
-                            same += c == w;
-                            if (p0 + t + 1 > m.cap) { ++sel_queries; shared += (double) c; cells += (double) w; }
-                        }
-                        if (qsa_index + 1 == g.n_qsa_layers())
-                            std::fprintf(stderr, "mantissa prefill: FP16 indexer keys: %lld of %lld selections identical; "
-                                                 "where the selection is sparse, %.4f%% of cells shared (%lld queries)\n",
-                                         same, queries, cells > 0 ? 100.0 * shared / cells : 100.0, sel_queries);
-                    }
-                    // MANTISSA_QSA_DUMP=<file>: append every QSA layer's selected cells for the prompt's last
-                    // MANTISSA_QSA_DUMP_LAST (4096) positions - records of int32 {qsa layer, pos0, T, cap} + T*cap cells,
-                    // for tools/qsa_locality.py (how local the sparse attention's reads are: the KV-streaming question)
-                    if (static const char* dump = std::getenv("MANTISSA_QSA_DUMP"); dump != nullptr) {
-                        static const long long last = std::getenv("MANTISSA_QSA_DUMP_LAST")
-                                                          ? std::atoll(std::getenv("MANTISSA_QSA_DUMP_LAST")) : 4096;
-                        if (p0 + T > pos0 + n - last) {
-                            std::vector<int32_t> h((size_t) (T * m.cap));
-                            cudaMemcpyAsync(h.data(), m.sel_ids, h.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                            cudaStreamSynchronize(m.cs);
-                            if (std::FILE* f = std::fopen(dump, "ab")) {
-                                const int32_t hdr[4] = {(int32_t) qsa_index, (int32_t) p0, (int32_t) T, (int32_t) m.cap};
-                                std::fwrite(hdr, 4, 4, f);
-                                std::fwrite(h.data(), 4, h.size(), f);
-                                std::fclose(f);
-                            }
-                        }
                     }
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.kv_nvfp4)
                                                                        : core::qsa_attn_pools(st);
@@ -2407,7 +2273,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                 m.lane_experts(*cpu_pool_, f, src_h, rows_gpu);
                             });
                         if (sh.timed > 0) cudaEventRecord(sh.t0, m.cs);
-                        const bool use_wmma = use_mmq && wmma_buffers();
                         const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, 2 * FF, N) : 0;
                         const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
                         pt.mark(kPfGather, cs);
@@ -2489,8 +2354,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         } else {
                             if (use_mmq) {
                                 // step 2b: the layer's activations as q8_1 rows in expert order, straight from `mixed`
-                                // (the WMMA path keeps them FP16 - mixed_h read through src - and skips this)
-                                if (!use_wmma) mmq::quantize(m.mixed, m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+                                mmq::quantize(m.mixed, m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
                                 // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
                                 // reads the group's own quantized H)
                                 const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
@@ -2599,26 +2463,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                     }
                                     const int tile = tile_of(grp_rows, ngx);
                                     pt.mark(kPfGemmGU, cs);
-                                    if (use_wmma) {
-                                        // the Volta tensor-core grouped GEMM: FP16 activations read through `src` (no q8_1
-                                        // row tables, no zeroed tail - the kernel reads each expert's rows by its bounds),
-                                        // H kept FP16 in the xn16 view.  The launcher rejects a shape its tiles do not
-                                        // cover, which would be a gate bug: the formats are checked by wmma_buffers().
-                                        auto* h16 = reinterpret_cast<uint16_t*>(m.H);
-                                        if (!strata::kernels::gemm_iq_f16_grouped(mmq_gt, m.grp_gu, mmq_gub, 2 * FF, N,
-                                                m.mixed_h, N, m.bounds_dev + j0, ngx, (int) maxr, m.GU, 2 * FF, m.cs,
-                                                m.src_dev, nullptr, false)) {
-                                            err = "prefill: grouped WMMA rejected the gate/up shape"; return false;
-                                        }
-                                        swiglu_split(m.GU + r0 * 2 * FF, h16 + r0 * FF, nr, m.cs);
-                                        pt.mark(kPfGemmD, cs);
-                                        if (!strata::kernels::gemm_iq_f16_grouped(mmq_dt, m.grp_d, mmq_db, N, FF,
-                                                h16 + r0 * FF, FF, m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx,
-                                                (int) maxr, m.Dm + r0 * N, N, m.cs, nullptr, nullptr, true)) {
-                                            err = "prefill: grouped WMMA rejected the down shape"; return false;
-                                        }
-                                        return true;
-                                    }
                                     // the zeroed tail after the group's last expert (see MMQ_TAIL)
                                     cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
                                     cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
@@ -2746,8 +2590,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         const int64_t bgu = fused_layer(l) ? 0 : bad(m.GU, (int64_t) std::min(m.gu_floats, (size_t) (T * K * 2 * FF))),
                                       bdm = bad(m.Dm, T * K * N), bbo = bad(m.bo, T * N);
                         // H holds FP32 rows only on MMQ's unfused route (the fused kernels keep int8 there, the FP16
-                        // fallback does not use it, and under WMMA it is an FP16 view of xn16): elsewhere it reports garbage
-                        const int64_t bh = (m.H && use_mmq && !wmma_buffers() && !fused_layer(l))
+                        // fallback does not use it): elsewhere it reports garbage
+                        const int64_t bh = (m.H && use_mmq && !fused_layer(l))
                                                ? bad(m.H, (int64_t) std::min(m.h_floats, (size_t) (T * K * FF))) : -1;
                         static int64_t reported = -1;
                         if ((bgu || bdm || bbo || bh > 0) && reported != stats_.chunks) {
