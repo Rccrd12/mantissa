@@ -122,7 +122,13 @@ const COLOURS = [
 let css = "/* serve/web/cards.css - the cards in the answers: Lumo's (github.com/Rccrd12/Lumo, windows/src/views/rich, MIT), " +
   "in the page's colours.\n   Built by serve/text/build.mjs from serve/text/vendor/views/rich/*.css: don't edit, rebuild. */\n";
 // rich.css: Mantissa's alerts keep the page's own look (text.css), so their rules stay out; the accent is the page's
+// chart.css: the rows not under the pointer dimmed through a variable on their lane: with the rule ending in a bare `i`,
+// every change of the page looked at each icon and dot of a long chat again
 const CSS_PATCHES = {
+  chart: [
+    [".rc-brow:not(:hover) .rc-brow-lane i {\n  opacity: 0.35;", ".rc-brow:not(:hover) .rc-brow-lane {\n  --rc-lane: 0.35;"],
+    ["border-radius: 2px 4px 4px 2px;\n  opacity: 0.9;", "border-radius: 2px 4px 4px 2px;\n  opacity: var(--rc-lane, 0.9);"],
+  ],
   rich: [
     [".rc-card,\n.rc-callout {\n  content-visibility", ".rc-card {\n  content-visibility"],
     ["  --rc-accent: #8fc7ff;\n", "  --rc-accent: var(--st-accent);\n"],

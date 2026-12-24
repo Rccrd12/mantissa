@@ -576,6 +576,70 @@ class OtherQuantsTest(unittest.TestCase):
                           if q != mantissa.GEMMA4_QUANT}, model_pull.GEMMA4_OTHER)
         self.assertEqual(mantissa.GEMMA4_QUANT, key)
 
+    def test_the_parts_beside_a_quant_as_the_setup_has_them(self):
+        """What the page adds to a quant's weight: the setup's own files and sizes, in the folder it puts them in."""
+        sys.path.insert(0, str(model_pull.ROOT))
+        import mantissa
+        for fam, name in (("gemma4", "GEMMA4"), ("mistral5", "MISTRAL5")):
+            v = {k: getattr(mantissa, f"{name}_{k}") for k in ("DIR", "MTP", "MTP_GB", "MMPROJ", "MMPROJ_GB")}
+            self.assertEqual(model_pull.EXTRAS[fam], {"mtp": (v["MTP_GB"], f"{v['DIR']}/{v['MTP']}"),
+                                                      "images": (v["MMPROJ_GB"], f"{v['DIR']}/vision/{v['MMPROJ']}")})
+        self.assertEqual(model_pull.MODEL_GB[model_pull.MISTRAL5[0]], mantissa.MISTRAL5_QUANTS[mantissa.MISTRAL5_QUANT][1])
+
+    def test_a_download_is_weighed_by_its_parts(self):
+        """Each quant to download with its key, its weight alone, and which of the parts beside it are here already."""
+        with mock.patch.object(model_pull, "MISTRAL5_EXE", self.root / "nemo"):
+            (self.root / "nemo").write_bytes(b"x")
+            cfg = {"installer": {"models_dir": str(self.root / "m")}}
+            cat = lambda: {c["id"]: c for c in model_pull.catalog(self.root, cfg, [120], other_sizes={"qwen4-35b": 35.1})}  # noqa: E731
+            gyro = cat()["mistral-5-nano-gyro-s"]
+            self.assertEqual((gyro["key"], gyro["parts"], gyro["have"]), ("Gyro-S", {"model": 23.21, "mtp": 3.53, "images": 3.34}, []))
+            self.assertEqual(gyro["choices"], {"draft": ["mtp", "none"], "images": True})
+            mtp = self.root / "m" / model_pull.EXTRAS["mistral5"]["mtp"][1]
+            mtp.parent.mkdir(parents=True)
+            with open(mtp, "wb") as f:
+                f.truncate(1_000_000_000)                  # (a download stopped halfway)
+            self.assertEqual(cat()["mistral-5-nano-gyro-s"]["have"], [])
+            with open(mtp, "wb") as f:
+                f.truncate(3_530_000_000)
+            self.assertEqual(cat()["mistral-5-nano-gyro-s"]["have"], ["mtp"])
+            self.assertEqual((cat()["qwen4-35b"]["key"], cat()["qwen4-35b"]["choices"]["draft"]), ("qwen4-35b", ["mtp", "none"]))
+
+    def test_a_download_with_what_was_picked(self):
+        """The drafter and images picked reach the setup's command and the download's size; a quant set up already keeps
+        its context when its setup runs again for one of them."""
+        got = []
+        with mock.patch.object(model_pull, "MISTRAL5_EXE", self.root / "nemo"), \
+                mock.patch.object(model_pull, "_nvidia_ccs", return_value=[120]):
+            (self.root / "nemo").write_bytes(b"x")
+            slot = model_pull.Puller(self.root, lambda ident, cfg, options=None: got.append(options) or
+                                     [sys.executable, "-c", "print('ok')"])
+
+            def pull(options):
+                p = slot.start("mistral-5-nano-gyro-s", None, options)
+                p.proc.wait(10)
+                for _ in range(100):
+                    if not p.active():
+                        break
+                    time.sleep(0.05)
+                return p.expected / 1e9
+            self.assertAlmostEqual(pull(None), 23.21 + 3.53 + 3.34, places=2)
+            self.assertAlmostEqual(pull({"draft": "none", "images": False}), 23.21, places=2)
+            self.assertEqual(got[-1], {"draft": "none", "images": False, "context": None})
+            (self.root / "mantissa-mistral-5-nano-gyro-s.json").write_text(json.dumps(
+                {"exe": "mantissa-nemochonk", "args": ["--model", "m.gguf", "--max-context", "131072"], "model_name": "mistral-5-nano",
+                 "installer": {"family": "mistral5", "quant": "Gyro-S"}}))
+            self.assertAlmostEqual(pull({"draft": "mtp", "images": False}), 3.53, places=2)
+            self.assertEqual(got[-1]["context"], 131072)
+            for bad in ({"draft": "dflash2"}, {"images": 1}, {"context": 4096}, "mtp"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    slot.start("mistral-5-nano-gyro-s", None, bad)
+        cmd = model_pull.setup_command("mistral-5-nano-gyro-s", None, False, {"draft": "none", "images": False, "context": 131072})
+        self.assertEqual(cmd[cmd.index("--drafting"):], ["--drafting", "off", "--no-vision", "--context", "131072"])
+        for word in ("--drafting", "--no-vision", "--context"):
+            self.assertNotIn(word, model_pull.setup_command("mistral-5-nano-gyro-s", None))
+            self.assertIn(f'ap.add_argument("{word}"', (model_pull.ROOT / "mantissa.py").read_text(encoding="utf-8"))
+
     def test_another_qwen_quant_leaves_the_qwen_config_as_it_is(self):
         """The page's download of another Qwen4 quant rewrote the Qwen4 config (maybe the one running): its settings
         reset, its port 8080 again, the drafter measured beside the model running.  Now only the files and the pack:

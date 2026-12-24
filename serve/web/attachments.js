@@ -63,6 +63,7 @@ export function Viewer() {
     </div>
     <div class="viewer__stage">
       ${a.kind === "video" ? html`<video key=${a.url} src=${a.url} controls autoplay></video>`
+        : a.kind === "diagram" ? html`<img key=${a.url} class="is-diagram" src=${a.url} alt=${a.name} style=${`width:min(100%, ${Math.round(a.w * 2.4)}px, calc((100vh - 130px) * ${(a.w / a.h).toFixed(3)} + 40px))`}/>`
                            : html`<img key=${a.url} src=${a.url} alt=${a.name || "picture"}/>`}
     </div>
     ${many ? html`<button type="button" class="viewer__nav viewer__nav--prev" aria-label="Previous" title="Previous (←)" onClick=${() => step(-1)}>

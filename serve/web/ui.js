@@ -2,7 +2,7 @@
 // the toasts, the model's logo and the thinking speedometer.
 import {html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, ctxfmt, modelLogo} from "./lib.js";
-import {LEVELS, S, closeDialog, dismissToast} from "./state.js";
+import {LEVELS, S, closeDialog, covering, dismissToast} from "./state.js";
 
 export const Icon = ({name, sm, lg, cls = ""}) => html`
   <svg class=${`st-icon${sm ? " st-icon--sm" : ""}${lg ? " st-icon--lg" : ""}${cls ? " " + cls : ""}`} aria-hidden="true">
@@ -71,8 +71,8 @@ export function menuKeys(e) {
 }
 // a menu opened from a button, placed on the screen itself (a scrolling list or a dialog never cuts it off): below its
 // button, or above when there is more room there (prefer="up": above whenever it fits, as a message box's menus); focus
-// goes to its first item
-export function Menu({open, onClose, anchor, cls = "", label, children, align = "right", width, prefer}) {
+// goes to its first item.  role="dialog": a panel of controls instead of a list of items (the model menu's choices)
+export function Menu({open, onClose, anchor, cls = "", label, children, align = "right", width, prefer, role = "menu"}) {
   const ref = useRef(null);
   const [pos, setPos] = useState(null);
   useDismiss(open, onClose, ref, anchor);
@@ -95,14 +95,14 @@ export function Menu({open, onClose, anchor, cls = "", label, children, align = 
   const placed = !!pos;
   useEffect(() => {
     if (!placed || !ref.current) return;
-    const first = ref.current.querySelector('[role^="menuitem"]:not([disabled])');
+    const first = role === "menu" ? ref.current.querySelector('[role^="menuitem"]:not([disabled])') : ref.current;
     if (first) first.focus({preventScroll: true});
   }, [placed]);
   if (!open) return null;
   const style = (width ? `width:${width}px;` : "") + (pos
     ? `left:${pos.left}px;right:auto;${pos.up ? `bottom:${pos.y}px;top:auto` : `top:${pos.y}px;bottom:auto`};max-height:${pos.max}px`
     : "left:0;top:0;visibility:hidden");
-  return html`<div ref=${ref} role="menu" aria-label=${label} onKeyDown=${menuKeys}
+  return html`<div ref=${ref} role=${role} aria-label=${label} tabIndex=${role === "menu" ? undefined : -1} onKeyDown=${role === "menu" ? menuKeys : undefined}
     class=${`menu ${pos && pos.up ? "menu--up" : ""} ${cls}`} style=${style}>${children}</div>`;
 }
 export const MenuItem = ({icon, label, onClick, danger, checked, sub, disabled, kbd}) => html`
@@ -197,7 +197,7 @@ export function DialogHost() {
     else if (e.key === "Escape") { e.stopPropagation(); closeDialog(); }
     else if (e.key === "Enter" && d.prompt && !d.prompt.multiline && primary) { e.preventDefault(); act(primary); }
   };
-  return html`<div class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeDialog(); }}>
+  return html`<div ref=${covering} class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeDialog(); }}>
     <div ref=${box} class=${`dialog${d.wide ? " dialog--wide" : ""}`} role="dialog" aria-modal="true" aria-labelledby="dialog-title" onKeyDown=${keys}>
       <div class="dialog__head"><h2 id="dialog-title">${d.title}</h2>
         <button type="button" class="icon-btn dialog__close" aria-label="Close" onClick=${() => closeDialog()}><${Icon} name="close"/></button></div>

@@ -1,0 +1,108 @@
+/* Mantissa UI - choosing a model (picker.js): its quant, its drafter and its images, each a list with one choice, what
+   each weighs on the right, and under them the sum with the button that loads them.  On the Models page in an open
+   model's body, side by side while there is room; in the chat's model menu one under the other. */
+
+.pick { display: flex; flex-direction: column; gap: 14px; padding: 4px 20px 14px 74px; }
+.pick-cols { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 14px 28px; align-items: start; }
+.pick-side { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.pick-sec { min-width: 0; }
+.pick-sec h3 { margin: 0 0 6px; font-size: var(--st-fs-sm); font-weight: 600; color: var(--st-ink-soft); }
+.pick-none { margin: 0; padding: 10px 12px; border-radius: var(--mt-r-ctl, 8px); background: var(--st-inset); font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+
+/* the lists: one box, a line a choice, the one picked marked by its dot and a tint */
+.pick-list { display: flex; flex-direction: column; border: 1px solid var(--mt-edge); border-radius: var(--mt-r-card, 10px); background: var(--st-inset); overflow: hidden; }
+.pick-row + .pick-row { border-top: 1px solid var(--st-hair); }
+.pick-row__btn { display: flex; align-items: center; gap: 11px; width: 100%; min-height: 46px; padding: 6px 12px; border: 0; background: transparent;
+                 color: var(--st-ink); font: inherit; font-size: var(--st-fs-md); text-align: left; transition: background 120ms var(--st-ease); }
+.pick-row__btn:hover { background: var(--mt-quiet-hover); }
+.pick-row__btn:focus-visible { outline: 2px solid var(--st-focus); outline-offset: -2px; border-radius: var(--mt-r-card, 10px); }
+.pick-row.is-on { background: var(--st-accent-tint); }
+.pick-row.is-on .pick-row__btn:hover { background: transparent; }
+.pick-dot { width: 16px; height: 16px; flex: none; box-sizing: border-box; border-radius: 50%; border: 1.5px solid var(--st-line-strong); }
+.pick-row__btn:hover .pick-dot { border-color: var(--st-ink-muted); }
+.pick-row.is-away .pick-dot { border-style: dashed; }
+.pick-row.is-on .pick-dot { border: 5px solid var(--st-accent); }
+.pick-row__text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.pick-row__text code { font-family: var(--st-font-mono); font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
+.pick-row__text b { font-size: var(--st-fs-md); font-weight: 600; }
+.pick-row__text small { font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); line-height: 1.35; }
+.pick-row.is-away:not(.is-on) .pick-row__text code { color: var(--st-ink-soft); }
+.pick-tag { flex: none; font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); white-space: nowrap; }
+.pick-tag.is-on { font-weight: 600; color: var(--st-accent-text); }
+.pick-tag.is-warn { font-weight: 600; color: var(--st-warn-text); }
+.pick-get { flex: none; color: var(--st-ink-muted); }
+.pick-gb { flex: none; min-width: 58px; text-align: right; font-size: var(--st-fs-sm); font-weight: 600; white-space: nowrap; color: var(--st-ink-soft); }
+.pick-row.is-on .pick-gb { color: var(--st-ink); }
+.pick-gb .mn__u { font-size: var(--st-fs-xs); }
+/* (a second config of the same quant: named under it, its own menu beside it) */
+.pick-also { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 12px 6px 39px; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.pick-also > span { flex: 1; min-width: 0; line-height: 1.4; }
+.pick-also code { font-size: inherit; color: var(--st-ink-soft); overflow-wrap: anywhere; }
+.pick-also .mdl-more { width: 28px; height: 28px; margin-right: -4px; }
+.pick-more { margin: 6px 0 0 -4px; gap: 6px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.pick-more .st-icon { transition: transform var(--st-dur); }
+.pick-more .st-icon.is-open { transform: rotate(90deg); }
+
+/* what it takes: the sum, each part's share in a bar with its name, then the button */
+.pick-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 24px; padding: 12px 12px 12px 16px; border: 1px solid var(--mt-edge); border-radius: var(--mt-r-card, 10px); }
+.pick-sum { flex: 1 1 280px; min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 5px 16px; }
+.pick-total { grid-row: span 2; font-size: 24px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; line-height: 1.1; }
+.pick-total .mn__u { font-size: var(--st-fs-sm); letter-spacing: 0; }
+.pick-stack { display: flex; gap: 2px; height: 6px; border-radius: 3px; overflow: hidden; }
+.pick-stack i { flex: 1 0 3px; background: var(--pick-c); transition: flex-grow 260ms var(--mt-ease-out, var(--st-ease)); }
+.pick-legend { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); }
+.pick-legend span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.pick-legend span::before { content: ""; width: 7px; height: 7px; flex: none; border-radius: 2px; background: var(--pick-c); }
+.pick-sum .is-model { --pick-c: color-mix(in srgb, var(--st-ink) 62%, var(--st-card)); }
+.pick-sum .is-draft { --pick-c: var(--st-accent); }
+.pick-sum .is-images { --pick-c: color-mix(in srgb, var(--st-accent) 48%, var(--st-card)); }
+.pick-go { flex: 0 1 auto; display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; min-width: 0; }
+.pick-go .btn { flex: none; }
+.pick-go .mdl-prog { flex: 1 1 260px; margin-right: 8px; }
+.pick-note { min-width: 0; margin-right: 6px; font-size: var(--st-fs-xs); font-weight: 500; line-height: 1.4; color: var(--st-ink-muted); overflow-wrap: anywhere; }
+.pick-note.is-warn { color: var(--st-warn-text); }
+.pick-inuse { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 8px; font-size: var(--st-fs-md); font-weight: 600; color: var(--st-accent-text); white-space: nowrap; }
+
+/* the chat's model menu: a line a model, the open one's choices under it */
+.pick-menu { display: flex; flex-direction: column; margin: 2px 0 6px; border: 1px solid var(--mt-edge); border-radius: var(--mt-r-card, 10px); overflow: hidden; flex: none; }
+.pick-model + .pick-model { border-top: 1px solid var(--st-hair); }
+.pick-model.is-open { background: var(--st-inset); }
+.pick-model__line { display: flex; align-items: center; gap: 11px; width: 100%; min-height: 50px; padding: 6px 10px; border: 0; background: transparent; color: var(--st-ink); font: inherit; text-align: left; }
+.pick-model__line:hover { background: var(--mt-quiet-hover); }
+.pick-model__line:focus-visible { outline: 2px solid var(--st-focus); outline-offset: -2px; border-radius: var(--mt-r-card, 10px); }
+.pick-model__line .model-logo { flex: none; border-radius: var(--mt-r-chip, 7px); background: var(--st-surface-3); }
+[data-theme="light"] .pick-model__line .model-logo { background: var(--st-surface); box-shadow: inset 0 0 0 1px var(--st-line-strong); }
+.pick-model__text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; line-height: 1.3; }
+.pick-model__text b { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick-model__text small { font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick-model__dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--st-accent); box-shadow: 0 0 0 3px var(--st-accent-tint); }
+.pick-model__body { display: flex; flex-direction: column; gap: 4px; padding: 2px 10px 10px; }
+.pick-list--small { background: var(--st-surface); }
+.pick-list--small .pick-row__btn { min-height: 36px; padding: 4px 10px; }
+.pick-list--small .pick-row__text code { font-size: 12.5px; }
+.pick-line { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 2px; font-size: 13.5px; font-weight: 500; }
+.pick-line > span:first-child { flex: 1; }
+.pick-line .seg button { height: 26px; padding: 0 10px; }
+.pick-bar--small { gap: 10px; padding: 10px 0 0; border: 0; border-top: 1px solid var(--st-hair); border-radius: 0; margin-top: 2px; }
+.pick-bar--small .pick-sum { flex-basis: 100%; }
+.pick-bar--small .pick-total { font-size: 19px; }
+.pick-bar--small .pick-go { flex: 1; }
+.pick-bar--small .pick-note { flex: 1; }
+.pick-none--menu { margin: 2px 0 6px; }
+
+/* narrower, by the sheet's own width (models.css' container): the choices one under the other */
+@container mdl (max-width: 860px) {
+  .pick-cols { grid-template-columns: minmax(0, 1fr); }
+}
+@container mdl (max-width: 760px) {
+  .pick { padding: 0 16px 14px; }
+}
+@container mdl (max-width: 480px) {
+  .pick-bar { padding: 12px; }
+  .pick-go { flex: 1 1 100%; flex-wrap: wrap; }
+  .pick-note { flex: 1 1 100%; margin: 0; }
+  .pick-go .btn--primary { flex: 1; height: 42px; }
+  .pick-go .btn--ghost { height: 42px; }
+  .pick-go .mdl-prog { flex-basis: 100%; margin: 0; }
+}
+@media (prefers-reduced-motion: reduce) { .pick-stack i { transition: none; } }

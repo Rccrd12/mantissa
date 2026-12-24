@@ -18,8 +18,15 @@ export async function inlineSprite(url = "web/sprite.svg") {
 }
 
 export const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-export const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–"
-  : Number(n).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}));
+// (one formatter a number of decimals: toLocaleString makes a new one at every call, and a long chat calls it thousands
+//  of times)
+const NUMBERS = new Map();
+export const fmt = (n, d = 0) => {
+  if (n == null || Number.isNaN(n)) return "–";
+  let f = NUMBERS.get(d);
+  if (!f) NUMBERS.set(d, f = new Intl.NumberFormat(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}));
+  return f.format(Number(n));
+};
 // a decimal number as it is typed: a comma is its point (an Italian or German keyboard's decimal key), anything else
 // but the digits and one point is dropped - "1,1" is 1.1, not 11
 export const decimalText = (v) => {
@@ -40,7 +47,8 @@ export function ago(s) {
   if (s < 5400) return `${fmt(Math.round(s / 60))} min`;
   return `${fmt(Math.floor(s / 3600))} h ${fmt(Math.round((s % 3600) / 60))} min`;
 }
-export const timeStr = (t) => new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+const CLOCK = new Intl.DateTimeFormat([], {hour: "2-digit", minute: "2-digit"});
+export const timeStr = (t) => { const d = new Date(t); return Number.isNaN(+d) ? "Invalid Date" : CLOCK.format(d); };
 export const rate = (mb) => (mb == null ? "–" : mb >= 1000 ? `${fmt(mb / 1024, 1)} GB/s` : `${fmt(mb, mb < 10 ? 1 : 0)} MB/s`);
 
 // settings in localStorage ("mantissa.<key>", JSON); the names from before the rename to Mantissa ("maya.<key>",
@@ -140,7 +148,7 @@ export async function api(path, {method = "GET", body, signal} = {}) {
     await signInAgain(r);
     let msg = `HTTP ${r.status}`;
     try { const e = (await r.json()).error; msg = (e && e.message) || (typeof e === "string" && e) || msg; } catch (e) { /* not json */ }
-    if (r.status === 401) msg = "This server needs an API key. Add it in Settings › Connect your tools.";
+    if (r.status === 401) msg = "This server needs an API key. Add it in Settings › Use in other apps.";
     const err = new Error(msg);
     err.status = r.status;
     throw err;
@@ -175,6 +183,12 @@ export function dayGroup(t, now = new Date()) {
   if (t >= start - 30 * 86400000) return "Previous 30 days";
   return d.getFullYear() === now.getFullYear() ? d.toLocaleDateString([], {month: "long"})
                                                : d.toLocaleDateString([], {month: "long", year: "numeric"});
+}
+// the day a message was written: "Today", "Yesterday", "Tuesday 9 December" (the year when it isn't this one)
+export function dayLabel(t, now = new Date()) {
+  const g = dayGroup(t, now), d = new Date(t);
+  return g === "Today" || g === "Yesterday" ? g : d.toLocaleDateString([], {weekday: "long", day: "numeric", month: "long",
+    ...(d.getFullYear() === now.getFullYear() ? {} : {year: "numeric"})});
 }
 export function relTime(t) {
   const d = new Date(t), now = new Date();

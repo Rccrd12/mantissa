@@ -1966,7 +1966,7 @@ class WebApp(unittest.TestCase):
         page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
         self.assertIn("P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null", page)
         settings = (ROOT / "serve/web/settings.js").read_text(encoding="utf-8")
-        for k in ("notes", "notes_math", "notes_cards"):   # Settings › Global instructions turns them off
+        for k in ("notes", "notes_math", "notes_cards", "notes_ask"):   # Settings › Global instructions turns them off
             self.assertIn(f"notes({{{k}: v}})", settings)
         note = (ROOT / "serve/web/cards-note.js").read_text(encoding="utf-8")
         for fence in ("> [!TIP]", "```mantissa-checklist", "```mantissa-steps", "```mantissa-cards", "```mantissa-calc", "```mantissa-plot",
@@ -2548,6 +2548,68 @@ class IdleUnload(unittest.TestCase):
             self.svc.status["queued"] = 1                           # one waits for it
         self.assertEqual(self.svc.unload(), "busy")
         self.assertEqual(self.engine.closes, 0)
+
+    def test_the_apps_choice_applies_at_once_and_is_kept_for_every_model(self):
+        # Settings > Chat defaults > Free the memory when idle
+        from serve.server import APP_OPTIONS, idle_unload_setting
+
+        def post(body, **headers):
+            req = urllib.request.Request(self.base + "/api/idle-unload", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json", **headers})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, None
+        with tempfile.TemporaryDirectory() as d:
+            self.svc.config_path = os.path.join(d, "mantissa-x.json")
+            note = Path(d) / APP_OPTIONS
+            note.write_text('{"background": true}', encoding="utf-8")
+            self.svc.keep_alive_s = -1.0                              # (an app's keep_alive before it)
+            self.assertEqual(self.get("/api/idle-unload"), {"seconds": 0})
+            self.assertEqual(post({"seconds": 900}), (200, {"seconds": 900}))
+            self.assertEqual((self.svc.idle_limit(), self.get("/api/idle-unload")), (900.0, {"seconds": 900}))
+            self.assertEqual(json.loads(note.read_text(encoding="utf-8")), {"background": True, "idle_unload_s": 900})
+            for bad in (30, -1, True, "900", None, 90000):
+                self.assertEqual(post({"seconds": bad})[0], 400)
+            self.assertEqual(post({"seconds": 0}, Origin="http://example.com")[0], 403)
+            self.assertEqual(self.svc.idle_limit(), 900.0)
+        # the next start: over the config's and the environment's, under the command line's
+        env = {"MANTISSA_IDLE_UNLOAD_S": "60"}
+        self.assertEqual(idle_unload_setting(None, {"idle_unload_s": 60}, env=env, chosen=900), 900.0)
+        self.assertEqual(idle_unload_setting(None, {"idle_unload_s": 60}, env=env, chosen=0), 0.0)
+        self.assertEqual(idle_unload_setting(30, {}, env=env, chosen=900), 30.0)
+        self.assertEqual(idle_unload_setting(None, {}, env=env, chosen="soon"), 60.0)
+
+    def test_the_pc_is_kept_awake_while_an_answer_runs(self):
+        # Settings > Chat defaults > Keep the PC awake while it answers (serve/awake.py)
+        from serve.awake import Awake
+        from serve.server import APP_OPTIONS
+
+        def post(body):
+            req = urllib.request.Request(self.base + "/api/keep-awake", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, None
+        self.assertEqual(self.get("/api/keep-awake"), {"on": None})        # (no such thing on this system)
+        self.assertEqual(post({"on": True})[0], 400)
+        held = []
+        self.svc.awake = Awake(held.append, linger_s=0)
+        with tempfile.TemporaryDirectory() as d:
+            self.svc.config_path = os.path.join(d, "mantissa-x.json")
+            self.assertEqual(self.get("/api/keep-awake"), {"on": True})
+            gen = self.svc.run(self.tok.encode("hi"), False, None, 20, {}, threading.Event())
+            next(gen)
+            self.assertEqual(self.svc.awake._n, 1)
+            list(gen)
+            self.assertEqual(self.svc.awake._n, 0)
+            self.assertEqual(post({"on": False}), (200, {"on": False}))
+            self.assertIs(json.loads((Path(d) / APP_OPTIONS).read_text(encoding="utf-8"))["keep_awake"], False)
+            self.assertEqual(post({"on": 1})[0], 400)
+        self.assertEqual(held[:1], [True])
 
     def test_a_load_says_how_far_it_is(self):
         """The chat's "Loading the model · 40%": the load's share of the last one's time, at most 99 until it is done,
