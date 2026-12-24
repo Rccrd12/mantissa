@@ -547,6 +547,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 }
                 native_down_range(e, r0, r1);
             }
+        } else if (mode_ == 9) {
+            item_fn_(item_ctx_, (int) i);
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows
             const int per = (int) (mode_ == 5 ? nfmt_->n_ff : nfmt_->n_embd);   // (the model's sizes, not cpu::H/FF)
@@ -722,6 +724,14 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     if (park_wait()) wait_parked("after a phase");
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+}
+
+void ExpertPool::run_items(int n, void (*fn)(void* ctx, int i), void* ctx) {
+    if (n <= 0) return;
+    item_fn_ = fn;
+    item_ctx_ = ctx;
+    run_phase(9, n);
+    mode_ = 0;
 }
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {

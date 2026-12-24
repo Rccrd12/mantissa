@@ -1,0 +1,372 @@
+// prompt_kernels.cuh - what a prompt's batch runs in place of a generated token's kernels (nemochonk_main.cu): the
+// recurrence, the attention over the indexer's positions, the indexer's scores and the routers, for many tokens a launch.
+//
+// A generated token spreads one token's work over the whole GPU.  With hundreds of tokens at hand each can stay on a few
+// threads, and what then costs is the loads: k_attn_out_idx read 10 bytes for every multiply, k_mv_f32 the whole router
+// from the L2 for every token.  These keep the values used again in registers (the recurrence's state, the queries, the
+// weights' sums) and read the rest once for as many of them as fit.  Nsight on a prompt of 8K tokens, RTX 5070 Laptop:
+// 7 of its 12 seconds of kernels were in the ones they replace.
+//
+// Every k_ kernel here can run on a CPU too: tests/nemochonk_prompt_kernels_test.cpp emulates a block's threads and holds
+// them to plain loops, and the recurrence and the routers to the bits of the kernels they replace.
+#pragma once
+
+namespace nemo {
+
+// ---- the recurrence ----
+
+// where vector element i of the DK goes for k_gdp_seq: each of the 4 threads of a state's column reads its own i = part,
+// part + 4, .. (the order k_gdp sums them in) as whole float4s
+__device__ __forceinline__ int gdp_place(int i, int dk) { return (i & 3) * (dk >> 2) + (i >> 2); }
+
+// For T tokens of k_conv_silu_seq's output (mst floats a token, [q: H DK | k: R H DK | v: R H DV]): each head's q and k
+// L2-normed in place, laid out for k_gdp_seq, and in place too alpha[h] -> the decay, beta_lin[r][h] -> its sigmoid.
+// Block (row, t), 128 threads: row / H is q (0) or k's update (1 ..), row % H the head.  The same bits as k_gdp's
+template <int DK, int R>
+__global__ void __launch_bounds__(DK) k_gdp_prep(float* mixed, float* alpha, float* beta_lin, const float* __restrict__ dt_b,
+                                                 const float* __restrict__ a, float decay_min, int H, size_t mst, size_t ast,
+                                                 size_t bst) {
+    static_assert(DK == 128, "k_gdp's sums, warp by warp");
+    __shared__ float red[4], x[DK];
+    const int u = blockIdx.x / H, h = blockIdx.x % H, tid = threadIdx.x, lane = tid & 31;
+    const size_t t = blockIdx.y;
+    float* row = mixed + t * mst + (size_t) blockIdx.x * DK;
+    const float v = row[tid];
+    float s = v * v;
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) red[tid >> 5] = s;
+    x[tid] = v;
+    __syncthreads();
+    // (block_sum's order over a block of 256 threads, the last four warps' sums zeros)
+    const float n = rsqrtf((red[0] + red[2]) + (red[1] + red[3]) + 1e-6f);
+    row[gdp_place(tid, DK)] = x[tid] * n;
+    if (tid != 0) return;
+    if (u == 0) {
+        float* al = alpha + t * ast + h;
+        const float y = *al + dt_b[h];
+        const float sp = y > 20.0f ? y : log1pf(expf(y));
+        float g = sp * a[h];
+        if (decay_min < 0.0f) g = fminf(fmaxf(g, decay_min), 0.0f);
+        *al = expf(g);
+    } else {
+        float* b = beta_lin + t * bst + (size_t) (u - 1) * H + h;
+        *b = 1.0f / (1.0f + expf(-*b));
+    }
+}
+
+// k_gdp for T tokens in order, after k_gdp_prep: one block of 4 DV = 256 threads a head, each holding DK / 4 values of
+// one of the state's columns in registers from the first token to the last.  No barrier: a column's four threads
+// trade their parts of a sum by shuffles, and no column reads another's.  The same bits as k_gdp's
+template <int DK, int DV, int R>
+__global__ void __launch_bounds__(4 * DV) k_gdp_seq(const float* __restrict__ mixed, const float* __restrict__ decay,
+                                                    const float* __restrict__ beta, float* __restrict__ state,
+                                                    float* __restrict__ out, int H, int T, size_t mst, size_t ast, size_t bst,
+                                                    size_t ost) {
+    constexpr int M = DK / 4;   // (a thread's part of a column)
+    const int h = blockIdx.x, tid = threadIdx.x, j = tid >> 2, part = tid & 3;
+    float* sg = state + (size_t) h * DK * DV + (size_t) part * DV + j;
+    float S[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) S[m] = sg[(size_t) m * 4 * DV];
+    const float root = rsqrtf((float) DK);
+    for (int t = 0; t < T; ++t, mixed += mst, decay += ast, beta += bst, out += ost) {
+        const float dc = decay[h];
+#pragma unroll
+        for (int m = 0; m < M; ++m) S[m] *= dc;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4* kp = (const float4*) (mixed + (size_t) (1 + r) * H * DK + (size_t) h * DK + part * M);
+            float kr[M];
+#pragma unroll
+            for (int m = 0; m < M; m += 4) {
+                const float4 f = kp[m >> 2];
+                kr[m] = f.x; kr[m + 1] = f.y; kr[m + 2] = f.z; kr[m + 3] = f.w;
+            }
+            float d = 0.0f;
+#pragma unroll
+            for (int m = 0; m < M; ++m) d += S[m] * kr[m];
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            d += __shfl_xor_sync(0xffffffffu, d, 2);
+            const float delta = (mixed[(size_t) H * DK * (1 + R) + (size_t) r * H * DV + (size_t) h * DV + j] - d) *
+                                beta[(size_t) r * H + h];
+#pragma unroll
+            for (int m = 0; m < M; ++m) S[m] += kr[m] * delta;
+        }
+        const float4* qp = (const float4*) (mixed + (size_t) h * DK + part * M);
+        float o = 0.0f;
+#pragma unroll
+        for (int m = 0; m < M; m += 4) {
+            const float4 f = qp[m >> 2];
+            o += S[m] * f.x;
+            o += S[m + 1] * f.y;
+            o += S[m + 2] * f.z;
+            o += S[m + 3] * f.w;
+        }
+        o += __shfl_xor_sync(0xffffffffu, o, 1);
+        o += __shfl_xor_sync(0xffffffffu, o, 2);
+        if (part == 0) out[(size_t) h * DV + j] = o * root;
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) sg[(size_t) m * 4 * DV] = S[m];
+}
+
+// ---- the routers ----
+
+// k_mv_f32 for T tokens: block (x, y) takes 16 tokens from 16 y on and `rows` of W's rows from x rows on, a warp two of
+// the tokens, their inputs in registers: a row comes from the L2 once for the 16.  The same bits as k_mv_f32's.
+// N = n_in / 32
+template <int N>
+__global__ void __launch_bounds__(256) k_mv_f32_batch(const float* __restrict__ W, const float* __restrict__ x,
+                                                      float* __restrict__ y, int n_out, int rows, int T) {
+    const int lane = threadIdx.x & 31, t0 = blockIdx.y * 16 + (threadIdx.x >> 5) * 2;
+    if (t0 >= T) return;
+    const bool two = t0 + 1 < T;
+    const float *xa = x + (size_t) t0 * N * 32 + lane, *xb = two ? xa + N * 32 : xa;
+    float a[N], b[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) { a[i] = xa[i * 32]; b[i] = xb[i * 32]; }
+    const int r1 = min(n_out, (int) (blockIdx.x + 1) * rows);
+    for (int r = blockIdx.x * rows; r < r1; ++r) {
+        const float* w = W + (size_t) r * N * 32 + lane;
+        float sa = 0.0f, sb = 0.0f;
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const float v = w[i * 32];
+            sa += v * a[i];
+            sb += v * b[i];
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sa += __shfl_xor_sync(0xffffffffu, sa, o);
+            sb += __shfl_xor_sync(0xffffffffu, sb, o);
+        }
+        if (lane == 0) {
+            y[(size_t) t0 * n_out + r] = sa;
+            if (two) y[(size_t) (t0 + 1) * n_out + r] = sb;
+        }
+    }
+}
+
+// ---- the attention ----
+
+// One step of adding N sums over a warp's lanes: each lane gives its pair at distance o half of the sums and keeps the
+// other half, its own and the pair's added.  From 16 sums, steps of 16, 8, 4 and 2 leave lane l the one of index l / 2,
+// added over half of the lanes: 15 shuffles where a sum at a time took 80
+template <int N>
+__device__ __forceinline__ void fold(float* a, int lane, int o) {
+    const bool up = (lane & o) != 0;
+#pragma unroll
+    for (int i = 0; i < N / 2; ++i) {
+        const float keep = up ? a[N / 2 + i] : a[i], send = up ? a[i] : a[N / 2 + i];
+        a[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+    }
+}
+template <int N>
+__device__ __forceinline__ void fold_max(float* a, int lane, int o) {
+    const bool up = (lane & o) != 0;
+#pragma unroll
+    for (int i = 0; i < N / 2; ++i) {
+        const float keep = up ? a[N / 2 + i] : a[i], send = up ? a[i] : a[N / 2 + i];
+        a[i] = fmaxf(keep, __shfl_xor_sync(0xffffffffu, send, o));
+    }
+}
+
+// a key's 8 half floats from p on, as floats
+__device__ __forceinline__ void load8(const __half* p, float* k) {
+    const uint4 u = *(const uint4*) p;
+    const float2 a = __half22float2(*(const __half2*) &u.x), b = __half22float2(*(const __half2*) &u.y),
+                 c = __half22float2(*(const __half2*) &u.z), d = __half22float2(*(const __half2*) &u.w);
+    k[0] = a.x; k[1] = a.y; k[2] = b.x; k[3] = b.y; k[4] = c.x; k[5] = c.y; k[6] = d.x; k[7] = d.y;
+}
+
+// k_attn_scores_idx for 16 heads of 256 and many tokens: block (x, y) is token y (at n_pos + y positions), a warp takes
+// `per` of its positions with the 16 queries in registers.  sc's rows are a position's here: sc[j][h]
+__global__ void __launch_bounds__(256) k_attn_scores_16(const float* __restrict__ q, const __half* __restrict__ K,
+                                                        const int* __restrict__ idx, float* __restrict__ sc, int n_pos,
+                                                        int k, int per, float scale, size_t qst, size_t ist, size_t sst) {
+    const int cnt = min(n_pos + (int) blockIdx.y, k), lane = threadIdx.x & 31;
+    const int j0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * per, j1 = min(cnt, j0 + per);
+    if (j0 >= cnt) return;
+    q += blockIdx.y * qst;
+    idx += blockIdx.y * ist;
+    sc += blockIdx.y * sst;
+    float qr[16][8];
+#pragma unroll
+    for (int h = 0; h < 16; ++h) {
+        const float4* p = (const float4*) (q + h * 256 + lane * 8);
+        const float4 a = p[0], b = p[1];
+        qr[h][0] = a.x; qr[h][1] = a.y; qr[h][2] = a.z; qr[h][3] = a.w;
+        qr[h][4] = b.x; qr[h][5] = b.y; qr[h][6] = b.z; qr[h][7] = b.w;
+    }
+    for (int j = j0; j < j1; ++j) {
+        float kr[8], s[16];
+        load8(K + (size_t) idx[j] * 256 + lane * 8, kr);
+#pragma unroll
+        for (int h = 0; h < 16; ++h) {
+            float v = 0.0f;
+#pragma unroll
+            for (int d = 0; d < 8; ++d) v += qr[h][d] * kr[d];
+            s[h] = v;
+        }
+        fold<16>(s, lane, 16);
+        fold<8>(s, lane, 8);
+        fold<4>(s, lane, 4);
+        fold<2>(s, lane, 2);
+        const float v = s[0] + __shfl_xor_sync(0xffffffffu, s[0], 1);
+        // (the lanes' bits 16, 8, 4, 2 chose the upper half of 16, 8, 4, 2 heads)
+        if ((lane & 1) == 0) sc[(size_t) j * 16 + (lane >> 1)] = v * scale;
+    }
+}
+
+// k_attn_out_idx for the same 16 heads of 256, a block a token: the softmax of sc[.][h] over the token's positions, then
+// out[h] = sum_j e[j][h] V[idx j] / sum_j e[j][h].  A thread sums 4 of the 256 columns for every head over a quarter of
+// the positions
+__global__ void __launch_bounds__(256) k_attn_out_16(float* sc, const __half* __restrict__ V, const int* __restrict__ idx,
+                                                     float* __restrict__ out, int n_pos, int k, size_t sst, size_t ist,
+                                                     size_t ost) {
+    __shared__ float red[8][16], top[16], sum[16];
+    const int cnt = min(n_pos + (int) blockIdx.x, k), tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    idx += blockIdx.x * ist;
+    out += blockIdx.x * ost;
+    float4* s4 = (float4*) (sc + blockIdx.x * sst);   // (a position's 16 weights: four of them)
+    float a[16];
+#pragma unroll
+    for (int h = 0; h < 16; ++h) a[h] = -INFINITY;
+    for (int j = tid; j < cnt; j += 256) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4 v = s4[j * 4 + g];
+            a[g * 4] = fmaxf(a[g * 4], v.x);
+            a[g * 4 + 1] = fmaxf(a[g * 4 + 1], v.y);
+            a[g * 4 + 2] = fmaxf(a[g * 4 + 2], v.z);
+            a[g * 4 + 3] = fmaxf(a[g * 4 + 3], v.w);
+        }
+    }
+    fold_max<16>(a, lane, 16);
+    fold_max<8>(a, lane, 8);
+    fold_max<4>(a, lane, 4);
+    fold_max<2>(a, lane, 2);
+    a[0] = fmaxf(a[0], __shfl_xor_sync(0xffffffffu, a[0], 1));
+    if ((lane & 1) == 0) red[warp][lane >> 1] = a[0];
+    __syncthreads();
+    if (tid < 16) {
+        float m = red[0][tid];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) m = fmaxf(m, red[w][tid]);
+        top[tid] = m;
+    }
+    __syncthreads();
+    float m[16];
+#pragma unroll
+    for (int h = 0; h < 16; ++h) { m[h] = top[h]; a[h] = 0.0f; }
+    for (int j = tid; j < cnt; j += 256) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float4 v = s4[j * 4 + g];
+            v.x = expf(v.x - m[g * 4]);
+            v.y = expf(v.y - m[g * 4 + 1]);
+            v.z = expf(v.z - m[g * 4 + 2]);
+            v.w = expf(v.w - m[g * 4 + 3]);
+            s4[j * 4 + g] = v;
+            a[g * 4] += v.x;
+            a[g * 4 + 1] += v.y;
+            a[g * 4 + 2] += v.z;
+            a[g * 4 + 3] += v.w;
+        }
+    }
+    fold<16>(a, lane, 16);
+    fold<8>(a, lane, 8);
+    fold<4>(a, lane, 4);
+    fold<2>(a, lane, 2);
+    a[0] += __shfl_xor_sync(0xffffffffu, a[0], 1);
+    __syncthreads();   // (red's readers above are done)
+    if ((lane & 1) == 0) red[warp][lane >> 1] = a[0];
+    __syncthreads();
+    if (tid < 16) {
+        float z = red[0][tid];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) z += red[w][tid];
+        sum[tid] = z;
+    }
+    __syncthreads();   // (and the weights written above are every thread's to read)
+    // lanes 4 c + p of a warp: columns 32 warp + 4 c .. + 3, positions p, p + 4, ..
+    const int p = lane & 3, col = warp * 32 + (lane & 28);
+    float acc[16][4];
+#pragma unroll
+    for (int h = 0; h < 16; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.0f;
+    for (int j = p; j < cnt; j += 4) {
+        const uint2 u = *(const uint2*) (V + (size_t) idx[j] * 256 + col);
+        const float2 va = __half22float2(*(const __half2*) &u.x), vb = __half22float2(*(const __half2*) &u.y);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4 e = s4[j * 4 + g];
+            const float ew[4] = {e.x, e.y, e.z, e.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float* r = acc[g * 4 + i];
+                r[0] += ew[i] * va.x;
+                r[1] += ew[i] * va.y;
+                r[2] += ew[i] * vb.x;
+                r[3] += ew[i] * vb.y;
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 16; ++h) {
+        float r[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            r[i] = acc[h][i];
+            r[i] += __shfl_xor_sync(0xffffffffu, r[i], 1);
+            r[i] += __shfl_xor_sync(0xffffffffu, r[i], 2);
+        }
+        if (p == 0) {
+            const float z = sum[h];
+            float4 o;
+            o.x = r[0] / z; o.y = r[1] / z; o.z = r[2] / z; o.w = r[3] / z;
+            *(float4*) (out + h * 256 + col) = o;
+        }
+    }
+}
+
+// k_idx_scores for 4 heads of 128 and many tokens: block (x, y) is token y (at n_pos + y positions), a warp takes `per`
+// of its positions with the queries in registers
+__global__ void __launch_bounds__(256) k_idx_scores_4(const float* __restrict__ q, const __half* __restrict__ K,
+                                                      const float* __restrict__ w, float* __restrict__ sc, int n_pos,
+                                                      int per, size_t qst, size_t wst, size_t sst) {
+    n_pos += blockIdx.y;
+    const int lane = threadIdx.x & 31, p0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * per, p1 = min(n_pos, p0 + per);
+    if (p0 >= n_pos) return;
+    q += blockIdx.y * qst;
+    w += blockIdx.y * wst;
+    sc += blockIdx.y * sst;
+    float4 qr[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) qr[h] = *(const float4*) (q + h * 128 + lane * 4);
+    const float wh = w[lane >> 3];   // (after the folds a lane holds head lane / 8)
+    for (int p = p0; p < p1; ++p) {
+        const uint2 u = *(const uint2*) (K + (size_t) p * 128 + lane * 4);
+        const float2 a = __half22float2(*(const __half2*) &u.x), b = __half22float2(*(const __half2*) &u.y);
+        float s[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float v = qr[h].x * a.x;
+            v += qr[h].y * a.y;
+            v += qr[h].z * b.x;
+            v += qr[h].w * b.y;
+            s[h] = v;
+        }
+        fold<4>(s, lane, 16);
+        fold<2>(s, lane, 8);
+        float v = s[0];
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        v = fmaxf(v, 0.0f) * wh;
+        v += __shfl_xor_sync(0xffffffffu, v, 16);
+        v += __shfl_xor_sync(0xffffffffu, v, 8);
+        if (lane == 0) sc[p] = v;
+    }
+}
+
+}   // namespace nemo

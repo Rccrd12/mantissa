@@ -19,6 +19,11 @@ namespace ik2::cpu {
 namespace avx2 {
 void nvfp4_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* out, const float* scale);
 void q8_0_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* out);
+// the NVFP4 rows on an activation of 16 bits, that activation, and h from the gate and up rows' sums
+void nvfp4_act(const float* x, int K, Act64* q);
+void nvfp4_rows_i16(const uint8_t* W, int K, int r0, int r1, const Act64* q, float* out);
+void glu(const float* g, const float* u, int n, float sg, float su, float gcap, float ucap, float* h);
+bool i16_vnni();
 }
 #endif
 
@@ -322,7 +327,19 @@ void nvfp4_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* 
     nvfp4_rows_scalar(W, K, r0, r1, x, out);
 }
 
+bool lane_i16() {
+#if defined(IK2_CPU_AVX2)
+    static const bool on = has_avx2();   // (faster than the AVX-512 F32 rows too: 11.5 -> 22 GB/s, 4 cores of a Sapphire Rapids)
+    return on;
+#else
+    return false;
+#endif
+}
+
 const char* isa_name() {
+#if defined(IK2_CPU_AVX2)
+    if (lane_i16()) return avx2::i16_vnni() ? "avx2 vnni int16" : "avx2 int16";
+#endif
     switch (isa()) {
         case Isa::avx512: return "avx512";
         case Isa::avx2: return "avx2";
@@ -384,7 +401,24 @@ void Pool::run_experts(ExpertJob* jobs, int n, int C, int F, float gcap, float u
     b_rows1_ = rows1, b_rows2_ = rows2;
     b_per1_ = (F + rows1 - 1) / rows1, b_per2_ = (C + rows2 - 1) / rows2;
     b_total_ = n * (b_per1_ + b_per2_);
-    for (int j = 0; j < n; ++j) left1_[j].store(b_per1_, std::memory_order_relaxed);
+#if defined(IK2_CPU_AVX2)
+    if (lane_i16()) {   // the jobs' activations in 16 bits, here: ~1 us each, and a token's experts share theirs
+        const size_t cb = (size_t) C / 64, fb = (size_t) F / 64;
+        if (b_xq_.size() < kMaxJobs * cb) b_xq_.resize(kMaxJobs * cb);
+        if (b_hq_.size() < kMaxJobs * fb) b_hq_.resize(kMaxJobs * fb);
+        for (int j = 0; j < n; ++j) {
+            b_xq_of_[j] = nullptr;
+            if (jobs[j].q8) continue;
+            for (int i = j - 1; i >= 0 && !b_xq_of_[j]; --i)
+                if (jobs[i].x == jobs[j].x) b_xq_of_[j] = b_xq_of_[i];
+            if (b_xq_of_[j]) continue;
+            Act64* q = b_xq_.data() + (size_t) j * cb;
+            avx2::nvfp4_act(jobs[j].x, C, q);
+            b_xq_of_[j] = q;
+        }
+    }
+#endif
+    for (int j = 0; j < n; ++j) left1_[j].store(b_per1_ + 1, std::memory_order_relaxed);
     done_chunks_.store(0, std::memory_order_relaxed);
     const uint32_t g = gen_.load(std::memory_order_relaxed) + 1;
     next_.store((uint64_t) g << 32, std::memory_order_release);
@@ -401,6 +435,10 @@ void Pool::batch_work(uint32_t gen) {
     const float gcap = b_gcap_, ucap = b_ucap_;
     ExpertJob* jobs = b_jobs_;
     float* hbuf = b_h_.data();
+#if defined(IK2_CPU_AVX2)
+    const bool i16 = lane_i16();
+    Act64* hq = b_hq_.data();
+#endif
     float g[256], u[256];
     for (;;) {
         uint64_t v = next_.load(std::memory_order_acquire);
@@ -418,6 +456,14 @@ void Pool::batch_work(uint32_t gen) {
             auto rows = job->q8 ? q8_0_rows : nvfp4_rows;
             for (int a = 0; a < m; a += 256) {   // (rows1 is small; the loop only guards a large IK2_LANE_ROWS1)
                 const int b0 = r0 + a, b1 = std::min(r1, b0 + 256);
+#if defined(IK2_CPU_AVX2)
+                if (i16 && !job->q8) {
+                    avx2::nvfp4_rows_i16(job->gate, C, b0, b1, b_xq_of_[j], g);
+                    avx2::nvfp4_rows_i16(job->up, C, b0, b1, b_xq_of_[j], u);
+                    avx2::glu(g, u, b1 - b0, job->sg, job->su, gcap, ucap, hbuf + (size_t) j * F + b0);
+                    continue;
+                }
+#endif
                 rows(job->gate, C, b0, b1, job->x, g);
                 rows(job->up, C, b0, b1, job->x, u);
                 float* h = hbuf + (size_t) j * F;
@@ -426,13 +472,22 @@ void Pool::batch_work(uint32_t gen) {
                     h[i] = gcap * std::tanh(gs / gcap) * (1.0f / (1.0f + std::exp(-gs))) * ucap * std::tanh(us / ucap);
                 }
             }
-            left1_[j].fetch_sub(1, std::memory_order_acq_rel);
+            if (left1_[j].fetch_sub(1, std::memory_order_acq_rel) == 2) {   // the last one: h is whole
+#if defined(IK2_CPU_AVX2)
+                if (i16 && !job->q8) avx2::nvfp4_act(hbuf + (size_t) j * F, F, hq + (size_t) j * (F / 64));
+#endif
+                left1_[j].store(0, std::memory_order_release);
+            }
         } else {
             const int k2 = k - n * per1, j = k2 / per2, c = k2 % per2;
             ExpertJob* job = &jobs[j];
             for (uint32_t spin = 0; left1_[j].load(std::memory_order_acquire) > 0;) relax(spin);
             const int r0 = c * rows2, r1 = std::min(C, r0 + rows2);
-            (job->q8 ? q8_0_rows : nvfp4_rows)(job->down, F, r0, r1, hbuf + (size_t) j * F, job->y + r0);
+#if defined(IK2_CPU_AVX2)
+            if (i16 && !job->q8) avx2::nvfp4_rows_i16(job->down, F, r0, r1, hq + (size_t) j * (F / 64), job->y + r0);
+            else
+#endif
+                (job->q8 ? q8_0_rows : nvfp4_rows)(job->down, F, r0, r1, hbuf + (size_t) j * F, job->y + r0);
         }
         done_chunks_.fetch_add(1, std::memory_order_acq_rel);
     }
