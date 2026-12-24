@@ -6,6 +6,7 @@ import {S, confirmDialog, emit, toast} from "./state.js";
 import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder, canCompact, compactChat} from "./chats.js";
 import {findCommands} from "./commands.js";
+import {shownText} from "./choices-core.js";
 import {Icon, Kbd, MantissaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab, useDismiss} from "./ui.js";
 
 export const showView = (v) => { S.view = v; S.drawer = false; emit(); };
@@ -288,7 +289,7 @@ function snippet(c, q) {
     }
   }
   const a = c.messages.find((m) => m.role === "assistant" && m.text);
-  return [relTime(c.updated), a ? plainText(a.text).slice(0, 90) : ""].filter(Boolean).join(" · ");
+  return [relTime(c.updated), a ? plainText(shownText(a.text)).slice(0, 90) : ""].filter(Boolean).join(" · ");
 }
 // with words typed: the settings and the things to do they name first (commands.js), then the chats, then what only
 // their other words found

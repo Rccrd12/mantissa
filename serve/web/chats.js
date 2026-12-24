@@ -2,6 +2,7 @@
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
 import {CARDS_NOTE} from "./cards-note.js";
+import {ASK_NOTE, choiceState, isQuiet, marksOf, picksText, questionsOf, shownText, typedAnswer} from "./choices-core.js";
 import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
@@ -312,10 +313,11 @@ export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX com
   "user's own files, even when quoting them.";
 // (and how to write the cards the page draws: cards-note.js)
 // Mantissa's own notes after the chat's instructions, as Settings › Global instructions turns them on: how to write
-// math, the tools' notes (they come with their tools), how to draw the cards
+// math, the tools' notes (they come with their tools), how to draw the cards, how to ask with options
 function builtInNotes(tools) {
   const on = P.notes !== false;
-  return [on && P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null]
+  return [on && P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null,
+          on && P.notes_ask !== false ? ASK_NOTE : null]
     .filter(Boolean);
 }
 // With the web search on (Settings › Model tools), how to use it (the same
@@ -356,7 +358,7 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
     }
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
-      const text = userText(m);
+      const text = [userText(m), m.about].filter(Boolean).join("\n\n");   // (about: the question it may answer, choices-core.js)
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: light ? "data:," : i.url}}
                                               : {type: "image_url", image_url: {url: light ? "data:," : i.url}})] : text});
@@ -609,7 +611,7 @@ function draftChat() {
   const c = S.current, base = S.editIndex != null ? c.messages.slice(0, S.editIndex) : c.messages;
   const text = S.draft.trim();
   if (!text && !S.attachments.length) return base;
-  return [...base, {role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
+  return [...base, {role: "user", text, ...typedAnswer(base), images: S.attachments.filter((a) => a.kind !== "file"),
                     files: S.attachments.filter((a) => a.kind === "file")}];
 }
 export function estimateTokens(msgs, c = S.current) {   // an older server without /api/tokens: about 3.5 characters a token
@@ -862,6 +864,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
   }
   let firstAt = null, thinkStart = null, usage = null, pending = false, lastPaint = 0, jobId = resumeJob, nRecv = 0, finished = false;
   let ended = false;                               // a repaint queued while streaming must not land after the end
+  let marked = false;
   let keep = false;                                // given up on the connection, not the answer: its id stays for later
   const paint = () => {
     pending = false;
@@ -963,6 +966,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
           if (lastTool && m.text && lastTool.at === m.text.length) m.text += TOOL_ROUND_SEP;
           phaseWrites(m);
           m.text += d.content;
+          if (!marked && marksOf(m).length) { marked = true; emit(); }   // (the option it read in the words: its card lights at once)
         }
         schedule();
       }
@@ -1061,7 +1065,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
   } else saveChat(chat);
   emit();
   if (!watch && !m.stopped && !keep && !(queueOf(chat).length && !m.error))   // (a question queued goes next: not over yet)
-    notify(m.error ? "The answer stopped" : "Your answer is ready", chatTitle(chat), chat.id, () => openChat(chat));
+    notify(m.error ? "The answer stopped" : questionsOf(m).length ? "Mantissa has a question" : "Your answer is ready", chatTitle(chat), chat.id, () => openChat(chat));
   // (after the page has drawn the answer's bar - copy, regenerate, its numbers - so the chat follows it down to them)
   if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(); }
   // what was typed meanwhile and did not go at a step: the next question - or back in the box after a stop or an error
@@ -1107,31 +1111,34 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) resu
 if (typeof globalThis.addEventListener === "function")              // the network back (a phone off Wi-Fi a while)
   globalThis.addEventListener("online", () => resumePending(true));
 
-export async function send() {
+// own: a message of the page's (sendNow, pickChoice), {text} and what else it keeps: the box stays as it is
+export async function send(own = null) {
   if (moving) await moving;
-  if (S.busy && S.busy.chat === S.current && S.editIndex == null) { if (!S.busy.stopping) enqueue(); return; }
+  if (!own && S.busy && S.busy.chat === S.current && S.editIndex == null) { if (!S.busy.stopping) enqueue(); return; }
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
-  if (readingHere().length) { toast("info", "Still reading a file", "Send it once its card is ready."); return; }
+  if (!own && readingHere().length) { toast("info", "Still reading a file", "Send it once its card is ready."); return; }
   if (S.compacting && S.compacting.chat === S.current && S.editIndex == null) {
-    if (S.draft.trim() || S.attachments.length) { S.compacting.then = true; emit(); }   // (sent once it is compacted)
+    if (!own && (S.draft.trim() || S.attachments.length)) { S.compacting.then = true; emit(); }   // (sent once it is compacted)
     return;
   }
-  if ((!S.draft.trim() && !S.attachments.length) || S.busy || S.compacting) return;
+  const blank = () => !own && !S.draft.trim() && !S.attachments.length;
+  if (blank() || S.busy || S.compacting) return;
   const c = S.current;
   // nearly full: the chat is compacted first, the question waiting in the box
   const pct = P.auto_compact !== false && S.editIndex == null ? lastAnswerPct(c) : null;
   if (pct != null && pct >= AUTO_COMPACT_PCT) {
     await compactChat(c, pct);
-    if (S.current !== c || S.busy || S.compacting || (!S.draft.trim() && !S.attachments.length)) return;
+    if (S.current !== c || S.busy || S.compacting || blank()) return;
   }
-  const text = S.draft.trim();
   let gone = [];
   if (S.editIndex != null) gone = c.messages.splice(S.editIndex);   // the edited message and every answer after it
   dropStaleCompact(c);
-  c.messages.push({id: uid(), role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
-                   files: S.attachments.filter((a) => a.kind === "file"), time: Date.now()});
-  S.draft = "";
-  S.attachments = [];
+  // (typed with a question of the model's open: the question goes with it, and the options clicked before typing)
+  const files = own ? [] : S.attachments;
+  c.messages.push({id: uid(), role: "user", ...(own || {text: S.draft.trim(), ...typedAnswer(c.messages)}),
+                   images: files.filter((a) => a.kind !== "file"), files: files.filter((a) => a.kind === "file"), time: Date.now()});
+  for (const m of c.messages) if (m.picks && m.role === "assistant") delete m.picks;
+  if (!own) { S.draft = ""; S.attachments = []; }
   endEdit();                                       // (an edit sent: what was being typed before it is back)
   S.view = "chat";
   saveChat(c);
@@ -1142,14 +1149,19 @@ export async function send() {
 }
 // a message of the app's own, sent as the user's (Start the plan, Continue): what they were typing stays in the box
 export function sendNow(text) {
-  if (S.busy || S.reload || S.editIndex != null || moving) return;
-  const draft = S.draft, files = S.attachments;
-  S.draft = text;
-  S.attachments = [];
-  send();                                          // (it takes the box's text before its first await)
-  S.draft = draft;
-  S.attachments = files;
-  emit();
+  if (S.busy || S.reload || S.compacting || S.editIndex != null || moving) return;
+  send({text});
+}
+// option `k` of question `q` of the answer `m`, clicked (choices.js): kept on its card while its other questions wait,
+// sent once the last is answered - until then another option can be clicked instead
+export function pickChoice(m, q, k) {
+  const c = S.current, st = choiceState(c.messages, m);
+  if (!st || !st.open || st.sent[q] !== false || !st.qs[q].options[k] || S.busy || S.reload || S.compacting || moving) return;
+  cancelEdit();
+  m.picks = st.picks.map((p, i) => (i === q ? k : st.sent[i] ? null : p));
+  const picks = st.picks.map((p, i) => (i === q ? k : p));
+  if (picks.includes(null)) { persist(c); emit(); return; }
+  send({text: picksText(st.qs, picks), picks});
 }
 // answers taken out of a chat: the files they made in its folder go, the ones they changed come back
 // (orphans: answers deleted on their own, whose changes stay until an answer before them is undone)
@@ -1168,7 +1180,8 @@ export function deleteMessage(m) {
   const c = S.current, ms = c.messages, i = ms.indexOf(m);
   if (i < 0) return;
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
-  ms.splice(i, 1);
+  // (the answer to an option clicked: the click goes with it, and its card can be answered again)
+  const from = m.role === "assistant" && isQuiet(ms, i - 1) ? i - 1 : i, gone = ms.splice(from, i - from + 1);
   if (S.editIndex != null) cancelEdit();
   // its last message gone, the chat goes too: off the sidebar and out of the database (a save skips an empty chat,
   // so the copy there would bring it back at the next load), and a new chat takes its place
@@ -1187,7 +1200,7 @@ export function deleteMessage(m) {
   let back = false;
   toast("info", emptied ? "Chat deleted" : "Message deleted", "", 6000, {label: "Undo", run: () => {
     back = true;
-    if (!c.messages.includes(m)) c.messages.splice(Math.min(i, c.messages.length), 0, m);
+    if (!c.messages.includes(m)) c.messages.splice(Math.min(from, c.messages.length), 0, ...gone);
     if (emptied) openChat(c);
     saveChat(c);
     emit();
@@ -1204,7 +1217,7 @@ export function deleteMessage(m) {
   if (m.role !== "assistant") return;
   setTimeout(async () => {
     if (back || c.messages.includes(m)) return;
-    if (c.messages.slice(i).some((x) => x.role === "assistant")) {
+    if (c.messages.slice(from).some((x) => x.role === "assistant")) {
       c.orphans = [...(c.orphans || []), m.id].slice(-60);
       saveChat(c);
     } else {
@@ -1498,7 +1511,7 @@ export function exportChat(c = S.current) {
     `\`\`\`json\n${JSON.stringify(t.arguments || {}, null, 2)}\n\`\`\`\n\n\`\`\`\n${t.result}\n\`\`\`\n\n</details>\n\n`).join("");
   const head = `# ${chatTitle(c)}\n\n` + (c.system ? `> Instructions: ${c.system.replace(/\n/g, " ")}\n\n` : "");
   const md = head + c.messages.map((m) => m.role === "user" ? `## You\n\n${m.text}\n` :
-    `## ${S.health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
+    `## ${S.health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${shownText(m.text) || m.error || ""}\n`).join("\n");
   download(`mantissa-chat-${new Date(c.updated || Date.now()).toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`, md, "text/markdown");
 }
 

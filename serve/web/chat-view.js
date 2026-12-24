@@ -7,7 +7,7 @@ import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, ope
 import {mcpOn, webOn, zimReady} from "./server.js";
 import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
         regenerate, regenerateAt, showVersion, versionsOf, chatTitle, renameChat, pasteLong, unpaste, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter, readingHere, RATE_WINDOW_MS,
-        MODES, modeOf, openPlan, sendNow, setMode} from "./chats.js";
+        MODES, modeOf, openPlan, pickChoice, sendNow, setMode} from "./chats.js";
 import {setIncognito} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, phasesOf, planHtml, secondsText, stuckHtml,
@@ -18,6 +18,8 @@ import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
 import {PictureGrid, Viewer, docOf, groups, openViewer} from "./attachments.js";
+import {choiceAt, choicesSig, paintChoices} from "./choices.js";
+import {isQuiet, shownText} from "./choices-core.js";
 
 // ------------------------------------------------------------------ the header
 function MeterRing({c}) {
@@ -195,16 +197,16 @@ function answerText(m, streaming) {
                  ...(m.notes || []).map((n) => [n, -1]),
                  ...phasesOf(m).slice(1).map((ph) => [ph, -2])].sort((a, b) => (a[0].at || 0) - (b[0].at || 0));
   const scope = `a${m.id || m.time || ""}`;   // (the answer's cards keep their own state: md.js markdown)
-  if (!items.length) return streaming ? streamingMarkdown(m, scope) : markdown(m.text || "", false, scope);
+  if (!items.length) return streaming ? streamingMarkdown(m, scope) : markdown(shownText(m.text || ""), false, scope);
   let out = "", pos = 0;
   for (const [t, k] of items) {
     const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
-    if (at > pos) out += markdown(m.text.slice(pos, at), false, `${scope}.${pos}`);
+    if (at > pos) out += markdown(shownText(m.text.slice(pos, at)), false, `${scope}.${pos}`);
     pos = at;
     out += k === -2 ? `<div class="think" data-ph="${t.k}" data-keep="ph${t.k}" hidden></div>`
       : k < 0 ? noteHtml(t) : `<div class="tool-solo">${toolHtml(t, k)}</div>`;
   }
-  return out + markdown(m.text.slice(pos), streaming, `${scope}.${pos}`);
+  return out + markdown(shownText(m.text.slice(pos), streaming), streaming, `${scope}.${pos}`);
 }
 // the numbers of the parts of an answer being written, "<b>698</b> tokens · <b>44</b> tok/s": the figures in mono, the
 // units a tone lower
@@ -331,6 +333,7 @@ class Answer extends Component {
         sendNow("Go ahead with the plan.");
         return;
       }
+      if (b.dataset.a === "pick") { pickChoice(m, ...choiceAt(this.body, b)); return; }
       if (b.dataset.a === "diagram-fix") { sendNow(`The diagram can't be drawn: ${b.parentElement.dataset.why}\nWrite it again, in a mermaid block, with every label in double quotes.`); return; }
       if (b.dataset.a === "limit-go") { sendNow("Continue."); return; }
       if (b.dataset.a === "review") { openReview(m, this.paint); return; }
@@ -396,7 +399,7 @@ class Answer extends Component {
     };
     this.version = (d) => { const v = versionsOf(this.props.m); if (v) showVersion(this.props.m, v.i + d); };
     this.copy = () => {
-      copyText(this.props.m.text, true);
+      copyText(shownText(this.props.m.text).trim(), true);
       const use = this.base.querySelector("[data-a=copy] use");
       use.setAttribute("href", `${SPRITE}#i-check`);
       setTimeout(() => use.setAttribute("href", `${SPRITE}#i-copy`), 1500);
@@ -433,6 +436,7 @@ class Answer extends Component {
                  m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show, previewOpen() ? S.preview.path : "",
                  m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, modeOf(), m.nth, (m.others || []).length,
                  (m.tools || []).map((t) => `${t.ask ? (t.ask.sent || "a") : ""}${t.stuck ? "s" : ""}${Object.keys(t.put || {}).length}`).join(),
+                 choicesSig(m),
                  streaming ? `${Math.floor(performance.now() / 250)}${live.prompt_read}${reading ? "r" : ""}` : ""].join("|");
     if (!force && sig === this.sig) return;
     this.sig = sig;
@@ -462,6 +466,7 @@ class Answer extends Component {
     }
     if (m.error) html += errorHtml(m, last && !S.busy);
     patchHtml(body, html);
+    paintChoices(body, m);
     for (const el of body.querySelectorAll(":scope > .think[data-ph]")) {
       const ph = phases[+el.dataset.ph];
       if (ph) paintTrace(el, m, o(ph), ph);
@@ -515,7 +520,9 @@ class Answer extends Component {
     acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !!m.error;
     acts.querySelector("[data-a=fork]").hidden = streaming || !!S.busy;
     acts.querySelector("[data-a=delete]").hidden = streaming || !!S.busy;
-    acts.hidden = streaming;
+    // (its question answered with a click: the answer goes on right under the card, one bar for both)
+    const ms = S.current.messages;
+    acts.hidden = streaming || isQuiet(ms, ms.indexOf(m) + 1);
   }
   render() {
     return html`<article class="answer" data-id=${this.props.m.id}>
@@ -652,7 +659,8 @@ function Thread() {
   const cp = S.current.compact, run = S.compacting && S.compacting.chat === S.current ? S.compacting : null;
   return html`<div class="thread" onClick=${click}>
     ${ms.map((m, i) => [days.has(m.id) ? html`<div key=${`day-${m.id}`} class="day-mark"><span title=${new Date(m.time).toLocaleString()}>${dayLabel(m.time)}</span></div>` : null,
-                        m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
+                        isQuiet(ms, i) ? null   // (an option clicked: its card shows it)
+                                           : m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
                                            : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`,
                         cp && cp.upto === i + 1 ? html`<${CompactMark} key=${`compact-${m.id}`} cp=${cp}/>` : null])}
     ${run ? html`<div class="compact-run" role="status"><span class="spin" aria-hidden="true"></span>${run.auto != null
@@ -1017,7 +1025,7 @@ function Greeting({phone}) {
 // dash or in the list - goes to one.  Only beside a chat long enough to scroll, with room left of its text.
 const TURN_MARKS = 40;                           // the most dashes drawn: past it, one stands for a few questions
 function Turns({scroller}) {
-  const qs = S.current.messages.filter((m) => m.role === "user");
+  const qs = S.current.messages.filter((m, i, ms) => m.role === "user" && !isQuiet(ms, i));
   const [now, setNow] = useState(-1), [room, setRoom] = useState(false), [open, setOpen] = useState(false);
   const box = useRef(null), list = useRef(null), out = useRef(0);
   useEffect(() => {

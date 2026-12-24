@@ -1966,7 +1966,7 @@ class WebApp(unittest.TestCase):
         page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
         self.assertIn("P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null", page)
         settings = (ROOT / "serve/web/settings.js").read_text(encoding="utf-8")
-        for k in ("notes", "notes_math", "notes_cards"):   # Settings › Global instructions turns them off
+        for k in ("notes", "notes_math", "notes_cards", "notes_ask"):   # Settings › Global instructions turns them off
             self.assertIn(f"notes({{{k}: v}})", settings)
         note = (ROOT / "serve/web/cards-note.js").read_text(encoding="utf-8")
         for fence in ("> [!TIP]", "```mantissa-checklist", "```mantissa-steps", "```mantissa-cards", "```mantissa-calc", "```mantissa-plot",

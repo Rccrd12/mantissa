@@ -191,6 +191,34 @@ span.model-btn { background: none; }
 .pv__prose .diagram-off .btn { display: none; }
 .viewer__stage img.is-diagram { height: auto; padding: 20px; background: var(--st-bg); border-radius: 12px; }
 
+/* a question with options (choices.js): a row an option, its letter in a box; the one chosen stays lit, the others fade */
+.choices { display: grid; gap: 10px; margin: 14px 0 4px; }
+.choices__card { min-width: 0; padding: 14px 18px 12px; border: 1px solid var(--st-line-strong); border-radius: 12px; background: var(--st-card); }
+.choices__q { display: flex; align-items: baseline; gap: 14px; padding-bottom: 10px; line-height: 1.4; color: var(--st-ink); overflow-wrap: anywhere; }
+.choices__q > span { min-width: 0; }
+.choices__q small { flex: none; margin-left: auto; font-size: 12.5px; color: var(--st-ink-muted); }
+.choice { position: relative; display: flex; align-items: center; gap: 14px; width: calc(100% + 18px); min-height: 44px; margin: 0 -9px; padding: 8px 9px;
+  border: 0; border-radius: 9px; background: none; font: inherit; line-height: 1.35; color: var(--st-ink); text-align: start; cursor: pointer; }
+.choice::before { content: ""; position: absolute; top: 0; left: 9px; right: 9px; border-top: 1px solid var(--st-line-strong); }
+.choice:disabled { cursor: default; }
+.choice__key { flex: none; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; background: var(--st-surface-3);
+  font-size: 13px; font-weight: 600; color: var(--st-ink-soft); transition: background var(--st-dur), color var(--st-dur); }
+.choice__text { display: grid; gap: 1px; min-width: 0; overflow-wrap: anywhere; transition: opacity var(--st-dur); }
+.choice__label { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 9px; font-weight: 550; }
+.choice__best { padding: 1px 8px; border-radius: 6px; background: var(--st-accent-tint); font-size: 11.5px; font-style: normal;
+  font-weight: 600; line-height: 1.5; color: var(--st-accent-text); }
+.choice__note { font-size: 13px; color: var(--st-ink-muted); }
+.choice__go { flex: none; width: 17px; height: 17px; margin-left: auto; fill: none; stroke: var(--st-ink-soft); stroke-width: 1.8; stroke-linecap: round;
+  stroke-linejoin: round; opacity: 0; }
+.choice:not(:disabled):is(:hover, :focus-visible) { background: var(--st-fill); }
+.choice:not(:disabled):is(:hover, :focus-visible)::before, .choice:not(:disabled):is(:hover, :focus-visible) + .choice::before { border-color: transparent; }
+.choice:not(:disabled):is(:hover, :focus-visible) .choice__go { opacity: 1; }
+.choice:focus-visible { outline: 2px solid var(--st-focus); outline-offset: -2px; }
+.choices__card.is-done .choice:not(.is-picked):is(:disabled, :not(:hover)) :is(.choice__key, .choice__text) { opacity: .42; }
+.choice.is-picked .choice__key { background: var(--st-ink); color: var(--st-bg); }
+.choices__foot { padding-top: 8px; font-size: 12.5px; color: var(--st-ink-muted); }
+.choices :is(.md-p, p) { display: inline; margin: 0; }
+
 /* ---------------------------------------------------------------- the message box */
 /* (its look is app.css' own; the light theme: the box white on the page, the cards inside it the card's grey) */
 .chat__dock::before { background: linear-gradient(to bottom, transparent, var(--st-bg)); }

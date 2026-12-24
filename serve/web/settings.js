@@ -455,6 +455,9 @@ function Instructions() {
     <${Row} icon="chat" label="Cards" sub="Quizzes, plots, diagrams and the other cards in answers.">
       <${Switch} label="Cards" on=${P.notes !== false && P.notes_cards !== false} disabled=${P.notes === false}
         onChange=${(v) => notes({notes_cards: v})}/><//>
+    <${Row} icon="help" label="Questions" sub="The model can ask you with options to click.">
+      <${Switch} label="Questions" on=${P.notes !== false && P.notes_ask !== false} disabled=${P.notes === false}
+        onChange=${(v) => notes({notes_ask: v})}/><//>
     <${Row} icon="folder" label="Files" sub="The model can read and change copies of your files.">
       <${Switch} label="Files" on=${P.files !== false} onChange=${(v) => notes({files: v})}/><//>
     <${Row} icon="edit" label="Chat names" sub="The model names each chat after its first answer.">

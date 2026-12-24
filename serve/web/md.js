@@ -4,6 +4,8 @@ import {SPRITE, esc, download} from "./lib.js";
 import {S, copyText, emit} from "./state.js";
 import {hydrateCards, markdownHtml, setCodeBlock} from "./text.js";
 import {diagramButtons, drawDiagrams, onDiagramClick, warmUp} from "./diagram.js";
+import {choicesHtml} from "./choices.js";
+import {ASK_LANG, shownText} from "./choices-core.js";
 
 const ico = (name) => `<svg class="st-icon st-icon--sm" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
 
@@ -116,7 +118,9 @@ let drawing = false;
 setCodeBlock((lang, code, complete) => {
   const tpl = document.createElement("template");
   if (drawing && /^mermaid\b/i.test(lang || "")) warmUp();
-  tpl.innerHTML = codeBlock(lang, code, complete || !drawing);
+  const whole = complete || !drawing;
+  // (a question with options: choices.js)
+  tpl.innerHTML = (ASK_LANG.test(lang || "") && choicesHtml(lang.replace(/^\S+\s*/, ""), code, whole, hash(code))) || codeBlock(lang, code, whole);
   return tpl.content.firstElementChild;
 });
 // `scope`: the answer (and its part), so the same card in two answers keeps its own state
@@ -127,7 +131,7 @@ export function markdown(text, streaming = false, scope = "") {
 // While a long answer streams, the part before its last blank line (outside a code block) is rendered once and kept;
 // only the tail is rendered again each frame (a 14K-token answer stays smooth).
 export function streamingMarkdown(m, scope = "") {
-  const t = m.text;
+  const t = shownText(m.text, true);
   if (t.length < 6000) return markdown(t, true, scope);
   const c = m._md || (Object.defineProperty(m, "_md", {value: {upto: 0, html: ""}, enumerable: false, writable: true}), m._md);
   let cut = t.lastIndexOf("\n\n", t.length - 3);

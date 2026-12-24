@@ -14,6 +14,7 @@ import {chatById, deleteFolder, editMessage, focusInput, newChat, newFolder, reg
         updateCtxMeter} from "./chats.js";
 import {ChatMenuItems, openSettings, setSide} from "./sidebar.js";
 import {MenuItem, MenuSep} from "./ui.js";
+import {shownText} from "./choices-core.js";
 
 const EDGE = 8;           // the room kept from the window's edges
 let showMenu = null;      // the host's setter (one host, in app.js)
@@ -246,7 +247,7 @@ function codeItems(block) {
 function answerItems(m, el) {
   const regen = el.querySelector("[data-a=regen]");
   return group(
-    m.text && item("copy", "Copy the answer", () => copyText(m.text)),
+    m.text && item("copy", "Copy the answer", () => copyText(shownText(m.text).trim())),
     regen && !regen.hidden && item("refresh", "Regenerate", () => regenerateAt(m)),
   );
 }
