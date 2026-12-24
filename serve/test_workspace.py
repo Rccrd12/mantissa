@@ -188,6 +188,45 @@ class WorkspaceTest(unittest.TestCase):
         self.assertFalse(folder.exists() and any(folder.iterdir()))
         self.assertEqual(sp.of("c1").manifest(), [])
 
+    def test_an_answer_set_aside_comes_back_with_its_files(self):
+        sp = self.spaces
+        self.assertTrue(sp.call("c1", W.COPY, {"path": str(self.doc)}, True, "a1")["ok"])
+        sp.call("c1", W.WRITE, {"path": "keep.txt", "content": "first"}, True, "a1")
+        folder = sp.of("c1").dir
+
+        def tree():
+            return {p.relative_to(folder).as_posix(): p.read_text(encoding="utf-8") for p in folder.rglob("*") if p.is_file()}
+        base = tree()
+        # an answer: a new file in a folder, one changed, one deleted, one copied in; and the one after it builds on it
+        other = self.doc.with_name("other.txt")
+        other.write_text("other", encoding="utf-8")
+        sp.call("c1", W.WRITE, {"path": "game/one.py", "content": "1"}, True, "a2")
+        sp.call("c1", W.EDIT, {"path": "notes.txt", "old": "two", "new": "TWO"}, True, "a2")
+        sp.call("c1", W.DELETE, {"path": "keep.txt"}, True, "a2")
+        sp.call("c1", W.COPY, {"path": str(other)}, True, "a2")
+        sp.call("c1", W.WRITE, {"path": "game/one.py", "content": "1, later"}, True, "a3")
+        first, copies = tree(), [e["copy"] for e in sp.of("c1").manifest()]
+        self.assertEqual(sp.rewind("c1", ["a2", "a3"], keep=True), 2)
+        self.assertEqual(tree(), base)
+        self.assertEqual([e["copy"] for e in sp.of("c1").manifest()], ["notes.txt"])
+        # its second version, then back to the first, to the second, and to the first again
+        sp.call("c1", W.WRITE, {"path": "game/one.py", "content": "another"}, True, "b2")
+        second = tree()
+        for _ in range(2):
+            self.assertEqual(sp.rewind("c1", ["b2"], keep=True), 1)
+            self.assertEqual(sp.restore("c1", ["a2", "a3"]), 2)
+            self.assertEqual((tree(), [e["copy"] for e in sp.of("c1").manifest()]), (first, copies))
+            sp.rewind("c1", ["a2", "a3"], keep=True)
+            self.assertEqual(sp.restore("c1", ["b2"]), 1)
+            self.assertEqual(tree(), second)
+        # a fork has no version set aside; the question edited: all of them go, the folder as before them
+        sp.fork("c1", "f1", {"a1": "n1", "b2": "n2"})
+        self.assertEqual(sorted(p.name for p in sp._turns("f1").iterdir()), ["n1", "n2"])
+        sp.rewind("c1", ["b2", "a2", "a3"])
+        self.assertEqual(tree(), base)
+        self.assertEqual([p.name for p in sp._turns("c1").iterdir()], ["a1"])
+        self.assertEqual(sp.restore("c1", ["a2", "a3"]), 0)
+
     def test_a_copy_changed_in_its_answer_goes_when_it_is_written_again(self):
         # copied in and changed by the same answer: written again, the copy goes, so the next one isn't "game (2).html"
         src = Path(self.tmp.name) / "pc" / "game.html"
@@ -461,6 +500,18 @@ class ServerLoop(unittest.TestCase):
         code, _ = self.post("/api/files/forget", {"chat": "chat-1"})
         self.assertEqual(code, 200)
         self.assertFalse((Path(self.tmp.name) / "workspaces" / "chat-1").exists())
+
+    def test_the_page_changes_version_over_http(self):
+        self.post("/v1/chat/completions", {"model": "m", "stream": True, "strata_files": True, "strata_chat": "chat-3",
+                                            "strata_turn": "a1", "messages": [{"role": "user", "content": "fix my notes"}]})
+        copy = self.svc.workspaces.of("chat-3").dir / "notes.txt"
+        self.assertEqual(copy.read_text(encoding="utf-8"), "beta")
+        code, text = self.post("/api/files/rewind", {"chat": "chat-3", "turns": ["a1"], "keep": True})
+        self.assertEqual((code, json.loads(text)), (200, {"undone": 1}))
+        self.assertFalse(copy.exists())
+        code, text = self.post("/api/files/rewind", {"chat": "chat-3", "turns": [], "keep": True, "back": ["a1"]})
+        self.assertEqual((code, json.loads(text)), (200, {"undone": 0, "restored": 1}))
+        self.assertEqual(copy.read_text(encoding="utf-8"), "beta")
 
     def repeat_listing(self, guard: bool):
         from serve import agent as A

@@ -9,16 +9,19 @@ Most settings are a click away, and each one says what it does on screen:
 
 | Where | What you can change |
 | --- | --- |
+| **Models** page, an open model, or the model menu over a chat | the **Quant**, **Drafting** and **Images**, each with the GB it adds, loaded together with one button; a quant not on the PC is downloaded from the same list, with only the parts picked. The menu's **Context size** changes the running model's |
 | **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded |
 | **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
-| **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question) |
+| **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question), and **Free the memory when idle** (Never): the model unloads after 5 minutes to an hour without a request, and the next message loads it again; **Keep the PC awake while it answers** (on, Windows): the PC doesn't go to sleep during an answer or in the two minutes after it, and the screen still turns off |
 | **Settings** › Engines | Mantissa Engine's and llama.cpp's versions, and its update when a newer stable one is out ([more](MODELS.md#models-on-llamacpp)) |
+| **Settings** › Appearance | the theme, the chats' **Text size** and **Chat width** (Normal), **Turn long pasted text into a file** (on: from 4,000 characters; Ctrl Shift V pastes it as text), and **Tell me when an answer is ready** (off): a notification while you are in another window |
+| **Settings** › Global instructions › **Questions** | on: when something only you can decide changes the work, the model may end its answer with up to three questions, each with options lettered A, B, C. A click answers; if you answer in words, the model says which option that was and its box lights. Off: the model isn't told how |
 | **Settings** › Help | nothing to change: what looks wrong on this PC now, and for each usual problem the button that fixes it ([the long version](TROUBLESHOOTING.md)) |
 | A chat's **+** › Permissions, or the word left of Thinking | what the model's tools may do in that chat: **Chat** reads and makes a plan, changes nothing; **Ask** (the default) works freely on the copies and asks before a command uses the internet or an MCP tool acts; **Run** never asks. A copy goes back over your file only on your click, in every mode. An app that sends no `strata_permissions` keeps MCP tools as before, with no card |
 | **Settings** › Use on other devices | other devices on your Wi-Fi or Tailscale, their PIN, password or API key, and **Files on this PC**: whether a chat on another device may copy this PC's files into its folder (on, but only with a PIN, a password or the API key) |
-| **Settings** › Tools, or the **+** menu | **Let the model search the web** (off): the web app's model gets `web_search` and `web_fetch`. The question goes to Bing (with Bing News; Wikipedia when neither answers), the top pages are read from the PC running Mantissa, only public addresses, and the model gets their best passages with their links. Other apps never get these tools |
-| **Settings** › Tools › under **Let the model search the web** | **Free**, **Tavily**, **Brave Search** or **Exa** (Free): with a service and its API key saved, searches go there first and the free search is the last resort. The key is kept by the server in `web-search.json` beside the run config and never sent back to a page |
-| **Settings** › Tools › **Offline library** | **Install** first downloads the ZIM reader, libzim (GPL-3.0, so not in Mantissa's builds), from PyPI. Then .zim files already on the PC (Kiwix: Wikipedia, Stack Overflow, documentation), added by their path or from those found in Downloads, Documents and Kiwix's folder, only on the PC itself. Read in place through libzim, in `zim.json` beside the run config. **Let the model search ZIM files** (on, also in the **+** menu): with the web search off the model gets `offline_search` and `offline_read`, the sources named as "Wikipedia (ZIM)" with a link to the article on Mantissa's page; with the web search on, the library answers when the web can't be reached |
+| **Settings** › Model tools, or the **+** menu | **Let the model search the web** (off): the web app's model gets `web_search` and `web_fetch`. The question goes to Bing (with Bing News; Wikipedia when neither answers), the top pages are read from the PC running Mantissa, only public addresses, and the model gets their best passages with their links. Other apps never get these tools |
+| **Settings** › Model tools › under **Let the model search the web** | **Free**, **Tavily**, **Brave Search** or **Exa** (Free): with a service and its API key saved, searches go there first and the free search is the last resort. The key is kept by the server in `web-search.json` beside the run config and never sent back to a page |
+| **Settings** › Model tools › **Offline library** | **Install** first downloads the ZIM reader, libzim (GPL-3.0, so not in Mantissa's builds), from PyPI. Then .zim files already on the PC (Kiwix: Wikipedia, Stack Overflow, documentation), added by their path or from those found in Downloads, Documents and Kiwix's folder, only on the PC itself. Read in place through libzim, in `zim.json` beside the run config. **Let the model search ZIM files** (on, also in the **+** menu): with the web search off the model gets `offline_search` and `offline_read`, the sources named as "Wikipedia (ZIM)" with a link to the article on Mantissa's page; with the web search on, the library answers when the web can't be reached |
 | The message box while an answer is written | **Enter** puts the message "At the next step": the model reads it after the tool round running, or it goes as soon as the answer ends when no step comes. Edit or × on its row takes it back; Stop puts it back in the box |
 | A chat's **⋯** menu, or the model menu over it | **Compact the chat**: the model continues from a summary of the messages so far, which stay on screen |
 
@@ -105,6 +108,7 @@ GPU) measures the decode speed with a few values of the settings that depend on 
   defaults put the drafter before back.
 - **Gemma 4:** the CPU lane on or off (`--cpu-threads 0`), `--mtp-min-p` and the lane's threads.
 - **Inkling:** `--threads`.
+- **A model on llama.cpp:** by itself, see [below](#a-model-on-llamacpp).
 
 Each value is measured beside the default, prompt by prompt, the two taking turns at going first. A value is kept only when it beats the default in every
 check, by more than 3%, and the gain is not noise. It takes about 5 minutes and stops at 8. The setup writes what it
@@ -117,6 +121,29 @@ value tried and the final check. **See result** in the Engine settings' Tune for
 PC button, shows it again. **Undo this tuning** in it puts back what the tuning changed, as it was before it (an
 earlier tuning's value it did not confirm, for instance), while nothing was set by hand since. **Reset to defaults** there puts every setting a tuning sets back to the product default and
 forgets the tuning for this PC (the setup no longer applies it again); the running model restarts with them.
+
+#### A model on llama.cpp
+
+llama.cpp's own choices are the same for every PC, so Mantissa tunes each of these models by itself, once, on the PC it
+runs on: when the Models page's Load has loaded it, or when it has been idle for two minutes. It waits for a download, for
+another program using the GPU and for a laptop on its battery. A question, from the app or from another app, stops it and
+is answered; it runs again later. **Cancel tuning** stops it for good, until you press Tune for this PC.
+
+It starts llama.cpp with each value and measures the same answers and prompts:
+- `--cpu-weights`, for a dense model larger than the VRAM: every layer on the GPU but this many MiB, the output head and
+  the feed-forward matrices a CPU computes fastest. Mantissa writes them as llama.cpp's `--override-tensor`. If less
+  VRAM is free at a later start and the model runs out of it, it starts again with llama.cpp's own choice;
+- `--fit-target`, the VRAM llama.cpp keeps free (1024 MiB by default): 512 and 256, when part of the model is on the CPU
+  and `--cpu-weights` did not help.
+  With images on it is 256 from the start, beside the room the image encoder needs;
+- `--threads`: two cores less than llama.cpp's own, two thirds and half of them, when part of the model is still on the CPU;
+- `--ubatch-size`, how many tokens of a prompt it reads at once (512 by default): 1024 and 2048, kept only when prompts are
+  read at least 10% faster and answers are not slower. Not with `--cpu-weights`: the VRAM it takes is needed there.
+
+What wins is measured again against the defaults, and stays only when it wins both times. None of them changes what the
+model writes. It takes one to five minutes. The result is kept for this PC, the context and images: a change of one of
+them is measured anew, going back is not. Values put in the config by hand stay as they are. `MANTISSA_AUTO_TUNE=0`: only
+when asked.
 
 ### Several conversations at once
 
