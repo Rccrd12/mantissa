@@ -77,7 +77,7 @@ A 26B or 30B mixture of experts in 4 bits has 15–20 GB of experts, more than a
 * **The CPU computes the experts the card doesn't hold**, from RAM, while the GPU runs the rest of the layer; the Qwen4 engine also copies a share of them over PCIe.
 * **Prompts are read in big passes**, up to 4,096 tokens at a time on the MoE engine, so each layer's experts are copied to the card once for the whole pass, and the next layer's while this one runs. Experts go to the GPU 16 a launch, grouped by how many tokens picked them.
 * **The attention reads the conversation once.** Reading a prompt or writing, the heads and tokens that share keys and values go through them together on tensor cores, so an answer slows down little after a long prompt.
-* **Drafting.** A drafter guesses the next tokens and the model checks them all in one step, so the answer is the model's own. On the MoE engine the models whose GGUF carries an MTP block draft with it, and every model drafts from the conversation when it repeats something written before.
+* **Drafting.** A drafter guesses the next tokens and the model checks them all in one step, so the answer is the model's own. On the MoE engine every model drafts from the conversation when it repeats something written before. A GGUF's own MTP block drafts only with `--mtp-nextn 1`, because on 8 GB GLM-4.7-Flash is slower with it.
 
 ## Qwen3.8-Flash-Next, larger than the RAM
 
@@ -101,7 +101,7 @@ GSQ-RCO IQ2_XS is run here as Strata's tools pack it, with their expert profile 
 Mantissa reads GGUF files, so a new model can come in as soon as someone publishes it as a GGUF. What happens then depends on what the model is made of:
 
 1. **A new fine-tune or quant of a model Mantissa runs**, such as a Qwen4-35B-A3B fine-tune or another quant of Gemma 4 26B-A4B: it goes through that model's own setup and runs the same day, on the same engine.
-2. **A new model in the Qwen3 MoE or DeepSeek 2 family**: add it from the Models page and it runs the same day on the MoE engine, with no new version of Mantissa. If its GGUF carries an MTP block, it drafts with it.
+2. **A new model in the Qwen3 MoE or DeepSeek 2 family**: add it from the Models page and it runs the same day on the MoE engine, with no new version of Mantissa. If its GGUF carries an MTP block, `--mtp-nextn 1` drafts with it.
 3. **Another MoE, or a dense model**, of an architecture llama.cpp has: it runs on llama.cpp. A MoE can get an engine of Mantissa's later: its pieces are written, checked against llama.cpp token by token, and come with an update.
 4. **An architecture neither has**: the setup says so and downloads nothing. llama.cpp's update in Settings › Engines may bring it.
 
