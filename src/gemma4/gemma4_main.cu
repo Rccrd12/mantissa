@@ -1200,14 +1200,13 @@ __device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uin
 // only among the n_group_used groups of NE / n_group experts whose two best such scores sum highest (n_group > 1:
 // DeepSeek V3's group-limited routing, as llama.cpp's build_moe_ffn), and weighs a pick by its sigmoid without the
 // bias, over the picks' sum (norm_topk; at least 2^-14, llama.cpp's clamp).  Then the
-// pairs (token t, rank j) = p = t K + j go to the GPU (pgpu[p] = 1) when their expert is in the cache (tab != 0) or is
-// one of the pcie_frac share of the layer's experts off the card - the ones with the most tokens first, at most
-// pcie_max - that the GPU reads from mapped host memory over PCIe while the CPU computes the others.  The
-// GPU's grouped by expert in expert order (gptr / gdptr its gate-up and down rows), each group's entries in pair order
+// pairs (token t, rank j) = p = t K + j go to the GPU (pgpu[p] = 1) when their expert is in the cache (tab != 0), or
+// all of them in a layer the CPU lane does not compute (pcie: the GPU reads those off the card from mapped host memory
+// over PCIe).  The GPU's grouped by expert in expert order (gptr / gdptr its gate-up and down rows), each group's entries in pair order
 // (ent_tok = t, ent_dst = p); toff[t] = whether token t has a pair on the CPU.  When any has, the choices (-1 where
 // the GPU's), the weights and the experts' inputs z go out to the host and the bell rings.  log gets the choices
 // (the cache learns from them after the pass).
-// list2 != 0: the PCIe share is a second list of groups, its pointers and starts from index list2 on (ng[1] of them), so
+// list2 != 0: the experts read over PCIe are a second list of groups, its pointers and starts from index list2 on (ng[1] of them), so
 // that the cached experts do not wait for it; the first nstage point at the staging slots (stage, stage_slot bytes
 // each) that k_stage_experts fills from host memory - sid their experts, ng[2] how many - and any past them are read
 // in place.
@@ -1219,7 +1218,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
                                                    const float* __restrict__ dscale, float wsc,
                                                    const unsigned long long* __restrict__ tab,
                                                    const uint8_t* hgu, size_t gub, const uint8_t* hdn, size_t dnb,
-                                                   size_t dn_off, float pcie_frac, int pcie_max,
+                                                   size_t dn_off, bool pcie,
                                                    int list2, uint8_t* stage, size_t stage_slot, int nstage,
                                                    int32_t* __restrict__ sid,
                                                    const float* __restrict__ z, int E, int layer,
@@ -1304,23 +1303,8 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
         }
     }
     __syncthreads();
-    if (threadIdx.x == 0 && pcie_frac > 0.0f && pcie_max > 0) {
-        // the PCIe share: the experts off the card with the most tokens first (ties: the lower index)
-        int offl[kRouteMaxE], noff = 0;
-        for (int e = 0; e < NE; ++e)
-            if (coff[e]) offl[noff++] = e;
-        const int np = min(pcie_max, (int) (noff * pcie_frac + 0.5f));
-        if (np >= noff) {   // (all of them: a layer the CPU lane does not compute)
-            for (int a = 0; a < noff; ++a) pc[offl[a]] = 1;
-        } else
-        for (int a = 0; a < np; ++a) {
-            int best = a;
-            for (int b = a + 1; b < noff; ++b)
-                if (coff[offl[b]] > coff[offl[best]]) best = b;
-            const int tmp = offl[a]; offl[a] = offl[best]; offl[best] = tmp;
-            pc[offl[a]] = 1;
-        }
-    }
+    if (pcie)
+        for (int e = threadIdx.x; e < NE; e += blockDim.x) pc[e] = coff[e] ? 1 : 0;
     __syncthreads();
     // each expert's entries (start: their first, by an exclusive scan in expert order) and its group (gi: a scan of
     // the experts that have any) - in parallel, one thread an expert (a serial loop on one thread took ~27 us a layer)
@@ -1414,7 +1398,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
     }
 }
 
-// The PCIe share's experts from mapped host memory into their staging slots, 16 bytes a read with every thread's read
+// The experts read over PCIe, from mapped host memory into their staging slots, 16 bytes a read with every thread's read
 // in flight at once: a copy's speed (~22 GB/s on a PCIe 5.0 x8 link), where the matmuls reading the experts in place
 // get ~8.  On the GPU, as the experts are picked there and no copy can be queued from the host for them.  (As the
 // Qwen4 engine's fetch_blobs, src/kernels/cuda/verify_kernels.cu.)
@@ -2685,10 +2669,9 @@ struct Engine {
                          lane_reach ? "the CPU lane computes the missing ones, none read over PCIe"
                                     : "the CPU lane is off - a layer of them has a type it does not compute");
         if (cpu_threads > 0 && n_slots > 0 && lane_reach && cpu_types && g4cpu::available()) {
-            // (the lane's threads where the OS puts them: tied to the fastest cores, the bell's to the first, a phase
-            // waited for whichever worker a driver or another program had taken the core of.  MANTISSA_G4_PIN=1: tied)
-            const char* pv = std::getenv("MANTISSA_G4_PIN");
-            pool = std::make_unique<g4cpu::Pool>(cpu_threads, pv && std::atoi(pv) != 0);
+            // (the lane's threads where the OS puts them: tied to the fastest cores, a phase waited for whichever worker
+            // a driver or another program had taken the core of)
+            pool = std::make_unique<g4cpu::Pool>(cpu_threads);
             pool->set_spin_us(kLaneSpin);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
             if (const char* v = std::getenv("MANTISSA_G4_LANE_PROMPT")) lane_prompt = std::max(0, std::atoi(v));
@@ -2711,12 +2694,6 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_LANE_ONE")) lane_one = std::atoi(v) != 0;
         if (pool)
             if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
-        // MANTISSA_G4_UMWAIT_US=N (off by default; a CPU with WAITPKG): the lane's workers wait N us for the next
-        // batch, and the bell's thread for the GPU's ring, in umwait's light sleep instead of a spin
-        if (const char* v = std::getenv("MANTISSA_G4_UMWAIT_US"); v && std::atoi(v) > 0 && pool && g4cpu::has_umwait()) {
-            pool->set_wait_us(std::atoi(v));
-            bell_umwait = true;
-        }
         if (const char* v = std::getenv("MANTISSA_G4_CPU_PREFETCH")) g4cpu::set_prefetch(std::atoi(v));
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_SPLIT"); !v || std::atoi(v) != 0) {
             int widest = std::max(c.head_full, c.head_swa);
@@ -3224,20 +3201,6 @@ struct Engine {
         slot_key[slot] = key;
         return slot;
     }
-    // dev_learn's victim for an expert of layer li: the least used slot of a layer holding more than its floor
-    // (dev_floor * slots / layers), or of li itself once it holds its floor; never one admitted in this learn (-1: none)
-    int floor_victim(int li) const {
-        const int fl = (int) (dev_floor * n_slots / std::max(1, n_moe_layers));
-        int best = -1;
-        for (int sl = 0; sl < n_slots; ++sl) {
-            const int k2 = slot_key[sl];
-            if (k2 < 0 || touched[k2] == epoch || slot_cls[sl] > layer_cls[li]) continue;
-            const int l2 = k2 / c.n_expert;
-            if (!(layer_slots[l2] > fl || (l2 == li && layer_slots[l2] >= fl))) continue;
-            if (best < 0 || score[k2] < score[slot_key[best]]) best = sl;
-        }
-        return best;
-    }
     // dev_learn's victim for an expert of layer li under lfu: the least used slot that holds it (none: -1)
     int lfu_victim(int li) const {
         int best = -1;
@@ -3732,7 +3695,6 @@ struct Engine {
     }
     bool lane_prof = false;
     double lane_ph[5] = {};
-    bool bell_umwait = false;
     bool lane_fuse = true;   // MANTISSA_G4_LANE_FUSE=0: gate/up, then GELU and quantizing, in two waits
     // MANTISSA_G4_LANE_BENCH=1: the CPU lane alone, at load - a layer's n random experts for one token, called back to
     // back and a GPU layer's ~0.5 ms apart, with the workers' spin before they sleep at 0 and its default; and host
@@ -3873,26 +3835,19 @@ struct Engine {
     Bell *bell = nullptr, *bell_d = nullptr;
     uint32_t* d_seq = nullptr;
     unsigned long long *d_tab = nullptr, *h_tab = nullptr, *h_tab_d = nullptr, *d_gptr = nullptr, *d_gdptr = nullptr;
-    // the share of a layer's experts off the card that the GPU reads over PCIe while the CPU computes the rest
-    // (MANTISSA_G4_PCIE_SHARE; MANTISSA_G4_PCIE_MAX, at most that many a layer).  Off by default: on the RTX 5070
-    // Laptop a kernel's reads of mapped memory ran at ~8 GB/s, a third of a copy's, so 0.3 took decode from 30 to 19.5
-    // tok/s - the CPU computes an expert faster than the GPU reads it that way.  That was with the matmuls reading them
-    // in place; now k_stage_experts copies them into VRAM first (stage, n_stage slots of slot_bytes), beside the
-    // layer's cached experts on a stream of its own.
-    float pcie_frac = 0.0f;
-    int pcie_max = 8;
+    // the layers whose experts' types the CPU lane does not compute: k_stage_experts copies the missing ones into VRAM
+    // (stage, n_stage slots of slot_bytes), beside the layer's cached experts on a stream of its own.  The matmuls'
+    // own reads of mapped memory ran at ~8 GB/s on the RTX 5070 Laptop, a third of a copy's.
     uint8_t* stage = nullptr;
     int n_stage = 0, stage_blocks = 0;
     int32_t* d_sid = nullptr;
     cudaStream_t ss = nullptr;
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
-    // before the cache is sized: the staging slots' VRAM, when a decode pass may read experts over PCIe
+    // before the cache is sized: the staging slots' VRAM, when a layer needs them
     void stage_init() {
-        if (const char* v = std::getenv("MANTISSA_G4_PCIE_SHARE")) pcie_frac = (float) std::max(0.0, std::min(1.0, std::atof(v)));
-        if (const char* v = std::getenv("MANTISSA_G4_PCIE_MAX")) pcie_max = std::max(0, std::atoi(v));
         bool gpu_only = false;   // (a layer the CPU lane does not compute: all its missing experts come this way)
         for (const Layer& l : L) gpu_only |= !l.dense && l.pinned && !lane_types(l);
-        const int n = std::max(pcie_frac > 0 ? pcie_max : 0, gpu_only ? 2 * c.n_used : 0);
+        const int n = gpu_only ? 2 * c.n_used : 0;
         if (n == 0 || slot_bytes == 0 || cpu_threads == 0) return;
         if (cudaMalloc(&stage, (size_t) n * slot_bytes) != cudaSuccess) {
             cudaGetLastError();
@@ -3954,11 +3909,8 @@ struct Engine {
     double dev_gain = 1.5;
     int dev_admit_max = 16;   // (8 to 16: 54 -> 57% from the cache; with MTP 32 -> 33.4 tok/s on the RTX 5070 Laptop)
     long dev_skipped = 0, dev_gpu = 0, dev_cpu = 0;   // (an expert a layer a pass: in the table, not)
-    std::vector<int> learn_cand, learn_adm, layer_slots, learn_vict;   // dev_learn's
+    std::vector<int> learn_cand, learn_adm, learn_vict;   // dev_learn's
     std::vector<std::pair<long long, int>> learn_fly;                  // (admissions on their way: their order, their slot)
-    // MANTISSA_G4_ADMIT_FLOOR: each MoE layer keeps at least that share of slots / layers (0: off, 1: an equal share)
-    double dev_floor = 0.0;
-    int n_moe_layers = 0;
     std::vector<strata::kernels::NativeExpertLayout> nel;
     std::thread bell_thr;
     std::atomic<bool> bell_stop{false}, bell_nap{false};
@@ -3974,10 +3926,7 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_DEV_ROUTE")) dev_route = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_ADMIT_GAIN")) dev_gain = std::max(0.0, std::atof(v));
         if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX")) dev_admit_max = std::max(0, std::atoi(v));
-        if (const char* v = std::getenv("MANTISSA_G4_ADMIT_FLOOR")) dev_floor = std::min(1.0, std::max(0.0, std::atof(v)));
         if (const char* v = std::getenv("MANTISSA_G4_ADMIT_LAYER")) admit_per_layer = std::max(0, std::atoi(v));
-        n_moe_layers = 0;
-        for (int li = 0; li < c.n_layers; ++li) n_moe_layers += L[li].dense ? 0 : 1;
         if (!dev_route || !pool || n_slots == 0 || c.n_expert > kRouteMaxE || c.n_used > 32) return;
         const int E = c.n_embd;
         int ffe_max = 0;
@@ -4086,7 +4035,6 @@ struct Engine {
         auto busy = clk::now();
         uint32_t seen = bell_wakes.load();
         std::vector<CpuJob> jobs;
-        pool->pin_caller();
         for (unsigned spins = 0;;) {
             if (ring.load(std::memory_order_acquire)) {
                 ring.store(0, std::memory_order_relaxed);
@@ -4104,7 +4052,7 @@ struct Engine {
                 continue;
             }
             if (bell_stop.load(std::memory_order_relaxed)) return;
-            if (!bell_umwait || !g4cpu::umwait_while((const volatile uint32_t*) &bell->ring, 0, 20)) G4_PAUSE();
+            G4_PAUSE();
             if ((++spins & 63u) != 0) continue;
             const auto now = clk::now();
             if (const uint32_t wk = bell_wakes.load(); wk != seen) { seen = wk; busy = now; }
@@ -4129,26 +4077,19 @@ struct Engine {
                 if (const int key = li * c.n_expert + e; score[key] > 0 && !where.count(key)) keys.push_back(key);
         std::stable_sort(keys.begin(), keys.end(), [&](int a, int b) { return score[a] > score[b]; });
         ++epoch;   // (a victim may be any slot but one admitted here)
-        if (dev_floor > 0) {
-            layer_slots.assign(c.n_layers, 0);
-            for (int sl = 0; sl < n_slots; ++sl)
-                if (slot_key[sl] >= 0) ++layer_slots[slot_key[sl] / c.n_expert];
-        }
         CK(cudaEventRecord(ev_now, s));
         for (const int key : keys) {
             const int li = key / c.n_expert;
             int v = -1;
             if (free_for(key, false) < 0) {
-                v = dev_floor > 0 ? floor_victim(li) : lfu_victim(li);
+                v = lfu_victim(li);
                 if (v < 0) continue;
                 if (score[key] < std::max(1.0, dev_gain) * score[slot_key[v]]) {
-                    if (dev_floor > 0 || cls_size.size() > 1) continue;
+                    if (cls_size.size() > 1) continue;
                     break;   // (the rest are used less, and any slot would do)
                 }
-                if (dev_floor > 0) --layer_slots[slot_key[v] / c.n_expert];
             }
             admit(li, key % c.n_expert, ev_now, v);
-            if (dev_floor > 0) ++layer_slots[li];
             ++settled;
         }
         cudaStreamQuery(cs);   // (Windows: off to the GPU now)
@@ -4188,14 +4129,9 @@ struct Engine {
                                  [&](int a, int b) { return score[a] > score[b]; });
             ++epoch;   // (a victim may be any slot but one admitted here)
             learn_adm.assign(c.n_layers, 0);
-            if (dev_floor > 0) {
-                layer_slots.assign(c.n_layers, 0);
-                for (int sl = 0; sl < n_slots; ++sl)
-                    if (slot_key[sl] >= 0) ++layer_slots[slot_key[sl] / c.n_expert];
-            }
-            // slots of one size and no floor: the victims are the same for every layer, so found at once, the least used
+            // slots of one size: the victims are the same for every layer, so found at once, the least used
             // first (looking through a thousand slots for each candidate was half of the time between two passes)
-            const bool one_size = lfu && cls_size.size() <= 1 && dev_floor <= 0;
+            const bool one_size = lfu && cls_size.size() <= 1;
             size_t nv = 0;
             learn_vict.clear();
             if (one_size && !learn_cand.empty()) {
@@ -4216,7 +4152,7 @@ struct Engine {
                 if (learn_adm[li] >= admit_per_layer) { ++dev_skipped; continue; }
                 int v = -1;
                 if (lfu && free_for(key, false) < 0) {
-                    v = one_size ? (nv < learn_vict.size() ? learn_vict[nv] : -1) : dev_floor > 0 ? floor_victim(li) : lfu_victim(li);
+                    v = one_size ? (nv < learn_vict.size() ? learn_vict[nv] : -1) : lfu_victim(li);
                     if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) {
                         if (one_size) { dev_skipped += (long) (learn_cand.size() - ci); break; }   // (the rest are used less)
                         ++dev_skipped;
@@ -4225,9 +4161,7 @@ struct Engine {
                     if (one_size) ++nv;
                 }
                 if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
-                if (dev_floor > 0 && v >= 0) --layer_slots[slot_key[v] / c.n_expert];
                 admit(li, key % c.n_expert, ev_now, v);
-                if (dev_floor > 0) ++layer_slots[li];
                 ++learn_adm[li];
                 ++adm_all;
             }
@@ -4261,15 +4195,14 @@ struct Engine {
         const Layer& l = L[li];
         const int E = c.n_embd, K = c.n_used, NE = c.n_expert;
         const unsigned long long* tb = d_tab + (size_t) li * NE;
-        const float frac = !l.pinned ? 0.0f : l.cpu_ok ? pcie_frac : 1.0f;
-        const int pmax = !l.pinned ? 0 : l.cpu_ok ? pcie_max : kRouteMaxE;
-        const bool staged = stage && frac > 0 && pmax > 0 && l.gu_bytes % 16 == 0 && l.dn_bytes % 16 == 0;
+        const bool pcie = l.pinned && !l.cpu_ok;
+        const bool staged = stage && pcie && l.gu_bytes % 16 == 0 && l.dn_bytes % 16 == 0;
         const int list2 = staged ? dev_cap + 1 : 0;
         k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, c.sigmoid ? 1 : 0,
                                       d_ebias ? d_ebias + (size_t) li * NE : nullptr, c.n_group, c.n_group_used,
                                       d_dscale + (size_t) li * NE, c.w_scale, tb,
                                       l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off,
-                                      frac, pmax, list2, stage, slot_bytes, n_stage, d_sid, z, E,
+                                      pcie, list2, stage, slot_bytes, n_stage, d_sid, z, E,
                                       li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
                                       m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
         mark(2);
@@ -4295,7 +4228,7 @@ struct Engine {
         if (staged) {
             if (ss) CK(cudaStreamWaitEvent(s, ev_join, 0));
             else stage_on(s);
-            grouped(list2, d_ng + 1, std::min(pmax, T * K));
+            grouped(list2, d_ng + 1, std::min(kRouteMaxE, T * K));
         }
         k_moe_mix<<<dim3(T, 4), 256, 0, s>>>(d_pgpu, d_pw, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
     }
@@ -5428,63 +5361,6 @@ static std::vector<int> parse_ids(const std::string& s0) {
     return v;
 }
 
-// How many guesses the next MTP round drafts (0: a plain pass of one token), from what each count has cost: a round's
-// time (drafting and the target's pass) and the tokens it committed.  Each count's figure is its last 8 rounds' tokens
-// over the lower median of their times, as the Qwen4 engine's window (MANTISSA_WINDOW_ROBUST): a round's time has a
-// long tail that does not depend on the count, and a running mean carried a stall into the count chosen most.  A count's
-// first round does not count (it captures the pass's graph: on the RTX 5070 Laptop k 2 and 3 priced at 75 and 130 ms a
-// round by it, against 40 when measured on their own).  The count with the most tokens a millisecond is taken, and each
-// other is tried again once it has gone kStale rounds unmeasured.  The guesses never change the answer, only its
-// speed.  Off by default (MANTISSA_G4_MTP_ADAPT=1: on): on the RTX 5070 Laptop always 2 guesses decoded 48.6 tok/s,
-// the policy of before its clear lead and its fresh trials 45.4 - it kept 0 guesses after a few slow rounds of 2.
-struct DraftPolicy {
-    static constexpr int kStale = 32, kFirst = 3, kWin = 8, kMax = 16;
-    static constexpr double kLead = 1.1;
-    int kmax = 2;
-    bool on = false;
-    double ms[kMax + 1][kWin] = {}, tok[kMax + 1][kWin] = {};
-    int n[kMax + 1] = {}, seen[kMax + 1] = {};
-    long last[kMax + 1] = {};
-    long round = 0;
-    double rate(int k) const {   // tokens a millisecond, from the last min(n, kWin) rounds
-        const int m = std::min(n[k], kWin);
-        double t[kWin], tk = 0;
-        for (int i = 0; i < m; ++i) { t[i] = ms[k][i]; tk += tok[k][i]; }
-        std::sort(t, t + m);
-        const double med = t[(m - 1) / 2];
-        return med > 0 ? tk / m / med : 0;
-    }
-    int pick() {
-        ++round;
-        if (!on) return kmax;
-        for (int k = kmax; k >= 0; --k)
-            if (n[k] < kFirst) return k;
-        int best = kmax;   // (another count only with a clear lead: a round's tokens vary a lot)
-        for (int k = 0; k < kmax; ++k)
-            if (rate(k) > kLead * rate(kmax) && rate(k) > rate(best)) best = k;
-        for (int k = 0; k <= kmax; ++k)
-            if (k != best && round - last[k] > kStale) {   // (tried again: kFirst new rounds replace its figure)
-                n[k] = 0;
-                return k;
-            }
-        return best;
-    }
-    void add(int k, double round_ms, int tokens) {
-        if (k < 0 || k > kmax || round_ms <= 0) return;
-        last[k] = round;
-        if (seen[k]++ == 0) return;   // (its first round: the graph's capture)
-        ms[k][n[k] % kWin] = round_ms;
-        tok[k][n[k] % kWin] = tokens;
-        ++n[k];
-    }
-    void print(FILE* f) const {
-        std::fprintf(f, "mtp rounds by guesses:");
-        for (int k = 0; k <= kmax; ++k)
-            if (n[k]) std::fprintf(f, " %d: %d rounds, %.1f tok/s;", k, seen[k], 1000.0 * rate(k));
-        std::fprintf(f, "\n");
-    }
-};
-
 // How many of the suffix drafter's guesses are worth checking: the Qwen4 engine's policy, from how often guesses after
 // a match of that length held and what a round of that many tokens takes.  On GLM-4.7-Flash (RTX 5070 Laptop) always 3
 // gave 11% on a text that repeats itself (2 of 3 kept) and cost 3-5% on code and prose (1 in 3).
@@ -5533,7 +5409,7 @@ int main(int argc, char** argv) {
     std::string mtp;
     // (Gemma 4 26B-A4B on the RTX 5070 Laptop, min-p 0.6, 3 prompts x 4 answers: k 2 59 tok/s, k 3 64, k 4 68, with 82, 79
     //  and 78% of the guesses kept; k 6 54 against k 4's 67)
-    int mtp_k = 4;   // (the most guesses a round; DraftPolicy picks 0 .. mtp_k each round)
+    int mtp_k = 4;   // (the most guesses a round)
     // --mtp-nextn: the GGUF's own MTP block as the drafter.  Off by default: GLM-4.7-Flash UD-Q4_K_XL on the RTX 5070 Laptop
     // writes 40 tok/s with it and 51 without (55% of its guesses hold, and its experts are missed as the others')
     bool mtp_nextn = false;
@@ -5627,9 +5503,6 @@ int main(int argc, char** argv) {
     e.m_next_post = mtp_next_post;
     e.m_h_post = mtp_h_post;
     e.m_min_p = mtp_min_p;
-    DraftPolicy drafts_pol;
-    drafts_pol.kmax = mtp_k;
-    if (const char* v = std::getenv("MANTISSA_G4_MTP_ADAPT")) drafts_pol.on = std::atoi(v) != 0;
     LookupGate look(std::max(suffix_k, e.nextn_want ? mtp_k : 0) + 1);
     e.any_arch = any_arch;
     e.load(model, cache_gb);
@@ -5690,19 +5563,7 @@ int main(int argc, char** argv) {
             int t = pick(e.argmax()), pos = (int) toks.size();
             out.push_back(t);
             while ((int) out.size() < gen && !is_eos(t)) {
-                const double r0 = now_s();
-                const size_t o0 = out.size();
-                const int kp = drafts_pol.pick();
-                const int k = std::min({kp, gen - (int) out.size(), max_ctx - pos - 1});
-                if (kp == 0 && max_ctx - pos - 1 >= 1) {   // (a plain pass: the token after t, as without the drafter)
-                    e.forward(&t, 1, pos, true);
-                    t = pick(e.argmax());
-                    out.push_back(t);
-                    e.keep_hidden(e.last_row);
-                    pos += 1;
-                    drafts_pol.add(0, (now_s() - r0) * 1e3, 1);
-                    continue;
-                }
+                const int k = std::min({mtp_k, gen - (int) out.size(), max_ctx - pos - 1});
                 if (k < 1) break;
                 std::vector<int> v = e.mtp_draft(t, pos, k);
                 const int kk = (int) v.size();   // (--mtp-min-p: maybe fewer)
@@ -5719,9 +5580,7 @@ int main(int argc, char** argv) {
                 }
                 e.keep_hidden(j);
                 pos += j + 1;
-                if (k == kp) drafts_pol.add(k, (now_s() - r0) * 1e3, (int) (out.size() - o0));
             }
-            drafts_pol.print(stdout);
             e.mtp_prof_print(stdout);
         } else if (suffix_k > 0 && !all_logits && gen > 0) {
             // the suffix drafter's guesses, greedy: checked as the MTP's are, in one pass with the token before them
@@ -6217,7 +6076,6 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 const double rn = now_s();
-                if (pk >= 0 && !sfx_round) drafts_pol.add(pk, (rn - pr0) * 1e3, n_out - pn0);
                 // (a round of the block's own guesses counts as one of all it may make)
                 if (sfx_on && pr0 > 0 && (sfx_round || pk >= 0))
                     look.add(sfx_round, 1 + (sfx_round ? (int) drafts.size() : pk), j, sfx_match, (rn - pr0) * 1e3);
@@ -6228,7 +6086,7 @@ int main(int argc, char** argv) {
                     std::fputc('\n', stderr);
                 }
                 const bool mtp_now = e.mg || (e.nx && req_mtp != 0);
-                const int kp = mtp_now ? drafts_pol.pick() : 0;
+                const int kp = mtp_now ? mtp_k : 0;
                 const int k = mtp_now ? std::min({kp, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1}) : 0;
                 pk = k == kp ? kp : -1;   // (a round cut short by the budget is not measured)
                 pr0 = rn;
@@ -6271,8 +6129,7 @@ int main(int argc, char** argv) {
         if (sfx_on && e.s_drafted > sdr0)
             std::fprintf(stderr, "gemma4: suffix %ld of %ld guesses kept\n", e.s_accepted - sacc0, e.s_drafted - sdr0);
         if (e.mtp_on()) {
-            std::fprintf(stderr, "gemma4: mtp %ld of %ld guesses kept; ", e.m_accepted - acc0, e.m_drafted - dr0);
-            drafts_pol.print(stderr);
+            std::fprintf(stderr, "gemma4: mtp %ld of %ld guesses kept\n", e.m_accepted - acc0, e.m_drafted - dr0);
             e.mtp_prof_print(stderr);
         }
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);

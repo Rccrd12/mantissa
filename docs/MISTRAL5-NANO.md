@@ -167,7 +167,7 @@ not fit in RAM is paged in from the SSD by Windows.
 **Mantissa** puts the dense parts in VRAM too, but:
 
 - **requantizes them from Q8_0 to Q5_0 on load** (`NEMO_DENSE_Q=5`), from 4.59 to 3.34 GB (the output head stays
-  Q8_0 unless `NEMO_DENSE_Q_HEAD=1`);
+  Q8_0);
 - turns all remaining VRAM into a **cache of frequently selected experts** (on AtomicChat's file 1,379 experts with
   Q5_0 dense weights, 671 with Q8_0; on `UD-IQ2_XXS` 1,387), admitted by selection frequency on a background thread
   (`NEMO_ADMIT_ASYNC`);
@@ -565,20 +565,22 @@ guesses on code; verifying only guesses whose experts are already cached on the 
 
 ## 9. Negative results
 
+A dash under Setting: the code is gone too, so there is nothing left to set.
+
 | Attempt | Setting | Result | Why |
 |---|---|---|---|
-| Custom RAM tier, read straight from the SSD | `NEMO_TIER` | 7.4-8.5 vs 13.4-14.8 tok/s | small reads are slow on this SSD (section 7.4) |
+| Custom RAM tier, read straight from the SSD | – | 7.4-8.5 vs 13.4-14.8 tok/s | small reads are slow on this SSD (section 7.4) |
 | The same, in chunks across threads | – | worse than whole reads | same |
-| Experts copied to private memory | `NEMO_ARENA_GB` | no stable gain | memory taken from the page cache is missed elsewhere |
-| Experts locked in RAM | `NEMO_LOCK_GB` | no gain | same |
-| Minimum working set | `NEMO_WS_GB` | no gain | same |
-| Freeing RAM pages of weights already in VRAM | `NEMO_RAM_FREE` | 15% fewer SSD reads, same speed (17.9 vs 18.1) | page-fault latency matters, not volume |
-| Splitting lane experts with the GPU | `NEMO_SPLIT` | slower | copying costs more than computing on the CPU |
-| MMQ for the decoded token | `NEMO_GEN_MMQ` | slower | MMQ pays off only with many tokens |
+| Experts copied to private memory | – | no stable gain | memory taken from the page cache is missed elsewhere |
+| Experts locked in RAM | – | no gain | same |
+| Minimum working set | – | no gain | same |
+| Freeing RAM pages of weights already in VRAM | – | 15% fewer SSD reads, same speed (17.9 vs 18.1) | page-fault latency matters, not volume |
+| Splitting lane experts with the GPU | – | slower | copying costs more than computing on the CPU |
+| MMQ for the decoded token | – | slower | MMQ pays off only with many tokens |
 | IQ2 grid via gathers | – | no gain | – |
 | Longer spin, or `umwait` | – | 21.4-25.2, within noise | – |
 | Choosing admissions during GPU work | ff483fa | 21.05 vs 21.33 | reverted (066a7d1) |
-| Threads pinned to cores | `NEMO_CPU_PIN` | -16% | section 7.1 |
+| Threads pinned to cores | – | -16% | section 7.1 |
 | 16 lane threads | `NEMO_CPU_THREADS` | 11.92 vs 19.5-20.6 | low-power E-cores stall each layer |
 | Dense weights in Q4_0 | `NEMO_DENSE_Q=4` | +2% speed, perplexity 10.80 | quality loss too large |
 | Bigger prompt batch alone | `NEMO_BATCH` | +13% | at 2048 it shrank the VRAM cache until the mixer buffers were capped (`NEMO_PCH`) |
@@ -726,7 +728,7 @@ replaced trial and error.
 
 **Day 2, 18 December.** From 7.7 against 12.15 tok/s on code:
 
-1. Custom RAM tier, three versions (bfbfd39, 2a16dd2, 7092c56), off by default (section 9).
+1. Custom RAM tier, three versions (bfbfd39, 2a16dd2, 7092c56), left off and later removed (section 9).
 2. Administrator profile with WPR/ETW (section 7.1).
 3. Unpinned threads and mutex-free pool (e15c03f): 17.35 against 14.01.
 4. MTP, second round (section 8.1); left off.
@@ -734,7 +736,7 @@ replaced trial and error.
 6. Long context before top-k attention: prefill 312 / 325 / 275 / 194 tok/s and decode 23.7 / 21.8 / 19.4 / 16.7 at
    4K / 16K / 32K / 64K.
 7. Top-k attention (fae5f60): sections 6.2 and 6.3.
-8. Thread sweep, `NEMO_RAM_FREE` (c6e7d53, off by default in 6d19fcf), admissions during GPU work (ff483fa, reverted).
+8. Thread sweep, RAM pages of weights already in VRAM dropped (c6e7d53, off by default in 6d19fcf), admissions during GPU work (ff483fa, reverted).
 
 **19-21 December, Unsloth's files.**
 
@@ -763,8 +765,6 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_ROWS` | 512 | prefill: tokens of a pass a dense product takes at a time |
 | **`NEMO_DENSE_Q`** | Q8_0; **5** | dense weights in VRAM as Q5_0 (5) or Q4_0 (4) |
 | `NEMO_ATTN_IDX` | on | attention over the indexer's top-k only; 0 for full |
-| `NEMO_RAM_FREE` | off | drop RAM pages of weights already in VRAM |
-| `NEMO_CPU_PIN` | off | pin each lane thread to a core |
 | `NEMO_GUESS` | 10 | next layer's experts requested ahead; 0 for none |
 | `NEMO_GEN_PREFETCH` | on | request the lane's experts as soon as they are picked |
 | `NEMO_PF_THREADS` | 4 | threads that request those experts from the SSD |
@@ -781,11 +781,7 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_ADMIT` | 16 | experts a generated token may admit to the cache |
 | `NEMO_FREQ_SHIFT` | 8 | pick counts shifted right once a prompt is read, less for a prompt under 4,096 tokens (31 clears them) |
 | `NEMO_FREQ_HALF` | 128 | generated tokens between two halvings of the pick counts |
-| `NEMO_GEN_MMQ` | off | MMQ for the decoded token |
-| `NEMO_SPLIT`, `NEMO_SPLIT_MAX` | off | split lane experts with the GPU |
-| `NEMO_TIER` | off | the engine's own RAM tier |
-| `NEMO_ARENA_GB`, `NEMO_LOCK_GB`, `NEMO_WS_GB` | off | memory experiments |
-| `NEMO_UP_CHUNK`, `NEMO_DN_CHUNK` | 128 / 32 | rows per lane task |
+| `NEMO_UP_CHUNK`, `NEMO_DN_CHUNK` | 256 / 64 | rows per lane task |
 | `NEMO_MTP_DRAFT` | 2 | drafts per step with `--mtp`, 1 to 3 |
 | `NEMO_CKPT`, `NEMO_CKPT_EVERY` | 8 / 128 | recurrent-state snapshots kept, and decoded tokens between two |
 | `NEMO_PROFILE` | off | per-token time breakdown in the log |
