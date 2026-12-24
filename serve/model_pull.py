@@ -150,6 +150,10 @@ def gemma4_offered(ccs: list) -> bool:
 def engine_missing(family: str, ccs: list | None = None) -> str | None:
     """Why another model of this family (tools/model_add.py's verdict) can't be set up here, or None when it can: the
     engine isn't in this Mantissa (a release without it), or this PC's GPU can't run it."""
+    if family == "llama":                              # (its engine is downloaded with the first model)
+        import llamacpp
+        ccs = _nvidia_ccs() if ccs is None else ccs
+        return llamacpp.unsupported() or (None if not ccs or max(ccs) >= llamacpp.MIN_CC else "this PC's GPU can't run its engine")
     exe, low = {"ik2": (IK2_EXE, INKLING_MIN_CC), "gemma4": (GEMMA4_EXE, GEMMA4_MIN_CC),
                 "moe": (GEMMA4_EXE, GEMMA4_MIN_CC), "mistral5": (MISTRAL5_EXE, MISTRAL5_MIN_CC)}.get(family, (None, 0))
     if exe is None:

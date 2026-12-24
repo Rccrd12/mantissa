@@ -741,7 +741,7 @@ def check_pc(a) -> dict:
 
     total, avail = mem_gb()
     ok(f"RAM: {total:.0f} GB, {avail:.0f} GB available now" +
-       ("" if total >= 60 else " - it runs with 32 GB; more RAM keeps more experts close and is faster"))
+       ("" if total >= 60 or MOE_SOURCE.get("family") == "llama" else " - it runs with 32 GB; more RAM keeps more experts close and is faster"))
     pf = S.page_file_gb()
     need_pf = int(vram + 8.999)   # the card's memory and the pinned RAM tier are both charged to RAM + page file
     if pf is not None and pf < need_pf:
@@ -2017,6 +2017,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     model = (pack, "the pack") if pack is not None or gguf is None else (gguf, "the model file")
     for p, what in ((Path(cfg.get("exe", "")), "the engine"), model,
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
+        if what == "the tokenizer" and config_family(cfg) == "llama":   # (llama.cpp reads the GGUF's)
+            continue
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
@@ -2403,6 +2405,9 @@ def bench(cfg_path: Path, version: str) -> int:
     way the dashboard starts it.  Writes mantissa-bench.txt (--report includes it).  A few minutes."""
     import urllib.request
     cfg = read_json(cfg_path)
+    if config_family(cfg) == "llama":
+        fail("--bench measures Mantissa's own engines, and this model runs on llama.cpp",
+             "the Monitor shows its speed as it answers")
     port = cfg.get("port") or 8080
     try:
         urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2)
@@ -2565,7 +2570,7 @@ def set_up(a, prev: dict) -> Path | None:
         return pc_tuning(a, set_up_gemma4(a, of("gemma4"), pc, prev))
     if family == "mistral5":                           # (no PC tuning of its own yet)
         return set_up_mistral5(a, of("mistral5"), pc, prev)
-    if family == "moe":                                # (--add-model: another MoE model - no PC tuning of its own yet)
+    if family in ("moe", "llama"):                     # (--add-model: another model - no PC tuning of its own yet)
         return set_up_moe(a, {}, pc, prev)
     S.model_named(getattr(a, "qwen_shown", None) or QWEN_SHOWN)
     return pc_tuning(a, set_up_qwen(a, of("qwen"), pc, choosing))
@@ -2609,6 +2614,12 @@ def inkling_gpu(pc: dict) -> dict | None:
     for (sm_80 on), or None."""
     fit = [g for g in pc["gpus"] if int(g.get("arch") or 0) >= INKLING_MIN_CC and not g.get("unified_memory")]
     return max(fit, key=lambda g: g["vram_gb"]) if fit else None
+
+
+def llama_here(pc: dict) -> bool:
+    """Whether llama.cpp has a build for this PC and a GPU of it."""
+    import llamacpp
+    return llamacpp.unsupported() is None and any(int(g.get("arch") or 0) >= llamacpp.MIN_CC for g in pc["gpus"])
 
 
 def choose_family(a, prev: dict, pc: dict) -> str:
@@ -2813,7 +2824,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         "add_contexts": [{"value": c, "label": context_label(c), "note": None} for c in MOE_CONTEXTS],
         "add_context": MOE_DEFAULT_CONTEXT,
         "add_families": (["qwen"] if not tier["small"] else []) + (["ik2"] if g is not None else []) +
-                        (["gemma4", "moe"] if gem is not None else [])})
+                        (["gemma4", "moe"] if gem is not None else []) + (["llama"] if llama_here(pc) else [])})
     if not got:
         return None
     if got["model"] == "add":                          # (another model: as --add-model, its header read on the card)
@@ -4045,9 +4056,12 @@ def any_option_args(a, ap) -> None:
 #     llama.cpp, any other of its blocks with --arch-untested): set_up_moe below - downloaded pinned to the repository's
 #     commit and checked by sha256 (or used where it is), its tokenizer and chat template written from it, a config of its
 #     own, mantissa-<model>-<quant>.json; text only and without a drafter, not measured by Mantissa;
+#   * every other model llama.cpp runs (dense ones among them): the same set_up_moe, on llama.cpp's own release
+#     (tools/llamacpp.py: downloaded once into build-llama/), which reads the tokenizer and the template itself;
 #   * anything else: the setup stops, saying what is missing.
 MOE_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
 MOE_DEFAULT_CONTEXT = 32768
+DENSE_DEFAULT_CONTEXT = 16384   # (a dense model's layers and its context share the VRAM)
 MOE_SOURCE: dict = {}          # the model --add-model looked at: tools/model_add.py's verdict
 # the sampling a GGUF may carry (llama.cpp's general.sampling.*), as the config's sampling names it
 GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p": "top_p",
@@ -4084,7 +4098,7 @@ def add_model_look(source: str) -> dict:
 def add_model_said(v: dict) -> dict:
     """The model added, as the setup's output says it: what it is, its warnings."""
     ok(f"{v['file_name']}" + (f" {v['quant']}" if v.get("quant") else "") + f": {v['architecture']}, "
-       + (f"{v['size_gb']:.1f} GB, " if v.get("size_gb") else "") + f"its header checked - the {v['engine']} runs it")
+       + (f"{v['size_gb']:.1f} GB, " if v.get("size_gb") else "") + f"its header checked - {'' if v['family'] == 'llama' else 'the '}{v['engine']} runs it")
     for w in v["warnings"]:
         warn(w)
     for n in v.get("notes") or []:
@@ -4112,7 +4126,7 @@ def add_model_route(a, v: dict) -> None:
     else:
         MOE_SOURCE.clear()
         MOE_SOURCE.update(v)
-        a.family = "moe"
+        a.family = fam
 
 
 def add_model_args(a, ap) -> None:
@@ -4147,8 +4161,8 @@ def moe_form(v: dict) -> dict:
             "download_gb": sum(x[0] for x in m["files"].values()) / 1e9, **({"gated": True} if v.get("gated") else {})}
 
 
-def moe_sampling(gguf: Path) -> dict:
-    """The sampling the model's file names (general.sampling.*), else the MoE family's default."""
+def moe_sampling(gguf: Path, family: str = "moe") -> dict:
+    """The sampling the model's file names (general.sampling.*), else its family's default."""
     try:
         from gguf_reader import GGUFFile
         md = GGUFFile(gguf).metadata
@@ -4159,7 +4173,65 @@ def moe_sampling(gguf: Path) -> dict:
         x = md.get(k)
         if isinstance(x, (int, float)) and not isinstance(x, bool):
             own[name] = int(x) if name == "top_k" else round(float(x), 4)
-    return own or dict(Q.MODEL_DEFAULTS["moe"][0])
+    return own or dict(Q.MODEL_DEFAULTS[family][0])
+
+
+def llama_step(a) -> None:
+    """llama.cpp's step 4: its release, downloaded once and checked (tools/llamacpp.py)."""
+    import llamacpp
+    if not prebuilt():
+        tools_step(a)
+    step(4, "llama.cpp")
+
+    def at(done, total, i, n):
+        S.progress(f"llama.cpp, file {i + 1} of {n}: {done / 1e6:.0f} of {total / 1e6:.0f} MB", (i + done / total) / n if total else None)
+    try:
+        have = llamacpp.installed()
+        b = have or llamacpp.install(progress=at)
+    except llamacpp.Problem as e:
+        fail(str(e), "check the connection, and try again")
+    if not have:
+        S.progress()
+    ok(f"engine: llama.cpp {llamacpp.shown(b)}")
+
+
+def llama_vision_step(a, v: dict, d: Path, gguf: Path) -> dict | None:
+    """Step 7 for a model on llama.cpp (--no-vision: text only): its image encoder, the mmproj file its repository has
+    (downloaded into <model folder>/vision) or beside the GGUF on this PC, as the config's "vision" entry; None: none."""
+    if getattr(a, "no_vision", False):
+        return None
+    import hf_quant
+    if v.get("path"):
+        name = hf_quant.projector([x.name for x in gguf.parent.glob("*.gguf")])
+        f = gguf.parent / name if name else None
+        if f is None or MI.whole_gguf(f) is not None:
+            return None
+        step(7, "images (the vision encoder)")
+        ok(f"pictures: ON - {f.name}, used where it is")
+        return {"mmproj": str(f)}
+    try:
+        sha = hf_quant.commit(v["repo"])
+        tree = hf_quant.tree(v["repo"], sha)
+        mm = hf_quant.projector(tree, next((x["path"] for x in tree if x["path"].rsplit("/", 1)[-1] == gguf.name), ""))
+    except (OSError, ValueError, SystemExit) as e:
+        have = sorted((d / "vision").glob("*.gguf")) if (d / "vision").is_dir() else []
+        if have and MI.whole_gguf(have[0]) is None:
+            return {"mmproj": str(have[0])}
+        warn(f"the vision encoder could not be looked for ({e}): the model reads text only ({ME} --setup asks again)")
+        return None
+    if mm is None or not mm.get("sha256"):
+        return None
+    step(7, "images (the vision encoder)")
+    folder, _, name = mm["path"].rpartition("/")
+    f = d / "vision" / name
+    form = {"about": f"{v['file_name']}'s vision encoder (it lets the model read pictures)", "repo": v["repo"], "revision": sha,
+            "folder": folder, "files": {name: mm["size"]}, "sha256": {name: mm["sha256"]}, "download_gb": mm["size"] / 1e9,
+            "format": "mmproj", **({"gated": True} if v.get("gated") else {})}
+    if file_incomplete(form, f) and not offer_download(a, f"the vision encoder ({mm['size'] / 1e9:.1f} GB)", d / "vision", [f], form, addon=True):
+        warn(f"the vision encoder was not downloaded: the model reads text only ({ME} --setup asks again)")
+        return None
+    ok(f"pictures: ON - {name}")
+    return {"mmproj": str(f)}
 
 
 def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
@@ -4170,13 +4242,18 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
     v = MOE_SOURCE
     if not v:
         fail("no model to add", f"run {ME} --setup --add-model ORG/NAME:QUANT")
+    on_llama = v["family"] == "llama"                  # (llama.cpp, the second engine: no engine to compile, no
+                                                       #  tokenizer to write, every GPU chosen)
     name = v["file_name"]
     S.model_named(name)
     if in_window():
-        S.UI.plan(INKLING_STEPS)
+        S.UI.plan({**INKLING_STEPS, 7: "Download"} if on_llama and not getattr(a, "no_vision", False) else INKLING_STEPS)
     chose = pc is not None
     pc = pc or check_pc(a)                             # 1
     g = gemma4_gpu(pc)
+    if g is None and on_llama:
+        fail(f"{name} runs on llama.cpp, which needs an NVIDIA GPU from the RTX 20 series on (compute capability 7.5)",
+             "set up Qwen4-35B-A3B instead")
     if g is None:
         fail(f"{name} runs on Mantissa's MoE engine, which needs an NVIDIA GPU from the RTX 20 series on (compute "
              "capability 7.5)", "set up Qwen4-35B-A3B instead")
@@ -4190,7 +4267,8 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
     prev_ctx = int(old_args[old_args.index("--max-context") + 1]) if "--max-context" in old_args[:-1] else None
     trained = int(v.get("context_trained") or 0)
     contexts = [c for c in MOE_CONTEXTS if not trained or c <= trained] or [min(MOE_CONTEXTS)]
-    ctx = choose_context(a, prev_ctx, contexts, min(MOE_DEFAULT_CONTEXT, contexts[-1]))
+    ctx = choose_context(a, prev_ctx, contexts, min(DENSE_DEFAULT_CONTEXT if on_llama and not v.get("experts_gib") else
+                                                      MOE_DEFAULT_CONTEXT, contexts[-1]))
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
     other = (before or {}).get("installer") or {}
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
@@ -4201,7 +4279,10 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
         models = ask_models_dir(models, float(v.get("size_gb") or 0) + 1, folder)
     d = models / folder
     ok(f"model folder: {d}")
-    engine_step(a, pc, "mantissa-gemma4", g)           # (3), 4
+    if on_llama:
+        llama_step(a)                                  # (3), 4
+    else:
+        engine_step(a, pc, "mantissa-gemma4", g)       # (3), 4
     step(5, f"the model ({name})")                     # 5
     if local is not None:
         import gguf_inspect as GI
@@ -4220,9 +4301,10 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
                 return None
         gguf = shards[0]
         ok(f"{name}: {sum(s.stat().st_size for s in shards) / 1e9:.1f} GB" + ("" if in_window() else f" in {d}"))
-    step(6, "the tokenizer")                           # 6
     tok = d / "tokenizer"
-    if not (tok / "vocab.json").exists() or (local is not None and pack_stale(d, shards)):
+    if not on_llama:
+        step(6, "the tokenizer")                       # 6
+    if not on_llama and (not (tok / "vocab.json").exists() or (local is not None and pack_stale(d, shards))):
         say("  Writing the tokenizer and the chat template from the model file ...")
         import strata_tokenizer
         try:
@@ -4231,19 +4313,28 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
             fail(f"{name}'s tokenizer could not be read ({e})", "choose another model or file")
         if local is not None:
             stamp_pack(d, shards)
-    ok("tokenizer: written from the model file")
+    if not on_llama:
+        ok("tokenizer: written from the model file")
+    vision = llama_vision_step(a, v, d, gguf) if on_llama else None   # 7
     step(8, "the configuration" if in_window() else "the configuration and the start script")   # 8
     port = a.port or old.get("port") or 8080
     args = ["--model", str(gguf), "--max-context", str(ctx)] + (["--arch-untested"] if v.get("untested") else [])
-    for f in GEMMA4_KEPT_FLAGS:                        # (the Models page's engine settings, kept)
+    for f in () if on_llama else GEMMA4_KEPT_FLAGS:    # (the Models page's engine settings, kept)
         if f in old_args[:-1]:
             args += [f, old_args[old_args.index(f) + 1]]
-    sampling = moe_sampling(gguf)
-    inst = {"family": "moe", "quant": v["source"], "external": True, "shown": name,
+    sampling = moe_sampling(gguf, v["family"])
+    inst = {"family": v["family"], "quant": v["source"], "external": True, "shown": name,
             "architecture": v["architecture"], "untested": bool(v.get("untested")), "model_sampling": sampling}
     cfg = {"exe": str(GEMMA4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok), "model_name": Q.slug(name),
            "gpu": [g["index"]], "sampling": sampling, "reasoning_effort": Q.MODEL_DEFAULTS["moe"][1],
            "lib_dirs": [str(BUILD)], "port": port}
+    if on_llama:
+        import llamacpp
+        fit = [x["index"] for x in pc["gpus"] if int(x.get("arch") or 0) >= llamacpp.MIN_CC and not x.get("unified_memory")]
+        cfg = {"exe": str(llamacpp.exe()), "args": args, "cwd": str(ROOT), "model_name": Q.slug(name), "gpu": fit,
+               "sampling": sampling, "port": port}
+        if vision:                                      # (Images switched off on the Models page stays off)
+            cfg["vision_off" if old.get("vision_off") and not old.get("vision") else "vision"] = vision
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if (old.get(k) if old.get(k) is not None else (before or {}).get(k)) is not None:
             cfg[k] = old.get(k) if old.get(k) is not None else before[k]
