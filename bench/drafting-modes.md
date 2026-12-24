@@ -6,8 +6,8 @@ laptop, quant and engine, the settings interleaved.
 | Setting | What the engine runs (as `serve/models.py` writes it) | Bench arm |
 |---|---|---|
 | **Auto** | DFlash 2 and the MTP drafter, each round drafted by the faster one on text as predictable as this (`--draft-switch`, `--spec 8`, the MTP's rounds up to 3 with min-p 0.5) | `auto` |
-| **DFlash 2** (the default when both drafters are on the PC, since 2026-12-11) | the block drafter alone, windows up to 8 (`--dflash2`, `--spec 8`) | `df` |
-| **MTP** | the MTP drafter from Qwen's updated layer, as many drafts a round as pay, up to 7 (`--spec 8`; 2 when likely, `--spec 3 --spec-min-p 0.3`, until 2026-12-23) | `mtp3p` |
+| **DFlash 2** (the default from 2026-12-11 to 2026-12-23) | the block drafter alone, windows up to 8 (`--dflash2`, `--spec 8`) | `df` |
+| **MTP** (the default since 2026-12-24) | the MTP drafter from Qwen's updated layer, as many drafts a round as pay, up to 7 (`--spec 8`; 2 when likely, `--spec 3 --spec-min-p 0.3`, until 2026-12-23) | `mtp3p` |
 | **Off** | the MTP drafter loaded, its windows capped at 1 token (`--mtp-max-t 1`) | `off` |
 
 The prompts, each with every setting in turn, three cycles (medians):
@@ -82,7 +82,8 @@ slows it on average; and as it comes, with the model and the context alone. Medi
 | Reading the 6,300 tokens | 2,442 | 2,365 | 2,393 | 1,179 | 535 |
 | Most VRAM used, MB | 6,334 | 6,376 | 6,310 | 7,308 | 6,196 |
 
-Over the fourteen prompts of the two tables the MTP has the best geometric mean, 99 tok/s against 97 with the others.
+Over the fourteen prompts of the two tables the MTP has the best geometric mean, 99 tok/s against 97 with the others. It is
+the default from here on: level on average, and ahead where Qwen writes slowest, prose and chat.
 
 ### 2026-12-12
 

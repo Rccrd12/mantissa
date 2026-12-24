@@ -1917,7 +1917,7 @@ def keep_args(old: list, new: list, flags: tuple) -> list:
 
 
 def speed_calibration(cfg_path: Path, why: str = "") -> bool:
-    """The speed calibration: the DFlash 2 drafter against the MTP drafter when the config has it
+    """The speed calibration: the DFlash 2 drafter against the MTP drafter when the config has both
     (qwen_dflash2_calibration), then - when the MTP drafter is the one kept - the MTP drafter or none
     (qwen_draft_calibration), measured on this PC."""
     if qwen_dflash2_calibration(cfg_path):
@@ -1949,7 +1949,14 @@ def drafting_choice(a, drafter: str, minutes: str) -> str:
 
 DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights", "--dflash2-tap")   # (serve/models.py's)
 DRAFT_SWITCH = "--draft-switch"                    # Drafting Auto: the MTP and DFlash 2 take turns (serve/models.py's)
-DFLASH2_MARGIN = 0.05                              # the MTP drafter replaces DFlash 2 only when this much faster
+DRAFTER_MARGIN = 0.05                              # the other drafter replaces the config's only when this much faster
+
+
+def drop_flag(args: list, name: str) -> None:
+    """The flag `name` and its value out of args (in place)."""
+    if name in args[:-1]:
+        i = args.index(name)
+        del args[i:i + 2]
 
 
 def dflash2_flags(args: list) -> list:
@@ -1964,28 +1971,37 @@ def dflash2_flags(args: list) -> list:
 
 def without_dflash2(args: list) -> list:
     """args (in place) drafting with the MTP drafter instead of DFlash 2: none of its flags, the MTP drafter's windows
-    (--spec: Q.qwen4_mtp_spec - 5 from Qwen's updated MTP layer, 2 from the one before)."""
+    (--spec: Q.qwen4_mtp_spec - 8 from Qwen's updated MTP layer, 2 from the one before), without Drafting Auto's cap."""
+    if DRAFT_SWITCH in args:
+        drop_flag(args, "--mtp-max-t")
     if "--dflash2" in args[:-1] and "--spec" in args[:-1]:
         mtp = args[args.index("--mtp") + 1] if "--mtp" in args[:-1] else None
         args[args.index("--spec") + 1] = str(Q.qwen4_mtp_spec(mtp))
     for f in DFLASH2_FLAGS:
-        if f in args[:-1]:
-            i = args.index(f)
-            del args[i:i + 2]
+        drop_flag(args, f)
     while DRAFT_SWITCH in args:                        # (Drafting Auto needs DFlash 2)
         args.remove(DRAFT_SWITCH)
     return args
 
 
+def with_dflash2(args: list, flags: list) -> list:
+    """args (in place) drafting with DFlash 2 instead of the MTP drafter: its flags (a config's "dflash2_off") and its
+    windows."""
+    drop_flag(args, "--mtp-max-t")                     # (Drafting off: the MTP's)
+    if "--spec" in args[:-1]:
+        args[args.index("--spec") + 1] = str(QWEN4_DFLASH2_SPEC)
+    args += flags
+    return args
+
+
 def keep_drafting(cfg_path: Path, on: bool) -> None:
-    """The user's choice instead of the speed calibration: the config drafts with its MTP drafter (on) or not, and
+    """The user's choice instead of the speed calibration: the config drafts with its drafter (on) or not, and
     installer.mtp_calibration records the choice - so a start does not measure by itself (--calibrate measures any
     time)."""
     cfg = read_json(cfg_path)
     args = cfg.get("args") or []
-    if "--mtp-max-t" in args[:-1]:
-        i = args.index("--mtp-max-t")
-        del args[i:i + 2]
+    if not (on and DRAFT_SWITCH in args):              # (Drafting Auto's cap stays)
+        drop_flag(args, "--mtp-max-t")
     if "--mtp" not in args[:-1]:   # (the server needs the drafter loaded either way)
         args += ["--mtp", str(Path(args[args.index("--pack") + 1]) / "mtp")]
     if not on:
@@ -4834,7 +4850,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     """mantissa-qwen4-35b.json and its start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
     that holds the n-gram table (unsloth's shard 2), else the GGUF itself.  dflash2: the DFlash 2 drafter's folder -
-    it drafts in place of the MTP drafter, in windows of up to QWEN4_DFLASH2_SPEC tokens.  langfix: the language
+    switched off beside an MTP drafter of Qwen's updated layer ("dflash2_off": the Models page and the speed calibration
+    can put it on), drafting in place of one of the layer before.  langfix: the language
     correction's file (MANTISSA_LANGFIX in the config's env), None to run without it."""
     step(8, "the configuration" if in_window() else "the configuration and the start script")
     port = a.port or 8080
@@ -4844,10 +4861,17 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     tier = tier or qwen4_tier(max(0.0, qwen4_vram_gib(pc["gpus"]) - ballast_gib(a)))
     # the Qwen path: the pack, the model file for its native weights and its n-gram table, the MTP drafter's decode
     # windows (Q.qwen4_mtp_spec: 8 tokens from Qwen's updated MTP layer, 2 from the one before) or DFlash 2's, where it
-    # measures faster (qwen_draft_calibration, qwen_dflash2_calibration), prompts in the tier's chunks, the expert cache
+    # drafts (qwen_dflash2_calibration, qwen_draft_calibration measure them), prompts in the tier's chunks, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
     # qwen4_kv chose it: --kv-resident, the KV cells past QWEN4_KV_VRAM of the VRAM in pinned RAM; 4-bit, all in VRAM
-    spec = str(QWEN4_DFLASH2_SPEC if dflash2 else Q.qwen4_mtp_spec(pack / "mtp"))
+    # (2026-12-24: the MTP drafter drafts by default, DFlash 2 where the MTP is of the layer before.  Warm through the
+    #  server on the 8 GB laptop, GSQ-RCO IQ3_XXS, tok/s, MTP / DFlash 2: Italian prose 71.8 / 61.9, chat 84.9 / 79.0,
+    #  code 109.2 / 111.4, maths 109.9 / 117.3, long JSON 178.6 / 196.1; the geometric mean of 14 texts 98.8 / 97.1.  Level on
+    #  average, and the MTP is ahead where Qwen writes slowest.  Until then DFlash 2 alone, since 2026-12-11: the MTP
+    #  wrote 91.0 on six prompts, DFlash 2 107.2, and Auto, 105.4, lost about a round at each switch of drafter)
+    updated = bool(Q.mtp_source(pack / "mtp").get("layer"))
+    dflash2_on = bool(dflash2) and not updated and not old.get("dflash2_off")   # (switched off before: it stays off)
+    spec = str(QWEN4_DFLASH2_SPEC if dflash2_on else Q.qwen4_mtp_spec(pack / "mtp"))
     args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", spec, "--prefill",
             tier["prefill"], "--expert-cache", "auto", "--max-context", str(ctx), "--kv", kv] + QWEN4_ARGS + \
            ["--vram-reserve-mib", str(getattr(a, "vram_reserve_mib", None) if getattr(a, "vram_reserve_mib", None) is not None
@@ -4861,7 +4885,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
     if (pack / "mtp" / "dense.txt").exists():
         args += ["--mtp", str(pack / "mtp")]
-    if dflash2:                                        # (the engine then loads it instead of the MTP drafter)
+    if dflash2_on:                                     # (it drafts in place of the MTP drafter, which stays loaded)
         args += ["--dflash2", str(dflash2)]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
@@ -4877,6 +4901,9 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     kept = keep_args(old_args, args, ("--mtp-max-t", "--vram-reserve-mib", "--pool-workers",
                                       "--experts-from-gguf", "--ple-io", "--dflash2", "--dflash2-vocab",
                                       "--dflash2-t", "--dflash2-weights", "--dflash2-tap"))
+    if "--dflash2" in args[:-1] and DRAFT_SWITCH in old_args:   # (Drafting Auto: kept too)
+        args.append(DRAFT_SWITCH)
+        kept.append(DRAFT_SWITCH)
     inst = {"family": "qwen", "quant": QWEN_UNSLOTH[quant][0], "qwen_quant": quant,
             **({"shown": Q.qwen_model(quant)} if Q.qwen_model(quant) != Q.QWEN4_NAME else {})}   # (its own name)
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
@@ -4886,25 +4913,16 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"vision": vision} if vision else {})}
+    if dflash2 and not dflash2_on:
+        cfg["dflash2_off"] = ["--dflash2", str(dflash2)]
     for k in ("layer_split", "dflash2_off"):
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
     kept += keep_server_settings(cfg, old, a)
     port = cfg["port"]
-    # (2.0.1 until 2026-12-11: with the MTP drafter built from Qwen's updated MTP layer and DFlash 2 both on the PC,
-    #  the two took turns by the text - Drafting Auto, the engine's --draft-switch; the MTP's windows its own 3, the engine's default
-    #  there.  On the 8 GB laptop, GSQ-RCO IQ3_XXS, tok/s, new MTP (spec 3, min-p 0.3) / Auto / DFlash 2: code 79.3 /
-    #  81.1 / 68.4, chat 77.4 / 73.3 / 60.8, basalt-bench's conversation 78.6 / 75.5 / 81.0, prose 72.7 / 79.4 / 70.7,
-    #  structured output 103.3 / 147.8 / 158.2.  Drafting off (--mtp-max-t 1) is left as it is)
-    # (2026-12-11: DFlash 2 alone, not Auto, where both drafters are on the PC.  Warm through the server on the 8 GB
-    #  laptop, tok/s, Auto / DFlash 2 / MTP: chat 72.8 / 66.8 / 74.5, prose 79.1 / 74.1 / 81.6, conversation 82.5 /
-    #  86.2 / 80.9, code 95.3 / 106.0 / 97.6, math 123.4 / 129.6 / 97.3, structured output 179.0 / 180.5 / 114.0,
-    #  means 105.4 / 107.2 / 91.0: each switch of drafter costs about a round.  The MTP stays loaded, so the Models
-    #  page still offers Auto)
-    if "--dflash2" in args[:-1] and Q.mtp_source(pack / "mtp").get("layer") and \
-            not ("--mtp-max-t" in args[:-1] and args[args.index("--mtp-max-t") + 1] == "1"):
-        cfg.pop("dflash2_off", None)                   # (DFlash 2 drafts: nothing waits switched off)
+    if "--dflash2" in args[:-1]:                       # (DFlash 2 drafts: nothing waits switched off)
+        cfg.pop("dflash2_off", None)
     # (a test's MANTISSA_BALLAST_MIB lasts only as long as the setup that set it: a setup again without it gives the
     #  card its VRAM back)
     env = {k: v for k, v in (old.get("env") or {}).items() if k != N.read_as("MANTISSA_BALLAST_MIB")}
@@ -5047,17 +5065,19 @@ def profile_from_routing(cfg: dict, traces: list) -> bool:
 def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
     """The DFlash 2 drafter against the MTP drafter on this PC: the same answers (BENCH_TOPICS: two code questions and
     one in prose, greedy, 256 tokens each after a 96-token warm-up) decoded with each, the engine's own decode rate over
-    them all.  DFlash 2 is kept unless the MTP drafter is at least DFLASH2_MARGIN faster (a single short measure moves
-    by a few percent, and DFlash 2 gains the most on code, which agents write: measured on the 8 GB laptop 85-87
-    tok/s on code against 62.6, about the same as the MTP drafter on prose); else the config drafts with the MTP
-    drafter (DFlash 2's flags kept in "dflash2_off", for the dashboard) and True is not returned - the MTP calibration
-    then decides between it and none.  None: the config has no DFlash 2 drafter, or it could not be measured (the
-    reason said; the config is left as it was).  (Before 2.0.0: two answers of 192 tokens, one in prose, and the MTP
-    drafter kept as soon as it measured faster at all.)"""
+    them all.  The drafter the config drafts with stays unless the other is at least DRAFTER_MARGIN faster (a single
+    short measure moves by a few percent); DFlash 2's flags wait in "dflash2_off" while the MTP drafts, for the
+    dashboard.  True: DFlash 2 drafts.  False: the MTP - the MTP calibration then decides between it and none.  None:
+    the config has no DFlash 2 drafter, or it could not be measured (the reason said; the config is left as it was)."""
     cfg = read_json(cfg_path)
     args = list(cfg.get("args") or [])
-    if "--dflash2" not in args[:-1]:
+    was_on = "--dflash2" in args[:-1]
+    flags = dflash2_flags(args if was_on else list(cfg.get("dflash2_off") or []))
+    if not flags:
         return None
+    df_args = args if was_on else with_dflash2(list(args), flags)
+    mtp_args = without_dflash2(list(args))
+    drop_flag(mtp_args, "--mtp-max-t")                 # (Drafting off: measured on)
     sys.path.insert(0, str(ROOT / "tools"))
     import strata_tokenizer as ST
     tok = ST.Tokenizer.from_dir(Path(cfg["tokenizer"]))
@@ -5072,23 +5092,22 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
     with open(ROOT / "mantissa-dflash2-calibration.log", "w", encoding="utf-8") as log:
         try:
             dump0, trace0 = routing_trace(cfg, "dflash2")
-            df = qwen_decode_rate(dict(cfg, args=args), prompts[0], dump0, log, tuple(prompts[1:]), 256, 96, now)
+            df = qwen_decode_rate(dict(cfg, args=df_args), prompts[0], dump0, log, tuple(prompts[1:]), 256, 96, now)
             which[0] = 1
             dump1, trace1 = routing_trace(cfg, "mtp")
-            mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], dump1, log,
-                                   tuple(prompts[1:]), 256, 96, now)
+            mtp = qwen_decode_rate(dict(cfg, args=mtp_args), prompts[0], dump1, log, tuple(prompts[1:]), 256, 96, now)
         finally:
             S.progress(None)
     if profile_from_routing(cfg, [trace0, trace1]):    # (after both: each drafter measured from the same profile)
         say("  The expert profile: ranked by what these answers used.")
     if df is None or mtp is None:
         warn("the DFlash 2 drafter could not be measured (mantissa-dflash2-calibration.log says why): the config "
-             "keeps it")
+             f"keeps {'it' if was_on else 'the MTP drafter'}")
         return None
-    use = mtp < df * (1 + DFLASH2_MARGIN)
-    cfg["args"] = args if use else without_dflash2(list(args))
+    use = mtp < df * (1 + DRAFTER_MARGIN) if was_on else df >= mtp * (1 + DRAFTER_MARGIN)
+    cfg["args"] = df_args if use else mtp_args
     if not use:                                        # (its flags wait there: the dashboard's Drafting offers it still)
-        cfg["dflash2_off"] = dflash2_flags(args)
+        cfg["dflash2_off"] = flags
     else:
         cfg.pop("dflash2_off", None)
     cfg.setdefault("installer", {})["dflash2_calibration"] = {"dflash2": df, "mtp": mtp, "date": time.strftime("%Y-%m-%d")}
@@ -5853,14 +5872,16 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
                                  ngram, resident, kv, tier, dflash2, langfix)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
-        dflash2 = "--dflash2" in (read_json(cfg_path).get("args") or [])[:-1]   # (the drafter the config drafts with)
-        how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "1-2")
+        written = read_json(cfg_path)
+        drafts = "--dflash2" in (written.get("args") or [])[:-1]   # (DFlash 2 drafts, or waits beside the MTP)
+        both = drafts or bool(written.get("dflash2_off"))
+        how = drafting_choice(a, "the DFlash 2 drafter" if drafts else "the MTP drafter", "1-2")
         if how != "measure":
             keep_drafting(cfg_path, how == "on")
         else:
             if S.UI is not None:
                 S.UI.step(9, "measuring the drafter" if in_window() else "speed calibration: " +
-                          ("DFlash 2, the MTP drafter or none" if dflash2 else "the MTP drafter or none"))
+                          ("the MTP drafter, DFlash 2 or none" if both else "the MTP drafter or none"))
             speed_calibration(cfg_path)
     return cfg_path
 
@@ -6024,7 +6045,7 @@ def main() -> int:
                                         "the pack is written inside it")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
                                                              "its files)")
-    ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: draft with the MTP drafter, not the "
+    ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: the MTP drafter alone, without the "
                                                               "DFlash 2 block drafter (saves its 0.8 GB download)")
     ap.add_argument("--mtp-from-model", action="store_true",
                     help="Qwen4-35B-A3B: build the MTP drafter from the MTP layer in the model's own file (the one before "

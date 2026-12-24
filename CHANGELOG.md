@@ -44,6 +44,10 @@ gained most, 106 to 120 tok/s; Italian prose gained nothing.
 write 92.8 tok/s on average with it, 89.9 with DFlash 2: it is ahead on prose, stories and chat, DFlash 2 on maths and long
 JSON. Saving a model's settings brings an older config to it.
 
+**Qwen4 35B A3B drafts with the MTP by default.** The two drafters are level on average, and the MTP is ahead where Qwen
+writes slowest: Italian prose at 72 tok/s instead of 62. DFlash 2 stays on the Models page, and the setup's Speed test
+picks it when it is at least 5% faster on the PC. A model already set up keeps the drafter it has.
+
 **Qwen4 35B A3B reads a message of about 60 tokens 9% faster**: part of its experts can cross to the GPU while it is
 read, when that is faster on the PC.
 
