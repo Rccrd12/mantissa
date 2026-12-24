@@ -327,8 +327,8 @@ MISTRAL5_MIN_CC = 75
 MISTRAL5_CONTEXTS = [8192, 16384, 32768, 65536]
 MISTRAL5_DEFAULT_CONTEXT = 32768                    # (at 64K it no longer finds a long text's first file again)
 MISTRAL5_CONFIG = "mantissa-mistral-5-nano"
-MISTRAL5_ENV = {"NEMO_CPU_THREADS": "12", "NEMO_BATCH": "8192", "NEMO_DENSE_Q": "5"}
-MISTRAL5_OLD_ENV = {"NEMO_BATCH": "2048"}          # (what the setup wrote before: a value of ours, not the user's)
+MISTRAL5_ENV = {"NEMO_CPU_THREADS": "8", "NEMO_BATCH": "8192", "NEMO_DENSE_Q": "5"}
+MISTRAL5_OLD_ENV = {"NEMO_CPU_THREADS": "12", "NEMO_BATCH": "2048"}   # (what the setup wrote before: ours, not the user's)
 QWEN_STEPS_NO_9 = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing",
                    7: "Preparing", 8: "Preparing"}   # (the window's steps when the speed test is left out)
 # the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,

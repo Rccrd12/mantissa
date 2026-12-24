@@ -28,7 +28,8 @@ integers.
 
 **Mistral 5 Nano reads an 8,000-token prompt in 7.5 s instead of 27**, and a short one in about 0.6 s instead of 1. A
 prompt is read in passes of up to 8,192 tokens (`NEMO_BATCH`), each expert crosses to the GPU once a pass, and the pass's
-buffers are lent by the expert cache.
+buffers are lent by the expert cache. On unsloth's `UD-IQ2_XXS` it writes 35 tok/s against 28 of llama.cpp tuned, and the
+setup now gives the CPU part 8 threads instead of 12.
 
 **Qwen4 35B A3B reads a prompt of about 1,000 tokens 27% faster.** The CPU computes the experts with the fewest tokens
 while the GPU computes the others, as it already did while writing. `MANTISSA_PREFILL_CPU=0` turns it off.
@@ -36,6 +37,13 @@ while the GPU computes the others, as it already did while writing. `MANTISSA_PR
 **Qwen4 35B A3B writes about 7% faster with DFlash 2 and 5% with the MTP**, with the same tokens: an answer starts with the
 experts its prompt used already in the GPU's cache, and the cache follows the text more closely while it is written. Code
 gained most, 106 to 120 tok/s; Italian prose gained nothing.
+
+**Qwen4 35B A3B's MTP drafter guesses up to 4 tokens a round instead of 2**, as many as pay on the text: 93.6 tok/s on
+average over nine prompts, against 91.2 with DFlash 2. It is ahead on prose and chat, DFlash 2 on code and maths. Saving a
+model's settings brings an older config to it.
+
+**A short message is read faster by Qwen4 35B A3B**: part of its experts can cross to the GPU while it is read, when that
+is faster on the PC.
 
 **Drafting Auto chooses by how predictable the text is.** It was 10% faster than the old rule over nine prompts. With both
 drafters loaded a round still costs more than with one, so on text of one kind the right drafter alone is faster.

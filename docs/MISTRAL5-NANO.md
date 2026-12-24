@@ -238,7 +238,7 @@ admit 16 experts instead of 8 (`NEMO_ADMIT`). Section 6.3 gives the effect.
 
 Until 23 December only the command line shifted the counts: `--serve`, which the app runs, skipped that step. Both do it
 now, and a prompt under 4,096 tokens shifts them less, by log2(tokens / 16), so a short message doesn't wipe what the
-conversation has taught the cache. Not measured yet.
+conversation has taught the cache. Its own effect wasn't measured.
 
 ### 4.7 Pictures
 
@@ -313,8 +313,9 @@ expert cache for **+17%** decode. Q4_0 adds 2% more speed for a much larger qual
 file.
 
 **Lane threads** (`NEMO_CPU_THREADS`, AtomicChat's file): 8 → 20.57, 9 → 19.79, 10 → 20.48, 12 → 19.54,
-16 → 11.92 tok/s. 8 to 12 are within noise; at 16 the low-power E-cores join and every layer waits for them. The
-default is 12.
+16 → 11.92 tok/s. 8 to 12 are within noise; at 16 the low-power E-cores join and every layer waits for them. On
+`UD-IQ2_XXS`, 2026-12-24, two runs of four prompts, 8 against 12: writing 35.0 tok/s against 34.0 on average, reading a short
+prompt 9-30% faster and one of 8,000 tokens 4%. The setup writes 8 since then, 12 before.
 
 ### 6.2 Prefill
 
@@ -757,7 +758,7 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 
 | Variable | Default | Effect |
 |---|---|---|
-| **`NEMO_CPU_THREADS`** | P-cores; **12** | CPU lane threads |
+| **`NEMO_CPU_THREADS`** | P-cores; **8** | CPU lane threads |
 | **`NEMO_BATCH`** | 256; **8192** | prompt tokens per pass, up to 16384 |
 | `NEMO_ROWS` | 512 | prefill: tokens of a pass a dense product takes at a time |
 | **`NEMO_DENSE_Q`** | Q8_0; **5** | dense weights in VRAM as Q5_0 (5) or Q4_0 (4) |
