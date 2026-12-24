@@ -24,7 +24,7 @@ What to expect: on an 8 GB RTX 5070 Laptop with 32 GB of RAM, Qwen4-35B-A3B GSQ-
 | **16 GB of RAM.** Part of the experts is read from the SSD as the answer needs them. | Expected: Qwen4 GSQ-RCO IQ3_XXS decodes 33-38 tok/s in a conversation there. Keep the model on an NVMe SSD, not a hard disk or a USB drive. [The numbers](models/qwen4-35b-a3b.md#when-the-ram-is-short) |
 | **A new topic.** The VRAM cache learns which experts the conversation uses. | Expected: it speeds up over the next answers. After a load the [warm start](SETTINGS.md#a-warm-start) already brings back the experts the last runs used. |
 | **A long conversation.** Each token reads the whole context. | Expected: Qwen4 UD-IQ4_XS decodes 50-54 tok/s at 120K tokens. Start a new chat for a new task. |
-| **Drafting off.** | Set **Drafting** to Auto on the Models page (Engine settings). Without it the model writes one token at a time. |
+| **Drafting off.** | Set **Drafting** to Auto on the Models page. Without it the model writes one token at a time. |
 | **Someone else's GGUF** (a fine-tune, a custom quant). | Not measured by Mantissa: it may be slower, and the drafters, trained on Qwen's own weights, may guess fewer of its tokens. Compare with one of the listed quants. |
 | **A laptop on battery or in a quiet power mode** caps the GPU's clock. | Plug it in and pick the best-performance power mode. |
 | **The defaults are not the best for this PC.** | Measure them (below). |

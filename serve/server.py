@@ -4122,7 +4122,8 @@ class Service:
         has checked them and built its pack - it stays the download's row (its progress, Cancel) until the setup ends."""
         slot = self.pull_slot()
         busy = slot.current.id if slot.busy() else None
-        return [q for q in models.downloaded_quants(self.models_root()) if q["id"] != busy]
+        root = self.models_root()
+        return [{**q, **models.quant_options(root, q)} for q in models.downloaded_quants(root) if q["id"] != busy]
 
     def _model_path(self, name) -> Path:
         name = str(name or "")
@@ -4153,7 +4154,7 @@ class Service:
         cfg = models.read(p)
         if not cfg:
             raise ValueError(f"{p.name}: not a config Mantissa can read")
-        new = models.apply(cfg, settings)                 # (a ValueError: what is wrong, nothing saved)
+        new = models.applied(p, cfg, settings)            # (a ValueError: what is wrong, nothing saved)
         if dry_run:
             return {"command": models.command(new), "settings": models.shown_settings(new)}
         running = self._is_running(p)
@@ -4197,18 +4198,37 @@ class Service:
               flush=True)
         return {**self.turbo_info(), "restarting_now": restarts, "changed": out["changed"]}
 
-    def switch_model(self, name) -> dict:
-        """The Models page's Switch: the config `name` becomes the most recently used one (a start without --config
-        picks it), and when mantissa.py started this server it ends with RESTART_EXIT after the request in flight, leaving
-        mantissa.py a note (models.SWITCH_FILE) to start that config, on this port."""
+    def _picked(self, settings) -> dict:
+        """What the model picker chooses with a quant: its drafter ("draft") and whether it reads images ("images").
+        The other engine settings are model_settings'."""
+        if settings is None:
+            return {}
+        if not isinstance(settings, dict) or set(settings) - {"draft", "images"}:
+            raise ValueError('a switch takes the "draft" and "images" settings only')
+        if not isinstance(settings.get("images", False), bool):
+            raise ValueError("Images: on or off")
+        return settings
+
+    def switch_model(self, name, settings=None) -> dict:
+        """The Models page's and the chat's Load: the config `name` becomes the most recently used one (a start without
+        --config picks it), with the drafter and images picked for it (`settings`: _picked) saved into it, and when
+        mantissa.py started this server it ends with RESTART_EXIT after the request in flight, leaving mantissa.py a note
+        (models.SWITCH_FILE) to start that config, on this port.  The one running now: only with something else picked."""
         p = self._model_path(name)
-        if self._is_running(p):
-            raise ValueError(f"{p.name} is the model running now")
         cfg = models.read(p)
+        picked = self._picked(settings)
+        if picked:
+            models.applied(p, cfg, picked)               # (a ValueError: what is wrong, nothing saved)
+        now = models.settings_of(cfg)
+        same = all(now.get(k) == v for k, v in picked.items())
+        if self._is_running(p) and same:
+            raise ValueError(f"{p.name} is the model running now")
         why = models.missing(cfg)                        # (mantissa.py would stop at it: no model would run)
         if why:
             raise ValueError(f"{p.name} cannot start: {why} - run the setup again to repair it")
         self._restart_busy()
+        if not same:
+            models.save(p, picked)
         if models.own_defaults(p):                       # (its model's own sampling and level, as the setup writes)
             print(f"[mantissa] {p.name}: its model's own sampling and thinking level written into it", flush=True)
         os.utime(p)
@@ -4219,20 +4239,22 @@ class Service:
               " next (a start without --config picks it)"), flush=True)
         return {"to": p.name, "model": cfg.get("model_name") or "", "restarts": restarts}
 
-    def switch_quant(self, key) -> dict:
+    def switch_quant(self, key, settings=None) -> dict:
         """The Models page's Switch on another Qwen4 quant downloaded here (models.downloaded_quants): the Qwen config is
-        pointed at that quant's folder - its pack and files, every engine setting kept (models.quant_config; the config
-        before is kept beside it, <config>.prev) - and Mantissa starts again with it, as a switch or saved settings do."""
+        pointed at that quant's folder - its pack and files, every engine setting kept but the drafter and images picked
+        with it (models.quant_config; the config before is kept beside it, <config>.prev) - and Mantissa starts again
+        with it, as a switch or saved settings do."""
         if self.pull_slot().busy():                      # (the setup may be writing the same config)
             raise ValueError("a model is downloading or being set up; switch when it is done")
         want = next((q["model"] for q in models.downloaded_quants(self.models_root()) if q["id"] == str(key or "")),
                     None)
-        p = next((c for c in models.config_paths(self.models_root()) if models.family(models.read(c)) == "qwen" and
-                  (models.read(c).get("model_name") or "qwen4-35b-a3b") == (want or "qwen4-35b-a3b")), None)
+        p = models.quant_home(self.models_root(), want)
         if p is None:                                    # (a quant of another model: from that model's config only)
             raise ValueError("no config of this model here to point at it: set it up from Add a model")
         cfg = models.read(p)
         new = models.quant_config(cfg, self.models_root(), str(key or ""))   # (a ValueError: why not)
+        picked = self._picked(settings)
+        new = models.apply(new, picked) if picked else new
         self._restart_busy()
         running = self._is_running(p)
         models._commit(p, cfg, new)
@@ -4317,10 +4339,10 @@ class Service:
         """The model download slot (serve/model_pull.py); MANTISSA_PULL_COMMAND (a JSON list with {model}) replaces the
         setup's command - a test hook."""
         if self.puller is None:
-            def command(ident, cfg, keep_config=False):
+            def command(ident, cfg, keep_config=False, options=None):
                 hook = os.environ.get("MANTISSA_PULL_COMMAND")
                 if not hook:
-                    return model_pull.setup_command(ident, cfg, keep_config)
+                    return model_pull.setup_command(ident, cfg, keep_config, options)
                 return [a.replace("{model}", ident) for a in json.loads(hook)]
 
             def add_command(source, cfg, keep_config=False):
@@ -7959,7 +7981,8 @@ def make_handler(svc: Service):
                     svc.add_model(re.sub(r"^(?:https?://)?(?:hf\.co|huggingface\.co)/", "", name.strip()))
                     pull = slot.current
                 else:
-                    pull = slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None)
+                    pull = slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None,
+                                      req.get("options"))
             except ValueError as e:
                 self._json(409 if slot.busy() else 400, {"error": str(e)})
                 return
@@ -9379,7 +9402,8 @@ def make_handler(svc: Service):
                 if not isinstance(req, dict):
                     raise ValueError("the request body must be a JSON object")
                 if what == "switch":
-                    out = svc.switch_quant(req["quant"]) if req.get("quant") else svc.switch_model(req.get("file"))
+                    out = svc.switch_quant(req["quant"], req.get("settings")) if req.get("quant") else \
+                        svc.switch_model(req.get("file"), req.get("settings"))
                 elif what == "delete":
                     out = svc.delete_model(req.get("file"), bool(req.get("files")), bool(req.get("dry_run")),
                                            req.get("then"))

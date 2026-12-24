@@ -83,6 +83,20 @@ showed 30 GB after a 34 GB download.
 **The Models page shows every size with one decimal.** Inkling 2 Mini's Gyro-S and Gyro-M, 7.7 and 8.4 GB, both read
 8 GB.
 
+**Choose a model's quant, its drafter and its images together.** An open model on the Models page lists its quants, with
+Drafting and Images beside them: only what that model has, each with the GB it adds. Under them is the sum, with one
+button that loads the three at once. The model menu over the chat has the same choices. A quant's own size stands alone:
+Mistral 5 Nano's Gyro-S, 23.2 GB, read 30.1 with its drafter and its image encoder counted in, above a UD-IQ2_XXS of 26.8
+without them.
+
+**A quant is listed once**, even when two configs run the same files: the second one is named under it.
+
+**A download takes only what you pick.** Mistral 5 Nano's and Gemma 4's drafter and image encoder can be left out, and
+added later from the same place. One that another quant of the model already has is not downloaded again.
+
+**Another quant of Gemma 4 or Inkling 2 Mini is set up beside the first**, with a config of its own. It took the first
+one's place.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page

@@ -12,7 +12,7 @@ The engine follows `ref/nemochonk.py`, a reference forward pass held to llama.cp
 
 ## Run it
 
-On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Download takes unsloth's `UD-IQ2_XXS`, its MTP head and its image encoder, writes the tokenizer and the config, and the other quants of unsloth's, `UD-Q2_K_XL` up to `UD-Q8_K_XL`, are under it. The setup does the same with `python mantissa.py --setup --model mistral-5-nano` (or `mistral-5-nano-q4_k_xl` and so on). By hand:
+On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Download takes unsloth's `UD-IQ2_XXS`, its MTP head and its image encoder, and writes the tokenizer and the config. The other quants of unsloth's, `UD-Q2_K_XL` up to `UD-Q8_K_XL`, are in the same list, and Drafting and Images beside it say whether the MTP head (3.5 GB) and the image encoder (3.3 GB) come along. The setup does the same with `python mantissa.py --setup --model mistral-5-nano` (or `mistral-5-nano-q4_k_xl` and so on). By hand:
 
 1. Mantissa for Windows has `build/mantissa-nemochonk.exe` from 2.1.0. Elsewhere, build it as in [CONTRIBUTING.md](../../CONTRIBUTING.md): `cmake --build build --target mantissa-nemochonk`.
 2. Download unsloth's `UD-IQ2_XXS` (26.8 GB) from `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`; [mantissa-mistral5-nano-unsloth.json](../mistral5-nano/mantissa-mistral5-nano-unsloth.json) runs it. With 32 GB of RAM it is the best choice: perplexity 9.36 against 14.06 for AtomicChat's `IQ2_XXS`, and smaller. unsloth's larger ones, `UD-Q2_K_XL` (38.3 GB) up to `UD-Q8_K_XL` (58 GB), need more RAM or are read from the SSD; point the config's `--model` at the file, or at the first part of a split one.
@@ -67,7 +67,7 @@ The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0
 
 ## AgentionAI's Gyro GGUFs
 
-`Gyro-S` (23.2 GB) and `Gyro-M` (27.4 GB), from `agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF`, are on the Models page under `UD-IQ2_XXS`, or `python mantissa.py --setup --model mistral-5-nano-gyro-s`. They run as they are downloaded, with unsloth's MTP head and image encoder beside them. The setup takes them at one commit, because they were encoded again under the same names.
+`Gyro-S` (23.2 GB) and `Gyro-M` (27.4 GB), from `agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF`, are in the Models page's list with the others, or `python mantissa.py --setup --model mistral-5-nano-gyro-s`. They run as they are downloaded, with unsloth's MTP head and image encoder beside them. The setup takes them at one commit, because they were encoded again under the same names.
 
 Their experts are trellis-coded, 1.6 to 2.1 bits a weight: each group of four weights is looked up in a fixed codebook by 15 bits of the block. Their rows are stored rotated by a Hadamard transform, so the engine rotates each expert's input the same way. A prompt's experts picked by many tokens are written out as Q8_0 on the GPU first, with the same int8 values. The engine takes the types `TQK4` to `TQK7` and `TQ2_T`, and the pair types `TQP5` to `TQP7`, which no file of this model uses.
 

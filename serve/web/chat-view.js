@@ -14,7 +14,8 @@ import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace,
         toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, plainText, showView, status} from "./sidebar.js";
 import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
-import {MS, loadModels} from "./models.js";
+import {MS, loadCatalog, loadModels} from "./models.js";
+import {PickList} from "./picker.js";
 import {CODING_IDEAS} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
 import {PictureGrid, Viewer, docOf, groups, openViewer} from "./attachments.js";
@@ -45,17 +46,20 @@ function lastSpeed() {
   return last && last.decode_tok_s ? last.decode_tok_s : null;
 }
 
-// the model menu: the model and its state, four numbers (the context used, the last answer's speed, the thinking level,
-// images), then its settings and the Models page
+// the model menu: the model and its state, the context used and the last answer's speed, the models on this PC with the
+// quant, drafter and images each is loaded with (picker.js), then its settings and the Models page
 function ModelMenu({open, close, anchor}) {
   const h = S.health, preset = presetOf(P), c = ctxMeter(), tok = lastSpeed();
-  const lv = LEVELS.find((l) => l.id === thinkingOf());
-  useEffect(() => { if (open && !MS.data) loadModels(); }, [open]);   // (the Switch model row says how many are set up)
+  useEffect(() => {
+    if (!open) return;
+    loadModels();
+    if (!MS.cat) loadCatalog();                        // (each quant's maker, and the parts it can still download)
+  }, [open]);
   const go = (s) => () => { close(); openSettings(s); };
-  const row = (icon, label, sub, onClick) => html`<button type="button" role="menuitem" class="menu__item" onClick=${onClick}>
+  const row = (icon, label, sub, onClick) => html`<button type="button" class="menu__item" onClick=${onClick}>
     <${Icon} name=${icon} sm/><span class="menu__label">${label}</span><span class="menu__sub num">${sub}</span>
     <${Icon} name="chevron-right" sm cls="model-menu__chev"/></button>`;
-  return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Model" align="left" cls="model-menu" width=${372}>
+  return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Model" align="left" cls="model-menu" width=${400} role="dialog">
     <div class="model-menu__card"><${ModelLogo} model=${h.model} size=${44}/>
       <span><span class="model-menu__name"><b>${modelName(h.model, !!h.model_label)}</b><${StateBadge} s=${modelState()}/></span>
         <span class="model-menu__sub">${h.model_label || h.model} · ${here("on this machine", "on your PC")}${h.version ? ` · v${h.version}` : ""}</span></span></div>
@@ -65,13 +69,12 @@ function ModelMenu({open, close, anchor}) {
                <div class=${`stat-tile__bar${c.level ? ` is-${c.level}` : ""}`}><i style=${`width:${Math.max(c.pct, 2).toFixed(1)}%`}></i></div>`
         : html`<b>–<span>${h.max_context ? ` of ${ctxfmt(h.max_context)}` : ""}</span></b>`}</div>
       <div class="stat-tile"><small>Last answer</small><b>${tok ? html`${fmt(tok, 1)}<span> tok/s</span>` : "–"}</b></div>
-      <div class="stat-tile"><small>Thinking</small><b>${lv ? lv.name : "–"}</b></div>
-      <div class="stat-tile"><small>Images</small><b>${h.images ? "On" : "Off"}</b></div>
     </div>
+    <${PickList}/>
     ${row("layers", "Context size", h.max_context ? ctxfmt(h.max_context) : "–", go("model"))}
     ${canCompact() ? row("compact", "Compact the chat", "", () => { close(); compactChat(); }) : null}
     ${row("sliders", "Sampling", preset ? PRESET_NAMES[preset] : "Custom", go("chat"))}
-    ${row("swap", "Switch model", MS.data && MS.data.models.length ? `${MS.data.models.length} set up` : "", () => { close(); showView("models"); })}
+    ${row("box", "All models", "", () => { close(); showView("models"); })}
   <//>`;
 }
 
@@ -97,7 +100,7 @@ function Header({empty}) {
     return html`<header class="chat-head chat-head--float">
       <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
       ${empty ? html`<span></span>` : html`<span class="head-cap head-cap--phone">
-        <button type="button" ref=${mBtn} class=${`head-cap__model${model ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded=${String(model)}
+        <button type="button" ref=${mBtn} class=${`head-cap__model${model ? " is-open" : ""}`} aria-haspopup="dialog" aria-expanded=${String(model)}
           onClick=${() => setModel(!model)}><${ModelLogo} model=${S.health.model} size=${26}/>
           <span class="head-cap__name">${name}</span><${Icon} name="chevron" sm/></button>
         ${c ? html`<span class="head-cap__rule" aria-hidden="true"></span><${Meter} c=${c}/>` : null}</span>`}
@@ -109,7 +112,7 @@ function Header({empty}) {
   return html`<header class="chat-head">
     <div class="chat-head__left">
       ${empty ? null : html`<span class="anchor head-cap">
-        <button type="button" ref=${mBtn} class=${`head-cap__model${model ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded=${String(model)}
+        <button type="button" ref=${mBtn} class=${`head-cap__model${model ? " is-open" : ""}`} aria-haspopup="dialog" aria-expanded=${String(model)}
           title=${S.health.model} onClick=${() => setModel(!model)}><${ModelLogo} model=${S.health.model} size=${28}/>
           <span class="head-cap__name">${name}</span><${Icon} name="chevron" sm/></button>
         ${c ? html`<span class="head-cap__rule" aria-hidden="true"></span><${Meter} c=${c}/>` : null}
@@ -899,6 +902,7 @@ function SentFiles({m}) {
 // speed), and Switch model.  Narrow (a phone), its name over a line of the facts.
 function ModelStrip() {
   const h = S.health || {}, s = modelState(), tok = lastSpeed();
+  const [open, setOpen] = useState(false), btn = useRef(null);
   const name = h.model_label || modelName(h.model) || "The model";
   return html`<div class="cstrip" role="group" aria-label="The model">
     <${ModelLogo} model=${h.model} size=${36} cls="cstrip__logo"/>
@@ -911,8 +915,9 @@ function ModelStrip() {
           ${tok ? html`<span class="cstrip__fact" title="The last answer's average speed"><b>${fmt(tok, tok < 10 ? 1 : 0)}</b> tok/s</span>` : null}
         </span>` : null}</span>
     </span>
-    <button type="button" class="cstrip__switch" onClick=${() => showView("models")} aria-label="Switch model">
-      <${Icon} name="swap" sm/><span>Switch<span class="cstrip__wide"> model</span></span></button>
+    <button type="button" ref=${btn} class="cstrip__switch" aria-haspopup="dialog" aria-expanded=${String(open)} onClick=${() => setOpen(!open)}
+      aria-label="Switch model"><${Icon} name="swap" sm/><span>Switch<span class="cstrip__wide"> model</span></span></button>
+    <${ModelMenu} open=${open} close=${() => setOpen(false)} anchor=${btn}/>
   </div>`;
 }
 

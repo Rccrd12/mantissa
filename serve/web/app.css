@@ -191,6 +191,7 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .head-cap .meter--warn { color: var(--st-warn-text); } .head-cap .meter--danger { color: var(--st-danger-text); }
 /* the model menu: the model and its state, four numbers in tiles, then its settings and the Models page */
 .model-menu { padding: 10px; }
+.model-menu:focus { outline: none; }   /* (it takes the focus as it opens: the first Tab goes to its first control) */
 .model-menu__card { display: flex; align-items: center; gap: 12px; padding: 4px 4px 12px; }
 .model-menu__card .model-logo { border-radius: var(--mt-r-ctl, 8px); background: var(--st-surface-3); }
 .model-menu__card > span:last-child { display: flex; flex-direction: column; gap: 2px; min-width: 0; line-height: 1.3; }
