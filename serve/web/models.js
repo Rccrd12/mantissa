@@ -7,7 +7,7 @@
 // after a switch to another); and the files in the models folders no model uses (POST /api/models/leftovers deletes one).
 import {html, useEffect, useRef, useState} from "./preact.js";
 import {api, ctxfmt, esc, fmt, here, isPhone, modelName, relTime} from "./lib.js";
-import {S, confirmDialog, copyText, emit, openDialog, toast} from "./state.js";
+import {S, confirmDialog, copyText, covering, emit, openDialog, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {showView} from "./sidebar.js";
 import {confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
@@ -961,7 +961,7 @@ function DeleteDialog() {
     if (e.key === "Tab") trapTab(e, box.current);
     else if (e.key === "Escape") { e.stopPropagation(); closeDelete(); }
   };
-  return html`<div class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeDelete(); }}>
+  return html`<div ref=${covering} class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeDelete(); }}>
     <div ref=${box} class="dialog mdl-del" role="dialog" aria-modal="true" aria-labelledby="mdl-del-title" onKeyDown=${keys}>
       <div class="dialog__head"><h2 id="mdl-del-title">Delete ${titleOf(m)}?</h2>
         <button type="button" class="icon-btn dialog__close" aria-label="Close" onClick=${closeDelete}><${Icon} name="close"/></button></div>
@@ -1055,7 +1055,7 @@ function Sheet() {
   const pill = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`}>
       <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? (r.why === "tune" ? "Tuning…" : "Restarting…") : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
     : !m.ok ? html`<span class="pill pill--warn">${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>` : null;
-  return html`<div class="dialog-scrim mdl-sheet-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeSheet(); }}>
+  return html`<div ref=${covering} class="dialog-scrim mdl-sheet-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeSheet(); }}>
     <div ref=${box} class="dialog mdl-sheet" role="dialog" aria-modal="true" aria-labelledby="mdl-sheet-title" onKeyDown=${keys}>
       <div class="dialog__head mdl-sheet__head"><${ModelLogo} model=${m.model} size=${40}/>
         <span class="mdl-sheet__name"><h2 id="mdl-sheet-title">${shownOf(m)}</h2><span class="mdl-badge">${m.quant}</span></span>
@@ -1591,7 +1591,7 @@ function TuneDialog() {
     if (e.key === "Tab") trapTab(e, box.current);
     else if (e.key === "Escape" && t.phase === "failed") { e.stopPropagation(); closeFailedTune(); }
   };
-  return html`<div class="dialog-scrim mdl-tune-scrim">
+  return html`<div ref=${covering} class="dialog-scrim mdl-tune-scrim">
     <div ref=${box} class="dialog mdl-tune" role="dialog" aria-modal="true" aria-labelledby="mdl-tune-title" onKeyDown=${keys}>
       <div class="mdl-tune__head">
         <div class="mdl-tune__top">

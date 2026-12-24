@@ -673,12 +673,14 @@ export function ctxMeter() {
 
 // ------------------------------------------------------------------ the view's hooks (the message list registers them)
 export const painters = new Map();     // a message -> repaint its answer (while it streams)
-export const chatView = {el: null, follow: true, held: false, lastTop: 0, onJump: null};
+export const chatView = {el: null, follow: true, held: false, lastTop: 0, height: 0, keyAt: -1e9, onJump: null};
+// where the chat is scrolled to, and how tall it is: the next scroll is told from these (chat-view.js, onScroll)
+export function markPlace(s) { chatView.lastTop = s.scrollTop; chatView.height = s.scrollHeight; }
 export function scrollDown(force) {
   const s = chatView.el;
   if (force) { chatView.follow = true; chatView.held = false; }
   if (!s) return;
-  if (chatView.follow && !chatView.held) { s.scrollTop = s.scrollHeight; chatView.lastTop = s.scrollTop; }
+  if (chatView.follow && !chatView.held) { s.scrollTop = s.scrollHeight; markPlace(s); }
   if (chatView.onJump) chatView.onJump();
 }
 export const focusInput = () => setTimeout(() => { const t = document.getElementById("composer-input"); if (t && !coarse()) t.focus(); }, 0);

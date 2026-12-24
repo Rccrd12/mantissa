@@ -216,9 +216,9 @@ a:hover { color: var(--st-ink); }
                     -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
 .toast > .btn { flex: none; }
 .toast__x { width: 28px; height: 28px; flex: none; }
-/* (a dialog open - Settings, search: the page's corner is its head with its ×; the message box under the scrim can't be
+/* (a dialog or the update card open, state.js' covering - Settings, search: the page's corner is its head with its ×; the message box under the scrim can't be
    reached, so the bottom corner is free) */
-@media (min-width: 768px) { body:has(.dialog-scrim) .toasts { top: auto; bottom: 24px; } }
+@media (min-width: 768px) { .is-covered .toasts { top: auto; bottom: 24px; } }
 
 /* ---------------------------------------------------------------- the update card (update-card.js)
    a new version: the top right corner of the page, its header's row (in a chat beside its ⋯), over the page and under
@@ -266,7 +266,6 @@ a:hover { color: var(--st-ink); }
 .upd-pill:hover { background: color-mix(in srgb, var(--st-accent) 22%, transparent); }
 .upd-pill .st-icon { width: 15px; height: 15px; }
 .upd-pill i { width: 6px; height: 6px; border-radius: 50%; background: var(--st-accent); }
-@media (min-width: 768px) { body:has(.upd) .toasts { top: auto; bottom: 24px; } }
 @media (prefers-reduced-motion: reduce) { .upd, .upd__bar--busy i { animation: none; } }
 
 /* ---------------------------------------------------------------- status badges: a dot (an LED), a word, a mono figure */
