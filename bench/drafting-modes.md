@@ -5,7 +5,7 @@ laptop, quant and engine, the settings interleaved.
 
 | Setting | What the engine runs (as `serve/models.py` writes it) | Bench arm |
 |---|---|---|
-| **Auto** | DFlash 2 and the MTP drafter, each round drafted by the one paying on the text (`--draft-switch`, `--spec 8`, the MTP's rounds at 3 with min-p 0.3) | `auto` |
+| **Auto** | DFlash 2 and the MTP drafter, each round drafted by the faster one on text as predictable as this (`--draft-switch`, `--spec 8`, the MTP's rounds up to 3 with min-p 0.5) | `auto` |
 | **DFlash 2** (the default when both drafters are on the PC, since 2026-12-11) | the block drafter alone, windows up to 8 (`--dflash2`, `--spec 8`) | `df` |
 | **MTP** | the MTP drafter from Qwen's updated layer, as many drafts a round as pay, up to 4 (`--spec 5`; 2 when likely, `--spec 3 --spec-min-p 0.3`, until 2026-12-23) | `mtp3p` |
 | **Off** | the MTP drafter loaded, its windows capped at 1 token (`--mtp-max-t 1`) | `off` |
