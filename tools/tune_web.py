@@ -593,7 +593,7 @@ def _demo():
         {"id": "prep", "label": "Prepare engine for tuning", "state": "done", "detail": None, "sub_frac": None, "result": "Done", "elapsed_s": 12, "est_s": None, "positive": False},
         {"id": "baseline", "label": "Measure baseline (defaults)", "state": "done", "detail": None, "sub_frac": None, "result": "16.1 tok/s", "elapsed_s": 38, "est_s": None, "positive": False},
         {"id": "knob_pcie", "label": "Test PCIe share (0 / 0.35 / 0.55 / 0.75)", "state": "done", "detail": None, "sub_frac": None, "result": "Best: 0.75 (+8.0%)", "elapsed_s": 84, "est_s": None, "positive": True},
-        {"id": "knob_floor", "label": "Test draft floor (0.3 / 0.7)", "state": "run", "detail": "Testing 0.3 — pass 2 of 2…", "sub_frac": 0.65, "result": None, "elapsed_s": None, "est_s": None, "positive": False},
+        {"id": "threads", "label": "Test CPU workers", "state": "run", "detail": "Testing 4 workers…", "sub_frac": 0.65, "result": None, "elapsed_s": None, "est_s": None, "positive": False},
         {"id": "confirm", "label": "Confirm winner vs defaults (3 rounds)", "state": "wait", "detail": None, "sub_frac": None, "result": None, "elapsed_s": None, "est_s": 75, "positive": False},
         {"id": "save", "label": "Save fastest settings & reload model", "state": "wait", "detail": None, "sub_frac": None, "result": None, "elapsed_s": None, "est_s": 35, "positive": False},
     ]

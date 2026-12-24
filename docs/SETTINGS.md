@@ -61,8 +61,8 @@ What the setup writes into the config's `"args"`, and why:
 | `--expert-profile P` | the pack's `expert-profile.bin` | which experts start in VRAM; `tools/make_profile.py` writes one from your own routing traces (`--dump-routing`) |
 | `--expert-profile-learned P` | the server sets it (`MANTISSA_EXPERT_PROFILE_LEARNED`): `<config>.experts-learned.bin` beside the run's config | the VRAM tier starts from P instead of `--expert-profile` when P is there and fits the model, and the engine writes what its adaptive tier learned there (the experts in VRAM first, then by the routing it counted) after requests, at most every 30 s, and when it ends: a start begins with the experts this PC's conversations use, not the pack's general profile. `MANTISSA_LEARNED_EXPERTS=0`: off |
 | `--adapt-every 1 --adapt-swaps 24` | on | the adaptive tier moves the experts a conversation uses most into VRAM, a few every round, starting from the ones its prompt used. 24 a round, or up to 55 MiB of them when the RAM holds every expert (48 of the IQ3_XXS pack), and 110 MiB in an answer's first 10 rounds. `--adapt-swaps 0` leaves the experts where they are |
-| `--spec 3`, `--mtp DIR` | on | the model's MTP block drafts tokens in windows of 3 (2 drafts a round) when it was built from the layer Qwen updated on 2026-12-07, of 2 when it was built from the one in the model's own file (its 256 experts in 2-bit Q2_0); every draft is checked by the model, so the answer is the same with or without it. `--mtp-max-t 2` drafts 1 a round again |
-| `--spec-min-p 0.3` | with the updated layer's drafter | a window's second draft only when the drafter gives it a 30% chance or more: on the 8 GB laptop code 90.2 tok/s against 87.1 with windows of 3 always, chat 79.2 against 75.1, prose 79.8 against 79.3. A request's `spec_min_p` sets its own |
+| `--spec 5`, `--mtp DIR` | on | the model's MTP block drafts up to 4 tokens a round when it was built from the layer Qwen updated on 2026-12-07, 1 (`--spec 2`) when it was built from the one in the model's own file (its 256 experts in 2-bit Q2_0); every draft is checked by the model, so the answer is the same with or without it. The engine drafts and checks as many as pay on the text: the chance the MTP gives each one, put right by how its last ones did, against what one more row costs on this PC. On the 8 GB laptop, nine prompts, up to 4 write 93.6 tok/s and up to 7 92.5. `--mtp-max-t 2` drafts 1 a round again |
+| `--spec-min-p P` | off: the engine sizes the MTP's windows (above); 0.5 with `--draft-switch` | an MTP draft is checked only when the drafter gives it, and every one before it, this chance or more. `0`: always `--spec` - 1 drafts. A request's `spec_min_p` sets its own |
 | `--draft-conf C` (with `--dflash2 DIR`) | off | a DFlash 2 window ends at the first draft whose chance of holding, with the drafts before it, falls below C. `auto` sets C from the expert cache as Strata does: 0.8 under 3,000 slots, 0.7 under 7,500, 0.5 under 12,000, then 0.35. On a small card a draft that fails still loads its experts. The answer is the same |
 | `--dflash2-tap output` (with `--dflash2 DIR`) | auto | what the drafter reads of each target layer: the layer's output, as Qwen3.8's drafter was trained, or `block-input`, the next layer's input, as Qwen4's was. `auto` picks by the drafter. Only the drafts change, the answer is the same |
 | `--dflash2-weights q4` (with `--dflash2 DIR`) | q8 | the drafter's projections rounded to Q4_0 instead of Q8_0: about half their VRAM, which goes to the expert cache on a small card. Only the drafts can change, the answer is the same |
@@ -99,9 +99,8 @@ terminal; after the setup, the Models page's Tune for this PC on the running mod
 Mantissa closes the model, measures and starts again with it; `--tune-pc` without asking,
 `--no-tune-pc` never; or by hand: `python tools/calibrate.py <config>.json`, with the server stopped, because it needs the
 GPU) measures the decode speed with a few values of the settings that depend on the PC:
-- **Qwen4:** `--pcie-frac` (the share of the experts missing from VRAM that go over PCIe instead of to the CPU),
-  `--spec-min-p` (how sure the MTP drafter must be to extend a window; not measured while DFlash 2 drafts alone, which
-  does not read it) and `--pool-workers` (the CPU threads that compute experts). From the Models page it also compares
+- **Qwen4:** `--pcie-frac` (the share of the experts missing from VRAM that go over PCIe instead of to the CPU) and
+  `--pool-workers` (the CPU threads that compute experts). From the Models page it also compares
   the drafters: DFlash 2 (or Auto) against the MTP drafter, or the other way round. Each drafter runs in an engine start
   of its own, the current one before and after the other, and Drafting switches only when the other is faster than both
   runs by more than 5%. On RTX 30 cards DFlash 2's block can cost more than it saves. Undo this tuning and Reset to
@@ -301,6 +300,10 @@ size's graph does not count: a round's time has a long tail that does not depend
 52 ms at the median, 113 at p90), and a running mean carried the stalls into the figure of the size chosen most while
 a size probed a few times kept its quiet rounds; 8 rows' capture (283 ms) and a cold round (305) kept 5 and 6 rows for
 37 rounds (`MANTISSA_WINDOW_ROBUST=0`: the running mean, the capture counted, as before). `MANTISSA_WINDOW_TRACE=1` writes each window's choice to stderr (`WT` lines).
+
+**The PCIe share of a short prompt.** A message of up to 64 tokens (`--short-read`) is read a window of 7 or 8 tokens at a
+time. Without `--pcie-frac` the engine times these windows with 35% of the missing experts over PCIe and with the answer's
+share, and reads the next ones the faster way.
 
 **The PCIe share (with `--pcie-frac N`).** Of a layer's experts missing from VRAM, a share goes over PCIe only on a
 layer with 4 or more of them (as Basalt does; `MANTISSA_PCIE_MIN_MISS=n` sets the 4), the ones with the most rows first

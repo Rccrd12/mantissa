@@ -165,7 +165,7 @@ QWEN4_NGRAM_TABLES = ("iq4_nl", "q8_0")
 QWEN4_NGRAM_Q8_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_ngram_q8_0.json"
 # Qwen's updated MTP layer (2026-12-07; tools/qwen/download_qwen4_mtp.json says what changed): one 2.0 GB file, the same
 # for every quant, in one folder of the models folder; the MTP drafter is built from it instead of from the layer in
-# the quant's shard 1, and drafts in windows of Q.QWEN4_MTP_SPEC (2 drafts) instead of 2
+# the quant's shard 1, and drafts in windows of up to Q.QWEN4_MTP_SPEC (4 drafts) instead of 2
 QWEN4_MTP_DIR = "Qwen4-35B-A3B-MTP"
 QWEN4_MTP_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_mtp.json"
 # The GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first
@@ -1964,7 +1964,7 @@ def dflash2_flags(args: list) -> list:
 
 def without_dflash2(args: list) -> list:
     """args (in place) drafting with the MTP drafter instead of DFlash 2: none of its flags, the MTP drafter's windows
-    (--spec: Q.qwen4_mtp_spec - 3 from Qwen's updated MTP layer, 2 from the one before)."""
+    (--spec: Q.qwen4_mtp_spec - 5 from Qwen's updated MTP layer, 2 from the one before)."""
     if "--dflash2" in args[:-1] and "--spec" in args[:-1]:
         mtp = args[args.index("--mtp") + 1] if "--mtp" in args[:-1] else None
         args[args.index("--spec") + 1] = str(Q.qwen4_mtp_spec(mtp))
@@ -4843,7 +4843,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     profile = pack / "expert-profile.bin"
     tier = tier or qwen4_tier(max(0.0, qwen4_vram_gib(pc["gpus"]) - ballast_gib(a)))
     # the Qwen path: the pack, the model file for its native weights and its n-gram table, the MTP drafter's decode
-    # windows (Q.qwen4_mtp_spec: 3 tokens from Qwen's updated MTP layer, 2 from the one before) or DFlash 2's, where it
+    # windows (Q.qwen4_mtp_spec: 5 tokens from Qwen's updated MTP layer, 2 from the one before) or DFlash 2's, where it
     # measures faster (qwen_draft_calibration, qwen_dflash2_calibration), prompts in the tier's chunks, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
     # qwen4_kv chose it: --kv-resident, the KV cells past QWEN4_KV_VRAM of the VRAM in pinned RAM; 4-bit, all in VRAM
@@ -4861,10 +4861,6 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
     if (pack / "mtp" / "dense.txt").exists():
         args += ["--mtp", str(pack / "mtp")]
-        # (the updated layer's 2-draft windows keep their second draft only when it is likely: Q.QWEN4_MTP_MIN_P.  The
-        #  engine reads it for the MTP's windows alone: DFlash 2 sizes its own)
-        if Q.mtp_source(pack / "mtp").get("layer"):
-            args += ["--spec-min-p", str(Q.QWEN4_MTP_MIN_P)]
     if dflash2:                                        # (the engine then loads it instead of the MTP drafter)
         args += ["--dflash2", str(dflash2)]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)

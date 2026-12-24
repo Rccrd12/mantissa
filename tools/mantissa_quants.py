@@ -301,21 +301,16 @@ qwen4_hf_register()
 
 
 # The windows the Qwen4 drafters' tokens are verified in (the engine's --spec: 1 + the drafts a round).  DFlash 2 drafts a
-# block of 8 and the engine cuts each window by cost.  The MTP drafter drafts one token after another, its windows
-# fixed: 2 (one draft) when it was built from the MTP layer in the quants' shard 1, where a second draft held 49% of
-# the time and a third 16% on unsloth's bench (and their own guide found depth 3 slower than 2); 3 (two drafts) when it
-# was built from the layer Qwen updated on 2026-12-07 (tools/qwen/download_qwen4_mtp.json), where they hold 68% and 54%
-# - 1 + 0.85 + 0.68 = 2.53 tokens a round against 1.85, for a round that costs ~1.26x a window of 2 (the engine's
-# window-cost shape, src/spec/draft_policy.cpp: 1.7 / 1.35), about +8%.  Not measured on the 8 GB laptop yet: with
-# --mtp-max-t 2 a config drafts in windows of 2 again without a new setup.
+# block of 8 and the engine cuts each window by cost.  The MTP drafter drafts one token after another: at most 1 when it
+# was built from the MTP layer in the quants' shard 1, where a second draft held 49% of the time and a third 16% on
+# unsloth's bench (and their own guide found depth 3 slower than 2); up to 4 when it was built from the layer Qwen
+# updated on 2026-12-07 (tools/qwen/download_qwen4_mtp.json), as many as pay on the text (strata/spec/mtp_window.hpp).
+# On the 8 GB laptop, nine prompts of 300 tokens, medians of 3 on 2026-12-24, tok/s: up to 4 93.6 on average (code 115,
+# chat 86, prose 75), up to 7 92.5; in another series up to 2, each likely by half, 88.6 with DFlash 2 at 89.3 (91.2 here).
 QWEN4_DFLASH2_SPEC = 8
-QWEN4_MTP_SPEC = 3
+QWEN4_MTP_SPEC = 5
 QWEN4_MTP_SPEC_BEFORE = 2
-# The updated layer's second draft is verified only when the drafter gives it this chance or more (--spec-min-p): on the
-# 8 GB laptop (GSQ-RCO IQ3_XXS, one process; spec 3 / spec 3 + min-p 0.3, tok/s) code 87.1 / 90.2, chat 75.1 / 79.2,
-# basalt-bench's conversation 80.4 / 82.6 (min-p 0.5 against 0.3: spec 3 alone had an outlier) and prose 79.3 / 79.8,
-# structured output 98.9 / 98.9 - its gain on code kept, chat and prose back to the 1-draft windows' speed
-QWEN4_MTP_MIN_P = 0.3
+QWEN4_AUTO_MTP_SPEC = 3    # Drafting Auto's MTP rounds: what its choice between the drafters was measured with
 MTP_SOURCE = "source.json"     # in <pack>/mtp: the file the drafter was built from (tools/mtp_from_gguf.py's input)
 
 # Qwen4-35B-A3B's KV cache: where it goes for a context (the setup's mantissa.qwen4_kv, and the dashboard's Context size
@@ -364,7 +359,7 @@ def mtp_source(mtp_dir) -> dict:
 
 
 def qwen4_mtp_spec(mtp_dir) -> int:
-    """The windows the MTP drafter in `mtp_dir` drafts in (--spec): QWEN4_MTP_SPEC when it was built from Qwen's
+    """The windows the MTP drafter in `mtp_dir` drafts in at most (--spec): QWEN4_MTP_SPEC when it was built from Qwen's
     updated MTP layer, else QWEN4_MTP_SPEC_BEFORE."""
     return QWEN4_MTP_SPEC if mtp_dir and mtp_source(mtp_dir).get("layer") else QWEN4_MTP_SPEC_BEFORE
 

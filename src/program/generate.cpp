@@ -343,6 +343,7 @@ struct Options {
     /// the CPU's measured row speed falls below the link's (PcieAuto).
     bool pcie_auto = false;
     double pcie_auto_frac = 0.0, pcie_link_gbps = 0.0;
+    bool pcie_given = false;   ///< --pcie-frac on the command line: every window has that share
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts); more with every expert in RAM
     /// (expert_tier.hpp's kRoundMiB).  0 = static residency.
@@ -684,6 +685,26 @@ double pcie_frac_for_gbps(double gbps, double base) {
     if (pcie_rule_onoff()) return gbps >= 20.0 ? base : gbps < 4.0 ? 0.0 : std::min(base, std::max(0.05, base * (gbps / 26.0)));
     return gbps < 4.0 ? 0.0 : base * std::min(1.0, gbps / 20.0);
 }
+
+// A short prompt's windows are as wide as they get, so more experts a layer are missing than while an answer is written, and
+// a share of them over PCIe can pay there when it doesn't in the answer: on the RTX 5070 Laptop (IQ3_XXS) a message of 60
+// tokens was read in 400 ms with 0.35 of them, in 520 with none.  Both are tried, on the windows as they come, and the
+// faster reads the next ones.
+struct ReadShare {
+    static constexpr int kNum = 90;     ///< of 256: 0.35
+    static constexpr int kRetry = 16;   ///< the slower one is timed again once in so many windows
+    double ms[2] = {0.0, 0.0};          ///< a window's, without it (as the answer's) and with it
+    int n[2] = {0, 0}, windows = 0;
+    bool pick() {
+        if (n[0] < 4 || n[1] < 4) return n[1] <= n[0];
+        const bool with = ms[1] < ms[0];
+        return ++windows % kRetry == 0 ? !with : with;
+    }
+    void add(bool with, double t) {
+        ms[with] = n[with] == 0 ? t : ms[with] + (std::min(t, 2.0 * ms[with]) - ms[with]) * std::max(0.1, 1.0 / (n[with] + 1));
+        ++n[with];
+    }
+};
 
 // MANTISSA_FAULT_TRACE=1: the process's page faults (Windows: soft and hard; Linux: major) split by decode phase, to find
 // which memory the OS keeps taking away under pressure (~125k faults/s at 30 GB of 32 on the 8 GB laptop, Qwen4 35B).
@@ -1968,7 +1989,10 @@ int main(int argc, char** argv) {
             o.dflash2_tap = v == "auto" ? -1 : v == "output" ? 1 : 0;
         }
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
-        else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
+        else if (a == "--pcie-frac") {
+            o.pcie_frac = std::atof(next("--pcie-frac"));
+            o.pcie_given = o.pcie_frac >= 0.0;
+        }
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
         else if (a == "--spec-min-p") {
             o.spec_min_p = std::atof(next("--spec-min-p"));
@@ -4906,6 +4930,7 @@ int main(int argc, char** argv) {
         }
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);   // (a layer split's stages keep the path)
+        ReadShare read_share;
         PcieAuto pcie_auto;   // (across the server's requests: the ones after a change start with it)
         pcie_auto.start(o.pcie_auto && split_drive.n <= 1, o.pcie_auto_frac, o.pcie_link_gbps, pool, pcie_on0);
         // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
@@ -5927,6 +5952,14 @@ int main(int argc, char** argv) {
                     ~NoHeadSampling() { v.set_head_sampling(true); }
                 } no_head_sampling(ver);
                 std::vector<int32_t> win((size_t) S), outw((size_t) S), nxt((size_t) S);
+                const int pcie_num = drive.d.pcie_num;
+                struct AnswersShare {
+                    std::function<void()> back;
+                    ~AnswersShare() { back(); }
+                } answers_share{[&] {
+                    drive.d.pcie_num = pcie_num;
+                    ver.set_no_pcie(split_drive.n <= 1 && pcie_num == 0);
+                }};
                 for (int64_t q = a; q < b;) {
                     if (stop_req.load()) { e = "cancelled"; return false; }
                     const int T = (int) std::min<int64_t>(S, b - q);
@@ -5938,10 +5971,18 @@ int main(int argc, char** argv) {
                     drive.d.experts = 0;
                     drive.d.failed = false;
                     apply_pending(true);
+                    const bool timed = T == S && !o.pcie_given && req_pcie_frac == o.pcie_frac && split_drive.n <= 1;
+                    const bool shared = timed && read_share.pick();
+                    drive.d.pcie_num = shared ? ReadShare::kNum : pcie_num;
+                    ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);
+                    const long long caps0 = ver.captures();
+                    const Clock::time_point w0 = Clock::now();
                     if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
                     }
+                    if (timed && ver.captures() == caps0)
+                        read_share.add(shared, std::chrono::duration<double, std::milli>(Clock::now() - w0).count());
                     if (!ver.commit(T, e) || (s_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)) ||
                         (s_df && !df_keep(dflash2, ver, T, q, win.data(), ver.stream(), e)))
                         return false;

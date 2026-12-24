@@ -151,8 +151,9 @@ Verifier::~Verifier() {
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     if (cs_) cudaStreamSynchronize(cs_);
-    for (auto& e : exec_)
-        if (e) cudaGraphExecDestroy(e);
+    for (auto& with : exec_)
+        for (auto& e : with)
+            if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_ar_)
         if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
@@ -1043,17 +1044,7 @@ std::string Verifier::profile_report() {
 
 void Verifier::set_no_pcie(bool on) {
     static const bool keep = strata::platform::env_switch("MANTISSA_PCIE_GROUP_ALWAYS");
-    on = on && !keep;
-    if (on == no_pcie_) return;
-    no_pcie_ = on;
-    // the windows captured with the other choice are captured again at their next use
-    if (device_ >= 0) cudaSetDevice(device_);
-    if (cs_) cudaStreamSynchronize(cs_);   // (between requests: a deferred commit may still run)
-    for (cudaGraphExec_t& e : exec_)
-        if (e != nullptr) {
-            cudaGraphExecDestroy(e);
-            e = nullptr;
-        }
+    no_pcie_ = on && !keep;
 }
 
 void Verifier::set_dflash2_commit(TapCommitFn fn, void* ctx) {
@@ -1076,7 +1067,7 @@ void Verifier::set_dflash2_commit(TapCommitFn fn, void* ctx) {
 }
 
 bool Verifier::capture(int T, bool ar, std::string& err) {
-    cudaGraphExec_t& exec = ar ? exec_ar_[T] : exec_[T];
+    cudaGraphExec_t& exec = ar ? exec_ar_[T] : exec_[no_pcie_][T];
     if (exec != nullptr) return true;
     ++captures_;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -1298,7 +1289,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_ple += ms_since(tp);
     };
     struct PleGuard { decltype(release_ple)& f; ~PleGuard() { f(); } } ple_guard{release_ple};
-    const cudaError_t le = cudaGraphLaunch(ar ? exec_ar_[T] : exec_[T], cs_);
+    const cudaError_t le = cudaGraphLaunch(ar ? exec_ar_[T] : exec_[no_pcie_][T], cs_);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     VDBG("launched\n");
