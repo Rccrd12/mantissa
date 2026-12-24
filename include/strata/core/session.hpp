@@ -45,8 +45,7 @@ struct SessionState {
 
     float* R = nullptr;             ///< alias of `block.R`, named for what it means at this level
     int64_t k = 10;                 ///< experts per token
-    /// The doorbell the host loop polls.  Null until a caller provides one - the engine runs without it, and
-    /// neither `session_token` nor `session_replay` looks at it.
+    /// The doorbell the host loop polls.  Null until a caller provides one.
     const Doorbell* db = nullptr;
 
     // ================================ THE PLE, AND IT IS SEQUENCE STATE ================================
@@ -68,7 +67,7 @@ struct SessionState {
     float* ple_hist = nullptr;
     /// **THE WHOLE PLE RUN LIVES HERE, AND THAT IS NOT A CONVENIENCE.**  Its history and its token window are
     /// sequence state, so the session is where they belong - and putting the rest of it here too means
-    /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
+    /// `session_capture`/`session_loop` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
 };
@@ -82,21 +81,6 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
-
-/// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
-///
-/// `parts` is (k, n_embd) DEVICE memory, filled by the caller - by the CPU expert pool and the VRAM-resident
-/// experts.  In this phase `moe_layer` consumes it directly; the doorbell protocol's job is to let it be
-/// produced DURING the layer rather than before it, which is a change to *when* the host runs, not to what this
-/// function computes.
-///
-/// `sync_every_layer` inserts a device synchronisation and an error check after EVERY layer.  That is the
-/// `--sync-every-layer` debug mode, and it is deliberately a parameter rather than a compile-time choice: the
-/// errors it catches (a kernel reading a buffer that a later layer writes) are invisible otherwise, and the
-/// synchronisation it costs is exactly what P2.X3 forbids in the fast path.
-bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t pos, int32_t pos_base,
-                   SessionState& s, const float* parts, void* stream, bool sync_every_layer,
-                   std::string& err);
 
 // ================================ the captured form ================================
 
@@ -113,7 +97,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
 struct SessionGraphs {
     cudaGraphExec_t* execs = nullptr;   ///< one per layer, in layer order
     int64_t n = 0;
-    /// **THE SECOND GRAPH PER LAYER: `moe_finish` + `gr_write`, launched AFTER the host has run the pool.**
+    /// **THE SECOND GRAPH PER LAYER: `moe_combine_parts` + `gr_write`, launched AFTER the host has run the pool.**
     ///
     /// Without it the loop has to hand layer `l`'s expert vectors to layer `l+1`, which multiplies them by
     /// layer `l+1`'s router weights - see `layer.hpp`'s note on `moe_route`.  With it, `post[l]` is launched
@@ -151,30 +135,6 @@ struct SessionGraphs {
     /// the pool gets to use.
     double ms_to_ring = 0;
 
-    // ================================ R0.9: THE LAYER AS THREE GRAPHS ================================
-    //
-    // **THE CAPTURED PER-STAGE TABLE THE PROTOCOL HAS DEMANDED SINCE R0 AND NOBODY HAS HAD.**  Round 309's
-    // came from `--no-capture`, and round 312 showed its `moe_finish` figure was a host-gap artefact four
-    // times the captured cost of the same work - so the plan has been choosing between R3.3, R3.4 and R3.5
-    // without knowing what any of them is worth.
-    //
-    // An event recorded BETWEEN two `cudaGraphLaunch` calls is not inside a capture and is therefore valid,
-    // so the layer is captured at its own documented seam (`block_layer_pre`'s `half`) and timed from outside.
-    /// **R0.11: FIVE PREFIX GRAPHS, ADDED BESIDE `preA`/`preB` RATHER THAN REPLACING THEM.**
-    /// `preP[k]` (k = 1..5) runs stages `0..k-1`. Consecutive differences are the per-stage times, which is
-    /// what prices the two `gr_read`s and the `gr_write` (R3.3) against GDN's interior (R3.4). A prefix and not
-    /// a range, because the stages are a chain: stage 1 reads what stage 0 wrote and stage 2 mutates the
-    /// residual in place.
-    ///
-    /// **THE FIFTH PREFIX USED TO BE `execs[l]`, AND THAT WAS THE BUG ROUND 324 COULD NOT FIND.**  Prefix 5
-    /// has ~7 more nodes than prefix 4, so the two differ in launch setup as well as in execution - and the
-    /// difference attributed ALL of it to stage 4, the router. Capturing prefix 5 the same way as the others
-    /// makes the two comparable and the difference purely stage 4's.
-    cudaGraphExec_t* preP[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
-    cudaGraphExec_t* preA = nullptr;   ///< `half == 1`: gr_read -> attention -> gr_write   (the MIXER)
-    cudaGraphExec_t* preB = nullptr;   ///< `half == 2`: gr_read -> moe_route              (FFN front + ROUTER)
-    bool split_captured = false;
-
     /// How many times `session_loop` has run.  `rings_mid_graph` and `ms_to_ring` are CUMULATIVE and the loop
     /// is called once per token, so anything reporting a ratio needs this - and prefill runs the loop too, so
     /// "per generated token" is the wrong denominator.
@@ -182,7 +142,7 @@ struct SessionGraphs {
 
     /// **WHERE THE PER-LAYER ROUND TRIP GOES, AND `ms_to_ring` ALONE CANNOT SAY.**
     ///
-    /// `--no-pool` measures **38.73 ms/token against a 26.32 ms pure-GPU floor**, so ~12.4 ms/token - a quarter
+    /// Without the pool a token measured **38.73 ms against a 26.32 ms pure-GPU floor**, so ~12.4 ms/token - a quarter
     /// of the token - is spent in the loop with no expert work at all: 0.258 ms per layer. `ms_to_ring` covers
     /// only the first half of that; it stops when the ring is seen, and everything the host then does before
     /// the next `pre` is launched is invisible to it.
@@ -207,76 +167,7 @@ struct SessionGraphs {
 /// replay re-reads every token - so the position is data, not an argument.  That is the whole reason rounds
 /// 211-214 moved the per-token counts into device buffers.
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
-                     SessionGraphs& gr, std::string& err, bool split = false);
-
-/// One token by REPLAYING the captured graphs.  Identical arithmetic to `session_token`; the only difference is
-/// that ~2,000 kernel launches become 48 graph launches.
-bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
-                    void* stream, std::string& err);
-
-/// One token by replaying BOTH halves of every layer - `pre[l]` and `post[l]` - with no pool running.
-///
-/// **THIS IS THE TRUE PER-TOKEN GPU FLOOR, AND `session_replay` IS NOT.**  `session_replay` launches only
-/// `gr.execs[l]`, the `pre` graphs, so it omits the 48 `post` graphs (shared expert, combine, second `gr_write`)
-/// entirely - and everything published as "39.8 ms pure GPU" came from it while being described as the whole
-/// GPU.  See `Memory/ERRORS.md` A4.
-///
-/// `parts` is left at whatever the buffer holds, because no pool writes it; that is deliberate and makes the
-/// measurement pure GPU work.  The LM head is NOT included here - the caller times it separately, since it runs
-/// on the host-side path rather than inside a captured graph.
-bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
-                         SessionGraphs& gr, void* stream, std::string& err);
-
-/// **ONE TOKEN THROUGH THE SPLIT GRAPHS, WITH EVERY STAGE TIMED FROM OUTSIDE THE CAPTURE.**  Requires
-/// `session_capture(..., split = true)`.  Replays `preA[l]`, `preB[l]`, `post[l]` in order on one stream -
-/// the same order `session_loop` uses - and reports the three totals in milliseconds for the whole token.
-///
-/// The stages are ordered by the stream, so an event pair around each launch measures that launch's GPU work
-/// plus the gap the driver left before it.  That gap is real and is why the three totals sum slightly above
-/// `session_replay_full`; the comparison is printed by the caller rather than hidden here.
-/// **R0.11: THE FIVE STAGES SEPARATELY, BY DIFFERENCING PREFIXES.**  `stage_ms` is resized to 5 and holds
-/// stages 0..4 in milliseconds for a whole token; `mixer_per_layer` holds prefix 3's time for each layer, which
-/// is what R0.10's GDN-versus-QSA split needs.  Requires `session_capture(..., split = true)`.
-///
-/// **THE RESIDUAL IS SAVED AND RESTORED BETWEEN PREFIXES.**  Stage 2 is `gr_write`, which mutates `R` in
-/// place, so without the restore every prefix after the first reads a residual the earlier ones already
-/// advanced - and every number after the first would be measuring a different tensor while looking correct.
-bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
-                                   SessionGraphs& gr, void* stream, std::vector<double>& stage_ms,
-                                   std::vector<double>& mixer_per_layer, std::string& err);
-
-/// **R3.5c: ONE PREFIX, ALL 48 LAYERS, BACK TO BACK.**  `k` in 1..5 replays `preP[k-1][l]` (or `execs[l]` for
-/// k = 5) for every layer with no other graph in between, and reports the whole sweep in milliseconds.
-///
-/// **WHY THIS EXISTS: TO RULE OUT THE PREFIX TABLE'S OWN BIAS.**  The five-stage table differences prefix
-/// times measured with FIVE DIFFERENT GRAPHS LAUNCHED PER LAYER.  Stage 4's interval therefore contains the
-/// launch of `execs[l]` - the full five-stage graph - while stage 3's contains `preP[3][l]`, a four-stage one.
-/// A launch cost that scales with graph size would inflate stage 4 specifically, and stage 4 is the router,
-/// which is the thing under investigation.  This sweep launches ONE graph type per layer, so there is nothing
-/// to switch between and nothing to attribute wrongly.
-///
-/// Five separate sweeps give five totals; their consecutive differences are the stage times on the same
-/// arithmetic as before, and **if the two methods disagree the difference is the bias and the sweep is right.**
-bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
-                                SessionGraphs& gr, void* stream, int k, double& ms, std::string& err);
-
-bool session_replay_stages(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
-                           SessionGraphs& gr, void* stream, double& ms_mixer, double& ms_ffn, double& ms_post,
-                           std::string& err);
-
-/// **THE SAME REPLAY, KEEPING EVERY LAYER INSTEAD OF SUMMING THEM.**
-///
-/// The 48 layers are not 48 of the same thing: 36 are GDN and 12 are QSA, and the mixer - 55.8% of the GPU
-/// floor - contains both. A total cannot separate them; a per-layer vector can, and it is already being
-/// measured. `out` is resized to `n_layers` and holds each layer's mixer time in milliseconds.
-///
-/// **THIS IS THE CHEAPEST HALF OF R0.10 AND IT NEEDS NO NEW SPLIT.** Round 309's uncaptured table put GDN at
-/// 10.88 ms for 36 layers and QSA at 4.56 for 12, which would make the recurrence the largest single R3
-/// target; that table also had `moe_finish` wrong by 4x, so the ratio is worth re-deriving from the captured
-/// graph rather than inherited.
-bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
-                                     SessionGraphs& gr, void* stream, std::vector<double>& mixer_per_layer,
-                                     double& ms_ffn, double& ms_post, std::string& err);
+                     SessionGraphs& gr, std::string& err);
 
 /// Releases the graph execs.  The `SessionGraphs` struct holds no device memory of its own.
 void session_graphs_free(SessionGraphs& gr);
@@ -313,19 +204,7 @@ using PoolFn = void (*)(void* user, const float* x_f, const int32_t* ids, const 
 ///
 /// **THE OVERLAP IS THE ONE-LAYER DELAY.**  A layer publishes `x_f` at ~71% of its own duration, so the pool has
 /// the remaining 29% of that layer to work in; its result is consumed by the NEXT layer, which is why the
-/// combine is not waiting on it.  `overlap = false` runs the same sequence with a synchronisation after every
-/// layer, which is the comparison that says whether the pipeline is worth its complexity - and it is a
-/// parameter rather than a second function so that the two cannot drift.
-///
-/// **`dump_layers`, WHEN NOT NULL, IS THE C1 ORACLE AND IT IS A HOST BUFFER OF `(n_layers + 1) * hc * n_embd`
-/// FLOATS.**  Slot 0 is the residual the function was ENTERED with - the token's embedding broadcast to every
-/// stream, which is the reference's `hc_init` node - and slot `l + 1` is `s.R` after layer `l`, which is the
-/// reference's `l_last-<l>`.  Each is enqueued as a device-to-host copy, and the final `cudaStreamSynchronize`
-/// at the end of the loop is what makes every one of them complete.  **NO EXTRA SYNCHRONISATION IS INSERTED**,
-/// which is the whole reason this is written as an enqueue rather than a read: `pre[l+1]` does not write `R` and
-/// `post[l+1]` is launched after the copy on the same stream, so FIFO order alone makes slot `l + 1` a true
-/// snapshot.  It costs 40 KB per layer per token, and it is the only way to bisect the engine against the
-/// reference layer by layer instead of against one end-to-end perplexity.
+/// combine is not waiting on it.
 /// Per-token scratch that MUST NOT be reallocated per token (P2.T10, review finding H3).
 ///
 /// **`session_loop` IS CALLED ONCE PER TOKEN, SO ANYTHING IT ALLOCATES IS A PER-TOKEN ALLOCATION.**  It used to
@@ -355,8 +234,8 @@ struct SessionLoopScratch {
 };
 
 bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
-                  PoolFn pool, HitFn hits, void* user, bool overlap, void* stream, std::string& err,
-                  float* dump_layers = nullptr, SessionLoopScratch* scratch = nullptr);
+                  PoolFn pool, HitFn hits, void* user, void* stream, std::string& err,
+                  SessionLoopScratch* scratch = nullptr);
 
 // ================================ plan v0.3 P3: THE WHOLE TOKEN AS ONE GRAPH ================================
 //

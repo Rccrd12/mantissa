@@ -426,15 +426,6 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     blob_ = blob_bytes;
     next_free_ = 0;
     fills_ = 0;
-    admitted_ = 0;
-    // R4.2g: each layer starts at the bottom of its own range.  Built here rather than lazily so `admit`
-    // stays allocation-free on the token path.
-    layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
-    for (int64_t l = 0; l < n_layers; ++l) {
-        int64_t lo = 0, hi = 0;
-        layer_slot_range(l, lo, hi);
-        layer_next_[(size_t) l] = (int32_t) lo;
-    }
     return true;
 }
 
@@ -453,7 +444,6 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     slots_ = (int64_t) slot_bytes.size();
     blob_ = mx;
     off_ = std::move(off);
-    layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
     return true;
 }
 
@@ -473,19 +463,6 @@ void ExpertCache::close() {
     blob_ = 0;
     next_free_ = 0;
     fills_ = 0;
-    admitted_ = 0;
-    layer_next_.clear();
-}
-
-/// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
-/// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
-void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
-    lo = 0;
-    hi = 0;
-    if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
-    const int64_t q = slots_ / n_layers_;
-    lo = layer * q;
-    hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
@@ -497,17 +474,6 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
     if (residency_[at] != kNotResident) return residency_[at];
-    // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
-    // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
-    if (per_layer_) {
-        if (layer_next_.empty()) return kNotResident;
-        int64_t lo = 0, hi = 0;
-        layer_slot_range(layer, lo, hi);
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
-        residency_[at] = layer_next_[(size_t) layer]++;
-        ++admitted_;
-        return residency_[at];
-    }
     if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;

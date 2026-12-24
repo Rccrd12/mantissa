@@ -148,7 +148,7 @@ struct PleIoOptions {
     PleIo mode = PleIo::Direct;
     uint32_t max_inflight = 64;      ///< outstanding SSD reads (decode needs 16; prefill chunks use more)
     uint64_t cache_rows = 1u << 20;  ///< bounded row cache: 1,048,576 rows x 90 B ~ 95 MB; 0 disables
-    bool io_thread = true;           ///< reads submitted by a worker thread, not the caller
+    bool io_thread = true;           ///< reads submitted by a worker thread; false: by the caller (ple_reader_test)
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag `<windows.h>` into every
@@ -176,9 +176,6 @@ public:
     /// writes the rows, the same bits as `gather_batch`. Nothing else may use the table in between.
     bool issue_batch(const uint32_t* rows, size_t n_tokens, std::string& err);
     bool collect_batch(float* out, std::string& err);
-
-    /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
-    void set_injected_delay_us(double us);
 
     /// Maps the ORIGINAL second GGUF shard read-only.  The tensor's data does NOT start at file offset 0:
     /// the manifest's `shard2_tensor.offset` is relative to the GGUF's DATA SECTION, and the header before it
@@ -225,18 +222,12 @@ private:
     Impl* impl_ = nullptr;
 };
 
-// ================================ THE PLE GATHER'S PREFETCH, AND ITS A/B ARM ================================
+// ================================ THE PLE GATHER'S PREFETCH ================================
 //
 // `gather` issues its sixteen row reads as sixteen SEPARATE page faults into a 26.8 GB mapping, which measured
 // **2.10-2.61 ms per token** and is second only to the layer loop among the token's avoidable terms. The table
 // is 90 B per row, so the sixteen rows are 1,440 B - 0.5 MB/s, which is latency and not bandwidth, and it is
 // because the sixteen pages are taken one at a time. `PrefetchVirtualMemory` issues them in one call.
-//
-// **THIS SWITCH EXISTS SO THE CLAIM CAN BE MEASURED RATHER THAN ASSERTED.** Cross-build comparisons in this
-// project have repeatedly turned out to be machine drift - `LAYERS` alone moves 48.9 -> 52.3 between runs of
-// one binary - so the two arms are alternated inside one session. Off is `--no-ple-prefetch`.
-void ple_prefetch_enable(bool on);
-bool ple_prefetch_enabled();
 
 // ---- NOTE ON `madvise(MADV_RANDOM)` ------------------------------------------------------------------
 // P2.S4 asks for `madvise(MADV_RANDOM)` on the mapping, and on Linux that is exactly right: a token gathers
