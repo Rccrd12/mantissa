@@ -1,6 +1,6 @@
-// src/gemma4/gemma4_cpu.cpp - see gemma4_cpu.hpp.  Built with AVX2, FMA and F16C (CMake sets them on this file only;
+// src/moe/cpu_lane.cpp - see include/strata/moe/cpu_lane.hpp.  Built with AVX2, FMA and F16C (CMake sets them on this file only;
 // main checks available() before using the lane).
-#include "gemma4_cpu.hpp"
+#include "strata/moe/cpu_lane.hpp"
 
 #include <chrono>
 
@@ -48,7 +48,7 @@ namespace row4 = strata::kernels::cpu::row4x86;
 #include <unistd.h>
 #endif
 
-namespace g4cpu {
+namespace strata::moe::cpu {
 extern std::atomic<int> g_prefetch;
 
 uint64_t ram_bytes() {
@@ -59,6 +59,16 @@ uint64_t ram_bytes() {
 #else
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
     return pages > 0 && page > 0 ? (uint64_t) pages * (uint64_t) page : 0;
+#endif
+}
+
+void drop_mapped(const void* p, size_t n) {
+#if defined(_WIN32)
+    const uintptr_t pg = 4096, a = ((uintptr_t) p + pg - 1) / pg * pg, b = ((uintptr_t) p + n) / pg * pg;
+    if (b > a) (void) VirtualUnlock((LPVOID) a, (SIZE_T) (b - a));   // (pages not locked: out of the working set, and an error)
+#else
+    (void) p;
+    (void) n;
 #endif
 }
 
@@ -1095,12 +1105,15 @@ void Pool::work() {
         }
     }
 }
-void Pool::run(int n, const std::function<void(int)>& f) {
-    if (n <= 0) return;
+void Pool::run(int n, const std::function<void(int)>& f, const std::function<void()>* first) {
+    if (n <= 0) {
+        if (first) (*first)();
+        return;
+    }
     if (n > (int) kIdxMask) {   // (more items than a word counts: in slices)
         for (int a = 0; a < n; a += (int) kIdxMask) {
             const int b = std::min(n, a + (int) kIdxMask);
-            run(b - a, [&](int i) { f(a + i); });
+            run(b - a, [&](int i) { f(a + i); }, a == 0 ? first : nullptr);
         }
         return;
     }
@@ -1113,6 +1126,7 @@ void Pool::run(int n, const std::function<void(int)>& f) {
     next_.store(batch_word(g, n));
     gen_.store(g, std::memory_order_seq_cst);
     if (sleeping_.load(std::memory_order_seq_cst)) gen_.notify_all();
+    if (first) (*first)();
     for (int i; (i = take(g, n)) >= 0;) {
         f(i);
         done_.fetch_add(1, std::memory_order_release);
@@ -1124,4 +1138,4 @@ void Pool::run(int n, const std::function<void(int)>& f) {
     }
 }
 
-}  // namespace g4cpu
+}  // namespace strata::moe::cpu

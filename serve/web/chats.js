@@ -2,10 +2,13 @@
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
 import {CARDS_NOTE} from "./cards-note.js";
+import {ASK_NOTE, choiceState, isQuiet, marksOf, picksText, questionsOf, shownText, typedAnswer} from "./choices-core.js";
 import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {cjkCounts, mcpOn, webOn, zimOn} from "./server.js";
+import {attachTo, dropDraft, keepDraft, pruneDrafts, takeDraft} from "./drafts.js";
+import {notify} from "./notify.js";
 import {onPulled, pull, syncChat, syncDelete, syncFolders} from "./sync.js";
 
 // ------------------------------------------------------------------ the chats' list
@@ -143,6 +146,8 @@ export async function loadChats() {
   const was = chats.find((c) => c.id === store.get("current-chat", null));
   const last = was && was.messages[was.messages.length - 1];
   S.current = last && last.role === "assistant" && last.pending && last.job && !last.lost ? was : newChatObj();
+  if (!dbBroken) pruneDrafts(chats);
+  takeDraft();
   emit();
 }
 export const chatById = (id) => S.chats.find((c) => c.id === id);
@@ -150,11 +155,13 @@ export const chatById = (id) => S.chats.find((c) => c.id === id);
 // an answer being written goes on in its own chat while another one is open (and shows again when its chat is)
 export function openChat(c) {
   if (S.current === c) { S.view = "chat"; S.drawer = false; emit(); focusInput(); return; }
+  cancelEdit();
   leaveIncognito(S.current);
+  keepDraft();
   S.current = c;
+  takeDraft();
   store.set("current-chat", c.id);
   if (c.folder && !S.folderOpen[c.folder]) { S.folderOpen = {...S.folderOpen, [c.folder]: true}; saveFolders(false); }
-  cancelEdit();
   S.view = "chat";
   S.drawer = false;
   S.ctx = {tokens: null, approx: false, why: ""};
@@ -186,7 +193,7 @@ export async function deleteChat(c) {
   await unsave(c, false);
   if (S.current === c) openChat(newChatObj());     // (the home, a new chat: not another chat)
   // its folder of copies once Undo is gone: Undo brought the messages back, the folder was already deleted
-  setTimeout(() => { if (!S.chats.some((x) => x.id === c.id)) forgetFiles(c); }, 6100);   // (back by Undo, or by a sync)
+  setTimeout(() => { if (!S.chats.some((x) => x.id === c.id)) { forgetFiles(c); dropDraft(c); } }, 6100);   // (back by Undo, or by a sync)
   focusInput();
   emit();
   toast("info", "Chat deleted", chatTitle(c), 6000, {label: "Undo", run: () => {
@@ -202,6 +209,7 @@ export async function deleteChat(c) {
 export async function setIncognito(c = S.current, on = !c.incognito) {
   if (on) {
     if (c.messages.length) return;
+    dropDraft(c);                                 // (what is typed stays in the box, no longer on the disk)
     c.incognito = true;
     toast("info", "Incognito chat", "It's deleted when you leave it.");
   } else {
@@ -305,13 +313,14 @@ export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX com
   "user's own files, even when quoting them.";
 // (and how to write the cards the page draws: cards-note.js)
 // Mantissa's own notes after the chat's instructions, as Settings › Global instructions turns them on: how to write
-// math, the tools' notes (they come with their tools), how to draw the cards
+// math, the tools' notes (they come with their tools), how to draw the cards, how to ask with options
 function builtInNotes(tools) {
   const on = P.notes !== false;
-  return [on && P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null]
+  return [on && P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null,
+          on && P.notes_ask !== false ? ASK_NOTE : null]
     .filter(Boolean);
 }
-// With the web search on (Settings › Tools), how to use it (the same
+// With the web search on (Settings › Model tools), how to use it (the same
 // words as serve/websearch.py NOTE): after the math note, so the chat's own instructions still come first.
 export const WEB_NOTE = "Web search: web_search searches the web and gives you the best passages of the top pages with " +
   "their links; web_fetch reads a page. Search whenever the answer depends on current or specific facts, instead of " +
@@ -349,7 +358,7 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
     }
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
-      const text = userText(m);
+      const text = [userText(m), m.about].filter(Boolean).join("\n\n");   // (about: the question it may answer, choices-core.js)
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: light ? "data:," : i.url}}
                                               : {type: "image_url", image_url: {url: light ? "data:," : i.url}})] : text});
@@ -602,7 +611,7 @@ function draftChat() {
   const c = S.current, base = S.editIndex != null ? c.messages.slice(0, S.editIndex) : c.messages;
   const text = S.draft.trim();
   if (!text && !S.attachments.length) return base;
-  return [...base, {role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
+  return [...base, {role: "user", text, ...typedAnswer(base), images: S.attachments.filter((a) => a.kind !== "file"),
                     files: S.attachments.filter((a) => a.kind === "file")}];
 }
 export function estimateTokens(msgs, c = S.current) {   // an older server without /api/tokens: about 3.5 characters a token
@@ -664,12 +673,14 @@ export function ctxMeter() {
 
 // ------------------------------------------------------------------ the view's hooks (the message list registers them)
 export const painters = new Map();     // a message -> repaint its answer (while it streams)
-export const chatView = {el: null, follow: true, held: false, lastTop: 0, onJump: null};
+export const chatView = {el: null, follow: true, held: false, lastTop: 0, height: 0, keyAt: -1e9, onJump: null};
+// where the chat is scrolled to, and how tall it is: the next scroll is told from these (chat-view.js, onScroll)
+export function markPlace(s) { chatView.lastTop = s.scrollTop; chatView.height = s.scrollHeight; }
 export function scrollDown(force) {
   const s = chatView.el;
   if (force) { chatView.follow = true; chatView.held = false; }
   if (!s) return;
-  if (chatView.follow && !chatView.held) { s.scrollTop = s.scrollHeight; chatView.lastTop = s.scrollTop; }
+  if (chatView.follow && !chatView.held) { s.scrollTop = s.scrollHeight; markPlace(s); }
   if (chatView.onJump) chatView.onJump();
 }
 export const focusInput = () => setTimeout(() => { const t = document.getElementById("composer-input"); if (t && !coarse()) t.focus(); }, 0);
@@ -693,8 +704,9 @@ function phaseWrites(m) {        // (its text begins: the stretch's clock stops)
   const last = m.phases && m.phases[m.phases.length - 1];
   if (last && last.secs == null && last._t0) last.secs = (performance.now() - last._t0) / 1000;
 }
-// a tool event from the stream (the `strata_mcp` field of a chunk)
-function onTool(m, x) {
+// a tool event from the stream (the `strata_mcp` field of a chunk); chat: the one to tell of a question, none for
+// another device's answer followed here
+function onTool(m, x, chat) {
   if (x.event === "limit") { m.limit = x.max_rounds; if (x.why) m.limitWhy = x.why; return; }   // (why: "repeat", the same call again and again)
   if (x.event === "plan") { m.plan = x.plan; return; }    // a list in the answer, taken as its plan
   if (x.event === "guard") {                     // a turn put right by the server: a line where it happened
@@ -715,6 +727,10 @@ function onTool(m, x) {
   } else if (x.event === "ask") {                // a command or an MCP tool waiting for the user's click (serve/workspace.py)
     t.ask = x.tool ? {tool: x.tool, server: x.server, arguments: x.arguments || {}}
       : {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running};
+    // (still asked a moment later: an answer taken back up reads its old, answered questions again)
+    if (chat && !x.running) setTimeout(() => {
+      if (t.ask && !t.ask.running && !t.ask.sent) notify("Mantissa needs your OK", x.reason || x.tool || x.command, chat.id, () => openChat(chat));
+    }, 800);
     if (x.running && !t._r) t._r = performance.now();   // (a command's time counts from its start, not from the card)
   } else if (x.event === "result") {
     delete t.ask;
@@ -785,7 +801,8 @@ const ADOPT_MS = 8000;
 // One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob).
 // watch: the answer of another page or device, shown here as it is written (Same chats everywhere): this page reads
 // the same stream, Stop stops it, but its own page saves it, names the chat and goes on from it.
-export async function answer(resumeJob = null, watch = false) {
+// versions: the answers it takes the place of (again, below).
+export async function answer(resumeJob = null, watch = false, versions = null) {
   const chat = S.current, messages = chat.messages;
   let m;
   let blank = null;                                // (resumed: what was written so far, replaced once the server sends it)
@@ -805,7 +822,7 @@ export async function answer(resumeJob = null, watch = false) {
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _w: undefined, _th0: undefined});
   } else {
     // (level: the thinking level it was asked with, for its reasoning's card)
-    m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now(), level: thinkingOf(chat), by: PAGE};
+    m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now(), level: thinkingOf(chat), by: PAGE, ...versions};
     messages.push(m);
   }
   const controller = new AbortController();
@@ -849,6 +866,7 @@ export async function answer(resumeJob = null, watch = false) {
   }
   let firstAt = null, thinkStart = null, usage = null, pending = false, lastPaint = 0, jobId = resumeJob, nRecv = 0, finished = false;
   let ended = false;                               // a repaint queued while streaming must not land after the end
+  let marked = false;
   let keep = false;                                // given up on the connection, not the answer: its id stays for later
   const paint = () => {
     pending = false;
@@ -923,7 +941,7 @@ export async function answer(resumeJob = null, watch = false) {
         if (j.strata_stopped) m.stopped = true;               // (stopped on the server: a switch or an unload)
         if (j.timings) m.timings = j.timings;
         if (j.strata_mcp && j.strata_mcp.event === "mail") { split(j.strata_mcp); continue; }
-        if (j.strata_mcp) { onTool(m, j.strata_mcp); emit(); }
+        if (j.strata_mcp) { onTool(m, j.strata_mcp, watch ? null : chat); emit(); }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content || d.content) {               // (the line under the answer being written: its tokens so far)
@@ -950,6 +968,7 @@ export async function answer(resumeJob = null, watch = false) {
           if (lastTool && m.text && lastTool.at === m.text.length) m.text += TOOL_ROUND_SEP;
           phaseWrites(m);
           m.text += d.content;
+          if (!marked && marksOf(m).length) { marked = true; emit(); }   // (the option it read in the words: its card lights at once)
         }
         schedule();
       }
@@ -988,7 +1007,7 @@ export async function answer(resumeJob = null, watch = false) {
   const failed = async (r) => {
     let msg = `HTTP ${r.status}`;
     try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
-    if (r.status === 401) msg = "This server needs an API key. Add it in Settings › Connect your tools.";
+    if (r.status === 401) msg = "This server needs an API key. Add it in Settings › Use in other apps.";
     return new Error(msg);
   };
   try {
@@ -1047,6 +1066,8 @@ export async function answer(resumeJob = null, watch = false) {
     pull();
   } else saveChat(chat);
   emit();
+  if (!watch && !m.stopped && !keep && !(queueOf(chat).length && !m.error))   // (a question queued goes next: not over yet)
+    notify(m.error ? "The answer stopped" : questionsOf(m).length ? "Mantissa has a question" : "Your answer is ready", chatTitle(chat), chat.id, () => openChat(chat));
   // (after the page has drawn the answer's bar - copy, regenerate, its numbers - so the chat follows it down to them)
   if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(); }
   // what was typed meanwhile and did not go at a step: the next question - or back in the box after a stop or an error
@@ -1092,31 +1113,35 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) resu
 if (typeof globalThis.addEventListener === "function")              // the network back (a phone off Wi-Fi a while)
   globalThis.addEventListener("online", () => resumePending(true));
 
-export async function send() {
-  if (S.busy && S.busy.chat === S.current && S.editIndex == null) { if (!S.busy.stopping) enqueue(); return; }
+// own: a message of the page's (sendNow, pickChoice), {text} and what else it keeps: the box stays as it is
+export async function send(own = null) {
+  if (moving) await moving;
+  if (!own && S.busy && S.busy.chat === S.current && S.editIndex == null) { if (!S.busy.stopping) enqueue(); return; }
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
-  if ((S.reading || []).length) { toast("info", "Still reading a file", "Send it once its card is ready."); return; }
+  if (!own && readingHere().length) { toast("info", "Still reading a file", "Send it once its card is ready."); return; }
   if (S.compacting && S.compacting.chat === S.current && S.editIndex == null) {
-    if (S.draft.trim() || S.attachments.length) { S.compacting.then = true; emit(); }   // (sent once it is compacted)
+    if (!own && (S.draft.trim() || S.attachments.length)) { S.compacting.then = true; emit(); }   // (sent once it is compacted)
     return;
   }
-  if ((!S.draft.trim() && !S.attachments.length) || S.busy || S.compacting) return;
+  const blank = () => !own && !S.draft.trim() && !S.attachments.length;
+  if (blank() || S.busy || S.compacting) return;
   const c = S.current;
   // nearly full: the chat is compacted first, the question waiting in the box
   const pct = P.auto_compact !== false && S.editIndex == null ? lastAnswerPct(c) : null;
   if (pct != null && pct >= AUTO_COMPACT_PCT) {
     await compactChat(c, pct);
-    if (S.current !== c || S.busy || S.compacting || (!S.draft.trim() && !S.attachments.length)) return;
+    if (S.current !== c || S.busy || S.compacting || blank()) return;
   }
-  const text = S.draft.trim();
   let gone = [];
   if (S.editIndex != null) gone = c.messages.splice(S.editIndex);   // the edited message and every answer after it
   dropStaleCompact(c);
-  c.messages.push({id: uid(), role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
-                   files: S.attachments.filter((a) => a.kind === "file"), time: Date.now()});
-  S.editIndex = null;
-  S.attachments = [];
-  S.draft = "";
+  // (typed with a question of the model's open: the question goes with it, and the options clicked before typing)
+  const files = own ? [] : S.attachments;
+  c.messages.push({id: uid(), role: "user", ...(own || {text: S.draft.trim(), ...typedAnswer(c.messages)}),
+                   images: files.filter((a) => a.kind !== "file"), files: files.filter((a) => a.kind === "file"), time: Date.now()});
+  for (const m of c.messages) if (m.picks && m.role === "assistant") delete m.picks;
+  if (!own) { S.draft = ""; S.attachments = []; }
+  endEdit();                                       // (an edit sent: what was being typed before it is back)
   S.view = "chat";
   saveChat(c);
   if (!c.incognito) store.set("current-chat", c.id);
@@ -1126,21 +1151,30 @@ export async function send() {
 }
 // a message of the app's own, sent as the user's (Start the plan, Continue): what they were typing stays in the box
 export function sendNow(text) {
-  if (S.busy || S.reload || S.editIndex != null) return;
-  const draft = S.draft, files = S.attachments;
-  S.draft = text;
-  S.attachments = [];
-  send();                                          // (it takes the box's text before its first await)
-  S.draft = draft;
-  S.attachments = files;
-  emit();
+  if (S.busy || S.reload || S.compacting || S.editIndex != null || moving) return;
+  send({text});
+}
+// option `k` of question `q` of the answer `m`, clicked (choices.js): kept on its card while its other questions wait,
+// sent once the last is answered - until then another option can be clicked instead
+export function pickChoice(m, q, k) {
+  const c = S.current, st = choiceState(c.messages, m);
+  if (!st || !st.open || st.sent[q] !== false || !st.qs[q].options[k] || S.busy || S.reload || S.compacting || moving) return;
+  cancelEdit();
+  m.picks = st.picks.map((p, i) => (i === q ? k : st.sent[i] ? null : p));
+  const picks = st.picks.map((p, i) => (i === q ? k : p));
+  if (picks.includes(null)) { persist(c); emit(); return; }
+  send({text: picksText(st.qs, picks), picks});
 }
 // answers taken out of a chat: the files they made in its folder go, the ones they changed come back
 // (orphans: answers deleted on their own, whose changes stay until an answer before them is undone)
-export async function rewindFiles(c, gone) {
-  const turns = gone.filter((x) => x.role === "assistant").map((x) => x.id);
+// (back: they are set aside, their files too, and these messages - set aside earlier, or none - take their place)
+const answerIds = (ms, deep) => ms.filter((x) => x.role === "assistant")
+  .flatMap((x) => [x.id, ...(deep ? (x.others || []).flatMap((v) => answerIds(v.msgs, true)) : [])]);
+export async function rewindFiles(c, gone, back = null) {
+  const turns = answerIds(gone, !back);
   if (!turns.length) return;
-  try { await api("api/files/rewind", {method: "POST", body: {chat: c.id, turns, orphans: c.orphans || []}}); } catch (e) { /* no folder */ }
+  const body = {chat: c.id, turns, orphans: c.orphans || [], ...(back ? {keep: true, back} : {})};
+  try { await api("api/files/rewind", {method: "POST", body}); } catch (e) { /* no folder */ }
 }
 // one message out of the chat, the user's or an answer, with Undo; the last answer's files go with it once Undo is gone,
 // an earlier one's stay, as the answers after it built on them
@@ -1148,7 +1182,8 @@ export function deleteMessage(m) {
   const c = S.current, ms = c.messages, i = ms.indexOf(m);
   if (i < 0) return;
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
-  ms.splice(i, 1);
+  // (the answer to an option clicked: the click goes with it, and its card can be answered again)
+  const from = m.role === "assistant" && isQuiet(ms, i - 1) ? i - 1 : i, gone = ms.splice(from, i - from + 1);
   if (S.editIndex != null) cancelEdit();
   // its last message gone, the chat goes too: off the sidebar and out of the database (a save skips an empty chat,
   // so the copy there would bring it back at the next load), and a new chat takes its place
@@ -1167,7 +1202,7 @@ export function deleteMessage(m) {
   let back = false;
   toast("info", emptied ? "Chat deleted" : "Message deleted", "", 6000, {label: "Undo", run: () => {
     back = true;
-    if (!c.messages.includes(m)) c.messages.splice(Math.min(i, c.messages.length), 0, m);
+    if (!c.messages.includes(m)) c.messages.splice(Math.min(from, c.messages.length), 0, ...gone);
     if (emptied) openChat(c);
     saveChat(c);
     emit();
@@ -1184,7 +1219,7 @@ export function deleteMessage(m) {
   if (m.role !== "assistant") return;
   setTimeout(async () => {
     if (back || c.messages.includes(m)) return;
-    if (c.messages.slice(i).some((x) => x.role === "assistant")) {
+    if (c.messages.slice(from).some((x) => x.role === "assistant")) {
       c.orphans = [...(c.orphans || []), m.id].slice(-60);
       saveChat(c);
     } else {
@@ -1192,29 +1227,70 @@ export function deleteMessage(m) {
     }
   }, 6100);
 }
-export async function regenerate() {
-  const c = S.current, ms = c.messages;
-  if (S.busy || S.reload || S.compacting) return;
-  const gone = [];
-  while (ms.length && ms[ms.length - 1].role === "assistant") gone.push(ms.pop());
-  if (!ms.length) { ms.push(...gone.reverse()); return; }
-  dropStaleCompact(c);
-  await rewindFiles(c, gone);
-  if (S.current !== c || S.busy) return;
-  answer();
+// ------------------------------------------------------------------ an answer written again
+// The answers before it are kept ("‹ 2/3 ›" on its bar): each version is the chat from that answer on - the messages after
+// it too, the summary and the orphans that went with them.  The answer shown holds the others: m.others, in the order they
+// were written, and m.nth, its own place among them.  Their files are set aside with them (serve/workspace.py Journal).
+let moving = null;                                // a version's files being swapped: the next question waits for them
+export const versionsOf = (m) => (m.others && m.others.length ? {n: m.others.length + 1, i: m.nth || 0} : null);
+// the chat's messages from `i` on, taken out: all the versions there, in order, and whether what was shown is one of
+// them (an answer that failed before it wrote anything is not kept)
+function setAside(c, i) {
+  const msgs = c.messages.splice(i), head = msgs[0], versions = [...(head.others || [])];
+  const kept = msgs.length > 1 || !!head.text || !!(head.tools || []).length;
+  if (kept) versions.splice(head.nth || 0, 0, {msgs, compact: c.compact, orphans: c.orphans});
+  delete head.others;
+  delete head.nth;
+  return {msgs, versions, kept};
 }
-// an answer before the last written again: what came after it goes, once the user says so
+function bringBack(c, v, others, nth) {
+  if (others.length) Object.assign(v.msgs[0], {others, nth});
+  c.messages.push(...v.msgs);
+  c.compact = v.compact;
+  c.orphans = v.orphans;
+}
+export async function showVersion(m, k) {
+  const c = S.current, i = c.messages.indexOf(m), at = versionsOf(m);
+  if (S.busy || S.reload || S.compacting || moving || i < 0 || !at || k < 0 || k >= at.n || k === at.i) return;
+  cancelEdit();
+  const orphans = c.orphans, {msgs, versions, kept} = setAside(c, i);
+  if (!kept && k > at.i) k--;
+  const [v] = versions.splice(k, 1);
+  bringBack(c, v, versions, k);
+  persist(c);
+  emit();
+  updateCtxMeter();
+  if (![...msgs, ...v.msgs].some((x) => (x.tools || []).length)) return;
+  moving = rewindFiles({id: c.id, orphans}, msgs, [...answerIds(v.msgs), ...(v.orphans || [])]);
+  await moving;
+  moving = null;
+  emit();                                         // (the Preview reads its file again)
+}
+export const regenerate = () => regenerateAt(S.current.messages[S.current.messages.length - 1]);
+// (an answer before the last: what came after it stays with the version set aside)
 export async function regenerateAt(m) {
-  const c = S.current, ms = c.messages, i = ms.indexOf(m);
-  if (S.busy || S.reload || S.compacting || i < 0) return;
-  if (ms.slice(i + 1).some((x) => x.role === "user")) {
-    const n = ms.slice(i + 1).length;
-    if (!await confirmDialog("Write this answer again?", `<p>The ${n} message${n > 1 ? "s" : ""} after it will be removed. ` +
-                             "Fork the chat first to keep them.</p>", "Write again", true)) return;
-    if (S.current !== c || S.busy) return;
-  }
-  await rewindFiles(c, ms.splice(i + 1));
-  regenerate();
+  const c = S.current, ms = c.messages;
+  let i = ms.indexOf(m);
+  if (S.busy || S.reload || S.compacting || moving || i < 0) return;
+  if (m.role === "assistant") while (i > 0 && ms[i - 1].role === "assistant") i--;
+  else i++;
+  if (!i) return;
+  cancelEdit();
+  if (i < ms.length) {
+    if (ms.slice(i + 1).some((x) => x.role === "user" && !x.mail)) toast("info", "The messages after it stay with the earlier answer", "", 5000);
+    const {msgs, versions, kept} = setAside(c, i);
+    dropStaleCompact(c);
+    moving = rewindFiles(c, msgs, kept ? [] : null);
+    await moving;
+    moving = null;
+    if (S.current !== c || S.busy) {               // (another chat opened meanwhile: as it was)
+      const v = kept ? versions.pop() : {msgs, compact: c.compact, orphans: c.orphans};
+      bringBack(c, v, versions, versions.length);
+      if (kept) rewindFiles(c, [{role: "assistant", id: ""}], answerIds(msgs));
+      return;
+    }
+    answer(null, false, versions.length ? {others: versions, nth: versions.length} : null);
+  } else answer();
 }
 // a new chat with this one up to the answer: its own copy of the messages, the same instructions and thinking
 export async function forkChat(m) {
@@ -1224,7 +1300,7 @@ export async function forkChat(m) {
   const messages = c.messages.slice(0, i + 1).map((x) => {
     const y = {...x, id: uid()};
     keep[x.id] = y.id;
-    for (const k of Object.keys(y)) if (k.startsWith("_") || k === "pending" || k === "job" || k === "lost") delete y[k];
+    for (const k of Object.keys(y)) if (k.startsWith("_") || k === "others" || k === "nth" || k === "pending" || k === "job" || k === "lost") delete y[k];
     return y;
   });
   const f = {...newChatObj(), title: `${chatTitle(c)} · fork`, named: "fork", messages, system: c.system, thinking: c.thinking,
@@ -1239,6 +1315,7 @@ export async function forkChat(m) {
 export function editMessage(i) {
   if (S.busy || S.compacting) { toast("warn", "Still writing", "Stop the answer first."); return; }
   const m = S.current.messages[i];
+  if (S.editIndex == null) S.aside = {draft: S.draft, attachments: S.attachments};
   S.editIndex = i;
   S.draft = m.text || "";
   S.attachments = [...(m.images || []).filter((a) => a.url).map((a) => ({...a, kind: a.kind === "video" ? "video" : "image"})),
@@ -1247,10 +1324,16 @@ export function editMessage(i) {
   focusInput();
   updateCtxMeter();
 }
-export function cancelEdit(clear = true) {
+// the edit is over: the words the box had before it are back
+function endEdit() {
   if (S.editIndex == null) return;
   S.editIndex = null;
-  if (clear) { S.draft = ""; S.attachments = []; }
+  Object.assign(S, S.aside || {draft: "", attachments: []});
+  S.aside = null;
+}
+export function cancelEdit() {
+  if (S.editIndex == null) return;
+  endEdit();
   emit();
   updateCtxMeter();
 }
@@ -1279,7 +1362,13 @@ function isTextFile(f) {
 // RTF text, a text file of any name and encoding - and says plainly what it does not read (#837).
 const ATTACH_MAX = 64 * 1048576;   // the server's cap (attach.MAX_BYTES in serve/attach.py), checked here before the read
 const VIDEO_MAX = 100 * 1048576;   // a video goes in the request as a data URL: the server's request cap is 256 MB
-const attached = (a) => { S.attachments = [...S.attachments, a]; emit(); updateCtxMeter(); };
+// (c: the chat it was added in - another one may be open once it has been read)
+function attached(a, c = S.current) {
+  if (c !== S.current) { attachTo(c, [].concat(a)); return; }
+  S.attachments = [...S.attachments, ...[].concat(a)];
+  emit();
+  updateCtxMeter();
+}
 // the same file twice (dropped again, picked again while it was being read) is attached once: src is its name, size and
 // date, kept on what it became (a PDF's pages each carry it)
 const srcOf = (f) => (f && f.name && f.size != null ? `${f.name}|${f.size}|${f.lastModified || 0}` : null);
@@ -1290,11 +1379,13 @@ function already(f) {
   return true;
 }
 function asDataUrl(f, kind) {
-  const r = new FileReader(), src = srcOf(f);
-  r.onload = () => attached({kind, name: f.name || `pasted ${kind}`, url: r.result, ...(src ? {src} : {})});
+  const r = new FileReader(), src = srcOf(f), c = S.current;
+  r.onload = () => attached({kind, name: f.name || `pasted ${kind}`, url: r.result, ...(src ? {src} : {})}, c);
   r.onerror = () => toast("error", "The file could not be read", `${f.name}: ${r.error ? r.error.message : "the browser could not open it"}.`);
   r.readAsDataURL(f);
 }
+// the files still being read by the server for the open chat (their cards in the box)
+export const readingHere = () => (S.reading || []).filter((r) => r.chat === S.current);
 export function addFiles(files) {
   for (const f of files) {
     if (already(f)) continue;
@@ -1317,29 +1408,50 @@ export function addFiles(files) {
     }
     if (!isTextFile(f)) { addViaServer(f); continue; }
     if (f.size > ATTACH_MAX) { toast("warn", "File too large", `${f.name} is over ${sizeLabel(ATTACH_MAX)}.`); continue; }
-    const r = new FileReader();
+    const r = new FileReader(), c = S.current;
     r.onload = () => {
       const text = String(r.result);
       // a text name on a file that is not UTF-8 text (UTF-16, Latin-1, a binary): the server knows more encodings and
       // says what it is
-      if (text.includes("\u0000") || text.includes("\ufffd")) { addViaServer(f); return; }
+      if (text.includes("\u0000") || text.includes("\ufffd")) { addViaServer(f, c); return; }
       // past the size the context surely holds (about 4 bytes a token), its tokens are counted before it is attached
-      if (f.size > textLimit()) { attachIfFits(f, text); return; }
-      attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})});
+      if (f.size > textLimit()) { attachIfFits(f, text, c); return; }
+      attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})}, c);
     };
     r.readAsText(f);
   }
+}
+// a long text pasted in the box: a file card instead, so the box stays short (Settings › Appearance, on by default)
+const PASTE_MIN = 4000;                          // characters: about a page and a half
+export const pasteAsFile = () => store.get("paste-file", true);
+export function setPasteAsFile(on) { store.set("paste-file", !!on); emit(); }
+export function pasteLong(text) {
+  if (!pasteAsFile() || text.length < PASTE_MIN) return false;
+  const names = new Set(S.attachments.map((a) => a.name));
+  let name = "Pasted text.txt";
+  for (let n = 2; names.has(name); n++) name = `Pasted text ${n}.txt`;
+  const size = new TextEncoder().encode(text).length;
+  if (size > textLimit()) attachIfFits({name, size}, text);
+  else attached({kind: "file", name, text, pasted: true});
+  return true;
+}
+// a pasted text's card put back in the box as text
+export function unpaste(i) {
+  const a = S.attachments[i];
+  S.draft = S.draft.trim() ? `${S.draft.replace(/\s+$/, "")}\n\n${a.text}` : a.text;
+  removeAttachment(i);
+  focusInput();
 }
 // a big text file: its real tokens (the server's tokenizer), attached when they fit in the context with the chat so far
 // and room for the answer (ANSWER_ROOM) - a byte count says little (LaTeX, code and Italian are not 4 bytes a token).
 // The server can't count (stopped, an older one): attached, with the estimate and a warning
 const answerRoom = (max) => Math.min(8192, Math.round(max / 8));
-async function attachIfFits(f, text) {
+async function attachIfFits(f, text, c = S.current) {
   const max = S.health.max_context;
   let tokens = null;
   try { tokens = (await api("api/tokens", {method: "POST", body: {text}})).tokens; } catch { /* below */ }
   if (typeof tokens !== "number" || !max) {
-    attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})});
+    attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})}, c);
     toast("warn", "Attached, not counted", `${f.name} (${sizeLabel(f.size)}): its tokens could not be counted - about ` +
       `${fmt(Math.round(text.length / 4))} by its size${max ? `, for a ${ctxfmt(max)}-token context` : ""}. If it does not fit, the answer says so.`, 9000);
     return;
@@ -1350,21 +1462,21 @@ async function attachIfFits(f, text) {
       "Use a larger context or part of the file.", 10000);
     return;
   }
-  attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})});
+  attached({kind: "file", name: f.name, text, ...(srcOf(f) ? {src: srcOf(f)} : {})}, c);
   toast("info", "Attached", `${f.name}: ${fmt(tokens)} tokens of the ${ctxfmt(max)}-token context.`, 6000);
 }
 // one file read by the server: its text arrives as an ordinary text part, a scanned PDF's pages as pictures for the
 // vision path like any attached image; the toast says what came of it, and anything unreadable says why
-export async function addViaServer(f) {
+export async function addViaServer(f, c = S.current) {
   if (f.size > ATTACH_MAX) { toast("warn", "File too large", `${f.name} is over ${sizeLabel(ATTACH_MAX)}.`); return; }
   if (already(f)) return;
   // its card shows at once and waits there (chat-view.js), and Send waits for it
-  const src = srcOf(f), reading = {src, name: f.name || "file"}, mark = src ? {src} : {};
+  const src = srcOf(f), reading = {src, name: f.name || "file", chat: c}, mark = src ? {src} : {};
   S.reading = [...(S.reading || []), reading];
   emit();
-  try { await readViaServer(f, mark); } finally { S.reading = (S.reading || []).filter((r) => r !== reading); emit(); }
+  try { await readViaServer(f, mark, c); } finally { S.reading = (S.reading || []).filter((r) => r !== reading); emit(); }
 }
-async function readViaServer(f, mark) {
+async function readViaServer(f, mark, c) {
   let j;
   try {
     const r = await fetch("attach", {method: "POST", headers: {...headers(), "Content-Type": "application/octet-stream",
@@ -1375,14 +1487,12 @@ async function readViaServer(f, mark) {
   if (!j || j.error) { toast("error", `Not attached: ${f.name}`, (j && j.error && j.error.message) || "the server did not say why", 9000); return; }
   const what = j.format || "File";
   if (j.kind === "images") {
-    S.attachments = [...S.attachments, ...(j.images || []).map((im, k) => ({kind: "image", name: `${f.name} · page ${k + 1}`, url: im.data, ...mark}))];
-    emit();
-    updateCtxMeter();
+    attached((j.images || []).map((im, k) => ({kind: "image", name: `${f.name} · page ${k + 1}`, url: im.data, ...mark})), c);
     toast("info", `${what} attached as pictures`, `${f.name}: ${j.pages} page${j.pages > 1 ? "s" : ""}` +
       (j.note ? ` (${j.note})` : "") + ". It has no text layer; dense pages read better as text than as pictures.", 9000);
     return;
   }
-  attached({kind: "file", name: f.name, text: j.text, ...mark});
+  attached({kind: "file", name: f.name, text: j.text, ...mark}, c);
   if (j.format !== "text file" || j.truncated)
     toast(j.truncated ? "warn" : "success", `${what} attached`, `${f.name}: ${fmt(j.text.length)} characters${j.pages ? ` from ${j.pages} pages` : ""}` +
       (j.truncated ? " - the rest is over the limit for this model's context." : "."), 8000);
@@ -1403,7 +1513,7 @@ export function exportChat(c = S.current) {
     `\`\`\`json\n${JSON.stringify(t.arguments || {}, null, 2)}\n\`\`\`\n\n\`\`\`\n${t.result}\n\`\`\`\n\n</details>\n\n`).join("");
   const head = `# ${chatTitle(c)}\n\n` + (c.system ? `> Instructions: ${c.system.replace(/\n/g, " ")}\n\n` : "");
   const md = head + c.messages.map((m) => m.role === "user" ? `## You\n\n${m.text}\n` :
-    `## ${S.health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
+    `## ${S.health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${shownText(m.text) || m.error || ""}\n`).join("\n");
   download(`mantissa-chat-${new Date(c.updated || Date.now()).toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`, md, "text/markdown");
 }
 

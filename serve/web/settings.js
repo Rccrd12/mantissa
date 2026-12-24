@@ -1,53 +1,58 @@
-// serve/web/settings.js - the Settings dialog, its pages in five groups: General (Appearance; Chat defaults:
+// serve/web/settings.js - the Settings dialog, its pages in three groups: General (Appearance; Chat defaults:
 // the running model - its context size, also on the Models page's Engine settings, and the port - sampling, thinking,
-// shared with other apps; Global instructions), Integrations (Connect your tools: the OpenAI and Anthropic base URLs, the
-// model's name, the API key and the examples on one page, as in v1.1.52; Use on other devices: other devices, their sign-in
-// and a QR code per address; MCP tools), Usage (the tokens the models read and wrote, their speed, the last 30
-// days), Privacy (Data) and About (Help: what to do when something goes wrong, help.js; updates).  A change applies at once; the two that restart the model (the
-// context size, the port) ask first.  The look ("Strumento"): two rounded panels on the ground - the list of pages, each
+// shared with other apps; Global instructions; Model tools: the web search, the offline library, MCP), Connections (Use in
+// other apps: the OpenAI and Anthropic base URLs, the model's name, the API key and the examples on one page, as in
+// v1.1.52; Use on other devices: other devices, their sign-in and a QR code per address) and Mantissa (Usage: the tokens
+// the models read and wrote, their speed, the last 30 days; Data and privacy; Help: what to do when something goes wrong,
+// help.js; About and updates).  A change applies at once; the two that restart the model (the
+// context size, the port) ask first.  Two panels on the ground: the list of pages, each
 // with its state on the right (the theme, Custom, the servers, the answers counted, the version), and the open page, its
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
-        resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
-import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
+import {MOD, api, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
+import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, covering, emit, presetOf, presetPatch,
+        chatWidth, resetPrefs, savePrefs, setChatWidth, setTextSize, setTheme, textSize, themeChoice, thinkTitles, toast} from "./state.js";
+import {confirmPort, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
         reloadWhenBack, speculationText,
-        budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
-import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
+        budgetError, loadEngines, loadThinkBudget, newerLlama, saveThinkBudget, loadTime, loadUpdate, updateLlama, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
+import {chatInstructions, clearBrowser, pasteAsFile, setPasteAsFile, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
-import {openModelSheet} from "./models.js";
+import {RunningContext, openModelSheet} from "./models.js";
 import {pull as pullChats} from "./sync.js";
 import {TurboButton} from "./turbo.js";
+import {canNotify, notifyOn, setNotify} from "./notify.js";
 import {previewAuto, setPreviewAuto} from "./preview.js";
-import {CtxSlider, Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
+import {Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {qrSvg} from "./qr.js";
 import {Help} from "./help.js";
 
 const GROUPS = [
   {label: "General", items: [{id: "general", label: "Appearance", icon: "settings"},
                              {id: "chat", label: "Chat defaults", icon: "gauge"},
-                             {id: "instr", label: "Global instructions", icon: "edit"}]},
-  {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
-                                  {id: "phone", label: "Use on other devices", icon: "phone"},
-                                  {id: "tools", label: "Tools", icon: "tool"}]},
-  {label: "Usage", items: [{id: "usage", label: "Usage", icon: "activity"}]},
-  {label: "Privacy", items: [{id: "data", label: "Data and privacy", icon: "disk"}]},
-  {label: "About", items: [{id: "help", label: "Help", icon: "help"},
-                           {id: "about", label: "About and updates", icon: "info"}]},
+                             {id: "engines", label: "Engines", icon: "cpu"},
+                             {id: "instr", label: "Global instructions", icon: "edit"},
+                             {id: "tools", label: "Model tools", icon: "tool"}]},
+  {label: "Connections", items: [{id: "connect", label: "Use in other apps", icon: "link"},
+                                 {id: "phone", label: "Use on other devices", icon: "phone"}]},
+  {label: "Mantissa", items: [{id: "usage", label: "Usage", icon: "activity"},
+                              {id: "data", label: "Data and privacy", icon: "disk"},
+                              {id: "help", label: "Help", icon: "help"},
+                              {id: "about", label: "About and updates", icon: "info"}]},
 ];
 const PAGES = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.id, i]));
 // other names a link or a hash may say: the Model page before the groups (its context size and port are on Chat
-// defaults now), and the revamp's API pages (one page again: Connect your tools)
+// defaults now), and the revamp's API pages (one page again: Use in other apps)
 const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthropic: "connect", savings: "usage"};
 // what the search box finds a page by, besides its name: the settings on it
 const FIND = {
-  general: "theme dark light system look colours show thinking keyboard shortcuts keys",
+  general: "theme dark light system look colours text size font bigger smaller chat width wide narrow long paste pasted file notifications notify alert show thinking keyboard shortcuts keys",
   chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
-        "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats",
+        "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats " +
+        "unload idle free memory vram ram awake sleep standby",
+  engines: "engines llama.cpp llamacpp backend runtime version update dense models qwen4 moe inkling mistral",
   instr: "system prompt instructions new chats built-in formulas math cards",
-  connect: "api openai anthropic base url address key claude code curl sdk examples",
+  connect: "connect your tools api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
          "files folder copies",
   tools: "mcp servers tools web search internet browse fetch pages search service api key tavily brave exa " +
@@ -90,6 +95,7 @@ function navState(id) {
   }
   if (id === "phone") return phoneState();
   if (id === "data") { const n = S.chats.length; return `${fmt(n)} chat${n === 1 ? "" : "s"}`; }
+  if (id === "engines") { const l = S.engines && S.engines.llama; return l && l.installed ? l.installed.shown : ""; }
   if (id === "about") return S.health.version ? `v${S.health.version}` : "";
   return "";
 }
@@ -98,6 +104,7 @@ function navState(id) {
 const INTRO = {
   general: () => "How Mantissa looks on this computer.",
   chat: () => `How ${modelName(S.health.model)} answers. Each model has its own.`,
+  engines: () => "What runs your models.",
   instr: () => "Every new chat starts with these. Change one chat's from its ⋯ menu.",
   connect: () => "Use Mantissa from any OpenAI- or Anthropic-compatible app.",
   phone: () => "Open Mantissa on your phone or another computer, at home or away. No cloud in between.",
@@ -149,7 +156,7 @@ const Custom = ({keys, onReset}) => {
 };
 
 // the engines by their INFO engine_kind
-const ENGINES = {qwen: "Qwen path", ik2: "Inkling 2"};
+const ENGINES = {qwen: "Qwen path", ik2: "Inkling 2", "llama.cpp": "llama.cpp"};
 
 // ------------------------------------------------------------------ General (Appearance)
 // the themes as miniatures of the app: a sidebar and a page on the ground, the page's lines and its coral button.  Their
@@ -173,8 +180,8 @@ const ThinkPreview = ({on}) => html`<div class="tprev" aria-hidden="true">
     <span class="tprev__text tprev__text--a">The standard library's <code>csv</code> module is enough.</span></div></div>`;
 // a shortcut as keycaps, one a key
 const Keys = ({k}) => html`<span class="keys">${k.split(" ").map((x) => html`<${Kbd} k=${x}/>`)}</span>`;
-const SHORTCUTS = [["In a chat", [["Send", "Enter"], ["New line", "Shift Enter"], ["Stop the answer", "Esc"]]],
-                   ["Anywhere", [["New chat", `${MOD} Shift O`], ["Search chats", `${MOD} K`], ["Settings", `${MOD} ,`],
+const SHORTCUTS = [["In a chat", [["Send", "Enter"], ["New line", "Shift Enter"], ["Stop the answer", "Esc"], ["Paste as plain text", `${MOD} Shift V`]]],
+                   ["Anywhere", [["New chat", `${MOD} Shift O`], ["Search chats and settings", `${MOD} K`], ["Settings", `${MOD} ,`],
                                  ["Show or hide the sidebar", `${MOD} Shift S`]]]];
 function General() {
   return html`<${Group} cap="Theme" cls="set-group--pad">
@@ -182,12 +189,24 @@ function General() {
         item=${(o) => html`<${Thumb} k=${o.id}/><span class="themes__cap"><span class="themes__radio"></span>
           <span><b>${o.label}</b><span>${o.sub}</span></span></span>`}/><//>
     <${Group}>
+    <${Row} icon="type" label="Text size" sub="The text and code in your chats.">
+      <${Seg} label="Text size" value=${textSize()} onChange=${setTextSize}
+        options=${[{id: "small", label: "Small"}, {id: "normal", label: "Normal"}, {id: "large", label: "Large"}]}/><//>
+    ${isPhone() ? null : html`<${Row} icon="width" label="Chat width" sub="How wide messages and the message box are.">
+      <${Seg} label="Chat width" value=${chatWidth()} onChange=${setChatWidth}
+        options=${[{id: "narrow", label: "Narrow"}, {id: "normal", label: "Normal"}, {id: "wide", label: "Wide"}]}/><//>`}<//>
+    <${Group}>
     <${Row} icon="thinking" label="Show thinking as it's written" sub="Folds away when the answer starts.">
       <${Switch} label="Show thinking as it's written" on=${P.show} onChange=${(v) => savePrefs({show: v})}/><//>
     <${ThinkPreview} on=${P.show}/><//>
     <${Group}>
     <${Row} icon="panel-right" label="Open the Preview by itself" sub="When the model makes a page or a picture.">
-      <${Switch} label="Open the Preview by itself" on=${previewAuto()} onChange=${setPreviewAuto}/><//><//>
+      <${Switch} label="Open the Preview by itself" on=${previewAuto()} onChange=${setPreviewAuto}/><//>
+    <${Row} icon="attach" label="Turn long pasted text into a file" sub=${isPhone() ? "Keeps the message box short." : `Keeps the message box short. ${MOD} Shift V pastes it as text.`}>
+      <${Switch} label="Turn long pasted text into a file" on=${pasteAsFile()} onChange=${setPasteAsFile}/><//><//>
+    ${canNotify() ? html`<${Group}>
+    <${Row} icon="bell" label="Tell me when an answer is ready" sub="A notification, only while you're in another window.">
+      <${Switch} label="Tell me when an answer is ready" on=${notifyOn()} onChange=${setNotify}/><//><//>` : null}
     ${isPhone() ? null   /* (a phone: Enter is a new line and there are no shortcuts to list) */
       : html`<${Group} cap="Keyboard shortcuts" cls="set-group--keys">
       ${SHORTCUTS.map(([h, rows]) => html`<div class="keys__col"><span class="keys__head">${h}</span>
@@ -195,44 +214,48 @@ function General() {
 }
 
 // ------------------------------------------------------------------ the running model and its context size (Chat defaults)
-const CTX_SUB = "How much text the model can hold at once.";
 function ModelCtx() {
-  const c = S.ctxInfo, stops = ctxStops(), h = S.health, eng = (S.metrics && S.metrics.engine) || {};
-  const [ctx, setCtx] = useState(null);
-  const v = ctx != null && stops[ctx] ? stops[ctx] : c && c.context;
-  const changed = c && v !== c.context && !S.reload;
-  const e = c ? ctxEstimate(v) : null;
-  // (the same line as the Models page's slider: the engine's measurement; without one, what a context is)
-  const est = S.reload ? `Reloading with a ${ctxfmt(S.reload.to)} context…` : ctxHint(v, {live: true, now: c && c.context});
-  const measured = S.reload || /^≈/.test(est);
-  const warns = [];
-  if (c && changed) {
-    const tested = c.tested || 262144;   // (the largest context run end to end on this engine)
-    if (v > tested) warns.push(`Beyond ${ctxfmt(tested)} is untested on this engine.`);
-    if (e && e.vram && e.gb > e.vram * 0.6) warns.push("Leaves little GPU memory: answers slow down and it may not start.");
-    // (8 GB kept for the system: the pinned cache comes out of the RAM the experts not in VRAM use)
-    if (e && e.ram && e.free != null && e.delta > e.free - 8) warns.push("Needs more RAM than is free: answers slow down and it may not start.");
-    warns.push(`Reloading takes ${loadTime()}. Your chats stay.`);
-  }
+  const h = S.health, eng = (S.metrics && S.metrics.engine) || {};
   const engine = ENGINES[eng.engine_kind] || eng.engine_kind;
-  const reload = async () => {
-    const tokens = S.ctx.tokens != null ? S.ctx.tokens : estimateTokens(S.current.messages);
-    if (await confirmContext(v, tokens)) setCtx(null);
-  };
   return html`<${Group} cap="The running model">
     <div class="set-model"><${ModelLogo} model=${h.model} size=${44}/>
       <span class="set-model__text"><b>${modelName(h.model)}</b>
         <span class="set-model__id">${[h.model, engine, h.version ? `Mantissa v${h.version}` : ""].filter(Boolean).join(" · ")}</span></span>
-      ${c ? html`<button type="button" class="btn btn--ghost btn--sm set-model__eng"
+      ${S.ctxInfo ? html`<button type="button" class="btn btn--ghost btn--sm set-model__eng"
         title="More engine settings on the Models page."
         onClick=${() => { S.settings = null; openModelSheet("engine"); }}>Engine settings<${Icon} name="chevron-right" sm/></button>` : null}</div>
-    ${c ? html`<div class="set-block">
-      <${CtxSlider} id="set-ctx" value=${v} now=${c.context} stops=${stops} disabled=${!!S.reload}
-        sub=${measured ? CTX_SUB : est} hint=${measured ? est : null} onChange=${(n) => setCtx(stops.indexOf(n))}/>
-      ${changed ? html`<div class="callout callout--warn"><span>${warns.join(" ")}</span>
-        <button type="button" class="btn btn--primary btn--sm" onClick=${reload}>Reload with ${ctxfmt(v)}</button></div>` : null}
-    </div>` : html`<p class="set-note">This server can't change its context from here.</p>`}
-    <${Port}/><//>`;
+    <div class=${S.ctxInfo ? "set-block" : ""}><${RunningContext} id="set-ctx"/></div>
+    <${Port}/><${IdleUnload}/><${KeepAwake}/><//>`;
+}
+
+// ------------------------------------------------------------------ after how long unused the model gives its memory back
+// (for every model, kept by the server: serve/server.py set_idle_unload)
+const IDLE = [[0, "Never"], [300, "5 min"], [900, "15 min"], [1800, "30 min"], [3600, "1 h"]];
+function IdleUnload() {
+  const [s, setS] = useState(null);
+  useEffect(() => { api("api/idle-unload").then((r) => setS(r.seconds), () => {}); }, []);
+  if (s == null) return null;                      // (an engine that can't, or an older server)
+  const set = async (n) => {
+    try { setS((await api("api/idle-unload", {method: "POST", body: {seconds: n}})).seconds); }
+    catch (e) { toast("error", "Not changed", e.message, 6000); }
+  };
+  // (another time, set in the config by hand: beside the others)
+  const options = IDLE.some(([n]) => n === s) ? IDLE : [...IDLE, [s, s < 120 ? `${s} s` : `${Math.round(s / 60)} min`]];
+  return html`<${Row} icon="memory" cls="set-row--wrap" label="Free the memory when idle" sub="Your next message loads the model again.">
+    <${Seg} label="Free the memory when idle" value=${s} onChange=${set} options=${options.map(([id, label]) => ({id, label}))}/><//>`;
+}
+
+// the PC doesn't go to sleep in the middle of an answer (Windows; kept by the server: serve/awake.py)
+function KeepAwake() {
+  const [on, setOn] = useState(null);
+  useEffect(() => { api("api/keep-awake").then((r) => setOn(r.on), () => {}); }, []);
+  if (on == null) return null;
+  const set = async (v) => {
+    try { setOn((await api("api/keep-awake", {method: "POST", body: {on: v}})).on); }
+    catch (e) { toast("error", "Not changed", e.message, 6000); }
+  };
+  return html`<${Row} icon="moon" label="Keep the PC awake while it answers" sub="A long answer isn't cut off by sleep.">
+    <${Switch} label="Keep the PC awake while it answers" on=${on} onChange=${set}/><//>`;
 }
 
 // ------------------------------------------------------------------ the port (with the running model): a restart
@@ -407,9 +430,12 @@ function Instructions() {
     <${Row} icon="chat" label="Formulas" sub="How to write math so it renders.">
       <${Switch} label="Formulas" on=${P.notes !== false && P.notes_math !== false} disabled=${P.notes === false}
         onChange=${(v) => notes({notes_math: v})}/><//>
-    <${Row} icon="chat" label="Cards" sub="Quizzes, plots, steps and the other cards in answers.">
+    <${Row} icon="chat" label="Cards" sub="Quizzes, plots, diagrams and the other cards in answers.">
       <${Switch} label="Cards" on=${P.notes !== false && P.notes_cards !== false} disabled=${P.notes === false}
         onChange=${(v) => notes({notes_cards: v})}/><//>
+    <${Row} icon="help" label="Questions" sub="The model can ask you with options to click.">
+      <${Switch} label="Questions" on=${P.notes !== false && P.notes_ask !== false} disabled=${P.notes === false}
+        onChange=${(v) => notes({notes_ask: v})}/><//>
     <${Row} icon="folder" label="Files" sub="The model can read and change copies of your files.">
       <${Switch} label="Files" on=${P.files !== false} onChange=${(v) => notes({files: v})}/><//>
     <${Row} icon="edit" label="Chat names" sub="The model names each chat after its first answer.">
@@ -623,7 +649,7 @@ function OfflineLibrary() {
       </div>`}<//>`;
 }
 
-// ------------------------------------------------------------------ Connect your tools (as in v1.1.52: both APIs' base URLs,
+// ------------------------------------------------------------------ Use in other apps (as in v1.1.52: both APIs' base URLs,
 // the model's name and the API key on one page, then the examples)
 function Connect() {
   const base = location.origin, model = S.health.model, key = !!S.health.api_key;
@@ -1099,8 +1125,66 @@ function About() {
     ${log != null ? html`<pre class="report">${log}</pre>` : null}<//>`;
 }
 
+// ------------------------------------------------------------------ Engines
+const Running = () => html`<span class="pill pill--accent"><i class="status__dot"></i>In use</span>`;
+function LlamaCard({l}) {
+  const st = l.state, busy = st && st.state === "updating", have = l.installed, to = l.latest;
+  const when = l.checked ? new Date(l.checked * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "";
+  const again = (label) => html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => loadEngines(true)}>${label}</button>`;
+  const install = (label) => html`<button type="button" class="btn btn--primary btn--sm" onClick=${updateLlama}>${label}</button>`;
+  const notes = to && to.url ? html`<a class="btn btn--secondary btn--sm" href=${to.url} target="_blank" rel="noopener">What's new</a>` : null;
+  let tone = "", icon = "info", title, text = "", acts = null;
+  if (busy) {
+    tone = "accent"; icon = "download";
+    title = `Updating to ${st.to}…`;
+    text = st.phase === "installing" ? "The model loads again in a moment."
+      : st.total ? `Downloading ${fmt(st.got / 1e6)} of ${fmt(st.total / 1e6)} MB, file ${st.file} of ${st.files}.` : "Downloading…";
+  } else if (st && st.state === "failed" && l.newer) {
+    tone = "danger"; icon = "error";
+    title = "llama.cpp was not updated";
+    text = st.error || "";
+    acts = html`${notes}${install("Try again")}`;
+  } else if (l.newer) {
+    tone = "accent"; icon = "download";
+    title = `llama.cpp ${to.shown} is out`;
+    text = "Your models and chats stay.";
+    acts = html`${notes}${install("Update")}`;
+  } else if (!l.enabled) {
+    title = "Update checks are off";
+  } else if (l.error) {
+    icon = "warning";
+    title = "Couldn't check for updates";
+    text = `${l.error}.`;
+    acts = again("Try again");
+  } else if (to) {
+    tone = "ok"; icon = "check";
+    title = "Up to date";
+    text = when ? `Checked at ${when}.` : "";
+    acts = again("Check again");
+  } else {
+    title = "Checking for updates…";
+  }
+  return have ? html`<div class=${`update${tone ? ` update--${tone}` : ""}`} aria-live="polite"><${Icon} name=${icon}/>
+    <span class="update__text"><b>${title}</b>${text ? html`<span>${text}</span>` : null}</span>
+    ${acts ? html`<span class="update__acts">${acts}</span>` : null}</div>` : null;
+}
+function Engines() {
+  const E = S.engines;
+  useEffect(() => { loadEngines(); }, []);
+  if (!E) return html`<p class="set-note">Reading the engines…</p>`;
+  const l = E.llama;
+  return html`<${Group}>
+    <${Row} icon="mantissa" label="Mantissa Engine" cls="set-row--wrap" sub="Qwen, Inkling, Mistral and other MoE models">
+      ${E.mantissa.running ? html`<${Running}/>` : null}<span class="set-item__state num">v${E.mantissa.version}</span><//>
+    <${Row} icon="box" label="llama.cpp" cls="set-row--wrap" sub=${l.unsupported ? `${l.unsupported}.`
+      : l.installed ? "Every other model, dense ones too" : "Not installed. It downloads with the first model that needs it."}>
+      ${l.running ? html`<${Running}/>` : null}${l.installed ? html`<span class="set-item__state num" title=${`Build ${l.installed.tag}`}>${l.installed.shown}</span>` : null}<//>
+    <//>
+    <${LlamaCard} l=${l}/>`;
+}
+
 // ------------------------------------------------------------------ the dialog
-const BODIES = {general: General, chat: ChatDefaults, instr: Instructions, connect: Connect, phone: Phone,
+const BODIES = {general: General, chat: ChatDefaults, engines: Engines, instr: Instructions, connect: Connect, phone: Phone,
                 tools: Tools, usage: Usage, data: Data, help: Help, about: About};
 export function SettingsDialog() {
   const box = useRef(null), panel = useRef(null), body = useRef(null);
@@ -1136,9 +1220,10 @@ export function SettingsDialog() {
   };
   const Body = BODIES[sec], page = PAGES[sec];
   const newer = S.update && S.update.newer && !S.updateWatch && S.update.latest;
+  const llama = newerLlama();
   const acts = sec === "chat" ? html`<${Saved} on=${saved}/><${TurboButton}/>` : null;
   const closeBtn = (cls) => html`<button type="button" class=${`icon-btn set-close ${cls}`} aria-label="Close" onClick=${close}><${Icon} name="close"/></button>`;
-  return html`<div class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) close(); }}>
+  return html`<div ref=${covering} class="dialog-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) close(); }}>
     <div ref=${box} tabIndex="-1" class=${`dialog settings${list ? " is-list" : ""}`} role="dialog" aria-modal="true" aria-labelledby="settings-title" onKeyDown=${keys}>
       <nav class="set-nav" aria-label="Settings sections">
         <div class="set-nav__top"><h2 id="settings-title">Settings</h2>${closeBtn("set-close--list")}</div>
@@ -1150,6 +1235,7 @@ export function SettingsDialog() {
             return html`<button type="button" class="set-item" aria-current=${cur ? "page" : undefined} onClick=${() => pick(s.id)}>
               <span class="set-item__tile" aria-hidden="true"><${Icon} name=${s.icon} sm/></span><span class="set-item__label">${s.label}</span>
               ${s.id === "about" && newer ? html`<span class="set-item__new" title="A new version is available"><i></i>v${S.update.latest.version}</span>`
+                : s.id === "engines" && llama ? html`<span class="set-item__new" title="A new version of llama.cpp is available"><i></i>${llama.shown}</span>`
                 : state ? html`<span class="set-item__state num">${state}</span>` : null}
               <${Icon} name="chevron-right" sm cls="set-item__chev"/></button>`;
           })}</div>`)}

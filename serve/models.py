@@ -10,6 +10,7 @@ A config's settings, as the page shows them (None: the engine's own default, or 
   Inkling (mantissa-ik2: it stops at a flag it does not know - only its own are written): parallel, cache_gb,
              prefill_chunk, cpu_threads
   Gemma 4 (mantissa-gemma4, the same: only its own): cache_gb, prefill_chunk, cpu_threads
+  a model on llama.cpp: none of its own (llama.cpp fits the model to the free memory itself)
 apply() writes them back into the config's "args", "env", "gpu" and "vision" - its other keys as they are."""
 from __future__ import annotations
 
@@ -50,10 +51,17 @@ IK2_KEYS = ("context", "images", "gpus", "env", "parallel", "cache_gb", "prefill
 # Gemma 4 (mantissa-gemma4: one GPU, one answer at a time, text only; it stops at a flag it does not know): its expert
 # cache (--cache-gb), prompt chunk (--chunk) and CPU lane's threads (--cpu-threads: 0 none, empty the engine's own)
 GEMMA4_KEYS = ("context", "images", "gpus", "env", "cache_gb", "prefill_chunk", "cpu_threads", "draft")
+LLAMA_KEYS = ("context", "images", "gpus", "env")   # (images: its "vision" is the mmproj alone, llama.cpp runs it)
 MISTRAL5_KEYS = ("context", "images", "gpus", "env", "draft")   # (mantissa-nemochonk: its settings through env)
 
 
 # ------------------------------------------------------------------ the engine's arguments
+def llama_args(cfg: dict) -> list:
+    """What llama.cpp starts with: the config's arguments and the model's image encoder, when it is here."""
+    mm = str((cfg.get("vision") or {}).get("mmproj") or "")
+    return [str(a) for a in cfg.get("args") or []] + (["--mmproj", mm] if mm and Path(mm).is_file() else [])
+
+
 def flag(args: list, name: str, default=None):
     """The value after `name` in the arguments, else `default`."""
     args = [str(a) for a in args]
@@ -97,7 +105,7 @@ def _float(v, default=None):
 
 
 def family(cfg: dict) -> str:
-    """"qwen", "ik2", "gemma4" or "moe" (mantissa_quants.family_of, as mantissa.py and the server read it)."""
+    """"qwen", "ik2", "gemma4", "moe", "mistral5" or "llama" (mantissa_quants.family_of, as mantissa.py and the server read it)."""
     return mantissa_quants.family_of(cfg)
 
 
@@ -186,7 +194,7 @@ def trained_context_of(cfg: dict) -> int | None:
     if qwen and is_qwen4(cfg):
         return QWEN_TRAINED_CONTEXT
     m = flag(cfg.get("args") or [], "--native" if qwen else "--model")
-    if not m or not (qwen or engine(cfg) in ("ik2", "gemma4")):
+    if not m or not (qwen or engine(cfg) in ("ik2", "gemma4", "llama")):
         return None
     key, read_it = ("gguf", str(Path(m).resolve().parent)), trained_context
     if key not in _trained:
@@ -256,6 +264,9 @@ def choices(cfg: dict) -> dict:
 
 
 def _choices(cfg: dict) -> dict:
+    if family(cfg) == "llama":
+        images = bool(cfg.get("vision") or cfg.get("vision_off"))
+        return {"draft": [], "images": images, "text_only": not images}
     if family(cfg) == "qwen":                          # (images: the setup's mantissa-vision entry, on or kept off)
         df, mtp = qwen_dflash2(cfg) is not None, qwen_mtp(cfg) is not None
         return {"draft": (["auto"] if df and mtp else []) + (["dflash2"] if df else []) +
@@ -283,6 +294,9 @@ def settings_of(cfg: dict) -> dict:
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                    kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram),
                    low_memory=str(mantissa_names.lookup(env, "MANTISSA_SPILL") or "0").strip() not in ("", "0"))
+        return out
+    if engine(cfg) == "llama":
+        out.update(images=bool(cfg.get("vision")))
         return out
     if engine(cfg) == "mistral5":                       # (mantissa-nemochonk: its other settings are its env's)
         out.update(images=bool(cfg.get("vision")), draft="mtp" if flag(args, "--mtp") else "none")
@@ -333,7 +347,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         raise ValueError("the settings must be a JSON object")
     fam = engine(cfg)                                  # (another MoE model: Gemma 4's engine, its settings)
     known = QWEN_KEYS if fam == "qwen" else GEMMA4_KEYS if fam == "gemma4" else MISTRAL5_KEYS if fam == "mistral5" \
-        else IK2_KEYS
+        else LLAMA_KEYS if fam == "llama" else IK2_KEYS
     unknown = sorted(set(settings) - set(known))
     if unknown:
         raise ValueError(f"not a setting of this model: {', '.join(unknown)}")
@@ -384,6 +398,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         out["vision"] = out.pop("vision_off")
     elif not s.get("images") and out.get("vision"):
         out["vision_off"] = out.pop("vision")           # (kept, so Images can be switched on again)
+    if fam == "llama":
+        out["args"] = args
+        return out
     if fam == "qwen":
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this pack has no MTP drafter (the setup builds it)" if s.get("draft") == "mtp"
@@ -392,14 +409,17 @@ def apply(cfg: dict, settings: dict) -> dict:
         if qwen_mtp(cfg) is not None:   # (loaded either way - the server needs it; "none" keeps its drafts off)
             args = set_flag(args, "--mtp", qwen_mtp(cfg))
         # the windows follow the drafter when Drafting goes to or from DFlash 2 (alone or switched): its block of 8, the
-        # MTP drafter's own (3 from Qwen's updated MTP layer, 2 from the one before) - DFlash 2's 8 left behind made
-        # the MTP draft 7 tokens a round.  Auto: DFlash 2's 8, the MTP's rounds capped at its own (--mtp-max-t)
+        # MTP drafter's own (8 from Qwen's updated MTP layer, 2 from the one before).  Auto: DFlash 2's 8, the MTP's rounds
+        # capped at QWEN4_AUTO_MTP_SPEC (--mtp-max-t).  A --spec-min-p is what the setup wrote before the engine sized the
+        # MTP's windows itself: it goes, and the windows of then with it
         block = ("dflash2", "auto")
         mtp_spec = mantissa_quants.qwen4_mtp_spec(qwen_mtp(cfg)) if qwen_mtp(cfg) is not None else None
-        if (settings_of(cfg)["draft"] in block) != (s["draft"] in block) and flag(args, "--spec") is not None:
+        dated = flag(args, "--spec-min-p") is not None
+        args = drop_flag(args, "--spec-min-p")
+        if (dated or (settings_of(cfg)["draft"] in block) != (s["draft"] in block)) and flag(args, "--spec") is not None:
             args = set_flag(args, "--spec", mantissa_quants.QWEN4_DFLASH2_SPEC if s["draft"] in block else mtp_spec)
         args = drop_flag(args, "--mtp-max-t") if s["draft"] in ("mtp", "dflash2") else \
-            set_flag(args, "--mtp-max-t", mtp_spec if s["draft"] == "auto" else 1)
+            set_flag(args, "--mtp-max-t", min(mtp_spec, mantissa_quants.QWEN4_AUTO_MTP_SPEC) if s["draft"] == "auto" else 1)
         args = [a for a in args if a != DRAFT_SWITCH]
         df = dflash2_args(args) or list(out.get("dflash2_off") or [])
         for f in DFLASH2_FLAGS:
@@ -561,6 +581,66 @@ def folder_size(cfg: dict) -> int | None:
     return total or None
 
 
+def parts(cfg: dict) -> dict:
+    """What the files a config runs from weigh, by the part of the model they are (bytes; None: it has none, on or
+    switched off) - what the page adds up as a quant, a drafter and images are picked: "model" (its GGUF; Qwen's folder
+    with the pack and the MTP drafter in it, which its engine always loads), "mtp" (a drafter in a file of its own),
+    "dflash2" and "images" (the image encoder's mmproj, without the few MB of its vocabulary)."""
+    args = cfg.get("args") or []
+    pack, mtp = flag(args, "--pack"), drafter_of(cfg)
+    first = flag(args, "--native" if pack else "--model")
+    own = gguf_parts(Path(first)) if first else []
+    mm = (cfg.get("vision") or cfg.get("vision_off") or {}).get("mmproj")
+    images = Path(mm) if isinstance(mm, str) and mm else None
+    if pack:                                           # (folder_size: the folder and the pack, one level each)
+        inside, counted = qwen_mtp(cfg), (model_folder(cfg), Path(pack))
+        model = (folder_size(cfg) or 0) + (_size(inside) if inside is not None else 0) - \
+            (_size(images) if images is not None and images.parent in counted else 0)
+    else:
+        model = sum(_size(p) for p in own)
+    block = next((v for v in (flag(a, "--dflash2") for a in (args, cfg.get("dflash2_off") or [])) if v), None)
+    return {"model": model or None, "mtp": _size(mtp) or None if mtp is not None else None,
+            "dflash2": _size(Path(block)) or None if block else None,
+            "images": _size(images) or None if images is not None else None}
+
+
+def weights_id(cfg: dict) -> str | None:
+    """The model files a config runs, as one string: two configs with the same one are the same quant (the page lists it
+    once) - a GGUF's name and size, wherever each copy is; Qwen's folder."""
+    args = cfg.get("args") or []
+    if flag(args, "--pack"):
+        d = _res(model_folder(cfg))
+        return str(d) if d else None
+    gguf = flag(args, "--model")
+    return f"{Path(gguf).name}:{sum(_size(p) for p in gguf_parts(Path(gguf)))}" if gguf else None
+
+
+# the engines whose MTP drafter and image encoder are files beside the model, the same ones for every quant of it
+SHARED_PARTS = ("gemma4", "mistral5")
+
+
+def with_shared_parts(cfg: dict, root: Path) -> dict:
+    """`cfg` with the MTP drafter and the image encoder that another quant of the same model has on this PC, where its
+    own setup left them out: kept as switched off ("mtp_off", "vision_off"), so the page can switch them on.  A config
+    with both, and any other engine's: as it is."""
+    if family(cfg) not in SHARED_PARTS:
+        return cfg
+    out = cfg
+    for p in config_paths(root):
+        c = read(p)
+        if family(c) != family(cfg) or c.get("model_name") != cfg.get("model_name"):
+            continue
+        mtp, v = drafter_of(c), c.get("vision") or c.get("vision_off")
+        if not (flag(out.get("args") or [], "--mtp") or out.get("mtp_off")) and mtp is not None and mtp.is_file():
+            out = {**out, "mtp_off": str(mtp)}
+        if not (out.get("vision") or out.get("vision_off")) and isinstance(v, dict) and Path(str(v.get("mmproj"))).is_file():
+            v, gguf = dict(v), flag(out.get("args") or [], "--model")
+            if gguf and v.get("model") == flag(c.get("args") or [], "--model"):
+                v["model"] = gguf                      # (the encoder reads the vocabulary from the quant's own GGUF)
+            out = {**out, "vision_off": v}
+    return out
+
+
 # a quant's name in a GGUF's file name: NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf -> IQ2_S, ...-MXFP4_MOE-00001-of-00002.gguf
 # -> MXFP4_MOE, ...-Gyro-S.gguf -> Gyro-S, Inkling-2-Mini-UD-Q4_K_XL.gguf -> UD-Q4_K_XL
 GGUF_QUANT = re.compile(r"[-_.]((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|MXFP4(?:_MOE)?|NVFP4|BF16|F16|F32)|Gyro-[SML](?:-Fast)?)$", re.I)
@@ -589,7 +669,11 @@ def quant_label(cfg: dict, path: Path) -> str:
     if fam == "qwen" and not what and key:
         qwen_register(path.parent)
         what = mantissa_quants.OTHERS.get((fam, key))
-    if fam == "moe":
+        if not what and str(key).startswith(mantissa_quants.QWEN4_LOCAL_PREFIX):   # (a file of this PC, its manifest gone)
+            inst = cfg.get("installer") or {}
+            own, model = re.sub(r"^local-", "", str(inst.get("quant") or "")), str(inst.get("shown") or "")
+            what = (own[len(model):] if model and own.lower().startswith(model.lower()) else own).strip("-_ ")
+    if fam in ("moe", "llama"):
         what = mantissa_quants.moe_label(key)
     if not what and not key and not flag(cfg.get("args") or [], "--pack"):   # (a config written by hand: its GGUF's quant)
         what = gguf_quant(flag(cfg.get("args") or [], "--model") or "")
@@ -602,13 +686,15 @@ def missing(cfg: dict) -> str | None:
     pack = pack_of(cfg)
     if not cfg.get("exe") or pack is None:
         return "its engine or pack is not set"
+    if family(cfg) == "llama" and not Path(cfg["exe"]).is_file():
+        return "llama.cpp is not on this PC"
     if not pack.is_dir():
         return f"its model files are not on this PC ({model_folder(cfg)})"
     return None
 
 
 def describe(path: Path, running: str | None) -> dict:
-    cfg = read(path)
+    cfg = with_shared_parts(read(path), Path(path).parent)
     folder = model_folder(cfg)
     why = missing(cfg)
     inst = cfg.get("installer") or {}
@@ -623,11 +709,11 @@ def describe(path: Path, running: str | None) -> dict:
     setup = dict(inst.get("as_set_up") or cur)
     setup["env"] = shown_env(setup.get("env"))
     return {"file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
-            "shown": inst.get("shown") if family(cfg) in ("moe", "qwen") else None,   # (another model: its own name)
+            "shown": inst.get("shown") if family(cfg) in ("moe", "qwen", "llama") else None,   # (another model: its own name)
             "quant": quant_label(cfg, path), "key": mantissa_quants.config_key(cfg), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(folder) if folder else None,
-            "size": folder_size(cfg), "ok": why is None, "missing": why,
+            "size": folder_size(cfg), "parts": parts(cfg), "weights": weights_id(cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             "contexts": [c for c in QWEN_CONTEXTS if c <= (rng["trained"] or c)] if family(cfg) == "qwen" else CONTEXTS,
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
@@ -711,7 +797,18 @@ def save(path: Path, settings: dict) -> dict:
     cfg = read(path)
     if not cfg:
         raise ValueError(f"{Path(path).name}: not a config Mantissa can read")
-    return _commit(path, cfg, apply(cfg, settings))
+    return _commit(path, cfg, applied(path, cfg, settings))
+
+
+def applied(path: Path, cfg: dict, settings: dict) -> dict:
+    """The config `cfg` at `path` with `settings` written into it (apply), a drafter or an image encoder of the model's
+    other quants among what they can switch on (with_shared_parts) - written into it only once they are."""
+    full = with_shared_parts(cfg, Path(path).parent)
+    new = apply(full, settings)
+    for k in ("mtp_off", "vision_off"):
+        if k not in cfg and k in full and new.get(k) == full[k]:
+            new.pop(k)
+    return new
 
 
 # ------------------------------------------------------------------ Turbo (the page's Turbo button)
@@ -813,9 +910,13 @@ def _within(p: Path, d: Path) -> bool:
 
 
 def drafter_of(cfg: dict) -> Path | None:
-    """The drafter a config drafts with outside its pack (Inkling's --draft)."""
-    p = flag(cfg.get("args") or [], "--draft")
-    return Path(p) if p else None
+    """The drafter file a config drafts with outside a pack: Inkling's --draft, Gemma 4's and Mistral 5 Nano's --mtp
+    (or their "mtp_off", while Drafting is off).  Qwen's --mtp is a folder of its pack: not this."""
+    args = cfg.get("args") or []
+    p = flag(args, "--draft")
+    if not p and not flag(args, "--pack"):
+        p = flag(args, "--mtp") or cfg.get("mtp_off")
+    return Path(p) if isinstance(p, str) and p else None
 
 
 def vision_files(cfg: dict) -> list:
@@ -858,8 +959,8 @@ def runs_from(cfg: dict) -> list:
     found += [Path(m) for m in (flag(cfg.get("args") or [], "--model"),) if m]
     inst = cfg.get("installer") or {}
     found += [Path(inst[k]) for k in ("model_dir", "gguf", "gguf_dir") if isinstance(inst.get(k), str) and inst[k]]
-    found += [Path(v) for v in (flag(cfg.get("args") or [], "--draft"), flag(cfg.get("args") or [], "--mtp"),
-                                cfg.get("tokenizer")) if isinstance(v, str) and v]
+    found += [Path(v) for v in (drafter_of(cfg), flag(cfg.get("args") or [], "--mtp"), cfg.get("tokenizer"))
+              if isinstance(v, (str, Path)) and str(v)]
     found += [Path(v) for v in dflash2_paths(cfg)]   # (DFlash 2's block drafter, also while it is switched off)
     # (the file its MTP drafter was built from - Qwen's updated MTP layer: a setup again needs it, the engine does not)
     mtp = qwen_mtp(cfg) if pack else None
@@ -1244,6 +1345,24 @@ def downloaded_quants(root: Path) -> list:
     return out
 
 
+def quant_home(root: Path, model: str | None) -> Path | None:
+    """The Qwen config a downloaded quant of `model` (downloaded_quants' "model") is run from: that model's own, the
+    most recently used one; None when it has none here."""
+    want = model or mantissa_quants.QWEN4_ID
+    return next((p for p in config_paths(root) if family(read(p)) == "qwen" and
+                 (read(p).get("model_name") or mantissa_quants.QWEN4_ID) == want), None)
+
+
+def quant_options(root: Path, q: dict) -> dict:
+    """What the page's picker offers for a quant downloaded here (one of downloaded_quants'), as describe() says it for
+    a config: "choices", "settings" (those its model's config keeps for it) and "parts"."""
+    p = quant_home(root, q["model"]) if q["can_switch"] and qwen_manifest(root, q["id"]) else None
+    if p is None:
+        return {"choices": {"draft": [], "images": False}, "settings": {}, "parts": {"model": q["bytes"]}}
+    cfg = _pointed(read(p), root, q)
+    return {"choices": choices(cfg), "settings": shown_settings(cfg), "parts": parts(cfg)}
+
+
 def quant_config(cfg: dict, root: Path, key: str) -> dict:
     """The Qwen config `cfg` pointed at the quant `key` downloaded here (downloaded_quants): its pack, model files,
     tokenizer, MTP drafter, expert profile and image encoder's files from that folder, every engine setting kept.  A
@@ -1253,6 +1372,12 @@ def quant_config(cfg: dict, root: Path, key: str) -> dict:
         raise ValueError(f"{key}: not a Qwen4 quant downloaded whole here")
     if not q["ready"]:
         raise ValueError(f"{q['quant']}: {q['why']}")
+    return _pointed(cfg, root, q)
+
+
+def _pointed(cfg: dict, root: Path, q: dict) -> dict:
+    """quant_config's work, for a quant that is ready (`q`: downloaded_quants' entry)."""
+    key = q["id"]
     man, new = qwen_manifest(root, key), Path(q["folder"])
     old = model_folder(cfg)
     first = new / next(iter(man["files"]))

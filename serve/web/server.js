@@ -68,7 +68,7 @@ export async function poll() {
     if (await signInAgain(r)) return;
     if (r.status === 401) {
       S.conn = "key";
-      if (!keyWarned) { keyWarned = true; toast("warn", "API key needed", "Add it in Settings › Connect your tools.", 6000); }
+      if (!keyWarned) { keyWarned = true; toast("warn", "API key needed", "Add it in Settings › Use in other apps.", 6000); }
     } else if (r.ok) {
       S.metrics = await r.json();
       S.metricsAt = asked;      // (when it was asked: a token streamed after it says the prompt is read, whatever it says)
@@ -172,9 +172,9 @@ export async function loadMcp() {
   if ((S.mcp.servers || []).some((s) => s.status === "starting")) mcpRetry = setTimeout(loadMcp, 3000);
 }
 export const mcpOn = () => P.mcp !== false && S.mcp.tools > 0;
-// the web search (Settings › Tools, off by default): a server that has it (serve/websearch.py)
+// the web search (Settings › Model tools, off by default): a server that has it (serve/websearch.py)
 export const webOn = () => !!P.web_search && !!(S.health && S.health.web_search);
-// the offline library (Settings › Tools, an extra): on once it has a file Mantissa can read (serve/zim.py)
+// the offline library (Settings › Model tools, an extra): on once it has a file Mantissa can read (serve/zim.py)
 export const zimReady = () => !!(S.health && S.health.zim && S.zim && S.zim.files.some((f) => !f.error));
 export const zimOn = () => P.zim !== false && zimReady();
 
@@ -309,7 +309,7 @@ export async function saveThinkBudget(text) {
 
 // ------------------------------------------------------------------ Use on other devices (serve/access.py)
 // the access state: the protection, where the server listens, the addresses a phone can use, Tailscale's state
-// Settings > Tools' search service: which one, and which keys are saved on the server (never a key itself)
+// Settings > Model tools' search service: which one, and which keys are saved on the server (never a key itself)
 export async function loadWebSearch() {
   try {
     const r = await fetch("api/websearch", {headers: headers()});
@@ -317,7 +317,7 @@ export async function loadWebSearch() {
   } catch (e) { S.websearch = null; }
   emit();
 }
-// Settings > Tools' offline library: its .zim files, and those found on this PC
+// Settings > Model tools' offline library: its .zim files, and those found on this PC
 export async function loadZim() {
   if (!(S.health && S.health.zim)) return;
   try {
@@ -433,6 +433,45 @@ export async function loadUpdate(force = false) {
 }
 import {store} from "./lib.js";
 
+// Settings > Engines: Mantissa's engines and llama.cpp, with a newer version of it.  The server asks GitHub at most every six
+// hours; the page asks the server when it opens and as often while it stays open (app.js), and follows an update as it runs
+let enginesTimer = 0;
+export async function loadEngines(force = false) {
+  try {
+    const r = await fetch(force ? "api/engines?force=1" : "api/engines", {headers: headers()});
+    if (r.ok) S.engines = await r.json();
+  } catch (e) { /* (the server away for a moment: what the page knew stays) */ }
+  emit();
+  const st = llamaState();
+  clearTimeout(enginesTimer);
+  if (st && st.state === "updating") enginesTimer = setTimeout(followEngines, 1000);
+  return S.engines;
+}
+export const llamaState = () => S.engines && S.engines.llama && S.engines.llama.state;
+async function followEngines() {
+  await loadEngines();
+  const st = llamaState();
+  if (st && st.state === "done") toast("success", `llama.cpp ${st.to} is installed`);
+  if (st && st.state === "failed") toast("error", "llama.cpp was not updated", st.error || "", 9000);
+}
+// the version to install, while there is one and nothing installs it already
+export function newerLlama() {
+  const l = S.engines && S.engines.llama;
+  return l && l.newer && l.latest && !(l.state && l.state.state === "updating") ? l.latest : null;
+}
+// a newer llama.cpp said once, in a corner note that opens Settings > Engines (its dot there stays)
+export function announceEngines() {
+  const v = newerLlama();
+  if (!v || store.get("engine-told") === v.tag) return;
+  store.set("engine-told", v.tag);
+  toast("info", `llama.cpp ${v.shown} is out`, "", 9000, {label: "See it", run: () => { S.settings = "engines"; emit(); }});
+}
+export async function updateLlama() {
+  try { await api("api/engines", {method: "POST", body: {}}); }
+  catch (e) { toast("error", "The update did not start", e.message, 6000); }
+  loadEngines();
+}
+
 // a new version out: the update card in the top right corner when the page opens (update-card.js), with Update where
 // Mantissa can update itself (the Windows app: it downloads and installs the new installer by itself).  Later folds it
 // into a pill beside it, for that version from then on.
@@ -522,6 +561,6 @@ export function updateProgress(w = S.updateWatch, app = !!(S.update && S.update.
 // ------------------------------------------------------------------ the troubleshooting report (GET /api/report)
 export async function fetchReport() {
   const r = await fetch("api/report", {headers: headers()});
-  if (!r.ok) throw new Error(r.status === 401 ? "this server needs its API key (Settings › Connect your tools)" : `HTTP ${r.status}`);
+  if (!r.ok) throw new Error(r.status === 401 ? "this server needs its API key (Settings › Use in other apps)" : `HTTP ${r.status}`);
   return r.text();
 }

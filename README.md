@@ -23,7 +23,7 @@
 * **26–35B models on an 8 GB GPU.** Qwen4-35B-A3B and Inkling 2 Mini run from their GGUF files as they are, with no pruning and no requantizing. The experts the conversation uses stay on the card and the rest wait in RAM. 16 GB of RAM works, 32 GB is better.
 * **An app, or just the terminal.** On Windows one installer gives you a window with the chat, the Models page and a live Monitor of the speed, the GPU and the memory, and it updates itself. If you'd rather stay in a terminal, `./mantissa.sh` (Windows: `START-MANTISSA.bat`) sets up and starts the same server, with no app. Either way other apps reach it through the OpenAI and Anthropic APIs, and so does your phone.
 * **Any compatible GGUF from Hugging Face.** Unsloth's and ISTA-DASLab's quants are a click away, and a fine-tune (Heretic included) loads from any repository or from your disk. Its header is checked before the download.
-* **Fast, with the model's own answer.** A drafter proposes tokens, DFlash 2 by default, and the model checks every drafted token. On the same file, with a 4-bit KV cache, its output stays as close to llama.cpp's with a full-precision cache as llama.cpp's own ([Quality](#quality)). Open source, MIT.
+* **Fast, with the model's own answer.** A drafter proposes tokens, and the model checks every drafted token. On the same file, with a 4-bit KV cache, its output stays as close to llama.cpp's with a full-precision cache as llama.cpp's own ([Quality](#quality)). Open source, MIT.
 
 ## Speed at a glance
 
@@ -34,22 +34,22 @@ Qwen4-35B-A3B **GSQ-RCO IQ3_XXS**, the same file for both engines, on an RTX 507
 | **Mantissa 2.1.0**, DFlash 2 | **72** / **94** / **94** | **115** | **2,625** |
 | llama.cpp b13171, tuned | 28 / 28 / 28 | 28 | 1,275 |
 
-Mantissa 2.1.0 as the app runs it, with DFlash 2, its default, and the setup's NVFP4 KV cache, every start warm, measured on 2026-12-20 with the release's code. llama.cpp b13171 on 2026-12-12, on the same prompts. With Qwen4's MTP drafter llama.cpp was no faster: 30 tok/s on code, 23 after the short prompt ([details](docs/models/qwen4-35b-a3b.md#against-llamacpp)).
+Mantissa 2.1.0 as the app runs it, with DFlash 2, its default drafter, and the setup's NVFP4 KV cache, every start warm, measured on 2026-12-20 with the release's code. llama.cpp b13171 on 2026-12-12, on the same prompts. With Qwen4's MTP drafter llama.cpp was no faster: 30 tok/s on code, 23 after the short prompt ([details](docs/models/qwen4-35b-a3b.md#against-llamacpp)).
 
 <p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, both engines on the same file: after a 6,200-token prompt Mantissa 2.1.0 decodes at 93.5 tok/s with DFlash 2 and llama.cpp b13171 at 27.5; they read that prompt at 2,625 and 1,275 tok/s"></a></p>
 
-The Drafting settings on the same laptop and file on 2026-12-12, warm starts as the app runs them, medians of 3, in tok/s. Chat and math are 384 greedy tokens and code 256, measured as in the table above after its chat prompts, then basalt-bench's conversation and prose at temperature 0.6 and its JSON:
+The Drafting settings on the same laptop and file on 2026-12-24, with the engine after 2.1.0, warm starts as the app runs them, medians of 3, in tok/s. Code, chat and math are 384 greedy tokens, then basalt-bench's conversation and prose at temperature 0.6 and its JSON:
 
 | GSQ-RCO IQ3_XXS | Code | Chat | Math | Conversation | Prose | JSON | Mean |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **DFlash 2**, the default | **115** | 71 | **128** | **88** | 77 | **178** | **109** |
-| Auto | 100 | **76** | 118 | 83 | 80 | 175 | 105 |
-| MTP drafter | 92 | 75 | 102 | 88 | **84** | 115 | 93 |
-| Off | 59 | 61 | 63 | 62 | 64 | 97 | 68 |
+| DFlash 2 | 119 | 75 | **137** | **95** | 81 | **196** | **117** |
+| Auto | 114 | 81 | 132 | 95 | 82 | 188 | 115 |
+| **MTP drafter**, the default | **122** | **85** | 117 | 92 | **87** | 179 | 114 |
+| Off | 62 | 64 | 64 | 65 | 66 | 91 | 69 |
 
-DFlash 2 has the best mean and falls at most 8% behind the best setting, on prose. **[Drafting →](docs/models/qwen4-35b-a3b.md#drafting)**
+The three drafters are level on average: DFlash 2 leads on math and JSON, the MTP drafter on prose and chat, and Auto is never more than 7% behind the best. The MTP is the default after 2.1.0, because it is ahead where Qwen writes slowest. On eight more prompts it writes 93 tok/s on average, DFlash 2 90, and llama.cpp b13654 with its expert cache tuned 64. **[Drafting →](docs/models/qwen4-35b-a3b.md#drafting)**
 
-Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–44 tok/s, about twice llama.cpp's best.
+Inkling 2 Mini UD-Q4_K_XL on the same laptop: 43–49 tok/s at 32K, about 1.5× llama.cpp b13654 with its expert cache tuned; 34–44 tok/s at 128K on 2026-12-12. Gemma 4 26B-A4B with its MTP drafter: 72–94 tok/s against 59–74 ([details](docs/models/other-models.md#what-runs)).
 
 ### On 12, 16 and 24 GB cards
 
@@ -76,7 +76,7 @@ The speed doesn't cost accuracy. On the same GSQ-RCO IQ3_XXS file, both with a 4
 ## Made for your PC
 
 * **The setup picks for you.** It checks the GPU and the RAM, then picks the quant, the context and the KV cache that fit: INT8, 4-bit, or partly in RAM for long contexts.
-* **Drafting** uses DFlash 2 by default. Drafting Auto, on the Models page, switches between it and the MTP drafter as the text changes. The setup's Speed test, 1–2 minutes, checks which drafter makes answers faster on your PC.
+* **Drafting** uses Qwen's MTP drafter by default. The Models page also offers DFlash 2, faster on math and long JSON, and Auto, which switches between the two as the text changes. The setup's Speed test, 1–2 minutes, checks which drafter makes answers faster on your PC.
 * **Tune for this PC**, in the setup or on the Models page, measures the engine's settings on your hardware for about 5 minutes and keeps only what is surely faster.
 * **Low memory**, a switch on the Models page, for a PC you use while the model is loaded: when the free RAM runs short, experts give their memory back, and return when it is free again.
 
@@ -107,9 +107,11 @@ The first run checks the PC, builds the engines, asks before every download and 
 
 ### Inkling 2 Mini
 
-[Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–44 tok/s on the laptop, about twice llama.cpp's best, and 22–27 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
+[Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–44 tok/s on the laptop at 128K, 43–49 at 32K, about 1.5× tuned llama.cpp, and 22–27 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
 
 ### Other models
+
+Models Mantissa has no engine for, dense ones too, run on [llama.cpp](https://github.com/ggml-org/llama.cpp), downloaded the first time one needs it: with pictures when the model reads them, at llama.cpp's own speed. The Models page says which engine runs each model.
 
 Gemma 4 26B-A4B, Qwen3-30B-A3B, GLM-4.7-Flash, Flint 1.1 and other MoE GGUFs whose parts Mantissa knows come in from the Models page by their Hugging Face address or from your disk; the header is checked before any download. Qwen3.8-Flash-Next, 68 GB, runs on the 8 GB laptop with 31 GB of RAM by reading part of its experts from the SSD. **[How it works, what runs and what doesn't →](docs/models/other-models.md)**
 
@@ -136,7 +138,9 @@ Mantissa is made by Riccardo Gentili ([@Rccrd12](https://github.com/Rccrd12)), b
 
 The Inkling engine is based on [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built the Inkling engine for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered back to Project Maya in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
 
-The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/`, and its GDN recurrence and fused hyper-connection read are ported from Strata's kernels in `src/prefill/kernels.cu` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT).
+The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/`, and its GDN recurrence and fused hyper-connection read are ported from Strata's kernels in `src/prefill/kernels.cu` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT). Giving the CPU part of a short prompt's experts is Strata's idea too, written anew here.
+
+Models without an engine of Mantissa's run on [llama.cpp](https://github.com/ggml-org/llama.cpp) by the ggml authors (MIT), its official release unchanged.
 
 The Qwen4 decode window's dense projections on int8 tensor cores and its PCIe rules (a share only on layers with 4 or more misses, the experts with the most tokens first) come from [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT).
 

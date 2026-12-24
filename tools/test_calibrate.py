@@ -19,7 +19,7 @@ import calibrate as CAL  # noqa: E402
 
 
 class FakeEngine:
-    """Speed = f(pcie_frac, spec_min_p, workers): the GEN line's tune keys arrive as `strata_tune`."""
+    """Speed = f(pcie_frac, workers): the GEN line's tune keys arrive as `strata_tune`."""
 
     def __init__(self, args, speed, info_workers=6, starts=None, noise=None, prompt_speed=None):
         self.args = list(args)
@@ -27,7 +27,7 @@ class FakeEngine:
         self.prompt_speed = prompt_speed    # prompt -> a factor (code drafts faster than prose)
         w = CAL.arg_value(args, "--pool-workers")
         self.workers = int(w) if w else info_workers
-        self.info = {"pool_workers": info_workers, "pcie_frac": 0.55, "spec_min_p": float(CAL.arg_value(args, "--spec-min-p") or 0)}
+        self.info = {"pool_workers": info_workers, "pcie_frac": 0.55}
         self.speed = speed
         self.last = {}
         self.proc = None
@@ -38,7 +38,7 @@ class FakeEngine:
         tune = sampling.get("strata_tune") or {}
         # (the run config's own --pcie-frac where the request says none: the thread step runs with what was kept)
         rate = self.speed(tune.get("pcie_frac", float(CAL.arg_value(self.args, "--pcie-frac") or 0.55)),
-                          tune.get("spec_min_p", self.info["spec_min_p"]), self.workers)
+                          self.workers)
         if self.prompt_speed:
             rate *= self.prompt_speed(ids[0])
         if self.noise:
@@ -48,7 +48,7 @@ class FakeEngine:
         self.last = {"generated": max_new, "decode_ms": max_new / rate * 1000.0}
 
 
-BASE = ["--pack", "p", "--spec", "4", "--spec-min-p", "0.5", "--max-context", "8192"]
+BASE = ["--pack", "p", "--spec", "5", "--max-context", "8192"]
 
 
 class Calibrate(unittest.TestCase):
@@ -59,29 +59,24 @@ class Calibrate(unittest.TestCase):
         return res, starts
 
     def test_defaults_kept_when_flat(self):
-        res, _ = self.run_with(lambda f, p, w: 50.0)
+        res, _ = self.run_with(lambda f, w: 50.0)
         self.assertEqual(res["settings"], {})
 
     def test_small_gain_is_noise(self):
         # 2% better at pcie 0.35: below MIN_GAIN, so the default stays
-        res, _ = self.run_with(lambda f, p, w: 51.0 if abs(f - 0.35) < 1e-6 else 50.0)
+        res, _ = self.run_with(lambda f, w: 51.0 if abs(f - 0.35) < 1e-6 else 50.0)
         self.assertEqual(res["settings"], {})
 
-    def test_finds_pcie_and_min_p(self):
-        def speed(f, p, w):
-            return 50.0 + (10.0 if abs(f - 0.35) < 1e-6 else 0.0) + (5.0 if abs(p - 0.7) < 1e-6 else 0.0)
-        res, _ = self.run_with(speed)
-        self.assertEqual(res["settings"].get("--pcie-frac"), "0.35")
-        self.assertEqual(res["settings"].get("--spec-min-p"), "0.70")
-        self.assertNotIn("--pool-workers", res["settings"])
+    def test_finds_pcie(self):
+        res, _ = self.run_with(lambda f, w: 60.0 if abs(f - 0.35) < 1e-6 else 50.0)
+        self.assertEqual(res["settings"], {"--pcie-frac": "0.35"})
 
     def test_fewer_workers(self):
         # a hybrid CPU: half the workers is 20% faster
-        res, starts = self.run_with(lambda f, p, w: 60.0 if w == 3 else 50.0, workers=6)
+        res, starts = self.run_with(lambda f, w: 60.0 if w == 3 else 50.0, workers=6)
         self.assertEqual(res["settings"].get("--pool-workers"), "3")
         # one start per worker count and the default's second, plus the sweep
         self.assertEqual(len(starts), 2 + len(CAL.worker_candidates(6)))
-        self.assertEqual(CAL.arg_value(starts[0], "--spec-min-p"), "0.5")   # measured against the product default
 
     def test_noise_alone_changes_nothing(self):
         # every setting the same speed, each request +-12% at random and prose half as fast as code: a single
@@ -90,7 +85,7 @@ class Calibrate(unittest.TestCase):
         import random
         changed = 0
         for seed in range(100):
-            res, _ = self.run_with(lambda f, p, w: 50.0, noise=random.Random(seed),
+            res, _ = self.run_with(lambda f, w: 50.0, noise=random.Random(seed),
                                    prompt_speed=lambda first: 1.0 if first == 1 else 0.6)
             changed += bool(res["settings"])
         self.assertLessEqual(changed, 10)
@@ -100,7 +95,7 @@ class Calibrate(unittest.TestCase):
         import random
         found = 0
         for seed in range(20):
-            res, _ = self.run_with(lambda f, p, w: 60.0 if abs(f - 0.35) < 1e-6 else 50.0, noise=random.Random(seed),
+            res, _ = self.run_with(lambda f, w: 60.0 if abs(f - 0.35) < 1e-6 else 50.0, noise=random.Random(seed),
                                    prompt_speed=lambda first: 1.0 if first == 1 else 0.6)
             found += res["settings"].get("--pcie-frac") == "0.35"
         self.assertGreaterEqual(found, 18)
@@ -112,14 +107,14 @@ class Calibrate(unittest.TestCase):
         def clock():
             t[0] += 60.0
             return t[0]
-        res, starts = self.run_with(lambda f, p, w: 60.0 if abs(f - 0.55) < 1e-6 else 50.0, clock=clock, budget_s=200)
+        res, starts = self.run_with(lambda f, w: 60.0 if abs(f - 0.55) < 1e-6 else 50.0, clock=clock, budget_s=200)
         self.assertEqual(res["settings"], {})
         self.assertEqual(res["report"]["out_of_time"], "sweep")
         self.assertEqual(len(starts), 1)
 
     def test_report_says_before_and_after(self):
         # the Models page's result: the speed before (the defaults) and after, and each value tried against the defaults
-        def speed(f, p, w):
+        def speed(f, w):
             return 50.0 * (1.2 if abs(f - 0.35) < 1e-6 else 1.0)
         res, _ = self.run_with(speed)
         rep = res["report"]
@@ -132,7 +127,7 @@ class Calibrate(unittest.TestCase):
         self.assertEqual((rep["confirm"]["what"], rep["confirm"]["kept"]), ("PCIe share 0.35", True))
 
     def test_report_when_the_defaults_stay(self):
-        res, _ = self.run_with(lambda f, p, w: 50.0)
+        res, _ = self.run_with(lambda f, w: 50.0)
         rep = res["report"]
         self.assertEqual((res["settings"], rep["gain"]), ({}, 1.0))
         self.assertEqual(rep["tok_s"], rep["default_tok_s"])
@@ -146,20 +141,18 @@ class Calibrate(unittest.TestCase):
     def test_old_calibration_is_the_baseline_reset(self):
         # a config tuned earlier: the measurement starts from the product defaults, not from those values
         base = CAL.apply(BASE, {"--pcie-frac": "0.20", "--pool-workers": "3", "--spec-min-p": "0.70"})
-        _, starts = self.run_with(lambda f, p, w: 50.0, base=base)
+        _, starts = self.run_with(lambda f, w: 50.0, base=base)
         self.assertIsNone(CAL.arg_value(starts[0], "--pcie-frac"))
         self.assertIsNone(CAL.arg_value(starts[0], "--pool-workers"))
-        self.assertEqual(CAL.arg_value(starts[0], "--spec-min-p"), "0.5")
+        self.assertIsNone(CAL.arg_value(starts[0], "--spec-min-p"))   # (a floor from before the engine sized the windows)
 
     def test_apply(self):
         a = CAL.apply(BASE, {"--pcie-frac": "0.35", "--pool-workers": "4"})
         self.assertEqual(CAL.arg_value(a, "--pcie-frac"), "0.35")
         self.assertEqual(CAL.arg_value(a, "--pool-workers"), "4")
-        self.assertEqual(CAL.arg_value(a, "--spec-min-p"), "0.5")
         b = CAL.apply(a, {})                                # back to the defaults
         self.assertIsNone(CAL.arg_value(b, "--pcie-frac"))
         self.assertIsNone(CAL.arg_value(b, "--pool-workers"))
-        self.assertEqual(b.count("--spec-min-p"), 1)
 
     def test_worker_candidates(self):
         self.assertEqual(CAL.worker_candidates(6), [6, 4, 3])
@@ -415,34 +408,22 @@ class SetupStep(unittest.TestCase):
 
 
 class Drafter(unittest.TestCase):
-    """2.0.5: DFlash 2 against the MTP drafter (a restart each), no draft floor while DFlash 2 drafts alone, and the
-    default and a candidate alternating prompt by prompt."""
+    """2.0.5: DFlash 2 against the MTP drafter (a restart each), and the default and a candidate alternating prompt by
+    prompt."""
 
-    DF = BASE[:2] + ["--spec", "8", "--spec-min-p", "0.5", "--max-context", "8192", "--mtp", "m", "--dflash2", "d"]
-    MTP = BASE[:2] + ["--spec", "3", "--spec-min-p", "0.5", "--max-context", "8192", "--mtp", "m"]
+    DF = BASE[:2] + ["--spec", "8", "--max-context", "8192", "--mtp", "m", "--dflash2", "d"]
+    MTP = BASE[:2] + ["--spec", "5", "--max-context", "8192", "--mtp", "m"]
 
-    def run_drafter(self, df_speed, mtp_speed, noise=None, knob=None):
+    def run_drafter(self, df_speed, mtp_speed, noise=None):
         starts = []
 
         def speed_of(args):
             fast = df_speed if "--dflash2" in args else mtp_speed
-            return lambda f, p, w: fast * ((knob or (lambda f, p: 1.0))(f, p))
+            return lambda f, w: fast
         res = CAL.measure(self.DF, [[1], [2], [3]],
                           lambda a: FakeEngine(a, speed_of(a), 6, starts, noise),
                           say=lambda *_: None, drafter={"current": "dflash2", "other": "mtp", "args": self.MTP})
         return res, starts
-
-    def test_no_draft_floor_with_dflash2_alone(self):
-        self.assertEqual([k.key for k in CAL.plan_for("qwen", {}, self.DF).knobs], ["pcie_frac"])
-        self.assertEqual([k.key for k in CAL.plan_for("qwen", {}, self.DF + ["--draft-switch"]).knobs],
-                         ["pcie_frac", "spec_min_p"])
-        self.assertEqual([k.key for k in CAL.plan_for("qwen", {}, self.MTP).knobs], ["pcie_frac", "spec_min_p"])
-        self.assertEqual([k.key for k in CAL.plan_for("qwen", {}, self.MTP + ["--mtp-max-t", "1"]).knobs],
-                         ["pcie_frac"])
-        # measured: the floor is not tried, even where it would look faster (DFlash 2 never reads it)
-        res, _ = self.run_drafter(60.0, 40.0, knob=lambda f, p: 1.2 if abs(p - 0.7) < 1e-6 else 1.0)
-        self.assertNotIn("--spec-min-p", res["settings"])
-        self.assertFalse(any("floor" in x["what"] for x in res["report"]["tried"]))
 
     def test_mtp_kept_when_faster(self):
         # an RTX 30 card where DFlash 2's block costs more than it saves: the MTP drafter 20% faster
@@ -451,9 +432,8 @@ class Drafter(unittest.TestCase):
         self.assertTrue(res["report"]["drafter"]["kept"])
         self.assertAlmostEqual(res["report"]["gain"], 1.2, places=2)
         self.assertAlmostEqual(res["report"]["default_tok_s"], 50.0, delta=0.3)
-        # DFlash 2, MTP, DFlash 2 again, then MTP for the knobs (which now include the draft floor)
+        # DFlash 2, MTP, DFlash 2 again, then MTP for the knobs
         self.assertEqual(["--dflash2" in a for a in starts[:4]], [True, False, True, False])
-        self.assertIn("spec_min_p", res["report"]["default"])
         self.assertIn({"what": "Drafting MTP", "gain": 1.2}, res["report"]["tried"])
 
     def test_current_drafter_stays_when_close(self):
@@ -476,7 +456,7 @@ class Drafter(unittest.TestCase):
         def start(a):
             if "--dflash2" not in a:
                 raise RuntimeError("the engine exited before it was ready")
-            return FakeEngine(a, lambda f, p, w: 50.0, 6, starts)
+            return FakeEngine(a, lambda f, w: 50.0, 6, starts)
         res = CAL.measure(self.DF, [[1], [2], [3]], start, say=lambda *_: None,
                           drafter={"current": "dflash2", "other": "mtp", "args": self.MTP})
         self.assertIsNone(res["draft"])
@@ -514,7 +494,7 @@ class LiveTuningTests(unittest.TestCase):
 
         res = CAL.measure(
             BASE, [[1], [2], [3]],
-            lambda a: FakeEngine(a, lambda f, p, w: 60.0 if abs(f - 0.35) < 1e-6 else 50.0, 6),
+            lambda a: FakeEngine(a, lambda f, w: 60.0 if abs(f - 0.35) < 1e-6 else 50.0, 6),
             say=lambda *_: None, budget_s=None, clock=clock, on_progress=snaps.append,
         )
         self.assertEqual(res["settings"].get("--pcie-frac"), "0.35")
@@ -522,7 +502,7 @@ class LiveTuningTests(unittest.TestCase):
         self.assertGreater(len(snaps), 10)
         # Complete step list shown upfront once engine loads
         step_ids = [s["id"] for s in snaps[-1]["steps"]]
-        self.assertEqual(step_ids, ["prep", "baseline", "knob_pcie_frac", "knob_spec_min_p", "confirm", "threads", "save"])
+        self.assertEqual(step_ids, ["prep", "baseline", "knob_pcie_frac", "confirm", "threads", "save"])
         # Dynamic ETA produced during running steps and baseline/best speeds populated
         self.assertTrue(any(s["eta_s"] is not None and s["eta_s"] > 0 for s in snaps if s["phase"] == "running"))
         self.assertTrue(any(st.get("rem_s") and st.get("ends_in_s") for s in snaps for st in s["steps"] if st["state"] == "run"))
@@ -535,7 +515,7 @@ class LiveTuningTests(unittest.TestCase):
         cancel = threading.Event()
         calls = [0]
 
-        def speed(f, p, w):
+        def speed(f, w):
             calls[0] += 1
             if calls[0] >= 4:
                 cancel.set()

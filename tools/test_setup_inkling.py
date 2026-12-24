@@ -461,6 +461,17 @@ class Another(unittest.TestCase):
             cfg = json.loads(p.read_text())
         self.assertEqual(cfg["installer"]["quant"], "UD-IQ4_XS")
 
+    def test_a_config_a_quant(self):
+        """A second quant is set up beside the first, not in its place."""
+        d = Path(tempfile.mkdtemp())
+        with patch.object(mantissa, "ROOT", d), patch.object(mantissa, "ok"), patch.object(mantissa, "step"), \
+                patch.object(mantissa, "write_run_script", lambda p, port: p):
+            names = [mantissa.write_config_inkling(args(), {"index": 0}, Path("m.gguf"), Path("tok"), 65536, Path("models"),
+                                                   Path("models/Inkling-2-Mini"), q).name
+                     for q in ("UD-Q4_K_XL", "Gyro-S", "Gyro-S", "UD-Q4_K_XL")]
+        self.assertEqual(names, ["mantissa-inkling-2-mini.json", "mantissa-inkling-2-mini-gyro-s.json"] +
+                         ["mantissa-inkling-2-mini-gyro-s.json", "mantissa-inkling-2-mini.json"])
+
 
 if __name__ == "__main__":
     unittest.main()

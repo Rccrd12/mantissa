@@ -37,9 +37,10 @@ takes 20-40 minutes plus the download:
 7. **pictures**: compiles the image encoder (10-20 minutes, once) and fetches the vision tower (0.9 GB, shown and
    asked first); `--no-vision` skips it;
 8. **Qwen4-35B-A3B's DFlash 2 drafter** (RadixArk/Qwen4-35B-A3B-Dflash2, 0.8 GB, shown and asked first, sha256-checked):
-   it drafts up to 8 tokens at once, on one GPU; `--no-dflash2` skips it. It drafts alone by default; the MTP drafter
-   built from Qwen's updated layer stays installed, and Drafting on the Models page offers it alone or Drafting Auto
-   (`--draft-switch`), which takes turns between the two by the text as it is written;
+   it drafts up to 8 tokens at once, on one GPU; `--no-dflash2` skips it. The MTP drafter built from Qwen's updated
+   layer drafts by default, and DFlash 2 takes its place when step 9 measures it at least 5% faster. Drafting on the
+   Models page switches to it by hand, or to Drafting Auto (`--draft-switch`), which takes turns between the two by the
+   text as it is written. With a drafter built from the model's own layer (`--mtp-from-model`) DFlash 2 drafts;
 9. writes `mantissa-<model>.json` and `run-mantissa-<model>.sh`, offers to measure whether the drafter makes answers faster
    on this PC (1-2 minutes, 54 s on an RTX 5070 Laptop; `--drafting on|off` chooses without measuring), and starts the dashboard.
 
@@ -135,7 +136,7 @@ WantedBy=multi-user.target
 | `--vram-reserve-mib N` | the VRAM left free beside the expert cache (default 900 up to 6 GB, 700 for 8-14 GB, 1200 from 16 GB) |
 | `--env KEY=VALUE` | an engine setting kept in the config ([SETTINGS.md](SETTINGS.md)) |
 | `--no-vision` | text only: no image encoder |
-| `--no-dflash2` | Qwen4-35B-A3B: draft with the MTP drafter, not DFlash 2 (no 0.8 GB download) |
+| `--no-dflash2` | Qwen4-35B-A3B: the MTP drafter alone, without DFlash 2 beside it (no 0.8 GB download) |
 | `--mtp-from-model` | Qwen4-35B-A3B: build the MTP drafter from the MTP layer in the model's own file (the one before Qwen's 2026-12-07 update), not from the updated one (no 2.0 GB download) |
 | `--calibrate` | measure whether the MTP drafter decodes faster on this PC and keep the faster (`--drafting on\|off` chooses without measuring) |
 | `--port N`, `--host ADDR`, `--api-key KEY` | where the dashboard and the API listen (default `127.0.0.1:8080`), and the key they require |
@@ -162,7 +163,8 @@ Without it nothing changes. A new `--setup` writes the config again: add the lin
 ## Giving the GPU back when idle
 
 To share the PC with other GPU programs (another model server, games), let Mantissa unload the model after a while without
-requests. In the config, `mantissa-<model>.json`:
+requests: **Settings › Chat defaults › Free the memory when idle**, from 5 minutes to an hour, for every model and at
+once. By hand, in the config, `mantissa-<model>.json`:
 
 ```json
 "idle_unload_s": 900
@@ -173,7 +175,8 @@ waiting, the engine ends: its GPU memory and the RAM it holds are given back. Th
 `unloaded`, and `/v1/models` still lists the model with the status `unloaded`. The next request loads the model again
 - about a minute before its first token - and the experts in VRAM warm up again over the next answers. `0` (the
 default): never. A new `--setup` keeps the line. For every model at once, without editing each config, set
-`MANTISSA_IDLE_UNLOAD_S=900` in the environment Mantissa starts in: a config's own `"idle_unload_s"` still wins.
+`MANTISSA_IDLE_UNLOAD_S=900` in the environment Mantissa starts in: a config's own `"idle_unload_s"` still wins, and the app's choice
+over both.
 A request that arrives while the model loads waits for it (up to 10 minutes) instead of failing.
 
 ## If the build fails

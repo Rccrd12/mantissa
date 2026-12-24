@@ -1,5 +1,6 @@
-// src/gemma4/gemma4_cpu.hpp - mantissa-gemma4's CPU lane: a routed expert that is not in the VRAM cache computed by the
-// CPU from host memory (RAM reads at 50+ GB/s where PCIe 4.0 x8 moves ~13), while the GPU runs the cached ones.
+// include/strata/moe/cpu_lane.hpp - the CPU lane: a routed expert that is not in the VRAM cache computed by the CPU from
+// host memory (RAM reads at 50+ GB/s where PCIe 4.0 x8 moves ~13), while the GPU runs the cached ones.  mantissa-gemma4's
+// first, now also mantissa-nemochonk's.
 //
 // The activations are quantized to int8 in blocks of 32 (a float scale and the block's float sum each), the weights
 // read as the GGUF stores them: AVX2 integer dots for Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS
@@ -16,7 +17,7 @@
 #include <thread>
 #include <vector>
 
-namespace g4cpu {
+namespace strata::moe::cpu {
 
 /// Whether this CPU runs the AVX2 kernels (AVX2, FMA, F16C); without them the lane is off.
 bool available();
@@ -27,6 +28,10 @@ int perf_cores();
 
 /// The PC's RAM in bytes, 0 when it can't be read.
 uint64_t ram_bytes();
+
+/// The whole pages of [p, p + n), a file's mapping already copied elsewhere, out of this process's memory: Windows counts
+/// them as taken until then, and other programs find no RAM.  They stay in its file cache.  Elsewhere nothing to do.
+void drop_mapped(const void* p, size_t n);
 
 /// x quantized in blocks of 32: q[i], d[b] (x ~ d q), sum[b] (the block's sum of x, unquantized)
 struct Q8 {
@@ -84,11 +89,12 @@ public:
     explicit Pool(int threads, bool pin = false);
     ~Pool();
     int size() const { return (int) th_.size() + 1; }
-    void run(int n, const std::function<void(int)>& f);
+    /// first: run by the caller once the workers have the batch, before it takes items itself (work of its own that
+    /// they need not wait for, as the GPU's launches)
+    void run(int n, const std::function<void(int)>& f, const std::function<void()>* first = nullptr);
     void pin_caller() { pin_to(0); }
-    /// how long an idle worker spins for the next batch before it sleeps: long enough for a layer's next phase, not
-    /// for the next layer (~0.5 ms later) - on a laptop the spinning cores took the power the others ran on (3 ms:
-    /// 31 -> 29 tok/s on a Core Ultra 9 285H)
+    /// how long an idle worker spins for the next batch before it sleeps.  50 us covers a layer's next phase, 2 ms the
+    /// next layer (~0.5 ms later) too: better where the workers are not pinned
     void set_spin_us(int us) { spin_us_.store(us); }
     /// with WAITPKG: an idle worker waits this long for the next batch in umwait's light sleep instead of the spin
     /// (0: the spin, as before), so the workers can wait out a layer's gap without the spin's power
@@ -113,4 +119,4 @@ private:
     std::atomic<bool> stop_{false};
 };
 
-}  // namespace g4cpu
+}  // namespace strata::moe::cpu

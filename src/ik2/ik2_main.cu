@@ -49,6 +49,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#include "strata/platform/power.hpp"
 // a spin's pause: _mm_pause comes with windows.h under MSVC, gcc / clang need immintrin.h named
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -2542,6 +2543,29 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     }
 }
 
+// Small arrays of 4-byte values from pinned host memory to the device on the compute stream, read by a kernel: on the copy
+// engine they waited for the copies of experts queued before them - a prompt layer's misses and the next layer's, a
+// token's admissions - and the experts already in VRAM with them.
+struct TableCopies {
+    static constexpr int kMax = 5;
+    const uint32_t* from[kMax] = {};
+    uint32_t* to[kMax] = {};
+    int n = 0;
+    void add(void* d, const void* h) { to[n] = (uint32_t*) d, from[n] = (const uint32_t*) h, ++n; }
+};
+__global__ void tables_in_kernel(TableCopies t, int S) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < S; i += gridDim.x * blockDim.x)
+        for (int q = 0; q < t.n; ++q) t.to[q][i] = __ldcv(t.from[q] + i);
+}
+void tables_in(const TableCopies& t, int S) {   // (S values of each)
+    tables_in_kernel<<<std::min((S + 255) / 256, 64), 256, 0, g_s>>>(t, S);
+}
+void table_in(void* d, const void* h, int S) {
+    TableCopies t;
+    t.add(d, h);
+    tables_in(t, S);
+}
+
 // A layer-major prefill pass of many tokens uses nearly every expert of a layer, so the ones not in VRAM can be
 // copied in before the layer's routing is known: while the previous layer's experts and this layer's attention run.
 // The copy stream then has no idle gap between layers. Slots are taken at the current tick, which keeps the previous
@@ -2704,11 +2728,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, uint16_t* xq16, co
             for (int t = 0; t < T; ++t)
                 std::sort(inv + t * c.K, inv + (t + 1) * c.K);
         }
-        CU(cudaMemcpyAsync(X.gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-        CU(cudaMemcpyAsync(X.inv, inv, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-        CU(cudaMemcpyAsync(X.sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-        CU(cudaMemcpyAsync(X.su, su, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-        CU(cudaMemcpyAsync(X.wtr, wtr, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+        TableCopies tc;
+        tc.add(X.gidx, gidx), tc.add(X.inv, inv), tc.add(X.sg, sg), tc.add(X.su, su), tc.add(X.wtr, wtr);
+        tables_in(tc, S);
         auto gate_up_product = [&](int e, const uint16_t* input, float* output) {
             const uint8_t* blob = X.slot_ptrs[e];
             if (Ly.ty[0] == Ly.ty[1]) {
@@ -2874,10 +2896,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, uint16_t* xq16, co
                 for (int m = b0; m < b1; ++m) XC.copy_in(Ly, X.miss_exps[m], X.slot_ptrs[X.miss_exps[m]], cst);
                 if (cst != g_s) CU(cudaEventRecord(X.miss_ev[b], cst));
             }
-            CU(cudaMemcpyAsync(X.gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-            CU(cudaMemcpyAsync(X.sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-            CU(cudaMemcpyAsync(X.su, su, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
-            CU(cudaMemcpyAsync(X.wtr, wtr, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
+            TableCopies tc;
+            tc.add(X.gidx, gidx), tc.add(X.sg, sg), tc.add(X.su, su), tc.add(X.wtr, wtr);
+            tables_in(tc, S);
             size_t o0, b0g, o1, b1u;
             tp_part(Ly, d, 0, o0, b0g);
             tp_part(Ly, d, 1, o1, b1u);
@@ -3313,10 +3334,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int slot = 0) {
     const float k_scale = c.qk_clip <= 28.0f ? 16.0f : 1.0f, v_scale = 32.0f;
     // the attention's key splits: fixed, so that the launches are the same at every position
     const int P_sl = std::min(128, std::max(1, (c.window + 63) / 64)), P_full = 128;
-    if (g_tg_cap) CU(cudaMemcpyAsync(g_tg.seq_d, g_tg.seq_h, 4, cudaMemcpyHostToDevice, g_s));
-    CU(cudaMemcpyAsync(W.tmp, W.emb_h, Cb, cudaMemcpyHostToDevice, g_s));
+    if (g_tg_cap) table_in(g_tg.seq_d, g_tg.seq_h, 1);
+    table_in(W.tmp, W.emb_h, C);
     k::rms(W.tmp, M.embd_norm, 1, C, c.eps, W.h, g_s);
-    CU(cudaMemcpyAsync(W.pos, W.pos_h, 4, cudaMemcpyHostToDevice, g_s));
+    table_in(W.pos, W.pos_h, 1);
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
     int nb = 0, nb_pre = 0, n_bank = 0;
     for (int vis = 0; vis < c.n_visit; ++vis) {
@@ -5854,7 +5875,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             std::memcpy(pk + 2304, gn, G * 4);
             std::memcpy(pk + 2560, gtok, (size_t) G * k::kGroupMax * 4);
             std::memcpy(pk + 4608, grow, (size_t) G * k::kGroupMax * 4);
-            CU(cudaMemcpyAsync(pk_d, pk, 6656, cudaMemcpyHostToDevice, g_s));
+            table_in(pk_d, pk, 6656 / 4);
             const auto* pgb = (const uint8_t* const*) (pk_d + 1792);
             const int* pgn = (const int*) (pk_d + 2304);
             const int* pgt = (const int*) (pk_d + 2560);
@@ -5902,8 +5923,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 { const double tw0 = now(); g_pool->wait(); if (T == 1) g_hp[1] += now() - tw0; }
                 g_cpu_busy += now() - tc0, ++g_cpu_batches;
                 t_cpu = 0.9 * t_cpu + 0.1 * (now() - tc0) / n_jobs;
-                CU(cudaMemcpyAsync(W.y32 + (size_t) (nh + nw) * C, yh, (size_t) n_jobs * C * 4, cudaMemcpyHostToDevice,
-                                   g_s));
+                table_in(W.y32 + (size_t) (nh + nw) * C, yh, n_jobs * C);
             }
             k::moe_combine_f32(W.y32, pid, pwt, T, c.K, C, W.tmp, false, g_s);
             g_pf.lap(g_pf.experts);
@@ -6562,6 +6582,7 @@ void embed_row(Model& M, int t, float* raw, float* out) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    strata::platform::no_power_throttling();
     // Every CUDA kernel loaded when the context is created, before the expert cache takes the free VRAM (as
     // generate.cpp does).  With CUDA's default lazy loading, a kernel first used mid-prompt found no VRAM left for its
     // code, and ik2::k::check aborted the engine (0xC0000409): "ik2::k::conv4_hist: launch failed: out of memory" at
@@ -7820,12 +7841,12 @@ int main(int argc, char** argv) {
     W.T_host = (int) std::max<size_t>({T_buf, W.T_sup > 0 ? (size_t) ctx : 0, (size_t) g_lend_chunk});
     const size_t S_host = (size_t) W.T_host * c.K;
     for (int i = 0; i < 2; ++i) {
-        CU(cudaHostAlloc(&W.gidx_h[i], S_host * 4, cudaHostAllocPortable));
-        CU(cudaHostAlloc(&W.inv_h[i], S_host * 4, cudaHostAllocPortable));
-        CU(cudaHostAlloc(&W.sg_h[i], S_host * 4, cudaHostAllocPortable));
-        CU(cudaHostAlloc(&W.su_h[i], S_host * 4, cudaHostAllocPortable));
+        CU(cudaHostAlloc(&W.gidx_h[i], S_host * 4, cudaHostAllocPortable | cudaHostAllocMapped));
+        CU(cudaHostAlloc(&W.inv_h[i], S_host * 4, cudaHostAllocPortable | cudaHostAllocMapped));
+        CU(cudaHostAlloc(&W.sg_h[i], S_host * 4, cudaHostAllocPortable | cudaHostAllocMapped));
+        CU(cudaHostAlloc(&W.su_h[i], S_host * 4, cudaHostAllocPortable | cudaHostAllocMapped));
         CU(cudaHostAlloc(&W.wt_h[i], S_host * 4, cudaHostAllocPortable));
-        CU(cudaHostAlloc(&W.wtr_h[i], S_host * 4, cudaHostAllocPortable));
+        CU(cudaHostAlloc(&W.wtr_h[i], S_host * 4, cudaHostAllocPortable | cudaHostAllocMapped));
     }
     CU(cudaHostAlloc(&W.x_h, (size_t) 8 * C * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.emb_h, (size_t) W.T_host * C * 4, cudaHostAllocPortable));   // (Tm, or a lent chunk's)

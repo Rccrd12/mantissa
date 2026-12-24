@@ -43,7 +43,8 @@ of its log (the `.log` next to your config).
   [CLAUDE.md](CLAUDE.md), under Writing the app's text.
 - **NVIDIA (CUDA) only.** The engines target NVIDIA GPUs: Qwen4 from Volta, Inkling from Ampere.
 - **Every push and pull request runs the checks** (GitHub Actions, `.github/workflows/tests.yml`), with no GPU needed:
-  the server tests, and the installer and tools tests. A pull request is merged only when they pass.
+  the server tests, and the installer and tools tests. One that touches the engines' code also compiles all of them
+  (`.github/workflows/engine-build.yml`). A pull request is merged only when they pass.
 - **Before merging, we build the engines** and check on a GPU that both models give the same tokens as before (greedy)
   and decode and read prompts at least as fast.
 - **Areas where help is welcome:**

@@ -66,6 +66,16 @@ MISTRAL5_OTHER = {"mistral-5-nano-q2_k_xl": ("UD-Q2_K_XL", 38.33), "mistral-5-na
 MISTRAL5_EXE = ROOT / "build" / ("mantissa-nemochonk.exe" if os.name == "nt" else "mantissa-nemochonk")
 
 
+# what the setup sets up beside a quant's own file, one copy for every quant of the model: {family: {part: (GB, its place
+# in the models folder)}} - the MTP drafter (left out with --drafting off) and the image encoder (--no-vision)
+EXTRAS = {"gemma4": {"mtp": (0.46, "gemma-4-26B-A4B-it/mtp-gemma-4-26B-A4B-it.gguf"),
+                     "images": (1.19, "gemma-4-26B-A4B-it/vision/mmproj-F16.gguf")},
+          "mistral5": {"mtp": (3.53, "NemoChonk-Nano-95B-A7B-Preview/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"),
+                       "images": (3.34, "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj-F16.gguf")}}
+MODEL_GB = {INKLING[0]: INKLING_GB, GEMMA4[0]: GEMMA4_GB, MISTRAL5[0]: 26.76,    # {catalog id: GB of the quant alone}
+            **{i: gb for d in (INKLING_OTHER, GEMMA4_OTHER, MISTRAL5_OTHER) for i, (_, gb) in d.items()}}
+
+
 def _offered(fam: str, key: str, ccs: list) -> bool:
     """Whether the setup offers these files on this PC (mantissa.py's own check: NVIDIA from V100 on; no GPU readable:
     offered, the setup's PC check says)."""
@@ -94,8 +104,10 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
             setting_up: str | None = None) -> list:
     """The models the setup can download: [{"id" (the setup's --model id), "family", "name" (as users see it), "group"
     ("other": the files the setup offers, by their makers), "by", "note", "installed" (a config here runs it),
-    "size_gb" (None when the setup tells it at its start)}].  cfg: the running model's config; ccs: the NVIDIA GPUs'
-    compute capabilities (None: read); setting_up: the id the download running sets up (not installed until it ends)."""
+    "size_gb" (None when the setup tells it at its start), "key" (the setup's own), "choices" (the drafters and images it
+    can be set up with, as models.choices says them), "parts" (GB of each: "model", "mtp", "images"), "have" (the parts
+    already on this PC)}].  cfg: the running model's config; ccs: the NVIDIA GPUs' compute capabilities (None: read);
+    setting_up: the id the download running sets up (not installed until it ends)."""
     have = set()
     for p in models.config_paths(root):
         c = models.read(p)
@@ -133,7 +145,34 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
             out.append({"id": oid, "family": fam, "name": "Mistral 5 Nano", "quant": f"{maker} {q}", "group": "other",
                         "by": maker, "note": "", "installed": (fam, q) in have,
                         "size_gb": round(gb + MISTRAL5_GB - 26.76, 1)})
+    here = {fam: _extras_here(root, fam, cfg) for fam in EXTRAS}
+    for c in out:
+        extras = EXTRAS.get(c["family"], {})
+        if c["family"] == "qwen":                      # (its MTP drafter comes in the model's own files)
+            c["key"], images = c["id"], _other_images.get(c["id"])
+            c["parts"] = {"model": round(c["size_gb"] - (images or 0), 2) if c["size_gb"] else None, "mtp": None,
+                          "images": images}
+            c["choices"] = {"draft": ["mtp", "none"], "images": images is not None}
+        else:
+            c["key"] = c["quant"].split(" ", 1)[1]
+            c["parts"] = {"model": MODEL_GB[c["id"]], **{k: extras[k][0] if k in extras else None for k in ("mtp", "images")}}
+            c["choices"] = {"draft": ["mtp", "none"] if "mtp" in extras else [], "images": "images" in extras}
+        c["have"] = here.get(c["family"], [])
     return out
+
+
+def _extras_here(root: Path, fam: str, cfg: dict | None) -> list:
+    """The parts of EXTRAS already whole in the models folder a download would use (setup_command's: the running
+    model's; without one, any the setup downloaded into)."""
+    own = ((cfg or {}).get("installer") or {}).get("models_dir")
+    dirs = [Path(own)] if own else models.models_dirs(root)
+
+    def whole(f: Path, gb: float) -> bool:             # (a download stopped halfway leaves a shorter file)
+        try:
+            return f.stat().st_size >= gb * 0.98e9
+        except OSError:
+            return False
+    return [part for part, (gb, place) in EXTRAS[fam].items() if any(whole(d / place, gb) for d in dirs)]
 
 
 def mistral5_offered(ccs: list) -> bool:
@@ -150,6 +189,10 @@ def gemma4_offered(ccs: list) -> bool:
 def engine_missing(family: str, ccs: list | None = None) -> str | None:
     """Why another model of this family (tools/model_add.py's verdict) can't be set up here, or None when it can: the
     engine isn't in this Mantissa (a release without it), or this PC's GPU can't run it."""
+    if family == "llama":                              # (its engine is downloaded with the first model)
+        import llamacpp
+        ccs = _nvidia_ccs() if ccs is None else ccs
+        return llamacpp.unsupported() or (None if not ccs or max(ccs) >= llamacpp.MIN_CC else "this PC's GPU can't run its engine")
     exe, low = {"ik2": (IK2_EXE, INKLING_MIN_CC), "gemma4": (GEMMA4_EXE, GEMMA4_MIN_CC),
                 "moe": (GEMMA4_EXE, GEMMA4_MIN_CC), "mistral5": (MISTRAL5_EXE, MISTRAL5_MIN_CC)}.get(family, (None, 0))
     if exe is None:
@@ -168,6 +211,7 @@ def inkling_offered(ccs: list) -> bool:
 
 _other_gb: dict = {}
 _other_bytes: dict = {}                                # (the same, in bytes: a download's whole, Pull's total)
+_other_images: dict = {}                               # (GB of the vision tower in it, for the quants that have one)
 
 
 def _other_sizes() -> dict:
@@ -186,18 +230,39 @@ def _other_sizes() -> dict:
             gb = mantissa.qwen_entry(key)["download_gb"] + (vision["download_gb"] if vision else 0)
             _other_gb[ident] = round(float(gb), 1)
             _other_bytes[ident] = int(round(float(gb) * 1e9))
+            if vision:
+                _other_images[ident] = round(float(vision["download_gb"]), 2)
         except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: no size shown
             continue
     return _other_gb
 
 
-def setup_command(model_id: str, cfg: dict | None, keep_config: bool = False) -> list:
+def picked(options) -> dict:
+    """What a download sets up beside the quant, as the page's picker says it: {"draft" (None: the setup's own; "none":
+    without its drafter), "images" (False: without its image encoder), "context" (a quant set up again: its own)}."""
+    if options is None:
+        return {"draft": None, "images": True, "context": None}
+    if not isinstance(options, dict) or set(options) - {"draft", "images"}:
+        raise ValueError('a download takes the "draft" and "images" options only')
+    draft, images = options.get("draft"), options.get("images", True)
+    if draft not in (None, "mtp", "none") or not isinstance(images, bool):
+        raise ValueError('"draft" is "mtp" or "none", "images" is true or false')
+    return {"draft": draft, "images": images, "context": None}
+
+
+def setup_command(model_id: str, cfg: dict | None, keep_config: bool = False, options: dict | None = None) -> list:
     """The setup run that downloads `model_id` the way this install was set up (its models folder).  keep_config:
     another Qwen4 quant where a Qwen4 config is set up already - the files and their pack only, the config (maybe the
-    one running) left as it is: the page's Switch points it at them (models.quant_config)."""
-    inst = (cfg or {}).get("installer") or {}
+    one running) left as it is: the page's Switch points it at them (models.quant_config).  options: picked()'s."""
+    inst, o = (cfg or {}).get("installer") or {}, options or picked(None)
     cmd = [sys.executable, str(ROOT / "mantissa.py"), "--setup", "--model", model_id, "--download-model", "--yes",
            "--plain", "--no-start"] + (["--keep-config"] if keep_config else [])
+    if o["draft"] == "none" and not keep_config:
+        cmd += ["--drafting", "off"]
+    if not o["images"]:
+        cmd += ["--no-vision"]
+    if o["context"]:
+        cmd += ["--context", str(o["context"])]
     if inst.get("models_dir"):
         cmd += ["--models-dir", str(inst["models_dir"])]
     return cmd
@@ -387,18 +452,25 @@ class Puller:
                                 expected=int(float(size_gb or 0) * 1e9))
             return self.current
 
-    def start(self, ident: str, cfg: dict | None) -> Pull:
-        known = {c["id"] for c in catalog(self.root, cfg, other_sizes={})}
+    def start(self, ident: str, cfg: dict | None, options=None) -> Pull:
+        """The download of a model of the catalog, with the drafter and images picked for it (picked()).  One installed
+        already without one of them: its setup again, with the context it has."""
+        options = picked(options)
         ident = str(ident or "").strip().lower()
         ident = ident.removesuffix(":latest")
-        if ident not in known:
+        entry = next((c for c in catalog(self.root, cfg, other_sizes={}) if c["id"] == ident), None)
+        if entry is None:
             raise ValueError(f"{ident!r} is not in Mantissa's catalog (GET /api/catalog lists the ids)")
         with self._lock:
             if self.current is not None and self.current.active():
                 raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")
-            fam = next(c["family"] for c in catalog(self.root, cfg, other_sizes={}) if c["id"] == ident)
+            fam = entry["family"]
             configs = models.config_paths(self.root)
             keep = fam == "qwen" and any(models.family(models.read(p)) == "qwen" for p in configs)
+            again = next((c for c in map(models.read, configs) if entry["installed"] and fam in EXTRAS and
+                          (models.family(c), Q.config_key(c)) == (fam, entry["key"])), None)
+            if again is not None:
+                options["context"] = models.settings_of(again)["context"]
             # the model used last stays the one a start picks (the setup's new config would be the newest file)
             newest = max(configs, key=lambda p: p.stat().st_mtime, default=None)
             stamp = newest.stat().st_mtime if newest is not None else None
@@ -408,21 +480,18 @@ class Puller:
                     os.utime(newest, (time.time(), max(time.time(), stamp)))
             fn = self.command or setup_command
             import inspect
-            cmd = fn(ident, cfg, keep_config=keep) if "keep_config" in inspect.signature(fn).parameters else fn(ident, cfg)
-            # (the whole download's size as the page's row says it: the model's files and its vision tower)
-            expected = _other_bytes.get(ident, 0) if _other_sizes() else 0
-            if not expected and ident == INKLING[0]:
-                expected = int(INKLING_GB * 1e9)
-            if not expected and ident in INKLING_OTHER:
-                expected = int(INKLING_OTHER[ident][1] * 1e9)
-            if not expected and ident == GEMMA4[0]:
-                expected = int(GEMMA4_GB * 1e9)
-            if not expected and ident in GEMMA4_OTHER:
-                expected = int(GEMMA4_OTHER[ident][1] * 1e9)
-            if not expected and ident == MISTRAL5[0]:
-                expected = int(MISTRAL5_GB * 1e9)
-            if not expected and ident in MISTRAL5_OTHER:
-                expected = int((MISTRAL5_OTHER[ident][1] + MISTRAL5_GB - 26.76) * 1e9)
+            takes = inspect.signature(fn).parameters   # (a test's command may take the id and config alone)
+            cmd = fn(ident, cfg, **{k: v for k, v in (("keep_config", keep), ("options", options)) if k in takes})
+            # (the whole download's size as the page says it: the quant's files and the parts picked with it that are
+            #  not on this PC yet)
+            if fam == "qwen":
+                expected = _other_bytes.get(ident, 0) if _other_sizes() else 0
+                expected -= 0 if options["images"] else int(_other_images.get(ident, 0) * 1e9)
+            else:
+                want = {"mtp": options["draft"] != "none", "images": options["images"]}
+                gb = 0 if again is not None else entry["parts"]["model"]
+                gb += sum(EXTRAS[fam][part][0] for part in EXTRAS.get(fam, {}) if want[part] and part not in entry["have"])
+                expected = int(gb * 1e9)
             self.current = Pull(ident, cmd, on_success=keep_order, expected=expected)
             return self.current
 
