@@ -6255,6 +6255,14 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
                     if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
                 }
+                else if (window_trace()) {   // (an MTP's round: its guesses' chances)
+                    wt_line = " MTP";
+                    char q[16];
+                    for (int i = 0; i + 1 < S_mtp; ++i) {
+                        std::snprintf(q, sizeof q, "/q%.2f", dprob[(size_t) i]);
+                        wt_line += q;
+                    }
+                }
                 if (s_none) T = 1;   // (no drafter: only a lookup window drafts)
                 if (first_window || force_end) T = 1;
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -6512,7 +6520,7 @@ int main(int argc, char** argv) {
                         }
                     if (window_trace())   // (an MTP round too, with no sizes to weigh: two answers' lines compare the drafters)
                         std::fprintf(stderr, "WT p=%lld n=%d T=%d a=%d ms=%.2f sfx=%d%s |%s\n", (long long) p, df_now ? df_n : 0, T, a,
-                                     rms, from_sfx ? 1 : 0, cold ? " cold" : "", df_now ? wt_line.c_str() : " MTP");
+                                     rms, from_sfx ? 1 : 0, cold ? " cold" : "", wt_line.c_str());
                 }
                 // A CHECKPOINT INSIDE THE ANSWER (--decode-cache-every): the state after everything consumed so far,
                 // which the session holds after the commit (taken once the draft and the adaptive tier are done:
