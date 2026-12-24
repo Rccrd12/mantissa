@@ -90,47 +90,6 @@ bool available() {
 #endif
 }
 
-#if defined(_M_X64) || defined(__x86_64__)
-#if defined(_MSC_VER)
-#define G4_WAITPKG
-#else
-#define G4_WAITPKG __attribute__((target("waitpkg")))
-#endif
-static bool waitpkg_cpu() {
-#ifdef _MSC_VER
-    int r[4];
-    __cpuidex(r, 7, 0);
-    return (r[2] >> 5) & 1;
-#else
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
-    return (c >> 5) & 1;
-#endif
-}
-bool has_umwait() {
-    static const bool h = waitpkg_cpu();
-    return h;
-}
-G4_WAITPKG static void umwait_once(const volatile uint32_t* addr, uint32_t seen, unsigned long long ticks) {
-    _umonitor((void*) addr);
-    if (*addr != seen) return;
-    _umwait(1, __rdtsc() + ticks);   // (1: C0.1, the lighter sleep, the faster wake)
-}
-bool umwait_while(const volatile uint32_t* addr, uint32_t seen, int us) {
-    if (!has_umwait()) return false;
-    const auto t0 = std::chrono::steady_clock::now();
-    const auto lim = std::chrono::microseconds(us);
-    while (*addr == seen) {
-        umwait_once(addr, seen, 50000);   // (~10-20 us at a time: the OS may cap a wait anyway)
-        if (std::chrono::steady_clock::now() - t0 >= lim) break;
-    }
-    return true;
-}
-#else
-bool has_umwait() { return false; }
-bool umwait_while(const volatile uint32_t*, uint32_t, int) { return false; }
-#endif
-
 void quantize_blocks(const float* x, int b0, int b1, Q8& o) {
     for (int b = b0; b < b1; ++b) {
         const float* v = x + b * 32;
@@ -252,17 +211,11 @@ static row4::Kernel row4_kernel(int type) {
 #endif
 
 // a type the multi-token rows take: Q5_K and the i-quants of 256-value blocks (Q4_K and IQ4_XS keep this file's own,
-// measured on the laptop; MANTISSA_G4_LANE_IQ256=1 sends them there too, =0 none)
-static int iq256_mode() {
-    static const int m = [] { const char* v = std::getenv("MANTISSA_G4_LANE_IQ256"); return v ? std::atoi(v) : -1; }();
-    return m;
-}
+// measured on the laptop)
 static bool iq256_take(int type) {
 #if defined(G4_HAVE_IQ256)
-    if (iq256_mode() == 0) return false;
     switch (type) {
     case 13: case 16: case 17: case 18: case 21: case 22: case 29: return true;
-    case 12: case 23: return iq256_mode() == 1;
     default: return false;
     }
 #else
@@ -978,55 +931,6 @@ int Pool::take(unsigned g, int) {
         if (next_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) return i;
     }
 }
-// the logical processors of the machine's cores, one a core, fastest first (see Pool); empty where not known
-static std::vector<int> fast_cores() {
-    std::vector<int> out;
-#if defined(_WIN32)
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) return out;
-    std::vector<char> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
-        return out;
-    struct C { int cpu, eff; bool l3; };
-    std::vector<C> found;
-    for (const char* p = buf.data(); p < buf.data() + len;) {
-        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-        if (e->Relationship == RelationProcessorCore) {
-            const GROUP_AFFINITY& g = e->Processor.GroupMask[0];
-            for (int bit = 0; bit < 64; ++bit)
-                if (g.Group == 0 && (g.Mask & (1ull << bit))) {
-                    found.push_back({bit, (int) e->Processor.EfficiencyClass, false});
-                    break;
-                }
-        }
-        p += e->Size;
-    }
-    DWORD clen = 0;
-    GetLogicalProcessorInformationEx(RelationCache, nullptr, &clen);
-    std::vector<char> cbuf(clen);
-    bool any_l3 = false;
-    if (clen > 0 && GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) cbuf.data(), &clen))
-        for (const char* q = cbuf.data(); q < cbuf.data() + clen;) {
-            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) q;
-            if (e->Relationship == RelationCache && e->Cache.Level == 3 && e->Cache.GroupMask.Group == 0) {
-                any_l3 = true;
-                for (C& c : found)
-                    if ((e->Cache.GroupMask.Mask >> c.cpu) & 1) c.l3 = true;
-            }
-            q += e->Size;
-        }
-    if (!any_l3)
-        for (C& c : found) c.l3 = true;
-    std::stable_sort(found.begin(), found.end(), [](const C& a, const C& b) {
-        if (a.l3 != b.l3) return a.l3;
-        if (a.eff != b.eff) return a.eff > b.eff;
-        return a.cpu < b.cpu;
-    });
-    for (const C& c : found) out.push_back(c.cpu);
-#endif
-    return out;
-}
 int perf_cores() {
 #if defined(_WIN32)
     DWORD len = 0;
@@ -1051,16 +955,8 @@ int perf_cores() {
     return 0;
 #endif
 }
-void Pool::pin_to(int k) {
-#if defined(_WIN32)
-    if (k < (int) cores_.size()) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cores_[k]);
-#else
-    (void) k;
-#endif
-}
-Pool::Pool(int threads, bool pin) {
-    if (pin) cores_ = fast_cores();
-    for (int i = 1; i < threads; ++i) th_.emplace_back([this, i] { pin_to(i); work(); });
+Pool::Pool(int threads) {
+    for (int i = 1; i < threads; ++i) th_.emplace_back([this] { work(); });
 }
 Pool::~Pool() {
     stop_.store(true);
@@ -1072,20 +968,15 @@ Pool::~Pool() {
 void Pool::work() {
     unsigned seen = 0;
     for (;;) {
-        // spin for the next batch for spin_us_ (a decode's come a layer apart), then sleep; with wait_us_ and
-        // WAITPKG, wait that long in umwait's light sleep instead
-        if (const int wu = wait_us_.load(std::memory_order_relaxed);
-            wu > 0 && umwait_while((const volatile uint32_t*) &gen_, seen, wu)) {
-        } else {
-            const auto t0 = std::chrono::steady_clock::now();
-            const auto lim = std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed));
-            unsigned spins = 0;
-            while (gen_.load(std::memory_order_acquire) == seen) {
+        // spin for the next batch for spin_us_ (a decode's come a layer apart), then sleep
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto lim = std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed));
+        unsigned spins = 0;
+        while (gen_.load(std::memory_order_acquire) == seen) {
 #if defined(__AVX2__)
-                _mm_pause();
+            _mm_pause();
 #endif
-                if ((++spins & 255u) == 0 && std::chrono::steady_clock::now() - t0 >= lim) break;
-            }
+            if ((++spins & 255u) == 0 && std::chrono::steady_clock::now() - t0 >= lim) break;
         }
         // (asleep on the counter itself - WaitOnAddress / futex - not on a mutex and a condition: woken workers left
         // the condition one at a time through the mutex, and the caller's wake took 40% of its time on the laptop)

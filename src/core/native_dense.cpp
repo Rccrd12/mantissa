@@ -3,7 +3,6 @@
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
-#include "strata/platform/env_switch.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -19,26 +18,19 @@
 
 namespace strata::core {
 namespace {
-// MANTISSA_HC_NATIVE (on by default): the hyper-connection weights (hc_{attn,ffn}_{down,up,inject}) are served
+// The hyper-connection weights (hc_{attn,ffn}_{down,up,inject}) are served
 // from the GGUF's own Q8_0 blocks instead of the pack's BF16 copy (`iq_pack.py --compat-bf16` widens them from Q8_0): 1.06 bytes per
 // weight instead of 2 (~320 MB less VRAM and dense traffic per token on Qwen4 35B-A3B), and the file's exact values.
 // Read by the fused hyper-connection kernels (fused_gr.cu, WQ8) and, for prompts, dequantized to BF16 per chunk.
-// On by default since the field tests (8 GB: +5-6 tok/s decode and 1354 expert slots instead of 1187; 6 GB: more
-// prompt speed too). MANTISSA_HC_NATIVE=0 keeps the BF16 copy. The program turns it off (native_dense_set_hc) for
-// the modes without the fused read (--gpu-stages, layer dumps, stage timing), which only take BF16 weights.
+// Field tests: +5-6 tok/s decode and 1354 expert slots instead of 1187 on 8 GB, more prompt speed too on 6 GB.
+// The program turns it off (native_dense_set_hc) for the canonical pack, whose hyper-connection read only takes
+// BF16 weights.
 bool is_hc_weight(const std::string& name) {
     return name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_attn_up.weight") ||
            name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_down.weight") ||
            name.ends_with(".hc_ffn_up.weight") || name.ends_with(".hc_ffn_inject.weight");
 }
 bool g_hc_allowed = true;
-bool hc_native_enabled() {
-    static const bool env_on = [] {
-        const char* e = std::getenv("MANTISSA_HC_NATIVE");   // unset: on; 0/false/off/no: off
-        return e == nullptr || strata::platform::env_switch_value(e);
-    }();
-    return env_on && g_hc_allowed;
-}
 // "blk.N.hc_attn_" / "blk.N.hc_ffn_": the group a hyper-connection weight belongs to (its down, up and inject)
 std::string hc_group(const std::string& name) {
     for (const char* tail : {"down.weight", "up.weight", "inject.weight"})
@@ -65,7 +57,7 @@ std::set<std::string> hc_q8_groups(const std::vector<std::string>& shards) {
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key, const std::set<std::string>& hc_ok) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
-    if (is_hc_weight(name)) return hc_native_enabled() && tensor.type == 8 && hc_ok.count(hc_group(name));
+    if (is_hc_weight(name)) return g_hc_allowed && tensor.type == 8 && hc_ok.count(hc_group(name));
     // Match the native PLE kernel: Q2_0, IQ3_XXS and IQ4_XS. Other keys retain the packed BF16 fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23);
@@ -120,7 +112,7 @@ void native_dense_set_hc(bool allowed) { g_hc_allowed = allowed; }
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
-        const auto hc_ok = hc_native_enabled() ? hc_q8_groups(shards) : std::set<std::string>{};
+        const auto hc_ok = g_hc_allowed ? hc_q8_groups(shards) : std::set<std::string>{};
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             const int trunk = trunk_layers(gguf);
@@ -155,8 +147,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         bool have_architecture = false;
         DevicePtr hc_pool;
         uint64_t hc_total = 0, hc_at = 0;
-        const auto hc_ok = hc_native_enabled() ? hc_q8_groups(shards) : std::set<std::string>{};
-        if (hc_native_enabled()) {
+        const auto hc_ok = g_hc_allowed ? hc_q8_groups(shards) : std::set<std::string>{};
+        if (g_hc_allowed) {
             for (const auto& path : shards) {
                 strata::GgufFile gguf(path);
                 const int trunk = trunk_layers(gguf);
@@ -171,7 +163,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 const auto status = cudaMalloc(&allocation, hc_total);
                 hc_pool.reset(allocation);
                 if (status != cudaSuccess) {
-                    err = std::string("native dense: the hyper-connection weights (MANTISSA_HC_NATIVE): ") +
+                    err = std::string("native dense: the hyper-connection weights: ") +
                           cudaGetErrorString(status);
                     return false;
                 }

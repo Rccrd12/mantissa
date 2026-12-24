@@ -101,7 +101,6 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
-    for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
@@ -171,8 +170,7 @@ bool MtpDrafter::reclaim_experts(std::string& err) {
     return true;
 }
 
-bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
-                      int64_t window) {
+bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err) {
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
     g_ = &g;
     ss_ = &ss;
@@ -249,10 +247,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // ---- the layer's own K/V (dense attention: no indexer state is read)
     const strata::kernels::QsaShapes s = shapes_of(g);
     const int64_t max_cells = ss.qsa_states[0].max_cells;
-    // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
+    // KV streaming: the drafter only reads its last kWindow cells, so with streaming on its K/V is a ring of the
     // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
     // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
-    int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
+    int64_t ring = kWindow < max_cells ? kWindow + 4 * (int64_t) max_t + 64 : 0;
     // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
     // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
     const bool kv_hybrid_was = qsa_kv_hybrid();
@@ -279,7 +277,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     vram_ += sb;
 
     // ---- buffers
-    window_ = (window > 0 && window < max_cells) ? window : 0;
+    window_ = kWindow < max_cells ? kWindow : 0;
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
@@ -578,17 +576,6 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 }
 }  // namespace
 
-bool MtpDrafter::capture_prefill(int T, std::string& err) {
-    if (prefill_exec_[T]) return true;
-    using namespace strata::kernels;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    copy_i32_from_mapped(tok_, m_tok_, T, cs_);
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
-    return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
-}
-
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (prefill_dev_exec_[T]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
@@ -655,84 +642,57 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
     const int64_t first_needed = (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0;
-    // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
-    // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
-    // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
-    // order.  MANTISSA_MTP_PREFILL_SYNC=1 keeps the old loop.
-    static const bool per_group_sync = std::getenv("MANTISSA_MTP_PREFILL_SYNC") != nullptr;
+    // every group's token / step / position records uploaded at once; each group is then device copies and a graph on
+    // the one stream, with a single sync at the end (a sync a group would be ~5,500 host round trips on a 32K prompt)
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
-    if (!per_group_sync && n > 0) {
-        if (pf_cap_ < n * per_row) {
-            if (pf_dev_) cudaFree(pf_dev_);
-            pf_dev_ = nullptr;
-            pf_cap_ = 0;
-            if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
-                err = "mtp prefill: the input records do not fit";
-                return false;
-            }
-            pf_cap_ = n * per_row;
-        }
-        std::vector<int32_t> rec((size_t) (n * per_row));
-        int32_t* tk = rec.data();
-        int32_t* stp = tk + n;
-        int32_t* ps = stp + 4 * n;
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t cell = cell0 + i;
-            tk[i] = next_tokens[i];
-            stp[i * 4 + 0] = (int32_t) cell;
-            stp[i * 4 + 1] = (int32_t) (cell + 1);
-            stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
-            stp[i * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
-        }
-        if (cudaMemcpyAsync(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "mtp prefill: the input records upload failed";
+    if (n <= 0) return true;
+    if (pf_cap_ < n * per_row) {
+        if (pf_dev_) cudaFree(pf_dev_);
+        pf_dev_ = nullptr;
+        pf_cap_ = 0;
+        if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
+            err = "mtp prefill: the input records do not fit";
             return false;
         }
-        const int32_t* d_tk = pf_dev_;
-        const int32_t* d_stp = d_tk + n;
-        const int32_t* d_ps = d_stp + 4 * n;
-        for (int64_t c = 0; c < n; c += max_t_) {
-            const int T = (int) std::min<int64_t>(max_t_, n - c);
-            if (cell0 + c + T <= first_needed) continue;
-            if (!capture_prefill_dev(T, err)) return false;
-            if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
-                                cs_) != cudaSuccess ||
-                cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
-                err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-        }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        ms_prefill += ms_since(t0);
-        return true;
+        pf_cap_ = n * per_row;
     }
+    std::vector<int32_t> rec((size_t) (n * per_row));
+    int32_t* tk = rec.data();
+    int32_t* stp = tk + n;
+    int32_t* ps = stp + 4 * n;
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t cell = cell0 + i;
+        tk[i] = next_tokens[i];
+        stp[i * 4 + 0] = (int32_t) cell;
+        stp[i * 4 + 1] = (int32_t) (cell + 1);
+        stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        stp[i * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
+    }
+    if (cudaMemcpyAsync(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        err = "mtp prefill: the input records upload failed";
+        return false;
+    }
+    const int32_t* d_tk = pf_dev_;
+    const int32_t* d_stp = d_tk + n;
+    const int32_t* d_ps = d_stp + 4 * n;
     for (int64_t c = 0; c < n; c += max_t_) {
         const int T = (int) std::min<int64_t>(max_t_, n - c);
         if (cell0 + c + T <= first_needed) continue;
-        if (!capture_prefill(T, err)) return false;
-        for (int t = 0; t < T; ++t) {
-            const int64_t cell = cell0 + c + t;
-            h_tok_[t] = next_tokens[c + t];
-            h_step_[t * 4 + 0] = (int32_t) cell;
-            h_step_[t * 4 + 1] = (int32_t) (cell + 1);
-            h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / 4);
-            h_step_[t * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
-        }
-        if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
+        if (!capture_prefill_dev(T, err)) return false;
+        if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+            cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+            cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+            cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
                             cs_) != cudaSuccess ||
-            cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess ||
-            cudaStreamSynchronize(cs_) != cudaSuccess) {
+            cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
     }
     ms_prefill += ms_since(t0);
     return true;

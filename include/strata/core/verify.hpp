@@ -41,9 +41,6 @@ class NativeHead;
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                              int64_t layer);
-/// The expert source's read-ahead: the experts the next layer's router is expected to pick (ids, n of them), so the
-/// ones on the drive can be read while this layer runs.  Called with run()'s `user`.
-using PrefetchFn = void (*)(void* user, int64_t layer, const int32_t* ids, int64_t n);
 /// The DFlash 2 drafter's commit of a window's tap rows, recorded into the window's graph (Verifier::set_dflash2_commit):
 /// rows [0, n) at positions *pos_dev onwards, queued on `s`.
 using TapCommitFn = bool (*)(void* ctx, int n, const int32_t* pos_dev, cudaStream_t s, std::string& err);
@@ -51,8 +48,8 @@ using TapCommitFn = bool (*)(void* ctx, int n, const int32_t* pos_dev, cudaStrea
 struct VerifyHits {
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
     const uint8_t* cache_base = nullptr; ///< slot 0 of the VRAM expert arena
-    const uint64_t* slot_off = nullptr;   ///< E-6: host per-slot offsets when slots differ in size (null: slot * blob)
-    int64_t n_slots = 0;                  ///< E-6: how many (for the device copy)
+    const uint64_t* slot_off = nullptr;   ///< host per-slot offsets when slots differ in size (null: slot * blob)
+    int64_t n_slots = 0;                  ///< how many (for the device copy)
     int64_t blob = 0;
 };
 
@@ -124,17 +121,12 @@ public:
         df_taps_ = taps; df_ld_ = ld; df_targets_ = targets; df_output_ = output;
         if (next_) next_->set_dflash2_taps(taps, ld, targets, output);
     }
-    /// The drafter's commit of every window row inside the window's graph (on by default, MANTISSA_DFLASH2_EARLY=0 off; after
-    /// Basalt's early commit): on a stream forked once the last tap is copied, so it runs beside the last layers (their waits for the
+    /// The drafter's commit of every window row inside the window's graph (after Basalt's early commit): on a stream forked once the last tap is copied, so it runs beside the last layers (their waits for the
     /// CPU's experts) and the head, and joined before the window ends.  After such a window `taps_committed()` is true
     /// and the engine books the rows it keeps (Dflash2Drafter::book) instead of committing them.  One stage, one token
     /// group; set after set_dflash2_taps, before the first `run`.
     void set_dflash2_commit(TapCommitFn fn, void* ctx);
     bool taps_committed() const { return tapc_last_; }
-    /// Read-ahead (MANTISSA_EXPERT_PREFETCH=1, off by default): each window layer also scores its rows with the next
-    /// layer's router, and before the CPU's experts of layer l the host hands that guess for l + 1 to `fn`.  Set before
-    /// the first `run` (the windows' graphs carry the scoring); one stage only.
-    void set_prefetch(PrefetchFn fn) { prefetch_ = fn; }
     cudaStream_t stream() const { return cs_; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
@@ -143,10 +135,9 @@ public:
     bool commit(int n_keep, std::string& err, bool defer = false);
     /// `defer`: the commit graph is launched but not waited for (one host sync less a round).  The next `run`
     /// waits for it; so does `finish_commit`.  `commit_event` is recorded after it, for a stream that must follow
-    /// it (the MTP drafter's round).  MANTISSA_COMMIT_DEFER=0 turns deferring off (an A/B arm).
+    /// it (the MTP drafter's round).
     bool finish_commit(std::string& err);
     cudaEvent_t commit_event() const { return commit_pending_ ? commit_ev_ : nullptr; }
-    static bool defer_enabled();
 
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
@@ -161,32 +152,23 @@ public:
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
-    /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
-    /// of the other (default on).  Set before the first `run`.
-    void set_split(bool on) { split_ = on; }
-    /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
-    /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
-    /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
-    /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
-    void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
     /// the pool never plans a PCIe share (--pcie-frac 0, the DFlash 2 default): the window leaves out that path - the
-    /// wait for flag B and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. The windows are
+    /// copy kernel and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. The windows are
     /// captured once with the path and once without, each at its first use, so it can change from a window to the next.
-    /// MANTISSA_PCIE_GROUP_ALWAYS=1 keeps the path in every window, as before.
-    void set_no_pcie(bool on);
+    void set_no_pcie(bool on) { no_pcie_ = on; }
     /// The host's residency table (n_layers x n_expert: a VRAM slot, or < 0), which the engine keeps current.  A window
     /// that starts with every expert in it resident runs the all-resident graph: the plan built on the device, no
     /// doorbell, no host work between the layers (Strata's and Basalt's zero-doorbell window).  The same experts on
     /// the GPU as the doorbell window, so the same tokens.  A table with a hole (a smaller card, slots lent to the
     /// prompt or the picture encoder, a swap in flight) keeps the doorbell window.  One GPU, the whole model only
-    /// (a layer split keeps the doorbell window).  MANTISSA_VERIFY_ALL_RESIDENT=0: never.  Null (the default): never.
+    /// (a layer split keeps the doorbell window).  Null (the default): never.
     void set_residency(const int32_t* host_res) { host_res_ = host_res; }
     /// Windows run by the all-resident graph so far (the rest of `windows` rang the host).
     int64_t windows_ar = 0;
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
-    /// The host's wait for the n-gram table's rows after the launch (MANTISSA_PLE_OVERLAP, on by default: the window
-    /// starts while they are read, and layer 1 waits for them); before it, their wait was part of `ms_host`.
+    /// The host's wait for the n-gram table's rows after the launch (the window starts while they are read, and layer 1
+    /// waits for them).
     double ms_ple = 0;
     int64_t windows = 0;
     /// MANTISSA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
@@ -207,9 +189,7 @@ private:
     bool head_sampling_ = true;          ///< set_head_sampling
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     bool no_pcie_ = false;                ///< set_no_pcie: the windows are captured without the PCIe share's path
-    bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (MANTISSA_VERIFY_DEVICE_PLAN)
-    uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
-    unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
+    unsigned long long* slot_off_d_ = nullptr;   ///< the slot offsets on the device (the all-resident window's plan)
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
@@ -238,7 +218,6 @@ private:
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int64_t next_pos_ = -1;   ///< where a window that continues the last committed one starts (-1: none yet)
     int32_t last_tokens_[8] = {};
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
@@ -250,10 +229,10 @@ private:
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   ///< resident_plan's flag (mapped)
     cudaGraphExec_t commit_exec_ = nullptr;
     cudaEvent_t commit_ev_ = nullptr;   ///< recorded after a deferred commit
-    /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (MANTISSA_PCIE_SIDE=0: after
-    /// them on the window's stream); fork / join per group, and the copy's block count (1 a multiprocessor).
+    /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (after them on
+    /// the window's stream when it cannot be had); fork / join per group, and the copy's block count (1 a multiprocessor).
     cudaStream_t side_ = nullptr;
-    cudaEvent_t ev_fork_[2] = {}, ev_join_[2] = {};
+    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     int side_blocks_ = 0;
     bool commit_pending_ = false;
 
@@ -263,40 +242,25 @@ private:
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
-    uint32_t* h_pleflag_ = nullptr; uint32_t* m_pleflag_ = nullptr;   // 1: the rows are in h_ple_ (MANTISSA_PLE_OVERLAP)
+    uint32_t* h_pleflag_ = nullptr; uint32_t* m_pleflag_ = nullptr;   // 1: the rows are in h_ple_
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
-    int32_t* h_pred_ = nullptr;  int32_t* m_pred_ = nullptr;    // T * k: the next layer's expected experts
-    PrefetchFn prefetch_ = nullptr;
     TapCommitFn tapc_fn_ = nullptr;       ///< set_dflash2_commit
     void* tapc_ctx_ = nullptr;
     cudaStream_t tap_cs_ = nullptr;
     cudaEvent_t ev_tap_fork_ = nullptr, ev_tap_join_ = nullptr;
     bool tapc_graph_[2][9] = {};          ///< [all-resident][T]: the window's graph commits the drafter's rows
     bool tapc_last_ = false;
-    std::vector<uint8_t> pred_layer_;   ///< per layer: its window scores the next layer's router (set while recording)
-    int32_t* pred_ids_ = nullptr;
-    float *pred_w_ = nullptr, *pred_logits_ = nullptr;
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
-    uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
-    cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
-    struct FlagSet { uint32_t* flag; uint32_t value; };
-    FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
-    static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
-    static bool dma_batch(Verifier* v, uint8_t* stage, const uint8_t* const* src, int n, size_t bytes);
-    static void raise_flag(uint32_t* flag, uint32_t value);
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
-    void set_plan_slot(int grp);
-    bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
-    int groups_[9] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
 
     // device

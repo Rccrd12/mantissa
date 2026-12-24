@@ -5,7 +5,6 @@
 #include "strata/kernels/cpu/iq_avx512_one.hpp"
 #include "strata/kernels/cpu/kq_avx512.hpp"
 
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,8 +12,6 @@
 
 namespace strata::kernels::cpu {
 namespace {
-
-std::atomic<bool> oracle_q8_0{false};
 
 [[noreturn]] void unsupported(const char* what) {
     std::fprintf(stderr,
@@ -35,9 +32,6 @@ void cpu_require_expert_support() {
                          "      On this CPU use a native GGUF pack and keep the CPU expert lane off.\n");
     std::exit(1);
 }
-
-void expert_set_oracle_q8_0(bool enabled) { oracle_q8_0.store(enabled, std::memory_order_relaxed); }
-bool expert_oracle_q8_0_enabled() { return oracle_q8_0.load(std::memory_order_relaxed); }
 
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
     a.nchunks = n / QKA;
@@ -102,6 +96,7 @@ void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*,
 void iq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 i-quant kernel");
 }
+void iq256_set_row_prefetch(bool) noexcept {}
 void iq256_set_q5k_fused(bool) noexcept {}
 bool iq256_rows1_supported(int) noexcept { return false; }
 void iq256_rows1(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {

@@ -194,8 +194,7 @@ expert decodes and their softcapped SwiGLU) to a double-precision reference on t
 
 What did not help (kept out): prefetching two or three layers ahead, or before the routing round trip (both crowd
 the cache: a 21.8k prompt on an RTX PRO 6000 went 8.05 -> 9.7 s); predicting the next layer's experts from this
-layer's input (46% precise); tensor parallel experts (`IK2_TP=1`: 42.8 vs EP's 41.3 tok/s but slower prompts; kept
-as an option); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 costs ~260 ms).
+layer's input (46% precise); tensor parallel experts (42.8 vs EP's 41.3 tok/s but slower prompts); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 costs ~260 ms).
 
 ## 7. Next
 
@@ -229,7 +228,7 @@ the messages left out the KL is 0.56.
 Q8_0 blocks (taken apart: the values and the scales each on their own, `mv_q8p`), so on a 24 GB card every expert
 stays in VRAM and a token needs nothing from the host between its embedding and its logits: an expert's blocks are
 found on the device (a table of pointers, `route_token`), the position is read on the device, no cuBLAS, no
-synchronisation - and a token's launches replay as one CUDA graph (`IK2_FAST`, `IK2_GRAPH`). The experts are copied
+synchronisation - and a token's launches replay as one CUDA graph (`IK2_GRAPH`). The experts are copied
 to VRAM straight from the mapped files (a reload takes 3 s). What a token costs then is its weights' bytes (3.7 GB:
 half the experts', half the dense) and its launches - each 2 us and more whatever it does - so:
 
@@ -245,7 +244,7 @@ half the experts', half the dense) and its launches - each 2 us and more whateve
 
 A prompt goes the cache path's way with every expert a hit; the attention's flash kernel reads an FP8 cache too
 (the tile's bytes by `cp.async`, FP16 of them in shared memory), and a looped layer's gates are cuBLAS products
-over a chunk. A short prompt - a chat turn, up to 96 tokens (`IK2_RG_SLOTS`) - has its experts read by groups, an
+over a chunk. A short prompt - a chat turn, up to 96 tokens - has its experts read by groups, an
 expert's blocks once for up to 8 of its tokens, instead of decoded to FP16 for a GEMM: 12 new tokens take 56 ms
 (were 118).
 
@@ -298,60 +297,22 @@ To run it (one GPU): [INKLING2-MINI.md](INKLING2-MINI.md) is the step by step gu
         --chat-template tools/ik2/chat_template.jinja --check
     python serve/server.py --engine mantissa --config docs/inkling2-mini/ik2-mini.json
 
-The default config keeps every expert in VRAM with a context of 344,064 and the image encoder on the CPU. The
-1,048,576-token profile of the sections below needs `IK2_KV_MANAGED=1`, `IK2_TIER=1`, `IK2_STAGE_COLD=1` and
-`IK2_HEADROOM_MIB=384` in the config's `env`.
+The default config keeps every expert in VRAM with a context of 344,064 and the image encoder on the CPU.
 
 Thinking off (`reasoning_effort` `none`, `enable_thinking` false) has the prompt open the answer's text segment:
 the model has no switch for its thinking, only the effort level, and at the lowest it still thinks a little.
 
-Not done: two GPUs with a loop (the engine refuses them), the loop in the layer-major prompt passes (`IK2_SUP`: off
+Not done: two GPUs with a loop (the engine refuses them), the loop in the layer-major prompt passes (off
 for a looped model), a second card for the KV cache (a million tokens is 16 GiB of it), the drafter's own launches
 as a graph (2-3 ms a step now).
 
+### Decode and prompt kernels on one 24 GB Ampere GPU
 
-### Native context on one 24 GiB Ampere GPU
-
-The Mini example reserves 1,048,576 token positions including the output. All eight global attention visits retain
-the entire prefix. The other forty use the model's sliding window. With a resident vision encoder, check the picture
-and an early text sentinel in the same cold request to test the deployed configuration.
-
-- `IK2_KV_MANAGED=1` reserves global K and V in unified memory. Physical memory follows the live prefix. Large prefill
-  chunks prefetch each global visit before attention. `IK2_TIER=1` gives deep decode additional VRAM by backing the
-  least-used expert groups with host memory. Large fresh prefills restore ordinary GPU expert storage. With `IK2_STAGE_COLD=1`, the routed host weights
-  enter the attention scratch space in coalesced reads before the expert products. `IK2_HEADROOM_MIB` reserves
-  capacity beyond the allocations present at startup. The example uses 384 MiB because its vision encoder has
-  already warmed up. The default is 1536 MiB.
-- The serving profile preserves the reference scalar expert math with `IK2_EXPERT_LIMB=0`. The experimental value
-  `IK2_EXPERT_LIMB=15` uses two signed-byte activation limbs and DP4A for NVFP4 and Q8_0 gate/up and down products
-  in single-token decode. The GGUF weights are unchanged. Activation rounding and reduction order can affect logits.
-  The low four flag bits enable NVFP4 gate/up, NVFP4 down, Q8 gate/up and Q8 down respectively.
 - `IK2_GATE_BF16=1` checks the F32 loop-gate weights for exact BF16 representation before creating the compact copy
   used by single-token decode. `IK2_GATE_TILE=64` and `IK2_Q8_UNROLL=1` select tuned launch and reduction shapes.
-- `IK2_Q8_TILE=1` uses a tensor-core product for short dense projections. `IK2_GROUP_MMA=3` groups up to eight token
-  inputs per expert for gate/up and down. With `IK2_BATCH_PREFILL=1`, cold prefill gathers all routed token rows once,
-  batches the SwiGLU and sums the down projections in the same expert order. It reuses attention scratch space.
-  Every input token runs through all its scheduled visits. With `IK2_VERIFY_ONLY=1`, the short tensor-core
-  projections run only on target verification batches. Ordinary prompts retain their original product kernels.
-- `IK2_SUFFIX=96` proposes copies from the preceding 65,536 tokens of this request. Every emitted token is selected by
-  the target, including at positive temperature. A mismatch rolls the short convolutions back to the committed prefix.
-  Code edits with a long exact substring can therefore decode considerably faster than fresh prose.
+- With `IK2_BATCH_PREFILL=1`, cold prefill gathers all routed token rows once, batches the SwiGLU and sums the down
+  projections in the same expert order. It reuses attention scratch space. Every input token runs through all its
+  scheduled visits.
 
-For a comparison against the scalar expert math, omit the expert, loop-gate, tensor-core tile and suffix overrides.
-Keep the same KV dtype and inputs when comparing numerical drift.
-
-### Deep decode on an AVX2 host
-
-On the one-card Mini path, `IK2_DEEP_CPU_THREADS=24` enables host expert products from
-`IK2_DEEP_CPU_MIN=524288` live tokens when the populated global KV needs room. The engine assigns complete layers
-to the host in ascending order of visits per byte of expert weights. Q8_0 layers and layers outside the repeated
-core are inexpensive to move. Expert selection, SwiGLU, FP16 hidden rounding, attention and the output head still
-run on the GPU. AVX2 processes eight output rows together while preserving the sm_86 sub-block and warp reduction
-order. The optional build needs OpenMP, AVX2, F16C and FMA. Leave the thread count unset to use GPU staging alone.
-The CPU keeps packed copies of selected layers in host RAM until the engine exits. A layer is packed once per process.
-Use `OMP_WAIT_POLICY=PASSIVE` for a service that can be idle.
-
-With `IK2_PARK_WORK=1` the engine can move large unused tails of prefill work buffers to RAM before deep decode.
-It restores them before a large fresh prefill. The established short path keeps the full expert pool resident.
 An RTX 3090 uses a four-nibble signed lookup for the same FP16 NVFP4 values used by the scalar products.
 The HTTP frontend permits the final position when the backend identifies itself as `ik2`.

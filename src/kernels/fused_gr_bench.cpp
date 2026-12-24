@@ -1,8 +1,8 @@
 // src/kernels/fused_gr_bench.cpp - the multi-token hyper-connection read's kernels, timed on this card.
 //
-// For each window size T = 1..8 it times the read (norm, down, up) with every choice of FusedGrChoice, checks that
-// each choice writes the same bits as the kernels of before (MANTISSA_HC_DOWN_QS=0, MANTISSA_HC_UP_PF=0,
-// MANTISSA_HC_NORM_REG=0), and prints the fastest choice a window size as the environment variables that ask for it.
+// For each window size T = 1..8 it times the read with every choice of FusedGrChoice, checks that
+// each choice writes the same bits as the kernels of before (all of them 0), and prints the fastest choice a window
+// size, as fused_gr.cu's g_choice holds them.
 // The weights are Qwen4 35B-A3B's shape (n_embd 2048, hc_lr 256) in the GGUF's Q8_0, and each call of a timed run
 // reads another copy of them, more than the L2 holds, as a decode window reads 80 layers' weights from VRAM.
 //   fused_gr_bench [--bf16] [--reps N]
@@ -176,15 +176,14 @@ int main(int argc, char** argv) {
     };
     const FusedGrChoice saved = fused_gr_choice();
     const int downs[] = {0, 1, 2, 4}, ups[] = {0, 4, 8, 16};
-    FusedGrChoice best{}, pick{};
+    FusedGrChoice best{};
     int bad = 0;
-    std::printf("\n  T | before (us) | down 0/1/2/4 rows, up 0 (before) and norm 0     | up 0/4/8/16, down 0, norm 0       | norm 1 | best: down up norm  us   x\n");
+    std::printf("\n  T | before (us) | down 0/1/2/4 rows, up 0 (before)                | up 0/4/8/16, down 0               | best: down up  us   x\n");
     float sum_before = 0.0f, sum_best = 0.0f;
     for (int T = 1; T <= T8; ++T) {
-        auto run = [&](int dn, int upv, int nm, bool check, const std::vector<float>* want) {
+        auto run = [&](int dn, int upv, bool check, const std::vector<float>* want) {
             FusedGrChoice c{};
             for (int k = 0; k < T8; ++k) { c.down[k] = dn; c.up[k] = upv; }
-            c.norm = nm;
             fused_gr_set_choice(c);
             if (check) {
                 FusedGrArgs a[T8];
@@ -192,7 +191,7 @@ int main(int argc, char** argv) {
                 fused_gr_read_multi(a, T, dXn, st);
                 const auto got = outputs(T);
                 if (want && std::memcmp(got.data(), want->data(), got.size() * 4) != 0) {
-                    std::printf("  T=%d down %d up %d norm %d: NOT the same bits as before *** FAIL ***\n", T, dn, upv, nm);
+                    std::printf("  T=%d down %d up %d: NOT the same bits as before *** FAIL ***\n", T, dn, upv);
                     ++bad;
                 }
             }
@@ -209,31 +208,27 @@ int main(int argc, char** argv) {
         const auto want = outputs(T);
         const float before = time_read(T);
         float td[4], tu[4];
-        for (int i = 0; i < 4; ++i) td[i] = run(downs[i], 0, 0, true, &want);
-        for (int i = 0; i < 4; ++i) tu[i] = run(0, ups[i], 0, true, &want);
-        const float tn = run(0, 0, 1, true, &want);
+        for (int i = 0; i < 4; ++i) td[i] = run(downs[i], 0, true, &want);
+        for (int i = 0; i < 4; ++i) tu[i] = run(0, ups[i], true, &want);
         float bt = 1e30f;
-        int bd = 0, bu = 0, bn = 0;
+        int bd = 0, bu = 0;
         for (int dn : downs)
-            for (int upv : ups)
-                for (int nm = 0; nm < 2; ++nm) {
-                    const float x = run(dn, upv, nm, true, &want);
-                    if (x < bt) { bt = x; bd = dn; bu = upv; bn = nm; }
-                }
+            for (int upv : ups) {
+                const float x = run(dn, upv, true, &want);
+                if (x < bt) { bt = x; bd = dn; bu = upv; }
+            }
         best.down[T - 1] = bd;
         best.up[T - 1] = bu;
-        pick.norm += bn;
         sum_before += before;
         sum_best += bt;
-        std::printf("  %d | %11.2f | %6.2f %6.2f %6.2f %6.2f                   | %6.2f %6.2f %6.2f %6.2f       | %6.2f | %d %2d %d  %6.2f  %.2fx\n",
-                    T, before, td[0], td[1], td[2], td[3], tu[0], tu[1], tu[2], tu[3], tn, bd, bu, bn, bt, before / bt);
+        std::printf("  %d | %11.2f | %6.2f %6.2f %6.2f %6.2f                   | %6.2f %6.2f %6.2f %6.2f       | %d %2d  %6.2f  %.2fx\n",
+                    T, before, td[0], td[1], td[2], td[3], tu[0], tu[1], tu[2], tu[3], bd, bu, bt, before / bt);
         std::fflush(stdout);
     }
     fused_gr_set_choice(saved);
     std::printf("\n  the read, all window sizes together: %.1f us before, %.1f us with the fastest choices (%.2fx)\n",
                 sum_before, sum_best, sum_before / sum_best);
-    std::printf("  MANTISSA_HC_DOWN_QS=%s MANTISSA_HC_UP_PF=%s MANTISSA_HC_NORM_REG=%d\n", table(best.down).c_str(),
-                table(best.up).c_str(), pick.norm * 2 >= T8 ? 1 : 0);
+    std::printf("  g_choice = {{%s}, {%s}}\n", table(best.down).c_str(), table(best.up).c_str());
     std::printf("fused_gr_bench: %s\n", bad ? "FAILED (a choice changed the bits)" : "every choice wrote the same bits");
     return bad ? 1 : 0;
 }

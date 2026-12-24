@@ -132,6 +132,27 @@ added later from the same place. One that another quant of the model already has
 **Another quant of Gemma 4 or Inkling 2 Mini is set up beside the first**, with a config of its own. It took the first
 one's place.
 
+**60 experimental switches are gone from the engines, with the code behind them**: 18 for Qwen, 18 for Inkling, 18 for
+Mistral and 6 for Gemma 4 and the models that share its engine. They were tries that stayed off because they were no
+faster, or changed the answers. None was in the app or in a config the setup writes, and the answers are the same. A
+config that still sets one of them starts as before: the name is ignored.
+
+**81 more settings of the engines are now fixed at the value they already had**: 33 of Qwen, 21 of Inkling, 21 of Mistral
+and 6 of Gemma 4 and the models that share its engine. They were internal sizes, waits and thresholds, measured once and
+not worth changing. `--pcie-mode` goes too: a config that has it still starts, and the engine says it is ignored. Reading
+a missing expert with the card's copy engine went with it. `NEMO_CKPT=0` now turns off every checkpoint of a Mistral chat.
+
+**120 ways back to older code paths are gone too**: 72 of Qwen, 21 of Inkling, 19 of Gemma 4 and the models that share its
+engine, 8 of Mistral. Each brought back what a faster path had replaced, to compare the two. The paths the engines took
+are the ones that stay, and what still runs on other cards or short prompts stays with them. `NEMO_MMQ_MIN` and
+`NEMO_ADMIT_ASYNC` stay for tests: with them two runs of Mistral write the same tokens.
+
+**70 command-line options of the engines are gone too**: 62 of Qwen, 7 of Gemma 4 and the models that share its engine, 1
+of Mistral. Most turned off a faster path or timed one stage of it. A config that still has one starts as before: the
+engine says that the option no longer exists and ignores it. With them went the expert caches on a second, third and
+fourth graphics card (`--expert-cache-device1` to `3`) and `--split-device`: a model split over more cards uses the next
+visible ones. The options that check an engine's answers stay.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page

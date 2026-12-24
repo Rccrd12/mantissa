@@ -167,7 +167,7 @@ not fit in RAM is paged in from the SSD by Windows.
 **Mantissa** puts the dense parts in VRAM too, but:
 
 - **requantizes them from Q8_0 to Q5_0 on load** (`NEMO_DENSE_Q=5`), from 4.59 to 3.34 GB (the output head stays
-  Q8_0 unless `NEMO_DENSE_Q_HEAD=1`);
+  Q8_0);
 - turns all remaining VRAM into a **cache of frequently selected experts** (on AtomicChat's file 1,379 experts with
   Q5_0 dense weights, 671 with Q8_0; on `UD-IQ2_XXS` 1,387), admitted by selection frequency on a background thread
   (`NEMO_ADMIT_ASYNC`);
@@ -183,8 +183,8 @@ not fit in RAM is paged in from the SSD by Windows.
   threads sleep on the work counter itself, e15c03f); threads **not pinned** to cores (section 7.1).
 - The activation and the requantization of activations are fused into the up projection's tasks.
 - Expert pages are requested from Windows ahead of use: as soon as the router picks them, and a guess for the next
-  layer (`NEMO_GEN_PREFETCH`, `NEMO_GUESS`). Since 19 December the requests for a token's experts are spread over 4
-  threads instead of one call (`NEMO_PF_THREADS`, b8eef68), 4-10% faster on code (section 6.1).
+  layer. Since 19 December the requests for a token's experts are spread over 4
+  threads instead of one call (b8eef68), 4-10% faster on code (section 6.1).
 
 ### 4.3 Prefill
 
@@ -195,7 +195,7 @@ Mantissa processes the prompt in passes of up to 8,192 tokens (`NEMO_BATCH`) and
 tokens by expert**: each expert crosses PCIe once per pass and runs on the GPU through llama.cpp's MMQ kernels for all
 tokens that selected it, up to 8 experts a launch. Experts reach the GPU through a ring of pinned bounce
 buffers filled by 8 threads while the GPU computes earlier ones, on a stream of their own, and the
-next layers' experts are read ahead from disk (`NEMO_PREFETCH`) when the pass picks most of a layer's experts; a shorter
+next layers' experts are read ahead from disk when the pass picks most of a layer's experts; a shorter
 one asks only for its own picks.
 
 - **A layer's router goes first**: the host has the picks, and reads and copies experts, while the
@@ -211,9 +211,8 @@ one asks only for its own picks.
 
 - The 32 DeltaProduct layers run from a **CUDA graph** recorded once and replayed each token.
 - All cached experts of a layer run in **one launch per matrix product**.
-- Router outputs, latent activations and partial sums live in **mapped host memory**, so no explicit copies are issued
-  (`NEMO_MAPPED`).
-- **Attention is computed only over the 2,048 positions the indexer selects** (`NEMO_ATTN_IDX`, fae5f60). PR 35028,
+- Router outputs, latent activations and partial sums live in **mapped host memory**, so no explicit copies are issued.
+- **Attention is computed only over the 2,048 positions the indexer selects** (fae5f60). PR 35028,
   like our first version, scores the whole context and masks the rest. Three kernels implement it: one compacts the
   selected positions into a list (prefix sum with warp ballots; below 2,048 positions it takes all of them in order),
   two compute scores and outputs over that list. The top-k selects exactly 2,048 positions (radix select), so the
@@ -233,8 +232,8 @@ one: **0.4 s instead of 25 s** on a 2,000-token chat (6301f85).
 The cache admits the experts picked most often. At first the counts summed the whole prompt, so after a 4K prompt the
 prompt's experts outnumbered those of the answer, and an expert the answer needed never displaced one: 85 of a token's
 280 experts ran on the GPU after a 4K prompt, against about 148 after a short one. The counts are now shifted right
-once a prompt is read (`NEMO_FREQ_SHIFT=8`) and halved every 128 generated tokens (`NEMO_FREQ_HALF`), and a token may
-admit 16 experts instead of 8 (`NEMO_ADMIT`). Section 6.3 gives the effect.
+by 8 once a prompt is read and halved every 128 generated tokens, and a token may admit 16 experts instead of 8.
+Section 6.3 gives the effect.
 
 Until 23 December only the command line shifted the counts: `--serve`, which the app runs, skipped that step. Both do it
 now, and a prompt under 4,096 tokens shifts them less, by log2(tokens / 16), so a short message doesn't wipe what the
@@ -281,11 +280,11 @@ flagged (section 10). The llama.cpp command lines are in appendix A.
 | | Mantissa | llama.cpp |
 |---|---|---|
 | One call for a token's experts | 20.2-21.5 tok/s | 15.1-17.4 tok/s |
-| 4 threads for a token's experts (`NEMO_PF_THREADS=4`) | 22.3 tok/s against 20.1 with one call, median of 5; 20.5 against 19.6 in 4 later rounds, ahead in each | – |
+| 4 threads for a token's experts | 22.3 tok/s against 20.1 with one call, median of 5; 20.5 against 19.6 in 4 later rounds, ahead in each | – |
 | With MTP, shipped default (section 8) | 23.3-24.7 tok/s, 7-9% over the same build without | not supported |
 
 Every Mantissa run was ahead of every llama.cpp run. With 3 threads the speed was as with 4; 6, 8 and 12 gave 19.7, 19.9
-and 20.5. The next layer's guess (`NEMO_GUESS`): 0 → 20.0, 10 → 20.6, 20 → 19.8, 30 → 18.1 tok/s. A VRAM margin of
+and 20.5. The next layer's guess, by the experts it asks for: 0 → 20.0, 10 → 20.6, 20 → 19.8, 30 → 18.1 tok/s. A VRAM margin of
 0.25 GB instead of 0.75 (the display runs on the integrated GPU) cached 1,667 experts instead of 1,387, at the same
 speed.
 
@@ -380,7 +379,7 @@ first file.
 Neither engine retrieves the first file at 32K or beyond on this file. We attribute this to the model (a preview, at
 2 bits) rather than to either engine, and the default context stops at 32K although 128K loads. Unsloth's file, with a
 much lower perplexity, may do better; we have not tested it. In one 16K greedy case, top-k attention repeated a sentence
-that full attention did not; `NEMO_ATTN_IDX=0` restores full attention.
+that full attention did not.
 
 ## 7. Where the time goes
 
@@ -523,10 +522,10 @@ its guesses are kept as often as ours, being the same weights.
 73-77% accepted, 23.3-23.4; 2 drafts 65-73%, 23.1-24.4 (+2-8%); 3 drafts 51-56%, 20.0 (-12%). A later session gave
 17.1-20.9 with two drafts against 20.5 without, as acceptance fell below 60%.
 
-**Adaptive drafting.** A guess whose probability under the head is below `NEMO_MTP_P` ends the step's guesses, so the
+**Adaptive drafting.** A guess whose probability under the head is below a threshold ends the step's guesses, so the
 model checks only likely tokens. Same prompt, 6-7 interleaved runs, medians:
 
-| `NEMO_MTP_P` | Code | Accepted |
+| Threshold | Code | Accepted |
 |---|---|---|
 | no MTP | 22.4 tok/s | – |
 | 0 (always) | 23.4 | 54-70% |
@@ -538,11 +537,10 @@ model checks only likely tokens. Same prompt, 6-7 interleaved runs, medians:
 
 On the prose prompt the head is right 27-32% of the time: 26.5 tok/s without MTP, 21.9 drafting always, 24.9 at 0.85.
 
-**The head's own cost.** A head that runs every step and never guesses (`NEMO_MTP_P=1`) was 14-15% slower than no MTP:
+**The head's own cost.** A head that runs every step and never guesses was 14-15% slower than no MTP:
 a step of the head costs 6-8 ms, nearly all its 10 experts computed on the CPU from the MTP file. Two changes:
 
-- **Resting.** After 4 steps in a row that gave one token the head rests 16 tokens (`NEMO_MTP_PAUSE_AFTER`,
-  `NEMO_MTP_PAUSE`). At first this did not help, because on waking the head ran every skipped row through its experts;
+- **Resting.** After 4 steps in a row that gave one token the head rests 16 tokens. At first this did not help, because on waking the head ran every skipped row through its experts;
   only the last row's output is ever read, so it now runs its experts for that row alone, and not at all while it
   follows a prompt (11cb2d3). Medians of 3 interleaved runs: code 23.1 tok/s without MTP, 24.7 with, 24.4 resting;
   prose 27.8, 27.3, 26.7.
@@ -550,7 +548,7 @@ a step of the head costs 6-8 ms, nearly all its 10 experts computed on the CPU f
   Embedding rows are now dequantized in one copy and one launch, for the trunk too, and the head's norms in one launch
   each (807d964): 324 tok/s without the head, 322 with it, perplexity bit-identical. A head step also projected onto
   the whole 262,144-row vocabulary and took its softmax on the host, about 3.5 ms of 6.4; it now guesses among the
-  first 32,768 rows (`NEMO_MTP_VOCAB`, 17befc2), where Tekken puts its control tokens, the bytes and its commonest
+  first 32,768 rows (17befc2), where Tekken puts its control tokens, the bytes and its commonest
   pieces: about 90% of the tokens of code and 75% of Italian prose. Fewer guesses are kept on code (81-85% against
   91-96%), but the head is surer of those it makes. Medians of 3 interleaved runs, a noisy machine: code 23.3 tok/s
   against 21.3 without MTP; prose 28.6 against 27.3.
@@ -565,23 +563,25 @@ guesses on code; verifying only guesses whose experts are already cached on the 
 
 ## 9. Negative results
 
+A dash under Setting: the code is gone too, so there is nothing left to set.
+
 | Attempt | Setting | Result | Why |
 |---|---|---|---|
-| Custom RAM tier, read straight from the SSD | `NEMO_TIER` | 7.4-8.5 vs 13.4-14.8 tok/s | small reads are slow on this SSD (section 7.4) |
+| Custom RAM tier, read straight from the SSD | – | 7.4-8.5 vs 13.4-14.8 tok/s | small reads are slow on this SSD (section 7.4) |
 | The same, in chunks across threads | – | worse than whole reads | same |
-| Experts copied to private memory | `NEMO_ARENA_GB` | no stable gain | memory taken from the page cache is missed elsewhere |
-| Experts locked in RAM | `NEMO_LOCK_GB` | no gain | same |
-| Minimum working set | `NEMO_WS_GB` | no gain | same |
-| Freeing RAM pages of weights already in VRAM | `NEMO_RAM_FREE` | 15% fewer SSD reads, same speed (17.9 vs 18.1) | page-fault latency matters, not volume |
-| Splitting lane experts with the GPU | `NEMO_SPLIT` | slower | copying costs more than computing on the CPU |
-| MMQ for the decoded token | `NEMO_GEN_MMQ` | slower | MMQ pays off only with many tokens |
-| IQ2 grid via gathers | `MANTISSA_IQ2_VAR=3` | no gain | – |
+| Experts copied to private memory | – | no stable gain | memory taken from the page cache is missed elsewhere |
+| Experts locked in RAM | – | no gain | same |
+| Minimum working set | – | no gain | same |
+| Freeing RAM pages of weights already in VRAM | – | 15% fewer SSD reads, same speed (17.9 vs 18.1) | page-fault latency matters, not volume |
+| Splitting lane experts with the GPU | – | slower | copying costs more than computing on the CPU |
+| MMQ for the decoded token | – | slower | MMQ pays off only with many tokens |
+| IQ2 grid via gathers | – | no gain | – |
 | Longer spin, or `umwait` | – | 21.4-25.2, within noise | – |
 | Choosing admissions during GPU work | ff483fa | 21.05 vs 21.33 | reverted (066a7d1) |
-| Threads pinned to cores | `NEMO_CPU_PIN` | -16% | section 7.1 |
+| Threads pinned to cores | – | -16% | section 7.1 |
 | 16 lane threads | `NEMO_CPU_THREADS` | 11.92 vs 19.5-20.6 | low-power E-cores stall each layer |
 | Dense weights in Q4_0 | `NEMO_DENSE_Q=4` | +2% speed, perplexity 10.80 | quality loss too large |
-| Bigger prompt batch alone | `NEMO_BATCH` | +13% | at 2048 it shrank the VRAM cache until the mixer buffers were capped (`NEMO_PCH`) |
+| Bigger prompt batch alone | `NEMO_BATCH` | +13% | at 2048 it shrank the VRAM cache until the mixers took 256 tokens at a time |
 
 The common thread of the memory experiments: once the model does not fit, Windows' page cache is a hard baseline to
 beat, and any memory an engine takes for itself is taken from that cache.
@@ -726,7 +726,7 @@ replaced trial and error.
 
 **Day 2, 18 December.** From 7.7 against 12.15 tok/s on code:
 
-1. Custom RAM tier, three versions (bfbfd39, 2a16dd2, 7092c56), off by default (section 9).
+1. Custom RAM tier, three versions (bfbfd39, 2a16dd2, 7092c56), left off and later removed (section 9).
 2. Administrator profile with WPR/ETW (section 7.1).
 3. Unpinned threads and mutex-free pool (e15c03f): 17.35 against 14.01.
 4. MTP, second round (section 8.1); left off.
@@ -734,7 +734,7 @@ replaced trial and error.
 6. Long context before top-k attention: prefill 312 / 325 / 275 / 194 tok/s and decode 23.7 / 21.8 / 19.4 / 16.7 at
    4K / 16K / 32K / 64K.
 7. Top-k attention (fae5f60): sections 6.2 and 6.3.
-8. Thread sweep, `NEMO_RAM_FREE` (c6e7d53, off by default in 6d19fcf), admissions during GPU work (ff483fa, reverted).
+8. Thread sweep, RAM pages of weights already in VRAM dropped (c6e7d53, off by default in 6d19fcf), admissions during GPU work (ff483fa, reverted).
 
 **19-21 December, Unsloth's files.**
 
@@ -762,32 +762,10 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | **`NEMO_BATCH`** | 256; **8192** | prompt tokens per pass, up to 16384 |
 | `NEMO_ROWS` | 512 | prefill: tokens of a pass a dense product takes at a time |
 | **`NEMO_DENSE_Q`** | Q8_0; **5** | dense weights in VRAM as Q5_0 (5) or Q4_0 (4) |
-| `NEMO_ATTN_IDX` | on | attention over the indexer's top-k only; 0 for full |
-| `NEMO_RAM_FREE` | off | drop RAM pages of weights already in VRAM |
-| `NEMO_CPU_PIN` | off | pin each lane thread to a core |
-| `NEMO_GUESS` | 10 | next layer's experts requested ahead; 0 for none |
-| `NEMO_GEN_PREFETCH` | on | request the lane's experts as soon as they are picked |
-| `NEMO_PF_THREADS` | 4 | threads that request those experts from the SSD |
-| `NEMO_MTP_P` | 0.85 | with `--mtp`, the head's least probability for a guess; 0 guesses always |
-| `NEMO_MTP_PAUSE_AFTER` | 4 | steps in a row that gave one token before the head rests; 0 never |
-| `NEMO_MTP_PAUSE` | 16 | tokens the head rests |
-| `NEMO_MTP_VOCAB` | 32768 | with `--mtp`, the vocabulary's first rows the head guesses among; 0 all |
-| `NEMO_PREFETCH` | 2 | prefill: MoE layers whose experts are read ahead; 0 for none |
-| `NEMO_PCH` | 256 | prefill: tokens per pass in the mixers |
-| `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ |
-| `NEMO_RING` | a layer's, 32 | prefill: experts on the GPU at a time, copied or waiting to run; by default a layer's in a pass of 1,024 tokens or more, where the cache lends the room |
-| `NEMO_MAPPED` | on | router and sums in mapped host memory |
+| `NEMO_MMQ_MIN` | 16 | prefill: minimum tokens to run an expert with MMQ; `1`, with `NEMO_ADMIT_ASYNC=0`, for two runs that write the same tokens |
 | `NEMO_ADMIT_ASYNC` | on | cache admissions on a background thread |
-| `NEMO_ADMIT` | 16 | experts a generated token may admit to the cache |
-| `NEMO_FREQ_SHIFT` | 8 | pick counts shifted right once a prompt is read, less for a prompt under 4,096 tokens (31 clears them) |
-| `NEMO_FREQ_HALF` | 128 | generated tokens between two halvings of the pick counts |
-| `NEMO_GEN_MMQ` | off | MMQ for the decoded token |
-| `NEMO_SPLIT`, `NEMO_SPLIT_MAX` | off | split lane experts with the GPU |
-| `NEMO_TIER` | off | the engine's own RAM tier |
-| `NEMO_ARENA_GB`, `NEMO_LOCK_GB`, `NEMO_WS_GB` | off | memory experiments |
-| `NEMO_UP_CHUNK`, `NEMO_DN_CHUNK` | 128 / 32 | rows per lane task |
 | `NEMO_MTP_DRAFT` | 2 | drafts per step with `--mtp`, 1 to 3 |
-| `NEMO_CKPT`, `NEMO_CKPT_EVERY` | 8 / 128 | recurrent-state snapshots kept, and decoded tokens between two |
+| `NEMO_CKPT` | 8 | recurrent-state snapshots kept, one every 128 decoded tokens; 0 for none |
 | `NEMO_PROFILE` | off | per-token time breakdown in the log |
 | `NEMO_LANE_BENCH2`, `NEMO_DISK_BENCH` | off | benchmarks, then exit |
 

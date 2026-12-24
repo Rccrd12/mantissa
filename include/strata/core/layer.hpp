@@ -51,8 +51,6 @@ namespace strata::core {
 /// Configure before session capture; captured graphs retain the selected implementation.
 /// Does not change GR, PLE or the shared expert's scalar gate.
 void layer_set_native_bf16(bool enabled);
-// Diagnostic vector-attention adapter; configure before capture, context <=256.
-void layer_set_native_flash_attn_short(bool enabled);
 
 /// Every buffer one GDN layer needs, carved from an arena ONCE.  Sizes are functions of `ModelGeometry`, and
 /// `gdn_buffers_bytes` returns the total so a caller can size the arena before committing.
@@ -106,7 +104,7 @@ struct Doorbell;   // defined with the rest of the handoff, below; only a pointe
 /// Buffers for the MoE block, on EVERY layer.
 struct MoEBuffers {
     uint16_t* x_bf16 = nullptr;   ///< n_embd, for the ROUTER's weight, which is BF16
-    uint16_t* x_f16 = nullptr;    ///< n_embd, for the SHARED EXPERT's weights (see the note in `moe_layer`)
+    uint16_t* x_f16 = nullptr;    ///< n_embd, for the SHARED EXPERT's weights
     float* logits = nullptr;      ///< n_expert
     int* ids = nullptr;           ///< k
     float* weights = nullptr;     ///< k
@@ -120,77 +118,40 @@ struct MoEBuffers {
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k);
 uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b);
 
-/// The MoE block: router -> (the caller's expert outputs) -> combine.
+/// THE MoE BLOCK, SPLIT AT THE ROUTER.
 ///
-/// `parts` is (k, n_embd) device f32 and is **filled by the CALLER** - by the CPU pool and the VRAM-resident
-/// experts.  That split is the architecture's, not a shortcut: the routed experts are the only part of the
-/// model that does not fit in VRAM, and every design decision in this engine exists to keep them out of the
-/// graph.  This function therefore owns the two ends - which experts, and how their outputs are combined -
-/// and deliberately not the middle.
+///     block_layer_pre[l]   attn -> mixer -> gr_write -> ffn gr_read -> moe_route [rings the doorbell] -> moe_shared
+///     ... the host runs the pool here, on the ids `moe_route` just published ...
+///     block_layer_post[l]  moe_combine_parts -> gr_write
 ///
-/// TWO ACTIVATION FORMATS AGAIN, and the router's is the one that matters most:
+/// The routed experts are the only part of the model that does not fit in VRAM, so the CPU pool and the
+/// VRAM-resident experts fill `parts` and the graphs own the two ends: which experts, and how their outputs are
+/// combined.  `parts` must be THIS layer's experts: `moe_combine_parts` multiplies them by the weights
+/// `moe_route` wrote for this layer.
+///
+/// TWO ACTIVATION FORMATS, and the router's is the one that matters most:
 ///
 ///   * `ffn_gate_inp.weight` is BF16, so the router sees a BF16 activation.  `ref/moe.py` L88-92 calls this
 ///     "the highest-consequence rounding in the model": the logits were measured **8.100e-03** off without it,
 ///     which is enough to FLIP a top-10 selection - and a flipped selection is not a small numeric error, it
 ///     is a different expert reading a different weight.
-///   * the shared expert's weights are Q3_K/IQ4_XS/Q5_0 IQ-quants whose contract is Q8_K, which
-///     `shared_expert` does not implement; it takes fp16.  That is the known gap its own header documents and
-///     `docs/activation-contract.md` names as outstanding.
-bool moe_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
-               const float* x, const float* parts, float* out, void* stream, std::string& err,
-               const Doorbell* db = nullptr);
-
-// ================================ THE MOE, SPLIT AT THE ROUTER ================================
-//
-// **THE SPLIT EXISTS BECAUSE THE ONE-LAYER DELAY WAS NOT A TIMING CHANGE.**  `moe_layer` is
-// `route -> publish -> shared expert -> combine`, and `combine` multiplies `parts` by THIS layer's
-// `b.weights`.  So `parts` must be THIS layer's expert outputs.  A host loop that hands layer `l`'s pool
-// result to layer `l+1` computes `sum_j w_{l+1}[j] * expert_{ids_l,j}(x_l)` while the model is
-// `sum_j w_l[j] * expert_{ids_l,j}(x_l)` - **both the expert selection and the input one layer stale while the
-// weights are current** - and `session.hpp` states the contract it violates: the doorbell is "a change to WHEN
-// the host runs, not to what this function computes".
-//
-// The one-layer delay was introduced for a real reason - it is the only way to overlap a CPU pool with a GPU
-// that has already queued the combine - and the fix is to split the GRAPH, not to delay the answer:
-//
-//     block_layer_pre[l]   attn -> mixer -> gr_write -> ffn gr_read -> moe_route   [rings the doorbell]
-//     ... the host runs the pool here, on the ids `moe_route` just published ...
-//     block_layer_post[l]  moe_finish -> gr_write
-//
-// `post[l]` is launched AFTER the pool returns, so it sees layer `l`'s experts with layer `l`'s weights, and it
-// is still a captured graph.  What it costs is the overlap: the window is now whatever GPU work follows the
-// ring inside `pre[l]` - the shared expert and nothing else, because everything after the combine depends on
-// `parts`.  **A per-layer CPU pool cannot be hidden behind a strictly serial residual chain**, which is why
-// Phase 3's VRAM expert cache is the answer to the CPU term and the doorbell is not.
+///   * the shared expert's weights are IQ-quants whose contract is Q8_K (`docs/activation-contract.md`).
 
 /// The routing half: bf16 activation, the router GEMV, top-k, and the doorbell publish.  Ends with the ring
 /// rung, so a host that sees it knows `h_x_f`/`h_ids`/`h_weights` are in place.
 bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                const float* x, void* stream, std::string& err, const Doorbell* db = nullptr);
 
-/// The finishing half: the shared expert and the combination.
-///
-/// **`parts` MUST BE THE EXPERTS THIS LAYER'S OWN ROUTER SELECTED.**  It is combined with `b.weights`, which
-/// `moe_route` wrote for THIS layer.  Passing the previous layer's vectors is the L100 bug: it produces a
-/// finite, fluent, deterministic token that is not the model's.
-bool moe_finish(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
-                const float* x, const float* parts, float* out, void* stream, std::string& err);
-
-/// Plan v0.3 P3: the two parts of `moe_finish` separately.  `moe_shared` computes the shared expert into
-/// `b.shared` and needs only `x`; `moe_combine_parts` combines `parts` with `b.weights` and `b.shared`.
-/// `moe_finish` is exactly `moe_shared` followed by `moe_combine_parts`.
+/// The shared expert into `b.shared`; needs only `x`.  It runs at the end of `pre[l]`, after the doorbell has rung,
+/// so the GPU computes it while the host runs the CPU pool.
 bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,
                 const float* x, void* stream, std::string& err);
+/// Combines `parts` with `b.weights` and `b.shared`.
+///
+/// **`parts` MUST BE THE EXPERTS THIS LAYER'S OWN ROUTER SELECTED.**  Passing the previous layer's vectors is the
+/// L100 bug: it produces a finite, fluent, deterministic token that is not the model's.
 bool moe_combine_parts(const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b, const float* parts,
                        float* out, void* stream, std::string& err);
-
-/// Plan v0.3 P3 (default ON): the shared expert runs at the END OF `pre[l]`, after the doorbell has rung, so
-/// the GPU computes it while the host runs the CPU pool; `post[l]` then only combines.  Same kernels on the
-/// same inputs in the same stream order relative to their consumers, so the result is bitwise unchanged.
-/// Must be set before capture.  `false` restores the shared expert inside `post[l]` (A/B arm).
-void layer_set_shared_early(bool enabled);
-bool layer_shared_early();
 
 // ================================ the QSA mixer ================================
 
@@ -217,8 +178,7 @@ struct QsaState {
     /// are NVFP4 - E2M1 codes with an E4M3 scale every 16 values, the format Qwen4 was trained for.
     bool kv_nvfp4 = false;
     /// K and V are stored after kv_q4.hpp's Hadamard rotation (so q is rotated before the attention and the
-    /// output back after it): q4_0 always, NVFP4 only with MANTISSA_KV_NVFP4_ROTATE=1. (K8V4 rotates V only:
-    /// kv_hybrid.)
+    /// output back after it): q4_0 always, NVFP4 never. (K8V4 rotates V only: kv_hybrid.)
     bool kv_rotate = false;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
@@ -236,7 +196,7 @@ struct QsaState {
     int64_t n_slots = 0;
     strata::kernels::KvHostPools host;
     /// The host copy's growth (qsa_kv_host_reserve) when it is mapped as the sequence reaches it (CUDA virtual
-    /// memory on the host, MANTISSA_KV_GROW); null when the whole context's copy was pinned at the start.
+    /// memory on the host); null when the whole context's copy was pinned at the start.
     void* host_grow = nullptr;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
@@ -252,7 +212,6 @@ struct QsaState {
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
     /// computes all four from the position, so one H2D per token updates every count every kernel needs.
     int32_t* step = nullptr;
-    int32_t* attention_status = nullptr; ///< per-layer device status, captured D2H to host_step[kStepCount]
     /// The rope positions, (n_head,) int32, all equal to the current position.  `rope_neox_apply` reads its
     /// positions from the DEVICE, so a host scalar here would be an illegal access (and uncapturable).
     int32_t* pos_dev = nullptr;
@@ -266,7 +225,7 @@ struct QsaState {
     ///
     /// Pinned as well as fixed, because a pageable source would make `cudaMemcpyAsync` a synchronous staged
     /// copy and give back the overlap the doorbell protocol exists for.
-    int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
+    int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
 };
 
@@ -328,28 +287,6 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
 
-// ================================ PER-STAGE TIMING, DEBUG ONLY ================================
-//
-// Event pairs around the pieces of `block_layer_pre`/`_post`, recorded per (layer, stage) and read once at the
-// end so that **NOTHING IS SYNCHRONISED DURING THE RUN** - a per-stage sync would serialise the pipeline and
-// report the serialised time.  **CAPTURED GRAPHS CANNOT USE IT**: an event record inside a stream capture is
-// silently dropped, so this is for the `--no-capture` path only.
-//
-// It exists because the engine spends ~1.047 ms per layer with the experts off while every cost model in
-// `bench/` predicts less than half that, and the gap has to be attributed before it can be attacked.
-//   slot 0 gr_read(attn)  1 the attention block  2 gr_write(attn)  3 gr_read(ffn)  4 router
-//   slot 5 moe_finish     6 gr_write(ffn)
-bool stage_timing_enable();
-void stage_timing_name(int slot, const char* name);
-void stage_timing_report(int64_t n_layers);
-/// The same event pairs, reachable from `session.cpp`, for marks that sit OUTSIDE the captured graphs - the
-/// two `cudaGraphLaunch` calls per layer.  Those are ordinary stream operations, so an event around them is
-/// legal and is not captured, which is what lets the captured path's 1.047 ms/layer be split into the two
-/// graphs' execution and the gap the host spends between them.  Slots 16 and 17 are reserved for it; slots
-/// 0-15 are the in-layer marks and are only meaningful with `--no-capture`.
-void stage_mark_begin(int64_t layer, int slot, void* stream);
-void stage_mark_end(int64_t layer, int slot, void* stream);
-
 /// Scratch for one QSA layer.  Every buffer here is overwritten by every token.
 struct QsaBuffers {
     uint8_t* x_q8_0 = nullptr;     ///< n_embd, block_q8_0 - `attn_q` is Q2_0, whose vec_dot_type is Q8_0
@@ -363,8 +300,6 @@ struct QsaBuffers {
     float* q_idx = nullptr;        ///< idx_q_heads * idx_key_dim
     float* cell_scores = nullptr;  ///< max_cells
     int32_t* ids = nullptr;        ///< cap = qsa_selection_width(kTopkMaxCells, s)
-    uint16_t* k_scratch = nullptr; ///< cap * n_head_kv * head_dim
-    uint16_t* v_scratch = nullptr;
     float* attn = nullptr;         ///< n_head * head_dim
     uint16_t* attn16 = nullptr;    ///< n_head * head_dim, for a fp16-activation consumer
     /// `attn * sigmoid(gate)` in f32 and then in Q8_K - what `attn_output` ACTUALLY wants.  Its weights are
@@ -395,7 +330,7 @@ uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base,
 /// indexer projections are BF16 (bf16).
 bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,
                const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,
-               std::string& err, float* dump = nullptr);
+               std::string& err);
 
 // ================================ THE DOORBELL ================================
 
@@ -458,16 +393,6 @@ struct BlockBuffers {
     float* gr_rs = nullptr;                   ///< hc: the fused read's per-stream 1/rms
     uint8_t* head_q8k = nullptr;              ///< `q8k_bytes(n_embd)`: the head's Q8_K activation image
     strata::kernels::GrWorkspace gr;          ///< `gr_read`'s scratch
-
-    /// THE HALF-LEVEL C1 ORACLE, and it is a HOST buffer of `(2 * n_embd + 2 * hc + n_head * head_dim)` floats
-    /// PER LAYER: `[0, n_embd)` the attention half's `block_out`, `[n_embd, 2*n_embd)` the MoE half's, the two
-    /// `hc`-vectors of `inject`, and finally the QSA layers' PRE-GATE attention (`n_head * head_dim`, unused by
-    /// GDN).  The residual ladder (`session_loop`'s `dump_layers`) says WHICH LAYER diverges; this says which
-    /// stage, and it is the only way to separate the reference's `linear_attn_out-<l>` from its `ffn_out-<l>`
-    /// without re-deriving one of them.  The copies are issued from inside `block_layer_pre`/`_post`, so they
-    /// are recorded as nodes of the per-layer captured graph and replay with the layer they belong to.  Null
-    /// means no dumping, which is the default and costs nothing.
-    float* dump = nullptr;
 };
 
 uint64_t block_buffers_bytes(const ModelGeometry& g);
@@ -475,23 +400,12 @@ uint64_t block_buffers_bytes(const ModelGeometry& g);
 /// Plan v0.3 P3: the hyper-connection read as two fused kernels with the previous half's write folded in
 /// (`strata/kernels/fused_gr.hpp`).  Requires the native MMVF contract (FP32 activations).  The residual `R`
 /// then lags by one pending write between halves; it is materialised before the layer-1 PLE and after the last
-/// layer.  Set before capture; not for the per-stage or dump measurements.
+/// layer.  Set before capture.
 void layer_set_fused_gr(bool enabled);
 bool layer_fused_gr();
 
-/// Plan v0.3 P3/P7: QSA attention by the split-K kernel reading the KV pools directly (default ON; `false` keeps
-/// the gather + one-block-per-head kernel).  Set before capture.
-void layer_set_fast_attn(bool enabled);
-/// Plan v0.3 P3: doorbell payload + ring as one kernel, QSA step staging read by a kernel from mapped memory
-/// (default ON; `false` keeps the memcpy nodes).  Set before capture.
-void layer_set_publish_kernel(bool enabled);
-/// Plan v0.3 P3: GDN step + output norm as one coalesced kernel under the native contract (default ON).
-void layer_set_fused_gdn(bool enabled);
-/// Plan v0.3 P7: QSA block scores in FP32 and a radix top-k over blocks (default ON; `false` = the FP64 row scores
-/// and the bit-serial cell top-k).  Set before capture.
-void layer_set_fast_select(bool enabled);
 /// Plan v0.3 P6: whether the current decode configuration is the one the speculative verify window reproduces
-/// bit for bit (native projections, fused GR and GDN, split-K attention, block selection, native indexer).
+/// bit for bit (native projections, fused GR and GDN, native indexer).
 bool layer_verify_compatible(std::string& why);
 uint64_t block_buffers_init(const ModelGeometry& g, void* base, BlockBuffers& b);
 
@@ -538,7 +452,7 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
 // ================================ THE PLE (LAYER 1'S PER-LAYER EMBEDDING) ================================
 //
 // **THIS MODULE EXISTED, WAS PARITY-TESTED, AND WAS NEVER CALLED - WHICH IS WHY GATE C1 FAILED.**  Layer 1 is
-// the only layer with `blk.1.ple_*` tensors (six of them) and `block_layer` ran GDN/QSA + GR + MoE without it,
+// the only layer with `blk.1.ple_*` tensors (six of them) and the block ran GDN/QSA + GR + MoE without it,
 // so the engine computed a different model.  `ple_parity` verifies all three pieces against things that are
 // not this project's code - the hash against `ref/ngram.py` with the artifact's own constants, the IQ4_NL row
 // read against numpy over the original GGUF, and the block against ggml's own graph - and none of that helps
@@ -580,30 +494,20 @@ struct PleRun {
 /// are host operations, and `block_layer_pre` is captured - so doing them there would run them once, at capture
 /// time, and replay the same rows for every token forever.  This is the doorbell's cloned-literal bug in a
 /// different coat: silent, finite, and stable.
-bool ple_stage_token(const PleRun& p, void* stream, std::string& err);
-
-/// Plan v0.3 P2: `ple_stage_token` in two halves, so the SSD reads overlap other host work.
-/// `ple_issue_token` hashes the token and starts its 16 row reads; `ple_finish_token` waits for them,
-/// dequantizes and queues the upload. Both are driver-side, outside any capture, like `ple_stage_token`.
+///
+/// Two halves, so the SSD reads overlap other host work: `ple_issue_token` hashes the token and starts its 16 row reads; `ple_finish_token` waits for them,
+/// dequantizes and queues the upload.
 bool ple_issue_token(const PleRun& p, std::string& err);
 bool ple_finish_token(const PleRun& p, void* stream, std::string& err);
 
 /// Internal PLE workspace plus one separate hc_dim normalized row for advancing history.
 uint64_t ple_run_scratch_bytes();
 
-/// `ple` is the layer-1 PLE, or null to skip it (which is what every measurement before LEDGER L123 did).
-/// It is applied INSIDE `pre[1]`, before layer 1's own `gr_read`, because the block's output is
-/// `hidden + gated + silu(conv)` on the residual itself - it is a residual UPDATE, and the architecture puts
-/// the gathered rows in place "before layer 2".
-bool block_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,
-                 const GdnBuffers& gb, const QsaState& qst, const QsaBuffers& qb, const MoEBuffers& mb,
-                 int64_t k, const BlockBuffers& bb, const float* parts, void* stream, std::string& err,
-                 const Doorbell* db = nullptr, const PleRun* ple = nullptr);
-
 /// **THE BLOCK, SPLIT AT THE ROUTER, SO A HOST LOOP CAN PUT THE CPU POOL IN THE MIDDLE.**
 ///
-///     pre[l]   gr_read(attn) -> mixer -> gr_write(attn) -> gr_read(ffn) -> moe_route   [rings the doorbell]
-///     post[l]  moe_finish -> gr_write(ffn)
+///     pre[l]   gr_read(attn) -> mixer -> gr_write(attn) -> gr_read(ffn) -> moe_route [rings the doorbell]
+///              -> moe_shared
+///     post[l]  moe_combine_parts -> gr_write(ffn)
 ///
 /// `parts` reaches only `post`, and it must be THIS layer's experts.  The two calls are NOT independent: `post`
 /// reads `bb.mixed` and `bb.inject` exactly as `pre` left them, so nothing may run between them that touches the
@@ -611,30 +515,15 @@ bool block_layer(const WeightTable& tables, const ModelGeometry& g, int64_t laye
 /// overwrites both.  That constraint is why the doorbell's window is the shared expert and nothing more, and
 /// why the CPU expert term is answered by Phase 3's VRAM cache rather than by this pipeline.
 ///
-/// **`half` EXISTS SO THE CAPTURED GRAPH CAN BE SPLIT FOR MEASUREMENT, AND IT IS THE ONLY REASON.**
-///
-/// The plan's R3 items - GR, GDN, the router - are each worth several milliseconds and there has never been a
-/// per-stage breakdown of the CAPTURED graph to choose between them.  The `--no-capture` table cannot supply
-/// one: round 312 showed its `moe_finish` figure was a host-gap artefact, four times the captured cost of the
-/// same work.  An event recorded BETWEEN two `cudaGraphLaunch` calls IS valid, so the answer is to capture the
-/// layer as more than one graph and time them from outside.
-///
-/// `half` selects a prefix of the stages, and the seam is the one this file already documents:
-///
-///     1 = stages 0..2   gr_read -> attention -> gr_write        the MIXER
-///     2 = stages 3..4   gr_read -> moe_route                    the FFN front and the ROUTER
-///     0 = both, which is what every caller before this used and what `session_loop` still uses
-///
-/// **A half is not a free-standing call.**  `2` reads what `1` left in `bb.mixed`/`bb.inject`, exactly as
-/// `block_layer_post` does; the two are only meaningful replayed in order on one stream, which is what
-/// `session_replay_stages` does.
+/// `ple` is the layer-1 PLE, or null to skip it.  It is applied INSIDE `pre[1]`, before layer 1's own `gr_read`,
+/// because the block's output is `hidden + gated + silu(conv)` on the residual itself - it is a residual UPDATE, and
+/// the architecture puts the gathered rows in place "before layer 2".
 bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,
                      int32_t pos_base, const GdnBuffers& gb, const QsaState& qst, const QsaBuffers& qb,
                      const MoEBuffers& mb, int64_t k, const BlockBuffers& bb, void* stream, std::string& err,
-                     const Doorbell* db = nullptr, const PleRun* ple = nullptr, int half = 0,
-                     int stage_prefix = 0);
+                     const Doorbell* db = nullptr, const PleRun* ple = nullptr);
 
-bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,
+bool block_layer_post(const ModelGeometry& g, int64_t layer, int64_t k,
                       const MoEBuffers& mb, const BlockBuffers& bb, const float* parts, void* stream,
                       std::string& err);
 

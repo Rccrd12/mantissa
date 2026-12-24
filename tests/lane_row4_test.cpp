@@ -13,9 +13,8 @@
 //      scales; IQ2_XS scales; Q2_K scales; Q3_K hmask);
 //   3. IQ1_S: with AVX2 the probe found one of the two forms of ggml's scalar delta term;
 //   4. the lane hooks: native_gu_rows_split (plain and with the swiglu clamp, limits inf / 10 / 0.05) and
-//      native_down_rows_split at nt = 1 with the switch off (Mantissa's ggml loop) vs on (row4), bit for bit, for each
-//      type as gate/up and as down, plus the served pair (IQ1_S gate/up, IQ4_XS down) at a 6144 x 2048 expert;
-//   5. lane_row4_set, the per-request switch: mode, type mask (a masked-out type declines), back to the env default.
+//      native_down_rows_split at nt = 1 with the hooks off (Mantissa's ggml loop) vs on (row4), bit for bit, for each
+//      type as gate/up and as down, plus the served pair (IQ1_S gate/up, IQ4_XS down) at a 6144 x 2048 expert.
 //
 // `lane_row4_test --bench [seconds]` adds a single-thread microbenchmark: GB/s of weight rows streamed by ggml's
 // vec_dot loop vs row4_rows, for an L2-resident (~1 MB) and a DRAM-sized (~192 MB) matrix: 6144-wide rows
@@ -250,14 +249,14 @@ void test_iq1s_form() {
     }
 }
 
-// ---- 4: the lane hooks, switch off vs on
+// ---- 4: the lane hooks, off vs on
 struct HookCase {
     int gu, dn;   // kTypes indices
     int n_embd, n_ff;
 };
 
 void test_hooks(std::mt19937& rng) {
-    std::printf("lane hooks (native_gu_rows_split / native_down_rows_split, nt = 1), MANTISSA_LANE_ROW4 off vs on:\n");
+    std::printf("lane hooks (native_gu_rows_split / native_down_rows_split, nt = 1), off vs on:\n");
     std::vector<HookCase> hc;
     for (int i = 0; i < kNTypes; ++i) hc.push_back({i, (i + 3) % kNTypes, 1024, 768});   // every type as gu and down
     hc.push_back({type_index(19), type_index(23), 6144, 2048});   // the served pair at a 6144 x 2048 expert
@@ -284,9 +283,9 @@ void test_hooks(std::mt19937& rng) {
                 std::vector<float> off((size_t) n_ff, 7.f), on((size_t) n_ff, 7.f);
                 float* o0[1] = {off.data()};
                 float* o1[1] = {on.data()};
-                kc::lane_row4_override(0);
+                kc::lane_row4_enable(false);
                 kc::native_gu_rows_split(f, blob.data(), blob.data() + f.up_off, a, 1, o0, rg.first, rg.second, lim);
-                kc::lane_row4_override(1);
+                kc::lane_row4_enable(true);
                 kc::native_gu_rows_split(f, blob.data(), blob.data() + f.up_off, a, 1, o1, rg.first, rg.second, lim);
                 char buf[160];
                 std::snprintf(buf, sizeof buf, "gu %s n=%d limit %g rows [%d,%d)", gu.name, n_embd, lim, rg.first,
@@ -298,7 +297,7 @@ void test_hooks(std::mt19937& rng) {
         // down: h from the gu output of the full range
         std::vector<float> ff((size_t) n_ff);
         float* of[1] = {ff.data()};
-        kc::lane_row4_override(0);
+        kc::lane_row4_enable(false);
         kc::native_gu_rows_split(f, blob.data(), blob.data() + f.up_off, a, 1, of, 0, n_ff, 10.0f);
         std::vector<uint8_t> hq(f.h_bytes);
         kc::native_quant_h(f, ff.data(), hq.data());
@@ -308,9 +307,9 @@ void test_hooks(std::mt19937& rng) {
             std::vector<float> off((size_t) n_embd, 3.f), on((size_t) n_embd, 3.f);
             float* o0[1] = {off.data()};
             float* o1[1] = {on.data()};
-            kc::lane_row4_override(0);
+            kc::lane_row4_enable(false);
             kc::native_down_rows_split(f, blob.data() + f.down_off, h, 1, o0, rg.first, rg.second);
-            kc::lane_row4_override(1);
+            kc::lane_row4_enable(true);
             kc::native_down_rows_split(f, blob.data() + f.down_off, h, 1, o1, rg.first, rg.second);
             char buf[160];
             std::snprintf(buf, sizeof buf, "down %s n=%d rows [%d,%d)", dn.name, n_ff, rg.first, rg.second);
@@ -320,52 +319,7 @@ void test_hooks(std::mt19937& rng) {
         std::printf("  gu %-8s / down %-8s %4d x %4d  %d cases%s\n", gu.name, dn.name, n_embd, n_ff, cases,
                     kc::row4_supported(gu.t) ? "" : " (row4 unsupported here: both runs are ggml's)");
     }
-    kc::lane_row4_override(-1);
-}
-
-// ---- 5: lane_row4_set, the per-request switch (mode + type mask), on the served pair
-void test_setter(std::mt19937& rng, bool env_on) {
-    std::printf("lane_row4_set (per-request switch): mode, type mask, back to the env default:\n");
-    const int n_embd = 512, n_ff = 256;
-    kc::NativeFmt f;
-    std::string err;
-    if (!kc::native_fmt(19, 23, n_embd, n_ff, f, err)) {
-        check(false, "native_fmt IQ1_S/IQ4_XS: " + err);
-        return;
-    }
-    std::vector<uint8_t> blob(f.bytes);
-    fill_rows(19, blob.data(), f.up_off * 2, rng, kRandom);
-    fill_rows(23, blob.data() + f.down_off, f.bytes - f.down_off, rng, kRandom);
-    std::vector<uint8_t> act(f.act_bytes), hq(f.h_bytes);
-    kc::native_quant_act(f, rand_act(n_embd, rng, 0).data(), act.data());
-    kc::native_quant_h(f, rand_act(n_ff, rng, 0).data(), hq.data());
-    std::vector<float> ff((size_t) n_ff), out((size_t) n_embd);
-    const float inf = std::numeric_limits<float>::infinity();
-    auto gu = [&] {
-        return kc::lane_row4_gu(f, blob.data(), blob.data() + f.up_off, act.data(), ff.data(), 0, n_ff, inf);
-    };
-    auto dn = [&] { return kc::lane_row4_down(f, blob.data() + f.down_off, hq.data(), out.data(), 0, n_embd); };
-    const bool s19 = kc::row4_supported(19), s23 = kc::row4_supported(23);
-    const uint32_t b19 = kc::row4_type_bit(19), b23 = kc::row4_type_bit(23);
-
-    kc::lane_row4_set(1);
-    check(kc::lane_row4_on() && kc::lane_row4_types() == kc::kRow4AllTypes, "set(1): on, every type");
-    check(gu() == s19 && dn() == s23, "set(1): IQ1_S gate/up and IQ4_XS down hooks taken iff supported");
-    kc::lane_row4_set(1, kc::kRow4AllTypes & ~b19);
-    check(kc::lane_row4_types() == (kc::kRow4AllTypes & ~b19), "set(1, all but IQ1_S): mask read back");
-    check(!gu() && dn() == s23, "set(1, all but IQ1_S): gate/up declines, down as before");
-    kc::lane_row4_set(1, b19);
-    check(gu() == s19 && !dn(), "set(1, IQ1_S only): gate/up taken iff supported, down declines");
-    kc::lane_row4_set(1, kc::kRow4AllTypes & ~(b19 | b23));
-    check(!gu() && !dn(), "set(1, without IQ1_S / IQ4_XS): both decline");
-    kc::lane_row4_set(0);
-    check(!kc::lane_row4_on() && !gu() && !dn(), "set(0): off, both decline");
-    kc::lane_row4_override(1);   // override keeps the mask
-    check(kc::lane_row4_on() && kc::lane_row4_types() == kc::kRow4AllTypes, "override(1) after set(0): on, mask kept");
-    kc::lane_row4_set(-1);
-    check(kc::lane_row4_on() == env_on && kc::lane_row4_types() == kc::kRow4AllTypes,
-          "set(-1): back to MANTISSA_LANE_ROW4, every type");
-    std::printf("  done\n");
+    kc::lane_row4_enable(true);
 }
 
 // ---- --bench: single-thread GB/s, ggml vec_dot loop vs row4_rows
@@ -437,14 +391,12 @@ int main(int argc, char** argv) {
         }
     }
     ggml_cpu_init();
-    const bool env_on = kc::lane_row4_on();
-    std::printf("lane_row4_test (B14.9); ggml-cpu avx2=%d fma=%d f16c=%d; MANTISSA_LANE_ROW4 now %s\n",
-                ggml_cpu_has_avx2(), ggml_cpu_has_fma(), ggml_cpu_has_f16c(), env_on ? "on" : "off");
+    std::printf("lane_row4_test (B14.9); ggml-cpu avx2=%d fma=%d f16c=%d\n",
+                ggml_cpu_has_avx2(), ggml_cpu_has_fma(), ggml_cpu_has_f16c());
     std::mt19937 rng(20261012);
     test_rows(rng);
     test_iq1s_form();
     test_hooks(rng);
-    test_setter(rng, env_on);
     if (do_bench) bench(secs);
     std::printf("%d checks ok, %d failed, %d types skipped\n", g_ok, g_fail, g_skip);
     return g_fail ? 1 : 0;

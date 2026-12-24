@@ -575,9 +575,9 @@ IQ256_VNNI_ATTR void row_dot_vnni(const uint8_t* row, int nblocks, const block_q
     }
     for (int t = 0; t < NT; ++t) res[t] = Fmt32<TY>::K * hsum_ggml(accf[t]);
 }
-// IQ2_XS's rows (row_dot_iq2xs) on AVX-VNNI: each token's madd + add one vpdpwssd, and with G each half's four grid
+// IQ2_XS's rows (row_dot_iq2xs) on AVX-VNNI: each token's madd + add one vpdpwssd, and each half's four grid
 // rows by one vpgatherqq instead of four broadcast loads and blends.  The same int32 lanes, so the same bits.
-template <int NT, bool G>
+template <int NT>
 IQ256_VNNI_ATTR void row_dot_iq2xs_vnni(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const __m256i bsel = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
     const __m256i shev = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2,
@@ -604,13 +604,8 @@ IQ256_VNNI_ATTR void row_dot_iq2xs_vnni(const uint8_t* row, int nblocks, const b
             for (int h = 0; h < 4; ++h) {
                 const int H = 4 * jj + h;
                 const uint8_t* gi = blk + 2 + 32 * jj + 8 * h;
-                __m256i g;
-                if constexpr (G) {
-                    const __m128i ix = _mm_and_si128(_mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i*) gi)), m511);
-                    g = _mm256_i32gather_epi64((const long long*) iq2xs_grid, ix, 8);
-                } else {
-                    g = tab4(iq2xs_grid, u16(gi) & 511u, u16(gi + 2) & 511u, u16(gi + 4) & 511u, u16(gi + 6) & 511u);
-                }
+                const __m128i ix = _mm_and_si128(_mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i*) gi)), m511);
+                const __m256i g = _mm256_i32gather_epi64((const long long*) iq2xs_grid, ix, 8);
                 const __m256i sb = _mm256_shuffle_epi8(h < 2 ? s01 : s23, (h & 1) ? shod : shev);
                 const __m256i sgn = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sb, bsel), bsel), one8);
                 const __m256i sc = sc16_4[blk[66 + H]];
@@ -640,11 +635,6 @@ IQ256_VNNI_ATTR void row_dot_q6k_vnni(const uint8_t* row, int nblocks, const blo
 bool k_vnni_probe();
 inline bool k_vnni() {
     static const bool on = k_vnni_probe();
-    return on;
-}
-// MANTISSA_IQ2XS_GATHER=0: IQ2_XS's grid by broadcast loads and blends on AVX-VNNI too (an A/B arm).
-inline bool iq2xs_gather() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_IQ2XS_GATHER"); return v == nullptr || std::atoi(v) != 0; }();
     return on;
 }
 inline bool iq_vnni() {
@@ -700,8 +690,7 @@ bool k_vnni_probe() {
 }
 
 // BMI2's pdep where it is fast: Intel since Haswell, AMD since Zen 3 (Zen 1/2 and Hygon run it in microcode).
-// MANTISSA_IQ1M_PDEP=0/1 picks the form on a BMI2 CPU (both exact; the start check tests the one in use).  Probed on
-// first use (a function-local static), only ever reached behind cpu_avx2_ok(): no code of this TU runs before main.
+// Both forms are exact, and the start check tests the one in use.  Probed on first use (a function-local static), only ever reached behind cpu_avx2_ok(): no code of this TU runs before main.
 bool iq1m_pdep() {
     static const bool pd = [] {
         unsigned r[4];
@@ -712,7 +701,6 @@ bool iq1m_pdep() {
         const unsigned family = ((r[0] >> 8) & 15) + ((r[0] >> 20) & 255);
         cpuid0(7, r);
         if (((r[1] >> 8) & 1) == 0) return false;
-        if (const char* v = std::getenv("MANTISSA_IQ1M_PDEP")) return std::atoi(v) != 0;
         return !amd || family >= 0x19;
     }();
     return pd;
@@ -807,8 +795,7 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
     else if constexpr (TY == 17) {
 #if defined(IQ256_K_VNNI)
         if (iq_vnni()) {
-            if (iq2xs_gather()) row_dot_iq2xs_vnni<NT, true>(row, nblocks, y, res);
-            else row_dot_iq2xs_vnni<NT, false>(row, nblocks, y, res);
+            row_dot_iq2xs_vnni<NT>(row, nblocks, y, res);
             return;
         }
 #endif
@@ -834,16 +821,10 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
     }
 }
 
-// MANTISSA_ROW_PREFETCH=N: the row loops prefetch the weight row N rows ahead (gate and up both) into L2 - a measurement
-// knob for small CPU expert phases (a few MB a layer over many cores), where the hardware streamers start again at
-// every 4 KB page; 0 (the default) prefetches nothing.  The arithmetic is unchanged.
-inline int row_prefetch() {
-    static const int n = [] {
-        const char* v = std::getenv("MANTISSA_ROW_PREFETCH");
-        const int k = v != nullptr ? std::atoi(v) : 0;
-        return k < 0 ? 0 : k > 64 ? 64 : k;
-    }();
-    return n;
+bool g_row_prefetch = false;   // iq256_set_row_prefetch
+// how many rows of `row_bytes` that is
+inline int prefetch_rows(size_t row_bytes) {
+    return g_row_prefetch ? (int) (2048 / (row_bytes > 0 ? row_bytes : 1)) + 1 : 0;
 }
 
 inline void prefetch_row(const uint8_t* p, size_t bytes) {
@@ -858,7 +839,7 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const int nb = n / QK_K;
     float g[NT], u[NT];
     const bool pd = TY == 29 && iq1m_pdep();
-    const int pf = row_prefetch();
+    const int pf = g_row_prefetch ? 1 : 0;
     for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) {
         prefetch_row(blob + (size_t) r * gu_row, gu_row);
         prefetch_row(blob + up_off + (size_t) r * gu_row, gu_row);
@@ -880,7 +861,7 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     const bool pd = TY == 29 && iq1m_pdep();
-    const int pf = row_prefetch() > 0 ? (int) ((size_t) row_prefetch() * 2048 / (row_bytes > 0 ? row_bytes : 1)) + 1 : 0;
+    const int pf = prefetch_rows(row_bytes);
     for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) prefetch_row(w + (size_t) r * row_bytes, row_bytes);
     for (int r = r0; r < r1; ++r) {
         if (pf > 0 && r + pf < r1) prefetch_row(w + (size_t) (r + pf) * row_bytes, row_bytes);
@@ -993,10 +974,9 @@ inline float dot1_iq3_xxs(const uint8_t* row, int nb, const block_q8_K* y) {
 
 #if defined(IQ256_K_VNNI)
 // The same dot on AVX-VNNI: each half's madd + add as one vpdpwssd, and the eight grid rows of a half by one
-// vpgatherdd (G) instead of eight scalar loads and inserts.  The same int32 lanes and float steps: ggml's bits.  An
+// vpgatherdd instead of eight scalar loads and inserts.  The same int32 lanes and float steps: ggml's bits.  An
 // expert routed by one token of the window takes this (on JSON 85% of the CPU's), the rows of several tokens
-// row_dot_vnni.  MANTISSA_IQ3_GATHER=0: the grid by scalar loads (an A/B arm).
-template <bool G>
+// row_dot_vnni.
 IQ256_VNNI_ATTR float dot1_iq3_xxs_vnni(const uint8_t* row, int nb, const block_q8_K* y) {
     const __m256i shifts = _mm256_setr_epi32(0, 0, 7, 7, 14, 14, 21, 21);
     const __m256i spread = _mm256_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
@@ -1012,12 +992,7 @@ IQ256_VNNI_ATTR float dot1_iq3_xxs_vnni(const uint8_t* row, int nb, const block_
         return _mm256_cmpeq_epi8(_mm256_and_si256(s, bits), bits);
     };
     const auto grid8 = [](const uint8_t* q) {
-        if constexpr (G)
-            return _mm256_i32gather_epi32((const int*) iq3xxs_grid, _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) q)), 4);
-        else
-            return _mm256_set_epi32((int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]],
-                                    (int) iq3xxs_grid[q[4]], (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]],
-                                    (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
+        return _mm256_i32gather_epi32((const int*) iq3xxs_grid, _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) q)), 4);
     };
     const block_iq3_xxs* x = (const block_iq3_xxs*) row;
     __m256 accumf = _mm256_setzero_ps();
@@ -1051,12 +1026,10 @@ IQ256_VNNI_ATTR float dot1_iq3_xxs_vnni(const uint8_t* row, int nb, const block_
 #endif
 
 // IQ2_XXS (a gate/up type) on AVX2, one token: ggml's dot with its decode moved off Broadwell's shuffle port - each
-// half's four grid rows by broadcast loads + blends (tab4) instead of set_epi64x's inserts, the sign vectors built in
-// registers (dot1_iq3_xxs' neg: the two formats share the 7-bit sign + parity scheme) instead of four keven_signs loads
-// and inserts a half.  The bytes, the integer lanes and the float steps are ggml's, so the result is its dot bit for bit
-// (pick_rows1 checks it).  MANTISSA_IQ_PF_ROWS=<n> (default 2, 0 off): prefetch the row n ahead while a row runs - a
-// thread's run of rows is short (a lane call's ~100 rows), and the L2 streamer stops at every 4 KB page.
-template <int V>   // V: 0 grid by tab4 + signs in registers, 1 tab4 + ggml's sign table, 2 set_epi64x + registers
+// half's four grid rows and four sign rows by broadcast loads + blends (tab4) instead of set_epi64x's inserts.  The
+// bytes, the integer lanes and the float steps are ggml's, so the result is its dot bit for bit.
+// `pf`: a row ahead, prefetched while this one runs - a thread's run of rows is short (a lane call's ~100 rows), and the
+// L2 streamer stops at every 4 KB page.
 inline float dot1_iq2_xxs(const uint8_t* row, int nb, const block_q8_K* y, const uint8_t* pf) {
     static const auto signs_tab = [] {   // ggml's keven_signs_q2xs: per 7-bit index, 8 bytes of +1 / -1
         std::array<uint64_t, 128> t{};
@@ -1068,19 +1041,6 @@ inline float dot1_iq2_xxs(const uint8_t* row, int nb, const block_q8_K* y, const
         return t;
     }();
     const uint64_t* signs64 = signs_tab.data();
-    const __m256i shifts = _mm256_setr_epi32(0, 0, 7, 7, 14, 14, 21, 21);
-    const __m256i spread = _mm256_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
-                                            0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12);
-    const __m256i bits = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
-    const __m256i parity = _mm256_broadcastsi128_si256(
-        _mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
-    const __m256i m127 = _mm256_set1_epi32(127), m15 = _mm256_set1_epi8(15);
-    const auto neg = [&](uint32_t w) {   // 0xFF where the value's sign bit is set
-        __m256i s = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int) w), shifts), m127);
-        s = _mm256_or_si256(s, _mm256_shuffle_epi8(parity, _mm256_and_si256(_mm256_xor_si256(s, _mm256_srli_epi32(s, 4)), m15)));
-        s = _mm256_shuffle_epi8(s, spread);
-        return _mm256_cmpeq_epi8(_mm256_and_si256(s, bits), bits);
-    };
     const block_iq2_xxs* x = (const block_iq2_xxs*) row;
     __m256 accumf = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
@@ -1097,34 +1057,12 @@ inline float dot1_iq2_xxs(const uint8_t* row, int nb, const block_q8_K* y, const
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
             const uint32_t a0 = u32(q2), a1 = u32(q2 + 4), a2 = u32(q2 + 8), a3 = u32(q2 + 12);
             q2 += 16;
-            __m256i q2_1, q2_2, q8s_1, q8s_2;
-            if constexpr (V == 3) {   // (the grid rows and the sign rows by vpgatherqq)
-                const __m256i sh = _mm256_setr_epi64x(0, 7, 14, 21);
-                q2_1 = _mm256_i32gather_epi64((const long long*) iq2xxs_grid, _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) a0)), 8);
-                q2_2 = _mm256_i32gather_epi64((const long long*) iq2xxs_grid, _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) a2)), 8);
-                const __m256i m7 = _mm256_set1_epi64x(127);
-                const __m256i i1 = _mm256_and_si256(_mm256_srlv_epi64(_mm256_set1_epi64x((long long) a1), sh), m7);
-                const __m256i i3 = _mm256_and_si256(_mm256_srlv_epi64(_mm256_set1_epi64x((long long) a3), sh), m7);
-                q8s_1 = _mm256_sign_epi8(q8_1, _mm256_i64gather_epi64((const long long*) signs64, i1, 8));
-                q8s_2 = _mm256_sign_epi8(q8_2, _mm256_i64gather_epi64((const long long*) signs64, i3, 8));
-            } else if constexpr (V == 2) {
-                q2_1 = _mm256_set_epi64x((long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
-                                         (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
-                q2_2 = _mm256_set_epi64x((long long) iq2xxs_grid[a2 >> 24], (long long) iq2xxs_grid[(a2 >> 16) & 255],
-                                         (long long) iq2xxs_grid[(a2 >> 8) & 255], (long long) iq2xxs_grid[a2 & 255]);
-            } else {
-                q2_1 = tab4(iq2xxs_grid, a0 & 255, (a0 >> 8) & 255, (a0 >> 16) & 255, a0 >> 24);
-                q2_2 = tab4(iq2xxs_grid, a2 & 255, (a2 >> 8) & 255, (a2 >> 16) & 255, a2 >> 24);
-            }
-            if constexpr (V == 3) {
-            } else if constexpr (V == 1) {
-                q8s_1 = _mm256_sign_epi8(q8_1, tab4(signs64, a1 & 127, (a1 >> 7) & 127, (a1 >> 14) & 127, (a1 >> 21) & 127));
-                q8s_2 = _mm256_sign_epi8(q8_2, tab4(signs64, a3 & 127, (a3 >> 7) & 127, (a3 >> 14) & 127, (a3 >> 21) & 127));
-            } else {
-                const __m256i n1 = neg(a1), n2 = neg(a3);
-                q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(q8_1, n1), n1);
-                q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(q8_2, n2), n2);
-            }
+            const __m256i q2_1 = tab4(iq2xxs_grid, a0 & 255, (a0 >> 8) & 255, (a0 >> 16) & 255, a0 >> 24);
+            const __m256i q2_2 = tab4(iq2xxs_grid, a2 & 255, (a2 >> 8) & 255, (a2 >> 16) & 255, a2 >> 24);
+            const __m256i q8s_1 = _mm256_sign_epi8(q8_1, tab4(signs64, a1 & 127, (a1 >> 7) & 127, (a1 >> 14) & 127,
+                                                                    (a1 >> 21) & 127));
+            const __m256i q8s_2 = _mm256_sign_epi8(q8_2, tab4(signs64, a3 & 127, (a3 >> 7) & 127, (a3 >> 14) & 127,
+                                                                    (a3 >> 21) & 127));
             const __m256i dot1 = _mm256_maddubs_epi16(q2_1, q8s_1);
             const __m256i dot2 = _mm256_maddubs_epi16(q2_2, q8s_2);
             const __m256i p1 = _mm256_madd_epi16(dot1, _mm256_set1_epi16((short) (2 * (a1 >> 28) + 1)));
@@ -1187,8 +1125,7 @@ inline float dot1_iq3_s(const uint8_t* row, int nb, const block_q8_K* y) {
 
 #if defined(IQ256_K_VNNI)
 // dot1_iq3_s on AVX-VNNI, as dot1_iq3_xxs_vnni: vpdpwssd, and each half's 9-bit grid indices built in a vector and
-// gathered (G).  ggml's bits.
-template <bool G>
+// gathered.  ggml's bits.
 IQ256_VNNI_ATTR float dot1_iq3_s_vnni(const uint8_t* row, int nb, const block_q8_K* y) {
     const __m256i mask1 = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
                                            2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
@@ -1210,21 +1147,12 @@ IQ256_VNNI_ATTR float dot1_iq3_s_vnni(const uint8_t* row, int nb, const block_q8
             const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
             const uint32_t h0 = qh[ib32], h1 = qh[ib32 + 1];
-            __m256i q2_1, q2_2;
-            if constexpr (G) {
-                const __m256i i0 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) qs)),
-                                                   _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h0), shl), bit8));
-                const __m256i i1 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (qs + 8))),
-                                                   _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h1), shl), bit8));
-                q2_1 = _mm256_i32gather_epi32((const int*) iq3s_grid, i0, 4);
-                q2_2 = _mm256_i32gather_epi32((const int*) iq3s_grid, i1, 4);
-            } else {
-#define G3(k, h) (int) iq3s_grid[qs[k] | ((h << (8 - (k & 7))) & 256)]
-                q2_1 = _mm256_set_epi32(G3(7, h0), G3(6, h0), G3(5, h0), G3(4, h0), G3(3, h0), G3(2, h0), G3(1, h0), G3(0, h0));
-                q2_2 = _mm256_set_epi32(G3(15, h1), G3(14, h1), G3(13, h1), G3(12, h1), G3(11, h1), G3(10, h1), G3(9, h1),
-                                        G3(8, h1));
-#undef G3
-            }
+            const __m256i i0 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) qs)),
+                                               _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h0), shl), bit8));
+            const __m256i i1 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (qs + 8))),
+                                               _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h1), shl), bit8));
+            const __m256i q2_1 = _mm256_i32gather_epi32((const int*) iq3s_grid, i0, 4);
+            const __m256i q2_2 = _mm256_i32gather_epi32((const int*) iq3s_grid, i1, 4);
             qs += 16;
             __m256i aux = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) u32(signs)), mask1), mask2);
             const __m256i s2_1 = _mm256_cmpeq_epi8(aux, mask2);
@@ -1247,27 +1175,20 @@ template <int TY>
 void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
     if constexpr (TY == 16) {
-        static const int pf_rows = [] {
-            const char* v = std::getenv("MANTISSA_IQ_PF_ROWS");
-            return v != nullptr ? std::max(0, std::atoi(v)) : 2;
-        }();
-        static const int var = std::getenv("MANTISSA_IQ2_VAR") ? std::atoi(std::getenv("MANTISSA_IQ2_VAR")) : 1;
+        constexpr int pf_rows = 2;
         for (int r = r0; r < r1; ++r) {
             const uint8_t* row = w + (size_t) r * row_bytes;
-            const uint8_t* pf = pf_rows > 0 && r + pf_rows < r1 ? row + (size_t) pf_rows * row_bytes : nullptr;
+            const uint8_t* pf = r + pf_rows < r1 ? row + (size_t) pf_rows * row_bytes : nullptr;
             for (int t = 0; t < nt; ++t) {
                 const block_q8_K* y = (const block_q8_K*) act[t];
-                const uint8_t* p = t == 0 ? pf : nullptr;
-                out[t][r] = var == 1 ? dot1_iq2_xxs<1>(row, nb, y, p) : var == 2 ? dot1_iq2_xxs<2>(row, nb, y, p)
-                          : var == 3 ? dot1_iq2_xxs<3>(row, nb, y, p) : dot1_iq2_xxs<0>(row, nb, y, p);
+                out[t][r] = dot1_iq2_xxs(row, nb, y, t == 0 ? pf : nullptr);
             }
         }
         return;
     }
 #if defined(IQ256_K_VNNI)
     if ((TY == 18 || TY == 21) && iq_vnni()) {
-        static const bool gather = [] { const char* v = std::getenv("MANTISSA_IQ3_GATHER"); return v == nullptr || std::atoi(v) != 0; }();
-        const int pf = row_prefetch() > 0 ? (int) ((size_t) row_prefetch() * 2048 / (row_bytes > 0 ? row_bytes : 1)) + 1 : 0;
+        const int pf = prefetch_rows(row_bytes);
         for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) prefetch_row(w + (size_t) r * row_bytes, row_bytes);
         for (int r = r0; r < r1; ++r) {
             const uint8_t* row = w + (size_t) r * row_bytes;
@@ -1275,9 +1196,9 @@ void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, in
             for (int t = 0; t < nt; ++t) {
                 const block_q8_K* y = (const block_q8_K*) act[t];
                 if constexpr (TY == 18)
-                    out[t][r] = gather ? dot1_iq3_xxs_vnni<true>(row, nb, y) : dot1_iq3_xxs_vnni<false>(row, nb, y);
+                    out[t][r] = dot1_iq3_xxs_vnni(row, nb, y);
                 else
-                    out[t][r] = gather ? dot1_iq3_s_vnni<true>(row, nb, y) : dot1_iq3_s_vnni<false>(row, nb, y);
+                    out[t][r] = dot1_iq3_s_vnni(row, nb, y);
             }
         }
         return;
@@ -1295,16 +1216,13 @@ void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, in
 }  // namespace
 
 bool iq256_rows1_supported(int type) noexcept {
-    // opt-in: on one core 1.05x ggml's dot, but in the 4-GPU decode with every core and SMT sibling busy no faster
-    // (4 streams, 10,21,33 split: 19.5-19.8 tok/s a stream with it, 20.2-20.8 with ggml's) - MANTISSA_IQ2XXS_1T=1 tries it
-    static const bool iq2xxs = std::getenv("MANTISSA_IQ2XXS_1T") != nullptr && std::atoi(std::getenv("MANTISSA_IQ2XXS_1T")) != 0;
-    return type == 17 || type == 18 || type == 21 || type == 29 || (type == 16 && iq2xxs);
+    // (IQ2_XXS's are not: 1.05x ggml's dot on one core, but no faster in a decode with every core and SMT sibling busy)
+    return type == 17 || type == 18 || type == 21 || type == 29;
 }
 
 void iq256_rows1(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                  int r0, int r1) {
-    if (type == 16) rows1<16>(w, row_bytes, n, act, nt, out, r0, r1);
-    else if (type == 18) rows1<18>(w, row_bytes, n, act, nt, out, r0, r1);
+    if (type == 18) rows1<18>(w, row_bytes, n, act, nt, out, r0, r1);
     else if (type == 21) rows1<21>(w, row_bytes, n, act, nt, out, r0, r1);
     else if (type == 29) dot_rows_nt<29>(nt, w, row_bytes, n, act, out, r0, r1);
     else if (type == 17) dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1);
@@ -1315,6 +1233,7 @@ bool iq256_supported(int type) noexcept {
            type == 13 || type == 14;
 }
 
+void iq256_set_row_prefetch(bool on) noexcept { g_row_prefetch = on; }
 void iq256_set_q5k_fused(bool fused) noexcept { q5k_fused.store(fused); }
 
 bool iq256_k_vnni() noexcept { return k_vnni(); }   // (cpuid alone: AVX-VNNI implies AVX2)

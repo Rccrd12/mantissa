@@ -137,7 +137,7 @@ public:
     int64_t slots() const { return slots_; }
     /// Slots actually claimed.  Not the same as `slots()` - the cache does not evict, so a run that routes
     /// fewer distinct experts than there are slots leaves the rest empty.
-    int64_t resident() const { return per_layer_ ? admitted_ : next_free_; }
+    int64_t resident() const { return next_free_; }
     int64_t bytes() const { return off_.empty() ? slots_ * blob_ : (int64_t) off_.back(); }
     double gib() const { return (double) bytes() / 1073741824.0; }
 
@@ -148,27 +148,6 @@ public:
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
-
-    /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
-    ///
-    /// `admit`'s original policy hands out slots in ARRIVAL ORDER from one counter shared by every layer
-    /// (`if (next_free_ >= slots_) return kNotResident;`).  A position looks at 10 experts in each of 48
-    /// layers, so the first `n_slots` distinct (layer, expert) pairs are **about 26 layers of POSITION 0** -
-    /// the cache fills entirely inside the first position it ever sees and never changes again, so hits are
-    /// confined to those few layers for the rest of the run.
-    ///
-    /// Measured, `--expert-cache 256`: **1781 of 60000 = 2.97%**.  `Memory/cache_allocation.py` scores the
-    /// same run's routing and says **8 slots per layer is worth 21.4%** and 64 is worth **70.4%**.  The cache
-    /// was never short of capacity - it was handing all of it to two layers.
-    ///
-    /// With this on, layer `l` may only use slots `[l*q, (l+1)*q)` where `q = slots()/n_layers`, the last
-    /// layer taking the remainder.  **EVICTION IS STILL ABSENT** - the property the comment above calls
-    /// deliberate is preserved exactly; only WHICH slot a layer may take changes.  Default off, so every
-    /// caller that predates this flag is bit-for-bit unaffected.
-    void set_per_layer_admission(bool on) { per_layer_ = on; }
-    bool per_layer_admission() const { return per_layer_; }
-    /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
-    void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
 
     /// The device address of one slot.
     uint8_t* device_slot(int32_t slot);
@@ -229,12 +208,7 @@ private:
     int64_t blob_ = 0;
     int64_t next_free_ = 0;
     int64_t fills_ = 0;
-    /// R4.2g.  `per_layer_` off (the default) leaves `next_free_` as the only admission counter, so the
-    /// pre-existing path is untouched.
-    bool per_layer_ = false;
-    std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
-    int64_t admitted_ = 0;
 };
 
 }  // namespace strata::core

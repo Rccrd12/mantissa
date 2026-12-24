@@ -144,7 +144,7 @@ int main() {
     int fails = 0, seed = 7;
     for (const int64_t ff : {256, 512})   // (512: an i-quant down row of 16 calls, two a warp)
         for (const auto& c : cases) fails += run(c, seed++, ff);
-    // the same hash with MANTISSA_DOWN_H16=0, MANTISSA_EXPERT_FUSE=0 or MANTISSA_HIT_MULTI=0: the same bits
+    // (two builds of the kernels compared: the same hash, the same bits)
     std::printf("hit_multi_parity: outputs hash %016llx\n", (unsigned long long) g_hash);
     std::printf("hit_multi_parity: %s\n", fails ? "FAILED" : "OK");
     return fails ? 1 : 0;

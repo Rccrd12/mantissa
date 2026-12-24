@@ -77,14 +77,10 @@ void attn_res_rms_f16(const ResStates& states, int n, const float* q, int nq, in
 /// sink: row i at sink + i * sink_ld.
 void attn_probs(float* lg, int Tq, int nk, int qpos0, int kpos0, float qk_scale, const float* r, int r_ld, int d_rel,
                 const float* proj, int extent, int window, const float* sink, int sink_ld, cudaStream_t s);
-/// Batched FP16-output variant across all H heads: lg [H][Tq][nk] F32 (read-only), r [Tq][H][d_rel], sink [Tq][H],
-/// out16 [H][Tq][nk] FP16 in one launch.
-/// attn_probs_f16 with the relative bias precomputed: bias [Tq * H][extent], row i * H + h, column the distance.
+/// The same across all H heads in one launch: lg [H][Tq][nk] F32 (read-only), sink [Tq][H], out16 [H][Tq][nk] FP16, the
+/// relative bias precomputed: bias [Tq * H][extent], row i * H + h, column the distance.
 void attn_probs_bias_f16(const float* lg, uint16_t* out16, int H, int Tq, int nk, int qpos0, int kpos0,
                          float qk_scale, const float* bias, int extent, int window, const float* sink, cudaStream_t s);
-void attn_probs_f16(const float* lg, uint16_t* out16, int H, int Tq, int nk, int qpos0, int kpos0, float qk_scale,
-                    const float* r, int d_rel, const float* proj, int extent, int window, const float* sink,
-                    cudaStream_t s);
 /// Prefill attention fused (FP16 KV, D = 128): q16 [Tq] rows of q_ld (head h at h * D) at positions qpos0 ..;
 /// kc / vc the cache [pos or pos % kv_cap][KV * D]; keys [max(0, qp - window + 1), qp] of each query; the relative
 /// bias from the table bias [Tq * H][extent] (as attn_probs_bias_f16), sink [Tq][H] -> out [Tq] rows of o_ld (F32).
@@ -175,13 +171,6 @@ void loop_gate_blend(const float* x, const float* m, const float* f, const float
 
 // ---- the token path: the experts straight from their blocks, the attention of one query
 
-/// Two signed INT8 limbs approximate each activation for DP4A with the serialized NVFP4 or Q8 weights.
-/// Scratch uses nine float-sized words per 16 inputs, one row for gate/up or S rows for down.
-/// A fused router can provide the gate input already packed.
-void expert_limb_mv(bool gate, const uint8_t* const* blob, size_t offset, int C, int F, int S, const float* x,
-                    uint16_t* h, float* y, const float* sg, const float* su, float gcap, float ucap, void* scratch,
-                    cudaStream_t stream, bool q8 = false, bool packed = false);
-
 /// The routed experts of a few tokens as matrix-vector products over the blocks as the GGUF holds them (NVFP4, Q8_0,
 /// Q5_K, Q6_K), one launch a phase.  Slot s (S of them): its expert's blob at blob[s] (gate | up | down: eb0, eb1 bytes
 /// in), its token's row tok[s] of x.
@@ -210,7 +199,6 @@ void mv_blocks(int type, const uint8_t* W, int N, int K, const float* x, float* 
 constexpr int kGroupMax = 8;
 void experts_gate_up_g(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int ty_gate,
                        int ty_up, size_t eb0, const float* x, int C, int F, float* gu, cudaStream_t s);
-void enable_grouped_tensor_products(bool enabled);
 void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                     const uint16_t* h, int C, int F, float* y, cudaStream_t s);
 /// Fused gate+up+softcapped-SwiGLU straight to h [S][F] FP16 (or h[row[g*8+t]][F] in _g, where sg/su are also
@@ -218,15 +206,9 @@ void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, in
 void experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
                             const float* x, int C, int F, const float* sg, const float* su, float gcap, float ucap,
                             uint16_t* h, cudaStream_t s);
-/// experts_gate_up_swiglu with slot s's F outputs written at h + orow[s] * h_ld (orow null: s; h_ld 0: F) - a tensor-
-/// parallel GPU's half of every row of a wider h
-void experts_gate_up_swiglu_rows(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up,
-                                 size_t eb0, const float* x, int C, int F, const float* sg, const float* su, float gcap,
-                                 float ucap, uint16_t* h, const int* orow, int h_ld, cudaStream_t s);
 void experts_gate_up_swiglu_g(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G,
                               int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
-                              const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s,
-                              const uint16_t* input16 = nullptr);
+                              const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s);
 
 /// Fused attention-input prep: l2clip(q) in place, l2clip(k_in) -> FP16 kc[slot], rms(v_in) -> FP16 vc[slot],
 /// l2clip(r) in place, where slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t).  pos may be null (sliding layers).
@@ -324,7 +306,7 @@ void route_gather(const int* top, const float* w, const uint8_t* const* tab, con
 void route_token(const float* logits, const float* bias, int E, int K, float scale, const uint8_t* const* tab,
                  const float* sg_t, const float* su_t, const float* sd_t, int* top, float* w, const uint8_t** blob,
                  int* tok, int* inv, float* sg, float* su, float* wt, cudaStream_t s, const float* x = nullptr,
-                 int width = 0, void* packed = nullptr, bool q8 = false, uint16_t* x_limbs = nullptr);
+                 int width = 0, uint16_t* x_limbs = nullptr);
 /// prep_qkv_r_f16 / _fp8 of one token whose position is at pos (device): the cache slot from it, and with log_scale
 /// (a full layer) q's and r's tau.  q16 (given): an FP16 copy of the clipped q, [H][D] (attn_decode_mma's).
 /// sink_w (given): the token's sinks in the same launch, sink_y [H] = sink_w [H][sink_k] (FP16) . sink_x (mv_f16's).

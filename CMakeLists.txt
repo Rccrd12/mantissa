@@ -400,7 +400,6 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/native_qsa.cu
                           src/kernels/cuda/native_rope.cu
                           src/kernels/cuda/native_ple_postops.cu
-                          src/kernels/cuda/native_flash_attn.cu
                           src/kernels/cuda/native_qsa_indexer.cu
                           src/kernels/cuda/native_qsa_score.cu
                           src/kernels/cuda/ple.cu
@@ -418,7 +417,6 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
-                          src/kernels/cuda/pdl.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -468,17 +466,6 @@ if(STRATA_ENABLE_CUDA)
     target_include_directories(qsa_prompt_attn_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
-  # the Volta grouped-WMMA prompt experts (MANTISSA_PF_WMMA) against a double reference over the same FP16 weights
-  # (GPU, synthetic, no model); skips with 77 below sm_70
-  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-    add_executable(pf_wmma_parity src/kernels/pf_wmma_parity.cpp)
-    target_include_directories(pf_wmma_parity PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(pf_wmma_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-    add_test(NAME pf_wmma_parity COMMAND pf_wmma_parity)
-    # (its double reference is the long part: ~1 min on a 3 GHz desktop CPU since it reads the FP16 values once;
-    # the bound leaves room for a slower CPU under ctest -j)
-    set_tests_properties(pf_wmma_parity PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
-  endif()
   # the VRAM experts with several tokens a group (a weight row read once for 2 or 4 of them) against each token in a
   # group of its own, bit for bit, every expert format (GPU, synthetic, no model); skips with 77 without a GPU
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
@@ -520,7 +507,6 @@ if(STRATA_ENABLE_CUDA)
       src/kernels/cuda/native_qsa.cu
       src/kernels/cuda/native_rope.cu
       src/kernels/cuda/native_ple_postops.cu
-      src/kernels/cuda/native_flash_attn.cu
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
       PROPERTIES COMPILE_OPTIONS "--use_fast_math")
@@ -529,7 +515,7 @@ if(STRATA_ENABLE_CUDA)
   set(STRATA_ORACLE_SOURCE_DIR "" CACHE PATH "Pinned llama.cpp source for independent CUDA parity tests")
   set(STRATA_ORACLE_BUILD_DIR "" CACHE PATH "Matching existing shared llama.cpp build")
   if(STRATA_ENABLE_CUDA AND STRATA_ORACLE_SOURCE_DIR AND STRATA_ORACLE_BUILD_DIR)
-    foreach(parity IN ITEMS native_mmvq native_bf16 native_shared native_gr_norm native_moe native_gdn native_gr_postops native_router native_gdn_preprocess native_gdn_pipeline native_qsa native_rope native_ple_postops native_flash_attn native_qsa_indexer native_qsa_score)
+    foreach(parity IN ITEMS native_mmvq native_bf16 native_shared native_gr_norm native_moe native_gdn native_gr_postops native_router native_gdn_preprocess native_gdn_pipeline native_qsa native_rope native_ple_postops native_qsa_indexer native_qsa_score)
     add_executable(${parity}_parity bench/micro/${parity}_parity.cpp)
     target_include_directories(${parity}_parity PRIVATE
       "${STRATA_ORACLE_SOURCE_DIR}/ggml/include" ${_strata_gpu_include_directories})
@@ -555,7 +541,7 @@ if(STRATA_ENABLE_CUDA)
   # already links `strata_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
-  add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+  add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -642,7 +628,7 @@ if(STRATA_ENABLE_CUDA)
     target_include_directories(ik2_kernels PUBLIC ${_strata_gpu_include_directories} src/ik2)
     target_include_directories(ik2_kernels PRIVATE include)
     target_link_libraries(ik2_kernels PUBLIC ${_strata_gpu_runtime_target})
-    # the engine: the experts in pinned host memory, a cache of them in VRAM; one GPU, or two (IK2_EP=1 / IK2_TP=1)
+    # the engine: the experts in pinned host memory, a cache of them in VRAM; one GPU, or two (IK2_EP=1)
     add_executable(mantissa-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp)
     if(MSVC)
       target_compile_options(ik2_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
@@ -660,15 +646,6 @@ if(STRATA_ENABLE_CUDA)
         set_source_files_properties(src/ik2/ik2_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
       endif()
       set_property(SOURCE src/ik2/ik2_cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS IK2_CPU_AVX2=1)
-    endif()
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-      find_package(OpenMP QUIET COMPONENTS CXX)
-      if(OpenMP_CXX_FOUND)
-        target_sources(mantissa-ik2 PRIVATE src/ik2/ik2_cpu_deep.cpp)
-        set_source_files_properties(src/ik2/ik2_cpu_deep.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
-        target_compile_definitions(mantissa-ik2 PRIVATE IK2_HOST_AVX2=1)
-        target_link_libraries(mantissa-ik2 PRIVATE OpenMP::OpenMP_CXX)
-      endif()
     endif()
     target_include_directories(mantissa-ik2 PRIVATE include)
     target_link_libraries(mantissa-ik2 PRIVATE ik2_kernels ${_strata_gpu_blas_target} Threads::Threads ${CMAKE_DL_LIBS})
@@ -828,7 +805,7 @@ if(STRATA_ENABLE_CUDA)
   target_include_directories(gr_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gr_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gr_parity COMMAND gr_parity --selftest)
-  # MANTISSA_HC_NATIVE: the fused hyper-connection read on the GGUF's Q8_0 blocks (needs a GPU: 77 = SKIPPED)
+  # the fused hyper-connection read on the GGUF's Q8_0 blocks (needs a GPU: 77 = SKIPPED)
   add_executable(fused_gr_q8_parity src/kernels/fused_gr_q8_parity.cpp)
   target_include_directories(fused_gr_q8_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(fused_gr_q8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1233,13 +1210,11 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(native_split_test src/kernels/cpu/native_split_test.cpp)
     target_link_libraries(native_split_test PRIVATE strata_kernels_cpu)
     add_test(NAME native_split_test COMMAND native_split_test)
-    # a native layer's CPU experts through the pool: the one batch a layer, and the three phases, bit for bit
+    # a native layer's CPU experts through the pool: one batch a layer, bit for bit
     add_executable(pool_native_test src/kernels/cpu/pool_native_test.cpp)
     target_link_libraries(pool_native_test PRIVATE strata_kernels_cpu)
     add_test(NAME pool_native_test COMMAND pool_native_test 2000)
-    add_test(NAME pool_native_test_phases COMMAND pool_native_test 500)
     set_tests_properties(pool_native_test PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MANTISSA_POOL_SPIN_US=50")
-    set_tests_properties(pool_native_test_phases PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MANTISSA_POOL_FUSED=0")
     # a native layer whose gate and up are of two types (as some mixed quants keep): layout, rows vs ggml-cpu, pack index
     add_executable(native_mixed_test src/kernels/cpu/native_mixed_test.cpp)
     target_link_libraries(native_mixed_test PRIVATE strata_kernels_cpu)
@@ -1391,11 +1366,6 @@ if(STRATA_NATIVE_EXPERTS)
     target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_expert_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
   endif()
-endif()
-
-if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/hit_cpu_order_parity.cu")
-  add_executable(hit_cpu_order_parity bench/micro/hit_cpu_order_parity.cu)
-  target_link_libraries(hit_cpu_order_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
 endif()
 
 if(STRATA_BUILD_TESTS)

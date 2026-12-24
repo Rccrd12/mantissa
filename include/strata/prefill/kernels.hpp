@@ -22,11 +22,11 @@ bool set_geometry(const core::ModelGeometry& g, std::string& err);
 bool geometry_canonical();
 
 // ---- hyper-connection (n_embd, 4 streams, hc_lr; rows of n_embd)
-/// xn[t, c*N + d] = R[t,c,d] * rsqrt(mean_d R[t,c,:]^2 + eps) * w_norm[c*N + d] (N = n_embd); also its BF16 image.
-void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream);
-/// F-1: gr_norm without its FP32 output: the row scales rs[t*4 + c] and the BF16 image; gr_mix_r then reads R.
+/// xn[t, c*N + d] = R[t,c,d] * rs[t*4 + c] * w_norm[c*N + d], rs = rsqrt(mean_d R[t,c,:]^2 + eps) (N = n_embd): the row
+/// scales and xn's BF16 image (F-1: no FP32 copy, gr_mix_r reads R).
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream);
-/// gr_mix with xn recomputed from R, rs and w_norm exactly as gr_norm computes it (the same bits).
+/// mixed[t, d] = mean_c xn[t, c, d] * sigmoid(gated[t, c, d]), xn recomputed from R, rs and w_norm as gr_norm_rs computes
+/// it; FP32, BF16 and FP16 (either image may be null).
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h = nullptr);
 /// The up projection (lo16 [T, hc_lr] x w_up^T, BF16 [4 n_embd, hc_lr]) and gr_mix_r in one kernel: `gated` is never
@@ -40,9 +40,6 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
                       float* rs, uint16_t* xn16, int64_t T, void* stream);
 /// lo16[t, k] = bf16(silu(lo[t, k] / hc))
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream);
-/// mixed[t, d] = mean_c xn[t, c, d] * sigmoid(gated[t, c, d]); FP32, BF16 and FP16 (either image may be null).
-void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
-            uint16_t* mixed_h = nullptr);
 /// R[t, c, d] += bo[t, d] * 2 sigmoid(inj[t, c] / hc)   (inj has row stride inj_ld)
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
@@ -54,16 +51,13 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 /// The 4-tap causal conv + SiLU over the chunk (history [C][3] in, updated to the chunk's last three inputs), then
 /// the L2 norm of the q and k heads of every token.  h: [T, C].
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream);
-/// Tests only: 0 auto, 1 the conv with the q/k L2 norm fused, 2 the conv and the norm as two kernels.
-void gdn_conv_force_l2(int mode);
 /// The recurrence over the chunk, block per value head, state in registers; y[t] = rmsnorm(o) * gamma * sigmoid(z)
 /// (FP32 and FP16 bits: the out projection is quantized).
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream);
-/// The parity test's switch (src/prefill/pf_hc_gdn_parity.cu): the recurrence by path (0 auto, 1 a block per head,
-/// 2 columns, 3 columns pipelined, 4 key heads) and its norm (0 auto, 1 a block per row, 2 a warp per row).  All
-/// the same bits; a path the card cannot run falls back to the pipelined columns.
-void gdn_recurrence_force(int rec, int norm);
+/// The parity test's switch (src/prefill/pf_hc_gdn_parity.cu): the recurrence's kernel (0 auto, 1 columns, 2 key heads
+/// where the card can run it).  The same bits.
+void gdn_recurrence_force(int rec);
 
 // ---- MoE
 /// softmax over n_expert, top-k (ties to the lower id), weights renormalised over the k (the native router); ids and
@@ -75,8 +69,6 @@ void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* s
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width n_ff_shexp)
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
-/// h16[n, r] = fp16(silu(gu[n, r]) * gu[n, FF + r])   (FF = n_ff; the grouped WMMA products' gate|up rows -> FP16 H)
-void swiglu_split(const float* gu, uint16_t* h16, int64_t n, void* stream);
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
@@ -107,8 +99,6 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
-/// y = fp32(fp16(x)): what an FP16 store of x would read back (the FP16 indexer-key experiment)
-void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 

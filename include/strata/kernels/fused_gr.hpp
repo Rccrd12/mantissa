@@ -40,7 +40,7 @@ struct FusedGrArgs {
     int n_embd = 2560;                 ///< the model's width: 2560 (Qwen3.8-Flash-Next) or 2048 (Qwen4 35B-A3B)
     int hc_lr = 320;                   ///< the hyper-connection rank: 320 or 256, with n_embd
     /// The three weights are the GGUF's native Q8_0 blocks (34 bytes per 32 weights, row by row, the same
-    /// [rows][cols] orientation) instead of bf16 - MANTISSA_HC_NATIVE=1, served by NativeDense.  `w_inject`
+    /// [rows][cols] orientation) instead of bf16, served by NativeDense.  `w_inject`
     /// follows it too (the final mixer's null inject is unaffected).
     bool q8 = false;
 };
@@ -58,14 +58,11 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 
 /// The kernels of the multi-token read, by window size (index T - 1); every choice writes the same bits.
 ///   down: 0 the tiled kernel, 1 / 2 / 4 the q-split kernel with that many rows a block
-///   up:   0 the up step of MANTISSA_HC_UP_REG, 4 / 8 / 16 the one that loads that many rows' weights at once
-///   norm: 0 the norm that reads xn back, 1 the one that keeps it in registers
-/// MANTISSA_HC_DOWN_QS, MANTISSA_HC_UP_PF (one number, or eight separated by commas, one a window size) and
-/// MANTISSA_HC_NORM_REG set them at the start; `fused_gr_set_choice` changes them for the tests and the bench.
+///   up:   0 the up step a row at a time, 4 / 8 / 16 the one that loads that many rows' weights at once
+/// `fused_gr_set_choice` changes them for the tests and the bench.
 struct FusedGrChoice {
     int down[kFusedGrMaxT];
     int up[kFusedGrMaxT];
-    int norm;
 };
 FusedGrChoice fused_gr_choice();
 void fused_gr_set_choice(const FusedGrChoice& c);

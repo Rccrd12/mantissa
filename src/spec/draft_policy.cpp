@@ -35,28 +35,8 @@ constexpr double kStale = 256.0;      // rounds without a measurement after whic
 // moves with what the window reads, not only with its size (RTX 5070 Laptop, JSON, UD-IQ4_XS: one 121 ms round of
 // 8 rows kept 7 rows chosen for 189 rounds; 8 rows committed 0.112 tokens a ms, 7 rows 0.100)
 constexpr double kRecheck = 32.0;
-// MANTISSA_WINDOW_RECHECK=n: n rounds in place of kRecheck (0: kStale's, the behaviour before; an A/B arm)
-double recheck_rounds() {
-    static const double r = [] {
-        const char* v = std::getenv("MANTISSA_WINDOW_RECHECK");
-        if (v == nullptr || *v == '\0') return kRecheck;
-        const int n = std::atoi(v);
-        return n <= 0 ? kStale : (double) n;
-    }();
-    return r;
-}
 constexpr double kTryOdds = 0.5;      // a size not known well enough is tried while its drafts all hold this often
 constexpr double kOddsDecay = 0.995;  // the block drafts' acceptance table: older drafts fade (per cell)
-
-// MANTISSA_WINDOW_ROBUST=0: the probe rounds averaged and a graph-capturing round priced like any other (the behaviour
-// before; an A/B arm)
-bool robust() {
-    static const bool on = [] {
-        const char* v = std::getenv("MANTISSA_WINDOW_ROBUST");
-        return v == nullptr || *v == '\0' || std::atoi(v) != 0;
-    }();
-    return on;
-}
 
 double unit(double c) { return c > 0.0 ? std::min(c, 1.0) : 0.0; }   // (NaN: 0)
 
@@ -200,7 +180,7 @@ bool DraftPolicy::stale(int rows) const {
 }
 
 bool DraftPolicy::due(int rows) const {
-    return cost_n_[(size_t) band_][rows] > 0 && rounds_ - last_[(size_t) band_][rows] > recheck_rounds();
+    return cost_n_[(size_t) band_][rows] > 0 && rounds_ - last_[(size_t) band_][rows] > kRecheck;
 }
 
 bool DraftPolicy::unsure(int rows) const { return cost_n_[(size_t) band_][rows] < kProbes || due(rows); }
@@ -291,7 +271,7 @@ int DraftPolicy::window(const double* q, int n, int cap) const {
 void DraftPolicy::observe_cost(int rows, double ms, bool cold) {
     rows = std::clamp(rows, 1, kMaxT);
     rounds_ += 1.0;
-    if (!(ms > 0) || (cold && robust())) return;   // (a capture: 283 ms for 8 rows that then cost 52 on the laptop)
+    if (!(ms > 0) || cold) return;   // (a capture: 283 ms for 8 rows that then cost 52 on the laptop)
     double& c = cost_[(size_t) band_][rows];
     double& cn = cost_n_[(size_t) band_][rows];
     // a stall, a cold read: twice what the size is known to cost at most, as a quarter of a round
@@ -300,37 +280,28 @@ void DraftPolicy::observe_cost(int rows, double ms, bool cold) {
     // A size tried again after a stretch without: this round, not the old figure (a figure kept only when cheaper
     // locked 7 rows in again on the laptop: 8 rows' cost stayed 9 ms above 7's), as a first probe.
     //
-    // MANTISSA_WINDOW_ROBUST (the default): every size's figure is the lower median of its last kRing rounds, and a
-    // round that captured the size's graph is not one of them.  A round's time has a long tail that does not depend on
+    // Every size's figure is the lower median of its last kRing rounds, and a round that captured the size's graph is
+    // not one of them.  A round's time has a long tail that does not depend on
     // its size (laptop, JSON, IQ3_XXS: 8 rows 52 ms at the median, 113 at p90, single rounds of 200-1000 ms): a
     // running mean carries a stall into the figure of the size chosen most, while a size probed a few times keeps
     // its quiet rounds, so the whole block lost to 6 and 7 rows it beats (8 rows' capture, 283 ms, and a cold round,
     // 305, kept 5 and 6 rows for 37 rounds; a mean of 71 ms against 52 kept 7 rows in 146 rounds of 1000).  The same
-    // median for every size compares them alike.  =0: the running mean, the capture counted (the behaviour before).
-    if (robust()) {
-        auto& rg = ring_[(size_t) band_][rows];
-        int& rn = ring_n_[(size_t) band_][rows];
-        int& ra = ring_at_[(size_t) band_][rows];
-        if (due(rows) || seeded_[(size_t) band_][rows]) {   // (a recheck, or a figure from another band: from scratch)
-            rn = ra = 0;
-            cn = 0.0;
-        }
-        rg[(size_t) ra] = ms;
-        ra = (ra + 1) % kRing;
-        rn = std::min(rn + 1, kRing);
-        double v[kRing];
-        std::copy(rg.begin(), rg.begin() + rn, v);
-        std::sort(v, v + rn);
-        c = v[(rn - 1) / 2];
-        cn += w;
-    } else if (due(rows)) {
-        c = ms;
-        cn = 1.0;
-    } else {
-        const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));   // (a running mean over the first rounds)
-        c = cn > 0 ? (1.0 - a) * c + a * ms : ms;
-        cn += w;
+    // median for every size compares them alike.
+    auto& rg = ring_[(size_t) band_][rows];
+    int& rn = ring_n_[(size_t) band_][rows];
+    int& ra = ring_at_[(size_t) band_][rows];
+    if (due(rows) || seeded_[(size_t) band_][rows]) {   // (a recheck, or a figure from another band: from scratch)
+        rn = ra = 0;
+        cn = 0.0;
     }
+    rg[(size_t) ra] = ms;
+    ra = (ra + 1) % kRing;
+    rn = std::min(rn + 1, kRing);
+    double v[kRing];
+    std::copy(rg.begin(), rg.begin() + rn, v);
+    std::sort(v, v + rn);
+    c = v[(rn - 1) / 2];
+    cn += w;
     last_[(size_t) band_][rows] = rounds_;
     seeded_[(size_t) band_][rows] = false;
 }

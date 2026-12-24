@@ -61,22 +61,6 @@ constexpr int kNativeI8Row = 1 << 20;
 // the kernel a shape takes, which fixes the order a row's sum is added in
 enum class DenseTcLayout { none, one, tile, split2, split1 };
 
-// programmatic dependent launch's two instructions: no-ops here, where every kernel is launched the plain way
-__device__ __forceinline__ void pdl_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-}
-__device__ __forceinline__ void pdl_launch_dependents() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
-}
-template <class... P, class... A>
-void launch_pdl(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, A... args) {
-    kernel<<<grid, block, smem, s>>>(args...);
-}
-
 constexpr int kMaxCols = 8;
 constexpr int kQ81 = 36;   // bytes of a q8_1 block: half2 (d, d * sum), 32 codes
 
@@ -456,7 +440,6 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
         if (q < nunits) issue(q);
         commit();
     }
-    pdl_wait();
     const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
@@ -500,7 +483,6 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
             rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
             rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
             acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
-            if (u == nunits - 1) pdl_launch_dependents();
             __syncthreads();
             const int row = tid / kMaxCols, col = tid % kMaxCols;   // R * kMaxCols threads
             if (tid < R * kMaxCols && col < ncols && row0 + row < n_out) {
@@ -601,7 +583,6 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
             for (int i = 0; i < 2 && i < mine; ++i) issue(i);
     }
     __syncthreads();
-    pdl_wait();
     const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
@@ -649,7 +630,6 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
         rw[g * kMaxCols + 2 * t + 1] = acc[1];
         rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
         rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
-        if (i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // the slot is read and the warp sums are in
         if (wp == 0 && i + 2 < mine) {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -719,7 +699,6 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* 
         asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                      ::"r"((uint32_t) __cvta_generic_to_shared(slot + tid * rs)),
                      "l"(w + (size_t) (row0 + tid) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
-    pdl_wait();
     const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
@@ -753,7 +732,6 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* 
                          " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(0u) : "memory");
         } while (!done);
     }
-    pdl_launch_dependents();
     // rows past n_out read the slot's stale bytes: finite or not, they are never stored
     const uint8_t* rowA = slot + g * rs + sbi * SB;
     const uint8_t* rowB = slot + (g + 8) * rs + sbi * SB;
@@ -858,8 +836,8 @@ void launch_s(const void* w, const void* x, float* y, int n_in, int n_out, int n
     if (occ < 1) occ = 1;
     const int ntiles = (n_out + 16 * MT - 1) / (16 * MT);
     const int grid = ntiles < occ * sm_count() ? ntiles : occ * sm_count();
-    launch_pdl(dense_tc_kernel<TYPE, S, MT, KS>, dim3((unsigned) grid), dim3(MT * KS * 128), smem, s,
-               (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols);
+    dense_tc_kernel<TYPE, S, MT, KS><<<dim3((unsigned) grid), dim3(MT * KS * 128), smem, s>>>(
+        (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols);
 }
 
 template<int TYPE>
@@ -878,8 +856,8 @@ void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, in
     if (occ < 1) occ = 1;
     const int ntiles = (n_out + 15) / 16;
     const int grid = ntiles < occ * sm_count() ? ntiles : occ * sm_count();
-    launch_pdl(dense_tc_tile_kernel<TYPE>, dim3((unsigned) grid), dim3(256), (size_t) smem, s, (const uint8_t*) w,
-               (const uint8_t*) x, y, n_in, n_out, ncols, rs);
+    dense_tc_tile_kernel<TYPE><<<dim3((unsigned) grid), dim3(256), (size_t) smem, s>>>(
+        (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols, rs);
 }
 
 // the one-tile path takes the shape: a tile per SM of the planning card (core::plan_sms), so a later stage on a smaller
@@ -909,8 +887,8 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
     // (a one-column window keeps a block a tile: the split's extra blocks only cost it)
     if (ncols > 1)
         while (split < 8 && ntiles * split * 2 <= occ * sm_count()) split *= 2;
-    launch_pdl(dense_tc_one_kernel<TYPE, NW>, dim3((unsigned) (ntiles * split)), dim3(NW * 32), (size_t) smem, s,
-               (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols, split);
+    dense_tc_one_kernel<TYPE, NW><<<dim3((unsigned) (ntiles * split)), dim3(NW * 32), (size_t) smem, s>>>(
+        (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols, split);
 }
 
 // The layout follows the shape alone (never the column count): where every 16-row tile has a block of its own and fits
@@ -958,8 +936,7 @@ int dense_tc_mask() {
         const char* e = std::getenv("MANTISSA_DENSE_TC");
         const int want = e == nullptr || *e == '\0' ? -1 : std::atoi(e) != 0 ? 1 : 0;
         if (want == 0) return 0;
-        const char* m = std::getenv("MANTISSA_DENSE_TC_MASK");
-        const int bits = m != nullptr && *m != '\0' ? std::atoi(m) : 0x5f;
+        constexpr int bits = 0x5f;   // see dense_tc.hpp
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
             return 0;

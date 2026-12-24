@@ -9,8 +9,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -37,35 +35,31 @@ struct ExpertJob;
 /// Whether run_experts takes the NVFP4 rows with the 16-bit activation: on every CPU with AVX2
 bool lane_i16();
 
-/// Worker threads taking tasks in order; wait(): until every task posted so far (and the ones they posted) is done.
+/// Worker threads sharing a batch of experts; wait(): until the batch is done.
 class Pool {
 public:
     explicit Pool(int n);
     ~Pool();
-    void post(std::function<void()> f);
     void wait();
     int size() const { return (int) th_.size(); }
     /// A call's CPU experts at once: every job's gate and up rows, then each job's down rows, in chunks of rows the
-    /// workers - and wait()'s caller - take from one counter (no task queue, no lock, nothing allocated).  The same
-    /// rows' sums as post_expert's, to the bit - or, with lane_i16(), within ~5e-5 of them.  Returns at once; done when
-    /// wait() returns.  At most kMaxJobs jobs.
+    /// workers - and wait()'s caller - take from one counter (no task queue, no lock, nothing allocated).  With
+    /// lane_i16() an NVFP4 row's sum is within ~5e-5 of the F32 one.  Returns at once; done when wait() returns.
+    /// At most kMaxJobs jobs, which must live until then.
     static constexpr int kMaxJobs = 64;
     void run_experts(ExpertJob* jobs, int n, int C, int F, float gcap, float ucap);
 
 private:
     void batch_work(uint32_t gen);   // take and run the batch's chunks while they last (gen: the batch seen)
     std::vector<std::thread> th_;
-    std::deque<std::function<void()>> q_;
     std::mutex m_;
-    std::condition_variable cv_, done_;
+    std::condition_variable cv_;
     // (idle workers and wait() spin on these counters, not on the mutex: a dozen threads locking it in a loop made
     //  the lane slower with more threads - 18 GB/s with 5 workers, 5 GB/s with 13, on a Core Ultra 9 285H)
-    std::atomic<int> queued_{0};    // tasks in q_
-    std::atomic<int> pending_{0};   // tasks posted and not finished
     std::atomic<bool> stop_{false};
     // the batch (run_experts): its description, written before gen_ moves on
     ExpertJob* b_jobs_ = nullptr;
-    int b_n_ = 0, b_C_ = 0, b_F_ = 0, b_per1_ = 0, b_per2_ = 0, b_rows1_ = 0, b_rows2_ = 0, b_total_ = 0;
+    int b_n_ = 0, b_C_ = 0, b_F_ = 0, b_per1_ = 0, b_per2_ = 0, b_total_ = 0;
     float b_gcap_ = 0, b_ucap_ = 0;
     std::vector<float> b_h_;                          // [kMaxJobs][F]: each job's activation
     std::vector<Act64> b_xq_, b_hq_;                  // lane_i16(): the jobs' x and h in 16 bits, [kMaxJobs][C or F / 64]
@@ -84,16 +78,13 @@ void q8_0_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* o
 
 /// One NVFP4 expert: gate, up [F][C] and down [C][F] blocks, x [C]; y [C] = down . h, h = gcap tanh(g / gcap)
 /// sigmoid(g) ucap tanh(u / ucap), g = (gate . x) sg, u = (up . x) su - the raw sums of down (its scale is the
-/// caller's).  The rows shared by the pool's threads; done when pool.wait() returns.  job must live until then.
+/// caller's).
 struct ExpertJob {
     const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
     const float* x = nullptr;
     float sg = 1.0f, su = 1.0f;
     bool q8 = false;   // the three matrices are Q8_0 instead of NVFP4
     float* y = nullptr;
-    std::vector<float> gu, h;
-    std::atomic<int> left{0};
 };
-void post_expert(Pool& pool, ExpertJob* job, int C, int F, float gcap, float ucap);
 
 }  // namespace ik2::cpu
