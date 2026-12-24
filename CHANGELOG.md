@@ -30,6 +30,13 @@ buffers are lent by the expert cache.
 **Qwen4 35B A3B reads a prompt of about 1,000 tokens 27% faster.** The CPU computes the experts with the fewest tokens
 while the GPU computes the others, as it already did while writing. `MANTISSA_PREFILL_CPU=0` turns it off.
 
+**Qwen4 35B A3B writes about 7% faster with DFlash 2 and 5% with the MTP**, with the same tokens: an answer starts with the
+experts its prompt used already in the GPU's cache, and the cache follows the text more closely while it is written. Code
+gained most, 106 to 120 tok/s; Italian prose gained nothing.
+
+**Drafting Auto chooses by how predictable the text is.** It was 10% faster than the old rule over nine prompts. With both
+drafters loaded a round still costs more than with one, so on text of one kind the right drafter alone is faster.
+
 **With Drafting on MTP or Off, Qwen4 35B A3B's expert cache filled a step late.** An expert that had just reached the GPU
 waited one more token before it was used.
 
