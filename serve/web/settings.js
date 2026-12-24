@@ -1,25 +1,27 @@
-// serve/web/settings.js - the Settings dialog, its pages in five groups: General (Appearance; Chat defaults:
+// serve/web/settings.js - the Settings dialog, its pages in three groups: General (Appearance; Chat defaults:
 // the running model - its context size, also on the Models page's Engine settings, and the port - sampling, thinking,
-// shared with other apps; Global instructions), Integrations (Connect your tools: the OpenAI and Anthropic base URLs, the
-// model's name, the API key and the examples on one page, as in v1.1.52; Use on other devices: other devices, their sign-in
-// and a QR code per address; MCP tools), Usage (the tokens the models read and wrote, their speed, the last 30
-// days), Privacy (Data) and About (Help: what to do when something goes wrong, help.js; updates).  A change applies at once; the two that restart the model (the
-// context size, the port) ask first.  The look ("Strumento"): two rounded panels on the ground - the list of pages, each
+// shared with other apps; Global instructions; Model tools: the web search, the offline library, MCP), Connections (Use in
+// other apps: the OpenAI and Anthropic base URLs, the model's name, the API key and the examples on one page, as in
+// v1.1.52; Use on other devices: other devices, their sign-in and a QR code per address) and Mantissa (Usage: the tokens
+// the models read and wrote, their speed, the last 30 days; Data and privacy; Help: what to do when something goes wrong,
+// help.js; About and updates).  A change applies at once; the two that restart the model (the
+// context size, the port) ask first.  Two panels on the ground: the list of pages, each
 // with its state on the right (the theme, Custom, the servers, the answers counted, the version), and the open page, its
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
 import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
-        resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
+        chatWidth, resetPrefs, savePrefs, setChatWidth, setTextSize, setTheme, textSize, themeChoice, thinkTitles, toast} from "./state.js";
 import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
         reloadWhenBack, speculationText,
         budgetError, loadEngines, loadThinkBudget, newerLlama, saveThinkBudget, loadTime, loadUpdate, updateLlama, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
-import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
+import {chatInstructions, clearBrowser, estimateTokens, pasteAsFile, setPasteAsFile, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
 import {pull as pullChats} from "./sync.js";
 import {TurboButton} from "./turbo.js";
+import {canNotify, notifyOn, setNotify} from "./notify.js";
 import {previewAuto, setPreviewAuto} from "./preview.js";
 import {CtxSlider, Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {qrSvg} from "./qr.js";
@@ -29,27 +31,28 @@ const GROUPS = [
   {label: "General", items: [{id: "general", label: "Appearance", icon: "settings"},
                              {id: "chat", label: "Chat defaults", icon: "gauge"},
                              {id: "engines", label: "Engines", icon: "cpu"},
-                             {id: "instr", label: "Global instructions", icon: "edit"}]},
-  {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
-                                  {id: "phone", label: "Use on other devices", icon: "phone"},
-                                  {id: "tools", label: "Tools", icon: "tool"}]},
-  {label: "Usage", items: [{id: "usage", label: "Usage", icon: "activity"}]},
-  {label: "Privacy", items: [{id: "data", label: "Data and privacy", icon: "disk"}]},
-  {label: "About", items: [{id: "help", label: "Help", icon: "help"},
-                           {id: "about", label: "About and updates", icon: "info"}]},
+                             {id: "instr", label: "Global instructions", icon: "edit"},
+                             {id: "tools", label: "Model tools", icon: "tool"}]},
+  {label: "Connections", items: [{id: "connect", label: "Use in other apps", icon: "link"},
+                                 {id: "phone", label: "Use on other devices", icon: "phone"}]},
+  {label: "Mantissa", items: [{id: "usage", label: "Usage", icon: "activity"},
+                              {id: "data", label: "Data and privacy", icon: "disk"},
+                              {id: "help", label: "Help", icon: "help"},
+                              {id: "about", label: "About and updates", icon: "info"}]},
 ];
 const PAGES = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.id, i]));
 // other names a link or a hash may say: the Model page before the groups (its context size and port are on Chat
-// defaults now), and the revamp's API pages (one page again: Connect your tools)
+// defaults now), and the revamp's API pages (one page again: Use in other apps)
 const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthropic: "connect", savings: "usage"};
 // what the search box finds a page by, besides its name: the settings on it
 const FIND = {
-  general: "theme dark light system look colours show thinking keyboard shortcuts keys",
+  general: "theme dark light system look colours text size font bigger smaller chat width wide narrow long paste pasted file notifications notify alert show thinking keyboard shortcuts keys",
   chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
-        "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats",
+        "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats " +
+        "unload idle free memory vram ram awake sleep standby",
   engines: "engines llama.cpp llamacpp backend runtime version update dense models qwen4 moe inkling mistral",
   instr: "system prompt instructions new chats built-in formulas math cards",
-  connect: "api openai anthropic base url address key claude code curl sdk examples",
+  connect: "connect your tools api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
          "files folder copies",
   tools: "mcp servers tools web search internet browse fetch pages search service api key tavily brave exa " +
@@ -177,8 +180,8 @@ const ThinkPreview = ({on}) => html`<div class="tprev" aria-hidden="true">
     <span class="tprev__text tprev__text--a">The standard library's <code>csv</code> module is enough.</span></div></div>`;
 // a shortcut as keycaps, one a key
 const Keys = ({k}) => html`<span class="keys">${k.split(" ").map((x) => html`<${Kbd} k=${x}/>`)}</span>`;
-const SHORTCUTS = [["In a chat", [["Send", "Enter"], ["New line", "Shift Enter"], ["Stop the answer", "Esc"]]],
-                   ["Anywhere", [["New chat", `${MOD} Shift O`], ["Search chats", `${MOD} K`], ["Settings", `${MOD} ,`],
+const SHORTCUTS = [["In a chat", [["Send", "Enter"], ["New line", "Shift Enter"], ["Stop the answer", "Esc"], ["Paste as plain text", `${MOD} Shift V`]]],
+                   ["Anywhere", [["New chat", `${MOD} Shift O`], ["Search chats and settings", `${MOD} K`], ["Settings", `${MOD} ,`],
                                  ["Show or hide the sidebar", `${MOD} Shift S`]]]];
 function General() {
   return html`<${Group} cap="Theme" cls="set-group--pad">
@@ -186,12 +189,24 @@ function General() {
         item=${(o) => html`<${Thumb} k=${o.id}/><span class="themes__cap"><span class="themes__radio"></span>
           <span><b>${o.label}</b><span>${o.sub}</span></span></span>`}/><//>
     <${Group}>
+    <${Row} icon="type" label="Text size" sub="The text and code in your chats.">
+      <${Seg} label="Text size" value=${textSize()} onChange=${setTextSize}
+        options=${[{id: "small", label: "Small"}, {id: "normal", label: "Normal"}, {id: "large", label: "Large"}]}/><//>
+    ${isPhone() ? null : html`<${Row} icon="width" label="Chat width" sub="How wide messages and the message box are.">
+      <${Seg} label="Chat width" value=${chatWidth()} onChange=${setChatWidth}
+        options=${[{id: "narrow", label: "Narrow"}, {id: "normal", label: "Normal"}, {id: "wide", label: "Wide"}]}/><//>`}<//>
+    <${Group}>
     <${Row} icon="thinking" label="Show thinking as it's written" sub="Folds away when the answer starts.">
       <${Switch} label="Show thinking as it's written" on=${P.show} onChange=${(v) => savePrefs({show: v})}/><//>
     <${ThinkPreview} on=${P.show}/><//>
     <${Group}>
     <${Row} icon="panel-right" label="Open the Preview by itself" sub="When the model makes a page or a picture.">
-      <${Switch} label="Open the Preview by itself" on=${previewAuto()} onChange=${setPreviewAuto}/><//><//>
+      <${Switch} label="Open the Preview by itself" on=${previewAuto()} onChange=${setPreviewAuto}/><//>
+    <${Row} icon="attach" label="Turn long pasted text into a file" sub=${isPhone() ? "Keeps the message box short." : `Keeps the message box short. ${MOD} Shift V pastes it as text.`}>
+      <${Switch} label="Turn long pasted text into a file" on=${pasteAsFile()} onChange=${setPasteAsFile}/><//><//>
+    ${canNotify() ? html`<${Group}>
+    <${Row} icon="bell" label="Tell me when an answer is ready" sub="A notification, only while you're in another window.">
+      <${Switch} label="Tell me when an answer is ready" on=${notifyOn()} onChange=${setNotify}/><//><//>` : null}
     ${isPhone() ? null   /* (a phone: Enter is a new line and there are no shortcuts to list) */
       : html`<${Group} cap="Keyboard shortcuts" cls="set-group--keys">
       ${SHORTCUTS.map(([h, rows]) => html`<div class="keys__col"><span class="keys__head">${h}</span>
@@ -236,7 +251,37 @@ function ModelCtx() {
       ${changed ? html`<div class="callout callout--warn"><span>${warns.join(" ")}</span>
         <button type="button" class="btn btn--primary btn--sm" onClick=${reload}>Reload with ${ctxfmt(v)}</button></div>` : null}
     </div>` : html`<p class="set-note">This server can't change its context from here.</p>`}
-    <${Port}/><//>`;
+    <${Port}/><${IdleUnload}/><${KeepAwake}/><//>`;
+}
+
+// ------------------------------------------------------------------ after how long unused the model gives its memory back
+// (for every model, kept by the server: serve/server.py set_idle_unload)
+const IDLE = [[0, "Never"], [300, "5 min"], [900, "15 min"], [1800, "30 min"], [3600, "1 h"]];
+function IdleUnload() {
+  const [s, setS] = useState(null);
+  useEffect(() => { api("api/idle-unload").then((r) => setS(r.seconds), () => {}); }, []);
+  if (s == null) return null;                      // (an engine that can't, or an older server)
+  const set = async (n) => {
+    try { setS((await api("api/idle-unload", {method: "POST", body: {seconds: n}})).seconds); }
+    catch (e) { toast("error", "Not changed", e.message, 6000); }
+  };
+  // (another time, set in the config by hand: beside the others)
+  const options = IDLE.some(([n]) => n === s) ? IDLE : [...IDLE, [s, s < 120 ? `${s} s` : `${Math.round(s / 60)} min`]];
+  return html`<${Row} icon="memory" cls="set-row--wrap" label="Free the memory when idle" sub="Your next message loads the model again.">
+    <${Seg} label="Free the memory when idle" value=${s} onChange=${set} options=${options.map(([id, label]) => ({id, label}))}/><//>`;
+}
+
+// the PC doesn't go to sleep in the middle of an answer (Windows; kept by the server: serve/awake.py)
+function KeepAwake() {
+  const [on, setOn] = useState(null);
+  useEffect(() => { api("api/keep-awake").then((r) => setOn(r.on), () => {}); }, []);
+  if (on == null) return null;
+  const set = async (v) => {
+    try { setOn((await api("api/keep-awake", {method: "POST", body: {on: v}})).on); }
+    catch (e) { toast("error", "Not changed", e.message, 6000); }
+  };
+  return html`<${Row} icon="moon" label="Keep the PC awake while it answers" sub="A long answer isn't cut off by sleep.">
+    <${Switch} label="Keep the PC awake while it answers" on=${on} onChange=${set}/><//>`;
 }
 
 // ------------------------------------------------------------------ the port (with the running model): a restart
@@ -411,9 +456,12 @@ function Instructions() {
     <${Row} icon="chat" label="Formulas" sub="How to write math so it renders.">
       <${Switch} label="Formulas" on=${P.notes !== false && P.notes_math !== false} disabled=${P.notes === false}
         onChange=${(v) => notes({notes_math: v})}/><//>
-    <${Row} icon="chat" label="Cards" sub="Quizzes, plots, steps and the other cards in answers.">
+    <${Row} icon="chat" label="Cards" sub="Quizzes, plots, diagrams and the other cards in answers.">
       <${Switch} label="Cards" on=${P.notes !== false && P.notes_cards !== false} disabled=${P.notes === false}
         onChange=${(v) => notes({notes_cards: v})}/><//>
+    <${Row} icon="help" label="Questions" sub="The model can ask you with options to click.">
+      <${Switch} label="Questions" on=${P.notes !== false && P.notes_ask !== false} disabled=${P.notes === false}
+        onChange=${(v) => notes({notes_ask: v})}/><//>
     <${Row} icon="folder" label="Files" sub="The model can read and change copies of your files.">
       <${Switch} label="Files" on=${P.files !== false} onChange=${(v) => notes({files: v})}/><//>
     <${Row} icon="edit" label="Chat names" sub="The model names each chat after its first answer.">
@@ -627,7 +675,7 @@ function OfflineLibrary() {
       </div>`}<//>`;
 }
 
-// ------------------------------------------------------------------ Connect your tools (as in v1.1.52: both APIs' base URLs,
+// ------------------------------------------------------------------ Use in other apps (as in v1.1.52: both APIs' base URLs,
 // the model's name and the API key on one page, then the examples)
 function Connect() {
   const base = location.origin, model = S.health.model, key = !!S.health.api_key;

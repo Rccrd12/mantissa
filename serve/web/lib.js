@@ -140,7 +140,7 @@ export async function api(path, {method = "GET", body, signal} = {}) {
     await signInAgain(r);
     let msg = `HTTP ${r.status}`;
     try { const e = (await r.json()).error; msg = (e && e.message) || (typeof e === "string" && e) || msg; } catch (e) { /* not json */ }
-    if (r.status === 401) msg = "This server needs an API key. Add it in Settings › Connect your tools.";
+    if (r.status === 401) msg = "This server needs an API key. Add it in Settings › Use in other apps.";
     const err = new Error(msg);
     err.status = r.status;
     throw err;
@@ -175,6 +175,12 @@ export function dayGroup(t, now = new Date()) {
   if (t >= start - 30 * 86400000) return "Previous 30 days";
   return d.getFullYear() === now.getFullYear() ? d.toLocaleDateString([], {month: "long"})
                                                : d.toLocaleDateString([], {month: "long", year: "numeric"});
+}
+// the day a message was written: "Today", "Yesterday", "Tuesday 9 December" (the year when it isn't this one)
+export function dayLabel(t, now = new Date()) {
+  const g = dayGroup(t, now), d = new Date(t);
+  return g === "Today" || g === "Yesterday" ? g : d.toLocaleDateString([], {weekday: "long", day: "numeric", month: "long",
+    ...(d.getFullYear() === now.getFullYear() ? {} : {year: "numeric"})});
 }
 export function relTime(t) {
   const d = new Date(t), now = new Date();

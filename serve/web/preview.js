@@ -7,6 +7,7 @@ import {html, useEffect, useRef, useState} from "./preact.js";
 import {api, isPhone, remote, store} from "./lib.js";
 import {S, emit, toast} from "./state.js";
 import {codeBlock, markdown, onCodeClick} from "./md.js";
+import {drawDiagrams} from "./diagram.js";
 import {Icon, Menu, MenuItem} from "./ui.js";
 
 // the frame's sandbox: scripts, dialogs, the pointer lock games use; never this page's origin, never a new window
@@ -218,7 +219,7 @@ export function PreviewPane() {
   else if (kind === "page") body = html`<iframe key=${`${src}${web}`} class="pv__frame" sandbox=${SANDBOX} src=${src} title=${name} allow="fullscreen; autoplay"></iframe>`;
   else if (kind === "picture") body = html`<div class="pv__pic"><img src=${src} alt=${name}/></div>`;
   else if (doc.text == null) body = html`<div class="pv__empty"><p>${doc.note}</p></div>`;
-  else if (kind === "md") body = html`<div class="pv__scroll"><div class="prose pv__prose" onClick=${onCodeClick} dangerouslySetInnerHTML=${{__html: markdown(doc.text, false, `pv${p.at}`)}}></div></div>`;
+  else if (kind === "md") body = html`<div class="pv__scroll"><div class="prose pv__prose" ref=${(e) => { if (e) drawDiagrams(e); }} onClick=${onCodeClick} dangerouslySetInnerHTML=${{__html: markdown(doc.text, false, `pv${p.at}`)}}></div></div>`;
   else {
     const ext = extOf(p.path);
     body = html`<div class="pv__scroll">${kind === "script" && run ? html`<${RunOut} run=${run} root=${doc.root} onType=${type}/>` : null}

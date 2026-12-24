@@ -99,6 +99,15 @@ class Turn(unittest.TestCase):
         self.assertEqual(e.after_answer("")[0], "silent")
         self.assertIsNone(A.Agent("ask", "hi", None, []).after_answer("Let me think."), "no tools: nothing to fix")
 
+    def test_a_question_to_the_user_ends_the_answer(self):
+        ask = "Let me check one thing first.\n\n```mantissa-ask\n? Which one?\n- A name: short\n- A number\n```"
+        a = A.Agent("ask", "fix the bug in date.ts", None, self.NAMES)
+        a.after_round("", [(W.COPY, {"path": "x"})], ["copied"])
+        self.assertIsNone(a.after_answer(ask), "it waits for the choice")
+        self.assertEqual(a.after_answer("Let me check one thing first.")[0], "stopped")
+        b = A.Agent("ask", "what is in it\n\n(About your question above, still open:\nChange it?)", None, self.NAMES)
+        self.assertEqual(b.query, "what is in it")     # (the page's own words ask for nothing)
+
     def test_stuck(self):
         a = A.Agent("ask", "", None, self.NAMES)
         self.assertFalse(a.repeat(W.READ, {"path": "a"}, "x"))

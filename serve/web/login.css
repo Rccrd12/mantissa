@@ -2,7 +2,7 @@
    app's controls (components.css) and tokens (mantissa.css). */
 .signin { min-height: 100%; display: grid; place-items: center; box-sizing: border-box;
           padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); }
-.signin__card { width: 100%; max-width: 360px; box-sizing: border-box; padding: 28px 24px 22px; border-radius: var(--mt-panel-r, 24px);
+.signin__card { width: 100%; max-width: 360px; box-sizing: border-box; padding: 28px 24px 22px; border: 1px solid var(--mt-panel-bd); border-radius: var(--mt-panel-r, 12px);
                 background: var(--st-side); display: flex; flex-direction: column; }
 .signin__brand { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
 .signin__brand h1 { margin: 0; font-size: 22px; font-weight: var(--st-fw-black, 800); letter-spacing: -.02em; }

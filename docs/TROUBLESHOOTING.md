@@ -113,7 +113,7 @@ After any crash the engine's log, `mantissa-<model>.log` beside the config, usua
 | **With the model loaded, even when idle, most of all when typing or switching apps** | The experts hold their RAM, and Windows pages other programs out to make room. Turn on **Low memory** on the Models page (Engine settings): when the free RAM runs low the experts give some of it back, and answers may slow then. Or use the smaller quant (GSQ-RCO IQ3_XXS takes 11.3 GiB, UD-IQ4_XS 16.2), lower **Experts in RAM**, or close programs. |
 | **While it answers** | The CPU computes the experts that miss the GPU on every physical core. Leave it a few: `"--pool-workers", "N"` in the config's `"args"` with N a few under your core count; the tuning above measures it. |
 | **The display is on the same GPU** | The desktop and the expert cache share the VRAM. Raise **VRAM kept free**. On a laptop that drives the screen from its integrated GPU this does not apply. |
-| **You want the PC back between uses** | `"idle_unload_s": 900` in the config unloads the model after 15 idle minutes and gives back all its VRAM and RAM; the next message loads it again. [SETUP.md](SETUP.md#giving-the-gpu-back-when-idle) |
+| **You want the PC back between uses** | **Settings › Chat defaults › Free the memory when idle** unloads the model after the idle time you choose and gives back all its VRAM and RAM; the next message loads it again. [SETUP.md](SETUP.md#giving-the-gpu-back-when-idle) |
 
 ## Tell us
 

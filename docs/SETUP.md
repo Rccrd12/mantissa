@@ -163,7 +163,8 @@ Without it nothing changes. A new `--setup` writes the config again: add the lin
 ## Giving the GPU back when idle
 
 To share the PC with other GPU programs (another model server, games), let Mantissa unload the model after a while without
-requests. In the config, `mantissa-<model>.json`:
+requests: **Settings › Chat defaults › Free the memory when idle**, from 5 minutes to an hour, for every model and at
+once. By hand, in the config, `mantissa-<model>.json`:
 
 ```json
 "idle_unload_s": 900
@@ -174,7 +175,8 @@ waiting, the engine ends: its GPU memory and the RAM it holds are given back. Th
 `unloaded`, and `/v1/models` still lists the model with the status `unloaded`. The next request loads the model again
 - about a minute before its first token - and the experts in VRAM warm up again over the next answers. `0` (the
 default): never. A new `--setup` keeps the line. For every model at once, without editing each config, set
-`MANTISSA_IDLE_UNLOAD_S=900` in the environment Mantissa starts in: a config's own `"idle_unload_s"` still wins.
+`MANTISSA_IDLE_UNLOAD_S=900` in the environment Mantissa starts in: a config's own `"idle_unload_s"` still wins, and the app's choice
+over both.
 A request that arrives while the model loads waits for it (up to 10 minutes) instead of failing.
 
 ## If the build fails

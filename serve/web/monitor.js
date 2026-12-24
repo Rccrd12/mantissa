@@ -5,7 +5,7 @@ import {GIB, ago, ctxfmt, fmt, gb, here, isPhone, kfmt, rate, store} from "./lib
 import {S, copyText, emit, toast} from "./state.js";
 import {fetchReport, gpuDrafter, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
-import {setSide, status} from "./sidebar.js";
+import {status} from "./sidebar.js";
 import {Icon} from "./ui.js";
 
 // ------------------------------------------------------------------ a sparkline (nothing drawn when idle: all zeros)
@@ -193,6 +193,17 @@ function requestBands(m) {
   });
   return out.map((b) => ({...b, left: xAt(b.from), width: Math.max(0.6, xAt(b.to) - xAt(b.from))}));
 }
+// their labels, the newest first: each needs TAG_W of the width, to the left of its start when the right edge is nearer
+// than that; one that would cover a newer one's is left out (short requests in a row wrote over each other)
+const TAG_W = 17;
+function bandTags(bands) {
+  const kept = [];
+  for (const b of [...bands].sort((x, y) => y.left - x.left)) {
+    const end = b.left > 100 - TAG_W, from = end ? b.left - TAG_W : b.left;
+    if (from >= 0 && kept.every((k) => from + TAG_W <= k.from || from >= k.from + TAG_W)) kept.push({tag: b.tag, left: b.left, end, from});
+  }
+  return kept;
+}
 const Bands = ({bands}) => bands.map((b) => html`<i class=${`band${b.now ? " is-now" : ""}`} style=${`left:${b.left}%;width:${b.width}%`}></i>`);
 function Lane({k, label, value, d = 0, unit, H, top, topLabel, bands, children, end}) {
   return html`<div class=${`lane lane--${k}`}>
@@ -221,7 +232,8 @@ function Minute({m}) {
     <div class="card__head"><span class="card__title">The last minute</span>
       <span class="card__sub">one point a second${bands.length ? " · shaded: a request" : ""}</span></div>
     <div class="lanes">
-      <div class="lanes__tags" aria-hidden="true">${bands.map((b) => html`<span style=${`left:${b.left}%;max-width:${Math.max(b.width, 14)}%`}>${b.tag}</span>`)}</div>
+      <div class="lanes__tags" aria-hidden="true">${bandTags(bands).map((b) => html`<span class=${b.end ? "is-end" : ""}
+        style=${b.end ? `right:${100 - b.left}%` : `left:${b.left}%`}>${b.tag}</span>`)}</div>
       <${Lane} k="decode" label="Decode" value=${speed} d=${1} unit="tok/s" H=${96} topLabel=${a ? fmt(dTop) : null} bands=${bands} end=${a ? a.end : null}>
         ${a ? html`<path class="lane__area" d=${a.area}/><path class="lane__line" d=${a.line} vector-effect="non-scaling-stroke"/>` : null}
         <line class="lane__grid" x1="0" x2="100" y1="2" y2="2" vector-effect="non-scaling-stroke"/>
@@ -714,9 +726,7 @@ export function MonitorPage() {
         <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
         <span class="model-btn model-btn--phone">Monitor</span>
         <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></header>`
-      : !S.sideOpen ? html`<header class="chat-head"><div class="chat-head__left">
-        <button type="button" class="icon-btn" aria-label="Open the sidebar" title="Open the sidebar" onClick=${() => setSide(true)}><${Icon} name="panel-left"/></button>
-        <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></div></header>` : null}
+      : null}
     <div class="mon__scroll"><div class="mon__page">
       <div class="mon__head">
         <div><h1>Monitor</h1><p>The model, its experts and ${here("this machine", "your PC")}, live.</p></div>
@@ -732,7 +742,7 @@ export function MonitorPage() {
         <div class="mon__two"><${Tiers} t=${m.tiers} eng=${m.engine || {}}/><${GpuMap} m=${m}/></div>
         <${Requests} m=${m}/>`
       : html`<div class="card mon__wait">${S.conn === "down" ? "Can't reach the server. It may be starting or stopped."
-                                        : S.conn === "key" ? "This server needs an API key. Add it in Settings › Connect your tools."
+                                        : S.conn === "key" ? "This server needs an API key. Add it in Settings › Use in other apps."
                                         : "Waiting for the first reading…"}</div>`}
     </div></div>
   </main>`;
