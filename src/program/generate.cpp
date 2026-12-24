@@ -338,7 +338,6 @@ struct Options {
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0 for native packs: field-tested, see below)
-    std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
     /// The RTX 50's default share (dense_tc's room, DFlash 2): decoding starts at 0 and takes `pcie_auto_frac` once
     /// the CPU's measured row speed falls below the link's (PcieAuto).
     bool pcie_auto = false;
@@ -953,12 +952,9 @@ bool lookup_alone_wanted() {
     return on;
 }
 
-/// MANTISSA_LOOKUP_MAX_T (unset: 2 more than the MTP's windows): prompt-lookup windows up to this many tokens, at most
-/// 8 (kVerifyMaxT), never fewer than the MTP's.  The draft policy still takes a long window only where it pays.
-int lookup_max_t_wanted(int mtp_t) {
-    static const int v = [] { const char* e = std::getenv("MANTISSA_LOOKUP_MAX_T"); return e ? std::atoi(e) : 0; }();
-    return std::min(v > 0 ? std::max(v, mtp_t) : mtp_t + 2, 8);   // kVerifyMaxT
-}
+/// The longest prompt-lookup window: 2 tokens more than the MTP's.  The draft policy still takes a long window only
+/// where it pays.
+int lookup_max_t(int mtp_t) { return std::min(mtp_t + 2, 8); }   // kVerifyMaxT
 
 // ---- issue #31: what the watchdog prints before it stops a stalled engine
 struct MemSample {
@@ -1964,7 +1960,6 @@ int main(int argc, char** argv) {
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
         else if (a == "--split-device") o.split_device = next("--split-device");
-        else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") o.serve = true;
         else if (a == "--vision") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
@@ -2048,6 +2043,10 @@ int main(int argc, char** argv) {
         else if (a == "--no-publish-kernel") o.no_publish_kernel = true;
         else if (a == "--no-fused-gdn") o.no_fused_gdn = true;
         else if (a == "--no-fast-select") o.no_fast_select = true;
+        else if (a == "--pcie-mode") {   // options that are gone, with a value: a config that still gives one starts
+            next(a.c_str());
+            std::fprintf(stderr, "mantissa generate: %s no longer exists, ignored\n", a.c_str());
+        }
         else {
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.
@@ -2210,16 +2209,16 @@ int main(int argc, char** argv) {
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = lookup_max_t_wanted(o.spec);   // (MANTISSA_LOOKUP_MAX_T: longer lookup windows)
+        o.spec = lookup_max_t(o.spec);
     }
     // Drafting off (--mtp-max-t 1, no DFlash 2): prompt lookup is the only drafter, as in Strata with its drafting off -
     // the MTP no longer runs a round for a first guess that only gated the lookup, a lookup is taken without it when
-    // the policy finds it pays, and its windows go up to 8 tokens (MANTISSA_LOOKUP_MAX_T says otherwise).  The verifier
+    // the policy finds it pays, and its windows go up to 8 tokens.  The verifier
     // checks every draft, so the same tokens: on the A100 as a 24 GB card, windows up to 8, 112.2 / 117.9 tok/s (mixed /
     // code) instead of 108.8 / 114.2, the same answers.  (The app's Drafting off runs --spec 3, which gave 5.)
     // MANTISSA_LOOKUP_ALONE=0: as before.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 1 && o.dflash2.empty() && lookup_alone_wanted())
-        o.spec = std::getenv("MANTISSA_LOOKUP_MAX_T") ? lookup_max_t_wanted(o.spec) : 8;   // kVerifyMaxT
+        o.spec = 8;   // kVerifyMaxT
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
         if (o.no_ple || o.ple_gguf.empty()) {
@@ -2389,22 +2388,11 @@ int main(int argc, char** argv) {
     // link (the copy kernel, since 0.1.14), so on a slower link it must shrink or the window waits for it.  The
     // real H2D bandwidth is probed once; from 20 GB/s up (x16 PCIe 4/5) the measured default stays.  The canonical
     // pack's 0.2 was never measured against the link, so it is left alone.  `--calibrate` measures it outright.
-    // MANTISSA_PCIE_MODE=dma|kernel|direct: --pcie-mode where the command line leaves it at auto (A/B runs)
-    if (const char* v = std::getenv("MANTISSA_PCIE_MODE"); v != nullptr && *v != '\0' && o.pcie_mode == "auto") {
-        o.pcie_mode = v;
-        std::fprintf(stderr, "mantissa generate: MANTISSA_PCIE_MODE: --pcie-mode %s\n", v);
-    }
-    // MANTISSA_PCIE_FRAC=f: --pcie-frac f where the command line gives none (A/B runs of the share; tools/dflash2_bench.py --ab)
-    if (const char* v = std::getenv("MANTISSA_PCIE_FRAC"); v != nullptr && *v != '\0' && o.pcie_frac < 0.0) {
-        o.pcie_frac = std::clamp(std::atof(v), 0.0, 1.0);
-        std::fprintf(stderr, "mantissa generate: MANTISSA_PCIE_FRAC: pcie_frac %.2f\n", o.pcie_frac);
-    }
     // With the window's dense projections on tensor cores (dense_tc.hpp: an RTX 50 by default) the GPU waits for the
     // CPU's experts, and a share of them over PCIe pays: the laptop (RTX 5070 Laptop, JSON, IQ3_XXS, --dflash2) 154 ->
-    // 163 tok/s at 0.55 with the copy kernel, the CPU wait 10.5 -> 1.5 ms a window; prose and chat even.  The share
-    // and the link probe below as for MANTISSA_PCIE_FRAC_NATIVE=0.55; --pcie-frac sets it.
-    const bool tc_room = native_pack && !o.dflash2.empty() && strata::kernels::dense_tc_mask() != 0 &&
-                         std::getenv("MANTISSA_PCIE_FRAC_NATIVE") == nullptr;
+    // 163 tok/s at 0.55 with the copy kernel, the CPU wait 10.5 -> 1.5 ms a window; prose and chat even.  --pcie-frac
+    // sets it.
+    const bool tc_room = native_pack && !o.dflash2.empty() && strata::kernels::dense_tc_mask() != 0;
     if (o.pcie_frac < 0.0 && !o.dflash2.empty() && !tc_room) {
         // --dflash2's windows run 5-8 rows: on Riccardo's RTX 5070 Laptop (round 5, the async prompt) reading a share
         // of the missed experts over PCIe cost more than computing them all on the CPU (62.0 -> 79.4 tok/s with
@@ -2416,10 +2404,8 @@ int main(int argc, char** argv) {
     // async-LRU prompt, 1536 tokens, A/B/A/B): 0.55 decoded 65 tok/s, 0 decoded 69-70 - the GPU's wait for the
     // window's rings fell 4.3 ms/round while the CPU pool took 2.3 more, and prompt speed did not move (the prompt
     // path streams the experts by itself).  So a native pack defaults to 0 (every missed expert on the CPU);
-    // MANTISSA_PCIE_FRAC_NATIVE=0.55 or --pcie-frac bring the share back, and `--calibrate` still sweeps it.
-    double native_base = 0.0;
-    if (const char* v = std::getenv("MANTISSA_PCIE_FRAC_NATIVE")) native_base = std::clamp(std::atof(v), 0.0, 1.0);
-    else if (tc_room) native_base = 0.55;
+    // --pcie-frac brings the share back, and `--calibrate` still sweeps it.
+    const double native_base = tc_room ? 0.55 : 0.0;
     if (o.pcie_frac < 0.0 && native_pack && native_base <= 0.0) {
         o.pcie_frac = 0.0;
         std::fprintf(stderr, "mantissa generate: pcie_frac 0: every missed expert is computed on the CPU (--pcie-frac N "
@@ -3052,11 +3038,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "mantissa generate: expert arena: no SSD spill (%s)\n", why.c_str());
         }
     }
-    // MANTISSA_POOL_WORKERS=n: --pool-workers n where the command line leaves it at 0 (A/B runs of the pool's size)
-    if (const char* v = std::getenv("MANTISSA_POOL_WORKERS"); v != nullptr && *v != '\0' && o.pool_workers == 0) {
-        o.pool_workers = std::max(0, std::atoi(v));
-        std::fprintf(stderr, "mantissa generate: MANTISSA_POOL_WORKERS: --pool-workers %d\n", o.pool_workers);
-    }
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker);
     if (o.no_ple_prefetch) strata::kernels::ple_prefetch_enable(false);
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
@@ -3110,7 +3091,6 @@ int main(int argc, char** argv) {
     //     the routed mass of rank r is taken as (r+1)^-1.2 (fits the sweep's hit rates: K=24/26/28 predicted
     //     99.53/99.34/99.15%, measured 99.5/99.4/99.0%).
     // Up to 3 GPUs every placement is tried; beyond, the layers are shared in proportion to speed.
-    // MANTISSA_SPLIT_MISS_MS tunes the miss cost (a slower CPU: higher).
     const int64_t split_pf_mib = o.prefill_chunk > 0 ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
     auto stage_room = [&](int dev, bool later) -> int64_t {
         const strata::core::OnDevice on(dev);
@@ -3139,7 +3119,7 @@ int main(int argc, char** argv) {
                                  "%.2f GiB for experts\n", dev, sms, khz / 1e6, layer_ms[(size_t) i],
                          (double) cap[(size_t) i] / 1073741824.0);
         }
-        const double miss_ms = std::getenv("MANTISSA_SPLIT_MISS_MS") ? std::atof(std::getenv("MANTISSA_SPLIT_MISS_MS")) : 190.0;
+        constexpr double miss_ms = 190.0;   // per unit of routed mass no cache holds (above)
         std::vector<double> mass(profile.size());
         double total_mass = 0;
         for (size_t r = 0; r < profile.size(); ++r) total_mass += (mass[r] = std::pow((double) r + 1.0, -1.2));
@@ -3338,8 +3318,7 @@ int main(int argc, char** argv) {
                 // cuBLAS and staging state, the verify window ~90 MiB, the host-registered expert tiers' tables ~110 MiB)
                 const int64_t verify_mib = 16 * ((int64_t) o.spec + 2);
                 const int64_t other_mib = 192 + 112;
-                const char* fv = std::getenv("MANTISSA_SERVE_FREE_FLOOR_MIB");
-                const int64_t floor_mib = fv ? std::atoll(fv) : 256;
+                constexpr int64_t floor_mib = 256;
                 const int64_t post_mib = own_mib + verify_mib + other_mib;
                 const int64_t by_floor = ((int64_t) (free_b >> 20) - post_mib - floor_mib) * (1ll << 20) / blob;
                 if (by_floor < slots) {
@@ -4445,21 +4424,12 @@ int main(int argc, char** argv) {
     const auto lend_keep = [&]() -> int64_t { return std::min<int64_t>(128, std::max<int64_t>(16, xcache.slots() / 8)); };
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
         static constexpr int64_t kAutoChunks[] = {16384, 12288, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256};
-        // The largest auto chunk: 16384 (each chunk streams every expert it routes to once, so fewer chunks copy less;
-        // a 21K-token prompt in 2 chunks instead of 3).  MANTISSA_PREFILL_AUTO_MAX: a lower one (8192: as before).
-        static const int64_t kAutoMax = [] {
-            const char* v = std::getenv("MANTISSA_PREFILL_AUTO_MAX");
-            const int64_t m = v ? (int64_t) std::atoll(v) : 16384;
-            return std::max<int64_t>(256, std::min<int64_t>(16384, m)) / 256 * 256;
-        }();
+        // The largest auto chunk is 16384: each chunk streams every expert it routes to once, so fewer chunks copy less
+        // (a 21K-token prompt in 2 chunks instead of 3).
         // at 8192-token chunks nearly every expert streams anyway, so a lent slot costs little: 90% when the
         // copies are DMA from pinned RAM (Q2_0 8192 + a 384-slot ring: 1283 tok/s), 85% when host copies are the
-        // limit (lending more only streams more through them).  MANTISSA_PREFILL_LEND_PCT overrides (tuning).
-        const int64_t kAutoLendPct = [] {
-            const char* v = std::getenv("MANTISSA_PREFILL_LEND_PCT");
-            return v ? (int64_t) std::atoi(v)
-                     : (int64_t) (strata::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85);
-        }();
+        // limit (lending more only streams more through them).
+        const int64_t kAutoLendPct = strata::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85;
         auto slots_for = lend_slots;
         if (o.prefill_auto) {
             const auto fits = [&](int64_t c, int64_t& k) {
@@ -4473,9 +4443,9 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < sizeof kAutoChunks / sizeof kAutoChunks[0]; ++i) {
                 const int64_t c = kAutoChunks[i];
                 int64_t k = 0;
-                if (c > kAutoMax || !fits(c, k)) continue;
+                if (!fits(c, k)) continue;
                 if (grid && i > 0) {   // c fits and the one above does not: the grid steps between them, from the top
-                    for (int64_t t = std::min(kAutoChunks[i - 1], kAutoMax + 256) - 256; t > c; t -= 256) {
+                    for (int64_t t = kAutoChunks[i - 1] - 256; t > c; t -= 256) {
                         int64_t kt = 0;
                         if (fits(t, kt)) { chunk = t; return kt; }
                     }
@@ -4682,21 +4652,13 @@ int main(int argc, char** argv) {
         }
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();
-            if (st > 0) {
-                stage_ver(st).set_split(o.spec_split);
-                stage_ver(st).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
-            }
+            if (st > 0) stage_ver(st).set_split(o.spec_split);
         }
         // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
         const strata::core::PoolMultiFn win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
         void* const win_pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
         mem_mark("the verifier and the drafter's binding");
         ver.set_split(o.spec_split);
-        // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
-        // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
-        // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
-        // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
-        ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         std::vector<int64_t> cur;
         // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens
         // it has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the
@@ -7334,11 +7296,6 @@ int main(int argc, char** argv) {
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         ver.set_split(o.spec_split);
-        // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
-        // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
-        // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
-        // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
-        ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
         const bool pcie_on0 = o.pcie_auto &&
                               pcie_start_on(from_gguf, from_gguf ? gguf_src.resident_blobs() : 0, g.n_layers * g.n_expert);

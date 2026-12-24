@@ -124,8 +124,8 @@ void diag_active_verifier(std::FILE* f) {
 void Verifier::diag(std::FILE* f) const {
     auto rd = [](const uint32_t* p) { return p ? *(const volatile uint32_t*) p : 0u; };
     std::fprintf(f, "  verify window: %d tokens at position %lld, host at layer step %u; the GPU rang %u; flags: "
-                    "served %u, plan (A) %u, copies (B) %u\n", last_t_, (long long) last_pos0_, cur_layer_ + 1,
-                 rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_));
+                    "served %u, plan (A) %u\n", last_t_, (long long) last_pos0_, cur_layer_ + 1,
+                 rd(h_seq_), rd(h_flag_), rd(h_flagA_));
 }
 
 bool Verifier::set_bias(const float* host, std::string& err) {
@@ -166,10 +166,9 @@ Verifier::~Verifier() {
         if (ev_fork_[i]) cudaEventDestroy(ev_fork_[i]);
         if (ev_join_[i]) cudaEventDestroy(ev_join_[i]);
     }
-    if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_pleflag_};
+                     h_flagA_, h_plan_, h_plan_err_, h_pleflag_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -246,7 +245,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
               mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_pleflag_, (void**) &m_pleflag_);
@@ -270,7 +268,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sink_.start2 = h_plan_ + ptr_off + 4 * cap;
         sink_.cap = cap;
         sink_.publish = &Verifier::publish_plan;
-        sink_.fetch = &Verifier::fetch_dma;
         sink_.ctx = this;
     }
 
@@ -328,18 +325,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     Bump real;
     real.base = (uint8_t*) arena_;
     carve(real);
-    sink_.staging = (unsigned long long) staging_;
     sink_.staging_cap = kStagingBlobs;
     (void) TS;
-    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
-        err = "verify: copy stream create failed";
-        return false;
-    }
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "verify: stream create failed";
         return false;
     }
-    // the copy kernel's PCIe share beside the layer's VRAM groups: the copy waits on the link, the groups on VRAM, so
+    // A copy kernel moves the PCIe share.  The copy engine (the native packs' way until 0.1.13) had the host call
+    // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise; issue #31's
+    // thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy kernel needs no host
+    // CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
+    // It runs beside the layer's VRAM groups: the copy waits on the link, the groups on VRAM, so
     // the two overlap (one after the other, the window waited ~7 ms for the copies on the laptop).  The copy takes SMs
     // from the groups: on the laptop (JSON, IQ3_XXS) a window's experts + copy wait 17.6 ms in line, 15.7 with 2 blocks
     // a multiprocessor, 15.0 with 1, 16.5 with a third of one - 1 a multiprocessor.  MANTISSA_PCIE_SIDE=0: in line.
@@ -357,7 +353,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             side_ = nullptr;
         }
         side_blocks_ = sms;
-        if (const char* b = std::getenv("MANTISSA_PCIE_SIDE_BLOCKS")) side_blocks_ = std::max(1, std::atoi(b));
     }
     // the slot offsets on the device, for the plan the all-resident window builds there; without them no such window
     if (hits.slot_off != nullptr && hits.n_slots > 0) {
@@ -842,15 +837,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             // the copy kernel's share: on the side stream, forked here (after the plan's copy) and joined before its
             // groups, so the copy runs beside the VRAM groups; it writes staging and the plan's PCIe pointers, which
             // the VRAM groups do not read
-            const bool side = !no_pcie_ && sink_.pcie_mode == 2 && side_ != nullptr;
+            const bool side = !no_pcie_ && side_ != nullptr;
             auto stage_share = [&](cudaStream_t st, int blocks) {
-                wait_flag_ge(m_flagB_, ring, st);                      // the PCIe share is in staging (DMA) or mapped
-                if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
-                    const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-                    uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, st, blocks);
-                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), st);
-                }
+                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, st, blocks);
+                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), st);
             };
             if (side) {
                 cudaEventRecord(ev_fork_[grp], cs);
@@ -1197,7 +1189,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
-    *(volatile uint32_t*) h_flagB_ = 0;
     *(volatile uint32_t*) h_plan_err_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = T;
@@ -1273,19 +1264,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             *(volatile uint32_t*) h_flagA_ = want;
-            raise_flag(h_flagB_, want);
         }
         *flag = want;
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
     release_ple();
-    progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
+    progress_at("verify window: waiting for the GPU to finish the window (flags A/M raised)", (int64_t) T);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (!ple_ok) { err = "verify: the n-gram rows: " + ple_err; return false; }
-    progress_at("verify window: waiting for the expert copies", (int64_t) T);
-    cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
     if (ar) {
         ++windows_ar;
         if (*(volatile uint32_t*) h_plan_err_ != 0) {
@@ -1381,74 +1369,7 @@ void Verifier::set_plan_slot(int grp) {
     sink_.start2 = base + ptr_off + 4 * cap;
     const int G = groups_[last_t_] > 0 ? groups_[last_t_] : 1;
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-    sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.staging_cap = per;
-}
-
-// Flag B only rises: a host function of an earlier layer may run after a later layer already raised it directly.
-void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
-    volatile long* f = (volatile long*) flag;
-#if defined(_WIN32)
-    long cur = *f;
-    while ((uint32_t) cur < value) {
-        const long prev = _InterlockedCompareExchange(f, (long) value, cur);
-        if (prev == cur) break;
-        cur = prev;
-    }
-#else
-    uint32_t cur = __atomic_load_n((uint32_t*) flag, __ATOMIC_SEQ_CST);
-    while (cur < value && !__atomic_compare_exchange_n((uint32_t*) flag, &cur, value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
-#endif
-}
-
-// The layer's blobs in one call (CUDA 12.8+): on WDDM each cudaMemcpyAsync is a trip through the driver, about 13 us,
-// on the thread that publishes the CPU's work.  MANTISSA_DMA_BATCH=0 keeps one call per blob; a refused batch does too,
-// from then on.
-bool Verifier::dma_batch(Verifier* v, uint8_t* stage, const uint8_t* const* src, int n, size_t bytes) {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-    static std::atomic<bool> on{[] { const char* e = std::getenv("MANTISSA_DMA_BATCH"); return e == nullptr || std::atoi(e) != 0; }()};
-    if (!on.load(std::memory_order_relaxed) || n > (int) kStagingBlobs) return false;
-    void* dst[kStagingBlobs];
-    size_t sizes[kStagingBlobs];
-    for (int i = 0; i < n; ++i) { dst[i] = stage + (size_t) i * bytes; sizes[i] = bytes; }
-    cudaMemcpyAttributes attr = {};
-    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-    attr.srcLocHint.type = cudaMemLocationTypeHost;
-    attr.dstLocHint.type = cudaMemLocationTypeDevice;
-    attr.dstLocHint.id = v->device_ < 0 ? 0 : v->device_;
-    attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
-    size_t attr_idx = 0;
-#if CUDART_VERSION >= 13000
-    const cudaError_t e = cudaMemcpyBatchAsync(dst, (const void* const*) src, sizes, (size_t) n, &attr, &attr_idx, 1, v->copy_);
-#else
-    size_t fail = 0;
-    const cudaError_t e = cudaMemcpyBatchAsync(dst, (void**) src, sizes, (size_t) n, &attr, &attr_idx, 1, &fail, v->copy_);
-#endif
-    if (e == cudaSuccess) return true;
-    (void) cudaGetLastError();
-    on.store(false, std::memory_order_relaxed);
-    std::fprintf(stderr, "verify: batched DMA refused (%s), one copy per blob\n", cudaGetErrorString(e));
-    return false;
-#else
-    (void) v; (void) stage; (void) src; (void) n; (void) bytes;
-    return false;
-#endif
-}
-
-// Plan v0.3 P6: the PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the
-// GPU its VRAM experts; a host function raises flag B when they have landed (the graph waits for it before the PCIe
-// groups).  Staging is split between the two token groups of a split window.
-void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
-    Verifier* v = (Verifier*) ctx;
-    const uint32_t want = v->cur_layer_ + 1;
-    if (n <= 0) { raise_flag(v->h_flagB_, want); return; }
-    uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
-    if (!dma_batch(v, stage, src, n, bytes))
-        for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
-    FlagSet& fs = v->flag_sets_[v->cur_layer_ % (sizeof v->flag_sets_ / sizeof v->flag_sets_[0])];
-    fs.flag = v->h_flagB_;
-    fs.value = want;
-    cudaLaunchHostFunc(v->copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
 }
 
 void Verifier::publish_plan(void* ctx) {

@@ -6013,25 +6013,13 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
 bool experts_mma_fits(int ty_gate, int ty_up, int ty_down, int C, int F) {
     return ty_gate == kNVFP4 && ty_up == kNVFP4 && ty_down == kNVFP4 && C % 64 == 0 && F % 64 == 0;
 }
-static int experts_mma_split(bool gate) {
-    static const int wg = getenv("IK2_EXPERT_MMA_SPLIT") ? atoi(getenv("IK2_EXPERT_MMA_SPLIT")) : 8;
-    static const int wd = getenv("IK2_EXPERT_MMA_SPLIT_DOWN") ? atoi(getenv("IK2_EXPERT_MMA_SPLIT_DOWN")) : 4;
-    return gate ? wg : wd;
-}
 template <bool Gate>
 static void launch_experts_mma(const uint8_t* const* blob, int S, size_t off, const uint16_t* x16, int x_ld, int C,
                                int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* h, float* y,
                                cudaStream_t s) {
-    const int w = experts_mma_split(Gate);
+    constexpr int W = Gate ? 8 : 4;   // the warps of a block
     const dim3 g((unsigned) (Gate ? F / 8 : C / 16), (unsigned) S);
-#define IK2_MMA_LAUNCH(W) experts_mma_kernel<Gate, W><<<g, W * 32, 0, s>>>(blob, off, C, F, x16, x_ld, h, y, sg, su, gcap, ucap)
-    if (w == 1) IK2_MMA_LAUNCH(1);
-    else if (w == 2) IK2_MMA_LAUNCH(2);
-    else if (w == 3) IK2_MMA_LAUNCH(3);
-    else if (w == 6) IK2_MMA_LAUNCH(6);
-    else if (w == 8) IK2_MMA_LAUNCH(8);
-    else IK2_MMA_LAUNCH(4);
-#undef IK2_MMA_LAUNCH
+    experts_mma_kernel<Gate, W><<<g, W * 32, 0, s>>>(blob, off, C, F, x16, x_ld, h, y, sg, su, gcap, ucap);
 }
 void experts_gate_up_swiglu_mma(const uint8_t* const* blob, int S, size_t eb0, const uint16_t* x16, int C, int F,
                                 const float* sg, const float* su, float gcap, float ucap, uint16_t* h,

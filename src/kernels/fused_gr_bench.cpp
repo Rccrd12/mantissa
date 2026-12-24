@@ -1,8 +1,8 @@
 // src/kernels/fused_gr_bench.cpp - the multi-token hyper-connection read's kernels, timed on this card.
 //
 // For each window size T = 1..8 it times the read (norm, down, up) with every choice of FusedGrChoice, checks that
-// each choice writes the same bits as the kernels of before (MANTISSA_HC_DOWN_QS=0, MANTISSA_HC_UP_PF=0,
-// MANTISSA_HC_NORM_REG=0), and prints the fastest choice a window size as the environment variables that ask for it.
+// each choice writes the same bits as the kernels of before (all of them 0), and prints the fastest choice a window
+// size, as fused_gr.cu's g_choice holds them.
 // The weights are Qwen4 35B-A3B's shape (n_embd 2048, hc_lr 256) in the GGUF's Q8_0, and each call of a timed run
 // reads another copy of them, more than the L2 holds, as a decode window reads 80 layers' weights from VRAM.
 //   fused_gr_bench [--bf16] [--reps N]
@@ -232,7 +232,7 @@ int main(int argc, char** argv) {
     fused_gr_set_choice(saved);
     std::printf("\n  the read, all window sizes together: %.1f us before, %.1f us with the fastest choices (%.2fx)\n",
                 sum_before, sum_best, sum_before / sum_best);
-    std::printf("  MANTISSA_HC_DOWN_QS=%s MANTISSA_HC_UP_PF=%s MANTISSA_HC_NORM_REG=%d\n", table(best.down).c_str(),
+    std::printf("  g_choice = {{%s}, {%s}, %d}\n", table(best.down).c_str(),
                 table(best.up).c_str(), pick.norm * 2 >= T8 ? 1 : 0);
     std::printf("fused_gr_bench: %s\n", bad ? "FAILED (a choice changed the bits)" : "every choice wrote the same bits");
     return bad ? 1 : 0;

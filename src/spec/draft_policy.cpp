@@ -35,16 +35,6 @@ constexpr double kStale = 256.0;      // rounds without a measurement after whic
 // moves with what the window reads, not only with its size (RTX 5070 Laptop, JSON, UD-IQ4_XS: one 121 ms round of
 // 8 rows kept 7 rows chosen for 189 rounds; 8 rows committed 0.112 tokens a ms, 7 rows 0.100)
 constexpr double kRecheck = 32.0;
-// MANTISSA_WINDOW_RECHECK=n: n rounds in place of kRecheck (0: kStale's, the behaviour before; an A/B arm)
-double recheck_rounds() {
-    static const double r = [] {
-        const char* v = std::getenv("MANTISSA_WINDOW_RECHECK");
-        if (v == nullptr || *v == '\0') return kRecheck;
-        const int n = std::atoi(v);
-        return n <= 0 ? kStale : (double) n;
-    }();
-    return r;
-}
 constexpr double kTryOdds = 0.5;      // a size not known well enough is tried while its drafts all hold this often
 constexpr double kOddsDecay = 0.995;  // the block drafts' acceptance table: older drafts fade (per cell)
 
@@ -200,7 +190,7 @@ bool DraftPolicy::stale(int rows) const {
 }
 
 bool DraftPolicy::due(int rows) const {
-    return cost_n_[(size_t) band_][rows] > 0 && rounds_ - last_[(size_t) band_][rows] > recheck_rounds();
+    return cost_n_[(size_t) band_][rows] > 0 && rounds_ - last_[(size_t) band_][rows] > kRecheck;
 }
 
 bool DraftPolicy::unsure(int rows) const { return cost_n_[(size_t) band_][rows] < kProbes || due(rows); }

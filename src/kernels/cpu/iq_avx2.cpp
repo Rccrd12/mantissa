@@ -834,16 +834,10 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
     }
 }
 
-// MANTISSA_ROW_PREFETCH=N: the row loops prefetch the weight row N rows ahead (gate and up both) into L2 - a measurement
-// knob for small CPU expert phases (a few MB a layer over many cores), where the hardware streamers start again at
-// every 4 KB page; 0 (the default) prefetches nothing.  The arithmetic is unchanged.
-inline int row_prefetch() {
-    static const int n = [] {
-        const char* v = std::getenv("MANTISSA_ROW_PREFETCH");
-        const int k = v != nullptr ? std::atoi(v) : 0;
-        return k < 0 ? 0 : k > 64 ? 64 : k;
-    }();
-    return n;
+bool g_row_prefetch = false;   // iq256_set_row_prefetch
+// how many rows of `row_bytes` that is
+inline int prefetch_rows(size_t row_bytes) {
+    return g_row_prefetch ? (int) (2048 / (row_bytes > 0 ? row_bytes : 1)) + 1 : 0;
 }
 
 inline void prefetch_row(const uint8_t* p, size_t bytes) {
@@ -858,7 +852,7 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const int nb = n / QK_K;
     float g[NT], u[NT];
     const bool pd = TY == 29 && iq1m_pdep();
-    const int pf = row_prefetch();
+    const int pf = g_row_prefetch ? 1 : 0;
     for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) {
         prefetch_row(blob + (size_t) r * gu_row, gu_row);
         prefetch_row(blob + up_off + (size_t) r * gu_row, gu_row);
@@ -880,7 +874,7 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     const bool pd = TY == 29 && iq1m_pdep();
-    const int pf = row_prefetch() > 0 ? (int) ((size_t) row_prefetch() * 2048 / (row_bytes > 0 ? row_bytes : 1)) + 1 : 0;
+    const int pf = prefetch_rows(row_bytes);
     for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) prefetch_row(w + (size_t) r * row_bytes, row_bytes);
     for (int r = r0; r < r1; ++r) {
         if (pf > 0 && r + pf < r1) prefetch_row(w + (size_t) (r + pf) * row_bytes, row_bytes);
@@ -1053,8 +1047,8 @@ IQ256_VNNI_ATTR float dot1_iq3_xxs_vnni(const uint8_t* row, int nb, const block_
 // IQ2_XXS (a gate/up type) on AVX2, one token: ggml's dot with its decode moved off Broadwell's shuffle port - each
 // half's four grid rows and four sign rows by broadcast loads + blends (tab4) instead of set_epi64x's inserts.  The
 // bytes, the integer lanes and the float steps are ggml's, so the result is its dot bit for bit.
-// MANTISSA_IQ_PF_ROWS=<n> (default 2, 0 off): prefetch the row n ahead while a row runs - a thread's run of rows is
-// short (a lane call's ~100 rows), and the L2 streamer stops at every 4 KB page.
+// `pf`: a row ahead, prefetched while this one runs - a thread's run of rows is short (a lane call's ~100 rows), and the
+// L2 streamer stops at every 4 KB page.
 inline float dot1_iq2_xxs(const uint8_t* row, int nb, const block_q8_K* y, const uint8_t* pf) {
     static const auto signs_tab = [] {   // ggml's keven_signs_q2xs: per 7-bit index, 8 bytes of +1 / -1
         std::array<uint64_t, 128> t{};
@@ -1210,13 +1204,10 @@ template <int TY>
 void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
     if constexpr (TY == 16) {
-        static const int pf_rows = [] {
-            const char* v = std::getenv("MANTISSA_IQ_PF_ROWS");
-            return v != nullptr ? std::max(0, std::atoi(v)) : 2;
-        }();
+        constexpr int pf_rows = 2;
         for (int r = r0; r < r1; ++r) {
             const uint8_t* row = w + (size_t) r * row_bytes;
-            const uint8_t* pf = pf_rows > 0 && r + pf_rows < r1 ? row + (size_t) pf_rows * row_bytes : nullptr;
+            const uint8_t* pf = r + pf_rows < r1 ? row + (size_t) pf_rows * row_bytes : nullptr;
             for (int t = 0; t < nt; ++t) {
                 const block_q8_K* y = (const block_q8_K*) act[t];
                 out[t][r] = dot1_iq2_xxs(row, nb, y, t == 0 ? pf : nullptr);
@@ -1227,7 +1218,7 @@ void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, in
 #if defined(IQ256_K_VNNI)
     if ((TY == 18 || TY == 21) && iq_vnni()) {
         static const bool gather = [] { const char* v = std::getenv("MANTISSA_IQ3_GATHER"); return v == nullptr || std::atoi(v) != 0; }();
-        const int pf = row_prefetch() > 0 ? (int) ((size_t) row_prefetch() * 2048 / (row_bytes > 0 ? row_bytes : 1)) + 1 : 0;
+        const int pf = prefetch_rows(row_bytes);
         for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) prefetch_row(w + (size_t) r * row_bytes, row_bytes);
         for (int r = r0; r < r1; ++r) {
             const uint8_t* row = w + (size_t) r * row_bytes;
@@ -1272,6 +1263,7 @@ bool iq256_supported(int type) noexcept {
            type == 13 || type == 14;
 }
 
+void iq256_set_row_prefetch(bool on) noexcept { g_row_prefetch = on; }
 void iq256_set_q5k_fused(bool fused) noexcept { q5k_fused.store(fused); }
 
 bool iq256_k_vnni() noexcept { return k_vnni(); }   // (cpuid alone: AVX-VNNI implies AVX2)

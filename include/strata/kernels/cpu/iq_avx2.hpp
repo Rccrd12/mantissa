@@ -12,6 +12,10 @@
 namespace strata::kernels::cpu {
 
 bool iq256_supported(int ggml_type) noexcept;
+/// The row loops prefetch the weight rows about 2 KB ahead (gate and up both) into L2: for small CPU expert phases (a few
+/// MB a layer over many cores), where the hardware streamers start again at every 4 KB page.  Off until asked, before
+/// the first rows run; the arithmetic is the same.
+void iq256_set_row_prefetch(bool on) noexcept;
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.
 void iq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                    int nt, float* const* ff, int r0, int r1);
