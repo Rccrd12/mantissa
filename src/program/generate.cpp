@@ -685,7 +685,7 @@ double pcie_frac_for_gbps(double gbps, double base) {
 // MANTISSA_FAULT_TRACE=1: the process's page faults (Windows: soft and hard; Linux: major) split by decode phase, to find
 // which memory the OS keeps taking away under pressure (~125k faults/s at 30 GB of 32 on the 8 GB laptop, Qwen4 35B).
 // One GetProcessMemoryInfo per phase boundary: a few us a round, off by default.
-// MANTISSA_WINDOW_TRACE=1: a line on stderr each DFlash 2 window (server loop): its size, what it kept, its time, and
+// MANTISSA_WINDOW_TRACE=1: a line on stderr each window (server loop; an MTP's says so): its size, what it kept, its time, and
 // every size's cost, chain and tokens a millisecond as the policy saw them when it chose
 // The RTX 50's default PCIe share (Options::pcie_auto): decoding starts at 0, and every period (48 windows and 1 GB of
 // expert rows on the CPU) the CPU's speed over its rows phases is set against the link's probe.  Under it the share
@@ -6510,9 +6510,9 @@ int main(int argc, char** argv) {
                             ver.set_no_pcie(c < 0);
                             for (int st = 0; st < split_drive.n; ++st) split_drive.pcie_num[st] = drive.d.pcie_num;
                         }
-                    if (window_trace() && df_now)
-                        std::fprintf(stderr, "WT p=%lld n=%d T=%d a=%d ms=%.2f sfx=%d |%s\n", (long long) p, df_n, T, a, rms,
-                                     from_sfx ? 1 : 0, wt_line.c_str());
+                    if (window_trace())   // (an MTP round too, with no sizes to weigh: two answers' lines compare the drafters)
+                        std::fprintf(stderr, "WT p=%lld n=%d T=%d a=%d ms=%.2f sfx=%d%s |%s\n", (long long) p, df_now ? df_n : 0, T, a,
+                                     rms, from_sfx ? 1 : 0, cold ? " cold" : "", df_now ? wt_line.c_str() : " MTP");
                 }
                 // A CHECKPOINT INSIDE THE ANSWER (--decode-cache-every): the state after everything consumed so far,
                 // which the session holds after the commit (taken once the draft and the adaptive tier are done:
