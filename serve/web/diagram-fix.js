@@ -83,12 +83,24 @@ function tidyState(lines) {
 // a relation's names and label with a space in quotes; what follows a column's name and keys is its note
 function tidyEr(lines) {
   const q = (s) => /^[\p{L}\p{N}_-]+$/u.test(s) || /^".*"$/.test(s) ? s : quoted(s);
+  let table = false;
   return lines.map((l) => {
+    if (/\{\s*$/.test(l)) table = true;
+    else if (/^\s*\}/.test(l)) table = false;
+    else if (table) l = column(l);
     const r = /^(\s*)(.+?)\s+([|}][|o](?:--|\.\.)[|o][|{])\s+([^:]+?)\s*(?::\s*(.*?))?\s*$/.exec(l);
     if (r) return `${r[1]}${q(r[2])} ${r[3]} ${q(r[4])} : ${r[5] ? q(r[5]) : '""'}`;
-    const c = /^(\s*)([^\s{}"]+)\s+([^\s{}"]+)((?:[\s,]+(?:PK|FK|UK)\b)*)\s+([^"{}]+?)\s*$/.exec(l);
+    const c = /^(\s*)([^\s{}"]+)\s+([^\s{}"]+)((?:[\s,]+(?:PK|FK|UK)\b)*)\s+(?!(?:PK|FK|UK)\b)([^"{}]+?)\s*$/.exec(l);
     return c ? `${c[1]}${c[2]} ${c[3]}${c[4]} ${quoted(c[5])}` : l;
   });
+}
+// a column is its type, its name, its keys: `intAmount` lost the space between them, a name alone gets a dash for a type
+function column(l) {
+  return l.replace(/\([^()"]*\)/, (e) => e.replace(/\s+/g, "")).replace(/\b(PK|FK|UK)\s+(?=(?:PK|FK|UK)\b)/g, "$1, ")
+    .replace(/^(\s*)([^\s"{}]+)(?=\s*(?:".*")?\s*$)/, (all, pad, word) => {
+      const glued = /^(big|small)?(int|integer|string|varchar|char|text|date|datetime|timestamp|time|decimal|numeric|float|double|bool|boolean|uuid)(?=[\p{Lu}_])_?/u.exec(word);
+      return glued ? `${pad}${glued[0].replace(/_$/, "")} ${word.slice(glued[0].length)}` : `${pad}_ ${word}`;
+    });
 }
 function tidySequence(lines) {
   return lines.map((l) => {
@@ -228,10 +240,16 @@ function fixFlow(lines) {
       if (own) return `${pad}subgraph ${own[1]}[${quoted(own[2])}]`;
       return /^[\p{L}\p{N}_-]+$/u.test(sub[1]) ? l : `${pad}subgraph ${slug(sub[1])}[${quoted(sub[1])}]`;
     }
-    const f = flowLine(l.trim().replace(/;\s*$/, ""), ids);
+    const f = flowLine(shut(l.trim().replace(/;\s*$/, "")), ids);
     return f === null ? l : pad + f;
   });
 }
+// a label in quotes closed by the wrong bracket, by one too many or by none: A["text"} is A["text"].  Only on a line whose
+// labels are all in quotes: elsewhere a bracket may be the label's own
+const CLOSED = {"(((": ")))", "((": "))", "([": "])", "[[": "]]", "[(": ")]", "{{": "}}", "[": "]", "(": ")", "{": "}"};
+const LABEL = /(\(\(\(|\(\(|\(\[|\[\[|\[\(|\{\{|[[({])\s*("[^"]*")\s*[\])}]*/g;
+const shut = (s) => /[[\](){}]/.test(s.replace(LABEL, "").replace(/"[^"]*"/g, "")) ? s
+  : s.replace(LABEL, (all, open, label) => open + label + CLOSED[open]);
 // a line of nodes and links, read piece by piece; null when it is not one
 function flowLine(s, ids) {
   let rest = s, out = "", links = [];

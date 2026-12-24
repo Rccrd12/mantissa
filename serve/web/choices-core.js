@@ -11,9 +11,9 @@ const QUESTIONS = 3;                              // the most in one block: past
 const REMIND = 2;                                 // how many typed messages after a question still carry its reminder
 
 // what the model is told, after the note on the cards (chats.js builtInNotes)
-export const ASK_NOTE = "Questions with choices: when a request leaves open something only the user can decide and it changes what you would do, ask before you start instead of guessing. Write one short line, then a fenced block whose language is mantissa-ask, and end your answer there: the choice comes as the next message. Per question a line ? question, then 2 to 4 options, each a line - option: what it means in a few words; the one you would recommend, at most one, starts with + instead of -. At most 3 questions in one block. Copy this shape exactly:\n\n" +
+export const ASK_NOTE = "Questions with choices: when a request leaves open something only the user can decide and it changes what you would do, ask before you start instead of guessing. Write one short line, then a fenced block whose language is mantissa-ask, and end your answer there: the choice comes as the next message. Per question a line ? question, then 2 to 4 options, each a line - option: what it means in a few words; the one you would recommend, at most one, starts with + instead of - (none when the answer is a fact only the user knows). At most 3 questions in one block. Copy this shape exactly:\n\n" +
   "```mantissa-ask\n? What should the site do first?\n+ Show the menu: one page, quick to read\n- Take bookings: a form and a calendar\n- Tell the story: photos of the kitchen and the people\n```\n\n" +
-  "The chat letters the options A, B, C in the order you write them, so never write the letters yourself; the user may call one by its letter. Most requests need no question: never ask what you can work out, what hardly matters, or what the user already said, and never ask again what was answered. When the user answers in words and that picks an option, by its letter, its name or its meaning, or leaves the choice to you, the first line of your answer is [choice: B], with that option's letter, alone on its line; for several questions one letter each, in their order, and - for one left open, as [choice: B, -, A]. The chat lights that option and never shows the line. Write the question and the options in the language the user writes in.";
+  "The chat letters the options A, B, C in the order you write them, so never write the letters yourself; the user may call one by its letter. Most requests need no question: never ask what you can work out, what hardly matters, or what the user already said, and never ask again what was answered. When the user answers in words, the first line of your answer, alone and before you call any tool, says which option that is: [choice: B] with its letter, also when the user only describes it or leaves the choice to you, or [choice: -] when it is none of them; for several questions one letter each, in their order, as [choice: B, -, A]. The chat lights that option and never shows the line. Write the question and the options in the language the user writes in.";
 
 // ------------------------------------------------------------------ the block
 const BLOCK = /(?:^|\n)[ \t]*(`{3,}|~{3,})[ \t]*(?:mantissa|lumo)-(?:ask|questions?)\b[ \t]*([^\n]*)\n([\s\S]*?)(?:\n[ \t]*\1[`~]*[ \t]*(?=\n|$)|$)/gi;
@@ -32,11 +32,15 @@ function option(sign, text) {
 // so far; whole, a question needs two options.
 export function parseAsk(body, title = "", open = false) {
   const out = [];
-  let at = null;
+  let at = null, gap = false;
   for (const line of body.replace(/\r\n?/g, "\n").split("\n")) {
     const t = line.trim();
+    if (!t) gap = true;
     if (!t || /^[-+*•?>#]+$/.test(t)) continue;
-    const ask = /^(?:\?+|#+)\s*(\S.*)$/.exec(t), opt = /^(?:([-+*•])|\d+[.)]|\(?[A-Fa-f][).:])\s+(\S.*)$/.exec(t);
+    // (after a blank line, a - that asks is the next question, not one more option)
+    const next = gap && at && at.options.length > 1 ? /^[-*•]\s+(\S.*\?)$/.exec(t) : null;
+    gap = false;
+    const ask = next || /^(?:\?+|#+)\s*(\S.*)$/.exec(t), opt = /^(?:([-+*•])|\d+[.)]|\(?[A-Fa-f][).:])\s+(\S.*)$/.exec(t);
     if (ask) out.push(at = {q: plain(ask[1]), options: []});
     else if (opt) {
       if (!at) out.push(at = {q: plain(title), options: []});
@@ -67,14 +71,15 @@ export function questionsOf(m) {
 }
 
 // ------------------------------------------------------------------ the line that says which option the user's words chose
-const MARK = /^[ \t]*[*_`]{0,3}\[[ \t]*(?:choices?|scelt[ae])\b[ \t]*[:=]?[ \t]*([^\]\n]{0,60})\][*_`.]{0,3}[ \t]*$/gim;
+// (alone on its line, or the answer goes on right after it: then only with letters in it)
+const MARK = /^[ \t]*[*_`]{0,3}\[[ \t]*(?:choices?|scelt[ae])\b[ \t]*(?:[:=]?[ \t]*([^\]\n]{0,60})\][*_`.]{0,3}[ \t]*$|[:=][ \t]*([A-F\d ,;.–—-]{1,40})\][*_`.]{0,3}[ \t]+(?=\S))/gim;
 const MARK_BEGUN = /(^|\n)[ \t]*[*_`]{0,3}\[[ \t]*(?:c(?:h(?:o(?:i(?:c(?:e[^\]\n]{0,60})?)?)?)?)?)?$/i;
 // the letters in an answer's lines: [{n: the question's number or null, k: the option's index or null}]
 export function marksOf(m) {
   const text = (m && m.role === "assistant" && m.text) || "";
   if (!text.includes("[")) return [];
   return [...text.matchAll(MARK)].map((x) => {
-    const words = /^[a-f](?:\s*,\s*[a-f-])*$/.test(x[1].trim()) ? x[1].toUpperCase() : x[1];
+    const said = x[1] ?? x[2], words = /^[a-f](?:\s*,\s*[a-f-])*$/.test(said.trim()) ? said.toUpperCase() : said;
     const out = [];
     let n = null;                                 // ("1. B" and "1B": the first question's)
     for (const w of words.split(/[\s,;/]+/)) {
@@ -136,8 +141,8 @@ export function typedAnswer(ms) {
     ? `(chosen: ${LETTERS[st.picks[q]]} = ${x.options[st.picks[q]].label})`
     : x.options.map((o, k) => `${LETTERS[k]} = ${o.label}`).join(", "))).join("\n");
   const about = `(About your question${many ? "s" : ""} above, still open:\n${list}\n` +
-    "If this message picks an option, by its letter, its name or its meaning, or leaves the choice to you, the first line of your answer is " +
-    (many ? "[choice: B, -, A], one letter for each question in order and - for one left open," : "[choice: B], with that option's letter,") +
-    " alone on its line; then go on. If it picks none, or only rules one out, leave that line out. Answer in the language of the user's own words, not of this note.)";
+    `Begin your answer with a line that says which option${many ? "s" : ""} this message picks, alone on its line, before anything else and before you call any tool: ` +
+    (many ? "[choice: B, -, A], one for each question in order, the option's letter or - when it picks none. " : "[choice: B] with the option's letter, or [choice: -] when it picks none. ") +
+    "Describing an option in other words picks it, and so does leaving the choice to you: then say the one you take. Ruling one out, wanting something else or asking something picks none. Then go on, in the language of the user's own words, not of this note.)";
   return {about, ...(st.picks.some((k, q) => k != null && !st.sent[q]) ? {picks: st.picks} : {})};
 }
