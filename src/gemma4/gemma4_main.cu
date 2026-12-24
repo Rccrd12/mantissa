@@ -1520,7 +1520,7 @@ struct Engine {
     bool attn_blocks = false;
     // --arch-untested: an architecture not in load()'s checked list, composed from its ModelSpec all the same
     bool any_arch = false;
-    // --mtp-nextn 1 (the default): a GGUF's own MTP block (nextn_predict_layers: DeepSeek V3, GLM-4.x, Ling 2 ...) as the
+    // --mtp-nextn 1: a GGUF's own MTP block (nextn_predict_layers: DeepSeek V3, GLM-4.x, Ling 2 ...) as the
     // drafter.  The block is one more layer of the model's kinds, run by the same code as the others (its experts in
     // the same cache, the CPU lane beside it), after the model's own: layer n_trunk.  nextn_want asks, nx says it runs.
     bool nextn_want = false, nx = false;
@@ -5591,9 +5591,9 @@ int main(int argc, char** argv) {
     // (Gemma 4 26B-A4B on the RTX 5070 Laptop, min-p 0.6, 3 prompts x 4 answers: k 2 59 tok/s, k 3 64, k 4 68, with 82, 79
     //  and 78% of the guesses kept; k 6 54 against k 4's 67)
     int mtp_k = 4;   // (the most guesses a round; DraftPolicy picks 0 .. mtp_k each round)
-    // --mtp-nextn: the GGUF's own MTP block as the drafter, when it has one - with --serve unless 0; a --tokens run only
-    // with 1 (its tokens then come from passes of several, which may round a near tie the other way)
-    int mtp_nextn = -1;
+    // --mtp-nextn: the GGUF's own MTP block as the drafter.  Off by default: GLM-4.7-Flash UD-Q4_K_XL on the RTX 5070 Laptop
+    // writes 40 tok/s with it and 51 without (55% of its guesses hold, and its experts are missed as the others')
+    bool mtp_nextn = false;
     std::string nextn_file;
     // the suffix drafter (src/spec/suffix_drafter.cpp, the Qwen4 engine's prompt lookup): any model's guesses, the
     // tokens that followed the longest earlier occurrence of the context's end - --suffix N: matches of N tokens or
@@ -5639,7 +5639,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-nextn") {   // 0, 1 or an MTP-only GGUF
             const std::string v = next();
             if (v == "0" || v == "1") mtp_nextn = v == "1";
-            else { mtp_nextn = 1; nextn_file = v; }
+            else { mtp_nextn = true; nextn_file = v; }
         }
         else if (a == "--suffix-k") suffix_k = std::max(1, std::min(8, std::atoi(next().c_str())));
         else if (a == "--mtp-min-p") mtp_min_p = (float) std::atof(next().c_str());
@@ -5652,7 +5652,7 @@ int main(int argc, char** argv) {
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
                       "                [--arch-untested (INFO arch_checked=0: --serve's PPL SKIP IDS lets the server check it)]\n"
                       "                [--mtp ASSISTANT.gguf [--mtp-k 4] [--mtp-min-p 0.6]] [--suffix 3 (0: off)] [--suffix-k 3]\n"
-                      "                [--mtp-nextn 0|1|MTP.gguf (the GGUF's own MTP block as the drafter, or an MTP-only GGUF's; --serve's default 1)]\n"
+                      "                [--mtp-nextn 0|1|MTP.gguf (the GGUF's own MTP block as the drafter, or an MTP-only GGUF's; off by default)]\n"
                       "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]\n"
                       "                [--vision (--serve takes pictures: GENI requests, embeddings from mantissa-vision)]");
             return 0;
@@ -5671,7 +5671,7 @@ int main(int argc, char** argv) {
     if (suffix_min == 0) suffix_k = 0;
     e.cpu_max_t = std::max(cpu_max_t, (mtp.empty() ? 0 : mtp_k) + 1);
     e.cpu_max_t = std::max(e.cpu_max_t, suffix_k + 1);
-    e.nextn_want = (mtp_nextn < 0 ? serve : mtp_nextn == 1) && mtp.empty() && dump.empty();
+    e.nextn_want = mtp_nextn && mtp.empty() && dump.empty();
     if (e.nextn_want) e.cpu_max_t = std::max(e.cpu_max_t, mtp_k + 1);
     e.nextn_file = nextn_file;
     e.admit_per_layer = admit_n;

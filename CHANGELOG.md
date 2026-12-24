@@ -20,6 +20,9 @@ experts go to the GPU 16 at a time while the next layer's are copied. GLM-4.7-Fl
 46 tok/s where it fell to 9. The drafter guesses up to 4 tokens a round and stops at an unlikely one, and the guesses
 taken from the conversation are as many as pay for themselves.
 
+**GLM-4.7-Flash and other files with an MTP block of their own no longer draft with it by default**: on 8 GB GLM writes 40
+tok/s with it and 51 without. `--mtp-nextn 1` turns it on.
+
 **Inkling 2 Mini writes about 10% faster**, with the same tokens: the CPU computes the NVFP4 experts with 16-bit
 integers.
 
