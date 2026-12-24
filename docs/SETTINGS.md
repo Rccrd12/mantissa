@@ -303,7 +303,8 @@ a size probed a few times kept its quiet rounds; 8 rows' capture (283 ms) and a 
 
 **The PCIe share of a short prompt.** A message of up to 64 tokens (`--short-read`) is read a window of 7 or 8 tokens at a
 time. Without `--pcie-frac` the engine times these windows with 35% of the missing experts over PCIe and with the answer's
-share, and reads the next ones the faster way.
+share, and reads the next ones the faster way: seven messages of about 60 tokens in 412 ms on average with the MTP, 453
+before, and in 394 with DFlash 2, 428 before.
 
 **The PCIe share (with `--pcie-frac N`).** Of a layer's experts missing from VRAM, a share goes over PCIe only on a
 layer with 4 or more of them (as Basalt does; `MANTISSA_PCIE_MIN_MISS=n` sets the 4), the ones with the most rows first

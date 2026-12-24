@@ -42,8 +42,8 @@ gained most, 106 to 120 tok/s; Italian prose gained nothing.
 average over nine prompts, against 91.2 with DFlash 2. It is ahead on prose and chat, DFlash 2 on code and maths. Saving a
 model's settings brings an older config to it.
 
-**A short message is read faster by Qwen4 35B A3B**: part of its experts can cross to the GPU while it is read, when that
-is faster on the PC.
+**Qwen4 35B A3B reads a message of about 60 tokens 9% faster**: part of its experts can cross to the GPU while it is
+read, when that is faster on the PC.
 
 **Drafting Auto chooses by how predictable the text is.** It was 10% faster than the old rule over nine prompts. With both
 drafters loaded a round still costs more than with one, so on text of one kind the right drafter alone is faster.
