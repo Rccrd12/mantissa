@@ -30,9 +30,8 @@ inline bool read_layers_whole(int picked, int n_expert, int min_pct) {
 
 // how far the cache's pick counts are shifted right once a prompt of n tokens is read: the prompt then weighs about
 // what 16 generated tokens do, whatever its length, and a short message leaves the conversation's counts as they were.
-// 8 from 4,096 tokens on (`most`, NEMO_FREQ_SHIFT; 31 clears the counts after any prompt)
+// 8 from 4,096 tokens on (`most`)
 inline int prompt_fade_shift(int n, int most) {
-    if (most >= 31) return most;
     int s = 0;
     while (s < most && (n >> (s + 5)) > 0) ++s;   // (log2(n / 16), rounded down)
     return s;

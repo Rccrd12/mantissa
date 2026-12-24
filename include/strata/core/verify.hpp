@@ -157,13 +157,8 @@ public:
     /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
     /// of the other (default on).  Set before the first `run`.
     void set_split(bool on) { split_ = on; }
-    /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
-    /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
-    /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
-    /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
-    void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
     /// the pool never plans a PCIe share (--pcie-frac 0, the DFlash 2 default): the window leaves out that path - the
-    /// wait for flag B and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. The windows are
+    /// copy kernel and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. The windows are
     /// captured once with the path and once without, each at its first use, so it can change from a window to the next.
     void set_no_pcie(bool on) { no_pcie_ = on; }
     /// The host's residency table (n_layers x n_expert: a VRAM slot, or < 0), which the engine keeps current.  A window
@@ -266,13 +261,6 @@ private:
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
-    uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
-    cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
-    struct FlagSet { uint32_t* flag; uint32_t value; };
-    FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
-    static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
-    static bool dma_batch(Verifier* v, uint8_t* stage, const uint8_t* const* src, int n, size_t bytes);
-    static void raise_flag(uint32_t* flag, uint32_t value);
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     GpuPlanSink sink_;

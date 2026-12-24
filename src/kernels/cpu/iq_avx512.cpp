@@ -32,12 +32,9 @@ inline uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); retur
 inline uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 inline uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 
-// E-2: software prefetch distance in bytes (MANTISSA_IQ_PREFETCH; 0 = off): -2-3% gate/up time on IQ3_S decode
+// E-2: software prefetch distance in bytes: -2-3% gate/up time on IQ3_S decode
 // (the rows are read at ~30 GB/s by 6 cores, near what DDR5 with 4 KB pages gives: the pool is memory-bound)
-const int prefetch_ahead = [] {
-    const char* v = std::getenv("MANTISSA_IQ_PREFETCH");
-    return v ? std::atoi(v) : 2048;
-}();
+constexpr int prefetch_ahead = 2048;
 
 // Q5_K's min term: ggml's `summs += dmin * sum` is one scalar line that GCC and Clang contract into an fmadd and MSVC
 // does not; native_expert.cpp's check picks the form this build's ggml-cpu took (this file is built without

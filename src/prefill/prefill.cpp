@@ -113,16 +113,14 @@ double g_pinned_share = 1.0;
 // The streamed ring: 384 slots when (nearly) every streamed expert is DMA'd from pinned RAM - measured on Q2_0,
 // 8192-token chunks: 96 slots 1153 tok/s, 384 1294 (the next layer's experts arrive during its attention half) -
 // and 96 when a large share goes through host copies (IQ3_S on 64 GB, a third unpinned: 96 slots 1216, 256 1070 -
-// the host copies are the limit and the bigger ring only takes cache slots).  MANTISSA_PREFILL_RING overrides.
+// the host copies are the limit and the bigger ring only takes cache slots).
 bool dg_wanted();
 // With the direct groups (dg_wanted) and host copies the limit, 144: a group waits for its last expert, so a deeper
 // ring keeps the copies ahead - an RTX 5070 Laptop (UD-IQ4_XS, 74% pinned, chunks of 6144 either way) read 16K / 32K
 // tokens at 1,856 / 1,904 tok/s with 144 slots against 1,805 / 1,892 with 96 ('wait copy' 947 -> 309 ms at 32K);
 // 192 lowered the auto chunk to 4096.
 inline int ring_slots(size_t T) {
-    const char* v = std::getenv("MANTISSA_PREFILL_RING");
-    const int r = v ? std::atoi(v) : (g_pinned_share >= 0.9 ? 384 : dg_wanted() ? 144 : 96);
-    const int big = r < 16 ? 16 : r > RING_MAX ? RING_MAX : r;
+    const int big = g_pinned_share >= 0.9 ? 384 : dg_wanted() ? 144 : 96;
     return (int64_t) T >= STREAM_ALL_MIN ? big : STAGE;
 }
 // The ring's block: its slots plus room for the tails of the direct groups' buffers (one gate/up and one down tail
@@ -132,15 +130,9 @@ inline uint64_t slot_stride() { return ((uint64_t) MAXBLOB() + 256 + 255) & ~255
 inline uint64_t ring_bytes(int ring) {
     return (uint64_t) ring * slot_stride() + 2ull * 4096ull * (uint64_t) (ring / 8 + 1);
 }
-// The direct groups' size: experts per MMQ launch on the streamed path (MANTISSA_PREFILL_GROUP, 8-64, default 16;
-// the bounds table holds n_expert + 1 + (n_expert / 8) * 9 entries at most).
-inline int dg_group() {
-    static const int v = [] {
-        const char* e = std::getenv("MANTISSA_PREFILL_GROUP");
-        return e ? std::clamp(std::atoi(e), 8, 64) : 16;
-    }();
-    return v;
-}
+// The direct groups' size: experts per MMQ launch on the streamed path (the bounds table holds n_expert + 1 +
+// (n_expert / 8) * 9 entries at most).
+constexpr int DG_GROUP = 16;
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 
 // F-1: MANTISSA_GR_UNFUSED=1 keeps the FP32 copy of the normalized rows (gr_norm + gr_mix), the A/B arm
@@ -151,16 +143,13 @@ inline bool gr_unfused() {
 
 // The hyper-connection read's up projection and its mix as one kernel (gr_upmix, Strata's STRATA_HC_UPMIX, on by default
 // on NVIDIA there): the T x 4 n_embd FP32 `gated` is neither written nor read back.  On chunks of
-// MANTISSA_HC_UPMIX_MIN_T (33) tokens or more: below that cuBLAS's up GEMM takes another kernel, rounding-level apart.
+// HC_UPMIX_MIN_T tokens or more: below that cuBLAS's up GEMM takes another kernel, rounding-level apart.
 // MANTISSA_HC_UPMIX=0: the GEMM and gr_mix_r as before (the A/B; pf_hc_gdn_parity compares the two on the card).
 inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("MANTISSA_HC_UPMIX"); return e == nullptr || e[0] != '0'; }();
     return v;
 }
-inline int64_t hc_upmix_min_t() {
-    static const int64_t v = [] { const char* e = std::getenv("MANTISSA_HC_UPMIX_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 33; }();
-    return v;
-}
+constexpr int64_t HC_UPMIX_MIN_T = 33;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -196,9 +185,8 @@ struct Alloc {
 // j-th unpinned expert, in launch order - lands in host buffer j % kRing, which is free again once the DMA of job
 // j - kRing (recorded by the launching thread, `issued`) is done.
 struct Stager {
-    // D-5: the pinned ring's depth (MANTISSA_STAGER_RING, default 16) - how far the host copies can run ahead of the
-    // DMAs of the unpinned experts' blobs
-    int kRing = 16;
+    // D-5: the pinned ring's depth - how far the host copies can run ahead of the DMAs of the unpinned experts' blobs
+    static constexpr int kRing = 16;
     // v1.1.32: `src` null = an expert a staging source assembles on demand (GgufExpertSource): copied by `from`
     struct Job { const uint8_t* src; size_t bytes; int32_t l = -1, e = -1; };
     core::ExpertSource* from = nullptr;
@@ -221,7 +209,6 @@ struct Stager {
     int device = 0;
 
     bool init(size_t blob_bytes, int nthreads) {
-        if (const char* v = std::getenv("MANTISSA_STAGER_RING")) kRing = std::clamp(std::atoi(v), 2, 256);
         buf.assign((size_t) kRing, nullptr);
         pinned.assign((size_t) kRing, 0);
         dma_done.assign((size_t) kRing, nullptr);
@@ -666,7 +653,7 @@ bool fused_any() {
     return false;
 }
 // The direct groups: on the streamed path (chunks of STREAM_ALL_MIN tokens or more), each MMQ launch reads a group
-// of dg_group() consecutive expert ids from a buffer the copy stream fills straight from the host, gate/up and down
+// of DG_GROUP consecutive expert ids from a buffer the copy stream fills straight from the host, gate/up and down
 // each where MMQ looks for them - instead of a ring slot per expert and a device copy of every blob into the group
 // buffer (the 'dequant' phase: 2.2 s of a 32K prompt's 18 s on an RTX 5070 Laptop, UD-IQ4_XS).  Every layer must be
 // on MMQ in one GGUF-native format pair whose blob is [gate | up | down] as MMQ reads it, with rows of whole 256-value
@@ -846,8 +833,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.stager = std::make_unique<Stager>();
         m.stager->from = src;
         const int hw = (int) std::thread::hardware_concurrency();
-        const char* stv = std::getenv("MANTISSA_STAGER_THREADS");   // D-5: the host copy threads of unpinned blobs
-        if (!m.stager->init((size_t) MAXBLOB(), stv ? std::clamp(std::atoi(stv), 1, 32) : std::max(2, std::min(4, hw / 4))))
+        if (!m.stager->init((size_t) MAXBLOB(), std::max(2, std::min(4, hw / 4))))   // D-5: the host copy threads
             ok = false;
     }
     m.steps_host.resize(T * strata::kernels::kStepCount);
@@ -1000,7 +986,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.dg_n = 0;
     if (m.ring_block && m.ring > STAGE && dg_wanted()) {
         const MmqPlan& mp = mmq_plan();
-        const int gs = dg_group();
+        const int gs = DG_GROUP;
         const auto round = [](uint64_t b) { return (b + 255) & ~255ull; };
         const uint64_t gu = round((uint64_t) gs * mp.gu_max + MMQ_TAIL), d = round((uint64_t) gs * mp.d_max + MMQ_TAIL);
         const int64_t n = std::min<int64_t>((int64_t) (ring_bytes(m.ring) / (gu + d)), RING_MAX);
@@ -1914,7 +1900,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 if (half == 0 && df_taps_ != nullptr && !df_output_)
                     for (size_t k = 0; k < df_targets_.size(); ++k) tap_here = tap_here || (int64_t) df_targets_[k] + 1 == l;
                 bool upmixed = false;
-                if (hc_upmix() && !gr_unfused() && T >= hc_upmix_min_t() && wu->ne0 == LR && wu->ne1 == D) {
+                if (hc_upmix() && !gr_unfused() && T >= HC_UPMIX_MIN_T && wu->ne0 == LR && wu->ne1 == D) {
                     // the up weight in BF16: the pack's copy, or (MANTISSA_HC_NATIVE) the GGUF's Q8_0 blocks dequantized
                     // into the GEMM scratch as hc_proj does, the same values
                     const uint16_t* wu16 = nullptr;

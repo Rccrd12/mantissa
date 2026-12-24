@@ -65,7 +65,7 @@ private:
     std::atomic<bool> stop_{false};
     // the batch (run_experts): its description, written before gen_ moves on
     ExpertJob* b_jobs_ = nullptr;
-    int b_n_ = 0, b_C_ = 0, b_F_ = 0, b_per1_ = 0, b_per2_ = 0, b_rows1_ = 0, b_rows2_ = 0, b_total_ = 0;
+    int b_n_ = 0, b_C_ = 0, b_F_ = 0, b_per1_ = 0, b_per2_ = 0, b_total_ = 0;
     float b_gcap_ = 0, b_ucap_ = 0;
     std::vector<float> b_h_;                          // [kMaxJobs][F]: each job's activation
     std::vector<Act64> b_xq_, b_hq_;                  // lane_i16(): the jobs' x and h in 16 bits, [kMaxJobs][C or F / 64]
