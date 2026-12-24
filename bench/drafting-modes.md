@@ -82,3 +82,29 @@ Medians of 3 in tok/s, the three runs in their order:
 
 An earlier run (2026-12-09 and 2026-12-10, `tools/dflash2_bench.py`) ran each answer as a new CLI process, so none of
 its starts was warm; it is not shown.
+
+## How Auto chooses (2026-12-24)
+
+Nine prompts, 700 tokens each at temperature 0, answered twice by each drafter alone on the 8 GB laptop
+(`MANTISSA_WINDOW_TRACE=1`: every round's size, how many guesses held and its time), then replayed under each rule: at
+every step the rule says who drafts, and the round comes from that drafter's trace at the same place in the answer. What a
+rule loses against the better drafter alone, prompt by prompt, on average:
+
+| Rule | First 200 tokens | First 700 |
+|---|---:|---:|
+| The MTP alone | 2.4% | 3.3% |
+| DFlash 2 alone | 5.7% | 6.4% |
+| Auto of 2.1.0, by the two drafters' rates in the answer | 4.6% | 4.3% |
+| **Auto now**, by how predictable the text is | **1.5%** | **2.4%** |
+| Auto now, where DFlash 2's rounds take 25% more time | 3.7% | 2.8% |
+
+The table the engine carries (`include/strata/spec/draft_switch.hpp`), tokens a second by the share of the last guesses
+that held; the replay above leaves out of it the prompt being replayed:
+
+| Guesses held | under 35% | 50% | 65% | 75% | 85% | 95% |
+|---|---:|---:|---:|---:|---:|---:|
+| MTP | 76–79 | 79 | 83 | 96 | 104 | 107 |
+| DFlash 2 | 59–69 | 73 | 84 | 104 | 120 | 130 |
+
+Correcting the table by what each drafter wrote does worse than the table alone (4.8% and 5.8%): a drafter is chosen where
+its text looks best, so it always writes a little less than expected. The rounds' times have no such bias.
