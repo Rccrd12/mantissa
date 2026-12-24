@@ -5,7 +5,7 @@
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">Download for Windows</a></h3>
 
-<p align="center">An NVIDIA RTX 20 or newer with 6 GB of VRAM, or 4 GB for Inkling 2 Mini on an RTX 30 or newer.<br>16 GB of RAM or more, 32 GB recommended, and about 40 GB of disk.</p>
+<p align="center">An NVIDIA RTX 20 or newer. Qwen4 needs 6 GB of VRAM and 16 GB of RAM.<br>For Mistral 5 Nano, 8 GB of VRAM and 32 GB of RAM. About 40 GB of disk.</p>
 
 <p align="center">
 <a href="#quick-start"><b>Quick start</b></a> ·
@@ -34,10 +34,10 @@ Five models on one laptop: an RTX 5070 Laptop with 8 GB, 32 GB of RAM and a Core
 | Model and file | Writing code | Writing after a long prompt | Reading that prompt |
 |---|---:|---:|---:|
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md#against-llamacpp), GSQ-RCO IQ3_XXS | **109** / 62 | **96** / 61 | **2,442** / 1,179 |
+| [Mistral 5 Nano](docs/models/mistral-5-nano.md#what-to-expect), UD-IQ2_XXS | **33** / 27 | **35** / 28 | **1,123** / 407 |
 | [Gemma 4 26B-A4B](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **80** / 64 | **72** / 59 | **2,678** / 1,328 |
 | [GLM-4.7-Flash](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **49** / 35 | **46** / 35 | **1,206** / 1,038 |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md#against-llamacpp), UD-Q4_K_XL | **43** / 29 | **43** / 28 | **1,282** / 728 |
-| [Mistral 5 Nano](docs/models/mistral-5-nano.md#what-to-expect), UD-IQ2_XXS | **33** / 27 | **35** / 28 | **1,123** / 407 |
 
 Measured on 2026-12-23 and 24 with the engines after 2.1.0. The long prompt is 6,300 tokens for Qwen4 and 8,000 for the others. Answers are greedy, 200 to 300 tokens; the figures are medians of 2 or 3 runs, means of 2 for GLM.
 
@@ -63,8 +63,8 @@ The speed doesn't cost accuracy. With a 4-bit KV cache in both engines, on the s
 | Model | Needs | Good to know |
 |---|---|---|
 | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** | 6 GB of VRAM, 16 GB of RAM | The setup's choice. Reads pictures, up to 1M tokens of context |
-| **[Inkling 2 Mini](docs/models/inkling-2-mini.md)** | RTX 30 or newer, 4 GB of VRAM | 26B, 128K of context on an 8 GB card |
 | **[Mistral 5 Nano](docs/models/mistral-5-nano.md)** | 32 GB of RAM for the smallest files | 95B, reads pictures. Its Gyro-S file is 23.2 GB and starts answering a 5,000-token prompt in 5.5 s |
+| **[Inkling 2 Mini](docs/models/inkling-2-mini.md)** | RTX 30 or newer, 4 GB of VRAM | 26B, 128K of context on an 8 GB card |
 | **[Gemma 4 26B-A4B, Qwen3-30B-A3B, GLM-4.7-Flash, Flint 1.1](docs/models/other-models.md)** | Depends on the file | Mantissa's general engine for mixtures of experts |
 | **[Qwen3.8-Flash-Next](docs/models/other-models.md#qwen38-flash-next-larger-than-the-ram)** | 68 GB of disk | Larger than the RAM: it reads part of its experts from the SSD |
 | **[Other models, dense ones too](docs/MODELS.md#models-on-llamacpp)** | Depends on the file | Run on llama.cpp, at llama.cpp's own speed |
