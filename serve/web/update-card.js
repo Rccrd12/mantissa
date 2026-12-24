@@ -3,7 +3,7 @@
 // how far it is.  Settings › About and updates keeps the details (the steps by hand, the check).
 import {html} from "./preact.js";
 import {isPhone} from "./lib.js";
-import {S, emit} from "./state.js";
+import {S, covering, emit} from "./state.js";
 import {startUpdate, updateLater, updateProgress} from "./server.js";
 import {openSettings} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -32,7 +32,7 @@ function Offer({u}) {
   const v = u.latest.version, day = releaseDay(u.latest.published);
   const list = u.latest.highlights || [];
   const lead = list.length ? "" : firstSentence(u.latest.summary);
-  return html`<section class="upd" aria-label=${`Mantissa ${v} is out`}>
+  return html`<section ref=${covering} class="upd" aria-label=${`Mantissa ${v} is out`}>
     <${Head} title=${`Mantissa ${v} is out`} label="Later" onClose=${updateLater}
       sub=${html`You have <span class="upd__ver">${u.current}</span>${day ? ` · released ${day}` : ""}`}/>
     ${list.length ? html`<div class="upd__label">What's new</div>
@@ -51,7 +51,7 @@ function Offer({u}) {
 
 function Progress({w, app}) {
   const p = updateProgress(w, app);
-  return html`<section class="upd" role="status" aria-label=${`Updating to ${w.to}`}>
+  return html`<section ref=${covering} class="upd" role="status" aria-label=${`Updating to ${w.to}`}>
     <${Head} title=${`Updating to ${w.to}`} label="Hide" onClose=${() => show("pill")}
       sub=${app ? "Then Mantissa restarts by itself." : "It rebuilds and restarts, usually a few minutes."}/>
     <div class=${`upd__bar${p.pct == null ? " upd__bar--busy" : ""}`}><i style=${p.pct == null ? "" : `width: ${p.pct}%`}></i></div>

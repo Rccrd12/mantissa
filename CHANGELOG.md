@@ -60,6 +60,11 @@ waited one more token before it was used.
 **Every engine asks Windows for full speed behind other windows**, as Qwen's already did: Windows runs a program whose
 windows are all in the background on the slow cores.
 
+**Long chats stay quick.** Every key typed and every new answer drew all the messages of the chat again. Now only what
+changed is drawn, and the answers away from the screen cost nothing: in a 250-question chat, on a processor slowed four
+times as when the model runs on it, a letter shows in about 40 ms instead of 240, and an answer starts showing
+in about 1 s instead of 3.7.
+
 **A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
 showed 30 GB after a 34 GB download.
 
