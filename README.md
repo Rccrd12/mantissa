@@ -38,16 +38,16 @@ Mantissa 2.1.0 as the app runs it, with DFlash 2, its default, and the setup's N
 
 <p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, both engines on the same file: after a 6,200-token prompt Mantissa 2.1.0 decodes at 93.5 tok/s with DFlash 2 and llama.cpp b13171 at 27.5; they read that prompt at 2,625 and 1,275 tok/s"></a></p>
 
-The Drafting settings on the same laptop and file on 2026-12-12, warm starts as the app runs them, medians of 3, in tok/s. Chat and math are 384 greedy tokens and code 256, measured as in the table above after its chat prompts, then basalt-bench's conversation and prose at temperature 0.6 and its JSON:
+The Drafting settings on the same laptop and file on 2026-12-24, with the engine after 2.1.0, warm starts as the app runs them, medians of 3, in tok/s. Code, chat and math are 384 greedy tokens, then basalt-bench's conversation and prose at temperature 0.6 and its JSON:
 
 | GSQ-RCO IQ3_XXS | Code | Chat | Math | Conversation | Prose | JSON | Mean |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **DFlash 2**, the default | **115** | 71 | **128** | **88** | 77 | **178** | **109** |
-| Auto | 100 | **76** | 118 | 83 | 80 | 175 | 105 |
-| MTP drafter | 92 | 75 | 102 | 88 | **84** | 115 | 93 |
-| Off | 59 | 61 | 63 | 62 | 64 | 97 | 68 |
+| **DFlash 2**, the default | 119 | 75 | **137** | **95** | 81 | **196** | **117** |
+| Auto | 114 | 81 | 132 | 95 | 82 | 188 | 115 |
+| MTP drafter | **122** | **85** | 117 | 92 | **87** | 179 | 114 |
+| Off | 62 | 64 | 64 | 65 | 66 | 91 | 69 |
 
-DFlash 2 has the best mean and falls at most 8% behind the best setting, on prose. **[Drafting →](docs/models/qwen4-35b-a3b.md#drafting)**
+The three drafters are level on average: DFlash 2 leads on math and JSON, the MTP drafter on prose and chat, and Auto is never more than 7% behind the best. On eight more prompts the MTP writes 93 tok/s on average, DFlash 2 90, and llama.cpp b13654 with its expert cache tuned 64. **[Drafting →](docs/models/qwen4-35b-a3b.md#drafting)**
 
 Inkling 2 Mini UD-Q4_K_XL on the same laptop: 43–49 tok/s at 32K, about 1.5× llama.cpp b13654 with its expert cache tuned; 34–44 tok/s at 128K on 2026-12-12. Gemma 4 26B-A4B with its MTP drafter: 72–94 tok/s against 59–74 ([details](docs/models/other-models.md#what-runs)).
 

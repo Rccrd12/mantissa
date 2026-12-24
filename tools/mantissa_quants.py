@@ -303,12 +303,13 @@ qwen4_hf_register()
 # The windows the Qwen4 drafters' tokens are verified in (the engine's --spec: 1 + the drafts a round).  DFlash 2 drafts a
 # block of 8 and the engine cuts each window by cost.  The MTP drafter drafts one token after another: at most 1 when it
 # was built from the MTP layer in the quants' shard 1, where a second draft held 49% of the time and a third 16% on
-# unsloth's bench (and their own guide found depth 3 slower than 2); up to 4 when it was built from the layer Qwen
+# unsloth's bench (and their own guide found depth 3 slower than 2); up to 7 when it was built from the layer Qwen
 # updated on 2026-12-07 (tools/qwen/download_qwen4_mtp.json), as many as pay on the text (strata/spec/mtp_window.hpp).
-# On the 8 GB laptop, nine prompts of 300 tokens, medians of 3 on 2026-12-24, tok/s: up to 4 93.6 on average (code 115,
-# chat 86, prose 75), up to 7 92.5; in another series up to 2, each likely by half, 88.6 with DFlash 2 at 89.3 (91.2 here).
+# On the 8 GB laptop, 2026-12-24, medians of 3 in tok/s, up to 7 / up to 4: eight prompts of 300 tokens 92.8 / 92.0 on
+# average, basalt-bench's 7,200 tokens of JSON 179 / 159 (bench/drafting-modes.md); in an earlier series up to 2, each likely
+# by half, wrote 4% less than up to 4.
 QWEN4_DFLASH2_SPEC = 8
-QWEN4_MTP_SPEC = 5
+QWEN4_MTP_SPEC = 8
 QWEN4_MTP_SPEC_BEFORE = 2
 QWEN4_AUTO_MTP_SPEC = 3    # Drafting Auto's MTP rounds: what its choice between the drafters was measured with
 MTP_SOURCE = "source.json"     # in <pack>/mtp: the file the drafter was built from (tools/mtp_from_gguf.py's input)

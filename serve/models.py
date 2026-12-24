@@ -392,7 +392,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         if qwen_mtp(cfg) is not None:   # (loaded either way - the server needs it; "none" keeps its drafts off)
             args = set_flag(args, "--mtp", qwen_mtp(cfg))
         # the windows follow the drafter when Drafting goes to or from DFlash 2 (alone or switched): its block of 8, the
-        # MTP drafter's own (5 from Qwen's updated MTP layer, 2 from the one before).  Auto: DFlash 2's 8, the MTP's rounds
+        # MTP drafter's own (8 from Qwen's updated MTP layer, 2 from the one before).  Auto: DFlash 2's 8, the MTP's rounds
         # capped at QWEN4_AUTO_MTP_SPEC (--mtp-max-t).  A --spec-min-p is what the setup wrote before the engine sized the
         # MTP's windows itself: it goes, and the windows of then with it
         block = ("dflash2", "auto")

@@ -86,26 +86,24 @@ With its experts in RAM llama.cpp gains at most 5% from the MTP drafter, on code
 
 ### Drafting
 
-The four Drafting settings of the Models page, Mantissa 2.0.2 dev (`86d3670`, main on 2026-12-12) with the setup's 64K config, on the laptop above, 2026-12-12. Each setting runs through the app's server, every start warm, after a start of its own to prime it; the settings interleaved, 3 cycles, medians, in tok/s ([the protocol](../../bench/drafting-modes.md)):
+The four Drafting settings of the Models page, Mantissa after 2.1.0 (`6c480a1`) with a 64K context, on the laptop above, 2026-12-24. Each setting runs through the app's server, every start warm, after a start of its own to prime it; the settings interleaved, 3 cycles, medians, in tok/s ([the protocol](../../bench/drafting-modes.md)):
 
 | Qwen4-35B-A3B GSQ-RCO IQ3_XXS | **DFlash 2**, the default | Auto | MTP drafter | Off |
 |---|---:|---:|---:|---:|
-| Code, 256 greedy tokens¹ | **114.8** | 100.1 | 92.3 | 58.8 |
-| Chat, 384 greedy tokens | 70.5 | **75.9** | 74.8 | 60.8 |
-| Math, 384 greedy tokens | **128.3** | 117.8 | 101.6 | 63.3 |
-| basalt-bench conversation, temperature 0.6 | **88.2** | 83.2 | 88.0 | 62.2 |
-| basalt-bench prose, temperature 0.6 | 76.6 | 80.2 | **83.6** | 64.0 |
-| basalt-bench structured output (JSON) | **178.4** | 174.5 | 115.2 | 96.8 |
-| **Mean of the six** | **109.5** | 105.3 | 92.6 | 67.7 |
-| **Furthest behind the best** | 8.4% | 12.8% | 35% | |
+| Code, 384 greedy tokens | 119.3 | 113.9 | **122.0** | 61.9 |
+| Chat, 384 greedy tokens | 75.3 | 81.3 | **84.8** | 63.6 |
+| Math, 384 greedy tokens | **137.2** | 132.3 | 116.9 | 63.9 |
+| basalt-bench conversation, temperature 0.6 | **95.3** | 94.9 | 91.6 | 64.7 |
+| basalt-bench prose, temperature 0.6 | 80.9 | 82.0 | **87.4** | 66.2 |
+| basalt-bench structured output (JSON) | **196.2** | 187.8 | 178.7 | 91.4 |
+| **Mean of the six** | **117.4** | 115.4 | 113.6 | 68.6 |
+| **Furthest behind the best** | 11% | **7%** | 15% | |
 
-¹ Code as in [Against llama.cpp](#against-llamacpp): the code prompt after the three chat prompts on the same server, 3 starts of 3 runs, medians of 9, measured on 2026-12-12 in a run of its own with the settings interleaved. Its DFlash 2 is 114.8 there against 120.1 in that table, the spread between sessions on this laptop.
+<p align="center"><img src="../../assets/qwen4-drafting-modes.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB, the four Drafting settings over six prompts, every start warm: mean decode 117.4 tok/s with DFlash 2, the default, 115.4 with Auto, 113.6 with the MTP drafter alone and 68.6 with drafting off; on its worst prompt Auto falls 7% behind the best drafter, on code, DFlash 2 11%, on chat, and the MTP drafter 15%, on math"></p>
 
-<p align="center"><img src="../../assets/qwen4-drafting-modes.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB, the four Drafting settings over six prompts, every start warm: mean decode 109.5 tok/s with DFlash 2, the default, 105.3 with Auto, 92.6 with the MTP drafter alone and 67.7 with drafting off; on its worst prompt DFlash 2 falls 8% behind the best drafter, on prose, Auto 13%, on code, and the MTP drafter 35%, on JSON"></p>
+The three drafters are within 3% on average, and the text decides between them. DFlash 2, the default, leads on math and long JSON; the MTP drafter on prose and chat, by 8–13%. Auto takes turns between the two by the text and stays closest to the best, at most 7% behind. Over [eight more prompts](../../bench/drafting-modes.md#eight-more-prompts-with-llamacpp-beside-them) the MTP drafter is the fastest, 92.8 tok/s on average against 89.9 with DFlash 2. Drafting is 1.2–2.1× faster than Off.
 
-DFlash 2, the default, is the fastest on average: 4% ahead of Auto and 18% ahead of the MTP drafter alone, and at most 8% behind the best, on prose and chat. Auto takes turns between the two by the text and falls up to 13% behind DFlash 2 alone, on code and math. The MTP drafter alone falls 35% behind on JSON. Drafting with DFlash 2 is 1.2–2.0× faster than Off.
-
-The MTP drafter is built from the layer Qwen updated on 2026-12-07 and proposes 2 tokens a round; DFlash 2 proposes up to 8, and wins on predictable text such as JSON. On basalt-bench's JSON prompt Mantissa decodes at 178 tok/s with DFlash 2 alone, above, and [Basalt](https://github.com/jesdga95/basalt) 0.7.1 at 191 with its own NVFP4 experts.
+The MTP drafter is built from the layer Qwen updated on 2026-12-07 and proposes up to 7 tokens a round, as many as pay on the text; DFlash 2 proposes up to 8. On basalt-bench's JSON prompt Mantissa decodes at 196 tok/s with DFlash 2 alone, above, and [Basalt](https://github.com/jesdga95/basalt) 0.7.1 at 191 with its own NVFP4 experts.
 
 ### Quality
 
@@ -238,7 +236,7 @@ Qwen4-35B-A3B has 40 layers of 256 experts, 8 of them per token. The experts are
 1. **The experts live in RAM, read straight from the GGUF.** Nothing is converted. On Windows at most 40% of the RAM is registered with CUDA, and the rest is locked, because Windows counts registered memory against the GPU.
 2. **A VRAM cache of the experts in use, which moves as the conversation goes.** Every round the adaptive tier swaps up to 24 experts towards the ones the text is using. With it off, decode is about a quarter slower. Which experts start in VRAM comes from a profile written by the setup, or from your own routing traces (`tools/make_profile.py`).
 3. **The CPU computes the experts that miss.** It runs them from RAM with AVX2 / AVX-VNNI kernels, bit for bit ggml's. A share goes over PCIe instead, as the engine measures at start. The GPU's own layers run as CUDA graphs.
-4. **A drafter proposes tokens, and the model checks them all at once.** There are two. The MTP drafter is built by the setup, with its experts in 2 bits, from the layer Qwen updated on 2026-12-07, and proposes up to 4 tokens a round, as many as pay on the text (`--mtp-from-model` builds it from the layer in the model's own file). DFlash 2, RadixArk's drafter for this model (0.8 GB), proposes up to 8 a round and leads on predictable text such as JSON. With both on the PC, DFlash 2 drafts; Drafting on the Models page also offers Auto, which takes turns between them by the text, the MTP drafter alone, or off. Either drafter's output head reads only the 33,044 most useful rows of the vocabulary, and the check still scores all of it.
+4. **A drafter proposes tokens, and the model checks them all at once.** There are two. The MTP drafter is built by the setup, with its experts in 2 bits, from the layer Qwen updated on 2026-12-07, and proposes up to 7 tokens a round, as many as pay on the text (`--mtp-from-model` builds it from the layer in the model's own file). DFlash 2, RadixArk's drafter for this model (0.8 GB), proposes up to 8 a round and leads on predictable text such as JSON. With both on the PC, DFlash 2 drafts; Drafting on the Models page also offers Auto, which takes turns between them by the text, the MTP drafter alone, or off. Either drafter's output head reads only the 33,044 most useful rows of the vocabulary, and the check still scores all of it.
 5. **The KV cache takes as little memory as the context allows.** It is INT8 while it fits a small share of the VRAM, about 20K tokens on 8 GB. Past that it is 4-bit and all in VRAM, up to 128K on 8 GB: NVFP4 on the RTX 50 series, the format Qwen4 was trained for, and q4_0 on other cards. Past that too it is INT8 again, with a window of recent tokens in VRAM (`--kv-resident`) and the rest in RAM, whose copy only grows as the conversation reaches it.
 
 The model is computed as the GGUF holds it, with no pruning and no requantizing: only the drafter's experts are 2-bit. Every draft is checked by the model, so drafting doesn't change the answer. The one exception is a near tie between two tokens, where the different window shapes can round the other way.

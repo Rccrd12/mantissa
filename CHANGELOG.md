@@ -38,9 +38,9 @@ while the GPU computes the others, as it already did while writing. `MANTISSA_PR
 experts its prompt used already in the GPU's cache, and the cache follows the text more closely while it is written. Code
 gained most, 106 to 120 tok/s; Italian prose gained nothing.
 
-**Qwen4 35B A3B's MTP drafter guesses up to 4 tokens a round instead of 2**, as many as pay on the text: 93.6 tok/s on
-average over nine prompts, against 91.2 with DFlash 2. It is ahead on prose and chat, DFlash 2 on code and maths. Saving a
-model's settings brings an older config to it.
+**Qwen4 35B A3B's MTP drafter guesses up to 7 tokens a round instead of 2**, as many as pay on the text. Eight prompts
+write 92.8 tok/s on average with it, 89.9 with DFlash 2: it is ahead on prose, stories and chat, DFlash 2 on maths and long
+JSON. Saving a model's settings brings an older config to it.
 
 **Qwen4 35B A3B reads a message of about 60 tokens 9% faster**: part of its experts can cross to the GPU while it is
 read, when that is faster on the PC.
