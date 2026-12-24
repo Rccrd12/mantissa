@@ -30,7 +30,7 @@ PACK_START, DRAFTER_START, MEASURE_START = "Building the pack", "The MTP drafter
 
 # The files the setup offers: (catalog id - the setup's --model id, family, the setup's key, who made them).  The
 # Models page lists them under "Other quants".
-# Qwen4-35B-A3B: ISTA-DASLab's GSQ-RCO IQ3_XXS, then unsloth's Q3 and Q4 GGUFs, smallest first
+# Qwen4-35B-A3B: ISTA-DASLab's GSQ-RCO IQ3_XXS, AgentionAI's Gyro ones, then unsloth's GGUFs, smallest first
 # (mantissa_quants.QWEN4_QUANTS; the catalog id is the key)
 OTHER = tuple((key, "qwen", key, Q.qwen4_maker(key)) for key in Q.QWEN4_QUANTS)
 QWEN_MIN_CC = 70                                     # (mantissa.MIN_CC: V100 on)
@@ -39,6 +39,7 @@ QWEN_MIN_CC = 70                                     # (mantissa.MIN_CC: V100 on
 INKLING = ("inkling-2-mini", "ik2", "UD-Q4_K_XL", "unsloth")
 INKLING_MIN_CC = 80
 INKLING_GB = 17.6                                    # (mantissa.INKLING_GB)
+INKLING_OTHER = {"inkling-2-mini-gyro-s": ("Gyro-S", 7.73), "inkling-2-mini-gyro-m": ("Gyro-M", 8.44)}   # {catalog id: (quant, GB)}
 IK2_EXE = ROOT / "build" / ("mantissa-ik2.exe" if os.name == "nt" else "mantissa-ik2")
 # Gemma 4 26B-A4B (unsloth's GGUFs): the same, where mantissa-gemma4 is (build/) and a GPU it runs on
 # (mantissa.GEMMA4_MIN_CC: sm_75 on).  Its default file a model of its own, the others under it (mantissa.GEMMA4_QUANTS:
@@ -53,14 +54,15 @@ GEMMA4_OTHER = {"gemma-4-26b-a4b-iq2_m": ("UD-IQ2_M", 10.01), "gemma-4-26b-a4b-q
                 "gemma-4-26b-a4b-q5_k_xl": ("UD-Q5_K_XL", 21.22),
                 "gemma-4-26b-a4b-q6_k": ("UD-Q6_K", 23.17)}   # {catalog id: (quant, GB)}
 GEMMA4_EXE = ROOT / "build" / ("mantissa-gemma4.exe" if os.name == "nt" else "mantissa-gemma4")
-# Mistral 5 Nano (unsloth's GGUFs): where mantissa-nemochonk is (build/) and a GPU it runs on (mantissa.MISTRAL5_MIN_CC);
+# Mistral 5 Nano (unsloth's GGUFs, AgentionAI's Gyro ones): where mantissa-nemochonk is (build/) and a GPU it runs on (mantissa.MISTRAL5_MIN_CC);
 # UD-IQ2_XXS a model of its own, the larger ones under it with the RAM they want (mantissa.MISTRAL5_QUANTS)
 MISTRAL5 = ("mistral-5-nano", "mistral5", "UD-IQ2_XXS", "unsloth")
 MISTRAL5_MIN_CC = 75
 MISTRAL5_GB = 26.76 + 3.53 + 3.34                    # (the model, its MTP head and its image encoder)
 MISTRAL5_OTHER = {"mistral-5-nano-q2_k_xl": ("UD-Q2_K_XL", 38.33), "mistral-5-nano-iq3_xxs": ("UD-IQ3_XXS", 41.40),
                   "mistral-5-nano-q3_k_xl": ("UD-Q3_K_XL", 49.91), "mistral-5-nano-q4_k_xl": ("UD-Q4_K_XL", 53.38),
-                  "mistral-5-nano-q8_k_xl": ("UD-Q8_K_XL", 58.02)}   # {catalog id: (quant, GB of the model alone)}
+                  "mistral-5-nano-q8_k_xl": ("UD-Q8_K_XL", 58.02),
+                  "mistral-5-nano-gyro-s": ("Gyro-S", 23.21), "mistral-5-nano-gyro-m": ("Gyro-M", 27.43)}   # {catalog id: (quant, GB of the model alone)}
 MISTRAL5_EXE = ROOT / "build" / ("mantissa-nemochonk.exe" if os.name == "nt" else "mantissa-nemochonk")
 
 
@@ -111,6 +113,9 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
         ident, fam, key, by = INKLING
         out.append({"id": ident, "family": fam, "model": ident, "name": "Inkling 2 Mini", "quant": f"{by} {key}",
                     "group": "model", "by": by, "note": "", "installed": (fam, key) in have, "size_gb": INKLING_GB})
+        for oid, (q, gb) in INKLING_OTHER.items():
+            out.append({"id": oid, "family": fam, "name": "Inkling 2 Mini", "quant": f"AgentionAI {q}", "group": "other",
+                        "by": "AgentionAI", "note": "", "installed": (fam, q) in have, "size_gb": gb})
     if gemma4_offered(ccs):
         ident, fam, key, by = GEMMA4
         out.append({"id": ident, "family": fam, "model": ident, "name": "Gemma 4 26B-A4B", "quant": f"{by} {key}",
@@ -124,8 +129,9 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
                     "group": "model", "by": by, "note": "", "installed": (fam, key) in have,
                     "size_gb": round(MISTRAL5_GB, 1)})
         for oid, (q, gb) in MISTRAL5_OTHER.items():
-            out.append({"id": oid, "family": fam, "name": "Mistral 5 Nano", "quant": f"{by} {q}", "group": "other",
-                        "by": by, "note": "", "installed": (fam, q) in have,
+            maker = "AgentionAI" if q.startswith("Gyro") else by
+            out.append({"id": oid, "family": fam, "name": "Mistral 5 Nano", "quant": f"{maker} {q}", "group": "other",
+                        "by": maker, "note": "", "installed": (fam, q) in have,
                         "size_gb": round(gb + MISTRAL5_GB - 26.76, 1)})
     return out
 
@@ -411,6 +417,8 @@ class Puller:
             expected = _other_bytes.get(ident, 0) if _other_sizes() else 0
             if not expected and ident == INKLING[0]:
                 expected = int(INKLING_GB * 1e9)
+            if not expected and ident in INKLING_OTHER:
+                expected = int(INKLING_OTHER[ident][1] * 1e9)
             if not expected and ident == GEMMA4[0]:
                 expected = int(GEMMA4_GB * 1e9)
             if not expected and ident in GEMMA4_OTHER:

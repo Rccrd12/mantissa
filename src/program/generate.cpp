@@ -65,6 +65,7 @@
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/hadamard.hpp"
 #if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
@@ -606,6 +607,17 @@ bool is_model_shard(const std::string& path) {
         strata::GgufFile f(path);
         const auto* count = f.get("split.count");
         return f.get("general.architecture") != nullptr || (count != nullptr && count->u > 1);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+/// Whether `path` is one part of a split GGUF (split.count above 1 in its header).
+bool is_split(const std::string& path) {
+    try {
+        strata::GgufFile f(path);
+        const auto* count = f.get("split.count");
+        return count != nullptr && count->u > 1;
     } catch (const std::exception&) {
         return false;
     }
@@ -2170,11 +2182,17 @@ int main(int argc, char** argv) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1).
             // A --ple-gguf that is not a shard of a model (unsloth's engram/ tables: no architecture, no split
-            // metadata) holds the n-gram table alone, which only the PLE reader takes: NativeDense refuses it
-            o.native_dense_gguf = model_shards(o.native_preset);
-            if (std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end() &&
-                is_model_shard(o.ple_gguf))
-                o.native_dense_gguf.push_back(o.ple_gguf);
+            // metadata) holds the n-gram table alone, which only the PLE reader takes: NativeDense refuses it.  Nor is
+            // a part of another model's split, when --native is a whole model of its own (AgentionAI's Gyro GGUFs
+            // carry no table and run with unsloth's, beside them as their 00002-of-00002)
+            const bool whole = !is_split(o.native_preset);
+            const auto foreign = [&](const std::string& p) { return whole && p != o.native_preset && is_split(p); };
+            auto& dense = o.native_dense_gguf;
+            dense = model_shards(o.native_preset);
+            dense.erase(std::remove_if(dense.begin(), dense.end(), foreign), dense.end());
+            if (std::find(dense.begin(), dense.end(), o.ple_gguf) == dense.end() && is_model_shard(o.ple_gguf) &&
+                !foreign(o.ple_gguf))
+                dense.push_back(o.ple_gguf);
         }
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
@@ -2283,6 +2301,21 @@ int main(int argc, char** argv) {
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
+        }
+        if (!o.native_preset.empty()) {   // (Gyro's files: the experts' inputs rotated before their products)
+            try {
+                const strata::Hadamard rot = strata::read_hadamard(strata::GgufFile(o.native_preset));
+                if (!strata::kernels::cpu::expert_layout_rotation(rot, err)) {
+                    std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
+                    return 1;
+                }
+                if (!rot.weights.empty())
+                    std::fprintf(stderr, "mantissa generate: %zu expert matrices stored rotated (Hadamard, blocks of %d)\n",
+                                 rot.weights.size(), rot.block);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "mantissa generate: %s: %s\n", o.native_preset.c_str(), e.what());
+                return 1;
+            }
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;

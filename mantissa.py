@@ -169,7 +169,7 @@ QWEN4_NGRAM_Q8_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_ngram_q8_0.j
 QWEN4_MTP_DIR = "Qwen4-35B-A3B-MTP"
 QWEN4_MTP_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_mtp.json"
 # The GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first
-# (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
+# (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, AgentionAI's Gyro ones, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
 # before the others) and its other Q3 and Q4 quants, each in tools/qwen/download_qwen4_35b_<key>.json
 # (Q.qwen4_manifest_name).  All are served under the same name; their second shard, the n-gram table, is the same file
 # in all of them (one sha256: linked, not downloaded again).
@@ -202,12 +202,14 @@ INKLING_CONFIG = "mantissa-inkling-2-mini"
 # on; any other of unsloth's (--inkling-quant, --model inkling-2-mini-<quant>, "Another file ...") is read from Hugging
 # Face, its header checked first (hf_another), and kept in INKLING_FOUND with its download form
 INKLING_QUANT = "UD-Q4_K_XL"                       # (the default: --inkling-quant, the installer record's quant)
-# (all three run end to end on an RTX 5060 8 GB, 63 GB of RAM: setup, --bench, a chat - decode tok/s)
+# (unsloth's run end to end on an RTX 5060 8 GB, 63 GB of RAM: setup, --bench, a chat - decode tok/s)
 INKLING_QUANTS = {
+    "Gyro-S": ("Inkling-2-Mini-Gyro-S.gguf", 7.73, "AgentionAI's, as small as UD-IQ1_S (41 tok/s on an RTX 5070 Laptop 8 GB), its quality not measured"),
     "UD-IQ1_S": ("Inkling-2-Mini-UD-IQ1_S.gguf", 7.76,
                  "the smallest, for a PC short of RAM: its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
     "UD-IQ1_M": ("Inkling-2-Mini-UD-IQ1_M.gguf", 8.02,
                  "very small, its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
+    "Gyro-M": ("Inkling-2-Mini-Gyro-M.gguf", 8.44, "AgentionAI's, as small as UD-IQ2_XXS (40 tok/s on an RTX 5070 Laptop 8 GB), its quality not measured"),
     "UD-IQ2_XXS": ("Inkling-2-Mini-UD-IQ2_XXS.gguf", 8.49, "very small, its answers worse (15 tok/s on an RTX 5060 8 GB)"),
     "UD-Q2_K_XL": ("Inkling-2-Mini-UD-Q2_K_XL.gguf", 9.14, "small, its answers worse (14 tok/s on an RTX 5060 8 GB)"),
     "UD-IQ3_XXS": ("Inkling-2-Mini-UD-IQ3_XXS.gguf", 11.66,
@@ -220,6 +222,13 @@ INKLING_QUANTS = {
                                                           "8 GB)"),
     INKLING_QUANT: (INKLING_FILE, INKLING_GB, "the file Mantissa runs Inkling 2 Mini from: its experts NVFP4, "
                                               "IQ3_XXS / IQ4_XS and Q5_K / Q6_K"),
+}
+# AgentionAI's Gyro quants, at one commit.  {quant: (bytes, sha256)}
+INKLING_GYRO_REPO = "agentionai/Inkling-2-Mini-Gyro-GGUF"
+INKLING_GYRO_REVISION = "2c0968a9221eac6642a41785e1037db48d9253f3"
+INKLING_GYRO = {
+    "Gyro-S": (7732436320, "67f16623cc8c282ffc24c5c6829a6f520b28dc188336ea68f3db08309baa059d"),
+    "Gyro-M": (8438455392, "a4926f08d00afca6ad4de456a2d0deec62aa0629c96c8f9c187df93984c758d3"),
 }
 INKLING_FOUND: dict = {}
 _inkling_forms: dict = {}
@@ -295,6 +304,16 @@ MISTRAL5_QUANTS = {
     "UD-Q3_K_XL": (f"{MISTRAL5_STEM}-UD-Q3_K_XL.gguf", 49.91, "for 64 GB of RAM or more"),
     "UD-Q4_K_XL": (f"{MISTRAL5_STEM}-UD-Q4_K_XL-00001-of-00002.gguf", 53.38, "for 64 GB of RAM or more"),
     "UD-Q8_K_XL": (f"{MISTRAL5_STEM}-UD-Q8_K_XL-00001-of-00002.gguf", 58.02, "for 64 GB of RAM or more"),
+    "Gyro-S": ("NemoChonk-Nano-95B-A7B-Gyro-S.gguf", 23.21, "the smallest, fits 32 GB of RAM; perplexity 8.05 on wikitext"),
+    "Gyro-M": ("NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf", 27.43, "fits 32 GB of RAM"),
+}
+# AgentionAI's Gyro quants (trellis types, the experts' rows stored rotated), at one commit: they were encoded again
+# under the same names.  {quant: (bytes, sha256)}
+MISTRAL5_GYRO_REPO = "agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF"
+MISTRAL5_GYRO_REVISION = "14f5e253b3d18fb6e4910a55d51ad00d29eab231"
+MISTRAL5_GYRO = {
+    "Gyro-S": (23206001120, "74f5f6fdc824ec2a5b07feb4f29644374f7de3b992f9c103a8313f45d1cfbed1"),
+    "Gyro-M": (27433859552, "9e396ca74550438af8dccd9d83a289069b014f4eb7f125ef23521a2ebc7f9e8c"),
 }
 MISTRAL5_QUANT = "UD-IQ2_XXS"                       # (the default: the installer record's quant)
 MISTRAL5_SHOWN = "Mistral 5 Nano"
@@ -2919,7 +2938,7 @@ def inkling_quant(a, prev: dict) -> str:
     keys = list(INKLING_QUANTS)
     mine = [before] if before and before not in keys else []
     default = keys.index(before) if before in keys else len(keys) if mine else keys.index(INKLING_QUANT)
-    pick = choose("Which file?", [f"{INKLING_SHOWN} in unsloth's GGUFs: a smaller one leaves more VRAM for the experts, "
+    pick = choose("Which file?", [f"{INKLING_SHOWN} in unsloth's and AgentionAI's GGUFs: a smaller one leaves more VRAM for the experts, "
                                   "a larger one answers a little better."],
                   [(f"{k}  {gb:.1f} GB", "recommended" if k == INKLING_QUANT else None, about)
                    for k, (_, gb, about) in INKLING_QUANTS.items()] +
@@ -2957,6 +2976,11 @@ def inkling_hf_form(quant: str) -> dict | None:
 def inkling_form(quant: str = INKLING_QUANT) -> dict:
     """Inkling 2 Mini's GGUF as offer_download's form: its bytes and sha256 from Hugging Face (inkling_hf_form; a file
     found there by inkling_another has its own), else unsloth's file at the repo's head, checked by its own header."""
+    if quant in INKLING_GYRO:
+        name, (size, sha) = inkling_files(quant)[0], INKLING_GYRO[quant]
+        return {"about": f"Inkling 2 Mini in AgentionAI's {quant} GGUF; Apache 2.0", "repo": INKLING_GYRO_REPO,
+                "revision": INKLING_GYRO_REVISION, "folder": "", "files": {name: size}, "sha256": {name: sha},
+                "download_gb": size / 1e9}
     form = _inkling_forms.get(quant) or inkling_hf_form(quant)
     if form is not None:
         _inkling_forms[quant] = form
@@ -3007,7 +3031,7 @@ def inkling_model_step(a, d: Path, quant: str = INKLING_QUANT) -> Path | None:
             fail(f"{mine['local']} is not a whole {INKLING_SHOWN} GGUF", "give the whole file")
         ok(f"{INKLING_SHOWN}: {mine['local'].stat().st_size / 1e9:.1f} GB, used where it is: {mine['local']}")
         return mine["local"]
-    d, repo = any_dir(d, quant), mine.get("repo") or INKLING_REPO
+    d, repo = any_dir(d, quant), mine.get("repo") or (INKLING_GYRO_REPO if quant in INKLING_GYRO else INKLING_REPO)
     gguf = d / name
     wanted = [{"key": name, "names": [name], "size": None}]
     verify = lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini"   # noqa: E731
@@ -3617,6 +3641,11 @@ def mistral5_form(quant: str) -> dict:
     """A quant's files as offer_download's form: bytes and sha256 from Hugging Face's API at the repo's commit (a split
     one in its folder), else the files at the repo's head, checked by their own headers."""
     names = mistral5_parts(quant)
+    if quant in MISTRAL5_GYRO:
+        size, sha = MISTRAL5_GYRO[quant]
+        return {"about": f"{MISTRAL5_SHOWN} in AgentionAI's {quant} GGUF; Mistral's own license",
+                "repo": MISTRAL5_GYRO_REPO, "revision": MISTRAL5_GYRO_REVISION, "folder": "", "files": {names[0]: size},
+                "sha256": {names[0]: sha}, "download_gb": size / 1e9}
     about = f"{MISTRAL5_SHOWN} in unsloth's {quant} GGUF; Apache 2.0"
     try:
         import hf_quant
@@ -3655,9 +3684,10 @@ def mistral5_model_step(a, d: Path, quant: str) -> Path | None:
     step(5, f"the model ({MISTRAL5_SHOWN})")
     gb = MISTRAL5_QUANTS[quant][1]
     parts = [d / n for n in mistral5_parts(quant)]
+    repo = MISTRAL5_GYRO_REPO if quant in MISTRAL5_GYRO else MISTRAL5_REPO
     whole = lambda: mistral5_whole(parts[0]) and all(MI.whole_gguf(p) is None for p in parts[1:])   # noqa: E731
     if len(parts) == 1 and not whole() and not getattr(a, "no_search", False):
-        src = next((p for p in MI.elsewhere(parts[0].name, MISTRAL5_REPO) if mistral5_whole(p)), None)
+        src = next((p for p in MI.elsewhere(parts[0].name, repo) if mistral5_whole(p)), None)
         if src is not None and Path(src) != parts[0]:
             done = MI.link_or_copy(Path(src), parts[0], Path(src).stat().st_size, False)
             if done is not None:
@@ -3756,7 +3786,7 @@ def set_up_mistral5(a, prev: dict, pc: dict | None, before: dict | None = None) 
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     quant = getattr(a, "mistral5_quant", None) or MISTRAL5_QUANT
     gb = MISTRAL5_QUANTS[quant][1]
-    ok(f"file: unsloth {quant} ({gb:.1f} GB)")
+    ok(f"file: {Q.shown('mistral5', quant).split(Q.SEP)[-1]} ({gb:.1f} GB)")
     ctx = choose_context(a, prev_ctx, MISTRAL5_CONTEXTS, MISTRAL5_DEFAULT_CONTEXT)
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
     other = (before or {}).get("installer") or {}
@@ -4449,7 +4479,7 @@ def search_form(f: Path, m: dict) -> dict:
     repo, _ = (m.get("sources") or {}).get(hub) or (m.get("repo"), m.get("revision"))
     folder = ((m.get("source_folders") or {}).get(hub, m.get("folder", "")) if hub in (m.get("sources") or {})
               else m.get("folder", ""))
-    names = [f.name, hub] + (qwen_same_file(m["sha256"][f.name], f.name) if m.get("format") == "qwen-gguf" else [])
+    names = [f.name, hub, (m.get("hub_names") or {}).get(hub, hub)] + (qwen_same_file(m["sha256"][f.name], f.name) if m.get("format") == "qwen-gguf" else [])
     return {"key": str(f), "names": list(dict.fromkeys(names)), "size": m["files"][hub], "repo": repo,
             "folder": folder, "sha": m["sha256"][f.name], "dest": f, "loud": QWEN_SHOWN.lower() in f.name.lower()}
 
@@ -5283,6 +5313,12 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
             f.unlink(missing_ok=True)                  # else the next run finds it complete and fails here again
             fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
     if not vision_encoder_ready(a, pc, meta, llama):
+        return None
+    try:                                               # (Gyro's types stop the encoder's llama.cpp: the header alone)
+        import vision_vocab
+        gguf = vision_vocab.text_model(gguf, vd / Q.QWEN4_VISION_VOCAB)
+    except (OSError, ValueError) as e:
+        warn(f"the vision encoder's vocabulary file could not be written ({e}): the model reads text only")
         return None
     ok(f"pictures: ON - the vision encoder {VEXE} with {files[0].name} ({m['download_gb']:.1f} GB on the SSD); it "
        "starts only when a picture arrives, no VRAM kept for it")

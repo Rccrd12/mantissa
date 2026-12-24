@@ -1,6 +1,7 @@
 // src/kernels/cpu/expert_layout.cpp - plan v0.3 P6: the per-layer expert table.  See the header.
 #include "strata/kernels/cpu/expert_layout.hpp"
 
+#include "strata/artifact/hadamard.hpp"
 #include "strata/platform/cpu_relax.hpp"
 
 #include <cstdio>
@@ -274,6 +275,36 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     g_layout = L;
     return true;
 #endif
+}
+
+bool expert_layout_rotation(const strata::Hadamard& h, std::string& err) {
+    if (h.weights.empty()) return true;
+    ExpertLayout& L = g_layout;
+    if (!L.native) { err = "the model's weights are rotated (prism.hadamard) but the pack holds plain Q2_0 experts"; return false; }
+    L.signs = h.signs;
+    const auto signs = [&](int64_t width) -> const float* {
+        const auto it = L.signs.find((int) width);
+        return it == L.signs.end() ? nullptr : it->second.data();
+    };
+    size_t used = 0;
+    for (size_t l = 0; l < L.fmt.size(); ++l) {
+        NativeFmt& f = L.fmt[l];
+        const std::string b = "blk." + std::to_string(l) + ".ffn_";
+        const bool g = h.rotated(b + "gate_exps.weight"), u = h.rotated(b + "up_exps.weight"), d = h.rotated(b + "down_exps.weight");
+        if (g != u) { err = "layer " + std::to_string(l) + ": only one of its gate and up experts is rotated"; return false; }
+        f.gu_signs = g ? signs(f.n_embd) : nullptr;
+        f.d_signs = d ? signs(f.n_ff) : nullptr;
+        if ((g && f.gu_signs == nullptr) || (d && f.d_signs == nullptr)) {
+            err = "layer " + std::to_string(l) + ": the file has no rotation signs for its experts' width";
+            return false;
+        }
+        used += (size_t) g + (size_t) u + (size_t) d;
+    }
+    if (used != h.weights.size()) {
+        err = std::to_string(h.weights.size() - used) + " of the model's rotated matrices are not routed experts, which this engine does not read";
+        return false;
+    }
+    return true;
 }
 
 }  // namespace strata::kernels::cpu

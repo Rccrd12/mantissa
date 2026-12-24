@@ -33,6 +33,25 @@ void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_i
 bool iq_mmvq_experts(int ggml_type, const void* const* w, int n, const void* x_q8_1, int x_stride_blocks, float* y,
                      int n_in, int n_out, void* stream);
 
+/// Gyro's trellis types (tq_types.hpp): iq_mmvq, iq_mmvq_experts and iq_row_bytes take them.  Not in
+/// iq_supported() or native_mmvq_supported(): their files store the rows rotated (strata/artifact/hadamard.hpp), so an
+/// engine takes them only where it rotates the input.
+bool tq_supported(int ggml_type) noexcept;
+/// `n` weights of a trellis type (n a multiple of 128) as Q8_0 blocks at dst: the same int8 weights iq_mmvq multiplies,
+/// for the products of many tokens on the MMQ kernels, which have no trellis type.
+void tq_to_q8_0(int ggml_type, const void* w, void* dst, int64_t n, void* stream);
+
+/// Rows of n values (a multiple of 128) rotated in place, the input such a file's matrix wants: each 128-value piece
+/// times its signs (n of them, a row's), then the orthonormal Hadamard transform.
+void rotate128(float* x, const float* signs, int n, int rows, void* stream);
+
+/// quantize_q8_1_rows of the rows rotated (n_cols a multiple of 128; signs null: exactly quantize_q8_1_rows); x stays.
+void rotate_quantize_q8_1_rows(const float* x, const float* signs, int64_t n_rows, int64_t n_cols, void* y, void* stream);
+
+/// The current device's copy of a rotation's `n` signs, made on the first call for this host array and kept (null for
+/// null).  That first call copies synchronously: an engine makes it before it launches anything that waits.
+const float* rotation_signs(const float* host, int64_t n);
+
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream);
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);
@@ -79,6 +98,7 @@ struct NativeExpertLayout {
     size_t bytes = 0;                   // the whole blob
     int u_type = -1;                    // the up rows' type: gu_type except on a mixed layer (gate:up in the pack)
     size_t u_row = 0;
+    const float* h_signs = nullptr;     // (device) the down rows are stored rotated (Gyro): the signs of their n_ff inputs
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// The same for a layer whose up rows have their own type (up_type == gu_type: exactly the call above).

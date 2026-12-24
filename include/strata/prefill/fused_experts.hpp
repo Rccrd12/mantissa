@@ -48,6 +48,9 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 /// The routing `ids` [n = tokens * k] -> the tables in `scratch` (group_bytes), `slot[i]` = the output row of pair i,
 /// `src[row]` = its token.  On the GPU, no host sync.
 void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src, void* stream);
+/// The next experts() calls' down matrices are stored rotated (Gyro): their n_ff input's signs, on the device; null: plain.
+/// A rotated gate/up wants x rotated before quantize_act.
+void rotate_down(const float* signs);
 /// The batch's products: gate/up from `xa` through `src`, SwiGLU, H as int8 into `ha` (act_bytes(n, n_ff)), down into
 /// `dm` [n][n_embd] FP32 at the rows `group` gave.  `n`: the layer's routed rows (tokens * k).
 void experts(const Batch& b, const Geom& g, int n_expert, int64_t n, const void* scratch, const void* xa,

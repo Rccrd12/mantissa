@@ -208,6 +208,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         check(cudaMalloc(&d_scratch_, scratch), "scratch", err, device) &&
         check(cudaMalloc(&d_meta_, sizeof(RemoteMeta)), "group metadata", err, device);
     if (!allocated) { close(); return false; }
+    for (const auto& [n, sg] : strata::kernels::cpu::expert_layout().signs) (void) strata::kernels::rotation_signs(sg.data(), n);
     // Zero-copy: the helper reads its input from, and writes its compact rows into, the pinned host buffers
     // directly - two copies fewer per layer, each of which is a PCIe round trip.  MANTISSA_REMOTE_ZEROCOPY=0 copies.
     const char* zc = std::getenv("MANTISSA_REMOTE_ZEROCOPY");
@@ -305,9 +306,11 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     if (!staged) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (lay.native) {
-        strata::kernels::quantize_q8_1_rows(zero_copy_ ? z_x_ : d_x_, n_tok, H, d_q8_, s);
         const auto& fmt = lay.fmt[(size_t) layer];
+        strata::kernels::rotate_quantize_q8_1_rows(zero_copy_ ? z_x_ : d_x_, strata::kernels::rotation_signs(fmt.gu_signs, H), n_tok, H,
+                                                   d_q8_, s);
         auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.u_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
+        L.h_signs = strata::kernels::rotation_signs(fmt.d_signs, fmt.n_ff);
         if (!strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                                groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ ? z_out_ : d_out_, s)) {
             err = "CUDA" + std::to_string(device_) + " experts: no device kernel for layer " + std::to_string(layer) +

@@ -20,6 +20,7 @@
 // "GEN <max_new> [key=value ...] <ids>" in, "PP ...", "T <id>" and "DONE ..." out; PPL SKIP IDS for the first-load check.
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/hadamard.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "gemma4_cpu.hpp"
@@ -793,6 +794,9 @@ struct Layer {
     const float* routed_norm = nullptr;
     const uint8_t *host_up = nullptr, *host_dn = nullptr;   // the experts where the file maps them
     int up_type = -1, dn_type = -1, n_ff_exp = 0;
+    // Gyro's files store the experts' rows rotated: the signs of the input each product then wants rotated (nullptr:
+    // plain weights), on the GPU, and the down's on the host for the CPU lane
+    const float *up_signs = nullptr, *dn_signs = nullptr, *dn_signs_h = nullptr;
     size_t up_bytes = 0, dn_bytes = 0;
     bool no_cache = false;
     int tier_file = -1;                    // the RAM tier: the experts' file (-1: not in the tier) and where they start in it
@@ -1316,6 +1320,7 @@ struct Engine {
     int mmq_min = 0;
 #if defined(NEMO_MMQ)
     std::unique_ptr<strata::prefill::mmq::Context> mmq_ctx;
+    void* tq_q8 = nullptr;                   // (Gyro's: a matrix written out as Q8_0 for them)
     void *mq_x = nullptr, *mq_h = nullptr;   // an expert's tokens, then its hidden rows, as MMQ's q8_1 blocks
     int32_t *mq_ids = nullptr, *mq_bnd = nullptr;   // the identity row map (+ IDS_PAD); pairs {0, r} at 2r
 #endif
@@ -1367,6 +1372,26 @@ struct Engine {
         if ((int) out.size() < n) die("nemochonk." + key + ": " + std::to_string(out.size()) + " values for " +
                                       std::to_string(n) + " layers");
         return out;
+    }
+    // the rotation the file declares, and its signs by width on the GPU
+    strata::Hadamard had;
+    std::map<int, const float*> had_signs;
+    const float* rotation_of(const std::string& name, int width) {
+        if (!had.rotated(name)) return nullptr;
+        const float*& d = had_signs[width];
+        if (d == nullptr) {
+            const std::vector<float>& h = had.signs_for(width);
+            float* p = dalloc(h.size());
+            CK(cudaMemcpy(p, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+            d = p;
+        }
+        return d;
+    }
+    // squared ReLU of an up product's rows, and the rotation where the down's weights want it
+    void squash(const Layer& l, float* h, int rows, cudaStream_t st) {
+        const int n = rows * l.n_ff_exp;
+        k_relu2<<<nblk(n), TB, 0, st>>>(h, n);
+        if (l.dn_signs) k::rotate128(h, l.dn_signs, l.n_ff_exp, rows, st);
     }
     float* dalloc(size_t n) {
         float* p = nullptr;
@@ -1544,6 +1569,7 @@ struct Engine {
     int mtp_li = -1;
     void load_mtp() {
         mtp_g = std::make_unique<Gguf>(mtp_path);
+        if (mtp_g->get("prism.hadamard.version")) die(mtp_path + ": an MTP head with rotated weights has no kernel here");
         std::swap(g, mtp_g);   // (the uploads read g: the MTP file's tensors while this runs)
         L.emplace_back();
         mtp_li = (int) L.size() - 1;
@@ -1623,6 +1649,14 @@ struct Engine {
         g = std::make_unique<Gguf>(path);
         const strata::MetaValue* arch = g->get("general.architecture");
         if (!arch || arch->s != "nemochonk") die(path + ": architecture " + (arch ? arch->s : "?") + ", not nemochonk");
+        try {
+            had = strata::read_hadamard(*g);
+        } catch (const std::exception& e) {
+            die(path + ": " + e.what());
+        }
+        static const std::regex expert(R"(^blk\.\d+\.ffn_(up|down)_exps\.weight$)");
+        for (const std::string& w : had.weights)
+            if (!std::regex_match(w, expert)) die(path + ": " + w + " is stored rotated, this engine rotates the experts' inputs only");
         const int n_nextn = meta_i("nextn_predict_layers", 0);
         n_layer = meta_i("block_count") - n_nextn;
         E = meta_i("embedding_length");
@@ -1741,12 +1775,16 @@ struct Engine {
                 die(p + "the experts' shapes");
             l.up_type = (int) up->type;
             l.dn_type = (int) dn->type;
-            if (!k::native_mmvq_supported(l.up_type) || !k::native_mmvq_supported(l.dn_type))
+            auto runs = [](int t) { return k::native_mmvq_supported(t) || k::tq_supported(t); };
+            if (!runs(l.up_type) || !runs(l.dn_type))
                 die(p + "the experts' types (" + std::string(up->type_name()) + ", " + dn->type_name() + ") have no kernel here");
             l.up_bytes = strata::ggml_row_bytes(up->type, up->shape[0]) * up->shape[1];
             l.dn_bytes = strata::ggml_row_bytes(dn->type, dn->shape[0]) * dn->shape[1];
             l.host_up = g->tensor_data(*up);
             l.host_dn = g->tensor_data(*dn);
+            l.up_signs = rotation_of(up->name, latent);
+            l.dn_signs = rotation_of(dn->name, l.n_ff_exp);
+            if (l.dn_signs) l.dn_signs_h = had.signs_for(l.n_ff_exp).data();
             {
                 std::string pu, pd;
                 l.up_foff = g->file_pos(*up, pu);
@@ -1917,6 +1955,9 @@ struct Engine {
                         if (w->p) mq_cols = std::max(mq_cols, w->n_in);
                 CK(cudaMalloc(&mq_x, mq::q8_bytes(TMAX, mq_cols)));
                 CK(cudaMalloc(&mq_h, mq::q8_bytes(TMAX, ffmax)));
+                for (const Layer& l : L)
+                    if (tq_q8 == nullptr && (k::tq_supported(l.up_type) || k::tq_supported(l.dn_type)))
+                        CK(cudaMalloc(&tq_q8, mq::matrix_bytes(8, ffmax, latent)));
                 const int64_t nid = (int64_t) TMAX + mq::IDS_PAD;
                 CK(cudaMalloc(&mq_ids, (size_t) nid * 4));
                 mq::iota(mq_ids, nid, s);
@@ -2572,6 +2613,7 @@ struct Engine {
                 g4cpu::rows(l.up_type, w, up_rb, r0, r1, q_lat_b[cpu[m].second[k - first[m]].first], hid[k].data() + r0);
                 if (fused) {
                     relu2(hid[k].data() + r0, r1 - r0);
+                    if (l.dn_signs_h) strata::hadamard128(hid[k].data() + r0, l.dn_signs_h + r0, r1 - r0);
                     g4cpu::quantize_range(hid[k].data(), r0 / 256, r1 / 256, q_hid[k]);
                 }
             }
@@ -2580,6 +2622,7 @@ struct Engine {
         if (!fused)
             pool->run(np, [&](int k) {
                 relu2(hid[k].data(), F);
+                if (l.dn_signs_h) strata::hadamard128(hid[k].data(), l.dn_signs_h, F);
                 g4cpu::quantize(hid[k].data(), F, q_hid[k]);
             });
         phase(2);
@@ -2928,6 +2971,8 @@ struct Engine {
         const int nx = guess_layer(li, T);
         if (nx >= 0) k_mv_f32<<<dim3(nblk((long) n_expert * 32), 1), TB, 0, s>>>(L[nx].router, sc_b, bq + n_expert, E, n_expert);
         mvb(l.lat_down, sc_b, lat_b, T);
+        // (only the experts read the latent: rotated in place, the CPU lane's copy with it)
+        if (l.up_signs) k::rotate128(lat_b, l.up_signs, latent, T, s);
         if (mapped && T <= GRAPH_T) {
             const int na = (T + (nx >= 0 ? 1 : 0)) * n_expert, nb = lane ? T * latent : 0;
             k_to_host2<<<nblk(na + nb), TB, 0, s>>>(bq, m_router_b, na, lat_b, m_lat_b, nb);
@@ -3067,7 +3112,7 @@ struct Engine {
                 for (int g = 0; g < ng; ++g) dd[g] = dp[g] + l.up_bytes;
                 if (!multi_mv || !k::iq_mmvq_experts(l.up_type, (const void* const*) dp.data(), ng, q8, 0, e_t3, latent, F, s))
                     for (int g = 0; g < ng; ++g) k::native_mmvq(l.up_type, dp[g], q8, e_t3 + (size_t) g * F, latent, F, 1, s);
-                k_relu2<<<nblk((long) ng * F), TB, 0, s>>>(e_t3, ng * F);
+                squash(l, e_t3, ng, s);
                 for (int c = 0; c < ng; c += 8)
                     k::native_quantize_q8_1(e_t3 + (size_t) c * F, e_q3 + c * cb3, F, std::min(8, ng - c), s);
                 if (!multi_mv || !k::iq_mmvq_experts(l.dn_type, dd.data(), ng, e_q3, (int) (cb3 / 36), e_t4, F, latent, s))
@@ -3099,7 +3144,7 @@ struct Engine {
                         std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
                         CK(cudaMemcpyAsync(d, h, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s2));
                         k::native_mmvq(l.up_type, d, split_q, split_t3 + (size_t) g * F, latent, F, 1, s2);
-                        k_relu2<<<nblk(F), TB, 0, s2>>>(split_t3 + (size_t) g * F, F);
+                        squash(l, split_t3 + (size_t) g * F, 1, s2);
                         k::native_quantize_q8_1(split_t3 + (size_t) g * F, split_q3 + g * cb3, F, 1, s2);
                         k::native_mmvq(l.dn_type, d + l.up_bytes, split_q3 + g * cb3, split_t4 + (size_t) g * latent, F,
                                        latent, 1, s2);
@@ -3176,7 +3221,7 @@ struct Engine {
         pr.w = slots; pr.type = l.up_type; pr.w_rows = F; pr.w_cols = latent; pr.expert_bytes = slot_bytes;
         pr.xq = mq_x; pr.dst = e_t3; pr.ld_dst = F;
         mmq_ctx->run(pr, s);
-        k_relu2<<<nblk((long) R * F), TB, 0, s>>>(e_t3, R * F);
+        squash(l, e_t3, R, s);
         mq::quantize(e_t3, nullptr, mq_h, l.dn_type, F, F, R, s);
         pr.w = slots + l.up_bytes; pr.type = l.dn_type; pr.w_rows = latent; pr.w_cols = F;
         pr.xq = mq_h; pr.dst = e_t4; pr.ld_dst = latent;
@@ -3256,18 +3301,26 @@ struct Engine {
             const int* tk = g_tok + at[e];
 #if defined(NEMO_MMQ)
             namespace mq = strata::prefill::mmq;
-            if (mmq_ctx && mmq_min > 0 && n >= mmq_min && mq::supported(l.up_type) && mq::supported(l.dn_type)) {
+            // (Gyro's types have no MMQ kernels: each matrix written out as Q8_0, the same int8 weights, and multiplied)
+            auto mq_type = [&](int t) { return k::tq_supported(t) && tq_q8 ? 8 : t; };
+            auto mq_weights = [&](int t, const uint8_t* w) {
+                if (mq_type(t) == t) return w;
+                k::tq_to_q8_0(t, w, tq_q8, (int64_t) F * latent, s);
+                return (const uint8_t*) tq_q8;
+            };
+            const int ut = mq_type(l.up_type), dt = mq_type(l.dn_type);
+            if (mmq_ctx && mmq_min > 0 && n >= mmq_min && mq::supported(ut) && mq::supported(dt)) {
                 mq::Product pr;
                 pr.n = 1; pr.bounds = mq_bnd + 2 * n; pr.ids = mq_ids; pr.total_rows = n; pr.max_rows = n;
-                mq::quantize(lat_b, tk, mq_x, l.up_type, latent, latent, n, s);
-                pr.w = d; pr.type = l.up_type; pr.w_rows = F; pr.w_cols = latent;
-                pr.expert_bytes = mq::matrix_bytes(l.up_type, F, latent);
+                mq::quantize(lat_b, tk, mq_x, ut, latent, latent, n, s);
+                pr.w = mq_weights(l.up_type, d); pr.type = ut; pr.w_rows = F; pr.w_cols = latent;
+                pr.expert_bytes = mq::matrix_bytes(ut, F, latent);
                 pr.xq = mq_x; pr.dst = g_t3; pr.ld_dst = F;
                 mmq_ctx->run(pr, s);
-                k_relu2<<<nblk((long) n * F), TB, 0, s>>>(g_t3, n * F);
-                mq::quantize(g_t3, nullptr, mq_h, l.dn_type, F, F, n, s);
-                pr.w = d + l.up_bytes; pr.type = l.dn_type; pr.w_rows = latent; pr.w_cols = F;
-                pr.expert_bytes = mq::matrix_bytes(l.dn_type, latent, F);
+                squash(l, g_t3, n, s);
+                mq::quantize(g_t3, nullptr, mq_h, dt, F, F, n, s);
+                pr.w = mq_weights(l.dn_type, d + l.up_bytes); pr.type = dt; pr.w_rows = latent; pr.w_cols = F;
+                pr.expert_bytes = mq::matrix_bytes(dt, latent, F);
                 pr.xq = mq_h; pr.dst = g_t4; pr.ld_dst = latent;
                 mmq_ctx->run(pr, s);
                 k_scatter_axpy<<<nblk((long) n * latent), TB, 0, s>>>(acc_b, g_t4, tk, g_w + at[e], n, latent);
@@ -3278,7 +3331,7 @@ struct Engine {
             k_gather_cols<<<nblk((long) n * (cb / 4)), TB, 0, s>>>((const uint32_t*) g_qall, (uint32_t*) g_qg, tk, n, (int) (cb / 4));
             for (int c = 0; c < n; c += 8)
                 k::native_mmvq(l.up_type, d, g_qg + c * cb, g_t3 + (size_t) c * F, latent, F, std::min(8, n - c), s);
-            k_relu2<<<nblk((long) n * F), TB, 0, s>>>(g_t3, n * F);
+            squash(l, g_t3, n, s);
             for (int c = 0; c < n; c += 8)
                 k::native_quantize_q8_1(g_t3 + (size_t) c * F, g_q3 + c * cb3, F, std::min(8, n - c), s);
             for (int c = 0; c < n; c += 8)

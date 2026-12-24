@@ -579,14 +579,14 @@ def folder_size(cfg: dict) -> int | None:
 
 
 # a quant's name in a GGUF's file name: NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf -> IQ2_S, ...-MXFP4_MOE-00001-of-00002.gguf
-# -> MXFP4_MOE, Inkling-2-Mini-UD-Q4_K_XL.gguf -> UD-Q4_K_XL
-GGUF_QUANT = re.compile(r"[-_.]((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|MXFP4(?:_MOE)?|NVFP4|BF16|F16|F32))$", re.I)
+# -> MXFP4_MOE, ...-Gyro-S.gguf -> Gyro-S, Inkling-2-Mini-UD-Q4_K_XL.gguf -> UD-Q4_K_XL
+GGUF_QUANT = re.compile(r"[-_.]((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|MXFP4(?:_MOE)?|NVFP4|BF16|F16|F32)|Gyro-[SML](?:-Fast)?)$", re.I)
 
 
 def gguf_quant(gguf) -> str | None:
     stem = re.sub(r"(?i)(-\d{5}-of-\d{5})?\.gguf$", "", Path(str(gguf)).name)
     m = GGUF_QUANT.search(stem)
-    return m.group(1).upper() if m else None
+    return (m.group(1).title() if m.group(1).lower().startswith("gyro") else m.group(1).upper()) if m else None
 
 
 def gguf_parts(p: Path) -> list:
@@ -832,9 +832,13 @@ def _within(p: Path, d: Path) -> bool:
 
 
 def drafter_of(cfg: dict) -> Path | None:
-    """The drafter a config drafts with outside its pack (Inkling's --draft)."""
-    p = flag(cfg.get("args") or [], "--draft")
-    return Path(p) if p else None
+    """The drafter file a config drafts with outside a pack: Inkling's --draft, Gemma 4's and Mistral 5 Nano's --mtp
+    (or their "mtp_off", while Drafting is off).  Qwen's --mtp is a folder of its pack: not this."""
+    args = cfg.get("args") or []
+    p = flag(args, "--draft")
+    if not p and not flag(args, "--pack"):
+        p = flag(args, "--mtp") or cfg.get("mtp_off")
+    return Path(p) if isinstance(p, str) and p else None
 
 
 def vision_files(cfg: dict) -> list:
@@ -877,8 +881,8 @@ def runs_from(cfg: dict) -> list:
     found += [Path(m) for m in (flag(cfg.get("args") or [], "--model"),) if m]
     inst = cfg.get("installer") or {}
     found += [Path(inst[k]) for k in ("model_dir", "gguf", "gguf_dir") if isinstance(inst.get(k), str) and inst[k]]
-    found += [Path(v) for v in (flag(cfg.get("args") or [], "--draft"), flag(cfg.get("args") or [], "--mtp"),
-                                cfg.get("tokenizer")) if isinstance(v, str) and v]
+    found += [Path(v) for v in (drafter_of(cfg), flag(cfg.get("args") or [], "--mtp"), cfg.get("tokenizer"))
+              if isinstance(v, (str, Path)) and str(v)]
     found += [Path(v) for v in dflash2_paths(cfg)]   # (DFlash 2's block drafter, also while it is switched off)
     # (the file its MTP drafter was built from - Qwen's updated MTP layer: a setup again needs it, the engine does not)
     mtp = qwen_mtp(cfg) if pack else None
@@ -1302,7 +1306,8 @@ def quant_config(cfg: dict, root: Path, key: str) -> dict:
     for k in ("vision", "vision_off"):
         if isinstance(out.get(k), dict):
             v = dict(out[k])
-            v["model"] = str(first)
+            voc = new / "vision" / mantissa_quants.QWEN4_VISION_VOCAB   # (Gyro's: tools/vision_vocab.py)
+            v["model"] = str(voc if voc.exists() else first)
             mm = v.get("mmproj")
             if isinstance(mm, str) and (new / "vision" / Path(mm).name).exists():
                 v["mmproj"] = str(new / "vision" / Path(mm).name)

@@ -5,6 +5,7 @@
 #include <chrono>
 
 #include "strata/artifact/dequant.hpp"
+#include "../kernels/cpu/tq_rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -281,7 +282,7 @@ bool fast(int type) {
 #endif
 #if defined(__AVX2__)
     if (type == 2 || type == 3 || type == 6 || type == 7 || type == 8 || type == 12 || type == 13 || type == 14 ||
-        type == 20 || type == 23 || type == 39)
+        type == 20 || type == 23 || type == 39 || strata::kernels::cpu::tq::kbits(type) != 0)
         return true;
 #if defined(G4_HAVE_ROW4)
     return row4_kernel(type) != nullptr;
@@ -322,6 +323,10 @@ static int block_of(int type, int& bytes) {
     case 14: e = 256; bytes = 210; break;
     case 23: e = 256; bytes = 136; break;
     case 39: e = 32; bytes = 17; break;
+    case 144: case 145: case 146: case 147: case 148: case 149: case 150: case 151:
+        e = strata::kernels::cpu::tq::kBlock;
+        bytes = (int) strata::kernels::cpu::tq::block_bytes(type);
+        break;
     default: return 0;
     }
     return e;
@@ -357,6 +362,13 @@ static bool dequant_block(int type, const uint8_t* p, float* out, int e) {
             out[j] = d * (float) kvalues_mxfp4[p[1 + j] & 0x0F];
             out[j + 16] = d * (float) kvalues_mxfp4[p[1 + j] >> 4];
         }
+        return true;
+    }
+    case 144: case 145: case 146: case 147: case 148: case 149: case 150: case 151: {   // Gyro's trellis types
+        int8_t w[kernels::cpu::tq::kBlock];
+        kernels::cpu::tq::decode_block(type, p, w);
+        const float d = fp16_to_fp32(read_u16(p)) * kernels::cpu::tq::kScale;
+        for (int j = 0; j < kernels::cpu::tq::kBlock; ++j) out[j] = d * (float) w[j];
         return true;
     }
     case 3:
@@ -896,6 +908,7 @@ bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8
     }
 #endif
 #if defined(__AVX2__)
+    if (strata::kernels::cpu::tq::rows(type, W, row_bytes, r0, r1, x.q.data(), x.d.data(), x.n, out)) return true;
     float (*f)(const uint8_t*, const Q8&) = nullptr;
     switch (type) {
     case 2: f = row32<2>; break;
