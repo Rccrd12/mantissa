@@ -103,10 +103,10 @@ class EngineSeesMantissaOnlySettings(unittest.TestCase):
         import sys as _sys
         from serve.server import child_env
         p = Path(tempfile.mkdtemp()) / "mantissa-x.json"
-        p.write_text(json.dumps({"exe": "x", "env": {"MANTISSA_DECODE_TIMING": "arrival", "MANTISSA_EXPERT_STAGERS": "3"}}))
+        p.write_text(json.dumps({"exe": "x", "env": {"MANTISSA_DECODE_TIMING": "arrival", "MANTISSA_IO_THREADS": "3"}}))
         cfg = mantissa.read_json(p)
         out = subprocess.run([_sys.executable, "-c", "import os;print(os.environ.get('MANTISSA_DECODE_TIMING'),"
-                              "os.environ.get('MANTISSA_EXPERT_STAGERS'),os.environ.get('STRATA_DECODE_TIMING'))"],
+                              "os.environ.get('MANTISSA_IO_THREADS'),os.environ.get('STRATA_DECODE_TIMING'))"],
                              env=child_env(cfg), capture_output=True, text=True, timeout=60).stdout.split()
         self.assertEqual(out, ["arrival", "3", "arrival"])
 

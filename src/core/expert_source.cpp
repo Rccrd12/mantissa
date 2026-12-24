@@ -48,15 +48,8 @@
 
 namespace strata::core {
 
-// MANTISSA_PCIE_MIN_MISS=n: a verify window's layer sends a PCIe share only with n or more misses (default 4, as
-// Basalt's batch windows; 0 or 1: every layer, as before)
-static int pcie_min_miss() {
-    static const int n = [] {
-        const char* v = std::getenv("MANTISSA_PCIE_MIN_MISS");
-        return v != nullptr && *v != '\0' ? std::max(0, std::atoi(v)) : 4;
-    }();
-    return n;
-}
+// a verify window's layer sends a PCIe share only with this many misses or more (as Basalt's batch windows)
+static constexpr int kPcieMinMiss = 4;
 
 // MANTISSA_PCIE_BY_ROWS=0: a verify window's PCIe share is its last misses in routing order (before 2.0.1), not the
 // ones with the most rows
@@ -946,9 +939,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
         const bool pcie_ok = d.pcie_num > 0 && d.src->device_aliases(d.layers);
-        // as Basalt's batch windows: only a layer with pcie_min_miss() or more misses sends a share over PCIe (a
+        // as Basalt's batch windows: only a layer with kPcieMinMiss or more misses sends a share over PCIe (a
         // layer with fewer leaves the CPU little to save, and the card waits for the copies all the same)
-        const int m = pcie_ok && nmiss >= pcie_min_miss() ? (nmiss * d.pcie_num) >> 8 : 0;
+        const int m = pcie_ok && nmiss >= kPcieMinMiss ? (nmiss * d.pcie_num) >> 8 : 0;
         // which misses cross: by default the m with the most rows in the window (after Basalt's bus_by_rows, MIT): their
         // weights cross once and the card computes all their rows, where the pool's time a missed expert hardly depends
         // on its rows.  MANTISSA_PCIE_BY_ROWS=0: the last m in routing order, as before.
@@ -975,7 +968,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
-        const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
@@ -991,10 +983,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 } else {
                     if ((rows_first ? by_rows[q] != 0 : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64 &&
                         d.src->stable(d.layers, e) && d.src->pinned(d.layers, e)) {   // (not one still being read)
-                        const uint8_t* src = d.src->blob(d.layers, e);
-                        if (src != nullptr) {
+                        if (d.src->blob(d.layers, e) != nullptr) {
                             kd = 1;
-                            dma_src[fetches] = src;
                             pcie_i0[fetches] = i0;
                             ++fetches;
                         }
@@ -1016,11 +1006,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++groups;
         }
         P.start[groups] = entries;
-        const uint64_t bb = lay.blob_bytes(d.layers);
         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
-            P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
-                                 : P.staging + (unsigned long long) q * (unsigned long long) bb;
+            P.ptr2[q] = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
             P.start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
@@ -1038,8 +1026,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         cp = std::chrono::steady_clock::now();
         pt("publish", fetches);
         if (P.publish) P.publish(P.ctx);
-        pt("fetch", fetches);
-        if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
@@ -1504,8 +1490,8 @@ uint64_t total_memory_bytes() {
 }
 
 #if defined(__linux__)
-// How many unbuffered reads at once the drive under the model file serves fastest - the stagers' count when
-// MANTISSA_EXPERT_STAGERS names none.  It belongs to the drive, not the CPU: an NVMe reads ~10% faster with 8 slices in
+// How many unbuffered reads at once the drive under the model file serves fastest - the stagers'
+// count.  It belongs to the drive, not the CPU: an NVMe reads ~10% faster with 8 slices in
 // flight than with 3, a USB disk gains nothing past 2.  Measured once (~1 s: 2, 4, 8 and 16 threads reading
 // `piece`-sized slices at random places of the file, twice over, interleaved) and cached per drive in
 // <XDG_CONFIG_HOME or ~/.config>/mantissa/drive-reads.txt; MANTISSA_EXPERT_DRIVE_PROBE=0 skips it.  0: not measured
@@ -1632,10 +1618,6 @@ uint64_t expert_ram_room(uint64_t* avail_out, uint64_t* headroom_out, bool unbuf
     // the OS, the server and the engine's own buffers are what stays free
     uint64_t headroom = unbuffered ? std::max<uint64_t>(4ull << 30, total / 100 * 8)
                                    : std::max<uint64_t>(6ull << 30, total / 100 * 12);
-    if (const char* v = std::getenv("MANTISSA_EXPERT_HEADROOM_GB")) {   // (a measurement knob)
-        const double gb = std::atof(v);
-        if (gb >= 0.0) headroom = (uint64_t) (gb * 1073741824.0);
-    }
     if (avail_out) *avail_out = avail;
     if (headroom_out) *headroom_out = headroom;
     return avail > headroom ? avail - headroom : 0;
@@ -1889,8 +1871,7 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
     ring_of_.assign((size_t) (n_layers * n_expert), -1);
     res_off_.assign((size_t) (n_layers * n_expert), kNone);
     pf_stamp_.assign((size_t) (n_layers * n_expert), -1);
-    // the stagers: a quarter of the hardware threads, 2 to 8 (MANTISSA_EXPERT_STAGERS sets it; 0: blob() assembles alone) -
-    // or, where the misses are read unbuffered (Linux), the reads at once the drive serves fastest (measured once a drive)
+    // the stagers: a quarter of the hardware threads, 2 to 8 - or, where the misses are read unbuffered (Linux), the reads at once the drive serves fastest (measured once a drive)
     int stagers = std::clamp((int) std::thread::hardware_concurrency() / 4, 2, 8);
 #if defined(_WIN32)
     // unbuffered, a stager waits on its read rather than computing: the NVMe wants many reads in flight (the 16 GB
@@ -1902,10 +1883,8 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
     }
 #endif
     std::string drive_said;
-    if (const char* v = std::getenv("MANTISSA_EXPERT_STAGERS")) {
-        stagers = std::clamp(std::atoi(v), 0, 64);
-    } else {
 #if defined(__linux__)
+    {
         const Map* big = nullptr;
         bool all_direct = !maps_.empty();
         for (const Map& m : maps_) {
@@ -1916,15 +1895,13 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
             const int n = drive_reads_at_once(big->dfd, big->bytes, (uint64_t) lay.max_blob / 3, drive_said);
             if (n > 0) stagers = n;
         }
+    }
 #endif
-    }
-    if (stagers > 0) {
-        st_ = new Stage();
-        st_->busy.reset(new std::atomic<int>[(size_t) ring_n_]);
-        for (int64_t i = 0; i < ring_n_; ++i) st_->busy[(size_t) i].store(0);
-        for (int i = 0; i < stagers; ++i) st_->threads.emplace_back([this] { stage_worker(); });
-    }
-    direct_ = st_ != nullptr && !maps_.empty();
+    st_ = new Stage();
+    st_->busy.reset(new std::atomic<int>[(size_t) ring_n_]);
+    for (int64_t i = 0; i < ring_n_; ++i) st_->busy[(size_t) i].store(0);
+    for (int i = 0; i < stagers; ++i) st_->threads.emplace_back([this] { stage_worker(); });
+    direct_ = !maps_.empty();
 #if !defined(_WIN32)
     for (const Map& m : maps_) if (m.dfd < 0) direct_ = false;
 #else

@@ -1634,9 +1634,7 @@ struct ExpertCache {
         const size_t bytes = (size_t) P.n_slots * P.slot_bytes;
         if (!bytes) return nullptr;
         const size_t g = g_vmm.gran;
-        const size_t want = getenv("IK2_FOLLOW_CHUNK_MIB") ? (size_t) std::max(1, atoi(getenv("IK2_FOLLOW_CHUNK_MIB"))) << 20
-                                                          : (size_t) 64 << 20;
-        P.chunk_bytes = (std::max(want, g) + g - 1) / g * g;
+        P.chunk_bytes = (std::max((size_t) 64 << 20, g) + g - 1) / g * g;
         P.range_bytes = (bytes + P.chunk_bytes - 1) / P.chunk_bytes * P.chunk_bytes;
         CUdeviceptr base = 0;
         if (g_vmm.reserve(&base, P.range_bytes, P.chunk_bytes, 0, 0) != CUDA_SUCCESS) return nullptr;
@@ -1922,7 +1920,7 @@ void use_dev(int d) {
 // IK2_WARM_SAVE=FILE (the server sets it, with IK2_WARM, on the same file beside the run's config): how often the prompts
 // picked each expert - the counts the prefetch keeps (W.use, every GPU's summed; seeded from IK2_WARM's file at load,
 // so the file carries the earlier runs too, at a weight of 100k picks a layer) - written in IK2_WARM's format after a
-// request (at most once every IK2_WARM_SAVE_S seconds, 30 by default: ~1 MB, a few ms between requests) and when the
+// request (at most once every 30 seconds: ~1 MB, a few ms between requests) and when the
 // engine ends, so the next start fills its expert cache with them instead of starting empty.  Written to FILE.tmp and
 // moved over FILE, so a start never reads half a file.
 bool g_warm_dirty = false;
@@ -1930,10 +1928,9 @@ double g_warm_saved_at = 0;
 void warm_save(bool force) {
     const char* f = getenv("IK2_WARM_SAVE");
     if (!f || !*f || !g_warm_dirty || g_dev.empty()) return;
-    static const double every = getenv("IK2_WARM_SAVE_S") ? std::max(0.0, std::atof(getenv("IK2_WARM_SAVE_S"))) : 30.0;
     if (g_warm_saved_at == 0) g_warm_saved_at = now();   // (the clock starts at the first request: the server's
                                                           //  warm-up answer alone is not worth a file)
-    if (!force && now() - g_warm_saved_at < every) return;
+    if (!force && now() - g_warm_saved_at < 30.0) return;
     const double t0 = now();
     g_warm_dirty = false;
     g_warm_saved_at = t0;
@@ -2431,11 +2428,11 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
     for (int e = 0; e < E; ++e)
         if ((own < 0 || ep_owner(l, e) == own) && EC.has(l, e)) EC.touch(l, e, t);
     // Only the experts this pass will likely use: P(used) = 1 - (1 - p_e)^(T K) from the prefills so far (p_e the
-    // expert's share of the layer's tokens); with little history yet, all of them (IK2_PF_P: the threshold)
+    // expert's share of the layer's tokens); with little history yet, all of them
     const bool known = !U.use_tot.empty() && U.use_tot[l] >= (uint64_t) 16 * E;
     // (0.999, not 0.5: a request's tokens are alike, so the independent-picks estimate is far too high - at 0.5 a
     // fifth of the prefetched experts went unused; 500 / 800 new tokens 4.2 / 4.3 -> 3.5 / 3.6 s, 21.8k unchanged)
-    const double thr = getenv("IK2_PF_P") ? std::atof(getenv("IK2_PF_P")) : 0.999;
+    constexpr double thr = 0.999;
     const double picks = (double) T * M.c.K;
     int n = 0;
     for (int e = 0; e < E; ++e) {
@@ -2841,7 +2838,7 @@ struct TgState {
     // visits after it, this token's too, find it there); the host takes entries out between tokens only.
     const uint8_t* volatile* tab_h = nullptr;
     const uint8_t** tab_d = nullptr;
-    // Staging (IK2_TG_STAGE misses a visit, default 1): the GPU itself copies a missed expert from host memory (its
+    // Staging (gmax misses a visit): the GPU itself copies a missed expert from host memory (its
     // blocks laid out as a slot's, read over PCIe from the kernel) into a reserved slot and runs it there, while the
     // CPU lane takes the visit's other misses.  The reserve: slots taken out of the cache between tokens, a list a
     // pool in mapped memory that the GPU takes from; what it took comes back in a log a visit.
@@ -3295,24 +3292,22 @@ bool tg_init(Model& M) {
     // cores' were slower (64K, 5.5K tokens in: 33.4 against 36.6 tok/s on an RTX 5070 Laptop)
     if (!getenv("IK2_ATTN_MMA")) g_attn_mma = 0;
     // staging: the layers whose host experts the device can read (registered, laid out as slots)
-    g_tg.gmax = getenv("IK2_TG_STAGE") ? std::clamp(atoi(getenv("IK2_TG_STAGE")), 0, 8) : 1;
     g_tg.hdev.assign(c.n_layer, nullptr);
     int staged_layers = 0;
-    if (g_tg.gmax > 0)
-        for (int l = 0; l < c.n_layer; ++l) {
-            const Layer& Ly = M.L[l];
-            const auto& P = EC.pools[EC.layer_pool[l]];
-            if (!Ly.host_contig || Ly.slot_bytes % 16 || P.slot_bytes < Ly.slot_bytes) continue;
-            void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, (void*) Ly.host[0], 0) != cudaSuccess) {
-                cudaGetLastError();
-                continue;
-            }
-            g_tg.hdev[l] = (const uint8_t*) d, ++staged_layers;
+    for (int l = 0; l < c.n_layer; ++l) {
+        const Layer& Ly = M.L[l];
+        const auto& P = EC.pools[EC.layer_pool[l]];
+        if (!Ly.host_contig || Ly.slot_bytes % 16 || P.slot_bytes < Ly.slot_bytes) continue;
+        void* d = nullptr;
+        if (cudaHostGetDevicePointer(&d, (void*) Ly.host[0], 0) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
         }
-    if (!staged_layers) g_tg.gmax = 0;
-    // the reserve: IK2_TG_RESERVE slots in all (default 64), shared by the pools as their layers
-    const int total = getenv("IK2_TG_RESERVE") ? std::max(0, atoi(getenv("IK2_TG_RESERVE"))) : 64;
+        g_tg.hdev[l] = (const uint8_t*) d, ++staged_layers;
+    }
+    g_tg.gmax = staged_layers ? 1 : 0;
+    // the reserve: this many slots in all, shared by the pools as their layers
+    constexpr int total = 64;
     int layers = 0;
     for (const auto& P : EC.pools) layers += P.n_layers;
     const size_t np = EC.pools.size();
@@ -4576,18 +4571,16 @@ int sample_from(const std::vector<std::pair<int, double>>& d, std::mt19937_64& r
     return d[0].first;
 }
 
-// When to draft and how wide (IK2_DRAFT_WIDTH the widest; IK2_DRAFT_ADAPT=0: always that wide): a step's expected
+// When to draft and how wide (wmax the widest): a step's expected
 // tokens (1 - a^B) / (1 - a) - a the drafts' acceptance, each accepted given the one before it, from the recent
 // steps - over its measured time, against a plain token's; a plain run drafts once in a while to look again.
 struct SpecCtl {
-    int wmax = 5;
-    bool adapt = true;
+    static constexpr int wmax = 5;
     double c_plain = 7.8e-3, c[kBlockMax + 1] = {};
     double S = 1, F = 1;   // (the drafts accepted, the ones rejected: decayed counts)
     int plain_run = 0;
-    int probe = getenv("IK2_DRAFT_PROBE") ? atoi(getenv("IK2_DRAFT_PROBE")) : 8;   // plain tokens before a look
-    int probe_w = 4;
-    double decay = getenv("IK2_DRAFT_DECAY") ? atof(getenv("IK2_DRAFT_DECAY")) : 0.85;
+    static constexpr int probe = 8, probe_w = 4;   // plain tokens before a look, and how wide that is
+    static constexpr double decay = 0.85;
     uint64_t steps = 0, plain = 0, drafted = 0, accepted = 0;
     uint64_t hist[kBlockMax] = {};
     SpecCtl() {
@@ -4597,7 +4590,6 @@ struct SpecCtl {
     int choose(int room) {   // room: the widest a step may be (1: plain)
         const int bmax = std::min(wmax, room);
         if (bmax < 2) return 1;
-        if (!adapt) return bmax;
         const double a = std::min(0.98, (S + 0.5) / (S + F + 1.0));
         int best = 1;
         double vb = 1.0 / c_plain;
@@ -5538,13 +5530,12 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
     // while the other computes) and lends the rest, as the original engine reads a prompt in big chunks whatever its
     // cache: at 5.0 GiB free ~170 slots more, chunks of ~2,000 tokens instead of 550 (estimated from chunk_carve).  Only where that saves a quarter of the passes or more: a pool that keeps prefetch_layer's
     // slots holds experts the next pass finds (the 8 GB laptop's 37K prompt: 22% fewer bytes copied, #17), which a
-    // pass or two fewer would not make up for.  IK2_LEND_KEEP: that least (0: off).
-    static const int small_keep = getenv("IK2_LEND_KEEP") ? std::max(0, std::atoi(getenv("IK2_LEND_KEEP")))
-                                                          : Work::kMissBatch + 2;
+    // pass or two fewer would not make up for.
+    constexpr int small_keep = Work::kMissBatch + 2;
     int p = -1, T = W.Tm;
     for (const int keep : {2 * c.E + 32, c.E + 16, small_keep}) {
         const bool small = keep == small_keep && keep < c.E + 16;
-        if (keep <= 0 || (keep == small_keep && !small)) continue;
+        if (keep == small_keep && !small) continue;
         int pk = -1, Tk = W.Tm;
         for (size_t i = 0; i < EC.pools.size(); ++i) {
             if (EC.pools[i].n_active >= EC.pools[i].n_layers * c.E) continue;
@@ -6130,13 +6121,13 @@ int main(int argc, char** argv) {
         CB(cublasCreate(&g_dev[d].blas));
         CB(cublasSetStream(g_dev[d].blas, g_dev[d].s));
         CB(cublasSetMathMode(g_dev[d].blas, CUBLAS_DEFAULT_MATH));
-        // cuBLAS's workspace given now, before the expert cache takes the VRAM (IK2_BLAS_WS_MIB, 32: what cuBLAS
-        // asks for on Hopper and later).  Left to itself cuBLAS takes one from the stream's pool at the first large
+        // cuBLAS's workspace given now, before the expert cache takes the VRAM (32 MiB: what cuBLAS asks for on Hopper
+        // and later).  Left to itself cuBLAS takes one from the stream's pool at the first large
         // GEMM - mid-prompt, with the cache already sized - and when the GPU had no room it ran without and left the
         // allocation's error behind, which the next kernel's check took for its own launch: "ik2::k::decode_f16_nvfp4:
         // launch failed: out of memory" (0xC0000409) at a 40K-token prompt on an RTX 5070 Laptop 8 GB.
         {
-            const size_t ws = (size_t) (getenv("IK2_BLAS_WS_MIB") ? std::max(1, atoi(getenv("IK2_BLAS_WS_MIB"))) : 32) << 20;
+            constexpr size_t ws = (size_t) 32 << 20;
             CB(cublasSetWorkspace(g_dev[d].blas, dalloc<uint8_t>(ws), ws));
         }
     }
@@ -6609,9 +6600,7 @@ int main(int argc, char** argv) {
         Vi.h_mlp = dalloc<float>((size_t) g_parallel * 3 * C);
     }
     if (g_kv_grow) {
-        // (IK2_KV_GROW_FIRST: the rows backed at load, kKvGrowFirst - fewer to see a conversation's growth soon)
-        const int first = getenv("IK2_KV_GROW_FIRST") ? std::max(256, atoi(getenv("IK2_KV_GROW_FIRST"))) : kKvGrowFirst;
-        if (!kv_grow_map(first)) die("IK2_KV_GROW: no VRAM for the context's first rows (IK2_KV_GROW=0: as before)");
+        if (!kv_grow_map(kKvGrowFirst)) die("IK2_KV_GROW: no VRAM for the context's first rows (IK2_KV_GROW=0: as before)");
         size_t all = 0;
         for (const auto& r : g_kvg) all += r.bytes;
         note("the context's rows backed as the conversation reaches them: " + std::to_string(g_kvg_rows) + " of " +
@@ -6720,8 +6709,7 @@ int main(int argc, char** argv) {
                 pin.blocks[l] = {p, layer_bytes, true, false};
             }
         }
-        // (pinned: the allocations and the reads overlap - a layer's reads start as soon as its buffer exists;
-        // IK2_ALLOC_THREADS threads allocate, default 1)
+        // (pinned: the allocations and the reads overlap - a layer's reads start as soon as its buffer exists)
         std::vector<std::atomic<int>> ready(c.n_layer);
         for (auto& r : ready) r.store(use_mmap_reg ? 1 : 0);
         for (int l = 0; l < c.n_layer; ++l) {
@@ -6731,26 +6719,19 @@ int main(int argc, char** argv) {
             Ly.slot_bytes = slot_bytes;
             Ly.stride[0] = Ly.stride[1] = Ly.stride[2] = slot_bytes;
         }
-        std::vector<std::thread> alloc_th;
-        std::atomic<int> next_alloc{0};
+        std::thread alloc_th;
         double t_alloc_end = 0;
-        std::atomic<int> alloc_left{use_mmap_reg ? 0 : c.n_layer};
-        if (!use_mmap_reg) {
-            const int na = std::max(1, getenv("IK2_ALLOC_THREADS") ? std::atoi(getenv("IK2_ALLOC_THREADS")) : 1);
-            for (int t = 0; t < na; ++t)
-                alloc_th.emplace_back([&]() {
-                    for (;;) {
-                        const int l = next_alloc++;
-                        if (l >= c.n_layer) return;
-                        const size_t layer_bytes = (size_t) c.E * M.L[l].slot_bytes;
-                        void* p = nullptr;
-                        CU(cudaHostAlloc(&p, layer_bytes, cudaHostAllocPortable));
-                        pin.blocks[l] = {p, layer_bytes, false, false};
-                        ready[l].store(1, std::memory_order_release);
-                        if (--alloc_left == 0) t_alloc_end = now();
-                    }
-                });
-        }
+        if (!use_mmap_reg)
+            alloc_th = std::thread([&]() {
+                for (int l = 0; l < c.n_layer; ++l) {
+                    const size_t layer_bytes = (size_t) c.E * M.L[l].slot_bytes;
+                    void* p = nullptr;
+                    CU(cudaHostAlloc(&p, layer_bytes, cudaHostAllocPortable));
+                    pin.blocks[l] = {p, layer_bytes, false, false};
+                    ready[l].store(1, std::memory_order_release);
+                }
+                t_alloc_end = now();
+            });
         auto wait_layer = [&](int l) {
             while (!ready[l].load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
             Layer& Ly = M.L[l];
@@ -6811,7 +6792,7 @@ int main(int argc, char** argv) {
                     if (--jobs_left[J.l] == 0) layer_read(J.l);
                 }
             });
-        for (auto& t : alloc_th) t.join();
+        if (alloc_th.joinable()) alloc_th.join();
         for (auto& t : th) t.join();
         for (int l = 0; l < c.n_layer; ++l) wait_layer(l);   // (host[] of layers no job read)
         t_alloc = (use_mmap_reg ? 0.0 : t_alloc_end - t_host);
@@ -6887,8 +6868,6 @@ int main(int argc, char** argv) {
     // (a looped model's prompts go through forward(): forward_prefill_sup has no loop yet)
     // ... nor the resident path's models: a pass borrows cache slots, which would evict experts
     W.T_sup = ((n_gpu == 1 || g_ep) && draft_path.empty() && c.n_pass == 1 && !g_fast_want && fr >= (20ULL << 30)) ? (fr >= (60ULL << 30) ? 16384 : 4096) : 0;
-    // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
-    if (W.T_sup > 0 && getenv("IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("IK2_SUP")));
     const size_t Tm = W.Tm, S8 = Tm * c.K;
     const size_t T_buf = std::max(Tm, (size_t) W.T_sup), S_buf = T_buf * c.K;
     W.blk_ld = T_buf;
@@ -6963,10 +6942,9 @@ int main(int argc, char** argv) {
     CU(cudaHostAlloc(&W.argmax_h, (size_t) W.T_host * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.logits_h, (size_t) c.n_rows * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.cand_h, (size_t) (2 + 2 * kCandCap) * 4, cudaHostAllocPortable));
-    {   // (IK2_RG_SLOTS: the slots - tokens x picks - up to which a prompt's experts go by groups; 0: never)
-        // (96 tokens by default: past ~128 the FP16 GEMMs are the faster way)
-        const int want = getenv("IK2_RG_SLOTS") ? std::atoi(getenv("IK2_RG_SLOTS")) : 96 * c.K;
-        W.rg_slots = std::max(0, std::min(want, (int) std::max<size_t>(64, T_buf)));
+    {   // (the slots - tokens x picks - up to which a prompt's experts go by groups: 96 tokens' - past ~128 the FP16
+        //  GEMMs are the faster way)
+        W.rg_slots = std::min(96 * c.K, (int) std::max<size_t>(64, T_buf));
         W.rg_groups = c.E + W.rg_slots / k::kGroupMax;
         W.rg_bytes = (size_t) W.rg_groups * (8 + 4 + 8 * k::kGroupMax) + (size_t) W.rg_slots * 16;
         CU(cudaHostAlloc(&W.rg_h, W.rg_bytes, cudaHostAllocPortable));
@@ -7044,14 +7022,13 @@ int main(int argc, char** argv) {
     //  stays in VRAM - nothing more is allocated but a token's graph)
     // (IK2_ROOM_MIB overrides the streaming reserve: an 8 GB card has no 2 GiB to spare beside the cache)
     // (IK2_ROOM_MIB=auto: 256 MiB when the cache follows the GPU's free memory, which then gives back what the desktop
-    //  takes later; without that, IK2_ROOM_DISPLAY_MIB - 384 - when a monitor is on this GPU, 256 when none is.  On an
+    //  takes later; without that, 384 when a monitor is on this GPU, 256 when none is.  On an
     //  RTX 5070 Laptop with a 4K monitor on its HDMI port 256 left one start in four at 12-21 tok/s, 384 none)
     const char* room_env = getenv("IK2_ROOM_MIB");
     size_t room;
     if (room_env && !std::strcmp(room_env, "auto")) {
         const int disp = g_follow ? -1 : display_active(d);
-        const int mib = disp == 1 ? (getenv("IK2_ROOM_DISPLAY_MIB") ? std::max(0, atoi(getenv("IK2_ROOM_DISPLAY_MIB"))) : 384)
-                                  : 256;
+        const int mib = disp == 1 ? 384 : 256;
         room = (size_t) mib << 20;
         note("VRAM left free beside the expert cache, GPU " + std::to_string(d) + ": " + std::to_string(mib) + " MiB (" +
              (g_follow ? "the cache follows the GPU's free memory, " + std::to_string(g_follow_free >> 20) + " MiB kept free"
@@ -7740,8 +7717,6 @@ int main(int argc, char** argv) {
         int slots_checked = 0;
         SpecCtl sctl;
         const bool spec_on = drafter && g_fast && g_block;
-        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : 5;
-        sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         int pf_rr = 0;
 
         while (true) {
@@ -8103,8 +8078,7 @@ int main(int argc, char** argv) {
         for (int i = kEndSnaps; i < kEndSnaps + kPrefixSnaps; ++i) snaps[i].prefix = true;
         int psnap_next = 0;
         // (the role token of a user message, where a request's own part starts: Inkling 2's <|message_user|>)
-        const int snap_token = getenv("IK2_SNAP_TOKEN") ? std::atoi(getenv("IK2_SNAP_TOKEN"))
-                               : (c.n_pass > 1 && c.n_vocab == 200058) ? 200000 : -1;
+        const int snap_token = c.n_pass > 1 && c.n_vocab == 200058 ? 200000 : -1;
         for (auto& sn : snaps) {
             sn.kv_k.resize(M.V.size());
             sn.kv_v.resize(M.V.size());
@@ -8408,12 +8382,9 @@ int main(int argc, char** argv) {
         };
         std::string line;
         std::mt19937_64 rng(1234);
-        // speculative decoding (--draft, the resident path): the controller decides each step; IK2_DRAFT_WIDTH the
-        // widest window, IK2_DRAFT_ADAPT=0 always that wide
+        // speculative decoding (--draft, the resident path): the controller decides each step
         SpecCtl sctl;
         const bool spec_on = drafter && g_fast && g_block;
-        sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : 5;
-        sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         while (next_line(line)) {
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
@@ -8559,7 +8530,7 @@ int main(int argc, char** argv) {
             int split = 0;
             if (common0 >= (size_t) cached + kPrefixLeast && common0 < ids.size()) split = (int) common0;
             // ... or, the first time, where the last user message starts (its role token: Inkling 2's
-            // <|message_user|>, IK2_SNAP_TOKEN): a new chat shares the system prompt and the tools before it
+            // <|message_user|>): a new chat shares the system prompt and the tools before it
             if (!split && snap_token >= 0)
                 for (size_t q = ids.size(); q-- > (size_t) cached + kPrefixLeast;)
                     if (ids[q] == snap_token) {
@@ -8981,8 +8952,6 @@ int main(int argc, char** argv) {
     SpecCtl ctl;
     if (drafter && g_fast && g_block) {
         // (the resident path: the controller picks plain tokens or a window; greedy, as the CLI's generation is)
-        ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : 5;
-        ctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         int anchor = first_best, P = (int) prompt.size();
         out.push_back(anchor);
         const SampleCfg sc;
@@ -9017,9 +8986,7 @@ int main(int argc, char** argv) {
         auto argmax_row = [&](const float* r) { return (int) (std::max_element(r, r + c.n_vocab) - r); };
         int anchor = first_best, P = (int) prompt.size();
         out.push_back(anchor);
-        // IK2_DRAFT_WIDTH: the tokens a step verifies, the anchor and width - 1 drafts (2 .. 8)
-        const int width = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, ik2::draft::kBlock)
-                                                    : ik2::draft::kBlock;
+        constexpr int width = ik2::draft::kBlock;   // the tokens a step verifies, the anchor and its drafts
         const bool margin_check = getenv("IK2_MARGIN") != nullptr;
         while ((int) out.size() < gen && P < ctx) {
             const int B = std::min(width, ctx - P);

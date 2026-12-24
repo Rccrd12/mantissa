@@ -10,7 +10,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -131,74 +130,18 @@ std::vector<int> physical_cores(bool skip_first) {
         cores.push_back(cpu);
     }
 #endif
-    // MANTISSA_POOL_CORES=a,b,c: the cores in this order (the first is the host's), a measurement knob
-    if (const char* v = std::getenv("MANTISSA_POOL_CORES"); v != nullptr && *v) {
-        std::vector<int> pick;
-        for (const char* q = v; *q;) {
-            char* e = nullptr;
-            const long c = std::strtol(q, &e, 10);
-            if (e == q) break;
-            if (c >= 0) pick.push_back((int) c);
-            q = (*e == ',') ? e + 1 : e;
-        }
-        if (!pick.empty()) cores = pick;
-    }
     if (skip_first && !cores.empty()) cores.erase(cores.begin());
     return cores;
 }
 
 namespace {
 
-// MANTISSA_POOL_PIN: how a worker is tied to its core.  "hard" (the default): affinity to that one core.  "soft": an
-// ideal processor (Windows) and affinity to every pool core, so the scheduler can move a worker that something
-// else preempted instead of making the whole phase wait out the intruder's quantum - the nsys profile of the 8 GB
-// laptop shows the GPU waiting 0.2-9 ms for the CPU 5% of the time, with no page faults to explain it.  "none": no
-// affinity at all.
-int pin_mode() {
-    static const int m = [] {
-        const char* v = std::getenv("MANTISSA_POOL_PIN");
-        if (v == nullptr || std::strcmp(v, "hard") == 0) return 0;
-        if (std::strcmp(v, "soft") == 0) return 1;
-        return 2;
-    }();
-    return m;
-}
-// MANTISSA_POOL_PRIORITY (Windows): the workers' thread priority - "normal" (default), "above", "highest" or
-// "critical" (THREAD_PRIORITY_TIME_CRITICAL), so ordinary threads of other programs do not preempt a pool phase.
-void raise_priority_this_thread() {
-#if defined(_WIN32)
-    static const int pr = [] {
-        const char* v = std::getenv("MANTISSA_POOL_PRIORITY");
-        if (v == nullptr || std::strcmp(v, "normal") == 0) return THREAD_PRIORITY_NORMAL;
-        if (std::strcmp(v, "above") == 0) return THREAD_PRIORITY_ABOVE_NORMAL;
-        if (std::strcmp(v, "highest") == 0) return THREAD_PRIORITY_HIGHEST;
-        if (std::strcmp(v, "critical") == 0) return THREAD_PRIORITY_TIME_CRITICAL;
-        return THREAD_PRIORITY_NORMAL;
-    }();
-    if (pr != THREAD_PRIORITY_NORMAL) SetThreadPriority(GetCurrentThread(), pr);
-#endif
-}
-
-void pin_this_thread(int core, unsigned long long all_mask = 0) {
+// a worker is tied to its one core
+void pin_this_thread(int core) {
     if (core < 0) return;
-    if (pin_mode() == 2) return;
 #if defined(_WIN32)
-    if (pin_mode() == 1) {
-        SetThreadIdealProcessor(GetCurrentThread(), (DWORD) (core & 63));
-        if (all_mask != 0) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) all_mask);
-        return;
-    }
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << (core & 63));
 #else
-    if (pin_mode() == 1) {
-        if (all_mask == 0) return;
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        for (int i = 0; i < 64; ++i)
-            if ((all_mask >> i) & 1ull) CPU_SET(i, &set);
-        pthread_setaffinity_np(pthread_self(), sizeof set, &set);
-        return;
-    }
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(core, &set);
@@ -260,36 +203,21 @@ int64_t now_ns() {
 // the field test on a Core Ultra 9 285H (2026-12-05, Qwen4 35B-A3B, 3 runs each) found no decode gain without the
 // wait and prompts ~2% slower in 3 runs of 3, so the default stays the measured one.  The tail trace below showed
 // where that CPU's time goes instead: tasks held mid-way (4.6 s) over the work itself (2.1 s), on the E-core
-// workers - see MANTISSA_POOL_TASKS.
+// workers - see kTasksPerThread.
 bool park_wait() {
     static const bool v = [] { const char* e = std::getenv("MANTISSA_POOL_PARK_WAIT"); return !(e && e[0] == '0'); }();
     return v;
 }
-// MANTISSA_POOL_TASKS=k: each row-split phase is cut into k tasks per thread (default 3).  A thread that is slow
-// (an E-core, or preempted) holds its task's rows to the end, so smaller tasks let the fast threads take more of
-// the phase; too small and the claims cost more than they save.  For field tests (try 6 and 8 on a hybrid CPU).
-int tasks_per_thread() {
-    static const int v = [] {
-        const char* e = std::getenv("MANTISSA_POOL_TASKS");
-        const int k = e ? std::atoi(e) : 3;
-        return k >= 1 && k <= 32 ? k : 3;
-    }();
-    return v;
-}
+// Each row-split phase is cut into this many tasks per thread.  A thread that is slow (an E-core, or preempted) holds
+// its task's rows to the end, so smaller tasks let the fast threads take more of the phase; too small and the claims
+// cost more than they save.
+constexpr int kTasksPerThread = 3;
+// The fused batch's: Basalt's AVX-2 value (its quarter-size tail parts keep the claims few enough).
+constexpr int kFusedTasksPerThread = 8;
 // MANTISSA_POOL_FUSED=0: a native layer's CPU experts in three phases (gate/up rows, the quantization on the host, down
 // rows) as before 2.0.1, instead of one batch where each expert's down rows follow its own gate/up rows (the A/B arm).
 bool pool_fused() {
     static const bool v = [] { const char* e = std::getenv("MANTISSA_POOL_FUSED"); return !(e && e[0] == '0'); }();
-    return v;
-}
-// The fused batch's parts per thread: MANTISSA_POOL_TASKS when set, else 8 (Basalt's AVX-2 value; its quarter-size
-// tail parts keep the claims few enough).
-int fused_tasks_per_thread() {
-    static const int v = [] {
-        const char* e = std::getenv("MANTISSA_POOL_TASKS");
-        const int k = e ? std::atoi(e) : 8;
-        return k >= 1 && k <= 32 ? k : 8;
-    }();
     return v;
 }
 // MANTISSA_POOL_TAIL=1: where a slow pool phase lost its time (the GPU waits on the slowest task of every layer's
@@ -335,8 +263,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     // the field test of the 8 GB laptop: with 12 workers the E-cores ran at 90% while decoding and an ordinary thread
     // woke up to 18-22 ms late at p99 (40 ms at worst; typing lagged), with 8 at 1 ms (4 ms at worst, as idle), for
     // 59 tok/s instead of 61 and the same prompt speed.  At least the L3's cores less one, up to 4, on a small CPU.
-    // MANTISSA_POOL_CORES (an explicit order) and --pool-workers keep their own count.
-    if (n_workers <= 0 && g_l3_cores.load() > 0 && std::getenv("MANTISSA_POOL_CORES") == nullptr) {
+    // --pool-workers keeps its own count.
+    if (n_workers <= 0 && g_l3_cores.load() > 0) {
         const int l3 = g_l3_cores.load();
         n_ = (std::min)(n_, (std::max)({1, (std::min)(4, l3 - 1), l3 - 6}));
     }
@@ -350,15 +278,11 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
-    if (host_works_) raise_priority_this_thread();   // the host runs jobs too: the same priority as its workers
     threads_.reserve((size_t) n_);
-    unsigned long long all_mask = 0;   // the pool's cores, for MANTISSA_POOL_PIN=soft
-    for (int i = 0; i < n_ && i < (int) cores.size(); ++i) all_mask |= 1ull << (cores[(size_t) i] & 63);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) cores.size() ? cores[(size_t) i] : -1) : -1;
-        threads_.emplace_back([this, i, core, all_mask] {
-            pin_this_thread(core, all_mask);
-            raise_priority_this_thread();
+        threads_.emplace_back([this, i, core] {
+            pin_this_thread(core);
             worker(i);
         });
     }
@@ -770,7 +694,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     const auto t0 = std::chrono::steady_clock::now();
     mjobs_ = jobs;
     const int threads = n_ + (host_works_ ? 1 : 0);
-    mtasks_ = tasks_per_thread() * threads;
+    mtasks_ = kTasksPerThread * threads;
     mrows_ = (int64_t) n * FF;
     run_phase(3, mtasks_);
     const auto t1 = std::chrono::steady_clock::now();
@@ -802,7 +726,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             // one batch for the layer; the parts follow the two projections' shares of the bytes, and the batch's
             // time is shared out the same way (the three steps overlap, so they are not timed apart)
             const double gu_share = (double) f.down_off / (double) f.bytes;
-            const int tpt = fused_tasks_per_thread();
+            constexpr int tpt = kFusedTasksPerThread;
             fused_n_ = nb;
             fused_tail_ = threads;
             fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
@@ -822,7 +746,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 continue;
             }
         }
-        mtasks_ = tasks_per_thread() * threads;
+        mtasks_ = kTasksPerThread * threads;
         mrows_ = (int64_t) nb * f.n_ff;
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);

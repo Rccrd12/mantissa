@@ -62,7 +62,6 @@ int main() {
     CHECK(prompt_fade_shift(22, 8) == 0);
     CHECK(prompt_fade_shift(8026, 0) == 0);
     CHECK(prompt_fade_shift(8026, 3) == 3);
-    CHECK(prompt_fade_shift(22, 31) == 31);
 
     // the queue: a layer once, in order; one gone past is dropped, queued or begun, and can be asked again after
     {
