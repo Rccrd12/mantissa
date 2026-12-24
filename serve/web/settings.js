@@ -10,20 +10,20 @@
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
+import {MOD, api, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, covering, emit, presetOf, presetPatch,
         chatWidth, resetPrefs, savePrefs, setChatWidth, setTextSize, setTheme, textSize, themeChoice, thinkTitles, toast} from "./state.js";
-import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
+import {confirmPort, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
         reloadWhenBack, speculationText,
         budgetError, loadEngines, loadThinkBudget, newerLlama, saveThinkBudget, loadTime, loadUpdate, updateLlama, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
-import {chatInstructions, clearBrowser, estimateTokens, pasteAsFile, setPasteAsFile, updateCtxMeter} from "./chats.js";
+import {chatInstructions, clearBrowser, pasteAsFile, setPasteAsFile, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
-import {openModelSheet} from "./models.js";
+import {RunningContext, openModelSheet} from "./models.js";
 import {pull as pullChats} from "./sync.js";
 import {TurboButton} from "./turbo.js";
 import {canNotify, notifyOn, setNotify} from "./notify.js";
 import {previewAuto, setPreviewAuto} from "./preview.js";
-import {CtxSlider, Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
+import {Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {qrSvg} from "./qr.js";
 import {Help} from "./help.js";
 
@@ -214,43 +214,17 @@ function General() {
 }
 
 // ------------------------------------------------------------------ the running model and its context size (Chat defaults)
-const CTX_SUB = "How much text the model can hold at once.";
 function ModelCtx() {
-  const c = S.ctxInfo, stops = ctxStops(), h = S.health, eng = (S.metrics && S.metrics.engine) || {};
-  const [ctx, setCtx] = useState(null);
-  const v = ctx != null && stops[ctx] ? stops[ctx] : c && c.context;
-  const changed = c && v !== c.context && !S.reload;
-  const e = c ? ctxEstimate(v) : null;
-  // (the same line as the Models page's slider: the engine's measurement; without one, what a context is)
-  const est = S.reload ? `Reloading with a ${ctxfmt(S.reload.to)} context…` : ctxHint(v, {live: true, now: c && c.context});
-  const measured = S.reload || /^≈/.test(est);
-  const warns = [];
-  if (c && changed) {
-    const tested = c.tested || 262144;   // (the largest context run end to end on this engine)
-    if (v > tested) warns.push(`Beyond ${ctxfmt(tested)} is untested on this engine.`);
-    if (e && e.vram && e.gb > e.vram * 0.6) warns.push("Leaves little GPU memory: answers slow down and it may not start.");
-    // (8 GB kept for the system: the pinned cache comes out of the RAM the experts not in VRAM use)
-    if (e && e.ram && e.free != null && e.delta > e.free - 8) warns.push("Needs more RAM than is free: answers slow down and it may not start.");
-    warns.push(`Reloading takes ${loadTime()}. Your chats stay.`);
-  }
+  const h = S.health, eng = (S.metrics && S.metrics.engine) || {};
   const engine = ENGINES[eng.engine_kind] || eng.engine_kind;
-  const reload = async () => {
-    const tokens = S.ctx.tokens != null ? S.ctx.tokens : estimateTokens(S.current.messages);
-    if (await confirmContext(v, tokens)) setCtx(null);
-  };
   return html`<${Group} cap="The running model">
     <div class="set-model"><${ModelLogo} model=${h.model} size=${44}/>
       <span class="set-model__text"><b>${modelName(h.model)}</b>
         <span class="set-model__id">${[h.model, engine, h.version ? `Mantissa v${h.version}` : ""].filter(Boolean).join(" · ")}</span></span>
-      ${c ? html`<button type="button" class="btn btn--ghost btn--sm set-model__eng"
+      ${S.ctxInfo ? html`<button type="button" class="btn btn--ghost btn--sm set-model__eng"
         title="More engine settings on the Models page."
         onClick=${() => { S.settings = null; openModelSheet("engine"); }}>Engine settings<${Icon} name="chevron-right" sm/></button>` : null}</div>
-    ${c ? html`<div class="set-block">
-      <${CtxSlider} id="set-ctx" value=${v} now=${c.context} stops=${stops} disabled=${!!S.reload}
-        sub=${measured ? CTX_SUB : est} hint=${measured ? est : null} onChange=${(n) => setCtx(stops.indexOf(n))}/>
-      ${changed ? html`<div class="callout callout--warn"><span>${warns.join(" ")}</span>
-        <button type="button" class="btn btn--primary btn--sm" onClick=${reload}>Reload with ${ctxfmt(v)}</button></div>` : null}
-    </div>` : html`<p class="set-note">This server can't change its context from here.</p>`}
+    <div class=${S.ctxInfo ? "set-block" : ""}><${RunningContext} id="set-ctx"/></div>
     <${Port}/><${IdleUnload}/><${KeepAwake}/><//>`;
 }
 

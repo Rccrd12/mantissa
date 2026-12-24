@@ -137,7 +137,7 @@ const gb = (b) => Math.round((b || 0) / 1e8) / 10;
 const DRAFT_PART = {mtp: "mtp", dflash2: "dflash2", auto: "dflash2"};   // (Auto takes both; Qwen's MTP is in the model's files)
 export function weigh(it, draft, images) {
   const d = gb(it.parts[DRAFT_PART[draft]]), i = images ? gb(it.parts.images) : 0;
-  const parts = [{id: "model", label: it.name, gb: gb(it.parts.model)}, {id: "draft", label: DRAFT_PART[draft] === "dflash2" ? "DFlash 2" : "MTP", gb: d},
+  const parts = [{id: "model", label: "Model", gb: gb(it.parts.model)}, {id: "draft", label: DRAFT_PART[draft] === "dflash2" ? "DFlash 2" : "MTP", gb: d},
                  {id: "images", label: "Images", gb: i}].filter((p) => p.gb > 0);
   return {parts, total: Math.round(parts.reduce((a, p) => a + p.gb, 0) * 10) / 10};
 }
@@ -189,7 +189,7 @@ function actionOf(g, p) {
             note: mine ? `It stopped: ${mine.error}` : it.get.model ? "Then load it from here." : `Adds ${what}, then load it from here.`};
   }
   const next = !MS.data.restarts;
-  return {word: next ? "Start it next" : run && !same ? "Reload with these" : `Load ${it.name}`, run: () => loadPick(g, p),
+  return {word: next ? "Start it next" : run && !same ? "Reload with these" : "Load", run: () => loadPick(g, p),
           note: next ? "It applies from the next start." : run ? (same ? "Loads in a few minutes." : "The model reloads, a few minutes.")
             : "Takes a few minutes. Your chats stay."};
 }

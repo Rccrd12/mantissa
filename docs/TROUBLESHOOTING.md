@@ -44,8 +44,8 @@ The setup offers the same as its **Tuning** box, or `--setup --tune-pc` in a ter
 
 The setup picks the context by the VRAM: 32K up to 6 GB, 64K for 8-12 GB, 128K from 16 GB.
 
-- **To change it:** Settings › Chat defaults › Context size, or the Models page (Engine settings). The model
-  reloads with the new size; nothing is downloaded. Past 256K it is untested.
+- **To change it:** Context size in the model menu over the chat or in Settings › Chat defaults, or the Models page
+  (Engine settings). The model reloads with the new size; nothing is downloaded. Past 256K it is untested.
 - **A longer context costs memory** (the KV cache). Qwen4 keeps it in INT8; past 3% of the VRAM (20K tokens on 8 GB)
   the setup makes it 4-bit, Q4_0, or NVFP4 on an RTX 50, all in VRAM up to 128K on 8 GB; longer contexts stay INT8 and
   stream the older part from RAM. If a long context leaves the GPU short, choose Q4_0 or NVFP4 under **KV cache** on

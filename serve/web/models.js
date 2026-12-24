@@ -10,7 +10,7 @@ import {api, ctxfmt, esc, fmt, here, isPhone, modelName, relTime} from "./lib.js
 import {S, confirmDialog, copyText, covering, emit, openDialog, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {showView} from "./sidebar.js";
-import {confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
+import {confirmContext, ctxEstimate, ctxHint, ctxStops, ctxStopsIn, loadCtxInfo, loadTime} from "./server.js";
 import {CtxSlider, Icon, Menu, MenuItem, MenuSep, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {Mn} from "./monitor.js";
 import {Picker, draftName, gbText, groupsOf, pickOf, weigh} from "./picker.js";
@@ -528,10 +528,37 @@ async function saveSettings(m) {
 }
 
 // the running model's context size alone: reloaded in place (POST /api/context, saved into its config), the same as
-// Settings > Chat defaults > Context size - one setting in two places
+// Settings > Chat defaults > Context size and the chat's model menu - one setting in three places
+const chatTokens = () => (S.ctx && S.ctx.tokens != null ? S.ctx.tokens : S.current ? estimateTokens(S.current.messages) : 0);
 async function reloadContext(n) {
-  const tokens = S.ctx && S.ctx.tokens != null ? S.ctx.tokens : S.current ? estimateTokens(S.current.messages) : 0;
-  if (await confirmContext(n, tokens)) closeSheet();
+  if (await confirmContext(n, chatTokens())) closeSheet();
+}
+
+// that context size, changed where it is shown (Settings > Chat defaults; `small`: a row opened in the chat's model menu):
+// the slider with what a size costs - the engine's measurement, else what a context is - and, once it is moved, what the
+// reload means beside its button
+export function RunningContext({id, small}) {
+  const c = S.ctxInfo, stops = ctxStops(), r = S.reload;
+  const [pick, setPick] = useState(null), box = useRef(null);
+  const v = stops.includes(pick) ? pick : c && c.context, changed = !!c && v !== c.context && !r;
+  useEffect(() => { if (small && changed && box.current) box.current.scrollIntoView({block: "nearest"}); }, [changed]);
+  if (!c) return html`<p class="set-note">This server can't change its context from here.</p>`;
+  const e = ctxEstimate(v);
+  const line = r ? `Reloading with a ${ctxfmt(r.to)} context…` : ctxHint(v, {live: true, now: c.context});
+  const measured = r || /^≈/.test(line), warns = [];
+  if (changed) {
+    const tested = c.tested || 262144;                 // (the largest context run end to end on this engine)
+    if (v > tested) warns.push(`Beyond ${ctxfmt(tested)} is untested on this engine.`);
+    if (e && e.vram && e.gb > e.vram * 0.6) warns.push("Leaves little GPU memory: answers slow down and it may not start.");
+    // (8 GB kept for the system: the pinned cache comes out of the RAM the experts not in VRAM use)
+    if (e && e.ram && e.free != null && e.delta > e.free - 8) warns.push("Needs more RAM than is free: answers slow down and it may not start.");
+    warns.push(`Reloading takes ${loadTime()}. Your chats stay.`);
+  }
+  const reload = async () => { if (await confirmContext(v, chatTokens())) setPick(null); };
+  return html`<${CtxSlider} id=${id} label=${small ? "" : undefined} value=${v} now=${c.context} stops=${stops} disabled=${!!r || !!MS.restart}
+      sub=${small ? null : measured ? "How much text the model can hold at once." : line} hint=${measured || (small && !changed) ? line : null} onChange=${setPick}/>
+    ${changed ? html`<div class="callout callout--warn" ref=${box}><span>${warns.join(" ")}</span>
+      <button type="button" class="btn btn--primary btn--sm" disabled=${!!MS.restart} onClick=${reload}>Reload with ${ctxfmt(v)}</button></div>` : null}`;
 }
 
 const whole = (v) => v === "" || v == null || /^\s*\d+\s*$/.test(String(v));

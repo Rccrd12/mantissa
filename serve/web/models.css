@@ -277,6 +277,7 @@
   .mdl-row:not(.is-away) .mdl-row__line::before { content: ""; order: -1; flex: 0 0 100%; }   /* (the figures: on a line of their own) */
   .mdl-c { flex: none; overflow: visible; font-size: var(--st-fs-sm); }
   .mdl-k { position: static; width: auto; height: auto; clip-path: none; display: block; font-family: var(--st-font); font-size: 11px; font-weight: 500; color: var(--st-ink-muted); }
+  .mdl-c--quant { max-width: 100%; overflow: hidden; }
   .mdl-row__warn { margin: 0 16px 12px; }
   .mdl-open { padding: 0 16px 14px; }
   .mdl-row.is-away .mdl-c { display: none; }

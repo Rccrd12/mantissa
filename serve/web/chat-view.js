@@ -4,7 +4,7 @@
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, api, coarse, ctxfmt, dayLabel, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, openDialog, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
-import {mcpOn, webOn, zimReady} from "./server.js";
+import {loadCtxInfo, mcpOn, webOn, zimReady} from "./server.js";
 import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
         regenerate, regenerateAt, showVersion, versionsOf, chatTitle, renameChat, pasteLong, unpaste, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, markPlace, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter, readingHere, RATE_WINDOW_MS,
         MODES, modeOf, openPlan, pickChoice, sendNow, setMode} from "./chats.js";
@@ -14,7 +14,7 @@ import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace,
         toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, plainText, showView, status} from "./sidebar.js";
 import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
-import {MS, loadCatalog, loadModels} from "./models.js";
+import {MS, RunningContext, loadCatalog, loadModels} from "./models.js";
 import {PickList} from "./picker.js";
 import {CODING_IDEAS} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
@@ -47,14 +47,20 @@ function lastSpeed() {
 }
 
 // the model menu: the model and its state, the context used and the last answer's speed, the models on this PC with the
-// quant, drafter and images each is loaded with (picker.js), then its settings and the Models page
+// quant, drafter and images each is loaded with (picker.js), the context size of the one running, changed right there,
+// then the sampling and the Models page
 function ModelMenu({open, close, anchor}) {
-  const h = S.health, preset = presetOf(P), c = ctxMeter(), tok = lastSpeed();
+  const h = S.health, preset = presetOf(P), c = ctxMeter(), tok = lastSpeed(), asks = !!S.dialog;
+  const [size, setSize] = useState(false), sized = useRef(null);   // (the context size's row, open)
   useEffect(() => {
     if (!open) return;
+    setSize(false);
+    loadCtxInfo();                                     // (the range, and the memory free now)
     loadModels();
     if (!MS.cat) loadCatalog();                        // (each quant's maker, and the parts it can still download)
   }, [open]);
+  useEffect(() => { if (open && asks) close(); }, [asks]);   // (a question the menu asked: it opens under a menu)
+  useEffect(() => { if (size && sized.current) sized.current.scrollIntoView({block: "nearest"}); }, [size]);
   const go = (s) => () => { close(); openSettings(s); };
   const row = (icon, label, sub, onClick) => html`<button type="button" class="menu__item" onClick=${onClick}>
     <${Icon} name=${icon} sm/><span class="menu__label">${label}</span><span class="menu__sub num">${sub}</span>
@@ -71,7 +77,11 @@ function ModelMenu({open, close, anchor}) {
       <div class="stat-tile"><small>Last answer</small><b>${tok ? html`${fmt(tok, 1)}<span> tok/s</span>` : "–"}</b></div>
     </div>
     <${PickList}/>
-    ${row("layers", "Context size", h.max_context ? ctxfmt(h.max_context) : "–", go("model"))}
+    <div class=${`model-menu__size${size ? " is-open" : ""}`} ref=${sized}>
+      <button type="button" class="menu__item" aria-expanded=${String(size)} onClick=${() => setSize(!size)}>
+        <${Icon} name="layers" sm/><span class="menu__label">Context size</span><span class="menu__sub num">${h.max_context ? ctxfmt(h.max_context) : "–"}</span>
+        <${Icon} name="chevron" sm cls=${`chev model-menu__chev${size ? "" : " is-closed"}`}/></button>
+      ${size ? html`<div class="model-menu__ctx"><${RunningContext} id="menu-ctx" small/></div>` : null}</div>
     ${canCompact() ? row("compact", "Compact the chat", "", () => { close(); compactChat(); }) : null}
     ${row("sliders", "Sampling", preset ? PRESET_NAMES[preset] : "Custom", go("chat"))}
     ${row("box", "All models", "", () => { close(); showView("models"); })}

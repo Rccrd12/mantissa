@@ -210,6 +210,11 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .model-menu .menu__item { min-height: 40px; }
 .model-menu .menu__item > .st-icon:first-child { color: var(--st-ink-muted); }
 .model-menu__chev { width: 14px; height: 14px; margin-left: 2px; color: var(--st-ink-muted); }
+/* (the context size: its row opens on the slider) */
+.model-menu__size.is-open { margin: 4px 0; border: 1px solid var(--st-hair); border-radius: var(--mt-r-card, 10px); background: var(--st-inset); }
+.model-menu__ctx { display: flex; flex-direction: column; gap: 10px; padding: 2px 10px 10px; }
+.model-menu__ctx .callout { scroll-margin: 12px; }
+.model-menu__ctx .callout > span { flex-basis: 150px; }
 
 /* the context meter */
 .meter { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 10px; font-size: var(--st-fs-xs); color: var(--st-ink-muted);

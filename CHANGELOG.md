@@ -85,7 +85,8 @@ showed 30 GB after a 34 GB download.
 
 **Choose a model's quant, its drafter and its images together.** An open model on the Models page lists its quants, with
 Drafting and Images beside them: only what that model has, each with the GB it adds. Under them is the sum, with one
-button that loads the three at once. The model menu over the chat has the same choices. A quant's own size stands alone:
+button that loads the three at once. The model menu over the chat has the same choices, and its Context size opens on the
+slider instead of the settings. A quant's own size stands alone:
 Mistral 5 Nano's Gyro-S, 23.2 GB, read 30.1 with its drafter and its image encoder counted in, above a UD-IQ2_XXS of 26.8
 without them.
 
