@@ -161,7 +161,17 @@ Each chunk of the prompt brings about 9,800 experts to the GPU whatever its size
 
 ### On other card sizes
 
-These card sizes are simulated: one cloud GPU with the rest of its VRAM held by another process. They were measured before 2.0.1: Drafting Auto, the MTP drafter from Qwen's updated layer and the fused prompt kernels are not in these numbers yet.
+**12, 16 and 24 GB, on 2026-12-11.** UD-IQ4_XS on a cloud A100 held to each size, with Mantissa 2.0.2 dev and DFlash 2: a 64K context, 256 greedy tokens, medians of 3, in tok/s:
+
+| UD-IQ4_XS | Chat, after 65 / 2.2K / 5.5K tokens | Code | Reading 2.2K / 5.5K / 11K tokens |
+|---|---:|---:|---:|
+| **24 GB** | 150 / 187 / 168 | 214 | 2,723 / 3,932 / 4,378 |
+| **16 GB** | 127 / 158 / 145 | 159 | 2,096 / 3,949 / 4,415 |
+| **12 GB** | 96 / 118 / 116 | 111 | 1,542 / 3,325 / 3,489 |
+
+With drafting off it decodes 86 / 89 / 88 on chat and 83 on code at 12 GB, 96 at 16 GB and 110–114 at 24 GB. The A100's CPU and RAM are faster than a desktop's, so a real card may be slower.
+
+**6 to 96 GB, on 2026-12-06.** These card sizes are simulated too: one cloud GPU with the rest of its VRAM held by another process. They were measured before 2.0.1: Drafting Auto, the MTP drafter from Qwen's updated layer and the fused prompt kernels are not in these numbers yet.
 
 Measured on 2026-12-06 on a Google Colab G4: one NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB, PCIe Gen5 x16), an AMD EPYC 9B45 with 48 vCPU, 177 GiB of RAM, Linux. Each card size is that GPU with another process holding the rest of the VRAM, so the engine has the card's size less 600 MiB free when it starts; Mantissa (`d2d1cad`, before 2.0.0's RTX 50 work) ran the config its setup writes for a card of that size, with DFlash 2. llama.cpp ran without its expert cache (`--moe-cache-fit`), which doubled its speed on the laptop, so where the model does not fit its rows here are likely below its best. The protocol was the laptop's of that time (64K context, prompts of 65, 2.1K and 5.3K tokens and a code prompt of 70, 256 greedy tokens, thinking off, measured by the same client), with a warm-up thrown away and the median of 2 cycles. llama.cpp `8e821c7` (master that day) ran the same UD-IQ4_XS three ways: its defaults, the best settings found on the laptop (`-fa on -b 4096 -ub 4096`) and Unsloth Studio's choices there (MTP drafting of 2 tokens, Q8 KV cache). Its own `--fit` placed the layers on every card. In tok/s, Mantissa against llama.cpp's best arm on each line:
 

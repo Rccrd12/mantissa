@@ -48,19 +48,7 @@ Measured on 2026-12-23 and 24 with the engines after 2.1.0. The long prompt is 6
 
 <p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 32K context, both engines on the same file: after a 6,300-token prompt Mantissa writes at 95.9 tok/s with the MTP drafter and llama.cpp b13654 with its expert cache tuned at 60.5; they read that prompt at 2,442 and 1,179 tok/s"></a></p>
 
-### On 12, 16 and 24 GB cards
-
-Qwen4-35B-A3B **UD-IQ4_XS** at a 64K context, on a cloud A100 held to each size, in tok/s:
-
-| UD-IQ4_XS | Chat, after 65 / 2.2K / 5.5K tokens | Code | Reading 2.2K / 5.5K / 11K tokens |
-|---|---:|---:|---:|
-| **24 GB** | 150 / 187 / 168 | 214 | 2,723 / 3,932 / 4,378 |
-| **16 GB** | 127 / 158 / 145 | 159 | 2,096 / 3,949 / 4,415 |
-| **12 GB** | 96 / 118 / 116 | 111 | 1,542 / 3,325 / 3,489 |
-
-Measured on 2026-12-11 with Mantissa 2.0.2 dev and the DFlash 2 drafter: 256 greedy tokens, medians of 3. The A100's CPU and RAM are faster than a desktop's, so a real card may be slower.
-
-**More benchmarks:** [Qwen4 with 16 GB of RAM, 1M tokens of context and cards from 6 to 96 GB](docs/models/qwen4-35b-a3b.md#benchmarks), and [Inkling 2 Mini from 4 to 24 GB](docs/models/inkling-2-mini.md#benchmarks).
+**Other cards, measured with earlier engines:** [Qwen4 from 6 to 96 GB](docs/models/qwen4-35b-a3b.md#on-other-card-sizes) and [Inkling 2 Mini from 4 to 24 GB](docs/models/inkling-2-mini.md#on-other-card-sizes).
 
 ## Quality
 
