@@ -1,6 +1,6 @@
-// read_ahead.hpp - what a prompt's batch asks of the model's file before the engine needs it, and how much of the prompt
-// the expert cache remembers after (nemochonk_main.cu's moe_grouped and prompt_done).  Host code only:
-// tests/nemochonk_read_ahead_test.cpp runs without a GPU.
+// include/strata/moe/read_ahead.hpp - what a prompt's batch asks of the model's file before the engine needs it, and how
+// much of the prompt the expert cache remembers after (nemochonk_main.cu's moe_grouped and prompt_done).  Host code only:
+// tests/moe/read_ahead_test.cpp runs without a GPU.
 //
 // A batch of 2,048 tokens picks nearly every expert of a layer, so the next layers' are read whole, but for those the
 // GPU's cache holds.  A chat message of 30 tokens picks 300 at most of a layer's 512: read whole, its layers brought in
@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace nemo {
+namespace strata::moe {
 
 using ByteRange = std::pair<const void*, size_t>;
 
@@ -129,4 +129,4 @@ private:
     std::deque<Job> q_;
 };
 
-}  // namespace nemo
+}  // namespace strata::moe

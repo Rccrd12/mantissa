@@ -1,7 +1,7 @@
-// nemochonk_read_ahead_test.cpp - what mantissa-nemochonk's prompt asks of the model's file ahead of use, and how far
-// its cache forgets a prompt (src/nemochonk/read_ahead.hpp).  Host code only.
-#include "file_read.hpp"
-#include "read_ahead.hpp"
+// tests/moe/read_ahead_test.cpp - what a prompt asks of the model's file ahead of use, and how far the expert cache
+// forgets a prompt (include/strata/moe/read_ahead.hpp, file_read.hpp).  Host code only.
+#include "strata/moe/file_read.hpp"
+#include "strata/moe/read_ahead.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -15,7 +15,7 @@ static int fails = 0;
     } while (0)
 
 int main() {
-    using namespace nemo;
+    using namespace strata::moe;
     // a chat message of 30 tokens picks 300 of 512 experts at most, a batch of 2,048 nearly all
     CHECK(!read_layers_whole(300, 512, 75));
     CHECK(read_layers_whole(384, 512, 75));
@@ -107,7 +107,7 @@ int main() {
 
     // the bytes of a file at an offset, by any thread; none past its end, of a file not opened, or of one that isn't there
     {
-        const std::string name = "nemochonk_read_ahead_test.tmp";
+        const std::string name = "moe_read_ahead_test.tmp";
         std::vector<uint8_t> data(100000);
         for (size_t i = 0; i < data.size(); ++i) data[i] = (uint8_t) (i * 7 + i / 251);
         std::FILE* f = std::fopen(name.c_str(), "wb");
@@ -149,6 +149,6 @@ int main() {
         t.join();
         CHECK(read == 4 && last == 2);
     }
-    std::printf(fails ? "%d checks failed\n" : "nemochonk_read_ahead_test: all checks passed\n", fails);
+    std::printf(fails ? "%d checks failed\n" : "moe_read_ahead_test: all checks passed\n", fails);
     return fails ? 1 : 0;
 }

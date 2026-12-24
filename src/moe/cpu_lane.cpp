@@ -1,6 +1,6 @@
-// src/gemma4/gemma4_cpu.cpp - see gemma4_cpu.hpp.  Built with AVX2, FMA and F16C (CMake sets them on this file only;
+// src/moe/cpu_lane.cpp - see include/strata/moe/cpu_lane.hpp.  Built with AVX2, FMA and F16C (CMake sets them on this file only;
 // main checks available() before using the lane).
-#include "gemma4_cpu.hpp"
+#include "strata/moe/cpu_lane.hpp"
 
 #include <chrono>
 
@@ -48,7 +48,7 @@ namespace row4 = strata::kernels::cpu::row4x86;
 #include <unistd.h>
 #endif
 
-namespace g4cpu {
+namespace strata::moe::cpu {
 extern std::atomic<int> g_prefetch;
 
 uint64_t ram_bytes() {
@@ -1138,4 +1138,4 @@ void Pool::run(int n, const std::function<void(int)>& f, const std::function<voi
     }
 }
 
-}  // namespace g4cpu
+}  // namespace strata::moe::cpu
