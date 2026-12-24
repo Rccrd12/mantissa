@@ -6324,6 +6324,7 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 def _spawn_llama(cmd, **kw):
     proc = subprocess.Popen(cmd, **kw, **own_signal_group())
     track_spawned(proc)
+    end_with_server(proc)                               # (Mantissa's engines see their input close; llama-server does not)
     return proc
 
 
@@ -10124,6 +10125,41 @@ def own_signal_group() -> dict:
     if os.name == "nt":
         return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
     return {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
+
+
+_JOB = None                             # Windows: the job every end_with_server program is in, while this server runs
+
+
+def end_with_server(proc) -> None:
+    """Windows: `proc` ends when this server does, however that happens (Task Manager, a crash), and gives its GPU memory
+    back: it joins a job whose last handle is this server's.  Elsewhere the server's own end closes it (end_spawned)."""
+    global _JOB
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+
+        class Limits(ctypes.Structure):                 # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wintypes.DWORD),
+                        ("min_set", ctypes.c_size_t), ("max_set", ctypes.c_size_t), ("processes", wintypes.DWORD),
+                        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD),
+                        ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+        if _JOB is None:
+            job = k32.CreateJobObjectW(None, None)
+            limits = Limits(flags=0x2000)               # KILL_ON_JOB_CLOSE
+            if not job or not k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            _JOB = job
+        if not k32.AssignProcessToJobObject(_JOB, int(proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    except Exception as e:  # noqa: BLE001 - it runs all the same, and a usual end closes it
+        print(f"[mantissa] the engine is not tied to this server's end: {e}", flush=True)
 
 
 def track_spawned(proc) -> None:
