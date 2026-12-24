@@ -75,6 +75,17 @@ elif want kernels || want blocks; then
   say "- attention blocks: build FAILED"; tail -20 "$OUT/blocks-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$HOME/attn_blocks_test"
+# the Mamba-2 block (Nemotron 3's mixer) against its CPU reference, passes that go back a few tokens included
+if { want kernels || want blocks; } && nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -Ithird_party/ggml \
+     tests/blocks/mamba2_test.cu src/blocks/mamba2.cu src/kernels/cuda/native_mmvq.cu \
+     src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu -o "$HOME/mamba2_test" > "$OUT/mamba2-build.log" 2>&1; then
+  "$HOME/mamba2_test" > "$OUT/mamba2.txt" 2>&1
+  say "- Mamba-2 block vs CPU: exit $? ($(tail -1 "$OUT/mamba2.txt"))"
+  grep -E 'FAILED' "$OUT/mamba2.txt" | head -12 | sed 's/^/    /' | tee -a "$S"
+elif want kernels || want blocks; then
+  say "- Mamba-2 block: build FAILED"; tail -20 "$OUT/mamba2-build.log" | sed 's/^/    /' | tee -a "$S"
+fi
+rm -f "$HOME/mamba2_test"
 # ModelSpec (host only): the synthetic headers' test, then each real model on the runner described
 if want kernels || want spec; then
   if g++ -O2 -std=c++17 -Iinclude tests/core/model_spec_test.cpp src/core/model_spec.cpp -o "$HOME/model_spec_test" > "$OUT/spec-build.log" 2>&1 &&
@@ -115,7 +126,8 @@ if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > 
    g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -DG4_ROW4=1 -Iinclude -c src/moe/cpu_lane.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
    g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$B/spec.o" >> "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF --use_fast_math -c src/blocks/attn_blocks.cu -o "$B/blocks.o" >> "$OUT/engine-build.log" 2>&1 &&
-   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/row4.o" "$B/spec.o" "$B/blocks.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
+   nvcc $NF --use_fast_math -c src/blocks/mamba2.cu -o "$B/mamba2.o" >> "$OUT/engine-build.log" 2>&1 &&
+   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/row4.o" "$B/spec.o" "$B/blocks.o" "$B/mamba2.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
   say "- mantissa-gemma4 built"
   want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -ffp-contract=off -DG4_ROW4=1 -DSTRATA_LANE_ROW4_KERNELS=1 -Iinclude -Ithird_party/ggml tests/moe/cpu_lane_test.cpp src/moe/cpu_lane.cpp src/kernels/cpu/lane_row4_avx2.cpp -o "$B/g4cputest" -lpthread &&
     { "$B/g4cputest" > "$OUT/g4cpu.txt" 2>&1; say "- the CPU lane's kernels: $(tail -1 "$OUT/g4cpu.txt")"; grep -v '^ok' "$OUT/g4cpu.txt" | head -6 | sed 's/^/    /' | tee -a "$S"; }
@@ -875,7 +887,9 @@ if [[ ",$PARTS," == *",gemmaab,"* ]] && [ -n "$ENG" ]; then
        g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c $LANE -o "$BB/g4cpu.o" &&
        g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$BB/spec.o" &&
        nvcc $NF --use_fast_math -c src/blocks/attn_blocks.cu -o "$BB/blocks.o" &&
-       nvcc $NF src/gemma4/gemma4_main.cu "$BB/g4cpu.o" "$BB/spec.o" "$BB/blocks.o" "$BB/mmvq.o" "$BB/iq.o" "$BB/pdl.o" \
+       MAMBA= && if [ -f src/blocks/mamba2.cu ]; then   # (a ref with the Mamba-2 block)
+         MAMBA=$BB/mamba2.o; nvcc $NF --use_fast_math -c src/blocks/mamba2.cu -o "$MAMBA"; fi &&
+       nvcc $NF src/gemma4/gemma4_main.cu $MAMBA "$BB/g4cpu.o" "$BB/spec.o" "$BB/blocks.o" "$BB/mmvq.o" "$BB/iq.o" "$BB/pdl.o" \
             -o "$BB/mantissa-gemma4" -lpthread ) > "$OUT/gemmaab-build.log" 2>&1; then
     say "A: $BREF $(git -C "$BD" rev-parse --short HEAD)   B: this branch $(git -C "$REPO_DIR" rev-parse --short HEAD)"
     M=mtp-gemma-4-26B-A4B-it.gguf

@@ -74,6 +74,8 @@ struct NativeExpertLayout {
     int u_type = -1;                    // the up rows' type: gu_type except on a mixed layer (gate:up in the pack)
     size_t u_row = 0;
     const float* h_signs = nullptr;     // (device) the down rows are stored rotated (Gyro): the signs of their n_ff inputs
+    bool gateless = false;              // no gate rows, [up rows | down rows]: h = relu(up)^2 (Nemotron 3's experts);
+                                        // gu_type and gu_row are the up rows', up_off is not read
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// The same for a layer whose up rows have their own type (up_type == gu_type: exactly the call above).

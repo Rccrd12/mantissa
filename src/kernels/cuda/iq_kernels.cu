@@ -1127,17 +1127,20 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
 }
 
 // h = act(gate) * up and its q8_1 blocks in one, over the entries the groups use (grp_start[n_groups] of the cap_entries
-// the launch covers).  gelu: Gemma 4's experts, no limit.  limit = +inf is the plain unclamped swiglu (qwen4exp, __expf); a
-// finite limit is a clamped one, which needs the precise expf - its parity tolerance is tighter than the intrinsic's
-// argument-scaled error at the |g| ~ 30 the model's gates reach.
+// the launch covers).  act 1: Gemma 4's experts, GELU without a limit; act 2: relu(gate)^2, up not read; else the swiglu.
+// limit = +inf is the plain unclamped swiglu (qwen4exp, __expf); a finite limit is a clamped one, which needs the precise
+// expf - its parity tolerance is tighter than the intrinsic's argument-scaled error at the |g| ~ 30 the model's gates reach.
 __global__ void swiglu_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                            block_q8_1* __restrict__ y, float limit, const int32_t* __restrict__ grp_start,
-                                           const int32_t* __restrict__ n_groups, int n_ff, long long cap, int gelu) {
+                                           const int32_t* __restrict__ n_groups, int n_ff, long long cap, int act) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= cap || i >= (long long) grp_start[*n_groups] * n_ff) return;   // (n_ff % 32 == 0: whole warps leave)
     float xi;
-    if (gelu) {
+    if (act == 1) {
         xi = gelu_tanh_f(gate[i]) * up[i];
+    } else if (act == 2) {
+        const float g = fmaxf(gate[i], 0.0f);
+        xi = g * g;
     } else if (limit == INFINITY) {
         const float g = gate[i];
         xi = (g / (1.0f + __expf(-g))) * up[i];
@@ -1972,6 +1975,10 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         std::fprintf(stderr, "native_expert_grouped: down rows of %lld values\n", (long long) L.n_ff);
         return false;
     }
+    if (L.gateless && L.h_signs != nullptr) {
+        std::fprintf(stderr, "native_expert_grouped: rotated down rows after experts without a gate\n");
+        return false;
+    }
     if (cap_groups <= 0 || cap_entries <= 0) return true;
     cudaStream_t s = (cudaStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
@@ -1984,9 +1991,14 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // that started only to return)
     const int64_t gy = std::min<int64_t>(cap_groups, (int64_t) kHitGridRows);
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
-    if (L.u_type >= 0 && L.u_type != L.gu_type) {
+    const dim3 gh((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
+    if (L.gateless) {
+        if (!launch_gu_half<false>(L.gu_type, gh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate)) {
+            std::fprintf(stderr, "native_expert_grouped: no kernel for up type %d without a gate\n", L.gu_type);
+            return false;
+        }
+    } else if (L.u_type >= 0 && L.u_type != L.gu_type) {
         // a mixed layer: the gate rows by their type, the up rows by theirs (two launches, the same products)
-        const dim3 gh((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
         if (!has_kernel(L.u_type) || L.gu_type == 42 || L.u_type == 42 ||
             !launch_gu_half<false>(L.gu_type, gh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate) ||
             !launch_gu_half<true>(L.u_type, gh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, up)) {
@@ -2034,7 +2046,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             gate, up, L.h_signs, hq, swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh, gelu ? 1 : 0);
     } else {
         swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
-            gate, up, hq, swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh, gelu ? 1 : 0);
+            gate, up, hq, swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh, L.gateless ? 2 : gelu ? 1 : 0);
     }
     const int h16 = down_h16(L) ? 1 : 0;
     const dim3 gd((unsigned) (h16 ? (L.n_embd + 15) / 16 : (L.n_embd + 7) / 8), (unsigned) gy);
