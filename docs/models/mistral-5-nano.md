@@ -71,7 +71,7 @@ The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0
 
 Their experts are trellis-coded, 1.6 to 2.1 bits a weight: each group of four weights is looked up in a fixed codebook by 15 bits of the block. Their rows are stored rotated by a Hadamard transform, so the engine rotates each expert's input the same way. A prompt's experts picked by many tokens are written out as Q8_0 on the GPU first, with the same int8 values. The engine takes the types `TQK4` to `TQK7` and `TQ2_T`, and the pair types `TQP5` to `TQP7`, which no file of this model uses.
 
-On the same laptop, both in Mantissa with the CPU lane on, `NEMO_DENSE_Q=5` for the speeds, 2026-12-23:
+On the same laptop, both in Mantissa with the CPU lane on, `NEMO_DENSE_Q=5` for the speeds, 2026-12-23, with the engine of before:
 
 | | `Gyro-S`, 23.2 GB | `UD-IQ2_XXS`, 26.8 GB |
 |---|---|---|
@@ -83,7 +83,15 @@ On the same laptop, both in Mantissa with the CPU lane on, `NEMO_DENSE_Q=5` for 
 | Answer with MTP, Italian prose | 27.2-27.9 tok/s | 27.4-27.8 tok/s |
 | Prompt of 4,096 tokens | 407-408 tok/s | 373-398 tok/s |
 
-The Italian and code texts are short, so the 3-4% on code is small. `UD-IQ2_XXS` had read the same prompt at 416-422 tok/s three days before, so the prompt's speed is no clear win. `Gyro-M` was not measured.
+The engine after 2.1.0 is 28-44% faster with `Gyro-S`. The two engines took turns on the same laptop on 2026-12-24, with a 64K context, MTP, images on and the app's sampling: 300 tokens an answer, medians of 3 rounds.
+
+| `Gyro-S` | Engine of before | Engine after 2.1.0, `NEMO_CPU_THREADS=8`, `NEMO_BATCH=8192` |
+|---|---:|---:|
+| Writing: code / Italian prose / reasoning | 24.4 / 26.0 / 28.5 tok/s | **32.4** / **33.8** / **36.5** tok/s |
+| Writing after a 5,000-token prompt | 22.8 tok/s | **32.8** tok/s |
+| First token after that prompt | 15.7 s | **5.5 s** |
+
+In the first table, the Italian and code texts are short, so the 3-4% on code is small. `UD-IQ2_XXS` had read the same prompt at 416-422 tok/s three days before, so the prompt's speed is no clear win. `Gyro-M` was not measured.
 
 ## Pictures
 
