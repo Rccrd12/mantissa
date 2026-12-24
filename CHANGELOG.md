@@ -9,6 +9,18 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
+Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
+the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine of Mantissa's stay on it.
+
+**Settings › Engines.** Mantissa Engine and llama.cpp, each with its version. Mantissa looks for a newer stable one by
+itself, says so, and installs it with a click; if the model does not start with it, the version before comes back.
+
+**llama.cpp is tuned for your PC by itself.** The first time one of its models is loaded, or left idle, Mantissa measures
+how much VRAM to use, the CPU threads and the prompt batch, and keeps only what is surely faster. A question stops it.
+
+**The Models page says which engine runs each model.**
+
 **A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
 showed 30 GB after a 34 GB download.
 
