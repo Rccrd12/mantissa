@@ -60,6 +60,10 @@ waited one more token before it was used.
 **Every engine asks Windows for full speed behind other windows**, as Qwen's already did: Windows runs a program whose
 windows are all in the background on the slow cores.
 
+**NVIDIA's Nemotron 3 Nano models run on Mantissa's own engine**: add Nemotron-Labs-Cascade-3-30B-A3B on the Models page
+with its address on Hugging Face. Most of the layers that read the conversation are Mamba-2: they keep a state of a fixed
+size instead of every past token. It was checked against llama.cpp token by token, and writes about 60 tok/s on 8 GB.
+
 **llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
 Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
 the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine of Mantissa's stay on it.

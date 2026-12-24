@@ -39,6 +39,7 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 | **Gemma 4 26B-A4B** | MoE | With pictures and its MTP drafter; not offered by the Windows app yet |
 | **Qwen3 MoE**: Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B | MoE | Checked against llama.cpp token by token |
 | **DeepSeek 2**: GLM-4.7-Flash, DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes | MoE | Checked against llama.cpp token by token; can draft with the GGUF's own MTP block, `--mtp-nextn 1`, slower on 8 GB |
+| **Nemotron 3 Nano**: NVIDIA's Nemotron-Labs-Cascade-3-30B-A3B, Nemotron 3 Nano 30B-A3B | MoE | Cascade-3 checked against llama.cpp token by token; its larger models run on llama.cpp |
 | **Flint 1.1** | MoE | Runs after a check at its first load |
 | **Dense models** and other MoE models | [llama.cpp](../MODELS.md#models-on-llamacpp) | With pictures when the model reads them, at llama.cpp's own speed; not measured by Mantissa |
 | **Qwen3.8-Flash-Next** | Qwen4 | From the Models page, bigger than the RAM ([below](#qwen38-flash-next-larger-than-the-ram)); not measured through the setup yet |
@@ -101,7 +102,7 @@ GSQ-RCO IQ2_XS is run here as Strata's tools pack it, with their expert profile 
 Mantissa reads GGUF files, so a new model can come in as soon as someone publishes it as a GGUF. What happens then depends on what the model is made of:
 
 1. **A new fine-tune or quant of a model Mantissa runs**, such as a Qwen4-35B-A3B fine-tune or another quant of Gemma 4 26B-A4B: it goes through that model's own setup and runs the same day, on the same engine.
-2. **A new model in the Qwen3 MoE or DeepSeek 2 family**: add it from the Models page and it runs the same day on the MoE engine, with no new version of Mantissa. If its GGUF carries an MTP block, `--mtp-nextn 1` drafts with it.
+2. **A new model in the Qwen3 MoE, DeepSeek 2 or Nemotron 3 Nano family**: add it from the Models page and it runs the same day on the MoE engine, with no new version of Mantissa. If its GGUF carries an MTP block, `--mtp-nextn 1` drafts with it.
 3. **Another MoE, or a dense model**, of an architecture llama.cpp has: it runs on llama.cpp. A MoE can get an engine of Mantissa's later: its pieces are written, checked against llama.cpp token by token, and come with an update.
 4. **An architecture neither has**: the setup says so and downloads nothing. llama.cpp's update in Settings › Engines may bring it.
 
