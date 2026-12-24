@@ -2,22 +2,24 @@
 // (an answer is painted in place while it streams), the message box with its thinking speedometer, and a new chat's
 // greeting: the box with the model that answers it on top, and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {SPRITE, api, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
+import {SPRITE, api, coarse, ctxfmt, dayLabel, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, openDialog, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn, webOn, zimReady} from "./server.js";
 import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
-        regenerate, regenerateAt, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter, RATE_WINDOW_MS,
-        MODES, modeOf, openPlan, sendNow, setMode} from "./chats.js";
+        regenerate, regenerateAt, showVersion, versionsOf, chatTitle, renameChat, pasteLong, unpaste, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter, readingHere, RATE_WINDOW_MS,
+        MODES, modeOf, openPlan, pickChoice, sendNow, setMode} from "./chats.js";
 import {setIncognito} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, phasesOf, planHtml, secondsText, stuckHtml,
         toolHtml, traceClick} from "./trace.js";
-import {ChatMenuItems, openSettings, setSide, showView, status} from "./sidebar.js";
+import {ChatMenuItems, openSettings, plainText, showView, status} from "./sidebar.js";
 import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
 import {PictureGrid, Viewer, docOf, groups, openViewer} from "./attachments.js";
+import {choiceAt, choicesSig, paintChoices} from "./choices.js";
+import {isQuiet, shownText} from "./choices-core.js";
 
 // ------------------------------------------------------------------ the header
 function MeterRing({c}) {
@@ -106,16 +108,14 @@ function Header({empty}) {
   }
   return html`<header class="chat-head">
     <div class="chat-head__left">
-      ${S.sideOpen ? null : html`
-        <button type="button" class="icon-btn" aria-label="Open the sidebar" title="Open the sidebar" onClick=${() => setSide(true)}><${Icon} name="panel-left"/></button>
-        <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button>`}
       ${empty ? null : html`<span class="anchor head-cap">
         <button type="button" ref=${mBtn} class=${`head-cap__model${model ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded=${String(model)}
           title=${S.health.model} onClick=${() => setModel(!model)}><${ModelLogo} model=${S.health.model} size=${28}/>
           <span class="head-cap__name">${name}</span><${Icon} name="chevron" sm/></button>
         ${c ? html`<span class="head-cap__rule" aria-hidden="true"></span><${Meter} c=${c}/>` : null}
         <${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>
-      </span>`}
+      </span>
+      <button type="button" class="chat-head__title" title="Rename this chat" onClick=${() => renameChat(S.current)}>${chatTitle(S.current)}</button>`}
     </div>
     <div class="chat-head__right">
       ${empty ? null : html`<button type="button" class="icon-btn" aria-label="Preview" title="Preview" aria-pressed=${String(previewOpen())}
@@ -206,16 +206,16 @@ function answerText(m, streaming) {
                  ...(m.notes || []).map((n) => [n, -1]),
                  ...phasesOf(m).slice(1).map((ph) => [ph, -2])].sort((a, b) => (a[0].at || 0) - (b[0].at || 0));
   const scope = `a${m.id || m.time || ""}`;   // (the answer's cards keep their own state: md.js markdown)
-  if (!items.length) return streaming ? streamingMarkdown(m, scope) : markdown(m.text || "", false, scope);
+  if (!items.length) return streaming ? streamingMarkdown(m, scope) : markdown(shownText(m.text || ""), false, scope);
   let out = "", pos = 0;
   for (const [t, k] of items) {
     const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
-    if (at > pos) out += markdown(m.text.slice(pos, at), false, `${scope}.${pos}`);
+    if (at > pos) out += markdown(shownText(m.text.slice(pos, at)), false, `${scope}.${pos}`);
     pos = at;
     out += k === -2 ? `<div class="think" data-ph="${t.k}" data-keep="ph${t.k}" hidden></div>`
       : k < 0 ? noteHtml(t) : `<div class="tool-solo">${toolHtml(t, k)}</div>`;
   }
-  return out + markdown(m.text.slice(pos), streaming, `${scope}.${pos}`);
+  return out + markdown(shownText(m.text.slice(pos), streaming), streaming, `${scope}.${pos}`);
 }
 // the numbers of the parts of an answer being written, "<b>698</b> tokens · <b>44</b> tok/s": the figures in mono, the
 // units a tone lower
@@ -346,6 +346,8 @@ class Answer extends Component {
         sendNow("Go ahead with the plan.");
         return;
       }
+      if (b.dataset.a === "pick") { pickChoice(m, ...choiceAt(this.body, b)); return; }
+      if (b.dataset.a === "diagram-fix") { sendNow(`The diagram can't be drawn: ${b.parentElement.dataset.why}\nWrite it again, in a mermaid block, with every label in double quotes.`); return; }
       if (b.dataset.a === "limit-go") { sendNow("Continue."); return; }
       if (b.dataset.a === "review") { openReview(m, this.paint); return; }
       if (b.dataset.a === "stuck-go") { m.stuckSeen = true; this.paint(); return; }
@@ -408,8 +410,9 @@ class Answer extends Component {
       const room = el.getBoundingClientRect().top - sc.getBoundingClientRect().top;
       el.classList.toggle("below", room < pop.offsetHeight + 12);
     };
+    this.version = (d) => { const v = versionsOf(this.props.m); if (v) showVersion(this.props.m, v.i + d); };
     this.copy = () => {
-      copyText(this.props.m.text, true);
+      copyText(shownText(this.props.m.text).trim(), true);
       const use = this.base.querySelector("[data-a=copy] use");
       use.setAttribute("href", `${SPRITE}#i-check`);
       setTimeout(() => use.setAttribute("href", `${SPRITE}#i-copy`), 1500);
@@ -432,15 +435,26 @@ class Answer extends Component {
     this.update(this.props, true);
   }
   showActions(m, streaming) {
-    const acts = this.acts, key = `${streaming}|${!m.text}|${!!S.busy}|${!!m.error}`;
+    const ms = S.current.messages, v = versionsOf(m);
+    // (its question answered with a click: the answer goes on right under the card, one bar for both)
+    const quiet = isQuiet(ms, ms.indexOf(m) + 1);
+    const acts = this.acts, key = `${streaming}|${!m.text}|${!!S.busy}|${!!m.error}|${quiet}|${v ? `${v.i}/${v.n}` : ""}`;
     if (acts._key === key) return;
     acts._key = key;
     acts.querySelector("[data-a=copy]").hidden = streaming || !m.text;
+    const [before, count, after] = this.vers.children;   // (written again: "‹ 2/3 ›")
+    this.vers.hidden = !v || !!S.busy;
+    if (v) {
+      count.textContent = `${v.i + 1}/${v.n}`;
+      count.title = `Answer ${v.i + 1} of ${v.n}`;
+      before.disabled = v.i === 0;
+      after.disabled = v.i === v.n - 1;
+    }
     // (when nothing runs, and not under an error, which has its own Try again; an earlier answer asks first)
     acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !!m.error;
     acts.querySelector("[data-a=fork]").hidden = streaming || !!S.busy;
     acts.querySelector("[data-a=delete]").hidden = streaming || !!S.busy;
-    acts.hidden = streaming;
+    acts.hidden = streaming || quiet;
   }
   update({m, last}, force) {
     if (!this.base) return;
@@ -455,8 +469,9 @@ class Answer extends Component {
     const reading = streaming && live.state === "reading" && !(m._tokAt > S.metricsAt);
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
                  m.error, m.meta, m.stopped, streaming, last, last && !!S.busy, P.show, previewOpen() ? S.preview.path : "",
-                 m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, last && modeOf(),
+                 m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, last && modeOf(), m.nth, (m.others || []).length,
                  (m.tools || []).map((t) => `${t.ask ? (t.ask.sent || "a") : ""}${t.stuck ? "s" : ""}${Object.keys(t.put || {}).length}`).join(),
+                 choicesSig(m),
                  streaming ? `${Math.floor(performance.now() / 250)}${live.prompt_read}${reading ? "r" : ""}` : ""].join("|");
     // (another answer starting or ending changes an earlier one's buttons only, never its text: drawing the Markdown of
     //  every answer again froze a long chat for up to a second at each message sent)
@@ -490,6 +505,7 @@ class Answer extends Component {
     if (m.error) html += errorHtml(m, last && !S.busy);
     if (!streaming) body.style.setProperty("--est-h", `${estHeight(m)}px`);
     patchHtml(body, html);
+    paintChoices(body, m);
     for (const el of body.querySelectorAll(":scope > .think[data-ph]")) {
       const ph = phases[+el.dataset.ph];
       if (ph) paintTrace(el, m, o(ph), ph);
@@ -511,6 +527,8 @@ class Answer extends Component {
     //  numbers go on the bar, their details on hover)
     acts.querySelector(".answer__meta").textContent = streaming ? "" :
       m.limit ? (m.limitWhy === "repeat" ? "Stopped repeating the same step" : `Stopped at the limit of ${m.limit} tool rounds`) : m.stopped && m.text ? "Stopped" : "";
+    // (an earlier answer's bar shows on hover or focus, the last one's always; "Stopped" always: app.css)
+    acts.classList.toggle("is-older", !last && !acts.querySelector(".answer__meta").textContent);
     const sp = streaming ? null : speedView(m), el = this.speedEl;
     el.hidden = !sp;
     const key = sp ? JSON.stringify(sp) : "";
@@ -535,6 +553,10 @@ class Answer extends Component {
       <div class="answer__body prose" ref=${(e) => { this.body = e; }} onClick=${this.onBody}></div>
       <div class="reply-speed live" hidden title="Speed over the last few seconds. The average shows when the answer is done." ref=${(e) => { this.liveEl = e; }}><span class="spin" aria-hidden="true"></span><span class="reply-speed__word">Writing</span><span class="reply-speed__nums num"></span></div>
       <div class="answer__actions" ref=${(e) => { this.acts = e; }}>
+        <span class="versions" hidden ref=${(e) => { this.vers = e; }}>
+          <button type="button" class="icon-btn icon-btn--sm" aria-label="The answer before" title="The answer before" onClick=${() => this.version(-1)}><${Icon} name="chevron-right" sm/></button>
+          <span class="num"></span>
+          <button type="button" class="icon-btn icon-btn--sm" aria-label="The answer after" title="The answer after" onClick=${() => this.version(1)}><${Icon} name="chevron-right" sm/></button></span>
         <button type="button" class="icon-btn icon-btn--sm" data-a="copy" aria-label="Copy the answer" title="Copy" onClick=${this.copy}><${Icon} name="copy" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${() => regenerateAt(this.props.m)}><${Icon} name="refresh" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" data-a="fork" aria-label="A new chat with the messages up to here" title="Fork" onClick=${() => forkChat(this.props.m)}><${Icon} name="fork" sm/></button>
@@ -647,9 +669,22 @@ function Thread() {
     if (f) f();
   };
   const busy = !!(S.busy && S.busy.chat === S.current);
+  // the day over a question asked on another day than the one before it - and over the first, once there is such a day
+  const days = new Map();
+  let day = null, first = null;
+  for (const m of ms) {
+    if (m.role !== "user" || !m.time) continue;
+    const d = new Date(m.time).toDateString();
+    if (!day) first = m;
+    else if (d !== day && !m.mail) days.set(m.id, m.time);
+    day = d;
+  }
+  if (days.size) days.set(first.id, first.time);
   const cp = S.current.compact, run = S.compacting && S.compacting.chat === S.current ? S.compacting : null;
   return html`<div class="thread" onClick=${click}>
-    ${ms.map((m, i) => [m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i} text=${m.text} files=${m.files} images=${m.images} busy=${busy}/>`
+    ${ms.map((m, i) => [days.has(m.id) ? html`<div key=${`day-${m.id}`} class="day-mark"><span title=${new Date(m.time).toLocaleString()}>${dayLabel(m.time)}</span></div>` : null,
+                        isQuiet(ms, i) ? null   // (an option clicked: its card shows it)
+                                           : m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i} text=${m.text} files=${m.files} images=${m.images} busy=${busy}/>`
                                            : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`,
                         cp && cp.upto === i + 1 ? html`<${CompactMark} key=${`compact-${m.id}`} cp=${cp}/>` : null])}
     ${run ? html`<div class="compact-run" role="status"><span class="spin" aria-hidden="true"></span>${run.auto != null
@@ -823,13 +858,14 @@ function FileCard({a, i, pages}) {
   const info = attachInfo(a), name = pages ? docOf(a) : a.name;
   const meta = pages ? `${pages.length} page${pages.length > 1 ? "s" : ""} · ${bytes(pages.reduce((n, p) => n + attachInfo(p).size, 0))}` : info.meta;
   const pics = pages || (a.url && a.kind !== "file" ? [a] : null);
-  const open = pics && pics.some((p) => p.url) ? () => openViewer(pics) : null;
+  const back = a.pasted && i != null;             // (in the box: a click puts it there as text)
+  const open = pics && pics.some((p) => p.url) ? () => openViewer(pics) : back ? () => unpaste(i) : null;
   return html`<span class=${`file-card${open ? " file-card--open" : ""}`}>
     ${a.kind === "image" && a.url ? html`<img class="file-card__thumb" src=${a.url} alt="" decoding="async"/>`
       : a.kind === "video" || a.kind === "image" ? html`<span class="file-card__badge"><${Icon} name="image" sm/></span>`
       : html`<span class="file-card__badge">${info.badge.slice(0, 4)}</span>`}
     <span class="file-card__text"><b title=${name}>${name}</b><small class="num">${pages && !pages.some((p) => p.url) ? "Scanned PDF" : meta}</small></span>
-    ${open ? html`<button type="button" class="file-card__open" aria-label=${`Open ${name}`} title="Open" onClick=${open}></button>` : null}
+    ${open ? html`<button type="button" class="file-card__open" aria-label=${back ? `Put ${name} in the box` : `Open ${name}`} title=${back ? "Put it in the box" : "Open"} onClick=${open}></button>` : null}
     ${i != null ? html`<button type="button" class="file-card__x" aria-label=${`Remove ${name}`} title="Remove" onClick=${() => removeAttachment(i)}><${Icon} name="close" sm/></button>` : null}
   </span>`;
 }
@@ -845,7 +881,7 @@ function ComposerFiles() {
   return html`<div class="composer__files">
     ${groups(S.attachments).map((g) => g.doc ? html`<${FileCard} a=${g.items[0].a} i=${g.items.map((x) => x.i)} pages=${g.items.map((x) => x.a)}/>`
                                              : html`<${FileCard} a=${g.items[0].a} i=${g.items[0].i}/>`)}
-    ${(S.reading || []).map((r) => html`<${ReadingCard} r=${r}/>`)}
+    ${readingHere().map((r) => html`<${ReadingCard} r=${r}/>`)}
   </div>`;
 }
 // a sent message's attachments: its files and PDFs as cards, its pictures and videos as a grid that opens the viewer
@@ -888,7 +924,7 @@ function Composer({strip}) {
   const compactW = useRef(0), wordW = useRef(0);
   const text = S.draft;
   const mine = (S.busy && S.busy.chat === S.current) || (S.compacting && S.compacting.chat === S.current);
-  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload && !S.compacting && !(S.reading || []).length;
+  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload && !S.compacting && !readingHere().length;
   // (while this chat answers, a text in the box waits for the answer's next step: Send queues it, Esc still stops)
   const canQueue = !!(S.busy && S.busy.chat === S.current && !S.busy.stopping && text.trim() && !S.attachments.length && S.editIndex == null);
   // (compacting this chat: a question typed meanwhile goes once it is done)
@@ -903,21 +939,26 @@ function Composer({strip}) {
     if (!tall) compactW.current = t.clientWidth - 8 - (hideWord ? wordW.current : 0);
     const w = text ? textWidth(text, t) : 0;
     // (tall: files, a second line, a text wider than the field - or a field too narrow for its placeholder)
-    const need = !!strip || S.attachments.length > 0 || (S.reading || []).length > 0 || text.includes("\n") ||
+    const need = !!strip || S.attachments.length > 0 || readingHere().length > 0 || text.includes("\n") ||
       w > compactW.current + wordW.current || compactW.current < 120;
     if (need !== tall) { setTall(need); return; }
     const hide = !tall && w > compactW.current;
     if (hide !== hideWord) { setHideWord(hide); return; }
     t.style.height = "auto";
     t.style.height = `${Math.min(t.scrollHeight, Math.round(innerHeight * 0.4))}px`;
-  }, [text, S.attachments.length, (S.reading || []).length, tall, strip, hideWord]);   // (not on every repaint: the chat below must not jump while it streams)
+  }, [text, S.attachments.length, readingHere().length, tall, strip, hideWord]);   // (not on every repaint: the chat below must not jump while it streams)
+  const plain = useRef(false);                     // (Ctrl Shift V: a long text goes in the box as it is)
   const keydown = (e) => {
+    plain.current = e.shiftKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v";
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !coarse()) { e.preventDefault(); send(); }
   };
   const paste = (e) => {
-    if (!S.health.images) return;
-    const files = [...((e.clipboardData || {}).files || [])].filter((f) => f.type.startsWith("image/"));
-    if (files.length) { e.preventDefault(); addFiles(files); }
+    const got = e.clipboardData, asText = plain.current;
+    plain.current = false;
+    if (!got) return;
+    const files = S.health.images ? [...(got.files || [])].filter((f) => f.type.startsWith("image/")) : [];
+    if (files.length) { e.preventDefault(); addFiles(files); return; }
+    if (!asText && pasteLong(got.getData("text/plain"))) e.preventDefault();
   };
   const level = thinkingOf(), lv = LEVELS.find((l) => l.id === level) || LEVELS[0];
   return html`<div class="composer-wrap">
@@ -932,7 +973,7 @@ function Composer({strip}) {
       <button type="button" class="btn btn--secondary btn--sm" onClick=${() => cancelEdit()}>Cancel</button></div>` : null}
     <form ref=${box} class=${`composer${tall ? " is-tall" : ""}${strip ? " has-strip" : ""}`} onSubmit=${(e) => { e.preventDefault(); send(); }}>
       ${strip ? html`<${ModelStrip}/>` : null}
-      ${S.attachments.length || (S.reading || []).length ? html`<${ComposerFiles}/>` : null}
+      ${S.attachments.length || readingHere().length ? html`<${ComposerFiles}/>` : null}
       <span class="anchor composer__plus">
         <button type="button" ref=${plusBtn} class="composer__btn" aria-label="Add files, images and tools" title="Add files, images and tools"
           aria-haspopup="menu" aria-expanded=${String(plus)} onClick=${() => setPlus(!plus)}><${Icon} name="plus"/></button>
@@ -1003,6 +1044,77 @@ function Greeting({phone}) {
   </div>`;
 }
 
+// ------------------------------------------------------------------ the chat's questions, at its left edge
+// a dash each, the one being read longer and in the accent; the pointer on them opens their list, and a click - on a
+// dash or in the list - goes to one.  Only beside a chat long enough to scroll, with room left of its text.
+const TURN_MARKS = 40;                           // the most dashes drawn: past it, one stands for a few questions
+function Turns({scroller}) {
+  const qs = S.current.messages.filter((m, i, ms) => m.role === "user" && !isQuiet(ms, i));
+  const [now, setNow] = useState(-1), [room, setRoom] = useState(false), [open, setOpen] = useState(false);
+  const box = useRef(null), list = useRef(null), out = useRef(0);
+  useEffect(() => {
+    const s = scroller.current;
+    let frame = 0;
+    const look = () => {
+      frame = 0;
+      const t = s.querySelector(".thread"), els = s.querySelectorAll(".you");
+      const top = s.getBoundingClientRect().top, side = t ? t.getBoundingClientRect().left + 24 - s.getBoundingClientRect().left : 0;
+      setRoom(side >= 48 && s.scrollHeight > s.clientHeight + 40);
+      // the last question at or above the top third - the last of all at the chat's end
+      let a = 0, b = els.length;
+      const line = s.scrollHeight - s.scrollTop - s.clientHeight < 8 ? Infinity : top + s.clientHeight / 3;
+      while (a < b) { const k = (a + b) >> 1; if (els[k].getBoundingClientRect().top <= line) a = k + 1; else b = k; }
+      setNow(Math.max(0, a - 1));
+    };
+    const ask = () => { if (!frame) frame = requestAnimationFrame(look); };
+    const ro = new ResizeObserver(ask);
+    ro.observe(s);
+    if (s.firstElementChild) ro.observe(s.firstElementChild);
+    s.addEventListener("scroll", ask, {passive: true});
+    ask();
+    return () => { ro.disconnect(); s.removeEventListener("scroll", ask); cancelAnimationFrame(frame); clearTimeout(out.current); };
+  }, [S.current, qs.length > 1]);
+  useEffect(() => {
+    const el = open && list.current && list.current.children[now];
+    if (el) list.current.scrollTop = el.offsetTop - list.current.clientHeight / 2;
+  }, [open]);
+  if (!room || qs.length < 2) return null;
+  const go = (k) => {
+    const s = scroller.current, el = s.querySelector(`.you[data-id="${qs[k].id}"]`);
+    if (!el) return;
+    chatView.follow = false;
+    // (the answers off the screen take their real heights first, or the question would move while it is scrolled to)
+    s.classList.add("is-measured");
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      s.scrollTo({top: s.scrollTop + el.getBoundingClientRect().top - s.getBoundingClientRect().top - 24,
+                  behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"});
+      setTimeout(() => s.classList.remove("is-measured"), 1500);
+    }));
+  };
+  const n = Math.min(qs.length, TURN_MARKS), markOf = (k) => Math.floor((k * n) / qs.length);
+  const marks = (e) => {
+    const k = e.target.dataset.k;
+    if (k != null) { go(+k); return; }
+    setOpen(true);                                // (the keyboard's click: into the list)
+    if (!e.detail) setTimeout(() => list.current && list.current.children[now].focus(), 0);
+  };
+  const keys = (e) => {
+    const at = [...list.current.children].indexOf(document.activeElement), d = {ArrowDown: 1, ArrowUp: -1}[e.key];
+    if (e.key === "Escape" && open) { e.preventDefault(); e.stopPropagation(); setOpen(false); box.current.firstElementChild.focus(); }
+    else if (d && at >= 0) { e.preventDefault(); const to = list.current.children[at + d]; if (to) to.focus(); }
+  };
+  return html`<nav ref=${box} class=${`turns${open ? " is-open" : ""}`} aria-label="Questions in this chat" onKeyDown=${keys}
+    onPointerEnter=${() => { clearTimeout(out.current); setOpen(true); }}
+    onPointerLeave=${() => { out.current = setTimeout(() => setOpen(false), 180); }}
+    onFocusOut=${(e) => { if (!box.current.contains(e.relatedTarget) && !box.current.matches(":hover")) setOpen(false); }}>
+    <button type="button" class="turns__marks" aria-label="Questions in this chat" aria-expanded=${String(open)} onClick=${marks}>
+      ${Array.from({length: n}, (_, j) => html`<i data-k=${Math.ceil((j * qs.length) / n)} class=${markOf(now) === j ? "is-now" : ""}></i>`)}</button>
+    <div ref=${list} class="turns__list">
+      ${qs.map((m, k) => html`<button type="button" key=${m.id} tabIndex=${open ? 0 : -1} class=${k === now ? "is-now" : ""} aria-current=${k === now ? "true" : undefined}
+        onClick=${() => go(k)}>${plainText(m.text).slice(0, 120) || (m.files || []).map((f) => f.name).join(", ") || "Picture"}</button>`)}</div>
+  </nav>`;
+}
+
 // ------------------------------------------------------------------ the page
 export function ChatPage() {
   const scroller = useRef(null);
@@ -1068,8 +1180,11 @@ export function ChatPage() {
     onDragLeave=${(e) => { if (e.target === e.currentTarget || !e.currentTarget.contains(e.relatedTarget)) setDrop(false); }}
     onDrop=${(e) => { setDrop(false); if (!e.dataTransfer || !e.dataTransfer.files.length) return; e.preventDefault(); addFiles(e.dataTransfer.files); focusInput(); }}>
     <${Header} empty=${empty}/>
-    <div class="chat__scroll" ref=${scroller} onScroll=${onScroll}>
-      ${empty ? html`<${Greeting} phone=${phone}/>` : html`<${Thread}/>`}
+    <div class="chat__mid">
+      <div class="chat__scroll" ref=${scroller} onScroll=${onScroll}>
+        ${empty ? html`<${Greeting} phone=${phone}/>` : html`<${Thread}/>`}
+      </div>
+      ${empty || phone ? null : html`<${Turns} scroller=${scroller}/>`}
     </div>
     ${empty && !phone ? html`<p class="composer-note composer-note--foot">${note()}</p>` : html`<div class="chat__dock">
       ${jump && !empty ? html`<button type="button" class="jump" onClick=${() => scrollDown(true)} aria-label="Scroll to the latest">

@@ -318,6 +318,12 @@ def announces(text: str) -> bool:
     return any(w in t for w in ANNOUNCES)
 
 
+# a question with options at the end of an answer, and what the page adds to the message typed after one
+# (serve/web/choices-core.js)
+ASKS_USER = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:mantissa|lumo)-(?:ask|questions?)\b", re.M | re.I)
+ABOUT_QUESTION = "\n\n(About your question"
+
+
 def written_call(text: str, names) -> str | None:
     """The tool of `names` that `text` writes as text instead of calling it: `[[name …]]`, `[name(…)]`,
     `{"name": "name", …}` or `call:name{…}`."""
@@ -339,7 +345,7 @@ class Agent:
 
     def __init__(self, mode: str, query: str = "", plan=None, names=()):
         self.mode = mode_of(mode)
-        self.query = query or ""
+        self.query = (query or "").split(ABOUT_QUESTION)[0]
         self.names = [n for n in names]
         self.plan = plan if plan else None            # the plan as shown now
         self.planned = False                          # update_plan called in this turn
@@ -426,7 +432,7 @@ class Agent:
         """An answer that ended with no tool call: (kind, note for the model, whether the answer stays shown) for a
         correction, once each in a turn, or None.  Kinds: written, said_done, stopped, silent, plan."""
         from serve import workspace as W
-        if not self.names or cut:
+        if not self.names or cut or ASKS_USER.search(text):      # (it waits for the user's choice: that is its end)
             return None
         tools = [n for n in self.names]
         if "written" not in self.fixed:

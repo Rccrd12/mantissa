@@ -65,6 +65,7 @@ from serve import workspace  # noqa: E402  (the web app chats' folders of copies
 from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
 agent_mod = agent       # (inside _tool_loop, `agent` is the turn's serve.agent.Agent)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
+from serve.awake import Awake  # noqa: E402  (the PC doesn't sleep in the middle of an answer)
 from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
 from serve import llamacpp  # noqa: E402  (the second engine, llama.cpp: LlamaService)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
@@ -685,12 +686,15 @@ def logprob_entry(tok, t, n_top: int) -> dict | None:
     return e
 
 
-def idle_unload_setting(given, cfg: dict | None, env=None) -> float:
-    """Seconds without a request before the model unloads (0: never): --idle-unload, else the run config's
+def idle_unload_setting(given, cfg: dict | None, env=None, chosen=None) -> float:
+    """Seconds without a request before the model unloads (0: never): --idle-unload, else the app's own choice
+    (Settings > Chat defaults > Free the memory when idle: chosen, for every model), else the run config's
     "idle_unload_s", else MANTISSA_IDLE_UNLOAD_S - one setting for every model, so a switch from the Models page to a
     config that does not say it, or a model set up later, keeps unloading (Maya #1527)."""
     if given is not None:
         return max(0.0, float(given))
+    if isinstance(chosen, (int, float)) and not isinstance(chosen, bool):
+        return max(0.0, float(chosen))
     v = (cfg or {}).get("idle_unload_s")
     if v is None:
         v = mantissa_names.lookup(os.environ if env is None else env, "MANTISSA_IDLE_UNLOAD_S")
@@ -2806,6 +2810,7 @@ class Service:
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
         self.cancels: set = set()                       # every request's cancel, queued or running (stop_answers)
+        self.awake = Awake()                            # (main: this PC's, held while requests run)
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -3369,6 +3374,34 @@ class Service:
         if ka is None:
             return self.idle_unload_s
         return 0.0 if ka < 0 else ka
+
+    def idle_info(self) -> dict:
+        """Settings > Chat defaults > Free the memory when idle: the seconds in use, null where this engine can't."""
+        can = all(hasattr(self.engine, k) for k in ("close", "restart", "alive"))
+        return {"seconds": int(self.idle_unload_s) if can else None}
+
+    def set_idle_unload(self, value) -> dict:
+        """The app's choice, 0 (never) or 60 s to a day: at once, for every model, and kept in APP_OPTIONS beside the
+        configs.  A request's keep_alive before it no longer counts."""
+        if self.idle_info()["seconds"] is None:
+            raise ValueError("this engine can't unload its model")
+        if isinstance(value, bool) or not isinstance(value, int) or not (value == 0 or 60 <= value <= 86400):
+            raise ValueError("send the seconds: 0 for never, or 60 to 86400")
+        self._save_app_options({**self.app_options(), "idle_unload_s": value})
+        self.idle_unload_s, self.keep_alive_s = float(value), None
+        print(f"[mantissa] the model unloads {f'after {value} s without requests' if value else 'only by hand'}", flush=True)
+        return self.idle_info()
+
+    def awake_info(self) -> dict:
+        """Settings > Chat defaults > Keep the PC awake while it answers: null where the system has no such thing."""
+        return {"on": self.awake.on if self.awake.supported else None}
+
+    def set_awake(self, on) -> dict:
+        if not isinstance(on, bool) or not self.awake.supported:
+            raise ValueError('send {"on": true} or {"on": false}' if self.awake.supported else "only on Windows")
+        self._save_app_options({**self.app_options(), "keep_awake": on})
+        self.awake.set(on)
+        return self.awake_info()
 
     def start_idle_unload(self):
         if not hasattr(self.engine, "close"):
@@ -4373,6 +4406,11 @@ class Service:
         except (OSError, ValueError):
             return {}
 
+    def _save_app_options(self, opts: dict) -> None:
+        tmp = self.models_root() / (APP_OPTIONS + ".tmp")
+        tmp.write_text(json.dumps(opts), encoding="utf-8")
+        os.replace(tmp, self.models_root() / APP_OPTIONS)
+
     def _app_exe(self):
         """Mantissa.exe, for Start with Windows: the one that started this Mantissa (MANTISSA_APP_EXE), else the
         installed folder's own."""
@@ -4400,9 +4438,7 @@ class Service:
         if what == "background":
             opts = self.app_options()
             opts["background"] = on
-            tmp = self.models_root() / (APP_OPTIONS + ".tmp")
-            tmp.write_text(json.dumps(opts), encoding="utf-8")
-            os.replace(tmp, self.models_root() / APP_OPTIONS)
+            self._save_app_options(opts)
             if not on and self.autostart():
                 self._set_autostart(False)
         elif what == "autostart":
@@ -5653,7 +5689,11 @@ class Service:
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  With a
         transcript (serve/transcript.py) the model's text goes there too, token by token, as it is written - not an
-        incognito chat's (the web app's `strata_private`)."""
+        incognito chat's (the web app's `strata_private`).  The PC stays awake from its place in the queue on."""
+        with self.awake.answering():
+            yield from self._run_logged(ids, thinking, tools, max_new, sampling, cancel)
+
+    def _run_logged(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         if TRANSCRIPT is None or (sampling or {}).get("_private"):
             yield from self._run(ids, thinking, tools, max_new, sampling, cancel)
             return
@@ -6885,8 +6925,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
     `mail`: the messages the user sent meanwhile go to the model after a round's last result (Mailbox)."""
     try:
-        yield from _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                              mcp_names, mail)
+        with svc.awake.answering():                      # (while its tools run too)
+            yield from _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
+                                  mcp_names, mail)
     finally:
         if mail is not None:
             mail.close()
@@ -8320,7 +8361,10 @@ def make_handler(svc: Service):
                     if not isinstance(turns, list):
                         raise ValueError('send {"chat": ..., "turns": [the answers\' ids]}')
                     orphans = req.get("orphans") if isinstance(req.get("orphans"), list) else []
-                    out = {"undone": svc.workspaces.rewind(chat, turns, orphans)}
+                    # (keep: set aside, not gone; back: an answer set aside earlier takes their place)
+                    out = {"undone": svc.workspaces.rewind(chat, turns, orphans, keep=req.get("keep") is True)}
+                    if isinstance(req.get("back"), list):
+                        out["restored"] = svc.workspaces.restore(chat, req["back"])
                 elif path == "/api/files/list":                  # the Preview's list: pages, pictures, scripts
                     out = {"files": preview.previewable(svc.workspaces.of(chat))}
                 elif path == "/api/files/run_stop":              # the Preview's Stop
@@ -8672,7 +8716,8 @@ def make_handler(svc: Service):
                 body = f.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", types[ext])
-                self.send_header("Cache-Control", "no-cache")
+                # (the library that draws diagrams: 2.7 MB, and its version is in its name)
+                self.send_header("Cache-Control", "max-age=31536000, immutable" if name.startswith("mermaid-") else "no-cache")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -8748,6 +8793,13 @@ def make_handler(svc: Service):
             elif path == "/api/thinking-budget":
                 if self._authorized():
                     self._json(200, svc.think_budget_info())
+            elif path == "/api/idle-unload":
+                # Settings > Chat defaults > Free the memory when idle: after how long the model unloads
+                if self._authorized():
+                    self._json(200, svc.idle_info())
+            elif path == "/api/keep-awake":
+                if self._authorized():
+                    self._json(200, svc.awake_info())
             elif path == "/api/port":
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
@@ -8968,6 +9020,20 @@ def make_handler(svc: Service):
                     try:
                         req = json.loads(body or b"{}")
                         out = svc.set_think_budget(req.get("budget") if isinstance(req, dict) else None)
+                    except (TypeError, ValueError, OSError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, out)
+                    return
+                if path in ("/api/idle-unload", "/api/keep-awake"):
+                    body = self._body()
+                    if not self._own_page("this can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        req = req if isinstance(req, dict) else {}
+                        out = (svc.set_idle_unload(req.get("seconds")) if path == "/api/idle-unload" else
+                               svc.set_awake(req.get("on")))
                     except (TypeError, ValueError, OSError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
@@ -10549,7 +10615,6 @@ def main() -> int:
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else
                            mantissa_quants.DEFAULT_THINK_BUDGET)         if svc.think_end_id is not None else 0
-    svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg)
     if svc.think_budget:
         print(f"[mantissa] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
@@ -10585,6 +10650,8 @@ def main() -> int:
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
             print(f"[mantissa] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
+    svc.awake = Awake.for_this_pc(svc.app_options().get("keep_awake") is not False)
+    svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg, chosen=svc.app_options().get("idle_unload_s"))   # (the app's own, beside the config)
     args = [str(x) for x in cfg.get("args") or []]
     if on_llama:
         svc.model_dir = Path(getattr(engine, "model_path", "")).resolve().parent

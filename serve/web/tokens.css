@@ -137,4 +137,9 @@
   --st-glass-bar:rgba(255,255,255,.76); --st-bar-shadow:0 6px 18px rgba(24,24,29,.08);
   color-scheme:light;
 }
-
+/* Settings › Appearance › Text size: the chats' text, their headings, tables and code, and the message box */
+:root { --st-fs-code: 13.5px; }
+[data-text="small"] :is(.thread, .composer__input) { --st-fs-chat: 15px; --st-fs-md: 13px; --st-fs-lg: 17px; --st-fs-code: 12.5px; }
+[data-text="large"] :is(.thread, .composer__input) { --st-fs-chat: 18px; --st-fs-md: 16px; --st-fs-lg: 20px; --st-fs-code: 15px; }
+/* (a phone zooms in on a field under 16px) */
+@media (max-width: 767px) { [data-text="small"] .composer__input { --st-fs-chat: 16px; } }
