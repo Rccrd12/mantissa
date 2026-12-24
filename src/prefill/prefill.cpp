@@ -374,6 +374,7 @@ struct Prefill::Impl {
     int32_t* grp_host = nullptr;
     int32_t* grp_dev = nullptr;          // its device alias
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
+    int32_t* picks_host = nullptr;       // Prefill::picks: the experts of a chunk's last tokens, kPromptTokens * K a layer (pinned)
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
     uint8_t* stage_dev[RING_MAX] = {};
@@ -568,6 +569,7 @@ Prefill::~Prefill() {
     }
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
+    if (impl_->picks_host) cudaFreeHost(impl_->picks_host);
     for (float* p : {impl_->share.x, impl_->share.rows}) if (p) cudaFreeHost(p);
     for (cudaEvent_t e : {impl_->share.x_ready, impl_->share.x_done, impl_->share.rows_done, impl_->share.t0, impl_->share.t1})
         if (e) cudaEventDestroy(e);
@@ -1579,6 +1581,15 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
 
+    // the picks of each chunk's last tokens, counted once it is read (no layer split: a stage would count its layers only)
+    bool counting = !picks_.count.empty() && LB == 0 && LE == g.n_layers && next_ == nullptr && hand_in_ == nullptr;
+    const size_t picks_row = (size_t) core::tier::kPromptTokens * (size_t) K;
+    if (counting && m.picks_host == nullptr &&
+        cudaHostAlloc((void**) &m.picks_host, (size_t) g.n_layers * picks_row * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();   // (the answer then starts from the counts it finds)
+        m.picks_host = nullptr;
+        counting = false;
+    }
     for (int64_t c0 = 0; c0 < n; c0 += step) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         if (std::getenv("MANTISSA_TRACE")) { std::fprintf(stderr, "mantissa trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
@@ -2233,6 +2244,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs);
+                    if (counting) {
+                        const int64_t w = std::min<int64_t>(T, core::tier::kPromptTokens);
+                        cudaMemcpyAsync(m.picks_host + (size_t) l * picks_row, m.ids + (size_t) ((T - w) * K), (size_t) (w * K) * 4,
+                                        cudaMemcpyDeviceToHost, m.cs);
+                    }
                     if (core::picks::file() != nullptr) {
                         std::vector<int32_t> h((size_t) (T * K));
                         cudaMemcpyAsync(h.data(), m.ids, h.size() * 4, cudaMemcpyDeviceToHost, m.cs);
@@ -2819,13 +2835,17 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 std::fclose(f);
             }
         }
-        if (on_chunk || on_stage_chunk) {
+        if (on_chunk || on_stage_chunk || counting) {
             const auto toc = Clock::now();
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
             const auto toc2 = Clock::now();
+            if (counting) {
+                picks_.chunk(T);
+                for (int64_t l = 0; l < g.n_layers; ++l) picks_.layer(l, (int) g.n_expert, m.picks_host + (size_t) l * picks_row, K);
+            }
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();

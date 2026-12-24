@@ -10,6 +10,7 @@
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
 
+#include "strata/core/expert_tier.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
@@ -91,6 +92,11 @@ public:
 
     const PrefillStats& stats() const { return stats_; }
 
+    /// Which experts the last tokens of the chunks read since `picks().clear()` were routed to (expert_tier.hpp); counted
+    /// only once `count_picks` was called, before the first run.  A layer split counts none.
+    void count_picks(int64_t n_layers, int64_t n_expert) { picks_.count.assign((size_t) (n_layers * n_expert), 0.0f); }
+    core::tier::PromptPicks& picks() { return picks_; }
+
     /// Plan v0.3 P6: called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
@@ -140,6 +146,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
+    core::tier::PromptPicks picks_;
 };
 
 }  // namespace strata::prefill
