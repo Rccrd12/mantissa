@@ -1207,11 +1207,14 @@ static int block_elems(int type) {
 // between a layer's router and its experts.  (Basalt's hand-off, jesdga95/basalt src/models/gemma4/experts.cpp, MIT.)
 struct Bell {
     alignas(64) uint32_t ring;    // 1 once a layer's choices and inputs are out, for the host
-    uint32_t ticket, T, layer;
+    uint32_t ticket, T, layer, sum;   // (sum: bell_sum over the choices, the weights and the inputs)
     alignas(64) uint32_t done;    // the ticket, once the host's rows are in
     uint32_t abort;               // non-zero: every wait gives up
 };
 constexpr int kRouteMaxE = 256;
+// word i's part of the sum the host checks what the bell announces against: a word that is not in host memory yet when
+// the ring is changes it, and the host reads again
+__host__ __device__ __forceinline__ uint32_t bell_sum(uint32_t v, uint32_t i) { return v * (2u * i + 1u); }
 
 __device__ __forceinline__ uint32_t vload(const uint32_t* p) { return *(const volatile uint32_t*) p; }
 __device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uint32_t*) p = v; }
@@ -1401,19 +1404,35 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
     }
     __syncthreads();
     if (!any_off) return;
-    __shared__ uint32_t ticket;
+    __shared__ uint32_t ticket, sums[8];
     if (threadIdx.x == 0) {
         ticket = *seq + 1;
         if (!ticket) ticket = 1;
         *seq = ticket;
     }
-    for (int p = threadIdx.x; p < T * K; p += blockDim.x) { m_pid[p] = pgpu[p] ? -1 : pid[p]; m_pw[p] = pw[p]; }
-    for (int i = threadIdx.x; i < T * E; i += blockDim.x) m_z[i] = z[i];
+    uint32_t sum = 0;
+    for (int p = threadIdx.x; p < T * K; p += blockDim.x) {
+        const int32_t id = pgpu[p] ? -1 : pid[p];
+        const float w = pw[p];
+        m_pid[p] = id;
+        m_pw[p] = w;
+        sum += bell_sum((uint32_t) id, (uint32_t) p) + bell_sum(__float_as_uint(w), (uint32_t) (T * K + p));
+    }
+    for (int i = threadIdx.x; i < T * E; i += blockDim.x) {
+        const float v = z[i];
+        m_z[i] = v;
+        sum += bell_sum(__float_as_uint(v), (uint32_t) (2 * T * K + i));
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) sums[warp] = sum;
     __syncthreads();
     if (threadIdx.x == 0) {
+        sum = 0;
+        for (int i = 0; i < nw; ++i) sum += sums[i];
         bell->ticket = ticket;
         bell->T = (uint32_t) T;
         bell->layer = (uint32_t) layer;
+        bell->sum = sum;
         __threadfence_system();
         vstore(&bell->ring, 1u);
         __threadfence_system();
@@ -2781,7 +2800,7 @@ struct Engine {
         // they were there while their slots held zeros - and the probe's bytes - so a warm start answered wrong
         if (const char* v = std::getenv("MANTISSA_G4_WARM"); v && *v) warm_path = v;
         warm_load();
-        if (const char* v = std::getenv("MANTISSA_G4_CACHE_CHECK")) cache_check_on = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_CACHE_CHECK")) { cache_check_on = std::atoi(v) != 0; cache_check_used = std::atoi(v) > 1; }
         cache_check("after the load");
         if (std::getenv("MANTISSA_G4_VRAM_INFO")) {   // where VRAM goes, and the experts' sizes against a slot's
             size_t kv = 0;
@@ -3409,8 +3428,23 @@ struct Engine {
 
     // MANTISSA_G4_CACHE_CHECK=1 (a debugging aid): every expert the cache holds compared byte for byte with its copy
     // in host memory, and its slot's MMQ padding with zeros - after the warm start's experts are in, after each
-    // answer and at the end; the count of the ones that differ on stderr
-    bool cache_check_on = false;
+    // answer and at the end; the count of the ones that differ on stderr, and how often the CPU lane saw a layer's ring
+    // before all of its inputs
+    // (=2: too, after each decode pass, every expert the pass read from the cache)
+    bool cache_check_on = false, cache_check_used = false;
+    long used_checked = 0, used_bad = 0;
+    void cache_check_slot(int key, const uint8_t* slot) {
+        const Layer& l = L[key / c.n_expert];
+        const size_t e = (size_t) (key % c.n_expert);
+        std::vector<uint8_t> buf(l.dn_off + l.dn_bytes);
+        CK(cudaMemcpy(buf.data(), slot, buf.size(), cudaMemcpyDeviceToHost));
+        ++used_checked;
+        if (std::memcmp(buf.data(), l.host_gu + e * l.gu_bytes, l.gu_bytes) == 0 &&
+            std::memcmp(buf.data() + l.dn_off, l.host_dn + e * l.dn_bytes, l.dn_bytes) == 0) return;
+        if (++used_bad <= 8)
+            std::fprintf(stderr, "gemma4: cache check: decode pass %ld read layer %d expert %zu from a slot that differs from host\n",
+                         dev_passes, key / c.n_expert, e);
+    }
     void cache_check(const char* when) {
         if (!cache_check_on || n_slots == 0 || cache_lent) return;
         CK(cudaStreamSynchronize(s));
@@ -3441,6 +3475,10 @@ struct Engine {
         }
         std::fprintf(stderr, "gemma4: cache check %s: %d experts, %d differ from host, %d with padding not zero\n", when, n,
                      bad, bad_pad);
+        if (dev_passes > 0)
+            std::fprintf(stderr, "gemma4: cache check %s: %ld decode passes, %ld experts they read from the cache checked, %ld "
+                         "differ from host; %ld rings seen before their inputs\n", when, dev_passes, used_checked, used_bad,
+                         bell_late.load());
     }
 
     // The on-demand vision encoder (--serve --vision; the server's VLEND / VRECLAIM between requests) runs on this GPU
@@ -4062,6 +4100,18 @@ struct Engine {
             bell_cv.notify_one();
         }
     }
+    // whether the choices, the weights and the inputs the bell announced are all in host memory (bell_sum)
+    bool bell_all_in(int n, size_t nz) const {
+        const auto part = [](const volatile uint32_t* v, size_t m, uint32_t at) {
+            uint32_t a = 0;
+            for (size_t i = 0; i < m; ++i) a += bell_sum(v[i], at + (uint32_t) i);
+            return a;
+        };
+        return part((const volatile uint32_t*) m_pid, (size_t) n, 0) + part((const volatile uint32_t*) m_pw, (size_t) n, (uint32_t) n) +
+                   part((const volatile uint32_t*) h_z, nz, 2u * (uint32_t) n) ==
+               *(const volatile uint32_t*) &bell->sum;
+    }
+    std::atomic<long> bell_late{0};   // the rings that were seen before all of their words
     // The host's side of the bell: a layer's pairs off the card on the CPU lane, their weighted sum into h_moe.  It
     // spins while passes come (20 ms after the last), then naps a millisecond at a time.
     void bell_serve() {
@@ -4075,6 +4125,10 @@ struct Engine {
                 ring.store(0, std::memory_order_relaxed);
                 const int li = (int) bell->layer, T = (int) bell->T, K = c.n_used;
                 const uint32_t ticket = bell->ticket;
+                if (!bell_all_in(T * K, (size_t) T * c.n_embd)) {
+                    ++bell_late;
+                    while (!bell_all_in(T * K, (size_t) T * c.n_embd) && !bell_stop.load(std::memory_order_relaxed)) G4_PAUSE();
+                }
                 jobs.clear();
                 for (int p = 0; p < T * K; ++p)   // (-1: the GPU's)
                     if (m_pid[p] >= 0) jobs.push_back({m_pid[p], p / K, m_pw[p]});
@@ -4150,6 +4204,7 @@ struct Engine {
                 for (int j = 0; j < nu; ++j) {
                     const int key = li * c.n_expert + uniq[j];
                     const bool was = tab_now[key] != 0;
+                    if (was && cache_check_used) cache_check_slot(key, (const uint8_t*) tab_now[key]);
                     ++(was ? dev_gpu : dev_cpu);
                     // (not lookup: the last use's order it keeps is a prompt's; here it was a tenth of a millisecond)
                     if (where.count(key) != 0) { if (was) ++hits; continue; }
