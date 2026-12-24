@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import gguf_inspect as GI  # noqa: E402
 
-TYPE = {"F32": 0, "F16": 1, "Q8_0": 8, "Q4_K": 12, "Q6_K": 14, "IQ4_XS": 23, "BF16": 30}
+TYPE = {"F32": 0, "Q4_0": 2, "F16": 1, "Q8_0": 8, "Q4_K": 12, "Q6_K": 14, "IQ4_XS": 23, "BF16": 30}
 
 
 def _s(x: str) -> bytes:
@@ -121,6 +121,35 @@ def mixtral_like(n_layers=3, n_embd=1024, ne=8, k=2):
     return meta, t
 
 
+def nemotron_like(latent=False):
+    a, n_embd = "nemotron_h_moe.", 2688
+    meta = {"general.architecture": "nemotron_h_moe", a + "block_count": 5, a + "embedding_length": n_embd,
+            a + "attention.head_count": 32, a + "attention.head_count_kv": [0, 0, 2, 0, 0],
+            a + "attention.key_length": 128, a + "attention.value_length": 128, a + "ssm.inner_size": 4096,
+            a + "ssm.state_size": 128, a + "expert_count": 128, a + "expert_used_count": 6,
+            a + "expert_feed_forward_length": 1856}
+    t = []
+    for il in range(5):
+        p = f"blk.{il}."
+        t.append((p + "attn_norm.weight", [n_embd], "F32"))
+        if il == 0:
+            t += [(p + "ssm_in.weight", [n_embd, 10304], "Q4_0"), (p + "ssm_conv1d.weight", [4, 6144], "F32"),
+                  (p + "ssm_conv1d.bias", [6144], "F32"), (p + "ssm_dt.bias", [64], "F32"), (p + "ssm_a", [1, 64], "F32"),
+                  (p + "ssm_d", [1, 64], "F32"), (p + "ssm_norm.weight", [512, 8], "F32"),
+                  (p + "ssm_out.weight", [4096, n_embd], "Q4_0")]
+        elif il == 2:
+            t += [(p + "attn_q.weight", [n_embd, 4096], "Q8_0"), (p + "attn_k.weight", [n_embd, 256], "Q8_0"),
+                  (p + "attn_v.weight", [n_embd, 256], "Q8_0"), (p + "attn_output.weight", [4096, n_embd], "Q4_0")]
+        else:
+            t += [(p + "ffn_gate_inp.weight", [n_embd, 128], "F32"), (p + "exp_probs_b.bias", [128], "F32"),
+                  (p + "ffn_up_exps.weight", [n_embd, 1856, 128], "Q4_0"),
+                  (p + "ffn_down_exps.weight", [1856, n_embd, 128], "Q4_0"),
+                  (p + "ffn_up_shexp.weight", [n_embd, 3712], "Q8_0"), (p + "ffn_down_shexp.weight", [3712, n_embd], "Q8_0")]
+            if latent:
+                t.append((p + "ffn_latent_down.weight", [n_embd, 1024], "Q8_0"))
+    return meta, t
+
+
 def write(dirpath: Path, name: str, meta: dict, tensors) -> Path:
     p = dirpath / name
     p.write_bytes(header(meta, tensors))
@@ -180,6 +209,22 @@ class Inspect(unittest.TestCase):
         self.assertEqual(rep["types_without_gpu_kernel"], [])
         self.assertEqual(rep["kv_bytes_a_token"], 4 * (512 + 64) * 2)
         self.assertEqual(rep["drafter"]["layers"], 1)
+
+    def test_nemotron_shaped_model_has_layers_of_one_part_on_the_moe_engine_untested(self):
+        rep = self.run_on(*nemotron_like(), context=1000)
+        self.assertIn("--arch-untested", rep["engine"])
+        self.assertEqual([(g["layers"], g["mixer"], g["ffn"]) for g in rep["groups"]],
+                         [("0", "mamba2", "none"), ("1,3-4", "none", "moe_gateless"), ("2", "gqa", "none")])
+        self.assertNotIn("none", {b["block"] for b in rep["blocks"]})
+        self.assertEqual(rep["expert_avg_bytes"], 2 * 2688 * 1856 // 32 * 18)
+        self.assertEqual(rep["routed_bytes_a_token"], 3 * 6 * rep["expert_avg_bytes"])
+        # the attention layer's rows, and the state of the Mamba-2 one
+        self.assertEqual(rep["kv_bytes_at_context"], rep["kv_bytes_a_token"] * 1000 + 4096 * 128 * 4)
+
+    def test_experts_between_two_projections_have_no_engine(self):
+        rep = self.run_on(*nemotron_like(latent=True))
+        self.assertIsNone(rep["engine"])
+        self.assertIn("moe_projected", {b["block"] for b in rep["blocks"] if b["status"] == "new"})
 
     def test_mixtral_shaped_model_uses_plain_attention_and_no_drafter(self):
         rep = self.run_on(*mixtral_like(), context=1000)
