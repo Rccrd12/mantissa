@@ -25,6 +25,7 @@ const ACTS = {
   models: {label: "Models", run: () => { leave(); showView("models"); }},
   monitor: {label: "Open Monitor", run: () => { leave(); showView("monitor"); }},
   chat: {label: "Context size", run: () => { S.settings = "chat"; emit(); }},
+  idle: {label: "Free the memory", run: () => { S.settings = "chat"; emit(); }},
   instr: {label: "Global instructions", run: () => { S.settings = "instr"; emit(); }},
   newchat: {label: "New chat", run: () => { leave(); newChat(); }},
   setup: {label: "Set up again", run: () => setUpAgain()},
@@ -156,8 +157,8 @@ export const PROBLEMS = [
     {label: "While it answers", sub: "It works on every CPU core. Tuning finds how many it needs.", act: "tune",
      tip: "By hand: \"--pool-workers\", \"N\" in the config's args, N a few under the core count."},
     {label: "The screen runs on the same GPU", sub: "Raise VRAM kept free so the desktop has room.", act: "engine"},
-    {label: "You want the PC back between uses", sub: "Unload the model on the Models page. A message loads it again.", act: "models",
-     tip: "\"idle_unload_s\": 900 in the config unloads it after 15 idle minutes."},
+    {label: "You want the PC back between uses", sub: "Let the model unload after a while. A message loads it again.", act: "idle",
+     tip: "Unload on the Models page does it at once."},
   ]},
 ];
 const val = (v, c) => (typeof v === "function" ? v(c) : v);

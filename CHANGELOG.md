@@ -60,8 +60,43 @@ waited one more token before it was used.
 **Every engine asks Windows for full speed behind other windows**, as Qwen's already did: Windows runs a program whose
 windows are all in the background on the slow cores.
 
+**llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
+Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
+the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine of Mantissa's stay on it.
+
+**Settings › Engines.** Mantissa Engine and llama.cpp, each with its version. Mantissa looks for a newer stable one by
+itself, says so, and installs it with a click; if the model does not start with it, the version before comes back.
+
+**llama.cpp is tuned for your PC by itself.** The first time one of its models is loaded, or left idle, Mantissa measures
+how much VRAM to use, the CPU threads and the prompt batch, and keeps only what is surely faster. A question stops it.
+
+**The Models page says which engine runs each model.**
+
+**Long chats stay quick.** Every key typed and every new answer drew all the messages of the chat again. Now only what
+changed is drawn, and the answers away from the screen cost nothing: in a 250-question chat, on a processor slowed four
+times as when the model runs on it, a letter shows in about 50 ms instead of 240, and an answer starts showing
+in about 1.4 s instead of 3.
+
 **A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
 showed 30 GB after a 34 GB download.
+
+**The Models page shows every size with one decimal.** Inkling 2 Mini's Gyro-S and Gyro-M, 7.7 and 8.4 GB, both read
+8 GB.
+
+**Choose a model's quant, its drafter and its images together.** An open model on the Models page lists its quants, with
+Drafting and Images beside them: only what that model has, each with the GB it adds. Under them is the sum, with one
+button that loads the three at once. The model menu over the chat has the same choices, and its Context size opens on the
+slider instead of the settings. A quant's own size stands alone:
+Mistral 5 Nano's Gyro-S, 23.2 GB, read 30.1 with its drafter and its image encoder counted in, above a UD-IQ2_XXS of 26.8
+without them.
+
+**A quant is listed once**, even when two configs run the same files: the second one is named under it.
+
+**A download takes only what you pick.** Mistral 5 Nano's and Gemma 4's drafter and image encoder can be left out, and
+added later from the same place. One that another quant of the model already has is not downloaded again.
+
+**Another quant of Gemma 4 or Inkling 2 Mini is set up beside the first**, with a config of its own. It took the first
+one's place.
 
 ## 2.1.0 (2026-12-21)
 

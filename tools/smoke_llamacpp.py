@@ -75,16 +75,20 @@ def main() -> int:
         "installer": {"family": "llama", "quant": v["source"], "shown": v["name"]}}), encoding="utf-8")
     out = open(d / "server.txt", "w", encoding="utf-8")
     flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
-    srv = subprocess.Popen([sys.executable, str(llamacpp.ROOT / "serve" / "server.py"), "--engine", "mantissa", "--config",
-                            str(cfg), "--port", str(PORT), "--start-unloaded"], stdout=out, stderr=out, **flags)
-    try:
-        for _ in range(120):
+
+    def serve(*more):
+        srv = subprocess.Popen([sys.executable, str(llamacpp.ROOT / "serve" / "server.py"), "--engine", "mantissa", "--config",
+                                str(cfg), "--port", str(PORT), *more], stdout=out, stderr=out, **flags)
+        for _ in range(240):
             try:
                 call("/health", timeout=5)
                 break
             except OSError:
                 assert srv.poll() is None, "the server ended"
                 time.sleep(0.5)
+        return srv
+    srv = serve("--start-unloaded")
+    try:
         assert not running(), "llama-server runs before it is asked for"
         a = chat("What is the capital of France? One word.")
         print("answer:", a["choices"][0]["message"]["content"], a["timings"]["predicted_per_second"], "tok/s")
@@ -122,9 +126,15 @@ def main() -> int:
             srv.wait(timeout=60)
         except subprocess.TimeoutExpired:
             srv.kill()
-        out.close()
     time.sleep(1)
     assert not running(), "llama-server outlived the server"
+    if os.name == "nt":                                 # ended from outside, as Task Manager does
+        srv = serve()
+        assert running(), "llama-server does not run"
+        srv.kill()
+        time.sleep(3)
+        assert not running(), "llama-server outlived a server that was killed"
+    out.close()
     print("ok")
     return 0
 

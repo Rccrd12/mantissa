@@ -1239,6 +1239,128 @@ class Quants(Served):
             mantissa_quants.QWEN4_MODELS.pop(key, None)
             mantissa_quants.OTHERS.pop(("qwen", key), None)
 
+    def test_a_file_of_this_pc_without_its_manifest_is_named_by_its_quant(self):
+        """The setup's manifest of a GGUF used where it is goes with a new version's files: its key was the quant shown."""
+        cfg = M.read(qwen_cfg(self.d, name="mantissa-qwen3.8-flash-next.json", model_name="qwen3.8-flash-next"))
+        cfg["installer"].update(qwen_quant="qwen4-35b-local-qwen3.8-flash-next-gsq-rco-iq2_xs", shown="Qwen3.8-Flash-Next",
+                                quant="local-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS")
+        self.assertEqual(M.quant_label(cfg, self.d / "mantissa-qwen3.8-flash-next.json"), "GSQ-RCO-IQ2_XS")
+        cfg["installer"].update(quant="local-MyMix-IQ2_XS")
+        self.assertEqual(M.quant_label(cfg, self.d / "mantissa-qwen3.8-flash-next.json"), "MyMix-IQ2_XS")
+
+    def test_a_downloaded_quant_says_what_it_can_be_loaded_with(self):
+        """Each quant downloaded here with the drafters, images and weights the picker offers, as its model's config runs
+        it; one picked with others is loaded with them, in one switch."""
+        q = self.req("GET", "/api/models")[1]["quants"][0]
+        self.assertEqual((q["choices"]["draft"], q["settings"]["draft"]), (["auto", "dflash2", "mtp", "none"], "dflash2"))
+        self.assertEqual(q["parts"]["dflash2"], 2000)
+        self.assertGreaterEqual(q["parts"]["model"], 4500)
+        s, b = self.req("POST", "/api/models/switch", {"quant": "qwen4-35b-iq4_xs", "settings": {"context": 4096}})
+        self.assertEqual(s, 400)
+        self.assertNotIn("UD-IQ4_XS", self.cfg.read_text())       # (refused: nothing written)
+        s, b = self.req("POST", "/api/models/switch", {"quant": "qwen4-35b-iq4_xs", "settings": {"draft": "none"}})
+        self.assertEqual((s, b["quant"]), (202, "Qwen4-35B-A3B-UD-IQ4_XS"))
+        cfg = json.loads(self.cfg.read_text())
+        self.assertEqual(M.settings_of(cfg)["draft"], "none")
+        self.assertIn(str(self.iq4), M.flag(cfg["args"], "--pack"))
+        with mock.patch.object(M, "qwen_manifest", return_value={}):   # (its manifest not readable: no choices, no error)
+            q = {"id": "qwen4-35b-iq4_xs", "model": "qwen4-35b-a3b", "bytes": 5, "can_switch": True}
+            self.assertEqual(M.quant_options(self.d, q)["parts"], {"model": 5})
+
+
+class Picked(Served):
+    """The model picker (serve/web/picker.js): what each part of a model weighs, a quant listed once however many configs
+    run it, and a quant loaded with the drafter and images picked for it."""
+
+    def setUp(self):
+        super().setUp()
+        self.md = self.d / "models" / "NemoChonk"
+        (self.md / "vision").mkdir(parents=True)
+        self.mtp, self.mm = self.md / "mtp.gguf", self.md / "vision" / "mmproj-F16.gguf"
+        self.vocab = self.md / "vision" / "vocab.gguf"
+        for f, n in ((self.mtp, 35), (self.mm, 33), (self.vocab, 2)):
+            f.write_bytes(b"x" * n)
+        self.exe = self.d / "mantissa-nemochonk"
+        self.exe.write_bytes(b"x")
+        self.whole = self.mistral("mantissa-mistral-5-nano.json", "UD-IQ2_XXS", 268)
+        self.bare = self.mistral("mantissa-mistral-5-nano-gyro-s.json", "Gyro-S", 232, mtp=False, vision=False)
+
+    def mistral(self, name, quant, size, mtp=True, vision=True, where=None):
+        gguf = (where or self.md) / f"NemoChonk-{quant}.gguf"
+        gguf.parent.mkdir(exist_ok=True)
+        gguf.write_bytes(b"g" * size)
+        p = self.d / name
+        p.write_text(json.dumps({
+            "exe": str(self.exe), "args": ["--model", str(gguf), "--max-context", "65536"] + (["--mtp", str(self.mtp)] if mtp else []),
+            "tokenizer": "t", "model_name": "mistral-5-nano", "gpu": [0], "sampling": {}, "reasoning_effort": "high",
+            **({"vision": {"exe": "v", "mmproj": str(self.mm), "model": str(self.vocab)}} if vision else {}),
+            "installer": {"family": "mistral5", "quant": quant, "models_dir": str(self.d / "models"), "model_dir": str(self.md)}}))
+        return p
+
+    def listed(self):
+        return {m["file"]: m for m in self.req("GET", "/api/models")[1]["models"]}
+
+    def test_each_part_weighed_on_its_own(self):
+        """The page added the MTP drafter and the image encoder to a quant's weight without a word: Gyro-S set up with both
+        looked heavier than UD-IQ2_XXS set up without."""
+        got = self.listed()
+        self.assertEqual(got[self.whole.name]["parts"], {"model": 268, "mtp": 35, "dflash2": None, "images": 33})
+        self.assertEqual(got[self.bare.name]["parts"], {"model": 232, "mtp": 35, "dflash2": None, "images": 33})
+        qwen = got[self.cfg.name]
+        self.assertIsNone(qwen["parts"]["mtp"])                    # (in the model's own files: part of its weight)
+
+    def test_the_same_files_are_one_quant(self):
+        """A GGUF run by two configs, its copies in two places: the page lists the quant once."""
+        twin = self.mistral("mantissa-mistral5-by-hand.json", "UD-IQ2_XXS", 268, mtp=False, vision=False, where=self.d / "mine")
+        got = self.listed()
+        self.assertEqual(got[twin.name]["weights"], got[self.whole.name]["weights"])
+        self.assertNotEqual(got[self.bare.name]["weights"], got[self.whole.name]["weights"])
+        self.assertNotEqual(got[self.cfg.name]["weights"], got[self.other.name]["weights"])
+
+    def test_the_drafter_and_images_of_another_quant_can_be_picked(self):
+        """Set up without them, a quant takes the files the model's other quant has: offered as off, saved once on."""
+        m = self.listed()[self.bare.name]
+        self.assertEqual((m["choices"]["draft"], m["choices"]["images"]), (["mtp", "none"], True))
+        self.assertEqual((m["settings"]["draft"], m["settings"]["images"]), ("none", False))
+        s, _ = self.req("POST", "/api/models/settings", {"file": self.bare.name, "settings": {"context": 32768}})
+        cfg = json.loads(self.bare.read_text())
+        self.assertEqual((s, "mtp_off" in cfg, "vision_off" in cfg), (202, False, False))
+        s, b = self.req("POST", "/api/models/switch", {"file": self.bare.name, "settings": {"draft": "mtp", "images": True}})
+        self.assertEqual((s, b["to"]), (202, self.bare.name))
+        cfg = json.loads(self.bare.read_text())
+        self.assertEqual((M.flag(cfg["args"], "--mtp"), cfg["vision"]["mmproj"], cfg["vision"]["model"]),
+                         (str(self.mtp), str(self.mm), str(self.vocab)))
+        self.mtp.unlink()                                          # (a file that is gone is not offered)
+        self.whole.write_text(self.whole.read_text())
+        self.assertEqual(M.with_shared_parts({"exe": str(self.exe), "args": [], "model_name": "mistral-5-nano",
+                                              "installer": {"family": "mistral5"}}, self.d).get("mtp_off"), None)
+
+    def test_the_encoder_reads_the_quants_own_gguf(self):
+        """An encoder that took the vocabulary from its quant's GGUF takes it from the GGUF of the quant it is lent to."""
+        cfg = json.loads(self.whole.read_text())
+        cfg["vision"]["model"] = M.flag(cfg["args"], "--model")
+        self.whole.write_text(json.dumps(cfg))
+        lent = M.with_shared_parts(json.loads(self.bare.read_text()), self.d)
+        self.assertEqual(lent["vision_off"]["model"], M.flag(lent["args"], "--model"))
+
+    def test_loaded_with_what_was_picked(self):
+        s, b = self.req("POST", "/api/models/switch", {"file": self.whole.name, "settings": {"draft": "none", "images": False}})
+        self.assertEqual((s, b["to"]), (202, self.whole.name))
+        now = M.settings_of(json.loads(self.whole.read_text()))
+        self.assertEqual((now["draft"], now["images"], now["context"]), ("none", False, 65536))
+        # the one running now: only with something else picked
+        self.svc.config_path = str(self.whole)
+        for settings, want in ((None, 400), ({"draft": "none"}, 400), ({"draft": "mtp"}, 202)):
+            with self.subTest(settings=settings):
+                body = {"file": self.whole.name, **({"settings": settings} if settings else {})}
+                self.assertEqual(self.req("POST", "/api/models/switch", body)[0], want)
+        # nothing else than the two, and nothing written for a drafter it doesn't have
+        before = self.whole.read_text()
+        for bad in ({"context": 4096}, {"images": "yes"}, {"draft": "dflash2"}, ["mtp"]):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.req("POST", "/api/models/switch", {"file": self.whole.name, "settings": bad})[0], 400)
+        self.assertEqual(self.whole.read_text(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

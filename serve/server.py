@@ -65,6 +65,7 @@ from serve import workspace  # noqa: E402  (the web app chats' folders of copies
 from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
 agent_mod = agent       # (inside _tool_loop, `agent` is the turn's serve.agent.Agent)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
+from serve.awake import Awake  # noqa: E402  (the PC doesn't sleep in the middle of an answer)
 from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
 from serve import llamacpp  # noqa: E402  (the second engine, llama.cpp: LlamaService)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
@@ -685,12 +686,15 @@ def logprob_entry(tok, t, n_top: int) -> dict | None:
     return e
 
 
-def idle_unload_setting(given, cfg: dict | None, env=None) -> float:
-    """Seconds without a request before the model unloads (0: never): --idle-unload, else the run config's
+def idle_unload_setting(given, cfg: dict | None, env=None, chosen=None) -> float:
+    """Seconds without a request before the model unloads (0: never): --idle-unload, else the app's own choice
+    (Settings > Chat defaults > Free the memory when idle: chosen, for every model), else the run config's
     "idle_unload_s", else MANTISSA_IDLE_UNLOAD_S - one setting for every model, so a switch from the Models page to a
     config that does not say it, or a model set up later, keeps unloading (Maya #1527)."""
     if given is not None:
         return max(0.0, float(given))
+    if isinstance(chosen, (int, float)) and not isinstance(chosen, bool):
+        return max(0.0, float(chosen))
     v = (cfg or {}).get("idle_unload_s")
     if v is None:
         v = mantissa_names.lookup(os.environ if env is None else env, "MANTISSA_IDLE_UNLOAD_S")
@@ -2806,6 +2810,7 @@ class Service:
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
         self.cancels: set = set()                       # every request's cancel, queued or running (stop_answers)
+        self.awake = Awake()                            # (main: this PC's, held while requests run)
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -2834,6 +2839,7 @@ class Service:
         self.tune_lock = threading.Lock()                # in-process live tuning state (Models > Tune for this PC)
         self.tune_state = None
         self.tune_cancel = None
+        self.tune_auto = False                           # it started by itself: a request that comes stops it
         # "idle_unload_s" / --idle-unload (as Strata's): after this long without a request the engine ends, giving back
         # its GPU memory and its pinned RAM tier, and the next request starts it again (0: never).
         self.idle_unload_s = 0.0
@@ -3370,6 +3376,34 @@ class Service:
             return self.idle_unload_s
         return 0.0 if ka < 0 else ka
 
+    def idle_info(self) -> dict:
+        """Settings > Chat defaults > Free the memory when idle: the seconds in use, null where this engine can't."""
+        can = all(hasattr(self.engine, k) for k in ("close", "restart", "alive"))
+        return {"seconds": int(self.idle_unload_s) if can else None}
+
+    def set_idle_unload(self, value) -> dict:
+        """The app's choice, 0 (never) or 60 s to a day: at once, for every model, and kept in APP_OPTIONS beside the
+        configs.  A request's keep_alive before it no longer counts."""
+        if self.idle_info()["seconds"] is None:
+            raise ValueError("this engine can't unload its model")
+        if isinstance(value, bool) or not isinstance(value, int) or not (value == 0 or 60 <= value <= 86400):
+            raise ValueError("send the seconds: 0 for never, or 60 to 86400")
+        self._save_app_options({**self.app_options(), "idle_unload_s": value})
+        self.idle_unload_s, self.keep_alive_s = float(value), None
+        print(f"[mantissa] the model unloads {f'after {value} s without requests' if value else 'only by hand'}", flush=True)
+        return self.idle_info()
+
+    def awake_info(self) -> dict:
+        """Settings > Chat defaults > Keep the PC awake while it answers: null where the system has no such thing."""
+        return {"on": self.awake.on if self.awake.supported else None}
+
+    def set_awake(self, on) -> dict:
+        if not isinstance(on, bool) or not self.awake.supported:
+            raise ValueError('send {"on": true} or {"on": false}' if self.awake.supported else "only on Windows")
+        self._save_app_options({**self.app_options(), "keep_awake": on})
+        self.awake.set(on)
+        return self.awake_info()
+
     def start_idle_unload(self):
         if not hasattr(self.engine, "close"):
             return
@@ -3832,7 +3866,7 @@ class Service:
         if not cfg:
             raise ValueError(f"{p.name}: not a config Mantissa can read")
         fam = models.family(cfg)
-        if fam not in ("qwen", "gemma4", "ik2"):
+        if fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         import calibrate as CAL
         # a drafter the last tuning switched to goes back to the one before, by Undo and by Reset alike (the setup's
@@ -3860,6 +3894,8 @@ class Service:
         new = json.loads(json.dumps(base))
         new["args"] = args
         (new.get("installer") or {}).pop("tuned", None)
+        if fam == "llama":                                  # (tuned by itself: not again after this)
+            new.setdefault("installer", {})["no_auto_tune"] = True
         try:
             import setup as SU
             if undo:                                    # (this PC's tuning: the values put back, so a setup keeps them)
@@ -3880,6 +3916,32 @@ class Service:
                  if out["changed"] else " (nothing changed)"), flush=True)
         return {**out, "running": running, "restarts": restarts}
 
+    def give_way(self) -> bool:
+        """A request came while the model is being tuned: whether the tuning stops for it (one that started by itself);
+        the request then waits for the model to load again, as after an unload."""
+        with self.tune_lock:
+            if not self.tune_auto or not self.tune_state:
+                return False
+            ev = self.tune_cancel
+        if ev is not None and not ev.is_set():
+            print("[mantissa] the tuning stops for a request; it runs again when the model is idle", flush=True)
+            self.gave_way = True
+            ev.set()
+        return True
+
+    def auto_tune(self, idle_for: float = 0) -> bool:
+        """(LlamaService: a model tuned by itself.  Mantissa's own engines are tuned when asked.)"""
+        return False
+
+    def _no_auto_tune(self) -> None:
+        """The tuning that started by itself was cancelled: this model is not tuned again unless asked."""
+        p = Path(self.config_path)
+        cfg = models.read(p)
+        if cfg:
+            new = json.loads(json.dumps(cfg))
+            new.setdefault("installer", {})["no_auto_tune"] = True
+            models._commit(p, cfg, new)
+
     def tuning(self) -> bool:
         """Whether in-process tuning is actively running (or cancelling / saving)."""
         with self.tune_lock:
@@ -3898,6 +3960,8 @@ class Service:
 
     def cancel_tuning(self) -> dict:
         """Request a clean cancellation of the active in-process tuning; previous settings stay untouched."""
+        if self.tune_auto and self.tuning():
+            self._no_auto_tune()
         with self.tune_lock:
             if not self.tune_state or self.tune_state.get("phase") not in ("running", "saving", "cancelling"):
                 return {"cancelling": False, "tuning": None}
@@ -3912,16 +3976,17 @@ class Service:
         print("[mantissa] tuning cancel requested by the user", flush=True)
         return {"cancelling": True, "tuning": self.tune_snapshot()}
 
-    def tune_model(self, name) -> dict:
+    def tune_model(self, name, auto: bool = False) -> dict:
         """The Models page's Tune for this PC: runs calibration in-process so the Models page and chats stay visible
         behind the live overlay.  Unloads the active engine to free GPU/RAM, measures every step cleanly without a
-        timeout cutoff (or stops safely on cancel), saves the fastest settings, and reloads the model if it was loaded."""
+        timeout cutoff (or stops safely on cancel), saves the fastest settings, and reloads the model if it was loaded.
+        auto: started by itself (LlamaService.auto_tune), it stops for the first request that comes."""
         p = self._model_path(name)
         if not self._is_running(p):
             raise ValueError(f"{p.name} is not the model running now: switch to it, then tune it")
         cfg = models.read(p)
         fam = models.family(cfg) if cfg else ""
-        if not cfg or fam not in ("qwen", "gemma4", "ik2"):
+        if not cfg or fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         self._restart_busy()
         import calibrate as CAL
@@ -3931,9 +3996,10 @@ class Service:
         model_title = self.model_label or cfg.get("model_name") or p.name
         cancel_ev = threading.Event()
         with self.tune_lock:
-            self.tune_cancel = cancel_ev
+            self.tune_cancel, self.tune_auto = cancel_ev, auto
             self.tune_state = {
                 "phase": "running",
+                "auto": auto,
                 "file": p.name,
                 "model": model_title,
                 "step_index": 1,
@@ -3993,8 +4059,8 @@ class Service:
                     self.tune_state["steps"][0]["detail"] = "Loading the model…"
                     self.tune_state["detail"] = "Loading the model…"
             try:
-                ok = bool(SU.calibrate_config(p, on_progress=_on_progress, cancel=cancel_ev, budget_s=None,
-                                              drafters=True))
+                ok = bool(SU.calibrate_config(p, on_progress=_on_progress, cancel=cancel_ev,
+                                              budget_s=AUTO_TUNE_S if self.tune_auto else None, drafters=True))
             except Exception as e:  # noqa: BLE001
                 err = str(e)
             self._tuned_hit = None
@@ -4004,7 +4070,8 @@ class Service:
                 err = tuned_rec.get("failed") or "Tuning did not finish"
             if new_cfg and getattr(self.engine, "spawn", None):
                 exe, _, cwd, log, env = self.engine.spawn
-                self.engine.spawn = (exe, engine_args(new_cfg), cwd, log, env)
+                args = models.llama_args(new_cfg) if models.family(new_cfg) == "llama" else engine_args(new_cfg)
+                self.engine.spawn = (exe, args, cwd, log, env)
             if was_loaded and not self.stopping and hasattr(self.engine, "restart"):
                 reload_msg = ("Reloading previous model…" if (cancel_ev.is_set() or err)
                               else "Reloading model with new settings…")
@@ -4055,7 +4122,8 @@ class Service:
         has checked them and built its pack - it stays the download's row (its progress, Cancel) until the setup ends."""
         slot = self.pull_slot()
         busy = slot.current.id if slot.busy() else None
-        return [q for q in models.downloaded_quants(self.models_root()) if q["id"] != busy]
+        root = self.models_root()
+        return [{**q, **models.quant_options(root, q)} for q in models.downloaded_quants(root) if q["id"] != busy]
 
     def _model_path(self, name) -> Path:
         name = str(name or "")
@@ -4086,7 +4154,7 @@ class Service:
         cfg = models.read(p)
         if not cfg:
             raise ValueError(f"{p.name}: not a config Mantissa can read")
-        new = models.apply(cfg, settings)                 # (a ValueError: what is wrong, nothing saved)
+        new = models.applied(p, cfg, settings)            # (a ValueError: what is wrong, nothing saved)
         if dry_run:
             return {"command": models.command(new), "settings": models.shown_settings(new)}
         running = self._is_running(p)
@@ -4130,18 +4198,37 @@ class Service:
               flush=True)
         return {**self.turbo_info(), "restarting_now": restarts, "changed": out["changed"]}
 
-    def switch_model(self, name) -> dict:
-        """The Models page's Switch: the config `name` becomes the most recently used one (a start without --config
-        picks it), and when mantissa.py started this server it ends with RESTART_EXIT after the request in flight, leaving
-        mantissa.py a note (models.SWITCH_FILE) to start that config, on this port."""
+    def _picked(self, settings) -> dict:
+        """What the model picker chooses with a quant: its drafter ("draft") and whether it reads images ("images").
+        The other engine settings are model_settings'."""
+        if settings is None:
+            return {}
+        if not isinstance(settings, dict) or set(settings) - {"draft", "images"}:
+            raise ValueError('a switch takes the "draft" and "images" settings only')
+        if not isinstance(settings.get("images", False), bool):
+            raise ValueError("Images: on or off")
+        return settings
+
+    def switch_model(self, name, settings=None) -> dict:
+        """The Models page's and the chat's Load: the config `name` becomes the most recently used one (a start without
+        --config picks it), with the drafter and images picked for it (`settings`: _picked) saved into it, and when
+        mantissa.py started this server it ends with RESTART_EXIT after the request in flight, leaving mantissa.py a note
+        (models.SWITCH_FILE) to start that config, on this port.  The one running now: only with something else picked."""
         p = self._model_path(name)
-        if self._is_running(p):
-            raise ValueError(f"{p.name} is the model running now")
         cfg = models.read(p)
+        picked = self._picked(settings)
+        if picked:
+            models.applied(p, cfg, picked)               # (a ValueError: what is wrong, nothing saved)
+        now = models.settings_of(cfg)
+        same = all(now.get(k) == v for k, v in picked.items())
+        if self._is_running(p) and same:
+            raise ValueError(f"{p.name} is the model running now")
         why = models.missing(cfg)                        # (mantissa.py would stop at it: no model would run)
         if why:
             raise ValueError(f"{p.name} cannot start: {why} - run the setup again to repair it")
         self._restart_busy()
+        if not same:
+            models.save(p, picked)
         if models.own_defaults(p):                       # (its model's own sampling and level, as the setup writes)
             print(f"[mantissa] {p.name}: its model's own sampling and thinking level written into it", flush=True)
         os.utime(p)
@@ -4152,20 +4239,22 @@ class Service:
               " next (a start without --config picks it)"), flush=True)
         return {"to": p.name, "model": cfg.get("model_name") or "", "restarts": restarts}
 
-    def switch_quant(self, key) -> dict:
+    def switch_quant(self, key, settings=None) -> dict:
         """The Models page's Switch on another Qwen4 quant downloaded here (models.downloaded_quants): the Qwen config is
-        pointed at that quant's folder - its pack and files, every engine setting kept (models.quant_config; the config
-        before is kept beside it, <config>.prev) - and Mantissa starts again with it, as a switch or saved settings do."""
+        pointed at that quant's folder - its pack and files, every engine setting kept but the drafter and images picked
+        with it (models.quant_config; the config before is kept beside it, <config>.prev) - and Mantissa starts again
+        with it, as a switch or saved settings do."""
         if self.pull_slot().busy():                      # (the setup may be writing the same config)
             raise ValueError("a model is downloading or being set up; switch when it is done")
         want = next((q["model"] for q in models.downloaded_quants(self.models_root()) if q["id"] == str(key or "")),
                     None)
-        p = next((c for c in models.config_paths(self.models_root()) if models.family(models.read(c)) == "qwen" and
-                  (models.read(c).get("model_name") or "qwen4-35b-a3b") == (want or "qwen4-35b-a3b")), None)
+        p = models.quant_home(self.models_root(), want)
         if p is None:                                    # (a quant of another model: from that model's config only)
             raise ValueError("no config of this model here to point at it: set it up from Add a model")
         cfg = models.read(p)
         new = models.quant_config(cfg, self.models_root(), str(key or ""))   # (a ValueError: why not)
+        picked = self._picked(settings)
+        new = models.apply(new, picked) if picked else new
         self._restart_busy()
         running = self._is_running(p)
         models._commit(p, cfg, new)
@@ -4250,10 +4339,10 @@ class Service:
         """The model download slot (serve/model_pull.py); MANTISSA_PULL_COMMAND (a JSON list with {model}) replaces the
         setup's command - a test hook."""
         if self.puller is None:
-            def command(ident, cfg, keep_config=False):
+            def command(ident, cfg, keep_config=False, options=None):
                 hook = os.environ.get("MANTISSA_PULL_COMMAND")
                 if not hook:
-                    return model_pull.setup_command(ident, cfg, keep_config)
+                    return model_pull.setup_command(ident, cfg, keep_config, options)
                 return [a.replace("{model}", ident) for a in json.loads(hook)]
 
             def add_command(source, cfg, keep_config=False):
@@ -4373,6 +4462,11 @@ class Service:
         except (OSError, ValueError):
             return {}
 
+    def _save_app_options(self, opts: dict) -> None:
+        tmp = self.models_root() / (APP_OPTIONS + ".tmp")
+        tmp.write_text(json.dumps(opts), encoding="utf-8")
+        os.replace(tmp, self.models_root() / APP_OPTIONS)
+
     def _app_exe(self):
         """Mantissa.exe, for Start with Windows: the one that started this Mantissa (MANTISSA_APP_EXE), else the
         installed folder's own."""
@@ -4400,9 +4494,7 @@ class Service:
         if what == "background":
             opts = self.app_options()
             opts["background"] = on
-            tmp = self.models_root() / (APP_OPTIONS + ".tmp")
-            tmp.write_text(json.dumps(opts), encoding="utf-8")
-            os.replace(tmp, self.models_root() / APP_OPTIONS)
+            self._save_app_options(opts)
             if not on and self.autostart():
                 self._set_autostart(False)
         elif what == "autostart":
@@ -5653,7 +5745,11 @@ class Service:
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  With a
         transcript (serve/transcript.py) the model's text goes there too, token by token, as it is written - not an
-        incognito chat's (the web app's `strata_private`)."""
+        incognito chat's (the web app's `strata_private`).  The PC stays awake from its place in the queue on."""
+        with self.awake.answering():
+            yield from self._run_logged(ids, thinking, tools, max_new, sampling, cancel)
+
+    def _run_logged(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         if TRANSCRIPT is None or (sampling or {}).get("_private"):
             yield from self._run(ids, thinking, tools, max_new, sampling, cancel)
             return
@@ -6290,12 +6386,20 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 def _spawn_llama(cmd, **kw):
     proc = subprocess.Popen(cmd, **kw, **own_signal_group())
     track_spawned(proc)
+    end_with_server(proc)                               # (Mantissa's engines see their input close; llama-server does not)
     return proc
 
 
 llamacpp.LlamaEngine.popen = staticmethod(_spawn_llama)
 llamacpp.LlamaEngine.open_log = staticmethod(lambda path: open_log(path, encoding="utf-8"))
 llamacpp.LlamaEngine.gpu_release = staticmethod(wait_gpu_release)
+
+
+TUNED_FAMILIES = ("qwen", "gemma4", "ik2", "llama")
+AUTO_TUNE_S = 300                       # a tuning that starts by itself: past this the rest stays at its defaults
+AUTO_TUNE_IDLE_S = 120                  # ... and how long the model has been idle before it does
+AUTO_TUNE_GPU_BUSY = 25                 # ... and the GPU's load (%) that says another program is using it
+AUTO_TUNE_AGAIN_S = 900                 # ... and after it stopped for a request
 
 
 class LlamaService(Service):
@@ -6307,10 +6411,79 @@ class LlamaService(Service):
 
     def __init__(self, engine, *args, **kw):
         super().__init__(engine, llamacpp.LlamaTok(engine), llamacpp.LlamaTemplate(engine), *args, **kw)
+        self.gave_way, self.tune_after = False, 0.0     # (auto_tune: it stopped for a request; not before this time)
         self.think_end_id = -1                          # (a thinking budget works: llama.cpp closes the reasoning)
 
     def reads_pictures(self) -> bool:
         return self.engine.pictures
+
+    # ---- tuned by itself: llama.cpp's own choices are the same for every PC, so each model is measured once here
+    def needs_tuning(self) -> bool:
+        """Whether the running model was never tuned on this PC with its context and images: not when its settings were
+        put in by hand, nor after the user cancelled or reset a tuning."""
+        if not self.config_path or os.environ.get("MANTISSA_AUTO_TUNE", "1").strip().lower() in ("0", "off", "no", "false"):
+            return False
+        cfg = models.read(Path(self.config_path)) or {}
+        inst = cfg.get("installer") or {}
+        tuned = inst.get("tuned") or {}
+        import calibrate as CAL
+        if inst.get("no_auto_tune") or (not tuned and not CAL.at_defaults(cfg.get("args") or [], "llama")):
+            return False
+        import setup as SU
+        return not tuned or bool(tuned.get("key")) and tuned["key"] != SU.hardware_key(cfg)
+
+    def auto_tune(self, idle_for: float = 0) -> bool:
+        """Start the tuning by itself: the model loaded, nothing running or waiting, idle for that long, no download.
+        True when it started."""
+        if not self.engine.alive() or self.tuning() or self.stopping:
+            return False
+        now = time.time()
+        if now - (self.last_request_at or self.started_at) < idle_for or now < self.tune_after:
+            return False
+        with self.status_lock:
+            if self.status.get("busy") or self.status.get("queued") or self.active:
+                return False
+        if self._pc_busy(gpu=idle_for > 0):            # (just loaded: the load is what the GPU shows)
+            self.tune_after = now + 300
+            return False
+        try:
+            if not self.needs_tuning():
+                self.tune_after = float("inf")              # (nothing to do: a changed setting starts Mantissa again)
+                return False
+            self.tune_model(Path(self.config_path).name, auto=True)
+        except Exception as e:  # noqa: BLE001 - a download, an update: tried again later
+            print(f"[mantissa] not tuned for this PC yet: {e}", flush=True)
+            self.tune_after = now + 300
+            return False
+        return True
+
+    def _pc_busy(self, gpu: bool) -> bool:
+        """A tuning would measure something else: a game or another program on the GPU, or a laptop on its battery."""
+        now = getattr(getattr(self, "telemetry", None), "now", None) or {}
+        if gpu and (now.get("gpu_util") or 0) > AUTO_TUNE_GPU_BUSY:
+            return True
+        try:
+            import psutil
+            power = psutil.sensors_battery()
+            return power is not None and power.power_plugged is False
+        except Exception:  # noqa: BLE001 - psutil is optional, and not every PC has the reading
+            return False
+
+    def _run_live_tune(self, p, cancel_ev):
+        super()._run_live_tune(p, cancel_ev)
+        if self.gave_way:
+            self.gave_way, self.tune_after = False, time.time() + AUTO_TUNE_AGAIN_S
+            with self.tune_lock:
+                self.tune_state = None                      # (nobody cancelled it: nothing to say)
+
+    def start_idle_unload(self):
+        super().start_idle_unload()
+
+        def loop():
+            while not self.stopping:
+                time.sleep(15)
+                self.auto_tune(AUTO_TUNE_IDLE_S)
+        threading.Thread(target=loop, daemon=True).start()
 
     def check_request(self, req: dict) -> None:
         check_request_sampling(req)
@@ -6356,6 +6529,8 @@ class LlamaService(Service):
 
     def _loaded(self, cancel=None):
         """The model loaded: its tokenizer and template are llama.cpp's to read, so a prompt needs it."""
+        if self.tuning():
+            self.give_way()
         if not self.engine.alive():
             with self._turn([False, False], cancel, units=None):
                 if cancel is not None and cancel.is_set():
@@ -6885,8 +7060,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
     `mail`: the messages the user sent meanwhile go to the model after a round's last result (Mailbox)."""
     try:
-        yield from _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                              mcp_names, mail)
+        with svc.awake.answering():                      # (while its tools run too)
+            yield from _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
+                                  mcp_names, mail)
     finally:
         if mail is not None:
             mail.close()
@@ -7694,6 +7870,7 @@ def make_handler(svc: Service):
                 return
             finally:
                 svc.fifo.release()
+            svc.auto_tune()                                 # (a model never tuned here: measured now, the page shows it)
             self._json(200, {"model": name, "status": {"value": "loaded"}})
 
         # ------------------------------------------------------------ the model API (serve/model_api.py)
@@ -7804,7 +7981,8 @@ def make_handler(svc: Service):
                     svc.add_model(re.sub(r"^(?:https?://)?(?:hf\.co|huggingface\.co)/", "", name.strip()))
                     pull = slot.current
                 else:
-                    pull = slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None)
+                    pull = slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None,
+                                      req.get("options"))
             except ValueError as e:
                 self._json(409 if slot.busy() else 400, {"error": str(e)})
                 return
@@ -8320,7 +8498,10 @@ def make_handler(svc: Service):
                     if not isinstance(turns, list):
                         raise ValueError('send {"chat": ..., "turns": [the answers\' ids]}')
                     orphans = req.get("orphans") if isinstance(req.get("orphans"), list) else []
-                    out = {"undone": svc.workspaces.rewind(chat, turns, orphans)}
+                    # (keep: set aside, not gone; back: an answer set aside earlier takes their place)
+                    out = {"undone": svc.workspaces.rewind(chat, turns, orphans, keep=req.get("keep") is True)}
+                    if isinstance(req.get("back"), list):
+                        out["restored"] = svc.workspaces.restore(chat, req["back"])
                 elif path == "/api/files/list":                  # the Preview's list: pages, pictures, scripts
                     out = {"files": preview.previewable(svc.workspaces.of(chat))}
                 elif path == "/api/files/run_stop":              # the Preview's Stop
@@ -8672,7 +8853,8 @@ def make_handler(svc: Service):
                 body = f.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", types[ext])
-                self.send_header("Cache-Control", "no-cache")
+                # (the library that draws diagrams: 2.7 MB, and its version is in its name)
+                self.send_header("Cache-Control", "max-age=31536000, immutable" if name.startswith("mermaid-") else "no-cache")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -8748,6 +8930,13 @@ def make_handler(svc: Service):
             elif path == "/api/thinking-budget":
                 if self._authorized():
                     self._json(200, svc.think_budget_info())
+            elif path == "/api/idle-unload":
+                # Settings > Chat defaults > Free the memory when idle: after how long the model unloads
+                if self._authorized():
+                    self._json(200, svc.idle_info())
+            elif path == "/api/keep-awake":
+                if self._authorized():
+                    self._json(200, svc.awake_info())
             elif path == "/api/port":
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
@@ -8973,6 +9162,20 @@ def make_handler(svc: Service):
                         return
                     self._json(200, out)
                     return
+                if path in ("/api/idle-unload", "/api/keep-awake"):
+                    body = self._body()
+                    if not self._own_page("this can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        req = req if isinstance(req, dict) else {}
+                        out = (svc.set_idle_unload(req.get("seconds")) if path == "/api/idle-unload" else
+                               svc.set_awake(req.get("on")))
+                    except (TypeError, ValueError, OSError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, out)
+                    return
                 if path == "/api/update":
                     self._update()
                     return
@@ -9020,7 +9223,7 @@ def make_handler(svc: Service):
                     self._json(200, svc.detokenize(req))
                     return
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and (
-                        svc.reloading() or svc.updater.busy() or svc.tuning()):
+                        svc.reloading() or svc.updater.busy() or (svc.tuning() and not svc.give_way())):
                     # a context change is reloading the model, Mantissa is updating, or live tuning is running
                     why = ("Mantissa is updating and starts again in a few minutes" if svc.updater.busy() else
                            "Mantissa is tuning this model for this PC; try again when it is done" if svc.tuning() else
@@ -9199,7 +9402,8 @@ def make_handler(svc: Service):
                 if not isinstance(req, dict):
                     raise ValueError("the request body must be a JSON object")
                 if what == "switch":
-                    out = svc.switch_quant(req["quant"]) if req.get("quant") else svc.switch_model(req.get("file"))
+                    out = svc.switch_quant(req["quant"], req.get("settings")) if req.get("quant") else \
+                        svc.switch_model(req.get("file"), req.get("settings"))
                 elif what == "delete":
                     out = svc.delete_model(req.get("file"), bool(req.get("files")), bool(req.get("dry_run")),
                                            req.get("then"))
@@ -10013,6 +10217,41 @@ def own_signal_group() -> dict:
     return {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
 
 
+_JOB = None                             # Windows: the job every end_with_server program is in, while this server runs
+
+
+def end_with_server(proc) -> None:
+    """Windows: `proc` ends when this server does, however that happens (Task Manager, a crash), and gives its GPU memory
+    back: it joins a job whose last handle is this server's.  Elsewhere the server's own end closes it (end_spawned)."""
+    global _JOB
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+
+        class Limits(ctypes.Structure):                 # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wintypes.DWORD),
+                        ("min_set", ctypes.c_size_t), ("max_set", ctypes.c_size_t), ("processes", wintypes.DWORD),
+                        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD),
+                        ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+        if _JOB is None:
+            job = k32.CreateJobObjectW(None, None)
+            limits = Limits(flags=0x2000)               # KILL_ON_JOB_CLOSE
+            if not job or not k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            _JOB = job
+        if not k32.AssignProcessToJobObject(_JOB, int(proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    except Exception as e:  # noqa: BLE001 - it runs all the same, and a usual end closes it
+        print(f"[mantissa] the engine is not tied to this server's end: {e}", flush=True)
+
+
 def track_spawned(proc) -> None:
     """Register a program the server started (engine.stop / close still end it the usual way)."""
     _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
@@ -10340,6 +10579,13 @@ def main() -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "mantissa"
     mantissa_names.alias_env(os.environ)   # (MANTISSA_* settings under the names the code and the engine read)
+    if a.config and a.engine == "mantissa" and models.family(models.read(Path(a.config))) == "llama":
+        try:                                            # (tuned here before, with this context and images: as it was)
+            import setup as SU
+            if SU.reuse_calibration(Path(a.config)):
+                print("[mantissa] the settings an earlier tuning found for this PC are back", flush=True)
+        except Exception as e:  # noqa: BLE001 - the config runs as it is
+            print(f"[mantissa] the earlier tuning was not read: {e}", flush=True)
     cfg = mantissa_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
     apply_server_env(cfg)
     with contextlib.suppress(Exception):                # (earlier runs' picture folders, a day old and their server gone)
@@ -10419,9 +10665,8 @@ def main() -> int:
         llama_args = engine_args(cfg)
         if on_llama:                                    # (llama.cpp reads the pictures itself, on the same GPU)
             mm = str((vcfg or {}).get("mmproj") or "")
-            if mm and Path(mm).is_file():
-                llama_args = llama_args + ["--mmproj", mm]
-            elif mm:
+            llama_args = models.llama_args(cfg)
+            if mm and not Path(mm).is_file():
                 print(f"[mantissa] images: off - {mm} is not here (run setup again)", flush=True)
             vcfg = None
         if vcfg and not gemma4_vision_ok(cfg):
@@ -10549,7 +10794,6 @@ def main() -> int:
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else
                            mantissa_quants.DEFAULT_THINK_BUDGET)         if svc.think_end_id is not None else 0
-    svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg)
     if svc.think_budget:
         print(f"[mantissa] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
@@ -10585,6 +10829,8 @@ def main() -> int:
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
             print(f"[mantissa] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
+    svc.awake = Awake.for_this_pc(svc.app_options().get("keep_awake") is not False)
+    svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg, chosen=svc.app_options().get("idle_unload_s"))   # (the app's own, beside the config)
     args = [str(x) for x in cfg.get("args") or []]
     if on_llama:
         svc.model_dir = Path(getattr(engine, "model_path", "")).resolve().parent

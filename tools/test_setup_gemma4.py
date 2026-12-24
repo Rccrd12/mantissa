@@ -330,6 +330,44 @@ class Drafter(unittest.TestCase):
         self.assertEqual(("--mtp" in cfg["args"], cfg.get("mtp_off")), (False, str(Path("models/x/mtp.gguf"))))
 
 
+class Quants(unittest.TestCase):
+    """One config a quant (quant_config): a second quant of Gemma 4 took the first one's place, so the Models page lost
+    the first."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def write(self, quant, mtp=None, **kw):
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "ok"), patch.object(mantissa, "step"), \
+                patch.object(mantissa, "write_run_script", lambda p, port: p):
+            p = mantissa.write_config_gemma4(args(**kw), {"index": 0}, Path(f"{quant}.gguf"), Path("tok"), 32768,
+                                             Path("models"), Path("models/x"), quant, None, mtp)
+        return p.name, json.loads(p.read_text())
+
+    def test_each_its_own(self):
+        first = "mantissa-gemma-4-26b-a4b.json"
+        self.assertEqual(self.write("UD-IQ2_M", api_key="k")[0], first)     # (the first set up: the model's own name)
+        cfg = json.loads((self.d / first).read_text())
+        (self.d / first).write_text(json.dumps(dict(cfg, args=cfg["args"] + ["--chunk", "256"], mtp_off="m.gguf")))
+        name, cfg = self.write("UD-Q4_K_XL", Path("m.gguf"))
+        self.assertEqual((name, cfg["installer"]["quant"]), ("mantissa-gemma-4-26b-a4b-q4_k_xl.json", "UD-Q4_K_XL"))
+        self.assertEqual((cfg["api_key"], cfg["args"][-4:]), ("k", ["--chunk", "256", "--mtp", "m.gguf"]))
+        self.assertEqual(json.loads((self.d / first).read_text())["installer"]["quant"], "UD-IQ2_M")
+        self.assertEqual(self.write("UD-IQ2_M")[0], first)                  # (again: each in its own)
+        self.assertEqual(self.write("UD-Q4_K_XL")[0], "mantissa-gemma-4-26b-a4b-q4_k_xl.json")
+        self.assertEqual(len(list(self.d.glob("*.json"))), 2)
+
+    def test_anyone_elses_file(self):
+        self.write("UD-Q4_K_XL")
+        with patch.dict(mantissa.ANY_SOURCES, {"Org/My Mix-GGUF:Q4_K_M": {"family": "gemma4", "repo": "Org/My Mix-GGUF", "local": None,
+                                                                         "dir": "Org--My Mix-GGUF"},
+                                               "/a/b/Mix.gguf": {"family": "gemma4", "repo": None, "local": Path("/a/b/Mix.gguf"),
+                                                                 "dir": "local--Mix"}}):
+            self.assertEqual(self.write("Org/My Mix-GGUF:Q4_K_M")[0], "mantissa-gemma-4-26b-a4b-org-my-mix-gguf-q4_k_m.json")
+            self.assertEqual(self.write("/a/b/Mix.gguf")[0], "mantissa-gemma-4-26b-a4b-local-mix.json")
+
+
 class Vision(unittest.TestCase):
     """By default: the vision tower (unsloth's mmproj-F16.gguf) in <model folder>/vision and the config's "vision"
     entry; without it, text only."""

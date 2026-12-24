@@ -1,7 +1,7 @@
 // tests/gyro_test.cpp - Gyro's formats on the CPU, against the worked examples of AgentionAI's specification (SPEC.md
 // sections 10 and 8 of gitlab.com/agentionai-group/agention-gyro): the trellis blocks (src/kernels/cpu/tq_rows.hpp),
 // the CPU lane's row products of them, and the rotation with its metadata (include/strata/artifact/hadamard.hpp).
-#include "../src/gemma4/gemma4_cpu.hpp"
+#include "strata/moe/cpu_lane.hpp"
 #include "../src/kernels/cpu/tq_rows.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/hadamard.hpp"
@@ -11,6 +11,8 @@
 #include <cstring>
 #include <random>
 #include <vector>
+
+namespace g4cpu = strata::moe::cpu;
 
 static int fails = 0, checks = 0;
 static void check(bool ok, const char* what, double v = 0) {
