@@ -2552,7 +2552,8 @@ def set_up(a, prev: dict) -> Path | None:
     if family == "mistral5":                           # (no PC tuning of its own yet)
         return set_up_mistral5(a, of("mistral5"), pc, prev)
     if family in ("moe", "llama"):                     # (--add-model: another model - no PC tuning of its own yet)
-        return set_up_moe(a, {}, pc, prev)
+        cfg_path = set_up_moe(a, {}, pc, prev)         # (llama.cpp's is by itself, once the model runs; --tune-pc: now)
+        return pc_tuning(a, cfg_path) if family == "llama" and getattr(a, "tune_pc", False) else cfg_path
     S.model_named(getattr(a, "qwen_shown", None) or QWEN_SHOWN)
     return pc_tuning(a, set_up_qwen(a, of("qwen"), pc, choosing))
 

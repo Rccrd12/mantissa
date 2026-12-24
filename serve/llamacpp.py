@@ -220,6 +220,10 @@ class LlamaEngine:
         except (OSError, TypeError, AttributeError, ValueError):
             return ""
 
+    def start_log(self) -> str:
+        """This start's log, whole."""
+        return self._log_tail(16 << 20)
+
     def last_error(self) -> str:
         """Why it ended, in its log's own words: out of memory first, else the first error line of the last lines."""
         lines = [ln.strip() for ln in self._log_tail().splitlines() if ln.strip()]

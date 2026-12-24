@@ -757,7 +757,8 @@ def hardware_key(cfg: dict) -> str:
     a = cfg.get("args", [])
     ctx = a[a.index("--max-context") + 1] if "--max-context" in a else "?"
     return "|".join([g.get("name", "?"), f"{g.get('vram_gb', 0):.0f}GB", cpu_info()[0], f"{ram_gb():.0f}GB",
-                     cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"])
+                     cfg.get("model_name", "?"), ctx, "images" if "--vision" in a or
+                     (cfg.get("vision") and (cfg.get("installer") or {}).get("family") == "llama") else "text"])
 
 
 def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="default", drafters: bool = False) -> bool:
@@ -816,10 +817,16 @@ def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="de
         "changed": draft_change + [{"flag": f, "label": CAL.LABELS.get(f, f), "from": before[f], "to": after[f]}
                                    for f in after if before[f] != after[f]],
         "drafter": rep.get("drafter")}
+    if family == "llama":                              # (tuned by itself: again when the PC, context or images change)
+        cfg["installer"]["tuned"].update(key=hardware_key(cfg), read_tok_s=rep.get("read_tok_s"),
+                                         read_gain=rep.get("read_gain"))
+        cfg["installer"].pop("no_auto_tune", None)
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     st = load_settings()
     st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": res["settings"], "tok_s": rep.get("tok_s"),
-                                                           "date": when["date"]}
+                                                           "date": when["date"],
+                                                           **({"tuned": cfg["installer"]["tuned"], "model": cfg.get("model_name")}
+                                                              if family == "llama" else {})}
     save_settings(st)
     said = [f"{k} {v}" for k, v in res["settings"].items()]
     if res.get("draft"):
@@ -839,6 +846,28 @@ def remember_calibration(cfg: dict, settings: dict) -> None:
     st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": dict(settings), "tok_s": None,
                                                            "date": time.strftime("%Y-%m-%d")}
     save_settings(st)
+
+
+def reuse_calibration(cfg_path: Path) -> bool:
+    """A llama.cpp model set up again, or back at a context it was tuned with: what its tuning on this PC found, written
+    into its config with no measuring.  True when it was.  Settings put in by hand, or reset, stay."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import calibrate as CAL
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    inst = cfg.get("installer") or {}
+    now = inst.get("tuned") or {}
+    known = [c for c in (load_settings().get("calibration") or {}).values()
+             if isinstance(c, dict) and c.get("tuned") and c.get("model") == cfg.get("model_name")]
+    if not known or inst.get("no_auto_tune") or (not now and not CAL.at_defaults(cfg.get("args") or [], "llama")):
+        return False
+    key = hardware_key(cfg)                            # (asks the PC: only for a model tuned before)
+    found = next((c["tuned"] for c in known if c["tuned"].get("key") == key), None)
+    if found is None or now.get("key") == key:
+        return False
+    cfg["args"] = CAL.apply(cfg["args"], found.get("settings") or {}, "llama")
+    cfg.setdefault("installer", {})["tuned"] = found
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    return True
 
 
 def forget_calibration(cfg: dict) -> bool:

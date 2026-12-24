@@ -109,6 +109,7 @@ GPU) measures the decode speed with a few values of the settings that depend on 
   defaults put the drafter before back.
 - **Gemma 4:** the CPU lane on or off (`--cpu-threads 0`), `--mtp-min-p` and the lane's threads.
 - **Inkling:** `--threads`.
+- **A model on llama.cpp:** by itself, see [below](#a-model-on-llamacpp).
 
 Each value is measured beside the default, prompt by prompt, the two taking turns at going first. A value is kept only when it beats the default in every
 check, by more than 3%, and the gain is not noise. It takes about 5 minutes and stops at 8. The setup writes what it
@@ -121,6 +122,25 @@ value tried and the final check. **See result** in the Engine settings' Tune for
 PC button, shows it again. **Undo this tuning** in it puts back what the tuning changed, as it was before it (an
 earlier tuning's value it did not confirm, for instance), while nothing was set by hand since. **Reset to defaults** there puts every setting a tuning sets back to the product default and
 forgets the tuning for this PC (the setup no longer applies it again); the running model restarts with them.
+
+#### A model on llama.cpp
+
+llama.cpp's own choices are the same for every PC, so Mantissa tunes each of these models by itself, once, on the PC it
+runs on: when the Models page's Load has loaded it, or when it has been idle for two minutes. It waits for a download, for
+another program using the GPU and for a laptop on its battery. A question, from the app or from another app, stops it and
+is answered; it runs again later. **Cancel tuning** stops it for good, until you press Tune for this PC.
+
+It starts llama.cpp with each value and measures the same answers and prompts:
+- `--fit-target`, the VRAM llama.cpp keeps free (1024 MiB by default): 512 and 256, when part of the model is on the CPU.
+  With images on it is 256 from the start, beside the room the image encoder needs;
+- `--threads`: two thirds and half of the CPU's cores, when part of the model is still on the CPU;
+- `--ubatch-size`, how many tokens of a prompt it reads at once (512 by default): 1024 and 2048, kept only when prompts are
+  read at least 10% faster and answers are not slower.
+
+What wins is measured again against the defaults, and stays only when it wins both times. None of them changes what the
+model writes. It takes one to five minutes. The result is kept for this PC, the context and images: a change of one of
+them is measured anew, going back is not. Values put in the config by hand stay as they are. `MANTISSA_AUTO_TUNE=0`: only
+when asked.
 
 ### Several conversations at once
 

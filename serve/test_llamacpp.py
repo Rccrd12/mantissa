@@ -230,6 +230,102 @@ class OnLlama(unittest.TestCase):
         self.assertFalse(b["choices"][0]["message"].get("reasoning_content"))
         self.assertEqual(self.svc.history[-1]["finish"], "stop")
 
+    def tunable(self, **installer):
+        """The service with its config on disk, and a tuning that only waits to be stopped or let through."""
+        import setup as SU
+        p = self.d / "mantissa-m.json"
+        p.write_text(json.dumps({"exe": self.engine.spawn[0], "args": self.engine.spawn[1], "model_name": "m",
+                                 "installer": {"family": "llama", **installer}}))
+        self.svc.config_path, self.svc.model_management = str(p), True
+        self.began, self.go, self.budget = threading.Event(), threading.Event(), None
+
+        def tune(path, on_progress=None, cancel=None, budget_s=None, drafters=False):
+            self.budget = budget_s
+            self.began.set()
+            while not cancel.is_set() and not self.go.wait(0.02):
+                pass
+            if cancel.is_set():
+                return False
+            cfg = json.loads(path.read_text())
+            cfg["args"] += ["--ubatch-size", "1024"]
+            cfg["installer"]["tuned"] = {"settings": {"--ubatch-size": "1024"}, "key": "here"}
+            path.write_text(json.dumps(cfg))
+            return True
+        for name, new in {"calibrate_config": tune, "hardware_key": lambda cfg: "here"}.items():
+            m = mock.patch.object(SU, name, new)
+            m.start()
+            self.addCleanup(m.stop)
+        for on, name, new in ((self.svc, "_pc_busy", lambda gpu: False), (SV, "wait_gpu_release", lambda pid: None)):
+            m = mock.patch.object(on, name, new)
+            m.start()
+            self.addCleanup(m.stop)
+        self.addCleanup(self.go.set)
+        return p
+
+    def tuned(self):
+        for _ in range(200):
+            if not self.svc.tuning() and self.engine.alive():
+                return self.svc.tune_snapshot()
+            time.sleep(0.05)
+        self.fail("the tuning did not end")
+
+    def test_a_model_is_tuned_when_it_loads(self):
+        p = self.tunable()
+        self.engine.close()
+        self.assertEqual(self.req("/models/load", {})[0], 200)
+        self.assertTrue(self.svc.tuning())
+        self.assertTrue(self.began.wait(5))
+        self.assertEqual(self.budget, SV.AUTO_TUNE_S)
+        self.go.set()
+        self.assertEqual(self.tuned()["phase"], "done")
+        self.assertIn("--ubatch-size", self.engine.spawn[1])            # (running with what it found)
+        self.svc.tune_after = 0
+        self.assertFalse(self.svc.auto_tune())                          # (once)
+        s, _ = self.req("/api/models/tune-reset", {"file": p.name})
+        self.assertEqual(s, 200)
+        self.assertEqual(json.loads(p.read_text())["args"], self.engine.spawn[1][:-2])
+        self.svc.tune_after = 0
+        self.assertFalse(self.svc.auto_tune())                          # (reset: only when asked)
+
+    def test_a_request_stops_the_automatic_tuning(self):
+        p = self.tunable()
+        self.assertFalse(self.svc.auto_tune(3600))                      # (not idle for that long)
+        self.assertTrue(self.svc.auto_tune())
+        self.assertTrue(self.began.wait(5))
+        s, b = self.chat("hi")
+        self.assertEqual((s, b["choices"][0]["message"]["content"]), (200, "Hello!"))
+        self.assertIsNone(self.tuned())
+        self.assertNotIn("no_auto_tune", json.loads(p.read_text())["installer"])
+        self.assertFalse(self.svc.auto_tune())                          # (not again at once)
+        self.svc.tune_after = 0
+        self.assertTrue(self.svc.auto_tune())
+
+    def test_a_tuning_cancelled_or_asked_for(self):
+        p = self.tunable()
+        self.assertTrue(self.svc.auto_tune())
+        self.assertEqual(self.req("/api/models/tune/cancel", {})[0], 200)
+        self.assertEqual(self.tuned()["phase"], "cancelled")
+        self.svc.tune_after = 0
+        self.assertFalse(self.svc.auto_tune())
+        self.began.clear()
+        self.assertEqual(self.req("/api/models/tune", {"file": p.name})[0], 202)   # (asked for: it still runs)
+        self.assertTrue(self.began.wait(5))
+        self.assertIsNone(self.budget)
+        self.assertEqual(self.chat("hi")[0], 503)
+        self.go.set()
+        self.assertEqual(self.tuned()["phase"], "done")
+
+    def test_not_tuned_by_itself(self):
+        for args, installer in (([], {"tuned": {"key": "here"}}), ([], {"tuned": {"failed": "x"}}), (["--threads", "4"], {})):
+            p = self.tunable(**installer)
+            cfg = json.loads(p.read_text())
+            p.write_text(json.dumps({**cfg, "args": cfg["args"] + args}))
+            self.svc.tune_after = 0
+            self.assertFalse(self.svc.auto_tune(), installer)
+        self.tunable(tuned={"key": "another PC"})
+        self.svc.tune_after = 0
+        self.assertTrue(self.svc.needs_tuning())
+
     def test_a_stream_and_anthropics_api(self):
         s, raw = self.chat("hi", stream=True)
         parts = [json.loads(x[6:]) for x in raw.splitlines() if x.startswith("data: {")]

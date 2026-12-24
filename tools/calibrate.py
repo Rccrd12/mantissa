@@ -304,12 +304,19 @@ def run(cfg: dict, say=print, start_engine=None, on_progress=None, cancel: threa
     `on_progress(snapshot)` receives live step/ETA snapshots; `cancel` stops cleanly and raises Cancelled;
     `budget_s=None` runs all steps without a time cutoff; `drafters`: the other drafter measured too (drafter_alternative)."""
     if start_engine is None:
-        from serve.server import StrataEngine, child_env
+        from serve.server import StrataEngine, child_env, llamacpp
+        from serve.models import family as family_of
 
         def start_engine(args):
+            if family_of(cfg) == "llama":
+                return llamacpp.LlamaEngine(cfg["exe"], [*args, "--log-verbosity", "4"], cwd=cfg.get("cwd"),
+                                            log=cfg.get("log"), env=child_env(cfg), start=False)
             return StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg))
     from serve import models
     family = models.family(cfg)
+    if family == "llama":
+        import calibrate_llama
+        return calibrate_llama.measure(models.llama_args(cfg), start_engine, say, budget_s, on_progress, cancel)
     ids_list = prompt_ids(Path(cfg["tokenizer"]))
     args = list(cfg["args"])
     if family == "qwen" and isinstance(cfg.get("gpu"), list) and "--layer-split" not in args:
@@ -343,6 +350,15 @@ def initial_steps(family: str = "qwen", prep_detail: str = "Loading the model…
             row("knob_cpu_lane", "Test CPU lane"),
             row("confirm", f"Confirm winner vs defaults ({CONFIRM_ROUNDS} rounds)"),
             row("threads", "Test CPU lane threads"),
+            row("save", "Save fastest settings & reload model"),
+        ]
+    elif family == "llama":
+        steps += [
+            row("baseline", "Measure baseline (defaults)"),
+            row("fit", "Test the VRAM kept free"),
+            row("threads", "Test CPU threads"),
+            row("ubatch", "Test the prompt batch"),
+            row("confirm", "Confirm winner vs defaults"),
             row("save", "Save fastest settings & reload model"),
         ]
     else:
@@ -879,12 +895,14 @@ DEFAULTS = {
     "qwen": {"--pcie-frac": None, "--spec-min-p": "0.5", "--pool-workers": None},
     "gemma4": {"--cpu-threads": None, "--mtp-min-p": None},
     "ik2": {"--threads": None},
+    "llama": {"--fit-target": None, "--threads": None, "--ubatch-size": None},
 }
 
 
 # what the Models page calls them
 LABELS = {"--pcie-frac": "PCIe share", "--spec-min-p": "Draft floor", "--pool-workers": "CPU workers",
-          "--cpu-threads": "CPU lane threads", "--mtp-min-p": "MTP floor", "--threads": "CPU threads"}
+          "--cpu-threads": "CPU lane threads", "--mtp-min-p": "MTP floor", "--threads": "CPU threads",
+          "--fit-target": "VRAM kept free", "--ubatch-size": "Prompt batch"}
 
 
 def tuning_of(args: list[str], family: str = "qwen") -> dict:

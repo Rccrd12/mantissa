@@ -227,7 +227,8 @@ The chats, the API, the tools, the Monitor and the model switch are the same. Wh
 - the loop guard works on the thinking, the answer and the same tool call made again and again; the text inside a tool
   call is not watched;
 - the chat template, the tokenizer and the tool calls are llama.cpp's, read from the GGUF;
-- the language correction, the PC tuning and `--bench` do not cover it;
+- the language correction and `--bench` do not cover it; it is tuned for this PC by itself the first time it is loaded or
+  idle ([SETTINGS.md](SETTINGS.md#a-model-on-llamacpp));
 - as many layers as fit go to the GPU and the CPU runs the rest. With images on, Mantissa asks llama.cpp to leave less
   VRAM unused (`--fit-target 256`); if another program needs that memory, a larger value in `"args"` gives it back;
 - the setup starts it at a 16K context: a dense model that leaves the VRAM slows down much more than a MoE one;
