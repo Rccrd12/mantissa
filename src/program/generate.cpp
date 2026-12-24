@@ -6579,11 +6579,10 @@ int main(int argc, char** argv) {
                     if (df_now && !from_sfx) policy.observe_cost(T, rms, cold);
                     // (--draft-switch: an MTP round's time is not the block drafter's window cost: its tokens only)
                     else policy.observe(from_sfx, T, a, sfx_match, s_both && !from_sfx ? 0.0 : rms);
-                    // (a lookup window's guesses are not the drafter's; a capture's time, or a round's without guesses, not
-                    // its own)
+                    // (a lookup window's guesses are not the drafter's; a capture's time says nothing of its rounds)
                     if (s_both && !from_sfx)
-                        dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp, a, a < T - 1,
-                                        !cold && T > 1 ? rms : 0.0);
+                        dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp, T, a,
+                                        cold ? 0.0 : rms);
                     if (req_pcie_frac == o.pcie_frac)   // (a request that sets its own share is not measured)
                         if (const int c = pcie_auto.step(pool); c != 0) {   // (the requests after it start so too)
                             o.pcie_frac = req_pcie_frac = c > 0 ? pcie_auto.share() : 0.0;
@@ -6642,7 +6641,7 @@ int main(int argc, char** argv) {
                 df_now = df_next;
             }
             if (s_both && dswitch.rounds(strata::spec::DraftSwitch::kMtp) + dswitch.rounds(strata::spec::DraftSwitch::kDflash2) > 0)
-                err_line("mantissa serve: draft switch: MTP %lld rounds (%.1f tokens, x%.2f its table's speed on this PC), DFlash 2 "
+                err_line("mantissa serve: draft switch: MTP %lld rounds (%.1f tokens, rounds x%.2f as fast as measured), DFlash 2 "
                                      "%lld (%.1f, x%.2f), %lld switches, %.0f%% of the guesses holding and %s drafting at the end\n",
                              (long long) dswitch.rounds(strata::spec::DraftSwitch::kMtp),
                              dswitch.tokens(strata::spec::DraftSwitch::kMtp), draft_speeds.factor(strata::spec::DraftSwitch::kMtp),
@@ -7714,8 +7713,8 @@ int main(int argc, char** argv) {
             if (timed_round && df_now && !from_sfx) policy.observe_cost(T, round_ms, cold);
             else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, use_both && !from_sfx ? 0.0 : round_ms);
             if (timed_round && use_both && !from_sfx)
-                dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp, a, a < T - 1,
-                                !cold && T > 1 ? round_ms : 0.0);
+                dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp, T, a,
+                                cold ? 0.0 : round_ms);
             df_now = df_next;
             if (timed_round)
                 if (const int c = pcie_auto.step(pool); c != 0) {   // (the next windows are captured again)

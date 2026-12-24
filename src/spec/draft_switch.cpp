@@ -13,25 +13,22 @@ double DraftSwitch::tok_s(Drafter d) const {
 }
 
 DraftSwitch::Drafter DraftSwitch::next() {
-    ++round_;
-    if (const Drafter f = faster(); f != best_) {
-        best_ = f;
+    const Drafter other = best_ == kMtp ? kDflash2 : kMtp;
+    if (tok_s(other) > tok_s(best_) * (1.0 + kLead)) {
+        best_ = other;
         ++switches_;
     }
-    const Drafter other = best_ == kMtp ? kDflash2 : kMtp;
-    if (round_ - last_[other] >= kTryEvery && round_ % kTryEvery < kTryRounds) return other;
-    last_[best_] = round_;
     return best_;
 }
 
-void DraftSwitch::observe(Drafter d, int held, bool failed, double ms) {
+void DraftSwitch::observe(Drafter d, int rows, int held, double ms) {
     if (ms > 0.0) {
-        const int i = std::min((int) (this->held() * kSteps), kSteps - 1);
-        speeds_.tokens[d] = speeds_.tokens[d] * kSpeedKeep + held + 1;
-        speeds_.expected[d] = speeds_.expected[d] * kSpeedKeep + kTokS[d][i] / 1000.0 * ms;
+        const double expected = kMs[d][std::clamp(rows, 1, kRows) - 1];
+        speeds_.expected[d] = speeds_.expected[d] * kSpeedKeep + expected;
+        speeds_.took[d] = speeds_.took[d] * kSpeedKeep + std::min(ms, 4.0 * expected);   // (a stall is not the drafter's)
     }
     held_ = held_ * kKeep + held;
-    failed_ = failed_ * kKeep + (failed ? 1.0 : 0.0);
+    failed_ = failed_ * kKeep + (held < rows - 1 ? 1.0 : 0.0);
     ++rounds_[d];
     written_[d] += held + 1;
 }

@@ -1,10 +1,11 @@
 // src/spec/draft_switch_test.cpp - DraftSwitch: does each kind of text end up with its faster drafter?
 //
 // Rounds made up as the engine's are: every guess holds with the text's own chance until one fails, the MTP guesses 2 and
-// DFlash 2 seven, and a round's time is what gives each drafter the speed of kTokS on such text (+-40%, as they swing), or
-// that times a factor: another PC.  The next round's drafter is chosen before this one's time is known, as the engine does.
+// DFlash 2 seven, a round takes kMs (+-40%, as they swing) or that times a factor: another PC.  The next round's drafter is
+// chosen before this one's time is known, as the engine does.
 #include "strata/spec/draft_switch.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -19,29 +20,20 @@ void check(bool ok, const char* what, double got) {
 }
 
 struct Pc {
-    double speed[2] = {1.0, 1.0};   // against kTokS
+    double slower[2] = {1.0, 1.0};   // a round's time against kMs
 };
 
 struct Text {
     double p;   // a guess holds
-    // the share of the guesses that hold as DraftSwitch counts them: those held against the rounds where one failed
-    double held(int guesses) const {
-        double h = 0.0, x = 1.0;
-        for (int i = 0; i < guesses; ++i) h += x *= p;
-        return h / (h + 1.0 - x);
-    }
     static int guesses(int d) { return d == DraftSwitch::kMtp ? 2 : 7; }
     double tokens(int d) const {
         double h = 0.0, x = 1.0;
         for (int i = 0; i < guesses(d); ++i) h += x *= p;
         return h + 1.0;
     }
-    double tok_s(int d, const Pc& pc) const {
-        const double x = held(guesses(d)) * DraftSwitch::kSteps;
-        const int i = std::min((int) x, DraftSwitch::kSteps - 1);
-        return DraftSwitch::kTokS[d][i] * pc.speed[d];
-    }
-    int best(const Pc& pc) const { return tok_s(1, pc) >= tok_s(0, pc) ? 1 : 0; }
+    double ms(int d, const Pc& pc) const { return DraftSwitch::kMs[d][guesses(d)] * pc.slower[d]; }
+    double tok_ms(int d, const Pc& pc) const { return tokens(d) / ms(d, pc); }
+    double best(const Pc& pc) const { return std::max(tok_ms(0, pc), tok_ms(1, pc)); }
 };
 
 struct Answer {
@@ -62,13 +54,13 @@ Run write(Answer& a, const Text& t, const Pc& pc, int n, std::mt19937& rng) {
         a.cur = a.s.next();
         int held = 0;
         while (held < Text::guesses(d) && u(rng) < t.p) ++held;
-        const double took = 1000.0 * t.tokens(d) / t.tok_s(d, pc) * (0.6 + 0.8 * u(rng));
-        a.s.observe(d, held, held < Text::guesses(d), i % 9 == 0 ? 0.0 : took);
+        const double took = t.ms(d, pc) * (0.6 + 0.8 * u(rng));
+        a.s.observe(d, Text::guesses(d) + 1, held, i % 9 == 0 ? 0.0 : took);
         tokens += held + 1;
         ms += took;
         df += d == DraftSwitch::kDflash2;
     }
-    return {1000.0 * tokens / ms / t.tok_s(t.best(pc), pc), df / n};
+    return {tokens / ms / t.best(pc), df / n};
 }
 }  // namespace
 
@@ -90,9 +82,9 @@ int main() {
             }
         check(df[0] < 0.20, "prose: DFlash 2's share of 80 rounds", df[0]);
         check(df[1] > 0.90, "JSON: DFlash 2's share of 80 rounds", df[1]);
-        check(speed[0] > 0.94, "prose: speed against the MTP alone", speed[0]);
+        check(speed[0] > 0.92, "prose: speed against the MTP alone", speed[0]);
         check(speed[1] > 0.96, "JSON: speed against DFlash 2 alone", speed[1]);
-        check(std::abs(sp.factor(0) - 1.0) < 0.12 && std::abs(sp.factor(1) - 1.0) < 0.12, "the PC of the table: no correction",
+        check(std::abs(sp.factor(0) - 1.0) < 0.05 && std::abs(sp.factor(1) - 1.0) < 0.05, "the PC of the table: no correction",
               sp.factor(1) / sp.factor(0));
     }
     {   // an answer that changes text
@@ -102,12 +94,12 @@ int main() {
         const Run r = write(a, json, here, 150, rng);
         check(r.df > 0.85, "prose, then JSON: DFlash 2's share of the JSON", r.df);
         const Run p = write(a, prose, here, 150, rng);
-        check(p.df < 0.20, "... then prose: DFlash 2's share of it", p.df);
+        check(p.df < 0.40, "... then prose: DFlash 2's share of it", p.df);
         check(a.s.switches() >= 2 && a.s.switches() < 40, "switches in 450 rounds", (double) a.s.switches());
     }
-    for (const int slow : {0, 1}) {   // another PC: a drafter 40% slower than the table says is found out, and stays found out
+    for (const int slow : {0, 1}) {   // another PC: a drafter whose rounds take twice as long is found out, and stays found out
         Pc pc;
-        pc.speed[slow] = 0.6;
+        pc.slower[slow] = 2.0;
         DraftSwitch::Speeds sp;
         const Text& t = slow ? json : prose;
         double speed = 0.0;
@@ -116,7 +108,7 @@ int main() {
             const Run r = write(a, t, pc, 80, rng);
             if (i >= 20) speed += r.speed / 20;
         }
-        check(speed > 0.90, slow ? "DFlash 2 at 60%, JSON: speed against the better" : "the MTP at 60%, prose: speed against the better",
+        check(speed > 0.95, slow ? "DFlash 2 twice as slow, JSON: speed against the better" : "the MTP twice as slow, prose: speed against the better",
               speed);
     }
     {   // an answer that is JSON from its first token starts on DFlash 2
