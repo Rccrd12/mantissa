@@ -157,7 +157,7 @@ async function switchTo(m) {
 
 // Unload: the engine ends and the GPU has its memory back (POST /models/unload); Load starts it again (/models/load, a
 // few minutes).  Any request to the API loads it too.
-async function loadOrUnload(op) {
+export async function loadOrUnload(op) {
   if (op === "unload" && await answering()) {
     const run = (MS.data.models || []).find((x) => x.running);
     const ok = await confirmDialog(`Unload ${run ? titleOf(run) : "the model"}?`,

@@ -12,11 +12,11 @@
 import {html, useEffect, useRef, useState} from "./preact.js";
 import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
-        resetPrefs, savePrefs, setTextSize, setTheme, textSize, themeChoice, thinkTitles, toast} from "./state.js";
+        chatWidth, resetPrefs, savePrefs, setChatWidth, setTextSize, setTheme, textSize, themeChoice, thinkTitles, toast} from "./state.js";
 import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
         reloadWhenBack, speculationText,
         budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
-import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
+import {chatInstructions, clearBrowser, estimateTokens, pasteAsFile, setPasteAsFile, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
 import {pull as pullChats} from "./sync.js";
@@ -45,10 +45,10 @@ const PAGES = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.id
 const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthropic: "connect", savings: "usage"};
 // what the search box finds a page by, besides its name: the settings on it
 const FIND = {
-  general: "theme dark light system look colours text size font bigger smaller notifications notify alert show thinking keyboard shortcuts keys",
+  general: "theme dark light system look colours text size font bigger smaller chat width wide narrow long paste pasted file notifications notify alert show thinking keyboard shortcuts keys",
   chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
         "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget compact summary long chats " +
-        "unload idle free memory vram ram",
+        "unload idle free memory vram ram awake sleep standby",
   instr: "system prompt instructions new chats built-in formulas math cards",
   connect: "connect your tools api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
@@ -176,8 +176,8 @@ const ThinkPreview = ({on}) => html`<div class="tprev" aria-hidden="true">
     <span class="tprev__text tprev__text--a">The standard library's <code>csv</code> module is enough.</span></div></div>`;
 // a shortcut as keycaps, one a key
 const Keys = ({k}) => html`<span class="keys">${k.split(" ").map((x) => html`<${Kbd} k=${x}/>`)}</span>`;
-const SHORTCUTS = [["In a chat", [["Send", "Enter"], ["New line", "Shift Enter"], ["Stop the answer", "Esc"]]],
-                   ["Anywhere", [["New chat", `${MOD} Shift O`], ["Search chats", `${MOD} K`], ["Settings", `${MOD} ,`],
+const SHORTCUTS = [["In a chat", [["Send", "Enter"], ["New line", "Shift Enter"], ["Stop the answer", "Esc"], ["Paste as plain text", `${MOD} Shift V`]]],
+                   ["Anywhere", [["New chat", `${MOD} Shift O`], ["Search chats and settings", `${MOD} K`], ["Settings", `${MOD} ,`],
                                  ["Show or hide the sidebar", `${MOD} Shift S`]]]];
 function General() {
   return html`<${Group} cap="Theme" cls="set-group--pad">
@@ -187,14 +187,19 @@ function General() {
     <${Group}>
     <${Row} icon="type" label="Text size" sub="The text and code in your chats.">
       <${Seg} label="Text size" value=${textSize()} onChange=${setTextSize}
-        options=${[{id: "small", label: "Small"}, {id: "normal", label: "Normal"}, {id: "large", label: "Large"}]}/><//><//>
+        options=${[{id: "small", label: "Small"}, {id: "normal", label: "Normal"}, {id: "large", label: "Large"}]}/><//>
+    ${isPhone() ? null : html`<${Row} icon="width" label="Chat width" sub="How wide messages and the message box are.">
+      <${Seg} label="Chat width" value=${chatWidth()} onChange=${setChatWidth}
+        options=${[{id: "narrow", label: "Narrow"}, {id: "normal", label: "Normal"}, {id: "wide", label: "Wide"}]}/><//>`}<//>
     <${Group}>
     <${Row} icon="thinking" label="Show thinking as it's written" sub="Folds away when the answer starts.">
       <${Switch} label="Show thinking as it's written" on=${P.show} onChange=${(v) => savePrefs({show: v})}/><//>
     <${ThinkPreview} on=${P.show}/><//>
     <${Group}>
     <${Row} icon="panel-right" label="Open the Preview by itself" sub="When the model makes a page or a picture.">
-      <${Switch} label="Open the Preview by itself" on=${previewAuto()} onChange=${setPreviewAuto}/><//><//>
+      <${Switch} label="Open the Preview by itself" on=${previewAuto()} onChange=${setPreviewAuto}/><//>
+    <${Row} icon="attach" label="Turn long pasted text into a file" sub=${isPhone() ? "Keeps the message box short." : `Keeps the message box short. ${MOD} Shift V pastes it as text.`}>
+      <${Switch} label="Turn long pasted text into a file" on=${pasteAsFile()} onChange=${setPasteAsFile}/><//><//>
     ${canNotify() ? html`<${Group}>
     <${Row} icon="bell" label="Tell me when an answer is ready" sub="A notification, only while you're in another window.">
       <${Switch} label="Tell me when an answer is ready" on=${notifyOn()} onChange=${setNotify}/><//><//>` : null}
@@ -242,7 +247,7 @@ function ModelCtx() {
       ${changed ? html`<div class="callout callout--warn"><span>${warns.join(" ")}</span>
         <button type="button" class="btn btn--primary btn--sm" onClick=${reload}>Reload with ${ctxfmt(v)}</button></div>` : null}
     </div>` : html`<p class="set-note">This server can't change its context from here.</p>`}
-    <${Port}/><${IdleUnload}/><//>`;
+    <${Port}/><${IdleUnload}/><${KeepAwake}/><//>`;
 }
 
 // ------------------------------------------------------------------ after how long unused the model gives its memory back
@@ -260,6 +265,19 @@ function IdleUnload() {
   const options = IDLE.some(([n]) => n === s) ? IDLE : [...IDLE, [s, s < 120 ? `${s} s` : `${Math.round(s / 60)} min`]];
   return html`<${Row} icon="memory" cls="set-row--wrap" label="Free the memory when idle" sub="Your next message loads the model again.">
     <${Seg} label="Free the memory when idle" value=${s} onChange=${set} options=${options.map(([id, label]) => ({id, label}))}/><//>`;
+}
+
+// the PC doesn't go to sleep in the middle of an answer (Windows; kept by the server: serve/awake.py)
+function KeepAwake() {
+  const [on, setOn] = useState(null);
+  useEffect(() => { api("api/keep-awake").then((r) => setOn(r.on), () => {}); }, []);
+  if (on == null) return null;
+  const set = async (v) => {
+    try { setOn((await api("api/keep-awake", {method: "POST", body: {on: v}})).on); }
+    catch (e) { toast("error", "Not changed", e.message, 6000); }
+  };
+  return html`<${Row} icon="moon" label="Keep the PC awake while it answers" sub="A long answer isn't cut off by sleep.">
+    <${Switch} label="Keep the PC awake while it answers" on=${on} onChange=${set}/><//>`;
 }
 
 // ------------------------------------------------------------------ the port (with the running model): a restart
@@ -434,7 +452,7 @@ function Instructions() {
     <${Row} icon="chat" label="Formulas" sub="How to write math so it renders.">
       <${Switch} label="Formulas" on=${P.notes !== false && P.notes_math !== false} disabled=${P.notes === false}
         onChange=${(v) => notes({notes_math: v})}/><//>
-    <${Row} icon="chat" label="Cards" sub="Quizzes, plots, steps and the other cards in answers.">
+    <${Row} icon="chat" label="Cards" sub="Quizzes, plots, diagrams and the other cards in answers.">
       <${Switch} label="Cards" on=${P.notes !== false && P.notes_cards !== false} disabled=${P.notes === false}
         onChange=${(v) => notes({notes_cards: v})}/><//>
     <${Row} icon="folder" label="Files" sub="The model can read and change copies of your files.">

@@ -3,6 +3,7 @@
 import {SPRITE, esc, download} from "./lib.js";
 import {S, copyText, emit} from "./state.js";
 import {hydrateCards, markdownHtml, setCodeBlock} from "./text.js";
+import {diagramButtons, drawDiagrams, onDiagramClick, warmUp} from "./diagram.js";
 
 const ico = (name) => `<svg class="st-icon st-icon--sm" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
 
@@ -77,7 +78,7 @@ export const CODE_EXT = {python: "py", py: "py", javascript: "js", js: "js", jsx
   html: "html", htm: "html", css: "css", scss: "scss", json: "json", bash: "sh", sh: "sh", shell: "sh", zsh: "sh",
   c: "c", h: "h", cpp: "cpp", "c++": "cpp", hpp: "hpp", cuda: "cu", cu: "cu", rust: "rs", rs: "rs", go: "go", java: "java",
   kotlin: "kt", swift: "swift", sql: "sql", yaml: "yaml", yml: "yml", toml: "toml", xml: "xml", svg: "svg", markdown: "md",
-  md: "md", ps1: "ps1", powershell: "ps1", php: "php", ruby: "rb", rb: "rb", lua: "lua", dockerfile: "Dockerfile"};
+  md: "md", ps1: "ps1", powershell: "ps1", php: "php", ruby: "rb", rb: "rb", lua: "lua", mermaid: "mmd", dockerfile: "Dockerfile"};
 export const isHtmlCode = (lang, code) => ["html", "htm", "xhtml"].includes((lang || "").toLowerCase()) ||
                                           (!lang && /^\s*(<!doctype html|<html[\s>])/i.test(code));
 // a code block: its language and how many lines, Preview (a complete HTML page), Wrap, Download and Copy - while it is
@@ -89,19 +90,21 @@ const spinPhase = () => {
   const now = typeof performance !== "undefined" ? performance.now() : Date.now();
   return `-${((now % period) / 1000).toFixed(3)}s`;
 };
+const hash = (s) => { let h = 5381; for (let i = 0; i < s.length; i++) h = (h * 33 ^ s.charCodeAt(i)) >>> 0; return `${s.length}-${h.toString(36)}`; };
 export function codeBlock(lang, code, complete = true) {
   const l = (lang || "").trim().split(/\s+/)[0] || "";
   const btn = (attr, name, title, on) =>
     `<button type="button" class="code__btn" ${attr} aria-label="${title}" title="${title}"${on ? ` aria-pressed="true"` : ""}>${ico(name)}</button>`;
   const body = code.replace(/\n$/, ""), n = body ? body.split("\n").length : 0, wrap = narrow();
-  const actions = complete ? (isHtmlCode(l, code) ? btn("data-code-preview", "eye", "Preview this page") : "") +
+  const diagram = complete && n && l.toLowerCase() === "mermaid";      // (drawn once it is whole: diagram.js)
+  const actions = complete ? (diagram ? diagramButtons() : "") + (isHtmlCode(l, code) ? btn("data-code-preview", "eye", "Preview this page") : "") +
     btn("data-code-wrap", "wrap", "Wrap long lines", wrap) + btn("data-code-download", "download", "Download as a file") +
     `<button type="button" class="code__btn code__btn--label" data-code-copy aria-label="Copy the code">${ico("copy")}<span>Copy</span></button>`
     : `<span class="code__writing"><span class="spin" style="animation-delay:${spinPhase()}" aria-hidden="true"></span>Writing</span>`;
   const lines = n ? `<span class="code__lines num">${n} line${n === 1 ? "" : "s"}${complete ? "" : " so far"}</span>` : "";
   let gut = "";
   for (let i = 1; i <= n; i++) gut += i < n ? `${i}\n` : i;
-  return `<div class="code${wrap ? " is-wrapped" : ""}" data-lang="${esc(l)}"><div class="code__head"><span class="code__lang">${esc(l || "code")}</span>${lines}` +
+  return `<div class="code${wrap ? " is-wrapped" : ""}${diagram ? " code--diagram" : ""}" data-lang="${esc(l)}"${diagram ? ` data-keep="mmd${hash(body)}"` : ""}><div class="code__head"><span class="code__lang">${esc(l || "code")}</span>${lines}` +
     `<span class="code__actions">${actions}</span></div><div class="code__body"><span class="code__gut" aria-hidden="true">${gut}</span>` +
     `<pre><code>${highlight(code, l)}</code></pre></div></div>`;
 }
@@ -112,6 +115,7 @@ export function codeBlock(lang, code, complete = true) {
 let drawing = false;
 setCodeBlock((lang, code, complete) => {
   const tpl = document.createElement("template");
+  if (drawing && /^mermaid\b/i.test(lang || "")) warmUp();
   tpl.innerHTML = codeBlock(lang, code, complete || !drawing);
   return tpl.content.firstElementChild;
 });
@@ -147,12 +151,13 @@ export function patchHtml(el, html) {
     else if (a.nodeType === 1 && b.nodeType === 1 && a.isEqualNode(b)) { /* the same */ }
     else if (a.nodeType === 1 && b.nodeType === 1 && a.dataset.rich && a.dataset.rich === b.dataset.rich) { /* the card */ }
     else if (a.nodeType === 1 && b.nodeType === 1 && a.dataset.keep && a.dataset.keep === b.dataset.keep) { /* painted by its owner */ }
-    else if (a.nodeType === 1 && b.nodeType === 1 && a.matches(".code") && b.matches(".code") &&
+    else if (a.nodeType === 1 && b.nodeType === 1 && a.matches(".code") && b.matches(".code") && !a.dataset.keep && !b.dataset.keep &&
              a.dataset.lang === b.dataset.lang) patchCode(a, b);
     else el.replaceChild(b, a);
   });
   for (let i = cur.length - 1; i >= next.length; i--) cur[i].remove();
   hydrateCards(el);
+  drawDiagrams(el);
 }
 // a code block that grew: the new code (and its line numbers) into the block, which stays scrolled to its end while it
 // is written (unless its reader scrolled it up); its head swapped only when it changes (the line count, then the buttons
@@ -206,6 +211,8 @@ export function onCodeClick(e) {
     setTimeout(() => { copy.classList.remove("done"); copy.title = "Copy"; }, 1500);
     return;
   }
+  const pic = e.target.closest("[data-diagram]");
+  if (pic) { onDiagramClick(pic); return; }
   const b = e.target.closest("[data-code-copy], [data-code-wrap], [data-code-download], [data-code-preview]");
   if (!b) return;
   const block = b.closest(".code"), code = block.querySelector("pre code, pre").textContent, lang = block.dataset.lang || "";

@@ -1,10 +1,11 @@
 // serve/web/sidebar.js - the sidebar (new chat, search, Models, Monitor, Settings; the chats: pinned, in folders, then by day;
-// the model's status), a chat's ⋯ menu, and the search dialog.
+// the model's status), a chat's ⋯ menu, and the search dialog (Ctrl K).
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
 import {GIB, MOD, api, ctxfmt, dayGroup, fmt, gb, isPhone, modelName, relTime, store, tokfmt} from "./lib.js";
 import {S, confirmDialog, emit, toast} from "./state.js";
 import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder, canCompact, compactChat} from "./chats.js";
+import {findCommands} from "./commands.js";
 import {Icon, Kbd, MantissaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab, useDismiss} from "./ui.js";
 
 export const showView = (v) => { S.view = v; S.drawer = false; emit(); };
@@ -276,7 +277,7 @@ export function Rail() {
 
 // ------------------------------------------------------------------ search (Ctrl K)
 // a message as plain words: a code fence's language tag and the Markdown's marks go (`csv`, ```py, ## , **, > , |)
-const plainText = (t) => (t || "").replace(/```[\w+-]*/g, " ").replace(/<\/?think>/g, " ").replace(/[#*`>|~]+|__+/g, " ")
+export const plainText = (t) => (t || "").replace(/```[\w+-]*/g, " ").replace(/<\/?think>/g, " ").replace(/[#*`>|~]+|__+/g, " ")
   .replace(/(^|\s)-{1,}(?=\s)/g, " ").replace(/\s+/g, " ").trim();
 function snippet(c, q) {
   const title = chatTitle(c);
@@ -289,16 +290,22 @@ function snippet(c, q) {
   const a = c.messages.find((m) => m.role === "assistant" && m.text);
   return [relTime(c.updated), a ? plainText(a.text).slice(0, 90) : ""].filter(Boolean).join(" · ");
 }
+// with words typed: the settings and the things to do they name first (commands.js), then the chats, then what only
+// their other words found
 export function SearchDialog() {
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
   const box = useRef(null), input = useRef(null);
   useEffect(() => { setTimeout(() => input.current && input.current.focus(), 0); }, []);
   const ql = q.trim().toLowerCase();
-  const found = useMemo(() => (ql ? S.chats.filter((c) => chatTitle(c).toLowerCase().includes(ql) ||
-    c.messages.some((m) => (m.text || "").toLowerCase().includes(ql))) : S.chats).slice(0, 50), [ql, S.chats.length]);
+  const chats = useMemo(() => (ql ? S.chats.filter((c) => chatTitle(c).toLowerCase().includes(ql) ||
+    c.messages.some((m) => (m.text || "").toLowerCase().includes(ql))) : S.chats).slice(0, 50)
+    .map((c) => ({group: "Chats", key: c.id, icon: c.pinned ? "pin" : c.folder ? "folder" : "chat", label: chatTitle(c), sub: snippet(c, ql),
+                  run: () => openChat(c)})), [ql, S.chats.length]);
+  const {named, others} = useMemo(() => findCommands(ql), [ql]);
+  const found = [...named, ...chats, ...others];
   const close = () => { S.search = false; emit(); };
-  const go = (c) => { close(); openChat(c); };
+  const go = (x) => { close(); x.run(); };
   const keys = (e) => {
     if (e.key === "Escape") { e.stopPropagation(); close(); }
     else if (e.key === "ArrowDown") { e.preventDefault(); setSel(Math.min(found.length - 1, sel + 1)); }
@@ -308,23 +315,24 @@ export function SearchDialog() {
   };
   useEffect(() => {
     const el = box.current && box.current.querySelector(`[data-i="${sel}"]`);
-    if (el) el.scrollIntoView({block: "nearest"});
+    if (el) el.scrollIntoView({block: sel ? "nearest" : "end"});
   }, [sel]);
   return html`<div class="dialog-scrim dialog-scrim--top" onPointerDown=${(e) => { if (e.target === e.currentTarget) close(); }}>
-    <div ref=${box} class="dialog search" role="dialog" aria-modal="true" aria-label="Search chats" onKeyDown=${keys}>
+    <div ref=${box} class="dialog search" role="dialog" aria-modal="true" aria-label="Search" onKeyDown=${keys}>
       <div class="search__bar"><${Icon} name="search"/>
-        <input ref=${input} class="search__input" placeholder="Search chats" aria-label="Search chats" value=${q}
+        <input ref=${input} class="search__input" placeholder="Search chats, settings and actions" aria-label="Search chats, settings and actions" value=${q}
           role="combobox" aria-expanded="true" aria-controls="search-results" aria-activedescendant=${found[sel] ? `sr-${sel}` : undefined}
           onInput=${(e) => { setQ(e.target.value); setSel(0); }}/>
         <button type="button" class="icon-btn" aria-label="Close" onClick=${close}><${Icon} name="close"/></button></div>
-      <div class="search__results" id="search-results" role="listbox" aria-label="Chats">
+      <div class="search__results" id="search-results" role="listbox" aria-label="Results">
         ${!ql ? html`<button type="button" class="search__item search__item--new" onClick=${() => { close(); newChat(); }}>
           <${Icon} name="new-chat"/><span>New chat</span></button>` : null}
-        ${found.map((c, i) => html`<button type="button" key=${c.id} id=${`sr-${i}`} data-i=${i} role="option" aria-selected=${String(i === sel)}
-          class=${`search__item${i === sel ? " is-sel" : ""}`} onClick=${() => go(c)} onPointerMove=${() => sel !== i && setSel(i)}>
-          <${Icon} name=${c.pinned ? "pin" : c.folder ? "folder" : "chat"}/>
-          <span class="search__text"><b>${chatTitle(c)}</b><span>${snippet(c, ql)}</span></span></button>`)}
-        ${found.length ? null : html`<p class="search__none">${ql ? "No chat matches." : "No chats yet."}</p>`}
+        ${found.map((x, i) => html`${ql && (!i || found[i - 1].group !== x.group) ? html`<div class="search__group" role="presentation">${x.group}</div>` : null}
+          <button type="button" key=${x.key} id=${`sr-${i}`} data-i=${i} role="option" aria-selected=${String(i === sel)}
+          class=${`search__item${i === sel ? " is-sel" : ""}`} onClick=${() => go(x)} onPointerMove=${() => sel !== i && setSel(i)}>
+          <${Icon} name=${x.icon}/>
+          <span class="search__text"><b>${x.label}</b><span>${x.sub}</span></span></button>`)}
+        ${found.length ? null : html`<p class="search__none">${ql ? "Nothing matches." : "No chats yet."}</p>`}
       </div>
     </div></div>`;
 }

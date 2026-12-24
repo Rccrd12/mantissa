@@ -955,7 +955,10 @@ def _remove_link(p: Path):
 class Journal:
     """One answer's changes to the chat's folder, kept so that writing the answer again (or a fork from before it)
     finds the folder as it was: the files and folders there when it began, a copy of each file before it changed,
-    and the manifest.  `<folder>.turns/<answer>/`: meta.json and the copies, k0, k1..."""
+    and the manifest.  `<folder>.turns/<answer>/`: meta.json and the copies, k0, k1...
+
+    An answer written again is set aside, not lost (the page's ‹ 2/3 ›): undone with keep, what it had made is kept
+    too, a0, a1..., and redo() puts it back when the user returns to it."""
 
     def __init__(self, ws: "Workspace", turn: str):
         self.ws = ws
@@ -1011,10 +1014,86 @@ class Journal:
             kept[rel] = name
         self._save()
 
-    def undo(self):
-        """The folder as it was before the answer: its new files and folders gone, the changed ones back."""
+    @property
+    def aside(self) -> bool:
+        """Undone and kept: its changes are not in the folder now."""
+        return self._load() is not None and self.meta.get("after") is not None
+
+    def _keep_after(self):
+        """The folder as this answer left it, against how it began: its new files and folders, the changed and the
+        deleted ones, the manifest - what redo() puts back."""
+        top, existed = self.ws.dir, set(self.meta.get("existed") or [])
+        kept = {rel: name for rel, name in (self.meta.get("kept") or {}).items() if rel in existed}
+        files, dirs, gone = {}, [], []
+        if top.is_dir():
+            for rel in _everything(top):
+                full = top.joinpath(*rel.split("/"))
+                if rel in existed or _via_link(top, rel):
+                    continue
+                if full.is_dir():
+                    dirs.append(rel)
+                elif full.is_file():
+                    files[rel] = None
+        for rel, name in kept.items():
+            full = top.joinpath(*rel.split("/"))
+            if _via_link(top, rel):
+                continue
+            if not full.is_file():
+                gone.append(rel)
+            elif (self.home / name).is_file() and _hash_of(full) != _hash_of(self.home / name):
+                files[rel] = None
+        for k, rel in enumerate(files):
+            files[rel] = f"a{k}"
+            shutil.copyfile(top.joinpath(*rel.split("/")), self.home / files[rel])
+        try:
+            manifest = self.ws.manifest_path.read_text(encoding="utf-8")
+        except OSError:
+            manifest = None
+        self.meta["after"] = {"files": files, "dirs": dirs, "gone": gone, "manifest": manifest}
+        self._save()
+
+    def redo(self):
+        """An answer set aside comes back: the folder as it had left it (the folder is as it was before it now)."""
+        if not self.aside:
+            return
+        top, after = self.ws.dir, self.meta["after"]
+        for rel in after["dirs"]:
+            if not _via_link(top, rel):
+                top.joinpath(*rel.split("/")).mkdir(parents=True, exist_ok=True)
+        for rel, name in after["files"].items():
+            src, to = self.home / name, top.joinpath(*rel.split("/"))
+            if src.is_file() and not _via_link(top, rel):
+                to.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, to)
+        for rel in after["gone"]:
+            if not _via_link(top, rel):
+                top.joinpath(*rel.split("/")).unlink(missing_ok=True)
+        self._manifest(after["manifest"])
+        del self.meta["after"]
+        self._save()
+        for name in after["files"].values():
+            (self.home / name).unlink(missing_ok=True)
+
+    def _manifest(self, text):
+        if text is None:
+            self.ws.manifest_path.unlink(missing_ok=True)
+        else:
+            self.ws.manifest_path.write_text(text, encoding="utf-8")
+
+    def undo(self, keep: bool = False):
+        """The folder as it was before the answer: its new files and folders gone, the changed ones back.
+        keep: what it had made stays aside, for redo()."""
         if self._load() is None:
             return
+        if self.aside:                               # (already out of the folder)
+            if not keep:
+                self.drop()
+            return
+        if keep:
+            try:
+                self._keep_after()
+            except OSError:                          # (no room for the copies: undone all the same, not kept)
+                keep = False
         top = self.ws.dir
         existed = set(self.meta.get("existed") or [])
         if top.is_dir():
@@ -1042,12 +1121,9 @@ class Journal:
                 to.parent.mkdir(parents=True, exist_ok=True)
                 if not to.is_file() or _hash_of(to) != _hash_of(src):
                     shutil.copyfile(src, to)
-        m = self.meta.get("manifest")
-        if m is None:
-            self.ws.manifest_path.unlink(missing_ok=True)
-        else:
-            self.ws.manifest_path.write_text(m, encoding="utf-8")
-        self.drop()
+        self._manifest(self.meta.get("manifest"))
+        if not keep:
+            self.drop()
 
     def drop(self):
         shutil.rmtree(self.home, ignore_errors=True)
@@ -1091,17 +1167,26 @@ class Workspaces:
         js = [j for j in (Journal(ws, t) for t in dict.fromkeys(turns) if isinstance(t, str) and t) if j._load()]
         return sorted(js, key=lambda j: j.meta.get("t", 0), reverse=True)
 
-    def rewind(self, chat: str, turns, orphans=()) -> int:
+    def rewind(self, chat: str, turns, orphans=(), keep: bool = False) -> int:
         """Answers removed from the chat (written again, or an earlier message edited): their changes undone.
-        orphans: answers deleted on their own earlier, undone too when they came after the first of these."""
+        orphans: answers deleted on their own earlier, undone too when they came after the first of these.
+        keep: the answers are set aside, to come back (restore)."""
         js = self._journals(chat, turns)
-        if js:
-            t0 = min(j.meta.get("t", 0) for j in js)
+        here = [j for j in js if not j.aside]
+        if here:
+            t0 = min(j.meta.get("t", 0) for j in here)
             have = {j.home for j in js}
-            js += [j for j in self._journals(chat, orphans or []) if j.meta.get("t", 0) >= t0 and j.home not in have]
+            js += [j for j in self._journals(chat, orphans or []) if j.meta.get("t", 0) >= t0 and j.home not in have and not j.aside]
             js.sort(key=lambda j: j.meta.get("t", 0), reverse=True)
         for j in js:
-            j.undo()
+            j.undo(keep)
+        return len(js)
+
+    def restore(self, chat: str, turns) -> int:
+        """Answers set aside that the user returned to: their changes back in the folder, the earliest first."""
+        js = [j for j in reversed(self._journals(chat, turns)) if j.aside]
+        for j in js:
+            j.redo()
         return len(js)
 
     def fork(self, chat: str, to: str, keep: dict) -> dict:
@@ -1123,7 +1208,7 @@ class Workspaces:
             # the answers after the fork undone; an answer deleted before it (no longer in the chat) only forgotten
             last = max((j.meta.get("t", 0) for j in self._journals(to, [h for h in homes if h in kept])), default=None)
             for j in self._journals(to, [h for h in homes if h not in kept]):
-                if last is None or j.meta.get("t", 0) > last:
+                if not j.aside and (last is None or j.meta.get("t", 0) > last):
                     j.undo()
                 else:
                     j.drop()

@@ -550,3 +550,7 @@
   .set-back { padding-right: 8px; }
   .set-back span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 }
+
+/* a setting opened from Ctrl K (commands.js): its row, lit for a moment */
+.is-found { border-radius: 2px; animation: found 1.8s var(--st-ease); }
+@keyframes found { 0%, 60% { background: var(--st-fill-hover); outline: 8px solid var(--st-fill-hover); } 100% { background: transparent; outline: 8px solid transparent; } }

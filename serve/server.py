@@ -64,6 +64,7 @@ from serve import workspace  # noqa: E402  (the web app chats' folders of copies
 from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
 agent_mod = agent       # (inside _tool_loop, `agent` is the turn's serve.agent.Agent)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
+from serve.awake import Awake  # noqa: E402  (the PC doesn't sleep in the middle of an answer)
 from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
@@ -2806,6 +2807,7 @@ class Service:
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
         self.cancels: set = set()                       # every request's cancel, queued or running (stop_answers)
+        self.awake = Awake()                            # (main: this PC's, held while requests run)
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -3381,6 +3383,17 @@ class Service:
         self.idle_unload_s, self.keep_alive_s = float(value), None
         print(f"[mantissa] the model unloads {f'after {value} s without requests' if value else 'only by hand'}", flush=True)
         return self.idle_info()
+
+    def awake_info(self) -> dict:
+        """Settings > Chat defaults > Keep the PC awake while it answers: null where the system has no such thing."""
+        return {"on": self.awake.on if self.awake.supported else None}
+
+    def set_awake(self, on) -> dict:
+        if not isinstance(on, bool) or not self.awake.supported:
+            raise ValueError('send {"on": true} or {"on": false}' if self.awake.supported else "only on Windows")
+        self._save_app_options({**self.app_options(), "keep_awake": on})
+        self.awake.set(on)
+        return self.awake_info()
 
     def start_idle_unload(self):
         if not hasattr(self.engine, "close"):
@@ -5636,7 +5649,11 @@ class Service:
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  With a
         transcript (serve/transcript.py) the model's text goes there too, token by token, as it is written - not an
-        incognito chat's (the web app's `strata_private`)."""
+        incognito chat's (the web app's `strata_private`).  The PC stays awake from its place in the queue on."""
+        with self.awake.answering():
+            yield from self._run_logged(ids, thinking, tools, max_new, sampling, cancel)
+
+    def _run_logged(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         if TRANSCRIPT is None or (sampling or {}).get("_private"):
             yield from self._run(ids, thinking, tools, max_new, sampling, cancel)
             return
@@ -6414,8 +6431,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
     `mail`: the messages the user sent meanwhile go to the model after a round's last result (Mailbox)."""
     try:
-        yield from _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                              mcp_names, mail)
+        with svc.awake.answering():                      # (while its tools run too)
+            yield from _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
+                                  mcp_names, mail)
     finally:
         if mail is not None:
             mail.close()
@@ -7849,7 +7867,10 @@ def make_handler(svc: Service):
                     if not isinstance(turns, list):
                         raise ValueError('send {"chat": ..., "turns": [the answers\' ids]}')
                     orphans = req.get("orphans") if isinstance(req.get("orphans"), list) else []
-                    out = {"undone": svc.workspaces.rewind(chat, turns, orphans)}
+                    # (keep: set aside, not gone; back: an answer set aside earlier takes their place)
+                    out = {"undone": svc.workspaces.rewind(chat, turns, orphans, keep=req.get("keep") is True)}
+                    if isinstance(req.get("back"), list):
+                        out["restored"] = svc.workspaces.restore(chat, req["back"])
                 elif path == "/api/files/list":                  # the Preview's list: pages, pictures, scripts
                     out = {"files": preview.previewable(svc.workspaces.of(chat))}
                 elif path == "/api/files/run_stop":              # the Preview's Stop
@@ -8201,7 +8222,8 @@ def make_handler(svc: Service):
                 body = f.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", types[ext])
-                self.send_header("Cache-Control", "no-cache")
+                # (the library that draws diagrams: 2.7 MB, and its version is in its name)
+                self.send_header("Cache-Control", "max-age=31536000, immutable" if name.startswith("mermaid-") else "no-cache")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -8281,6 +8303,9 @@ def make_handler(svc: Service):
                 # Settings > Chat defaults > Free the memory when idle: after how long the model unloads
                 if self._authorized():
                     self._json(200, svc.idle_info())
+            elif path == "/api/keep-awake":
+                if self._authorized():
+                    self._json(200, svc.awake_info())
             elif path == "/api/port":
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
@@ -8502,13 +8527,15 @@ def make_handler(svc: Service):
                         return
                     self._json(200, out)
                     return
-                if path == "/api/idle-unload":
+                if path in ("/api/idle-unload", "/api/keep-awake"):
                     body = self._body()
                     if not self._own_page("this can be changed"):
                         return
                     try:
                         req = json.loads(body or b"{}")
-                        out = svc.set_idle_unload(req.get("seconds") if isinstance(req, dict) else None)
+                        req = req if isinstance(req, dict) else {}
+                        out = (svc.set_idle_unload(req.get("seconds")) if path == "/api/idle-unload" else
+                               svc.set_awake(req.get("on")))
                     except (TypeError, ValueError, OSError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
@@ -10106,6 +10133,7 @@ def main() -> int:
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
             print(f"[mantissa] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
+    svc.awake = Awake.for_this_pc(svc.app_options().get("keep_awake") is not False)
     svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg, chosen=svc.app_options().get("idle_unload_s"))   # (the app's own, beside the config)
     args = [str(x) for x in cfg.get("args") or []]
     if "--gguf" in args[:-1]:                          # the model's folder: the parent of the GGUF file

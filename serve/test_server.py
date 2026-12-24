@@ -2581,6 +2581,36 @@ class IdleUnload(unittest.TestCase):
         self.assertEqual(idle_unload_setting(30, {}, env=env, chosen=900), 30.0)
         self.assertEqual(idle_unload_setting(None, {}, env=env, chosen="soon"), 60.0)
 
+    def test_the_pc_is_kept_awake_while_an_answer_runs(self):
+        # Settings > Chat defaults > Keep the PC awake while it answers (serve/awake.py)
+        from serve.awake import Awake
+        from serve.server import APP_OPTIONS
+
+        def post(body):
+            req = urllib.request.Request(self.base + "/api/keep-awake", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, None
+        self.assertEqual(self.get("/api/keep-awake"), {"on": None})        # (no such thing on this system)
+        self.assertEqual(post({"on": True})[0], 400)
+        held = []
+        self.svc.awake = Awake(held.append, linger_s=0)
+        with tempfile.TemporaryDirectory() as d:
+            self.svc.config_path = os.path.join(d, "mantissa-x.json")
+            self.assertEqual(self.get("/api/keep-awake"), {"on": True})
+            gen = self.svc.run(self.tok.encode("hi"), False, None, 20, {}, threading.Event())
+            next(gen)
+            self.assertEqual(self.svc.awake._n, 1)
+            list(gen)
+            self.assertEqual(self.svc.awake._n, 0)
+            self.assertEqual(post({"on": False}), (200, {"on": False}))
+            self.assertIs(json.loads((Path(d) / APP_OPTIONS).read_text(encoding="utf-8"))["keep_awake"], False)
+            self.assertEqual(post({"on": 1})[0], 400)
+        self.assertEqual(held[:1], [True])
+
     def test_a_load_says_how_far_it_is(self):
         """The chat's "Loading the model · 40%": the load's share of the last one's time, at most 99 until it is done,
         and the time kept beside the config for the next start."""

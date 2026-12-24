@@ -3,7 +3,7 @@
 // in chats.js.
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {inlineSprite, isPhone} from "./lib.js";
-import {S, applyScheme, applyTextSize, applyTheme, closeDialog, emit, toast, useStore} from "./state.js";
+import {S, applyScheme, applyTextSize, applyTheme, applyWidth, closeDialog, emit, toast, useStore} from "./state.js";
 import {announceUpdate, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
 import {startSync} from "./sync.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
@@ -23,6 +23,7 @@ import {ModelsPage} from "./models.js";
 applyTheme();
 applyScheme();
 applyTextSize();
+applyWidth();
 
 function App() {
   useStore();

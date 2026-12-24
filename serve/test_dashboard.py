@@ -714,8 +714,8 @@ class NvmlPids(unittest.TestCase):
 
 
 class Offline(unittest.TestCase):
-    """The page works without the internet: its scripts, styles, fonts and icons are all in serve/web (Preact, htm
-    and Lucide vendored with their notices) - nothing is loaded from another host."""
+    """The page works without the internet: its scripts, styles, fonts and icons are all in serve/web (Preact, htm,
+    Mermaid and Lucide vendored with their notices) - nothing is loaded from another host."""
     WEB = ROOT / "serve" / "web"
 
     def test_nothing_loaded_from_the_network(self):
@@ -727,7 +727,9 @@ class Offline(unittest.TestCase):
         for p in sorted(self.WEB.rglob("*")):
             if p.suffix not in (".js", ".css", ".html", ".svg", ".webmanifest"):
                 continue
-            for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            # (a library's licence notices name where its parts come from: a comment loads nothing)
+            text = re.sub(r"/\*!.*?\*/", lambda m: "\n" * m[0].count("\n"), p.read_text(encoding="utf-8"), flags=re.S)
+            for n, line in enumerate(text.splitlines(), 1):
                 if remote.search(line) and "w3.org/" not in line:
                     found.append(f"{p.relative_to(ROOT)}:{n}: {line.strip()[:120]}")
         self.assertEqual(found, [])

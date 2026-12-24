@@ -167,6 +167,29 @@ span.model-btn { background: none; }
 .code.is-wrapped .code__body > pre { flex: 1 1 auto; }
 @media (max-width: 640px) { .code__gut, .code__lines { display: none; } .code__body > pre { padding: 14px; font-size: calc(var(--st-fs-code) - 1px); } }
 .set-block .code__gut { display: none; }
+/* a diagram of an answer (diagram.js): its drawing in the place of its code, on the page's own ground - one button turns it
+   back into code, which looks as it always does */
+.code--diagram.is-waiting .code__body { visibility: hidden; max-height: 180px; }
+.code--diagram:not(.is-source) [data-code-wrap], .code--diagram:not(.is-source) .code__lines,
+.code--diagram:not(.is-source) [data-code-download], .code--diagram.is-source:not(.is-undrawn) [data-diagram="open"],
+.code--diagram.is-source [data-diagram="save"], .code--diagram.is-undrawn [data-diagram] { display: none; }
+.code--diagram.is-drawn:not(.is-source) { background: var(--st-bg); }
+.code--diagram.is-drawn:not(.is-source)::after { display: block; }
+.code--diagram.is-drawn:not(.is-source) .code__head { border-bottom-color: transparent; background: transparent; color: var(--st-ink-muted); }
+.code--diagram.is-drawn:not(.is-source) .code__btn { color: var(--st-ink-muted); }
+.code--diagram.is-drawn:not(.is-source) .code__btn--label { color: var(--st-ink-soft); }
+.code--diagram.is-drawn:not(.is-source) .code__btn:hover { background: var(--st-fill); color: var(--st-ink); }
+.code--diagram.is-drawn:not(.is-source) .code__body, .code--diagram.is-source .diagram { display: none; }
+.code--diagram.is-drawn:not(.is-source) .code__lang { font-size: 0; }
+.code--diagram.is-drawn:not(.is-source) .code__lang::before { content: "Diagram"; font-size: 12.5px; }
+.diagram { display: flex; width: 100%; max-height: min(72vh, 720px); padding: 6px 18px 20px; border: 0; background: none; overflow: auto; cursor: zoom-in; }
+.diagram:focus-visible { outline: 2px solid var(--st-focus, var(--st-accent)); outline-offset: -4px; border-radius: 10px; }
+.diagram img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+.diagram-off { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 7px 8px 7px 14px; border-top: 1px solid var(--st-code-line);
+               font-size: 13px; color: var(--st-code-dim); }
+.diagram-off .btn { margin-left: auto; }
+.pv__prose .diagram-off .btn { display: none; }
+.viewer__stage img.is-diagram { height: auto; padding: 20px; background: var(--st-bg); border-radius: 12px; }
 
 /* ---------------------------------------------------------------- the message box */
 /* (its look is app.css' own; the light theme: the box white on the page, the cards inside it the card's grey) */

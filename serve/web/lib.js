@@ -176,6 +176,12 @@ export function dayGroup(t, now = new Date()) {
   return d.getFullYear() === now.getFullYear() ? d.toLocaleDateString([], {month: "long"})
                                                : d.toLocaleDateString([], {month: "long", year: "numeric"});
 }
+// the day a message was written: "Today", "Yesterday", "Tuesday 9 December" (the year when it isn't this one)
+export function dayLabel(t, now = new Date()) {
+  const g = dayGroup(t, now), d = new Date(t);
+  return g === "Today" || g === "Yesterday" ? g : d.toLocaleDateString([], {weekday: "long", day: "numeric", month: "long",
+    ...(d.getFullYear() === now.getFullYear() ? {} : {year: "numeric"})});
+}
 export function relTime(t) {
   const d = new Date(t), now = new Date();
   if (d.toDateString() === now.toDateString()) return timeStr(t);

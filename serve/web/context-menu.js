@@ -10,7 +10,7 @@
 import {html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {MOD, api, isPhone, remote} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {chatById, deleteFolder, editMessage, focusInput, newChat, newFolder, regenerate, renameFolder, toggleFolder,
+import {chatById, deleteFolder, editMessage, focusInput, newChat, newFolder, regenerateAt, renameFolder, toggleFolder,
         updateCtxMeter} from "./chats.js";
 import {ChatMenuItems, openSettings, setSide} from "./sidebar.js";
 import {MenuItem, MenuSep} from "./ui.js";
@@ -225,8 +225,8 @@ function errorItems(box) {
 }
 // a file attached to the message box, before it is sent
 function attachmentItems(card) {
-  const x = card.querySelector(".file-card__x");
-  return group(x && item("trash", "Remove", () => x.click(), {danger: true}));
+  const x = card.querySelector(".file-card__x"), back = card.querySelector('.file-card__open[title="Put it in the box"]');
+  return group(back && item("type", "Put it in the box", () => back.click()), x && item("trash", "Remove", () => x.click(), {danger: true}));
 }
 
 // a code block: its own buttons do the work (the same feedback: Copied, the Download toast, the preview)
@@ -247,7 +247,7 @@ function answerItems(m, el) {
   const regen = el.querySelector("[data-a=regen]");
   return group(
     m.text && item("copy", "Copy the answer", () => copyText(m.text)),
-    regen && !regen.hidden && item("refresh", "Regenerate", regenerate),
+    regen && !regen.hidden && item("refresh", "Regenerate", () => regenerateAt(m)),
   );
 }
 function userItems(m, i) {
