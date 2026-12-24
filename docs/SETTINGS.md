@@ -484,7 +484,7 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_LANE_PROMPT` | 16 | a prompt's pass of up to `--chunk` tokens: the experts missing from the cache that at most this many of its tokens picked are computed by the CPU lane while the others are copied, the fewest tokens first, as long as the lane is estimated to finish before the copies; a short prompt picks most of a layer's experts for a token or two each. `0`: every missing expert copied, as before |
 | `MANTISSA_G4_DEV_ROUTE` | on | a decode pass picks its experts on the GPU, runs the cached ones in one launch and hands the others to the CPU lane through mapped memory, with no stop on the host. `0`: the host picks them, as before |
 | `MANTISSA_G4_GRAPH` | on | each decode pass is a CUDA graph. `0`: its kernels launched one by one |
-| `MANTISSA_G4_ADMIT_MAX` | 16 | the CPU's most used experts copied into the cache after a pass, ranked over all layers. `0`: the cache stops learning, so a greedy run is repeatable |
+| `MANTISSA_G4_ADMIT_MAX` | 16 | the CPU's most used experts copied into the cache after a pass, ranked over all layers. `0`: the cache stops learning. With the MTP drafter a greedy run can still differ from the last one |
 | `MANTISSA_G4_ADMIT_GAIN` | 1.5 | an expert replaces a cached one only when it has been used this many times as much |
 | `MANTISSA_G4_ADMIT_LAYER` | 2 | at most this many admissions a layer after a pass |
 | `MANTISSA_G4_ADMIT_FLOOR` | off | each layer keeps at least this share of an equal split of the slots |
