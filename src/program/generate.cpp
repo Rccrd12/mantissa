@@ -6286,9 +6286,11 @@ int main(int argc, char** argv) {
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
-                // (--dflash2: with a wait, as in the CLI's loop: the block runs beside the tier's copies, and a query
-                // admitted the swaps a round late whenever they had not landed, so output depended on timing)
-                apply_pending(s_df);
+                // (with a wait, as in the CLI's loop, whoever drafts: a query admitted the swaps a round late whenever they
+                // had not landed, so output depended on timing - and without the wait a round found neither the experts
+                // coming in nor the ones they replace.  The MTP alone on code: 59% of its experts in VRAM against 81% with
+                // DFlash 2, whose rounds already waited; the RTX 5070 Laptop, 2026-12-24)
+                apply_pending(true);
                 if (hist_n > 0) {
                     // the tails the penalties count over, ONE PER ROW: the tokens the state has consumed, the
                     // fed-back head `x` (it joins `consumed` only after this window commits), then the drafts
