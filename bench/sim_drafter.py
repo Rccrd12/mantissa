@@ -227,55 +227,80 @@ class Rates:
                     self.x = min(self.x * 2, self.most)
 
 
-class Local:
-    """No tries: how often a guess holds lately (either drafter's, counts fading by `keep` a round) says how predictable the
-    text is, and that decides.  `theta` given: DFlash 2 above it.  Else each drafter's tokens a millisecond at that chance,
-    from what its rounds of each size have cost here (`shape` before a size was measured)."""
+class Known:
+    """How often a guess held lately (`keep` a round; before any, `q0` counted `n0` rounds) says how predictable the text is;
+    what each drafter writes a second on such text is known (`g`, by that rate in steps of 0.05), and corrected by what it
+    really wrote here (`speed`, kept from an answer to the next: a card's own costs)."""
 
-    def __init__(self, theta=None, keep=0.9, q0=0.6, n0=3.0, start=DF, lead=0.0, fade=1.0, hold=0):
-        self.theta, self.keep, self.lead, self.fade, self.hold = theta, keep, lead, fade, hold
+    def __init__(self, g, keep, q0, n0, lead, speed=None, tries=0):
+        self.g, self.keep, self.lead, self.speed, self.tries = g, keep, lead, speed, tries
         self.h, self.m = q0 * n0, (1 - q0) * n0
-        self.best, self.switches, self.since = start, 0, 0
-        self.cost = [{}, {}]
+        self.best, self.switches, self.round = None, 0, 0
+        self.last = [0, 0]
 
-    def c(self, d, T):
-        k = self.cost[d]
-        if T in k:
-            return k[T][0]
-        known = k or self.cost[1 - d]
-        if not known:
-            return 15.0 + 3.0 * T
-        u = min(known, key=lambda x: abs(x - T))
-        return known[u][0] + 3.0 * (T - u) + (0 if known is k else 3.0 if d == DF else -3.0)
+    def rate(self, d):
+        x = min(max(self.h / max(self.h + self.m, 1e-9), 0.0), 1.0) * 20 - 0.5
+        i = min(max(int(x), 0), 18)
+        f = min(max(x - i, 0.0), 1.0)
+        v = self.g[d][i] * (1 - f) + self.g[d][i + 1] * f
+        if self.speed is not None:
+            t, w = self.speed[d]
+            v *= (t + 100.0) / (w + 100.0)
+        return v
 
     def next(self):
-        q = self.h / (self.h + self.m)
-        if self.theta is not None:
-            want = DF if q > self.theta * (1 - self.lead if self.best == DF else 1 + self.lead) else MTP
-        else:
-            r = [0.0, 0.0]
-            for d, top in ((MTP, 3), (DF, 9)):
-                e, x = 1.0, 1.0
-                for T in range(2, top + 1):
-                    x *= q * (self.fade ** (T - 2) if d == DF else 1.0)
-                    e += x
-                    r[d] = max(r[d], e / self.c(d, T))
-            want = DF if r[DF] > r[MTP] * (1 - self.lead if self.best == DF else 1 + self.lead) else MTP
-        self.since += 1
-        if want != self.best and self.since > self.hold:
-            self.best, self.since = want, 0
+        self.round += 1
+        r = [self.rate(MTP), self.rate(DF)]
+        if self.best is None:
+            self.best = DF if r[DF] >= r[MTP] else MTP
+        elif r[1 - self.best] > r[self.best] * (1 + self.lead):
+            self.best = 1 - self.best
             self.switches += 1
-        return self.best
+        d = self.best
+        if self.tries and self.round - self.last[1 - d] >= self.tries and self.round % self.tries < 3:
+            d = 1 - d
+        else:
+            self.last[d] = self.round
+        return d
 
     def observe(self, d, r, ms):
+        if self.speed is not None and ms > 0:   # what it wrote against what was expected of it
+            x = self.g[d][min(int(self.h / max(self.h + self.m, 1e-9) * 20), 19)] / 1000.0 * ms
+            v = self.speed[d]
+            v[0], v[1] = v[0] * 0.999 + r.a + 1, v[1] * 0.999 + x
         self.h = self.h * self.keep + r.a
         self.m = self.m * self.keep + (r.a < r.T - 1)
-        if ms > 0:
-            k = self.cost[d]
-            v = k.setdefault(r.T, [ms, 0, []])
-            v[1] += 1
-            v[2] = (v[2] + [ms])[-8:]
-            v[0] = sorted(v[2])[(len(v[2]) - 1) // 2]
+
+
+def table(data, skip, keep=0.9):
+    """Each drafter's tok/s by how often its guesses held over its last rounds, prompts but `skip`; neighbours averaged and
+    never falling with the rate."""
+    out = []
+    for arm in ("mtp", "dflash2"):
+        t, m = [0.0] * 20, [0.0] * 20
+        for k, rs in data.items():
+            if k[0] != arm or k[1] == skip:
+                continue
+            h = x = 0.0
+            for i, r in enumerate(rs):
+                if r.cold or r.sfx:
+                    continue
+                if i > 8:
+                    b = min(int(h / max(h + x, 1e-9) * 20), 19)
+                    t[b] += r.a + 1
+                    m[b] += r.ms
+                h, x = h * keep + r.a, x * keep + (r.a < r.T - 1)
+        g = []
+        for i in range(20):
+            w = [(t[j], m[j]) for j in range(max(i - 2, 0), min(i + 3, 20))]
+            T, M = sum(a for a, _ in w), sum(b for _, b in w)
+            g.append(1000 * T / M if M > 500 else None)
+        known = [i for i, v in enumerate(g) if v]
+        g = [v if v else g[min(known, key=lambda j: abs(j - i))] for i, v in enumerate(g)]
+        for i in range(1, 20):
+            g[i] = max(g[i], g[i - 1])
+        out.append(g)
+    return out
 
 
 class Window:   # the MTP's window by what its guesses' chances came to so far and what each size costs
@@ -317,7 +342,7 @@ def medians(rs):
     return med
 
 
-def replay(rule, tr, shift, extra, end, win=None, med=None):
+def replay(rule, tr, shift, extra, end, win=None, med=None, scale=(1.0, 1.0)):
     off = [[r.p for r in t] for t in tr]
     pos, tok, ms_all = max(off[0][0], off[1][0]), 0, 0.0
     cur = rule.next()
@@ -336,7 +361,7 @@ def replay(rule, tr, shift, extra, end, win=None, med=None):
         cur = rule.next()
         if late:
             rule.observe(*late)
-        ms += extra[d]
+        ms = (ms + extra[d]) * scale[d]
         late = (d, r, 0.0 if r.sfx or r.cold or r.T < 2 else ms)
         pos += a + 1
         tok += a + 1
@@ -345,101 +370,88 @@ def replay(rule, tr, shift, extra, end, win=None, med=None):
     return tok, ms_all, n
 
 
+def run_all(data, prompts, rounds, make, extra, limit, shifts, scale=(1.0, 1.0)):
+    """make(prompt) -> a rule: tok/s by prompt, switches"""
+    row, sw = [], []
+    for p in prompts:
+        tok = ms = 0.0
+        for rd in rounds:
+            if ("mtp", p, rd) not in data or ("dflash2", p, rd) not in data:
+                continue
+            tr = [data[("mtp", p, rd)], data[("dflash2", p, rd)]]
+            end = min(tr[0][-1].p, tr[1][-1].p, max(tr[0][0].p, tr[1][0].p) + limit)
+            for s in shifts:
+                rule = make(p)
+                t, m, n = replay(rule, tr, s, extra, end, scale=scale)
+                tok, ms = tok + t, ms + m
+                sw.append(getattr(rule, "switches", 0))
+        row.append(1000 * tok / ms if ms else 0.0)
+    return row, sum(sw) / max(len(sw), 1)
+
+
 def main():
     data = load(sys.argv[1])
     prompts = sorted({k[1] for k in data})
     rounds = sorted({k[2] for k in data})
-    ok = lambda r: not r.cold and not r.sfx
-    print("the MTP's guesses by their chance: seen, held %; first guess | second (the first held)")
-    for name, group in [("all", prompts)] + [(p, [p]) for p in prompts]:
-        c = defaultdict(lambda: [0, 0])
-        for k, rs in data.items():
-            if k[0] == "mtp" and k[1] in group:
-                for r in filter(ok, rs):
-                    for i in range(min(r.T - 1, r.a + 1, len(r.q))):
-                        v = c[(i, min(int(r.q[i] * 10), 9))]
-                        v[0] += 1
-                        v[1] += i < r.a
-        print(f"  {name:11}" + " | ".join(" ".join(f".{b}:{c[(i, b)][0]},{100 * c[(i, b)][1] // max(c[(i, b)][0], 1)}" for b in range(10) if c[(i, b)][0]) for i in (0, 1)))
-    print("ms a round by its size, median (rounds): the MTP | DFlash 2")
-    for p in prompts:
-        line = f"  {p:11}"
-        for arm in ("mtp", "dflash2"):
-            v = defaultdict(list)
-            for rd in rounds:
-                for r in filter(ok, data.get((arm, p, rd), [])):
-                    v[r.T].append(r.ms)
-            line += " | " + " ".join(f"{T}:{st.median(x):.1f}({len(x)})" for T, x in sorted(v.items()))
-        print(line)
-    print("how often a guess holds, over windows of 16 rounds (p10 / median / p90): the MTP | DFlash 2, and tokens a round")
-    for p in prompts:
-        line = f"  {p:11}"
-        for arm in ("mtp", "dflash2"):
-            w, t = [], []
-            for rd in rounds:
-                rs = list(filter(ok, data.get((arm, p, rd), [])))
-                for i in range(0, len(rs) - 15, 16):
-                    h, m = sum(r.a for r in rs[i:i + 16]), sum(r.a < r.T - 1 for r in rs[i:i + 16])
-                    w.append(h / max(h + m, 1))
-                    t.append(16 + h)
-            w.sort()
-            line += f" | {w[len(w) // 10]:.2f} {w[len(w) // 2]:.2f} {w[-1 - len(w) // 10]:.2f}, {sum(t) / 16 / len(t):.2f}"
-        print(line)
-    print("tok/s by how often a guess held over the drafter's own last 12 rounds: MTP rounds, tok/s | DFlash 2 rounds, tok/s")
-    for lo in [x / 20 for x in range(4, 20)]:
-        line = f"  {lo:.2f}-"
-        for arm in ("mtp", "dflash2"):
-            t = m = n = 0
-            for k, rs in data.items():
-                if k[0] != arm:
-                    continue
-                rs = list(filter(ok, rs))
-                for i in range(12, len(rs)):
-                    h, x = sum(r.a for r in rs[i - 12:i]), sum(r.a < r.T - 1 for r in rs[i - 12:i])
-                    if lo <= h / max(h + x, 1) < lo + 0.05:
-                        t, m, n = t + rs[i].a + 1, m + rs[i].ms, n + 1
-            line += f" {n:5} {1000 * t / m if m else 0:6.1f} |"
-        print(line)
-    extra = [0.55, 0.0]
-    rules = {"mtp alone": lambda: Fixed(MTP), "dflash2 alone": lambda: Fixed(DF), "today": lambda: Today(), "today, from df": lambda: Today(DF),
-             "rates 16/8 lead.05": lambda: Rates(first=16, probe=8, mix=0.0, lead=0.05)}
-    for keep in (0.85, 0.9, 0.95):
-        for th in (0.45, 0.5, 0.55, 0.6, 0.65, 0.7):
-            rules[f"local keep{keep} over{th}"] = lambda a=(th, keep): Local(theta=a[0], keep=a[1])
-    for keep in (0.9, 0.95):
-        for fade in (1.0, 0.97, 0.94):
-            for lead in (0.0, 0.05):
-                rules[f"local keep{keep} costs fade{fade} lead{lead}"] = lambda a=(keep, fade, lead): Local(keep=a[0], fade=a[1], lead=a[2])
-    shifts = [(0, 0), (1, 0), (0, 1), (2, 1), (1, 2), (3, 3)]
-    for limit, wins in ((200, (None, "w")), (700, (None, "w"))):
-        base = {}
-        for w in wins:
-            print(f"\nfirst {limit} tokens{', the MTP by its costs' if w else ''}: {' '.join(p[:6] for p in prompts)} | loss against the better drafter alone | switches")
-            todo = list(rules.items())
-            out = []
-            for name, make in todo:
-                row, sw = [], []
-                for p in prompts:
-                    tok = ms = 0.0
-                    for rd in rounds:
-                        if ("mtp", p, rd) not in data or ("dflash2", p, rd) not in data:
-                            continue
-                        tr = [data[("mtp", p, rd)], data[("dflash2", p, rd)]]
-                        end = min(tr[0][-1].p, tr[1][-1].p, max(tr[0][0].p, tr[1][0].p) + limit)
-                        for s in shifts:
-                            rule = make()
-                            t, m, _ = replay(rule, tr, s, [0.0, 0.0] if isinstance(rule, Fixed) else extra, end,
-                                             Window() if w else None, medians(tr[0]) if w else None)
-                            tok, ms = tok + t, ms + m
-                            sw.append(rule.switches)
-                    row.append(1000 * tok / ms if ms else 0.0)
-                if isinstance(make(), Fixed) and not w:
-                    for p, v in zip(prompts, row):
-                        base[p] = max(base.get(p, 0.0), v)
-                out.append((name, row, sum(sw) / max(len(sw), 1)))
-            for name, row, sw in out:
-                loss = sum(1 - v / base[p] for v, p in zip(row, prompts)) / len(row)
-                print(f"{name:36}" + " ".join(f"{v:.1f}" for v in row) + f" | {100 * loss:.1f}% | {sw:.1f}")
+    extra = [float(x) for x in (sys.argv[2].split(",") if len(sys.argv) > 2 else (0.55, 0.0))]
+    shifts = [(0, 0), (1, 0), (0, 1), (2, 2)]
+    print("answers", len(data), "| both loaded, ms a round more:", extra)
+    for k in (0.85, 0.9, 0.94):
+        for d, g in zip(("MTP", "DF"), table(data, None, k)):
+            print(f"tok/s by how often a guess holds (keep {k}), steps of .05 from 0, {d}:", " ".join(f"{v:.0f}" for v in g))
+    loo = {(p, k): table(data, p, k) for p in prompts for k in (0.85, 0.9, 0.94)}
+
+    def show(name, make, scale=(1.0, 1.0), quiet=False, fixed=False):
+        rows, losses, sws = [], [], []
+        for limit in (200, 700):
+            row, sw = run_all(data, prompts, rounds, make, [0.0, 0.0] if fixed else extra, limit, shifts, scale)
+            losses.append(100 * sum(1 - v / b for v, b in zip(row, base[limit])) / len(row))
+            rows.append(row)
+            sws.append(sw)
+        if not quiet:
+            print(f"{name}: " + " || ".join(" ".join(f"{v:.0f}" for v in row) + f" | {x:.1f}% | {w:.1f}" for row, x, w in zip(rows, losses, sws)))
+        return losses
+
+    def bases(scale):
+        out = {}
+        for limit in (200, 700):
+            rows = [run_all(data, prompts, rounds, lambda p, d=d: Fixed(d), [0.0, 0.0], limit, shifts, scale)[0] for d in (MTP, DF)]
+            out[limit] = [max(v) for v in zip(*rows)]
+        return out
+
+    base = bases((1.0, 1.0))
+    print("\nprompts:", " ".join(prompts), "; first 200 tokens || first 700; loss against the better drafter alone, prompt by prompt")
+    show("mtp alone", lambda p: Fixed(MTP), fixed=True)
+    show("dflash2 alone", lambda p: Fixed(DF), fixed=True)
+    show("today", lambda p: Today())
+    show("today, from df", lambda p: Today(DF))
+    show("rates 16/8 lead.05", lambda p: Rates(first=16, probe=8, mix=0.0, lead=0.05))
+    res = []
+    for keep in (0.85, 0.9, 0.94):
+        for q0, n0 in ((0.6, 2), (0.6, 6), (0.7, 2), (0.7, 6), (0.8, 2), (0.8, 6), (0.8, 12)):
+            for lead in (0.0, 0.03, 0.07):
+                make = lambda p, a=(keep, q0, n0, lead): Known(loo[(p, a[0])], *a)
+                x = show("", make, quiet=True)
+                res.append((x[0] + x[1], keep, q0, n0, lead, x))
+    res.sort()
+    print("\nknown (its table from the other prompts), the best and the worst of", len(res), ": keep q0 n0 lead: loss at 200, at 700")
+    for r in res[:14] + res[-3:]:
+        print(f"  {r[1]} {r[2]} {r[3]} {r[4]}: {r[5][0]:.1f} {r[5][1]:.1f}")
+    for i, name in ((1, "keep"), (2, "q0"), (3, "n0"), (4, "lead")):
+        print(f"  mean by {name}: " + ", ".join(f"{v}: {st.mean(r[0] for r in res if r[i] == v) / 2:.2f}" for v in sorted({r[i] for r in res})))
+    top = res[0][1:5]
+    show(f"known {top}", lambda p: Known(loo[(p, top[0])], *top))
+    print("\nanother card: a drafter's rounds faster or slower than the table's (x MTP, x DFlash 2); mtp, df, today, today from df, rates, the table as it is, corrected as it goes, with tries")
+    for scale in ((1.0, 1.0), (1.0, 0.8), (1.0, 1.25), (0.8, 1.0)):
+        base = bases(scale)
+        speed = [[0.0, 0.0], [0.0, 0.0]]
+        speed2 = [[0.0, 0.0], [0.0, 0.0]]
+        out = [show("", lambda p: Fixed(MTP), scale, True, True), show("", lambda p: Fixed(DF), scale, True, True), show("", lambda p: Today(), scale, True),
+               show("", lambda p: Today(DF), scale, True), show("", lambda p: Rates(first=16, probe=8, mix=0.0, lead=0.05), scale, True),
+               show("", lambda p: Known(loo[(p, top[0])], *top), scale, True), show("", lambda p: Known(loo[(p, top[0])], *top, speed=speed), scale, True),
+               show("", lambda p: Known(loo[(p, top[0])], *top, speed=speed2, tries=64), scale, True)]
+        print(f"  {scale}: " + "  ".join(f"{a:.1f}/{b:.1f}" for a, b in out), " | learnt:", " ".join(f"{(t + 100) / (w + 100):.2f}" for t, w in speed),
+              "|", " ".join(f"{(t + 100) / (w + 100):.2f}" for t, w in speed2))
 
 
 if __name__ == "__main__":
