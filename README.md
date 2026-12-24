@@ -1,17 +1,17 @@
 <h1 align="center"><img src="assets/mantissa-logo.svg" width="40" align="top" alt=""> Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
-<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS at 113 tok/s writing code and Inkling 2 Mini UD-Q4_K_XL at 34–44 tok/s, each on one 8 GB laptop GPU.</b></p>
+<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 109 tok/s, and the 95B Mistral 5 Nano UD-IQ2_XXS at 33, on the same 8 GB laptop GPU.</b></p>
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">Download for Windows</a></h3>
 
-<p align="center">An NVIDIA RTX 20 or newer with 4 GB of VRAM or more: 6 GB for Qwen4-35B-A3B, 4 GB for Inkling 2 Mini on an RTX 30 or newer.<br>16 GB of RAM or more, 32 GB recommended, and about 40 GB of disk.</p>
+<p align="center">An NVIDIA RTX 20 or newer with 6 GB of VRAM, or 4 GB for Inkling 2 Mini on an RTX 30 or newer.<br>16 GB of RAM or more, 32 GB recommended, and about 40 GB of disk.</p>
 
 <p align="center">
 <a href="#quick-start"><b>Quick start</b></a> ·
-<a href="docs/models/qwen4-35b-a3b.md"><b>Qwen4-35B-A3B guide</b></a> ·
-<a href="docs/models/inkling-2-mini.md"><b>Inkling 2 Mini guide</b></a> ·
-<a href="docs/models/other-models.md"><b>Other models</b></a> ·
+<a href="#speed-at-a-glance"><b>Speed</b></a> ·
+<a href="#models"><b>Models</b></a> ·
+<a href="docs/SETUP.md"><b>Setup</b></a> ·
 <a href="docs/TROUBLESHOOTING.md"><b>Didn't work as expected?</b></a>
 </p>
 
@@ -20,40 +20,37 @@
 
 ## Why Mantissa
 
-* **26–35B models on an 8 GB GPU.** Qwen4-35B-A3B and Inkling 2 Mini run from their GGUF files as they are, with no pruning and no requantizing. The experts the conversation uses stay on the card and the rest wait in RAM. 16 GB of RAM works, 32 GB is better.
-* **An app, or just the terminal.** On Windows one installer gives you a window with the chat, the Models page and a live Monitor of the speed, the GPU and the memory, and it updates itself. If you'd rather stay in a terminal, `./mantissa.sh` (Windows: `START-MANTISSA.bat`) sets up and starts the same server, with no app. Either way other apps reach it through the OpenAI and Anthropic APIs, and so does your phone.
-* **Any compatible GGUF from Hugging Face.** Unsloth's and ISTA-DASLab's quants are a click away, and a fine-tune (Heretic included) loads from any repository or from your disk. Its header is checked before the download.
-* **Fast, with the model's own answer.** A drafter proposes tokens, and the model checks every drafted token. On the same file, with a 4-bit KV cache, its output stays as close to llama.cpp's with a full-precision cache as llama.cpp's own ([Quality](#quality)). Open source, MIT.
+* **Models larger than your card.** The experts a conversation uses stay in VRAM and the rest wait in RAM. The GGUF files run as they are, with no pruning and no requantizing.
+* **An app, or just the terminal.** On Windows one installer gives you the chat, the models and a live monitor, and it updates itself. `./mantissa.sh` (Windows: `START-MANTISSA.bat`) starts the same server without the app.
+* **Your other apps too.** They reach the model through the OpenAI and Anthropic APIs, coding agents included, and so does your phone.
+* **Almost any GGUF.** Mantissa has its own engines for the models below and runs the others on [llama.cpp](https://github.com/ggml-org/llama.cpp), which it downloads and tunes for your PC by itself.
+
+It is open source, under the MIT license.
 
 ## Speed at a glance
 
-Qwen4-35B-A3B **GSQ-RCO IQ3_XXS**, the same file for both engines, on an RTX 5070 Laptop 8 GB with 32 GB of RAM, a 64K context, 256 greedy tokens, medians, in tok/s:
+Five models on one laptop: an RTX 5070 Laptop with 8 GB, 32 GB of RAM and a Core Ultra 9 285H, on Windows. Both engines run the same file at a 32K context and take turns. In tok/s, **Mantissa** / llama.cpp:
 
-| GSQ-RCO IQ3_XXS | Chat, after 65 / 2.5K / 6.2K tokens | Code | Reading 6.2K tokens |
+| Model and file | Writing code | Writing after a long prompt | Reading that prompt |
 |---|---:|---:|---:|
-| **Mantissa 2.1.0**, DFlash 2 | **69** / **94** / **93** | **116** | **2,452** |
-| llama.cpp b13654, expert cache on | 63 / 62 / 61 | 62 | 1,424 |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md#against-llamacpp), GSQ-RCO IQ3_XXS | **109** / 62 | **96** / 61 | **2,442** / 1,179 |
+| [Gemma 4 26B-A4B](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **80** / 64 | **72** / 59 | **2,678** / 1,328 |
+| [GLM-4.7-Flash](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **49** / 35 | **46** / 35 | **1,206** / 1,038 |
+| [Inkling 2 Mini](docs/models/inkling-2-mini.md#against-other-engines), UD-Q4_K_XL | **43** / 29 | **43** / 28 | **1,282** / 728 |
+| [Mistral 5 Nano](docs/models/mistral-5-nano.md#what-to-expect), UD-IQ2_XXS | **33** / 27 | **35** / 28 | **1,123** / 407 |
 
-Both engines interleaved on 2026-12-23, 3 rounds. Mantissa as the app runs it, with DFlash 2, that release's default drafter, and the setup's NVFP4 KV cache, every start warm. llama.cpp with its expert cache in VRAM (`--moe-cache-fit`) and a q8_0 KV cache: without the expert cache it decodes 29–30 tok/s, the figure this table compared with before, and Qwen4's MTP drafter makes it no faster ([details](docs/models/qwen4-35b-a3b.md#against-llamacpp)).
+Measured on 2026-12-23 and 24 with the engines after 2.1.0. The long prompt is 6,300 tokens for Qwen4 and 8,000 for the others. Answers are greedy, 200 to 300 tokens; the figures are medians of 2 or 3 runs, means of 2 for GLM.
 
-<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, both engines on the same file: after a 6,200-token prompt Mantissa decodes at 93.1 tok/s with DFlash 2 and llama.cpp b13654 with its expert cache at 61.4; they read that prompt at 2,452 and 1,424 tok/s"></a></p>
+* **llama.cpp is b13654 at its best here:** its expert cache is on and tuned for this laptop. Started with only the model and the context, it writes Qwen4 at 31 tok/s on average.
+* **Drafters:** Mantissa drafts with the MTP on Qwen4, Gemma 4 and Mistral 5 Nano. llama.cpp does on Gemma 4 alone, because it slows the other two down.
+* **The gap depends on the text.** Qwen4 is closest on Italian prose, 72 tok/s against 65. Over eight prompts it averages 93 against 64.
+* **Your PC will differ.** The same laptop moves by 10–18% from one session to the next.
 
-The Drafting settings on the same laptop and file on 2026-12-24, with the engine after 2.1.0, warm starts as the app runs them, medians of 3, in tok/s. Code, chat and math are 384 greedy tokens, then basalt-bench's conversation and prose at temperature 0.6 and its JSON:
-
-| GSQ-RCO IQ3_XXS | Code | Chat | Math | Conversation | Prose | JSON | Mean |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| DFlash 2 | 119 | 75 | **137** | **95** | 81 | **196** | **117** |
-| Auto | 114 | 81 | 132 | 95 | 82 | 188 | 115 |
-| **MTP drafter**, the default | **122** | **85** | 117 | 92 | **87** | 179 | 114 |
-| Off | 62 | 64 | 64 | 65 | 66 | 91 | 69 |
-
-The three drafters are level on average: DFlash 2 leads on math and JSON, the MTP drafter on prose and chat, and Auto is never more than 7% behind the best. The MTP is the default after 2.1.0, because it is ahead where Qwen writes slowest. On eight more prompts it writes 93 tok/s on average, DFlash 2 90, and llama.cpp b13654 with its expert cache tuned 64. **[Drafting →](docs/models/qwen4-35b-a3b.md#drafting)**
-
-Inkling 2 Mini UD-Q4_K_XL on the same laptop: 43–49 tok/s at 32K, about 1.5× llama.cpp b13654 with its expert cache tuned; 34–44 tok/s at 128K on 2026-12-12. Gemma 4 26B-A4B with its MTP drafter: 72–94 tok/s against 59–74 ([details](docs/models/other-models.md#what-runs)).
+<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 32K context, both engines on the same file: after a 6,300-token prompt Mantissa writes at 95.9 tok/s with the MTP drafter and llama.cpp b13654 with its expert cache tuned at 60.5; they read that prompt at 2,442 and 1,179 tok/s"></a></p>
 
 ### On 12, 16 and 24 GB cards
 
-Qwen4-35B-A3B **UD-IQ4_XS** on a cloud A100 held to 12, 16 and 24 GB of VRAM, 2026-12-11, a 64K context, 256 greedy tokens, medians of 3, in tok/s. Mantissa 2.0.2 dev drafts with DFlash 2:
+Qwen4-35B-A3B **UD-IQ4_XS** at a 64K context, on a cloud A100 held to each size, in tok/s:
 
 | UD-IQ4_XS | Chat, after 65 / 2.2K / 5.5K tokens | Code | Reading 2.2K / 5.5K / 11K tokens |
 |---|---:|---:|---:|
@@ -61,24 +58,30 @@ Qwen4-35B-A3B **UD-IQ4_XS** on a cloud A100 held to 12, 16 and 24 GB of VRAM, 20
 | **16 GB** | 127 / 158 / 145 | 159 | 2,096 / 3,949 / 4,415 |
 | **12 GB** | 96 / 118 / 116 | 111 | 1,542 / 3,325 / 3,489 |
 
-With drafting off, one token at a time, Mantissa decodes 86 / 89 / 88 and 83 on code at 12 GB, 96 at 16 GB and 110–114 at 24 GB. The A100's CPU and RAM are faster than a desktop's, so on a real 12–24 GB card the numbers may move a little.
+Measured on 2026-12-11 with Mantissa 2.0.2 dev and the DFlash 2 drafter: 256 greedy tokens, medians of 3. The A100's CPU and RAM are faster than a desktop's, so a real card may be slower.
 
-**[Full benchmarks →](docs/models/qwen4-35b-a3b.md#benchmarks)** llama.cpp, 16 GB of RAM, 1M tokens of context, cards from 6 to 96 GB simulated on one cloud GPU, and [Inkling 2 Mini's](docs/models/inkling-2-mini.md#benchmarks).
+**More benchmarks:** [Qwen4 with 16 GB of RAM, 1M tokens of context and cards from 6 to 96 GB](docs/models/qwen4-35b-a3b.md#benchmarks), and [Inkling 2 Mini from 4 to 24 GB](docs/models/inkling-2-mini.md#benchmarks).
 
 ## Quality
 
-The speed doesn't cost accuracy. On the same GSQ-RCO IQ3_XXS file, both with a 4-bit KV cache, Mantissa's output is at a KL divergence of 0.0271 nats from llama.cpp with a full-precision cache and llama.cpp's own at 0.0257, within two standard errors. Both pick the reference's most likely token 93.6% and 93.9% of the time, and the distance doesn't grow across a 32K-token text. Measured on 2026-12-12 with today's engine.
+The speed doesn't cost accuracy. With a 4-bit KV cache in both engines, on the same Qwen4 GSQ-RCO IQ3_XXS file, Mantissa's output is as close to llama.cpp's with a full-precision cache as llama.cpp's own: a KL divergence of 0.0271 nats against 0.0257, within two standard errors. They pick the reference's most likely token 93.6% and 93.9% of the time. Measured on 2026-12-12.
 
 <p align="center"><a href="bench/kld.md"><img src="assets/qwen4-kld-vs-llama.svg" width="860" alt="On Qwen4-35B-A3B GSQ-RCO IQ3_XXS with a 4-bit KV cache in both engines, the KL divergence from llama.cpp with an F16 cache is 0.0271 nats for Mantissa and 0.0257 for llama.cpp: 0.0202 and 0.0190 on English, 0.0436 and 0.0394 on Italian, 0.0251 and 0.0243 on code, and from 0.025 in the first 2K tokens to 0.017 past 24K on a 32K-token text"></a></p>
 
 **[How it was measured →](bench/kld.md)**
 
-## Made for your PC
+## Models
 
-* **The setup picks for you.** It checks the GPU and the RAM, then picks the quant, the context and the KV cache that fit: INT8, 4-bit, or partly in RAM for long contexts.
-* **Drafting** uses Qwen's MTP drafter by default. The Models page also offers DFlash 2, faster on math and long JSON, and Auto, which switches between the two as the text changes. The setup's Speed test, 1–2 minutes, checks which drafter makes answers faster on your PC.
-* **Tune for this PC**, in the setup or on the Models page, measures the engine's settings on your hardware for about 5 minutes and keeps only what is surely faster.
-* **Low memory**, a switch on the Models page, for a PC you use while the model is loaded: when the free RAM runs short, experts give their memory back, and return when it is free again.
+| Model | Needs | Good to know |
+|---|---|---|
+| **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** | 6 GB of VRAM, 16 GB of RAM | The setup's choice. Reads pictures, up to 1M tokens of context |
+| **[Inkling 2 Mini](docs/models/inkling-2-mini.md)** | RTX 30 or newer, 4 GB of VRAM | 26B, 128K of context on an 8 GB card |
+| **[Mistral 5 Nano](docs/models/mistral-5-nano.md)** | 32 GB of RAM for the smallest files | 95B, reads pictures. Its Gyro-S file is 23.2 GB and starts answering a 5,000-token prompt in 5.5 s |
+| **[Gemma 4 26B-A4B, Qwen3-30B-A3B, GLM-4.7-Flash, Flint 1.1](docs/models/other-models.md)** | Depends on the file | Mantissa's general engine for mixtures of experts |
+| **[Qwen3.8-Flash-Next](docs/models/other-models.md#qwen38-flash-next-larger-than-the-ram)** | 68 GB of disk | Larger than the RAM: it reads part of its experts from the SSD |
+| **[Other models, dense ones too](docs/MODELS.md#models-on-llamacpp)** | Depends on the file | Run on llama.cpp, at llama.cpp's own speed |
+
+Add a model by its Hugging Face address or from a file on your disk, fine-tunes included. Mantissa reads the file's header before the download and says which engine runs it. **[What runs and what doesn't →](docs/models/other-models.md)**
 
 ## Quick start
 
@@ -99,27 +102,18 @@ git clone https://github.com/Rccrd12/mantissa && cd mantissa
 
 The first run checks the PC, builds the engines, asks before every download and opens the page on http://127.0.0.1:8080. [SETUP.md](docs/SETUP.md) has every step and option.
 
-## Models
+## Made for your PC
 
-### Qwen4-35B-A3B
-
-[Qwen's](https://huggingface.co/Qwen/Qwen4-35B-A3B) 35B mixture of experts, 3B active, with pictures. The setup's choice on 8 GB is ISTA-DASLab's GSQ-RCO IQ3_XXS: 113 tok/s writing code and 72–97 on chat on the laptop, with DFlash 2. Up to 1M tokens of context, 16 GB of RAM at the least. It runs on RTX 20 cards too: on a Turing T4 it builds, loads, answers and passes its kernel checks. **[The full guide →](docs/models/qwen4-35b-a3b.md)**
-
-### Inkling 2 Mini
-
-[Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–44 tok/s on the laptop at 128K, 43–49 at 32K, about 1.5× tuned llama.cpp, and 22–27 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
-
-### Other models
-
-Models Mantissa has no engine for, dense ones too, run on [llama.cpp](https://github.com/ggml-org/llama.cpp), downloaded the first time one needs it: with pictures when the model reads them, at llama.cpp's own speed. The Models page says which engine runs each model.
-
-Gemma 4 26B-A4B, Qwen3-30B-A3B, GLM-4.7-Flash, Flint 1.1 and other MoE GGUFs whose parts Mantissa knows come in from the Models page by their Hugging Face address or from your disk; the header is checked before any download. Qwen3.8-Flash-Next, 68 GB, runs on the 8 GB laptop with 31 GB of RAM by reading part of its experts from the SSD. **[How it works, what runs and what doesn't →](docs/models/other-models.md)**
+* **The setup picks for you.** It checks the GPU and the RAM, then picks the file, the context and the KV cache that fit.
+* **Quant, drafter and images together.** The Models page shows what each choice adds in GB, and downloads only what you pick.
+* **Tune for this PC** measures the engine's settings on your hardware for about 5 minutes and keeps only what is surely faster.
+* **Low memory** gives RAM back when other programs need it, for a PC you use while the model is loaded.
 
 ## How it works
 
 * **Experts in RAM, a VRAM cache of the ones in use.** The cache follows the conversation, and gives VRAM back when the desktop needs it.
-* **The CPU computes the experts that miss.** The GPU and the CPU work side by side, and on an RTX 50 a share of the misses crosses PCIe to the GPU instead.
-* **Drafting that doesn't change the answer.** A drafter proposes several tokens and the model checks them all in one step.
+* **The CPU computes the experts that miss.** It works beside the GPU, and on an RTX 50 a share of the misses crosses PCIe to the GPU instead.
+* **Drafting that doesn't change the answer.** A drafter proposes several tokens and the model checks them all in one step. On Qwen4 you can choose between [two drafters](docs/models/qwen4-35b-a3b.md#drafting): the MTP, the default, is ahead on prose and chat, and DFlash 2 on maths and long JSON.
 * **Long contexts on small cards.** The KV cache takes memory only as the conversation grows, and most of it can sit in RAM.
 
 ## Contributing
