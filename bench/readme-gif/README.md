@@ -1,18 +1,20 @@
 # How the README's GIF is recorded
 
-The take in `docs/media/mantissa-demo.gif` (2026-12-24, Mantissa 2.1.0 with the engine of `local-build` daccae3f, take 13)
+The take in `docs/media/mantissa-demo.gif` (2026-12-24, Mantissa 2.1.0 with the engine of `local-build` daccae3f, take 17)
 was recorded with `record-agent.js` on the laptop the README measures (RTX 5070 Laptop 8 GB, 32 GB of RAM), against the
 installed app on port 8080: Qwen4-35B-A3B AgentionAI Gyro-M-fast, the app's default settings, a 128K context, MTP
 drafting, Thinking Off, the chat's permissions Ask. Nothing else used the GPU; node and Edge at BelowNormal priority. It
-lasts 21 s in real time, neither sped up nor cut.
+lasts 18 s in real time, neither sped up nor cut.
 
-**Prompt.** `Make expenses.csv with ten sample expenses, then write and run a short Python script that writes chart.html: a dark SVG chart filling the window, one tall bar per category rising from the bottom, value on top, label below, data as JSON. Keep the answer to one sentence.`
-It is already in the box and only Enter is pressed. The model planned, wrote the two files, ran the script in the sandbox
-with no card (an offline command in Ask), and the page opened by itself in the Preview. The page shows 983 tokens at 99
-tok/s for the whole answer; its rounds ran at 51 to 111 tok/s, the script's 608 tokens at 101; 730 of 902 drafts kept.
+**Prompt.** `Make expenses.csv with five sample expenses, then write and run a short Python script that writes chart.html: a dark page with a full-height SVG bar chart (viewBox 0 0 500 700, 60px margin top and bottom), one wide bar per category rising from the bottom, 18px values on top and short names below, data as JSON. Keep the answer to one sentence.`
+It is already in the box and only Enter is pressed. The model wrote the two files, ran the script in the sandbox with no card
+(an offline command in Ask), got an exit code 1, fixed the script and ran it again, and the page opened by itself in the
+Preview. The page shows 909 tokens at 113 tok/s for the whole answer; its rounds ran at 64 to 144 tok/s, the script's 622
+tokens at 116; 673 of 821 drafts kept.
 
-**The other takes.** Six takes (8 to 13), the prompt changed between them. The others had a chart cut at the sides, low bars,
-an empty page or bars hanging from the top: the prompt says where the bars start and where the labels go for that reason.
+**The other takes.** Ten takes that day (8 to 17), the prompt changed between them. The others had a chart cut at the sides,
+low bars, an empty page, bars hanging from the top, names over each other or a personal path in a command: the prompt gives
+the chart's size and margins for that reason. Look at every frame before a take goes in the README.
 
 **Capture** (`record-agent.js`). Edge headless, a CDP screencast in PNG at 1920x1200 that keeps one frame in four, so the
 capture leaves the CPU to the engine. The script answers `/api/sync` itself, so the PC's own chats never show in the sidebar
