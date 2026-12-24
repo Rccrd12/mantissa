@@ -1,6 +1,6 @@
-// tests/gemma4_cpu_test.cpp - mantissa-gemma4's CPU lane (src/gemma4/gemma4_cpu.cpp): each integer row kernel against
-// the type's dequantizer times the unquantized x, and the pool (many small batches, every item once).
-#include "../src/gemma4/gemma4_cpu.hpp"
+// tests/moe/cpu_lane_test.cpp - the CPU lane (src/moe/cpu_lane.cpp): each integer row kernel against the type's
+// dequantizer times the unquantized x, and the pool (many small batches, every item once).
+#include "strata/moe/cpu_lane.hpp"
 
 #include <immintrin.h>
 
@@ -10,6 +10,8 @@
 #include <cstring>
 #include <random>
 #include <vector>
+
+namespace g4cpu = strata::moe::cpu;
 
 static void put_h(uint8_t* p, float f) {
     const uint16_t u = (uint16_t) _mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(f), 0), 0);

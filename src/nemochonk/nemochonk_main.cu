@@ -23,9 +23,10 @@
 #include "strata/artifact/hadamard.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
-#include "gemma4_cpu.hpp"
-#include "file_read.hpp"
-#include "read_ahead.hpp"
+#include "strata/moe/cpu_lane.hpp"
+#include "strata/moe/file_read.hpp"
+#include "strata/moe/group_launch.cuh"
+#include "strata/moe/read_ahead.hpp"
 #include "strata/prefill/tile_groups.hpp"
 #if defined(NEMO_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
@@ -117,6 +118,7 @@ inline void drop(const void* p, size_t n) {
 #include "prompt_kernels.cuh"
 
 namespace k = strata::kernels;
+namespace g4cpu = strata::moe::cpu;
 
 #define CK(x)                                                                                                \
     do {                                                                                                     \
@@ -285,28 +287,6 @@ __global__ void k_scatter_axpy(float* __restrict__ acc, const float* __restrict_
     if (i >= (long) n * m) return;
     const int c = (int) (i / m), j = (int) (i % m);
     acc[(long) tok[c] * m + j] += w[c] * y[i];
-}
-// a group of experts' rows y into their tokens' sums: block b is token tok[b], its rows row[first[b]] .. in the experts'
-// order, each added as k_scatter_axpy adds it (the same bits as an expert a launch, in that order)
-__global__ void k_group_axpy(float* __restrict__ acc, const float* __restrict__ y, const int* __restrict__ tok,
-                             const int* __restrict__ first, const int* __restrict__ row, const float* __restrict__ w, int m) {
-    const int b = blockIdx.x, r0 = first[b], r1 = first[b + 1];
-    float* a = acc + (long) tok[b] * m;
-    for (int j = threadIdx.x; j < m; j += blockDim.x) {
-        float v = a[j];
-        for (int r = r0; r < r1; ++r) v += w[r] * y[(long) row[r] * m + j];
-        a[j] = v;
-    }
-}
-// cached experts side by side: slot sl[i] (-1: none) to place i of dst, 16 bytes a thread
-struct Sl { int sl[32]; };
-__global__ void k_gather_slots(const uint4* __restrict__ slots, uint4* __restrict__ dst, Sl from, size_t slot16,
-                               size_t dst16, size_t used16) {
-    const int sl = from.sl[blockIdx.y];
-    if (sl < 0) return;
-    const uint4* a = slots + (size_t) sl * slot16;
-    uint4* d = dst + (size_t) blockIdx.y * dst16;
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < used16; i += (size_t) gridDim.x * blockDim.x) d[i] = a[i];
 }
 // a token's GPU experts summed: y = w0 x0 + w1 x1 + ..., in that order, each product added as k_axpy adds it
 // (one launch where k_axpy took k, and no memset: the same bits)
@@ -1277,7 +1257,7 @@ struct Engine : RowBufs {
     uint8_t* bounce = nullptr;
     int n_bounce = 0, n_fill = 8;   // (8: 4K prompt 255-301 tok/s against 205-208 with 4, batch 2048)
     // (read from the file rather than copied from its map, a page fault every 4 KB: file_read.hpp)
-    nemo::FileReads fill_rd;
+    strata::moe::FileReads fill_rd;
     // expert e of layer l into h, its up matrix and then its down one, by thread t of them
     void fill_expert(int t, const Layer& l, int e, uint8_t* h) {
         if (l.tier_file >= 0 && fill_rd.read(t, l.tier_file, l.up_foff + (uint64_t) e * l.up_bytes, h, l.up_bytes) &&
@@ -1297,7 +1277,7 @@ struct Engine : RowBufs {
     int pf_ahead = 2;
     static constexpr int pf_min = 75, pf_threads = 4;
     bool more_batches = false;
-    nemo::LayerReads pf_q;
+    strata::moe::LayerReads pf_q;
     std::vector<char> pf_whole;   // the layers the batch at hand has asked for whole
     bool pf_thread = false;
     void prefetch_range(const void* p, size_t n) {
@@ -1357,7 +1337,7 @@ struct Engine : RowBufs {
     }
     // (picked: how many of layer li's experts this batch picked)
     void prefetch_ahead(int li, int picked) {
-        if (pf_ahead <= 0 || !nemo::read_layers_whole(picked, n_expert, pf_min)) return;
+        if (pf_ahead <= 0 || !strata::moe::read_layers_whole(picked, n_expert, pf_min)) return;
         if (!pf_thread) {
             pf_thread = true;
             pf_q.init((int) L.size());
@@ -1365,8 +1345,8 @@ struct Engine : RowBufs {
             for (int t = 0; t < pf_threads; ++t)
                 std::thread([this] {
                     for (;;) {
-                        const nemo::LayerReads::Job j = pf_q.pop(1);
-                        for (const nemo::ByteRange& r : j.ranges) {
+                        const strata::moe::LayerReads::Job j = pf_q.pop(1);
+                        for (const strata::moe::ByteRange& r : j.ranges) {
                             if (!pf_q.wanted(j)) break;
                             prefetch_range(r.first, r.second);
                         }
@@ -1388,8 +1368,8 @@ struct Engine : RowBufs {
             const Layer& m = L[j];
             std::vector<char> want(n_expert, 1);
             for (int e = 0; e < n_expert; ++e) want[e] = slot_of.find(j << 16 | e) == slot_of.end();
-            std::vector<nemo::ByteRange> r;
-            nemo::layer_ranges(m.host_up, m.up_bytes, m.host_dn, m.dn_bytes, want, 8, r);
+            std::vector<strata::moe::ByteRange> r;
+            strata::moe::layer_ranges(m.host_up, m.up_bytes, m.host_dn, m.dn_bytes, want, 8, r);
             pf_whole[j] = 1;
             pf_q.push(j, std::move(r));
         }
@@ -1398,9 +1378,9 @@ struct Engine : RowBufs {
     // the picks are known: where the layer was not read ahead whole
     void prefetch_picks(const Layer& l, int li, const std::vector<char>& want) {
         if (pf_ahead <= 0 || !gen_pf || (!pf_whole.empty() && pf_whole[li])) return;
-        std::vector<nemo::ByteRange> r;
-        nemo::expert_ranges(l.host_up, l.up_bytes, want, r);
-        nemo::expert_ranges(l.host_dn, l.dn_bytes, want, r);
+        std::vector<strata::moe::ByteRange> r;
+        strata::moe::expert_ranges(l.host_up, l.up_bytes, want, r);
+        strata::moe::expert_ranges(l.host_dn, l.dn_bytes, want, r);
         if (!r.empty()) gen_prefetch(std::move(r));
     }
     // layer li is done with: what is still queued or being read for it is dropped
@@ -3696,57 +3676,29 @@ struct Engine : RowBufs {
         // the groups: consecutive experts of cached, then copied, in consecutive places of the ring, at most RMAX rows (what
         // the products' buffers hold), or one expert with more
         // (alike in rows: tile_groups.hpp)
-        struct Group { int i0, n, at0, rows, most, r0, bnd, tok, n_tok, tile; };
-        std::vector<Group> groups;
+        using strata::moe::Group;
+        std::vector<Group> groups;   // (place: in the ring)
         const bool grouped = can_group(l);
         const int n_items = (int) (cached.size() + copied.size());
         const auto item = [&](int i) -> const std::pair<int, int>& {
             return i < (int) cached.size() ? cached[i] : copied[i - cached.size()];
         };
         if (grouped) {
+            const int n_cached = (int) cached.size(), most = std::min(group_n, n_ring);
+            std::vector<int> rows;
+            for (int i = 0; i < n_items; ++i) rows.push_back((int) by[item(i).first].size());
+            strata::moe::add_groups(groups, rows, 0, n_cached, most, RMAX);
+            strata::moe::add_groups(groups, rows, n_cached, n_items, most, RMAX);
             int r = 0;
-            for (int part = 0; part < 2; ++part) {
-                const int i0 = part ? (int) cached.size() : 0, i1 = part ? n_items : (int) cached.size();
-                std::vector<int> rows;
-                for (int i = i0; i < i1; ++i) rows.push_back((int) by[item(i).first].size());
-                for (const auto& q : strata::prefill::tiles::plan(rows, std::min(group_n, n_ring), RMAX)) {
-                    if (r + q.n > n_ring) r = 0;
-                    Group g{i0 + q.first, q.n, at[item(i0 + q.first).first], 0, 0, r, 0, 0, 0, q.j};
-                    for (int i = q.first; i < q.first + q.n; ++i) {
-                        g.rows += rows[(size_t) i];
-                        g.most = std::max(g.most, rows[(size_t) i]);
-                    }
-                    r += q.n;
-                    groups.push_back(g);
-                }
-            }
-            // each group's rows by token: h_gw reordered with them, and the ints: bounds, tokens, first rows, then rows
-            int* ints = h_grp + np;   // (h_grp's first np: the rows)
-            int ni = 0;
-            std::vector<int> cnt(T, 0), seen;
-            std::vector<float> wt(h_gw, h_gw + np);
             for (Group& g : groups) {
-                if (g.n == 1) continue;   // (run's: its rows are its tokens)
-                g.bnd = np + ni;
-                int b = 0;
-                for (int i = g.i0; i < g.i0 + g.n; ++i) { ints[ni++] = b; b += (int) by[item(i).first].size(); }
-                ints[ni++] = b;
-                seen.clear();
-                for (int q = 0; q < g.rows; ++q)
-                    if (cnt[h_gtok[g.at0 + q]]++ == 0) seen.push_back(h_gtok[g.at0 + q]);
-                g.n_tok = (int) seen.size();
-                g.tok = np + ni;
-                for (int t : seen) ints[ni++] = t;
-                int f = 0;
-                for (int t : seen) { ints[ni++] = f; const int c = cnt[t]; cnt[t] = f; f += c; }   // (cnt: the next place)
-                ints[ni++] = f;
-                for (int q = 0; q < g.rows; ++q) {
-                    const int o = cnt[h_gtok[g.at0 + q]]++;
-                    h_grp[g.at0 + o] = q;
-                    h_gw[g.at0 + o] = wt[g.at0 + q];
-                }
-                for (int t : seen) cnt[t] = 0;
+                if (r + g.n > n_ring) r = 0;
+                g.place = r;
+                r += g.n;
             }
+            // each group's rows by token: h_gw reordered with them; h_grp: the rows, then group_tables' ints (none for an
+            // expert alone: run's rows are its tokens)
+            const std::vector<float> wt(h_gw, h_gw + np);
+            const int ni = strata::moe::group_tables(groups, rows, T, h_gtok, wt.data(), h_grp, h_gw, h_grp + np, false);
             CK(cudaMemcpyAsync(g_grp, h_grp, (size_t) (np + ni) * 4, cudaMemcpyHostToDevice, s));
         }
         CK(cudaMemcpyAsync(g_tok, h_gtok, (size_t) np * 4, cudaMemcpyHostToDevice, s));
@@ -3810,28 +3762,20 @@ struct Engine : RowBufs {
             k_scatter_axpy<<<nblk((long) n * latent), TB, 0, s>>>(acc_b, g_t4, tk, wt, n, latent);
           }
         };
-        // a group, its experts in the ring from place g.r0 on, grp_bytes apart
-        const auto in_ring = [&](const Group& g, int k) { return ring + (size_t) g.r0 * ring_slot + (size_t) k * l.grp_bytes; };
+        // a group, its experts in the ring from g.place on, grp_bytes apart
+        const auto in_ring = [&](const Group& g, int k) { return ring + (size_t) g.place * ring_slot + (size_t) k * l.grp_bytes; };
+#if defined(NEMO_MMQ)
+        strata::moe::GroupLayer gl;
+        gl.up_type = l.up_type; gl.down_type = l.dn_type; gl.n_embd = latent; gl.n_up = gl.n_ff = l.n_ff_exp;
+        gl.stride = l.grp_bytes; gl.down_at = l.up_bytes;
+        gl.x = lat_b; gl.tok = g_tok; gl.row = g_grp; gl.wt = g_w; gl.ints = g_grp + np;
+        gl.ids = mq_ids; gl.xq = mq_x; gl.hq = mq_h;
+        gl.up = g_t3; gl.hidden = g_t3; gl.down = g_t4; gl.sum = acc_b;
+#endif
         const auto run_group = [&](const Group& g) {
             if (g.n == 1) return run(item(g.i0).first, in_ring(g, 0));
 #if defined(NEMO_MMQ)
-            namespace mq = strata::prefill::mmq;
-            const int F = l.n_ff_exp;
-            const uint8_t* d = in_ring(g, 0);
-            mq::Product pr;
-            pr.n = g.n; pr.bounds = g_grp + g.bnd; pr.ids = mq_ids; pr.total_rows = g.rows; pr.max_rows = g.most;
-            pr.expert_bytes = l.grp_bytes; pr.tile_rows = g.tile;
-            mq::quantize(lat_b, g_tok + g.at0, mq_x, l.up_type, latent, latent, g.rows, s);
-            pr.w = d; pr.type = l.up_type; pr.w_rows = F; pr.w_cols = latent;
-            pr.xq = mq_x; pr.dst = g_t3; pr.ld_dst = F;
-            mmq_ctx->run(pr, s);
-            squash(l, g_t3, g.rows, s);
-            mq::quantize(g_t3, nullptr, mq_h, l.dn_type, F, F, g.rows, s);
-            pr.w = d + l.up_bytes; pr.type = l.dn_type; pr.w_rows = latent; pr.w_cols = F;
-            pr.xq = mq_h; pr.dst = g_t4; pr.ld_dst = latent;
-            mmq_ctx->run(pr, s);
-            k_group_axpy<<<g.n_tok, TB, 0, s>>>(acc_b, g_t4, g_grp + g.tok, g_grp + g.tok + g.n_tok, g_grp + g.at0,
-                                                g_w + g.at0, latent);
+            strata::moe::run_group(*mmq_ctx, gl, g, in_ring(g, 0), [&](int n) { squash(l, g_t3, n, s); }, s);
             mmq_experts += g.n;
 #endif
         };
@@ -3897,19 +3841,20 @@ struct Engine : RowBufs {
         for (const Group& g : groups) {
             const int c0 = std::max(0, (int) cached.size() - g.i0);   // (its first copied expert)
             if (c0 > 0) {
-                Sl from;
-                for (int k = 0; k < 32; ++k) from.sl[k] = k < std::min(c0, g.n) ? cached[g.i0 + k].second : -1;
+                const int n = std::min(c0, g.n);
+                strata::moe::GroupSlots from{};
+                for (int k = 0; k < n; ++k) from.p[k] = (const uint4*) (slots + (size_t) cached[g.i0 + k].second * slot_bytes);
                 const size_t used16 = (l.up_bytes + l.dn_bytes + 15) / 16;
-                k_gather_slots<<<dim3(nblk((long) used16) / 4 + 1, std::min(c0, g.n)), TB, 0, s>>>(
-                    (const uint4*) slots, (uint4*) in_ring(g, 0), from, slot_bytes / 16, l.grp_bytes / 16, used16);
+                strata::moe::k_group_weights<<<dim3(nblk((long) used16) / 4 + 1, n), TB, 0, s>>>(
+                    from, (uint4*) in_ring(g, 0), l.grp_bytes / 16, used16);
             }
             if (c0 < g.n) {
                 if (s_in)
-                    for (int k = c0; k < g.n; ++k) CK(cudaStreamWaitEvent(s_in, ring_ev[g.r0 + k], 0));
+                    for (int k = c0; k < g.n; ++k) CK(cudaStreamWaitEvent(s_in, ring_ev[g.place + k], 0));
                 for (int k = c0; k < g.n; ++k) copy_expert(g.i0 + k - (int) cached.size(), in_ring(g, k), sc);
                 if (s_in) {
-                    CK(cudaEventRecord(in_ev[g.r0], s_in));
-                    CK(cudaStreamWaitEvent(s, in_ev[g.r0], 0));
+                    CK(cudaEventRecord(in_ev[g.place], s_in));
+                    CK(cudaStreamWaitEvent(s, in_ev[g.place], 0));
                     send(s_in);
                 }
             }
@@ -3917,7 +3862,7 @@ struct Engine : RowBufs {
             for (int k = c0; k < g.n; ++k)
                 admit_from(copied[g.i0 + k - (int) cached.size()].first, in_ring(g, k));
             if (s_in)
-                for (int k = 0; k < g.n; ++k) CK(cudaEventRecord(ring_ev[g.r0 + k], s));
+                for (int k = 0; k < g.n; ++k) CK(cudaEventRecord(ring_ev[g.place + k], s));
             send(s);
         }
         for (int i = 0; i < nc && !grouped; ++i) {
@@ -4124,7 +4069,7 @@ struct Engine : RowBufs {
     // a prompt of n tokens is read, by prefill or by --serve's own loop
     void prompt_done(int n) {
         take_back();
-        if (n > GRAPH_T) freq_fade(nemo::prompt_fade_shift(n, freq_shift));
+        if (n > GRAPH_T) freq_fade(strata::moe::prompt_fade_shift(n, freq_shift));
         if (pf_q.ready()) pf_q.drop_all();
         std::fill(pf_whole.begin(), pf_whole.end(), 0);
         tier_warm();
