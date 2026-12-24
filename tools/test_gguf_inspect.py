@@ -210,9 +210,10 @@ class Inspect(unittest.TestCase):
         self.assertEqual(rep["kv_bytes_a_token"], 4 * (512 + 64) * 2)
         self.assertEqual(rep["drafter"]["layers"], 1)
 
-    def test_nemotron_shaped_model_has_layers_of_one_part_on_the_moe_engine_untested(self):
+    def test_nemotron_shaped_model_has_layers_of_one_part_on_the_moe_engine(self):
         rep = self.run_on(*nemotron_like(), context=1000)
-        self.assertIn("--arch-untested", rep["engine"])
+        self.assertIn("mantissa-gemma4", rep["engine"])
+        self.assertNotIn("--arch-untested", rep["engine"])
         self.assertEqual([(g["layers"], g["mixer"], g["ffn"]) for g in rep["groups"]],
                          [("0", "mamba2", "none"), ("1,3-4", "none", "moe_gateless"), ("2", "gqa", "none")])
         self.assertNotIn("none", {b["block"] for b in rep["blocks"]})

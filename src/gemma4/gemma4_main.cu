@@ -2243,10 +2243,10 @@ struct Engine {
         // its own path besides (its norms, its dense MLP beside the experts, GELU).  The architectures below are the
         // ones checked against llama.cpp (gpu-job's moe part: the same tokens); another whose layers are all of these
         // kinds is tried with --arch-untested, and the layer checks below still stop it at a block it does not take.
-        static const char* const kChecked[] = {"gemma4", "qwen3moe", "deepseek2"};
+        static const char* const kChecked[] = {"gemma4", "qwen3moe", "deepseek2", "nemotron_h_moe"};
         const std::string an = arch ? arch->s : std::string("?");
         if (std::find(std::begin(kChecked), std::end(kChecked), an) == std::end(kChecked) && !any_arch)
-            die("architecture " + an + ": not checked in this engine yet (it runs gemma4, qwen3moe and deepseek2; "
+            die("architecture " + an + ": not checked in this engine yet (it runs gemma4, qwen3moe, deepseek2 and nemotron_h_moe; "
                 "--arch-untested tries it when its layers are of the kinds the engine composes - tools/gguf_inspect.py)");
         arch_checked = std::find(std::begin(kChecked), std::end(kChecked), an) != std::end(kChecked);
         arch_name = an;

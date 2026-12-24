@@ -157,7 +157,18 @@ TEKKEN_NUM3_PATTERN = (
     r"|\s+(?!\S)"
     r"|\s+"
 )
-TEKKEN = ("tekken-num3",)
+# tekken (Mistral's, and NVIDIA's Nemotron 3) - LLAMA_VOCAB_PRE_TYPE_TEKKEN with ignore_merges: the same split with every
+#   digit on its own, as the models' tokenizer.json writes it (an HF Split, "Isolated")
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+TEKKEN = ("tekken-num3", "tekken")
 QWEN2 = ("qwen2", "deepseek-r1-qwen")
 GLM4 = ("glm4", "glm5")
 DEEPSEEK3 = ("deepseek-v3",)
@@ -196,7 +207,7 @@ def pre_patterns(pre: str) -> tuple:
     if pre in FLINT:
         return FLINT_PATTERNS
     if pre in TEKKEN:
-        return (TEKKEN_NUM3_PATTERN,)
+        return (TEKKEN_PATTERN if pre == "tekken" else TEKKEN_NUM3_PATTERN,)
     return (QWEN35_PATTERN,)
 
 
@@ -603,8 +614,8 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
                                "turn)" if tk.pre in DEEPSEEK3 else
                                ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_FLINT, its regexes in turn)"
                                if tk.pre in FLINT else
-                               ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3, the tokenizer.json "
-                               "regex its comment quotes)" if tk.pre in TEKKEN else
+                               ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_%s, the tokenizer.json "
+                               "regex its comment quotes)" % tk.pre.upper().replace("-", "_") if tk.pre in TEKKEN else
                                ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)" if tk.spm else
                                ".ref/llama.cpp src/llama-vocab.cpp (qwen4: LLAMA_VOCAB_PRE_TYPE_QWEN35 with "
                                "ignore_merges)" if tk.pre == "qwen4" else

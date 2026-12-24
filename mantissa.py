@@ -4086,8 +4086,8 @@ def any_option_args(a, ap) -> None:
 # with it): the file's header looked at first (tools/model_add.py: hf_quant's ranged read, gguf_inspect's engine), then
 #   * Qwen4-35B-A3B, Gemma 4 26B-A4B, Inkling 2 Mini: their own setup, as --qwen-repo / --gemma4-repo / --inkling-repo
 #     (or -gguf, or unsloth's own quant) would run it;
-#   * another mixture-of-experts model the MoE engine composes (mantissa-gemma4: qwen3moe and deepseek2 checked against
-#     llama.cpp, any other of its blocks with --arch-untested): set_up_moe below - downloaded pinned to the repository's
+#   * another mixture-of-experts model the MoE engine composes (mantissa-gemma4: qwen3moe, deepseek2 and nemotron_h_moe
+#     checked against llama.cpp, any other of its blocks with --arch-untested): set_up_moe below - downloaded pinned to the repository's
 #     commit and checked by sha256 (or used where it is), its tokenizer and chat template written from it, a config of its
 #     own, mantissa-<model>-<quant>.json; text only and without a drafter, not measured by Mantissa;
 #   * every other model llama.cpp runs (dense ones among them): the same set_up_moe, on llama.cpp's own release

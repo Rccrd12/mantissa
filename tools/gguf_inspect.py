@@ -102,7 +102,8 @@ ENGINES = {"qwen4exp": "mantissa (src/program, the Qwen4 engine)",
            "inkling2": "mantissa-ik2 (src/ik2)", "inkling2_loop": "mantissa-ik2 (src/ik2)",
            "gemma4": "mantissa-gemma4 (src/gemma4, the MoE engine: Gemma 4's mixture-of-experts models)",
            "qwen3moe": "mantissa-gemma4 (src/gemma4, the MoE engine: checked on Qwen3-30B-A3B)",
-           "deepseek2": "mantissa-gemma4 (src/gemma4, the MoE engine: checked on GLM-4.7-Flash)"}
+           "deepseek2": "mantissa-gemma4 (src/gemma4, the MoE engine: checked on GLM-4.7-Flash)",
+           "nemotron_h_moe": "mantissa-gemma4 (src/gemma4, the MoE engine: checked on Nemotron-Labs-Cascade-3-30B-A3B)"}
 # the blocks the MoE engine (src/gemma4/gemma4_main.cu) composes a layer from, read from the ModelSpec: a mixture-of-
 # experts model of another architecture made only of these runs there with --arch-untested
 MOE_ENGINE_BLOCKS = {"gqa", "swa", "mla", "mamba2", "moe", "moe_gate_up", "moe_gateless", "shexp", "dense_ffn",
@@ -495,6 +496,8 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         report["engine"] = None                       # (mantissa-gemma4 runs the mixture-of-experts ones only)
     if arch == "gemma4" and first_num(am.get("embedding_length_per_layer_input")):
         report["engine"] = None                       # (per-layer embeddings, E2B / E4B: gemma4_main.cu refuses them)
+    if arch == "nemotron_h_moe" and not {b["block"] for b in blocks} <= MOE_ENGINE_BLOCKS:
+        report["engine"] = None                       # (its larger models' experts sit between two projections)
     if report["engine"] is None and n_expert and arch not in ENGINES and {b["block"] for b in blocks} <= MOE_ENGINE_BLOCKS:
         report["engine"] = ("mantissa-gemma4 --arch-untested (the MoE engine: every block is one it composes; " + str(arch) +
                             " not checked against llama.cpp yet: the server checks it at its first load, serve/arch_check.py)")

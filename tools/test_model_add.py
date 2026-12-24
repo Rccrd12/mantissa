@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import model_add as MA  # noqa: E402
 import strata_tokenizer as ST  # noqa: E402
-from test_gguf_inspect import deepseek_like, header, mixtral_like, qwen4exp  # noqa: E402
+from test_gguf_inspect import deepseek_like, header, mixtral_like, nemotron_like, qwen4exp  # noqa: E402
 
 
 def with_tokenizer(meta: dict, model="gpt2", pre="qwen2", template=True) -> dict:
@@ -109,6 +109,13 @@ class Verdict(unittest.TestCase):
         self.assertEqual((v["ok"], v["family"], v["untested"]), (True, "moe", True))
         self.assertIn(MA.UNTESTED, v["warnings"])
 
+    def test_nemotron_3_goes_to_the_moe_engine_checked(self):
+        meta, t = nemotron_like()
+        v = MA.look(self.file(with_tokenizer(meta, pre="tekken"), t))
+        self.assertEqual((v["ok"], v["family"], v["untested"]), (True, "moe", False), v["problems"])
+        meta, t = nemotron_like(latent=True)                  # (its larger models: a block Mantissa has not got)
+        self.goes_to_llama(MA.look(self.file(with_tokenizer(meta, pre="tekken"), t)))
+
     def test_flint_stays_on_the_moe_engine(self):
         meta, t = qwen3moe()
         meta = {k.replace("qwen3moe.", "flint."): v for k, v in meta.items()}
@@ -165,7 +172,7 @@ class Verdict(unittest.TestCase):
                          "Qwen3.8-Flash-Next")                  # (its header's base name, as its own model)
 
     def test_every_pre_the_route_takes_is_one_the_tokenizer_reads(self):
-        for pre in ("qwen2", "glm4", "deepseek-v3", "flint", "qwen35"):
+        for pre in ("qwen2", "glm4", "deepseek-v3", "flint", "tekken", "qwen35"):
             self.assertIsNone(MA.tokenizer_problem({"tokenizer": {"model": "gpt2", "pre": pre}}))
             self.assertIn(pre, ST.KNOWN_PRE)
 
@@ -185,6 +192,11 @@ class PreTokenizers(unittest.TestCase):
                          ["Hello", ",", " World", "!", " It's", " ", "123", "45", " apples", "."])
         self.assertEqual(self.split("flint", "你好世界 カタカナ"), ["你好世界", " ", "カタカナ"])
         self.assertEqual(len(ST.pre_patterns("flint")), 3)
+
+    def test_tekken_cuts_words_at_case_changes_and_numbers_by_the_digit(self):
+        self.assertEqual(self.split("tekken", "camelCaseWords and HTTPServer"),
+                         ["camel", "Case", "Words", " and", " HTTPServer"])
+        self.assertEqual(self.split("tekken", "It's 123 //\n"), ["It", "'s", " ", "1", "2", "3", " //\n"])
 
     def test_glm4_and_deepseek3(self):
         self.assertEqual(self.split("glm4", "abc 12345"), ["abc", " ", "123", "45"])
