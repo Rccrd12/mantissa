@@ -10,7 +10,7 @@ import {api, ctxfmt, esc, fmt, here, isPhone, modelName, relTime} from "./lib.js
 import {S, confirmDialog, copyText, covering, emit, openDialog, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {showView} from "./sidebar.js";
-import {confirmContext, ctxEstimate, ctxHint, ctxStops, ctxStopsIn, loadCtxInfo, loadTime} from "./server.js";
+import {confirmContext, ctxEstimate, ctxHint, ctxStops, ctxStopsIn, loadCtxInfo} from "./server.js";
 import {CtxSlider, Icon, Menu, MenuItem, MenuSep, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {Mn} from "./monitor.js";
 import {Picker, draftName, gbText, groupsOf, pickOf, weigh} from "./picker.js";
@@ -552,7 +552,7 @@ export function RunningContext({id, small}) {
     if (e && e.vram && e.gb > e.vram * 0.6) warns.push("Leaves little GPU memory: answers slow down and it may not start.");
     // (8 GB kept for the system: the pinned cache comes out of the RAM the experts not in VRAM use)
     if (e && e.ram && e.free != null && e.delta > e.free - 8) warns.push("Needs more RAM than is free: answers slow down and it may not start.");
-    warns.push(`Reloading takes ${loadTime()}. Your chats stay.`);
+    warns.push("Reload the model to apply the change.");
   }
   const reload = async () => { if (await confirmContext(v, chatTokens())) setPick(null); };
   return html`<${CtxSlider} id=${id} label=${small ? "" : undefined} value=${v} now=${c.context} stops=${stops} disabled=${!!r || !!MS.restart}
