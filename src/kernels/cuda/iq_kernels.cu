@@ -1954,15 +1954,8 @@ void iq_dequant_gu_f16_mixed(int gate_type, int up_type, const void* gate, const
     check("iq_dequant_gu_f16_mixed");
 }
 
-// MANTISSA_HIT_GY=n: the grouped kernels' block rows (default 24, Basalt's; 0: one a possible group, as before)
-static int hit_grid_rows() {
-    static const int n = [] {
-        const char* e = std::getenv("MANTISSA_HIT_GY");
-        const int v = e != nullptr && *e != '\0' ? std::atoi(e) : 24;
-        return v <= 0 ? (1 << 30) : v;
-    }();
-    return n;
-}
+// the grouped kernels' block rows (Basalt's)
+constexpr int kHitGridRows = 24;
 
 // MANTISSA_EXPERT_FUSE=0: swiglu and the q8_1 quantize as two kernels over every possible entry again (A/B runs)
 static bool expert_fuse() {
@@ -2029,10 +2022,10 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
-    // block rows: at most hit_grid_rows() (the kernels stride over the groups past it), where every possible group had
+    // block rows: at most kHitGridRows (the kernels stride over the groups past it), where every possible group had
     // its own (cap_groups: a verify window's 64, most of them empty, each block row cap x (2 n_ff + n_embd) / 8 blocks
     // that started only to return)
-    const int64_t gy = std::min<int64_t>(cap_groups, (int64_t) hit_grid_rows());
+    const int64_t gy = std::min<int64_t>(cap_groups, (int64_t) kHitGridRows);
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (L.u_type >= 0 && L.u_type != L.gu_type) {
         // a mixed layer: the gate rows by their type, the up rows by theirs (two launches, the same products)

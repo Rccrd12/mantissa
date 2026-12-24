@@ -8,7 +8,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <initializer_list>
 
 namespace strata::kernels {
 namespace {
@@ -906,54 +905,13 @@ __global__ void __launch_bounds__(THREADS) gr_norm_reg_kernel(GrMulti m) {
 // T=8 65.7 / 38.1 (406 / 243 for the 8 sizes together); 1 and 2 rows a block within the noise of each other at T <= 2,
 // 4 rows ahead from T = 3, and 4, 8 or 16 rows of the up step within 1% of each other (8: no spill at any T).
 FusedGrChoice g_choice = {{2, 2, 4, 4, 4, 4, 4, 4}, {8, 8, 8, 8, 8, 8, 8, 8}, 1};
-bool g_choice_read = false;
-bool g_choice_explicit = false;   // set by an environment variable or fused_gr_set_choice
+bool g_choice_explicit = false;   // set by fused_gr_set_choice
 
-void parse_table(const char* name, int* out, std::initializer_list<int> allowed) {
-    const char* e = std::getenv(name);
-    if (!e || !*e) return;
-    int v[kFusedGrMaxT];
-    int n = 0;
-    const char* s = e;
-    while (*s && n < kFusedGrMaxT) {
-        char* end = nullptr;
-        const long x = std::strtol(s, &end, 10);
-        if (end == s) break;
-        bool ok = false;
-        for (int a : allowed) ok = ok || a == x;
-        if (!ok) {
-            std::fprintf(stderr, "mantissa: %s=%s: %ld is not one of the choices, ignored\n", name, e, x);
-            return;
-        }
-        v[n++] = (int) x;
-        s = end;
-        while (*s == ',' || *s == ' ') ++s;
-    }
-    if (n == 1 || n == kFusedGrMaxT) g_choice_explicit = true;
-    if (n == 1) for (int k = 0; k < kFusedGrMaxT; ++k) out[k] = v[0];
-    else if (n == kFusedGrMaxT) for (int k = 0; k < kFusedGrMaxT; ++k) out[k] = v[k];
-    else std::fprintf(stderr, "mantissa: %s=%s: one value or %d, ignored\n", name, e, kFusedGrMaxT);
-}
-
-const FusedGrChoice& choice() {
-    if (!g_choice_read) {
-        g_choice_read = true;
-        parse_table("MANTISSA_HC_DOWN_QS", g_choice.down, {0, 1, 2, 4});
-        parse_table("MANTISSA_HC_UP_PF", g_choice.up, {0, 4, 8, 16});
-        const char* e = std::getenv("MANTISSA_HC_NORM_REG");
-        if (e && *e) {
-            g_choice.norm = e[0] != '0';
-            g_choice_explicit = true;
-        }
-    }
-    return g_choice;
-}
 // The choice for an (n_embd, hc_lr) instance: the defaults were measured on Qwen4 35B-A3B's 2048 / 256, so the
 // other instance keeps the kernels of before unless asked.
 constexpr FusedGrChoice kBefore = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}, 0};
 template <int N> const FusedGrChoice& choice_for() {
-    const FusedGrChoice& c = choice();
-    return N == 2048 || g_choice_explicit ? c : kBefore;
+    return N == 2048 || g_choice_explicit ? g_choice : kBefore;
 }
 
 template <int N, int LR, class P>
@@ -1119,9 +1077,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     }
 }
 
-FusedGrChoice fused_gr_choice() { return choice(); }
+FusedGrChoice fused_gr_choice() { return g_choice; }
 void fused_gr_set_choice(const FusedGrChoice& c) {
-    choice();
     g_choice = c;
     g_choice_explicit = true;
 }

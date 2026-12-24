@@ -97,7 +97,7 @@ The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine d
 
 AtomicChat's GGUFs leave out the model's MTP head, which guesses the next three tokens. unsloth's has it in a file of its own, `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.5 GB, its experts MXFP4): `--mtp FILE` loads it as it is; the BF16 one runs the same, as Q8_0. Otherwise, `tools/nemochonk_mtp_gguf.py` makes it from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`).
 
-It guesses up to two tokens a step, only while the head gives its guess a probability of 0.85 or more (`NEMO_MTP_P`), and among the vocabulary's first 32,768 rows (`NEMO_MTP_VOCAB`). After 4 steps in a row that gave one token the head rests. More guesses don't pay here: the tokens a step checks pick their own experts, and the CPU computes most of them.
+It guesses up to two tokens a step, only while the head gives its guess a probability of 0.85 or more, and among the vocabulary's first 32,768 rows. After 4 steps in a row that gave one token the head rests. More guesses don't pay here: the tokens a step checks pick their own experts, and the CPU computes most of them.
 
 The setup turns it on, and Drafting on the Models page turns it off. By hand it is off unless `--mtp` is given.
 
@@ -107,15 +107,9 @@ The engine reads a few environment variables, through the config's `env`:
 
 - `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; the setup writes 8, the best on the laptop (6 P-cores and 8 E-cores).
 - `NEMO_BATCH`: the tokens of a prompt read in one pass, 256 by default; the setup writes 8192, the fastest on the laptop.
-- `NEMO_PF_THREADS`: the threads that ask the SSD for a token's experts, 4 by default; more were no faster on the laptop.
-- `NEMO_GUESS`: the next layer's experts a generated token asks of the file cache ahead, 10 by default, 0 for none.
 - `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.
 - `NEMO_DENSE_Q=5`: the dense layers on the GPU in Q5_0 instead of Q8_0, which leaves room for twice the experts, with a perplexity 1.2-1.6% higher on code and technical prose. The config sets it; with `4` it is about 9% higher.
 - `NEMO_ATTN_IDX=0`: attention over every past position instead of only the 2,048 the indexer keeps; slower past 16K.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
-- `NEMO_FREQ_SHIFT`, `NEMO_FREQ_HALF`: how fast the GPU cache forgets the prompt's experts, 8 and 128 by default; `NEMO_ADMIT`: the experts a token can admit, 16.
-- `NEMO_MTP_PAUSE_AFTER`, `NEMO_MTP_PAUSE`: after 4 steps in a row that gave one token the head rests 16 tokens; 0 never rests.
-- `NEMO_MTP_P`: the head's least probability for a guess, 0.85 by default, 0 to guess always.
-- `NEMO_MTP_VOCAB`: the vocabulary's first rows the head guesses among, 32768 by default, 0 for all of them.
-- `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none; `NEMO_CKPT_EVERY` the generated tokens between two, 128 by default.
+- `NEMO_CKPT`: the checkpoints kept, 8 by default, one every 128 generated tokens, 0 for none.

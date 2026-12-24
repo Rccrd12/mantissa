@@ -234,7 +234,7 @@ half the experts', half the dense) and its launches - each 2 us and more whateve
 
 A prompt goes the cache path's way with every expert a hit; the attention's flash kernel reads an FP8 cache too
 (the tile's bytes by `cp.async`, FP16 of them in shared memory), and a looped layer's gates are cuBLAS products
-over a chunk. A short prompt - a chat turn, up to 96 tokens (`IK2_RG_SLOTS`) - has its experts read by groups, an
+over a chunk. A short prompt - a chat turn, up to 96 tokens - has its experts read by groups, an
 expert's blocks once for up to 8 of its tokens, instead of decoded to FP16 for a GEMM: 12 new tokens take 56 ms
 (were 118).
 
@@ -280,7 +280,7 @@ The default config keeps every expert in VRAM with a context of 344,064 and the 
 Thinking off (`reasoning_effort` `none`, `enable_thinking` false) has the prompt open the answer's text segment:
 the model has no switch for its thinking, only the effort level, and at the lowest it still thinks a little.
 
-Not done: two GPUs with a loop (the engine refuses them), the loop in the layer-major prompt passes (`IK2_SUP`: off
+Not done: two GPUs with a loop (the engine refuses them), the loop in the layer-major prompt passes (off
 for a looped model), a second card for the KV cache (a million tokens is 16 GiB of it), the drafter's own launches
 as a graph (2-3 ms a step now).
 

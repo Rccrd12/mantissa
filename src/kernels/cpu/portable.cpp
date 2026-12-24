@@ -102,6 +102,7 @@ void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*,
 void iq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-2 i-quant kernel");
 }
+void iq256_set_row_prefetch(bool) noexcept {}
 void iq256_set_q5k_fused(bool) noexcept {}
 bool iq256_rows1_supported(int) noexcept { return false; }
 void iq256_rows1(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {

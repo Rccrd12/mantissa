@@ -78,7 +78,6 @@ What the setup writes into the config's `"args"`, and why:
 | `MANTISSA_PLE_RAM` (environment) | auto | the n-gram table read into RAM, when the RAM left after the experts holds it with 6 GB to spare, on a thread of its own while the rows keep coming from the drive: each verify window then stops waiting for the drive. `0` never, `1` whenever the RAM can be allocated; Low memory (`MANTISSA_SPILL=1`) keeps it on the drive |
 | `MANTISSA_PLE_OVERLAP` (environment) | 1 | a verify window starts while its n-gram rows are still being read, and waits for them only at layer 1, which uses them: the embedding and layer 0 hide the read; the same rows. `0`: read before the window, as before |
 | `MANTISSA_LOOKUP_ALONE` (environment) | 1 | with drafting off, prompt lookup drafts on its own, windows up to 8 tokens, without running the MTP drafter for a first guess each round; the same tokens. `0`: as before |
-| `MANTISSA_LOOKUP_MAX_T` (environment) | 2 more than the MTP's windows, 8 with drafting off | prompt-lookup windows up to this many tokens, at most 8; the draft policy takes a long one only where it pays, and the verifier keeps the same tokens |
 | `--ple-gguf F` | the quant's shard 2 (IQ4_NL, 11.5 GB) | the n-gram table's file. `./mantissa.sh --setup --ngram-table q8_0` downloads unsloth's Q8_0 copy (21.8 GB, relative RMSE against the BF16 original 0.0053 instead of 0.0758) and points here at it; read from the SSD row by row, it takes disk, not RAM. A setup again keeps the choice. On the 8 GB laptop it decoded as fast as IQ4_NL and its agreement with llama.cpp was the same within noise, so IQ4_NL stays the default |
 | `--cuda-loading lazy` | lazy | CUDA modules loaded on first use: eager loading also loads all of cuBLAS at the first prompt (+1.9 GB of RAM and ~240 MB of VRAM on the laptop) |
 | `--vision` | when the picture encoder is installed | the server takes images; the encoder borrows VRAM from the expert cache only while it runs |
@@ -303,13 +302,13 @@ batch: each expert's gate/up rows in parts, then, as soon as its own parts are d
 the thread that finished the last part), its down rows, with the last parts of each list a quarter of the others. Until
 2.0.1 these were three steps with a wait for every thread between them, so on a CPU with fast and slow cores (P- and
 E-cores) every layer waited twice for the slowest one. The results are the same bits. `MANTISSA_POOL_FUSED=0` keeps
-the three steps (an A/B arm), `MANTISSA_POOL_TASKS=k` sets the parts per thread (default 8 in one batch, 3 in steps).
+the three steps (an A/B arm).
 
 **The VRAM experts, a weight row once for several tokens.** In a decode window of several tokens an expert in VRAM is
 often routed by more than one of them (on JSON, windows of 8 tokens, most of them). Its gate/up and down rows are now
 read and decoded once for 4, 3 or 2 of those tokens at a time instead of once per token: each block's weights decoded
 once and applied to every token's activations, the IQ3_XXS grid read from shared memory, and the groups of experts
-shared by at most 24 rows of thread blocks (`MANTISSA_HIT_GY=n` sets the 24, 0 for one row per group). The sums are the
+shared by at most 24 rows of thread blocks. The sums are the
 same bits. `MANTISSA_HIT_MULTI=0` keeps one
 token at a time (an A/B arm). A down row of 16 calls (n_ff 512 of an i-quant) takes two a warp instead of leaving
 half of its warp idle (`MANTISSA_DOWN_H16=0`: a warp a row), and the swiglu and the q8_1 quantize between gate/up and
@@ -319,8 +318,7 @@ same bits either way.
 **The window's size after slow rounds.** DFlash 2's window takes the size that commits the most tokens a millisecond by
 each size's measured round time. A round's time moves with the experts it reads, not only with its size, so a few slow
 rounds of 8 rows could price 8 rows out, and a size not chosen is not measured again. A size not measured for 32 rounds is now tried again
-(while its drafts likely hold), its round replacing its old figure. `MANTISSA_WINDOW_RECHECK=n` sets the 32
-(0: 256, as before). Each size's figure is the lower median of its last 8 rounds, and the round that captures a
+(while its drafts likely hold), its round replacing its old figure. Each size's figure is the lower median of its last 8 rounds, and the round that captures a
 size's graph does not count: a round's time has a long tail that does not depend on its size, and a running mean carried the stalls into the figure of the size chosen most while
 a size probed a few times kept its quiet rounds (`MANTISSA_WINDOW_ROBUST=0`: the running mean, the capture counted, as before). `MANTISSA_WINDOW_TRACE=1` writes each window's choice to stderr (`WT` lines).
 
@@ -329,10 +327,8 @@ time. Without `--pcie-frac` the engine times these windows with 35% of the missi
 share, and reads the next ones the faster way.
 
 **The PCIe share (with `--pcie-frac N`).** Of a layer's experts missing from VRAM, a share goes over PCIe only on a
-layer with 4 or more of them (as Basalt does; `MANTISSA_PCIE_MIN_MISS=n` sets the 4), the ones with the most rows first
-(`MANTISSA_PCIE_BY_ROWS=0`: in routing order). `MANTISSA_PCIE_MODE=dma` moves them with the copy engine (the layer's
-blobs in one call on CUDA 12.8 or newer, `MANTISSA_DMA_BATCH=0` one call each), `kernel` with a copy kernel;
-`MANTISSA_PCIE_FRAC=x` sets the share when the config does not. On an RTX 50 with DFlash 2 the dense projections on
+layer with 4 or more of them (as Basalt does), the ones with the most rows first
+(`MANTISSA_PCIE_BY_ROWS=0`: in routing order). A copy kernel moves them. On an RTX 50 with DFlash 2 the dense projections on
 tensor cores (below) leave the GPU waiting for the CPU's experts, and a share of 0.55 with the copy kernel (scaled
 down on a link under 20 GB/s) pays where the CPU computes a missed expert slower than the link carries it: decoding
 starts at 0, and every 48 windows (and 1 GB of rows) the CPU's speed over its expert rows (the `pool multi` line's
@@ -341,9 +337,9 @@ the share changes only when two such periods in a row agree, at most 4 times. It
 is under 1.15x the link's speed (a period slowed by something else, such as Windows paging the experts out with the
 RAM full, does not turn it on: UD-IQ4_XS read 8-24 GB/s on a laptop at 99% RAM) and kept under 1.3x (the reading falls with the CPU's load: IQ3_XXS reads 23 GB/s at 0, 17-22 with the share). On the laptop the IQ3_XXS pack's rows run at 18-21 GB/s against 21-25, the UD-IQ4_XS pack's at 43-46, so the first takes it and
 the second does not (`MANTISSA_PCIE_AUTO=0`: the share at once). The copy kernel runs on a stream of its own beside
-the layer's VRAM experts, with 1 block a multiprocessor (`MANTISSA_PCIE_SIDE_BLOCKS=n`), so the link and VRAM work
+the layer's VRAM experts, with 1 block a multiprocessor, so the link and VRAM work
 at once; more blocks take SMs from the VRAM experts
-(`MANTISSA_PCIE_SIDE=0`: the copy after the VRAM experts, as before); the same bits. Elsewhere it stays off, where prose and chat lose more than JSON gains; `MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
+(`MANTISSA_PCIE_SIDE=0`: the copy after the VRAM experts, as before); the same bits. Elsewhere it stays off, where prose and chat lose more than JSON gains.
 
 **The drafter beside the verify.** The DFlash 2 drafter used to run after the verify. Its window attention now runs a block for each run of 64 keys, read once for
 all the query rows and heads that share it, instead of a block for each row and head that read every key again; the same sums to float rounding (the `dflash2_attn_parity` test checks it against a CPU
@@ -380,8 +376,7 @@ IQ4_XS and IQ3_S weights, the others keep the mat-vec. The same terms as the mat
 logits agree to a float rounding, not in bits, so a greedy answer can take another path (the laptop's JSON test
 puts a newline after its opening bracket, then writes the same items). On by
 default on compute capability 12.x (the RTX 50, where it was measured); `MANTISSA_DENSE_TC=1` takes it on 9.0 and
-newer, `=0` turns it off. `MANTISSA_DENSE_TC_MASK` picks the projections (1 GDN qkv, 2 GDN z, 4 GDN out, 8 QSA q, 16
-QSA out, 64 the output head; default 95, all).
+newer, `=0` turns it off.
 
 **The hyper-connection weights** (`hc_*`, 240 small matrices) are read straight from the GGUF's Q8_0 blocks instead
 of the pack's BF16 copy: about 320 MB of VRAM goes to the expert cache instead (on the 8 GB laptop 1354 slots instead
@@ -395,20 +390,16 @@ activations sit in shared memory without bank conflicts, the up step keeps its a
 the window's sums together, and both steps are built once a window size so a chunk's dots run side by side: the same bits. `MANTISSA_HC_UP_REG=0` brings back
 the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
 Three more kernels for the same read issue a block's loads together instead of a row at a time, and write the same
-bits: `MANTISSA_HC_DOWN_QS` splits each down row's chunks over a block's warps (1, 2 or 4 rows a block, 0 the tiles
-above), `MANTISSA_HC_UP_PF` loads 4, 8 or 16 rows of the up step ahead of their sums (0 the up step above), and
-`MANTISSA_HC_NORM_REG=1` keeps the norm's products in registers. The first two take one value, or eight separated by
-commas, one a window size. All three are on for Qwen4 35B-A3B (2 rows a block up to 2 tokens, then 4; 8 rows ahead;
-the norm in registers); `MANTISSA_HC_DOWN_QS=0 MANTISSA_HC_UP_PF=0 MANTISSA_HC_NORM_REG=0` brings back the kernels of
-before. `fused_gr_bench` (a test target) times every choice on the card, checks the bits, and prints the fastest as
-these variables.
+bits: each down row's chunks split over a block's warps, some rows of the up step loaded ahead of their sums, and the
+norm's products kept in registers. Qwen4 35B-A3B takes all three (2 rows a block up to 2 tokens, then 4; 8 rows ahead).
+`fused_gr_bench` (a test target) times every choice on the card, checks the bits and prints the fastest.
 
 **Reading a prompt: three parts from Strata** ([Strata](https://github.com/Niko1221/Strata), MIT), each against the path
 it replaced on the card by `pf_hc_gdn_parity`:
 
 * The hyper-connection read's up projection and its mix are one kernel, so the 4 x n_embd floats per token the
   projection wrote and the mix read back are never stored. `MANTISSA_HC_UPMIX=0` keeps the cuBLAS projection and the
-  mix; `MANTISSA_HC_UPMIX_MIN_T` (33) is the shortest chunk that takes it.
+  mix; chunks under 33 tokens take those too.
 * The GDN recurrence takes the value heads of a key head in one thread, its inputs copied in blocks of 8 tokens while
   the block before computes, and its norm a warp per head: the same bits. `MANTISSA_GDN_KEYHEAD=0` keeps the
   pipelined kernel, `MANTISSA_GDN_PIPELINE=0` the columns kernel of before, `MANTISSA_GDN_NORM_WARP=0` the block norm.
@@ -428,7 +419,7 @@ where Strata's fused kernels read every streamed chunk's experts, MMQ's q8_1 row
 for a chunk under 2,048 tokens (`MANTISSA_PREFILL_FUSED_BUFS=0` sizes them for every chunk), the FP16 layer (IQ1_M)
 gathers one expert's rows at a time, and the hyper-connection read's intermediate sits in the region the halves share.
 `--prefill auto` then picks the largest chunk on a 256-token grid up to 16384 (`MANTISSA_PREFILL_GRID=0`: only 8192,
-6144, 4096 and their halves; `MANTISSA_PREFILL_AUTO_MAX=n` a lower cap). Fewer, larger chunks (`MANTISSA_PREFILL_LEND_PCT=93`) were no faster on a 21,075-token prompt.
+6144, 4096 and their halves). Fewer, larger chunks were no faster on a 21,075-token prompt.
 
 **Reading a short prompt: the CPU beside the GPU.** A chunk under 2,048 tokens copies the experts it picked that are not
 in VRAM to the GPU after each layer's routing, and the CPU lane that computes them in decode used to wait. It now computes
@@ -482,19 +473,14 @@ Its switches for generating, all on by default unless the table says otherwise; 
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `MANTISSA_G4_LANE_PROMPT` | 16 | a prompt's pass of up to `--chunk` tokens: the experts missing from the cache that at most this many of its tokens picked are computed by the CPU lane while the others are copied, the fewest tokens first, as long as the lane is estimated to finish before the copies; a short prompt picks most of a layer's experts for a token or two each. `0`: every missing expert copied, as before |
 | `MANTISSA_G4_DEV_ROUTE` | on | a decode pass picks its experts on the GPU, runs the cached ones in one launch and hands the others to the CPU lane through mapped memory, with no stop on the host. `0`: the host picks them, as before |
 | `MANTISSA_G4_GRAPH` | on | each decode pass is a CUDA graph. `0`: its kernels launched one by one |
-| `MANTISSA_G4_ADMIT_MAX` | 16 | the CPU's most used experts copied into the cache after a pass, ranked over all layers. `0`: the cache stops learning. With the MTP drafter a greedy run can still differ from the last one |
-| `MANTISSA_G4_ADMIT_GAIN` | 1.5 | an expert replaces a cached one only when it has been used this many times as much |
-| `MANTISSA_G4_ADMIT_LAYER` | 2 | at most this many admissions a layer after a pass |
+| `MANTISSA_G4_ADMIT_MAX` | 16 | the CPU's most used experts copied into the cache after a pass, ranked over all layers. `0`, to compare two builds: the cache stops learning and the CPU lane takes no part of a prompt, since both follow measured times. With the MTP drafter a greedy run can still differ from the last one |
 | `MANTISSA_G4_SLOT_CLASSES` | on | the cache's slots come in the sizes of the layers' experts, so one layer's bigger experts do not size every slot. `0`: one size |
 | `MANTISSA_PIN_LIMIT_GB` | half the RAM less 0.5 GB under Windows, no cap elsewhere | the experts kept in pinned memory, layer by layer up to this many GB, and none past a layer whose pinning took VRAM away; the rest stay in pageable memory and the CPU lane computes them. Under Windows pinned memory comes out of the GPU's shared memory, half the RAM: Flint 1.1's 20 GB of experts on a 31 GB laptop, all pinned, failed to load with CUDA out of memory. Pinned layers are faster: with none pinned GLM-4.7-Flash read prompts 2-3x slower. `0`: none pinned. A layer of a type the lane does not compute, in pageable memory, keeps the lane off |
 | `MANTISSA_G4_WARM` | the server sets it to `<config>.experts-learned.bin` | how much each expert has been used, written after requests and at the end: the next start's cache begins with the experts this PC uses most instead of empty. `MANTISSA_LEARNED_EXPERTS=0`: off |
 | `MANTISSA_G4_KV_LEND` | on | the KV cache's positions a conversation has not reached hold expert slots until it reaches them: at 32K of context and a few thousand tokens, about 150 more slots on a 26B-A4B. `0`: off |
 | `MANTISSA_G4_VRAM_MARGIN_MB` | 450 | the VRAM the cache leaves free |
-| `MANTISSA_G4_POOL_SPIN_US` | 2000 | how long an idle lane thread spins for the next batch before it sleeps |
-| `MANTISSA_G4_CPU_PREFETCH` | 2048 | how far ahead the lane asks for an expert's rows, in bytes. `0`: off |
 | `MANTISSA_G4_LANE_FUSE` | on | gate, up, GELU and the quantizing in one phase of the lane |
 | `MANTISSA_G4_LANE_ONE` | on | a layer's gate/up and down rows in one batch of the lane: a down item whose expert is not ready reads its rows into the cache while it waits. `0`: two batches |
 | `MANTISSA_G4_LANE_IQ256` | on for Q5_K and the i-quants | the lane reads Q5_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1_M experts with the Qwen4 engine's kernels, each block decoded once for every token of a pass. `1`: Q4_K and IQ4_XS too; `0`: none, so IQ3_S and IQ1_M fall back to a slow path |
@@ -545,7 +531,7 @@ Engine flags: `--max-context N` (262144), `--parallel N` (1: up to 8 concurrent 
 | `IK2_CPU_Q8` | off | `1`: with `IK2_CPU`, missing Q8_0 experts (UD-Q4_K_XL's layers 20 to 23) are computed on the CPU too, not only NVFP4 ones |
 | `IK2_LAZY_CPU` | off | `1`: with `IK2_CPU`, an expert still arriving from a background (lazy) copy is computed on the CPU instead of the GPU waiting for it |
 | `IK2_LAZY_MAX`, `IK2_LAZY_PER` | 0, 0 (no limit) | the background copies in flight (batches) and the copies started in one layer visit; past either, a miss is only computed on the CPU. For a narrow PCIe link (8 GB laptop config: 2 and 1) |
-| `IK2_ROOM_MIB` | 2048 (256 when every expert stays in VRAM) | the VRAM left free beside the expert cache at load; `auto`: 256 when the cache follows the GPU's free memory (`IK2_VRAM_FOLLOW`), else `IK2_ROOM_DISPLAY_MIB` (384) when a monitor is on the GPU (NVML's display active), 256 when none is |
+| `IK2_ROOM_MIB` | 2048 (256 when every expert stays in VRAM) | the VRAM left free beside the expert cache at load; `auto`: 256 when the cache follows the GPU's free memory (`IK2_VRAM_FOLLOW`), else 384 when a monitor is on the GPU (NVML's display active), 256 when none is |
 | `IK2_VRAM_FOLLOW` | on under Windows where it can be (NVML, one GPU, one sequence, CUDA 12.5+'s virtual memory management; not when every expert stays in VRAM); off elsewhere | `0`: the expert cache keeps the size it took at load (`1` turns it on outside Windows, where no driver moves a buffer to host memory). On, before each request and every 32 tokens, it gives back chunks of its VRAM when the GPU has under `IK2_FOLLOW_FREE_MIB` - 100 MiB free (NVML's count, what nvidia-smi shows) or when Windows has put some of the engine's device buffers in host memory (the GPU Process Memory counter's Non Local Usage past its value after the first request), and takes them again, up to its size at load, once 384 MiB more than that is free and a minute has passed. A slot keeps its address (the range stays reserved); its expert is dropped as an eviction would. A NOTE line says each change |
 | `IK2_KV_GROW` | on where `IK2_VRAM_FOLLOW` is, past an 8K context | `0`: every full layer's KV rows get their memory at load, as before. On, each full visit's K and V is a reserved range of addresses with memory under its first 8,192 rows; the next rows get theirs as the conversation reaches them (4,096 at least, 1,024 ahead of the write; at a request's start for its whole prompt), the expert cache giving back what the GPU lacks for them. A short chat at 128K then reads its prompt as fast as at 64K. Rows once backed stay backed until the engine ends. |
 | `IK2_KV_GROW_FIRST` | 8192 | the rows `IK2_KV_GROW` backs at load (at least 256, rounded up to the driver's granularity) |
@@ -556,14 +542,10 @@ Engine flags: `--max-context N` (262144), `--parallel N` (1: up to 8 concurrent 
 | `IK2_GROUP_PP` | on | a prompt's layer whose experts do not fit in its pool at once runs them in two groups at a time of half the pool's slots: a group's misses never go in the slots of the group before, so the next group copies in while the one before computes (before: the link waited at every group's end for its GEMMs). `0`: one group at a time |
 | `IK2_GROUP_ALWAYS` | on | a prompt's layer whose pool holds its experts but not two layers' (no prefetch: `prefetch_layer` needs two layers' slots and 16) also runs them in groups as `IK2_GROUP_PP` does, where that makes two groups of 8 or more. Faster on an NVIDIA L4 with 5.6 GiB free. The same sums in the same order. `0`: one group where the pool holds the layer's experts |
 | `IK2_FOLLOW_FREE_MIB` | 400 under Windows, 256 elsewhere | the GPU memory `IK2_VRAM_FOLLOW` keeps free (under Windows the desktop and other programs take VRAM, and WDDM moves buffers to host memory when it runs short; elsewhere no driver does: at 400 an NVIDIA L4 with 5.45 GiB free had 379 cache slots instead of 413) |
-| `IK2_BLAS_WS_MIB` | 32 | cuBLAS's workspace, given at load so a long prompt never needs new VRAM mid-way |
 | `MANTISSA_VISION_LEND_MB` | set by the server | the on-demand image encoder's need (what `mantissa-vision --measure` found, with a `"vision"` entry that has `"gpu": true` and no `"resident"`). With `IK2_VRAM_FOLLOW` on, mantissa-ik2 lends it: before the encoder starts (`VLEND`) the expert cache gives back what the GPU lacks for it plus 128 MiB, and does not grow while it runs; after it ends (`VRECLAIM`) the cache takes those chunks again. INFO's `vision_lend` is the need when the free VRAM and the cache can hold it, else 0 (the server then keeps the encoder on the CPU). A picture that finds the GPU short at that moment is read on the CPU that once |
 | `MANTISSA_VISION_CPU_MAX_TOKENS` | 1024 | the server: the image tokens a picture gets at most when the image encoder runs on the CPU and the `"vision"` entry sets no `"max_tokens"` (mtmd scales the picture down to it, keeping its shape). Inkling 2's projector allows 4096, and a full-size screenshot took ~80 s on a laptop's CPU. `0`: the projector's own limit |
-| `IK2_FOLLOW_CHUNK_MIB` | 64 | the pieces in which the cache's VRAM is given back and taken again |
 | `IK2_VRAM_LOG` | off | `1`: the GPU's memory (used, free, this process's in host memory) on stderr at load, at each request's start, after its prompt, every 128 tokens and at its end |
 | `MANTISSA_BALLAST_MIB` | 0 | tests only: `mantissa` (Qwen4) takes this many MiB of VRAM before it loads and holds them until it ends, so a card acts as a smaller one (an 8 GB one with 2048 as a 6 GB one). `tools/tier_bench.py` sets it for each row; the setup, given it in `--env`, writes the settings of the card it leaves |
-| `IK2_SUP` | 16384 (4096 when VRAM is short) | the tokens of one layer-major prompt pass (each pass copies every expert it misses once); a pass's scratch (~280 KB a token) comes out of the expert cache |
-| `IK2_PF_P` | `0.999` | the prompt prefetch: an expert is copied ahead when the chance that some token of the layer picks it is at least this |
 | `IK2_WGMMA` | on | `0`: the mma.sync attention on Hopper too (the wgmma one needs a build with sm_90a) |
 | `IK2_ALLOC` | mmap + register | `hostalloc`: the experts' host memory by `cudaHostAlloc`, which pins ~3 GiB/s (load 110-190 s instead of ~50-75 s) |
 | `IK2_HOST` | pinned; `mmap` when every expert stays in VRAM | `mmap`: the experts read through the page cache instead of pinned (for a host without the RAM: unusably slow from network storage). With every expert in VRAM they are copied there straight from the mapped files and no pinned copy is kept (Inkling-2-Mini loads in 3 s from the page cache) |
@@ -584,4 +566,4 @@ Engine flags: `--max-context N` (262144), `--parallel N` (1: up to 8 concurrent 
 | `IK2_FLASH`, `IK2_MV`, `IK2_GROUP`, `IK2_OVERLAP`, `IK2_PREFETCH`, `IK2_SCAN`, `IK2_RELB`, `IK2_BORROW` | on | A/B switches (`0`): the paths these replaced - the attention through logits in memory, few tokens' experts through the GEMMs, no grouping, copies on the compute stream, no prefetch, plain LRU in prompt passes, no relative-bias table, no scratch lent from the cache for long prompts |
 | `IK2_DENSE` | FP16; `q8` when every expert stays in VRAM | `q8`: the dense weights kept as the GGUF's Q8_0 blocks (half an FP16 copy's bytes), a token's products straight over them, planar (`mv_q8p`); a prompt chunk decodes a matrix to FP16 for its GEMM. `f16`: the FP16 copy |
 | `IK2_PROF`, `IK2_STATS` | off | each request's time by phase; where its experts came from (cached, prefetched, copied on a miss, the CPU) |
-| `IK2_TRACE`, `IK2_POP_OUT`, `IK2_FORCE`, `IK2_LOGITS_OUT`, `IK2_MARGIN`, `IK2_VERIFY_CHECK`, `IK2_UP_MS`, `IK2_ALLOC_THREADS` | off | measurement: every layer's picks to a file; the pick counts (for `IK2_WARM`); fixed tokens fed (`--tokens` runs: two builds compared on the same text, and how often each one's pick agrees); every generated token's logits to a file (with `IK2_FORCE`: two builds' logits over the same tokens); the drafter's checks (`--draft`); the CPU lane's estimate of an expert's copy time; threads allocating host memory |
+| `IK2_TRACE`, `IK2_POP_OUT`, `IK2_FORCE`, `IK2_LOGITS_OUT`, `IK2_MARGIN`, `IK2_VERIFY_CHECK`, `IK2_UP_MS` | off | measurement: every layer's picks to a file; the pick counts (for `IK2_WARM`); fixed tokens fed (`--tokens` runs: two builds compared on the same text, and how often each one's pick agrees); every generated token's logits to a file (with `IK2_FORCE`: two builds' logits over the same tokens); the drafter's checks (`--draft`); the CPU lane's estimate of an expert's copy time |

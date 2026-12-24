@@ -1581,8 +1581,8 @@ struct Engine {
     // as long as the lane's estimated time stays under the copies' left (a copy: an expert's bytes at the link's
     // measured speed; a lane job: an average of the lane's last such passes, per job).  A short prompt uses most of a
     // layer's experts with a token or two each: copying all of them cost a model 2.5x its VRAM most of its prefill.
-    // MANTISSA_G4_LANE_PROMPT=N: an expert with up to N of the pass's tokens may go to the lane (default 16; 0: off,
-    // every missing expert copied, as before)
+    // An expert with up to lane_prompt of the pass's tokens may go to the lane.  The split follows measured times, so
+    // MANTISSA_G4_ADMIT_MAX=0, for a run that repeats, turns it off: every missing expert copied.
     int lane_prompt = 16, lane_rows = 0;
     double lane_job_s = 0;   // (the lane's measured seconds a job, 0 until a prompt pass has run on it)
     double pcie_gbs = 0;     // (the link's speed host to GPU, measured at load; 0: not measured)
@@ -1753,7 +1753,7 @@ struct Engine {
     bool use_mmq = false, use_blas = false;
     bool mm_quant = true;           // MANTISSA_G4_MMQ_Q=0: no product on MMQ, cuBLAS's kept (a debugging aid)
     bool mm_experts = true;         // MANTISSA_G4_MMQ_EXPERTS=0: the experts' products on native_mmvq (a debugging aid)
-    int mm_min = 16;
+    static constexpr int mm_min = 16;
     cublasHandle_t blas = nullptr;
     void* mm_half = nullptr;        // a pass's columns in FP16 / BF16 (cuBLAS)
 #if defined(G4_MMQ)
@@ -1780,7 +1780,6 @@ struct Engine {
             std::fprintf(stderr, "gemma4: MANTISSA_G4_MMQ=0 - every product on native_mmvq\n");
             return;
         }
-        if (const char* m = std::getenv("MANTISSA_G4_MM_MIN")) mm_min = std::max(2, std::atoi(m));
         if (const char* m = std::getenv("MANTISSA_G4_MMQ_EXPERTS")) mm_experts = std::atoi(m) != 0;
         if (const char* m = std::getenv("MANTISSA_G4_MMQ_Q")) mm_quant = std::atoi(m) != 0;
         const size_t wide_p = (size_t) (wide + 511) / 512 * 512;
@@ -2674,7 +2673,7 @@ struct Engine {
             pool = std::make_unique<g4cpu::Pool>(cpu_threads);
             pool->set_spin_us(kLaneSpin);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
-            if (const char* v = std::getenv("MANTISSA_G4_LANE_PROMPT")) lane_prompt = std::max(0, std::atoi(v));
+            if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX"); v && std::atoi(v) <= 0) lane_prompt = 0;
             lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, chunk) : cpu_max_t;
             CK(cudaHostAlloc(&h_z, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
             CK(cudaHostAlloc(&h_moe, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
@@ -2692,9 +2691,6 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_LANE_FUSE")) lane_fuse = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_LANE_ONE")) lane_one = std::atoi(v) != 0;
-        if (pool)
-            if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
-        if (const char* v = std::getenv("MANTISSA_G4_CPU_PREFETCH")) g4cpu::set_prefetch(std::atoi(v));
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_SPLIT"); !v || std::atoi(v) != 0) {
             int widest = std::max(c.head_full, c.head_swa);
             for (const Layer& l : L) if (l.mla) widest = std::max(widest, 512);   // (its latent rows: mla_split)
@@ -3820,7 +3816,6 @@ struct Engine {
                                  lane_ph[3] / iters * 1e3, lane_ph[4] / iters * 1e3);
                 }
         pool->set_spin_us(kLaneSpin);
-        if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
     }
 
     // ---- dev_pass: a decode pass's experts with no stop on the host (the kernels above k_route_dev) -----------------
@@ -3905,8 +3900,8 @@ struct Engine {
     // A copy into the cache costs the link and host memory's bandwidth that the CPU lane reads with: one admitted at
     // the decode's every miss (2 a layer, 60 a token) churns a cache that holds a seventh of the experts.  So an
     // expert comes in only when its use (--policy lfu's score) is dev_gain times the one it would push out (always into
-    // a free slot), and at most dev_admit_max a pass.  MANTISSA_G4_ADMIT_GAIN, MANTISSA_G4_ADMIT_MAX.
-    double dev_gain = 1.5;
+    // a free slot), and at most dev_admit_max a pass (MANTISSA_G4_ADMIT_MAX; 0: a run that repeats).
+    static constexpr double dev_gain = 1.5;
     int dev_admit_max = 16;   // (8 to 16: 54 -> 57% from the cache; with MTP 32 -> 33.4 tok/s on the RTX 5070 Laptop)
     long dev_skipped = 0, dev_gpu = 0, dev_cpu = 0;   // (an expert a layer a pass: in the table, not)
     std::vector<int> learn_cand, learn_adm, learn_vict;   // dev_learn's
@@ -3924,9 +3919,7 @@ struct Engine {
     }
     void dev_init() {
         if (const char* v = std::getenv("MANTISSA_G4_DEV_ROUTE")) dev_route = std::atoi(v) != 0;
-        if (const char* v = std::getenv("MANTISSA_G4_ADMIT_GAIN")) dev_gain = std::max(0.0, std::atof(v));
         if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX")) dev_admit_max = std::max(0, std::atoi(v));
-        if (const char* v = std::getenv("MANTISSA_G4_ADMIT_LAYER")) admit_per_layer = std::max(0, std::atoi(v));
         if (!dev_route || !pool || n_slots == 0 || c.n_expert > kRouteMaxE || c.n_used > 32) return;
         const int E = c.n_embd;
         int ffe_max = 0;
@@ -4084,7 +4077,7 @@ struct Engine {
             if (free_for(key, false) < 0) {
                 v = lfu_victim(li);
                 if (v < 0) continue;
-                if (score[key] < std::max(1.0, dev_gain) * score[slot_key[v]]) {
+                if (score[key] < dev_gain * score[slot_key[v]]) {
                     if (cls_size.size() > 1) continue;
                     break;   // (the rest are used less, and any slot would do)
                 }
