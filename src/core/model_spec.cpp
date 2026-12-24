@@ -1,9 +1,10 @@
 // src/core/model_spec.cpp - ModelSpec read from a GGUF header (include/strata/core/model_spec.hpp).
 //
 // A layer's kind comes from its own tensors, as tools/gguf_inspect.py reads them (ssm_* with a conv and a beta: Gated
-// DeltaNet; attn_kv_a_mqa: MLA; an indexer beside attn_q / attn_k: QSA; attn_q + attn_k or attn_qkv: GQA, sliding
-// where the metadata's pattern says so), its sizes from the architecture's metadata in llama.cpp's names - a value
-// that is an array is a layer's own (Gemma 4's head_count_kv, Qwen4's), a number is every layer's.
+// DeltaNet; ssm_in with an ssm_norm: Mamba-2; attn_kv_a_mqa: MLA; an indexer beside attn_q / attn_k: QSA; attn_q +
+// attn_k or attn_qkv: GQA, sliding where the metadata's pattern says so), its sizes from the architecture's metadata in
+// llama.cpp's names - a value that is an array is a layer's own (Gemma 4's head_count_kv, Qwen4's), a number is every
+// layer's.
 #include "strata/core/model_spec.hpp"
 
 #include <algorithm>
@@ -84,6 +85,7 @@ const char* name(AttnKind k) {
     case AttnKind::Mla: return "MLA";
     case AttnKind::GatedDeltaNet: return "Gated DeltaNet";
     case AttnKind::Qsa: return "QSA (full + indexer)";
+    case AttnKind::Mamba2: return "Mamba-2";
     case AttnKind::Custom: return "the architecture's own";
     }
     return "?";
@@ -129,12 +131,15 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
             const int l = std::atoi(t.name.c_str() + 4);
             if (l < 0 || l >= n_block) continue;
             std::string rest = t.name.substr(dot + 1);
+            bool bias = false;
             for (const char* suf : {".weight", ".bias"})
                 if (rest.size() > std::strlen(suf) && rest.compare(rest.size() - std::strlen(suf), std::string::npos, suf) == 0) {
                     rest.resize(rest.size() - std::strlen(suf));
+                    bias = suf[1] == 'b';
                     break;
                 }
-            per[(size_t) l][rest] = t.shape;
+            if (bias) per[(size_t) l].emplace(rest, t.shape);   // (a weight's shape stays, whichever comes first)
+            else per[(size_t) l][rest] = t.shape;
         }
     };
     take(first);
@@ -172,6 +177,8 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
     // llama_hparams::rope_pattern says)
     const std::vector<double> rope_pattern = m.arr("attention.rope_pattern");
     const bool gemma = starts(out.arch, "gemma");
+    // (Nemotron 3's attention has no rope whatever rope.dimension_count says, as llama.cpp runs it)
+    const bool nemotron_h = starts(out.arch, "nemotron_h");
     // (llama.cpp's rope types: NORM for these, NEOX for the others this reader meets)
     const bool rope_norm = out.arch == "llama" || out.arch == "deepseek2" || out.arch == "deepseek" ||
                            out.arch == "mistral3" || out.arch == "granitemoe" || out.arch == "glm4moe_norm";
@@ -185,6 +192,8 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
         // ---- the mixer
         if (has_prefix(t, "ssm_conv1d") && (has_prefix(t, "ssm_beta") || has_prefix(t, "ssm_ba") || has_prefix(t, "ssm_alpha")))
             at.kind = AttnKind::GatedDeltaNet;
+        else if (has(t, "ssm_in") && has(t, "ssm_conv1d") && has(t, "ssm_norm"))   // (Mamba-1 has no norm)
+            at.kind = AttnKind::Mamba2;
         else if (has(t, "attn_kv_a_mqa"))
             at.kind = AttnKind::Mla;
         else if (has_prefix(t, "attn_rel") || has_prefix(t, "attn_k_conv") || has_prefix(t, "attn_r_clip"))
@@ -212,7 +221,7 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
             // full layers' 512)
             at.rope.n_rot = swa && n_rot_swa ? n_rot_swa : (n_rot && n_rot <= at.head_k ? n_rot : at.head_k);
             at.rope.base = swa && base_swa > 0 ? base_swa : base;
-            if ((size_t) l < rope_pattern.size() && rope_pattern[(size_t) l] == 0) at.rope.n_rot = 0;
+            if (((size_t) l < rope_pattern.size() && rope_pattern[(size_t) l] == 0) || nemotron_h) at.rope.n_rot = 0;
             at.rope.freq_factors = global_rope_freqs && !swa;
             at.v_is_k = has(t, "attn_k") && !has(t, "attn_v") && !has(t, "attn_qkv");
         } else if (at.kind == AttnKind::Mla) {
@@ -225,6 +234,13 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
             at.n_head_kv = at.n_head;
             at.rope.n_rot = n_rot;
             at.rope.base = base;
+        } else if (at.kind == AttnKind::Mamba2) {
+            at.n_head = dim(t, "ssm_dt", 0);   // (a step a head)
+            at.n_head_kv = 0;
+            at.d_inner = dim(t, "ssm_out", 0);
+            at.d_conv = dim(t, "ssm_conv1d", 0);
+            at.n_group = dim(t, "ssm_norm", 1);
+            at.d_state = (int) m.num("ssm.state_size");
         }
         at.rope.neox = !rope_norm;
         at.q_norm = has(t, "attn_q_norm");
@@ -242,6 +258,7 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
         if (exps) {
             f.kind = FfnKind::Moe;
             f.gate_up_fused = has(t, "ffn_gate_up_exps");
+            f.latent = has(t, "ffn_latent_down") || has(t, "ffn_latent_up");
             f.n_expert = n_expert;
             f.n_used = n_used;
             f.n_ff_exp = n_ff_exp ? n_ff_exp : dim(t, "ffn_down_exps", 0);
@@ -262,8 +279,10 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
             f.kind = FfnKind::Dense;
             f.n_ff = dim(t, "ffn_up", 1) ? dim(t, "ffn_up", 1) : (int) m.num("feed_forward_length", 0, l);
         }
-        f.act = gemma ? Activation::GeluTanh : out.arch == "inkling2" || out.arch == "inkling2_loop" ? Activation::Custom
-                                                                                                    : Activation::SwiGlu;
+        if (gemma) f.act = Activation::GeluTanh;
+        else if (nemotron_h) f.act = Activation::ReluSquared;
+        else if (out.arch == "inkling2" || out.arch == "inkling2_loop") f.act = Activation::Custom;
+        else f.act = Activation::SwiGlu;
         L.post_attn_norm = has(t, "post_attention_norm");
         L.post_ffn_norm = has(t, "post_ffw_norm") || has(t, "post_ffw_norm_1");
         L.out_scale = has(t, "layer_output_scale");
@@ -293,6 +312,8 @@ std::string describe(const ModelSpec& s) {
         if (a.kind == AttnKind::Mla)
             k << " " << a.n_head << " heads, latent " << a.kv_lora_rank << (a.q_lora_rank ? ", q rank " + std::to_string(a.q_lora_rank) : "")
               << ", rope " << a.head_rope;
+        else if (a.kind == AttnKind::Mamba2)
+            k << " " << a.n_head << " heads of " << a.d_inner / std::max(1, a.n_head) << ", state " << a.d_state;
         else if (a.kind != AttnKind::GatedDeltaNet && a.kind != AttnKind::None)
             k << " " << a.n_head << "/" << a.n_head_kv << " heads of " << a.head_k
               << (a.head_v != a.head_k ? "/" + std::to_string(a.head_v) : "") << (a.window ? ", window " + std::to_string(a.window) : "")

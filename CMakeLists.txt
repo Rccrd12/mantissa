@@ -750,16 +750,21 @@ if(STRATA_ENABLE_CUDA)
   endif()
 
   # ---- the attention building blocks (GQA, MLA) an engine puts together from a ModelSpec ----
-  add_library(strata_blocks STATIC src/blocks/attn_blocks.cu)
+  add_library(strata_blocks STATIC src/blocks/attn_blocks.cu src/blocks/mamba2.cu)
   target_include_directories(strata_blocks PUBLIC include)
   target_link_libraries(strata_blocks PUBLIC strata_kernels)
-  set_source_files_properties(src/blocks/attn_blocks.cu PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
+  set_source_files_properties(src/blocks/attn_blocks.cu src/blocks/mamba2.cu PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
   if(STRATA_BUILD_TESTS)
     # against a CPU reference written the plain way (MLA's with K and V decompressed per head), small synthetic layers
     add_executable(attn_blocks_test tests/blocks/attn_blocks_test.cu)
     target_link_libraries(attn_blocks_test PRIVATE strata_blocks ${_strata_gpu_runtime_target})
     add_test(NAME attn_blocks_test COMMAND attn_blocks_test)
     set_tests_properties(attn_blocks_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    # the Mamba-2 mixer the same way, in passes that take back the tokens before them
+    add_executable(mamba2_test tests/blocks/mamba2_test.cu)
+    target_link_libraries(mamba2_test PRIVATE strata_blocks ${_strata_gpu_runtime_target})
+    add_test(NAME mamba2_test COMMAND mamba2_test)
+    set_tests_properties(mamba2_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   endif()
 
   add_executable(dequant_s2_parity src/kernels/dequant_s2_parity.cpp)
