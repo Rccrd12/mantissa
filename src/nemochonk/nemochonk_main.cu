@@ -24,6 +24,7 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/moe/answer_slot.hpp"
 #include "strata/moe/cpu_lane.hpp"
 #include "strata/moe/file_read.hpp"
 #include "strata/moe/group_launch.cuh"
@@ -3653,6 +3654,15 @@ struct Engine : RowBufs {
         }
     }
 
+    // the answer ended on one of the last check's kept guesses, n of them before it: the recurrence and the head's
+    // pending rows back to just after those, as if the check had stopped there
+    void mtp_cut(int n) {
+        mtp_rewind(n);
+        pos = pend_pos + n + 1;
+        pend_n = n + 1;
+        pend_tok.resize(n);
+    }
+
     // one token at position p: the logits in h_logits when want_logits
     void step(int tok, int p, bool want_logits) { step_batch(&tok, 1, p, want_logits); }
 
@@ -3669,8 +3679,9 @@ struct Engine : RowBufs {
     // Checkpoints of the recurrence: the DeltaProduct states and convolutions after position pos, in pinned host
     // memory, so a prompt that leaves the conversation a little way back (Mantissa's loop guard dropping repeats, an
     // edited last message) starts from the nearest one at or before where they part instead of position 0.  The KV
-    // caches need nothing: they are written over from there.  One every
-    // ckpt_every generated tokens, the last NEMO_CKPT of them kept (8; 0 turns off these and the prefix ones).
+    // caches need nothing: they are written over from there.  NEMO_CKPT of them (8; 0 turns off these and the prefix
+    // ones): a prompt's as it is read and at its end, and an answer's every ckpt_every tokens, its last two
+    // (answer_slot.hpp: the one at the prompt's end stays, the next message goes back to it).
     // Beside them, prefix checkpoints: the state where a request parted from the one before it after a long shared
     // start (a new chat after another: the same system prompt and tools, then another question), or where its last
     // user message starts.  They outlive reset() and keep their tokens: good for a request that starts with them
@@ -3756,6 +3767,19 @@ struct Engine : RowBufs {
             ckpt_write(c);
             c->pos = p;
         }
+    }
+    // the same after p tokens of an answer that started at position start
+    void ckpt_save_answer(int p, int start) {
+        std::vector<int> at, of;
+        for (int i = 0; i < (int) ckpts.size(); ++i)
+            if (!ckpts[i].prefix) {
+                at.push_back(ckpts[i].pos);
+                of.push_back(i);
+            }
+        const int k = strata::moe::answer_slot(at, start);
+        if (k < 0) return;
+        ckpt_write(&ckpts[of[k]]);
+        ckpts[of[k]].pos = p;
     }
     // the checkpoints a pass of T tokens from p leaves on its way: a prefix one at each of the splits inside it (toks: the
     // request's tokens from position 0), an ordinary one every ckpt_step tokens
@@ -4462,7 +4486,6 @@ int main(int argc, char** argv) {
             // (with the MTP head: each step emits the guesses the sampler agrees with and one token more)
             int a = sample(e.h_logits.data());
             emit(a);
-            bool fed_extra = false;   // (the trunk ran tokens not emitted: the conversation can't go on from it)
             while (true) {
                 if (is_eos(a)) { reason = "stop"; break; }
                 if (n_out >= max_new) break;
@@ -4477,12 +4500,19 @@ int main(int argc, char** argv) {
                     emit(out[i]);
                     if (is_eos(out[i])) { reason = "stop"; end = true; }
                     else if (n_out >= max_new) end = true;
-                    if (end) { fed_extra = i + 1 < out.size() - 1; break; }   // (out's last was never run)
+                    if (end) {
+                        // (the last token sent has not run, as without MTP: the next prompt goes on from the ones
+                        // before it, whether it ends with this answer or has more after it)
+                        if (i + 1 < out.size()) {   // (out[i] was a guess: it ran, and maybe others after it)
+                            e.mtp_cut((int) i);
+                            ctx_ids.resize((size_t) P + i + 1);
+                        }
+                        break;
+                    }
                 }
-                if (end) {
-                    if (fed_extra) { ctx_ids.clear(); e.reset(); }
-                    break;
-                }
+                if (end) break;
+                if ((int) ctx_ids.size() / e.ckpt_every != P / e.ckpt_every)
+                    e.ckpt_save_answer((int) ctx_ids.size(), (int) ids.size());
                 a = out.back();
             }
         } else {
@@ -4495,7 +4525,8 @@ int main(int argc, char** argv) {
                     if ((int) ctx_ids.size() >= e.max_ctx) { reason = "length"; break; }
                     e.step(t, (int) ctx_ids.size(), true);
                     ctx_ids.push_back(t);
-                    if (ctx_ids.size() % (size_t) e.ckpt_every == 0) e.ckpt_save((int) ctx_ids.size());
+                    if (ctx_ids.size() % (size_t) e.ckpt_every == 0)
+                        e.ckpt_save_answer((int) ctx_ids.size(), (int) ids.size());
                 }
             }
         }
