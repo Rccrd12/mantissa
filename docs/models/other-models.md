@@ -36,7 +36,7 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 |---|---|---|
 | **Qwen4-35B-A3B** | Qwen4 | The main model, measured on every release ([guide](qwen4-35b-a3b.md)) |
 | **Inkling 2 Mini** | Inkling | Measured from 4 to 24 GB ([guide](inkling-2-mini.md)) |
-| **Gemma 4 26B-A4B** | MoE | With pictures and its MTP drafter; not offered by the Windows app yet |
+| **Gemma 4 26B-A4B** | MoE | With pictures and its MTP drafter; in the Windows app from 2.2.0 |
 | **Qwen3 MoE**: Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B | MoE | Checked against llama.cpp token by token |
 | **DeepSeek 2**: GLM-4.7-Flash, DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes | MoE | Checked against llama.cpp token by token; can draft with the GGUF's own MTP block, `--mtp-nextn 1`, slower on 8 GB |
 | **Flint 1.1** | MoE | Runs after a check at its first load |
