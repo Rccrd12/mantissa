@@ -188,6 +188,32 @@ class Saved(unittest.TestCase):
         self.write({}, ["--model", "m.gguf", "--max-context", "65536"])   # another context: not measured yet
         self.assertFalse(SU.reuse_calibration(self.path))
 
+    def test_picked_in_place_of_the_models_engine(self):
+        """What is measured and saved is llama.cpp's part of the config; the rest stays its own engine's, tuning too."""
+        import llamacpp
+        home = self.path.parent / "build-llama"
+        home.mkdir()
+        llamacpp.exe(home).write_bytes(b"")
+        own = {"args": ["--model", "m.gguf", "--max-context", "32768", "--cpu-lane", "4"], "model_name": "m", "gpu": [0],
+               "installer": {"family": "gemma4", "tuned": {"tok_s": 80}}}
+        part = {"on": True, "args": ["--max-context", "16384"], "gpu": [0]}
+        self.path.write_text(json.dumps({**own, "llama": part}))
+        res = {"settings": {"--threads": "6"}, "family": "llama", "draft": None,
+               "report": {"tok_s": 28, "default_tok_s": 26, "gain": 1.1, "tried": []}}
+        measured = []
+        with mock.patch.object(llamacpp, "HOME", home), \
+                mock.patch.object(CAL, "run", side_effect=lambda cfg, *a, **kw: measured.append(list(cfg["args"])) or res):
+            self.assertTrue(SU.calibrate_config(self.path))
+            self.assertEqual(measured, [ARGS])
+            cfg = self.read()
+            self.assertEqual({k: v for k, v in cfg.items() if k != "llama"}, own)
+            self.assertEqual((cfg["llama"]["args"], cfg["llama"]["installer"]["tuned"]["tok_s"]),
+                             (["--max-context", "16384", "--threads", "6"], 28))
+            self.path.write_text(json.dumps({**own, "llama": part}))
+            self.assertTrue(SU.reuse_calibration(self.path))
+            self.assertEqual(self.read()["llama"]["args"], cfg["llama"]["args"])
+        self.assertNotEqual(cfg["llama"]["installer"]["tuned"]["key"], SU.hardware_key(own))
+
 
 if __name__ == "__main__":
     unittest.main()

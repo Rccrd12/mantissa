@@ -1,11 +1,12 @@
-// serve/web/picker.js - choosing a model: its quant, what drafts with it and whether it reads images, each with what it
-// weighs, and the whole added up.  One button loads the three together (POST /api/models/switch {file or quant,
-// settings}) or downloads what is not here yet (POST /api/pull {model, options}).  The Models page shows it as an open
+// serve/web/picker.js - choosing a model: its quant, the engine it runs on, what drafts with it and whether it reads
+// images, each with what it weighs, and the whole added up.  One button loads them together (POST /api/models/switch {file
+// or quant, settings}) or downloads what is not here yet (POST /api/pull {model, options}; llama.cpp: POST /api/engines).  The Models page shows it as an open
 // model's body (Picker), the chat in its model menu (PickList).  What is picked waits in PICKS until it is loaded, the
 // same in both places.
 import {html, useRef, useState} from "./preact.js";
 import {api, esc, fmt, modelName, relTime} from "./lib.js";
-import {confirmDialog, emit, toast} from "./state.js";
+import {S, confirmDialog, emit, toast} from "./state.js";
+import {llamaState, updateLlama} from "./server.js";
 import {Icon, ModelLogo, Seg, Switch} from "./ui.js";
 import {Mn} from "./monitor.js";
 import {MS, RowMenu, answering, busyWord, cancelPull, isTuning, loadModels, loadOrUnload, pullPct, pullText, pulling, shownOf,
@@ -56,14 +57,20 @@ function madeBy(label) {
   return rest.length && makers.has(first) ? {name: rest.join(" "), by: first} : {name: String(label || ""), by: null};
 }
 
+// how a config, or a downloaded quant, is set on the model's own engine: {draft: the drafters it has there, now: {draft,
+// images}}; for a model on llama.cpp only, on that
+const ownOf = (x) => (x.engines ? x.engines.mantissa : {draft: x.choices.draft, now: {draft: x.settings.draft || null, images: !!x.settings.images}});
+
 // of two configs of the same files, the one the picker shows: the running one, one that can start, the setup's own, the
 // one with more to choose, the one used last
-const rank = (m) => [m.running, m.ok, !!m.written, m.choices.draft.length + (m.choices.images ? 1 : 0), m.used || 0].map(Number);
+const rank = (m) => [m.running, m.ok, !!m.written, ownOf(m).draft.length + (m.choices.images ? 1 : 0), m.used || 0].map(Number);
 const before = (a, b) => { const x = rank(a), y = rank(b), i = x.findIndex((v, j) => v !== y[j]); return i >= 0 && x[i] > y[i]; };
 
 // A model's quants, each once: {id, name, by, m | q | c (its config, a downloaded Qwen quant, or the catalog's entry), also
-// (other configs of the same files), draft (the drafters it can run with), images (whether it can read them), now (how it is
-// set, or would be), parts (bytes of each part), get (bytes of the parts not on this PC), ok, why}
+// (other configs of the same files), engine (the one it runs on: "mantissa" or "llama"), llama (how it is, or would be, set
+// on llama.cpp in place of its own engine: {why, draft, now}; null: no choice), draft (the drafters it can run with on its
+// own engine), images (whether it can read them), now (how it is set there, or would be), parts (bytes of each part), get
+// (bytes of the parts not on this PC), ok, why}
 function itemsOf(g, C) {
   const out = [];
   for (const m of g.cfgs) {
@@ -73,8 +80,8 @@ function itemsOf(g, C) {
   }
   for (const it of out) {
     const m = it.m, clash = out.some((x) => x !== it && (x.m.key || x.m.quant) === (m.key || m.quant));
-    Object.assign(it, madeBy(m.quant), {id: clash ? m.file : m.key || m.quant, ok: m.ok, why: m.missing, draft: m.choices.draft,
-      images: m.choices.images, now: {draft: m.settings.draft || null, images: !!m.settings.images}, parts: {...m.parts}, get: {}});
+    Object.assign(it, madeBy(m.quant), {id: clash ? m.file : m.key || m.quant, ok: m.ok, why: m.missing, ...ownOf(m),
+      engine: m.engine, llama: (m.engines || {}).llama || null, images: m.choices.images, parts: {...m.parts}, get: {}});
     // (set up without its drafter or its image encoder: the setup can still download them)
     const c = m.written && m.ok && m.family !== "qwen" ? C.find((x) => x.family === m.family && x.key === m.key) : null;
     if (!c) continue;
@@ -91,16 +98,16 @@ function itemsOf(g, C) {
     }
   }
   for (const q of g.quants) {
-    out.push({q, also: [], id: q.id, ...madeBy(q.quant), ok: q.can_switch, why: q.why || "set it up from Add a model", draft: q.choices.draft,
-              images: q.choices.images, now: {draft: q.settings.draft || null, images: !!q.settings.images}, parts: q.parts, get: {}});
+    out.push({q, also: [], id: q.id, ...madeBy(q.quant), ok: q.can_switch, why: q.why || "set it up from Add a model", ...ownOf(q),
+              engine: q.engine, llama: (q.engines || {}).llama || null, images: q.choices.images, parts: q.parts, get: {}});
   }
   // (one to download starts from what the model is set to now)
-  const like = g.head && g.head.settings;
+  const like = g.head && ownOf(g.head).now;
   for (const c of [...g.cat].sort((x, y) => (x.parts.model || 0) - (y.parts.model || 0))) {
     const b = (x) => (x ? x * 1e9 : null), parts = {model: b(c.parts.model), mtp: b(c.parts.mtp), images: b(c.parts.images)};
     const get = {model: parts.model};
     for (const k of ["mtp", "images"]) if (parts[k]) get[k] = c.have.includes(k) ? 0 : parts[k];
-    out.push({c, also: [], id: c.key, ...madeBy(c.quant || String(c.name).split(" · ").slice(1).join(" · ")), ok: true, why: null,
+    out.push({c, also: [], id: c.key, ...madeBy(c.quant || String(c.name).split(" · ").slice(1).join(" · ")), ok: true, why: null, llama: null,
               draft: c.choices.draft, images: c.choices.images, parts, get,
               now: {draft: !c.choices.draft.length ? null : like && c.choices.draft.includes(like.draft) ? like.draft : "mtp",
                     images: c.choices.images && (!like || !g.head.choices.images || like.images)}});
@@ -109,27 +116,33 @@ function itemsOf(g, C) {
 }
 
 // ------------------------------------------------------------------ what is picked
-export const PICKS = {};   // {a model's key: {id, draft, images}}: what was chosen and not loaded yet
+export const PICKS = {};   // {a model's key: {id, engine, draft, llamaDraft, images}}: what was chosen and not loaded yet
 
-// a model's pick: the quant (the one it runs, else the one used last, else the setup's own), and the drafter and images chosen for it - else
-// as it is set
+// a model's pick: the quant (the one it runs, else the one used last, else the setup's own), the engine, and the drafter and
+// images chosen for it - else as it is set on that engine (each has its own drafter)
 export function pickOf(g) {
   const p = PICKS[g.key] || {}, base = g.items.find((x) => x.m && (x.m === g.head || x.also.includes(g.head))) 
     || g.items.find((x) => x.c && x.c === g.cat[0]) || g.items[0];   // (none here: the one the catalog lists first)
   const it = g.items.find((x) => x.id === p.id) || base;
   if (!it) return null;
-  const draft = it.draft.includes(p.draft) ? p.draft : it.now.draft, images = it.images ? p.images ?? it.now.images : false;
-  const set = {...(it.draft.length && draft !== it.now.draft ? {draft} : {}), ...(it.images && images !== it.now.images ? {images} : {})};
+  const engine = it.llama && (p.engine === "mantissa" || (p.engine === "llama" && !it.llama.why)) ? p.engine : it.engine;
+  const onLlama = engine === "llama", {draft: drafts, now} = onLlama && it.llama ? it.llama : it;
+  const own = it.draft.includes(p.draft) ? p.draft : it.now.draft;
+  const draft = !(onLlama && it.llama) ? own : drafts.includes(p.llamaDraft) ? p.llamaDraft : now.draft;
+  const images = it.images ? p.images ?? now.images : false;
+  const set = {...(engine !== it.engine ? {engine} : {}), ...(drafts.length && draft !== now.draft ? {draft} : {}),
+               ...(it.images && images !== now.images ? {images} : {})};
   const w = weigh(it, draft, images);
   // (bytes still to download for it: null when all of it is here)
   const need = Object.entries(it.get).filter(([k]) => k === "model" || (k === "mtp" ? draft === "mtp" : images)).map(([, b]) => b);
-  return {it, draft, images, set, w, base, need: need.length ? need.reduce((a, b) => a + b, 0) : null,
+  return {it, engine, onLlama, drafts, draft, own, images, set, w, base, need: need.length ? need.reduce((a, b) => a + b, 0) : null,
           touched: it !== base || Object.keys(set).length > 0};
 }
 function setPick(g, patch) {
   PICKS[g.key] = {...PICKS[g.key], ...patch};
   emit();
 }
+const setDraft = (g, p, draft) => setPick(g, p.onLlama && p.it.llama ? {llamaDraft: draft} : {draft});
 const dropPick = (g) => { delete PICKS[g.key]; emit(); };
 
 // each part as it is shown, in GB with one decimal, and their sum: what is added up is what is read (23.2 + 3.5 + 3.3)
@@ -146,8 +159,9 @@ export const gbText = (n) => `${fmt(n, 1)} GB`;
 const DRAFTS = {auto: "Auto", dflash2: "DFlash 2", mtp: "MTP", none: "Off"};
 export const draftName = (d) => DRAFTS[d] || "None";
 // "Gyro-S · MTP · Images on": a model's setup in a line
-export const setupLine = (it, draft, images) => [it.name, it.draft.length ? (draft === "none" ? "No drafting" : draftName(draft)) : null,
-  it.images ? `Images ${images ? "on" : "off"}` : null].filter(Boolean).join(" · ");
+const setupLine = (p) => [p.it.name, p.onLlama && p.it.llama ? "llama.cpp" : null,
+  p.drafts.length ? (p.draft === "none" ? "No drafting" : draftName(p.draft)) : null,
+  p.it.images ? `Images ${p.images ? "on" : "off"}` : null].filter(Boolean).join(" · ");
 
 // ------------------------------------------------------------------ loading it
 async function loadPick(g, p) {
@@ -170,7 +184,7 @@ async function loadPick(g, p) {
   toast("success", "Saved as the next model", `${name} starts the next time Mantissa starts.`, 8000);
   loadModels();
 }
-const getPick = (p) => startPull(p.it.c, {...(p.it.draft.length ? {draft: p.draft === "none" ? "none" : "mtp"} : {}), ...(p.it.images ? {images: p.images} : {})});
+const getPick = (p) => startPull(p.it.c, {...(p.it.draft.length ? {draft: p.own === "none" ? "none" : "mtp"} : {}), ...(p.it.images ? {images: p.images} : {})});
 
 // the button's word, the line beside it (`said`: the Models page says it above its list), and what stops it now
 function actionOf(g, p) {
@@ -188,28 +202,35 @@ function actionOf(g, p) {
     return {word: gb(need) ? `Download ${gbText(gb(need))}` : "Set it up", icon: "download", run: () => getPick(p), warn: !!mine,
             note: mine ? `It stopped: ${mine.error}` : it.get.model ? "Then load it from here." : `Adds ${what}, then load it from here.`};
   }
-  const next = !MS.data.restarts;
-  return {word: next ? "Start it next" : run && !same ? "Reload with these" : "Load", run: () => loadPick(g, p),
+  if (p.onLlama && it.llama && S.engines && !S.engines.llama.installed) {   // (llama.cpp itself first)
+    const st = llamaState(), failed = st && st.state === "failed";
+    if (st && st.state === "updating") return {llama: st};
+    return {word: "Download llama.cpp", icon: "download", run: updateLlama, warn: failed,
+            note: failed ? `It stopped: ${st.error}` : "About 0.7 GB, then load it from here."};
+  }
+  const next = !MS.data.restarts, on = {llama: "on llama.cpp", mantissa: "on Mantissa Engine"}[p.set.engine];
+  return {word: next ? "Start it next" : on ? `${run ? "Reload" : "Load"} ${on}` : run && !same ? "Reload with these" : "Load", run: () => loadPick(g, p),
           note: next ? "It applies from the next start." : run ? (same ? "Loads in a few minutes." : "The model reloads, a few minutes.")
             : "Takes a few minutes. Your chats stay."};
 }
 
 // ------------------------------------------------------------------ the pieces
-// a list of choices, one picked: a radio group whose rows are drawn by `row` (the arrow keys move the choice)
+// a list of choices, one picked: a radio group whose rows are drawn by `row` (the arrow keys move the choice; `off`: one
+// that can't be picked)
 function Radios({label, by, value, options, onChange, cls = "", row, after}) {
   const keys = (e) => {
     const d = {ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1}[e.key];
     if (!d || !e.target.matches('[role="radio"]')) return;
     e.preventDefault();
     e.stopPropagation();
-    const root = e.currentTarget, i = options.findIndex((o) => o.id === value);
-    onChange(options[(i + d + options.length) % options.length].id);
+    const root = e.currentTarget, can = options.filter((o) => !o.off), i = can.findIndex((o) => o.id === value);
+    onChange(can[(i + d + can.length) % can.length].id);
     setTimeout(() => { const b = root.querySelector('[aria-checked="true"]'); if (b) b.focus(); }, 0);
   };
   const none = !options.some((o) => o.id === value);
   return html`<div class=${`pick-list ${cls}`} role="radiogroup" aria-label=${label} aria-labelledby=${by} onKeyDown=${keys}>
     ${options.map((o) => html`<div class=${`pick-row${o.id === value ? " is-on" : ""}${o.cls || ""}`} role="presentation" key=${o.id}>
-      <button type="button" role="radio" aria-checked=${String(o.id === value)} class="pick-row__btn"
+      <button type="button" role="radio" aria-checked=${String(o.id === value)} class="pick-row__btn" disabled=${!!o.off}
         tabIndex=${o.id === value || (none && o === options[0]) ? 0 : -1} onClick=${() => onChange(o.id)}>
         <span class="pick-dot" aria-hidden="true"></span>${row(o)}</button>${after ? after(o) : null}</div>`)}</div>`;
 }
@@ -241,25 +262,32 @@ function QuantList({g, p, small}) {
       open ? "Hide the quants to download" : `${more} more to download`}</button>` : null}`;
 }
 
+// the engines a model can run on, the one Mantissa takes by itself first
+const ENGINES = [{id: "mantissa", icon: "mantissa", name: "Mantissa Engine", line: "Made for this model.", moe: "Made for mixture-of-experts models."},
+                 {id: "llama", icon: "box", name: "llama.cpp", line: "Usually slower unless the whole model fits in VRAM."}];
 const DRAFT_LINES = {auto: "Uses whichever is faster as it writes.", dflash2: "Guesses whole blocks. Best on JSON and tables.",
   mtp: "Guesses the next words, so answers come faster.", none: "The model writes on its own."};
+const draftLine = (p, d) => (p.onLlama && d === "mtp" ? "Helps most when the whole model fits in VRAM." : DRAFT_LINES[d]);
+const Default = () => html`<span class="pick-tag">Default</span>`;
 const draftGb = (it, d) => gb(it.parts[DRAFT_PART[d]]);
 
 // what loading it takes: a bar with each part's share, the parts and their sum, then the button
 function PickBar({g, p, small}) {
   const a = actionOf(g, p), w = p.w;
   const sum = `${w.parts.map((x) => `${x.label} ${gbText(x.gb)}`).join(", ")}: ${gbText(w.total)}`;
-  const pct = a.pull ? pullPct(a.pull) : null;
+  const l = a.llama, dl = a.pull ? {name: p.it.name, pct: pullPct(a.pull), text: pullText(a.pull)}
+    : l ? {name: "llama.cpp", pct: l.total ? ((l.file - 1 + l.got / l.total) / l.files) * 100 : null,
+           text: l.total ? `Downloading llama.cpp, ${fmt(l.got / 1e6)} of ${fmt(l.total / 1e6)} MB, file ${l.file} of ${l.files}` : "Downloading llama.cpp…"} : null;
   return html`<div class=${`pick-bar${small ? " pick-bar--small" : ""}`}>
     <div class="pick-sum" role="img" aria-label=${sum}>
       <span class="pick-total"><${Mn} v=${w.total} d=${1} unit="GB"/></span>
       <span class="pick-stack">${w.parts.map((x) => html`<i key=${x.id} class=${`is-${x.id}`} style=${`flex-grow:${x.gb}`}></i>`)}</span>
       <span class="pick-legend num">${w.parts.map((x) => html`<span key=${x.id} class=${`is-${x.id}`}>${x.label} ${fmt(x.gb, 1)}</span>`)}</span>
     </div>
-    <div class="pick-go">${a.pull ? html`<span class="mdl-prog"><span class="mdl-prog__bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
-          aria-valuenow=${pct == null ? undefined : pct} aria-label=${`Downloading ${p.it.name}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></span>
-          <span class="mdl-prog__txt num">${pullText(a.pull)}</span></span>
-        <button type="button" class="btn btn--secondary" onClick=${cancelPull}>Cancel</button>`
+    <div class="pick-go">${dl ? html`<span class="mdl-prog"><span class="mdl-prog__bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+          aria-valuenow=${dl.pct == null ? undefined : dl.pct} aria-label=${`Downloading ${dl.name}`}><i style=${`width:${dl.pct == null ? 4 : dl.pct}%`}></i></span>
+          <span class="mdl-prog__txt num">${dl.text}</span></span>
+        ${a.pull ? html`<button type="button" class="btn btn--secondary" onClick=${cancelPull}>Cancel</button>` : null}`
       : a.inUse ? html`<span class="pick-inuse"><${Icon} name="check" sm/>In use</span>`
       : html`<span class=${`pick-note${a.warn ? " is-warn" : ""}`} role="status">${a.said && !small ? null : a.note}</span>
         ${p.touched && !MS.restart ? html`<button type="button" class="btn btn--ghost" onClick=${() => dropPick(g)}>Undo</button>` : null}
@@ -276,11 +304,15 @@ export function Picker({g}) {
     <div class="pick-cols">
       <section class="pick-sec"><h3 id=${id("q")}>Quant</h3><${QuantList} g=${g} p=${p}/></section>
       <div class="pick-side">
+        ${it.llama ? html`<section class="pick-sec"><h3 id=${id("e")}>Engine</h3>
+          <${Radios} by=${id("e")} value=${p.engine} options=${ENGINES.map((e) => ({...e, off: e.id === "llama" && it.llama.why}))} onChange=${(engine) => setPick(g, {engine})}
+              row=${(e) => html`<span class="pick-row__text"><b class="pick-eng"><${Icon} name=${e.icon} sm/>${e.name}</b><small>${e.off || (g.family === "moe" && e.moe) || e.line}</small></span>
+                ${e.id === "mantissa" ? html`<${Default}/>` : null}`}/></section>` : null}
         <section class="pick-sec"><h3 id=${id("d")}>Drafting</h3>
-          ${it.draft.length > 1 ? html`<${Radios} by=${id("d")} value=${p.draft} options=${it.draft.map((d) => ({id: d}))} onChange=${(draft) => setPick(g, {draft})}
-              row=${({id: d}) => html`<span class="pick-row__text"><b>${draftName(d)}</b><small>${DRAFT_LINES[d]}</small></span>
-                <${Weight} n=${draftGb(it, d)} plus/>`}/>`
-            : html`<p class="pick-none">This model has no drafter.</p>`}</section>
+          ${p.drafts.length > 1 ? html`<${Radios} by=${id("d")} value=${p.draft} options=${p.drafts.map((d) => ({id: d}))} onChange=${(d) => setDraft(g, p, d)}
+              row=${({id: d}) => html`<span class="pick-row__text"><b>${draftName(d)}</b><small>${draftLine(p, d)}</small></span>
+                ${p.onLlama && d === "none" ? html`<${Default}/>` : null}<${Weight} n=${draftGb(it, d)} plus/>`}/>`
+            : html`<p class="pick-none">${p.onLlama && it.llama && it.draft.length > 1 ? "No drafting for this model on llama.cpp." : "This model has no drafter."}</p>`}</section>
         <section class="pick-sec"><h3 id=${id("i")}>Images</h3>
           ${it.images ? html`<${Radios} by=${id("i")} value=${p.images ? "on" : "off"} options=${[{id: "on"}, {id: "off"}]} onChange=${(v) => setPick(g, {images: v === "on"})}
               row=${({id: v}) => html`<span class="pick-row__text"><b>${v === "on" ? "On" : "Off"}</b><small>${v === "on" ? "Reads the pictures you attach." : "Reads text only."}</small></span>
@@ -309,14 +341,17 @@ export function PickList() {
     return html`<div class=${`pick-model${is ? " is-open" : ""}`} key=${g.key}>
       <button type="button" class="pick-model__line" aria-expanded=${String(is)} onClick=${() => toggle(g)}>
         <${ModelLogo} model=${g.head ? g.head.model : g.model} size=${28}/>
-        <span class="pick-model__text"><b>${g.name}</b><small>${setupLine(it, p.draft, p.images)}</small></span>
+        <span class="pick-model__text"><b>${g.name}</b><small>${setupLine(p)}</small></span>
         ${run ? html`<i class="pick-model__dot" role="img" aria-label="Running" title="Running"></i>` : null}
         <${Icon} name="chevron" sm cls=${`chev mdl-chev${is ? "" : " is-closed"}`}/></button>
       ${is ? html`<div class="pick-model__body">
         <${QuantList} g=${g} p=${p} small/>
-        ${it.draft.length > 1 ? html`<div class="pick-line"><span>Drafting</span><${Weight} n=${draftGb(it, p.draft)} plus/>
-          <${Seg} label="Drafting" value=${p.draft} options=${it.draft.map((d) => ({id: d, label: draftName(d), title: DRAFT_LINES[d]}))}
-            onChange=${(draft) => setPick(g, {draft})}/></div>` : null}
+        ${it.llama && !it.llama.why ? html`<div class="pick-line"><span>Engine</span>
+          <${Seg} label="Engine" value=${p.engine} options=${ENGINES.map((e) => ({id: e.id, label: e.id === "llama" ? e.name : "Mantissa", title: e.line}))}
+            onChange=${(engine) => setPick(g, {engine})}/></div>` : null}
+        ${p.drafts.length > 1 ? html`<div class="pick-line"><span>Drafting</span><${Weight} n=${draftGb(it, p.draft)} plus/>
+          <${Seg} label="Drafting" value=${p.draft} options=${p.drafts.map((d) => ({id: d, label: draftName(d), title: draftLine(p, d)}))}
+            onChange=${(d) => setDraft(g, p, d)}/></div>` : null}
         ${it.images ? html`<div class="pick-line"><span>Images</span>${p.images ? html`<${Weight} n=${gb(it.parts.images)} plus/>` : null}
           <${Switch} label="Images" on=${p.images} onChange=${(images) => setPick(g, {images})}/></div>` : null}
         <${PickBar} g=${g} p=${p} small/></div>` : null}</div>`;

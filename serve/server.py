@@ -90,6 +90,7 @@ from serve import mcp_script  # noqa: E402  (a server picked as a file: how to s
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
+import engine_choice  # noqa: E402  (tools/) a model on its own engine, or on llama.cpp picked in its place
 import llamacpp as llama_release  # noqa: E402  (tools/) llama.cpp's release: what is installed, newer ones
 import mantissa_names  # noqa: E402  (tools/) the settings' names users see (MANTISSA_*) and the older ones the code reads
 import mantissa_privacy  # noqa: E402  (tools/) the report without the user's or PC's name, nor a secret
@@ -3584,7 +3585,8 @@ class Service:
             return
         try:
             p = Path(self.config_path)
-            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+            own = json.loads(p.read_text(encoding="utf-8-sig"))
+            cfg = engine_choice.running(own)             # (what runs: its own engine's part, or llama.cpp's)
             inst = cfg.setdefault("installer", {})       # (the first change from the page: what the setup wrote first,
             if "as_set_up" not in inst:                  #  the Models page's Reset - as models.save keeps it)
                 inst["as_set_up"] = models.settings_of(cfg)
@@ -3594,6 +3596,7 @@ class Service:
             else:
                 args += ["--max-context", str(int(n))]
             cfg["args"] = models.kv_for_context(cfg, args, n)
+            cfg = engine_choice.kept(own, cfg)
             tmp = p.with_name(p.name + ".tmp")
             tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
             os.replace(tmp, p)
@@ -3820,7 +3823,7 @@ class Service:
         if not self.config_path:
             return None
         p = Path(self.config_path)
-        cfg = models.read(p)
+        cfg = engine_choice.running(models.read(p))
         if not cfg:
             return None
         try:
@@ -3862,9 +3865,10 @@ class Service:
         the last tuning changed put back as it was before it instead, and remembered so for this PC.  The running model
         starts again with them, as a saved engine setting does."""
         p = self._model_path(name)
-        cfg = models.read(p)
-        if not cfg:
+        own = models.read(p)
+        if not own:
             raise ValueError(f"{p.name}: not a config Mantissa can read")
+        cfg = engine_choice.running(own)
         fam = models.family(cfg)
         if fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
@@ -3907,7 +3911,7 @@ class Service:
         except Exception:                                   # (the config is what runs: reset all the same)
             pass
         self._tuned_hit = None
-        out = models._commit(p, cfg, new)
+        out = models._commit(p, own, engine_choice.kept(own, new))
         restarts = bool(running and out["changed"] and os.environ.get("MANTISSA_RESTART_ON_UPDATE"))
         if restarts:
             self._restart_into(p, "settings")
@@ -3939,7 +3943,7 @@ class Service:
         cfg = models.read(p)
         if cfg:
             new = json.loads(json.dumps(cfg))
-            new.setdefault("installer", {})["no_auto_tune"] = True
+            engine_choice.notes(new)["no_auto_tune"] = True
             models._commit(p, cfg, new)
 
     def tuning(self) -> bool:
@@ -3984,7 +3988,7 @@ class Service:
         p = self._model_path(name)
         if not self._is_running(p):
             raise ValueError(f"{p.name} is not the model running now: switch to it, then tune it")
-        cfg = models.read(p)
+        cfg = engine_choice.running(models.read(p))
         fam = models.family(cfg) if cfg else ""
         if not cfg or fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
@@ -4064,7 +4068,7 @@ class Service:
             except Exception as e:  # noqa: BLE001
                 err = str(e)
             self._tuned_hit = None
-            new_cfg = models.read(p)
+            new_cfg = engine_choice.running(models.read(p))
             if not ok and not cancel_ev.is_set() and err is None:
                 tuned_rec = ((new_cfg or {}).get("installer") or {}).get("tuned") or {}
                 err = tuned_rec.get("failed") or "Tuning did not finish"
@@ -4199,12 +4203,12 @@ class Service:
         return {**self.turbo_info(), "restarting_now": restarts, "changed": out["changed"]}
 
     def _picked(self, settings) -> dict:
-        """What the model picker chooses with a quant: its drafter ("draft") and whether it reads images ("images").
-        The other engine settings are model_settings'."""
+        """What the model picker chooses with a quant: the engine it runs on ("engine": engine_choice.pick), its drafter
+        ("draft") and whether it reads images ("images").  The other engine settings are model_settings'."""
         if settings is None:
             return {}
-        if not isinstance(settings, dict) or set(settings) - {"draft", "images"}:
-            raise ValueError('a switch takes the "draft" and "images" settings only')
+        if not isinstance(settings, dict) or set(settings) - {"engine", "draft", "images"}:
+            raise ValueError('a switch takes the "engine", "draft" and "images" settings only')
         if not isinstance(settings.get("images", False), bool):
             raise ValueError("Images: on or off")
         return settings
@@ -4219,7 +4223,7 @@ class Service:
         picked = self._picked(settings)
         if picked:
             models.applied(p, cfg, picked)               # (a ValueError: what is wrong, nothing saved)
-        now = models.settings_of(cfg)
+        now = {**models.settings_of(cfg), "engine": engine_choice.engine_of(cfg)}
         same = all(now.get(k) == v for k, v in picked.items())
         if self._is_running(p) and same:
             raise ValueError(f"{p.name} is the model running now")
@@ -4254,7 +4258,7 @@ class Service:
         cfg = models.read(p)
         new = models.quant_config(cfg, self.models_root(), str(key or ""))   # (a ValueError: why not)
         picked = self._picked(settings)
-        new = models.apply(new, picked) if picked else new
+        new = models.applied(p, new, picked) if picked else new
         self._restart_busy()
         running = self._is_running(p)
         models._commit(p, cfg, new)
@@ -4579,7 +4583,7 @@ class Service:
         out += self.report_speed()
         if self.config_path:
             try:
-                cfg = json.loads(Path(self.config_path).read_text(encoding="utf-8-sig"))
+                cfg = engine_choice.running(json.loads(Path(self.config_path).read_text(encoding="utf-8-sig")))
                 env = mantissa_privacy.secret_env({mantissa_names.shown(k): v for k, v in (cfg.get("env") or {}).items()})
                 out.append(f"Config: {Path(self.config_path).name}: args {' '.join(map(str, cfg.get('args') or []))}; "
                            f"gpu {cfg.get('gpu')}; env {json.dumps(env)}")
@@ -6423,7 +6427,7 @@ class LlamaService(Service):
         put in by hand, nor after the user cancelled or reset a tuning."""
         if not self.config_path or os.environ.get("MANTISSA_AUTO_TUNE", "1").strip().lower() in ("0", "off", "no", "false"):
             return False
-        cfg = models.read(Path(self.config_path)) or {}
+        cfg = engine_choice.running(models.read(Path(self.config_path)))
         inst = cfg.get("installer") or {}
         tuned = inst.get("tuned") or {}
         import calibrate as CAL
@@ -9179,11 +9183,13 @@ def make_handler(svc: Service):
                 if path == "/api/update":
                     self._update()
                     return
-                if path == "/api/engines":              # (update llama.cpp: only the app's own page)
+                if path == "/api/engines":              # (install or update llama.cpp: only the app's own page)
                     self._body()
                     if not self._own_page("an engine can be updated"):
                         return
                     try:
+                        if llama_release.installed() is None and svc.pull_slot().busy():   # (its setup may download it too)
+                            raise ValueError("a model is downloading: try again when it is done")
                         self._json(202, {"state": svc.llama_updates.start(svc.swap_llama)})
                     except ValueError as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
@@ -10579,14 +10585,17 @@ def main() -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "mantissa"
     mantissa_names.alias_env(os.environ)   # (MANTISSA_* settings under the names the code and the engine read)
-    if a.config and a.engine == "mantissa" and models.family(models.read(Path(a.config))) == "llama":
+    if a.config and a.engine == "mantissa" and models.engine(models.read(Path(a.config))) == "llama":
         try:                                            # (tuned here before, with this context and images: as it was)
             import setup as SU
             if SU.reuse_calibration(Path(a.config)):
                 print("[mantissa] the settings an earlier tuning found for this PC are back", flush=True)
         except Exception as e:  # noqa: BLE001 - the config runs as it is
             print(f"[mantissa] the earlier tuning was not read: {e}", flush=True)
-    cfg = mantissa_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    own_cfg = mantissa_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    cfg = engine_choice.running(own_cfg)                # (llama.cpp's, where it was picked in place of the model's engine)
+    if (own_cfg.get(engine_choice.KEY) or {}).get("on") and cfg is own_cfg and a.engine == "mantissa":
+        print("[mantissa] llama.cpp is not on this PC: the model runs on its own engine", flush=True)
     apply_server_env(cfg)
     with contextlib.suppress(Exception):                # (earlier runs' picture folders, a day old and their server gone)
         clean_stale_picture_dirs()
@@ -10641,6 +10650,8 @@ def main() -> int:
     # the model's own chat template (exported with its tokenizer), else the original model's.  Read before the load:
     # the config's reasoning_effort is checked here, not after the minutes of loading (#807)
     template = ChatTemplate(chat_template_path(tpath))
+    if "reasoning_effort" not in cfg and cfg is not own_cfg:   # (the model's own level, whichever engine runs it)
+        cfg = dict(cfg, reasoning_effort=mantissa_quants.model_defaults(own_cfg)[1])
     cfg = checked_config_effort(cfg, template, a.engine == "mantissa")
     if a.engine == "mantissa":
         if not cfg:
@@ -10656,7 +10667,7 @@ def main() -> int:
                   f" ({lp.name}, MANTISSA_LEARNED_EXPERTS=0: off)", flush=True)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
-            sampling_defaults = mantissa_quants.model_defaults(cfg)[0]
+            sampling_defaults = mantissa_quants.model_defaults(own_cfg)[0]
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[mantissa] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
@@ -10792,7 +10803,7 @@ def main() -> int:
               f"{'' if level == svc.default_effort else f' (the config says {svc.default_effort})'}",
               flush=True)
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
-                           mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else
+                           mantissa_quants.default_thinking_budget(own_cfg) if a.engine == "mantissa" else
                            mantissa_quants.DEFAULT_THINK_BUDGET)         if svc.think_end_id is not None else 0
     if svc.think_budget:
         print(f"[mantissa] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
@@ -10820,11 +10831,11 @@ def main() -> int:
         print("[mantissa] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
-    svc.model_label = mantissa_quants.config_label(cfg)     # (configs of every release: by their installer record)
+    svc.model_label = mantissa_quants.config_label(own_cfg)     # (configs of every release: by their installer record)
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves (Settings > Usage)
-        svc.usage = usage.Ledger(usage.ledger_path(p), p.name, svc.model, models.quant_label(cfg, p))
+        svc.usage = usage.Ledger(usage.ledger_path(p), p.name, svc.model, models.quant_label(own_cfg, p))
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
@@ -10834,7 +10845,7 @@ def main() -> int:
     args = [str(x) for x in cfg.get("args") or []]
     if on_llama:
         svc.model_dir = Path(getattr(engine, "model_path", "")).resolve().parent
-        threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(cfg)), daemon=True).start()
+        threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(own_cfg)), daemon=True).start()
     elif "--gguf" in args[:-1]:                        # the model's folder: the parent of the GGUF file
         svc.model_dir = Path(args[args.index("--gguf") + 1]).resolve().parent
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(svc.model_dir)),

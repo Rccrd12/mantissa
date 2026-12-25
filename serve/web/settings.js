@@ -1136,7 +1136,7 @@ function LlamaCard({l}) {
   let tone = "", icon = "info", title, text = "", acts = null;
   if (busy) {
     tone = "accent"; icon = "download";
-    title = `Updating to ${st.to}…`;
+    title = st.first ? "Installing llama.cpp…" : `Updating to ${st.to}…`;
     text = st.phase === "installing" ? "The model loads again in a moment."
       : st.total ? `Downloading ${fmt(st.got / 1e6)} of ${fmt(st.total / 1e6)} MB, file ${st.file} of ${st.files}.` : "Downloading…";
   } else if (st && st.state === "failed" && l.newer) {
@@ -1164,7 +1164,7 @@ function LlamaCard({l}) {
   } else {
     title = "Checking for updates…";
   }
-  return have ? html`<div class=${`update${tone ? ` update--${tone}` : ""}`} aria-live="polite"><${Icon} name=${icon}/>
+  return have || busy ? html`<div class=${`update${tone ? ` update--${tone}` : ""}`} aria-live="polite"><${Icon} name=${icon}/>
     <span class="update__text"><b>${title}</b>${text ? html`<span>${text}</span>` : null}</span>
     ${acts ? html`<span class="update__acts">${acts}</span>` : null}</div>` : null;
 }
