@@ -119,4 +119,4 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_DENSE_Q=5`: the dense layers on the GPU in Q5_0 instead of Q8_0, which leaves room for twice the experts: 19.6 tok/s against 16.8 on the laptop, perplexity 1.2-1.6% higher on code and technical prose. The config sets it; `4` loses about 9%.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
-- `NEMO_CKPT`: the checkpoints kept, 8 by default, one every 128 generated tokens, 0 for none.
+- `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none: the prompt's, and the last two of an answer, one every 128 generated tokens.
