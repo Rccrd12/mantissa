@@ -756,9 +756,11 @@ def hardware_key(cfg: dict) -> str:
     g = {"name": " + ".join(x.get("name", "?") for x in gl), "vram_gb": sum(x.get("vram_gb", 0) for x in gl)}
     a = cfg.get("args", [])
     ctx = a[a.index("--max-context") + 1] if "--max-context" in a else "?"
+    inst = cfg.get("installer") or {}
     return "|".join([g.get("name", "?"), f"{g.get('vram_gb', 0):.0f}GB", cpu_info()[0], f"{ram_gb():.0f}GB",
                      cfg.get("model_name", "?"), ctx, "images" if "--vision" in a or
-                     (cfg.get("vision") and (cfg.get("installer") or {}).get("family") == "llama") else "text"])
+                     (cfg.get("vision") and inst.get("family") == "llama") else "text",
+                     *(["llama.cpp"] if inst.get("own_family") else [])])   # (in place of its own engine: engine_choice)
 
 
 def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="default", drafters: bool = False) -> bool:
@@ -771,7 +773,12 @@ def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="de
     measures the drafters in its own speed calibration)."""
     sys.path.insert(0, str(ROOT / "tools"))
     import calibrate as CAL
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    import engine_choice as EC
+    own = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    cfg = EC.running(own)                              # (what is tuned: the engine the model runs on)
+
+    def write():
+        cfg_path.write_text(json.dumps(EC.kept(own, cfg), indent=1), encoding="utf-8")
     say()
     say("  Tuning Mantissa for this PC: the output speed is measured with a few engine settings (the CPU threads, and")
     say("  for some models the CPU lane, the PCIe share or the drafter). The PC is busy meanwhile.")
@@ -794,7 +801,7 @@ def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="de
         warn(f"the tuning did not finish ({e}): the default settings stay")
         cfg.setdefault("installer", {})["tuned"] = {**when, "failed": str(e)[:300]}
         try:
-            cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            write()
         except OSError:
             pass
         return False
@@ -821,7 +828,7 @@ def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="de
         cfg["installer"]["tuned"].update(key=hardware_key(cfg), read_tok_s=rep.get("read_tok_s"),
                                          read_gain=rep.get("read_gain"))
         cfg["installer"].pop("no_auto_tune", None)
-    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    write()
     st = load_settings()
     st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": res["settings"], "tok_s": rep.get("tok_s"),
                                                            "date": when["date"],
@@ -853,7 +860,9 @@ def reuse_calibration(cfg_path: Path) -> bool:
     into its config with no measuring.  True when it was.  Settings put in by hand, or reset, stay."""
     sys.path.insert(0, str(ROOT / "tools"))
     import calibrate as CAL
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    import engine_choice as EC
+    own = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    cfg = EC.running(own)
     inst = cfg.get("installer") or {}
     now = inst.get("tuned") or {}
     known = [c for c in (load_settings().get("calibration") or {}).values()
@@ -866,7 +875,7 @@ def reuse_calibration(cfg_path: Path) -> bool:
         return False
     cfg["args"] = CAL.apply(cfg["args"], found.get("settings") or {}, "llama")
     cfg.setdefault("installer", {})["tuned"] = found
-    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    cfg_path.write_text(json.dumps(EC.kept(own, cfg), indent=1), encoding="utf-8")
     return True
 
 

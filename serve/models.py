@@ -10,7 +10,9 @@ A config's settings, as the page shows them (None: the engine's own default, or 
   Inkling (mantissa-ik2: it stops at a flag it does not know - only its own are written): parallel, cache_gb,
              prefill_chunk, cpu_threads
   Gemma 4 (mantissa-gemma4, the same: only its own): cache_gb, prefill_chunk, cpu_threads
-  a model on llama.cpp: none of its own (llama.cpp fits the model to the free memory itself)
+  a model on llama.cpp: llama_settings.KEYS (tools/)
+A model with an engine of its own can run on llama.cpp instead (tools/engine_choice.py): the settings are then those of
+llama.cpp, and its own engine's wait as they are.
 apply() writes them back into the config's "args", "env", "gpu" and "vision" - its other keys as they are."""
 from __future__ import annotations
 
@@ -26,6 +28,9 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import engine_choice  # noqa: E402  (tools/) a model on its own engine or on llama.cpp
+import llama_settings  # noqa: E402  (tools/) llama.cpp's settings, as its arguments
+import llamacpp  # noqa: E402  (tools/) llama.cpp's release
 import mantissa_names  # noqa: E402  (tools/) a setting under either of its names
 import mantissa_quants  # noqa: E402  (tools/) the quants' names users see, and each config's family
 
@@ -51,15 +56,16 @@ IK2_KEYS = ("context", "images", "gpus", "env", "parallel", "cache_gb", "prefill
 # Gemma 4 (mantissa-gemma4: one GPU, one answer at a time, text only; it stops at a flag it does not know): its expert
 # cache (--cache-gb), prompt chunk (--chunk) and CPU lane's threads (--cpu-threads: 0 none, empty the engine's own)
 GEMMA4_KEYS = ("context", "images", "gpus", "env", "cache_gb", "prefill_chunk", "cpu_threads", "draft")
-LLAMA_KEYS = ("context", "images", "gpus", "env")   # (images: its "vision" is the mmproj alone, llama.cpp runs it)
+LLAMA_KEYS = ("context", "images", "gpus", "env", *llama_settings.KEYS)   # (images: its "vision" is the mmproj alone, llama.cpp runs it)
 MISTRAL5_KEYS = ("context", "images", "gpus", "env", "draft")   # (mantissa-nemochonk: its settings through env)
 
 
 # ------------------------------------------------------------------ the engine's arguments
 def llama_args(cfg: dict) -> list:
-    """What llama.cpp starts with: the config's arguments and the model's image encoder, when it is here."""
+    """What llama.cpp starts with: the config's arguments, its drafter and the model's image encoder, when it is here."""
+    cfg = engine_choice.running(cfg)
     mm = str((cfg.get("vision") or {}).get("mmproj") or "")
-    return [str(a) for a in cfg.get("args") or []] + (["--mmproj", mm] if mm and Path(mm).is_file() else [])
+    return [str(a) for a in cfg.get("args") or []] + engine_choice.drafter_args(cfg) + (["--mmproj", mm] if mm and Path(mm).is_file() else [])
 
 
 def flag(args: list, name: str, default=None):
@@ -105,13 +111,16 @@ def _float(v, default=None):
 
 
 def family(cfg: dict) -> str:
-    """"qwen", "ik2", "gemma4", "moe", "mistral5" or "llama" (mantissa_quants.family_of, as mantissa.py and the server read it)."""
+    """"qwen", "ik2", "gemma4", "moe", "mistral5" or "llama" (mantissa_quants.family_of, as mantissa.py and the server read it):
+    what the model is set up as, also while llama.cpp runs it in its engine's place (engine)."""
     return mantissa_quants.family_of(cfg)
 
 
 def engine(cfg: dict) -> str:
     """The family whose engine runs a config, for its engine settings: "moe" (another mixture-of-experts model) runs
-    on Gemma 4's mantissa-gemma4."""
+    on Gemma 4's mantissa-gemma4, "llama" also where llama.cpp was picked in place of the model's own engine."""
+    if engine_choice.on_llama(cfg):
+        return "llama"
     return mantissa_quants.engine_family(family(cfg))
 
 
@@ -145,7 +154,7 @@ def kv_for_context(cfg: dict, args: list, ctx: int, gpus: list | None = None) ->
     args = [str(a) for a in args]
     sel = gpus_of(cfg) or [0]
     kv = flag(args, "--kv", "fp16")
-    if not is_qwen4(cfg) or len(set(sel)) > 1 or kv == "k8v4":
+    if engine_choice.on_llama(cfg) or not is_qwen4(cfg) or len(set(sel)) > 1 or kv == "k8v4":
         return args
     vram = next((g.get("vram_gb") for g in (machine_gpus() if gpus is None else gpus) if g.get("index") == sel[0]), None)
     if not vram:
@@ -260,13 +269,29 @@ def qwen_mtp(cfg: dict) -> Path | None:
 
 def choices(cfg: dict) -> dict:
     """What this config can be set to beyond what it is: a drafter and an image encoder that exist on this PC."""
-    return _choices(cfg)
+    return _choices(engine_choice.running(cfg))
+
+
+def engines(cfg: dict) -> dict | None:
+    """The engines this config can run on, for the page's Engine: {"mantissa" and "llama": {"why" (why it can't, None: it
+    can), "draft" (its drafters), "now" (how it is set there: {"draft", "images"})}}.  None: llama.cpp only."""
+    if engine_choice.only_llama(cfg):
+        return None
+    mine = cfg.get(engine_choice.KEY)
+    own = {k: v for k, v in cfg.items() if k != engine_choice.KEY}
+    s, why = settings_of(own), engine_choice.why_not(cfg)
+    there = {"draft": "none", "images": s["images"]}
+    if isinstance(mine, dict):
+        there = {"draft": llama_settings.read(mine.get("args"))["draft"], "images": bool(mine.get("images"))}
+    return {"mantissa": {"why": None, "draft": _choices(own)["draft"], "now": {"draft": s.get("draft"), "images": s["images"]}},
+            "llama": {"why": why, "draft": ["mtp", "none"] if not why and engine_choice.can_draft(cfg) else [], "now": there}}
 
 
 def _choices(cfg: dict) -> dict:
     if family(cfg) == "llama":
         images = bool(cfg.get("vision") or cfg.get("vision_off"))
-        return {"draft": [], "images": images, "text_only": not images}
+        return {"draft": ["mtp", "none"] if engine_choice.can_draft(cfg) else [], "images": images, "text_only": not images,
+                "experts": bool((engine_choice.header(cfg) or {}).get("experts"))}
     if family(cfg) == "qwen":                          # (images: the setup's mantissa-vision entry, on or kept off)
         df, mtp = qwen_dflash2(cfg) is not None, qwen_mtp(cfg) is not None
         return {"draft": (["auto"] if df and mtp else []) + (["dflash2"] if df else []) +
@@ -281,6 +306,7 @@ def _choices(cfg: dict) -> dict:
 
 # ------------------------------------------------------------------ settings <-> the config
 def settings_of(cfg: dict) -> dict:
+    cfg = engine_choice.running(cfg)
     args = cfg.get("args") or []
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
     out = {"context": _int(flag(args, "--max-context"), 32768), "gpus": gpus_of(cfg), "env": env}
@@ -296,7 +322,7 @@ def settings_of(cfg: dict) -> dict:
                    low_memory=str(mantissa_names.lookup(env, "MANTISSA_SPILL") or "0").strip() not in ("", "0"))
         return out
     if engine(cfg) == "llama":
-        out.update(images=bool(cfg.get("vision")))
+        out.update(images=bool(cfg.get("vision")), **llama_settings.read(args))
         return out
     if engine(cfg) == "mistral5":                       # (mantissa-nemochonk: its other settings are its env's)
         out.update(images=bool(cfg.get("vision")), draft="mtp" if flag(args, "--mtp") else "none")
@@ -345,6 +371,8 @@ def apply(cfg: dict, settings: dict) -> dict:
     keep the config's value."""
     if not isinstance(settings, dict):
         raise ValueError("the settings must be a JSON object")
+    if engine_choice.on_llama(cfg):
+        return engine_choice.kept(cfg, apply(engine_choice.running(cfg), settings))
     fam = engine(cfg)                                  # (another MoE model: Gemma 4's engine, its settings)
     known = QWEN_KEYS if fam == "qwen" else GEMMA4_KEYS if fam == "gemma4" else MISTRAL5_KEYS if fam == "mistral5" \
         else LLAMA_KEYS if fam == "llama" else IK2_KEYS
@@ -379,6 +407,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         if ENV_LOADER.match(k) and str((cfg.get("env") or {}).get(k)) != str(v):
             raise ValueError(f"Environment: {k} changes which programs or libraries the engine loads - not from the "
                              "page (the setup's --env sets it)")
+        if fam == "llama" and llama_settings.MANAGED_ENV.match(k) and str((cfg.get("env") or {}).get(k)) != str(v):
+            raise ValueError(f"Environment: {k} can't be set here")
         clean[k] = str(v)
     if clean:
         out["env"] = clean
@@ -399,7 +429,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     elif not s.get("images") and out.get("vision"):
         out["vision_off"] = out.pop("vision")           # (kept, so Images can be switched on again)
     if fam == "llama":
-        out["args"] = args
+        out["args"] = llama_settings.write(args, s, llama_settings.read(args), "mtp" in can["draft"], _num)
         return out
     if fam == "qwen":
         if s.get("draft") not in can["draft"]:
@@ -519,11 +549,14 @@ def shown_env(env: dict | None) -> dict:
 
 
 def shown_settings(cfg: dict) -> dict:
-    return {**settings_of(cfg), "env": shown_env(cfg.get("env"))}
+    return {**settings_of(cfg), "env": shown_env(engine_choice.running(cfg).get("env"))}
 
 
 def command(cfg: dict) -> dict:
     """What the config runs: the engine, its arguments and its environment (the page's preview, secrets masked)."""
+    if engine(cfg) == "llama":
+        args = ["--ctx-size" if a == "--max-context" else a for a in llama_args(cfg)]
+        return {"exe": llamacpp.exe_name(), "args": args, "env": shown_env(engine_choice.running(cfg).get("env"))}
     return {"exe": Path(str(cfg.get("exe") or "mantissa")).name, "args": [str(a) for a in cfg.get("args") or []],
             "env": shown_env(cfg.get("env"))}
 
@@ -706,16 +739,18 @@ def describe(path: Path, running: str | None) -> dict:
         used = None
     cur = shown_settings(cfg)
     rng = context_range(trained_context_of(cfg), cur.get("context"), family(cfg))
-    setup = dict(inst.get("as_set_up") or cur)
+    # (what the setup wrote; a setting it did not note, a newer version's, as it is)
+    setup = {**cur, **((engine_choice.running(cfg).get("installer") or {}).get("as_set_up") or {})}
     setup["env"] = shown_env(setup.get("env"))
     return {"file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
+            "engine": engine_choice.engine_of(cfg), "engines": engines(cfg),
             "shown": inst.get("shown") if family(cfg) in ("moe", "qwen", "llama") else None,   # (another model: its own name)
             "quant": quant_label(cfg, path), "key": mantissa_quants.config_key(cfg), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(folder) if folder else None,
             "size": folder_size(cfg), "parts": parts(cfg), "weights": weights_id(cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
-            "contexts": [c for c in QWEN_CONTEXTS if c <= (rng["trained"] or c)] if family(cfg) == "qwen" else CONTEXTS,
+            "contexts": [c for c in QWEN_CONTEXTS if c <= (rng["trained"] or c)] if engine(cfg) == "qwen" else CONTEXTS,
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
 
@@ -776,12 +811,12 @@ def _commit(path: Path, cfg: dict, new: dict) -> dict:
     """`new` written over the config at `path` (`cfg` as it was): its settings before kept beside it (<config>.prev), and
     the first time the page changes it, what the setup wrote (installer.as_set_up).  "changed": the engine's command or
     environment is not what it was - a restart is due (a Turbo marker alone is not one)."""
-    engine = ("args", "env", "gpu", "vision", "vision_off")
-    changed = any(new.get(k) != cfg.get(k) for k in engine)
+    a, b = engine_choice.running(new), engine_choice.running(cfg)
+    changed = any(a.get(k) != b.get(k) for k in ("exe", "args", "env", "gpu", "vision", "vision_off"))
     if new == cfg:
         return {"changed": False}
-    inst = new.setdefault("installer", {})
-    if "as_set_up" not in inst:
+    inst = engine_choice.notes(new)
+    if "as_set_up" not in inst and engine_choice.engine_of(new) == engine_choice.engine_of(cfg):
         inst["as_set_up"] = settings_of(cfg)
     prev = Path(path).with_name(Path(path).name + ".prev")
     prev.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
@@ -802,11 +837,17 @@ def save(path: Path, settings: dict) -> dict:
 
 def applied(path: Path, cfg: dict, settings: dict) -> dict:
     """The config `cfg` at `path` with `settings` written into it (apply), a drafter or an image encoder of the model's
-    other quants among what they can switch on (with_shared_parts) - written into it only once they are."""
+    other quants among what they can switch on (with_shared_parts) - written into it only once they are.  Its "engine"
+    (the picker's): the engine the rest is for, and the config runs on."""
     full = with_shared_parts(cfg, Path(path).parent)
-    new = apply(full, settings)
-    for k in ("mtp_off", "vision_off"):
-        if k not in cfg and k in full and new.get(k) == full[k]:
+    if isinstance(settings, dict) and "engine" in settings:
+        full, settings = engine_choice.pick(full, settings["engine"]), {k: v for k, v in settings.items() if k != "engine"}
+        new = apply(full, settings) if settings else full   # (the engine alone: its settings as they were)
+    else:
+        new = apply(full, settings)
+    now = settings_of(new) if engine_choice.on_llama(new) else {}   # (llama.cpp takes them from where they are)
+    for k, used in (("mtp_off", now.get("draft") == "mtp"), ("vision_off", now.get("images"))):
+        if k not in cfg and k in full and new.get(k) == full[k] and not used:
             new.pop(k)
     return new
 
@@ -822,7 +863,7 @@ TURBO_DRAFT = {"qwen": "mtp"}
 
 def turbo_patch(cfg: dict) -> dict:
     """The engine settings Turbo changes in `cfg` (only those that differ from what it has now), for apply()."""
-    fam, cur, can = family(cfg), settings_of(cfg), choices(cfg)
+    fam, cur, can = engine(cfg), settings_of(cfg), choices(cfg)
     patch = {}
     if (cur.get("parallel") or 1) > 1:
         patch["parallel"] = 1
@@ -883,7 +924,10 @@ def turbo_disable(path: Path) -> dict:
         else:
             new.pop("env", None)
     else:
-        new = apply(cfg, dict(note.get("before") or {}))
+        own = cfg if engine_choice.only_llama(cfg) else engine_choice.pick(cfg, engine_choice.OWN)   # (its engine's settings)
+        new = apply(own, dict(note.get("before") or {}))
+        if engine_choice.on_llama(cfg):
+            new[engine_choice.KEY]["on"] = True
     new.pop("turbo", None)
     return _commit(path, cfg, new)
 
@@ -1355,12 +1399,13 @@ def quant_home(root: Path, model: str | None) -> Path | None:
 
 def quant_options(root: Path, q: dict) -> dict:
     """What the page's picker offers for a quant downloaded here (one of downloaded_quants'), as describe() says it for
-    a config: "choices", "settings" (those its model's config keeps for it) and "parts"."""
+    a config: "choices", "settings" (those its model's config keeps for it), "parts", "engine" and "engines"."""
     p = quant_home(root, q["model"]) if q["can_switch"] and qwen_manifest(root, q["id"]) else None
     if p is None:
-        return {"choices": {"draft": [], "images": False}, "settings": {}, "parts": {"model": q["bytes"]}}
+        return {"choices": {"draft": [], "images": False}, "settings": {}, "parts": {"model": q["bytes"]}, "engines": None}
     cfg = _pointed(read(p), root, q)
-    return {"choices": choices(cfg), "settings": shown_settings(cfg), "parts": parts(cfg)}
+    return {"choices": choices(cfg), "settings": shown_settings(cfg), "parts": parts(cfg),
+            "engine": engine_choice.engine_of(cfg), "engines": engines(cfg)}
 
 
 def quant_config(cfg: dict, root: Path, key: str) -> dict:
@@ -1419,7 +1464,7 @@ def _pointed(cfg: dict, root: Path, q: dict) -> dict:
     inst = dict(out.get("installer") or {})
     inst.update(quant=new.name, qwen_quant=key, model_dir=str(new))
     out["installer"] = inst
-    return out
+    return engine_choice.carry(cfg, out)               # (on llama.cpp: as long as it reads this quant)
 
 
 def leftovers(root: Path) -> dict:

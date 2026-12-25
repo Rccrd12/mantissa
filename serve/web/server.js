@@ -434,7 +434,8 @@ export async function loadUpdate(force = false) {
 import {store} from "./lib.js";
 
 // Settings > Engines: Mantissa's engines and llama.cpp, with a newer version of it.  The server asks GitHub at most every six
-// hours; the page asks the server when it opens and as often while it stays open (app.js), and follows an update as it runs
+// hours; the page asks the server when it opens and as often while it stays open (app.js), and follows an update, or its first
+// install (picker.js), as it runs
 let enginesTimer = 0;
 export async function loadEngines(force = false) {
   try {
@@ -452,7 +453,7 @@ async function followEngines() {
   await loadEngines();
   const st = llamaState();
   if (st && st.state === "done") toast("success", `llama.cpp ${st.to} is installed`);
-  if (st && st.state === "failed") toast("error", "llama.cpp was not updated", st.error || "", 9000);
+  if (st && st.state === "failed") toast("error", st.first ? "llama.cpp was not installed" : "llama.cpp was not updated", st.error || "", 9000);
 }
 // the version to install, while there is one and nothing installs it already
 export function newerLlama() {
@@ -468,7 +469,7 @@ export function announceEngines() {
 }
 export async function updateLlama() {
   try { await api("api/engines", {method: "POST", body: {}}); }
-  catch (e) { toast("error", "The update did not start", e.message, 6000); }
+  catch (e) { toast("error", "The download did not start", e.message, 6000); }
   loadEngines();
 }
 
