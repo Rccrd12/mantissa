@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
+## 2.2.0 (2026-12-24)
 
 The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.
 
@@ -21,6 +21,9 @@ reads at 2,680 tok/s with Gemma 4 instead of 1,040: the attention reads the conv
 experts go to the GPU 16 at a time while the next layer's are copied. GLM-4.7-Flash keeps its speed after a long prompt,
 46 tok/s where it fell to 9. The drafter guesses up to 4 tokens a round and stops at an unlikely one, and the guesses
 taken from the conversation are as many as pay for themselves.
+
+**Mantissa for Windows runs Gemma 4 26B-A4B, GLM-4.7-Flash and the MoE engine's other models.** The setup left their
+engine out until now: Gemma 4 is on the Models page, and Add a model takes the others.
 
 **GLM-4.7-Flash and other files with an MTP block of their own no longer draft with it by default**: on 8 GB GLM writes 40
 tok/s with it and 51 without. `--mtp-nextn 1` turns it on.
@@ -59,6 +62,37 @@ waited one more token before it was used.
 
 **Every engine asks Windows for full speed behind other windows**, as Qwen's already did: Windows runs a program whose
 windows are all in the background on the slow cores.
+
+**A new look.** Flat dark grey panels on a near-black ground, neutral greys, tighter corners and lighter text; the light
+theme follows, and so do the setup window and the app's start. The closed sidebar is a narrow rail of icons, and only the
+last answer shows its buttons until the mouse is on another. Settings has three groups instead of five: "Connect your
+tools" is now "Use in other apps", and "Tools" is "Model tools".
+
+**Diagrams in the chat.** A `mermaid` block is drawn in the app's colours, with buttons for its code, a larger view and a
+PNG. The small mistakes models make in one are mended first; one that still can't be drawn stays code, with a button that
+asks the model for it again.
+
+**The model can ask before it starts.** When something only you can decide changes the work, it may end its answer with
+up to three questions, each with options to click. Settings › Global instructions › Questions turns it off.
+
+**Regenerate keeps the earlier answer.** The arrows under an answer go through its versions, each with the messages after
+it and the files it changed in the chat's folder.
+
+**Drafts, and an index of the questions.** Each chat keeps what you typed and did not send, except incognito ones. At the
+chat's left edge an index goes to any of your questions, a mark shows where the day changes, and Ctrl K finds settings,
+pages and actions too.
+
+**Long pasted text becomes a file**, from 4,000 characters; Ctrl Shift V pastes it as text. Settings › Appearance turns it
+off, and has the chats' Text size and Chat width too.
+
+**The PC stays awake while the model answers**, on Windows: the screen still turns off. Two more settings are off until
+you turn them on: Free the memory when idle unloads the model after 5 minutes to an hour without requests, and Tell me
+when an answer is ready sends a notification while you are in another window.
+
+**AgentionAI's Gyro quants.** Qwen4 35B A3B in Gyro-M-fast and Gyro-L-fast, Inkling 2 Mini and Mistral 5 Nano in Gyro-S and
+Gyro-M run as they are downloaded, from the Models page. Qwen's Gyro-M-fast leaves about 10 GB of RAM free on a PC with
+32, against 6-7 with GSQ-RCO's IQ3_XXS, and is better on code by perplexity (6.58 against 7.02); neither of Qwen's is the
+recommended one yet.
 
 **llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
 Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
