@@ -96,7 +96,17 @@ recommended one yet.
 
 **llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
 Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
-the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine of Mantissa's stay on it.
+the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine
+of Mantissa's start on it.
+
+**Choose the engine.** A model with an engine of Mantissa's can run on llama.cpp instead, from the Models page or the
+chat's model menu, and back: each engine keeps its settings. Mantissa's stays the default, and the Gyro quants run only
+on it.
+
+**llama.cpp's settings are on the Models page**: the VRAM kept free, the KV cache, the expert cache, the CPU threads, the
+prompt batch, drafting with the MTP of Qwen4 and Gemma 4, and any other option of `llama-server`. A new setup keeps them.
+
+**A new install gets the latest stable llama.cpp**, and v1.2.0 when that one can't be had or doesn't start.
 
 **Settings › Engines.** Mantissa Engine and llama.cpp, each with its version. Mantissa looks for a newer stable one by
 itself, says so, and installs it with a click; if the model does not start with it, the version before comes back.
