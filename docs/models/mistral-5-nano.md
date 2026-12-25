@@ -170,4 +170,4 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_HEAD_GRAPH=0`, with `NEMO_STEP`: the MTP head's guess a kernel at a time, as without the graphs. By default it is one graph.
 - `NEMO_PROMPT_SPLIT=0` or `1`: an expert only one or two of a prompt's tokens picked is computed by the CPU, or copied to the GPU too where the CPU would end last. On with `NEMO_STEP`; it matters for short messages.
 - `NEMO_KV_SLOTS=0`, with `NEMO_STEP`: no experts in the part of the attention caches a chat hasn't reached yet. By default they go there and leave as it grows.
-- `NEMO_CKPT`: the checkpoints kept, 8 by default, one every 128 generated tokens, 0 for none.
+- `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none: the prompt's, and the last two of an answer, one every 128 generated tokens.
