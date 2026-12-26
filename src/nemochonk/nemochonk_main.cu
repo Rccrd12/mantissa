@@ -80,6 +80,7 @@
 #include "token_kernels.cuh"
 #include "trunk_kernels.hpp"
 #include "guess_policy.hpp"
+#include "slot_plan.hpp"
 
 namespace k = strata::kernels;
 namespace g4cpu = strata::moe::cpu;
@@ -772,6 +773,7 @@ struct Layer {
     const float *up_signs = nullptr, *dn_signs = nullptr, *dn_signs_h = nullptr;
     size_t up_bytes = 0, dn_bytes = 0;
     bool no_cache = false;
+    int cls = 0;                           // the size of place its experts take (slot_plan.hpp)
     int exp_file = -1;                     // the experts' file (-1: up and down in two of them) and where they start in it
     uint64_t up_foff = 0, dn_foff = 0;
     float *snap_state[3] = {}, *snap_conv[3] = {};   // (MTP: the recurrence after each of a check's first tokens)   // (the MTP head's experts: always the CPU lane, their slots would be another size)
@@ -852,8 +854,12 @@ struct Engine : RowBufs {
     std::vector<float> h_logits, h_router;
     int pos = 0;   // the positions the caches hold
     // the expert cache: slots of up + down, the least recently used out
+    // (NEMO_SLOT_FIT=1: a slot as large as its layers' experts, slot_plan.hpp; else all as large as the largest)
     uint8_t* slots = nullptr;
-    size_t slot_bytes = 0;
+    size_t slot_bytes = 0;   // the largest expert
+    nemo::PlaceSizes sizes;
+    nemo::Places places;
+    uint8_t* slot_ptr(int sl) const { return slots + places.at[sl]; }
     int n_slots = 0, n_moe = 0;   // (n_moe: the layers with experts)
     std::vector<int> slot_key;                       // (layer << 16 | expert) a slot holds, -1 none
     std::vector<uint64_t> slot_used;
@@ -1654,6 +1660,17 @@ struct Engine : RowBufs {
             carve(tok_bufs, base, P, t, r, prompt);
             RowBufs::operator=(tok_bufs);
         }
+        if (slot_bytes) {
+            std::vector<size_t> each;
+            std::vector<Layer*> of;
+            for (Layer& l : L)
+                if (l.ffn == Ffn::Moe && !l.no_cache) {
+                    each.push_back(l.up_bytes + l.dn_bytes);
+                    of.push_back(&l);
+                }
+            sizes = nemo::place_sizes(each, env_on("NEMO_SLOT_FIT", false));
+            for (size_t i = 0; i < of.size(); ++i) of[i]->cls = sizes.of[i];
+        }
         tok_init();
         // the expert cache: what --cache-gb asks, else the free VRAM less a margin (NEMO_VRAM_MARGIN_GB, 0.75 GB by
         // default: the desktop and other apps' share of the card, which Windows would otherwise page out)
@@ -1663,10 +1680,11 @@ struct Engine : RowBufs {
         if (const char* v = std::getenv("NEMO_VRAM_MARGIN_GB")) margin = (size_t) (std::max(0.25, std::atof(v)) * 1073741824.0);
         size_t want = cache_gb >= 0 ? (size_t) (cache_gb * 1073741824.0) : (fr > margin ? fr - margin : (size_t) 0);
         want = std::min<size_t>(want, fr > (256ull << 20) ? fr - (256ull << 20) : (size_t) 0);
-        n_slots = slot_bytes ? (int) (want / slot_bytes) : 0;
+        places = nemo::deal_places(sizes, want);
+        n_slots = places.n();
         if (n_slots < n_used) die("VRAM for " + std::to_string(n_slots) + " experts, a token needs " + std::to_string(n_used) +
                                   " (free " + std::to_string(fr >> 20) + " MB)");
-        CK(cudaMalloc(&slots, (size_t) n_slots * slot_bytes));
+        CK(cudaMalloc(&slots, places.at.back()));
         slot_key.assign(n_slots, -1);
         slot_used.assign(n_slots, 0);
         if (lending) {
@@ -1682,7 +1700,7 @@ struct Engine : RowBufs {
         }
         std::fprintf(stderr, "nemochonk: %d layers (%d attention, %d with experts), %.2f GB of weights on the GPU, "
                      "%d experts cached (%.2f GB), context %d, loaded in %.1f s\n",
-                     n_layer, n_mqa, n_moe, vram_weights / 1e9, n_slots, (double) n_slots * slot_bytes / 1e9, max_ctx,
+                     n_layer, n_mqa, n_moe, vram_weights / 1e9, n_slots, places.at.back() / 1e9, max_ctx,
                      now_s() - t0);
         if (n_float_w > 0)
             std::fprintf(stderr, "nemochonk: %d matrices stored in F32 / F16 / BF16 run as Q8_0\n", n_float_w);
@@ -1987,7 +2005,8 @@ struct Engine : RowBufs {
     int slots_for(int T) const {
         RowBufs b;
         const auto [t, r] = pass_rows(T);
-        return (int) ((carve(b, nullptr, T, t, r, true) + 255 + slot_bytes - 1) / slot_bytes);   // (255: its alignment)
+        const int first = places.tail(carve(b, nullptr, T, t, r, true) + 255);   // (255: its alignment)
+        return first < 0 ? n_slots + 1 : n_slots - first;
     }
     uint32_t slot_freq(int i) const {
         return slot_key[i] < 0 ? 0 : freq[(size_t) (slot_key[i] >> 16) * n_expert + (slot_key[i] & 0xFFFF)];
@@ -2005,21 +2024,22 @@ struct Engine : RowBufs {
                 std::this_thread::yield();
             }
             const int open = n_slots - need;
-            std::vector<int> stay(open), go;
-            std::iota(stay.begin(), stay.end(), 0);
+            std::vector<std::vector<int>> stay(sizes.bytes.size());   // (by size, as an expert moves to a slot of its own)
+            std::vector<size_t> next(stay.size(), 0);
+            std::vector<int> go;
+            for (int i = 0; i < open; ++i) stay[places.cls[i]].push_back(i);
             for (int i = open; i < n_slots - lent; ++i)
                 if (slot_key[i] >= 0) go.push_back(i);
             const auto rank = [&](int i) { return std::make_tuple(slot_key[i] >= 0, slot_freq(i), slot_used[i]); };
-            std::sort(stay.begin(), stay.end(), [&](int a, int b) { return rank(a) < rank(b); });
+            for (auto& v : stay) std::sort(v.begin(), v.end(), [&](int a, int b) { return rank(a) < rank(b); });
             std::sort(go.begin(), go.end(), [&](int a, int b) { return rank(b) < rank(a); });
-            for (size_t k = 0; k < go.size(); ++k) {
-                const int from = go[k], to = k < stay.size() ? stay[k] : -1;
+            for (const int from : go) {
+                const int c = places.cls[from], to = next[c] < stay[c].size() ? stay[c][next[c]++] : -1;
                 const int key = slot_key[from];
                 slot_of.erase(key);
                 if (to >= 0 && rank(to) < rank(from)) {
                     if (slot_key[to] >= 0) slot_of.erase(slot_key[to]);
-                    CK(cudaMemcpyAsync(slots + (size_t) to * slot_bytes, slots + (size_t) from * slot_bytes, slot_bytes,
-                                       cudaMemcpyDeviceToDevice, s));
+                    CK(cudaMemcpyAsync(slot_ptr(to), slot_ptr(from), sizes.bytes[c], cudaMemcpyDeviceToDevice, s));
                     slot_key[to] = key;
                     slot_used[to] = slot_used[from];
                     slot_of[key] = to;
@@ -2030,7 +2050,7 @@ struct Engine : RowBufs {
             lent = need;
         }
         const auto [t, r] = pass_rows(T);
-        const uintptr_t at = (uintptr_t) (slots + (size_t) (n_slots - need) * slot_bytes);
+        const uintptr_t at = (uintptr_t) slot_ptr(n_slots - need);
         carve(*this, (uint8_t*) ((at + 255) / 256 * 256), T, t, r, true);
     }
     // the prompt is read: its slots are the cache's again, filled with the experts it lacks that were picked most
@@ -2049,9 +2069,18 @@ struct Engine : RowBufs {
                 if (const uint32_t f = freq[(size_t) li * n_expert + e]; f > 1 && slot_of.find(li << 16 | e) == slot_of.end())
                     want.emplace_back(f, li << 16 | e);
         }
-        const size_t n = std::min(want.size(), (size_t) (n_slots - first));
-        std::partial_sort(want.begin(), want.begin() + (long) n, want.end(), std::greater<>());
-        want.resize(n);
+        std::sort(want.begin(), want.end(), std::greater<>());
+        std::vector<std::vector<int>> open(sizes.bytes.size());   // the slots of each size, the first ones last
+        for (int i = n_slots; i-- > first;) open[places.cls[i]].push_back(i);
+        {
+            std::vector<size_t> left;
+            for (const auto& v : open) left.push_back(v.size());
+            want.erase(std::remove_if(want.begin(), want.end(), [&](const auto& w) {
+                size_t& c = left[L[w.second >> 16].cls];
+                return c == 0 || (--c, false);
+            }), want.end());
+        }
+        const size_t n = want.size();
         std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return a.second < b.second; });   // (the file's order)
         std::vector<std::pair<const void*, size_t>> reads;
         for (size_t i = 0; i < n; ++i) {
@@ -2072,9 +2101,11 @@ struct Engine : RowBufs {
             });
             for (int b = 0; b < nb; ++b) {
                 const size_t i = i0 + (size_t) b;
-                const int key = want[i].second, sl = first + (int) i;
+                const int key = want[i].second;
                 const Layer& l = L[key >> 16];
-                CK(cudaMemcpyAsync(slots + (size_t) sl * slot_bytes, bounce + (size_t) b * slot_bytes, l.up_bytes + l.dn_bytes,
+                const int sl = open[l.cls].back();
+                open[l.cls].pop_back();
+                CK(cudaMemcpyAsync(slot_ptr(sl), bounce + (size_t) b * slot_bytes, l.up_bytes + l.dn_bytes,
                                    cudaMemcpyHostToDevice, s));
                 slot_key[sl] = key;
                 slot_used[sl] = ++tick;
@@ -2099,9 +2130,10 @@ struct Engine : RowBufs {
     // least used; -1 for none
     int admit_slot(int li, int e) {
         adm_poll();
-        const int n_open = n_slots - lent;
+        const int n_open = n_slots - lent, cls = L[li].cls;
         int victim = -1;
         for (int i = 0; i < n_open; ++i) {
+            if (places.cls[i] != cls) continue;
             if (!adm_busy.empty() && adm_busy[i]) continue;
             if (slot_key[i] < 0) return i;
             if (victim < 0 || slot_used[i] < slot_used[victim]) victim = i;
@@ -2112,11 +2144,11 @@ struct Engine : RowBufs {
         int lf = -1;
         uint32_t lfv = 0;
         for (int i = 0; i < n_open; ++i) {
-            if (slot_key[i] < 0) continue;   // (a slot being filled)
+            if (slot_key[i] < 0 || places.cls[i] != cls) continue;   // (a slot being filled, or of another size)
             const uint32_t f = freq[(size_t) (slot_key[i] >> 16) * n_expert + (slot_key[i] & 0xFFFF)];
             if (lf < 0 || f < lfv || (f == lfv && slot_used[i] < slot_used[lf])) { lf = i; lfv = f; }
         }
-        if (freq[(size_t) li * n_expert + e] <= lfv + 1) return -1;
+        if (lf < 0 || freq[(size_t) li * n_expert + e] <= lfv + 1) return -1;
         --admit_left;
         return lf;
     }
@@ -2164,7 +2196,7 @@ struct Engine : RowBufs {
                     h = b;
                 }
                 CK(cudaStreamWaitEvent(s2, j->ready, 0));
-                CK(cudaMemcpyAsync(slots + (size_t) j->sl * slot_bytes, h, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s2));
+                CK(cudaMemcpyAsync(slot_ptr(j->sl), h, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s2));
                 CK(cudaEventRecord(j->done, s2));
                 j->state.store(1, std::memory_order_release);
             }
@@ -2239,7 +2271,7 @@ struct Engine : RowBufs {
         const double t = prof ? now_s() : 0;
         if (slot_key[sl] >= 0) slot_of.erase(slot_key[sl]);
         const Layer& l = L[li];
-        uint8_t* d = slots + (size_t) sl * slot_bytes;
+        uint8_t* d = slot_ptr(sl);
         if (dsrc) {
             CK(cudaMemcpyAsync(d, dsrc, l.up_bytes + l.dn_bytes, cudaMemcpyDeviceToDevice, s));
         } else {
@@ -2710,7 +2742,7 @@ struct Engine : RowBufs {
             std::vector<const uint8_t*> dp(ng);
             for (int g = 0; g < ng; ++g) {
                 const auto [sl, w] = at[t][g];
-                dp[g] = slots + (size_t) sl * slot_bytes;
+                dp[g] = slot_ptr(sl);
                 wk.w[g] = w;
             }
             if (ng > 0) {
@@ -3027,7 +3059,7 @@ struct Engine : RowBufs {
 #endif
         };
         if (!grouped)
-            for (const auto& [e, sl] : cached) run(e, slots + (size_t) sl * slot_bytes);
+            for (const auto& [e, sl] : cached) run(e, slot_ptr(sl));
         // (the cached ones are queued first: a copy into the cache below can only replace one already run)
         const double tc = prof ? now_s() : 0;
         const int nc = (int) copied.size();
@@ -3077,7 +3109,7 @@ struct Engine : RowBufs {
             if (c0 > 0) {
                 const int n = std::min(c0, g.n);
                 strata::moe::GroupSlots from{};
-                for (int k = 0; k < n; ++k) from.p[k] = (const uint4*) (slots + (size_t) cached[g.i0 + k].second * slot_bytes);
+                for (int k = 0; k < n; ++k) from.p[k] = (const uint4*) slot_ptr(cached[g.i0 + k].second);
                 const size_t used16 = (l.up_bytes + l.dn_bytes + 15) / 16;
                 strata::moe::k_group_weights<<<dim3(nblk((long) used16) / 4 + 1, n), TB, 0, s>>>(
                     from, (uint4*) in_ring(g, 0), l.grp_bytes / 16, used16);

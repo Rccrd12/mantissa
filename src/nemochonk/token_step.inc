@@ -35,6 +35,7 @@
         // on the GPU
         nemo::TokRow* row = nullptr;                               // [GRAPH_T]
         int* tab = nullptr;                                        // [moe][n_expert] an expert's slot, -1: not in the cache
+        const unsigned char** slot_at = nullptr;                   // [n_slots] where they start
         float* bias = nullptr;                                     // [moe][n_expert]
         const unsigned char** at = nullptr;                        // [GRAPH_T * n_used] the picks' matrices, nullptr: absent
         float *wts = nullptr, *conv = nullptr, *hid = nullptr, *logits_g = nullptr;
@@ -260,8 +261,8 @@
         k_mv_f32<<<dim3(nblk((long) n_expert * 32), T), TB, 0, s>>>(l.router, sc_b, bq, E, n_expert);
         lin({{&l.lat_down, lat_b}}, sc_b, T);
         if (l.up_signs) k::rotate128(lat_b, l.up_signs, latent, T, s);
-        nemo::k_tok_pick<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) m * n_expert, tok.tab + (size_t) m * n_expert, slots, slot_bytes,
-                                           store.d, store.room, store.from, tok.at, tok.wts, n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row,
+        nemo::k_tok_pick<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) m * n_expert, tok.tab + (size_t) m * n_expert, tok.slot_at,
+                                           store.d_at, store.room, slot_bytes, store.from, tok.at, tok.wts, n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row,
                                            lat_b, latent, tok.d_lat, tok.d_pub + (size_t) m * GRAPH_T);
         if (tok.guess && T == 1 && m + 1 < nm) {
             k_mv_f32<<<nblk((long) n_expert * 32), TB, 0, s>>>(L[tok.moe[m + 1]].router, sc_b, bq, E, n_expert);
@@ -292,6 +293,12 @@
         auto& gs = tok.graphs[T][sel];
         size_t nodes = 0;
         CK(cudaStreamSynchronize(s));
+        if (!tok.slot_at) {
+            std::vector<const uint8_t*> at;
+            for (int i = 0; i < n_slots; ++i) at.push_back(slot_ptr(i));
+            CK(cudaMalloc(&tok.slot_at, at.size() * sizeof(at[0])));
+            CK(cudaMemcpy(tok.slot_at, at.data(), at.size() * sizeof(at[0]), cudaMemcpyHostToDevice));
+        }
         for (int m = 0; m <= (int) tok.moe.size(); ++m) {
             cudaGraph_t gr = nullptr;
             cudaGraphExec_t ge = nullptr;
@@ -323,14 +330,24 @@
         const size_t n = std::min(room, c.size());
         if (n > 0) {
             std::partial_sort(c.begin(), c.begin() + (long) n, c.end(), [&](const auto& a, const auto& b) { return f(a) > f(b); });
-            std::vector<std::tuple<uint32_t, uint64_t, int>> out;   // (picks, last use, slot)
+            std::vector<std::vector<std::tuple<uint32_t, uint64_t, int>>> out(sizes.bytes.size());   // by size: (picks, last use, slot)
+            for (size_t i = 0; i < n; ++i) out[L[c[i].first].cls].emplace_back();   // (the sizes asked for)
+            for (auto& v : out) v.resize(v.empty() ? 0 : 1);
             for (int i = 0; i < n_slots - lent; ++i)
-                if (!adm_busy[i]) out.emplace_back(slot_freq(i), slot_key[i] < 0 ? 0 : slot_used[i] + 1, i);
-            const size_t m = std::min(n, out.size());
-            std::partial_sort(out.begin(), out.begin() + (long) m, out.end());
-            for (size_t i = 0; i < m; ++i) {
-                const auto& [picks, used, sl] = out[i];
-                if (used > 0 && f(c[i]) <= picks + 1) break;   // (the rest are picked less, for slots picked more)
+                if (auto& v = out[places.cls[i]]; !v.empty() && !adm_busy[i])
+                    v.emplace_back(slot_freq(i), slot_key[i] < 0 ? 0 : slot_used[i] + 1, i);
+            std::vector<size_t> next(out.size(), 1);
+            for (auto& v : out)
+                if (!v.empty()) std::partial_sort(v.begin() + 1, v.begin() + (long) std::min(n + 1, v.size()), v.end());
+            for (size_t i = 0; i < n; ++i) {
+                const int k = L[c[i].first].cls;
+                if (next[k] >= out[k].size()) continue;
+                const auto& [picks, used, sl] = out[k][next[k]];
+                if (used > 0 && f(c[i]) <= picks + 1) {   // (the rest of this size are picked less, for slots picked more)
+                    next[k] = out[k].size();
+                    continue;
+                }
+                ++next[k];
                 ++misses;
                 copy_in_host(sl, c[i].first, c[i].second);
             }
@@ -505,7 +522,7 @@
                     int j = 0;
                     while (j < ne && jobs[j].e != e) ++j;
                     if (j == ne) {
-                        const uint8_t* w = where[e] < -1 ? store_at(-2 - where[e]) : nullptr;
+                        const uint8_t* w = where[e] < -1 ? store.at[-2 - where[e]] : nullptr;
                         jobs[ne++] = {e, 0, {}, {}, w ? w : l.host_up + (size_t) e * l.up_bytes,
                                       w ? w + l.up_bytes : l.host_dn + (size_t) e * l.dn_bytes};
                     }

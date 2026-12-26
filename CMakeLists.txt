@@ -308,10 +308,11 @@ foreach(_t read_ahead prompt_groups)
   endif()
 endforeach()
 
-# ---- nemochonk_prompt_kernels_test, nemochonk_token_kernels_test, nemochonk_guess_policy_test
+# ---- nemochonk_prompt_kernels_test, nemochonk_token_kernels_test, nemochonk_guess_policy_test, nemochonk_slot_plan_test
 # mantissa-nemochonk's kernels for a prompt and for a written token (src/nemochonk/prompt_kernels.cuh, token_kernels.cuh),
-# a block's threads emulated on the CPU (tests/cuda_on_cpu.hpp); and how many guesses a step checks (guess_policy.hpp).
-foreach(_t nemochonk_prompt_kernels nemochonk_token_kernels nemochonk_guess_policy)
+# a block's threads emulated on the CPU (tests/cuda_on_cpu.hpp); how many guesses
+# a step checks (guess_policy.hpp); and the expert cache's places (slot_plan.hpp).
+foreach(_t nemochonk_prompt_kernels nemochonk_token_kernels nemochonk_guess_policy nemochonk_slot_plan)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_t}_test.cpp")
     find_package(Threads)
     if(Threads_FOUND)

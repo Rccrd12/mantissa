@@ -34,9 +34,7 @@ struct alignas(128) TokPub {     // GPU -> host, one a layer with experts and ro
     volatile unsigned gflag;
     int gpad[15];
 };
-// Experts in pinned RAM (expert_store.inc): `per` a chunk, slot_bytes apart
-constexpr int TOK_CHUNKS = 32, TOK_OWN = 6;   // (the most of a row's experts the GPU brings in from there)
-struct TokRam { const unsigned char* chunk[TOK_CHUNKS]; int per, pad; };
+constexpr int TOK_OWN = 6;       // (the most of a row's experts the GPU brings in from the pinned RAM, expert_store.inc)
 struct TokSnaps { float* p[3]; };   // (where the state after rows 0, 1, 2 goes, nullptr: nowhere)
 
 // v summed over a block of 256 threads in nemochonk_main.cu's block_sum order; every thread gets it.  red: 8 floats of the
@@ -126,13 +124,14 @@ __device__ __forceinline__ void tok_best(const float* __restrict__ hr, const flo
 }
 
 // A block a row (256 threads): the row's experts from its router's logits ([T][n]), their weights, and where the GPU has
-// them (tab: the layer's slots, -1 none; at: nullptr for those); then the picks and the latent ([T][m], m a multiple of 4)
+// them (tab: the layer's slots, -1 none; at: nullptr for those; slots, ram: where each is); then the picks and the latent ([T][m], m a multiple of 4)
 // to the host, and its flag last.
-// room (or nullptr): room for TOK_OWN experts a row.  A tab of -2 - i is the i-th expert of the pinned RAM: the row's first
+// room (or nullptr): room for TOK_OWN experts a row, slot_bytes each.  A tab of -2 - i is the i-th expert of the pinned RAM: the row's first
 // ones, as many as its share says, go there (from: where k_tok_fetch reads them, nullptr past the last), the host is told
 __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logits, const float* __restrict__ bias,
-                                                  const int* __restrict__ tab, const unsigned char* slots, size_t slot_bytes,
-                                                  TokRam ram, const unsigned char* room, const unsigned char** __restrict__ from,
+                                                  const int* __restrict__ tab, const unsigned char* const* __restrict__ slots,
+                                                  const unsigned char* const* __restrict__ ram, const unsigned char* room,
+                                                  size_t slot_bytes, const unsigned char** __restrict__ from,
                                                   const unsigned char** __restrict__ at, float* __restrict__ wts, int n,
                                                   int used, float scale, int norm, int on_logits,
                                                   const TokRow* __restrict__ row, const float* __restrict__ lat, int m,
@@ -162,8 +161,8 @@ __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logi
         const int sl = s_at[tid];
         const bool mine = sl < -1 && before < take;
         const size_t to = (size_t) r * TOK_OWN + before;
-        at[(size_t) r * used + tid] = sl >= 0 ? slots + (size_t) sl * slot_bytes : mine ? room + to * slot_bytes : nullptr;
-        if (mine) from[to] = ram.chunk[(-2 - sl) / ram.per] + (size_t) ((-2 - sl) % ram.per) * slot_bytes;
+        at[(size_t) r * used + tid] = sl >= 0 ? slots[sl] : mine ? room + to * slot_bytes : nullptr;
+        if (mine) from[to] = ram[-2 - sl];
         wts[(size_t) r * used + tid] = (norm ? s_p[tid] / s_sum : s_p[tid]) * scale;
         pub->ids[tid] = s_id[tid];
     }
