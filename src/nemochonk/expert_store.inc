@@ -298,16 +298,18 @@
                 entry = open.back();
                 open.pop_back();
                 --store.n_open;
-            } else {   // (the least picked of a few, in turn, a quarter less than x at least; or one the cache holds too)
-                const uint32_t mine = store_picks(x);
-                uint32_t least = mine - mine / 4;
+            } else {
+                // The least picked of a few, in turn, or one the cache holds too.  At most half as much as x: x is in the
+                // system's file cache by now, where the lane reads it almost as fast, while the one it replaces would be on
+                // the disk alone
+                uint32_t least = store_picks(x) / 2;
                 int& c = store.hand[cls];
                 for (int i = 0, looked = 0; i < store.cap && looked < 48; ++i) {
                     c = (c + 1) % store.cap;
                     if (store.cls[c] != cls) continue;
                     ++looked;
                     const int old = store.key[c];
-                    const uint32_t picks = tok.where[old] >= 0 ? 0 : store_picks(old) + 2;
+                    const uint32_t picks = tok.where[old] >= 0 ? 0 : store_picks(old) + 1;
                     if (store.of[old] != c || picks >= least) continue;
                     if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->from == store.at[c]; })) continue;
                     least = picks;

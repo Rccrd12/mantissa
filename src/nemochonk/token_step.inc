@@ -374,6 +374,9 @@
                      T > 1 ? "s" : "", gs.size(), nodes, sel ? "the indexer's positions" : "every position", (now_s() - t0) * 1e3);
     }
 
+    // NEMO_ADMIT_OVER=n   how much more than a slot's expert an absent one must have been picked to take its place, in
+    //                     sixteenths (0)
+    const uint32_t admit_over = (uint32_t) env_int("NEMO_ADMIT_OVER", 0, 0, 64);
     // The step's absent experts into the cache, those picked most in the place of the ones picked least, as many as
     // there are buffers for their copies
     void tok_admit() {
@@ -400,7 +403,8 @@
                 const int k = L[c[i].first].cls;
                 if (next[k] >= out[k].size()) continue;
                 const auto& [picks, used, sl] = out[k][next[k]];
-                if (used > 0 && f(c[i]) <= picks + 1) {   // (the rest of this size are picked less, for slots picked more)
+                // (the rest of this size are picked less, for slots picked more)
+                if (used > 0 && f(c[i]) <= picks + 1 + (picks * admit_over >> 4)) {
                     next[k] = out[k].size();
                     continue;
                 }
