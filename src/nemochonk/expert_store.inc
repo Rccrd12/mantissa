@@ -113,9 +113,7 @@
                     const Layer& l = L[tok.moe[j.x / n_expert]];
                     const int e = j.x % n_expert;
                     if (j.entry >= 0) read_expert(store.rd, t, l, e, store.at[j.entry]);
-                    // (its pages of the file's mapping: the system's again)
-                    g4cpu::drop_mapped(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
-                    g4cpu::drop_mapped(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+                    drop_expert(l, e);
                     if (j.entry < 0) continue;
                     std::lock_guard<std::mutex> lk(store.m);
                     store.landed.push_back(j);
@@ -164,6 +162,26 @@
             if (t.name.find("_exps.") == std::string::npos && t.name.find("token_embd") == std::string::npos)
                 g4cpu::drop_mapped(g->tensor_data(t), strata::ggml_row_bytes(t.type, t.shape[0]) * t.elements() / t.shape[0]);
         return (int) jobs.size();
+    }
+    // the lane reads expert e of the layer from the file's mapping
+    void store_loose(const Layer& l, int e) {
+        if (!store.on || tok.nth[&l - L.data()] < 0) return;
+        const int x = tok.nth[&l - L.data()] * n_expert + e;
+        if (store.is_loose[x]) return;
+        store.is_loose[x] = 1;
+        store.loose.push_back(x);
+    }
+    // after a step: the mapping holds what the lane read there until the system wants it back, and the system waits until
+    // little is left
+    void store_drop_loose() {
+        if (store.loose.size() < 32 || g4cpu::free_ram_bytes() >= LEAVE_FREE) return;
+        {
+            std::lock_guard<std::mutex> lk(store.m);
+            for (int x : store.loose) store.q.push_back({-1, x});
+        }
+        store.loose.clear();
+        std::fill(store.is_loose.begin(), store.is_loose.end(), 0);
+        store.cv.notify_all();
     }
     // once a step's last layer with experts is done, before its absent experts (tok.missed) are forgotten: the experts that
     // came in, and which ones to bring in next
@@ -214,22 +232,10 @@
         };
         for (const auto& [li, e] : tok.missed) {
             const int x = tok.nth[li] * n_expert + e;
-            if (tok.where[x] == -1 && !store.is_loose[x]) {
-                store.is_loose[x] = 1;
-                store.loose.push_back(x);
-            }
+            if (tok.where[x] == -1) store_loose(L[li], e);
             if (room()) bring(x);
         }
-        // the mapping holds what the lane reads there until the system wants it back, and it waits until little is left
-        if (store.loose.size() >= 32 && g4cpu::free_ram_bytes() < LEAVE_FREE) {
-            {
-                std::lock_guard<std::mutex> lk(store.m);
-                for (int x : store.loose) store.q.push_back({-1, x});
-            }
-            store.loose.clear();
-            std::fill(store.is_loose.begin(), store.is_loose.end(), 0);
-            store.cv.notify_all();
-        }
+        store_drop_loose();
         if (store.n_open == 0) return;
         if (store.rest.empty() && (store.rest_at == 0 || tok.seq - store.rest_at > 64)) {   // (a prompt's picks, above all)
             for (int x = 0; x < (int) store.of.size(); ++x)

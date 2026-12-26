@@ -929,6 +929,11 @@ struct Engine : RowBufs {
         std::memcpy(h, l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
         std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
     }
+    // its pages of the file's mapping: the system's again
+    static void drop_expert(const Layer& l, int e) {
+        g4cpu::drop_mapped(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
+        g4cpu::drop_mapped(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+    }
     // the same for a prompt's pass: from the pinned RAM where it is there
     void fill_expert(int t, const Layer& l, int e, uint8_t* h) {
         if (const uint8_t* p = store_has(l, e)) std::memcpy(h, p, l.up_bytes + l.dn_bytes);
@@ -2229,6 +2234,7 @@ struct Engine : RowBufs {
                     uint8_t* b = adm_h + (size_t) j->buf * slot_bytes;
                     std::memcpy(b, l.host_up + (size_t) j->e * l.up_bytes, l.up_bytes);
                     std::memcpy(b + l.up_bytes, l.host_dn + (size_t) j->e * l.dn_bytes, l.dn_bytes);
+                    if (store.on) drop_expert(l, j->e);
                     h = b;
                 }
                 CK(cudaStreamWaitEvent(s2, j->ready, 0));
@@ -2340,8 +2346,13 @@ struct Engine : RowBufs {
         std::vector<char> used(T, 0);
         for (const auto& c : cpu)
             for (const auto& tw : c.second) used[tw.first] = 1;
-        auto wup = [&](int m) { return l.host_up + (size_t) cpu[m].first * l.up_bytes; };
-        auto wdn = [&](int m) { return l.host_dn + (size_t) cpu[m].first * l.dn_bytes; };
+        std::vector<std::pair<const uint8_t*, const uint8_t*>> at(ne);
+        for (int m = 0; m < ne; ++m) {
+            const size_t e = (size_t) cpu[m].first;
+            const uint8_t* w = store_has(l, (int) e);
+            at[m] = w ? std::pair(w, w + l.up_bytes) : std::pair(l.host_up + e * l.up_bytes, l.host_dn + e * l.dn_bytes);
+            if (!w) store_loose(l, (int) e);
+        }
         double tp = prof ? now_s() : 0;
         auto phase = [&](int i) {
             if (!prof) return;
@@ -2366,7 +2377,7 @@ struct Engine : RowBufs {
             for (int k = 0; k < np; ++k) g4cpu::quantize_prepare(F, q_hid[k]);
         pool->run(ne * upn, [&](int it) {
             const int m = it / upn, r0 = (it % upn) * upc, r1 = std::min(F, r0 + upc);
-            const uint8_t* w = wup(m);
+            const uint8_t* w = at[m].first;
             for (int k = first[m]; k < first[m + 1]; ++k) {
                 g4cpu::rows(l.up_type, w, up_rb, r0, r1, q_lat_b[cpu[m].second[k - first[m]].first], hid[k].data() + r0);
                 if (fused) {
@@ -2387,7 +2398,7 @@ struct Engine : RowBufs {
         const int dnc = lane_dn_chunk, dnn = (latent + dnc - 1) / dnc;
         pool->run(ne * dnn, [&](int it) {
             const int m = it / dnn, r0 = (it % dnn) * dnc, r1 = std::min(latent, r0 + dnc);
-            const uint8_t* w = wdn(m);
+            const uint8_t* w = at[m].second;
             for (int k = first[m]; k < first[m + 1]; ++k)
                 g4cpu::rows(l.dn_type, w, dn_rb, r0, r1, q_hid[k], dout[k].data() + r0);
         });
@@ -3608,6 +3619,7 @@ struct Engine : RowBufs {
             if (moe) moe_batch(li, T, routed, true, routed);
             layer_back(li, T);
         }
+        store_drop_loose();
         pos = p + T;
         const double th0 = prof ? now_s() : 0;
         struct HeadTime {
