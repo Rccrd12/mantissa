@@ -32,6 +32,11 @@ void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_i
 /// iq_mmvq with one column.  False (nothing launched) for a type it doesn't cover.
 bool iq_mmvq_experts(int ggml_type, const void* const* w, int n, const void* x_q8_1, int x_stride_blocks, float* y,
                      int n_in, int n_out, void* stream);
+/// iq_mmvq_experts for experts the GPU itself picks: matrix e at w[e] + off, w in the GPU's memory and read as the kernel
+/// runs (a CUDA graph can hold the launch), y's row e left alone where w[e] is null; its column is x's (e / per)-th.
+/// n 0: only whether the type has a kernel.
+bool iq_mmvq_experts_at(int ggml_type, const void* const* w, std::size_t off, int n, const void* x_q8_1,
+                        int x_stride_blocks, int per, float* y, int n_in, int n_out, void* stream);
 
 /// Gyro's trellis types (tq_types.hpp): iq_mmvq, iq_mmvq_experts and iq_row_bytes take them.  Not in
 /// iq_supported() or native_mmvq_supported(): their files store the rows rotated (strata/artifact/hadamard.hpp), so an

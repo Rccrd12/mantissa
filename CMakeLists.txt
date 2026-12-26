@@ -308,18 +308,21 @@ foreach(_t read_ahead prompt_groups)
   endif()
 endforeach()
 
-# ---- nemochonk_prompt_kernels_test -------------------------------------------
-# mantissa-nemochonk's kernels for a prompt (src/nemochonk/prompt_kernels.cuh), a block's threads emulated on the CPU.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_prompt_kernels_test.cpp")
-  find_package(Threads)
-  if(Threads_FOUND)
-    add_executable(nemochonk_prompt_kernels_test EXCLUDE_FROM_ALL tests/nemochonk_prompt_kernels_test.cpp)
-    target_include_directories(nemochonk_prompt_kernels_test PRIVATE src/nemochonk)
-    target_compile_features(nemochonk_prompt_kernels_test PRIVATE cxx_std_20)
-    target_link_libraries(nemochonk_prompt_kernels_test PRIVATE Threads::Threads)
-    add_test(NAME nemochonk_prompt_kernels_test COMMAND nemochonk_prompt_kernels_test)
+# ---- nemochonk_prompt_kernels_test, nemochonk_token_kernels_test ------------
+# mantissa-nemochonk's kernels for a prompt and for a written token (src/nemochonk/prompt_kernels.cuh, token_kernels.cuh),
+# a block's threads emulated on the CPU (tests/cuda_on_cpu.hpp).
+foreach(_t nemochonk_prompt_kernels nemochonk_token_kernels)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_t}_test.cpp")
+    find_package(Threads)
+    if(Threads_FOUND)
+      add_executable(${_t}_test EXCLUDE_FROM_ALL tests/${_t}_test.cpp)
+      target_include_directories(${_t}_test PRIVATE src/nemochonk)
+      target_compile_features(${_t}_test PRIVATE cxx_std_20)
+      target_link_libraries(${_t}_test PRIVATE Threads::Threads)
+      add_test(NAME ${_t}_test COMMAND ${_t}_test)
+    endif()
   endif()
-endif()
+endforeach()
 
 # ---- strata_plan ----------------------------------------------------------
 # Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the

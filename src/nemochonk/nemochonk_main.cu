@@ -76,6 +76,7 @@
 #include <vector>
 
 #include "prompt_kernels.cuh"
+#include "token_kernels.cuh"
 
 namespace k = strata::kernels;
 namespace g4cpu = strata::moe::cpu;
@@ -1637,6 +1638,7 @@ struct Engine : RowBufs {
             carve(tok_bufs, base, P, t, r, prompt);
             RowBufs::operator=(tok_bufs);
         }
+        tok_init();
         // the expert cache: what --cache-gb asks, else the free VRAM less a margin (NEMO_VRAM_MARGIN_GB, 0.75 GB by
         // default: the desktop and other apps' share of the card, which Windows would otherwise page out)
         size_t fr = 0, tot = 0;
@@ -1862,6 +1864,7 @@ struct Engine : RowBufs {
         if (prof && prof_tokens > 0)
             std::fprintf(stderr, "nemochonk: per token: step %.2f ms, of which the output head %.2f ms\n",
                          1e3 * t_step / prof_tokens, 1e3 * t_head / prof_tokens);
+        tok_report();
         if (prof && guess_asked > 0)
             std::fprintf(stderr, "nemochonk: %ld experts guessed a layer ahead and asked of the file, %ld of them used\n",
                          guess_asked, guess_used);
@@ -2151,11 +2154,13 @@ struct Engine : RowBufs {
     }
     // the admissions the thread has queued on s2: s waits for each, the slot joins the cache; a pinned buffer is free
     // again once its copy is done on the GPU
-    void adm_poll() {
+    // (landed: only those whose copy is already done join, so s waits for none)
+    void adm_poll(bool landed = false) {
         if (!adm_async) return;
         for (auto& j : adm_jobs) {
             if (j->state.load(std::memory_order_acquire) != 1) continue;
-            CK(cudaStreamWaitEvent(s, j->done, 0));
+            if (landed && cudaEventQuery(j->done) != cudaSuccess) continue;
+            if (!landed) CK(cudaStreamWaitEvent(s, j->done, 0));
             const int key = j->li << 16 | j->e;
             slot_key[j->sl] = key;
             slot_used[j->sl] = ++tick;
@@ -3241,6 +3246,8 @@ struct Engine : RowBufs {
         CK(cudaGraphLaunch(ge, s));
     }
 
+#include "token_step.inc"
+
     // T tokens (at most TMAX) at positions p .. p + T - 1, layer by layer: each layer runs its tokens one after
     // another (the recurrent state and the caches in order), the experts shared among them (moe_batch).  The logits of
     // the last token in h_logits when want_logits.  Token at a time and in batches give the same answer: every token's
@@ -3412,6 +3419,10 @@ struct Engine : RowBufs {
             Engine* e; double t0;
             ~StepTime() { if (e->prof) e->t_step += now_s() - t0; }
         } step_time{this, ts0};
+        if (tok_ready(T)) {
+            tok_step(toks, T, p, want_logits, all_logits);
+            return;
+        }
         put_streams(toks, T, p);
         // (a generated token: a gdp layer's fixed work, before and after its experts, replayed from CUDA graphs)
         const bool graphs = T <= GRAPH_T;

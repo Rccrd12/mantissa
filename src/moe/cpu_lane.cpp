@@ -90,6 +90,47 @@ bool available() {
 #endif
 }
 
+void pause() {
+#if defined(__AVX2__)
+    _mm_pause();
+#endif
+}
+void relu2_tanh16(float* x, int n) {
+    int i = 0;
+#if defined(__AVX2__)
+    // tanh as Cephes' tanhf: a polynomial below 0.625, 1 - 2 / (exp(2 y) + 1) above it; past 9 it is 1
+    const __m256 one = _mm256_set1_ps(1.0f), two = _mm256_set1_ps(2.0f);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 y = _mm256_min_ps(_mm256_mul_ps(_mm256_max_ps(_mm256_loadu_ps(x + i), _mm256_setzero_ps()), _mm256_set1_ps(1.0f / 16.0f)),
+                                       _mm256_set1_ps(9.0f));
+        const __m256 z = _mm256_mul_ps(y, y);
+        __m256 p = _mm256_fmadd_ps(_mm256_set1_ps(-5.70498872745e-3f), z, _mm256_set1_ps(2.06390887954e-2f));
+        p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(-5.37397155531e-2f));
+        p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.33314422036e-1f));
+        p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(-3.33332819422e-1f));
+        __m256 t = _mm256_fmadd_ps(_mm256_mul_ps(p, z), y, y);
+        const __m256 big = _mm256_cmp_ps(y, _mm256_set1_ps(0.625f), _CMP_GE_OQ);
+        if (_mm256_movemask_ps(big)) {
+            const __m256 v = _mm256_mul_ps(y, two), k = _mm256_round_ps(_mm256_mul_ps(v, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            const __m256 f = _mm256_fnmadd_ps(k, _mm256_set1_ps(-2.12194440e-4f), _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693359375f), v));
+            __m256 e = _mm256_fmadd_ps(_mm256_set1_ps(1.9875691500e-4f), f, _mm256_set1_ps(1.3981999507e-3f));
+            e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(8.3334519073e-3f));
+            e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(4.1665795894e-2f));
+            e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(1.6666665459e-1f));
+            e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(5.0000001201e-1f));
+            e = _mm256_fmadd_ps(_mm256_mul_ps(e, f), f, _mm256_add_ps(f, one));
+            e = _mm256_mul_ps(e, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)), 23)));
+            t = _mm256_blendv_ps(t, _mm256_sub_ps(one, _mm256_div_ps(two, _mm256_add_ps(e, one))), big);
+        }
+        t = _mm256_mul_ps(t, _mm256_set1_ps(16.0f));
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(t, t));
+    }
+#endif
+    for (; i < n; ++i) {
+        const float c = std::max(16.0f * std::tanh(x[i] * (1.0f / 16.0f)), 0.0f);
+        x[i] = c * c;
+    }
+}
 void quantize_blocks(const float* x, int b0, int b1, Q8& o) {
     for (int b = b0; b < b1; ++b) {
         const float* v = x + b * 32;

@@ -113,6 +113,25 @@ int main() {
             }
         }
     }
+    // relu2_tanh16 against libm: (16 tanh(max(x, 0) / 16))^2, over what a row gives and far past it, any length
+    {
+        std::vector<float> x, y;
+        for (int i = -4000; i <= 40000; ++i) x.push_back((float) i * 0.005f);
+        for (float v : {0.0f, -0.0f, 1e-20f, 1e-6f, 10.0f, 9.9999f, 144.0f, 1e6f, 3e38f, -3e38f}) x.push_back(v);
+        double worst = 0;
+        for (int n : {(int) x.size(), 1, 7, 8, 9, 4096}) {
+            y.assign(x.end() - n, x.end());
+            g4cpu::relu2_tanh16(y.data(), n);
+            for (int i = 0; i < n; ++i) {
+                const double c = 16.0 * std::tanh(std::fmax((double) x[x.size() - n + i], 0.0) / 16.0), want = c * c;
+                worst = std::fmax(worst, std::fabs(y[i] - want) / std::fmax(want, 1e-30));
+            }
+        }
+        ++checks;
+        const bool ok = worst < 1e-6;
+        if (!ok) ++fails;
+        std::printf("%s relu2_tanh16: worst relative error %.2g\n", ok ? "ok  " : "FAIL", worst);
+    }
     // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must
     // take nothing from the next, nor read its count)
     for (int threads : {4, 16}) {

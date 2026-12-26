@@ -888,6 +888,19 @@ __global__ void __launch_bounds__(128) mmvq_experts_kernel(MvPtrs w, size_t row_
     const float s = row_dot<TY>(w.p[e] + (size_t) row * row_bytes, x + (size_t) e * x_stride, nb, lane);
     if (lane == 0) y[(size_t) e * n_out + row] = s;
 }
+// mmvq_experts_kernel with the matrices' addresses read from the GPU's memory as it runs (w[e] + off, `per` of them a
+// column), so a CUDA graph can hold the launch while the experts change; nothing done for a null one
+template<int TY>
+__global__ void __launch_bounds__(128) mmvq_experts_at_kernel(const uint8_t* const* __restrict__ w, size_t off,
+                                                              size_t row_bytes, const block_q8_1* __restrict__ x,
+                                                              int x_stride, int per, float* __restrict__ y, int n_in,
+                                                              int n_out) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y, lane = threadIdx.x, e = blockIdx.y;
+    const uint8_t* m = w[e];
+    if (row >= n_out || m == nullptr) return;
+    const float s = row_dot<TY>(m + off + (size_t) row * row_bytes, x + (size_t) (e / per) * x_stride, n_in / Fmt<TY>::qk, lane);
+    if (lane == 0) y[(size_t) e * n_out + row] = s;
+}
 
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
@@ -1798,6 +1811,25 @@ bool iq_mmvq_experts(int t, const void* const* w, int n, const void* x_q8_1, int
         default: return false;
     }
     check("iq_mmvq_experts");
+    return true;
+}
+
+bool iq_mmvq_experts_at(int t, const void* const* w, size_t off, int n, const void* x_q8_1, int x_stride_blocks, int per,
+                        float* y, int n_in, int n_out, void* stream) {
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) std::max(n, 1)), block(32, 4);
+    const size_t rb = iq_row_bytes(t, n_in);
+    cudaStream_t s = (cudaStream_t) stream;
+    const auto* W = (const uint8_t* const*) w;
+    const auto* X = (const block_q8_1*) x_q8_1;
+    switch (t) {
+#define MVA(T) case T: if (n > 0) mmvq_experts_at_kernel<T><<<grid, block, 0, s>>>(W, off, rb, X, x_stride_blocks, per, y, n_in, n_out); break;
+        MVA(16) MVA(17) MVA(18) MVA(19) MVA(20) MVA(21) MVA(22) MVA(23) MVA(29) MVA(10) MVA(39) MVA(42) MVA(13)
+        MVA(2) MVA(3) MVA(6) MVA(7) MVA(8) MVA(144) MVA(145) MVA(146) MVA(147) MVA(148) MVA(149)
+        MVA(150) MVA(151)
+#undef MVA
+        default: return false;
+    }
+    check("iq_mmvq_experts_at");
     return true;
 }
 

@@ -53,6 +53,11 @@ void quantize_range(const float* x, int k0, int k1, Q8& out);
 /// quantize()'s 32-blocks b0 .. b1 - 1 of x into out, sized by the caller (its q, d and sum): the same bits
 void quantize_blocks(const float* x, int b0, int b1, Q8& out);
 
+/// x = relu(16 tanh(x / 16))^2, NemoChonk's activation, 8 values at a time (n a multiple of 8): within 3 ulp of the libm's.
+void relu2_tanh16(float* x, int n);
+/// One turn of a wait on another thread or on the GPU.
+void pause();
+
 /// Whether rows of `type` are read by an integer kernel (the others go through dequant: still right, slower).
 bool fast(int type);
 // a type rows() computes at all (its AVX2 kernels or the dequantizer path): the CPU lane is off for the others
