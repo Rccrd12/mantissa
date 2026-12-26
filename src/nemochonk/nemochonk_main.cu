@@ -934,6 +934,12 @@ struct Engine : RowBufs {
         if (const uint8_t* p = store_has(l, e)) std::memcpy(h, p, l.up_bytes + l.dn_bytes);
         else read_expert(fill_rd, t, l, e, h);
     }
+    // expert e's two ranges of the file, to be read ahead: none where the pinned RAM has it
+    void in_file(const Layer& l, int e, std::vector<std::pair<const void*, size_t>>& r) const {
+        if (store_has(l, e)) return;
+        r.emplace_back(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
+        r.emplace_back(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+    }
     static constexpr int pch = 256;   // the tokens a prompt's mixers take at a time (gdp_batch, mqa_batch)
     bool prompt_chunked = false;
     // a prompt's batch: the next pf_ahead MoE layers' experts read ahead from the file into RAM by a thread of their
@@ -1034,7 +1040,7 @@ struct Engine : RowBufs {
             if (pf_whole[j]) continue;
             const Layer& m = L[j];
             std::vector<char> want(n_expert, 1);
-            for (int e = 0; e < n_expert; ++e) want[e] = slot_of.find(j << 16 | e) == slot_of.end();
+            for (int e = 0; e < n_expert; ++e) want[e] = slot_of.find(j << 16 | e) == slot_of.end() && !store_has(m, e);
             std::vector<strata::moe::ByteRange> r;
             strata::moe::layer_ranges(m.host_up, m.up_bytes, m.host_dn, m.dn_bytes, want, 8, r);
             pf_whole[j] = 1;
@@ -1834,8 +1840,7 @@ struct Engine : RowBufs {
             const int e = ord[i];
             if (slot_of.find(nx << 16 | e) != slot_of.end()) continue;
             if (prof) guess_e.push_back(e);
-            r.emplace_back(m.host_up + (size_t) e * m.up_bytes, m.up_bytes);
-            r.emplace_back(m.host_dn + (size_t) e * m.dn_bytes, m.dn_bytes);
+            in_file(m, e, r);
         }
         if (!r.empty()) gen_prefetch(std::move(r), false);
     }
@@ -2062,6 +2067,7 @@ struct Engine : RowBufs {
                 adm_poll();
                 std::this_thread::yield();
             }
+            store_go();   // (no kernel is running)
             const int open = n_slots - need;
             std::vector<std::vector<int>> stay(sizes.bytes.size());   // (by size, as an expert moves to a slot of its own)
             std::vector<size_t> next(stay.size(), 0);
@@ -2076,7 +2082,10 @@ struct Engine : RowBufs {
                 const int c = places.cls[from], to = next[c] < stay[c].size() ? stay[c][next[c]++] : -1;
                 const int key = slot_key[from];
                 slot_of.erase(key);
-                if (to >= 0 && rank(to) < rank(from)) {
+                if (to < 0 || !(rank(to) < rank(from))) {
+                    store_keep(from);
+                } else {
+                    store_keep(to);
                     if (slot_key[to] >= 0) slot_of.erase(slot_key[to]);
                     CK(cudaMemcpyAsync(slot_ptr(to), slot_ptr(from), sizes.bytes[c], cudaMemcpyDeviceToDevice, s));
                     slot_key[to] = key;
@@ -2125,8 +2134,7 @@ struct Engine : RowBufs {
         for (size_t i = 0; i < n; ++i) {
             const int li = want[i].second >> 16, e = want[i].second & 0xFFFF;
             const Layer& l = L[li];
-            reads.emplace_back(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
-            reads.emplace_back(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+            in_file(l, e, reads);
         }
         if (!reads.empty()) gen_prefetch(std::move(reads));
         for (size_t i0 = 0; i0 < n; i0 += n_bounce) {
@@ -2199,7 +2207,7 @@ struct Engine : RowBufs {
     struct AdmJob {
         int sl, li, e, buf;
         const uint8_t* from;   // in the pinned RAM (it stays there until the job is over), nullptr: from the file
-        int entry = -1, old = -1;   // the expert the slot had takes from's place there (expert_store.inc), by way of buf
+        int entry = -1, old = -1;   // the expert the slot had goes there, by way of buf (store_swap in expert_store.inc)
         cudaEvent_t ready, done;
         std::atomic<int> state{0};   // 1 copied, 2 polled
     };
@@ -2215,14 +2223,17 @@ struct Engine : RowBufs {
     void adm_init() {
         if (!s2) CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
         if (store.on) n_adm = 24;   // (a buffer is kept until the slot's old expert is in the pinned RAM)
-        CK(cudaMallocHost(&adm_h, (size_t) n_adm * slot_bytes));
+        constexpr int SPARE = 2;   // (after the others: for an expert of the file whose own buffer takes the slot's old one)
+        CK(cudaMallocHost(&adm_h, (size_t) (n_adm + SPARE) * slot_bytes));
         adm_busy.assign(n_slots, 0);
         adm_buf_busy.assign(n_adm, 0);
         adm_async = true;
         std::thread([this] {
             strata::moe::FileReads rd;
             rd.open(exp_files, 1);
-            for (;;) {
+            cudaEvent_t read[SPARE];
+            for (cudaEvent_t& ev : read) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            for (int turn = 0;;) {
                 AdmJob* j;
                 {
                     std::unique_lock<std::mutex> lk(adm_m);
@@ -2232,8 +2243,10 @@ struct Engine : RowBufs {
                 }
                 const Layer& l = L[j->li];
                 const uint8_t* h = j->from;
+                const bool spare = !h && j->old >= 0;
                 if (!h) {
-                    uint8_t* b = adm_h + (size_t) j->buf * slot_bytes;
+                    if (spare) CK(cudaEventSynchronize(read[turn = (turn + 1) % SPARE]));
+                    uint8_t* b = adm_h + (size_t) (spare ? n_adm + turn : j->buf) * slot_bytes;
                     if (store.on) {
                         read_expert(rd, 0, l, j->e, b);
                     } else {
@@ -2246,6 +2259,7 @@ struct Engine : RowBufs {
                 if (j->old >= 0)
                     CK(cudaMemcpyAsync(adm_h + (size_t) j->buf * slot_bytes, slot_ptr(j->sl), store_bytes(j->old), cudaMemcpyDeviceToHost, s2));
                 CK(cudaMemcpyAsync(slot_ptr(j->sl), h, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s2));
+                if (spare) CK(cudaEventRecord(read[turn], s2));
                 CK(cudaEventRecord(j->done, s2));
                 j->state.store(1, std::memory_order_release);
             }
@@ -2280,7 +2294,7 @@ struct Engine : RowBufs {
         for (size_t k = 0; k < adm_jobs.size();) {
             AdmJob* j = adm_jobs[k].get();
             if (j->state.load() == 2 && cudaEventQuery(j->done) == cudaSuccess) {
-                if (j->old >= 0) store_swapped(j->li, j->e, j->entry, j->old, j->buf);
+                if (j->old >= 0) store_swapped(j->entry, j->old, j->buf);
                 else if (j->buf >= 0) adm_buf_busy[j->buf] = 0;
                 adm_ev_free.push_back(j->ready);
                 adm_ev_free.push_back(j->done);
@@ -2305,7 +2319,7 @@ struct Engine : RowBufs {
         auto j = std::make_unique<AdmJob>();
         j->sl = sl; j->li = li; j->e = e; j->buf = buf;
         j->from = store_has(L[li], e);
-        if (j->from) j->old = store_swap(li, e, was, j->entry);
+        j->old = store_swap(li, e, was, j->entry);
         j->ready = adm_event();
         j->done = adm_event();
         CK(cudaEventRecord(j->ready, s));
@@ -2882,11 +2896,8 @@ struct Engine : RowBufs {
         if (prof) t_route += now_s() - tm;
         if (lane && !cpu.empty()) {
             std::vector<std::pair<const void*, size_t>> r;
-            for (const auto& c : cpu) {
-                r.emplace_back(l.host_up + (size_t) c.first * l.up_bytes, l.up_bytes);
-                r.emplace_back(l.host_dn + (size_t) c.first * l.dn_bytes, l.dn_bytes);
-            }
-            gen_prefetch(std::move(r));
+            for (const auto& c : cpu) in_file(l, c.first, r);
+            if (!r.empty()) gen_prefetch(std::move(r));
         }
         if (prof && T == 1 && guess_li == li) {
             guess_asked += (long) guess_e.size();
@@ -2994,8 +3005,8 @@ struct Engine : RowBufs {
             std::vector<char> want(n_expert, 0);
             int picked = 0;
             for (int e = 0; e < n_expert; ++e) picked += !by[e].empty();
-            for (const auto& c : copied) want[c.first] = 1;
-            for (const auto& c : cpu) want[c.first] = 1;
+            for (const auto& c : copied) want[c.first] = !store_has(l, c.first);
+            for (const auto& c : cpu) want[c.first] = !store_has(l, c.first);
             prefetch_picks(l, li, want);
             prefetch_ahead(li, picked);
         }
@@ -3160,7 +3171,14 @@ struct Engine : RowBufs {
         const auto admit_from = [&](int e, const uint8_t* d) {   // (into the cache from the ring: no second read of the file)
             staged_experts += (long) by[e].size();
             const int sl = admit_slot(li, e);
-            if (sl >= 0) { ++misses; copy_in(sl, li, e, d); }
+            if (sl < 0) return;
+            // (with experts in pinned RAM one of the file's doesn't push another out: it would be on the disk alone)
+            if (store.on && slot_key[sl] >= 0 && !store_has(l, e)) return;
+            // (or it is on its way in already, read from the place store_keep would write over)
+            if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->li == li && j->e == e; })) return;
+            store_keep(sl, li, e);
+            ++misses;
+            copy_in(sl, li, e, d);
         };
         for (const Group& g : groups) {
             const int c0 = std::max(0, (int) cached.size() - g.i0);   // (its first copied expert)

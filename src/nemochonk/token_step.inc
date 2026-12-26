@@ -671,8 +671,7 @@
         a = tok.seq;
         if (lately) return;
         const Layer& l = L[tok.moe[m]];
-        r.emplace_back(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
-        r.emplace_back(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+        in_file(l, e, r);
     }
     void tok_report() const {
         if (!prof || tok.steps == 0) return;

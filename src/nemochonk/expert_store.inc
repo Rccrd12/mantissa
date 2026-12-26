@@ -7,9 +7,9 @@
 // ends last, and stays where it is when the mixer does.
 //
 // The store fills with the experts the lane was asked for, by threads of its own, then keeps the ones picked most: none of
-// those in the VRAM's cache, as an expert that goes there leaves its place to the one whose slot it takes.  An
-// entry changes hands between two steps only: the expert it held leaves the GPU's table with a step's first kernel, and
-// its bytes are written over once that kernel has run.
+// those in the VRAM's cache, as an expert that goes there leaves its place to the one whose slot it takes, in a prompt's
+// passes too.  An entry changes hands between two steps only: the expert it held leaves the GPU's table with a step's first
+// kernel, and its bytes are written over once that kernel has run.
 //
 //   NEMO_LINK=0/auto/1-100   off, on, or a fixed share of a layer's absent experts in percent
 //   NEMO_LINK_GB             the RAM it may pin (12, and 6 GB of what is free left to the rest; as asked for, 2 GB left)
@@ -47,7 +47,7 @@
         strata::moe::FileReads rd;
         std::vector<uint32_t> n;                     // by expert, how often it was picked: slower to forget than the cache's (freq)
         uint64_t n_sum = 0;
-        long swapped = 0;
+        long swapped = 0, kept = 0;
         long brought_n = 0, asked_n = 0, idle_n = 0, late_n = 0, taken_in = 0;   // (the report's)
     } store;
     static constexpr int STORE_THREADS = 2, STORE_JOBS = 64, STORE_FILL = 8;
@@ -66,25 +66,87 @@
         ++store.n[(size_t) tok.nth[li] * n_expert + e];
         ++store.n_sum;
     }
-    // expert e of layer li, pinned, is about to be copied to the slot of expert `key` (of the cache's keys): that one, if it
-    // will take e's place here, else -1
-    int store_swap(int li, int e, int key, int& entry) {
-        if (key < 0 || tok.nth[key >> 16] < 0) return -1;
-        const int x = tok.nth[key >> 16] * n_expert + (key & 0xFFFF);
-        if (store.state[x] != 0) return -1;
-        entry = store.of[(size_t) tok.nth[li] * n_expert + e];
-        store.state[x] = 1;
-        return x;
+    // an entry for an expert of size cls: a free one, else that of the least picked of a few, in turn, or of one the cache holds
+    // too; -1 where each of them was picked `least` times or more
+    int store_place(int cls, uint32_t least) {
+        if (auto& open = store.open[cls]; !open.empty()) {
+            const int entry = open.back();
+            open.pop_back();
+            --store.n_open;
+            return entry;
+        }
+        int entry = -1;
+        int& c = store.hand[cls];
+        for (int i = 0, looked = 0; i < store.cap && looked < 48; ++i) {
+            c = (c + 1) % store.cap;
+            if (store.cls[c] != cls) continue;
+            ++looked;
+            const int old = store.key[c];
+            if (store.of[old] != c) continue;   // (on its way in)
+            const int sl = tok.where[old];      // (as of the last step: a prompt may have taken it out since)
+            const bool held = sl >= 0 && slot_key[sl] == (tok.moe[old / n_expert] << 16 | old % n_expert);
+            const uint32_t picks = held ? 0 : store_picks(old) + 1;
+            if (picks >= least) continue;
+            if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->from == store.at[c]; })) continue;
+            least = picks;
+            entry = c;
+        }
+        return entry;
     }
-    // and is there, `old` in buffer buf: the entry changes hands
-    void store_swapped(int li, int e, int entry, int old, int buf) {
-        const int x = tok.nth[li] * n_expert + e;
+    void store_leaves(int x) {
         store.of[x] = -1;
         store.state[x] = 0;
         store.changed.push_back(x);
-        store.key[entry] = old;
+    }
+    // the entry is x's from now on, its bytes on their way
+    void store_give(int entry, int x) {
+        if (const int old = store.key[entry]; old >= 0 && store.of[old] == entry) store_leaves(old);
+        store.key[entry] = x;
+        store.state[x] = 1;
+    }
+    // the cache's expert `key`, by its number here; -1: none, or here (or coming) already
+    int store_lacks(int key) const {
+        if (key < 0 || tok.nth[key >> 16] < 0) return -1;
+        const int x = tok.nth[key >> 16] * n_expert + (key & 0xFFFF);
+        return store.state[x] == 0 ? x : -1;
+    }
+    // Expert e of layer li is about to be copied to the slot of the cache's `key`, which goes where e is here, or in the
+    // place of one picked less if e comes from the file: it would be on the disk alone.  -1: it doesn't
+    int store_swap(int li, int e, int key, int& entry) {
+        const int x = store.on ? store_lacks(key) : -1;
+        if (x < 0) return -1;
+        entry = tok.nth[li] < 0 ? -1 : store.of[(size_t) tok.nth[li] * n_expert + e];
+        if (entry >= 0) {
+            store.state[x] = 1;
+            return x;
+        }
+        entry = store_place(L[key >> 16].cls, store_picks(x));
+        if (entry < 0) return -1;
+        store_give(entry, x);
+        return x;
+    }
+    // and is there, `old` in buffer buf
+    void store_swapped(int entry, int old, int buf) {
+        if (store.key[entry] != old) store_give(entry, old);
         store.next.push_back({entry, old, buf});
         ++store.swapped;
+    }
+    // A prompt's pass writes over slot sl: its expert goes to the pinned RAM first, in the place of expert e of layer li, the
+    // slot's next one, or (li -1: nothing else reads these entries) of one picked less.  On s, that the host waits for before
+    // it looks for an expert again
+    void store_keep(int sl, int li = -1, int e = -1) {
+        if (!store.on) return;
+        const int x = store_lacks(slot_key[sl]);
+        if (x < 0) return;
+        const int entry = li < 0 ? store_place(L[slot_key[sl] >> 16].cls, store_picks(x))
+                                 : tok.nth[li] < 0 ? -1 : store.of[(size_t) tok.nth[li] * n_expert + e];
+        if (entry < 0) return;
+        store_give(entry, x);
+        CK(cudaMemcpyAsync(store.at[entry], slot_ptr(sl), store_bytes(x), cudaMemcpyDeviceToHost, s));
+        store.of[x] = entry;
+        store.state[x] = 2;
+        store.changed.push_back(x);
+        ++store.kept;
     }
 
     void store_init() {
@@ -293,37 +355,11 @@
         const auto room = [&] { return store.coming + (int) store.next.size() < STORE_JOBS; };
         const auto bring = [&](int x) {
             if (store.state[x] != 0) return;
-            const int cls = L[tok.moe[x / n_expert]].cls;
-            int entry = -1;
-            if (auto& open = store.open[cls]; !open.empty()) {
-                entry = open.back();
-                open.pop_back();
-                --store.n_open;
-            } else {
-                // The least picked of a few, in turn, or one the cache holds too.  At most half as much as x: x is in the
-                // system's file cache by now, where the lane reads it almost as fast, while the one it replaces would be on
-                // the disk alone
-                uint32_t least = store_picks(x) / 2;
-                int& c = store.hand[cls];
-                for (int i = 0, looked = 0; i < store.cap && looked < 48; ++i) {
-                    c = (c + 1) % store.cap;
-                    if (store.cls[c] != cls) continue;
-                    ++looked;
-                    const int old = store.key[c];
-                    const uint32_t picks = tok.where[old] >= 0 ? 0 : store_picks(old) + 1;
-                    if (store.of[old] != c || picks >= least) continue;
-                    if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->from == store.at[c]; })) continue;
-                    least = picks;
-                    entry = c;
-                }
-                if (entry < 0) return;
-                const int old = store.key[entry];
-                store.of[old] = -1;
-                store.state[old] = 0;
-                store.changed.push_back(old);
-            }
-            store.key[entry] = x;
-            store.state[x] = 1;
+            // (in the place of one picked half as much at most: x is in the system's file cache by now, where the lane reads it
+            // almost as fast, while the one it replaces would be on the disk alone)
+            const int entry = store_place(L[tok.moe[x / n_expert]].cls, store_picks(x) / 2);
+            if (entry < 0) return;
+            store_give(entry, x);
             store.next.push_back({entry, x});
         };
         for (const auto& [li, e] : tok.missed) {
@@ -373,9 +409,9 @@
     }
     void store_report() const {
         if (!store.on || tok.steps == 0) return;
-        std::fprintf(stderr, "nemochonk: experts in pinned RAM: %d of %d, %ld taken in, %ld exchanged with the VRAM's; %.1f a step read by the GPU, %.0f%% of a "
+        std::fprintf(stderr, "nemochonk: experts in pinned RAM: %d of %d, %ld taken in, %ld exchanged with the VRAM's and %ld by prompts; %.1f a step read by the GPU, %.0f%% of a "
                      "layer's absent ones now (%.0f to %.0f); the GPU waited for the CPU in %.0f%% of the layers, for its own reads in %.0f%%\n",
-                     (int) (store.cap - store.n_open), store.cap, store.taken_in, store.swapped, (double) store.brought_n / tok.steps,
+                     (int) (store.cap - store.n_open), store.cap, store.taken_in, store.swapped, store.kept, (double) store.brought_n / tok.steps,
                      100.0 * std::accumulate(store.share.begin(), store.share.end(), 0.0) / store.share.size(),
                      100.0 * *std::min_element(store.share.begin(), store.share.end()),
                      100.0 * *std::max_element(store.share.begin(), store.share.end()), 100.0 * store.idle_n / std::max(1l, store.asked_n),
