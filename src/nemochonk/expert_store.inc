@@ -200,10 +200,11 @@
         store.adapt = std::strcmp(v, "auto") == 0;
         for (auto& share : store.share) share.assign(tok.moe.size(), store.adapt ? 0.4 : std::max(1, std::min(100, std::atoi(v))) / 100.0);
         store.waited.assign(tok.moe.size(), 0);
+        if (const char* f = std::getenv("NEMO_LINK_FREE")) store.least = std::atof(f);
         double gb = 12.0, leave = 6.0;
         if (const char* g = std::getenv("NEMO_LINK_GB")) {
             gb = std::max(0.0, std::atof(g));
-            leave = 2.0;
+            leave = store.least + ckpt_bytes() / 1073741824.0 + 0.25;   // (the checkpoints are still to come)
         }
         // (Windows lets the GPU have half of the RAM: past it the driver's own allocations fail)
         const double left = std::min(g4cpu::free_ram_bytes() / 1073741824.0 - leave, g4cpu::ram_bytes() / 1073741824.0 / 2 - 1.5);
@@ -242,7 +243,6 @@
         store.n.assign(all, 0);
         store.key.assign(store.at.size(), -1);
         store.flying.assign(store.at.size(), 0);
-        if (const char* f = std::getenv("NEMO_LINK_FREE")) store.least = std::atof(f);
         store.open.resize(sizes.bytes.size());
         store.spare.resize(sizes.bytes.size());
         store.hand.assign(sizes.bytes.size(), 0);

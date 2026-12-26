@@ -4064,11 +4064,16 @@ struct Engine : RowBufs {
     const float* row_at(int p) const { return p >= 0 && (size_t) p < pos_row.size() ? pos_row[p] : nullptr; }
     size_t ckpt_floats = 0;
     static constexpr int ckpt_every = 128, kPrefixes = 4;
-    void ckpt_init() {
+    static int ckpt_n() {
         const char* v = std::getenv("NEMO_CKPT");
-        const int n = v != nullptr ? std::max(0, std::atoi(v)) : 8;
-        for (int i = 0; i < n_layer; ++i)
-            if (L[i].mixer == Mixer::Gdp) ckpt_floats += (size_t) H * DK * DV + (size_t) 3 * C;
+        return v != nullptr ? std::max(0, std::atoi(v)) : 8;
+    }
+    size_t ckpt_layers() const { return (size_t) std::count_if(L.begin(), L.end(), [](const Layer& l) { return l.mixer == Mixer::Gdp; }); }
+    // the RAM ckpt_init takes
+    size_t ckpt_bytes() const { return ckpt_n() == 0 ? 0 : (size_t) (ckpt_n() + kPrefixes) * ckpt_layers() * ckpt_layer_floats() * 4; }
+    void ckpt_init() {
+        const int n = ckpt_n();
+        ckpt_floats = ckpt_layers() * ckpt_layer_floats();
         if (n == 0 || ckpt_floats == 0) return;
         ckpts.resize(n + kPrefixes);
         for (int i = n; i < n + kPrefixes; ++i) ckpts[i].prefix = true;
