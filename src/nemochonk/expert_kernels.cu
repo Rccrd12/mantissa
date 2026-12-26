@@ -1,0 +1,98 @@
+// expert_kernels.cu - the launches of expert_kernels.cuh (see expert_kernels.hpp).
+#include "expert_kernels.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#include "expert_kernels.cuh"   // (and trunk_kernels.hpp)
+
+namespace nemo {
+namespace {
+
+void check(cudaError_t e) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string("experts: ") + cudaGetErrorString(e));
+}
+int multiprocessors() {
+    static const int n = [] {
+        int d = 0, v = 1;
+        check(cudaGetDevice(&d));
+        check(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d));
+        return v;
+    }();
+    return n;
+}
+
+struct Args {
+    const unsigned char* const* at;
+    size_t off;
+    int used, rows;
+    const int8_t* q;
+    const float2* s;
+    int N;
+    float* y;
+    cudaStream_t st;
+};
+template <class F, int K, int R, int P, bool OWN>
+void launch(const Args& a) {
+    // (blocks a multiprocessor, as many as have their registers there, or 99 KB of tables: up to 80 a thread the first
+    // product, 64 the second)
+    constexpr int W = 8, PER = F::TAB > 4096 || !OWN ? 3 : 4;
+    static_assert(F::TAB * 4 * PER <= 99 * 1024);
+    k_expert_rows<F, K, R, P, W, OWN><<<dim3(PER * multiprocessors(), a.rows), W * 32, F::TAB * 4, a.st>>>(
+        a.at, a.off, a.used, a.q, a.s, trunk_iq_tables(), a.N, a.y);
+    check(cudaGetLastError());
+}
+template <class F>
+void launch(const Args& a, int K, bool own) {
+    // (768 columns: 3 blocks of an IQ format or 6 of the trellis; 4096: 16 or 32, four at a time)
+    if (K == 768 && !own) launch<F, 768, 4, 3, false>(a);
+    else if (K == 4096 && own) launch<F, 4096, 1, F::TRELLIS ? 4 : 2, true>(a);
+    else throw std::invalid_argument("experts: no kernel for the size");
+}
+
+}  // namespace
+
+bool expert_supported(int type, int n_in, int n_out) {
+    switch (type) {
+        case 16: case 17: case 18: case 19: case 21: case 22: case 29:
+            if (!trunk_iq_tables()) return false;
+            break;
+        case 144: case 145: case 146: case 150: case 151: break;
+        default: return false;
+    }
+    return (n_in == 768 || n_in == 4096) && n_out > 0 && n_out % 4 == 0;
+}
+
+void expert_rows(int type, const unsigned char* const* at, size_t off, int used, int rows, bool own, const void* q, const float* s,
+                 int n_in, int n_out, float* y, cudaStream_t st) {
+    const Args a{at, off, used, rows, (const int8_t*) q, (const float2*) s, n_out, y, st};
+    if (used < 1 || used > EXPERT_PICKS) throw std::invalid_argument("experts: 1 to 16 a row");
+    switch (type) {
+        case 16: launch<ExpertIq<16>>(a, n_in, own); break;
+        case 17: launch<ExpertIq<17>>(a, n_in, own); break;
+        case 18: launch<ExpertIq<18>>(a, n_in, own); break;
+        case 19: launch<ExpertIq<19>>(a, n_in, own); break;
+        case 21: launch<ExpertIq<21>>(a, n_in, own); break;
+        case 22: launch<ExpertIq<22>>(a, n_in, own); break;
+        case 29: launch<ExpertIq<29>>(a, n_in, own); break;
+        case 144: launch<ExpertTq<144>>(a, n_in, own); break;
+        case 145: launch<ExpertTq<145>>(a, n_in, own); break;
+        case 146: launch<ExpertTq<146>>(a, n_in, own); break;
+        case 150: launch<ExpertTq<150>>(a, n_in, own); break;
+        case 151: launch<ExpertTq<151>>(a, n_in, own); break;
+        default: throw std::invalid_argument("experts: no kernel for the type");
+    }
+}
+
+void expert_hidden(const unsigned char* const* at, const float* x, const float* signs, void* q, float* s, int F, int n,
+                   cudaStream_t st) {
+    if (F % 128 != 0) throw std::invalid_argument("experts: the width");
+    k_expert_hidden<<<(n * (F / 128) + 7) / 8, 256, 0, st>>>(at, x, signs, (int8_t*) q, (float2*) s, F, n);
+    check(cudaGetLastError());
+}
+
+}  // namespace nemo

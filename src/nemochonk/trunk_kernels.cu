@@ -115,6 +115,7 @@ void lin_iq(int type, const TrunkX& x, int M, TrunkParts& g, cudaStream_t s) {
 
 }  // namespace
 
+const uint32_t* trunk_iq_tables() { return g_iq; }
 void trunk_init(bool pdl) {
     g_pdl = pdl;
     if (g_iq) return;

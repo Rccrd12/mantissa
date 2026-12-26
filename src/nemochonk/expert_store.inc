@@ -34,8 +34,10 @@
         unsigned rest_at = 0;                        // the step they were listed at
         std::vector<int> hand;                       // by size: the entry the next look for a victim starts from
         int coming = 0;
-        struct Job { int entry, x; };
+        struct Job { int entry, x; };                // (entry -1: only the file's pages of x, back to the system)
         std::vector<Job> next, landed;               // to be handed to the threads; done by them
+        std::vector<int> loose;                      // experts the lane read from the file's mapping since the last drop
+        std::vector<char> is_loose;
         std::deque<Job> q;
         std::mutex m;
         std::condition_variable cv;
@@ -43,6 +45,7 @@
         long brought_n = 0, asked_n = 0, idle_n = 0, taken_in = 0;   // (the report's)
     } store;
     static constexpr int STORE_THREADS = 2, STORE_JOBS = 64, STORE_FILL = 8;
+    static constexpr uint64_t LEAVE_FREE = 3ull << 30;
 
     // where expert e of the layer is, nullptr: not here
     const uint8_t* store_has(const Layer& l, int e) const {
@@ -90,6 +93,7 @@
         CK(cudaEventCreateWithFlags(&store.brought, cudaEventDisableTiming));
         store.of.assign(all, -1);
         store.state.assign(all, 0);
+        store.is_loose.assign(all, 0);
         store.key.assign(store.cap, -1);
         store.open.resize(sizes.bytes.size());
         store.hand.assign(sizes.bytes.size(), 0);
@@ -108,10 +112,11 @@
                     }
                     const Layer& l = L[tok.moe[j.x / n_expert]];
                     const int e = j.x % n_expert;
-                    read_expert(store.rd, t, l, e, store.at[j.entry]);
+                    if (j.entry >= 0) read_expert(store.rd, t, l, e, store.at[j.entry]);
                     // (its pages of the file's mapping: the system's again)
                     g4cpu::drop_mapped(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
                     g4cpu::drop_mapped(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+                    if (j.entry < 0) continue;
                     std::lock_guard<std::mutex> lk(store.m);
                     store.landed.push_back(j);
                 }
@@ -207,8 +212,24 @@
             store.state[x] = 1;
             store.next.push_back({entry, x});
         };
-        for (const auto& [li, e] : tok.missed)
-            if (room()) bring(tok.nth[li] * n_expert + e);
+        for (const auto& [li, e] : tok.missed) {
+            const int x = tok.nth[li] * n_expert + e;
+            if (tok.where[x] == -1 && !store.is_loose[x]) {
+                store.is_loose[x] = 1;
+                store.loose.push_back(x);
+            }
+            if (room()) bring(x);
+        }
+        // the mapping holds what the lane reads there until the system wants it back, and it waits until little is left
+        if (store.loose.size() >= 32 && g4cpu::free_ram_bytes() < LEAVE_FREE) {
+            {
+                std::lock_guard<std::mutex> lk(store.m);
+                for (int x : store.loose) store.q.push_back({-1, x});
+            }
+            store.loose.clear();
+            std::fill(store.is_loose.begin(), store.is_loose.end(), 0);
+            store.cv.notify_all();
+        }
         if (store.n_open == 0) return;
         if (store.rest.empty() && (store.rest_at == 0 || tok.seq - store.rest_at > 64)) {   // (a prompt's picks, above all)
             for (int x = 0; x < (int) store.of.size(); ++x)

@@ -49,6 +49,11 @@
         float *wts = nullptr, *conv = nullptr, *hid = nullptr, *logits_g = nullptr;
         float *e_up = nullptr, *e_dn = nullptr;                    // the picks' hidden rows and outputs
         uint8_t* e_q = nullptr;
+        // the same for expert_kernels.hpp's products, their inputs rounded as trunk_quant does: [GRAPH_T] the latent, the
+        // picks' hidden rows
+        bool own_experts = false;
+        void *lat_q = nullptr, *hid_q = nullptr;
+        float *lat_s = nullptr, *hid_s = nullptr;
         float *sc = nullptr, *po = nullptr, *pm = nullptr;         // the attention's scratch, a row each
         size_t sc_row = 0;
         int* idx = nullptr;
@@ -124,6 +129,15 @@
         tok.e_up = dalloc(np * F);
         tok.e_dn = dalloc(np * latent);
         CK(cudaMalloc(&tok.e_q, k::native_q8_1_bytes(F, 1) * np));
+        tok.own_experts = trunk && env_on("NEMO_EXPERTS", true);
+        for (int i : tok.moe)
+            tok.own_experts &= nemo::expert_supported(L[i].up_type, latent, L[i].n_ff_exp) && nemo::expert_supported(L[i].dn_type, L[i].n_ff_exp, latent);
+        if (tok.own_experts) {
+            CK(cudaMalloc(&tok.lat_q, T * latent));
+            CK(cudaMalloc(&tok.hid_q, np * F));
+            tok.lat_s = dalloc(T * latent / 32 * 2);
+            tok.hid_s = dalloc(np * F / 32 * 2);
+        }
         tok.sc_row = ((size_t) max_ctx + 3) / 4 * 4;
         tok.sc = dalloc(T * tok.sc_row);
         CK(cudaMalloc(&tok.idx, T * idx_top_k * 4));
@@ -138,6 +152,7 @@
 
     // ---- the products with the matrices that stay on the GPU
     //   NEMO_TRUNK=0/1  trunk_kernels.hpp's, or native_mmvq's (with NEMO_STEP=1, on by default)
+    //   NEMO_EXPERTS=0/1  the same for the experts: expert_kernels.hpp's, or iq_mmvq_experts_at's (on with NEMO_TRUNK)
     //   NEMO_PDL=0/1    a product starts reading its weights while the kernel before it ends (the RTX 50 series, on)
     bool trunk = false;
     void* trunk_q = nullptr;      // [GRAPH_T][TRUNK_K] the activations rounded
@@ -228,6 +243,13 @@
     // the experts the GPU has, each row's at once
     void tok_experts(const Layer& l, int T) {
         const int F = l.n_ff_exp, np = T * n_used;
+        if (tok.own_experts) {
+            nemo::trunk_quant(lat_b, false, tok.lat_q, tok.lat_s, latent, T, s);
+            nemo::expert_rows(l.up_type, tok.at, 0, n_used, T, false, tok.lat_q, tok.lat_s, latent, F, tok.e_up, s);
+            nemo::expert_hidden(tok.at, tok.e_up, l.dn_signs, tok.hid_q, tok.hid_s, F, np, s);
+            nemo::expert_rows(l.dn_type, tok.at, l.up_bytes, n_used, T, true, tok.hid_q, tok.hid_s, F, latent, tok.e_dn, s);
+            return;
+        }
         const void* const* at = (const void* const*) tok.at;
         k::native_quantize_q8_1(lat_b, q8, latent, T, s);
         k::iq_mmvq_experts_at(l.up_type, at, 0, np, q8, latent / 32, n_used, tok.e_up, latent, F, s);

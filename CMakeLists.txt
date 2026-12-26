@@ -713,8 +713,8 @@ if(STRATA_ENABLE_CUDA)
       set_property(TARGET moe_cpu_lane_test APPEND PROPERTY COMPILE_OPTIONS $<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>)
       add_test(NAME moe_cpu_lane_test COMMAND moe_cpu_lane_test)
       set_tests_properties(moe_cpu_lane_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-      # mantissa-nemochonk's products with the matrices on the GPU (src/nemochonk/trunk_kernels.cuh), emulated on the CPU,
-      # against cpu_lane.cpp's dequantizers
+      # mantissa-nemochonk's products with the matrices on the GPU (src/nemochonk/trunk_kernels.cuh, expert_kernels.cuh),
+      # emulated on the CPU, against cpu_lane.cpp's dequantizers
       add_executable(nemochonk_trunk_kernels_test tests/nemochonk_trunk_kernels_test.cpp src/moe/cpu_lane.cpp
                      src/nemochonk/iq_tables.cpp)
       if(TARGET gemma4_row4)
@@ -753,8 +753,8 @@ if(STRATA_ENABLE_CUDA)
   # kernels; ref/nemochonk.py is its specification
   if(STRATA_ENABLE_CUDA)
     # (its CPU lane: cpu_lane.cpp's kernels, with the AVX2 options and objects mantissa-gemma4's lines give that file)
-    add_executable(mantissa-nemochonk src/nemochonk/nemochonk_main.cu src/nemochonk/trunk_kernels.cu src/nemochonk/iq_tables.cpp
-                   src/moe/cpu_lane.cpp src/spec/suffix_drafter.cpp)
+    add_executable(mantissa-nemochonk src/nemochonk/nemochonk_main.cu src/nemochonk/trunk_kernels.cu src/nemochonk/expert_kernels.cu
+                   src/nemochonk/iq_tables.cpp src/moe/cpu_lane.cpp src/spec/suffix_drafter.cpp)
     set_source_files_properties(src/nemochonk/iq_tables.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
     if(TARGET gemma4_row4)
       target_sources(mantissa-nemochonk PRIVATE $<TARGET_OBJECTS:gemma4_row4> $<TARGET_OBJECTS:gemma4_iq256>)

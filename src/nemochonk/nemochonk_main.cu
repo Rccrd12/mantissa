@@ -79,6 +79,7 @@
 
 #include "prompt_kernels.cuh"
 #include "token_kernels.cuh"
+#include "expert_kernels.hpp"
 #include "trunk_kernels.hpp"
 #include "guess_policy.hpp"
 #include "slot_plan.hpp"

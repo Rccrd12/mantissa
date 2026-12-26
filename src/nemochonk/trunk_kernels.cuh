@@ -109,6 +109,7 @@ struct TrunkX {
     __device__ __forceinline__ float4 s2(int m, int blk) const { return *reinterpret_cast<const float4*>(s + (size_t) m * (K >> 5) + blk); }
     __device__ __forceinline__ float d1(int m, int blk) const { return (s + (size_t) m * (K >> 5) + blk)->x; }
 };
+namespace {   // (two files launch this header's kernels: each has its own)
 // n values (a multiple of 128) rounded; relu: k_relu2's activation first.  A warp has 128 of them
 __global__ void __launch_bounds__(256) k_trunk_quant(const float* __restrict__ x, int8_t* __restrict__ q, float2* __restrict__ s, int n,
                                                      int relu) {
@@ -142,6 +143,7 @@ __global__ void __launch_bounds__(256) k_trunk_quant(const float* __restrict__ x
     reinterpret_cast<uint32_t*>(q)[(size_t) i * 32 + lane] = w;
     if ((lane & 7) == 0) s[(size_t) i * 4 + (lane >> 3)] = float2{d, d * (float) sum};
 }
+}  // namespace
 
 // ---- the formats.  A format says, for one lane and one step of CH weights of a row: what it loads (Raw), the codes as
 // four int8 a word and their scales (Dec), its activations (Xv) and the sum.

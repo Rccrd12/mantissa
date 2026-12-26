@@ -24,6 +24,8 @@ bool trunk_supported(int type, int n_in, int n_out);
 /// Once, before the first call and outside a graph's capture: programmatic dependent launch on or off (it needs compute
 /// capability 9.0: the RTX 50 series), and the tables of IQ1_S to IQ3_S in the card's memory (74 KB).
 void trunk_init(bool pdl);
+/// The tables trunk_init made, on the GPU (nullptr before it).
+const uint32_t* trunk_iq_tables();
 
 /// x [rows][n_in] rounded to int8 in groups of 32, q [rows][n_in], s [rows][n_in / 32] pairs of floats, both at a multiple
 /// of 16 bytes.  relu2: (16 tanh(max(x, 0) / 16))^2 first.

@@ -1,5 +1,5 @@
-// nemochonk_trunk_kernels_test.cpp - the products with the matrices that stay on the GPU (src/nemochonk/trunk_kernels.cuh) on
-// the CPU (cuda_on_cpu.hpp): every format against its dequantizer (src/moe/cpu_lane.cpp's) in double, the same bits for 1 to 4
+// nemochonk_trunk_kernels_test.cpp - the products with the matrices that stay on the GPU (src/nemochonk/trunk_kernels.cuh) and
+// with a written token's experts (expert_kernels.cuh) on the CPU (cuda_on_cpu.hpp): every format against its dequantizer (src/moe/cpu_lane.cpp's) in double, the same bits for 1 to 4
 // rows and alone or with other matrices, every load of weights aligned and inside the matrix.  No GPU needed.
 #include "cuda_on_cpu.hpp"
 
@@ -11,7 +11,7 @@ static std::atomic<int> g_bad{0};
     do {                     \
         if ((p) < g_lo || (p) + (n) > g_hi || reinterpret_cast<uintptr_t>(p) % (n)) ++g_bad; \
     } while (0)
-#include "trunk_iq.cuh"
+#include "expert_kernels.cuh"
 #include "strata/moe/cpu_lane.hpp"
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -135,7 +135,7 @@ static void iq_block(int type, const uint8_t* b, float* y) {
         }
 }
 static bool dequant(const Format& f, const uint8_t* p, int K, float* row) {
-    if (f.type < 16 || f.type == 23) return g4cpu::dequant_row(f.type, p, K, row);
+    if (f.type < 16 || f.type == 23 || f.type >= 144) return g4cpu::dequant_row(f.type, p, K, row);
     for (int b = 0; b < K / 256; ++b) iq_block(f.type, p + b * f.bytes, row + b * 256);
     return true;
 }
@@ -288,9 +288,105 @@ template <int I> static void test_iq_format() {
     test_iq<TYPES[I], 4096>(f, 4096);
 }
 
+// ---- the experts: T rows with `used` picks each, some not there, those there anywhere in memory
+static const Format TQ_FORMATS[] = {{144, 128, 34, "TQ2_T"}, {145, 128, 26, "TQK6"}, {146, 128, 30, "TQK7"}, {150, 128, 22, "TQK5"},
+                                    {151, 128, 18, "TQK4"}};
+template <class F, int K, int R, int P, bool OWN> static void test_experts(const Format& f) {
+    constexpr int T = 2, used = 5, W = 3, N = 24, HOLD = 4;
+    const size_t off = 2 * F::BYTES, slot = off + row_bytes(f, K) * N;   // (a multiple of 2, as the slots are)
+    Vec<uint8_t> all(slot * HOLD);
+    std::vector<Vec<uint8_t>> w;
+    for (int i = 0; i < HOLD; ++i) {
+        w.push_back(matrix(f, K, N));
+        std::copy(w[i].begin(), w[i].end(), all.begin() + (long) (i * slot + off));
+    }
+    const int pick[T * used] = {2, -1, 0, 3, -1, -1, -1, 1, 2, -1};
+    std::vector<const unsigned char*> at;
+    for (int p : pick) at.push_back(p < 0 ? nullptr : all.data() + p * slot);
+    const int rows = OWN ? T * used : T;
+    const auto x = rounded(rnd((size_t) rows * K));
+    Vec<float> y((size_t) T * used * N, 1e30f);
+    g_lo = all.data();
+    g_hi = all.data() + all.size();
+    launch(2, T, W * 32, [&] { k_expert_rows<F, K, R, P, W, OWN>(at.data(), off, used, x.q.data(), x.s.data(), g_tables.data(), N, y.data()); });
+    for (int i = 0; i < T * used; ++i) {
+        const Vec<float> got(y.begin() + (long) i * N, y.begin() + (long) (i + 1) * N);
+        if (pick[i] < 0) {
+            CHECK(std::all_of(got.begin(), got.end(), [](float v) { return v == 1e30f; }));
+            continue;
+        }
+        const int r = OWN ? i : i / used;
+        const Rounded mine{Vec<int8_t>(x.q.begin() + (long) r * K, x.q.begin() + (long) (r + 1) * K),
+                           Vec<float2>(x.s.begin() + (long) r * (K / 32), x.s.begin() + (long) (r + 1) * (K / 32))};
+        const double e = worst(f, w[pick[i]], mine, got, K, N, 1);
+        if (!(e < 1e-6)) { std::printf("FAIL %s, %d in, pick %d: %.2g off\n", f.name, K, i, e); ++fails; }
+    }
+    if (g_bad) { std::printf("FAIL %s, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
+}
+template <class F> static void test_expert_format(const Format& f) {
+    CHECK(F::BYTES == f.bytes && F::BLOCK == f.per);
+    test_experts<F, 768, 4, 3, false>(f);
+    test_experts<F, 4096, 1, F::TRELLIS ? 4 : 2, true>(f);
+}
+static void test_hidden() {
+    const int F = 512, n = 3;
+    const auto x = rnd((size_t) n * F);
+    Vec<float> signs(F);
+    for (float& s : signs) s = rng() & 1 ? 1.0f : -1.0f;
+    const unsigned char any = 0;
+    const unsigned char* at[n] = {&any, nullptr, &any};
+    for (const float* sg : {(const float*) nullptr, (const float*) signs.data()}) {
+        Vec<float> h(x.size());
+        for (size_t i = 0; i < h.size(); ++i) {
+            const float c = std::max(16.0f * tanhf(x[i] * (1.0f / 16.0f)), 0.0f);
+            h[i] = c * c * (sg ? sg[i % F] : 1.0f);
+        }
+        for (size_t p = 0; sg && p < h.size(); p += 128) {
+            for (int o = 1; o < 128; o *= 2)
+                for (int i = 0; i < 128; ++i)
+                    if (!(i & o)) {
+                        const float a = h[p + i], b = h[p + i + o];
+                        h[p + i] = a + b;
+                        h[p + i + o] = a - b;
+                    }
+            for (int i = 0; i < 128; ++i) h[p + i] *= 0.08838834764831845f;
+        }
+        Vec<int8_t> q(x.size(), 99);
+        Vec<float2> s(x.size() / 32, float2{-1.0f, -1.0f});
+        launch(2, 1, 256, [&] { k_expert_hidden(at, x.data(), sg, q.data(), s.data(), F, n); });
+        bool ok = true;
+        for (size_t b = 0; b < s.size(); ++b) {
+            if ((int) (b * 32 / F) == 1) {
+                ok &= s[b].x == -1.0f && q[b * 32] == 99 && q[b * 32 + 31] == 99;
+                continue;
+            }
+            float am = 0;
+            for (int i = 0; i < 32; ++i) am = std::max(am, std::fabs(h[b * 32 + i]));
+            ok &= std::fabs(s[b].x - am / 127.0f) <= 1e-5f * am;
+            for (int i = 0; i < 32; ++i) ok &= std::fabs(q[b * 32 + i] * (am / 127.0f) - h[b * 32 + i]) <= 0.501f * am / 127.0f;
+        }
+        CHECK(ok);
+    }
+}
+
 int main(int argc, char** argv) {
-    const int only = argc > 1 ? std::atoi(argv[1]) : 0;   // (1, 2: half of the test, to run both at once)
-    if (only != 1) {
+    const int only = argc > 1 ? std::atoi(argv[1]) : 0;   // (1, 2, 3: a part of the test, to run them at once)
+    if (only == 0 || only == 3) {
+        test_expert_format<ExpertTq<144>>(TQ_FORMATS[0]);
+        test_expert_format<ExpertTq<145>>(TQ_FORMATS[1]);
+        test_expert_format<ExpertTq<146>>(TQ_FORMATS[2]);
+        test_expert_format<ExpertTq<150>>(TQ_FORMATS[3]);
+        test_expert_format<ExpertTq<151>>(TQ_FORMATS[4]);
+        test_expert_format<ExpertIq<16>>(IQ_FORMATS[0]);
+        test_expert_format<ExpertIq<17>>(IQ_FORMATS[1]);
+        test_expert_format<ExpertIq<18>>(IQ_FORMATS[2]);
+        test_expert_format<ExpertIq<19>>(IQ_FORMATS[3]);
+        test_expert_format<ExpertIq<21>>(IQ_FORMATS[4]);
+        test_expert_format<ExpertIq<22>>(IQ_FORMATS[5]);
+        test_expert_format<ExpertIq<29>>(IQ_FORMATS[6]);
+        test_hidden();
+    }
+    if (only == 0 || only == 2) {
         CHECK(g_tables.size() == IQ_WORDS);
         test_iq_format<0>();
         test_iq_format<1>();
@@ -300,7 +396,7 @@ int main(int argc, char** argv) {
         test_iq_format<5>();
         test_iq_format<6>();
     }
-    if (only != 2) {
+    if (only == 0 || only == 1) {
         test_quant();
         test_format<TrunkQ45<false>>(FORMATS[0], "Q4_K", false);
         test_format<TrunkQ45<true>>(FORMATS[1], "Q5_K", false);
