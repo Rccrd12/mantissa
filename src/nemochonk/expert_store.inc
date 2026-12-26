@@ -120,8 +120,8 @@
         std::fprintf(stderr, "nemochonk: RAM pinned for up to %d experts the GPU reads itself, %.1f s\n", store.cap, now_s() - t0);
     }
 
-    // between two steps, before the last one's absent experts (tok.missed) are forgotten: the experts that came in, and
-    // which ones to bring in next
+    // once a step's last layer with experts is done, before its absent experts (tok.missed) are forgotten: the experts that
+    // came in, and which ones to bring in next
     void store_step() {
         if (!store.on) return;
         {

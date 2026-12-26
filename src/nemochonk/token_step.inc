@@ -317,7 +317,7 @@
                      T > 1 ? "s" : "", gs.size(), nodes, sel ? "the indexer's positions" : "every position", (now_s() - t0) * 1e3);
     }
 
-    // The last step's absent experts into the cache, those picked most in the place of the ones picked least, as many as
+    // The step's absent experts into the cache, those picked most in the place of the ones picked least, as many as
     // there are buffers for their copies
     void tok_admit() {
         auto& c = tok.missed;
@@ -476,8 +476,6 @@
         for (int t = 0; t < T; ++t)
             if (toks[t] < 0 || toks[t] >= n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
         adm_poll(true);
-        store_step();
-        tok_admit();
         tok_table();
         const unsigned seq = ++tok.seq ? tok.seq : ++tok.seq;   // (0: the flags as they are made)
         tok.in->pos = p;
@@ -553,6 +551,9 @@
         }
         tok_launch(gs.back());
         pos = p + T;
+        // (the next step's cache, while the GPU works on the output head)
+        store_step();
+        tok_admit();
         if (want_logits || all_logits) {
             tok_wait(tok.done, seq);
             if (all_logits) all_at = tok.logits;
