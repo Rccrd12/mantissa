@@ -193,6 +193,10 @@
     void store_init() {
         const char* v = std::getenv("NEMO_LINK");
         if (!v || !*v || std::strcmp(v, "0") == 0) return;
+        // (what loading the model left of the file in this process, some 3 GB: the system's again, and so free)
+        for (const auto& t : g->tensors())
+            if (t.name.find("_exps.") == std::string::npos && t.name.find("token_embd") == std::string::npos)
+                g4cpu::drop_mapped(g->tensor_data(t), strata::ggml_row_bytes(t.type, t.shape[0]) * t.elements() / t.shape[0]);
         store.adapt = std::strcmp(v, "auto") == 0;
         for (auto& share : store.share) share.assign(tok.moe.size(), store.adapt ? 0.4 : std::max(1, std::min(100, std::atoi(v))) / 100.0);
         store.waited.assign(tok.moe.size(), 0);
@@ -366,10 +370,6 @@
             store.key[j.entry] = j.x;
             store_landed(j.x, j.entry);
         }
-        // (what loading the model left of the file in this process: the system's again)
-        for (const auto& t : g->tensors())
-            if (t.name.find("_exps.") == std::string::npos && t.name.find("token_embd") == std::string::npos)
-                g4cpu::drop_mapped(g->tensor_data(t), strata::ggml_row_bytes(t.type, t.shape[0]) * t.elements() / t.shape[0]);
         store_warm(jobs.size() < want.size());
         return (int) jobs.size();
     }
