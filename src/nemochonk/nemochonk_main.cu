@@ -27,6 +27,7 @@
 #include "strata/moe/cpu_lane.hpp"
 #include "strata/moe/file_read.hpp"
 #include "strata/moe/group_launch.cuh"
+#include "strata/moe/prompt_split.hpp"
 #include "strata/moe/read_ahead.hpp"
 #include "strata/prefill/tile_groups.hpp"
 #if defined(NEMO_MMQ)
@@ -918,6 +919,11 @@ struct Engine : RowBufs {
     // RING_FROM tokens or more has one for every expert of a layer (ring_most: what fits), a shorter one RING_FEW.
     static constexpr int RING_FROM = 1024, RING_FEW = 32;
     static constexpr int ring_min = 3;   // (the tokens that make a missing expert worth its copy)
+    // NEMO_PROMPT_SPLIT=0/1: one of fewer tokens is copied too where the CPU would end after the GPU (prompt_split.hpp; on
+    // with NEMO_STEP=1)
+    bool prompt_split = false;
+    strata::moe::PromptSplit split;
+    cudaEvent_t ev_own = nullptr;   // (the GPU is done with a layer's cached and copied experts)
     int ring_most = RING_FEW;
     int ring_for(int T) const { return T >= RING_FROM ? ring_most : RING_FEW; }
     // (Windows sends the GPU its commands in batches, when they are many or something waits for one: a group's copies and
@@ -1811,6 +1817,7 @@ struct Engine : RowBufs {
             if (l.ffn == Ffn::Moe) types_ok &= g4cpu::fast(l.up_type) && g4cpu::fast(l.dn_type);
         prof = env_on("NEMO_PROFILE", false);
         CK(cudaEventCreateWithFlags(&ev_route, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_own, cudaEventDisableTiming));
         g_pre.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
         g_post.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
         g_route.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
@@ -1846,6 +1853,7 @@ struct Engine : RowBufs {
             // lane ~3 ms a token faster than 50 on the 285H)
             pool->set_spin_us(2000);
             pool->place((g4cpu::Place) env_int("NEMO_CPU_PLACE", 0, 0, 2));
+            prompt_split = env_on("NEMO_PROMPT_SPLIT", env_on("NEMO_STEP", false));
             // (NEMO_CPU_REST=1: the lane's threads and the one that waits for the GPU rest instead of spinning)
             if (env_on("NEMO_CPU_REST", false) && !g4cpu::rest_waits(true))
                 std::fprintf(stderr, "nemochonk: NEMO_CPU_REST: this CPU can't (no UMWAIT)\n");
@@ -3080,13 +3088,29 @@ struct Engine : RowBufs {
                 by[e].emplace_back(t, w);
             }
         std::vector<std::pair<int, int>> cached, copied;   // (expert, slot)
+        std::vector<strata::moe::Missing> missing;
+        const bool balance = lane && prompt_split && !l.no_cache;
         std::vector<std::pair<int, std::vector<std::pair<int, float>>>> cpu;
         for (int e = 0; e < n_expert; ++e) {
             if (by[e].empty()) continue;
             const int sl = l.no_cache ? -1 : find_slot(li, e);
             if (sl >= 0) { cached.emplace_back(e, sl); hits += (long) by[e].size(); }
-            else if (!l.no_cache && (!lane || (int) by[e].size() >= ring_min)) copied.emplace_back(e, -1);
-            else cpu.push_back({e, by[e]});
+            else if (l.no_cache) cpu.push_back({e, by[e]});
+            else missing.push_back({e, (int) by[e].size(), store_has(l, e) != nullptr});
+        }
+        if (balance) {   // (by what each side takes; the CPU's in the experts' order again)
+            const int n = split.gpu(missing, ring_min);
+            std::sort(missing.begin() + n, missing.end(), [](const auto& a, const auto& b) { return a.e < b.e; });
+            for (int i = 0; i < (int) missing.size(); ++i) {
+                const int e = missing[i].e;
+                if (i < n) copied.emplace_back(e, -1);
+                else cpu.push_back({e, by[e]});
+            }
+        } else {
+            for (const auto& m : missing) {
+                if (!lane || m.rows >= ring_min) copied.emplace_back(m.e, -1);
+                else cpu.push_back({m.e, by[m.e]});
+            }
         }
         // the file's reads: the next layers whole, or this layer's picks alone (read_ahead.hpp)
         {
@@ -3106,6 +3130,8 @@ struct Engine : RowBufs {
             std::stable_sort(cached.begin(), cached.end(), more);
             std::stable_sort(copied.begin(), copied.end(), more);
         }
+        // (those in the pinned RAM first: the file's are read meanwhile)
+        std::stable_partition(copied.begin(), copied.end(), [&](const auto& c) { return store_has(l, c.first) != nullptr; });
         // the GPU's pairs, expert after expert: tokens and weights in one copy
         std::vector<int> at(n_expert, 0);
         int np = 0;
@@ -3232,15 +3258,26 @@ struct Engine : RowBufs {
         // (the cached ones are queued first: a copy into the cache below can only replace one already run)
         const double tc = prof ? now_s() : 0;
         const int nc = (int) copied.size();
-        // the fill threads: copy i into bounce buffer i % n_bounce once the GPU has read copy i - n_bounce out of it
+        // the fill threads: the i-th they have to do into bounce buffer i % n_bounce once the GPU has read the one n_bounce
+        // before it out of there
         std::atomic<int> issued{0};
-        std::unique_ptr<std::atomic<char>[]> ready(new std::atomic<char>[std::max(nc, 1)]);
-        for (int i = 0; i < nc; ++i) ready[i].store(0);
+        // (one in expert_store.inc's pinned RAM the GPU copies from there: the others alone, `fill`, go through a buffer)
+        std::vector<const uint8_t*> pinned(nc);
+        std::vector<int> fill, nth(nc, -1);
+        for (int i = 0; i < nc; ++i) {
+            pinned[i] = store_has(l, copied[i].first);
+            if (pinned[i]) continue;
+            nth[i] = (int) fill.size();
+            fill.push_back(i);
+        }
+        const int nf = (int) fill.size();
+        std::unique_ptr<std::atomic<char>[]> ready(new std::atomic<char>[std::max(nf, 1)]);
+        for (int i = 0; i < nf; ++i) ready[i].store(0);
         std::vector<std::thread> fillers;
-        for (int f = 0; f < n_fill; ++f)
+        for (int f = 0; f < std::min(n_fill, nf); ++f)
             fillers.emplace_back([&, f] {
-                for (int i = f; i < nc; i += n_fill) {
-                    const int b = i % n_bounce, e = copied[i].first;
+                for (int i = f; i < nf; i += n_fill) {
+                    const int b = i % n_bounce, e = copied[fill[i]].first;
                     const auto f0 = std::chrono::steady_clock::now();
                     if (i >= n_bounce) {
                         while (issued.load(std::memory_order_acquire) <= i - n_bounce) std::this_thread::yield();
@@ -3259,7 +3296,12 @@ struct Engine : RowBufs {
             });
         // copied expert i to d, in the ring; the caller has the place's last products done (ring_ev), and waits for the
         // copy on s
-        const auto copy_expert = [&](int i, uint8_t* d) {
+        const auto copy_expert = [&](int c, uint8_t* d) {
+            if (pinned[c]) {
+                CK(cudaMemcpyAsync(d, pinned[c], l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s_in));
+                return;
+            }
+            const int i = nth[c];
             const double tr = prof ? now_s() : 0;
             while (!ready[i].load(std::memory_order_acquire)) std::this_thread::yield();
             if (prof) { t_ready += now_s() - tr; g_bytes += (long long) (l.up_bytes + l.dn_bytes); }
@@ -3316,10 +3358,12 @@ struct Engine : RowBufs {
         for (auto& th : fillers) th.join();
         if (prof) t_copy += now_s() - tc;
         lap_mark();
+        if (balance) CK(cudaEventRecord(ev_own, s));
         if (side.joinable()) {
             const double tl = prof ? now_s() : 0;
             side.join();
             if (prof) t_lane += now_s() - tl;
+            if (balance) split.ended(cudaEventQuery(ev_own) == cudaSuccess);
             for (const auto& c : cpu) cpu_experts += (long) c.second.size();
             for (int t = 0; t < T; t += TMAX) {
                 const int n = std::min(TMAX, T - t) * latent;
@@ -3333,6 +3377,8 @@ struct Engine : RowBufs {
                 ++misses;
                 copy_in_host(sl, li, c.first);
             }
+        } else if (balance) {
+            split.ended(false);
         }
         prefetch_passed(li);
         lap_mark();
