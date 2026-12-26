@@ -1778,6 +1778,9 @@ struct Engine : RowBufs {
             // lane ~3 ms a token faster than 50 on the 285H)
             pool->set_spin_us(2000);
             pool->place((g4cpu::Place) env_int("NEMO_CPU_PLACE", 0, 0, 2));
+            // (NEMO_CPU_REST=1: the lane's threads and the one that waits for the GPU rest instead of spinning)
+            if (env_on("NEMO_CPU_REST", false) && !g4cpu::rest_waits(true))
+                std::fprintf(stderr, "nemochonk: NEMO_CPU_REST: this CPU can't (no UMWAIT)\n");
             lane = true;
             q_lat_b.resize(PMAX);
             if (n_slots > 0 && env_on("NEMO_ADMIT_ASYNC", true)) adm_init();

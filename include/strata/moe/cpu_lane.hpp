@@ -63,6 +63,11 @@ int peak(const float* v, int n, float* prob = nullptr);
 void largest(const float* v, int n, int k, std::vector<int>& ids);
 /// One turn of a wait on another thread or on the GPU.
 void pause();
+/// The same, for *word to stop being `was` (another thread writes it, or the GPU in the host's memory).  After
+/// rest_waits(true) the core sleeps lightly until then, some 10 us at most, where the CPU has UMWAIT: the power it would
+/// spin away is left to the other cores, and on a laptop to the GPU.  false: this CPU hasn't
+void wait_turn(const volatile unsigned* word, unsigned was);
+bool rest_waits(bool on);
 
 /// Whether rows of `type` are read by an integer kernel (the others go through dequant: still right, slower).
 bool fast(int type);

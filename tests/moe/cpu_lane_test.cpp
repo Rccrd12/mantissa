@@ -168,7 +168,9 @@ int main() {
     }
     // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must
     // take nothing from the next, nor read its count)
-    for (int threads : {4, 16}) {
+    for (int threads : {4, 16, -4}) {   // (-4: resting where the CPU can)
+        const bool rests = threads < 0 && g4cpu::rest_waits(true);
+        threads = std::abs(threads);
         g4cpu::Pool pool(threads);
         std::vector<std::atomic<int>> hits(64);
         bool ok = true;
@@ -181,7 +183,7 @@ int main() {
         }
         ++checks;
         if (!ok) ++fails;
-        std::printf("%s pool of %d: 20000 batches, every item exactly once\n", ok ? "ok  " : "FAIL", threads);
+        std::printf("%s pool of %d%s: 20000 batches, every item exactly once\n", ok ? "ok  " : "FAIL", threads, rests ? ", resting" : "");
     }
     std::printf("%d of %d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;

@@ -112,6 +112,46 @@ void pause() {
     _mm_pause();
 #endif
 }
+namespace {
+std::atomic<bool> g_rest{false};
+#if defined(__AVX2__)
+bool has_waitpkg() {
+#if defined(_MSC_VER)
+    int r[4];
+    __cpuidex(r, 0, 0);
+    if (r[0] < 7) return false;
+    __cpuidex(r, 7, 0);
+    return (r[2] >> 5) & 1;
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && ((c >> 5) & 1u);
+#endif
+}
+#if !defined(_MSC_VER)
+__attribute__((target("waitpkg")))
+#endif
+void rest(const volatile unsigned* word, unsigned was) {
+    _umonitor(const_cast<unsigned*>(word));
+    if (*word == was) (void) _umwait(0, __rdtsc() + 30000);
+}
+#endif
+}  // namespace
+bool rest_waits(bool on) {
+#if defined(__AVX2__)
+    g_rest.store(on && has_waitpkg());
+#else
+    (void) on;
+#endif
+    return g_rest.load();
+}
+void wait_turn(const volatile unsigned* word, unsigned was) {
+#if defined(__AVX2__)
+    if (g_rest.load(std::memory_order_relaxed)) return rest(word, was);
+#endif
+    (void) word;
+    (void) was;
+    pause();
+}
 #if defined(__AVX2__)
 // e^v, v in -87 .. 88 (Cephes' expf)
 static inline __m256 exp8(__m256 v) {
@@ -1145,12 +1185,12 @@ void Pool::work() {
         // spin for the next batch for spin_us_ (a decode's come a layer apart), then sleep
         const auto t0 = std::chrono::steady_clock::now();
         const auto lim = std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed));
+        const unsigned look = g_rest.load(std::memory_order_relaxed) ? 0u : 255u;   // (a turn at rest is some 10 us)
+        static_assert(sizeof(gen_) == sizeof(unsigned));
         unsigned spins = 0;
         while (gen_.load(std::memory_order_acquire) == seen) {
-#if defined(__AVX2__)
-            _mm_pause();
-#endif
-            if ((++spins & 255u) == 0 && std::chrono::steady_clock::now() - t0 >= lim) break;
+            wait_turn(reinterpret_cast<const volatile unsigned*>(&gen_), seen);
+            if ((++spins & look) == 0 && std::chrono::steady_clock::now() - t0 >= lim) break;
         }
         // (asleep on the counter itself - WaitOnAddress / futex - not on a mutex and a condition: woken workers left
         // the condition one at a time through the mutex, and the caller's wake took 40% of its time on the laptop)

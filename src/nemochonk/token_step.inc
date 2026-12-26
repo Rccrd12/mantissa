@@ -451,8 +451,9 @@
 
     // until the GPU has written seq there
     void tok_wait(const volatile unsigned* flag, unsigned seq) {
-        for (unsigned n = 1; *flag != seq; ++n) {
-            g4cpu::pause();
+        unsigned v;
+        for (unsigned n = 1; (v = *flag) != seq; ++n) {
+            g4cpu::wait_turn(flag, v);
             if (n & 0x3FFFF) continue;
             const cudaError_t e = cudaStreamQuery(s);
             if (e == cudaErrorNotReady) continue;
