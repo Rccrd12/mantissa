@@ -55,6 +55,10 @@ void quantize_blocks(const float* x, int b0, int b1, Q8& out);
 
 /// x = relu(16 tanh(x / 16))^2, NemoChonk's activation, 8 values at a time (n a multiple of 8): within 3 ulp of the libm's.
 void relu2_tanh16(float* x, int n);
+/// The first largest of v's n values, and in *prob (unless null) its share of their softmax.
+int peak(const float* v, int n, float* prob = nullptr);
+/// The k largest of v's n values into ids, the largest first (equal ones as they come).
+void largest(const float* v, int n, int k, std::vector<int>& ids);
 /// One turn of a wait on another thread or on the GPU.
 void pause();
 

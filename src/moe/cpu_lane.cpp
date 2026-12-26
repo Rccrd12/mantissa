@@ -95,6 +95,20 @@ void pause() {
     _mm_pause();
 #endif
 }
+#if defined(__AVX2__)
+// e^v, v in -87 .. 88 (Cephes' expf)
+static inline __m256 exp8(__m256 v) {
+    const __m256 k = _mm256_round_ps(_mm256_mul_ps(v, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 f = _mm256_fnmadd_ps(k, _mm256_set1_ps(-2.12194440e-4f), _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693359375f), v));
+    __m256 e = _mm256_fmadd_ps(_mm256_set1_ps(1.9875691500e-4f), f, _mm256_set1_ps(1.3981999507e-3f));
+    e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(8.3334519073e-3f));
+    e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(4.1665795894e-2f));
+    e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(1.6666665459e-1f));
+    e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(5.0000001201e-1f));
+    e = _mm256_fmadd_ps(_mm256_mul_ps(e, f), f, _mm256_add_ps(f, _mm256_set1_ps(1.0f)));
+    return _mm256_mul_ps(e, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)), 23)));
+}
+#endif
 void relu2_tanh16(float* x, int n) {
     int i = 0;
 #if defined(__AVX2__)
@@ -111,15 +125,7 @@ void relu2_tanh16(float* x, int n) {
         __m256 t = _mm256_fmadd_ps(_mm256_mul_ps(p, z), y, y);
         const __m256 big = _mm256_cmp_ps(y, _mm256_set1_ps(0.625f), _CMP_GE_OQ);
         if (_mm256_movemask_ps(big)) {
-            const __m256 v = _mm256_mul_ps(y, two), k = _mm256_round_ps(_mm256_mul_ps(v, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-            const __m256 f = _mm256_fnmadd_ps(k, _mm256_set1_ps(-2.12194440e-4f), _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693359375f), v));
-            __m256 e = _mm256_fmadd_ps(_mm256_set1_ps(1.9875691500e-4f), f, _mm256_set1_ps(1.3981999507e-3f));
-            e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(8.3334519073e-3f));
-            e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(4.1665795894e-2f));
-            e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(1.6666665459e-1f));
-            e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(5.0000001201e-1f));
-            e = _mm256_fmadd_ps(_mm256_mul_ps(e, f), f, _mm256_add_ps(f, one));
-            e = _mm256_mul_ps(e, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)), 23)));
+            const __m256 e = exp8(_mm256_mul_ps(y, two));
             t = _mm256_blendv_ps(t, _mm256_sub_ps(one, _mm256_div_ps(two, _mm256_add_ps(e, one))), big);
         }
         t = _mm256_mul_ps(t, _mm256_set1_ps(16.0f));
@@ -130,6 +136,70 @@ void relu2_tanh16(float* x, int n) {
         const float c = std::max(16.0f * std::tanh(x[i] * (1.0f / 16.0f)), 0.0f);
         x[i] = c * c;
     }
+}
+int peak(const float* v, int n, float* prob) {
+    float m = -INFINITY;
+    int i = 0;
+#if defined(__AVX2__)
+    __m256 a = _mm256_set1_ps(m), b = a;
+    for (; i + 16 <= n; i += 16) {
+        a = _mm256_max_ps(a, _mm256_loadu_ps(v + i));
+        b = _mm256_max_ps(b, _mm256_loadu_ps(v + i + 8));
+    }
+    float r[8];
+    _mm256_storeu_ps(r, _mm256_max_ps(a, b));
+    m = *std::max_element(r, r + 8);
+#endif
+    for (; i < n; ++i) m = std::max(m, v[i]);
+    int at = 0;
+    while (at < n - 1 && v[at] != m) ++at;
+    if (prob == nullptr) return at;
+    double z = 0;
+    i = 0;
+#if defined(__AVX2__)
+    const __m256 top = _mm256_set1_ps(m), least = _mm256_set1_ps(-30.0f);   // (e^-30 of the largest: nothing, 262,144 times over)
+    for (int stop; i + 8 <= n; ) {
+        __m256 sum = _mm256_setzero_ps();
+        for (stop = std::min(n - 7, i + 4096); i < stop; i += 8) {
+            const __m256 x = _mm256_sub_ps(_mm256_loadu_ps(v + i), top), in = _mm256_cmp_ps(x, least, _CMP_GT_OQ);
+            if (_mm256_movemask_ps(in)) sum = _mm256_add_ps(sum, _mm256_and_ps(exp8(_mm256_max_ps(x, least)), in));
+        }
+        _mm256_storeu_ps(r, sum);
+        for (float x : r) z += x;
+    }
+#endif
+    for (; i < n; ++i) z += std::exp((double) v[i] - m);
+    *prob = (float) (1.0 / z);
+    return at;
+}
+void largest(const float* v, int n, int k, std::vector<int>& ids) {
+    k = std::min(k, n);
+    const auto before = [&](int a, int b) { return v[a] > v[b] || (v[a] == v[b] && a < b); };
+    const size_t full = (size_t) k * 8;
+    ids.clear();
+    if (k <= 0) return;
+    ids.reserve(full + 8);
+    float least = -INFINITY;   // (once k are in hand, nothing below the k-th of them can be one)
+    const auto cut = [&] {
+        std::nth_element(ids.begin(), ids.begin() + (k - 1), ids.end(), before);
+        ids.resize(k);
+        least = v[ids[k - 1]];
+    };
+    int i = 0;
+#if defined(__AVX2__)
+    for (; i + 8 <= n; i += 8) {
+        unsigned in = (unsigned) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(v + i), _mm256_set1_ps(least), _CMP_GE_OQ));
+        for (int j = i; in; ++j, in >>= 1)
+            if (in & 1) ids.push_back(j);
+        if (ids.size() >= full) cut();
+    }
+#endif
+    for (; i < n; ++i) {
+        if (v[i] >= least) ids.push_back(i);
+        if (ids.size() >= full) cut();
+    }
+    if ((int) ids.size() > k) cut();
+    std::sort(ids.begin(), ids.end(), before);
 }
 void quantize_blocks(const float* x, int b0, int b1, Q8& o) {
     for (int b = b0; b < b1; ++b) {

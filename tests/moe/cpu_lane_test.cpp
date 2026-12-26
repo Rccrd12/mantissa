@@ -4,6 +4,7 @@
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -131,6 +132,39 @@ int main() {
         const bool ok = worst < 1e-6;
         if (!ok) ++fails;
         std::printf("%s relu2_tanh16: worst relative error %.2g\n", ok ? "ok  " : "FAIL", worst);
+    }
+    // peak and largest against the plain ways, on rows of logits: a few far above the rest, equal ones, a rising row (every
+    // value a new largest), any length
+    {
+        std::mt19937 rng(5);
+        std::normal_distribution<float> g(0.0f, 3.0f);
+        bool same = true;
+        double worst = 0;
+        for (int n : {262144, 32768, 4099, 65, 64, 7, 1})
+            for (int kind = 0; kind < 4; ++kind) {
+                std::vector<float> v(n);
+                for (float& x : v) x = g(rng);
+                if (kind == 1) for (int i = 0; i < 5; ++i) v[rng() % n] += 20.0f;
+                if (kind == 2) for (float& x : v) x = std::round(x);
+                if (kind == 3) std::sort(v.begin(), v.end());
+                double z = 0;
+                const int at = (int) (std::max_element(v.begin(), v.end()) - v.begin());
+                for (float x : v) z += std::exp((double) x - v[at]);
+                float p = 0;
+                same = same && g4cpu::peak(v.data(), n) == at && g4cpu::peak(v.data(), n, &p) == at;
+                worst = std::max(worst, std::fabs(p * z - 1));
+                std::vector<int> want(n), got;
+                for (int i = 0; i < n; ++i) want[i] = i;
+                std::stable_sort(want.begin(), want.end(), [&](int a, int b) { return v[a] > v[b]; });
+                for (int k : {64, 1}) {
+                    g4cpu::largest(v.data(), n, k, got);
+                    same = same && (int) got.size() == std::min(k, n) && std::equal(got.begin(), got.end(), want.begin());
+                }
+            }
+        ++checks;
+        const bool ok = same && worst < 1e-5;
+        if (!ok) ++fails;
+        std::printf("%s peak and largest: worst relative error of a share %.2g\n", ok ? "ok  " : "FAIL", worst);
     }
     // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must
     // take nothing from the next, nor read its count)

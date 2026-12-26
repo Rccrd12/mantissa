@@ -308,10 +308,10 @@ foreach(_t read_ahead prompt_groups)
   endif()
 endforeach()
 
-# ---- nemochonk_prompt_kernels_test, nemochonk_token_kernels_test ------------
+# ---- nemochonk_prompt_kernels_test, nemochonk_token_kernels_test, nemochonk_guess_policy_test
 # mantissa-nemochonk's kernels for a prompt and for a written token (src/nemochonk/prompt_kernels.cuh, token_kernels.cuh),
-# a block's threads emulated on the CPU (tests/cuda_on_cpu.hpp).
-foreach(_t nemochonk_prompt_kernels nemochonk_token_kernels)
+# a block's threads emulated on the CPU (tests/cuda_on_cpu.hpp); and how many guesses a step checks (guess_policy.hpp).
+foreach(_t nemochonk_prompt_kernels nemochonk_token_kernels nemochonk_guess_policy)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_t}_test.cpp")
     find_package(Threads)
     if(Threads_FOUND)
@@ -751,7 +751,8 @@ if(STRATA_ENABLE_CUDA)
   # kernels; ref/nemochonk.py is its specification
   if(STRATA_ENABLE_CUDA)
     # (its CPU lane: cpu_lane.cpp's kernels, with the AVX2 options and objects mantissa-gemma4's lines give that file)
-    add_executable(mantissa-nemochonk src/nemochonk/nemochonk_main.cu src/nemochonk/trunk_kernels.cu src/moe/cpu_lane.cpp)
+    add_executable(mantissa-nemochonk src/nemochonk/nemochonk_main.cu src/nemochonk/trunk_kernels.cu src/moe/cpu_lane.cpp
+                   src/spec/suffix_drafter.cpp)
     if(TARGET gemma4_row4)
       target_sources(mantissa-nemochonk PRIVATE $<TARGET_OBJECTS:gemma4_row4> $<TARGET_OBJECTS:gemma4_iq256>)
     endif()

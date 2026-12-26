@@ -494,8 +494,8 @@
         pos = p + T;
         if (want_logits || all_logits) {
             tok_wait(tok.done, seq);
-            if (all_logits) std::memcpy(h_logits_all.data(), tok.logits, (size_t) T * n_vocab * 4);
-            std::memcpy(h_logits.data(), tok.logits + (size_t) (T - 1) * n_vocab, (size_t) n_vocab * 4);
+            if (all_logits) all_at = tok.logits;
+            else std::memcpy(h_logits.data(), tok.logits + (size_t) (T - 1) * n_vocab, (size_t) n_vocab * 4);
         }
         lap(tok.t_end);
         ++tok.steps;

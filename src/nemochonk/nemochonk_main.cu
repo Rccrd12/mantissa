@@ -32,6 +32,7 @@
 #if defined(NEMO_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
+#include "strata/spec/suffix_drafter.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -78,6 +79,7 @@
 #include "prompt_kernels.cuh"
 #include "token_kernels.cuh"
 #include "trunk_kernels.hpp"
+#include "guess_policy.hpp"
 
 namespace k = strata::kernels;
 namespace g4cpu = strata::moe::cpu;
@@ -1699,6 +1701,7 @@ struct Engine : RowBufs {
                 }
             }
             m_hin = dalloc((size_t) (std::max(rows_cfg, SMALL_T) + GRAPH_T + MTP_REST_ROWS) * E);
+            guess_init();
             logits_all = dalloc((size_t) (GRAPH_T) * n_vocab);
             h_logits_all.resize((size_t) GRAPH_T * n_vocab);
             std::fprintf(stderr, "nemochonk: MTP on, %d guesses a step\n", mtp_draft);
@@ -1874,6 +1877,7 @@ struct Engine : RowBufs {
             std::fprintf(stderr, "nemochonk: per token: step %.2f ms, of which the output head %.2f ms\n",
                          1e3 * t_step / prof_tokens, 1e3 * t_head / prof_tokens);
         tok_report();
+        guess_report();
         if (prof && guess_asked > 0)
             std::fprintf(stderr, "nemochonk: %ld experts guessed a layer ahead and asked of the file, %ld of them used\n",
                          guess_asked, guess_used);
@@ -3477,7 +3481,7 @@ struct Engine : RowBufs {
                 head_lin(hid_b, logits_all, T, n_vocab);
                 CK(cudaMemcpyAsync(h_logits_all.data(), logits_all, (size_t) T * n_vocab * 4, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
-                std::memcpy(h_logits.data(), h_logits_all.data() + (size_t) (T - 1) * n_vocab, (size_t) n_vocab * 4);
+                all_at = h_logits_all.data();
                 return;
             }
             if (!want_logits) return;
@@ -3493,6 +3497,7 @@ struct Engine : RowBufs {
     int mtp_draft = 2;
     float *m_hin = nullptr, *logits_all = nullptr;
     std::vector<float> h_logits_all;
+    const float* all_at = nullptr;   // (where the last step with all_logits left them)
     long mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0, mtp_skipped = 0;
     static constexpr int MTP_REST_ROWS = 64;   // (m_hin's rows for the outputs the head reads when it wakes)
     static constexpr int mtp_pause_after = 4, mtp_pause = 16;
@@ -3584,6 +3589,7 @@ struct Engine : RowBufs {
     // sampler, on a token's logits) keeps the guesses it agrees with.  Returns them and the trunk's next token, which
     // the next step starts from; the trunk's state goes back to just after the last one kept
     std::vector<int> mtp_round(int a, int P, const std::function<int(const float*)>& pick) {
+        if (spec) return guess_round(a, P, pick);
         if (pend_n == 0 || pend_pos + pend_n != P) die("the MTP head is behind the trunk");
         // (the head at rest: the trunk alone, as without MTP, its output kept as one more pending row the head reads
         // in one batch when it wakes - see mtp_pause_after)
@@ -3599,23 +3605,24 @@ struct Engine : RowBufs {
             return {b};
         }
         int D = mtp_draft;
+        float prob = 0;
         std::vector<int> d(D);
         {
             std::vector<int> tk = pend_tok;
             tk.push_back(a);
             mtp_step(tk.data(), m_hin, pend_n, pend_pos, true);
-            d[0] = argmax_v(h_dlog);
+            d[0] = guess_of(prob);
         }
         // (mtp_p: a guess the head gives less than this probability ends the guesses there, the round checking
         // only those before it, none at all for the first: each checked token picks experts of its own, which the CPU
         // computes and the SSD may have to read, so a guess likely to be thrown away costs more than it saves)
-        if (top_prob(h_dlog) < mtp_p) D = 0;
+        if (prob < mtp_p) D = 0;
         for (int j = 1; j < D; ++j) {
             CK(cudaMemcpyAsync(m_hin, m_out + (size_t) (j == 1 ? pend_n - 1 : 0) * E, (size_t) E * 4,
                                cudaMemcpyDeviceToDevice, s));
             mtp_step(&d[j - 1], m_hin, 1, P - 1 + j, true);
-            d[j] = argmax_v(h_dlog);
-            if (top_prob(h_dlog) < mtp_p) {
+            d[j] = guess_of(prob);
+            if (prob < mtp_p) {
                 D = j;
                 break;
             }
@@ -3628,7 +3635,7 @@ struct Engine : RowBufs {
         std::vector<int> out;
         int k = 0, b = -1;
         for (; k <= D; ++k) {
-            const int t = pick(h_logits_all.data() + (size_t) k * n_vocab);
+            const int t = pick(all_at + (size_t) k * n_vocab);
             if (k < D && t == d[k]) { out.push_back(t); continue; }
             b = t;
             break;
@@ -3654,14 +3661,10 @@ struct Engine : RowBufs {
         pend_tok.assign(d.begin(), d.begin() + k);
         return out;
     }
-    static int argmax_v(const std::vector<float>& v) { return (int) (std::max_element(v.begin(), v.end()) - v.begin()); }
-    // the softmax's largest probability over logits v
-    static float top_prob(const std::vector<float>& v) {
-        const float m = *std::max_element(v.begin(), v.end());
-        double z = 0;
-        for (float x : v) z += std::exp((double) x - m);
-        return (float) (1.0 / z);
-    }
+    // the head's guess, and its probability in p
+    int guess_of(float& p) const { return g4cpu::peak(h_dlog.data(), (int) h_dlog.size(), &p); }
+
+#include "guess_round.inc"
 
     // back to the recurrence after token k of the last check (k < its length - 1)
     void mtp_rewind(int k) {
@@ -3846,7 +3849,7 @@ struct Engine : RowBufs {
     }
 };
 
-static int argmax(const std::vector<float>& v) { return (int) (std::max_element(v.begin(), v.end()) - v.begin()); }
+static int argmax(const std::vector<float>& v) { return g4cpu::peak(v.data(), (int) v.size()); }
 
 int main(int argc, char** argv) {
     strata::platform::no_power_throttling();
@@ -4111,11 +4114,10 @@ int main(int argc, char** argv) {
         std::vector<int> gen;
         if (e.mtp && !keep_all && n_gen > 0) {
             int a = argmax(e.h_logits), P = (int) toks.size();
+            e.guess_start(toks.data(), toks.size(), eos);
             gen.push_back(a);
             while ((int) gen.size() < n_gen && !is_eos(a) && P + e.mtp_draft + 1 <= e.max_ctx) {
-                const std::vector<int> out = e.mtp_round(a, P, [&](const float* lg) {
-                    return (int) (std::max_element(lg, lg + e.n_vocab) - lg);
-                });
+                const std::vector<int> out = e.mtp_round(a, P, [&](const float* lg) { return g4cpu::peak(lg, e.n_vocab); });
                 P += (int) out.size();
                 bool end = false;
                 for (int t : out) {
@@ -4411,31 +4413,32 @@ int main(int argc, char** argv) {
         int n_out = 0;
         const char* reason = "length";
         std::vector<int> recent(ids.end() - std::min<size_t>(ids.size(), (size_t) std::max(pen_n, 0)), ids.end());
-        std::vector<float> lg(e.n_vocab);
+        std::vector<float> lg_pen;
+        std::vector<int> all;   // (the most likely tokens, the first one first)
         // the next token from a position's logits: penalties, temperature, top-k / min-p / top-p, the thinking budget
         auto sample = [&](const float* logits_in) {
             int t;
             const bool pens = pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f);
             if (temp <= 0.0f && !pens) {
-                t = (int) (std::max_element(logits_in, logits_in + e.n_vocab) - logits_in);
+                t = g4cpu::peak(logits_in, e.n_vocab);
             } else {
-                lg.assign(logits_in, logits_in + e.n_vocab);
+                const float* lg = logits_in;
                 if (pens) {
+                    lg_pen.assign(logits_in, logits_in + e.n_vocab);
+                    lg = lg_pen.data();
                     std::unordered_map<int, int> cnt;
                     for (int r : recent) ++cnt[r];
                     for (auto& [id, n] : cnt) {
-                        float& v = lg[id];
+                        float& v = lg_pen[id];
                         v = v > 0 ? v / pen_rep : v * pen_rep;
                         v -= pen_freq * n + pen_pres;
                     }
                 }
                 if (temp <= 0.0f) {
-                    t = argmax(lg);
+                    t = g4cpu::peak(lg, e.n_vocab);
                 } else {
                     const int K = 64;
-                    std::vector<int> all(e.n_vocab);
-                    for (int i = 0; i < e.n_vocab; ++i) all[i] = i;
-                    std::partial_sort(all.begin(), all.begin() + K, all.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+                    g4cpu::largest(lg, e.n_vocab, K, all);
                     const int kk = (top_k > 0 && top_k < K) ? top_k : K;
                     std::vector<double> pr(kk);
                     double z = 0;
@@ -4482,6 +4485,7 @@ int main(int argc, char** argv) {
             // (with the MTP head: each step emits the guesses the sampler agrees with and one token more)
             int a = sample(e.h_logits.data());
             emit(a);
+            e.guess_start(ctx_ids.data(), ctx_ids.size(), eos);
             bool fed_extra = false;   // (the trunk ran tokens not emitted: the conversation can't go on from it)
             while (true) {
                 if (is_eos(a)) { reason = "stop"; break; }
