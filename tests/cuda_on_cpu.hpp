@@ -16,15 +16,19 @@
 #include <thread>
 #include <vector>
 
+#define NEMO_ON_CPU 1   // (the kernels' inline assembly has a plain form for it)
 #define __global__ static
-#define __device__ static
+#define __host__
+#define __device__
 #define __forceinline__ inline
 #define __launch_bounds__(...)
 #define __shared__ static
 #define __restrict__
+#define __grid_constant__
 struct float2 { float x, y; };
 struct alignas(16) float4 { float x, y, z, w; };
 struct int2 { int x, y; };
+struct int4 { int x, y, z, w; };
 struct uint2 { uint32_t x, y; };
 struct alignas(16) uint4 { uint32_t x, y, z, w; };
 struct __half { uint16_t b; };
@@ -46,7 +50,21 @@ static float2 __half22float2(__half2 h) { return {__half2float(h.x), __half2floa
 }
 static float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
 [[maybe_unused]] static uint32_t __float_as_uint(float f) { return std::bit_cast<uint32_t>(f); }
+[[maybe_unused]] static float __int_as_float(int v) { return std::bit_cast<float>(v); }
+[[maybe_unused]] static __half __ushort_as_half(unsigned short v) { return {v}; }
 [[maybe_unused]] static int __popc(uint32_t v) { return std::popcount(v); }
+[[maybe_unused]] static int __float2int_rn(float f) { return (int) std::nearbyint(f); }
+[[maybe_unused]] static int __dp4a(int a, int b, int c) {   // (signed bytes)
+    for (int i = 0; i < 4; ++i) c += (int) (int8_t) (a >> (8 * i)) * (int8_t) (b >> (8 * i));
+    return c;
+}
+[[maybe_unused]] static uint32_t __byte_perm(uint32_t x, uint32_t y, uint32_t s) {
+    const uint64_t v = (uint64_t) y << 32 | x;
+    uint32_t r = 0;
+    for (int i = 0; i < 4; ++i) r |= (uint32_t) (v >> (8 * (s >> (4 * i) & 7)) & 255) << (8 * i);
+    return r;
+}
+using std::max;
 using std::min;
 
 struct Dim { int x = 0, y = 0; };

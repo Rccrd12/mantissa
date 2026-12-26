@@ -123,12 +123,63 @@
         tok.on = true;
     }
 
-    // w x for T rows, by the matrices that read the same ones
+    // ---- the products with the matrices that stay on the GPU
+    //   NEMO_TRUNK=0/1  trunk_kernels.hpp's, or native_mmvq's (with NEMO_STEP=1, on by default)
+    //   NEMO_PDL=0/1    a product starts reading its weights while the kernel before it ends (the RTX 50 series, on)
+    bool trunk = false;
+    void* trunk_q = nullptr;      // [GRAPH_T][TRUNK_K] the activations rounded
+    float* trunk_s = nullptr;     // and their scales
+    static constexpr int TRUNK_K = 12288;
+    void trunk_start() {   // (before the output head is loaded: it may be laid out for them)
+        if (!env_on("NEMO_STEP", false) || !env_on("NEMO_TRUNK", true)) return;
+        static_assert(GRAPH_T <= nemo::TRUNK_ROWS);
+        CK(cudaMalloc(&trunk_q, (size_t) GRAPH_T * TRUNK_K));
+        trunk_s = dalloc((size_t) GRAPH_T * TRUNK_K / 32 * 2);
+        int d = 0, major = 0;
+        CK(cudaGetDevice(&d));
+        CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d));
+        nemo::trunk_init(major >= 9 && env_on("NEMO_PDL", true));
+        trunk = true;
+    }
+    bool trunk_has(const DW& w) const { return trunk && w.n_in <= TRUNK_K && nemo::trunk_supported(w.type, w.n_in, w.n_out); }
+    // the output head for T rows, its first n_out rows of logits
+    void head_lin(const float* xin, float* yout, int T, int n_out) {
+        if (!trunk_has(head_w)) {
+            for (int c = 0; c < T; c += 8) {
+                const int nc = std::min(8, T - c);
+                k::native_quantize_q8_1(xin + (size_t) c * head_w.n_in, q8, head_w.n_in, nc, s);
+                k::native_mmvq(head_w.type, head_w.p, q8, yout + (size_t) c * n_out, head_w.n_in, n_out, nc, s);
+            }
+            return;
+        }
+        for (int c = 0; c < T; c += GRAPH_T) {
+            const int nc = std::min(GRAPH_T, T - c);
+            nemo::trunk_quant(xin + (size_t) c * head_w.n_in, false, trunk_q, trunk_s, head_w.n_in, nc, s);
+            nemo::trunk_lin({head_w.p, head_w.type, head_w.n_in, n_out}, trunk_q, trunk_s, yout + (size_t) c * n_out, nc, s);
+        }
+    }
+    // w x for T rows, by the matrices that read the same ones (relu: k_relu2's activation on x first, in place or not)
     struct To { const DW* w; float* y; };
-    void lin(std::initializer_list<To> to, const float* xin, int T) {
-        const DW& w0 = *to.begin()->w;
-        k::native_quantize_q8_1(xin, q8, w0.n_in, T, s);
-        for (const To& o : to) k::native_mmvq(o.w->type, o.w->p, q8, o.y, o.w->n_in, o.w->n_out, T, s);
+    void lin(std::initializer_list<To> to, float* xin, int T, bool relu = false) {
+        const int K = to.begin()->w->n_in;
+        nemo::TrunkMat m[nemo::TRUNK_MANY];
+        float* y[nemo::TRUNK_MANY];
+        int n = 0;
+        for (const To& o : to)
+            if (trunk_has(*o.w)) {
+                m[n] = {o.w->p, o.w->type, o.w->n_in, o.w->n_out};
+                y[n++] = o.y;
+            }
+        if (n > 0) {
+            nemo::trunk_quant(xin, relu, trunk_q, trunk_s, K, T, s);
+            if (n == 1) nemo::trunk_lin(m[0], trunk_q, trunk_s, y[0], T, s);
+            else nemo::trunk_lin_many(m, y, n, trunk_q, trunk_s, T, s);
+        }
+        if (n == (int) to.size()) return;
+        if (relu) k_relu2<<<nblk((long) T * K), TB, 0, s>>>(xin, T * K);
+        k::native_quantize_q8_1(xin, q8, K, T, s);
+        for (const To& o : to)
+            if (!trunk_has(*o.w)) k::native_mmvq(o.w->type, o.w->p, q8, o.y, o.w->n_in, o.w->n_out, T, s);
     }
     // layer_mix for the graphs (sel: past the indexer's top k)
     void tok_mix(Layer& l, int T, bool sel) {
@@ -175,14 +226,18 @@
             nemo::k_tok_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_ffn_mix, l.hc_ffn_write, f_b, bup, sst, E);
         }
         for (int i = m ? tok.moe[m - 1] + 1 : 0, to = m < nm ? tok.moe[m] : n_layer; i < to; ++i) {
-            tok_mix(L[i], T, sel);
-            layer_ffn(i, T);
+            Layer& l = L[i];
+            tok_mix(l, T, sel);
+            if (l.ffn != Ffn::Dense) continue;
+            k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_ffn_read, l.ffn_norm, y_b, eps, sst, E);
+            lin({{&l.up, bup}}, y_b, T);
+            lin({{&l.down, f_b}}, bup, T, true);
             layer_back(i, T);
         }
         if (m == nm) {
             float *hid = mtp ? hid_b : tok.hid, *lg = mtp ? logits_all : tok.logits_g;
             k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, hc_head_read, out_norm, hid, eps, sst, E);
-            lin({{&head_w, lg}}, hid, T);
+            head_lin(hid, lg, T, n_vocab);
             const long n = (long) T * n_vocab;
             nemo::k_tok_to_host<<<nblk((n + 3) / 4), TB, 0, s>>>(lg, tok.d_logits, n);
             nemo::k_tok_flag<<<1, 1, 0, s>>>(tok.row, tok.d_done);
@@ -214,8 +269,7 @@
         tok_mix(l, T, sel);
         k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_ffn_read, l.ffn_norm, y_b, eps, sst, E);
         lin({{&l.sh_up, bup}}, y_b, T);
-        k_relu2<<<nblk((long) T * F), TB, 0, s>>>(bup, T * F);
-        lin({{&l.sh_down, f_b}}, bup, T);
+        lin({{&l.sh_down, f_b}}, bup, T, true);
     }
     void tok_capture(int T, bool sel) {
         const double t0 = now_s();

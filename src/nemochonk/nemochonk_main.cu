@@ -77,6 +77,7 @@
 
 #include "prompt_kernels.cuh"
 #include "token_kernels.cuh"
+#include "trunk_kernels.hpp"
 
 namespace k = strata::kernels;
 namespace g4cpu = strata::moe::cpu;
@@ -1181,6 +1182,13 @@ struct Engine : RowBufs {
             src = conv.data();
             bytes = conv.size();
         }
+        if (trunk && w.type == 14 && name == "output.weight" && nemo::trunk_supported(w.type, n_in, n_out)) {
+            // (only head_lin reads it: its rows laid out for wide loads.  A prompt's kernels read the others in the file's order)
+            conv = nemo::trunk_lay_q6(src, n_in, n_out, 8);
+            w.type = nemo::Q6_K_LAID;
+            src = conv.data();
+            bytes = conv.size();
+        }
         void* d = nullptr;
         CK(cudaMalloc(&d, bytes));
         CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
@@ -1415,6 +1423,7 @@ struct Engine : RowBufs {
         if ((int) embd->shape[0] != E) die("token_embd's width");
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         const double t0 = now_s();
+        trunk_start();
         head_w = upload_w("output.weight", E, n_vocab);
         out_norm = upload_f32("output_norm.weight", E);
         hc_head_read = upload_f32("hc_head_read.weight", n_stream);
@@ -3371,7 +3380,7 @@ struct Engine : RowBufs {
                     const int n = std::min(SCORE_ROWS, a.n - t0);
                     k_hc_read<<<dim3(1, n), TB, 0, s>>>(streams_at(a.c + t0), n_stream, E, hc_head_read, out_norm, sc_hid, eps,
                                                         (size_t) n_stream * E, E);
-                    mvb(head_w, sc_hid, sc_logits, n, false);
+                    head_lin(sc_hid, sc_logits, n, n_vocab);
                     CK(cudaMemcpyAsync(h_score.data(), sc_logits, (size_t) n * n_vocab * 4, cudaMemcpyDeviceToHost, s));
                     CK(cudaStreamSynchronize(s));
                     for (int t = 0; t < n; ++t) score_row(p + a.c + t0 + t, h_score.data() + (size_t) t * n_vocab);
@@ -3401,7 +3410,7 @@ struct Engine : RowBufs {
     }
     // h: a token's normed output -> h_logits
     void last_logits(const float* h) {
-        mv(head_w, h, logits);
+        head_lin(h, logits, 1, n_vocab);
         CK(cudaMemcpyAsync(h_logits.data(), logits, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
     }
@@ -3465,7 +3474,7 @@ struct Engine : RowBufs {
                                                 (size_t) n_stream * E, E);
             if (all_logits) {
                 if (T > GRAPH_T) die("all_logits past " + std::to_string(GRAPH_T) + " tokens");
-                mvb(head_w, hid_b, logits_all, T);
+                head_lin(hid_b, logits_all, T, n_vocab);
                 CK(cudaMemcpyAsync(h_logits_all.data(), logits_all, (size_t) T * n_vocab * 4, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
                 std::memcpy(h_logits.data(), h_logits_all.data() + (size_t) (T - 1) * n_vocab, (size_t) n_vocab * 4);
@@ -3541,7 +3550,7 @@ struct Engine : RowBufs {
         k_add<<<nblk((long) E), TB, 0, s>>>(m_h1, f_b, E);
         rms(m_h1, l.head_norm, m_out + last, E, 1);
         const int nv = std::min(mtp_vocab, n_vocab);
-        mv_raw(head_w.p, head_w.type, head_w.n_in, nv, m_out + last, logits);   // (the first nv rows, one after another)
+        head_lin(m_out + last, logits, 1, nv);   // (the first nv rows, one after another)
         h_dlog.resize(nv);
         CK(cudaMemcpyAsync(h_dlog.data(), logits, (size_t) nv * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
