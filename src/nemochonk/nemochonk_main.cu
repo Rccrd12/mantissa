@@ -929,14 +929,14 @@ struct Engine : RowBufs {
         std::memcpy(h, l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
         std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
     }
-    // the same for a prompt's pass: from the pinned RAM where it is there
+    // the same for a prompt's pass: from expert_store.inc's RAM where it is there
     void fill_expert(int t, const Layer& l, int e, uint8_t* h) {
-        if (const uint8_t* p = store_has(l, e)) std::memcpy(h, p, l.up_bytes + l.dn_bytes);
+        if (const uint8_t* p = in_ram(l, e)) std::memcpy(h, p, l.up_bytes + l.dn_bytes);
         else read_expert(fill_rd, t, l, e, h);
     }
-    // expert e's two ranges of the file, to be read ahead: none where the pinned RAM has it
+    // expert e's two ranges of the file, to be read ahead: none where expert_store.inc's RAM has it
     void in_file(const Layer& l, int e, std::vector<std::pair<const void*, size_t>>& r) const {
-        if (store_has(l, e)) return;
+        if (in_ram(l, e)) return;
         r.emplace_back(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
         r.emplace_back(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
     }
@@ -1040,7 +1040,7 @@ struct Engine : RowBufs {
             if (pf_whole[j]) continue;
             const Layer& m = L[j];
             std::vector<char> want(n_expert, 1);
-            for (int e = 0; e < n_expert; ++e) want[e] = slot_of.find(j << 16 | e) == slot_of.end() && !store_has(m, e);
+            for (int e = 0; e < n_expert; ++e) want[e] = slot_of.find(j << 16 | e) == slot_of.end() && !in_ram(m, e);
             std::vector<strata::moe::ByteRange> r;
             strata::moe::layer_ranges(m.host_up, m.up_bytes, m.host_dn, m.dn_bytes, want, 8, r);
             pf_whole[j] = 1;
@@ -2305,7 +2305,11 @@ struct Engine : RowBufs {
             }
         }
     }
+    // with experts in pinned RAM only those push another out of the cache, which takes their place there: it would be on the
+    // disk alone (the MTP head's are never there)
+    bool may_admit(int li, int e) const { return !store.on || tok.nth[li] < 0 || store_has(L[li], e); }
     void copy_in_host(int sl, int li, int e) {
+        if (slot_key[sl] >= 0 && !may_admit(li, e)) return;
         if (!adm_async) { copy_in(sl, li, e); return; }
         int buf = -1;
         for (int b = 0; b < n_adm; ++b)
@@ -2374,7 +2378,7 @@ struct Engine : RowBufs {
         std::vector<std::pair<const uint8_t*, const uint8_t*>> at(ne);
         for (int m = 0; m < ne; ++m) {
             const size_t e = (size_t) cpu[m].first;
-            const uint8_t* w = store_has(l, (int) e);
+            const uint8_t* w = in_ram(l, (int) e);
             at[m] = w ? std::pair(w, w + l.up_bytes) : std::pair(l.host_up + e * l.up_bytes, l.host_dn + e * l.dn_bytes);
         }
         double tp = prof ? now_s() : 0;
@@ -3006,8 +3010,8 @@ struct Engine : RowBufs {
             std::vector<char> want(n_expert, 0);
             int picked = 0;
             for (int e = 0; e < n_expert; ++e) picked += !by[e].empty();
-            for (const auto& c : copied) want[c.first] = !store_has(l, c.first);
-            for (const auto& c : cpu) want[c.first] = !store_has(l, c.first);
+            for (const auto& c : copied) want[c.first] = !in_ram(l, c.first);
+            for (const auto& c : cpu) want[c.first] = !in_ram(l, c.first);
             prefetch_picks(l, li, want);
             prefetch_ahead(li, picked);
         }
@@ -3173,8 +3177,7 @@ struct Engine : RowBufs {
             staged_experts += (long) by[e].size();
             const int sl = admit_slot(li, e);
             if (sl < 0) return;
-            // (with experts in pinned RAM one of the file's doesn't push another out: it would be on the disk alone)
-            if (store.on && slot_key[sl] >= 0 && !store_has(l, e)) return;
+            if (slot_key[sl] >= 0 && !may_admit(li, e)) return;
             // (or it is on its way in already, read from the place store_keep would write over)
             if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->li == li && j->e == e; })) return;
             store_keep(sl, li, e);

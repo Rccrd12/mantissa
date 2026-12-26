@@ -11,8 +11,12 @@
 // passes too.  An entry changes hands between two steps only: the expert it held leaves the GPU's table with a step's first
 // kernel, and its bytes are written over once that kernel has run.
 //
+// Windows lets the GPU have half of the RAM.  What NEMO_LINK_GB asks for past it is ordinary RAM, for the experts picked
+// less: the lane alone reads those, and one picked more changes places with a pinned one.  An expert that is nowhere here
+// comes from the file, through the system's cache if it is there.
+//
 //   NEMO_LINK=0/auto/1-100   off, on, or a fixed share of a layer's absent experts in percent
-//   NEMO_LINK_GB             the RAM it may pin (12, and 6 GB of what is free left to the rest; as asked for, 2 GB left)
+//   NEMO_LINK_GB             the RAM it may take (12, and 6 GB of what is free left to the rest; as asked for, 2 GB left)
 
     struct ExpertStore {
         bool on = false, adapt = false;
@@ -21,9 +25,9 @@
         unsigned* mixed = nullptr;                   // on the GPU: [moe * FLAG] the step whose mixer is done
         volatile unsigned *late = nullptr, *d_late = nullptr;   // [moe * FLAG] host memory: the step whose experts came after it
         int blocks = 3, deep = 2;                    // k_tok_fetch's, and its N
-        int cap = 0;                                 // the experts it can hold
-        std::vector<uint8_t*> at;                    // [cap] where each one goes
-        std::vector<uint8_t> cls;                    // [cap] and its size, as the VRAM's slots have (slot_plan.hpp)
+        int cap = 0, more = 0;                       // the experts it can hold: pinned, and after them in ordinary RAM
+        std::vector<uint8_t*> at;                    // [cap + more] where each one goes
+        std::vector<uint8_t> cls;                    // [cap + more] and its size, as the VRAM's slots have (slot_plan.hpp)
         const unsigned char** d_at = nullptr;        // on the GPU: at, as it addresses it
         uint8_t* room = nullptr;                     // on the GPU: [GRAPH_T * TOK_OWN] slots, the experts of a layer brought in
         const unsigned char** from = nullptr;        // on the GPU: [GRAPH_T * TOK_OWN] where from, nullptr: none
@@ -33,13 +37,15 @@
         std::vector<int> of, key;                    // expert -> the entry that holds it, -1; entry -> its expert, -1: free
         std::vector<char> state;                     // expert: 1 on its way in, 2 in
         std::vector<int> changed;                    // experts whose entry changed since the GPU's table was made
-        std::vector<std::vector<int>> open;          // the free entries of each size
-        size_t n_open = 0;
+        std::vector<std::vector<int>> open, spare;   // the free entries of each size: pinned, ordinary
+        size_t n_open = 0;                           // (the pinned ones)
         std::vector<int> rest;                       // experts picked so far that aren't here, the most picked last
         unsigned rest_at = 0;                        // the step they were listed at
-        std::vector<int> hand;                       // by size: the entry the next look for a victim starts from
+        std::vector<int> hand, hand2;                // by size: the entry the next look for a victim starts from
         int coming = 0;
-        struct Job { int entry, x, buf = -1; };      // (buf: x is in that one of adm_h's, else in the file)
+        // x goes to `entry`, from adm_h's buffer buf, from entry `from`, or from the file (both -1), once the entry's own
+        // expert, old, has gone to entry `to` (-1: nowhere)
+        struct Job { int entry, x, buf = -1, from = -1, to = -1, old = -1; };
         std::vector<Job> next, landed;               // to be handed to the threads; done by them
         std::deque<Job> q;
         std::mutex m;
@@ -47,16 +53,24 @@
         strata::moe::FileReads rd;
         std::vector<uint32_t> n;                     // by expert, how often it was picked: slower to forget than the cache's (freq)
         uint64_t n_sum = 0;
-        long swapped = 0, kept = 0;
+        long swapped = 0, kept = 0, more_n = 0;
         long brought_n = 0, asked_n = 0, idle_n = 0, late_n = 0, taken_in = 0;   // (the report's)
     } store;
     static constexpr int STORE_THREADS = 2, STORE_JOBS = 64, STORE_FILL = 8;
 
-    // where expert e of the layer is, nullptr: not here
-    const uint8_t* store_has(const Layer& l, int e) const {
-        if (!store.on) return nullptr;
+    int store_entry(const Layer& l, int e) const {
+        if (!store.on) return -1;
         const int m = tok.nth[&l - L.data()];
-        const int entry = m < 0 ? -1 : store.of[(size_t) m * n_expert + e];
+        return m < 0 ? -1 : store.of[(size_t) m * n_expert + e];
+    }
+    // where expert e of the layer is in the pinned RAM, nullptr: not there
+    const uint8_t* store_has(const Layer& l, int e) const {
+        const int entry = store_entry(l, e);
+        return entry < 0 || entry >= store.cap ? nullptr : store.at[entry];
+    }
+    // or in the ordinary one, for the CPU to read
+    const uint8_t* in_ram(const Layer& l, int e) const {
+        const int entry = store_entry(l, e);
         return entry < 0 ? nullptr : store.at[entry];
     }
     uint32_t store_picks(int x) const { return store.n[x]; }
@@ -66,32 +80,42 @@
         ++store.n[(size_t) tok.nth[li] * n_expert + e];
         ++store.n_sum;
     }
-    // an entry for an expert of size cls: a free one, else that of the least picked of a few, in turn, or of one the cache holds
-    // too; -1 where each of them was picked `least` times or more
-    int store_place(int cls, uint32_t least) {
-        if (auto& open = store.open[cls]; !open.empty()) {
+    // (as of the last step, but for those a prompt took out since)
+    bool store_cached(int x) const {
+        const int sl = tok.where[x];
+        return sl >= 0 && slot_key[sl] == (tok.moe[x / n_expert] << 16 | x % n_expert);
+    }
+    // an entry for an expert of size cls, pinned or in ordinary RAM: a free one, else that of the least picked of a few, in
+    // turn, or of one the cache holds too; -1 where each of them was picked `least` times or more
+    int store_place(int cls, uint32_t least, bool pinned = true) {
+        if (auto& open = (pinned ? store.open : store.spare)[cls]; !open.empty()) {
             const int entry = open.back();
             open.pop_back();
-            --store.n_open;
+            store.n_open -= pinned;
             return entry;
         }
         int entry = -1;
-        int& c = store.hand[cls];
-        for (int i = 0, looked = 0; i < store.cap && looked < 48; ++i) {
-            c = (c + 1) % store.cap;
+        const int first = pinned ? 0 : store.cap, n = pinned ? store.cap : store.more;
+        int& turn = (pinned ? store.hand : store.hand2)[cls];
+        for (int i = 0, looked = 0; i < n && looked < 48; ++i) {
+            turn = (turn + 1) % n;
+            const int c = first + turn;
             if (store.cls[c] != cls) continue;
             ++looked;
             const int old = store.key[c];
-            if (store.of[old] != c) continue;   // (on its way in)
-            const int sl = tok.where[old];      // (as of the last step: a prompt may have taken it out since)
-            const bool held = sl >= 0 && slot_key[sl] == (tok.moe[old / n_expert] << 16 | old % n_expert);
-            const uint32_t picks = held ? 0 : store_picks(old) + 1;
+            if (old < 0 || store.of[old] != c) continue;   // (on its way in, or out)
+            const uint32_t picks = store_cached(old) ? 0 : store_picks(old) + 1;
             if (picks >= least) continue;
             if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->from == store.at[c]; })) continue;
             least = picks;
             entry = c;
         }
         return entry;
+    }
+    void store_landed(int x, int entry) {
+        store.of[x] = entry;
+        store.state[x] = 2;
+        store.changed.push_back(x);
     }
     void store_leaves(int x) {
         store.of[x] = -1;
@@ -115,7 +139,7 @@
     int store_swap(int li, int e, int key, int& entry) {
         const int x = store.on ? store_lacks(key) : -1;
         if (x < 0) return -1;
-        entry = tok.nth[li] < 0 ? -1 : store.of[(size_t) tok.nth[li] * n_expert + e];
+        entry = store_entry(L[li], e);
         if (entry >= 0) {
             store.state[x] = 1;
             return x;
@@ -138,14 +162,11 @@
         if (!store.on) return;
         const int x = store_lacks(slot_key[sl]);
         if (x < 0) return;
-        const int entry = li < 0 ? store_place(L[slot_key[sl] >> 16].cls, store_picks(x))
-                                 : tok.nth[li] < 0 ? -1 : store.of[(size_t) tok.nth[li] * n_expert + e];
-        if (entry < 0) return;
+        const int entry = li < 0 ? store_place(L[slot_key[sl] >> 16].cls, store_picks(x)) : store_entry(L[li], e);
+        if (entry < 0 || entry >= store.cap) return;
         store_give(entry, x);
         CK(cudaMemcpyAsync(store.at[entry], slot_ptr(sl), store_bytes(x), cudaMemcpyDeviceToHost, s));
-        store.of[x] = entry;
-        store.state[x] = 2;
-        store.changed.push_back(x);
+        store_landed(x, entry);
         ++store.kept;
     }
 
@@ -165,7 +186,8 @@
         const size_t chunk = (size_t) 1 << 30, all = tok.moe.size() * n_expert;
         const double t0 = now_s();
         std::vector<const uint8_t*> as_gpu;
-        for (int c = 0; c + 1 <= std::min(gb, left) && store.at.size() < all; ++c) {
+        int chunks = 0;
+        for (; chunks + 1 <= std::min(gb, left) && store.at.size() < all; ++chunks) {
             void *p = nullptr, *q = nullptr;
             if (cudaHostAlloc(&p, chunk, cudaHostAllocMapped) != cudaSuccess) { (void) cudaGetLastError(); break; }
             CK(cudaHostGetDevicePointer(&q, p, 0));
@@ -189,13 +211,16 @@
         CK(cudaStreamCreateWithFlags(&store.s, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&store.picked, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&store.brought, cudaEventDisableTiming));
+        store_more(std::min(gb - chunks, g4cpu::free_ram_bytes() / 1073741824.0 - leave), all);
         store.of.assign(all, -1);
         store.state.assign(all, 0);
         store.n.assign(all, 0);
-        store.key.assign(store.cap, -1);
+        store.key.assign(store.at.size(), -1);
         store.open.resize(sizes.bytes.size());
+        store.spare.resize(sizes.bytes.size());
         store.hand.assign(sizes.bytes.size(), 0);
-        for (int i = store.cap; i-- > 0;) store.open[store.cls[i]].push_back(i);
+        store.hand2.assign(sizes.bytes.size(), 0);
+        for (int i = (int) store.at.size(); i-- > 0;) (i < store.cap ? store.open : store.spare)[store.cls[i]].push_back(i);
         store.n_open = store.cap;
         store.rd.open(exp_files, STORE_THREADS);
         for (int t = 0; t < STORE_THREADS; ++t)
@@ -208,10 +233,15 @@
                         j = store.q.front();
                         store.q.pop_front();
                     }
-                    const Layer& l = L[tok.moe[j.x / n_expert]];
-                    const int e = j.x % n_expert;
-                    if (j.buf < 0) read_expert(store.rd, t, l, e, store.at[j.entry]);
-                    else std::memcpy(store.at[j.entry], adm_h + (size_t) j.buf * slot_bytes, store_bytes(j.x));
+                    uint8_t* at = store.at[j.entry];
+                    if (j.from >= 0 && j.from == j.to) {
+                        std::swap_ranges(at, at + std::max(store_bytes(j.x), store_bytes(j.old)), store.at[j.from]);
+                    } else {
+                        if (j.to >= 0) std::memcpy(store.at[j.to], at, store_bytes(j.old));
+                        if (j.buf >= 0) std::memcpy(at, adm_h + (size_t) j.buf * slot_bytes, store_bytes(j.x));
+                        else if (j.from >= 0) std::memcpy(at, store.at[j.from], store_bytes(j.x));
+                        else read_expert(store.rd, t, L[tok.moe[j.x / n_expert]], j.x % n_expert, at);
+                    }
                     std::lock_guard<std::mutex> lk(store.m);
                     store.landed.push_back(j);
                 }
@@ -222,7 +252,21 @@
         const double rate = store_blocks(as_gpu[0], chunk);
         store.on = true;
         std::fprintf(stderr, "nemochonk: RAM pinned for up to %d experts the GPU reads itself (%.1f GB/s, %d blocks, %d reads at a time), "
-                     "%.1f s\n", store.cap, rate, store.blocks, store.deep, now_s() - t0);
+                     "and %d more in ordinary RAM, %.1f s\n", store.cap, rate, store.blocks, store.deep, store.more, now_s() - t0);
+    }
+    // up to gb of ordinary RAM too
+    void store_more(double gb, size_t all) {
+        const size_t piece = (size_t) 256 << 20;
+        for (; gb >= 0.25 && store.at.size() < all; gb -= 0.25) {
+            auto* p = (uint8_t*) ::operator new(piece + 64, std::align_val_t(4096), std::nothrow);   // (+ 64: the lane's loads may end past a row)
+            if (!p) break;
+            const nemo::Places in = nemo::deal_places(sizes, piece, all - store.at.size());
+            for (int i = 0; i < in.n(); ++i) {
+                store.at.push_back(p + in.at[i]);
+                store.cls.push_back(in.cls[i]);
+            }
+        }
+        store.more = (int) store.at.size() - store.cap;
     }
     void store_fetch(int blocks, int deep, int T, size_t bytes, const unsigned* done, volatile unsigned* late, cudaStream_t on) {
         const auto kernel = deep == 2 ? nemo::k_tok_fetch<2> : deep == 4 ? nemo::k_tok_fetch<4> : nemo::k_tok_fetch<8>;
@@ -272,11 +316,13 @@
         std::stable_sort(want.begin(), want.end(), [&](int a, int b) { return store_picks(a) > store_picks(b); });
         std::vector<ExpertStore::Job> jobs;
         for (int x : want) {
-            auto& open = store.open[L[tok.moe[x / n_expert]].cls];
+            const int cls = L[tok.moe[x / n_expert]].cls;
+            const bool pinned = !store.open[cls].empty();
+            auto& open = (pinned ? store.open : store.spare)[cls];
             if (open.empty()) continue;
             jobs.push_back({open.back(), x});
             open.pop_back();
-            --store.n_open;
+            store.n_open -= pinned;
         }
         std::sort(jobs.begin(), jobs.end(), [](const auto& a, const auto& b) { return a.x < b.x; });   // (the file's order)
         strata::moe::FileReads rd;
@@ -286,16 +332,14 @@
         for (int t = 0; t < STORE_FILL; ++t)
             th.emplace_back([&, t] {
                 for (size_t i; (i = at.fetch_add(1)) < jobs.size();) {
-                    const auto& [entry, x, buf] = jobs[i];
-                    read_expert(rd, t, L[tok.moe[x / n_expert]], x % n_expert, store.at[entry]);
+                    const int x = jobs[i].x;
+                    read_expert(rd, t, L[tok.moe[x / n_expert]], x % n_expert, store.at[jobs[i].entry]);
                 }
             });
         for (auto& t : th) t.join();
-        for (const auto& [entry, x, buf] : jobs) {
-            store.key[entry] = x;
-            store.of[x] = entry;
-            store.state[x] = 2;
-            store.changed.push_back(x);
+        for (const auto& j : jobs) {
+            store.key[j.entry] = j.x;
+            store_landed(j.x, j.entry);
         }
         // (what loading the model left of the file in this process: the system's again)
         for (const auto& t : g->tensors())
@@ -339,9 +383,9 @@
         {
             std::lock_guard<std::mutex> lk(store.m);
             for (const auto& j : store.landed) {
-                store.of[j.x] = j.entry;
-                store.state[j.x] = 2;
-                store.changed.push_back(j.x);
+                store_landed(j.x, j.entry);
+                if (j.to >= 0) store_landed(j.old, j.to);
+                if (j.from >= 0 && j.from != j.to) store.spare[store.cls[j.from]].push_back(j.from);
                 if (j.buf >= 0) adm_buf_busy[j.buf] = 0;
                 else ++store.taken_in;
             }
@@ -354,13 +398,26 @@
         }
         const auto room = [&] { return store.coming + (int) store.next.size() < STORE_JOBS; };
         const auto bring = [&](int x) {
-            if (store.state[x] != 0) return;
-            // (in the place of one picked half as much at most: x is in the system's file cache by now, where the lane reads it
-            // almost as fast, while the one it replaces would be on the disk alone)
-            const int entry = store_place(L[tok.moe[x / n_expert]].cls, store_picks(x) / 2);
-            if (entry < 0) return;
+            const int from = store.of[x], cls = L[tok.moe[x / n_expert]].cls;
+            if (store.state[x] == 1 || (from >= 0 && from < store.cap)) return;
+            // (in the place of one picked half as much at most: x is in RAM by now, the system's file cache if not here, where
+            // the lane reads it almost as fast)
+            const int entry = store_place(cls, store_picks(x) / 2);
+            if (entry < 0) {
+                const int p = from >= 0 ? -1 : store_place(cls, store_picks(x), false);
+                if (p < 0) return;
+                store_give(p, x);
+                store.next.push_back({p, x});
+                return;
+            }
+            // (the one it replaces goes to the ordinary RAM: to x's place, or that of one picked less)
+            const int old = store.key[entry];
+            const bool stays = old >= 0 && store.of[old] == entry && !store_cached(old);
+            const int to = !stays ? -1 : from >= 0 ? from : store_place(cls, store_picks(old), false);
+            if (from >= 0) store_leaves(x);
             store_give(entry, x);
-            store.next.push_back({entry, x});
+            if (to >= 0) store_give(to, old);
+            store.next.push_back({entry, x, -1, from, to, old});
         };
         for (const auto& [li, e] : tok.missed) {
             if (!room()) break;
@@ -409,6 +466,8 @@
     }
     void store_report() const {
         if (!store.on || tok.steps == 0) return;
+        if (store.more > 0)
+            std::fprintf(stderr, "nemochonk: experts in ordinary RAM: %d places, %.2f a step read there\n", store.more, (double) store.more_n / tok.steps);
         std::fprintf(stderr, "nemochonk: experts in pinned RAM: %d of %d, %ld taken in, %ld exchanged with the VRAM's and %ld by prompts; %.1f a step read by the GPU, %.0f%% of a "
                      "layer's absent ones now (%.0f to %.0f); the GPU waited for the CPU in %.0f%% of the layers, for its own reads in %.0f%%\n",
                      (int) (store.cap - store.n_open), store.cap, store.taken_in, store.swapped, store.kept, (double) store.brought_n / tok.steps,

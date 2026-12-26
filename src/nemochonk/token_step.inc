@@ -383,7 +383,7 @@
         auto& c = tok.missed;
         const auto f = [&](const std::pair<int, int>& x) { return freq[(size_t) x.first * n_expert + x.second]; };
         c.erase(std::remove_if(c.begin(), c.end(), [&](const std::pair<int, int>& x) {
-            return f(x) < 2 || slot_of.count(x.first << 16 | x.second) ||
+            return f(x) < 2 || !may_admit(x.first, x.second) || slot_of.count(x.first << 16 | x.second) ||
                    std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->li == x.first && j->e == x.second; });
         }), c.end());
         const size_t room = adm_async ? (size_t) std::min<std::ptrdiff_t>(8, std::count(adm_buf_busy.begin(), adm_buf_busy.end(), 0)) : 0;
@@ -421,7 +421,7 @@
         auto& ch = tok.touched;
         const auto entry = [&](int key) { return tok.nth[key >> 16] * n_expert + (key & 0xFFFF); };
         // (an expert out of the cache: in the pinned RAM, or nowhere)
-        const auto out = [&](int e) { return store.on && store.of[e] >= 0 ? -2 - store.of[e] : -1; };
+        const auto out = [&](int e) { return store.on && store.of[e] >= 0 && store.of[e] < store.cap ? -2 - store.of[e] : -1; };
         for (int e : store.changed)
             if (tok.where[e] < 0) {
                 tok.where[e] = out(e);
@@ -605,6 +605,9 @@
                         if (where[e] < -1) {
                             n.up = store.at[-2 - where[e]];
                             n.dn = n.up + l.up_bytes;
+                        } else if ((n.up = in_ram(l, e))) {   // (ordinary RAM)
+                            n.dn = n.up + l.up_bytes;
+                            ++store.more_n;
                         } else if (!store.on) {   // (nothing pinned: the RAM is the mapping's, and what it holds has no faults)
                             n.up = l.host_up + (size_t) e * l.up_bytes;
                             n.dn = l.host_dn + (size_t) e * l.dn_bytes;
