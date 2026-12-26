@@ -77,7 +77,7 @@ The speed doesn't cost accuracy. On the same GSQ-RCO IQ3_XXS file, both with a 4
 
 * **The setup picks for you.** It checks the GPU and the RAM, then picks the quant, the context and the KV cache that fit: INT8, 4-bit, or partly in RAM for long contexts.
 * **Drafting** uses Qwen's MTP drafter by default. The Models page also offers DFlash 2, faster on math and long JSON, and Auto, which switches between the two as the text changes. The setup's Speed test, 1–2 minutes, checks which drafter makes answers faster on your PC.
-* **Tune for this PC**, in the setup or on the Models page, measures the engine's settings on your hardware for about 5 minutes and keeps only what is surely faster.
+* **Tune for this PC**, in the setup or on the Models page, measures the engine's settings on your hardware for a few minutes and keeps only what is surely faster.
 * **Low memory**, a switch on the Models page, for a PC you use while the model is loaded: when the free RAM runs short, experts give their memory back, and return when it is free again.
 
 ## Quick start

@@ -2596,7 +2596,7 @@ def set_up(a, prev: dict) -> Path | None:
 
 def pc_tuning(a, cfg_path: Path | None) -> Path | None:
     """The setup's last, optional step: the engine's settings that depend on the PC (tools/calibrate.py - the CPU
-    threads, the CPU lane, the PCIe share, the drafter's floor) measured here, about 5 minutes with the PC busy.  An
+    threads, the CPU lane, the PCIe share, the drafter's floor) measured here, 5 to 8 minutes with the PC busy.  An
     earlier tuning of this PC and model is applied again without asking; else asked, "not now" the default (--yes:
     not now, --tune-pc: measured).  The Models page's downloads (--keep-config) skip it."""
     if cfg_path is None or getattr(a, "keep_config", False) or getattr(a, "no_tune_pc", False) or \
@@ -2618,7 +2618,7 @@ def pc_tuning(a, cfg_path: Path | None) -> Path | None:
         else:
             say()
             say("  Optional: Mantissa can measure a few engine settings on this PC (the CPU threads, and for some models")
-            say("  the CPU lane, the PCIe share or the drafter): about 5 minutes, with the PC busy.")
+            say("  the CPU lane, the PCIe share or the drafter): 5 to 8 minutes, with the PC busy.")
             if ask("  Tune it now? (y/n)", ["y", "n"], "n", a.yes) != "y":
                 return cfg_path
     if S.UI is not None:
@@ -3103,7 +3103,11 @@ def quant_config(stem: str, quant: str) -> tuple:
     have = (model.get("installer") or {}).get("quant")
     if not model or have == quant or (have is None and not own.is_file()):
         return first, model
-    return own, read_json(own) or {k: v for k, v in model.items() if k != "mtp_off"}
+    before = read_json(own)
+    if before:
+        return own, before
+    # (nor with what Tune for this PC kept for the other quant: pc_tuning puts this one's own back, if it was tuned)
+    return own, {**{k: v for k, v in model.items() if k != "mtp_off"}, "args": S.untuned_args(model)}
 
 
 def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
@@ -5000,6 +5004,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (--vram-reserve-mib kept only when set by hand: a config's 1200 is what every setup before the tiers wrote, and
     #  keeping it would hold a 6 GB card at 8 GB's reserve; --vram-reserve-mib on the command line wins over both)
     old_args = list(old.get("args") or [])
+    if (old.get("installer") or {}).get("qwen_quant") not in (None, quant):
+        old_args = S.untuned_args(old)                 # (Tune for this PC measured them on another quant)
     if "--vram-reserve-mib" in old_args[:-1] and (getattr(a, "vram_reserve_mib", None) is not None or
                                                   old_args[old_args.index("--vram-reserve-mib") + 1] ==
                                                   str(QWEN4_RESERVE_MIB)):
@@ -6198,7 +6204,7 @@ def main() -> int:
                                                          "and prefill at 2k / 8k tokens; writes mantissa-bench.txt")
     ap.add_argument("--tune-pc", dest="tune_pc", action="store_true",
                     help="at the end of the setup, measure the engine settings that depend on this PC "
-                         "(tools/calibrate.py, about 5 minutes) without asking")
+                         "(tools/calibrate.py, 5 to 8 minutes) without asking")
     ap.add_argument("--no-tune-pc", dest="no_tune_pc", action="store_true",
                     help="skip the setup's optional tuning for this PC (an earlier one is not applied again either)")
     ap.add_argument("--calibrate", "--speed-calibration", dest="calibrate", action="store_true",

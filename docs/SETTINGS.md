@@ -11,7 +11,7 @@ Most settings are a click away, and each one says what it does on screen:
 | --- | --- |
 | **Models** page, an open model, or the model menu over a chat | the **Quant**, **Drafting** and **Images**, each with the GB it adds, loaded together with one button; a quant not on the PC is downloaded from the same list, with only the parts picked. The menu's **Context size** changes the running model's |
 | **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded |
-| **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
+| **Models** page, **Tune for this PC** | 5 to 12 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
 | **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question), and **Free the memory when idle** (Never): the model unloads after 5 minutes to an hour without a request, and the next message loads it again; **Keep the PC awake while it answers** (on, Windows): the PC doesn't go to sleep during an answer or in the two minutes after it, and the screen still turns off |
 | **Settings** › Engines | Mantissa Engine's and llama.cpp's versions, and its update when a newer stable one is out ([more](MODELS.md#models-on-llamacpp)) |
 | **Settings** › Appearance | the theme, the chats' **Text size** and **Chat width** (Normal), **Turn long pasted text into a file** (on: from 4,000 characters; Ctrl Shift V pastes it as text), and **Tell me when an answer is ready** (off): a notification while you are in another window |
@@ -111,8 +111,11 @@ GPU) measures the decode speed with a few values of the settings that depend on 
 - **A model on llama.cpp:** by itself, see [below](#a-model-on-llamacpp).
 
 Each value is measured beside the default, prompt by prompt, the two taking turns at going first. A value is kept only when it beats the default in every
-check, by more than 3%, and the gain is not noise. It takes about 5 minutes and stops at 8. The setup writes what it
-keeps into the config, and applies it again when the setup runs again on the same PC and model.
+check, by more than 3%, and the gain is not noise. The defaults' side runs as the engine runs for you, its own PCIe share
+included. A PC that writes under 32 tok/s gets shorter answers, so a tuning takes about 5 minutes at 60 tok/s and 12 at 8.
+The setup's stops at about 8: it leaves values out, but still confirms the best of those it tried. The setup writes what it
+keeps into the config, and applies it again when the setup runs again on the same PC, model and quant. Switching to another
+quant takes out what was measured on the one before and brings back that quant's own tuning, if it had one.
 
 When a tuning from the Models page ends, the page shows its result once: the speed with what was kept against the
 defaults' (both measured side by side in the same engine, since two starts of the engine can differ by 10% on a laptop),

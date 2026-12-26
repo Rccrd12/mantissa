@@ -51,6 +51,7 @@ import traceback
 import urllib.request
 import uuid
 import socketserver
+import statistics
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
@@ -3808,6 +3809,7 @@ class Service:
                    {"folders": [], "items": [], "bytes": 0},
                    quants=self._quants_here(),                       # (Qwen4's other quants, downloaded here)
                    tuned=self._tuned(),                              # (the running model's tuning for this PC)
+                   tune_s=self.tune_estimate(),                      # (how long one takes here; None: not known)
                    tuning=self.tune_snapshot())                      # (live in-process tuning progress, if any)
         return out
 
@@ -3854,6 +3856,27 @@ class Service:
                 found = None
             self._tuned_hit = ((str(p), stamp), found)
         return {**found, **base} if found else None
+
+    def tune_estimate(self) -> int | None:
+        """The seconds Tune for this PC takes with the running model, from how fast it wrote its last answers here and how
+        long it loads (tools/calibrate.py's estimate_s); None before its first answers, or on llama.cpp."""
+        try:
+            import calibrate as CAL
+            cfg = models.read(Path(self.config_path)) if self.config_path else None
+            with self.status_lock:
+                rows = list(self.history)
+            speeds = [r["decode_tok_s"] for r in rows if r.get("decode_tok_s") and (r.get("output_tokens") or 0) >= 32][-10:]
+            tok_s = statistics.median(speeds) if speeds else self._tuned_tok_s(cfg)
+            if not cfg or not tok_s:
+                return None
+            return CAL.estimate_s(models.family(cfg), tok_s, self.expected_load_s(),
+                                  drafter=CAL.drafter_alternative(cfg) is not None)
+        except Exception:  # noqa: BLE001 - an estimate: never stops the page
+            return None
+
+    @staticmethod
+    def _tuned_tok_s(cfg: dict | None) -> float | None:
+        return (((cfg or {}).get("installer") or {}).get("tuned") or {}).get("tok_s")
 
     def reset_tuning(self, name, undo: bool = False) -> dict:
         """The Models page's Reset to defaults: the settings a tuning sets (tools/calibrate.py: the PCIe share, the
@@ -4256,6 +4279,12 @@ class Service:
         picked = self._picked(settings)
         new = models.apply(new, picked) if picked else new
         self._restart_busy()
+        if (new.get("installer") or {}).get("qwen_quant") != (cfg.get("installer") or {}).get("qwen_quant"):
+            try:                                         # (Tune for this PC's values are the old quant's: its own instead)
+                import setup as SU
+                new = SU.tuning_for_quant(cfg, new)
+            except Exception as e:  # noqa: BLE001 - the switch goes on with the settings as they are
+                print(f"[mantissa] the tuning of the quant before was not taken out: {e}", flush=True)
         running = self._is_running(p)
         models._commit(p, cfg, new)
         print(f"[mantissa] {p.name} now runs {new['installer']['quant']} (the config before: {p.name}.prev)", flush=True)

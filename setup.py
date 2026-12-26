@@ -748,27 +748,34 @@ def is_wsl() -> bool:
     return sys.platform.startswith("linux") and "microsoft" in platform.uname().release.lower()
 
 
+ONE_NAME_FAMILIES = ("qwen", "gemma4", "ik2")   # (their quants share a model_name; any other model's says its quant)
+
+
 def hardware_key(cfg: dict) -> str:
-    """What a calibration is valid for: this GPU, CPU and RAM, and the model with its context and images setting
-    (the context's KV cache and the image encoder take VRAM from the expert cache)."""
+    """What a calibration is valid for: this GPU, CPU and RAM, and the model with its quant, context and images setting
+    (the context's KV cache and the image encoder take VRAM from the expert cache).  The quant because what is fastest
+    depends on it: Gemma 4's CPU lane gains on UD-Q6_K and loses on UD-Q2_K_XL, and its quants share one model name."""
     sel = cfg.get("gpu")
     gl = [gpu_info(i) or {} for i in sel] if isinstance(sel, list) else [gpu_info(sel) or {}]
     g = {"name": " + ".join(x.get("name", "?") for x in gl), "vram_gb": sum(x.get("vram_gb", 0) for x in gl)}
     a = cfg.get("args", [])
     ctx = a[a.index("--max-context") + 1] if "--max-context" in a else "?"
+    inst = cfg.get("installer") or {}
+    quant = inst.get("qwen_quant") or inst.get("quant") if inst.get("family") in ONE_NAME_FAMILIES else None
     return "|".join([g.get("name", "?"), f"{g.get('vram_gb', 0):.0f}GB", cpu_info()[0], f"{ram_gb():.0f}GB",
                      cfg.get("model_name", "?"), ctx, "images" if "--vision" in a or
-                     (cfg.get("vision") and (cfg.get("installer") or {}).get("family") == "llama") else "text"])
+                     (cfg.get("vision") and inst.get("family") == "llama") else "text"] + ([str(quant)] if quant else []))
 
 
 def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="default", drafters: bool = False) -> bool:
     """Measure the engine's hardware-dependent settings on this PC (tools/calibrate.py), write them into the run
     config and remember them per PC and model in the settings file, so an update or a reinstall keeps them.  The
     config keeps what this tuning found (installer.tuned: the speed before and after, what was tried and changed, or
-    why it did not finish), for the Models page.  When `cancel` is set, nothing is written to the config and False is
-    returned.  `budget_s=None` runs every step without a time cutoff (the live tuning screen).  `drafters` (the Models
-    page's Tune for this PC): Qwen4's other drafter measured too, and switched to when it is faster here (the setup
-    measures the drafters in its own speed calibration)."""
+    why it did not finish), for the Models page.  The config is read again at the end and only the tuning's own entries
+    are written: a setting saved from the page meanwhile (the thinking budget, a new API key) stays.  When `cancel` is
+    set, nothing is written to the config and False is returned.  `budget_s=None` runs every step without a time cutoff
+    (the live tuning screen).  `drafters` (the Models page's Tune for this PC): Qwen4's other drafter measured too, and
+    switched to when it is faster here (the setup measures the drafters in its own speed calibration)."""
     sys.path.insert(0, str(ROOT / "tools"))
     import calibrate as CAL
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
@@ -791,14 +798,17 @@ def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="de
         say("  Tuning cancelled: your previous settings stay untouched.")
         return False
     except Exception as e:                             # never stops an install: the defaults stay
-        warn(f"the tuning did not finish ({e}): the default settings stay")
-        cfg.setdefault("installer", {})["tuned"] = {**when, "failed": str(e)[:300]}
+        warn(f"the tuning did not finish ({e}): the engine settings stay as they were")
         try:
-            cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-        except OSError:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            cfg.setdefault("installer", {})["tuned"] = {**when, "failed": str(e)[:300]}
+            write_config(cfg_path, cfg)
+        except (OSError, ValueError):
             pass
         return False
     family = res.get("family", "qwen")
+    key = hardware_key(cfg)                            # (what was measured: the context may have changed meanwhile)
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     before = CAL.tuning_of(cfg["args"], family)
     draft_change = []
     if res.get("draft"):                               # (the other drafter was faster: Drafting switched as the page does)
@@ -818,15 +828,14 @@ def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="de
                                    for f in after if before[f] != after[f]],
         "drafter": rep.get("drafter")}
     if family == "llama":                              # (tuned by itself: again when the PC, context or images change)
-        cfg["installer"]["tuned"].update(key=hardware_key(cfg), read_tok_s=rep.get("read_tok_s"),
+        cfg["installer"]["tuned"].update(key=key, read_tok_s=rep.get("read_tok_s"),
                                          read_gain=rep.get("read_gain"))
         cfg["installer"].pop("no_auto_tune", None)
-    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    write_config(cfg_path, cfg)
     st = load_settings()
-    st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": res["settings"], "tok_s": rep.get("tok_s"),
-                                                           "date": when["date"],
-                                                           **({"tuned": cfg["installer"]["tuned"], "model": cfg.get("model_name")}
-                                                              if family == "llama" else {})}
+    st.setdefault("calibration", {})[key] = {"settings": res["settings"], "tok_s": rep.get("tok_s"), "date": when["date"],
+                                             **({"tuned": cfg["installer"]["tuned"], "model": cfg.get("model_name")}
+                                                if family == "llama" else {})}
     save_settings(st)
     said = [f"{k} {v}" for k, v in res["settings"].items()]
     if res.get("draft"):
@@ -838,6 +847,45 @@ def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="de
         ok("tuned for this PC: the default settings are already the fastest here"
            + (f" ({rep['tok_s']} tok/s)" if rep.get("tok_s") else ""))
     return True
+
+
+def write_config(path: Path, cfg: dict) -> None:
+    """A run config written whole or not at all (serve/models.py's write)."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def untuned_args(cfg: dict) -> list[str]:
+    """The config's engine arguments without the values its last tuning on this PC put in: they were measured on its
+    quant and say nothing of another.  A value set by hand since stays."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import calibrate as CAL
+    args = [str(x) for x in cfg.get("args") or []]
+    if CAL.at_defaults(args, (cfg.get("installer") or {}).get("family") or "qwen"):
+        return args                                    # (nothing a tuning sets: the PC is not asked)
+    own = (cfg.get("installer") or {}).get("tuned") or {}      # (one that failed has none: the one before it is saved)
+    for flag, v in ((own if "settings" in own else saved_calibration(cfg)) or {}).get("settings", {}).items():
+        if CAL.arg_value(args, flag) == str(v):
+            args = CAL.with_arg(args, flag, None)
+    return args
+
+
+def tuning_for_quant(old: dict, new: dict) -> dict:
+    """`new`, the config `old` pointed at another quant, with that quant's own tuning on this PC (if it had one)
+    in place of the old quant's."""
+    kept = untuned_args(old)
+    import calibrate as CAL
+    out = json.loads(json.dumps(new))
+    args = [str(x) for x in out.get("args") or []]
+    for flag in CAL.tuning_of(args, (new.get("installer") or {}).get("family") or "qwen"):
+        args = CAL.with_arg(args, flag, CAL.arg_value(kept, flag))
+    for flag, v in ((saved_calibration(out) or {}).get("settings") or {}).items():
+        if CAL.arg_value(args, flag) is None:          # (one set by hand stays)
+            args = CAL.with_arg(args, flag, str(v))
+    out["args"] = args
+    (out.get("installer") or {}).pop("tuned", None)
+    return out
 
 
 def remember_calibration(cfg: dict, settings: dict) -> None:

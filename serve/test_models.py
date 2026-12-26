@@ -457,6 +457,15 @@ class Page(Served):
                 time.sleep(0.05)
             self.assertEqual((st["phase"], st["frac"]), ("done", 1.0))
 
+    def test_how_long_a_tuning_takes_here(self):
+        self.assertIsNone(self.svc.tune_estimate())                           # (no answer yet)
+        for v in (9.0, 40.0, 41.0, 39.0):
+            self.svc.history.append({"decode_tok_s": v, "output_tokens": 200})
+        self.svc.history.append({"decode_tok_s": 500.0, "output_tokens": 3})  # (too short to say)
+        with mock.patch.object(self.svc, "expected_load_s", return_value=20.0):
+            s, b = self.req("GET", "/api/models")
+        self.assertTrue(5 * 60 < b["tune_s"] < 9 * 60, b["tune_s"])
+
     def test_the_last_tuning_is_listed(self):
         import threading
         import setup as SU
@@ -1063,6 +1072,27 @@ class Quants(Served):
         s, b = self.req("POST", "/api/models/switch", {"quant": "qwen4-35b-iq4_xs"})
         self.assertEqual(s, 400)
         self.assertIn("pack", b["error"]["message"])
+
+    def test_switch_takes_the_old_quants_tuning_out(self):
+        import setup as SU
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] = M.set_flag(M.set_flag(M.drop_flag(cfg["args"], "--pcie-frac"), "--pool-workers", "4"),
+                                 "--pcie-frac", "0.35")
+        cfg["installer"]["tuned"] = {"date": "x", "time": 1, "settings": {"--pcie-frac": "0.35"}, "changed": []}
+        self.cfg.write_text(json.dumps(cfg))
+        with mock.patch.object(SU, "saved_calibration", return_value=None):
+            s, _ = self.req("POST", "/api/models/switch", {"quant": "qwen4-35b-iq4_xs"})
+        self.assertEqual(s, 202)
+        now = json.loads(self.cfg.read_text())
+        self.assertEqual((M.flag(now["args"], "--pcie-frac"), M.flag(now["args"], "--pool-workers")), (None, "4"))
+        self.assertNotIn("tuned", now["installer"])
+        # one tuned here before: its own values come back, and those set by hand stay
+        self.cfg.write_text(json.dumps(cfg))
+        with mock.patch.object(SU, "saved_calibration",
+                               return_value={"settings": {"--pcie-frac": "0.55", "--pool-workers": "6"}}):
+            self.req("POST", "/api/models/switch", {"quant": "qwen4-35b-iq4_xs"})
+        now = json.loads(self.cfg.read_text())
+        self.assertEqual((M.flag(now["args"], "--pcie-frac"), M.flag(now["args"], "--pool-workers")), ("0.55", "4"))
 
     def test_switch_points_the_config_at_it_and_keeps_every_setting(self):
         before = json.loads(self.cfg.read_text())

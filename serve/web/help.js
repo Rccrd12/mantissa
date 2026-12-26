@@ -77,7 +77,7 @@ export function helpChecks(m, x = {}) {
     out.push({tone: "warn", icon: "warning", label: "Drafting is off", sub: "Answers are slower. Turn it on in Engine settings.", act: "engine"});
   }
   if (x.tuned === false && x.restarts && live.state !== "unloaded") {
-    out.push({tone: "info", icon: "gauge", label: "Not tuned for this PC yet", sub: "About 5 minutes of measuring may make answers faster.", act: "tune"});
+    out.push({tone: "info", icon: "gauge", label: "Not tuned for this PC yet", sub: "A few minutes of measuring may make answers faster.", act: "tune"});
   }
   return out;
 }
@@ -93,7 +93,7 @@ export const PROBLEMS = [
     {label: "The RAM is full", sub: "Close apps that hold a lot of RAM, or pick a smaller quant.", act: "models",
      tip: (c) => (c.fam === "qwen" ? "Qwen4's experts need 11.3 GiB of RAM with GSQ-RCO IQ3_XXS, 16.2 GiB with UD-IQ4_XS." : "")},
     {label: "Drafting is off", sub: "Without it the model writes one token at a time.", act: "engine", only: (c) => c.fam !== "inkling"},
-    {label: "Not tuned for this PC", sub: "Tuning measures for about 5 minutes and keeps what's faster.", act: "tune",
+    {label: "Not tuned for this PC", sub: "Tuning measures for a few minutes and keeps what's faster.", act: "tune",
      tip: "By hand, with Mantissa stopped: python tools/calibrate.py mantissa-<model>.json"},
     {label: "16 GB of RAM", sub: "Part of the model is read from the SSD. Keep it on an NVMe drive.",
      only: (c) => c.ram > 0 && c.ram < 24 && c.fam === "qwen"},

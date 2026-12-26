@@ -154,6 +154,61 @@ class Calibrate(unittest.TestCase):
         self.assertIsNone(CAL.arg_value(b, "--pcie-frac"))
         self.assertIsNone(CAL.arg_value(b, "--pool-workers"))
 
+    def test_the_defaults_run_as_the_engine_runs_them(self):
+        # an RTX 50 with DFlash 2 (generate.cpp's PcieAuto): INFO says 0, then the engine takes a share of its own - the
+        # share the tuning named for the defaults held it at 0, and any fixed one "won"
+        class Auto(FakeEngine):
+            def __init__(self, *a):
+                super().__init__(*a)
+                self.info["pcie_frac"], self.answers = 0.0, 0
+
+            def generate(self, ids, max_new, sampling, cancel):
+                self.answers += 1
+                own = 0.25 if self.answers > 4 else 0.0
+                sampling = dict(sampling, strata_tune={"pcie_frac": own, **(sampling.get("strata_tune") or {})})
+                yield from super().generate(ids, max_new, sampling, cancel)
+        res = CAL.measure(BASE, [[1], [2], [3]],
+                          lambda a: Auto(a, lambda f, w: {0.0: 69.0, 0.25: 79.6, 0.35: 78.0}.get(f, 70.0)),
+                          say=lambda *_: None)
+        self.assertEqual(res["settings"], {})
+        self.assertAlmostEqual(res["report"]["tried"][0]["gain"], 78.0 / 79.6, places=2)
+
+    def slow_pc(self, tok_s, load_s, **kw):
+        """A run on a PC that writes at tok_s and loads in load_s, by its own clock: (the result, its seconds)."""
+        t = [0.0]
+
+        class Slow(FakeEngine):
+            def __init__(self, *a):
+                super().__init__(*a)
+                t[0] += load_s
+
+            def generate(self, ids, max_new, sampling, cancel):
+                yield from super().generate(ids, max_new, sampling, cancel)
+                t[0] += self.last["decode_ms"] / 1000.0 + 0.3
+        res = CAL.measure(BASE, [[1], [2], [3]],
+                          lambda a: Slow(a, lambda f, w: tok_s * (1.2 if abs(f - 0.35) < 1e-6 else 1.0)),
+                          say=lambda *_: None, clock=lambda: t[0], **kw)
+        return res, t[0]
+
+    def test_a_slow_pc_keeps_what_it_confirmed_in_the_budget(self):
+        # at 12 tok/s the setup's 8 minutes ended in the sweep, with nothing kept
+        for tok_s, load_s in ((60, 15), (25, 25), (12, 40), (8, 45)):
+            res, took = self.slow_pc(tok_s, load_s)
+            self.assertEqual(res["settings"], {"--pcie-frac": "0.35"}, tok_s)
+            self.assertLess(took, CAL.MAX_SECONDS + 30, tok_s)
+        self.assertEqual(res["report"]["out_of_time"], "threads")
+        res, took = self.slow_pc(4, 60)                                    # (time for one value only)
+        self.assertEqual(res["report"]["out_of_time"], "sweep")
+        self.assertLess(took, CAL.MAX_SECONDS + 30)
+
+    def test_the_estimate_is_near_the_run(self):
+        for tok_s, load_s in ((90, 12), (40, 20), (12, 40), (8, 45)):
+            _, took = self.slow_pc(tok_s, load_s, budget_s=None)
+            self.assertLess(abs(CAL.estimate_s("qwen", tok_s, load_s) - took - load_s), 0.15 * took)   # (+ the model back)
+            self.assertLess(took, 12 * 60)
+        self.assertIsNone(CAL.estimate_s("qwen", None, 20))
+        self.assertIsNone(CAL.estimate_s("llama", 40, 20))
+
     def test_worker_candidates(self):
         self.assertEqual(CAL.worker_candidates(6), [6, 4, 3])
         self.assertEqual(CAL.worker_candidates(23), [23, 15, 12])
@@ -351,6 +406,54 @@ class SetupIntegration(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "serve"))
         from serve import server as SV
         self.assertTrue(SV.can_undo_tuning(written))
+
+    def test_a_setting_saved_while_it_runs_is_kept(self):
+        # (the thinking budget and a new API key are written into the config from the page: the tuning put the file it had
+        #  read at its start back over them)
+        cfg_path = Path(self.tmp.name) / "qwen4-35b.json"
+        cfg = {"exe": "x", "args": list(BASE), "model_name": "m", "thinking_budget": 4096, "api_key": "old"}
+
+        def during(fail):
+            def run(c, say=print, start_engine=None):
+                cfg_path.write_text(json.dumps(dict(cfg, thinking_budget=16384, api_key="new")))
+                if fail:
+                    raise RuntimeError("out of memory")
+                return {"settings": {"--pcie-frac": "0.35"}, "report": {"tok_s": 60.0}}
+            return run
+        for fail in (False, True):
+            cfg_path.write_text(json.dumps(cfg))
+            CAL.run = during(fail)
+            self.assertEqual(self.S.calibrate_config(cfg_path), not fail)
+            now = json.loads(cfg_path.read_text())
+            self.assertEqual((now["thinking_budget"], now["api_key"]), (16384, "new"))
+            self.assertEqual(CAL.arg_value(now["args"], "--pcie-frac"), None if fail else "0.35")
+            self.assertEqual("failed" in now["installer"]["tuned"], fail)
+
+    @staticmethod
+    def gemma(quant, *args):
+        return {"exe": "x", "args": G4_BASE + list(args), "model_name": "gemma-4-26b-a4b",
+                "installer": {"family": "gemma4", "quant": quant}}
+
+    def test_a_quant_has_its_own_tuning(self):
+        # the CPU lane: off is faster on UD-Q2_K_XL, much slower on UD-Q6_K - and both are gemma-4-26b-a4b
+        cfg_path = Path(self.tmp.name) / "q2.json"
+        cfg_path.write_text(json.dumps(self.gemma("UD-Q2_K_XL")))
+        CAL.run = lambda c, say=print, start_engine=None: {"settings": {"--cpu-threads": "0"}, "family": "gemma4", "report": {}}
+        self.S.calibrate_config(cfg_path)
+        self.assertEqual(self.S.saved_calibration(self.gemma("UD-Q2_K_XL"))["settings"], {"--cpu-threads": "0"})
+        self.assertIsNone(self.S.saved_calibration(self.gemma("UD-Q6_K")))
+        # a first setup of UD-Q6_K starts from UD-Q2_K_XL's config, without what was tuned on it; by hand, it stays
+        tuned = json.loads(cfg_path.read_text())
+        self.assertEqual(self.S.untuned_args(tuned), G4_BASE)
+        del tuned["installer"]["tuned"]                                    # (put in by a setup: only the PC's record says)
+        self.assertEqual(self.S.untuned_args(tuned), G4_BASE)
+        by_hand = self.gemma("UD-Q2_K_XL", "--cpu-threads", "6")
+        self.assertEqual(self.S.untuned_args(by_hand), by_hand["args"])
+
+    def test_another_models_key_is_as_it_was(self):
+        # (its model_name says the quant: llama.cpp's models are not all tuned again after an update)
+        cfg = {"args": BASE, "model_name": "muse-glimmer-iq3_xxs", "installer": {"family": "llama", "quant": "IQ3_XXS"}}
+        self.assertTrue(self.S.hardware_key(cfg).endswith("|text"))
 
     def test_failed_calibration_keeps_defaults(self):
         cfg_path = Path(self.tmp.name) / "qwen4-35b.json"

@@ -60,6 +60,16 @@ waited one more token before it was used.
 **Every engine asks Windows for full speed behind other windows**, as Qwen's already did: Windows runs a program whose
 windows are all in the background on the slow cores.
 
+**Tune for this PC, four fixes.**
+- **Each quant has its own tuning.** Gemma 4's and Qwen4's quants share a model name, so a setup of UD-Q6_K could get what
+  was measured on UD-Q2_K_XL, where turning the CPU lane off helps. Switching Qwen4's quant takes the old values out too.
+  A tuning from an earlier version is no longer applied by a new setup: tune once more.
+- **On an RTX 50 with DFlash 2 or Auto, the defaults are measured as they run.** The engine sets its own PCIe share while it
+  writes; the tuning held it at the share it started from and could keep a fixed one for a gain that was not there.
+- **A setting changed while it runs is kept**, the thinking budget or a new API key for example.
+- **It takes about as long on every PC**, 5 to 12 minutes from the Models page, which now says how long before it starts.
+  At 12 tok/s or less the setup's tuning ended after 8 minutes with nothing kept.
+
 **llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
 Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
 the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine of Mantissa's stay on it.
