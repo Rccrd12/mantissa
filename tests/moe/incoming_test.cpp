@@ -2,6 +2,7 @@
 // which slot a new one takes.
 #include "strata/moe/incoming.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,27 @@ int main() {
         std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
         fails += !ok;
     };
+    // a layer's parts, none, some and all of its experts in the RAM: each part once, a down after its expert's ups
+    {
+        bool once = true, after = true, kinds = true;
+        const int ups = 4, downs = 3;
+        for (int ne = 1; ne <= 5; ++ne)
+            for (int ready = 0; ready <= ne; ++ready) {
+                std::vector<int> up(ne * ups), down(ne * downs);
+                for (int it = 0; it < ne * (ups + downs); ++it) {
+                    const auto [d, e, part] = strata::moe::lane_order(it, ne, ready, ups, downs);
+                    once &= e >= 0 && e < ne && part >= 0 && part < (d ? downs : ups);
+                    if (!once) break;
+                    ++(d ? down[e * downs + part] : up[e * ups + part]);
+                    kinds &= (e < ready) == (it < ready * (ups + downs));
+                    if (d) after &= std::count(up.begin() + e * ups, up.begin() + (e + 1) * ups, 1) == ups;
+                }
+                once &= std::count(up.begin(), up.end(), 1) == ne * ups && std::count(down.begin(), down.end(), 1) == ne * downs;
+            }
+        check(once, "each part of a layer once");
+        check(after, "a down part after its expert's ups");
+        check(kinds, "the experts in the RAM first");
+    }
     // experts of two matrices, not on a page's start, the last ending with the file
     constexpr int N = 40;
     constexpr size_t UP = 811008 + 96, DN = 700000, HEAD = 12345;

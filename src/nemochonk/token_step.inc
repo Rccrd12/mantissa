@@ -567,12 +567,10 @@
                 incoming.ask(jobs[m].slot, it);
                 return;
             }
-            it -= asks;
-            const int from = it < near_n * (upn + dnn) ? 0 : near_n, of = from == 0 ? near_n : ne - near_n;   // (the kind's jobs)
-            it -= from * (upn + dnn);
-            if (it < of * upn) {
-                const int m = from + it / upn, r0 = (it % upn) * upc, r1 = r0 + upc;
-                const LaneJob& j = jobs[m];
+            const auto [down, m, part] = strata::moe::lane_order(it - asks, ne, near_n, upn, dnn);
+            const LaneJob& j = jobs[m];
+            if (!down) {
+                const int r0 = part * upc, r1 = r0 + upc;
                 const uint8_t* w = j.up ? j.up + r0 * up_rb : lane_part(l, j, false, r0 * up_rb, upc * up_rb);
                 const g4cpu::Q8* x[4];
                 float* y[4];
@@ -587,9 +585,7 @@
                 ups[m].fetch_add(1, std::memory_order_release);
                 return;
             }
-            it -= of * upn;
-            const int m = from + it / dnn, r0 = (it % dnn) * dnc, r1 = std::min(latent, r0 + dnc);
-            const LaneJob& j = jobs[m];
+            const int r0 = part * dnc, r1 = std::min(latent, r0 + dnc);
             const uint8_t* w = j.dn ? j.dn + r0 * dn_rb : lane_part(l, j, true, r0 * dn_rb, (r1 - r0) * dn_rb);
             while (ups[m].load(std::memory_order_acquire) < upn) g4cpu::pause();   // (a worker has each of them already)
             const g4cpu::Q8* x[4];
@@ -746,7 +742,6 @@
         ++tok.steps;
         ++tl.steps;
     }
-    // expert e of the m-th layer with experts, asked of the file unless it was lately
     // expert e of the m-th layer with experts, guessed: asked of the file if only that has it
     void tok_guessed(int m, int e, std::vector<std::pair<const void*, size_t>>& r) {
         const Layer& l = L[tok.moe[m]];
@@ -759,6 +754,7 @@
             ++tok.guessed;
         }
     }
+    // the same expert, asked of the file unless it was lately
     void tok_ask(int m, int e, std::vector<std::pair<const void*, size_t>>& r) {
         unsigned& a = tok.asked[(size_t) m * n_expert + e];
         const bool lately = a != 0 && tok.seq - a < ASK_AGAIN;

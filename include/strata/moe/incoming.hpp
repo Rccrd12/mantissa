@@ -30,6 +30,18 @@
 
 namespace strata::moe {
 
+// A layer's work for the pool, `it` of ne * (ups + downs): the first `ready` experts are in the RAM, the others still on their
+// way.  Of each kind every up product's part, then the down's: whoever takes a down part finds its expert's ups taken already
+struct LanePart { bool down; int expert, part; };
+inline LanePart lane_order(int it, int ne, int ready, int ups, int downs) {
+    const bool first = it < ready * (ups + downs);
+    const int from = first ? 0 : ready, of = first ? ready : ne - ready;
+    it -= from * (ups + downs);
+    if (it < of * ups) return {false, from + it / ups, it % ups};
+    it -= of * ups;
+    return {true, from + it / downs, it % downs};
+}
+
 class Incoming {
 public:
     struct Matrix { int file; uint64_t at; size_t n; };   // where it is
