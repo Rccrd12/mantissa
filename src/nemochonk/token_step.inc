@@ -394,7 +394,7 @@
             for (size_t i = 0; i < n; ++i) out[L[c[i].first].cls].emplace_back();   // (the sizes asked for)
             for (auto& v : out) v.resize(v.empty() ? 0 : 1);
             for (int i = 0; i < n_slots - lent; ++i)
-                if (auto& v = out[places.cls[i]]; !v.empty() && !adm_busy[i])
+                if (auto& v = out[slot_cls[i]]; !v.empty() && !adm_busy[i] && !shut(i))
                     v.emplace_back(slot_freq(i), slot_key[i] < 0 ? 0 : slot_used[i] + 1, i);
             std::vector<size_t> next(out.size(), 1);
             for (auto& v : out)

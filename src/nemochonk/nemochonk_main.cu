@@ -861,13 +861,24 @@ struct Engine : RowBufs {
     std::vector<float> h_logits, h_router;
     int pos = 0;   // the positions the caches hold
     // the expert cache: slots of up + down, the least recently used out
-    // (NEMO_SLOT_FIT=1: a slot as large as its layers' experts, slot_plan.hpp; else all as large as the largest)
+    // (NEMO_SLOT_FIT=1: a slot as large as its layers' experts, slot_plan.hpp; else all as large as the largest.
+    // NEMO_KV_SLOTS=0: none in the attention caches' free rows, where there are some with NEMO_STEP=1)
     uint8_t* slots = nullptr;
     size_t slot_bytes = 0;   // the largest expert
     nemo::PlaceSizes sizes;
     nemo::Places places;
-    uint8_t* slot_ptr(int sl) const { return slots + places.at[sl]; }
+    std::vector<uint8_t*> slot_at;                   // [n_slots] where each one is
+    std::vector<uint8_t> slot_cls;                   // and its size
+    uint8_t* slot_ptr(int sl) const { return slot_at[sl]; }
     int n_slots = 0, n_moe = 0;   // (n_moe: the layers with experts)
+    // The first kv_slots of them are in the attention caches, in the rows the conversation is far from: slot_row[i] is the
+    // first one a slot is in the way of.  They are shut as it gets there (kv_fit)
+    int kv_slots = 0, kv_rows = 0;                   // (kv_rows: the slots in the rows before this one are shut)
+    int kv_hold = 0;                                 // the row a prompt being read will end at
+    static constexpr int KV_FIRST = 4096, KV_STEP = 1024;   // (no slots in the first rows; rows shut at a time)
+    std::vector<int> slot_row;
+    std::vector<char> slot_shut;
+    bool shut(int sl) const { return sl < kv_slots && slot_shut[sl]; }
     std::vector<int> slot_key;                       // (layer << 16 | expert) a slot holds, -1 none
     std::vector<uint64_t> slot_used;
     std::unordered_map<int, int> slot_of;
@@ -1722,27 +1733,48 @@ struct Engine : RowBufs {
         size_t want = cache_gb >= 0 ? (size_t) (cache_gb * 1073741824.0) : (fr > margin ? fr - margin : (size_t) 0);
         want = std::min<size_t>(want, fr > (256ull << 20) ? fr - (256ull << 20) : (size_t) 0);
         places = nemo::deal_places(sizes, want);
-        n_slots = places.n();
-        if (n_slots < n_used) die("VRAM for " + std::to_string(n_slots) + " experts, a token needs " + std::to_string(n_used) +
+        CK(cudaMalloc(&slots, std::max<size_t>(places.at.back(), 1)));
+        if (env_on("NEMO_KV_SLOTS", tok.on))
+            for (Layer& l : L) {
+                if (l.mixer != Mixer::Mqa) continue;
+                for (const auto& [to, w] : {std::pair(l.Kc, head), std::pair(l.Vc, head), std::pair(l.IKc, idx_dim)}) {
+                    if (max_ctx <= KV_FIRST) break;
+                    const size_t row = (size_t) w * 2, first = (KV_FIRST * row + 255) / 256 * 256;
+                    const nemo::Places in = nemo::deal_places(sizes, max_ctx * row - first);
+                    for (int i = 0; i < in.n(); ++i) {
+                        slot_at.push_back((uint8_t*) to + first + in.at[i]);
+                        slot_cls.push_back(in.cls[i]);
+                        slot_row.push_back((int) ((first + in.at[i]) / row));
+                    }
+                }
+            }
+        kv_slots = (int) slot_at.size();
+        slot_shut.assign(kv_slots, 0);
+        for (int i = 0; i < places.n(); ++i) {
+            slot_at.push_back(slots + places.at[i]);
+            slot_cls.push_back(places.cls[i]);
+        }
+        n_slots = (int) slot_at.size();
+        if (places.n() < n_used) die("VRAM for " + std::to_string(n_slots) + " experts, a token needs " + std::to_string(n_used) +
                                   " (free " + std::to_string(fr >> 20) + " MB)");
-        CK(cudaMalloc(&slots, places.at.back()));
         slot_key.assign(n_slots, -1);
         slot_used.assign(n_slots, 0);
         if (lending) {
-            const int most = std::max(1, n_slots * 3 / 4);   // (a pass keeps a quarter of the cache at least)
+            const int most = std::max(1, places.n() * 3 / 4);   // (a pass keeps a quarter of the cache at least)
             ring_most = std::max(n_expert, RING_FEW);
             while (ring_most > RING_FEW && slots_for(PMAX) > most) ring_most = std::max(RING_FEW, ring_most - 32);
             while (PMAX > rows_cfg && slots_for(PMAX) > most) PMAX /= 2;
-            if (slots_for(PMAX) > n_slots) die("VRAM for " + std::to_string(n_slots) + " experts, a prompt's buffers take " +
+            if (slots_for(PMAX) > places.n()) die("VRAM for " + std::to_string(n_slots) + " experts, a prompt's buffers take " +
                                                std::to_string(slots_for(PMAX)) + " of them: set a smaller NEMO_ROWS");
             std::fprintf(stderr, "nemochonk: a prompt's buffers in the cache's slots while it is read: %d of %d for %d tokens "
                          "(%d experts at a time), %d for 100\n", slots_for(PMAX), n_slots, PMAX, ring_for(PMAX),
                          slots_for(std::min(PMAX, 100)));
         }
+        double cached_gb = 0;
+        for (uint8_t c : slot_cls) cached_gb += sizes.bytes[c] / 1e9;
         std::fprintf(stderr, "nemochonk: %d layers (%d attention, %d with experts), %.2f GB of weights on the GPU, "
-                     "%d experts cached (%.2f GB), context %d, loaded in %.1f s\n",
-                     n_layer, n_mqa, n_moe, vram_weights / 1e9, n_slots, places.at.back() / 1e9, max_ctx,
-                     now_s() - t0);
+                     "%d experts cached (%.2f GB), %d of them in the attention caches' free rows, context %d, loaded in %.1f s\n",
+                     n_layer, n_mqa, n_moe, vram_weights / 1e9, n_slots, cached_gb, kv_slots, max_ctx, now_s() - t0);
         if (n_float_w > 0)
             std::fprintf(stderr, "nemochonk: %d matrices stored in F32 / F16 / BF16 run as Q8_0\n", n_float_w);
         freq.assign((size_t) L.size() * n_expert, 0);
@@ -2051,7 +2083,29 @@ struct Engine : RowBufs {
         RowBufs b;
         const auto [t, r] = pass_rows(T);
         const int first = places.tail(carve(b, nullptr, T, t, r, true) + 255);   // (255: its alignment)
-        return first < 0 ? n_slots + 1 : n_slots - first;
+        return first < 0 ? n_slots + 1 : places.n() - first;
+    }
+    // before the conversation's rows up to `rows` are written: the slots in their way are shut, their experts to the pinned
+    // RAM (expert_store.inc), and those a shorter one leaves alone open again
+    void kv_fit(int rows) {
+        rows = std::max(rows, kv_hold);
+        if (kv_slots == 0 || (rows <= kv_rows && rows + 8 * KV_STEP > kv_rows)) return;
+        kv_rows = rows + KV_STEP;
+        for (int i = 0; i < kv_slots; ++i) {
+            const bool off = slot_row[i] < kv_rows;
+            if (off && !slot_shut[i]) {
+                while (!adm_busy.empty() && adm_busy[i]) {   // (a copy on its way into it)
+                    adm_poll();
+                    std::this_thread::yield();
+                }
+                if (slot_key[i] >= 0) {
+                    store_keep(i);
+                    slot_of.erase(slot_key[i]);
+                    slot_key[i] = -1;
+                }
+            }
+            slot_shut[i] = off;
+        }
     }
     uint32_t slot_freq(int i) const {
         return slot_key[i] < 0 ? 0 : freq[(size_t) (slot_key[i] >> 16) * n_expert + (slot_key[i] & 0xFFFF)];
@@ -2073,14 +2127,15 @@ struct Engine : RowBufs {
             std::vector<std::vector<int>> stay(sizes.bytes.size());   // (by size, as an expert moves to a slot of its own)
             std::vector<size_t> next(stay.size(), 0);
             std::vector<int> go;
-            for (int i = 0; i < open; ++i) stay[places.cls[i]].push_back(i);
+            for (int i = 0; i < open; ++i)
+                if (!shut(i)) stay[slot_cls[i]].push_back(i);
             for (int i = open; i < n_slots - lent; ++i)
                 if (slot_key[i] >= 0) go.push_back(i);
             const auto rank = [&](int i) { return std::make_tuple(slot_key[i] >= 0, slot_freq(i), slot_used[i]); };
             for (auto& v : stay) std::sort(v.begin(), v.end(), [&](int a, int b) { return rank(a) < rank(b); });
             std::sort(go.begin(), go.end(), [&](int a, int b) { return rank(b) < rank(a); });
             for (const int from : go) {
-                const int c = places.cls[from], to = next[c] < stay[c].size() ? stay[c][next[c]++] : -1;
+                const int c = slot_cls[from], to = next[c] < stay[c].size() ? stay[c][next[c]++] : -1;
                 const int key = slot_key[from];
                 slot_of.erase(key);
                 if (to < 0 || !(rank(to) < rank(from))) {
@@ -2120,7 +2175,8 @@ struct Engine : RowBufs {
         }
         std::sort(want.begin(), want.end(), std::greater<>());
         std::vector<std::vector<int>> open(sizes.bytes.size());   // the slots of each size, the first ones last
-        for (int i = n_slots; i-- > first;) open[places.cls[i]].push_back(i);
+        for (int i = n_slots; i-- > first;)
+            if (!shut(i)) open[slot_cls[i]].push_back(i);
         {
             std::vector<size_t> left;
             for (const auto& v : open) left.push_back(v.size());
@@ -2181,7 +2237,7 @@ struct Engine : RowBufs {
         const int n_open = n_slots - lent, cls = L[li].cls;
         int victim = -1;
         for (int i = 0; i < n_open; ++i) {
-            if (places.cls[i] != cls) continue;
+            if (slot_cls[i] != cls || shut(i)) continue;
             if (!adm_busy.empty() && adm_busy[i]) continue;
             if (slot_key[i] < 0) return i;
             if (victim < 0 || slot_used[i] < slot_used[victim]) victim = i;
@@ -2192,7 +2248,7 @@ struct Engine : RowBufs {
         int lf = -1;
         uint32_t lfv = 0;
         for (int i = 0; i < n_open; ++i) {
-            if (slot_key[i] < 0 || places.cls[i] != cls) continue;   // (a slot being filled, or of another size)
+            if (slot_key[i] < 0 || slot_cls[i] != cls) continue;   // (a slot being filled, or of another size)
             const uint32_t f = freq[(size_t) (slot_key[i] >> 16) * n_expert + (slot_key[i] & 0xFFFF)];
             if (lf < 0 || f < lfv || (f == lfv && slot_used[i] < slot_used[lf])) { lf = i; lfv = f; }
         }
@@ -3464,6 +3520,7 @@ struct Engine : RowBufs {
     }
     // a prompt of n tokens is read, by prefill or by --serve's own loop
     void prompt_done(int n) {
+        kv_hold = 0;
         take_back();
         if (n > GRAPH_T) freq_fade(strata::moe::prompt_fade_shift(n, freq_shift));
         if (pf_q.ready()) pf_q.drop_all();
@@ -3505,6 +3562,7 @@ struct Engine : RowBufs {
     bool pass(const int* toks, int T, int p, bool want_logits, const std::vector<Mark>& marks = {}) {
         if (T < 1 || T > PMAX) die("a pass of " + std::to_string(T) + " tokens");
         if (p + T > max_ctx) die("past --max-context");
+        kv_fit(p + T);
         admit_left = admit_max * T;
         prof_tokens += T;
         const double ts0 = prof ? now_s() : 0;
@@ -3607,6 +3665,7 @@ struct Engine : RowBufs {
     void step_batch(const int* toks, int T, int p, bool want_logits, bool all_logits = false) {
         if (T < 1 || T > TMAX) die("a batch of " + std::to_string(T) + " tokens");
         if (p + T > max_ctx) die("past --max-context");
+        kv_fit(p + T);
         if (T <= GRAPH_T && (freq_gen += T) >= freq_half) {
             freq_gen = 0;
             freq_fade(1);
@@ -3867,6 +3926,7 @@ struct Engine : RowBufs {
 
     // a prompt's tokens from position p, in passes of PMAX: the last one's logits in h_logits
     void prefill(const int* toks, int n, int p) {
+        kv_hold = p + n;
         for (int i = 0; i < n; i += PMAX) {
             const int T = std::min(PMAX, n - i);
             more_batches = i + T < n;
@@ -4592,6 +4652,7 @@ int main(int argc, char** argv) {
             t_said = now_s();
             progress((size_t) p);
         };
+        e.kv_hold = (int) ids.size();
         for (size_t p = from; p < ids.size();) {   // (in passes: read)
             if (stop_flag) { cancelled = true; break; }
             size_t T = std::min<size_t>((size_t) e.PMAX, ids.size() - p);
