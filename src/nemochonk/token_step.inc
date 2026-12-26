@@ -43,6 +43,7 @@
         double longest = 1.0;                                      // the last step's longest wait for the lane (s)
         // on the GPU
         nemo::TokRow* row = nullptr;                               // [GRAPH_T]
+        int* share = nullptr;                                      // [TOK_LAYERS] TokIn's
         int* tab = nullptr;                                        // [moe][n_expert] an expert's slot, -1: not in the cache
         const unsigned char** slot_at = nullptr;                   // [n_slots] where they start
         float* bias = nullptr;                                     // [moe][n_expert]
@@ -67,7 +68,11 @@
         // NEMO_PROFILE: the last kinds of time a step has
         double t_start = 0, t_launch = 0, t_flag = 0, t_cpu = 0, t_end = 0;
         long steps = 0;
+        // the lane's layers: [0] every expert in RAM of ours, [1] one or more read from the file
+        struct { long n = 0, late = 0; double t = 0, most = 0; } lane[2];
+        long from_file = 0;
     } tok;
+    static constexpr double LANE_LATE = 300e-6;   // (a layer's lane, in tok.lane's late: past it the GPU has nothing left to do)
     static constexpr int DELTAS = 1024, FLAG = 32;   // (FLAG: words between two flags, a line of their own)
     static constexpr unsigned ASK_AGAIN = 256;   // (the steps after which an expert may have left the RAM)
 
@@ -96,7 +101,7 @@
             if (l.n_ff_exp % 256 != 0) why = "the experts' width";
         }
         if (n_head != 16 || head != 256 || idx_heads != 4 || idx_dim != 128 || R != 3) why = "the attention's sizes";
-        if (latent % 256 != 0 || latent > 1024 || n_expert > 1024 || n_used > nemo::TOK_USED) why = "the experts' sizes";
+        if (latent % 256 != 0 || latent > 1024 || n_expert > 1024 || n_used > nemo::TOK_USED || tok.moe.size() > nemo::TOK_LAYERS) why = "the experts' sizes";
         if (why) {
             std::fprintf(stderr, "nemochonk: NEMO_STEP: no graphs for %s of this model\n", why);
             return;
@@ -117,6 +122,7 @@
         mapped(tok.held, tok.d_held, nm * FLAG);
         tok.ahead = env_on("NEMO_AHEAD", true);
         CK(cudaMalloc(&tok.row, T * sizeof(nemo::TokRow)));
+        CK(cudaMalloc(&tok.share, nemo::TOK_LAYERS * sizeof(int)));
         CK(cudaMalloc(&tok.tab, nm * n_expert * 4));
         CK(cudaMemset(tok.tab, 0xff, nm * n_expert * 4));
         tok.bias = dalloc(nm * n_expert);
@@ -273,7 +279,7 @@
         const int nm = (int) tok.moe.size();
         const size_t sst = (size_t) n_stream * E;
         if (m == 0) {
-            nemo::k_tok_begin<<<nblk((long) T * E), TB, 0, s>>>(tok.d_in, tok.d_rows, tok.d_delta, tok.row, tok.tab, streams_b, T,
+            nemo::k_tok_begin<<<nblk((long) T * E), TB, 0, s>>>(tok.d_in, tok.d_rows, tok.d_delta, tok.row, tok.tab, tok.share, streams_b, T,
                                                                 n_stream, E);
         } else {
             Layer& l = L[tok.moe[m - 1]];
@@ -306,7 +312,7 @@
         lin({{&l.lat_down, lat_b}}, sc_b, T);
         if (l.up_signs) k::rotate128(lat_b, l.up_signs, latent, T, s);
         nemo::k_tok_pick<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) m * n_expert, tok.tab + (size_t) m * n_expert, tok.slot_at,
-                                           store.d_at, store.room, slot_bytes, store.from, tok.at, tok.wts, n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row,
+                                           store.d_at, tok.share + m, store.room, slot_bytes, store.from, tok.at, tok.wts, n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row,
                                            lat_b, latent, tok.d_lat, tok.d_pub + (size_t) m * GRAPH_T);
         if (tok.guess && T == 1 && m + 1 < nm) {
             tok_route(L[tok.moe[m + 1]].router, 1);
@@ -317,9 +323,10 @@
         if (store.on) {
             CK(cudaEventRecord(store.picked, s));
             CK(cudaStreamWaitEvent(store.s, store.picked, 0));
-            nemo::k_tok_fetch<<<dim3(nemo::FETCH_BLOCKS, T), 1024, 0, store.s>>>(store.from, store.room, slot_bytes, l.up_bytes + l.dn_bytes);
+            nemo::k_tok_fetch<<<dim3(store.blocks, T), 1024, 0, store.s>>>(store.from, store.room, slot_bytes, l.up_bytes + l.dn_bytes,
+                                                                           tok.row, store.mixed + m * FLAG, store.d_late + m * FLAG);
             CK(cudaEventRecord(store.brought, store.s));
-            nemo::trunk_spare(nemo::FETCH_BLOCKS * T);
+            nemo::trunk_spare(store.blocks * T);
         } else {
             tok_experts(l, T);
         }
@@ -329,6 +336,7 @@
         lin({{&l.sh_up, bup}}, y_b, T);
         lin({{&l.sh_down, f_b}}, bup, T, true);
         if (store.on) {
+            nemo::k_tok_done<<<1, 1, 0, s>>>(tok.row, store.mixed + m * FLAG);
             nemo::trunk_spare(0);
             CK(cudaStreamWaitEvent(s, store.brought, 0));
             tok_experts(l, T);
@@ -461,8 +469,22 @@
         cudaStreamQuery(s);   // (Windows: off to the GPU now)
     }
 
-    // an expert the lane computes, for the rows that picked it: its input row t, its output's row of tok.yh
+    // an expert the lane computes, for the rows that picked it: its input row t, its output's row of tok.yh.
+    // up, dn: its matrices, nullptr: in the file
     struct LaneJob { int e, n; int t[4], out[4]; const uint8_t *up, *dn; };
+    // n bytes of an expert of the file, from `at` on in its up matrix or its down one, into a buffer of the calling thread's
+    // (valid until its next call).  A page the process hasn't touched yet, or gave back, costs it a fault every 4 KB in the
+    // file's mapping: some 300 us an expert, where the lane has 100
+    const uint8_t* lane_part(const Layer& l, int e, bool dn, size_t at, size_t n) const {
+        thread_local strata::moe::FileReads rd;
+        thread_local std::vector<uint8_t> room;
+        if (l.exp_file >= 0 && !rd.ready()) rd.open(exp_files, 1);
+        if (room.size() < n + 64) room.resize(n + 64);   // (the products' loads may end past the last row)
+        const uint64_t from = dn ? l.dn_foff + (uint64_t) e * l.dn_bytes : l.up_foff + (uint64_t) e * l.up_bytes;
+        if (!rd.read(0, l.exp_file, from + at, room.data(), n))
+            return (dn ? l.host_dn + (size_t) e * l.dn_bytes : l.host_up + (size_t) e * l.up_bytes) + at;
+        return room.data();
+    }
     // jobs' experts of layer l, their outputs into tok.yh.  One batch for the pool: every up product's rows, then the
     // down's, a down waiting for its own expert's ups alone
     void lane_step(const Layer& l, const LaneJob* jobs, int ne, int np) {
@@ -485,9 +507,10 @@
             if (it < ne * upn) {
                 const int m = it / upn, r0 = (it % upn) * upc, r1 = r0 + upc;
                 const LaneJob& j = jobs[m];
+                const uint8_t* w = j.up ? j.up + r0 * up_rb : lane_part(l, j.e, false, r0 * up_rb, upc * up_rb);
                 for (int k = 0; k < j.n; ++k) {
                     float* h = hid[j.out[k]].data();
-                    g4cpu::rows(l.up_type, j.up, up_rb, r0, r1, q_lat_b[j.t[k]], h + r0);
+                    g4cpu::rows(l.up_type, w, up_rb, 0, upc, q_lat_b[j.t[k]], h + r0);
                     g4cpu::relu2_tanh16(h + r0, upc);
                     if (l.dn_signs_h) strata::hadamard128(h + r0, l.dn_signs_h + r0, upc);
                     g4cpu::quantize_range(h, r0 / 256, r1 / 256, q_hid[j.out[k]]);
@@ -498,9 +521,10 @@
             it -= ne * upn;
             const int m = it / dnn, r0 = (it % dnn) * dnc, r1 = std::min(latent, r0 + dnc);
             const LaneJob& j = jobs[m];
+            const uint8_t* w = j.dn ? j.dn + r0 * dn_rb : lane_part(l, j.e, true, r0 * dn_rb, (r1 - r0) * dn_rb);
             while (ups[m].load(std::memory_order_acquire) < upn) g4cpu::pause();   // (a worker has each of them already)
             for (int k = 0; k < j.n; ++k)
-                g4cpu::rows(l.dn_type, j.dn, dn_rb, r0, r1, q_hid[j.out[k]],
+                g4cpu::rows(l.dn_type, w, dn_rb, 0, r1 - r0, q_hid[j.out[k]],
                             tok.yh + (size_t) j.out[k] * latent + r0);
         });
         ++lane_calls;
@@ -526,7 +550,7 @@
         const unsigned seq = ++tok.seq ? tok.seq : ++tok.seq;   // (0: the flags as they are made)
         tok.in->pos = p;
         tok.in->seq = seq;
-        tok.in->share = (int) std::lround(256.0 * store.share);
+        store_shares(tok.in->share);
         input_rows(toks, T, p, tok.rows, E);
         lap(tok.t_start);
         LaneJob jobs[GRAPH_T * nemo::TOK_USED];
@@ -570,9 +594,14 @@
                     int j = 0;
                     while (j < ne && jobs[j].e != e) ++j;
                     if (j == ne) {
-                        const uint8_t* w = where[e] < -1 ? store.at[-2 - where[e]] : nullptr;
-                        jobs[ne++] = {e, 0, {}, {}, w ? w : l.host_up + (size_t) e * l.up_bytes,
-                                      w ? w + l.up_bytes : l.host_dn + (size_t) e * l.dn_bytes};
+                        LaneJob& n = jobs[ne++] = {e, 0, {}, {}, nullptr, nullptr};
+                        if (where[e] < -1) {
+                            n.up = store.at[-2 - where[e]];
+                            n.dn = n.up + l.up_bytes;
+                        } else if (!store.on) {   // (nothing pinned: the RAM is the mapping's, and what it holds has no faults)
+                            n.up = l.host_up + (size_t) e * l.up_bytes;
+                            n.dn = l.host_dn + (size_t) e * l.dn_bytes;
+                        }
                     }
                     jobs[j].t[jobs[j].n] = t;
                     jobs[j].out[jobs[j].n++] = src = np++;
@@ -591,12 +620,21 @@
                 if (!r.empty()) gen_prefetch(std::move(r), false);
             }
             if (ne > 0) {
+                const double t_in = now_s();
                 lane_step(l, jobs, ne, np);
+                const double took = now_s() - t_in;
+                const int files = (int) std::count_if(jobs, jobs + ne, [](const LaneJob& j) { return !j.up; });
+                auto& a = tok.lane[files > 0];
+                ++a.n;
+                a.late += took > LANE_LATE;
+                a.t += took;
+                a.most = std::max(a.most, took);
+                tok.from_file += files;
                 cpu_experts += np;
                 for (int j = 0; j < ne; ++j) miss(jobs[j].e);
             }
             store.brought_n += brought;
-            if (store.on && ne + brought > 0) store_balance(ahead ? tok.held[m * FLAG] == seq : cudaStreamQuery(s) == cudaSuccess);
+            if (store.on && ne + brought > 0) store_waited(m, ahead ? tok.held[m * FLAG] == seq : cudaStreamQuery(s) == cudaSuccess);
             std::atomic_thread_fence(std::memory_order_release);
             tok.go[m * FLAG] = seq;
             longest = std::max(longest, now_s() - t_lane);
@@ -632,5 +670,11 @@
         std::fprintf(stderr, "nemochonk: per step in graphs (%ld): start %.2f ms, launches %.2f, waits for the picks %.2f, picks and "
                      "CPU lane %.2f, last graph and logits %.2f\n", tok.steps, k * tok.t_start, k * tok.t_launch, k * tok.t_flag,
                      k * tok.t_cpu, k * tok.t_end);
+        for (int f = 0; f < 2; ++f)
+            if (const auto& a = tok.lane[f]; a.n > 0)
+                std::fprintf(stderr, "nemochonk: CPU lane, layers with %s: %.1f a step, %.0f us each, %.0f the longest, %.1f%% over %.0f us\n",
+                             f ? "experts read from the file" : "every expert in RAM", (double) a.n / tok.steps, a.t / a.n * 1e6, a.most * 1e6,
+                             100.0 * a.late / a.n, LANE_LATE * 1e6);
+        if (tok.from_file > 0) std::fprintf(stderr, "nemochonk: experts read from the file: %.2f a step\n", (double) tok.from_file / tok.steps);
         store_report();
     }

@@ -929,11 +929,6 @@ struct Engine : RowBufs {
         std::memcpy(h, l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
         std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
     }
-    // its pages of the file's mapping: the system's again
-    static void drop_expert(const Layer& l, int e) {
-        g4cpu::drop_mapped(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
-        g4cpu::drop_mapped(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
-    }
     // the same for a prompt's pass: from the pinned RAM where it is there
     void fill_expert(int t, const Layer& l, int e, uint8_t* h) {
         if (const uint8_t* p = store_has(l, e)) std::memcpy(h, p, l.up_bytes + l.dn_bytes);
@@ -2220,6 +2215,8 @@ struct Engine : RowBufs {
         adm_buf_busy.assign(n_adm, 0);
         adm_async = true;
         std::thread([this] {
+            strata::moe::FileReads rd;
+            rd.open(exp_files, 1);
             for (;;) {
                 AdmJob* j;
                 {
@@ -2232,9 +2229,12 @@ struct Engine : RowBufs {
                 const uint8_t* h = j->from;
                 if (!h) {
                     uint8_t* b = adm_h + (size_t) j->buf * slot_bytes;
-                    std::memcpy(b, l.host_up + (size_t) j->e * l.up_bytes, l.up_bytes);
-                    std::memcpy(b + l.up_bytes, l.host_dn + (size_t) j->e * l.dn_bytes, l.dn_bytes);
-                    if (store.on) drop_expert(l, j->e);
+                    if (store.on) {
+                        read_expert(rd, 0, l, j->e, b);
+                    } else {
+                        std::memcpy(b, l.host_up + (size_t) j->e * l.up_bytes, l.up_bytes);
+                        std::memcpy(b + l.up_bytes, l.host_dn + (size_t) j->e * l.dn_bytes, l.dn_bytes);
+                    }
                     h = b;
                 }
                 CK(cudaStreamWaitEvent(s2, j->ready, 0));
@@ -2351,7 +2351,6 @@ struct Engine : RowBufs {
             const size_t e = (size_t) cpu[m].first;
             const uint8_t* w = store_has(l, (int) e);
             at[m] = w ? std::pair(w, w + l.up_bytes) : std::pair(l.host_up + e * l.up_bytes, l.host_dn + e * l.dn_bytes);
-            if (!w) store_loose(l, (int) e);
         }
         double tp = prof ? now_s() : 0;
         auto phase = [&](int i) {
@@ -3619,7 +3618,6 @@ struct Engine : RowBufs {
             if (moe) moe_batch(li, T, routed, true, routed);
             layer_back(li, T);
         }
-        store_drop_loose();
         pos = p + T;
         const double th0 = prof ? now_s() : 0;
         struct HeadTime {
