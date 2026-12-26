@@ -1855,7 +1855,7 @@ struct Engine : RowBufs {
             // (2000 us: longer than a layer's gap, so the workers don't sleep between layers - 1000-3000 measured the
             // lane ~3 ms a token faster than 50 on the 285H)
             pool->set_spin_us(2000);
-            pool->place((g4cpu::Place) env_int("NEMO_CPU_PLACE", 0, 0, 2));
+            pool->place((g4cpu::Place) env_int("NEMO_CPU_PLACE", 0, 0, 3));
             prompt_split = env_on("NEMO_PROMPT_SPLIT", env_on("NEMO_STEP", false));
             // (NEMO_CPU_REST=1: the lane's threads and the one that waits for the GPU rest instead of spinning)
             if (env_on("NEMO_CPU_REST", false) && !g4cpu::rest_waits(true))

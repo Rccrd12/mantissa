@@ -1163,7 +1163,8 @@ std::vector<int> cores() {
 void place_thread(Place p, const std::vector<int>& ids, int k) {
     THREAD_POWER_THROTTLING_STATE q{};
     q.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
-    q.ControlMask = p == Place::Free ? 0 : THREAD_POWER_THROTTLING_EXECUTION_SPEED;   // (its state 0: never throttled)
+    q.ControlMask = p == Place::Free ? 0 : THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    q.StateMask = p == Place::Saving ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0;   // (0: never throttled)
     SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &q, sizeof(q));
     if (p == Place::Pinned && k < (int) ids.size()) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << ids[k]);
 }
@@ -1177,8 +1178,9 @@ void Pool::place(Place p) {
     // (an item a thread: each waits in its own until all are there)
     const std::vector<int> ids = cores();
     std::atomic<int> here{0};
+    const auto caller = std::this_thread::get_id();
     run(size(), [&](int k) {
-        place_thread(p, ids, k);
+        if (p != Place::Saving || std::this_thread::get_id() != caller) place_thread(p, ids, k);
         here.fetch_add(1);
         while (here.load() < size()) pause();
     });

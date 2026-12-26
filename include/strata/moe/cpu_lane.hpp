@@ -95,8 +95,9 @@ bool dequant_row(int type, const uint8_t* row, int n, float* out);
 bool rows_scalar(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
 
 /// Where a Pool's threads run (Windows; elsewhere nothing changes).  Free: where the system puts them; Fast: the same, never
-/// on a slow core or at a low clock to save power; Pinned: a core each, the fastest first.
-enum class Place { Free, Fast, Pinned };
+/// on a slow core or at a low clock to save power; Pinned: a core each, the fastest first; Saving: the workers, not the
+/// caller, at the clock that saves power (EcoQoS), on a laptop left to the GPU.
+enum class Place { Free, Fast, Pinned, Saving };
 
 /// A parallel for over [0, n): the workers and the caller take items from one counter; returns when all are done.
 class Pool {
