@@ -1104,7 +1104,35 @@ struct Engine : RowBufs {
     std::atomic<long long> fill_ns{0}, fillwait_ns{0};
     double t_ready = 0, t_gpu_moe = 0, t_moe_wall = 0, t_step = 0, t_head = 0;
     long long g_bytes = 0;
-    cudaEvent_t pe0 = nullptr, pe1 = nullptr;
+    // a prompt's pass: when, on the GPU, each layer's experts begin, its own are done and the lane's are added
+    struct {
+        std::vector<cudaEvent_t> ev;   // [layers with experts so far][3]
+        size_t n = 0;
+        double lane = 0;
+        long cached = 0, copied = 0, pinned = 0, cpu = 0, rows = 0;
+    } laps;
+    void lap_mark() {
+        if (!prof) return;
+        if (laps.n == laps.ev.size()) CK(cudaEventCreate(&laps.ev.emplace_back()));
+        CK(cudaEventRecord(laps.ev[laps.n++], s));
+    }
+    void laps_report(int T, double t0) {
+        if (!prof || laps.n == 0) return;
+        CK(cudaStreamSynchronize(s));
+        const double all = (now_s() - t0) * 1e3, k = 3.0 / laps.n;   // (k: a layer's part)
+        double own = 0, added = 0;
+        for (size_t i = 0; i + 2 < laps.n; i += 3) {
+            float a = 0, b = 0;
+            CK(cudaEventElapsedTime(&a, laps.ev[i], laps.ev[i + 1]));
+            CK(cudaEventElapsedTime(&b, laps.ev[i + 1], laps.ev[i + 2]));
+            own += a;
+            added += b;
+        }
+        t_gpu_moe += (own + added) * 1e-3;
+        std::fprintf(stderr, "nemochonk: %d prompt tokens in %.0f ms: %.0f for the GPU's experts, %.0f more for the lane's, %.0f the rest; a layer: "
+                     "%.0f experts in the cache, %.0f copied (%.0f from pinned RAM), %.0f on the CPU for %.0f rows in %.2f ms\n", T, all, own, added,
+                     all - own - added, k * laps.cached, k * laps.copied, k * laps.pinned, k * laps.cpu, k * laps.rows, k * laps.lane * 1e3);
+    }
 
     const strata::TensorInfo* T(const std::string& name, bool required = true) {
         const strata::TensorInfo* t = g->find(name);
@@ -3012,10 +3040,7 @@ struct Engine : RowBufs {
     // logits differ from token at a time by roundings
     void moe_grouped(Layer& l, int li, int T) {
         const double tm = prof ? now_s() : 0;
-        if (prof) {
-            if (!pe0) { CK(cudaEventCreate(&pe0)); CK(cudaEventCreate(&pe1)); }
-            CK(cudaEventRecord(pe0, s));
-        }
+        lap_mark();
         std::vector<std::vector<std::pair<int, float>>> by(n_expert);
         // (each token's picks on the lane's threads, idle until its experts are known: on one thread the GPU waited 6 ms
         // for them in every layer of a batch of 2,048.  The picks then join their experts token after token)
@@ -3122,7 +3147,19 @@ struct Engine : RowBufs {
         if (prof) t_route += now_s() - tm;
         // the CPU lane's experts on their own thread meanwhile
         std::thread side;
-        if (!cpu.empty()) side = std::thread([&] { lane_experts(l, cpu, T); });
+        if (!cpu.empty())
+            side = std::thread([&] {
+                const double t0 = prof ? now_s() : 0;
+                lane_experts(l, cpu, T);
+                if (prof) laps.lane += now_s() - t0;
+            });
+        if (prof) {
+            laps.cached += (long) cached.size();
+            laps.copied += (long) copied.size();
+            laps.pinned += std::count_if(copied.begin(), copied.end(), [&](const auto& c) { return store_has(l, c.first); });
+            laps.cpu += (long) cpu.size();
+            for (const auto& c : cpu) laps.rows += (long) c.second.size();
+        }
         CK(cudaMemsetAsync(acc_b, 0, (size_t) T * latent * 4, s));
         const size_t cb = k::native_q8_1_bytes(latent, 1), cb3 = k::native_q8_1_bytes(l.n_ff_exp, 1);
         for (int c = 0; c < T && !grouped; c += 8)
@@ -3278,6 +3315,7 @@ struct Engine : RowBufs {
         }
         for (auto& th : fillers) th.join();
         if (prof) t_copy += now_s() - tc;
+        lap_mark();
         if (side.joinable()) {
             const double tl = prof ? now_s() : 0;
             side.join();
@@ -3297,14 +3335,8 @@ struct Engine : RowBufs {
             }
         }
         prefetch_passed(li);
-        if (prof) {
-            CK(cudaEventRecord(pe1, s));
-            CK(cudaEventSynchronize(pe1));
-            float ms = 0;
-            CK(cudaEventElapsedTime(&ms, pe0, pe1));
-            t_gpu_moe += ms * 1e-3;
-            t_moe_wall += now_s() - tm;
-        }
+        lap_mark();
+        if (prof) t_moe_wall += now_s() - tm;
     }
 
     // the token's embedding row, as floats
@@ -3568,6 +3600,9 @@ struct Engine : RowBufs {
         admit_left = admit_max * T;
         prof_tokens += T;
         const double ts0 = prof ? now_s() : 0;
+        laps.n = 0;
+        laps.lane = 0;
+        laps.cached = laps.copied = laps.pinned = laps.cpu = laps.rows = 0;
         lend_for(T);
         struct Back {   // (whatever way it ends: a generated token's buffers)
             Engine* e;
@@ -3648,6 +3683,7 @@ struct Engine : RowBufs {
                 if (a.m->toks) a.m->c->toks.assign(a.m->toks, a.m->toks + a.m->pos);
             }
         }
+        laps_report(T, ts0);
         if (prof) t_step += now_s() - ts0;
         return true;
     }
