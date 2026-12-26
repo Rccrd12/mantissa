@@ -558,7 +558,7 @@
         const unsigned seq = ++tok.seq ? tok.seq : ++tok.seq;   // (0: the flags as they are made)
         tok.in->pos = p;
         tok.in->seq = seq;
-        store_shares(tok.in->share);
+        store_shares(tok.in->share, T);
         input_rows(toks, T, p, tok.rows, E);
         lap(tl.start);
         LaneJob jobs[GRAPH_T * nemo::TOK_USED];

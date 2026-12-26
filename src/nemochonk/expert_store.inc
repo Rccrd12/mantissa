@@ -20,7 +20,8 @@
 
     struct ExpertStore {
         bool on = false, adapt = false;
-        std::vector<double> share;                   // by layer with experts: the GPU's part of its absent ones
+        std::vector<double> share[GRAPH_T + 1];      // by a step's rows and layer with experts: the GPU's part of its absent ones
+        int rows = 1;                                // (the last step's)
         std::vector<char> waited;                    // the GPU waited for the lane in the last step
         unsigned* mixed = nullptr;                   // on the GPU: [moe * FLAG] the step whose mixer is done
         volatile unsigned *late = nullptr, *d_late = nullptr;   // [moe * FLAG] host memory: the step whose experts came after it
@@ -174,7 +175,7 @@
         const char* v = std::getenv("NEMO_LINK");
         if (!v || !*v || std::strcmp(v, "0") == 0) return;
         store.adapt = std::strcmp(v, "auto") == 0;
-        store.share.assign(tok.moe.size(), store.adapt ? 0.4 : std::max(1, std::min(100, std::atoi(v))) / 100.0);
+        for (auto& share : store.share) share.assign(tok.moe.size(), store.adapt ? 0.4 : std::max(1, std::min(100, std::atoi(v))) / 100.0);
         store.waited.assign(tok.moe.size(), 0);
         double gb = 12.0, leave = 6.0;
         if (const char* g = std::getenv("NEMO_LINK_GB")) {
@@ -452,27 +453,31 @@
         store.idle_n += waited;
         store.waited[m] = waited;
     }
-    // before step tok.seq: each layer's share, of 256, from how the last one went
-    void store_shares(int* share) {
+    // before step tok.seq, of T rows: each layer's share, of 256, from how the steps of as many went (a row more is more for
+    // both sides, but the mixer meanwhile takes as long)
+    void store_shares(int* share, int T) {
         if (!store.on) return;
-        for (size_t m = 0; m < store.share.size(); ++m) {
-            double& x = store.share[m];
+        const int last = store.rows;
+        store.rows = T;
+        for (size_t m = 0; m < tok.moe.size(); ++m) {
+            double& x = store.share[last][m];
             const bool late = store.late[m * FLAG] != 0 && store.late[m * FLAG] + 1 == tok.seq;
             store.late_n += late;
             if (store.adapt && (store.waited[m] || late)) x = std::min(1.0, std::max(0.05, x * (store.waited[m] ? 1.04 : 0.96)));
             store.waited[m] = 0;
-            share[m] = (int) std::lround(256.0 * x);
+            share[m] = (int) std::lround(256.0 * store.share[T][m]);
         }
     }
     void store_report() const {
         if (!store.on || tok.steps == 0) return;
         if (store.more > 0)
             std::fprintf(stderr, "nemochonk: experts in ordinary RAM: %d places, %.2f a step read there\n", store.more, (double) store.more_n / tok.steps);
+        const auto& share = store.share[1];
         std::fprintf(stderr, "nemochonk: experts in pinned RAM: %d of %d, %ld taken in, %ld exchanged with the VRAM's and %ld by prompts; %.1f a step read by the GPU, %.0f%% of a "
                      "layer's absent ones now (%.0f to %.0f); the GPU waited for the CPU in %.0f%% of the layers, for its own reads in %.0f%%\n",
                      (int) (store.cap - store.n_open), store.cap, store.taken_in, store.swapped, store.kept, (double) store.brought_n / tok.steps,
-                     100.0 * std::accumulate(store.share.begin(), store.share.end(), 0.0) / store.share.size(),
-                     100.0 * *std::min_element(store.share.begin(), store.share.end()),
-                     100.0 * *std::max_element(store.share.begin(), store.share.end()), 100.0 * store.idle_n / std::max(1l, store.asked_n),
+                     100.0 * std::accumulate(share.begin(), share.end(), 0.0) / share.size(),
+                     100.0 * *std::min_element(share.begin(), share.end()),
+                     100.0 * *std::max_element(share.begin(), share.end()), 100.0 * store.idle_n / std::max(1l, store.asked_n),
                      100.0 * store.late_n / std::max(1l, store.asked_n));
     }
