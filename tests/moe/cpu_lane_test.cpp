@@ -1,6 +1,9 @@
 // tests/moe/cpu_lane_test.cpp - the CPU lane (src/moe/cpu_lane.cpp): each integer row kernel against the type's
 // dequantizer times the unquantized x, and the pool (many small batches, every item once).
 #include "strata/moe/cpu_lane.hpp"
+#if defined(G4_IQ256)
+#include "strata/kernels/cpu/iq_avx2.hpp"
+#endif
 
 #include <immintrin.h>
 
@@ -111,6 +114,19 @@ int main() {
                     for (int r = 0; r < rowsn; ++r) eq &= std::memcmp(&ov[k][r], &rv[k][r], 4) == 0;
                 ++checks;
                 if (!eq) { ++fails; std::printf("FAIL %-20s n %4d: rows_multi of %d differs from rows\n", t.name, n, nx); }
+#if defined(G4_IQ256)
+                // ... and without GFNI, and with the other ways to bring its grid's rows together
+                const int was = strata::kernels::cpu::iq256_set_gfni(0);
+                for (int mode = 0; was != 0 && mode < 4; ++mode) {
+                    strata::kernels::cpu::iq256_set_gfni(mode);
+                    g4cpu::rows_multi(t.type, W.data(), rb, 0, rowsn, xp.data(), nx, op.data());
+                    bool alike = true;
+                    for (int k = 0; k < nx; ++k) alike &= std::memcmp(ov[k].data(), rv[k].data(), rowsn * 4) == 0;
+                    ++checks;
+                    if (!alike) { ++fails; std::printf("FAIL %-20s n %4d: %d rows, GFNI mode %d differs\n", t.name, n, nx, mode); }
+                }
+                strata::kernels::cpu::iq256_set_gfni(was);
+#endif
             }
         }
     }

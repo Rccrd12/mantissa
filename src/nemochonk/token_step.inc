@@ -515,9 +515,12 @@
                 const int m = it / upn, r0 = (it % upn) * upc, r1 = r0 + upc;
                 const LaneJob& j = jobs[m];
                 const uint8_t* w = j.up ? j.up + r0 * up_rb : lane_part(l, j.e, false, r0 * up_rb, upc * up_rb);
+                const g4cpu::Q8* x[4];
+                float* y[4];
+                for (int k = 0; k < j.n; ++k) x[k] = &q_lat_b[j.t[k]], y[k] = hid[j.out[k]].data() + r0;
+                g4cpu::rows_multi(l.up_type, w, up_rb, 0, upc, x, j.n, y);
                 for (int k = 0; k < j.n; ++k) {
                     float* h = hid[j.out[k]].data();
-                    g4cpu::rows(l.up_type, w, up_rb, 0, upc, q_lat_b[j.t[k]], h + r0);
                     g4cpu::relu2_tanh16(h + r0, upc);
                     if (l.dn_signs_h) strata::hadamard128(h + r0, l.dn_signs_h + r0, upc);
                     g4cpu::quantize_range(h, r0 / 256, r1 / 256, q_hid[j.out[k]]);
@@ -530,9 +533,10 @@
             const LaneJob& j = jobs[m];
             const uint8_t* w = j.dn ? j.dn + r0 * dn_rb : lane_part(l, j.e, true, r0 * dn_rb, (r1 - r0) * dn_rb);
             while (ups[m].load(std::memory_order_acquire) < upn) g4cpu::pause();   // (a worker has each of them already)
-            for (int k = 0; k < j.n; ++k)
-                g4cpu::rows(l.dn_type, w, dn_rb, 0, r1 - r0, q_hid[j.out[k]],
-                            tok.yh + (size_t) j.out[k] * latent + r0);
+            const g4cpu::Q8* x[4];
+            float* y[4];
+            for (int k = 0; k < j.n; ++k) x[k] = &q_hid[j.out[k]], y[k] = tok.yh + (size_t) j.out[k] * latent + r0;
+            g4cpu::rows_multi(l.dn_type, w, dn_rb, 0, r1 - r0, x, j.n, y);
         });
         ++lane_calls;
     }
