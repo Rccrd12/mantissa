@@ -2199,11 +2199,12 @@ struct Engine : RowBufs {
     struct AdmJob {
         int sl, li, e, buf;
         const uint8_t* from;   // in the pinned RAM (it stays there until the job is over), nullptr: from the file
+        int entry = -1, old = -1;   // the expert the slot had takes from's place there (expert_store.inc), by way of buf
         cudaEvent_t ready, done;
         std::atomic<int> state{0};   // 1 copied, 2 polled
     };
     bool adm_async = false;
-    static constexpr int n_adm = 8;
+    int n_adm = 8;
     uint8_t* adm_h = nullptr;
     std::vector<std::unique_ptr<AdmJob>> adm_jobs;   // in flight, oldest first
     std::vector<char> adm_busy, adm_buf_busy;
@@ -2213,6 +2214,7 @@ struct Engine : RowBufs {
     std::vector<cudaEvent_t> adm_ev_free;
     void adm_init() {
         if (!s2) CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+        if (store.on) n_adm = 24;   // (a buffer is kept until the slot's old expert is in the pinned RAM)
         CK(cudaMallocHost(&adm_h, (size_t) n_adm * slot_bytes));
         adm_busy.assign(n_slots, 0);
         adm_buf_busy.assign(n_adm, 0);
@@ -2241,6 +2243,8 @@ struct Engine : RowBufs {
                     h = b;
                 }
                 CK(cudaStreamWaitEvent(s2, j->ready, 0));
+                if (j->old >= 0)
+                    CK(cudaMemcpyAsync(adm_h + (size_t) j->buf * slot_bytes, slot_ptr(j->sl), store_bytes(j->old), cudaMemcpyDeviceToHost, s2));
                 CK(cudaMemcpyAsync(slot_ptr(j->sl), h, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s2));
                 CK(cudaEventRecord(j->done, s2));
                 j->state.store(1, std::memory_order_release);
@@ -2276,7 +2280,8 @@ struct Engine : RowBufs {
         for (size_t k = 0; k < adm_jobs.size();) {
             AdmJob* j = adm_jobs[k].get();
             if (j->state.load() == 2 && cudaEventQuery(j->done) == cudaSuccess) {
-                if (j->buf >= 0) adm_buf_busy[j->buf] = 0;
+                if (j->old >= 0) store_swapped(j->li, j->e, j->entry, j->old, j->buf);
+                else if (j->buf >= 0) adm_buf_busy[j->buf] = 0;
                 adm_ev_free.push_back(j->ready);
                 adm_ev_free.push_back(j->done);
                 adm_jobs.erase(adm_jobs.begin() + (long) k);
@@ -2292,13 +2297,15 @@ struct Engine : RowBufs {
             if (!adm_buf_busy[b]) { buf = b; break; }
         if (buf < 0) return;   // (every buffer in flight: this one stays out)
         const double t = prof ? now_s() : 0;
-        if (slot_key[sl] >= 0) slot_of.erase(slot_key[sl]);
+        const int was = slot_key[sl];
+        if (was >= 0) slot_of.erase(was);
         slot_key[sl] = -1;
         adm_busy[sl] = 1;
         adm_buf_busy[buf] = 1;
         auto j = std::make_unique<AdmJob>();
         j->sl = sl; j->li = li; j->e = e; j->buf = buf;
         j->from = store_has(L[li], e);
+        if (j->from) j->old = store_swap(li, e, was, j->entry);
         j->ready = adm_event();
         j->done = adm_event();
         CK(cudaEventRecord(j->ready, s));
@@ -3379,6 +3386,7 @@ struct Engine : RowBufs {
         const size_t i = (size_t) li * n_expert + e;
         ++freq[i];
         if (!seen.empty()) ++seen[i];
+        store_picked(li, e);
     }
     bool picks_load() {
         const char* v = std::getenv("NEMO_PICKS");

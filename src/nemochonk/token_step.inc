@@ -383,7 +383,7 @@
             return f(x) < 2 || slot_of.count(x.first << 16 | x.second) ||
                    std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->li == x.first && j->e == x.second; });
         }), c.end());
-        const size_t room = adm_async ? (size_t) std::count(adm_buf_busy.begin(), adm_buf_busy.end(), 0) : 0;
+        const size_t room = adm_async ? (size_t) std::min<std::ptrdiff_t>(8, std::count(adm_buf_busy.begin(), adm_buf_busy.end(), 0)) : 0;
         const size_t n = std::min(room, c.size());
         if (n > 0) {
             std::partial_sort(c.begin(), c.begin() + (long) n, c.end(), [&](const auto& a, const auto& b) { return f(a) > f(b); });
