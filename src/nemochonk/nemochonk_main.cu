@@ -3860,7 +3860,7 @@ int main(int argc, char** argv) {
     int n_gen = 0;
     double cache_gb = -1;
     int max_ctx = 8192;
-    bool serve = false, check_batch = false, check_attn = false, vision = false;
+    bool serve = false, check_batch = false, check_attn = false, check_step = false, vision = false;
     int score_from = -1, score_tail = 64, check_ckpt = 0;
     std::string mtp_file;
     std::vector<int> eos;
@@ -3886,13 +3886,15 @@ int main(int argc, char** argv) {
         else if (a == "--score-from") score_from = std::atoi(next().c_str());
         else if (a == "--tail") score_tail = std::max(0, std::atoi(next().c_str()));
         else if (a == "--check-attn") check_attn = true;
+        else if (a == "--check-step") check_step = true;
         else if (a == "--check-ckpt") check_ckpt = std::max(1, std::atoi(next().c_str()));
         else {
             std::fprintf(stderr,
                          "nemochonk: unknown argument %s\n"
                          "usage: mantissa-nemochonk --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                          "                          [--cache-gb G] [--max-context N] [--eos ID,..]\n"
-                         "                          [--score-from K [--tail N] [--check-attn]] [--check-ckpt D]\n"
+                         "                          [--score-from K [--tail N] [--check-attn | --check-step]]\n"
+                         "                          [--check-ckpt D]\n"
                          "                          [--mtp HEAD.gguf] [--vision (--serve takes pictures: GENI requests, "
                          "embeddings from mantissa-vision)]\n",
                          a.c_str());
@@ -4001,7 +4003,7 @@ int main(int argc, char** argv) {
             const int tail = std::min(score_tail, std::max(0, n - 1 - score_from));
             const int npf = n - tail;   // (read in batches)
             e.score_init();
-            struct Pass { double nll_pf = 0, nll_tl = 0; long n_pf = 0, n_tl = 0; std::vector<int> top; std::vector<float> keep; double secs = 0; };
+            struct Pass { double nll_pf = 0, nll_tl = 0; long n_pf = 0, n_tl = 0; std::vector<int> top; std::vector<float> keep; double secs = 0, step_s = 0; };
             auto run = [&](bool keep) {
                 Pass r;
                 const double ta = now_s();
@@ -4019,7 +4021,9 @@ int main(int argc, char** argv) {
                         die("--score-from needs NEMO_BATCH over 16");
                 e.score_row = nullptr;
                 for (int q = npf; q + 1 < n; ++q) {   // (h_logits: position q - 1's, the batch's last row)
+                    const double ts = now_s();
                     e.step(toks[q], q, true);
+                    r.step_s += now_s() - ts;
                     int top;
                     r.nll_tl += nll_of(e.h_logits.data(), toks[q + 1], &top);
                     ++r.n_tl;
@@ -4031,9 +4035,10 @@ int main(int argc, char** argv) {
             };
             auto show = [&](const char* name, const Pass& r) {
                 std::printf("score %s: %ld positions in batches nll %.5f ppl %.4f, %ld token at a time nll %.5f ppl "
-                            "%.4f, all %.5f / %.4f (%.0f s)\n",
+                            "%.4f (%.2f ms each), all %.5f / %.4f (%.0f s)\n",
                             name, r.n_pf, r.nll_pf / std::max(1L, r.n_pf), std::exp(r.nll_pf / std::max(1L, r.n_pf)),
                             r.n_tl, r.nll_tl / std::max(1L, r.n_tl), std::exp(r.nll_tl / std::max(1L, r.n_tl)),
+                            1e3 * r.step_s / std::max(1L, r.n_tl),
                             (r.nll_pf + r.nll_tl) / std::max(1L, r.n_pf + r.n_tl),
                             std::exp((r.nll_pf + r.nll_tl) / std::max(1L, r.n_pf + r.n_tl)), r.secs);
                 std::fflush(stdout);
@@ -4060,6 +4065,23 @@ int main(int argc, char** argv) {
             };
             std::printf("score: %d tokens, positions %d .. %d scored, the last %d token at a time, batches of %d%s\n", n,
                         score_from, n - 2, tail, e.PMAX, e.lane ? "" : ", no CPU lane");
+            if (check_step) {   // (the tail's tokens by each layer's own launches, by the graphs, and again: the same text)
+                const bool graphs = e.tok.on;
+                e.tok.on = false;
+                const Pass a = run(true);
+                show("layer by layer", a);
+                if (!graphs) return 0;   // (NEMO_STEP=0: the speed alone)
+                e.tok.on = true;
+                const Pass b = run(true);
+                show("graphs", b);
+                e.report();
+                e.tok.on = false;
+                const Pass c = run(true);
+                show("layer by layer again", c);
+                cmp("graphs vs layer by layer", a, b);
+                cmp("layer by layer vs again (the noise)", a, c);
+                return 0;
+            }
             if (!check_attn) {
                 show("top k", run(false));
                 return 0;
