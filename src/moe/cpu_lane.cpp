@@ -152,6 +152,15 @@ void wait_turn(const volatile unsigned* word, unsigned was) {
     (void) was;
     pause();
 }
+void rest_turn(const volatile unsigned* word, unsigned was) {
+#if defined(__AVX2__)
+    static const bool can = has_waitpkg();
+    if (can) return rest(word, was);
+#endif
+    (void) word;
+    (void) was;
+    pause();
+}
 #if defined(__AVX2__)
 // e^v, v in -87 .. 88 (Cephes' expf)
 static inline __m256 exp8(__m256 v) {

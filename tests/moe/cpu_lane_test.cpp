@@ -115,17 +115,15 @@ int main() {
                 ++checks;
                 if (!eq) { ++fails; std::printf("FAIL %-20s n %4d: rows_multi of %d differs from rows\n", t.name, n, nx); }
 #if defined(G4_IQ256)
-                // ... and without GFNI, and with the other ways to bring its grid's rows together
-                const int was = strata::kernels::cpu::iq256_set_gfni(0);
-                for (int mode = 0; was != 0 && mode < 4; ++mode) {
-                    strata::kernels::cpu::iq256_set_gfni(mode);
+                // ... and without GFNI
+                if (strata::kernels::cpu::iq256_set_gfni(false)) {
                     g4cpu::rows_multi(t.type, W.data(), rb, 0, rowsn, xp.data(), nx, op.data());
                     bool alike = true;
                     for (int k = 0; k < nx; ++k) alike &= std::memcmp(ov[k].data(), rv[k].data(), rowsn * 4) == 0;
                     ++checks;
-                    if (!alike) { ++fails; std::printf("FAIL %-20s n %4d: %d rows, GFNI mode %d differs\n", t.name, n, nx, mode); }
+                    if (!alike) { ++fails; std::printf("FAIL %-20s n %4d: %d rows without GFNI differ\n", t.name, n, nx); }
+                    strata::kernels::cpu::iq256_set_gfni(true);
                 }
-                strata::kernels::cpu::iq256_set_gfni(was);
 #endif
             }
         }

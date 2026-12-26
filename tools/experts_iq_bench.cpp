@@ -61,14 +61,14 @@ int main(int argc, char** argv) {
         std::memcpy(&x[b], &d, 4);
         for (int k = 0; k < 256; ++k) x[b + 4 + k] = (uint8_t) (int8_t) ((int) (rng() % 255) - 127);
     }
-    const bool gfni = cpu::iq256_set_gfni(1) != 0;
+    const bool gfni = cpu::iq256_set_gfni(true);
     std::printf("GFNI: %s\n", gfni ? "yes" : "no, or MANTISSA_GFNI=0");
     for (const auto& [cls, id] : kinds()) {
 #if defined(_WIN32)
         SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << id);
 #endif
-        std::printf("\na core of class %d (processor %d); us a matrix of 3.1M weights\n%-8s %-13s %7s | %8s %10s %8s %8s\n", cls, id, "", "",
-                    "tokens", "before", "broadcasts", "gather", "loads");
+        std::printf("\na core of class %d (processor %d); us a matrix of 3.1M weights\n%-8s %-13s %7s | %8s %8s\n", cls, id, "", "",
+                    "tokens", "before", "GFNI");
         const struct { int type, block; const char* name; } types[] = {{16, 66, "IQ2_XXS"}, {17, 74, "IQ2_XS"}, {22, 82, "IQ2_S"}, {18, 98, "IQ3_XXS"}, {21, 110, "IQ3_S"}};
         for (const auto& t : types)
             for (int nt = 1; nt <= 2; ++nt)
@@ -79,11 +79,11 @@ int main(int argc, char** argv) {
                     const void* act[2] = {x.data(), x.data() + 16 * ACT};
                     float* out[2] = {o.data(), o.data() + (nt - 1) * rows};
                     std::printf("%-8s %-13s %7d |", t.name, down ? "4096 in" : "768 in", nt);
-                    std::vector<double> took[4];
+                    std::vector<double> took[2];
                     for (int rep = 0; rep < 60; ++rep)
-                        for (int mode = 0; mode < (gfni ? 4 : 1); ++mode) {
+                        for (int mode = 0; mode < (gfni ? 2 : 1); ++mode) {
                             const uint8_t* m = w.get() + rng() % (bytes / one) * one;
-                            cpu::iq256_set_gfni(mode);
+                            cpu::iq256_set_gfni(mode != 0);
                             const double t0 = now();
                             for (int r = 0; r < rows; r += 64) cpu::iq256_rows(t.type, m, rb, n, act, nt, out, r, r + 64);
                             took[mode].push_back(now() - t0);

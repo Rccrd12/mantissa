@@ -48,7 +48,8 @@
         int coming = 0;
         // x goes to `entry`, from adm_h's buffer buf, from entry `from`, or from the file (both -1), once the entry's own
         // expert, old, has gone to entry `to` (-1: nowhere)
-        struct Job { int entry, x, buf = -1, from = -1, to = -1, old = -1; };
+        // (slot: `incoming` has the bytes the file would give, held for the job)
+        struct Job { int entry, x, buf = -1, from = -1, to = -1, old = -1, slot = -1; };
         std::vector<Job> next, landed;               // to be handed to the threads; done by them
         std::vector<uint8_t> flying;                 // by entry: the jobs handed to them that read or write it
         // the memory, a piece at a time: its entries, the step it was closed at (nothing new goes there), and freed
@@ -262,8 +263,9 @@
                         if (j.to >= 0) std::memcpy(store.at[j.to], at, store_bytes(j.old));
                         if (j.buf >= 0) std::memcpy(at, adm_h + (size_t) j.buf * slot_bytes, store_bytes(j.x));
                         else if (j.from >= 0) std::memcpy(at, store.at[j.from], store_bytes(j.x));
-                        else read_expert(store.rd, t, L[tok.moe[j.x / n_expert]], j.x % n_expert, at);
+                        else if (!incoming_copy(j.slot, L[tok.moe[j.x / n_expert]], at)) read_expert(store.rd, t, L[tok.moe[j.x / n_expert]], j.x % n_expert, at);
                     }
+                    if (j.slot >= 0) incoming.hold(j.slot, -1);
                     std::lock_guard<std::mutex> lk(store.m);
                     store.landed.push_back(j);
                 }
@@ -425,14 +427,14 @@
         const auto bring = [&](int x) {
             const int from = store.of[x], cls = L[tok.moe[x / n_expert]].cls;
             if (store.state[x] == 1 || (from >= 0 && from < store.cap)) return;
-            // (in the place of one picked half as much at most: x is in RAM by now, the system's file cache if not here, where
-            // the lane reads it almost as fast)
+            // (in the place of one picked half as much at most: x is in RAM by now, in `incoming` or the system's file cache if
+            // not here, where the lane reads it almost as fast)
             const int entry = store_place(cls, store_picks(x) / 2);
             if (entry < 0) {
                 const int p = from >= 0 ? -1 : store_place(cls, store_picks(x), false);
                 if (p < 0) return;
                 store_give(p, x);
-                store.next.push_back({p, x});
+                store.next.push_back({p, x, -1, -1, -1, -1, incoming_held(x)});
                 return;
             }
             // (the one it replaces goes to the ordinary RAM: to x's place, or that of one picked less)
@@ -442,7 +444,7 @@
             if (from >= 0) store_leaves(x);
             store_give(entry, x);
             if (to >= 0) store_give(to, old);
-            store.next.push_back({entry, x, -1, from, to, old});
+            store.next.push_back({entry, x, -1, from, to, old, from >= 0 ? -1 : incoming_held(x)});
         };
         for (const auto& [li, e] : tok.missed) {
             if (!room()) break;

@@ -26,6 +26,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/moe/cpu_lane.hpp"
 #include "strata/moe/file_read.hpp"
+#include "strata/moe/incoming.hpp"
 #include "strata/moe/group_launch.cuh"
 #include "strata/moe/prompt_split.hpp"
 #include "strata/moe/read_ahead.hpp"

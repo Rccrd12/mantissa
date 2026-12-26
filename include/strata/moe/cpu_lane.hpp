@@ -67,6 +67,8 @@ void pause();
 /// rest_waits(true) the core sleeps lightly until then, some 10 us at most, where the CPU has UMWAIT: the power it would
 /// spin away is left to the other cores, and on a laptop to the GPU.  false: this CPU hasn't
 void wait_turn(const volatile unsigned* word, unsigned was);
+/// wait_turn() that rests whatever rest_waits() was told, for waits as long as a disk's.
+void rest_turn(const volatile unsigned* word, unsigned was);
 bool rest_waits(bool on);
 
 /// Whether rows of `type` are read by an integer kernel (the others go through dequant: still right, slower).

@@ -159,6 +159,38 @@
         tok.on = true;
         store_init();
         if (store.on && !std::getenv("NEMO_STEP_GUESS")) tok.guess = false;   // (few of them are only in the file then)
+        if (store.on && env_on("NEMO_DIRECT", true) && !incoming.open(exp_files, INCOMING, slot_bytes))
+            std::fprintf(stderr, "nemochonk: NEMO_DIRECT: no reads past the file cache\n");
+    }
+
+    // ---- the experts only the file has, read past the system's file cache (incoming.hpp).  NEMO_DIRECT=0: through it
+    strata::moe::Incoming incoming;
+    static constexpr int INCOMING = 48;   // (more than a layer of a step picks)
+    // a slot for expert e of layer l, the m-th with experts, held for its job; -1: none
+    int incoming_slot(const Layer& l, int m, int e) {
+        if (!incoming.on() || l.exp_file < 0) return -1;
+        const int x = m * n_expert + e;
+        int k = incoming.find(x);
+        if (k >= 0) incoming.needed(k);
+        else k = incoming.place(x, {l.exp_file, l.up_foff + (uint64_t) e * l.up_bytes, l.up_bytes},
+                                {l.exp_file, l.dn_foff + (uint64_t) e * l.dn_bytes, l.dn_bytes});
+        if (k >= 0) incoming.hold(k, 1);
+        return k;
+    }
+    // the slot x was read into, if it is still there, held for a job
+    int incoming_held(int x) {
+        const int k = incoming.find(x);
+        if (k >= 0) incoming.hold(k, 1);
+        return k;
+    }
+    bool incoming_copy(int slot, const Layer& l, uint8_t* to) {
+        if (slot < 0) return false;
+        const uint8_t* up = incoming.wait(slot, 0, 0, l.up_bytes, g4cpu::rest_turn);
+        const uint8_t* dn = incoming.wait(slot, 1, 0, l.dn_bytes, g4cpu::rest_turn);
+        if (!up || !dn) return false;
+        std::memcpy(to, up, l.up_bytes);
+        std::memcpy(to + l.up_bytes, dn, l.dn_bytes);
+        return true;
     }
 
     // ---- the products with the matrices that stay on the GPU
@@ -477,12 +509,15 @@
     }
 
     // an expert the lane computes, for the rows that picked it: its input row t, its output's row of tok.yh.
-    // up, dn: its matrices, nullptr: in the file
-    struct LaneJob { int e, n; int t[4], out[4]; const uint8_t *up, *dn; };
-    // n bytes of an expert of the file, from `at` on in its up matrix or its down one, into a buffer of the calling thread's
-    // (valid until its next call).  A page the process hasn't touched yet, or gave back, costs it a fault every 4 KB in the
-    // file's mapping: some 300 us an expert, where the lane has 100
-    const uint8_t* lane_part(const Layer& l, int e, bool dn, size_t at, size_t n) const {
+    // up, dn: its matrices, nullptr: in the file, and on their way into `incoming`'s slot (-1: not there)
+    struct LaneJob { int e, n; int t[4], out[4]; const uint8_t *up, *dn; int slot = -1; };
+    // n bytes of an expert of the file, from `at` on in its up matrix or its down one: where its slot has them, else into a
+    // buffer of the calling thread's (valid until its next call).  A page the process hasn't touched yet, or gave back, costs
+    // it a fault every 4 KB in the file's mapping: some 300 us an expert, where the lane has 100
+    const uint8_t* lane_part(const Layer& l, const LaneJob& j, bool dn, size_t at, size_t n) {
+        const int e = j.e;
+        if (j.slot >= 0)
+            if (const uint8_t* p = incoming.wait(j.slot, dn, at, n, g4cpu::rest_turn)) return p;
         thread_local strata::moe::FileReads rd;
         thread_local std::vector<uint8_t> room;
         if (l.exp_file >= 0 && !rd.ready()) rd.open(exp_files, 1);
@@ -492,7 +527,8 @@
             return (dn ? l.host_dn + (size_t) e * l.dn_bytes : l.host_up + (size_t) e * l.up_bytes) + at;
         return room.data();
     }
-    // jobs' experts of layer l, their outputs into tok.yh.  One batch for the pool: every up product's rows, then the
+    // jobs' experts of layer l, their outputs into tok.yh.  One batch for the pool: the pieces to ask of the disk, then the
+    // experts that are in RAM, then those that aren't (last in jobs).  Of each kind every up product's rows, then the
     // down's, a down waiting for its own expert's ups alone
     void lane_step(const Layer& l, const LaneJob* jobs, int ne, int np) {
         const int F = l.n_ff_exp, upc = lane_up_chunk, upn = F / upc, dnc = lane_dn_chunk, dnn = (latent + dnc - 1) / dnc;
@@ -510,11 +546,23 @@
         for (int k = 0; k < np; ++k) g4cpu::quantize_prepare(F, q_hid[k]);
         std::atomic<int> ups[GRAPH_T * nemo::TOK_USED];
         for (int m = 0; m < ne; ++m) ups[m].store(0, std::memory_order_relaxed);
-        pool->run(ne * (upn + dnn), [&](int it) {
-            if (it < ne * upn) {
-                const int m = it / upn, r0 = (it % upn) * upc, r1 = r0 + upc;
+        int near_n = 0, asks = 0;
+        while (near_n < ne && jobs[near_n].slot < 0) ++near_n;
+        for (int m = near_n; m < ne; ++m) asks += incoming.pieces(jobs[m].slot);
+        pool->run(asks + ne * (upn + dnn), [&](int it) {
+            if (it < asks) {
+                int m = near_n;
+                for (; it >= incoming.pieces(jobs[m].slot); ++m) it -= incoming.pieces(jobs[m].slot);
+                incoming.ask(jobs[m].slot, it);
+                return;
+            }
+            it -= asks;
+            const int from = it < near_n * (upn + dnn) ? 0 : near_n, of = from == 0 ? near_n : ne - near_n;   // (the kind's jobs)
+            it -= from * (upn + dnn);
+            if (it < of * upn) {
+                const int m = from + it / upn, r0 = (it % upn) * upc, r1 = r0 + upc;
                 const LaneJob& j = jobs[m];
-                const uint8_t* w = j.up ? j.up + r0 * up_rb : lane_part(l, j.e, false, r0 * up_rb, upc * up_rb);
+                const uint8_t* w = j.up ? j.up + r0 * up_rb : lane_part(l, j, false, r0 * up_rb, upc * up_rb);
                 const g4cpu::Q8* x[4];
                 float* y[4];
                 for (int k = 0; k < j.n; ++k) x[k] = &q_lat_b[j.t[k]], y[k] = hid[j.out[k]].data() + r0;
@@ -528,10 +576,10 @@
                 ups[m].fetch_add(1, std::memory_order_release);
                 return;
             }
-            it -= ne * upn;
-            const int m = it / dnn, r0 = (it % dnn) * dnc, r1 = std::min(latent, r0 + dnc);
+            it -= of * upn;
+            const int m = from + it / dnn, r0 = (it % dnn) * dnc, r1 = std::min(latent, r0 + dnc);
             const LaneJob& j = jobs[m];
-            const uint8_t* w = j.dn ? j.dn + r0 * dn_rb : lane_part(l, j.e, true, r0 * dn_rb, (r1 - r0) * dn_rb);
+            const uint8_t* w = j.dn ? j.dn + r0 * dn_rb : lane_part(l, j, true, r0 * dn_rb, (r1 - r0) * dn_rb);
             while (ups[m].load(std::memory_order_acquire) < upn) g4cpu::pause();   // (a worker has each of them already)
             const g4cpu::Q8* x[4];
             float* y[4];
@@ -617,15 +665,18 @@
                         } else if (!store.on) {   // (nothing pinned: the RAM is the mapping's, and what it holds has no faults)
                             n.up = l.host_up + (size_t) e * l.up_bytes;
                             n.dn = l.host_dn + (size_t) e * l.dn_bytes;
+                        } else {
+                            n.slot = incoming_slot(l, m, e);
                         }
                     }
                     jobs[j].t[jobs[j].n] = t;
                     jobs[j].out[jobs[j].n++] = src = np++;
                 }
             if (ne > 0) {
+                std::stable_partition(jobs, jobs + ne, [](const LaneJob& j) { return j.slot < 0; });
                 std::vector<std::pair<const void*, size_t>> r;
                 for (int j = 0; j < ne; ++j)
-                    if (where[jobs[j].e] == -1) tok_ask(m, jobs[j].e, r);
+                    if (where[jobs[j].e] == -1 && jobs[j].slot < 0) tok_ask(m, jobs[j].e, r);
                 if (!r.empty()) gen_prefetch(std::move(r));
             }
             if (tok.guess && T == 1 && m + 1 < (int) tok.moe.size() && pub[0].gflag == seq) {
@@ -639,6 +690,8 @@
                 const double t_in = now_s();
                 lane_step(l, jobs, ne, np);
                 const double took = now_s() - t_in;
+                for (int j = 0; j < ne; ++j)
+                    if (jobs[j].slot >= 0) incoming.hold(jobs[j].slot, -1);
                 const int files = (int) std::count_if(jobs, jobs + ne, [](const LaneJob& j) { return !j.up; });
                 auto& a = tok.lane[files > 0];
                 ++a.n;
