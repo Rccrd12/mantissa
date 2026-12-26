@@ -21,7 +21,8 @@
 //
 //   NEMO_STEP=0/1        this path off or on
 //   NEMO_AHEAD=0/1       a graph launched before the host's part of the layer is done (on)
-//   NEMO_STEP_GUESS=0/1  the next layer's experts guessed and read ahead from the file (on where the RAM can't hold them)
+//   NEMO_STEP_GUESS=0/1  the next layer's experts guessed and read ahead from the file (on where the RAM can't hold them,
+//                        unless NEMO_LINK has most of them there)
 
     struct TokStep {
         bool on = false, guess = false;
@@ -148,6 +149,7 @@
         tok.guess = env_on("NEMO_STEP_GUESS", experts > g4cpu::ram_bytes() / 10 * 6);
         tok.on = true;
         store_init();
+        if (store.on && !std::getenv("NEMO_STEP_GUESS")) tok.guess = false;   // (few of them are only in the file then)
     }
 
     // ---- the products with the matrices that stay on the GPU
@@ -209,10 +211,13 @@
         for (const To& o : to)
             if (!trunk_has(*o.w)) k::native_mmvq(o.w->type, o.w->p, q8, o.y, o.w->n_in, o.w->n_out, T, s);
     }
+    void tok_read(const float* w, const float* norm, float* y, int T) {
+        nemo::k_tok_read<<<T, 1024, 0, s>>>(streams_b, n_stream, E, w, norm, y, eps);
+    }
     // layer_mix for the graphs (sel: past the indexer's top k)
     void tok_mix(Layer& l, int T, bool sel) {
         const size_t sst = (size_t) n_stream * E;
-        k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_attn_read, l.attn_norm, x_b, eps, sst, E);
+        tok_read(l.hc_attn_read, l.attn_norm, x_b, T);
         if (l.mixer == Mixer::Gdp) {
             lin({{&l.q, bq}, {&l.k, bk}, {&l.v, bv}, {&l.alpha, ba}, {&l.beta, bb}, {&l.gate, bg}}, x_b, T);
             const bool snap = mtp && T > 1;   // (a check's rows: where to go back to)
@@ -274,14 +279,14 @@
             Layer& l = L[i];
             tok_mix(l, T, sel);
             if (l.ffn != Ffn::Dense) continue;
-            k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_ffn_read, l.ffn_norm, y_b, eps, sst, E);
+            tok_read(l.hc_ffn_read, l.ffn_norm, y_b, T);
             lin({{&l.up, bup}}, y_b, T);
             lin({{&l.down, f_b}}, bup, T, true);
             layer_back(i, T);
         }
         if (m == nm) {
             float *hid = mtp ? hid_b : tok.hid, *lg = mtp ? logits_all : tok.logits_g;
-            k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, hc_head_read, out_norm, hid, eps, sst, E);
+            tok_read(hc_head_read, out_norm, hid, T);
             head_lin(hid, lg, T, n_vocab);
             const long n = (long) T * n_vocab;
             nemo::k_tok_to_host<<<nblk((n + 3) / 4), TB, 0, s>>>(lg, tok.d_logits, n);
@@ -290,7 +295,7 @@
         }
         const int li = tok.moe[m];
         Layer& l = L[li];
-        moe_read(li, T);
+        tok_read(l.hc_moe_read, l.pre_exp_norm, sc_b, T);
         k_mv_f32<<<dim3(nblk((long) n_expert * 32), T), TB, 0, s>>>(l.router, sc_b, bq, E, n_expert);
         lin({{&l.lat_down, lat_b}}, sc_b, T);
         if (l.up_signs) k::rotate128(lat_b, l.up_signs, latent, T, s);
@@ -306,17 +311,19 @@
         if (store.on) {
             CK(cudaEventRecord(store.picked, s));
             CK(cudaStreamWaitEvent(store.s, store.picked, 0));
-            nemo::k_tok_fetch<<<dim3(32, T), 256, 0, store.s>>>(store.from, store.room, slot_bytes, l.up_bytes + l.dn_bytes);
+            nemo::k_tok_fetch<<<dim3(nemo::FETCH_BLOCKS, T), 1024, 0, store.s>>>(store.from, store.room, slot_bytes, l.up_bytes + l.dn_bytes);
             CK(cudaEventRecord(store.brought, store.s));
+            nemo::trunk_spare(nemo::FETCH_BLOCKS * T);
         } else {
             tok_experts(l, T);
         }
         // the mixer and the shared expert
         tok_mix(l, T, sel);
-        k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_ffn_read, l.ffn_norm, y_b, eps, sst, E);
+        tok_read(l.hc_ffn_read, l.ffn_norm, y_b, T);
         lin({{&l.sh_up, bup}}, y_b, T);
         lin({{&l.sh_down, f_b}}, bup, T, true);
         if (store.on) {
+            nemo::trunk_spare(0);
             CK(cudaStreamWaitEvent(s, store.brought, 0));
             tok_experts(l, T);
         }

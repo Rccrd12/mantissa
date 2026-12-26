@@ -19,6 +19,7 @@ namespace {
 bool g_pdl = false;
 uint32_t* g_iq = nullptr;   // trunk_iq.cuh's tables
 int g_sms = 1;              // the card's multiprocessors
+int g_spare = 0;            // and those left to others: a block of an IQ product fills one, and would wait for them
 
 void check(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("trunk products: ") + cudaGetErrorString(e));
@@ -81,7 +82,7 @@ void lin_iq(const TrunkX& x, int M, TrunkParts& g, cudaStream_t s) {
     (void) asked;
     int groups = 0;
     for (int i = 0; i < g.n; ++i) groups += g.p[i].end = g.p[i].N / h.R;
-    go_shared(kernel, std::min(h.PER * g_sms, blocks_of(groups, h.W)), h.W * 32, F::TAB * 4 + shared_x_bytes(M, x.K), s, x,
+    go_shared(kernel, std::min(h.PER * (g_sms - g_spare), blocks_of(groups, h.W)), h.W * 32, F::TAB * 4 + shared_x_bytes(M, x.K), s, x,
               (const uint32_t*) g_iq + F::T0, M, g);
 }
 template <class F, int KC>
@@ -116,6 +117,7 @@ void lin_iq(int type, const TrunkX& x, int M, TrunkParts& g, cudaStream_t s) {
 }  // namespace
 
 const uint32_t* trunk_iq_tables() { return g_iq; }
+void trunk_spare(int n) { g_spare = std::min(n, g_sms / 2); }
 void trunk_init(bool pdl) {
     g_pdl = pdl;
     if (g_iq) return;

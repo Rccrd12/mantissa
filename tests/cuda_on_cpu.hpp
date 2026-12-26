@@ -95,6 +95,10 @@ template <class T> static T __shfl_up_sync(unsigned, T v, int o) { return warp_g
     return r & mask;
 }
 static void __syncthreads() { t_block->arrive_and_wait(); }
+template <class T> static T __ldcv(const T* p) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return *p;
+}
 [[maybe_unused]] static void __threadfence_system() { std::atomic_thread_fence(std::memory_order_seq_cst); }
 [[maybe_unused]] static uint32_t atomicAdd(uint32_t* p, uint32_t v) { return std::atomic_ref<uint32_t>(*p).fetch_add(v); }
 

@@ -199,8 +199,8 @@ static void test_sum_write() {
             for (int j = 0; j < m; ++j)
                 a[j] = std::fmaf(wts[p], src[p] < 0 ? y[p * m + j] : yh[(size_t) src[p] * m + j], a[j]);
         }
-        for (int j = 0; j < m; ++j) sq[j % 256] += a[j] * a[j];
-        const float r = rsqrtf(block_tree(sq) / m + 1e-5f);   // (k_rms_rows)
+        for (int j = 0; j < m; ++j) sq[j / 4] += a[j] * a[j];
+        const float r = rsqrtf(block_tree(sq) / m + 1e-5f);
         for (int j = 0; j < m; ++j) want[(size_t) t * m + j] = a[j] * r * norm[j];
     }
     const std::vector<nemo::TokRow> row(T, {5, 6, 7u, 0});
@@ -228,6 +228,23 @@ static void test_sum_write() {
     sum();
     host.join();
     CHECK(same_bits(got, want));
+
+    // the streams' weighted sum
+    const int E = 3072;
+    const auto in = rnd((size_t) T * 4 * E), ws = rnd(4), nrm = rnd(E);
+    Floats rd((size_t) T * E);
+    launch(T, 1, 1024, [&] { nemo::k_tok_read(in.data(), 4, E, ws.data(), nrm.data(), rd.data(), 1e-5f); });
+    bool close = true;
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> v(E);
+        double s2 = 0;
+        for (int i = 0; i < E; ++i) {
+            for (int s = 0; s < 4; ++s) v[i] += (double) ws[s] * in[((size_t) t * 4 + s) * E + i];
+            s2 += v[i] * v[i];
+        }
+        for (int i = 0; i < E; ++i) close &= std::fabs(rd[(size_t) t * E + i] - v[i] * nrm[i] / std::sqrt(s2 / E + 1e-5)) < 1e-5;
+    }
+    CHECK(close);
 
     const int S = 3, n = 300;
     auto st = rnd((size_t) T * S * n);

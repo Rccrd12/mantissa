@@ -186,6 +186,9 @@ __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logi
 
 // blocks (b, r), 256 threads each: the experts row r reads from the pinned RAM, `bytes` each, to their places in the VRAM,
 // a warp 512 bytes in a row at a time
+// (FETCH_BLOCKS of 1024 threads keep enough on its way for a PCIe 4 link, on as few multiprocessors as that takes: the
+// others are the mixer's meanwhile)
+constexpr int FETCH_BLOCKS = 3;
 __global__ void k_tok_fetch(const unsigned char* const* __restrict__ from, unsigned char* __restrict__ room, size_t slot_bytes,
                             size_t bytes) {
     const size_t i0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x, step = (size_t) gridDim.x * blockDim.x;
@@ -194,7 +197,14 @@ __global__ void k_tok_fetch(const unsigned char* const* __restrict__ from, unsig
         const uint4* f = (const uint4*) from[p];
         if (!f) return;
         uint4* to = (uint4*) (room + p * slot_bytes);
-        for (size_t i = i0; i * 16 < bytes; i += step) to[i] = f[i];
+        for (size_t i = i0; i * 16 < bytes; i += 2 * step) {
+            const bool two = (i + step) * 16 < bytes;
+            uint4 b = {};
+            const uint4 a = f[i];
+            if (two) b = f[i + step];
+            to[i] = a;
+            if (two) to[i + step] = b;
+        }
     }
 }
 
@@ -220,15 +230,16 @@ __device__ __forceinline__ void tok_nap() {
 }
 
 // A block a row (256 threads): out = rms(sum_k wts[k] y_k) * norm over the row's picks, best first.  src: where each one's
-// m (at most 1024) outputs are, -1 on the GPU (y's row of the pick), else that row of the host's (yh).  Its graph may be
-// launched before the host has them: it waits until go is the step's number, and says so in held.  (volatile: the layers
-// share src and yh, and what this kernel read there for the layer before must not be read again)
+// m (at most 1024, a multiple of 4) outputs are, -1 on the GPU (y's row of the pick), else that row of the host's (yh).
+// Its graph may be launched before the host has them: it waits until go is the step's number, and says so in held.  The
+// host's memory is read past the caches (the layers share src and yh), each trip to it for as much as there is to ask
 __global__ void __launch_bounds__(256) k_tok_sum(const TokRow* __restrict__ row, const volatile unsigned* go,
                                                  volatile unsigned* held, const volatile int* src,
-                                                 const float* __restrict__ y, const volatile float* yh,
+                                                 const float* __restrict__ y, const float* yh,
                                                  const float* __restrict__ wts, const float* __restrict__ norm,
                                                  float* __restrict__ out, int used, int m, float eps) {
     __shared__ float red[8];
+    __shared__ int s_src[TOK_USED];
     const int r = blockIdx.x, tid = threadIdx.x;
     if (tid == 0) {
         const unsigned want = row[r].seq;
@@ -239,24 +250,61 @@ __global__ void __launch_bounds__(256) k_tok_sum(const TokRow* __restrict__ row,
         __threadfence_system();
     }
     __syncthreads();
-    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int k = 0; k < used; ++k) {
-        const size_t p = (size_t) r * used + k;
-        const int s = src[p];
-        const float w = wts[p];
+    const size_t p0 = (size_t) r * used;
+    if (tid < used) s_src[tid] = src[p0 + tid];
+    __syncthreads();
+    const bool on = tid * 4 < m;
+    float4 v[TOK_USED];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const size_t j = tid + i * 256;
-            if (j < (size_t) m) a[i] = fmaf(w, s < 0 ? y[p * m + j] : yh[(size_t) s * m + j], a[i]);
+    for (int k = 0; k < TOK_USED; ++k)
+        if (on && k < used) {
+            const int s = s_src[k];
+            v[k] = __ldcv((const float4*) (s < 0 ? y + (p0 + k) * m : yh + (size_t) s * m) + tid);
         }
+    float4 a = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int k = 0; k < TOK_USED; ++k)
+        if (on && k < used) {
+            const float w = wts[p0 + k];
+            a.x = fmaf(w, v[k].x, a.x);
+            a.y = fmaf(w, v[k].y, a.y);
+            a.z = fmaf(w, v[k].z, a.z);
+            a.w = fmaf(w, v[k].w, a.w);
+        }
+    const float q = rsqrtf(tok_sum256(a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w, red) / m + eps);
+    if (!on) return;
+    const float4 g = ((const float4*) norm)[tid];
+    ((float4*) (out + (size_t) r * m))[tid] = {a.x * q * g.x, a.y * q * g.y, a.z * q * g.z, a.w * q * g.w};
+}
+
+// k_hc_read for the rows of a step, a block of 1024 threads a row: y = rms(sum_s w[s] streams[s]) * norm.  n (at most 4096)
+// a multiple of 4
+__global__ void __launch_bounds__(1024) k_tok_read(const float* __restrict__ streams, int S, int n, const float* __restrict__ w,
+                                                   const float* __restrict__ norm, float* __restrict__ y, float eps) {
+    __shared__ float red[32];
+    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
+    const bool on = tid * 4 < n;
+    float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; on && s < S; ++s) {
+        const float4 x = ((const float4*) (streams + ((size_t) r * S + s) * n))[tid];
+        const float c = w[s];
+        v.x = fmaf(c, x.x, v.x);
+        v.y = fmaf(c, x.y, v.y);
+        v.z = fmaf(c, x.z, v.z);
+        v.w = fmaf(c, x.w, v.w);
     }
-    float ss = 0.0f;
+    float q = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) ss += a[i] * a[i];
-    const float q = rsqrtf(tok_sum256(ss, red) / m + eps);
+    for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    if (lane == 0) red[tid >> 5] = q;
+    __syncthreads();
+    q = red[lane];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        if (tid + i * 256 < m) out[(size_t) r * m + tid + i * 256] = a[i] * q * norm[tid + i * 256];
+    for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    q = rsqrtf(q / n + eps);
+    if (!on) return;
+    const float4 g = ((const float4*) norm)[tid];
+    ((float4*) (y + (size_t) r * n))[tid] = {v.x * q * g.x, v.y * q * g.y, v.z * q * g.z, v.w * q * g.w};
 }
 
 // k_hc_write of a + b
