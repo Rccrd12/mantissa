@@ -211,23 +211,44 @@ __global__ void __launch_bounds__(256) k_tok_guess(const float* __restrict__ log
     if (threadIdx.x == 0) pub->gflag = row[0].seq;
 }
 
+__device__ __forceinline__ void tok_nap() {
+#if defined(NEMO_ON_CPU)
+    std::this_thread::yield();
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __nanosleep(100);
+#endif
+}
+
 // A block a row (256 threads): out = rms(sum_k wts[k] y_k) * norm over the row's picks, best first.  src: where each one's
-// m (at most 1024) outputs are, -1 on the GPU (y's row of the pick), else that row of the host's (yh)
-__global__ void __launch_bounds__(256) k_tok_sum(const int* __restrict__ src, const float* __restrict__ y,
-                                                 const float* __restrict__ yh, const float* __restrict__ wts,
-                                                 const float* __restrict__ norm, float* __restrict__ out, int used, int m,
-                                                 float eps) {
+// m (at most 1024) outputs are, -1 on the GPU (y's row of the pick), else that row of the host's (yh).  Its graph may be
+// launched before the host has them: it waits until go is the step's number, and says so in held.  (volatile: the layers
+// share src and yh, and what this kernel read there for the layer before must not be read again)
+__global__ void __launch_bounds__(256) k_tok_sum(const TokRow* __restrict__ row, const volatile unsigned* go,
+                                                 volatile unsigned* held, const volatile int* src,
+                                                 const float* __restrict__ y, const volatile float* yh,
+                                                 const float* __restrict__ wts, const float* __restrict__ norm,
+                                                 float* __restrict__ out, int used, int m, float eps) {
     __shared__ float red[8];
     const int r = blockIdx.x, tid = threadIdx.x;
+    if (tid == 0) {
+        const unsigned want = row[r].seq;
+        if (*go != want) {
+            if (r == 0) *held = want;
+            while (*go != want) tok_nap();
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
     float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int k = 0; k < used; ++k) {
         const size_t p = (size_t) r * used + k;
         const int s = src[p];
-        const float* v = s < 0 ? y + p * m : yh + (size_t) s * m;
         const float w = wts[p];
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            if (tid + i * 256 < m) a[i] = fmaf(w, v[tid + i * 256], a[i]);
+        for (int i = 0; i < 4; ++i) {
+            const size_t j = tid + i * 256;
+            if (j < (size_t) m) a[i] = fmaf(w, s < 0 ? y[p * m + j] : yh[(size_t) s * m + j], a[i]);
+        }
     }
     float ss = 0.0f;
 #pragma unroll

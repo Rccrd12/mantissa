@@ -8,15 +8,19 @@
 //             the layer), the layers without experts in between, then the next layer with experts: router, picks, their
 //             publication to the host, the experts the cache holds, the mixer, the shared expert
 //   the host  waits for the publication alone, has the lane compute the absent experts into memory the GPU reads, writes
-//             where each of the ten outputs is, and launches graph m + 1
+//             where each of the ten outputs is, and lets graph m + 1 go on
 //   the last  the end of the last layer with experts, the layers after it, the output head, the logits to the host
-// The GPU works on the mixer and the shared expert while the lane has the layer's absent experts.
+// The GPU works on the mixer and the shared expert while the lane has the layer's absent experts.  Graph m + 1 is launched
+// ahead, before the host has its part of layer m: its first kernel waits for a word of the host's memory, so that a launch
+// is never what the GPU waits for.  Not after a step where the lane was long over a layer (experts read from a slow disk):
+// Windows stops a kernel that takes two seconds.
 //
 // The expert table the GPU reads changes only between two steps (its first kernel applies the changes), so the host knows
 // what each layer finds.  An expert admitted to the cache is copied into its slot on another stream, and joins the table
 // at the first step after its copy is done.
 //
 //   NEMO_STEP=0/1        this path off or on
+//   NEMO_AHEAD=0/1       a graph launched before the host's part of the layer is done (on)
 //   NEMO_STEP_GUESS=0/1  the next layer's experts guessed and read ahead from the file (on where the RAM can't hold them)
 
     struct TokStep {
@@ -32,6 +36,10 @@
         nemo::TokPub *pub = nullptr, *d_pub = nullptr;             // [moe][GRAPH_T]
         float *logits = nullptr, *d_logits = nullptr;              // [GRAPH_T][n_vocab]
         volatile unsigned *done = nullptr, *d_done = nullptr;      // the logits' flag
+        // [moe * FLAG] the host's part of a layer is done; the GPU had to wait for it
+        volatile unsigned *go = nullptr, *d_go = nullptr, *held = nullptr, *d_held = nullptr;
+        bool ahead = true;
+        double longest = 1.0;                                      // the last step's longest wait for the lane (s)
         // on the GPU
         nemo::TokRow* row = nullptr;                               // [GRAPH_T]
         int* tab = nullptr;                                        // [moe][n_expert] an expert's slot, -1: not in the cache
@@ -54,7 +62,7 @@
         double t_start = 0, t_launch = 0, t_flag = 0, t_cpu = 0, t_end = 0;
         long steps = 0;
     } tok;
-    static constexpr int DELTAS = 1024;
+    static constexpr int DELTAS = 1024, FLAG = 32;   // (FLAG: words between two flags, a line of their own)
     static constexpr unsigned ASK_AGAIN = 256;   // (the steps after which an expert may have left the RAM)
 
     template <class P> static void mapped(P*& h, P*& d, size_t n) {
@@ -99,6 +107,9 @@
         mapped(tok.pub, tok.d_pub, nm * T);
         mapped(tok.logits, tok.d_logits, T * n_vocab);
         mapped(tok.done, tok.d_done, 64);
+        mapped(tok.go, tok.d_go, nm * FLAG);
+        mapped(tok.held, tok.d_held, nm * FLAG);
+        tok.ahead = env_on("NEMO_AHEAD", true);
         CK(cudaMalloc(&tok.row, T * sizeof(nemo::TokRow)));
         CK(cudaMalloc(&tok.tab, nm * n_expert * 4));
         CK(cudaMemset(tok.tab, 0xff, nm * n_expert * 4));
@@ -233,7 +244,7 @@
                                                                 n_stream, E);
         } else {
             Layer& l = L[tok.moe[m - 1]];
-            nemo::k_tok_sum<<<T, 256, 0, s>>>(tok.d_src, tok.e_dn, tok.d_yh, tok.wts, l.routed_norm, acc_b, n_used, latent, eps);
+            nemo::k_tok_sum<<<T, 256, 0, s>>>(tok.row, tok.d_go + (m - 1) * FLAG, tok.d_held + (m - 1) * FLAG, tok.d_src, tok.e_dn, tok.d_yh, tok.wts, l.routed_norm, acc_b, n_used, latent, eps);
             lin({{&l.lat_up, bup}}, acc_b, T);
             nemo::k_tok_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_ffn_mix, l.hc_ffn_write, f_b, bup, sst, E);
         }
@@ -484,13 +495,17 @@
         input_rows(toks, T, p, tok.rows, E);
         lap(tok.t_start);
         LaneJob jobs[GRAPH_T * nemo::TOK_USED];
+        const bool ahead = tok.ahead && tok.longest < 0.1;
+        double longest = 0.0;
+        tok_launch(gs[0]);
         for (int m = 0; m < (int) tok.moe.size(); ++m) {
-            tok_launch(gs[m]);
+            if (ahead) tok_launch(gs[m + 1]);
             lap(tok.t_launch);
             const nemo::TokPub* pub = tok.pub + (size_t) m * GRAPH_T;
             for (int t = 0; t < T; ++t) tok_wait(&pub[t].flag, seq);
             lap(tok.t_flag);
             if (m == 0) store_go();
+            const double t_lane = now_s();
             const int li = tok.moe[m];
             const Layer& l = L[li];
             const int* where = tok.where.data() + (size_t) m * n_expert;
@@ -546,10 +561,14 @@
                 for (int j = 0; j < ne; ++j) miss(jobs[j].e);
             }
             store.brought_n += brought;
-            if (store.on && ne + brought > 0) store_balance();
+            if (store.on && ne + brought > 0) store_balance(ahead ? tok.held[m * FLAG] == seq : cudaStreamQuery(s) == cudaSuccess);
+            std::atomic_thread_fence(std::memory_order_release);
+            tok.go[m * FLAG] = seq;
+            longest = std::max(longest, now_s() - t_lane);
             lap(tok.t_cpu);
+            if (!ahead) tok_launch(gs[m + 1]);
         }
-        tok_launch(gs.back());
+        tok.longest = longest;
         pos = p + T;
         // (the next step's cache, while the GPU works on the output head)
         store_step();

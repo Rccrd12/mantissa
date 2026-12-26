@@ -232,9 +232,8 @@
         store.next.clear();
         store.cv.notify_all();
     }
-    // a layer's lane is done: the GPU has waited for it, or is still at its own part
-    void store_balance() {
-        const bool idle = cudaStreamQuery(s) == cudaSuccess;
+    // a layer's lane is done: the GPU has waited for it (idle), or is still at its own part
+    void store_balance(bool idle) {
         ++store.asked_n;
         store.idle_n += idle;
         if (store.adapt) store.share = std::min(1.0, std::max(0.05, store.share * (idle ? 1.04 : 0.99)));

@@ -187,7 +187,8 @@ static void test_pick() {
 
 static void test_sum_write() {
     const int T = 2, used = 10, m = 768;
-    const auto y = rnd((size_t) T * used * m), yh = rnd((size_t) 4 * m), wts = rnd((size_t) T * used), norm = rnd(m);
+    auto yh = rnd((size_t) 4 * m);
+    const auto y = rnd((size_t) T * used * m), wts = rnd((size_t) T * used), norm = rnd(m);
     std::vector<int> src((size_t) T * used, -1);
     src[3] = 0; src[9] = 1; src[10] = 3; src[14] = 2;
     Floats got((size_t) T * m), want(got.size());
@@ -202,9 +203,30 @@ static void test_sum_write() {
         const float r = rsqrtf(block_tree(sq) / m + 1e-5f);   // (k_rms_rows)
         for (int j = 0; j < m; ++j) want[(size_t) t * m + j] = a[j] * r * norm[j];
     }
-    launch(T, 1, 256, [&] {
-        nemo::k_tok_sum(src.data(), y.data(), yh.data(), wts.data(), norm.data(), got.data(), used, m, 1e-5f);
+    const std::vector<nemo::TokRow> row(T, {5, 6, 7u, 0});
+    volatile unsigned go = 7, held = 0;
+    const auto sum = [&] {
+        launch(T, 1, 256, [&] {
+            nemo::k_tok_sum(row.data(), &go, &held, src.data(), y.data(), yh.data(), wts.data(), norm.data(), got.data(), used, m, 1e-5f);
+        });
+    };
+    sum();
+    CHECK(same_bits(got, want) && held == 0);
+    // launched ahead: the sources and the host's outputs come once it waits
+    const std::vector<int> then = src;
+    const Floats yh_then = yh;
+    std::fill(src.begin(), src.end(), -1);
+    std::fill(yh.begin(), yh.end(), 0.0f);
+    go = 6;
+    std::thread host([&] {
+        while (held != 7) std::this_thread::yield();
+        src = then;
+        yh = yh_then;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        go = 7;
     });
+    sum();
+    host.join();
     CHECK(same_bits(got, want));
 
     const int S = 3, n = 300;
