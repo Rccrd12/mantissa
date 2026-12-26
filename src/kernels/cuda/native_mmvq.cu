@@ -1043,12 +1043,8 @@ struct SmallTraits {
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int k) { return small_q8_dot(r.w, x, k); }
 };
 
-// NW warps per block and ROWS rows per block. The EXACT layout (NW = 4, ROWS = 1, or 4 for small K) is the
-// ncols = 1 layout and keeps every column bitwise equal to a single-column call. The UPSTREAM layout is
-// llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,
-// equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
-bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
-
+// NW warps per block and ROWS rows per block: NW = 4, ROWS = 1 (or 4 for small K) is the ncols = 1 layout and keeps
+// every column bitwise equal to a single-column call.
 template<typename F, int NCOLS, int NW, int ROWS>
 __launch_bounds__(NW * WARP, 1)
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
@@ -1099,12 +1095,6 @@ template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    if (!g_multi_exact) {
-        constexpr int NW = NCOLS <= 4 ? 4 : 2;
-        const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
-        native_mmvq_multi_kernel<F, NCOLS, NW, 2><<<blocks, dim3(WARP, NW), 0, s>>>(w, x, y, n_in, n_out);
-        return;
-    }
     const dim3 threads(WARP, WARPS);
     if (n_in / F::DIV < F::BPI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
@@ -1193,9 +1183,6 @@ void small_f32(const void* weights, const float* x, void* scratch_q8_1,
 }
 
 } // namespace
-
-void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
-bool native_mmvq_multi_exact() { return g_multi_exact; }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
     validate_shape(n_in, ncols);

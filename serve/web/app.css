@@ -162,8 +162,11 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .chat-head { height: 56px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 12px 0 14px; }
 .chat-head__left, .chat-head__right { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .chat-head__left { flex: 1; }
-/* the chat's title, right of the model: a click renames it */
-.chat-head__title { flex: 0 1 auto; min-width: 0; height: 34px; margin-left: 6px; padding: 0 10px; border: 0; border-radius: var(--mt-r-ctl, 8px);
+/* the chat's title, right of the model: a click renames it.  With the Preview open there may be no room left to read it:
+   then it goes (the sidebar has it, Rename is in the chat's options) */
+.chat-head__name { flex: 1 1 0; min-width: 0; margin-left: 6px; display: flex; container: chat-name / inline-size; }
+@container chat-name (max-width: 90px) { .chat-head__title { display: none; } }
+.chat-head__title { flex: 0 1 auto; min-width: 0; height: 34px; padding: 0 10px; border: 0; border-radius: var(--mt-r-ctl, 8px);
                     background: transparent; color: var(--st-ink-soft); font-size: 14px; font-weight: 500; text-align: left; white-space: nowrap;
                     overflow: hidden; text-overflow: ellipsis; transition: background 120ms var(--st-ease), color 120ms var(--st-ease); }
 .chat-head__title:hover { background: var(--mt-quiet-hover, var(--st-fill-hover)); color: var(--st-ink); }

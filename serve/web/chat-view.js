@@ -128,7 +128,7 @@ function Header({empty}) {
         ${c ? html`<span class="head-cap__rule" aria-hidden="true"></span><${Meter} c=${c}/>` : null}
         <${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>
       </span>
-      <button type="button" class="chat-head__title" title="Rename this chat" onClick=${() => renameChat(S.current)}>${chatTitle(S.current)}</button>`}
+      <span class="chat-head__name"><button type="button" class="chat-head__title" title="Rename this chat" onClick=${() => renameChat(S.current)}>${chatTitle(S.current)}</button></span>`}
     </div>
     <div class="chat-head__right">
       ${empty ? null : html`<button type="button" class="icon-btn" aria-label="Preview" title="Preview" aria-pressed=${String(previewOpen())}

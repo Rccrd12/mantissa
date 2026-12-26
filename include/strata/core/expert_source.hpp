@@ -39,13 +39,9 @@
 
 namespace strata::core {
 
-class RemoteExperts;
 class GgufExpertSource;
 
 namespace detail {
-
-/// Sentinel used by the pure complement planner for a blob that remains in the mmap fallback.
-inline constexpr uint64_t kNoCacheComplement = ~uint64_t{0};
 
 /// Required cgroup-v2 usage counters for the conservative cache-reclaim allowance.
 struct CgroupMemoryStat {
@@ -59,19 +55,6 @@ struct CgroupMemoryStat {
 /// Calculate additional bytes under a finite cgroup limit after reclaiming only clean inactive file cache.
 /// Returns false when the required memory.stat counters were unavailable.
 bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64_t& bytes);
-
-/// Build compact offsets for experts absent from both the primary GPU cache and an optional second GPU tier.
-/// Kept CPU-only so selection and byte accounting can be tested without initializing a GPU.
-bool make_cache_complement_plan(
-    int64_t n_layers, int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
-    const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
-    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs,
-    std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err);
-
-/// Resolve one blob through the compact copy when present, otherwise preserve its exact mapped-file fallback.
-const uint8_t* cache_complement_blob_or_fallback(
-    size_t index, const std::vector<uint64_t>& offsets, const uint8_t* complement_host,
-    const uint8_t* mapped_fallback);
 
 /// The drive probe's choice: of the reads-at-once counts tried (ascending) and the MB/s each reached, the fewest within
 /// `tol` (0.03: 3%) of the fastest - a drive that gains nothing from more reads in flight keeps few threads.  0: none
@@ -152,8 +135,6 @@ struct GpuPlanSink {
 struct ExpertDispatch {
     strata::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
-    RemoteExperts* remote[3] = {}; ///< optional CUDA1..3 tiers for otherwise CPU-served rows
-    int remote_count = 0;
     int64_t n_expert = strata::kernels::cpu::NE;
 
     /// Counters, for the driver to report rather than for control flow.
@@ -218,8 +199,6 @@ struct ExpertDispatch {
     /// of what the device hit path reads.  When set, the pool leaves a resident expert's row at zero (the GPU
     /// computes it) without any `Launch` callback.
     const int32_t* host_res = nullptr;
-    /// Plan v0.3 P4: split every expert by rows across the pool's threads (default on; A/B `--no-split-rows`).
-    bool split_rows = true;
 
     // ================================ R4.2d: DID THE GPU ACTUALLY START? ================================
     //
@@ -236,10 +215,6 @@ struct ExpertDispatch {
     void* hit_done = nullptr;      ///< cudaEvent_t, created at session setup
     int64_t hit_ready = 0;         ///< layers where the hit work was DONE by the time the pool returned
     int64_t hit_late = 0;          ///< layers where it was not
-    /// The candidate fix, as an A/B arm: enter the driver once right after the hit launch.  If submission is
-    /// lazy, this starts the GPU work before the pool instead of after it.
-    bool hit_poke = false;
-    bool hit_cpu_order = false;    ///< experimental CPU-order GPU expert arithmetic; opt-in only
     int64_t n_hits = 0;                    ///< this layer's hits
     /// Set by `Launch` and consumed by `Combine`, so a `Combine` with no `Launch` in front of it cannot
     /// add a stale buffer into `parts`.
@@ -335,11 +310,6 @@ public:
     /// The size check is not a formality: a short file would fault at the END of a long sequence, and an
     /// over-long one means the pack is not the one the geometry came from.  Refuses with the two numbers.
     bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
-    /// Pin a compact host mirror of experts absent from a fully filled static GPU cache. The mmap remains open
-    /// as a fallback for later cache reloads. This is opt-in because the complement may still be a large allocation.
-    bool pin_cache_complement(
-        const ExpertCache& cache, std::string& err, bool pin = true,
-        const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {});
     void close();
 
     /// **OS PAGE-IN FOR THIS LAYER'S ROUTED BLOBS, ISSUED BEFORE THE POOL ASKS FOR THEM.**
@@ -352,15 +322,11 @@ public:
     ///
     /// Best-effort by contract, like every prefetch: `PrefetchVirtualMemory` on Windows,
     /// `posix_fadvise(WILLNEED)` on Linux; both queue the read and return, and a failure means the pages fault
-    /// at first touch, which is the behaviour without this call.  Blobs already resident in the cache
-    /// complement are skipped, since they are not read off the mapping at all.
+    /// at first touch, which is the behaviour without this call.
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
-    uint64_t pinned_bytes() const { return complement_pinned_ ? complement_bytes_ : 0; }
-    uint64_t resident_bytes() const { return complement_bytes_; }
-    bool complement_pinned() const { return complement_pinned_; }
     /// Blob page-ins queued since open - attempts, not landings: an advisory prefetch is queued and the OS
     /// decides what it is worth, so the count is what the source ASKED for.  Reported for the same reason
     /// `reads()` is: a prefetch that fires but never lands is a silent stall, and counting it is how that is
@@ -368,8 +334,6 @@ public:
     int64_t prefetched() const { return prefetched_; }
 
     const uint8_t* blob(int64_t layer, int64_t expert) override;
-    bool pinned(int64_t layer, int64_t expert) const override;
-    const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
 
     /// Blobs touched, for the driver to report.  With `h = 0` this is `48 * k` per token and the number is only
     /// interesting once Phase 3 makes it not so.
@@ -377,20 +341,12 @@ public:
 
 private:
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
-    static constexpr uint64_t kNoComplement = detail::kNoCacheComplement;
     const uint8_t* base_ = nullptr;
     int64_t blobs_ = 0;
     int64_t n_layers_ = 0;
     int64_t n_expert_ = 0;
     uint64_t mapped_bytes_ = 0;
     std::vector<uint64_t> layer_offsets_, layer_blob_bytes_;
-    void* complement_arena_ = nullptr;
-    const uint8_t* complement_host_ = nullptr;
-    const uint8_t* complement_device_ = nullptr;
-    uint64_t complement_bytes_ = 0;
-    std::vector<uint64_t> complement_offsets_;
-    bool complement_pinned_ = false;
-    bool complement_ready_ = false;
     int64_t reads_ = 0;
     /// Dedup + staging scratch for `begin_layer`, sized ONCE at open: the multi-token dispatch passes
     /// `n_tok * k` ids and a prefill window can route every expert of a layer, so a stack array is wrong and

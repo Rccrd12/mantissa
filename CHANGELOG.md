@@ -113,6 +113,12 @@ engine, 8 of Mistral. Each brought back what a faster path had replaced, to comp
 are the ones that stay, and what still runs on other cards or short prompts stays with them. `NEMO_MMQ_MIN` and
 `NEMO_ADMIT_ASYNC` stay for tests: with them two runs of Mistral write the same tokens.
 
+**70 command-line options of the engines are gone too**: 62 of Qwen, 7 of Gemma 4 and the models that share its engine, 1
+of Mistral. Most turned off a faster path or timed one stage of it. A config that still has one starts as before: the
+engine says that the option no longer exists and ignores it. With them went the expert caches on a second, third and
+fourth graphics card (`--expert-cache-device1` to `3`) and `--split-device`: a model split over more cards uses the next
+visible ones. The options that check an engine's answers stay.
+
 ## 2.1.0 (2026-12-21)
 
 **Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page

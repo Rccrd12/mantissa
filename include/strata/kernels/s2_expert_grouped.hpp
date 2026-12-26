@@ -73,12 +73,6 @@ void moe_hit_grouped_s2(const uint8_t* blob_base, const int32_t* slot_index, con
                         int64_t n_hits, int64_t blob_bytes, const uint8_t* x_q8_0, void* scratch, float* out,
                         void* stream, const float* x_scales = nullptr);
 
-/// Experimental CPU-order implementation. Eight CUDA lanes reproduce the CPU VNNI accumulator lanes,
-/// fused multiply-add order, separate correction, and final horizontal reduction. The input must use
-/// the CPU quantization contract and fp32 scales. SiLU uses accurate CUDA expf, which can differ from
-/// the CPU math library by last bits. End-to-end correctness must be checked against the C1 oracle.
-/// Validate both intermediate quantization and final outputs.
-/// Optional gate_up_trace receives [all gates | all ups] before SiLU, for parity diagnostics only.
 /// Plan v0.3 P4 token graph: the hit path with NO host step.  `moe_hit_select` builds this layer's hit list
 /// from the routed `ids` and the static residency row (`res_row[e]` = slot or -1) into `slot`/`dst`/`count`
 /// (device); `moe_hit_grouped_s2_dev` is `moe_hit_grouped_s2` sized for `cap` hits that reads the real count
@@ -113,9 +107,5 @@ void moe_hit_select_multi(const int32_t* ids, const int32_t* res_row, int n, int
 void moe_hit_grouped_s2_multi(const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index,
                               const int32_t* d_count, int64_t cap, int64_t blob_bytes, const uint8_t* x_q8_0,
                               const float* x_scales, int k_per_token, void* scratch, float* out, void* stream);
-void moe_hit_grouped_s2_cpu_order(const uint8_t* blob_base, const int32_t* slot_index,
-                                 const int32_t* dst_index, int64_t n_hits, int64_t blob_bytes,
-                                 const uint8_t* x_q8_0, void* scratch, float* out, void* stream,
-                                 const float* x_scales, float* gate_up_trace = nullptr);
 
 }  // namespace strata::kernels
