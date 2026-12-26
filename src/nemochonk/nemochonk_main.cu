@@ -3252,7 +3252,7 @@ struct Engine : RowBufs {
     void embed_rows(const int* toks, int T, float* rows, size_t stride) const {
         if (T <= 0) return;
         const int ty = embd->type;
-        if (T == 1 || ty == 8 || ty == 0 || ty == 1 || !k::embed_supported(ty)) {
+        if (T <= GRAPH_T || ty == 8 || ty == 0 || ty == 1 || !k::embed_supported(ty)) {
             for (int t = 0; t < T; ++t) embed_row(toks[t], rows + (size_t) t * stride);
             return;
         }

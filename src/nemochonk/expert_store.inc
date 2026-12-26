@@ -195,7 +195,36 @@
         for (const auto& t : g->tensors())
             if (t.name.find("_exps.") == std::string::npos && t.name.find("token_embd") == std::string::npos)
                 g4cpu::drop_mapped(g->tensor_data(t), strata::ggml_row_bytes(t.type, t.shape[0]) * t.elements() / t.shape[0]);
+        store_warm(jobs.size() < want.size());
         return (int) jobs.size();
+    }
+    // the experts that are neither in the VRAM nor pinned, read once behind the first requests' back: the system keeps them in
+    // the RAM nobody uses, where the lane finds them without the disk
+    void store_warm(bool any) {
+        if (!any) return;
+        std::vector<int> rest;
+        for (int x = 0; x < (int) store.of.size(); ++x)
+            if (store.state[x] == 0 && slot_of.find(tok.moe[x / n_expert] << 16 | x % n_expert) == slot_of.end()) rest.push_back(x);
+        std::stable_sort(rest.begin(), rest.end(), [&](int a, int b) { return store_picks(a) > store_picks(b); });
+        // (as many as fit, 1 GB aside, the most picked)
+        const double room = (double) g4cpu::free_ram_bytes() - 1073741824.0;
+        rest.resize(std::min(rest.size(), (size_t) std::max(0.0, room / slot_bytes)));
+        std::sort(rest.begin(), rest.end());
+        std::thread([this, rest] {
+            const double t0 = now_s();
+            std::atomic<size_t> at{0};
+            std::vector<std::thread> th;
+            for (int t = 0; t < 4; ++t)
+                th.emplace_back([&] {
+                    strata::moe::FileReads rd;
+                    if (!rd.open(exp_files, 1)) return;
+                    std::vector<uint8_t> b(slot_bytes);
+                    for (size_t i; (i = at.fetch_add(1)) < rest.size();)
+                        read_expert(rd, 0, L[tok.moe[rest[i] / n_expert]], rest[i] % n_expert, b.data());
+                });
+            for (auto& t : th) t.join();
+            std::fprintf(stderr, "nemochonk: the other %zu experts read into the system's file cache, %.1f s\n", rest.size(), now_s() - t0);
+        }).detach();
     }
     // once a step's last layer with experts is done, before its absent experts (tok.missed) are forgotten: the experts that
     // came in, and which ones to bring in next

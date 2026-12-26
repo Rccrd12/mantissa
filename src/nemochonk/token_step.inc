@@ -66,7 +66,7 @@
         std::vector<std::pair<int, int>> missed;                   // (layer, expert) the last step computed on the CPU
         std::vector<unsigned> asked;                               // [moe * n_expert] the step an absent expert was last asked of the file
         // NEMO_PROFILE: the last kinds of time a step has
-        double t_start = 0, t_launch = 0, t_flag = 0, t_cpu = 0, t_end = 0;
+        double t_start = 0, t_launch = 0, t_flag = 0, t_cpu = 0, t_next = 0, t_end = 0;
         long steps = 0;
         // the lane's layers: [0] every expert in RAM of ours, [1] one or more read from the file
         struct { long n = 0, late = 0; double t = 0, most = 0; } lane[2];
@@ -407,11 +407,10 @@
         }
         c.clear();
     }
-    // the GPU's table as the cache is now: what changed since the last step
+    // the GPU's table as the cache is now: what changed since the last step's (tok.touched, until a step has taken it)
     void tok_table() {
         tok.key.resize(n_slots, -1);
         auto& ch = tok.touched;
-        ch.clear();
         const auto entry = [&](int key) { return tok.nth[key >> 16] * n_expert + (key & 0xFFFF); };
         // (an expert out of the cache: in the pinned RAM, or nowhere)
         const auto out = [&](int e) { return store.on && store.of[e] >= 0 ? -2 - store.of[e] : -1; };
@@ -544,8 +543,7 @@
         if (gs.empty()) tok_capture(T, sel);
         for (int t = 0; t < T; ++t)
             if (toks[t] < 0 || toks[t] >= n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
-        adm_poll(true);
-        tok_table();
+        tok_table();   // (most of it since the last step's end)
         const unsigned seq = ++tok.seq ? tok.seq : ++tok.seq;   // (0: the flags as they are made)
         tok.in->pos = p;
         tok.in->seq = seq;
@@ -556,6 +554,7 @@
         const bool ahead = tok.ahead && tok.longest < 0.1;
         double longest = 0.0;
         tok_launch(gs[0]);
+        tok.touched.clear();
         for (int m = 0; m < (int) tok.moe.size(); ++m) {
             if (ahead) tok_launch(gs[m + 1]);
             lap(tok.t_launch);
@@ -643,8 +642,11 @@
         tok.longest = longest;
         pos = p + T;
         // (the next step's cache, while the GPU works on the output head)
+        adm_poll(true);
         store_step();
         tok_admit();
+        tok_table();
+        lap(tok.t_next);
         if (want_logits || all_logits) {
             tok_wait(tok.done, seq);
             if (all_logits) all_at = tok.logits;
@@ -667,8 +669,8 @@
         if (!prof || tok.steps == 0) return;
         const double k = 1e3 / tok.steps;
         std::fprintf(stderr, "nemochonk: per step in graphs (%ld): start %.2f ms, launches %.2f, waits for the picks %.2f, picks and "
-                     "CPU lane %.2f, last graph and logits %.2f\n", tok.steps, k * tok.t_start, k * tok.t_launch, k * tok.t_flag,
-                     k * tok.t_cpu, k * tok.t_end);
+                     "CPU lane %.2f, the next step's cache %.2f, logits %.2f\n", tok.steps, k * tok.t_start, k * tok.t_launch,
+                     k * tok.t_flag, k * tok.t_cpu, k * tok.t_next, k * tok.t_end);
         for (int f = 0; f < 2; ++f)
             if (const auto& a = tok.lane[f]; a.n > 0)
                 std::fprintf(stderr, "nemochonk: CPU lane, layers with %s: %.1f a step, %.0f us each, %.0f the longest, %.1f%% over %.0f us\n",
