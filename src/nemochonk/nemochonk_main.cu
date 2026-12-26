@@ -1754,8 +1754,8 @@ struct Engine : RowBufs {
         g_pre.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
         g_post.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
         g_route.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
-        if (mtp) {
-            if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
+        guess_init();
+        if (mtp || copies)
             for (int i = 0; i < n_layer; ++i) {
                 Layer& l = L[i];
                 if (l.mixer != Mixer::Gdp) continue;
@@ -1764,8 +1764,9 @@ struct Engine : RowBufs {
                     l.snap_conv[j] = dalloc((size_t) 3 * C);
                 }
             }
+        if (mtp) {
+            if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
             m_hin = dalloc((size_t) (std::max(rows_cfg, SMALL_T) + GRAPH_T + MTP_REST_ROWS) * E);
-            guess_init();
             logits_all = dalloc((size_t) (GRAPH_T) * n_vocab);
             h_logits_all.resize((size_t) GRAPH_T * n_vocab);
             std::fprintf(stderr, "nemochonk: MTP on, %d guesses a step\n", mtp_draft);
@@ -4316,11 +4317,11 @@ int main(int argc, char** argv) {
         e.lane_calls = 0;
         std::fill(e.lane_ph, e.lane_ph + 5, 0.0);
         std::vector<int> gen;
-        if (e.mtp && !keep_all && n_gen > 0) {
+        if (e.guesses() && !keep_all && n_gen > 0) {
             int a = argmax(e.h_logits), P = (int) toks.size();
             e.guess_start(toks.data(), toks.size(), eos);
             gen.push_back(a);
-            while ((int) gen.size() < n_gen && !is_eos(a) && P + e.mtp_draft + 1 <= e.max_ctx) {
+            while ((int) gen.size() < n_gen && !is_eos(a) && P + (e.mtp ? e.mtp_draft : 0) + 1 <= e.max_ctx) {
                 const std::vector<int> out = e.mtp_round(a, P, [&](const float* lg) { return g4cpu::peak(lg, e.n_vocab); });
                 P += (int) out.size();
                 bool end = false;
@@ -4345,8 +4346,8 @@ int main(int argc, char** argv) {
                      toks.size(), t1 - t0, toks.size() / std::max(1e-9, t1 - t0), gen.size(),
                      gen.size() / std::max(1e-9, t2 - t1));
         e.report();
-        if (e.mtp)
-            std::fprintf(stderr, "nemochonk: MTP %ld steps, %ld of %ld guesses kept (%.1f%%), %.2f tokens a step, %ld steps "
+        if (e.guesses())
+            std::fprintf(stderr, "nemochonk: %ld steps, %ld of %ld guesses kept (%.1f%%), %.2f tokens a step, %ld steps "
                          "without a guess, %ld with the head at rest\n",
                          e.mtp_rounds, e.mtp_accepted, e.mtp_drafted, 100.0 * e.mtp_accepted / std::max(1L, e.mtp_drafted),
                          (double) (e.mtp_accepted + e.mtp_rounds) / std::max(1L, e.mtp_rounds), e.mtp_skipped, e.mtp_rested);
@@ -4685,8 +4686,8 @@ int main(int argc, char** argv) {
             ++n_out;
         };
         const long acc0 = e.mtp_accepted, off0 = e.mtp_drafted;
-        if (e.mtp && max_new > 0) {
-            // (with the MTP head: each step emits the guesses the sampler agrees with and one token more)
+        if (e.guesses() && max_new > 0) {
+            // (each step emits the guesses the sampler agrees with and one token more)
             int a = sample(e.h_logits.data());
             emit(a);
             e.guess_start(ctx_ids.data(), ctx_ids.size(), eos);
@@ -4696,7 +4697,7 @@ int main(int argc, char** argv) {
                 if (n_out >= max_new) break;
                 if (stop_flag) { reason = "cancel"; break; }
                 const int P = (int) ctx_ids.size();
-                if (P + e.mtp_draft + 1 > e.max_ctx) { reason = "length"; break; }
+                if (P + (e.mtp ? e.mtp_draft : 0) + 1 > e.max_ctx) { reason = "length"; break; }
                 const std::vector<int> out = e.mtp_round(a, P, sample);
                 ctx_ids.push_back(a);
                 ctx_ids.insert(ctx_ids.end(), out.begin(), out.end() - 1);
@@ -4711,6 +4712,7 @@ int main(int argc, char** argv) {
                     if (fed_extra) { ctx_ids.clear(); e.reset(); }
                     break;
                 }
+                if (!e.mtp && ctx_ids.size() / e.ckpt_every > (size_t) P / e.ckpt_every) e.ckpt_save((int) ctx_ids.size());
                 a = out.back();
             }
         } else {

@@ -3,19 +3,23 @@
 //
 //   NEMO_SPEC=0/1    this, or two guesses of the MTP head kept above a fixed chance (mtp_round's; on with NEMO_STEP=1)
 //   NEMO_COPIES=0/1  guesses copied from the text so far too: where its last tokens were there before, the ones that
-//                    followed them.  They cost no step of the head (on with NEMO_SPEC=1)
+//                    followed them.  They cost no step of the head, and with NEMO_STEP=1 they don't need one (on with
+//                    NEMO_SPEC=1)
 
     bool spec = false;
     nemo::GuessPolicy policy;
     std::unique_ptr<strata::spec::SuffixDrafter> copies;
     std::vector<int> ends;                             // (the tokens that end an answer)
     long copy_rounds = 0, copied = 0, copies_kept = 0;
-    void guess_init() {   // (with the MTP head: its buffers hold what a step's guesses need)
+    void guess_init() {
         static_assert(GRAPH_T <= nemo::GuessPolicy::kRows);
-        spec = env_on("NEMO_SPEC", env_on("NEMO_STEP", false));
+        spec = env_on("NEMO_SPEC", env_on("NEMO_STEP", false)) && (mtp || tok.on);
+        if (!mtp) policy.headless();
         if (spec && env_on("NEMO_COPIES", true))
             copies = std::make_unique<strata::spec::SuffixDrafter>(3, 64, (size_t) max_ctx + 4096);
     }
+    // whether a step may check guesses: the MTP head's, or only copies, which the graphs' steps check
+    bool guesses() const { return mtp || (copies && tok_ready(1)); }
     // an answer starts after these tokens (a picture's are below 0)
     void guess_start(const int* toks, size_t n, const std::vector<int>& eos) {
         ends = eos;
@@ -34,7 +38,7 @@
 
     // mtp_round with the guesses the policy finds worth it: copies, the head's, or none
     std::vector<int> guess_round(int a, int P, const std::function<int(const float*)>& pick) {
-        if (pend_n == 0 || pend_pos + pend_n != P) die("the MTP head is behind the trunk");
+        if (mtp && (pend_n == 0 || pend_pos + pend_n != P)) die("the MTP head is behind the trunk");
         const double t0 = now_s();
         const int most = std::min(GRAPH_T - 1, max_ctx - P - 1);
         int d[GRAPH_T] = {a}, k = 0, match = 0;        // (d: a, then its guesses)
@@ -46,7 +50,7 @@
         }
         const bool by_copy = k > 0, by_head = !by_copy && most > 0 && policy.head();
         const int room = std::min(TMAX, GRAPH_T + MTP_REST_ROWS);
-        if (by_head || pend_n + k + 1 > room) {        // (the head reads the rows it hasn't yet, and guesses if asked)
+        if (by_head || (mtp && pend_n + k + 1 > room)) {   // (the head reads the rows it hasn't yet, and guesses if asked)
             pend_tok.push_back(a);
             mtp_step(pend_tok.data(), m_hin, pend_n, pend_pos, by_head);
             if (by_head) {
@@ -68,7 +72,7 @@
             pend_pos = P;
             pend_n = 0;
             pend_tok.clear();
-        } else {
+        } else if (mtp) {
             pend_tok.push_back(a);
         }
         const double t1 = now_s();
@@ -95,6 +99,7 @@
         mtp_accepted += kept;
         if (kept < k) mtp_rewind(kept);
         pos = P + kept + 1;
+        if (!mtp) return out;
         // (the outputs at P .. P + kept: the head's next rows, with the tokens after them)
         CK(cudaMemcpyAsync(m_hin + (size_t) pend_n * E, hid_b, (size_t) (kept + 1) * E * 4, cudaMemcpyDeviceToDevice, s));
         pend_tok.insert(pend_tok.end(), d + 1, d + 1 + kept);

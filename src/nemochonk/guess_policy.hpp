@@ -25,6 +25,9 @@ public:
     static constexpr int kTries = 3;      // and those it then has to show it does
     static constexpr int kFirst = 6;      // its first steps, before it is judged
 
+    // no head: only copies
+    void headless() { has_head_ = false; }
+
     // ---- what to do
     // a copy of k tokens is at hand, after `match` equal ones: how many to check in place of the head's guesses (0: none)
     int copied(int k, int match) {
@@ -32,7 +35,7 @@ public:
         if (k <= 0) return 0;
         const double q = rate(copy_[bin(match)], kCopyPrior[bin(match)], 4);
         if (q > 0.5 && due(k + 1)) return k;
-        const double other = std::max(alone(), resting() ? -1e9 : head_worth());
+        const double other = std::max(alone(), resting() || !has_head_ ? -1e9 : head_worth());
         double best = other + 0.03;
         int n = 0;
         for (int j = 1; j <= k; ++j) {
@@ -47,6 +50,7 @@ public:
     }
     // whether the head guesses this step (called once a step that has no copy)
     bool head() {
+        if (!has_head_) return false;
         if (head_n_ < kFirst && !tries_) return true;
         if (due(1)) return false;
         if (rest_ > 0) {
@@ -181,6 +185,7 @@ private:
     double head_worth() const { return head_n_ > 0 ? (head_tok_ - R() * head_all_ms_) / head_n_ : 0; }
 
     static constexpr int kLast = 16, kAgain = 64;
+    bool has_head_ = true;
     long round_ = 0, at_round_[kRows + 1] = {};
     double ms_[kRows + 1] = {}, last_[kRows + 1][kLast] = {};   // a size's time: its last ones' middle half on average
     int n_[kRows + 1] = {}, seen_[kRows + 1] = {};

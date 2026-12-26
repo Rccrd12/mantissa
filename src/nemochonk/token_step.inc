@@ -235,7 +235,7 @@
         tok_read(l.hc_attn_read, l.attn_norm, x_b, T);
         if (l.mixer == Mixer::Gdp) {
             lin({{&l.q, bq}, {&l.k, bk}, {&l.v, bv}, {&l.alpha, ba}, {&l.beta, bb}, {&l.gate, bg}}, x_b, T);
-            const bool snap = mtp && T > 1;   // (a check's rows: where to go back to)
+            const bool snap = (mtp || copies) && T > 1;   // (a check's rows: where to go back to)
             nemo::TokSnaps sc{}, ss{};
             for (int t = 0; snap && t < T - 1; ++t) { sc.p[t] = l.snap_conv[t]; ss.p[t] = l.snap_state[t]; }
             nemo::k_tok_conv<<<nblk(C), TB, 0, s>>>(bq, bk, bv, l.q.n_out, l.k.n_out, l.conv_state, l.conv_w, tok.conv, C, T, sc);
