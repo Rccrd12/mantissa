@@ -61,6 +61,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -718,6 +719,7 @@ public:
         auto it = by_name_.find(name);
         return it == by_name_.end() ? nullptr : it->second;
     }
+    const std::deque<strata::TensorInfo>& tensors() const { return infos_; }
     const uint8_t* tensor_data(const strata::TensorInfo& t) const { return parts_[part_of_.at(&t)]->tensor_data(t); }
     // where a tensor's bytes start in its part's file, and that file
     uint64_t file_pos(const strata::TensorInfo& t, std::string& path) const {
@@ -1751,6 +1753,7 @@ struct Engine : RowBufs {
             if (const char* v = std::getenv("NEMO_LANE_BENCH2"); v != nullptr && std::atoi(v) > 0) lane_bench2(std::atoi(v));
             std::fprintf(stderr, "nemochonk: CPU lane on, %d threads: the experts the cache doesn't hold computed from "
                          "RAM while the GPU runs the mixer, at most %d a token taken into the cache\n", pool->size(), admit_max);
+            start_warm();
         } else {
             if (mtp) {
                 std::fprintf(stderr, "nemochonk: the MTP head needs the CPU lane: MTP off\n");
@@ -2798,7 +2801,7 @@ struct Engine : RowBufs {
                 const int e = ord[i];
                 const float w = (w_norm ? prob[e] / sum : prob[e]) * w_scale;
                 pick_rank[(size_t) t * n_expert + e] = i;
-                ++freq[(size_t) li * n_expert + e];
+                picked(li, e);
                 int sl = l.no_cache ? -1 : find_slot(li, e);
                 if (sl >= 0) {
                     ++hits;
@@ -2919,7 +2922,7 @@ struct Engine : RowBufs {
         for (int t = 0; t < T; ++t)
             for (int i = 0; i < n_used; ++i) {
                 const auto& [e, w] = picks[(size_t) t * n_used + i];
-                ++freq[(size_t) li * n_expert + e];
+                picked(li, e);
                 by[e].emplace_back(t, w);
             }
         std::vector<std::pair<int, int>> cached, copied;   // (expert, slot)
@@ -3320,6 +3323,61 @@ struct Engine : RowBufs {
     // prompt 85 of a token's 280 experts ran on the GPU and 23 were admitted in 120 tokens, against ~148 and 15 a token
     // after a short one.  (8, less after a prompt under 4,096 tokens: prompt_fade_shift)
     static constexpr int freq_shift = 8, freq_half = 128;   // (after 16K 26.0 / 24.9 tok/s against 24.2 / 24.0)
+    // NEMO_PICKS=<file>: how often each expert was picked in every answer so far, read as the model loads and written after
+    // each answer: the cache and the pinned RAM start with the experts picked most
+    std::string picks_path;
+    std::vector<uint32_t> seen;   // [layers][n_expert], empty without NEMO_PICKS
+    void picked(int li, int e) {
+        const size_t i = (size_t) li * n_expert + e;
+        ++freq[i];
+        if (!seen.empty()) ++seen[i];
+    }
+    bool picks_load() {
+        const char* v = std::getenv("NEMO_PICKS");
+        if (!v || !*v || n_moe == 0) return false;
+        picks_path = v;
+        seen.assign(L.size() * n_expert, 0);
+        std::ifstream f(std::filesystem::path(std::u8string(picks_path.begin(), picks_path.end())), std::ios::binary);
+        uint32_t head[3] = {};
+        std::vector<uint32_t> got(seen.size());
+        if (!f.read((char*) head, sizeof(head)) || head[0] != PICKS_MAGIC || head[1] != L.size() || head[2] != (uint32_t) n_expert ||
+            !f.read((char*) got.data(), (std::streamsize) (got.size() * 4)))
+            return false;
+        seen = std::move(got);
+        for (size_t li = 0; li < L.size(); ++li) {   // (worth 64 tokens, so what is picked now soon counts more)
+            uint64_t sum = 0;
+            for (int e = 0; e < n_expert; ++e) sum += seen[li * n_expert + e];
+            for (int e = 0; sum > 0 && e < n_expert; ++e)
+                freq[li * n_expert + e] = (uint32_t) ((seen[li * n_expert + e] * 64ull * n_used + sum / 2) / sum);
+        }
+        return true;
+    }
+    void picks_save() {
+        if (picks_path.empty()) return;
+        uint64_t sum = 0;
+        for (uint32_t x : seen) sum += x;
+        if (sum > 100000ull * n_moe * n_used)   // (100,000 tokens: the older ones count half)
+            for (uint32_t& x : seen) x /= 2;
+        std::ofstream f(std::filesystem::path(std::u8string(picks_path.begin(), picks_path.end())), std::ios::binary | std::ios::trunc);
+        const uint32_t head[3] = {PICKS_MAGIC, (uint32_t) L.size(), (uint32_t) n_expert};
+        f.write((const char*) head, sizeof(head));
+        f.write((const char*) seen.data(), (std::streamsize) (seen.size() * 4));
+    }
+    static constexpr uint32_t PICKS_MAGIC = 0x314B504Eu;   // "NPK1"
+    // the model is loaded: the experts picked most in the runs before into the VRAM, the next ones into the pinned RAM
+    void start_warm() {
+        const double t0 = now_s();
+        const bool known = picks_load();
+        if (known && bounce) {
+            lent = n_slots;
+            take_back();
+        }
+        const int n = store_fill();
+        if (known || n > 0)
+            std::fprintf(stderr, "nemochonk: started with %zu experts in the cache and %d in pinned RAM (%s), %.1f s\n", slot_of.size(), n,
+                         known ? "those picked most so far" : "no picks known yet", now_s() - t0);
+    }
+
     int freq_gen = 0;
     void freq_fade(int sh) {
         if (sh <= 0) return;
@@ -4596,6 +4654,7 @@ int main(int argc, char** argv) {
         }
         const double t2 = now_s();
         e.report();
+        e.picks_save();
         std::printf("DONE %d %zu %.1f %.1f %s %ld %ld 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason,
                     e.mtp_accepted - acc0, e.mtp_drafted - off0);
         std::fflush(stdout);

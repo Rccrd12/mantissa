@@ -42,7 +42,7 @@
         strata::moe::FileReads rd;
         long brought_n = 0, asked_n = 0, idle_n = 0, taken_in = 0;   // (the report's)
     } store;
-    static constexpr int STORE_THREADS = 2, STORE_JOBS = 64;
+    static constexpr int STORE_THREADS = 2, STORE_JOBS = 64, STORE_FILL = 8;
 
     // where expert e of the layer is, nullptr: not here
     const uint8_t* store_has(const Layer& l, int e) const {
@@ -95,7 +95,7 @@
         store.hand.assign(sizes.bytes.size(), 0);
         for (int i = store.cap; i-- > 0;) store.open[store.cls[i]].push_back(i);
         store.n_open = store.cap;
-        store.rd.open(exp_files, STORE_THREADS);
+        store.rd.open(exp_files, STORE_FILL);
         for (int t = 0; t < STORE_THREADS; ++t)
             std::thread([this, t] {
                 for (;;) {
@@ -120,6 +120,46 @@
         std::fprintf(stderr, "nemochonk: RAM pinned for up to %d experts the GPU reads itself, %.1f s\n", store.cap, now_s() - t0);
     }
 
+    // as the model starts, nobody reading: every entry filled, with the experts picked most that the cache doesn't hold (all
+    // the layers in turn where nothing is known).  How many
+    int store_fill() {
+        if (!store.on) return 0;
+        std::vector<int> want;
+        for (int e = 0; e < n_expert; ++e)
+            for (int m = 0; m < (int) tok.moe.size(); ++m)
+                if (slot_of.find(tok.moe[m] << 16 | e) == slot_of.end()) want.push_back(m * n_expert + e);
+        std::stable_sort(want.begin(), want.end(), [&](int a, int b) { return store_picks(a) > store_picks(b); });
+        std::vector<ExpertStore::Job> jobs;
+        for (int x : want) {
+            auto& open = store.open[L[tok.moe[x / n_expert]].cls];
+            if (open.empty()) continue;
+            jobs.push_back({open.back(), x});
+            open.pop_back();
+            --store.n_open;
+        }
+        std::sort(jobs.begin(), jobs.end(), [](const auto& a, const auto& b) { return a.x < b.x; });   // (the file's order)
+        std::atomic<size_t> at{0};
+        std::vector<std::thread> th;
+        for (int t = 0; t < STORE_FILL; ++t)
+            th.emplace_back([&, t] {
+                for (size_t i; (i = at.fetch_add(1)) < jobs.size();) {
+                    const auto& [entry, x] = jobs[i];
+                    read_expert(store.rd, t, L[tok.moe[x / n_expert]], x % n_expert, store.at[entry]);
+                }
+            });
+        for (auto& t : th) t.join();
+        for (const auto& [entry, x] : jobs) {
+            store.key[entry] = x;
+            store.of[x] = entry;
+            store.state[x] = 2;
+            store.changed.push_back(x);
+        }
+        // (what loading the model left of the file in this process: the system's again)
+        for (const auto& t : g->tensors())
+            if (t.name.find("_exps.") == std::string::npos && t.name.find("token_embd") == std::string::npos)
+                g4cpu::drop_mapped(g->tensor_data(t), strata::ggml_row_bytes(t.type, t.shape[0]) * t.elements() / t.shape[0]);
+        return (int) jobs.size();
+    }
     // once a step's last layer with experts is done, before its absent experts (tok.missed) are forgotten: the experts that
     // came in, and which ones to bring in next
     void store_step() {

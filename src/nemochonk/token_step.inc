@@ -503,7 +503,7 @@
             for (int t = 0; t < T; ++t)
                 for (int i = 0; i < n_used; ++i) {
                     const int e = pub[t].ids[i];
-                    ++freq[(size_t) li * n_expert + e];
+                    picked(li, e);
                     int& src = tok.src[t * n_used + i];
                     if (where[e] >= 0) {
                         slot_used[where[e]] = ++tick;
