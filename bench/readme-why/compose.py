@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""shots.js's pictures and the demo GIF's last frame, their corners rounded, into docs/media: python3 compose.py SHOTS.
+"""shots.js's pictures and two frames of the demo GIF, their corners rounded, into docs/media: python3 compose.py SHOTS.
 Also assets/why-speed.svg, the README's speed table (code) as bars."""
 import sys
 from pathlib import Path
@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw
 
 REPO, SHOTS = Path(__file__).resolve().parents[2], Path(sys.argv[1])
 MEDIA = REPO / "docs/media"
+TERMINAL = 157                               # the GIF's frame where the corrected script is about to run
 
 
 def rounded(im, r: int = 24):
@@ -19,10 +20,10 @@ def rounded(im, r: int = 24):
 
 
 def save(im, name: str):
-    im.quantize(256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE).save(MEDIA / name)
+    im.save(MEDIA / name, optimize=True)
 
 
-for name in ("why-simple", "why-models", "why-your-pc", "why-private"):
+for name in ("why-simple", "why-models", "why-files", "why-ask"):
     save(rounded(Image.open(SHOTS / f"{name}.png")), f"{name}.png")
 
 a, b = (rounded(Image.open(SHOTS / f"phone-{i}.png"), 56) for i in (1, 2))
@@ -33,7 +34,9 @@ save(both, "why-anywhere.png")
 
 gif = Image.open(MEDIA / "mantissa-demo.gif")
 gif.seek(gif.n_frames - 1)
-save(rounded(gif.convert("RGB")), "why-done.png")
+save(rounded(gif.convert("RGB")), "why-live.png")
+gif.seek(TERMINAL)
+save(rounded(gif.convert("RGB").crop((585, 115, 1790, 700))), "why-terminal.png")
 
 # the README's table, writing code, 2026-12-23 and 24: Mantissa, llama.cpp
 ROWS = [("Qwen4-35B-A3B", "GSQ-RCO IQ3_XXS", 109, 62), ("Mistral 5 Nano", "UD-IQ2_XXS", 33, 27),

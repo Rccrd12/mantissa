@@ -21,49 +21,55 @@
 
 <h1 align="center" id="why-mantissa">Why Mantissa</h1>
 
-<p align="center"><b>A 95-billion-parameter model has no business running on an 8 GB laptop.<br>Here Mistral 5 Nano UD-IQ2_XXS writes code at 33 tok/s.</b></p>
+<p align="center"><b>A local model that does the work, on the laptop you already have.</b><br>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 109 tok/s on an 8 GB laptop GPU.<br>Then it runs that code, fixes it and shows you the result.</p>
 
-### Simple from the first minute
+### It works on your files, and your files stay safe
 
-One installer on Windows. The setup picks a model that fits your PC and downloads it, then you type. Updates are one click.
+Name a file or a folder and the model copies it into the chat's own folder. It reads, searches and edits the copies, never the originals. You see every change line by line and choose what goes back, and each original is saved first. Regenerate an answer, and what it did to the copies is undone.
 
-<p align="center"><img src="docs/media/why-simple.png" width="760" alt="Mantissa's start page: What are we building today?, a message box with Qwen4 35B A3B ready, and four suggestions"></p>
+<p align="center"><img src="docs/media/why-files.png" width="760" alt="Review and put back: two copies the model changed, expenses.py and README.md, with the removed lines in red, the new ones in green, and the button that writes them over the originals"></p>
 
-### Almost any model, dense or MoE
+### It has its own terminal
 
-Paste a Hugging Face address or pick a GGUF on your disk, fine-tunes included. Mantissa has its own engines for the big mixtures of experts, and runs the rest, dense models too, on [llama.cpp](https://github.com/ggml-org/llama.cpp), which it downloads by itself. You use them all from the same app.
+The model writes a script, runs it, reads the error, corrects it and runs it again, by itself. Every command runs in a sandbox that sees only the chat's folder, so it can use your Python and Node without reaching the rest of your files. The terminal is on Windows only.
 
-<p align="center"><img src="docs/media/why-models.png" width="760" alt="The Models page: Qwen4 35B A3B, Mistral 5 Nano, Gemma 4 26B A4B and Inkling 2 Mini on Mantissa Engine, and the dense Qwen3.5-9B on llama.cpp"></p>
+<p align="center"><img src="docs/media/why-terminal.png" width="760" alt="A real chat with Qwen4-35B-A3B Gyro-M: it writes expenses.csv and make_chart.py, runs the script, gets exit 1, edits the script and runs it again"></p>
 
-### Models bigger than your graphics card
+### You see what it makes, live
 
-The parts of the model you are using stay on the GPU, and the rest waits in RAM. The file you download is the one that runs, with no pruning and no requantizing.
+Pages, games and charts open beside the chat and reload as the model changes them. On Windows a Python script runs there too, in a terminal you can type in.
+
+<p align="center"><img src="docs/media/why-live.png" width="760" alt="The same chat, finished: the bar chart the script made is open in the Preview beside the answer, which was written at 113 tok/s"></p>
+
+### You decide how far it goes
+
+Each chat has its own permissions. **Chat** only reads and plans. **Ask**, the default, checks with you before a command uses the internet. **Run** goes ahead without asking. Your original files change only on your click, in every mode.
+
+<p align="center"><img src="docs/media/why-ask.png" width="760" alt="The card of a command that wants the internet, pip install matplotlib, with Deny and Allow"></p>
+
+### Fast where it shouldn't be
+
+Qwen4-35B-A3B is bigger than an 8 GB card, and so are the other four here. Mantissa has its own engines for them: the parts in use stay on the GPU, and the rest waits in RAM. The GGUF you download is the one that runs, with no pruning and no requantizing.
 
 <p align="center"><a href="#speed-at-a-glance"><img src="assets/why-speed.svg" width="760" alt="Writing code on an 8 GB laptop GPU, in tok/s, Mantissa against llama.cpp b13654 tuned: Qwen4-35B-A3B GSQ-RCO IQ3_XXS 109 against 62; Mistral 5 Nano UD-IQ2_XXS 33 against 27; Gemma 4 26B-A4B UD-Q4_K_XL 80 against 64; GLM-4.7-Flash UD-Q4_K_XL 49 against 35; Inkling 2 Mini UD-Q4_K_XL 43 against 29"></a></p>
 
-### It does the work, not just the talking
+### Almost any model, dense or MoE
 
-Ask for a chart: the model writes the script, runs it, fixes its own error and opens the result beside the chat. It works on copies of your files, not on the originals. Commands run in a sandbox, on Windows only.
+Paste a Hugging Face address or pick a GGUF on your disk, fine-tunes included. What Mantissa's own engines don't run, dense models too, runs on [llama.cpp](https://github.com/ggml-org/llama.cpp), which it downloads by itself. The files, the terminal and the Preview work the same way.
 
-<p align="center"><img src="docs/media/why-done.png" width="760" alt="A real chat with Qwen4-35B-A3B Gyro-M on an 8 GB laptop: the model wrote expenses.csv and a Python script, ran it, corrected an error, ran it again, and the bar chart it made is open in the Preview, at 113 tok/s"></p>
+<p align="center"><img src="docs/media/why-models.png" width="760" alt="The Models page: Qwen4 35B A3B, Mistral 5 Nano, Gemma 4 26B A4B and Inkling 2 Mini on Mantissa Engine, and the dense Qwen3.5-9B on llama.cpp"></p>
 
-### Made for your PC
+### Simple from the first minute
 
-You see what every choice costs in GB before you download it. **Tune for this PC** tries the engine's settings on your hardware and keeps the ones that measure faster, and **Low memory** gives RAM back when other programs need it.
+One installer on Windows. The setup picks a model that fits your PC and downloads it, then you type. **Tune for this PC** tries the engine's settings on your hardware and keeps the ones that measure faster.
 
-<p align="center"><img src="docs/media/why-your-pc.png" width="760" alt="A model open on the Models page: its quant, its drafter and its image encoder, each with its size, and the total of 28.0 GB"></p>
+<p align="center"><img src="docs/media/why-simple.png" width="760" alt="Mantissa's start page: What are we building today?, a message box with Qwen4 35B A3B ready, and four suggestions"></p>
 
-### On your phone and in your other apps
+### Yours, on every device
 
-Open the same Mantissa from your phone, at home or away, with a PIN or a password. Coding agents and other programs reach it through the OpenAI and Anthropic APIs.
+Open the same Mantissa from your phone, at home or away, with a PIN or a password. Coding agents and other programs reach it through the OpenAI and Anthropic APIs. The model runs on your PC, web search stays off until you turn it on, and it is all open source, under the MIT license.
 
 <p align="center"><img src="docs/media/why-anywhere.png" width="480" alt="Mantissa on a phone: the start page, and the menu that switches model"></p>
-
-### Private by default
-
-The model runs on your PC, and web search stays off until you turn it on. Mantissa is free and open source, under the MIT license.
-
-<p align="center"><img src="docs/media/why-private.png" width="760" alt="Settings, Model tools: Let the model search the web is off"></p>
 
 ## Speed at a glance
 
