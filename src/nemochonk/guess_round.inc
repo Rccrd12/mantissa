@@ -63,8 +63,7 @@
                     policy.head_took(n, conf[n], (now - t) * 1e3);
                     t = now;
                     if (++n >= most || !policy.another(conf, n)) break;
-                    CK(cudaMemcpyAsync(m_hin, m_out + (size_t) (n == 1 ? pend_n - 1 : 0) * E, (size_t) E * 4,
-                                       cudaMemcpyDeviceToDevice, s));
+                    CK(cudaMemcpyAsync(m_hin, m_out + (size_t) m_out_row * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
                     mtp_step(d + n, m_hin, 1, P - 1 + n, true);
                 }
                 k = policy.checked(conf, asked = n);

@@ -1861,6 +1861,7 @@ struct Engine : RowBufs {
             q_lat_b.resize(PMAX);
             if (n_slots > 0 && env_on("NEMO_ADMIT_ASYNC", true)) adm_init();
             if (mtp && !g4cpu::fast(L[mtp_li].up_type)) die("the MTP head's experts have no CPU kernel");
+            head_init();
             if (env_on("NEMO_LANE_BENCH", false)) lane_bench();
             if (const char* v = std::getenv("NEMO_LANE_BENCH2"); v != nullptr && std::atoi(v) > 0) lane_bench2(std::atoi(v));
             std::fprintf(stderr, "nemochonk: CPU lane on, %d threads: the experts the cache doesn't hold computed from "
@@ -3389,6 +3390,8 @@ struct Engine : RowBufs {
     void embed_row(int tok, float* row) const {
         const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
         const uint8_t* src = g->tensor_data(*embd) + (size_t) tok * rb;
+        // (with the graphs: here, where the GPU's dequantizer below is a trip there and back, twice as long as their launches)
+        if (this->tok.on && g4cpu::dequant_row(embd->type, src, E, row)) return;
         if (embd->type == 8) {
             for (int b = 0; b < E / 32; ++b) strata::dequantize_q8_0(src + (size_t) b * 34, row + b * 32);
         } else if (embd->type == 0) {
@@ -3525,6 +3528,7 @@ struct Engine : RowBufs {
 
 #include "expert_store.inc"
 #include "token_step.inc"
+#include "head_step.inc"
 
     // T tokens (at most TMAX) at positions p .. p + T - 1, layer by layer: each layer runs its tokens one after
     // another (the recurrent state and the caches in order), the experts shared among them (moe_batch).  The logits of
@@ -3857,10 +3861,14 @@ struct Engine : RowBufs {
 
     // the head for T positions q0 ..: toks[t] the token after position q0 + t, hin's row t the trunk's (or the head's
     // own, for a guess after a guess) output at q0 + t; m_out's rows its outputs, the last one's logits over the first
-    // mtp_vocab rows in h_dlog
+    // mtp_vocab rows in dlog
     void mtp_step(const int* toks, const float* hin, int T, int q0, bool want_logits) {
+        if (T < 1 || (want_logits && head_guess(toks, hin, T, q0))) return;
+        mtp_layers(toks, hin, T, q0, want_logits);
+    }
+    // the same, a launch at a time
+    void mtp_layers(const int* toks, const float* hin, int T, int q0, bool want_logits) {
         Layer& l = L[mtp_li];
-        if (T < 1) return;
         {
             std::vector<float> rows((size_t) T * E);
             input_rows(toks, T, q0 + 1, rows.data(), E);
@@ -3891,6 +3899,8 @@ struct Engine : RowBufs {
         h_dlog.resize(nv);
         CK(cudaMemcpyAsync(h_dlog.data(), logits, (size_t) nv * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
+        dlog = h_dlog.data();
+        m_out_row = T - 1;
     }
 
     // the head's cache lags the trunk's: rows of m_hin hold the trunk's output at pend_pos .. pend_pos + pend_n - 1,
@@ -3950,8 +3960,7 @@ struct Engine : RowBufs {
         // computes and the SSD may have to read, so a guess likely to be thrown away costs more than it saves)
         if (prob < mtp_p) D = 0;
         for (int j = 1; j < D; ++j) {
-            CK(cudaMemcpyAsync(m_hin, m_out + (size_t) (j == 1 ? pend_n - 1 : 0) * E, (size_t) E * 4,
-                               cudaMemcpyDeviceToDevice, s));
+            CK(cudaMemcpyAsync(m_hin, m_out + (size_t) m_out_row * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
             mtp_step(&d[j - 1], m_hin, 1, P - 1 + j, true);
             d[j] = guess_of(prob);
             if (prob < mtp_p) {
@@ -3994,7 +4003,7 @@ struct Engine : RowBufs {
         return out;
     }
     // the head's guess, and its probability in p
-    int guess_of(float& p) const { return g4cpu::peak(h_dlog.data(), (int) h_dlog.size(), &p); }
+    int guess_of(float& p) const { return g4cpu::peak(dlog, std::min(mtp_vocab, n_vocab), &p); }
 
 #include "guess_round.inc"
 
