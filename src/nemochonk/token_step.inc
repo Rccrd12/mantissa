@@ -72,7 +72,7 @@
         struct { double start = 0, launch = 0, flag = 0, cpu = 0, next = 0, end = 0; long steps = 0, absent = 0, seen = 0; } t[5];
         // the lane's layers: [0] every expert in RAM of ours, [1] one or more read from the file
         struct { long n = 0, late = 0; double t = 0, most = 0; } lane[2];
-        long from_file = 0;
+        long from_file = 0, met = 0, guessed = 0;                  // (experts: read from the file; of them already there or on their way; guessed)
     } tok;
     static constexpr double LANE_LATE = 300e-6;   // (a layer's lane, in tok.lane's late: past it the GPU has nothing left to do)
     static constexpr int DELTAS = 1024, FLAG = 32;   // (FLAG: words between two flags, a line of their own)
@@ -171,11 +171,16 @@
         if (!incoming.on() || l.exp_file < 0) return -1;
         const int x = m * n_expert + e;
         int k = incoming.find(x);
-        if (k >= 0) incoming.needed(k);
+        if (k >= 0) incoming.needed(k), ++tok.met;
         else k = incoming.place(x, {l.exp_file, l.up_foff + (uint64_t) e * l.up_bytes, l.up_bytes},
                                 {l.exp_file, l.dn_foff + (uint64_t) e * l.dn_bytes, l.dn_bytes});
         if (k >= 0) incoming.hold(k, 1);
         return k;
+    }
+    // a slot's pieces asked of the disk, then no longer held
+    void incoming_ask(int slot) {
+        for (int p = 0; p < incoming.pieces(slot); ++p) incoming.ask(slot, p);
+        incoming.hold(slot, -1);
     }
     // the slot x was read into, if it is still there, held for a job
     int incoming_held(int x) {
@@ -349,9 +354,9 @@
         nemo::k_tok_pick<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) m * n_expert, tok.tab + (size_t) m * n_expert, tok.slot_at,
                                            store.d_at, tok.share + m, store.room, slot_bytes, store.from, tok.at, store.on ? tok.later : nullptr, tok.wts, n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row,
                                            lat_b, latent, tok.d_lat, tok.d_pub + (size_t) m * GRAPH_T);
-        if (tok.guess && T == 1 && m + 1 < nm) {
-            tok_route(L[tok.moe[m + 1]].router, 1);
-            nemo::k_tok_guess<<<1, 256, 0, s>>>(bq, tok.bias + (size_t) (m + 1) * n_expert, n_expert, n_used, (int) bias_on_logits,
+        if (tok.guess && m + 1 < nm) {
+            tok_route(L[tok.moe[m + 1]].router, T);
+            nemo::k_tok_guess<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) (m + 1) * n_expert, n_expert, n_used, (int) bias_on_logits,
                                                 tok.row, tok.d_pub + (size_t) m * GRAPH_T);
         }
         // those the pinned RAM holds, on a branch of the graph: they come in while the mixer runs
@@ -685,13 +690,19 @@
                     if (where[jobs[j].e] == -1 && jobs[j].slot < 0) tok_ask(m, jobs[j].e, r);
                 if (!r.empty()) gen_prefetch(std::move(r));
             }
-            if (tok.guess && T == 1 && m + 1 < (int) tok.moe.size() && pub[0].gflag == seq) {
+            // (the next layer's likely ones, as soon as the GPU has said them: before this layer's lane or after it)
+            bool looked = !tok.guess || m + 1 >= (int) tok.moe.size();
+            const auto look_ahead = [&] {
+                for (int t = 0; t < T && !looked; ++t)
+                    if (pub[t].gflag != seq) return;
+                if (std::exchange(looked, true)) return;
                 std::atomic_thread_fence(std::memory_order_acquire);
                 std::vector<std::pair<const void*, size_t>> r;
-                for (int i = 0; i < n_used; ++i)
-                    if (tok.where[(size_t) (m + 1) * n_expert + pub[0].guess[i]] == -1) tok_ask(m + 1, pub[0].guess[i], r);
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < n_used; ++i) tok_guessed(m + 1, pub[t].guess[i], r);
                 if (!r.empty()) gen_prefetch(std::move(r), false);
-            }
+            };
+            look_ahead();
             if (ne > 0) {
                 const double t_in = now_s();
                 lane_step(l, jobs, ne, np);
@@ -709,6 +720,7 @@
                 tl.absent += np;
                 for (int j = 0; j < ne; ++j) miss(jobs[j].e);
             }
+            look_ahead();
             store.brought_n += brought;
             if (store.on && ne + brought > 0) store_waited(m, ahead ? tok.held[m * FLAG] == seq : cudaStreamQuery(s) == cudaSuccess);
             std::atomic_thread_fence(std::memory_order_release);
@@ -735,6 +747,18 @@
         ++tl.steps;
     }
     // expert e of the m-th layer with experts, asked of the file unless it was lately
+    // expert e of the m-th layer with experts, guessed: asked of the file if only that has it
+    void tok_guessed(int m, int e, std::vector<std::pair<const void*, size_t>>& r) {
+        const Layer& l = L[tok.moe[m]];
+        const int x = m * n_expert + e;
+        if (tok.where[x] != -1 || in_ram(l, e)) return;
+        if (!incoming.on() || l.exp_file < 0) return tok_ask(m, e, r);
+        if (incoming.find(x) >= 0) return;
+        if (const int k = incoming_slot(l, m, e); k >= 0) {
+            r.emplace_back(nullptr, (size_t) k);   // (a slot, gen_prefetch's threads ask for)
+            ++tok.guessed;
+        }
+    }
     void tok_ask(int m, int e, std::vector<std::pair<const void*, size_t>>& r) {
         unsigned& a = tok.asked[(size_t) m * n_expert + e];
         const bool lately = a != 0 && tok.seq - a < ASK_AGAIN;
@@ -757,6 +781,8 @@
                 std::fprintf(stderr, "nemochonk: CPU lane, layers with %s: %.1f a step, %.0f us each, %.0f the longest, %.1f%% over %.0f us\n",
                              f ? "experts read from the file" : "every expert in RAM", (double) a.n / tok.steps, a.t / a.n * 1e6, a.most * 1e6,
                              100.0 * a.late / a.n, LANE_LATE * 1e6);
-        if (tok.from_file > 0) std::fprintf(stderr, "nemochonk: experts read from the file: %.2f a step\n", (double) tok.from_file / tok.steps);
+        if (tok.from_file > 0)
+            std::fprintf(stderr, "nemochonk: experts read from the file: %.2f a step, %.2f of them there or on their way, %.2f guessed\n",
+                         (double) tok.from_file / tok.steps, (double) tok.met / tok.steps, (double) tok.guessed / tok.steps);
         store_report();
     }

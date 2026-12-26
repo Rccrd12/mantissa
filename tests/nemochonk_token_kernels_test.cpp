@@ -156,8 +156,8 @@ static void test_pick() {
             CHECK(where);
             CHECK(pub[t].flag == 42);
         }
-        launch(1, 1, 256, [&] { nemo::k_tok_guess(logits.data(), bias.data(), n, used, on_logits, row.data(), pub.data()); });
-        CHECK(std::equal(pub[0].guess, pub[0].guess + used, pub[0].ids) && pub[0].gflag == 42);
+        launch(T, 1, 256, [&] { nemo::k_tok_guess(logits.data(), bias.data(), n, used, on_logits, row.data(), pub.data()); });
+        for (const nemo::TokPub& p : pub) CHECK(std::equal(p.guess, p.guess + used, p.ids) && p.gflag == 42);
     }
     // two of a row's experts, none of the next's, brought in
     const size_t bytes = 5 * 1024 + 16, slot = 6 * 1024;

@@ -241,17 +241,18 @@ __global__ void __launch_bounds__(1024) k_tok_fetch(const unsigned char* const* 
 }
 __global__ void k_tok_done(const TokRow* __restrict__ row, volatile unsigned* done) { *done = row[0].seq; }
 
-// row 0's guess at the next layer's experts, for the host to read them ahead from the file
+// a block a row: its guess at the next layer's experts, for the host to read them ahead from the file
 __global__ void __launch_bounds__(256) k_tok_guess(const float* __restrict__ logits, const float* __restrict__ bias, int n,
                                                    int used, int on_logits, const TokRow* __restrict__ row,
                                                    TokPub* __restrict__ pub) {
     __shared__ int s_id[TOK_USED], s_i[8];
     __shared__ float s_p[TOK_USED], s_b[8];
-    tok_best(logits, bias, n, used, on_logits, s_id, s_p, s_b, s_i);
-    if (threadIdx.x < used) pub->guess[threadIdx.x] = s_id[threadIdx.x];
+    const int r = blockIdx.x;
+    tok_best(logits + (size_t) r * n, bias, n, used, on_logits, s_id, s_p, s_b, s_i);
+    if (threadIdx.x < used) pub[r].guess[threadIdx.x] = s_id[threadIdx.x];
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) pub->gflag = row[0].seq;
+    if (threadIdx.x == 0) pub[r].gflag = row[0].seq;
 }
 
 __device__ __forceinline__ void tok_nap() {

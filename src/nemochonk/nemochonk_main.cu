@@ -1012,7 +1012,8 @@ struct Engine : RowBufs {
                         x = gpf_q.front();
                         gpf_q.pop_front();
                     }
-                    prefetch_range(x.first, x.second);
+                    if (x.first) prefetch_range(x.first, x.second);
+                    else incoming_ask((int) x.second);
                 }
             }).detach();
         }
@@ -1022,7 +1023,8 @@ struct Engine : RowBufs {
                 for (auto it = r.rbegin(); it != r.rend(); ++it) gpf_q.push_front(*it);
             else
                 for (auto& x : r) gpf_q.push_back(x);
-            while (gpf_q.size() > 1024) gpf_q.pop_back();   // (guesses no thread got to in time: the oldest picks)
+            for (; gpf_q.size() > 1024; gpf_q.pop_back())   // (guesses no thread got to in time: the oldest picks)
+                if (!gpf_q.back().first) incoming.hold((int) gpf_q.back().second, -1);
         }
         gpf_cv.notify_all();
     }
