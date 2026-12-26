@@ -42,7 +42,7 @@ void launch(const Args& a) {
     // product, 64 the second)
     constexpr int W = 8, PER = F::TAB > 4096 || !OWN ? 3 : 4;
     static_assert(F::TAB * 4 * PER <= 99 * 1024);
-    k_expert_rows<F, K, R, P, W, OWN><<<dim3(PER * multiprocessors(), a.rows), W * 32, F::TAB * 4, a.st>>>(
+    k_expert_rows<F, K, R, P, W, OWN><<<dim3(PER * (multiprocessors() - trunk_spared()), a.rows), W * 32, F::TAB * 4, a.st>>>(
         a.at, a.off, a.used, a.q, a.s, trunk_iq_tables(), a.N, a.y);
     check(cudaGetLastError());
 }

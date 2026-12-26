@@ -26,6 +26,7 @@ bool trunk_supported(int type, int n_in, int n_out);
 void trunk_init(bool pdl);
 /// Multiprocessors the launches from here on leave to a kernel that runs beside them (0: none).
 void trunk_spare(int n);
+int trunk_spared();
 /// The tables trunk_init made, on the GPU (nullptr before it).
 const uint32_t* trunk_iq_tables();
 

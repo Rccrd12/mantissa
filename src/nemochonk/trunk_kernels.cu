@@ -118,6 +118,7 @@ void lin_iq(int type, const TrunkX& x, int M, TrunkParts& g, cudaStream_t s) {
 
 const uint32_t* trunk_iq_tables() { return g_iq; }
 void trunk_spare(int n) { g_spare = std::min(n, g_sms / 2); }
+int trunk_spared() { return g_spare; }
 void trunk_init(bool pdl) {
     g_pdl = pdl;
     if (g_iq) return;

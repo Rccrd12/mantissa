@@ -107,12 +107,13 @@ static void test_pick() {
         const unsigned char* room = kind & 2 ? (const unsigned char*) 0x800000 : nullptr;   // (nullptr: no pinned RAM)
         const int share = kind == 2 ? 100 : 256;
         std::fill(from.begin(), from.end(), slots[0]);
-        std::vector<const unsigned char*> at((size_t) T * used);
+        std::vector<const unsigned char*> at((size_t) T * used), later(at.size());
+        const bool apart = kind == 3;
         Floats wts((size_t) T * used), h_lat((size_t) T * m);
         std::vector<nemo::TokPub> pub(T);
         launch(T, 1, 256, [&] {
             nemo::k_tok_pick(logits.data(), bias.data(), tab.data(), slots.data(), ram.data(), &share, room, 100, from.data(), at.data(),
-                             wts.data(), n, used, 1.5f, 1, on_logits, row.data(), lat.data(), m, h_lat.data(), pub.data());
+                             apart ? later.data() : nullptr, wts.data(), n, used, 1.5f, 1, on_logits, row.data(), lat.data(), m, h_lat.data(), pub.data());
         });
         CHECK(same_bits(h_lat, lat));
         for (int t = 0; t < T; ++t) {
@@ -143,8 +144,9 @@ static void test_pick() {
                     where &= from[(size_t) t * nemo::TOK_OWN + k] == ram[-2 - tab[e]];
                     bits |= 1u << i;
                     ++k;
+                    if (apart) std::swap(at[(size_t) t * used + i], later[(size_t) t * used + i]);
                 }
-                where &= at[(size_t) t * used + i] == want;
+                where &= at[(size_t) t * used + i] == want && later[(size_t) t * used + i] == nullptr;
             }
             for (int j = k; j < nemo::TOK_OWN; ++j) where &= from[(size_t) t * nemo::TOK_OWN + j] == (room ? nullptr : slots[0]);
             CHECK(pub[t].own == bits);
@@ -190,7 +192,7 @@ static void test_pick() {
     std::vector<nemo::TokPub> pub(T);
     launch(1, 1, 256, [&] {
         nemo::k_tok_pick(logits.data(), bias.data(), tab.data(), slots.data(), ram.data(), &none, nullptr, 100, from.data(), at.data(),
-                         wts.data(), n, used, 1.5f, 1, 0,
+                         nullptr, wts.data(), n, used, 1.5f, 1, 0,
                          row.data(), lat.data(), m, h_lat.data(), pub.data());
     });
     CHECK(std::all_of(pub[0].ids, pub[0].ids + used, [&](int e) { return e >= 0 && e < n; }));

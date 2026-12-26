@@ -153,14 +153,15 @@ __device__ __forceinline__ void tok_best(const float* __restrict__ hr, const flo
 // them (tab: the layer's slots, -1 none; at: nullptr for those; slots, ram: where each is); then the picks and the latent ([T][m], m a multiple of 4)
 // to the host, and its flag last.
 // room (or nullptr): room for TOK_OWN experts a row, slot_bytes each.  A tab of -2 - i is the i-th expert of the pinned RAM: the row's first
-// ones, as many as the layer's share says, go there (from: where k_tok_fetch reads them, nullptr past the last), the host is told
+// ones, as many as the layer's share says, go there (from: where k_tok_fetch reads them, nullptr past the last), the host is told.
+// later (or nullptr): those experts' places go there instead of into at
 __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logits, const float* __restrict__ bias,
                                                   const int* __restrict__ tab, const unsigned char* const* __restrict__ slots,
                                                   const unsigned char* const* __restrict__ ram, const int* __restrict__ share,
                                                   const unsigned char* room,
                                                   size_t slot_bytes, const unsigned char** __restrict__ from,
-                                                  const unsigned char** __restrict__ at, float* __restrict__ wts, int n,
-                                                  int used, float scale, int norm, int on_logits,
+                                                  const unsigned char** __restrict__ at, const unsigned char** __restrict__ later,
+                                                  float* __restrict__ wts, int n, int used, float scale, int norm, int on_logits,
                                                   const TokRow* __restrict__ row, const float* __restrict__ lat, int m,
                                                   float* __restrict__ h_lat, TokPub* __restrict__ pub) {
     __shared__ int s_id[TOK_USED], s_i[8], s_at[TOK_USED];
@@ -187,8 +188,10 @@ __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logi
     if (tid < used) {
         const int sl = s_at[tid];
         const bool mine = sl < -1 && before < take;
-        const size_t to = (size_t) r * TOK_OWN + before;
-        at[(size_t) r * used + tid] = sl >= 0 ? slots[sl] : mine ? room + to * slot_bytes : nullptr;
+        const size_t to = (size_t) r * TOK_OWN + before, i = (size_t) r * used + tid;
+        const unsigned char* own = mine ? room + to * slot_bytes : nullptr;
+        at[i] = sl >= 0 ? slots[sl] : later ? nullptr : own;
+        if (later) later[i] = own;
         if (mine) from[to] = ram[-2 - sl];
         wts[(size_t) r * used + tid] = (norm ? s_p[tid] / s_sum : s_p[tid]) * scale;
         pub->ids[tid] = s_id[tid];
