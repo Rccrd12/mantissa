@@ -6,30 +6,34 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <thread>
 
-#include "trunk_kernels.cuh"
+#include "trunk_iq.cuh"
 
 namespace nemo {
 namespace {
 
 bool g_pdl = false;
+uint32_t* g_iq = nullptr;   // trunk_iq.cuh's tables
+int g_sms = 1;              // the card's multiprocessors
 
 void check(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("trunk products: ") + cudaGetErrorString(e));
 }
 template <class... P, class... A>
-void go(void (*kernel)(P...), int blocks, int threads, cudaStream_t s, A... a) {
+void go_shared(void (*kernel)(P...), int blocks, int threads, size_t shared, cudaStream_t s, A... a) {
     if (!g_pdl) {
-        kernel<<<blocks, threads, 0, s>>>(static_cast<P>(a)...);
+        kernel<<<blocks, threads, shared, s>>>(static_cast<P>(a)...);
         check(cudaGetLastError());
         return;
     }
     cudaLaunchConfig_t c = {};
     c.gridDim = dim3((unsigned) blocks);
     c.blockDim = dim3((unsigned) threads);
+    c.dynamicSmemBytes = shared;
     c.stream = s;
     cudaLaunchAttribute at[1];
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -37,6 +41,10 @@ void go(void (*kernel)(P...), int blocks, int threads, cudaStream_t s, A... a) {
     c.attrs = at;
     c.numAttrs = 1;
     check(cudaLaunchKernelEx(&c, kernel, static_cast<P>(a)...));
+}
+template <class... P, class... A>
+void go(void (*kernel)(P...), int blocks, int threads, cudaStream_t s, A... a) {
+    go_shared(kernel, blocks, threads, 0, s, a...);
 }
 int blocks_of(int rows, int per) { return (rows + per - 1) / per; }
 
@@ -56,14 +64,73 @@ void lin_rows(const TrunkMat& w, const TrunkX& x, float* y, int rows, cudaStream
     }
 }
 
+// ---- IQ1_S to IQ3_S: the matrices g of one format
+template <class F, int KC, int NC>
+void lin_iq(const TrunkX& x, int M, TrunkParts& g, cudaStream_t s) {
+    constexpr IqShape h = iq_shape(KC, NC);
+    constexpr auto kernel = k_trunk_iq<F, KC, NC, h.R, h.W, h.P, h.PER>;
+    // (a launch gets 48 KB of shared memory at most unless its kernel asks for more; 99 KB are there since the RTX 30 series)
+    static const bool asked = [] {
+        cudaFuncAttributes at = {};
+        check(cudaFuncGetAttributes(&at, kernel));
+        check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024 - (int) at.sharedSizeBytes));
+        return true;
+    }();
+    (void) asked;
+    int groups = 0;
+    for (int i = 0; i < g.n; ++i) groups += g.p[i].end = g.p[i].N / h.R;
+    go_shared(kernel, std::min(h.PER * g_sms, blocks_of(groups, h.W)), h.W * 32, F::TAB * 4 + shared_x_bytes(M, x.K), s, x,
+              (const uint32_t*) g_iq + F::T0, M, g);
+}
+template <class F, int KC>
+void lin_iq_rows(const TrunkX& x, int M, TrunkParts& g, cudaStream_t s) {
+    if (M == 1) lin_iq<F, KC, 1>(x, M, g, s);
+    else if (M == 2) lin_iq<F, KC, 2>(x, M, g, s);
+    else lin_iq<F, KC, 4>(x, M, g, s);
+}
+template <int TYPE>
+void lin_iq_type(const TrunkX& x, int M, TrunkParts& g, cudaStream_t s) {
+    using F = TrunkIq<TYPE>;
+    if (x.K == 3072) lin_iq_rows<F, 3072>(x, M, g, s);
+    else if (x.K == 4096) lin_iq_rows<F, 4096>(x, M, g, s);
+    else lin_iq_rows<F, 0>(x, M, g, s);
+}
+constexpr int IQ_TYPES[] = {16, 17, 18, 19, 21, 22, 29};
+bool is_iq(int type) { return std::find(std::begin(IQ_TYPES), std::end(IQ_TYPES), type) != std::end(IQ_TYPES); }
+void lin_iq(int type, const TrunkX& x, int M, TrunkParts& g, cudaStream_t s) {
+    if (M < 1 || M > TRUNK_ROWS) throw std::invalid_argument("trunk products: 1 to 4 rows");
+    switch (type) {
+        case 16: lin_iq_type<16>(x, M, g, s); break;
+        case 17: lin_iq_type<17>(x, M, g, s); break;
+        case 18: lin_iq_type<18>(x, M, g, s); break;
+        case 19: lin_iq_type<19>(x, M, g, s); break;
+        case 21: lin_iq_type<21>(x, M, g, s); break;
+        case 22: lin_iq_type<22>(x, M, g, s); break;
+        case 29: lin_iq_type<29>(x, M, g, s); break;
+        default: throw std::invalid_argument("trunk products: no kernel for the type");
+    }
+}
+
 }  // namespace
 
-void trunk_init(bool pdl) { g_pdl = pdl; }
+void trunk_init(bool pdl) {
+    g_pdl = pdl;
+    if (g_iq) return;
+    const std::vector<uint32_t> t = iq_tables();
+    if (t.size() != IQ_WORDS) throw std::logic_error("trunk products: the tables' size");
+    check(cudaMalloc(&g_iq, t.size() * 4));
+    check(cudaMemcpy(g_iq, t.data(), t.size() * 4, cudaMemcpyHostToDevice));
+    int d = 0;
+    check(cudaGetDevice(&d));
+    check(cudaDeviceGetAttribute(&g_sms, cudaDevAttrMultiProcessorCount, d));
+}
 
 bool trunk_supported(int type, int n_in, int n_out) {
     switch (type) {
         case 6: case 8: case 12: case 13: case 14: case 23: case Q6_K_LAID: break;
-        default: return false;
+        default:
+            // (a row of 12288 with its three neighbours is the most a block's shared memory holds)
+            if (!is_iq(type) || n_in > 12288 || !g_iq) return false;
     }
     return n_in >= 256 && n_in % 256 == 0 && n_out > 0 && n_out % 4 == 0;
 }
@@ -75,6 +142,13 @@ void trunk_quant(const float* x, bool relu2, void* q, float* s, int n_in, int ro
 
 void trunk_lin(const TrunkMat& w, const void* q, const float* s, float* y, int rows, cudaStream_t st) {
     const TrunkX x{(const int8_t*) q, (const float2*) s, w.n_in};
+    if (is_iq(w.type)) {
+        TrunkParts g = {};
+        g.n = 1;
+        g.p[0] = {(const uint8_t*) w.p, y, w.n_out, w.type, 0};
+        lin_iq(w.type, x, rows, g, st);
+        return;
+    }
     switch (w.type) {
         case 6: lin_rows<TrunkQ50>(w, x, y, rows, st); break;
         case 8: lin_rows<TrunkQ8>(w, x, y, rows, st); break;
@@ -89,15 +163,22 @@ void trunk_lin(const TrunkMat& w, const void* q, const float* s, float* y, int r
 
 void trunk_lin_many(const TrunkMat* w, float* const* y, int n, const void* q, const float* s, int rows, cudaStream_t st) {
     if (n < 1 || n > TRUNK_MANY) throw std::invalid_argument("trunk products: up to 6 matrices");
+    const TrunkX x{(const int8_t*) q, (const float2*) s, w[0].n_in};
     TrunkParts g = {};
-    g.n = n;
     int end = 0;
     for (int i = 0; i < n; ++i) {
         if (w[i].type == Q6_K_LAID || w[i].n_in != w[0].n_in) throw std::invalid_argument("trunk products: matrices that don't go together");
+        if (is_iq(w[i].type)) continue;
         end += blocks_of(w[i].n_out, MANY_R * MANY_W);
-        g.p[i] = {(const uint8_t*) w[i].p, y[i], w[i].n_out, w[i].type, end};
+        g.p[g.n++] = {(const uint8_t*) w[i].p, y[i], w[i].n_out, w[i].type, end};
     }
-    const TrunkX x{(const int8_t*) q, (const float2*) s, w[0].n_in};
+    for (const int type : IQ_TYPES) {
+        TrunkParts q1 = {};
+        for (int i = 0; i < n; ++i)
+            if (w[i].type == type) q1.p[q1.n++] = {(const uint8_t*) w[i].p, y[i], w[i].n_out, type, 0};
+        if (q1.n > 0) lin_iq(type, x, rows, q1, st);
+    }
+    if (g.n == 0) return;
     switch (rows) {
         case 1: go(k_trunk_many<1>, end, MANY_W * 32, st, x, g); break;
         case 2: go(k_trunk_many<2>, end, MANY_W * 32, st, x, g); break;

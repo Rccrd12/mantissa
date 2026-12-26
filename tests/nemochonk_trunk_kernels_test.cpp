@@ -3,14 +3,19 @@
 // rows and alone or with other matrices, every load of weights aligned and inside the matrix.  No GPU needed.
 #include "cuda_on_cpu.hpp"
 
+#include <cstdlib>
+
 static const uint8_t *g_lo, *g_hi;   // the matrices in use
 static std::atomic<int> g_bad{0};
 #define CPU_LOAD_CHECK(p, n) \
     do {                     \
         if ((p) < g_lo || (p) + (n) > g_hi || reinterpret_cast<uintptr_t>(p) % (n)) ++g_bad; \
     } while (0)
-#include "trunk_kernels.cuh"
+#include "trunk_iq.cuh"
 #include "strata/moe/cpu_lane.hpp"
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
 
 using namespace nemo;
 namespace g4cpu = strata::moe::cpu;
@@ -41,6 +46,8 @@ static Vec<float> rnd(size_t n) {
 struct Format { int type, per, bytes; const char* name; };
 static const Format FORMATS[] = {{12, 256, 144, "Q4_K"}, {13, 256, 176, "Q5_K"}, {14, 256, 210, "Q6_K"},
                                  {8, 32, 34, "Q8_0"},    {6, 32, 22, "Q5_0"},    {23, 256, 136, "IQ4_XS"}};
+static const Format IQ_FORMATS[] = {{16, 256, 66, "IQ2_XXS"}, {17, 256, 74, "IQ2_XS"}, {18, 256, 98, "IQ3_XXS"}, {19, 256, 50, "IQ1_S"},
+                                    {21, 256, 110, "IQ3_S"},  {22, 256, 82, "IQ2_S"},  {29, 256, 56, "IQ1_M"}};
 static size_t row_bytes(const Format& f, int K) { return (size_t) K / f.per * f.bytes; }
 // random codes with halves of a sensible size
 static Vec<uint8_t> matrix(const Format& f, int K, int N) {
@@ -52,7 +59,12 @@ static Vec<uint8_t> matrix(const Format& f, int K, int N) {
     };
     for (size_t b = 0; b < w.size(); b += f.bytes) {
         if (f.type == 14) half(&w[b + 208]);
-        else half(&w[b]);
+        else if (f.type == 29) {   // (its half in the high nibbles of its last four words)
+            uint8_t h[2];
+            half(h);
+            const int n[4] = {h[0] & 15, h[0] >> 4, h[1] & 15, h[1] >> 4};
+            for (int k = 0; k < 4; ++k) w[b + 49 + 2 * k] = (uint8_t) ((w[b + 49 + 2 * k] & 15) | n[k] << 4);
+        } else half(&w[b]);
         if (f.type == 12 || f.type == 13) half(&w[b + 2]);
     }
     return w;
@@ -77,12 +89,63 @@ template <class F, int NC> static Vec<float> product(const Rounded& x, const Vec
 }
 static bool same(const Vec<float>& a, const Vec<float>& b, size_t n) { return std::memcmp(a.data(), b.data(), n * 4) == 0; }
 
+// a block of 256 weights in IQ1_S to IQ3_S, as ggml-quants.c's dequantize_row_* read it
+static uint32_t rd16(const uint8_t* p) { return p[0] | p[1] << 8; }
+static uint32_t rd32(const uint8_t* p) { return rd16(p) | rd16(p + 2) << 16; }
+static float rd_half(const uint8_t* p) { return __half2float({(uint16_t) rd16(p)}); }
+static void iq_block(int type, const uint8_t* b, float* y) {
+    const auto byte = [](uint64_t g, int j) { return (int) (g >> (8 * j) & 255); };
+    // weights 8 l .. 8 l + 7 of group i, magnitudes from g, signs from the bits of s
+    const auto eight = [&](int i, int l, uint64_t g, uint32_t s, float db) {
+        for (int j = 0; j < 8; ++j) y[32 * i + 8 * l + j] = db * (float) byte(g, j) * (s >> j & 1 ? -1.0f : 1.0f);
+    };
+    const auto one = [&](int i, int l, uint32_t index, bool minus, float db) {
+        for (int j = 0; j < 8; ++j) y[32 * i + 8 * l + j] = db * ((float) (int8_t) byte(iq1s_grid[index], j) + (minus ? -IQ1S_DELTA : IQ1S_DELTA));
+    };
+    const float d = rd_half(b);
+    for (int i = 0; i < 8; ++i)
+        for (int l = 0; l < 4; ++l) {
+            if (type == 16) {
+                const uint32_t a = rd32(b + 2 + 8 * i), c = rd32(b + 6 + 8 * i);
+                eight(i, l, iq2xxs_grid[a >> (8 * l) & 255], ksigns_iq2xs[c >> (7 * l) & 127], d * (0.5f + (float) (c >> 28)) * 0.25f);
+            } else if (type == 17) {
+                const uint32_t q = rd16(b + 2 + 2 * (4 * i + l)), sc = b[66 + i] >> (l < 2 ? 0 : 4) & 15;
+                eight(i, l, iq2xs_grid[q & 511], ksigns_iq2xs[q >> 9], d * (0.5f + (float) sc) * 0.25f);
+            } else if (type == 22) {
+                const uint32_t sc = b[74 + i] >> (l < 2 ? 0 : 4) & 15;
+                eight(i, l, iq2s_grid[b[2 + 4 * i + l] | (b[66 + i] >> (2 * l) & 3) << 8], b[34 + 4 * i + l], d * (0.5f + (float) sc) * 0.25f);
+            } else if (type == 18) {
+                const uint32_t a = rd32(b + 66 + 4 * i);
+                const uint64_t g = iq3xxs_grid[b[2 + 8 * i + 2 * l]] | (uint64_t) iq3xxs_grid[b[3 + 8 * i + 2 * l]] << 32;
+                eight(i, l, g, ksigns_iq2xs[a >> (7 * l) & 127], d * (0.5f + (float) (a >> 28)) * 0.5f);
+            } else if (type == 21) {
+                const uint32_t h = b[66 + i] >> (2 * l), sc = b[106 + i / 2] >> (i & 1 ? 4 : 0) & 15;
+                const uint64_t g = iq3s_grid[b[2 + 8 * i + 2 * l] | (h & 1) << 8] | (uint64_t) iq3s_grid[b[3 + 8 * i + 2 * l] | (h >> 1 & 1) << 8] << 32;
+                eight(i, l, g, b[74 + 4 * i + l], d * (float) (1 + 2 * sc));
+            } else if (type == 19) {
+                const uint32_t h = rd16(b + 34 + 2 * i);
+                one(i, l, b[2 + 4 * i + l] | (h >> (3 * l) & 7) << 8, h >> 15, d * (float) (2 * (h >> 12 & 7) + 1));
+            } else {
+                const uint32_t sc[4] = {rd16(b + 48), rd16(b + 50), rd16(b + 52), rd16(b + 54)};
+                const uint32_t h = b[32 + 2 * i + l / 2] >> (l & 1 ? 4 : 0);
+                const uint16_t f = (uint16_t) (sc[0] >> 12 | (sc[1] >> 8 & 0xF0) | (sc[2] >> 4 & 0xF00) | (sc[3] & 0xF000));
+                one(i, l, b[4 * i + l] | (h & 7) << 8, h >> 3 & 1,
+                    __half2float({f}) * (float) (2 * (sc[i / 2] >> (6 * (i % 2) + 3 * (l / 2)) & 7) + 1));
+            }
+        }
+}
+static bool dequant(const Format& f, const uint8_t* p, int K, float* row) {
+    if (f.type < 16 || f.type == 23) return g4cpu::dequant_row(f.type, p, K, row);
+    for (int b = 0; b < K / 256; ++b) iq_block(f.type, p + b * f.bytes, row + b * 256);
+    return true;
+}
+
 // y against the dequantized matrix times the rounded activations, relative to the sum's terms
 static double worst(const Format& f, const Vec<uint8_t>& w, const Rounded& x, const Vec<float>& y, int K, int N, int T) {
     double worst = 0;
     std::vector<float> row(K);
     for (int n = 0; n < N; ++n) {
-        if (!g4cpu::dequant_row(f.type, w.data() + n * row_bytes(f, K), K, row.data())) return 1e9;
+        if (!dequant(f, w.data() + n * row_bytes(f, K), K, row.data())) return 1e9;
         for (int t = 0; t < T; ++t) {
             double sum = 0, size = 0;
             for (int i = 0; i < K; ++i) {
@@ -176,17 +239,79 @@ template <int NC> static void test_many() {
     CHECK(g_bad.exchange(0) == 0);
 }
 
-int main() {
-    test_quant();
-    test_format<TrunkQ45<false>>(FORMATS[0], "Q4_K", false);
-    test_format<TrunkQ45<true>>(FORMATS[1], "Q5_K", false);
-    test_format<TrunkQ6>(FORMATS[2], "Q6_K", false);
-    test_format<TrunkQ6Laid>(FORMATS[2], "Q6_K laid out", true);
-    test_format<TrunkQ8>(FORMATS[3], "Q8_0", false);
-    test_format<TrunkQ50>(FORMATS[4], "Q5_0", false);
-    test_format<TrunkIQ4>(FORMATS[5], "IQ4_XS", false);
-    test_many<1>();
-    test_many<3>();
+// IQ1_S to IQ3_S: ms are the matrices, one after another in memory; W and P: the warps of a block, the steps on their way
+static const std::vector<uint32_t> g_tables = iq_tables();
+template <class F, int KC, int NC, int R, int W, int P>
+static std::vector<Vec<float>> iq_products(const Rounded& x, const Vec<uint8_t>& w, int K, const std::vector<int>& Ns, int M, int blocks) {
+    std::vector<Vec<float>> y;
+    TrunkParts g = {};
+    size_t o = 0;
+    for (int N : Ns) y.emplace_back((size_t) M * N, 1e30f);
+    for (int N : Ns) {
+        g.p[g.n] = {w.data() + o, y[g.n].data(), N, 0, N / R};
+        o += F::row_bytes(K) * N;
+        ++g.n;
+    }
+    g_lo = w.data();
+    g_hi = w.data() + w.size();
+    CHECK(sizeof cpu_shared >= F::TAB * 4 + shared_x_bytes(M, K));
+    launch(blocks, 1, W * 32, [&] { k_trunk_iq<F, KC, NC, R, W, P, 1>(TrunkX{x.q.data(), x.s.data(), K}, g_tables.data() + F::T0, M, g); });
+    return y;
+}
+template <int TYPE, int KC> static void test_iq(const Format& f, int K) {
+    using F = TrunkIq<TYPE>;
+    CHECK(F::row_bytes(K) == row_bytes(f, K));
+    const std::vector<int> Ns = {16, 4, 20};
+    const int N = 40;
+    const auto w = matrix(f, K, N);
+    const auto r = rounded(rnd((size_t) TRUNK_ROWS * K));
+    constexpr IqShape one = iq_shape(KC, 1), more = iq_shape(KC, 4);
+    const auto y4 = iq_products<F, KC, 4, more.R, 2, more.P>(r, w, K, {N}, 4, 3)[0];
+    const double e = worst(f, w, r, y4, K, N, 4);
+    if (!(e < 1e-6)) { std::printf("FAIL %s, %d in: %.2g off\n", f.name, K, e); ++fails; }
+    const auto y1 = iq_products<F, KC, 1, one.R, 3, one.P>(r, w, K, Ns, 1, 2);   // (three matrices: the rows of one)
+    CHECK(same(iq_products<F, KC, 2, more.R, 2, more.P>(r, w, K, {N}, 2, 1)[0], y4, 2 * N));
+    CHECK(same(iq_products<F, KC, 4, more.R, 1, more.P>(r, w, K, {N}, 3, 2)[0], y4, 3 * N));
+    size_t at = 0;
+    for (const auto& y : y1) {
+        CHECK(std::memcmp(y.data(), y4.data() + at, y.size() * 4) == 0);
+        at += y.size();
+    }
+    if (g_bad) { std::printf("FAIL %s, %d in: %d loads out of the matrix or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
+}
+template <int I> static void test_iq_format() {
+    constexpr int TYPES[] = {16, 17, 18, 19, 21, 22, 29};
+    const Format& f = IQ_FORMATS[I];
+    CHECK(f.type == TYPES[I]);
+    for (int K : {256, 768, 1536}) test_iq<TYPES[I], 0>(f, K);
+    test_iq<TYPES[I], 3072>(f, 3072);
+    test_iq<TYPES[I], 4096>(f, 4096);
+}
+
+int main(int argc, char** argv) {
+    const int only = argc > 1 ? std::atoi(argv[1]) : 0;   // (1, 2: half of the test, to run both at once)
+    if (only != 1) {
+        CHECK(g_tables.size() == IQ_WORDS);
+        test_iq_format<0>();
+        test_iq_format<1>();
+        test_iq_format<2>();
+        test_iq_format<3>();
+        test_iq_format<4>();
+        test_iq_format<5>();
+        test_iq_format<6>();
+    }
+    if (only != 2) {
+        test_quant();
+        test_format<TrunkQ45<false>>(FORMATS[0], "Q4_K", false);
+        test_format<TrunkQ45<true>>(FORMATS[1], "Q5_K", false);
+        test_format<TrunkQ6>(FORMATS[2], "Q6_K", false);
+        test_format<TrunkQ6Laid>(FORMATS[2], "Q6_K laid out", true);
+        test_format<TrunkQ8>(FORMATS[3], "Q8_0", false);
+        test_format<TrunkQ50>(FORMATS[4], "Q5_0", false);
+        test_format<TrunkIQ4>(FORMATS[5], "IQ4_XS", false);
+        test_many<1>();
+        test_many<3>();
+    }
     std::printf(fails ? "%d FAILED\n" : "nemochonk_trunk_kernels_test: ok\n", fails);
     return fails ? 1 : 0;
 }

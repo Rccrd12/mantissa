@@ -38,7 +38,7 @@ static float __half2float(__half h) {
     const float v = e == 0 ? std::ldexp((float) m, -24) : std::ldexp((float) (m + 1024), e - 25);
     return h.b & 0x8000 ? -v : v;
 }
-static float2 __half22float2(__half2 h) { return {__half2float(h.x), __half2float(h.y)}; }
+[[maybe_unused]] static float2 __half22float2(__half2 h) { return {__half2float(h.x), __half2float(h.y)}; }
 // (to the nearest, ties to even; values a half holds only as a normal number, or 0)
 [[maybe_unused]] static __half __float2half(float f) {
     const uint32_t u = std::bit_cast<uint32_t>(f), a = u & 0x7fffffffu;
@@ -48,9 +48,11 @@ static float2 __half22float2(__half2 h) { return {__half2float(h.x), __half2floa
     if (rest > 0x1000u || (rest == 0x1000u && (h & 1u))) ++h;
     return {(uint16_t) ((u >> 16 & 0x8000u) | h)};
 }
-static float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
+[[maybe_unused]] static float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
 [[maybe_unused]] static uint32_t __float_as_uint(float f) { return std::bit_cast<uint32_t>(f); }
 [[maybe_unused]] static float __int_as_float(int v) { return std::bit_cast<float>(v); }
+[[maybe_unused]] static float __uint_as_float(uint32_t v) { return std::bit_cast<float>(v); }
+[[maybe_unused]] alignas(16) static uint4 cpu_shared[8192];   // (a block's dynamic shared memory: one block at a time)
 [[maybe_unused]] static __half __ushort_as_half(unsigned short v) { return {v}; }
 [[maybe_unused]] static int __popc(uint32_t v) { return std::popcount(v); }
 [[maybe_unused]] static int __float2int_rn(float f) { return (int) std::nearbyint(f); }

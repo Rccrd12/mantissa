@@ -45,6 +45,8 @@ static uint4 ldw16(const uint8_t* p) { return cpu_load<uint4>(p); }
 static uint2 ldw8(const uint8_t* p) { return cpu_load<uint2>(p); }
 static uint32_t ldw4(const uint8_t* p) { return cpu_load<uint32_t>(p); }
 static uint32_t ldw2(const uint8_t* p) { return cpu_load<uint16_t>(p); }
+static uint32_t ldw1(const uint8_t* p) { return cpu_load<uint8_t>(p); }
+#define TRUNK_SHARED(name) uint4* name = cpu_shared
 #else
 __device__ __forceinline__ uint4 ldw16(const uint8_t* p) {
     uint4 z;
@@ -66,6 +68,13 @@ __device__ __forceinline__ uint32_t ldw2(const uint8_t* p) {
     asm volatile("ld.global.cs.u16 %0,[%1];" : "=r"(z) : "l"(p));
     return z;
 }
+__device__ __forceinline__ uint32_t ldw1(const uint8_t* p) {
+    uint32_t z;
+    asm volatile("ld.global.cs.u8 %0,[%1];" : "=r"(z) : "l"(p));
+    return z;
+}
+// a block's shared memory, as much as its launch asked for
+#define TRUNK_SHARED(name) extern __shared__ uint4 name[]
 #endif
 __device__ __forceinline__ float half_lo(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) (w & 0xFFFFu))); }
 __device__ __forceinline__ float half_hi(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) (w >> 16))); }
@@ -505,7 +514,7 @@ __global__ void __launch_bounds__(W * 32) k_trunk(const TrunkX x, const uint8_t*
 }
 
 // Several matrices with the same activations in one launch, each block on one of them
-struct TrunkPart { const uint8_t* raw; float* y; int N, type, end; };   // (end: the first block past its own)
+struct TrunkPart { const uint8_t* raw; float* y; int N, type, end; };   // (end: the first block past its own; k_trunk_iq's: its groups)
 struct TrunkParts { TrunkPart p[TRUNK_MANY]; int n; };
 constexpr int MANY_R = 2, MANY_W = 8;
 template <int NC>
