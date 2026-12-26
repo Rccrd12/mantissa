@@ -3393,14 +3393,15 @@ struct Engine : RowBufs {
         if (!v || !*v || n_moe == 0) return false;
         picks_path = v;
         seen.assign(L.size() * n_expert, 0);
+        const size_t nl = (size_t) n_layer;   // (without the MTP head's layer: the same file with it and without)
         std::ifstream f(std::filesystem::path(std::u8string(picks_path.begin(), picks_path.end())), std::ios::binary);
         uint32_t head[3] = {};
-        std::vector<uint32_t> got(seen.size());
-        if (!f.read((char*) head, sizeof(head)) || head[0] != PICKS_MAGIC || head[1] != L.size() || head[2] != (uint32_t) n_expert ||
+        std::vector<uint32_t> got(nl * n_expert);
+        if (!f.read((char*) head, sizeof(head)) || head[0] != PICKS_MAGIC || head[1] != nl || head[2] != (uint32_t) n_expert ||
             !f.read((char*) got.data(), (std::streamsize) (got.size() * 4)))
             return false;
-        seen = std::move(got);
-        for (size_t li = 0; li < L.size(); ++li) {   // (worth 64 tokens, so what is picked now soon counts more)
+        std::copy(got.begin(), got.end(), seen.begin());
+        for (size_t li = 0; li < nl; ++li) {   // (worth 64 tokens, so what is picked now soon counts more)
             uint64_t sum = 0;
             for (int e = 0; e < n_expert; ++e) sum += seen[li * n_expert + e];
             for (int e = 0; sum > 0 && e < n_expert; ++e)
@@ -3415,9 +3416,9 @@ struct Engine : RowBufs {
         if (sum > 100000ull * n_moe * n_used)   // (100,000 tokens: the older ones count half)
             for (uint32_t& x : seen) x /= 2;
         std::ofstream f(std::filesystem::path(std::u8string(picks_path.begin(), picks_path.end())), std::ios::binary | std::ios::trunc);
-        const uint32_t head[3] = {PICKS_MAGIC, (uint32_t) L.size(), (uint32_t) n_expert};
+        const uint32_t head[3] = {PICKS_MAGIC, (uint32_t) n_layer, (uint32_t) n_expert};
         f.write((const char*) head, sizeof(head));
-        f.write((const char*) seen.data(), (std::streamsize) (seen.size() * 4));
+        f.write((const char*) seen.data(), (std::streamsize) ((size_t) n_layer * n_expert * 4));
     }
     static constexpr uint32_t PICKS_MAGIC = 0x314B504Eu;   // "NPK1"
     // the model is loaded: the experts picked most in the runs before into the VRAM, the next ones into the pinned RAM

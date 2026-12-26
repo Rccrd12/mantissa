@@ -98,7 +98,8 @@
             gb = std::max(0.0, std::atof(g));
             leave = 2.0;
         }
-        const double left = g4cpu::free_ram_bytes() / 1073741824.0 - leave;
+        // (Windows lets the GPU have half of the RAM: past it the driver's own allocations fail)
+        const double left = std::min(g4cpu::free_ram_bytes() / 1073741824.0 - leave, g4cpu::ram_bytes() / 1073741824.0 / 2 - 1.5);
         const size_t chunk = (size_t) 1 << 30, all = tok.moe.size() * n_expert;
         const double t0 = now_s();
         std::vector<const uint8_t*> as_gpu;
@@ -115,7 +116,7 @@
         }
         store.cap = (int) store.at.size();
         if (store.cap == 0) {
-            std::fprintf(stderr, "nemochonk: NEMO_LINK: no RAM to pin for the experts (%.1f GB free)\n", left + leave);
+            std::fprintf(stderr, "nemochonk: NEMO_LINK: no RAM to pin for the experts (%.1f GB free)\n", g4cpu::free_ram_bytes() / 1073741824.0);
             return;
         }
         CK(cudaMalloc(&store.d_at, as_gpu.size() * sizeof(as_gpu[0])));
