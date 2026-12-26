@@ -22,17 +22,21 @@ struct TokIn {                   // host -> GPU, one, rewritten before each step
     int pos;                     // the first row's position in the caches
     unsigned seq;                // the step's number: its flags' value
     int n_delta;                 // the changes of the expert table, each entry at most once
-    int pad;
+    int share;                   // the GPU's part of the absent experts it can read from the pinned RAM, of 256
 };
-struct TokRow { int pos, n; unsigned seq; int pad; };   // on the GPU, one a row: its position, pos + 1
+struct TokRow { int pos, n; unsigned seq; int share; };   // on the GPU, one a row: its position, pos + 1
 struct alignas(128) TokPub {     // GPU -> host, one a layer with experts and row
     int ids[TOK_USED];           // the picks, best first
     volatile unsigned flag;      // seq once ids and the latent are the host's to read
-    int pad[15];
+    unsigned own;                // the absent picks the GPU takes itself, a bit each
+    int pad[14];
     int guess[TOK_USED];         // the next layer's picks as its router guesses them from this layer's input
     volatile unsigned gflag;
     int gpad[15];
 };
+// Experts in pinned RAM (expert_store.inc): `per` a chunk, slot_bytes apart
+constexpr int TOK_CHUNKS = 32, TOK_OWN = 6;   // (the most of a row's experts the GPU brings in from there)
+struct TokRam { const unsigned char* chunk[TOK_CHUNKS]; int per, pad; };
 struct TokSnaps { float* p[3]; };   // (where the state after rows 0, 1, 2 goes, nullptr: nowhere)
 
 // v summed over a block of 256 threads in nemochonk_main.cu's block_sum order; every thread gets it.  red: 8 floats of the
@@ -68,6 +72,7 @@ __global__ void k_tok_begin(const TokIn* __restrict__ in, const float* __restric
         row[tid].pos = in->pos + tid;
         row[tid].n = in->pos + tid + 1;
         row[tid].seq = in->seq;
+        row[tid].share = in->share;
     }
 }
 
@@ -122,14 +127,17 @@ __device__ __forceinline__ void tok_best(const float* __restrict__ hr, const flo
 
 // A block a row (256 threads): the row's experts from its router's logits ([T][n]), their weights, and where the GPU has
 // them (tab: the layer's slots, -1 none; at: nullptr for those); then the picks and the latent ([T][m], m a multiple of 4)
-// to the host, and its flag last
+// to the host, and its flag last.
+// room (or nullptr): room for TOK_OWN experts a row.  A tab of -2 - i is the i-th expert of the pinned RAM: the row's first
+// ones, as many as its share says, go there (from: where k_tok_fetch reads them, nullptr past the last), the host is told
 __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logits, const float* __restrict__ bias,
                                                   const int* __restrict__ tab, const unsigned char* slots, size_t slot_bytes,
+                                                  TokRam ram, const unsigned char* room, const unsigned char** __restrict__ from,
                                                   const unsigned char** __restrict__ at, float* __restrict__ wts, int n,
                                                   int used, float scale, int norm, int on_logits,
                                                   const TokRow* __restrict__ row, const float* __restrict__ lat, int m,
                                                   float* __restrict__ h_lat, TokPub* __restrict__ pub) {
-    __shared__ int s_id[TOK_USED], s_i[8];
+    __shared__ int s_id[TOK_USED], s_i[8], s_at[TOK_USED];
     __shared__ float s_p[TOK_USED], s_b[8], s_sum;
     const int r = blockIdx.x, tid = threadIdx.x;
     tok_best(logits + (size_t) r * n, bias, n, used, on_logits, s_id, s_p, s_b, s_i);
@@ -138,20 +146,57 @@ __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logi
         for (int i = 0; i < used; ++i) sum += s_p[i];
         s_sum = fmaxf(sum, 6.103515625e-5f);
     }
+    if (tid < used) s_at[tid] = tab[s_id[tid]];
     __syncthreads();
     pub += r;
-    if (tid < used) {
-        const int e = s_id[tid], sl = tab[e];
-        at[(size_t) r * used + tid] = sl < 0 ? nullptr : slots + (size_t) sl * slot_bytes;
-        wts[(size_t) r * used + tid] = (norm ? s_p[tid] / s_sum : s_p[tid]) * scale;
-        pub->ids[tid] = e;
+    int absent = 0, here = 0, before = 0;   // (before: those in the pinned RAM ahead of this thread's pick)
+    for (int i = 0; room && i < used; ++i) {
+        absent += s_at[i] < 0;
+        if (s_at[i] < -1) {
+            before += i < tid;
+            ++here;
+        }
     }
-    const float4* from = (const float4*) (lat + (size_t) r * m);
-    float4* to = (float4*) (h_lat + (size_t) r * m);
-    for (int i = tid; i < m / 4; i += 256) to[i] = from[i];
+    const int take = min(min(here, TOK_OWN), (absent * row[r].share + 128) >> 8);
+    if (tid < used) {
+        const int sl = s_at[tid];
+        const bool mine = sl < -1 && before < take;
+        const size_t to = (size_t) r * TOK_OWN + before;
+        at[(size_t) r * used + tid] = sl >= 0 ? slots + (size_t) sl * slot_bytes : mine ? room + to * slot_bytes : nullptr;
+        if (mine) from[to] = ram.chunk[(-2 - sl) / ram.per] + (size_t) ((-2 - sl) % ram.per) * slot_bytes;
+        wts[(size_t) r * used + tid] = (norm ? s_p[tid] / s_sum : s_p[tid]) * scale;
+        pub->ids[tid] = s_id[tid];
+    }
+    if (room && tid >= take && tid < TOK_OWN) from[(size_t) r * TOK_OWN + tid] = nullptr;
+    if (tid == 0) {
+        unsigned bits = 0;
+        for (int i = 0, k = 0; k < take; ++i)
+            if (s_at[i] < -1) {
+                bits |= 1u << i;
+                ++k;
+            }
+        pub->own = bits;
+    }
+    const float4* l = (const float4*) (lat + (size_t) r * m);
+    float4* hl = (float4*) (h_lat + (size_t) r * m);
+    for (int i = tid; i < m / 4; i += 256) hl[i] = l[i];
     __threadfence_system();   // (what the flag announces, before it)
     __syncthreads();
     if (tid == 0) pub->flag = row[r].seq;
+}
+
+// blocks (b, r), 256 threads each: the experts row r reads from the pinned RAM, `bytes` each, to their places in the VRAM,
+// a warp 512 bytes in a row at a time
+__global__ void k_tok_fetch(const unsigned char* const* __restrict__ from, unsigned char* __restrict__ room, size_t slot_bytes,
+                            size_t bytes) {
+    const size_t i0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x, step = (size_t) gridDim.x * blockDim.x;
+    for (int j = 0; j < TOK_OWN; ++j) {
+        const size_t p = (size_t) blockIdx.y * TOK_OWN + j;
+        const uint4* f = (const uint4*) from[p];
+        if (!f) return;
+        uint4* to = (uint4*) (room + p * slot_bytes);
+        for (size_t i = i0; i * 16 < bytes; i += step) to[i] = f[i];
+    }
 }
 
 // row 0's guess at the next layer's experts, for the host to read them ahead from the file

@@ -1,0 +1,194 @@
+// expert_store.inc - experts the VRAM doesn't hold, kept in pinned RAM where the GPU reads them by itself (members of
+// Engine, included by nemochonk_main.cu before token_step.inc, whose graphs use it).
+//
+// An absent expert costs the CPU lane some 100 us on a laptop, and a link of 22 GB/s 65.  So a layer's absent experts are
+// shared out: k_tok_pick takes some of those that are here for the GPU, a kernel on a branch of the graph brings them into
+// the VRAM while the mixer runs, and the lane computes the others at the same time.  The share follows whichever of the two
+// ends last.
+//
+// The store fills with the experts the lane was asked for, by threads of its own, then keeps the ones picked most.  An
+// entry changes hands between two steps only: the expert it held leaves the GPU's table with a step's first kernel, and
+// its bytes are written over once that kernel has run.
+//
+//   NEMO_LINK=0/auto/1-100   off, on, or a fixed share of a layer's absent experts in percent
+//   NEMO_LINK_GB             the RAM it may pin (12, and at least 6 GB of what is free left to the rest)
+
+    struct ExpertStore {
+        bool on = false, adapt = false;
+        double share = 0.4;                          // of a layer's absent experts, the GPU's
+        int cap = 0;                                 // the experts it can hold
+        std::vector<uint8_t*> h;                     // its chunks
+        nemo::TokRam d{};                            // and the same as the GPU addresses them
+        uint8_t* room = nullptr;                     // on the GPU: [GRAPH_T * TOK_OWN] slots, the experts of a layer brought in
+        const unsigned char** from = nullptr;        // on the GPU: [GRAPH_T * TOK_OWN] where from, nullptr: none
+        cudaStream_t s = nullptr;                    // the branch (only as the graphs are captured)
+        cudaEvent_t picked = nullptr, brought = nullptr;
+        // an expert here is its layer's place among those with experts * n_expert + its number
+        std::vector<int> of, key;                    // expert -> the entry that holds it, -1; entry -> its expert, -1: free
+        std::vector<char> state;                     // expert: 1 on its way in, 2 in
+        std::vector<int> changed;                    // experts whose entry changed since the GPU's table was made
+        std::vector<int> open;                       // the free entries
+        std::vector<int> rest;                       // experts picked so far that aren't here, the most picked last
+        unsigned rest_at = 0;                        // the step they were listed at
+        int hand = 0, coming = 0;
+        struct Job { int entry, x; };
+        std::vector<Job> next, landed;               // to be handed to the threads; done by them
+        std::deque<Job> q;
+        std::mutex m;
+        std::condition_variable cv;
+        strata::moe::FileReads rd;
+        long brought_n = 0, asked_n = 0, idle_n = 0, taken_in = 0;   // (the report's)
+    } store;
+    static constexpr int STORE_THREADS = 2, STORE_JOBS = 64;
+
+    uint8_t* store_at(int entry) const { return store.h[entry / store.d.per] + (size_t) (entry % store.d.per) * slot_bytes; }
+    // where expert e of the layer is, nullptr: not here
+    const uint8_t* store_has(const Layer& l, int e) const {
+        if (!store.on) return nullptr;
+        const int m = tok.nth[&l - L.data()];
+        const int entry = m < 0 ? -1 : store.of[(size_t) m * n_expert + e];
+        return entry < 0 ? nullptr : store_at(entry);
+    }
+    uint32_t store_picks(int x) const { return freq[(size_t) tok.moe[x / n_expert] * n_expert + x % n_expert]; }
+
+    void store_init() {
+        const char* v = std::getenv("NEMO_LINK");
+        if (!v || !*v || std::strcmp(v, "0") == 0) return;
+        store.adapt = std::strcmp(v, "auto") == 0;
+        if (!store.adapt) store.share = std::max(1, std::min(100, std::atoi(v))) / 100.0;
+        double gb = 12.0;
+        if (const char* g = std::getenv("NEMO_LINK_GB")) gb = std::max(0.0, std::atof(g));
+        const double left = g4cpu::free_ram_bytes() / 1073741824.0 - 6.0;
+        const size_t chunk = (size_t) 1 << 30, all = tok.moe.size() * n_expert;
+        store.d.per = (int) (chunk / slot_bytes);
+        const double t0 = now_s();
+        while ((int) store.h.size() < nemo::TOK_CHUNKS && store.h.size() + 1 <= std::min(gb, left) && store.h.size() * store.d.per < all) {
+            void *p = nullptr, *q = nullptr;
+            if (cudaHostAlloc(&p, chunk, cudaHostAllocMapped) != cudaSuccess) { (void) cudaGetLastError(); break; }
+            CK(cudaHostGetDevicePointer(&q, p, 0));
+            store.d.chunk[store.h.size()] = (const unsigned char*) q;
+            store.h.push_back((uint8_t*) p);
+        }
+        store.cap = (int) std::min(all, store.h.size() * store.d.per);
+        if (store.cap == 0) {
+            std::fprintf(stderr, "nemochonk: NEMO_LINK: no RAM to pin for the experts (%.1f GB free)\n", left + 6.0);
+            return;
+        }
+        const size_t np = (size_t) GRAPH_T * nemo::TOK_OWN;
+        CK(cudaMalloc(&store.room, np * slot_bytes));
+        CK(cudaMalloc(&store.from, np * sizeof(void*)));
+        CK(cudaStreamCreateWithFlags(&store.s, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&store.picked, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&store.brought, cudaEventDisableTiming));
+        store.of.assign(all, -1);
+        store.state.assign(all, 0);
+        store.key.assign(store.cap, -1);
+        for (int i = store.cap; i-- > 0;) store.open.push_back(i);
+        store.rd.open(exp_files, STORE_THREADS);
+        for (int t = 0; t < STORE_THREADS; ++t)
+            std::thread([this, t] {
+                for (;;) {
+                    ExpertStore::Job j;
+                    {
+                        std::unique_lock<std::mutex> lk(store.m);
+                        store.cv.wait(lk, [&] { return !store.q.empty(); });
+                        j = store.q.front();
+                        store.q.pop_front();
+                    }
+                    const Layer& l = L[tok.moe[j.x / n_expert]];
+                    const int e = j.x % n_expert;
+                    read_expert(store.rd, t, l, e, store_at(j.entry));
+                    // (its pages of the file's mapping: the system's again)
+                    g4cpu::drop_mapped(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
+                    g4cpu::drop_mapped(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+                    std::lock_guard<std::mutex> lk(store.m);
+                    store.landed.push_back(j);
+                }
+            }).detach();
+        store.on = true;
+        std::fprintf(stderr, "nemochonk: %zu GB of RAM pinned for up to %d experts the GPU reads itself, %.1f s\n", store.h.size(),
+                     store.cap, now_s() - t0);
+    }
+
+    // between two steps, before the last one's absent experts (tok.missed) are forgotten: the experts that came in, and
+    // which ones to bring in next
+    void store_step() {
+        if (!store.on) return;
+        {
+            std::lock_guard<std::mutex> lk(store.m);
+            for (const auto& j : store.landed) {
+                store.of[j.x] = j.entry;
+                store.state[j.x] = 2;
+                store.changed.push_back(j.x);
+            }
+            store.coming -= (int) store.landed.size();
+            store.taken_in += (long) store.landed.size();
+            store.landed.clear();
+        }
+        const auto room = [&] { return store.coming + (int) store.next.size() < STORE_JOBS; };
+        const auto bring = [&](int x) {
+            if (store.state[x] != 0) return;
+            int entry = -1;
+            if (!store.open.empty()) {
+                entry = store.open.back();
+                store.open.pop_back();
+            } else {   // (the least picked of a few, in turn)
+                uint32_t least = store_picks(x);
+                for (int i = 0; i < 48; ++i) {
+                    const int c = store.hand;
+                    store.hand = (store.hand + 1) % store.cap;
+                    const int old = store.key[c];
+                    if (store.of[old] != c || store_picks(old) + 1 >= least) continue;
+                    if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->from == store_at(c); })) continue;
+                    least = store_picks(old);
+                    entry = c;
+                }
+                if (entry < 0) return;
+                const int old = store.key[entry];
+                store.of[old] = -1;
+                store.state[old] = 0;
+                store.changed.push_back(old);
+            }
+            store.key[entry] = x;
+            store.state[x] = 1;
+            store.next.push_back({entry, x});
+        };
+        for (const auto& [li, e] : tok.missed)
+            if (room()) bring(tok.nth[li] * n_expert + e);
+        if (store.open.empty()) return;
+        if (store.rest.empty() && (store.rest_at == 0 || tok.seq - store.rest_at > 64)) {   // (a prompt's picks, above all)
+            for (int x = 0; x < (int) store.of.size(); ++x)
+                if (store.state[x] == 0 && tok.where[x] < 0 && store_picks(x) > 0) store.rest.push_back(x);
+            std::sort(store.rest.begin(), store.rest.end(), [&](int a, int b) { return store_picks(a) < store_picks(b); });
+            store.rest_at = tok.seq + 1;
+        }
+        while (!store.rest.empty() && !store.open.empty() && room()) {
+            bring(store.rest.back());
+            store.rest.pop_back();
+        }
+    }
+    // once the step's first graph has published: no kernel reads the entries that change hands any more
+    void store_go() {
+        if (store.next.empty()) return;
+        store.coming += (int) store.next.size();
+        {
+            std::lock_guard<std::mutex> lk(store.m);
+            store.q.insert(store.q.end(), store.next.begin(), store.next.end());
+        }
+        store.next.clear();
+        store.cv.notify_all();
+    }
+    // a layer's lane is done: the GPU has waited for it, or is still at its own part
+    void store_balance() {
+        const bool idle = cudaStreamQuery(s) == cudaSuccess;
+        ++store.asked_n;
+        store.idle_n += idle;
+        if (store.adapt) store.share = std::min(1.0, std::max(0.05, store.share * (idle ? 1.04 : 0.99)));
+    }
+    void store_report() const {
+        if (!store.on || tok.steps == 0) return;
+        std::fprintf(stderr, "nemochonk: experts in pinned RAM: %d of %d, %ld taken in; %.1f a step read by the GPU, %.0f%% of a "
+                     "layer's absent ones now; the GPU waited for the CPU in %.0f%% of the layers\n",
+                     (int) (store.cap - store.open.size()), store.cap, store.taken_in, (double) store.brought_n / tok.steps,
+                     100.0 * store.share, 100.0 * store.idle_n / std::max(1l, store.asked_n));
+    }

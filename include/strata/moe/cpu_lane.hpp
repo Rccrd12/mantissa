@@ -28,6 +28,8 @@ int perf_cores();
 
 /// The PC's RAM in bytes, 0 when it can't be read.
 uint64_t ram_bytes();
+/// What of it other programs and this one could take now (the file cache included), 0 when it can't be read.
+uint64_t free_ram_bytes();
 
 /// The whole pages of [p, p + n), a file's mapping already copied elsewhere, out of this process's memory: Windows counts
 /// them as taken until then, and other programs find no RAM.  They stay in its file cache.  Elsewhere nothing to do.
@@ -82,6 +84,10 @@ bool dequant_row(int type, const uint8_t* row, int n, float* out);
 /// The scalar version, for the test.
 bool rows_scalar(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
 
+/// Where a Pool's threads run (Windows; elsewhere nothing changes).  Free: where the system puts them; Fast: the same, never
+/// on a slow core or at a low clock to save power; Pinned: a core each, the fastest first.
+enum class Place { Free, Fast, Pinned };
+
 /// A parallel for over [0, n): the workers and the caller take items from one counter; returns when all are done.
 class Pool {
 public:
@@ -94,6 +100,8 @@ public:
     /// how long an idle worker spins for the next batch before it sleeps.  50 us covers a layer's next phase, 2 ms the
     /// next layer (~0.5 ms later) too
     void set_spin_us(int us) { spin_us_.store(us); }
+    /// its workers and the calling thread, which must be the one that calls run()
+    void place(Place p);
 
 private:
     void work();

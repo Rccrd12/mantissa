@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -59,6 +62,20 @@ uint64_t ram_bytes() {
 #else
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
     return pages > 0 && page > 0 ? (uint64_t) pages * (uint64_t) page : 0;
+#endif
+}
+
+uint64_t free_ram_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? (uint64_t) m.ullAvailPhys : 0;
+#else
+    std::ifstream f("/proc/meminfo");
+    std::string k, unit;
+    for (uint64_t v; f >> k >> v >> unit;)
+        if (k == "MemAvailable:") return v << 10;
+    return 0;
 #endif
 }
 
@@ -1065,6 +1082,52 @@ int perf_cores() {
 #else
     return 0;
 #endif
+}
+namespace {
+#if defined(_WIN32)
+// the PC's cores, a logical processor each, the fastest first
+std::vector<int> cores() {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    std::vector<char> buf(len);
+    if (len == 0 ||
+        !GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
+        return {};
+    std::vector<std::pair<int, int>> v;   // (minus the class, the processor)
+    for (DWORD at = 0; at < len;) {
+        const auto* i = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) (buf.data() + at);
+        unsigned long bit = 0;
+        if (i->Processor.GroupMask[0].Group == 0 && _BitScanForward64(&bit, i->Processor.GroupMask[0].Mask))
+            v.emplace_back(-(int) i->Processor.EfficiencyClass, (int) bit);
+        at += i->Size;
+    }
+    std::sort(v.begin(), v.end());
+    std::vector<int> ids;
+    for (const auto& c : v) ids.push_back(c.second);
+    return ids;
+}
+void place_thread(Place p, const std::vector<int>& ids, int k) {
+    THREAD_POWER_THROTTLING_STATE q{};
+    q.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    q.ControlMask = p == Place::Free ? 0 : THREAD_POWER_THROTTLING_EXECUTION_SPEED;   // (its state 0: never throttled)
+    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &q, sizeof(q));
+    if (p == Place::Pinned && k < (int) ids.size()) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << ids[k]);
+}
+#else
+std::vector<int> cores() { return {}; }
+void place_thread(Place, const std::vector<int>&, int) {}
+#endif
+}  // namespace
+void Pool::place(Place p) {
+    if (p == Place::Free) return;
+    // (an item a thread: each waits in its own until all are there)
+    const std::vector<int> ids = cores();
+    std::atomic<int> here{0};
+    run(size(), [&](int k) {
+        place_thread(p, ids, k);
+        here.fetch_add(1);
+        while (here.load() < size()) pause();
+    });
 }
 Pool::Pool(int threads) {
     for (int i = 1; i < threads; ++i) th_.emplace_back([this] { work(); });

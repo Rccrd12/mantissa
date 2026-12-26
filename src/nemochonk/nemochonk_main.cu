@@ -908,13 +908,18 @@ struct Engine : RowBufs {
     static constexpr int n_bounce = 16;   // (16 with 8 fill threads: 4K prompt 250-276 tok/s against 219-255 with 8)
     // (read from the file rather than copied from its map, a page fault every 4 KB: file_read.hpp)
     strata::moe::FileReads fill_rd;
-    // expert e of layer l into h, its up matrix and then its down one, by thread t of them
-    void fill_expert(int t, const Layer& l, int e, uint8_t* h) {
-        if (l.exp_file >= 0 && fill_rd.read(t, l.exp_file, l.up_foff + (uint64_t) e * l.up_bytes, h, l.up_bytes) &&
-            fill_rd.read(t, l.exp_file, l.dn_foff + (uint64_t) e * l.dn_bytes, h + l.up_bytes, l.dn_bytes))
+    // expert e of layer l into h, its up matrix and then its down one, by thread t of rd's
+    static void read_expert(const strata::moe::FileReads& rd, int t, const Layer& l, int e, uint8_t* h) {
+        if (l.exp_file >= 0 && rd.read(t, l.exp_file, l.up_foff + (uint64_t) e * l.up_bytes, h, l.up_bytes) &&
+            rd.read(t, l.exp_file, l.dn_foff + (uint64_t) e * l.dn_bytes, h + l.up_bytes, l.dn_bytes))
             return;
         std::memcpy(h, l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
         std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+    }
+    // the same for a prompt's pass: from the pinned RAM where it is there
+    void fill_expert(int t, const Layer& l, int e, uint8_t* h) {
+        if (const uint8_t* p = store_has(l, e)) std::memcpy(h, p, l.up_bytes + l.dn_bytes);
+        else read_expert(fill_rd, t, l, e, h);
     }
     static constexpr int pch = 256;   // the tokens a prompt's mixers take at a time (gdp_batch, mqa_batch)
     bool prompt_chunked = false;
@@ -1719,6 +1724,7 @@ struct Engine : RowBufs {
             // (2000 us: longer than a layer's gap, so the workers don't sleep between layers - 1000-3000 measured the
             // lane ~3 ms a token faster than 50 on the 285H)
             pool->set_spin_us(2000);
+            pool->place((g4cpu::Place) env_int("NEMO_CPU_PLACE", 0, 0, 2));
             lane = true;
             q_lat_b.resize(PMAX);
             if (n_slots > 0 && env_on("NEMO_ADMIT_ASYNC", true)) adm_init();
@@ -2119,7 +2125,12 @@ struct Engine : RowBufs {
     // copies the expert into a pinned buffer and over PCIe on stream s2 (after the work queued on s so far, which may
     // still read the slot's old expert), and the slot joins the cache once that copy is done (adm_poll: s waits for
     // it).  A pageable cudaMemcpyAsync held the host ~0.5 ms an expert.  NEMO_ADMIT_ASYNC=0: copy_in's copies
-    struct AdmJob { int sl, li, e, buf; cudaEvent_t ready, done; std::atomic<int> state{0}; };   // 1 copied, 2 polled
+    struct AdmJob {
+        int sl, li, e, buf;
+        const uint8_t* from;   // in the pinned RAM (it stays there until the job is over), nullptr: from the file
+        cudaEvent_t ready, done;
+        std::atomic<int> state{0};   // 1 copied, 2 polled
+    };
     bool adm_async = false;
     static constexpr int n_adm = 8;
     uint8_t* adm_h = nullptr;
@@ -2145,9 +2156,13 @@ struct Engine : RowBufs {
                     adm_q.pop_front();
                 }
                 const Layer& l = L[j->li];
-                uint8_t* h = adm_h + (size_t) j->buf * slot_bytes;
-                std::memcpy(h, l.host_up + (size_t) j->e * l.up_bytes, l.up_bytes);
-                std::memcpy(h + l.up_bytes, l.host_dn + (size_t) j->e * l.dn_bytes, l.dn_bytes);
+                const uint8_t* h = j->from;
+                if (!h) {
+                    uint8_t* b = adm_h + (size_t) j->buf * slot_bytes;
+                    std::memcpy(b, l.host_up + (size_t) j->e * l.up_bytes, l.up_bytes);
+                    std::memcpy(b + l.up_bytes, l.host_dn + (size_t) j->e * l.dn_bytes, l.dn_bytes);
+                    h = b;
+                }
                 CK(cudaStreamWaitEvent(s2, j->ready, 0));
                 CK(cudaMemcpyAsync(slots + (size_t) j->sl * slot_bytes, h, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s2));
                 CK(cudaEventRecord(j->done, s2));
@@ -2206,6 +2221,7 @@ struct Engine : RowBufs {
         adm_buf_busy[buf] = 1;
         auto j = std::make_unique<AdmJob>();
         j->sl = sl; j->li = li; j->e = e; j->buf = buf;
+        j->from = store_has(L[li], e);
         j->ready = adm_event();
         j->done = adm_event();
         CK(cudaEventRecord(j->ready, s));
@@ -3259,6 +3275,7 @@ struct Engine : RowBufs {
         CK(cudaGraphLaunch(ge, s));
     }
 
+#include "expert_store.inc"
 #include "token_step.inc"
 
     // T tokens (at most TMAX) at positions p .. p + T - 1, layer by layer: each layer runs its tokens one after
