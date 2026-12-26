@@ -167,7 +167,7 @@ static void test_pick() {
     take[1] = (const unsigned char*) pinned.data();
     unsigned done = 41, late = 0;
     const auto fetch = [&] {
-        launch(3, 2, 256, [&] { nemo::k_tok_fetch(take.data(), (unsigned char*) vram.data(), slot, bytes, row.data(), &done, &late); });
+        launch(1, 2, 256, [&] { nemo::k_tok_fetch<4>(take.data(), (unsigned char*) vram.data(), slot, bytes, row.data(), &done, &late); });
     };
     fetch();
     CHECK(late == 0);

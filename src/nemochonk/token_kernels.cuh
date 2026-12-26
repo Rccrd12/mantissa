@@ -212,9 +212,11 @@ __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logi
 }
 
 // blocks (b, r) of 1024 threads: the experts row r reads from the pinned RAM, `bytes` each, to their places in the VRAM,
-// a warp 512 bytes in a row at a time (few blocks: the other multiprocessors are the mixer's meanwhile).
+// a warp 512 bytes in a row at a time, a thread's next N reads on their way together (few blocks: the other
+// multiprocessors are the mixer's meanwhile).
 // done (or nullptr): the mixer's flag, written by k_tok_done; if it is there first, late says so to the host
-__global__ void k_tok_fetch(const unsigned char* const* __restrict__ from, unsigned char* __restrict__ room, size_t slot_bytes,
+template <int N>
+__global__ void __launch_bounds__(1024) k_tok_fetch(const unsigned char* const* __restrict__ from, unsigned char* __restrict__ room, size_t slot_bytes,
                             size_t bytes, const TokRow* __restrict__ row, const unsigned* done, volatile unsigned* late) {
     const size_t i0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x, step = (size_t) gridDim.x * blockDim.x;
     for (int j = 0; j < TOK_OWN; ++j) {
@@ -222,13 +224,14 @@ __global__ void k_tok_fetch(const unsigned char* const* __restrict__ from, unsig
         const uint4* f = (const uint4*) from[p];
         if (!f) break;
         uint4* to = (uint4*) (room + p * slot_bytes);
-        for (size_t i = i0; i * 16 < bytes; i += 2 * step) {
-            const bool two = (i + step) * 16 < bytes;
-            uint4 b = {};
-            const uint4 a = f[i];
-            if (two) b = f[i + step];
-            to[i] = a;
-            if (two) to[i + step] = b;
+        for (size_t i = i0; i * 16 < bytes; i += N * step) {
+            uint4 v[N];
+#pragma unroll
+            for (int k = 0; k < N; ++k)
+                if ((i + k * step) * 16 < bytes) v[k] = f[i + k * step];
+#pragma unroll
+            for (int k = 0; k < N; ++k)
+                if ((i + k * step) * 16 < bytes) to[i + k * step] = v[k];
         }
     }
     if (done && i0 == 0 && blockIdx.y == 0 && from[0] && __ldcv(done) == row[0].seq) *late = row[0].seq;

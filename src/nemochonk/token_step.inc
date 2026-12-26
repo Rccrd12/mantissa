@@ -323,8 +323,7 @@
         if (store.on) {
             CK(cudaEventRecord(store.picked, s));
             CK(cudaStreamWaitEvent(store.s, store.picked, 0));
-            nemo::k_tok_fetch<<<dim3(store.blocks, T), 1024, 0, store.s>>>(store.from, store.room, slot_bytes, l.up_bytes + l.dn_bytes,
-                                                                           tok.row, store.mixed + m * FLAG, store.d_late + m * FLAG);
+            store_fetch(store.blocks, store.deep, T, l.up_bytes + l.dn_bytes, store.mixed + m * FLAG, store.d_late + m * FLAG, store.s);
             CK(cudaEventRecord(store.brought, store.s));
             nemo::trunk_spare(store.blocks * T);
         } else {

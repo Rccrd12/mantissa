@@ -19,7 +19,7 @@
         std::vector<char> waited;                    // the GPU waited for the lane in the last step
         unsigned* mixed = nullptr;                   // on the GPU: [moe * FLAG] the step whose mixer is done
         volatile unsigned *late = nullptr, *d_late = nullptr;   // [moe * FLAG] host memory: the step whose experts came after it
-        int blocks = 3;                              // k_tok_fetch's
+        int blocks = 3, deep = 2;                    // k_tok_fetch's, and its N
         int cap = 0;                                 // the experts it can hold
         std::vector<uint8_t*> at;                    // [cap] where each one goes
         std::vector<uint8_t> cls;                    // [cap] and its size, as the VRAM's slots have (slot_plan.hpp)
@@ -123,33 +123,38 @@
         CK(cudaMemset(store.mixed, 0, tok.moe.size() * FLAG * sizeof(unsigned)));
         const double rate = store_blocks(as_gpu[0], chunk);
         store.on = true;
-        std::fprintf(stderr, "nemochonk: RAM pinned for up to %d experts the GPU reads itself (%.1f GB/s, %d blocks), %.1f s\n",
-                     store.cap, rate, store.blocks, now_s() - t0);
+        std::fprintf(stderr, "nemochonk: RAM pinned for up to %d experts the GPU reads itself (%.1f GB/s, %d blocks, %d reads at a time), "
+                     "%.1f s\n", store.cap, rate, store.blocks, store.deep, now_s() - t0);
+    }
+    void store_fetch(int blocks, int deep, int T, size_t bytes, const unsigned* done, volatile unsigned* late, cudaStream_t on) {
+        const auto kernel = deep == 2 ? nemo::k_tok_fetch<2> : deep == 4 ? nemo::k_tok_fetch<4> : nemo::k_tok_fetch<8>;
+        kernel<<<dim3(blocks, T), 1024, 0, on>>>(store.from, store.room, slot_bytes, bytes, tok.row, done, late);
     }
     // the fewest blocks k_tok_fetch reads the pinned RAM with as fast as with more; how fast, in GB/s
     double store_blocks(const uint8_t* ram, size_t n) {
-        std::vector<const uint8_t*> from(nemo::TOK_OWN);
+        std::vector<const uint8_t*> from((size_t) GRAPH_T * nemo::TOK_OWN);
         for (int i = 0; i < nemo::TOK_OWN; ++i) from[i] = ram + std::min((size_t) i * slot_bytes, n - slot_bytes);
         CK(cudaMemcpy(store.from, from.data(), from.size() * sizeof(void*), cudaMemcpyHostToDevice));
-        const auto took = [&](int blocks) {
+        const double gb = (double) nemo::TOK_OWN * slot_bytes / 1e9;
+        const auto rate = [&](int blocks, int deep) {
             const double t0 = now_s();
-            nemo::k_tok_fetch<<<blocks, 1024, 0, s>>>(store.from, store.room, slot_bytes, slot_bytes, tok.row, nullptr, nullptr);
+            store_fetch(blocks, deep, 1, slot_bytes, nullptr, nullptr, s);
             CK(cudaStreamSynchronize(s));
-            return now_s() - t0;
+            return gb / (now_s() - t0);
         };
-        for (const double t0 = now_s(); now_s() - t0 < 0.05;) took(8);   // (an idle link goes up to its speed first)
-        const int tried[] = {2, 3, 4, 6, 8, 12};
-        std::vector<double> t(std::size(tried), 1e9);
+        for (const double t0 = now_s(); now_s() - t0 < 0.05;) rate(8, 2);   // (an idle link goes up to its speed first)
+        struct { int blocks, deep; double rate; } tried[] = {{1, 2}, {1, 4}, {1, 8}, {2, 2}, {2, 4}, {2, 8}, {3, 2}, {3, 4}, {3, 8}, {6, 2}, {6, 4}, {12, 2}};
         for (int rep = 0; rep < 5; ++rep)
-            for (size_t i = 0; i < t.size(); ++i) t[i] = std::min(t[i], took(tried[i]));
-        const double best = *std::min_element(t.begin(), t.end());
-        const size_t i = std::find_if(t.begin(), t.end(), [&](double x) { return x <= best * 1.03; }) - t.begin();
-        store.blocks = tried[i];
-        const double bytes = (double) nemo::TOK_OWN * slot_bytes / 1e9;
-        if (prof)
-            for (size_t k = 0; k < t.size(); ++k)
-                std::fprintf(stderr, "nemochonk: %d blocks read the pinned RAM at %.1f GB/s\n", tried[k], bytes / t[k]);
-        return bytes / t[i];
+            for (auto& t : tried) t.rate = std::max(rep ? t.rate : 0.0, rate(t.blocks, t.deep));
+        double best = 0.0;
+        for (const auto& t : tried) best = std::max(best, t.rate);
+        const auto& pick = *std::find_if(std::begin(tried), std::end(tried), [&](const auto& t) { return t.rate >= 0.97 * best; });
+        store.blocks = pick.blocks;
+        store.deep = pick.deep;
+        if (env_on("NEMO_PROFILE", false))
+            for (const auto& t : tried)
+                std::fprintf(stderr, "nemochonk: %d blocks read the pinned RAM %d at a time: %.1f GB/s\n", t.blocks, t.deep, t.rate);
+        return pick.rate;
     }
 
     // as the model starts, nobody reading: every entry filled, with the experts picked most that the cache doesn't hold (all
