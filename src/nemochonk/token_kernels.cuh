@@ -76,6 +76,30 @@ __global__ void k_tok_begin(const TokIn* __restrict__ in, const float* __restric
 
 // ---- the experts: picked here, summed in the next graph ----
 
+// k_mv_f32 with four weights a load: blocks (b, row), 8 of W's n_out rows each, n_in a multiple of 128
+__device__ __forceinline__ float4 four_w(const float* w, int i) { return ((const float4*) w)[i]; }
+__device__ __forceinline__ float4 four_w(const uint16_t* w, int i) {
+    const uint2 b = ((const uint2*) w)[i];
+    return {__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xFFFF0000u), __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xFFFF0000u)};
+}
+template <class V>
+__global__ void __launch_bounds__(256) k_tok_router(const V* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+                                                    int n_in, int n_out) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, r = blockIdx.y;
+    if (row >= n_out) return;
+    const V* w = W + (size_t) row * n_in;
+    const float4* v = (const float4*) (x + (size_t) r * n_in);
+    float s = 0.0f;
+#pragma unroll 4
+    for (int i = lane; i < n_in / 4; i += 32) {
+        const float4 a = four_w(w, i), b = v[i];
+        s = fmaf(a.w, b.w, fmaf(a.z, b.z, fmaf(a.y, b.y, fmaf(a.x, b.x, s))));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) y[(size_t) r * n_out + row] = s;
+}
+
 // The `used` best of a router's n (at most 1024) experts, best first, the lower number first among equals: probability or
 // logit plus bias, as the host's moe_batch picks them.  256 threads; s_id, s_p: the picks and their probabilities
 __device__ __forceinline__ void tok_best(const float* __restrict__ hr, const float* __restrict__ bias, int n, int used,

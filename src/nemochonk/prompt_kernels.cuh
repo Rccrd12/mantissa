@@ -112,11 +112,15 @@ __global__ void __launch_bounds__(4 * DV) k_gdp_seq(const float* __restrict__ mi
 
 // ---- the routers ----
 
+// a router's weight: F32, or BF16 where the file's values fit it
+__device__ __forceinline__ float router_w(const float* w, size_t i) { return w[i]; }
+__device__ __forceinline__ float router_w(const uint16_t* w, size_t i) { return __uint_as_float((uint32_t) w[i] << 16); }
+
 // k_mv_f32 for T tokens: block (x, y) takes 16 tokens from 16 y on and `rows` of W's rows from x rows on, a warp two of
 // the tokens, their inputs in registers: a row comes from the L2 once for the 16.  The same bits as k_mv_f32's.
 // N = n_in / 32
-template <int N>
-__global__ void __launch_bounds__(256) k_mv_f32_batch(const float* __restrict__ W, const float* __restrict__ x,
+template <int N, class V>
+__global__ void __launch_bounds__(256) k_mv_f32_batch(const V* __restrict__ W, const float* __restrict__ x,
                                                       float* __restrict__ y, int n_out, int rows, int T) {
     const int lane = threadIdx.x & 31, t0 = blockIdx.y * 16 + (threadIdx.x >> 5) * 2;
     if (t0 >= T) return;
@@ -127,11 +131,11 @@ __global__ void __launch_bounds__(256) k_mv_f32_batch(const float* __restrict__ 
     for (int i = 0; i < N; ++i) { a[i] = xa[i * 32]; b[i] = xb[i * 32]; }
     const int r1 = min(n_out, (int) (blockIdx.x + 1) * rows);
     for (int r = blockIdx.x * rows; r < r1; ++r) {
-        const float* w = W + (size_t) r * N * 32 + lane;
+        const V* w = W + (size_t) r * N * 32 + lane;
         float sa = 0.0f, sb = 0.0f;
 #pragma unroll
         for (int i = 0; i < N; ++i) {
-            const float v = w[i * 32];
+            const float v = router_w(w, i * 32);
             sa += v * a[i];
             sb += v * b[i];
         }

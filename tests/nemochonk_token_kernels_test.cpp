@@ -185,6 +185,28 @@ static void test_pick() {
     CHECK(std::all_of(pub[0].ids, pub[0].ids + used, [&](int e) { return e >= 0 && e < n; }));
 }
 
+static void test_router() {
+    const int T = 2, n_in = 768, n_out = 13;
+    const auto x = rnd((size_t) T * n_in);
+    Floats W = rnd((size_t) n_in * n_out), y((size_t) T * n_out), yb(y.size());
+    std::vector<uint16_t> b;
+    for (float& w : W) {
+        w = std::bit_cast<float>(std::bit_cast<uint32_t>(w) & 0xFFFF0000u);
+        b.push_back((uint16_t) (std::bit_cast<uint32_t>(w) >> 16));
+    }
+    launch(2, T, 256, [&] { nemo::k_tok_router(W.data(), x.data(), y.data(), n_in, n_out); });
+    launch(2, T, 256, [&] { nemo::k_tok_router(b.data(), x.data(), yb.data(), n_in, n_out); });
+    CHECK(same_bits(y, yb));
+    bool close = true;
+    for (int t = 0; t < T; ++t)
+        for (int o = 0; o < n_out; ++o) {
+            double s = 0;
+            for (int i = 0; i < n_in; ++i) s += (double) W[(size_t) o * n_in + i] * x[(size_t) t * n_in + i];
+            close &= std::fabs(y[(size_t) t * n_out + o] - s) < 1e-4;
+        }
+    CHECK(close);
+}
+
 static void test_sum_write() {
     const int T = 2, used = 10, m = 768;
     auto yh = rnd((size_t) 4 * m);
@@ -463,6 +485,7 @@ static void test_attention() {
 int main() {
     test_begin();
     test_pick();
+    test_router();
     test_sum_write();
     test_recurrence();
     test_keys();

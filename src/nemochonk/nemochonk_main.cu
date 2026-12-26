@@ -3,7 +3,7 @@
 // correctness before speed.  ref/nemochonk.py is the specification, op for op (held to llama.cpp PR 35028 by
 // tests/nemochonk_ref_test.py); tests/nemochonk_ref_check.py holds this engine's logits (--dump) to the reference's.
 //
-//   * Every weight but the routed experts and the embedding on the GPU as the GGUF stores it (Q8_0, the router in F32),
+//   * Every weight but the routed experts and the embedding on the GPU as the GGUF stores it (Q8_0, the router in BF16 or F32),
 //     multiplied by native_mmvq; the embedding's rows read on the host.
 //   * The routed experts (MXFP4, 3.3 MB each, 14,336 of them) where the file maps them, and a cache of them in VRAM
 //     (--cache-gb, the least recently used out): an expert not in it is copied in when a token picks it.  The OS keeps
@@ -279,17 +279,17 @@ __global__ void k_mul_rows(float* o, const float* w, int n, int m) {
     if (i < n) o[i] *= w[i % m];
 }
 
-// y[r] = sum_i W[r][i] x[i], W f32 row-major [n_out][n_in]: a warp a row (the router, ffn_gate_inp, F32 in the GGUF)
+// y[r] = sum_i W[r][i] x[i], W F32 or BF16 (the same bits) row-major [n_out][n_in]: a warp a row (the router, ffn_gate_inp)
 // (blockIdx.y a token: its x n_in floats, its y n_out floats after the one before)
-__global__ void k_mv_f32(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int n_in,
-                         int n_out) {
+template <class V>
+__global__ void k_mv_f32(const V* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
     x += (size_t) blockIdx.y * n_in;
     y += (size_t) blockIdx.y * n_out;
     const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= n_out) return;
-    const float* w = W + (size_t) row * n_in;
+    const V* w = W + (size_t) row * n_in;
     float s = 0.0f;
-    for (int i = lane; i < n_in; i += 32) s += w[i] * x[i];
+    for (int i = lane; i < n_in; i += 32) s += nemo::router_w(w, i) * x[i];
     s = warp_sum(s);
     if (lane == 0) y[row] = s;
 }
@@ -747,6 +747,10 @@ struct DW {
 enum class Mixer { Gdp, Mqa };
 enum class Ffn { None, Dense, Moe };
 
+struct Router {   // on the GPU, one of the two: BF16 or F32
+    const uint16_t* b = nullptr;
+    const float* f = nullptr;
+};
 struct Layer {
     Mixer mixer = Mixer::Gdp;
     Ffn ffn = Ffn::None;
@@ -764,7 +768,7 @@ struct Layer {
     __half *Kc = nullptr, *Vc = nullptr, *IKc = nullptr;
     // feed-forward
     DW up, down;                    // dense
-    const float* router = nullptr;  // [n_expert][n_embd], F32
+    Router router;                  // [n_expert][n_embd]
     std::vector<float> bias;        // exp_probs_b, on the host (the picks are made there)
     DW lat_down, lat_up, sh_up, sh_down;
     const float* routed_norm = nullptr;
@@ -1142,6 +1146,34 @@ struct Engine : RowBufs {
         return p;
     }
     // a 1-D or small tensor as F32 on the GPU (F32 or F16 in the file)
+    // a router, in BF16 where that loses nothing (half the bytes to read for each token), else in F32
+    Router upload_router(const std::string& name) {
+        const size_t n = (size_t) E * n_expert;
+        const std::vector<float> h = host_f32(*T(name));
+        if (h.size() != n) die(name + ": " + std::to_string(h.size()) + " values, " + std::to_string(n) + " expected");
+        std::vector<uint16_t> b(n);
+        bool fits = true;
+        for (size_t i = 0; i < n && fits; ++i) {
+            uint32_t u;
+            std::memcpy(&u, &h[i], 4);
+            fits = (u & 0xFFFFu) == 0;
+            b[i] = (uint16_t) (u >> 16);
+        }
+        const size_t bytes = n * (fits ? 2 : 4);
+        void* d = nullptr;
+        CK(cudaMalloc(&d, bytes));
+        CK(cudaMemcpy(d, fits ? (const void*) b.data() : h.data(), bytes, cudaMemcpyHostToDevice));
+        vram_weights += bytes;
+        Router r;
+        (fits ? (const void*&) r.b : (const void*&) r.f) = d;
+        return r;
+    }
+    // T tokens' router logits
+    void route(const Router& r, const float* x, float* y, int T) {
+        const dim3 grid(nblk((long) n_expert * 32), T);
+        if (r.b) k_mv_f32<<<grid, TB, 0, s>>>(r.b, x, y, E, n_expert);
+        else k_mv_f32<<<grid, TB, 0, s>>>(r.f, x, y, E, n_expert);
+    }
     const float* upload_f32(const std::string& name, long n_expect = -1) {
         const strata::TensorInfo* t = T(name);
         const size_t n = t->elements();
@@ -1357,7 +1389,7 @@ struct Engine : RowBufs {
             const strata::TensorInfo* r = T(p + "ffn_gate_inp.weight");
             if (r->type != 0 && r->type != 1 && r->type != 30)
                 die(p + "ffn_gate_inp.weight: " + r->type_name() + ", F32, F16 or BF16 expected");
-            l.router = upload_f32(p + "ffn_gate_inp.weight", (long) E * n_expert);
+            l.router = upload_router(p + "ffn_gate_inp.weight");
         }
         l.bias = host_f32(*T(p + "exp_probs_b.bias"));
         if ((int) l.bias.size() != n_expert) die(p + "exp_probs_b.bias's size");
@@ -1501,7 +1533,7 @@ struct Engine : RowBufs {
                 const strata::TensorInfo* r = T(p + "ffn_gate_inp.weight");
                 if (r->type != 0 && r->type != 1 && r->type != 30)
                     die(p + "ffn_gate_inp.weight: " + r->type_name() + ", F32, F16 or BF16 expected");
-                l.router = upload_f32(p + "ffn_gate_inp.weight", (long) E * n_expert);
+                l.router = upload_router(p + "ffn_gate_inp.weight");
             }
             l.bias = host_f32(*T(p + "exp_probs_b.bias"));
             if ((int) l.bias.size() != n_expert) die(p + "exp_probs_b.bias's size");
@@ -2697,15 +2729,17 @@ struct Engine : RowBufs {
     void moe_route(int li, int T, int c = 0) {
         Layer& l = L[li];
         float* lat_c = lat_b + (size_t) c * latent;
-        if (T > GROUP_FROM && E == 3072)   // (the same bits)
-            nemo::k_mv_f32_batch<96><<<dim3((n_expert + 63) / 64, (T + 15) / 16), 256, 0, s>>>(l.router, sc_b, bq, n_expert,
-                                                                                               64, T);
-        else
-            k_mv_f32<<<dim3(nblk((long) n_expert * 32), T), TB, 0, s>>>(l.router, sc_b, bq, E, n_expert);
+        if (T > GROUP_FROM && E == 3072) {   // (the same bits)
+            const dim3 grid((n_expert + 63) / 64, (T + 15) / 16);
+            if (l.router.b) nemo::k_mv_f32_batch<96><<<grid, 256, 0, s>>>(l.router.b, sc_b, bq, n_expert, 64, T);
+            else nemo::k_mv_f32_batch<96><<<grid, 256, 0, s>>>(l.router.f, sc_b, bq, n_expert, 64, T);
+        } else {
+            route(l.router, sc_b, bq, T);
+        }
         // (a generated token: the next layer's router on this layer's input too, its guess at that layer's experts,
         // read ahead now - see guess_ahead)
         const int nx = guess_layer(li, T);
-        if (nx >= 0) k_mv_f32<<<dim3(nblk((long) n_expert * 32), 1), TB, 0, s>>>(L[nx].router, sc_b, bq + n_expert, E, n_expert);
+        if (nx >= 0) route(L[nx].router, sc_b, bq + n_expert, 1);
         mvb(l.lat_down, sc_b, lat_c, T);
         // (only the experts read the latent: rotated in place, the CPU lane's copy with it)
         if (l.up_signs) k::rotate128(lat_c, l.up_signs, latent, T, s);

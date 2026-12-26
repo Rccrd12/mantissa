@@ -214,6 +214,12 @@
     void tok_read(const float* w, const float* norm, float* y, int T) {
         nemo::k_tok_read<<<T, 1024, 0, s>>>(streams_b, n_stream, E, w, norm, y, eps);
     }
+    // T rows' router logits into bq
+    void tok_route(const Router& r, int T) {
+        const dim3 grid((n_expert + 7) / 8, T);
+        if (r.b) nemo::k_tok_router<<<grid, 256, 0, s>>>(r.b, sc_b, bq, E, n_expert);
+        else nemo::k_tok_router<<<grid, 256, 0, s>>>(r.f, sc_b, bq, E, n_expert);
+    }
     // layer_mix for the graphs (sel: past the indexer's top k)
     void tok_mix(Layer& l, int T, bool sel) {
         const size_t sst = (size_t) n_stream * E;
@@ -296,14 +302,14 @@
         const int li = tok.moe[m];
         Layer& l = L[li];
         tok_read(l.hc_moe_read, l.pre_exp_norm, sc_b, T);
-        k_mv_f32<<<dim3(nblk((long) n_expert * 32), T), TB, 0, s>>>(l.router, sc_b, bq, E, n_expert);
+        tok_route(l.router, T);
         lin({{&l.lat_down, lat_b}}, sc_b, T);
         if (l.up_signs) k::rotate128(lat_b, l.up_signs, latent, T, s);
         nemo::k_tok_pick<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) m * n_expert, tok.tab + (size_t) m * n_expert, tok.slot_at,
                                            store.d_at, store.room, slot_bytes, store.from, tok.at, tok.wts, n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row,
                                            lat_b, latent, tok.d_lat, tok.d_pub + (size_t) m * GRAPH_T);
         if (tok.guess && T == 1 && m + 1 < nm) {
-            k_mv_f32<<<nblk((long) n_expert * 32), TB, 0, s>>>(L[tok.moe[m + 1]].router, sc_b, bq, E, n_expert);
+            tok_route(L[tok.moe[m + 1]].router, 1);
             nemo::k_tok_guess<<<1, 256, 0, s>>>(bq, tok.bias + (size_t) (m + 1) * n_expert, n_expert, n_used, (int) bias_on_logits,
                                                 tok.row, tok.d_pub + (size_t) m * GRAPH_T);
         }
