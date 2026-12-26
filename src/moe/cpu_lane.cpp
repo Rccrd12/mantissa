@@ -267,25 +267,87 @@ void largest(const float* v, int n, int k, std::vector<int>& ids) {
     if ((int) ids.size() > k) cut();
     std::sort(ids.begin(), ids.end(), before);
 }
+#if defined(__AVX2__)
+// 32 floats times id, rounded as lrintf does, into 32 int8 (|v id| <= 127)
+static inline __m256i round32(const float* v, __m256 id) {
+    const auto r = [&](int k) { return _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(v + k), id)); };
+    const __m256i q = _mm256_packs_epi16(_mm256_packs_epi32(r(0), r(8)), _mm256_packs_epi32(r(16), r(24)));
+    return _mm256_permutevar8x32_epi32(q, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+}
+static inline float largest_abs(const float* v, int n) {   // (n a multiple of 32)
+    const __m256 abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    __m256 m[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int i = 0; i < n; i += 32)
+        for (int k = 0; k < 4; ++k) m[k] = _mm256_max_ps(m[k], _mm256_and_ps(_mm256_loadu_ps(v + i + 8 * k), abs));
+    alignas(32) float a[8];
+    _mm256_store_ps(a, _mm256_max_ps(_mm256_max_ps(m[0], m[1]), _mm256_max_ps(m[2], m[3])));
+    return *std::max_element(a, a + 8);
+}
+static inline __m256i sums16(__m256i q) {   // (the sum of each two of 32 int8)
+    return _mm256_maddubs_epi16(_mm256_set1_epi8(1), q);
+}
+#else
+static inline float largest_abs(const float* v, int n) {
+    float m = 0.0f;
+    for (int i = 0; i < n; ++i) m = std::max(m, std::fabs(v[i]));
+    return m;
+}
+#endif
 void quantize_blocks(const float* x, int b0, int b1, Q8& o) {
     for (int b = b0; b < b1; ++b) {
         const float* v = x + b * 32;
-        float amax = 0.0f, s = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            amax = std::max(amax, std::fabs(v[i]));
-            s += v[i];
-        }
-        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        float s = 0.0f;
+        for (int i = 0; i < 32; ++i) s += v[i];
+        const float amax = largest_abs(v, 32), d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        int8_t* to = o.q.data() + (size_t) b * 32;
         int qs = 0;
-        for (int i = 0; i < 32; ++i) {
-            const int q = (int) std::lrintf(v[i] * id);
-            o.q[(size_t) b * 32 + i] = (int8_t) q;
-            qs += q;
-        }
+#if defined(__AVX2__)
+        const __m256i q = round32(v, _mm256_set1_ps(id)), w = _mm256_madd_epi16(sums16(q), _mm256_set1_epi16(1));
+        _mm256_storeu_si256((__m256i*) to, q);
+        const __m128i h = _mm_add_epi32(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1));
+        const __m128i l = _mm_add_epi32(h, _mm_shuffle_epi32(h, 0x4e));
+        qs = _mm_cvtsi128_si32(_mm_add_epi32(l, _mm_shuffle_epi32(l, 0xb1)));
+#else
+        for (int i = 0; i < 32; ++i) qs += to[i] = (int8_t) std::lrintf(v[i] * id);
+#endif
         o.qsum[b] = qs;
         o.d[b] = d;
         o.sum[b] = s;
     }
+}
+// the K types' view: one scale a 256 (llama.cpp's Q8_K), and each 32's sum of the int8 values; for the 4-row and the
+// multi-token kernels ggml's block_q8_K: float d, int8 qs[256], int16 bsums[16] (each 16's sum)
+static void quantize_k(const float* x, int b, Q8& o) {
+    const float* v = x + b * 256;
+    const float d = largest_abs(v, 256) / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+    int8_t* to = o.qk.data() + (size_t) b * 256;
+    alignas(16) int16_t s16[16];
+#if defined(__AVX2__)
+    const __m256 by = _mm256_set1_ps(id);
+    for (int j = 0; j < 4; ++j) {
+        const __m256i q0 = round32(v + 64 * j, by), q1 = round32(v + 64 * j + 32, by);
+        _mm256_storeu_si256((__m256i*) (to + 64 * j), q0);
+        _mm256_storeu_si256((__m256i*) (to + 64 * j + 32), q1);
+        // (4 sums a lane of each, then the lanes in order)
+        const __m256i one = _mm256_set1_epi16(1);
+        __m256i w = _mm256_packs_epi32(_mm256_madd_epi16(sums16(q0), one), _mm256_madd_epi16(sums16(q1), one));
+        w = _mm256_permute4x64_epi64(w, 0xd8);
+        _mm_storel_epi64((__m128i*) (s16 + 4 * j), _mm_hadd_epi16(_mm_hadd_epi16(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1)), _mm_setzero_si128()));
+    }
+#else
+    for (int j = 0; j < 16; ++j) {
+        s16[j] = 0;
+        for (int i = 0; i < 16; ++i) s16[j] = (int16_t) (s16[j] + (to[j * 16 + i] = (int8_t) std::lrintf(v[j * 16 + i] * id)));
+    }
+#endif
+    for (int j = 0; j < 8; ++j) o.bsum[(size_t) b * 8 + j] = s16[2 * j] + s16[2 * j + 1];
+    o.dk[b] = d;
+#if defined(G4_HAVE_ROW4)
+    uint8_t* blk = o.q8k.data() + (size_t) b * row4::kQ8K;
+    std::memcpy(blk, &d, 4);
+    std::memcpy(blk + 4, to, 256);
+    std::memcpy(blk + 260, s16, 32);
+#endif
 }
 void quantize_prepare(int n, Q8& o) {
     const int nb = n / 32, nk = n / 256;
@@ -303,78 +365,14 @@ void quantize_prepare(int n, Q8& o) {
 }
 void quantize_range(const float* x, int k0, int k1, Q8& o) {
     o.x = x;
-    quantize_blocks(x, k0 * 8, k1 * 8, o);
-    for (int b = k0; b < k1; ++b) {
-        const float* v = x + b * 256;
-        float amax = 0.0f;
-        for (int i = 0; i < 256; ++i) amax = std::max(amax, std::fabs(v[i]));
-        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
-        for (int j = 0; j < 8; ++j) {
-            int sj = 0;
-            for (int i = 0; i < 32; ++i) {
-                const int q = (int) std::lrintf(v[j * 32 + i] * id);
-                o.qk[(size_t) b * 256 + j * 32 + i] = (int8_t) q;
-                sj += q;
-            }
-            o.bsum[(size_t) b * 8 + j] = sj;
-        }
-        o.dk[b] = d;
-#if defined(G4_HAVE_ROW4)
-        uint8_t* blk = o.q8k.data() + (size_t) b * row4::kQ8K;
-        std::memcpy(blk, &o.dk[b], 4);
-        std::memcpy(blk + 4, o.qk.data() + (size_t) b * 256, 256);
-        for (int j = 0; j < 16; ++j) {
-            int16_t s16 = 0;
-            for (int i = 0; i < 16; ++i) s16 = (int16_t) (s16 + o.qk[(size_t) b * 256 + j * 16 + i]);
-            std::memcpy(blk + 260 + 2 * j, &s16, 2);
-        }
-#endif
-    }
+    if (o.blocks) quantize_blocks(x, k0 * 8, k1 * 8, o);
+    for (int b = k0; b < k1; ++b) quantize_k(x, b, o);
 }
 void quantize(const float* x, int n, Q8& o) {
-    const int nb = n / 32;
-    o.n = n;
+    quantize_prepare(n, o);
     o.x = x;
-    o.q.resize((size_t) n);
-    o.d.resize(nb);
-    o.sum.resize(nb);
-    o.qsum.resize(nb);
-    quantize_blocks(x, 0, nb, o);
-    // the K types' view: one scale a 256 (llama.cpp's Q8_K), and each 32's sum of the int8 values
-    const int nk = n / 256;
-    o.qk.resize(nk ? (size_t) n : 0);
-    o.dk.resize(nk);
-    o.bsum.resize((size_t) nk * 8);
-    for (int b = 0; b < nk; ++b) {
-        const float* v = x + b * 256;
-        float amax = 0.0f;
-        for (int i = 0; i < 256; ++i) amax = std::max(amax, std::fabs(v[i]));
-        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
-        for (int j = 0; j < 8; ++j) {
-            int sj = 0;
-            for (int i = 0; i < 32; ++i) {
-                const int q = (int) std::lrintf(v[j * 32 + i] * id);
-                o.qk[(size_t) b * 256 + j * 32 + i] = (int8_t) q;
-                sj += q;
-            }
-            o.bsum[(size_t) b * 8 + j] = sj;
-        }
-        o.dk[b] = d;
-    }
-#if defined(G4_HAVE_ROW4)
-    // ggml's block_q8_K for the 4-row kernels: float d, int8 qs[256], int16 bsums[16] (each 16's sum)
-    o.q8k.resize((size_t) nk * row4::kQ8K);
-    for (int b = 0; b < nk; ++b) {
-        uint8_t* blk = o.q8k.data() + (size_t) b * row4::kQ8K;
-        std::memcpy(blk, &o.dk[b], 4);
-        std::memcpy(blk + 4, o.qk.data() + (size_t) b * 256, 256);
-        for (int j = 0; j < 16; ++j) {
-            int16_t s16 = 0;
-            for (int i = 0; i < 16; ++i) s16 = (int16_t) (s16 + o.qk[(size_t) b * 256 + j * 16 + i]);
-            std::memcpy(blk + 260 + 2 * j, &s16, 2);
-        }
-    }
-#endif
+    if (o.blocks) quantize_blocks(x, 0, n / 32, o);
+    for (int b = 0; b < n / 256; ++b) quantize_k(x, b, o);
 }
 
 // a type the 4-row kernels take (nullptr: none, or not built in)
@@ -415,6 +413,13 @@ static bool iq256_rows_q8(int type, const uint8_t* W, size_t row_bytes, int r0, 
     return true;
 }
 #endif
+
+bool reads_blocks(int type) {
+#if defined(G4_HAVE_ROW4)
+    if (row4_kernel(type) != nullptr) return false;
+#endif
+    return !iq256_take(type);
+}
 
 bool fast(int type) {
 #if defined(G4_HAVE_IQ256)

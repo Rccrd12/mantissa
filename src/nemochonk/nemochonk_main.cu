@@ -2483,8 +2483,12 @@ struct Engine : RowBufs {
             lane_ph[i] += tn - tp;
             tp = tn;
         };
-        for (int t = 0; t < T; ++t)
-            if (used[t]) g4cpu::quantize(h_lat_b + (size_t) t * latent, latent, q_lat_b[t]);
+        for (int t = 0; t < T; ++t) {
+            if (!used[t]) continue;
+            q_lat_b[t].blocks = g4cpu::reads_blocks(l.up_type);
+            g4cpu::quantize(h_lat_b + (size_t) t * latent, latent, q_lat_b[t]);
+        }
+        for (int k = 0; k < np; ++k) q_hid[k].blocks = g4cpu::reads_blocks(l.dn_type);
         phase(0);
         const int upc = lane_up_chunk, upn = (F + upc - 1) / upc;
         // (a chunk of whole 256s: each task also squares its rows and quantizes its blocks, no phase of their own)

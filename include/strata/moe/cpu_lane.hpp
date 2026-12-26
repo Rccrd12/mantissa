@@ -46,6 +46,7 @@ struct Q8 {
     std::vector<uint8_t> q8k;   // (n a multiple of 256, with the 4-row kernels) ggml's block_q8_K of the same
     const float* x = nullptr;   // the floats themselves, for the types read through their dequantizer
     int n = 0;
+    bool blocks = true;         // whether quantize() and quantize_range() fill q, d, sum and qsum: reads_blocks()
 };
 void quantize(const float* x, int n, Q8& out);
 /// quantize() in parts, n a multiple of 256: quantize_prepare(n) sizes out once, then quantize_range(x, k0, k1) fills
@@ -71,6 +72,8 @@ void wait_turn(const volatile unsigned* word, unsigned was);
 void rest_turn(const volatile unsigned* word, unsigned was);
 bool rest_waits(bool on);
 
+/// Whether rows of `type` need the 32-blocks of Q8, not those of 256 alone (the i-quants, Q2_K, Q3_K, Q5_K).
+bool reads_blocks(int type);
 /// Whether rows of `type` are read by an integer kernel (the others go through dequant: still right, slower).
 bool fast(int type);
 // a type rows() computes at all (its AVX2 kernels or the dequantizer path): the CPU lane is off for the others

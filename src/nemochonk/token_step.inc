@@ -541,9 +541,15 @@
         bool used[GRAPH_T] = {};
         for (int m = 0; m < ne; ++m)
             for (int k = 0; k < jobs[m].n; ++k) used[jobs[m].t[k]] = true;
-        for (int t = 0; t < GRAPH_T; ++t)
-            if (used[t]) g4cpu::quantize(tok.lat + (size_t) t * latent, latent, q_lat_b[t]);
-        for (int k = 0; k < np; ++k) g4cpu::quantize_prepare(F, q_hid[k]);
+        for (int t = 0; t < GRAPH_T; ++t) {
+            if (!used[t]) continue;
+            q_lat_b[t].blocks = g4cpu::reads_blocks(l.up_type);
+            g4cpu::quantize(tok.lat + (size_t) t * latent, latent, q_lat_b[t]);
+        }
+        for (int k = 0; k < np; ++k) {
+            q_hid[k].blocks = g4cpu::reads_blocks(l.dn_type);
+            g4cpu::quantize_prepare(F, q_hid[k]);
+        }
         std::atomic<int> ups[GRAPH_T * nemo::TOK_USED];
         for (int m = 0; m < ne; ++m) ups[m].store(0, std::memory_order_relaxed);
         int near_n = 0, asks = 0;
