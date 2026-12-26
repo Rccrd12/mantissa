@@ -125,4 +125,6 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_CPU_REST=1`: the CPU rests while it waits for the GPU instead of spinning, for laptops where the two share their power; it needs UMWAIT. Off by default: no gain measured so far. `NEMO_CPU_PLACE=1` asks Windows for the fast cores for the CPU lane's threads, `2` gives each a core of its own.
 - `NEMO_SPEC=0` or `1`, with `--mtp`: how many guesses a step checks follows what they are worth, from the times measured as it writes, and the head rests where it doesn't pay. On with `NEMO_STEP=1`; otherwise a step checks two guesses above a fixed chance. The answers don't change. `NEMO_COPIES=0` turns off the guesses copied from the text so far, which cost no step of the head: with `NEMO_STEP=1` they are there without `--mtp` too.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
+- `NEMO_MTP_EXPERTS`: the experts a guess of the MTP head runs on, 0 to 10, all 10 by default. They run on the CPU and are most of what a guess costs; fewer make it faster and less often right.
+- `NEMO_KV_SLOTS=0`, with `NEMO_STEP=1`: no experts in the part of the attention caches a chat hasn't reached yet. By default they go there and leave as it grows.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, one every 128 generated tokens, 0 for none.

@@ -139,6 +139,11 @@ public:
         head_all_ms_ = 0.95 * head_all_ms_ + all_ms;
         if (tries_ > 0) --tries_;
     }
+    // a guess of the head's that wasn't checked, but whose place the step's last token took
+    void head_unchecked(float conf, bool right) {
+        add(conf_[at(conf)], right);
+        add(head_, right);
+    }
     // a step with k copies, `held` of them kept
     void copies_held(int k, int held, int match) {
         for (int i = 0; i < k && i <= held; ++i) add(copy_[bin(match)], i < held);
@@ -160,7 +165,14 @@ public:
                       100 * rate(head_, 0, 0), 100 * rate(copy_[0].all + copy_[1].all + copy_[2].all + copy_[3].all > 0 ?
                       Rate{copy_[0].ok + copy_[1].ok + copy_[2].ok + copy_[3].ok,
                            copy_[0].all + copy_[1].all + copy_[2].all + copy_[3].all} : Rate{}, 0, 0));
-        return b;
+        std::string s = b;
+        if (head_.all > 0) s += "; by the head's confidence, how many held (of so many lately):";
+        for (int i = 0; i < 10; ++i)
+            if (conf_[i].all >= 1) {
+                std::snprintf(b, sizeof b, " %.1f %.0f%% (%.0f)", i / 10.0, 100 * rate(conf_[i], 0, 0), conf_[i].all);
+                s += b;
+            }
+        return s;
     }
 
 private:

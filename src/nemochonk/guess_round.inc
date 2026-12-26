@@ -10,7 +10,8 @@
     nemo::GuessPolicy policy;
     std::unique_ptr<strata::spec::SuffixDrafter> copies;
     std::vector<int> ends;                             // (the tokens that end an answer)
-    long copy_rounds = 0, copied = 0, copies_kept = 0;
+    long copy_rounds = 0, copied = 0, copies_kept = 0, head_rounds = 0, head_checked = 0, head_kept = 0;
+    double head_ms = 0;
     void guess_init() {
         static_assert(GRAPH_T <= nemo::GuessPolicy::kRows);
         spec = env_on("NEMO_SPEC", env_on("NEMO_STEP", false)) && (mtp || tok.on);
@@ -41,7 +42,7 @@
         if (mtp && (pend_n == 0 || pend_pos + pend_n != P)) die("the MTP head is behind the trunk");
         const double t0 = now_s();
         const int most = std::min(GRAPH_T - 1, max_ctx - P - 1);
-        int d[GRAPH_T] = {a}, k = 0, match = 0;        // (d: a, then its guesses)
+        int d[GRAPH_T] = {a}, k = 0, match = 0, asked = 0;   // (d: a, then its guesses; asked: the head's)
         float conf[GRAPH_T] = {};
         const bool text = copies && copies->size() == (size_t) P;
         if (text) {
@@ -66,7 +67,7 @@
                                        cudaMemcpyDeviceToDevice, s));
                     mtp_step(d + n, m_hin, 1, P - 1 + n, true);
                 }
-                k = policy.checked(conf, n);
+                k = policy.checked(conf, asked = n);
                 if (k == 0) ++mtp_skipped;
             }
             pend_pos = P;
@@ -85,7 +86,14 @@
             if (kept == k || out.back() != d[kept + 1]) break;
         }
         policy.step_took(k + 1, (t2 - t1) * 1e3, (t2 - t0) * 1e3, kept + 1);
-        if (by_head) policy.head_held(conf, k, kept, (t2 - t0) * 1e3);
+        if (by_head) {
+            policy.head_held(conf, k, kept, (t2 - t0) * 1e3);
+            if (kept == k && k < asked) policy.head_unchecked(conf[k], out.back() == d[k + 1]);
+            ++head_rounds;
+            head_ms += (t1 - t0) * 1e3;
+            head_checked += k;
+            head_kept += kept;
+        }
         if (by_copy) {
             policy.copies_held(k, kept, match);
             ++copy_rounds;
@@ -108,6 +116,7 @@
     }
     void guess_report() const {
         if (spec && mtp_rounds > 0)
-            std::fprintf(stderr, "nemochonk: guesses %s; %ld steps with copies, %ld of %ld kept\n", policy.text().c_str(), copy_rounds,
-                         copies_kept, copied);
+            std::fprintf(stderr, "nemochonk: guesses %s; of %ld steps %ld with copies, %ld of %ld kept, and %ld with the head's, %ld of %ld "
+                         "kept, %.1f ms each before the step\n", policy.text().c_str(), mtp_rounds, copy_rounds, copies_kept, copied, head_rounds,
+                         head_kept, head_checked, head_ms / std::max(1l, head_rounds));
     }

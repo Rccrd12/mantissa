@@ -1797,6 +1797,7 @@ struct Engine : RowBufs {
                 }
             }
         if (mtp) {
+            mtp_used = env_int("NEMO_MTP_EXPERTS", n_used, 0, n_used);
             if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
             m_hin = dalloc((size_t) (std::max(rows_cfg, SMALL_T) + GRAPH_T + MTP_REST_ROWS) * E);
             logits_all = dalloc((size_t) (GRAPH_T) * n_vocab);
@@ -2925,9 +2926,10 @@ struct Engine : RowBufs {
             std::partial_sort(ord.begin(), ord.begin() + n_used, ord.end(),
                               [&](int a, int b) { return sel[a] > sel[b] || (sel[a] == sel[b] && a < b); });
             float sum = 0.0f;
-            for (int i = 0; i < n_used; ++i) sum += prob[ord[i]];
+            const int used = li == mtp_li ? mtp_used : n_used;
+            for (int i = 0; i < used; ++i) sum += prob[ord[i]];
             sum = std::max(sum, 6.103515625e-5f);
-            for (int i = 0; i < n_used; ++i) {
+            for (int i = 0; i < used; ++i) {
                 const int e = ord[i];
                 const float w = (w_norm ? prob[e] / sum : prob[e]) * w_scale;
                 pick_rank[(size_t) t * n_expert + e] = i;
@@ -3740,6 +3742,9 @@ struct Engine : RowBufs {
 
     // ---- MTP
     int mtp_draft = 2;
+    // NEMO_MTP_EXPERTS=0-10: the experts a guess of the head's runs on, the best of those its router picks (all). They are the
+    // CPU's, most of the time a guess takes, and a guess needn't be exact
+    int mtp_used = 0;
     float *m_hin = nullptr, *logits_all = nullptr;
     std::vector<float> h_logits_all;
     const float* all_at = nullptr;   // (where the last step with all_logits left them)
