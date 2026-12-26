@@ -64,18 +64,20 @@ void lin_rows(const TrunkMat& w, const TrunkX& x, float* y, int rows, cudaStream
     }
 }
 
+// a launch gets 48 KB of shared memory at most unless its kernel asks for more; 99 KB are there since the RTX 30 series
+template <class... P>
+bool ask_shared(void (*kernel)(P...)) {
+    cudaFuncAttributes at = {};
+    check(cudaFuncGetAttributes(&at, kernel));
+    check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024 - (int) at.sharedSizeBytes));
+    return true;
+}
 // ---- IQ1_S to IQ3_S: the matrices g of one format
 template <class F, int KC, int NC>
 void lin_iq(const TrunkX& x, int M, TrunkParts& g, cudaStream_t s) {
     constexpr IqShape h = iq_shape(KC, NC);
     constexpr auto kernel = k_trunk_iq<F, KC, NC, h.R, h.W, h.P, h.PER>;
-    // (a launch gets 48 KB of shared memory at most unless its kernel asks for more; 99 KB are there since the RTX 30 series)
-    static const bool asked = [] {
-        cudaFuncAttributes at = {};
-        check(cudaFuncGetAttributes(&at, kernel));
-        check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024 - (int) at.sharedSizeBytes));
-        return true;
-    }();
+    static const bool asked = ask_shared(kernel);
     (void) asked;
     int groups = 0;
     for (int i = 0; i < g.n; ++i) groups += g.p[i].end = g.p[i].N / h.R;
