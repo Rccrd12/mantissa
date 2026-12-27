@@ -22,6 +22,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
@@ -39,7 +40,7 @@ __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-
 __device__ __forceinline__ float scale_zero_bias(float x, float scale) {
     return __fmaf_rn(scale, x, 0.0f);
 }
-__global__ void down_silu(float* lo, int count, float scale) {
+__global__ void down_silu(float* lo, int count, float scale) { STRATA_PDL_ENTRY();
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(count)) return;
     const float x = scale_zero_bias(lo[i], scale);
@@ -47,7 +48,7 @@ __global__ void down_silu(float* lo, int count, float scale) {
 }
 template<bool Fused>
 __global__ void pre_gated(const float* __restrict__ xn, float* __restrict__ gate,
-                          float* __restrict__ mixed, int n_embd, int hc, float scale) {
+                          float* __restrict__ mixed, int n_embd, int hc, float scale) { STRATA_PDL_ENTRY();
     const std::size_t d = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (d >= std::size_t(n_embd)) return;
     float sum = 0.0f;
@@ -64,7 +65,7 @@ __global__ void pre_gated(const float* __restrict__ xn, float* __restrict__ gate
 }
 __global__ void post(const float* residual, const float* __restrict__ block_out,
                      const float* __restrict__ inject, float* output,
-                     int n_embd, int hc, float scale) {
+                     int n_embd, int hc, float scale) { STRATA_PDL_ENTRY();
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(n_embd) * hc) return;
     const int c = int(i / n_embd), d = int(i % n_embd);
@@ -91,7 +92,7 @@ void check_launch() {
 void native_gr_down_silu(float* lo, int hc_lr, int hc, void* stream) {
     check_shape(hc_lr, hc);
     check_pointer(lo);
-    down_silu<<<blocks(hc_lr), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(lo, hc_lr, 1.0f / float(hc));
+    strata::kernels::pdl::launch(down_silu, blocks(hc_lr), THREADS, 0, static_cast<cudaStream_t>(stream), lo, hc_lr, 1.0f / float(hc));
     check_launch();
 }
 void native_gr_pre_gated(const float* xn, float* gate, float* mixed,
@@ -99,16 +100,16 @@ void native_gr_pre_gated(const float* xn, float* gate, float* mixed,
     check_shape(n_embd, hc);
     check_pointer(xn); check_pointer(gate); check_pointer(mixed);
     if (fused_layer)
-        pre_gated<true><<<blocks(n_embd), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
+        strata::kernels::pdl::launch(pre_gated<true>, blocks(n_embd), THREADS, 0, static_cast<cudaStream_t>(stream), xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
     else
-        pre_gated<false><<<blocks(n_embd), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
+        strata::kernels::pdl::launch(pre_gated<false>, blocks(n_embd), THREADS, 0, static_cast<cudaStream_t>(stream), xn, gate, mixed, n_embd, hc, 1.0f / float(hc));
     check_launch();
 }
 void native_gr_post(const float* residual, const float* block_out, const float* inject,
                     float* output, int n_embd, int hc, void* stream) {
     check_shape(n_embd, hc);
     check_pointer(residual); check_pointer(block_out); check_pointer(inject); check_pointer(output);
-    post<<<blocks(std::size_t(n_embd) * hc), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
+    strata::kernels::pdl::launch(post, blocks(std::size_t(n_embd) * hc), THREADS, 0, static_cast<cudaStream_t>(stream), 
         residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc));
     check_launch();
 }

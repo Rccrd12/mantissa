@@ -23,6 +23,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/native_gdn.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -46,7 +47,7 @@ __device__ __forceinline__ float warp_sum(float value) {
 __global__ void __launch_bounds__(128, 2)
 step(float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
      const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
-     float* __restrict__ output, int h_k, int h_v, float scale) {
+     float* __restrict__ output, int h_k, int h_v, float scale) { STRATA_PDL_ENTRY();
     const int head = blockIdx.x;
     const int lane = threadIdx.x;
     const int col = blockIdx.z * blockDim.y + threadIdx.y;
@@ -114,7 +115,7 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
             throw std::invalid_argument("native GDN requires aligned input spans disjoint from state and output");
     }
     const float scale = 1.0f / sqrtf(float(S));
-    step<<<dim3(unsigned(shape.h_v), 1, S / 4), dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(
+    strata::kernels::pdl::launch(step, dim3(unsigned(shape.h_v), 1, S / 4), dim3(32, 4), 0, static_cast<cudaStream_t>(stream), 
         state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

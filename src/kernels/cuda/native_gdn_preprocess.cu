@@ -22,6 +22,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/native_gdn_preprocess.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
@@ -52,7 +53,7 @@ __device__ __forceinline__ float sigmoid(float value) { return 1.0f / (1.0f + ex
 
 __global__ void conv_silu(float* __restrict__ history, const float* __restrict__ input,
                            const float* __restrict__ weights, float* __restrict__ raw_output,
-                           float* __restrict__ silu_output, int channels) {
+                           float* __restrict__ silu_output, int channels) { STRATA_PDL_ENTRY();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     float values[4] = {history[c * 3], history[c * 3 + 1], history[c * 3 + 2], input[c]};
@@ -67,7 +68,7 @@ __global__ void conv_silu(float* __restrict__ history, const float* __restrict__
     for (int tap = 0; tap < 3; ++tap) history[c * 3 + tap] = values[tap + 1];
 }
 
-__global__ void l2_norm(float* input, float epsilon, float scale_after) {
+__global__ void l2_norm(float* input, float epsilon, float scale_after) { STRATA_PDL_ENTRY();
     const int col = threadIdx.x;
     input += size_t(blockIdx.x) * S;
     const float value = col < S ? input[col] : 0.0f;
@@ -83,12 +84,12 @@ __global__ void l2_norm(float* input, float epsilon, float scale_after) {
     }
 }
 
-__global__ void beta_sigmoid(float* beta, int count) {
+__global__ void beta_sigmoid(float* beta, int count) { STRATA_PDL_ENTRY();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) beta[i] = sigmoid(beta[i]);
 }
 __global__ void gate_softplus(const float* __restrict__ alpha, const float* __restrict__ dt,
-                               const float* __restrict__ ssm_a, float* __restrict__ gate, int count) {
+                               const float* __restrict__ ssm_a, float* __restrict__ gate, int count) { STRATA_PDL_ENTRY();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const float value = __fadd_rn(alpha[i], dt[i]);
@@ -97,7 +98,7 @@ __global__ void gate_softplus(const float* __restrict__ alpha, const float* __re
 }
 
 __global__ void out_norm(const float* __restrict__ input, const float* __restrict__ z,
-                          const float* __restrict__ gamma, float* __restrict__ output, float epsilon) {
+                          const float* __restrict__ gamma, float* __restrict__ output, float epsilon) { STRATA_PDL_ENTRY();
     const int col = threadIdx.x;
     const size_t offset = size_t(blockIdx.x) * S;
     const float value = col < S ? input[offset + col] : 0.0f;
@@ -153,20 +154,20 @@ void native_gdn_conv_silu(float* history, const float* input, const float* weigh
         for (int j = 0; j < i; ++j) disjoint(writable[i], writable[j]);
         for (auto span : inputs) disjoint(writable[i], span);
     }
-    conv_silu<<<unsigned((channels + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    strata::kernels::pdl::launch(conv_silu, unsigned((channels + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream), 
         history, input, weights, raw_output, silu_output, int(channels));
     check_launch();
 }
 void native_gdn_l2_norm(float* input, int64_t rows, int64_t cols, float epsilon, void* stream) {
     norm_geometry(rows, cols, epsilon, stream);
     valid({input, size_t(rows) * S * sizeof(float)});
-    l2_norm<<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, epsilon / S, 1.0f / sqrtf(float(S)));
+    strata::kernels::pdl::launch(l2_norm, unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream), input, epsilon / S, 1.0f / sqrtf(float(S)));
     check_launch();
 }
 void native_gdn_beta_gate(float* beta, int64_t heads, void* stream) {
     count_and_stream(heads, stream);
     valid({beta, size_t(heads) * sizeof(float)});
-    beta_sigmoid<<<unsigned((heads + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(beta, int(heads));
+    strata::kernels::pdl::launch(beta_sigmoid, unsigned((heads + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream), beta, int(heads));
     check_launch();
 }
 void native_gdn_gate(const float* alpha, const float* dt, const float* ssm_a,
@@ -179,7 +180,7 @@ void native_gdn_gate(const float* alpha, const float* dt, const float* ssm_a,
         valid(input);
         disjoint(output, input);
     }
-    gate_softplus<<<unsigned((heads + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(alpha, dt, ssm_a, gate, int(heads));
+    strata::kernels::pdl::launch(gate_softplus, unsigned((heads + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream), alpha, dt, ssm_a, gate, int(heads));
     check_launch();
 }
 void native_gdn_out_norm(const float* output, const float* z, const float* gamma,
@@ -193,7 +194,7 @@ void native_gdn_out_norm(const float* output, const float* z, const float* gamma
         valid(input);
         disjoint(writable, input);
     }
-    out_norm<<<unsigned(heads), 256, 0, static_cast<cudaStream_t>(stream)>>>(output, z, gamma, destination, epsilon);
+    strata::kernels::pdl::launch(out_norm, unsigned(heads), 256, 0, static_cast<cudaStream_t>(stream), output, z, gamma, destination, epsilon);
     check_launch();
 }
 } // namespace strata::kernels
