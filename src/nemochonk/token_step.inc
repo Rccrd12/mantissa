@@ -159,11 +159,12 @@
         tok.on = true;
         store_init();
         if (store.on && !std::getenv("NEMO_STEP_GUESS")) tok.guess = false;   // (few of them are only in the file then)
-        if (store.on && env_on("NEMO_DIRECT", true) && !incoming.open(exp_files, INCOMING, slot_bytes))
+        if (store.on && env_on("NEMO_DIRECT", false) && !incoming.open(exp_files, INCOMING, slot_bytes))
             std::fprintf(stderr, "nemochonk: NEMO_DIRECT: no reads past the file cache\n");
     }
 
-    // ---- the experts only the file has, read past the system's file cache (incoming.hpp).  NEMO_DIRECT=0: through it
+    // ---- NEMO_DIRECT=1: the experts only the file has, read past the system's file cache (incoming.hpp).  Off: faster in
+    // the bench, slower here, 2.4 ms a layer against 0.9 on the laptop
     strata::moe::Incoming incoming;
     static constexpr int INCOMING = 48;   // (more than a layer of a step picks)
     // a slot for expert e of layer l, the m-th with experts, held for its job; -1: none
