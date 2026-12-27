@@ -25,8 +25,15 @@ taken from the conversation are as many as pay for themselves.
 **Mantissa for Windows runs Gemma 4 26B-A4B, GLM-4.7-Flash and the MoE engine's other models.** The setup left their
 engine out until now: Gemma 4 is on the Models page, and Add a model takes the others.
 
-**GLM-4.7-Flash and other files with an MTP block of their own no longer draft with it by default**: on 8 GB GLM writes 40
-tok/s with it and 51 without. `--mtp-nextn 1` turns it on.
+**GLM-4.7-Flash and other files with an MTP block of their own no longer draft with it by default.** `--mtp-nextn 1` turns
+it on.
+
+**Mistral 5 Nano leaves more RAM free in the app.** Its image encoder, 4.3 GB, runs only while it reads a picture, whose
+answer then starts a few seconds later; `"resident": true` under `vision` in the model's config keeps it loaded. Experts
+given back to other programs return once 3.5 GB are free, and a long prompt leaves less of the file in RAM.
+
+**Add a model counts only what it downloads.** A file already on this PC is no longer in the total, and the Models page
+shows its quant instead of its path.
 
 **Inkling 2 Mini writes about 10% faster**, with the same tokens: the CPU computes the NVFP4 experts with 16-bit
 integers.
