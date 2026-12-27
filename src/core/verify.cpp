@@ -163,6 +163,8 @@ Verifier::~Verifier() {
     if (ev_tap_join_) cudaEventDestroy(ev_tap_join_);
     if (cs_) cudaStreamDestroy(cs_);
     if (side_) { cudaStreamSynchronize(side_); cudaStreamDestroy(side_); }
+    if (fork_cs_) { cudaStreamSynchronize(fork_cs_); cudaStreamDestroy(fork_cs_); }
+    for (cudaEvent_t ev : ev_br_) if (ev) cudaEventDestroy(ev);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
     if (arena_) cudaFree(arena_);
@@ -355,6 +357,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
         side_blocks_ = sms;
     }
+    {
+        const char* e = std::getenv("MANTISSA_FORK");
+        fork_ = e != nullptr ? std::atoi(e) : 15;
+        bool ok = (fork_ & 7) == 0 || cudaStreamCreateWithFlags(&fork_cs_, cudaStreamNonBlocking) == cudaSuccess;
+        for (cudaEvent_t& ev : ev_br_) ok = ok && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            cudaGetLastError();
+            fork_ &= 8;
+        }
+    }
     // the slot offsets on the device, for the plan the all-resident window builds there; without them no such window
     if (hits.slot_off != nullptr && hits.n_slots > 0) {
         const bool ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
@@ -467,6 +479,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
     }
 
     const bool own_plan = !ar && this->own_plan();
+    // short kernels beside a long one that needs nothing of theirs: `after(a, b, i)`, what follows on b waits for a
+    const cudaStream_t br = fork_cs_;
+    auto after = [&](cudaStream_t a, cudaStream_t b, int i) {
+        cudaEventRecord(ev_br_[i], a);
+        cudaStreamWaitEvent(b, ev_br_[i], 0);
+    };
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l) -> bool {
         const int n = T;
@@ -562,17 +580,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
+                const bool forks = (fork_ & 2) != 0;   // the gates and the convolution beside the two big projections
+                auto gates = [&](cudaStream_t st) {
+                    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                 (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, st);
+                };
+                if (forks) {
+                    after(cs, br, 0);
+                    gates(br);
+                }
                 native_quantize_q8_1(xm, xq_, (int) N, n, cs);
                 dense_mm(1, wqkv->native_type, wqkv->native_data, xq_, qkv, (int) N, (int) C, n, cs);
                 stamp(l, 2);
-                gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs);
+                if (forks) after(cs, br, 1);
+                gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, forks ? br : cs);
                 stamp(l, 3);
-                gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                             (const float*) wsa->data, gate, beta, (int) N, (int) HV,
-                             n, cs);
+                if (!forks) gates(cs);
                 stamp(l, 4);
                 dense_mm(2, wg->native_type, wg->native_data, xq_, z_, (int) N, (int) ZV, n, cs);
                 stamp(l, 5);
+                if (forks) after(br, cs, 2);
                 // the recurrence, from the untouched state
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, n, nullptr, cs);
@@ -592,7 +619,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
                     !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
                     return false;
-                auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
+                auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos, cudaStream_t cs) {
                     if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, cs);
                     else rms_norm_weighted(data, (const float*) norm->data, rows, cols, EPS, cs);
                     if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, (float) qsa_freq_base(), pos, cs);
@@ -604,47 +631,49 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 // (the 4-bit KV too: its query rotation is per row)
                 const bool qb = n > 1 && native_qsa_enabled() && native_rope_enabled();
                 native_quantize_q8_1(xm, xq_, (int) N, n, cs);
-                if (qb) bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
+                const cudaStream_t ks = (fork_ & 4) != 0 ? br : cs;   // the keys' and values' side, beside the queries' projection
+                if (ks != cs) after(cs, ks, 0);
+                if (qb) bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, ks);
                 else for (int t = 0; t < T; ++t)
-                    bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
+                    bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ks);
                 stamp(l, 7);
-                native_mmvq(wk->native_type, wk->native_data, xq_, kcur_, (int) N, (int) (NKV * HD), n, cs);
-                native_mmvq(wv->native_type, wv->native_data, xq_, vcur_, (int) N, (int) (NKV * HD), n, cs);
-                if (qb) norm_rope(kcur_, wkn, (int) (n * NKV), (int) HD, pos_k);
-                else for (int t = 0; t < T; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
+                native_mmvq(wk->native_type, wk->native_data, xq_, kcur_, (int) N, (int) (NKV * HD), n, ks);
+                native_mmvq(wv->native_type, wv->native_data, xq_, vcur_, (int) N, (int) (NKV * HD), n, ks);
+                if (qb) norm_rope(kcur_, wkn, (int) (n * NKV), (int) HD, pos_k, ks);
+                else for (int t = 0; t < T; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH, ks);
                 if (st.kv_rotate) {   // Q4_0 KV (kv_q4.hpp): K and V rotated before they are stored
-                    fwht256_inplace_cuda(kcur_, (int64_t) n * NKV, cs);
-                    fwht256_inplace_cuda(vcur_, (int64_t) n * NKV, cs);
+                    fwht256_inplace_cuda(kcur_, (int64_t) n * NKV, ks);
+                    fwht256_inplace_cuda(vcur_, (int64_t) n * NKV, ks);
                 } else if (st.kv_hybrid) {   // K8V4: only V is rotated
-                    fwht256_inplace_cuda(vcur_, (int64_t) n * NKV, cs);
+                    fwht256_inplace_cuda(vcur_, (int64_t) n * NKV, ks);
                 }
                 stamp(l, 8);
-                copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
+                copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ks);
                 for (int t = 0; t < T; ++t) {
                     const int32_t* step_t = step_ + t * kStepCount;
                     if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
                         kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, nullptr);
+                                          kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, ks, nullptr);
                         kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
-                                          vcur_ + t * NKV * HD, s, cs, nullptr);
+                                          vcur_ + t * NKV * HD, s, ks, nullptr);
                     } else if (st.kv_nvfp4)
                         kv_append_nvfp4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                             vcur_ + t * NKV * HD, s, cs, &st.host);
+                                             vcur_ + t * NKV * HD, s, ks, &st.host);
                     else if (st.kv_q4)
                         kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                          vcur_ + t * NKV * HD, s, cs, &st.host);
+                                          vcur_ + t * NKV * HD, s, ks, &st.host);
                     else if (st.kv_int8)
                         kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                                          kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, ks, &st.host);
                     else
                         kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                       vcur_ + t * NKV * HD, s, cs, &st.host);
+                                       vcur_ + t * NKV * HD, s, ks, &st.host);
                 }
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                 for (int t = 0; t < T; ++t)
                     native_qsa_indexer_append(idx_raw + t * ID, step_ + t * kStepCount + kStepPos, 0,
                                               (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                              (float) qsa_freq_base(), cs);
+                                              (float) qsa_freq_base(), ks);
                 stamp(l, 9);
                 dense_mm(8, wq->native_type, wq->native_data, xq_, qfull_, (int) N, (int) (NH * 2 * HD),
                          n, cs);
@@ -654,11 +683,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                         err = "verify: the q/gate split failed";
                         return false;
                     }
-                    norm_rope(qcur_, wqn, (int) (n * NH), (int) HD, pos_);
+                    norm_rope(qcur_, wqn, (int) (n * NH), (int) HD, pos_, cs);
                     if (st.kv_rotate) fwht256_inplace_cuda(qcur_, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
                     bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wiq->data, qidx_, IQ * ID,
                                               N, IQ * ID, n, cs);
-                    norm_rope(qidx_, wiqn, (int) (n * IQ), (int) ID, pos_i);
+                    norm_rope(qidx_, wiqn, (int) (n * IQ), (int) ID, pos_i, cs);
                 } else {
                 for (int t = 0; t < T; ++t) {
                     float* qc = qcur_ + t * NH * HD;
@@ -667,15 +696,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                         err = "verify: the q/gate split failed";
                         return false;
                     }
-                    norm_rope(qc, wqn, (int) NH, (int) HD, pos_ + t * NH);
+                    norm_rope(qc, wqn, (int) NH, (int) HD, pos_ + t * NH, cs);
                     if (st.kv_rotate) fwht256_inplace_cuda(qc, NH, cs);   // <Hq, Hk> = <q, k>
                 }
                 for (int t = 0; t < T; ++t) {
                     float* qx = qidx_ + t * IQ * ID;
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wiq->data, qx, (int) N, (int) (IQ * ID), cs);
-                    norm_rope(qx, wiqn, (int) IQ, (int) ID, pos_ + t * NH);
+                    norm_rope(qx, wiqn, (int) IQ, (int) ID, pos_ + t * NH, cs);
                 }
                 }
+                if (ks != cs) after(ks, cs, 2);
                 stamp(l, 10);
                 qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_, step_, n, max_blocks_,
                                  s, scores_, cs);
@@ -751,10 +781,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
             nsw.q8_1 = xq_;
-            f32_to_bf16_bulk(mixed_, sh_bf16_, (int64_t) n * N, cs);   // contiguous rows
+            const cudaStream_t sh = (fork_ & 1) != 0 ? br : cs;        // beside the layer's experts: post() joins it
+            if (sh != cs) after(cs, sh, 0);
+            f32_to_bf16_bulk(mixed_, sh_bf16_, (int64_t) n * N, sh);   // contiguous rows
             try {
                 shared_expert_multi(n, xm, sh_bf16_, nsw, (const uint16_t*) wgi->data, sh_gate_,
-                                    sh_up_, sh_g_, shared_, N, g.n_ff, cs);
+                                    sh_up_, sh_g_, shared_, N, g.n_ff, sh);
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;
@@ -859,6 +891,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             copy_rows_from_mapped(parts_, m_ymiss_, (int64_t) n * K, N, p2_dst, p2_counts + 1, cs, !own_plan);
             if (!own_plan) moe_hit_add(parts_, hit_out, p2_dst, p2_counts + 1, cap, N, cs);
         }
+        if ((fork_ & 1) != 0) after(br, cs, 2);
         if (n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
             try {
                 native_moe_combine_multi(parts_, w_, shared_, bo_, N, K, n, cs);

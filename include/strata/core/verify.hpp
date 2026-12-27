@@ -141,7 +141,7 @@ public:
     /// waits for it; so does `finish_commit`.  `commit_event` is recorded after it, for a stream that must follow
     /// it (the MTP drafter's round).
     bool finish_commit(std::string& err);
-    cudaEvent_t commit_event() const { return commit_pending_ ? commit_ev_ : nullptr; }
+    cudaEvent_t commit_event() const { return commit_pending_ && (fork_ & 8) == 0 ? commit_ev_ : nullptr; }
 
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
@@ -246,6 +246,9 @@ private:
     cudaStream_t side_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     int side_blocks_ = 0;
+    cudaStream_t fork_cs_ = nullptr;      ///< short kernels beside a long one: the shared expert, a mixer's small steps
+    cudaEvent_t ev_br_[3] = {};
+    int fork_ = 0;                        ///< MANTISSA_FORK: 1 shared expert, 2 GDN layers, 4 QSA layers, 8 the commit beside the drafter
     bool commit_pending_ = false;
 
     // mapped staging (host pointer, device alias)
