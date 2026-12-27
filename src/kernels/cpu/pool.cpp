@@ -28,6 +28,7 @@ namespace {
 /// Hybrid CPUs whose OS reports some cores outside every L3 (a Core Ultra's low-power E-cores on the SoC tile): how
 /// many cores ARE in an L3 - physical_cores() puts them first - else -1.  The pool's default leaves the others out.
 std::atomic<int> g_l3_cores{-1};
+uint64_t g_l3_mask = 0;   // the logical CPUs of those cores (one each), the first core, the host's, left out
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
@@ -94,6 +95,9 @@ std::vector<int> physical_cores(bool skip_first) {
                 return a.cpu < b.cpu;
             });
             for (const C& c : found) cores.push_back(c.cpu);
+            g_l3_mask = 0;
+            for (size_t i = 1; i < found.size(); ++i)
+                if (found[i].l3 && found[i].cpu < 64) g_l3_mask |= 1ull << found[i].cpu;
         }
     }
 #else
@@ -147,6 +151,21 @@ void pin_this_thread(int core) {
     CPU_ZERO(&set);
     CPU_SET(core, &set);
     pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+#endif
+}
+
+// Trial settings for a PC in use (Windows).  MANTISSA_POOL_PIN: 1 a core each worker (the default), 3 any core with an L3 but
+// the host's.  MANTISSA_POOL_PRIO: the workers 1 above normal, 2 highest.
+void place_worker(int core) {
+    const char* pin = std::getenv("MANTISSA_POOL_PIN");
+#if defined(_WIN32)
+    if (pin != nullptr && pin[0] == '3' && g_l3_mask != 0) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) g_l3_mask);
+    else pin_this_thread(core);
+    const char* prio = std::getenv("MANTISSA_POOL_PRIO");
+    if (prio != nullptr && (prio[0] == '1' || prio[0] == '2'))
+        SetThreadPriority(GetCurrentThread(), prio[0] == '1' ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_HIGHEST);
+#else
+    if (pin == nullptr || pin[0] != '3') pin_this_thread(core);
 #endif
 }
 
@@ -277,7 +296,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) cores.size() ? cores[(size_t) i] : -1) : -1;
         threads_.emplace_back([this, i, core] {
-            pin_this_thread(core);
+            place_worker(core);
             worker(i);
         });
     }
