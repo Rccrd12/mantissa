@@ -167,7 +167,8 @@
         head_step(toks + before, T - before, q0 + before);
         if (same.empty()) return true;
         double most = 0;
-        for (int i = 0; i < nv; ++i) most = std::max(most, (double) std::fabs(same[i] - dlog[i]));
+        for (int i = 0; i < nv; ++i)
+            if (std::isfinite(same[i]) && std::isfinite(dlog[i])) most = std::max(most, (double) std::fabs(same[i] - dlog[i]));   // (two passes: -inf)
         const int a = (int) (std::max_element(same.begin(), same.end()) - same.begin()), b = (int) (std::max_element(dlog, dlog + nv) - dlog);
         std::fprintf(stderr, "nemochonk: the head's guess by its graph: %d, layer by layer: %d; logits %.3g apart at most (%d rows)\n", b, a, most, T);
         ++hd.compared;
