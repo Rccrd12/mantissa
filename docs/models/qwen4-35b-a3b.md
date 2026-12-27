@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Mantissa: the full guide
 
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine from a GGUF as it is: [unsloth's](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), ISTA-DASLab's GSQ-RCO, or a fine-tune. It is made for one 8 GB GPU with 16–32 GB of RAM. With the setup's choice on 8 GB, **GSQ-RCO IQ3_XXS**, and the MTP drafter, Mantissa writes code at 134 tok/s on an 8 GB laptop GPU, chat at 103 and Italian prose at 88; with **Gyro-M-fast**, code at 158, chat at 109 and Italian prose at 92. On the same file llama.cpp with its expert cache tuned writes at 62–66.
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine from a GGUF as it is: [unsloth's](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), ISTA-DASLab's GSQ-RCO, or a fine-tune. It is made for one 8 GB GPU with 16–32 GB of RAM. With the setup's choice on 8 GB, **GSQ-RCO IQ3_XXS**, and the MTP drafter, Mantissa writes code at 152 tok/s on an 8 GB laptop GPU, chat at 104 and Italian prose at 95; with **Gyro-M-fast**, code at 179, chat at 117 and Italian prose at 105. On the same file llama.cpp with its expert cache tuned writes at 60–65.
 
 Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkling-2-mini.md) · every flag: [SETTINGS.md](../SETTINGS.md#qwen4-35b-a3b) · the setup in detail: [SETUP.md](../SETUP.md)
 
@@ -11,14 +11,14 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 - [How it fits in 8 GB](#how-it-fits-in-8-gb)
 - [Limits](#limits)
 
-<p align="center"><a href="#against-llamacpp"><img src="../../assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 32K context, both engines on the same file: after a 6,300-token prompt Mantissa writes at 123 tok/s with the MTP drafter and llama.cpp b13654 with its expert cache tuned at 62; they read that prompt at 2,581 and 1,242 tok/s"></a></p>
+<p align="center"><a href="#against-llamacpp"><img src="../../assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 128K context, both engines on the same file: after a 6,300-token prompt Mantissa writes at 131 tok/s with the MTP drafter and llama.cpp b13654 with its expert cache tuned at 60; they read that prompt at 2,653 and 1,255 tok/s"></a></p>
 
 ## At a glance
 
 | Where | Result | Why |
 |---|---|---|
-| **8 GB laptop, decode** | GSQ-RCO IQ3_XXS, MTP drafter: 134 tok/s writing code, 103 on chat, 88 on Italian prose, 144 on JSON. On the same file llama.cpp with its expert cache tuned writes at 62–66 | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes tokens, and the model checks every one |
-| **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 2,581 tok/s on a 6,300-token prompt, twice llama.cpp's speed | The prompt's experts run in fused int8 kernels, its dense projections on int8 tensor cores, in big chunks |
+| **8 GB laptop, decode** | GSQ-RCO IQ3_XXS, MTP drafter: 152 tok/s writing code, 104 on chat, 95 on Italian prose, 155 on JSON. On the same file llama.cpp with its expert cache tuned writes at 60–65 | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes tokens, and the model checks every one |
+| **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 2,653 tok/s on a 6,300-token prompt, twice llama.cpp's speed | The prompt's experts run in fused int8 kernels, its dense projections on int8 tensor cores, in big chunks |
 | **Long contexts** | 128K on 8 GB with the KV cache all in VRAM, up to 1M with part of it in RAM | The KV cache past a window kept in VRAM streams from RAM, and its RAM copy only grows as the conversation does |
 | **16 GB of RAM** | It runs, slower than with 32 GB | The RAM keeps a cache of the experts the conversation uses and reads the others from the SSD |
 | **Quality** | GSQ-RCO IQ3_XXS: as far from UD-Q4_K_XL as in llama.cpp, a KL divergence of 0.151 nats against 0.149. Gyro-M-fast is further, 0.243 | The model is computed as the GGUF holds it |
@@ -46,31 +46,32 @@ All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 50 W by defaul
 
 ### Against llama.cpp
 
-Both engines on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, and beside them AgentionAI's **Gyro-M-fast**, which llama.cpp b13654 can't open, on 2026-12-27: a 32K context, 300 greedy tokens, medians of 3 rounds taking turns, each a new start of the engine; Gyro-M-fast in 3 rounds of its own, the same evening. In tok/s:
+Both engines on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, and beside them AgentionAI's **Gyro-M-fast**, which llama.cpp b13654 can't open, on 2026-12-27: a 128K context, answers of 600 greedy tokens, medians of 3 rounds with the three taking turns, each a new start of the engine. In tok/s:
 
 | Writing | Mantissa, IQ3_XXS | llama.cpp, tuned, IQ3_XXS | Mantissa, Gyro-M-fast |
 |---|---:|---:|---:|
-| Code | **134** | 63 | **158** |
-| Prose, in Italian | **88** | 65 | **92** |
-| Chat | **103** | 64 | **109** |
-| A story | **91** | 66 | **100** |
-| JSON | **144** | 64 | **174** |
-| Maths | **130** | 64 | **150** |
-| After a 6,300-token prompt | **123** | 62 | **139** |
-| Prose, then code, then JSON | **97** | 64 | **121** |
-| **Mean** | **114** | 64 | **130** |
-| **Reading the 6,300 tokens** | **2,581** | 1,242 | **2,587** |
+| Code | **152** | 62 | **179** |
+| Prose, in Italian | **95** | 65 | **105** |
+| Chat | **104** | 63 | **117** |
+| A story | **97** | 65 | **105** |
+| JSON | **155** | 64 | **174** |
+| Maths | **140** | 64 | **164** |
+| After a 6,300-token prompt | **131** | 60 | **145** |
+| Prose, then code, then JSON | **108** | 63 | **132** |
+| **Mean** | **123** | 63 | **140** |
+| **Reading the 6,300 tokens** | **2,653** | 1,255 | **2,652** |
 
-* **Mantissa** is 2.2.0's engine with the MTP drafter, the default. It starts with the experts that three of these texts, code, prose and chat, used before, as the app remembers the experts of your last chats.
-* **llama.cpp, tuned** is b13654 with its own cache of experts in VRAM (`--moe-cache-fit`), the CPU share it does best with and no MTP, which slows it on average. With the model and the context alone, on 24 December, it wrote at 31 tok/s on average.
-* **The KV cache** is each engine's own choice for this card: 4-bit in Mantissa (NVFP4), full precision in llama.cpp (F16), which leaves it less VRAM for experts.
+* **Mantissa** is 2.2.0's engine behind the app's server, with the MTP drafter, the default, and the setup's 4-bit KV cache (NVFP4). It starts with the experts that five other texts used, as the app remembers the experts of your last chats.
+* **llama.cpp, tuned** is b13654 with its own cache of experts in VRAM (`--moe-cache-fit`), a 4-bit KV cache (q4_0) and no MTP, which slows it on average. It is the fastest of three setups tried at 128K: with its default F16 cache it wrote at 56 tok/s instead of 65, with `--moe-cache-cpu-share 0.9` at 44. With the model and the context alone, on 24 December at 32K, it wrote at 31 tok/s on average.
+* **Not in the prompts:** the app's instructions and tools.
+* One text's rounds differ by up to 12% with IQ3_XXS and 28% with Gyro-M-fast, whose first round was mostly the slowest.
 
 What it says:
 
-* **Writing:** Mantissa is 2.0–2.2× as fast as tuned llama.cpp on code, maths and JSON, 1.6× on chat, and 1.4× on prose and stories.
+* **Writing:** Mantissa is 2.2–2.4× as fast as tuned llama.cpp on code, maths and JSON, 1.6× on chat, and 1.5× on prose and stories.
 * **Most of that is the drafter.** With Drafting off, the engine of 24 December wrote code, chat and maths at 62–64 tok/s ([below](#drafting)), about what llama.cpp does with its cache.
 * **Reading prompts:** 2.1× as fast.
-* **Gyro-M-fast** writes 15% faster than IQ3_XXS on average, 18% on code. It is less precise on prose, and close on code ([Quality](#quality)).
+* **Gyro-M-fast** writes 14% faster than IQ3_XXS on average, 18% on code. It is less precise on prose, and close on code ([Quality](#quality)).
 
 The other two drafters on the same prompts, on 24 December, are in [bench/drafting-modes.md](../../bench/drafting-modes.md#eight-more-prompts-with-llamacpp-beside-them).
 
