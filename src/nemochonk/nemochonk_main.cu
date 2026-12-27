@@ -1553,6 +1553,7 @@ struct Engine : RowBufs {
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         const double t0 = now_s();
         step_start(ffe);
+        store_ahead();
         trunk_start();
         head_w = upload_w("output.weight", E, n_vocab);
         out_norm = upload_f32("output_norm.weight", E);

@@ -73,6 +73,8 @@
         // the memory, a piece at a time: its entries, the step it was closed at (nothing new goes there), and freed
         struct Piece { void* p; int first, n; bool pinned; size_t bytes; unsigned closed = 0; bool gone = false; };
         std::vector<Piece> pieces;
+        std::vector<std::pair<uint8_t*, void*>> ahead;   // pieces pinned while the weights load (store_ahead), as store_pinned gives them
+        std::thread aheads;
         double least = 1.5, leave = 3.0;             // NEMO_LINK_FREE; what is left to the other programs at first (GB)
         int calm = 0;                                // the seconds in a row a piece given back would fit again
         std::deque<Job> q;
@@ -301,10 +303,43 @@
         return p;
     }
 
+    static double store_left_gb(double ram) { return std::max(3.0, ram / 6); }   // (to the other programs at first)
+    // most of the RAM store_init will want, pinned by a thread of its own while the weights are read: what surely doesn't fit
+    // in the VRAM, and 2 GB less than the other limits allow, as the checkpoints aren't counted yet
+    void store_ahead() {
+        const char* v = std::getenv("NEMO_LINK");
+        if (!step_on || (v && std::strcmp(v, "0") == 0) || std::getenv("NEMO_LINK_GB") || !env_on("NEMO_LINK_AHEAD", true)) return;
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        double bytes = -(double) fr;
+        for (const auto& t : g->tensors())
+            if (t.name.find("_exps.") != std::string::npos) bytes += (double) strata::ggml_row_bytes(t.type, t.shape[0]) * t.elements() / t.shape[0];
+        const double ram = g4cpu::ram_bytes() / 1073741824.0;
+        const int n = (int) std::min(bytes / 1073741824.0, std::min(store_free_gb() - store_left_gb(ram), ram / 2 - 1.5) - 2.0);
+        if (n < STORE_KEEP) return;
+        store.aheads = std::thread([this, n] {
+            for (int i = 0; i < n; ++i) {
+                void* q = nullptr;
+                uint8_t* p = store_pinned((size_t) 1 << 30, q);
+                if (!p) return;
+                store.ahead.emplace_back(p, q);
+            }
+        });
+    }
+    // what store_init didn't take of it
+    void store_unpin() {
+        for (const auto& [p, q] : store.ahead) {
+            CK(cudaHostUnregister(p));
+            ::operator delete(p, std::align_val_t(4096));
+        }
+        store.ahead.clear();
+    }
+
     void store_init() {
         const char* v = std::getenv("NEMO_LINK");
         if (!v || !*v) v = "auto";
         if (std::strcmp(v, "0") == 0) return;
+        if (store.aheads.joinable()) store.aheads.join();
         // (what loading the model left of the file in this process, some 3 GB: the system's again, and so free)
         for (const auto& t : g->tensors())
             if (t.name.find("_exps.") == std::string::npos && t.name.find("token_embd") == std::string::npos)
@@ -315,7 +350,7 @@
         const double ram = g4cpu::ram_bytes() / 1073741824.0;
         if (const char* f = std::getenv("NEMO_LINK_FREE")) store.least = std::atof(f);
         const char* asked = std::getenv("NEMO_LINK_GB");
-        store.leave = asked ? store.least + 0.25 : std::max(3.0, ram / 6);
+        store.leave = asked ? store.least + 0.25 : store_left_gb(ram);
         const double leave = store.leave + ckpt_bytes() / 1073741824.0;   // (the checkpoints are still to come)
         // (those the cache won't hold, and a few: it takes the VRAM that is free now, but for some buffers)
         size_t fr = 0, tot = 0, bytes = 0;
@@ -324,8 +359,9 @@
         const double cached = std::min(1.0, (double) (fr - std::min(fr, (size_t) 1 << 30)) / bytes);
         const double gb = asked ? std::max(0.0, std::atof(asked)) : cached == 1.0 ? 0.0 : (1.0 - cached) * bytes / 1073741824.0 + 1.0;
         // (Windows lets the GPU have half of the RAM: past it the driver's own allocations fail)
-        const double left = std::min(store_free_gb() - leave, ram / 2 - 1.5);
+        const double left = std::min(store_free_gb() + (double) store.ahead.size() - leave, ram / 2 - 1.5);
         if (!asked && (gb <= 0 || left < std::min(gb, (double) STORE_KEEP))) {
+            store_unpin();
             if (gb > 0) std::fprintf(stderr, "nemochonk: %.1f GB of RAM free, too little to keep experts in it\n", store_free_gb());
             return;
         }
@@ -335,7 +371,13 @@
         int chunks = 0;
         for (; chunks + 1 <= std::min(gb, left) && store.at.size() < all; ++chunks) {
             void* q = nullptr;
-            uint8_t* p = store_pinned(chunk, q);
+            uint8_t* p = nullptr;
+            if (store.ahead.empty()) {
+                p = store_pinned(chunk, q);
+            } else {
+                std::tie(p, q) = store.ahead.back();
+                store.ahead.pop_back();
+            }
             if (!p) break;
             const nemo::Places in = nemo::deal_places(sizes, chunk, all - store.at.size());
             store.pieces.push_back({p, (int) store.at.size(), in.n(), true, chunk});
@@ -345,6 +387,7 @@
                 store.cls.push_back(in.cls[i]);
             }
         }
+        store_unpin();
         store.cap = (int) store.at.size();
         if (store.cap == 0) {
             std::fprintf(stderr, "nemochonk: no RAM to pin for the experts (%.1f GB free)\n", store_free_gb());
