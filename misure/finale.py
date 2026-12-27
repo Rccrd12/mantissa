@@ -2,7 +2,7 @@
 
     python -B finale.py costruisci --commit HASH         builds it into bin/nuovo and runs its checks on the card
     python -B finale.py confronta [--quant gyro,iq3] [--bracci oggi,nuovo,nuovo:LINK=0] [--giri 5] [--testi prosa,code]
-                                  [--minuti 15] [--nome finale]
+                                  [--minuti 15] [--nome finale] [--chat]   (--chat: the app's temperature 1)
     python -B finale.py traccia [--quant gyro] [--bracci prova:COPY=0,prova]    rounds by size while the answer copies a file
     python -B finale.py leggi                            the tables again: each arm against the first
 
@@ -20,7 +20,7 @@ HERE = Path.cwd()
 sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
-CHECKS = ("head2_parity", "gyro_experts_parity", "dense_tc_parity")
+CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity",)}
 T0 = time.time()
 
 
@@ -36,7 +36,7 @@ def costruisci(a):
     git("fetch", "-q", "origin", f"+{BRANCH}:refs/remotes/origin/{BRANCH}")
     git("checkout", "-q", "--force", "--detach", a.commit)
     mine = SRC / "costruisci-finale.bat"
-    mine.write_text(steps.replace("--target mantissa ", f"--target mantissa {' '.join(CHECKS)} "), encoding="utf-8")
+    mine.write_text(steps.replace("--target mantissa ", f"--target mantissa {' '.join(CHECKS[a.dove])} "), encoding="utf-8")
     try:
         if subprocess.run(["cmd", "/c", str(mine)], cwd=SRC).returncode:
             sys.exit("the build stopped")
@@ -44,14 +44,14 @@ def costruisci(a):
         mine.unlink(missing_ok=True)
     to = BIN / a.dove
     to.mkdir(parents=True, exist_ok=True)
-    for n in ("mantissa", *CHECKS):
+    for n in ("mantissa", *CHECKS[a.dove]):
         shutil.copy2(next(p for p in (SRC / "build").rglob(n + ".exe") if p.is_file()), to / (n + ".exe"))
     (to / "commit.txt").write_text(git("rev-parse", "HEAD") + "\n", encoding="utf-8")
     print(f"ready in {to}: {git('rev-parse', '--short', 'HEAD')}, {time.time() - T0:.0f} s", flush=True)
-    for n in CHECKS if a.dove == "nuovo" else ():
+    for n in CHECKS[a.dove]:
         r = subprocess.run([str(to / (n + ".exe"))], cwd=SRC, capture_output=True, text=True, errors="replace")
         lines = r.stdout.splitlines()
-        print("\n".join([f"## {n}: exit {r.returncode}", *(x for x in lines if "FAIL" in x), *lines[-1:], *r.stderr.splitlines()[-3:]]), flush=True)
+        print("\n".join([f"## {n}: exit {r.returncode}", *(x for x in lines if "FAIL" in x or "drawn drafts" in x), *lines[-1:], *r.stderr.splitlines()[-3:]]), flush=True)
 
 
 def arms_of(text, ext):
@@ -99,6 +99,8 @@ def confronta(a):
     m.free_gpu()
     setups = {q: m.Setup((HERE / f"{q}.json").resolve(), SRC) for q in a.quant.split(",")}
     arms = arms_of(a.bracci, m.EXT)
+    if a.chat:
+        m.q4.Engine.ask.__defaults__ = ("temperature=1 top_p=0.95 top_k=20",)
     texts = a.testi.split(",")
     for giro in range(1, a.giri + 1):
         for q, s in setups.items():
@@ -117,10 +119,10 @@ def same(x, y):
 def leggi(a):
     for f in sorted(OUT.glob("finale*.jsonl")):
         rows = [r for r in map(json.loads, f.read_text(encoding="utf-8").splitlines()) if r["round"] > 0]
-        print(f"\n## {f.stem}\n| Testo | Braccio | giri | token/s | ms a giro | giro per giro, ms % | % media | CPU ms | W | MHz | lettura ms "
-              "| prima parola uguale fino a |\n" + "|---" * 12 + "|")
+        print(f"\n## {f.stem}\n| Testo | Braccio | giri | token/s | ms a giro | giro per giro, ms % | % media | righe | parole a giro | bozza ms | attesa ms | esperti in VRAM % | CPU ms | W | MHz | lettura ms "
+              "| prima parola uguale fino a |\n" + "|---" * 17 + "|")
         arms = list(dict.fromkeys(r["arm"] for r in sorted(rows, key=lambda r: r["round"])))
-        arms.sort(key=lambda x: (not x.endswith("-oggi"), x))
+        arms.sort(key=lambda x: (not x.endswith("-oggi"), not x.endswith("0"), x))
         for text in dict.fromkeys(r["prompt"] for r in rows):
             by = {x: {r["round"]: r for r in rows if r["prompt"] == text and r["arm"] == x} for x in arms}
             first = by[arms[0]]
@@ -134,7 +136,7 @@ def leggi(a):
                 eq = [same(first[i]["ids"], first[j]["ids"]) for i, j in zip(both, both[1:])] if x == arms[0] else \
                      [same(first[i]["ids"], by[x][i]["ids"]) for i in both]
                 print(f"| {text} | {x} | {len(both)} | {mean('gen_tps'):.1f} | {mean('ms_round'):.2f} | "
-                      + " ".join(f"{v:+.1f}" for v in d) + f" | {sum(d) / len(d):+.1f} | {mean('cpu_ms'):.2f} | {mean('watt'):.0f} | "
+                      + " ".join(f"{v:+.1f}" for v in d) + f" | {sum(d) / len(d):+.1f} | {mean('avg_t'):.2f} | {mean('tokens_round'):.3f} | {mean('draft_ms'):.2f} | {mean('wait_ms'):.2f} | {mean('vram_pct'):.1f} | {mean('cpu_ms'):.2f} | {mean('watt'):.0f} | "
                       f"{mean('sm_mhz'):.0f} | {mean('prompt_ms'):.0f} | {eq} |")
 
 
@@ -150,6 +152,7 @@ def main():
     p.add_argument("--bracci", default="oggi,nuovo,nuovo:LINK=0")
     p.add_argument("--nome", default="finale")
     p.add_argument("--gen", type=int, default=500)
+    p.add_argument("--chat", action="store_true")
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
