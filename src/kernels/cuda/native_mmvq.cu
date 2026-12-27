@@ -1102,12 +1102,15 @@ struct JoinedRows {
     float* y[3];
     int n_out[3], end[3];   // (end: the blocks up to this matrix's last)
 };
+// v[i] by comparison: an index known only at run time would first copy the whole struct to every thread's local memory.
+template<typename T>
+__device__ __forceinline__ T pick(const T (&v)[3], int i) { return i == 0 ? v[0] : i == 1 ? v[1] : v[2]; }
 template<typename F, int NCOLS, int NW, int ROWS>
 __launch_bounds__(NW * WARP, 1)
 __global__ void native_mmvq_join_kernel(JoinedRows m, const Q81Block* __restrict__ x, int n_in) { STRATA_PDL_ENTRY();
     const int b = int(blockIdx.x), i = b < m.end[0] ? 0 : b < m.end[1] ? 1 : 2;
-    multi_rows<F, NCOLS, NW, ROWS>(static_cast<const typename F::Block*>(m.w[i]), x, m.y[i], n_in, m.n_out[i],
-                                   ROWS * (b - (i ? m.end[i - 1] : 0)));
+    multi_rows<F, NCOLS, NW, ROWS>(static_cast<const typename F::Block*>(pick(m.w, i)), x, pick(m.y, i), n_in, pick(m.n_out, i),
+                                   ROWS * (b - (i == 0 ? 0 : i == 1 ? m.end[0] : m.end[1])));
 }
 template<typename F, int NCOLS>
 void launch_join_n(const MmvqPart* parts, int n, const Q81Block* x, int n_in, cudaStream_t s) {
