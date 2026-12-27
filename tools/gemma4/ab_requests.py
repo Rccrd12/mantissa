@@ -4,8 +4,8 @@
     python tools/gemma4/ab_requests.py --exe build/mantissa-gemma4.exe --gguf MODEL.gguf --prompts prompts.json --out DIR
                                        [--mtp MTP.gguf] [--arms base,split33,split33+ahead2] [--rounds 3] [--gen 200]
 
-An arm is request keys joined by +: base (every expert off the card on the CPU), splitP (MANTISSA_G4_SPLIT), aheadN
-(MANTISSA_G4_AHEAD), nomtp.  The arms take turns on every prompt in one process, so they share its cache, clocks and
+An arm is request keys joined by +: base (every expert off the card on the CPU), split1 or splitP
+(MANTISSA_G4_SPLIT), aheadN (MANTISSA_G4_AHEAD), nomtp.  The arms take turns on every prompt in one process, so they share its cache, clocks and
 temperature, and a round's order is the last one's rotated.  prompts.json: {"warmup": [ids], name: [ids], ...}.
 DIR/results.jsonl keeps every answer with what the engine counted (MANTISSA_G4_STATS); a summary is printed at the end,
 and at any time from the file with --summary.
@@ -136,7 +136,10 @@ def summary(rows):
         q, mb = s["passes"], next(r["stats"]["mb"] for r in rows if r["stats"])
         print(f"  {arm:22s} {ms / q:6.2f} ms, {n / q:.2f} tokens; {100 * s['gpu'] / max(1, s['gpu'] + s['cpu']):4.1f}% in VRAM; "
               f"{s['cpu'] / q:.0f} not; CPU {s['rings'] / q:.1f} layers, {s['cpu_ms'] / q:5.2f} ms"
-              + (f"; copied {s['copied'] / q:.1f} / {s['landed'] / q:.1f} / {s['flying'] / q:.1f} / {s['split'] / q:.1f} / "
+              + (f"; {statistics.median(r['stats']['cpu_at'] for r in rows if r['arm'] == arm):.0f} us + "
+                 f"{statistics.median(r['stats']['cpu_per'] for r in rows if r['arm'] == arm):.1f} a MB on the CPU, "
+                 f"{statistics.median(r['stats']['copy_at'] for r in rows if r['arm'] == arm):.0f} + "
+                 f"{statistics.median(r['stats']['copy_per'] for r in rows if r['arm'] == arm):.1f} over PCIe; copied {s['copied'] / q:.1f} / {s['landed'] / q:.1f} / {s['flying'] / q:.1f} / {s['split'] / q:.1f} / "
                  f"{s['wait_kc'] / q / 1e3:.1f} (dropped {s['late'] / q:.1f}, given up {s['gave_up']:.0f}); a burst "
                  f"{s['moves'] / s['bursts']:.1f}, {s['move_us'] / s['bursts'] / 1e3:.3f} (calls {s['call_us'] / s['bursts'] / 1e3:.3f}), "
                  f"{s['moves'] * mb / s['move_us'] * 1e3:.1f}" if s.get("bursts") else ""))
