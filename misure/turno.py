@@ -9,7 +9,8 @@ Run in the folder that holds sorgenti-mantissa and misura_qwen.py, after prova_n
 
 An answer's speed changes by about 5% from one run to the next, so one run a setting says nothing about a 2% one.  Here
 every run carries half of the settings: 16 runs, 8 settings, each on in 8 runs and off in the other 8, no setting's
-effect mixed with another's or with a pair's (a 2^(8-4) design).  The eighth setting is a blank one: what it seems to do is noise."""
+effect mixed with another's or with a pair's (a 2^(8-4) design).  A setting whose trial run stops or writes nonsense is left
+out, and a blank one takes its place: what that seems to do is noise."""
 import argparse
 import json
 import math
@@ -34,13 +35,35 @@ def say(text):
 
 def run(args, log, seconds=900):
     with open(OUT / log, "a", encoding="utf-8") as f:
-        p = subprocess.run([str(x) for x in args], cwd=HERE, stdout=f, stderr=subprocess.STDOUT, timeout=seconds)
-    return p.returncode
+        try:
+            return subprocess.run([str(x) for x in args], cwd=HERE, stdout=f, stderr=subprocess.STDOUT, timeout=seconds).returncode
+        except subprocess.TimeoutExpired:
+            say(f"nessuna risposta in {seconds} s, chiudo il motore di prova")
+            if sys.platform == "win32":                  # (this folder's engine alone, never the installed one)
+                subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Process mantissa -ErrorAction SilentlyContinue | "
+                                f"Where-Object {{ $_.Path -like '{BIN}*' }} | Stop-Process -Force"])
+            return 0
 
 
 def factors(quant):
-    own = ("GFNI=1",) if quant == "iq3" else (f"TQ={best_tq()}",)
-    return ("CPU_REST=23", "PDL=1", "HEAD2=1", "LINK=1+LINK_GBPS=21", "POOL_PIN=3", "POOL_QOS=eco", *own, "NIENTE=1")
+    f = OUT / f"scelte-{quant}.json"
+    if not f.is_file():
+        own = "GFNI=1" if quant == "iq3" else f"TQ={best_tq()}"
+        want = ["CPU_REST=23", "PDL=1", "HEAD2=1", "LINK=1+LINK_GBPS=21", "POOL_PIN=3", "POOL_QOS=eco", own, "FETCH=6"]
+        f.write_text(json.dumps([x if works(quant, x) else f"NIENTE={i}" for i, x in enumerate(want)]), encoding="utf-8")
+    return json.loads(f.read_text(encoding="utf-8"))
+
+
+def works(quant, arm):
+    """One short answer with the setting alone: it comes, and is not one word over and over."""
+    if arm.startswith(("CPU_REST", "POOL_", "LINK")):   # (they change no number the model computes)
+        return True
+    name = f"funziona-{quant}"
+    potenza(quant, arm, name, 1, gen=120, prompts="prosa")
+    r = next((x for x in rows_of(name) if x["arm"].endswith("-" + label(arm))), None)
+    good = r is not None and len(r["ids"]) >= 60 and len(set(r["ids"])) > 0.3 * len(r["ids"])
+    say(f"{quant} {arm}: {'funziona' if good else 'NON FUNZIONA, lasciata fuori'}. " + (r["text"][:220].replace(chr(10), " ") if r else ""))
+    return good
 
 
 def design(quant):
@@ -66,7 +89,7 @@ def best_tq():
 
 def potenza(quant, arm, name, rounds, gen=500, prompts="prosa,code"):
     bad = run([sys.executable, "-B", "misura_qwen.py", "potenza", "--bin", BIN, "--out", OUT, "--src", SRC, "--config", f"{quant}.json",
-                "--arms", arm, "--name", name, "--rounds", rounds, "--gen", gen, "--prompts", prompts, "--pause", 3], f"{name}.txt")
+                "--arms", arm, "--name", name, "--rounds", rounds, "--gen", gen, "--prompts", prompts, "--pause", 3], f"{name}.txt", 100 + 60 * rounds * (arm.count(",") + 1))
     if bad:                                              # (a run whose engine stops is only left out; this is the program itself)
         tail = (OUT / f"{name}.txt").read_text(encoding="utf-8", errors="replace").splitlines()[-6:]
         sys.exit("\n".join([f"misura_qwen.py stopped ({arm})", *tail]))
@@ -169,6 +192,7 @@ def tutto(a):
     for q in ("gyro", "iq3"):
         potenza(q, "GUESS=1+HEAD2=2", f"conta-{q}", 1)
         last_lines(f"conta-{q}", "mantissa guess before", "mantissa guess while", "mantissa head2")
+        factors(q)
     potenza("gyro", "VERIFY_PROFILE=1,VERIFY_PROFILE=1+HEAD2=1", "tappe-testa-gyro", 1)
     head_stage()
     say("contatori letti, comincio le prove")
@@ -181,6 +205,7 @@ def tutto(a):
             potenza(q, arm, f"fattori-{q}", 1)
             for r in rows_of(f"fattori-{q}")[-2:]:
                 say(f"{q} {n + 1}/16 {r['arm']} {r['prompt']}: {r['gen_tps'] or 0:.1f} tok/s, {r.get('ms_round')} ms a giro")
+        last_lines(f"fattori-{q}", "mantissa anticipo", "mantissa link")
         leggi()
 
 
