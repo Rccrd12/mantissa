@@ -2926,6 +2926,8 @@ struct Engine {
             // a driver or another program had taken the core of)
             pool = std::make_unique<g4cpu::Pool>(cpu_threads);
             pool->set_spin_us(kLaneSpin);
+            if (const char* v = std::getenv("MANTISSA_G4_REST")) rest_mode = std::max(0, std::min(std::atoi(v), 2));
+            rest_set(rest_mode);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
             if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX"); v && std::atoi(v) <= 0) lane_prompt = 0;
             lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, chunk) : cpu_max_t;
@@ -4329,8 +4331,10 @@ struct Engine {
                     continue;
                 }
             }
-            if (!flying)
-                for (int i = 0; i < 4; ++i) G4_PAUSE();
+            if (!flying) {   // (a layer's own request ends the rest at once; a guess's, some 10 us late, is in time still)
+                if (resting) g4cpu::wait_turn(&moves->split_tag, did_split);
+                else for (int i = 0; i < 4; ++i) G4_PAUSE();
+            }
             if (bell_stop.load(std::memory_order_relaxed)) break;
             if ((++spins & 63u) != 0) continue;
             const auto now = clk::now();
@@ -4527,6 +4531,30 @@ struct Engine {
         if (move_thr.joinable()) move_thr.join();
     }
     ~Engine() { dev_stop(); }
+    // MANTISSA_G4_REST: what the CPU's threads do while they wait for the GPU or for each other.  0: spin; 1: rest (UMWAIT,
+    // where the CPU has it); 2: the lane's workers at the clock that saves power too.  A laptop's CPU and GPU share their
+    // power, and with less of it the GPU's memory runs slower.  Between passes only.
+    int rest_mode = 0, rest_now = 0;
+    std::atomic<bool> resting{false};
+    void rest_set(int mode) {
+        if (mode == rest_now || !pool) return;
+        rest_now = mode;
+        resting = g4cpu::rest_waits(mode > 0);
+        pool->place(mode > 1 ? g4cpu::Place::Saving : g4cpu::Place::Free);
+    }
+    cudaEvent_t ev_done = nullptr;
+    // the compute stream's end, as cudaStreamSynchronize, which keeps a core at its highest clock
+    void card_done() {
+        if (!resting) { CK(cudaStreamSynchronize(s)); return; }
+        if (!ev_done) CK(cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming));
+        CK(cudaEventRecord(ev_done, s));
+        static const unsigned never = 0;
+        for (;;) {
+            const cudaError_t q = cudaEventQuery(ev_done);
+            if (q != cudaErrorNotReady) { CK(q); return; }
+            g4cpu::rest_turn(&never, 0);
+        }
+    }
     void bell_wake() {
         bell_wakes.fetch_add(1);
         if (bell_nap.load() || move_nap.load()) {
@@ -4568,7 +4596,7 @@ struct Engine {
                 continue;
             }
             if (bell_stop.load(std::memory_order_relaxed)) return;
-            G4_PAUSE();
+            g4cpu::wait_turn(&bell->ring, 0);
             if ((++spins & 63u) != 0) continue;
             const auto now = clk::now();
             if (const uint32_t wk = bell_wakes.load(); wk != seen) { seen = wk; busy = now; }
@@ -5434,7 +5462,7 @@ struct Engine {
         if (dev_pass) log_T = T;
         if (want_logits) {
             last_lite = lite_now ? lite : 0;
-            CK(cudaStreamSynchronize(s));
+            card_done();
             if (topk_check && !lite_now && rows <= logit_rows)
                 for (int r = 0; r < rows; ++r) {   // the GPU's 64 against the host's: the same values (ties aside)
                     const float* lr = h_logits + (size_t) r * c.n_vocab;
@@ -5823,7 +5851,7 @@ struct Engine {
             if (on_dev) continue;
             CK(cudaMemcpyAsync(h_tok + i, d_tok + i, 4, cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(h_p + i, d_p + i, 4, cudaMemcpyDeviceToHost, s));
-            CK(cudaStreamSynchronize(s));
+            card_done();
             // --mtp-min-p: a guess the drafter gives less than this chance ends the round (the first is always kept:
             // a pass verifies one token anyway) - the target's pass over fewer tokens reads fewer experts
             if (guess_ends(i, h_p[i])) break;
@@ -5833,7 +5861,7 @@ struct Engine {
         if (on_dev) {   // (every guess computed; the same ones kept as one at a time would: up to the first unlikely)
             CK(cudaMemcpyAsync(h_tok, chain + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(h_p, d_p, (size_t) n * 4, cudaMemcpyDeviceToHost, s));
-            CK(cudaStreamSynchronize(s));
+            card_done();
             for (int i = 0; i < n; ++i) {
                 if (guess_ends(i, h_p[i])) break;
                 out.push_back(h_tok[i]);
@@ -5916,17 +5944,18 @@ struct Engine {
 // (tools/gemma4/ab_requests.py): split= and ahead= in the place of MANTISSA_G4_SPLIT and _AHEAD, up to what the engine
 // was started with.
 struct Ways {
-    int split = -1, ahead = -1, kern = 0, old = 0;
+    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1;
     bool take(const std::string& kv) {
         const size_t eq = kv.find('=');
         const std::string k = kv.substr(0, eq);
-        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : nullptr;
+        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : nullptr;
         if (to && eq != std::string::npos) *to = std::atoi(kv.c_str() + eq + 1);
         return to != nullptr;
     }
     void set(Engine& e) const {
         e.move_ways(split < 0 ? e.split_pct : std::min(split, 100), ahead < 0 ? e.ahead_max : ahead, kern);
         e.old_rows = old != 0;
+        e.rest_set(rest < 0 ? e.rest_mode : rest);
     }
 };
 

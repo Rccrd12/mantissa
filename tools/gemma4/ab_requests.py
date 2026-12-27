@@ -24,7 +24,7 @@ from pathlib import Path
 
 def keys_of(arm):
     """An arm's request keys: everything the engine's switches turned on, but what the arm names."""
-    k = {"split": 0, "ahead": 0, "kernel": 0}
+    k = {"split": 0, "ahead": 0, "kernel": 0, "rest": 0}
     for part in arm.split("+"):
         if part in ("base", ""):
             continue
@@ -32,7 +32,7 @@ def keys_of(arm):
             k["mtp"] = 0
         elif part == "oldrows":
             k["oldrows"] = 1
-        elif m := re.fullmatch(r"(split|ahead|kernel)(\d+)", part):
+        elif m := re.fullmatch(r"(split|ahead|kernel|rest)(\d+)", part):
             k[m[1]] = int(m[2])
         else:
             sys.exit(f"unknown arm part {part!r} in {arm!r}")
