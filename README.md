@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/mantissa-logo.svg" width="40" align="top" alt=""> Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
-<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 109 tok/s, and Mistral 5 Nano 95B-A7B UD-IQ2_XXS at 33, on the same 8 GB laptop GPU.</b></p>
+<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 109 tok/s on an 8 GB laptop GPU, and Mistral 5 Nano, a 95B model, runs on the same laptop.</b></p>
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">Download for Windows</a></h3>
 
@@ -21,7 +21,7 @@
 
 <h1 align="center" id="why-mantissa">Why Mantissa</h1>
 
-<p align="center"><b>A local model that does the work, on the laptop you already have.</b><br>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 109 tok/s on an 8 GB laptop GPU, and Mistral 5 Nano UD-IQ2_XXS, a 95B MoE, at 33.<br>Then it runs that code, fixes it and shows you the result.</p>
+<p align="center"><b>A local model that does the work, on the laptop you already have.</b><br>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 109 tok/s on an 8 GB laptop GPU. Mistral 5 Nano, a 95B MoE, writes twice as fast there as in 2.1.<br>Then it runs that code, fixes it and shows you the result.</p>
 
 ### It works on your files, and your files stay safe
 
@@ -37,25 +37,25 @@ The model writes a script, runs it, reads the error, corrects it and runs it aga
 
 ### You see what it makes, live
 
-Pages, games and charts open beside the chat and reload as the model changes them. On Windows a Python script runs there too, in a terminal you can type in.
+Pages, games and charts open beside the chat and reload as the model changes them. Diagrams are drawn in the chat itself. On Windows a Python script runs there too, in a terminal you can type in.
 
 <p align="center"><img src="docs/media/why-live.png" width="760" alt="The same chat, finished: the bar chart the script made is open in the Preview beside the answer, which was written at 113 tok/s"></p>
 
 ### You decide how far it goes
 
-Each chat has its own permissions. **Chat** only reads and plans. **Ask**, the default, checks with you before a command uses the internet. **Run** goes ahead without asking. Your original files change only on your click, in every mode.
+Each chat has its own permissions. **Chat** only reads and plans. **Ask**, the default, checks with you before a command uses the internet. **Run** goes ahead without asking. When a web page or a file holds text that tries to give the model orders, Mantissa shows it to you, and the internet waits for your click in Run too. Your original files change only on your click, in every mode.
 
 <p align="center"><img src="docs/media/why-ask.png" width="760" alt="The card of a command that wants the internet, pip install matplotlib, with Deny and Allow"></p>
 
 ### Faster than 8 GB should allow
 
-Qwen4-35B-A3B is bigger than an 8 GB card, and so are the other four here. Mantissa has its own engines for them: the parts in use stay on the GPU, and the rest waits in RAM. The GGUF you download is the one that runs, with no pruning and no requantizing.
+Qwen4-35B-A3B is bigger than an 8 GB card, and so are the other three here. Mantissa has its own engines for them: the parts in use stay on the GPU, and the rest waits in RAM. The GGUF you download is the one that runs, with no pruning and no requantizing.
 
-<p align="center"><a href="#speed-at-a-glance"><img src="assets/why-speed.svg" width="760" alt="Writing code on an 8 GB laptop GPU, in tok/s, Mantissa against llama.cpp b13654 tuned: Qwen4-35B-A3B GSQ-RCO IQ3_XXS 109 against 62; Mistral 5 Nano 95B-A7B UD-IQ2_XXS 33 against 27; Gemma 4 26B-A4B UD-Q4_K_XL 80 against 64; GLM-4.7-Flash UD-Q4_K_XL 49 against 35; Inkling 2 Mini UD-Q4_K_XL 43 against 29"></a></p>
+<p align="center"><a href="#speed-at-a-glance"><img src="assets/why-speed.svg" width="760" alt="Writing code on an 8 GB laptop GPU, in tok/s, Mantissa against llama.cpp b13654 tuned: Qwen4-35B-A3B GSQ-RCO IQ3_XXS 109 against 62; Gemma 4 26B-A4B UD-Q4_K_XL 80 against 64; GLM-4.7-Flash UD-Q4_K_XL 49 against 35; Inkling 2 Mini UD-Q4_K_XL 43 against 29"></a></p>
 
 ### Almost any model, dense or MoE
 
-Paste a Hugging Face address or pick a GGUF on your disk, fine-tunes included. What Mantissa's own engines don't run, dense models too, runs on [llama.cpp](https://github.com/ggml-org/llama.cpp), which it downloads by itself. The files, the terminal and the Preview work the same way.
+Paste a Hugging Face address or pick a GGUF on your disk, fine-tunes included. What Mantissa's own engines don't run, dense models too, runs on [llama.cpp](https://github.com/ggml-org/llama.cpp), which it downloads by itself. The files, the terminal and the Preview work the same way, and a model with an engine of Mantissa's can switch to llama.cpp and back.
 
 <p align="center"><img src="docs/media/why-models.png" width="760" alt="The Models page: Qwen4 35B A3B, Mistral 5 Nano, Gemma 4 26B A4B and Inkling 2 Mini on Mantissa Engine, and the dense Qwen3.5-9B on llama.cpp"></p>
 
@@ -73,20 +73,20 @@ Open the same Mantissa from your phone, at home or away, with a PIN or a passwor
 
 ## Speed at a glance
 
-Five models on one laptop: an RTX 5070 Laptop with 8 GB, 32 GB of RAM and a Core Ultra 9 285H, on Windows. Both engines run the same file at a 32K context and take turns. In tok/s, **Mantissa** / llama.cpp:
+Four models on one laptop: an RTX 5070 Laptop with 8 GB, 32 GB of RAM and a Core Ultra 9 285H, on Windows. Both engines run the same file at a 32K context and take turns. In tok/s, **Mantissa** / llama.cpp:
 
 | Model and file | Writing code | Writing after a long prompt | Reading that prompt |
 |---|---:|---:|---:|
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md#against-llamacpp), GSQ-RCO IQ3_XXS | **109** / 62 | **96** / 61 | **2,442** / 1,179 |
-| [Mistral 5 Nano 95B-A7B](docs/models/mistral-5-nano.md#what-to-expect), UD-IQ2_XXS | **33** / 27 | **35** / 28 | **1,123** / 407 |
 | [Gemma 4 26B-A4B](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **80** / 64 | **72** / 59 | **2,678** / 1,328 |
 | [GLM-4.7-Flash](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **49** / 35 | **46** / 35 | **1,206** / 1,038 |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md#against-llamacpp), UD-Q4_K_XL | **43** / 29 | **43** / 28 | **1,282** / 728 |
 
-Measured on 2026-12-23 and 24 with the engines after 2.1.0. The long prompt is 6,300 tokens for Qwen4 and 8,000 for the others. Answers are greedy, 200 to 300 tokens; the figures are medians of 2 or 3 runs, means of 2 for GLM.
+Measured on 2026-12-23 and 24, before the last speedups of 2.2.0. The long prompt is 6,300 tokens for Qwen4 and 8,000 for the others. Answers are greedy, 200 to 300 tokens; the figures are medians of 2 or 3 runs, means of 2 for GLM.
 
+* **2.2.0 is faster than this table** on Qwen4, Gemma 4 and GLM-4.7-Flash. These models are being measured again beside llama.cpp, and so is Mistral 5 Nano, whose engine changed the most: its speeds so far are in [its guide](docs/models/mistral-5-nano.md#what-to-expect).
 * **llama.cpp is b13654 at its best here:** its expert cache is on and tuned for this laptop. Started with only the model and the context, it writes Qwen4 at 31 tok/s on average.
-* **Drafters:** Mantissa drafts with the MTP on Qwen4, Gemma 4 and Mistral 5 Nano. llama.cpp does on Gemma 4 alone, because it slows the other two down.
+* **Drafters:** Mantissa drafts with the MTP on Qwen4 and Gemma 4. llama.cpp does on Gemma 4 alone, because it slows Qwen4 down.
 * **The gap depends on the text.** Qwen4 is closest on Italian prose, 72 tok/s against 65. Over eight prompts it averages 93 against 64.
 * **Your PC will differ.** The same laptop moves by 10–18% from one session to the next.
 
@@ -107,7 +107,7 @@ The speed doesn't cost accuracy. With a 4-bit KV cache in both engines, on the s
 | Model | Needs | Good to know |
 |---|---|---|
 | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** | 6 GB of VRAM, 16 GB of RAM | The setup's choice. Reads pictures, up to 1M tokens of context |
-| **[Mistral 5 Nano](docs/models/mistral-5-nano.md)** | 32 GB of RAM for the smallest files | 95B, reads pictures. Its Gyro-S file is 23.2 GB and starts answering a 5,000-token prompt in 5.5 s |
+| **[Mistral 5 Nano](docs/models/mistral-5-nano.md)** | 32 GB of RAM for the smallest files | 95B, reads pictures. Its Gyro-S file is 23.2 GB and starts answering a 6,000-token prompt in 2.75 s on an RTX 5070 Laptop |
 | **[Inkling 2 Mini](docs/models/inkling-2-mini.md)** | RTX 30 or newer, 4 GB of VRAM | 26B, 128K of context on an 8 GB card |
 | **[Gemma 4 26B-A4B, Qwen3-30B-A3B, GLM-4.7-Flash, Flint 1.1](docs/models/other-models.md)** | Depends on the file | Mantissa's general engine for mixtures of experts |
 | **[Qwen3.8-Flash-Next](docs/models/other-models.md#qwen38-flash-next-larger-than-the-ram)** | 68 GB of disk | Larger than the RAM: it reads part of its experts from the SSD |

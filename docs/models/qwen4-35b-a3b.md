@@ -61,7 +61,7 @@ Both engines on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, on 2026-12-24:
 | **Mean** | **93** | 64 | 31 |
 | **Reading the 6,300 tokens** | **2,442** | 1,179 | 535 |
 
-* **Mantissa** is the engine after 2.1.0 (`6c480a1`) with the MTP drafter, the default.
+* **Mantissa** is the engine after 2.1.0 (`6c480a1`) with the MTP drafter, the default. 2.2.0 came three days later and writes faster on laptops with an RTX 50; it isn't measured beside llama.cpp here yet.
 * **llama.cpp, tuned** is b13654 with its own cache of experts in VRAM (`--moe-cache-fit`), the CPU share it does best with and no MTP, which slows it on average.
 * **llama.cpp as it comes** is the same build with the model and the context alone.
 
