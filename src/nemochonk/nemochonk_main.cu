@@ -4743,6 +4743,47 @@ struct Engine : RowBufs {
         std::printf("\n");
     }
 
+    // --check-rows: the text's last n tokens in steps of 1 to 4 of them, as an answer whose guesses all hold is written: what a
+    // step takes, after others like it and once in a while, and with guesses that don't hold
+    void rows_check(const std::vector<int>& toks, int n) {
+        const int end = (int) toks.size();
+        int q = std::max(1, end - n);
+        if (end - q < 200 || end > max_ctx) die("--check-rows needs a text of 200 tokens or more to write, and room for it");
+        reset();
+        prefill(toks.data(), q, 0);
+        struct Kind { const char* name; int rows, wrong; std::vector<double> ms; long file = 0, cpu = 0; double lane = 0; };
+        std::vector<Kind> kinds = {{"1 token, alone", 1, 0, {}}, {"2 tokens", 2, 0, {}}, {"3 tokens", 3, 0, {}}, {"4 tokens", 4, 0, {}},
+                                   {"1 token", 1, 0, {}}, {"3 tokens, one step in 24", 3, 0, {}}, {"4 tokens, one step in 24", 4, 0, {}},
+                                   {"2 tokens, the second wrong", 2, 1, {}}, {"3 tokens, the last two wrong", 3, 2, {}}};
+        const auto step = [&](Kind& k) {
+            if (q + k.rows >= end) return false;
+            int d[GRAPH_T];
+            for (int t = 0; t < k.rows; ++t) d[t] = toks[t < k.rows - k.wrong ? q + t : (int) ((q * 31L + t * 17) % q)];
+            const long file = tok.from_file, cpu = cpu_experts;
+            const double lane = tok.lane[1].t, t0 = now_s();
+            step_batch(d, k.rows, q, true, true);
+            k.ms.push_back((now_s() - t0) * 1e3);
+            k.file += tok.from_file - file, k.cpu += cpu_experts - cpu, k.lane += tok.lane[1].t - lane;
+            if (k.wrong > 0) mtp_rewind(k.rows - 1 - k.wrong);
+            q += k.rows - k.wrong;
+            return true;
+        };
+        for (bool more = true; more;) {   // (a turn of each, 24 steps at a time)
+            for (int i : {0, 1, 2, 3, 7, 8})
+                for (int j = 0; j < 24 && more; ++j) more = step(kinds[i]);
+            for (int j = 0; j < 72 && more; ++j) more = step(kinds[j % 24 == 11 ? 5 : j % 24 == 23 ? 6 : 4]);
+        }
+        for (Kind& k : kinds) {
+            if (k.ms.empty()) continue;
+            const double sum = std::accumulate(k.ms.begin(), k.ms.end(), 0.0), c = (double) k.ms.size();
+            std::sort(k.ms.begin(), k.ms.end());
+            const auto at = [&](double f) { return k.ms[(size_t) (f * (c - 1))]; };
+            std::printf("rows: %-28s %4.0f steps, %.2f ms on average, half under %.2f, a tenth over %.2f, a hundredth over %.2f; %.1f experts by "
+                        "the CPU, %.2f from the file, %.2f ms in layers with those\n", k.name, c, sum / c, at(0.5), at(0.9), at(0.99),
+                        k.cpu / c, k.file / c, k.lane * 1e3 / c);
+        }
+    }
+
     // back to the recurrence after token k of the last check (k < its length - 1)
     void mtp_rewind(int k) {
         for (int i = 0; i < n_layer; ++i) {
@@ -4968,7 +5009,7 @@ int main(int argc, char** argv) {
     double cache_gb = -1;
     int max_ctx = 8192;
     bool serve = false, check_batch = false, check_attn = false, check_step = false, vision = false;
-    int score_from = -1, score_tail = 64, check_ckpt = 0, check_guesses = 0;
+    int score_from = -1, score_tail = 64, check_ckpt = 0, check_guesses = 0, check_rows = 0;
     std::string mtp_file;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
@@ -4995,6 +5036,7 @@ int main(int argc, char** argv) {
         else if (a == "--check-attn") check_attn = true;
         else if (a == "--check-step") check_step = true;
         else if (a == "--check-guesses") check_guesses = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--check-rows") check_rows = std::max(1, std::atoi(next().c_str()));
         else if (a == "--check-ckpt") check_ckpt = std::max(1, std::atoi(next().c_str()));
         else {
             std::fprintf(stderr,
@@ -5002,7 +5044,7 @@ int main(int argc, char** argv) {
                          "usage: mantissa-nemochonk --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                          "                          [--cache-gb G] [--max-context N] [--eos ID,..]\n"
                          "                          [--score-from K [--tail N] [--check-attn | --check-step]]\n"
-                         "                          [--check-ckpt D] [--check-guesses N, with --mtp]\n"
+                         "                          [--check-ckpt D] [--check-guesses N | --check-rows N, with --mtp]\n"
                          "                          [--mtp HEAD.gguf] [--vision (--serve takes pictures: GENI requests, "
                          "embeddings from mantissa-vision)]\n",
                          a.c_str());
@@ -5040,6 +5082,11 @@ int main(int argc, char** argv) {
         std::vector<float> all;
         const bool keep_all = !dump.empty();
         const double t0 = now_s();
+        if (check_rows > 0) {
+            e.rows_check(toks, check_rows);
+            e.report();
+            return 0;
+        }
         if (check_guesses > 0) {
             e.guess_check(toks, check_guesses);
             return 0;
