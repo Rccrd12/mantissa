@@ -3628,15 +3628,24 @@ struct Engine {
         const int kc = (int) cls_size.size() - 1;
         const size_t sz = cls_size[kc];
         const int cap = c.n_layers * c.n_expert - n_main;
-        for (Layer& l : L) {
-            if (l.mla || l.swa || !l.Kc || !l.Vc || l.slots < max_ctx) continue;
-            const size_t row = (size_t) l.Hk * l.D * 2, end = (size_t) l.slots * row;
-            for (__half* buf : {l.Kc, l.Vc})
-                for (size_t off = ((size_t) 2 * kv_head * row + 255) / 256 * 256;
-                     off + sz <= end && (int) kv_ptr.size() < cap; off = (off + sz + 255) / 256 * 256) {
-                    kv_ptr.push_back((uint8_t*) buf + off);
-                    kv_pos.push_back((int) (off / row));
-                }
+        const auto lend = [&](void* buf, size_t row, int rows) {   // (row: a position's bytes)
+            if (!buf || rows < max_ctx) return;
+            for (size_t off = ((size_t) 2 * kv_head * row + 255) / 256 * 256;
+                 off + sz <= (size_t) rows * row && (int) kv_ptr.size() < cap; off = (off + sz + 255) / 256 * 256) {
+                kv_ptr.push_back((uint8_t*) buf + off);
+                kv_pos.push_back((int) (off / row));
+            }
+        };
+        for (int li = 0; li < (int) L.size(); ++li) {
+            const Layer& l = L[li];
+            if (l.mla) {   // (its latent rows, and the rope keys the heads share)
+                lend(l.mc.latent, (size_t) spec.layers[li].attn.kv_lora_rank * 2, l.mc.slots);
+                lend(l.mc.k_rope, (size_t) spec.layers[li].attn.head_rope * 2, l.mc.slots);
+                for (int i = mla_kv.empty() ? 0 : mla_kv.back().first + 1; i < (int) kv_ptr.size(); ++i) mla_kv.push_back({i, kv_pos[i]});
+            } else if (!l.swa) {
+                lend(l.Kc, (size_t) l.Hk * l.D * 2, l.slots);
+                lend(l.Vc, (size_t) l.Hk * l.D * 2, l.slots);
+            }
         }
         const int n = (int) kv_ptr.size();
         if (n == 0) return;
@@ -3691,6 +3700,10 @@ struct Engine {
         CK(cudaMemGetInfo(&free1, &total));
         std::fprintf(stderr, "gemma4: %d more slots in the VRAM the load left: %.0f MiB free, now %.0f of %.0f\n", n, free0 / 1048576.0,
                      free1 / 1048576.0, total / 1048576.0);
+    }
+    std::vector<std::pair<int, int>> mla_kv;   // (the MLA layers' lent slots, and their first positions)
+    void lend_use(bool on) {
+        for (const auto& [i, pos] : mla_kv) kv_pos[(size_t) i] = on ? pos : 0;
     }
     void rest_use(bool on) {   // (a test's switch: from the next pass on, kv_fit does it)
         for (int i = 0; i < rest_n; ++i) kv_pos[(size_t) (rest_at + i)] = on ? INT_MAX / 2 : 0;
@@ -6337,11 +6350,11 @@ struct Engine {
 // (tools/gemma4/ab_requests.py): split= and ahead= in the place of MANTISSA_G4_SPLIT and _AHEAD, up to what the engine
 // was started with.
 struct Ways {
-    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1, join = 1, threads = -1, pdl = 1, chain = 1;
+    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1, join = 1, threads = -1, pdl = 1, chain = 1, lend = 1;
     bool take(const std::string& kv) {
         const size_t eq = kv.find('=');
         const std::string k = kv.substr(0, eq);
-        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : k == "join" ? &join : k == "threads" ? &threads : k == "pdl" ? &pdl : k == "chain" ? &chain : nullptr;
+        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : k == "join" ? &join : k == "threads" ? &threads : k == "pdl" ? &pdl : k == "chain" ? &chain : k == "lend" ? &lend : nullptr;
         if (to && eq != std::string::npos) *to = std::atoi(kv.c_str() + eq + 1);
         return to != nullptr;
     }
@@ -6352,6 +6365,7 @@ struct Ways {
         e.threads_set(threads < 0 ? e.cpu_threads : threads);
         e.join_on = join != 0;
         e.chain_on = chain != 0;
+        e.lend_use(lend != 0);
         strata::kernels::pdl::use(e.pdl_on = pdl != 0);
         k::native_mmvq_join_off(join == 0);
         e.rest_set(rest < 0 ? e.rest_mode : rest);
