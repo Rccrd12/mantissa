@@ -755,6 +755,51 @@ def lingua(a):
     (OUT / f"lingua-{a.nome}.json").write_text(json.dumps(said, ensure_ascii=False), encoding="utf-8")
 
 
+class LlamaServer:
+    """llama.cpp's server, started with the command given and stopped with it; asked by token ids."""
+
+    def __init__(self, command, log):
+        if not command:
+            sys.exit('--llama: the command that starts llama-server, "...llama-server.exe -m ... --port 8099"')
+        self.args = [x.strip('"') for x in re.findall(r'"[^"]*"|\S+', command)]
+        self.url = "http://127.0.0.1:" + (self.args[self.args.index("--port") + 1] if "--port" in self.args else "8080")
+        self.log = log
+
+    def __enter__(self):
+        import urllib.request
+        self.out = open(self.log, "w", encoding="utf-8")
+        self.proc = subprocess.Popen(self.args, stdout=self.out, stderr=self.out)
+        for _ in range(600):
+            if self.proc.poll() is not None:
+                sys.exit(f"llama-server ended with {self.proc.returncode}: {self.log}")
+            try:
+                with urllib.request.urlopen(self.url + "/health", timeout=2) as r:
+                    if r.status == 200:
+                        return self
+            except OSError:
+                time.sleep(0.5)
+        self.__exit__()
+        sys.exit("llama-server did not start in 5 minutes")
+
+    def ask(self, ids, n, how):
+        import urllib.request
+        body = {"top_k": 0, "top_p": 1.0, "min_p": 0.0, "repeat_penalty": 1.0,   # (what `how` leaves out is off, as in Mantissa)
+                **{k: float(v) if "." in v else int(v) for k, v in (x.split("=", 1) for x in how.split())},
+                "prompt": ids, "n_predict": n, "cache_prompt": True, "return_tokens": True, "samplers": ["top_k", "top_p", "min_p", "temperature"]}
+        req = urllib.request.Request(self.url + "/completion", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=600) as r:
+            d = json.loads(r.read())
+        return d["tokens"], (d.get("timings") or {}).get("predicted_per_second")
+
+    def __exit__(self, *_):
+        self.proc.terminate()
+        try:
+            self.proc.wait(20)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        self.out.close()
+
+
 def poesia(a):
     """One short Italian request asked --giri times of each engine, the engines in turn: how many answers leave Italian.  An arm
     with ~semi sends a seed, a new one each time and the same for every engine: the guesses are then not drawn."""
@@ -787,6 +832,12 @@ def poesia(a):
     half = max(1, a.giri // 2)
     for block in range(2):
         for w in names if block == 0 else names[::-1]:
+            if w == "llama":   # (the same words asked of llama.cpp's server)
+                with LlamaServer(a.llama, OUT / f"poesia-llama-{block}.log") as srv:
+                    srv.ask(q, 64, "temperature=0")
+                    said[w] += [(lambda r: (tok.decode(r[0], errors="replace"), r[1]))(srv.ask(q, a.gen, how)) for _ in range(half)]
+                time.sleep(3)
+                continue
             _, exe, env = exes[w]
             eng = m.q4.Engine(*s.command(exe, True, env, OUT, f"{s.name}-mtp"), OUT / f"poesia-{re.sub(r'[^A-Za-z0-9]+', '-', w)}-{block}.log")
             try:
@@ -808,6 +859,10 @@ def poesia(a):
             words, odd, one, many = words + len(v), odd + n, one + (n > 0), many + (n >= 5)
         print(f"| {w} | {len(rows)} | {done} | {words} | {odd} | {one} | {many} | {sum(t or 0 for _, t in rows) / max(1, len(rows)):.1f} |")
     (OUT / f"poesia-{a.nome}.json").write_text(json.dumps(said, ensure_ascii=False, indent=1), encoding="utf-8")
+    # the answers alone, numbered, to be read
+    (OUT / f"poesia-{a.nome}.txt").write_text("\n".join(
+        f"=== {w} {i + 1}{'' if '</think>' in t or not a.pensa else ' NOT FINISHED'}\n{t.split('</think>')[-1].strip() if '</think>' in t or not a.pensa else ''}\n"
+        for w, rows in said.items() for i, (t, _) in enumerate(rows)), encoding="utf-8")
 
 
 def ppl(a):
@@ -892,6 +947,7 @@ def main():
     p.add_argument("--chiedi", default="Scrivi una poesia di otto versi sul mare.")   # poesia: the request
     p.add_argument("--pensa", action="store_true")       # poesia: with Thinking
     p.add_argument("--app", default="")                  # poesia: the installed app's .chat-start.json, read before the request
+    p.add_argument("--llama", default="")                # poesia: the command that starts llama-server, for the arm "llama"
     p.add_argument("--come", default="")                 # poesia: the sampling, temperature=0.6+top_p=0.9
     p.add_argument("--contesto", type=int, default=0)    # --max-context (the app's: 131072); 0: misura_qwen's own, 32768
     p.add_argument("--tq", default="4,8")    # prove: MANTISSA_TQ_GU, MANTISSA_TQ_DOWN (the best of banco's)
