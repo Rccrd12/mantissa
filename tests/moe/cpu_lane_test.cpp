@@ -180,6 +180,23 @@ int main() {
         if (!ok) ++fails;
         std::printf("%s peak and largest: worst relative error of a share %.2g\n", ok ? "ok  " : "FAIL", worst);
     }
+    // an expert's hidden values: act(gate) x up against the libm's, for SiLU and GELU, 8 at a time and the rest one by one
+    for (const bool silu : {true, false}) {
+        const int n = 2003;
+        std::vector<float> g(n), u(n), y(n);
+        double worst = 0;
+        for (int i = 0; i < n; ++i) { g[i] = (float) (i - 1000) * (i % 7 == 0 ? 0.5f : 0.01f); u[i] = nd(rng); }
+        g4cpu::gate_up(g.data(), u.data(), y.data(), n, silu);
+        for (int i = 0; i < n; ++i) {
+            const double x = g[i], e = silu ? x : 2 * 0.7978845608028654 * (x + 0.044715 * x * x * x);
+            const double want = x / (1.0 + std::exp(-std::fmax(-700.0, std::fmin(700.0, e)))) * u[i];
+            worst = std::fmax(worst, std::fabs(y[i] - want) / (1e-30 + std::fmax(1.0, std::fabs(x)) * std::fabs(u[i])));
+        }
+        ++checks;
+        const bool ok = worst < 1e-6;
+        if (!ok) ++fails;
+        std::printf("%s %s x up: worst error %.2e\n", ok ? "ok  " : "FAIL", silu ? "SiLU" : "GELU", worst);
+    }
     // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must
     // take nothing from the next, nor read its count)
     for (int threads : {4, 16, -4}) {   // (-4: resting where the CPU can)

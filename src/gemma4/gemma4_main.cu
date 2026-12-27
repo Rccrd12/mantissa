@@ -2614,7 +2614,7 @@ struct Engine {
         want = std::min(want, free_b > ((size_t) 300 << 20) ? free_b - ((size_t) 300 << 20) : 0);
         plan_slots(want);
         bool all_pinned = true;
-        for (auto& l : L) all_pinned &= l.pinned;
+        for (auto& l : L) all_pinned &= l.dense || l.pinned;   // (a dense layer has no experts to pin)
         if (n_slots == 0 && !all_pinned) die("no room for an expert cache, and the experts are not in pinned memory");
         if (n_slots == 0) mm_experts = false;   // (experts read in place over PCIe: no padding after them for MMQ)
         if (n_slots > 0) {
@@ -3504,7 +3504,10 @@ struct Engine {
         need.assign(T, 0);
         for (auto& j : jobs) need[j.t] = 1;
         for (int t = 0; t < T; ++t)
-            if (need[t]) g4cpu::quantize(h_z + (size_t) t * E, E, zq[t]);
+            if (need[t]) {
+                zq[t].blocks = g4cpu::reads_blocks(l.gu_type);
+                g4cpu::quantize(h_z + (size_t) t * E, E, zq[t]);
+            }
         ph(0);
         const int nj = (int) jobs.size();
         std::vector<float>&gu = ln_gu, &act = ln_act, &y = ln_y;
@@ -3531,10 +3534,6 @@ struct Engine {
         const int ng = (int) grp_start.size() - 1;
         if ((int) ln_aq.size() < nj) ln_aq.resize(nj);
         std::vector<g4cpu::Q8>& aq = ln_aq;
-        auto gelu = [&](float x, float u) {
-            return (c.silu ? x / (1.0f + std::exp(-x))
-                           : 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))) * u;
-        };
         auto down_item = [&](int it) {
             const int gi = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
             const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
@@ -3588,7 +3587,7 @@ struct Engine {
                     const int j = grp_of[q0 + k];
                     const float* g = gu.data() + (size_t) j * 2 * ffe;
                     float* a = act.data() + (size_t) j * ffe;
-                    for (int i = r0; i < r0 + RC; ++i) a[i] = gelu(g[i], g[ffe + i]);
+                    g4cpu::gate_up(g + r0, g + ffe + r0, a + r0, RC, c.silu);
                     g4cpu::quantize_blocks(a, r0 / 32, (r0 + RC) / 32, aq[j]);
                 }
             };
@@ -3646,7 +3645,8 @@ struct Engine {
             pool->run(nj, [&](int j) {   // (each job's GELU and quantizing, in parallel)
                 const float* g = gu.data() + (size_t) j * 2 * ffe;
                 float* a = act.data() + (size_t) j * ffe;
-                for (int i = 0; i < ffe; ++i) a[i] = gelu(g[i], g[ffe + i]);
+                g4cpu::gate_up(g, g + ffe, a, ffe, c.silu);
+                aq[j].blocks = g4cpu::reads_blocks(l.dn_type);
                 g4cpu::quantize(a, ffe, aq[j]);
             });
         }
@@ -3656,8 +3656,7 @@ struct Engine {
         std::memset(h_moe, 0, (size_t) T * E * 4);
         for (int j = 0; j < nj; ++j) {
             float* m = h_moe + (size_t) jobs[j].t * E;
-            const float* yj = y.data() + (size_t) j * E;
-            for (int i = 0; i < E; ++i) m[i] += jobs[j].w * yj[i];
+            g4cpu::add_scaled(m, y.data() + (size_t) j * E, jobs[j].w, E);
         }
         ph(4);
         cpu_experts += nj;

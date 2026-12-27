@@ -48,6 +48,7 @@ struct Q8 {
     std::vector<int8_t> qk;     // (n a multiple of 256) the same with a scale a 256: dk[b], and each 32's int sum
     std::vector<float> dk;
     std::vector<int> bsum;
+    std::vector<int16_t> b16;   // ... and each 16's (Q6_K)
     std::vector<uint8_t> q8k;   // (n a multiple of 256, with the 4-row kernels) ggml's block_q8_K of the same
     const float* x = nullptr;   // the floats themselves, for the types read through their dequantizer
     int n = 0;
@@ -63,6 +64,10 @@ void quantize_blocks(const float* x, int b0, int b1, Q8& out);
 
 /// x = relu(16 tanh(x / 16))^2, NemoChonk's activation, 8 values at a time (n a multiple of 8): within 3 ulp of the libm's.
 void relu2_tanh16(float* x, int n);
+/// out = act(gate) x up, an expert's hidden values: act SiLU or GELU (its tanh form), 8 values at a time.
+void gate_up(const float* gate, const float* up, float* out, int n, bool silu);
+/// to += w x, 8 values at a time.
+void add_scaled(float* to, const float* x, float w, int n);
 /// The first largest of v's n values, and in *prob (unless null) its share of their softmax.
 int peak(const float* v, int n, float* prob = nullptr);
 /// The k largest of v's n values into ids, the largest first (equal ones as they come).
@@ -77,7 +82,7 @@ void wait_turn(const volatile unsigned* word, unsigned was);
 void rest_turn(const volatile unsigned* word, unsigned was);
 bool rest_waits(bool on);
 
-/// Whether rows of `type` need the 32-blocks of Q8, not those of 256 alone (the i-quants, Q2_K, Q3_K, Q5_K).
+/// Whether rows of `type` need the 32-blocks of Q8, not those of 256 alone (the i-quants, Q2_K to Q6_K).
 bool reads_blocks(int type);
 /// Whether rows of `type` are read by an integer kernel (the others go through dequant: still right, slower).
 bool fast(int type);
@@ -87,8 +92,8 @@ bool supported(int type);
 /// False for a type with neither a kernel nor a dequantizer.
 bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
 /// rows() for nx activations against the same rows: outs[t][r - r0] = W[r] . *xs[t], each the bits rows() gives it;
-/// the codes and scales of a row unpacked once for all of them (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q4_K; the other
-/// types one activation after another).
+/// the codes and scales of a row unpacked once for all of them (Q4_0 to Q6_K, Q8_0, IQ4_NL, IQ4_XS and the i-quants; the
+/// other types one activation after another).
 bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx,
                 float* const* outs);
 /// rows_multi's software prefetch: each row's bytes this far ahead asked for before the row is read (0: off)
