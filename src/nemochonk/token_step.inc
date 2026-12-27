@@ -229,7 +229,7 @@
     // ---- the products with the matrices that stay on the GPU
     //   NEMO_TRUNK=0/1  trunk_kernels.hpp's, or native_mmvq's (on with NEMO_STEP's path)
     //   NEMO_EXPERTS=0/1  the same for the experts: expert_kernels.hpp's, or iq_mmvq_experts_at's (on with NEMO_TRUNK)
-    //   NEMO_PDL=0/1    a product starts reading its weights while the kernel before it ends (the RTX 50 series, on)
+    //   NEMO_PDL=0-2    a kernel starts while the one before it ends (the RTX 50 series): 1 the products, 2 all of a step's
     bool trunk = false;
     void* trunk_q = nullptr;      // [GRAPH_T][TRUNK_K] the activations rounded
     float* trunk_s = nullptr;     // and their scales
@@ -239,7 +239,7 @@
         static_assert(GRAPH_T <= nemo::TRUNK_ROWS);
         CK(cudaMalloc(&trunk_q, (size_t) GRAPH_T * TRUNK_K));
         trunk_s = dalloc((size_t) GRAPH_T * TRUNK_K / 32 * 2);
-        nemo::trunk_init(cuda_major() >= 9 && env_on("NEMO_PDL", true));
+        nemo::trunk_init(cuda_major() >= 9 ? env_int("NEMO_PDL", 1, 0, 2) : 0);
         CK(cudaMalloc(&head_counts, nemo::trunk_head_counts()));
         CK(cudaMemset(head_counts, 0, nemo::trunk_head_counts()));
         trunk = true;
@@ -288,19 +288,19 @@
             else nemo::trunk_lin_many(m, y, n, trunk_q, trunk_s, T, s);
         }
         if (n == (int) to.size()) return;
-        if (relu) k_relu2<<<nblk((long) T * K), TB, 0, s>>>(xin, T * K);
+        if (relu) nemo::pdl_go(k_relu2, nblk((long) T * K), TB, 0, s, xin, T * K);
         k::native_quantize_q8_1(xin, q8, K, T, s);
         for (const To& o : to)
             if (!trunk_has(*o.w)) k::native_mmvq(o.w->type, o.w->p, q8, o.y, o.w->n_in, o.w->n_out, T, s);
     }
     void tok_read(const float* w, const float* norm, float* y, int T) {
-        nemo::k_tok_read<<<T, 1024, 0, s>>>(streams_b, n_stream, E, w, norm, y, eps);
+        nemo::pdl_go(nemo::k_tok_read, T, 1024, 0, s, streams_b, n_stream, E, w, norm, y, eps);
     }
     // T rows' router logits into bq
     void tok_route(const Router& r, int T) {
         const dim3 grid((n_expert + 7) / 8, T);
-        if (r.b) nemo::k_tok_router<<<grid, 256, 0, s>>>(r.b, sc_b, bq, E, n_expert);
-        else nemo::k_tok_router<<<grid, 256, 0, s>>>(r.f, sc_b, bq, E, n_expert);
+        if (r.b) nemo::pdl_go(nemo::k_tok_router<uint16_t>, grid, 256, 0, s, r.b, sc_b, bq, E, n_expert);
+        else nemo::pdl_go(nemo::k_tok_router<float>, grid, 256, 0, s, r.f, sc_b, bq, E, n_expert);
     }
     // layer_mix for the graphs (sel: past the indexer's top k)
     void tok_mix(Layer& l, int T, bool sel) {
@@ -311,27 +311,28 @@
             const bool snap = (mtp || copies) && T > 1;   // (a check's rows: where to go back to)
             nemo::TokSnaps sc{}, ss{};
             for (int t = 0; snap && t < T - 1; ++t) { sc.p[t] = l.snap_conv[t]; ss.p[t] = l.snap_state[t]; }
-            nemo::k_tok_conv<<<nblk(C), TB, 0, s>>>(bq, bk, bv, l.q.n_out, l.k.n_out, l.conv_state, l.conv_w, tok.conv, C, T, sc);
-            nemo::k_tok_gdp<128, 64, 3><<<H, 256, 0, s>>>(tok.conv, ba, bb, bg, l.dt_b, l.ssm_a, l.ssm_norm, decay_min, eps,
-                                                          l.state, bo, H, T, (size_t) C, ss);
+            nemo::pdl_go(nemo::k_tok_conv, nblk(C), TB, 0, s, bq, bk, bv, l.q.n_out, l.k.n_out, l.conv_state, l.conv_w, tok.conv, C, T,
+                         sc);
+            nemo::pdl_go(nemo::k_tok_gdp<128, 64, 3>, H, 256, 0, s, tok.conv, ba, bb, bg, l.dt_b, l.ssm_a, l.ssm_norm, decay_min, eps,
+                         l.state, bo, H, T, (size_t) C, ss);
         } else {
             lin({{&l.q, bq}, {&l.k, bk}, {&l.v, bv}, {&l.ik, ba}}, x_b, T);
-            nemo::k_tok_keys<<<T, 256, 0, s>>>(bk, bv, ba, l.ik_norm, l.ik_norm_b, ln_eps, l.Kc, l.Vc, l.IKc, tok.row);
+            nemo::pdl_go(nemo::k_tok_keys, T, 256, 0, s, bk, bv, ba, l.ik_norm, l.ik_norm_b, ln_eps, l.Kc, l.Vc, l.IKc, tok.row);
             if (sel) {
                 lin({{&l.iproj, bg}}, x_b, T);
-                k_layernorm<<<dim3(1, T), TB, 0, s>>>(x_b, l.iq_norm, l.iq_norm_b, bk, E, ln_eps, E, E);
+                nemo::pdl_go(k_layernorm, dim3(1, T), TB, 0, s, x_b, l.iq_norm, l.iq_norm_b, bk, E, ln_eps, E, E);
                 lin({{&l.iq_b, bv}}, bk, T);
                 constexpr int blocks = 72;
-                nemo::k_tok_scores<<<dim3(blocks, T), 256, 0, s>>>(bv, l.IKc, bg, 1.0f / std::sqrt((float) (idx_dim * idx_heads)),
-                                                                   tok.sc, tok.sc_row, tok.row, blocks);
-                nemo::k_tok_topk<<<T, 256, 0, s>>>(tok.sc, tok.sc_row, tok.idx, idx_top_k, tok.row);
+                nemo::pdl_go(nemo::k_tok_scores, dim3(blocks, T), 256, 0, s, bv, l.IKc, bg,
+                             1.0f / std::sqrt((float) (idx_dim * idx_heads)), tok.sc, tok.sc_row, tok.row, blocks);
+                nemo::pdl_go(nemo::k_tok_topk, T, 256, 0, s, tok.sc, tok.sc_row, tok.idx, idx_top_k, tok.row, 0);
             }
-            nemo::k_tok_attn<<<dim3(nemo::TOK_SPLITS, T), 512, 0, s>>>(bq, l.Kc, l.Vc, sel ? tok.idx : nullptr, idx_top_k, tok.po,
-                                                                       tok.pm, tok.row);
-            nemo::k_tok_merge<<<dim3(16, T), 256, 0, s>>>(tok.po, tok.pm, bo);
+            nemo::pdl_go(nemo::k_tok_attn, dim3(nemo::TOK_SPLITS, T), 512, 0, s, bq, l.Kc, l.Vc, sel ? tok.idx : nullptr, idx_top_k,
+                         tok.po, tok.pm, tok.row);
+            nemo::pdl_go(nemo::k_tok_merge, dim3(16, T), 256, 0, s, tok.po, tok.pm, bo);
         }
         lin({{&l.o, mix_b}}, bo, T);
-        k_hc_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b, sst, E);
+        nemo::pdl_go(k_hc_write, dim3(nblk(E), T), TB, 0, s, streams_b, n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b, sst, E);
     }
     // the experts whose matrices `which` has, each row's at once (again: the latent is as the last call left it)
     void tok_experts(const Layer& l, int T, const unsigned char* const* which, bool again = false) {
@@ -346,7 +347,7 @@
         const void* const* at = (const void* const*) which;
         k::native_quantize_q8_1(lat_b, q8, latent, T, s);
         k::iq_mmvq_experts_at(l.up_type, at, 0, np, q8, latent / 32, n_used, tok.e_up, latent, F, s);
-        k_relu2<<<nblk((long) np * F), TB, 0, s>>>(tok.e_up, np * F);
+        nemo::pdl_go(k_relu2, nblk((long) np * F), TB, 0, s, tok.e_up, np * F);
         k::rotate_quantize_q8_1_rows(tok.e_up, l.dn_signs, np, F, tok.e_q, s);   // (no signs: quantized as they are)
         k::iq_mmvq_experts_at(l.dn_type, at, l.up_bytes, np, tok.e_q, F / 32, 1, tok.e_dn, F, latent, s);
     }
@@ -355,13 +356,15 @@
         const int nm = (int) tok.moe.size();
         const size_t sst = (size_t) n_stream * E;
         if (m == 0) {
-            nemo::k_tok_begin<<<nblk((long) T * E), TB, 0, s>>>(tok.d_in, tok.d_rows, tok.d_delta, tok.row, tok.tab, tok.share, streams_b, T,
-                                                                n_stream, E);
+            nemo::pdl_go(nemo::k_tok_begin, nblk((long) T * E), TB, 0, s, tok.d_in, tok.d_rows, tok.d_delta, tok.row, tok.tab, tok.share,
+                         streams_b, T, n_stream, E);
         } else {
             Layer& l = L[tok.moe[m - 1]];
-            nemo::k_tok_sum<<<T, 256, 0, s>>>(tok.row, tok.d_go + (m - 1) * FLAG, tok.d_held + (m - 1) * FLAG, tok.d_src, tok.e_dn, tok.d_yh, tok.wts, l.routed_norm, acc_b, n_used, latent, eps);
+            nemo::pdl_go(nemo::k_tok_sum, T, 256, 0, s, tok.row, tok.d_go + (m - 1) * FLAG, tok.d_held + (m - 1) * FLAG, tok.d_src,
+                         tok.e_dn, tok.d_yh, tok.wts, l.routed_norm, acc_b, n_used, latent, eps);
             lin({{&l.lat_up, bup}}, acc_b, T);
-            nemo::k_tok_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_b, n_stream, E, l.hc_ffn_mix, l.hc_ffn_write, f_b, bup, sst, E);
+            nemo::pdl_go(nemo::k_tok_write, dim3(nblk(E), T), TB, 0, s, streams_b, n_stream, E, l.hc_ffn_mix, l.hc_ffn_write, f_b, bup,
+                         sst, E);
         }
         for (int i = m ? tok.moe[m - 1] + 1 : 0, to = m < nm ? tok.moe[m] : n_layer; i < to; ++i) {
             Layer& l = L[i];
@@ -377,8 +380,8 @@
             tok_read(hc_head_read, out_norm, hid, T);
             head_lin(hid, lg, T, n_vocab);
             const long n = (long) T * n_vocab;
-            nemo::k_tok_to_host<<<nblk((n + 3) / 4), TB, 0, s>>>(lg, tok.d_logits, n);
-            nemo::k_tok_flag<<<1, 1, 0, s>>>(tok.row, tok.d_done);
+            nemo::pdl_go(nemo::k_tok_to_host, nblk((n + 3) / 4), TB, 0, s, lg, tok.d_logits, n);
+            nemo::pdl_go(nemo::k_tok_flag, 1, 1, 0, s, tok.row, tok.d_done);
             return;
         }
         const int li = tok.moe[m];
@@ -387,13 +390,14 @@
         tok_route(l.router, T);
         lin({{&l.lat_down, lat_b}}, sc_b, T);
         if (l.up_signs) k::rotate128(lat_b, l.up_signs, latent, T, s);
-        nemo::k_tok_pick<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) m * n_expert, tok.tab + (size_t) m * n_expert, tok.slot_at,
-                                           store.d_at, tok.share + m, store.room, slot_bytes, store.from, tok.at, store.on ? tok.later : nullptr, tok.wts, n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row,
-                                           lat_b, latent, tok.d_lat, tok.d_pub + (size_t) m * GRAPH_T);
+        nemo::pdl_go(nemo::k_tok_pick, T, 256, 0, s, bq, tok.bias + (size_t) m * n_expert, tok.tab + (size_t) m * n_expert, tok.slot_at,
+                     store.d_at, tok.share + m, store.room, slot_bytes, store.from, tok.at, store.on ? tok.later : nullptr, tok.wts,
+                     n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row, lat_b, latent, tok.d_lat,
+                     tok.d_pub + (size_t) m * GRAPH_T);
         if (tok.guess && m + 1 < nm) {
             tok_route(L[tok.moe[m + 1]].router, T);
-            nemo::k_tok_guess<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) (m + 1) * n_expert, n_expert, n_used, (int) bias_on_logits,
-                                                tok.row, tok.d_pub + (size_t) m * GRAPH_T);
+            nemo::pdl_go(nemo::k_tok_guess, T, 256, 0, s, bq, tok.bias + (size_t) (m + 1) * n_expert, n_expert, n_used,
+                         (int) bias_on_logits, tok.row, tok.d_pub + (size_t) m * GRAPH_T);
         }
         // those the pinned RAM holds, on a branch of the graph: they come in while the mixer runs
         if (store.on) {
@@ -411,9 +415,10 @@
         lin({{&l.sh_up, bup}}, y_b, T);
         lin({{&l.sh_down, f_b}}, bup, T, true);
         if (store.on) {
-            nemo::k_tok_done<<<1, 1, 0, s>>>(tok.row, store.mixed + m * FLAG);
+            nemo::pdl_go(nemo::k_tok_done, 1, 1, 0, s, tok.row, store.mixed + m * FLAG);
             nemo::trunk_spare(0);
             CK(cudaStreamWaitEvent(s, store.brought, 0));
+            nemo::g_pdl_join = true;   // (what store.s copied counts too)
             if (tok.later) tok_experts(l, T, tok.later, true);
             else tok_experts(l, T, tok.at);
         }

@@ -16,22 +16,10 @@
 // tests/nemochonk_trunk_kernels_test.cpp runs every kernel here on the CPU.
 #pragma once
 
+#include "pdl_launch.cuh"
 #include "trunk_kernels.hpp"
 
 namespace nemo {
-
-// ---- programmatic dependent launch: a kernel may start while the one before it ends, and waits for it before it reads or
-// writes anything that kernel, or one after it, may touch
-__device__ __forceinline__ void pdl_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-}
-__device__ __forceinline__ void pdl_trigger() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
-}
 
 // ---- loads of weights (volatile: the compiler must not move one above the test that says whether the row exists)
 #if defined(NEMO_ON_CPU)
@@ -113,8 +101,7 @@ namespace {   // (two files launch this header's kernels: each has its own)
 // n values (a multiple of 128) rounded; relu: k_relu2's activation first.  A warp has 128 of them
 __global__ void __launch_bounds__(256) k_trunk_quant(const float* __restrict__ x, int8_t* __restrict__ q, float2* __restrict__ s, int n,
                                                      int relu) {
-    pdl_trigger();
-    pdl_wait();
+    pdl_enter();
     const int lane = threadIdx.x & 31, i = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (i >= n >> 7) return;
     const float4 f = *reinterpret_cast<const float4*>(x + (size_t) i * 128 + lane * 4);

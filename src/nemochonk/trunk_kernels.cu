@@ -17,7 +17,6 @@
 namespace nemo {
 namespace {
 
-bool g_pdl = false;
 uint32_t* g_iq = nullptr;   // trunk_iq.cuh's tables
 int g_sms = 1;              // the card's multiprocessors
 int g_spare = 0;            // and those left to others: a block of an IQ product fills one, and would wait for them
@@ -27,22 +26,8 @@ void check(cudaError_t e) {
 }
 template <class... P, class... A>
 void go_shared(void (*kernel)(P...), int blocks, int threads, size_t shared, cudaStream_t s, A... a) {
-    if (!g_pdl) {
-        kernel<<<blocks, threads, shared, s>>>(static_cast<P>(a)...);
-        check(cudaGetLastError());
-        return;
-    }
-    cudaLaunchConfig_t c = {};
-    c.gridDim = dim3((unsigned) blocks);
-    c.blockDim = dim3((unsigned) threads);
-    c.dynamicSmemBytes = shared;
-    c.stream = s;
-    cudaLaunchAttribute at[1];
-    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    at[0].val.programmaticStreamSerializationAllowed = 1;
-    c.attrs = at;
-    c.numAttrs = 1;
-    check(cudaLaunchKernelEx(&c, kernel, static_cast<P>(a)...));
+    pdl_go_if(g_pdl, kernel, dim3((unsigned) blocks), threads, shared, s, a...);
+    check(cudaGetLastError());
 }
 template <class... P, class... A>
 void go(void (*kernel)(P...), int blocks, int threads, cudaStream_t s, A... a) {
@@ -150,8 +135,9 @@ std::vector<uint8_t> lay_head(const uint8_t* src, int nsb, size_t tiles, int thr
 const uint32_t* trunk_iq_tables() { return g_iq; }
 void trunk_spare(int n) { g_spare = std::min(n, g_sms / 2); }
 int trunk_spared() { return g_spare; }
-void trunk_init(bool pdl) {
-    g_pdl = pdl;
+void trunk_init(int pdl) {
+    g_pdl = pdl > 0;
+    g_pdl_all = pdl > 1;
     if (g_iq) return;
     const std::vector<uint32_t> t = iq_tables();
     if (t.size() != IQ_WORDS) throw std::logic_error("trunk products: the tables' size");

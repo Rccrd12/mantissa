@@ -42,8 +42,8 @@ void launch(const Args& a) {
     // product, 64 the second)
     constexpr int W = 8, PER = F::TAB > 4096 || !OWN ? 3 : 4;
     static_assert(F::TAB * 4 * PER <= 99 * 1024);
-    k_expert_rows<F, K, R, P, W, OWN><<<dim3(PER * (multiprocessors() - trunk_spared()), a.rows), W * 32, F::TAB * 4, a.st>>>(
-        a.at, a.off, a.used, a.q, a.s, trunk_iq_tables(), a.N, a.y);
+    pdl_go(k_expert_rows<F, K, R, P, W, OWN>, dim3(PER * (multiprocessors() - trunk_spared()), a.rows), W * 32, F::TAB * 4, a.st,
+           a.at, a.off, a.used, a.q, a.s, trunk_iq_tables(), a.N, a.y);
     check(cudaGetLastError());
 }
 template <class F>
@@ -180,7 +180,7 @@ void fetch(const void* const* from, void* const* to, int n, std::size_t bytes, i
 void expert_hidden(const unsigned char* const* at, const float* x, const float* signs, void* q, float* s, int F, int n,
                    cudaStream_t st) {
     if (F % 128 != 0) throw std::invalid_argument("experts: the width");
-    k_expert_hidden<<<(n * (F / 128) + 7) / 8, 256, 0, st>>>(at, x, signs, (int8_t*) q, (float2*) s, F, n);
+    pdl_go(k_expert_hidden, (n * (F / 128) + 7) / 8, 256, 0, st, at, x, signs, (int8_t*) q, (float2*) s, F, n);
     check(cudaGetLastError());
 }
 

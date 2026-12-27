@@ -22,9 +22,9 @@ struct TrunkMat {
 /// Whether the products below take a matrix: Q4_K, Q5_K, Q6_K, Q6_K_LAID, Q8_0, Q5_0, IQ1_S to IQ3_S or IQ4_XS, n_in a
 /// multiple of 256, n_out of 4.
 bool trunk_supported(int type, int n_in, int n_out);
-/// Once, before the first call and outside a graph's capture: programmatic dependent launch on or off (it needs compute
-/// capability 9.0: the RTX 50 series), and the tables of IQ1_S to IQ3_S in the card's memory (74 KB).
-void trunk_init(bool pdl);
+/// Once, before the first call and outside a graph's capture: programmatic dependent launch (pdl_launch.cuh; it needs compute
+/// capability 9.0: the RTX 50 series) for these products (1), a step's other kernels too (2) or not at all (0), and the tables of IQ1_S to IQ3_S in the card's memory (74 KB).
+void trunk_init(int pdl);
 /// Multiprocessors the launches from here on leave to a kernel that runs beside them (0: none).
 void trunk_spare(int n);
 int trunk_spared();

@@ -183,6 +183,7 @@ __global__ void k_hc_read(const float* __restrict__ streams, int S, int n, const
 // the wide residual's write: streams_s = sum_k mix_sk streams_k + w_s u   (mix row-major [S][S])
 __global__ void k_hc_write(float* __restrict__ streams, int S, int n, const float* __restrict__ mix,
                            const float* __restrict__ w, const float* __restrict__ u, size_t sst, size_t ust) {
+    nemo::pdl_enter();
     streams += blockIdx.y * sst;
     u += blockIdx.y * ust;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -199,6 +200,7 @@ __global__ void k_hc_write(float* __restrict__ streams, int S, int n, const floa
 // RMS norm of each of `rows` rows of n (one block a row), times w when given
 __global__ void k_rms_rows(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int n,
                            float eps, size_t ys = 0) {
+    nemo::pdl_enter();
     const float* xr = x + (size_t) blockIdx.x * n;
     float* yr = y + (size_t) blockIdx.x * (ys ? ys : (size_t) n);   // (ys: the output's row stride, n when 0)
     float ss = 0.0f;
@@ -210,6 +212,7 @@ __global__ void k_rms_rows(const float* __restrict__ x, const float* __restrict_
 // layer norm with weight and bias (one block)
 __global__ void k_layernorm(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
                             float* __restrict__ y, int n, float eps, size_t xst = 0, size_t yst = 0) {
+    nemo::pdl_enter();
     x += blockIdx.y * xst;
     y += blockIdx.y * yst;
     float s = 0.0f;
@@ -222,6 +225,7 @@ __global__ void k_layernorm(const float* __restrict__ x, const float* __restrict
 }
 
 __global__ void k_relu2(float* x, int n) {
+    nemo::pdl_enter();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = relu2(x[i]);
 }
@@ -3774,8 +3778,8 @@ struct Engine : RowBufs {
     void layer_back(int li, int T, int c = 0) {
         Layer& l = L[li];
         if (l.ffn == Ffn::None) return;
-        k_hc_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_at(c), n_stream, E, l.hc_ffn_mix, l.hc_ffn_write, f_b,
-                                                   (size_t) n_stream * E, E);
+        nemo::pdl_go(k_hc_write, dim3(nblk(E), T), TB, 0, s, streams_at(c), n_stream, E, l.hc_ffn_mix, l.hc_ffn_write, f_b,
+                     (size_t) n_stream * E, E);
     }
     // the work fn queues, captured into a CUDA graph the first time and replayed after (one launch for all of it)
     std::vector<cudaGraphExec_t> g_pre, g_post;   // [T][layer], T up to GRAPH_T
