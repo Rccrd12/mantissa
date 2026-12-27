@@ -2694,6 +2694,17 @@ struct Engine {
         c.n_vocab = (int) embd->shape[1];
 
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+        // MANTISSA_BALLAST_MIB (tests): that much VRAM taken before anything loads and kept for the run, so that a bigger
+        // card acts as a smaller one, as in the Qwen4 engine.  Written once: under Windows it counts from then on.
+        if (const char* v = std::getenv("MANTISSA_BALLAST_MIB"); v && std::atoll(v) > 0) {
+            void* ballast = nullptr;
+            const size_t bytes = (size_t) std::atoll(v) << 20;
+            if (cudaMalloc(&ballast, bytes) != cudaSuccess || cudaMemset(ballast, 0, bytes) != cudaSuccess)
+                die(std::string("MANTISSA_BALLAST_MIB=") + v + ": not that much VRAM free");
+            size_t fb = 0, tb = 0;
+            CK(cudaMemGetInfo(&fb, &tb));
+            std::fprintf(stderr, "gemma4: MANTISSA_BALLAST_MIB: %s MiB taken for the run, %.0f MiB left free\n", v, fb / 1048576.0);
+        }
         const double t0 = now_s();
         head_tied = !g->find("output.weight");
         head = upload_w(head_tied ? "token_embd.weight" : "output.weight");
