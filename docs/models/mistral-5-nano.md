@@ -28,11 +28,13 @@ On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Downlo
 |---|---:|---:|---:|---:|
 | Short questions | 0.53 s | **0.20** s | 32.3 tok/s | **75.6** tok/s |
 | After 250 tokens | 1.29 s | **0.53** s | 33.5 tok/s | **80.0** tok/s |
-| After 6,000 tokens | 6.3 s | **4.2** s | 32.1 tok/s | **72.0** tok/s |
+| After 6,000 tokens | 6.3 s | **2.75** s | 32.1 tok/s | **72.0** tok/s |
 | After a text of 4K | 4.9 s | **3.5** s | 26.4 tok/s | **63.5** tok/s |
 | 16K | 15.7 s | **11.2** s | 33.3 tok/s | **69.1** tok/s |
 | 32K | 31.5 s | **23.1** s | 32.2 tok/s | **66.1** tok/s |
 | 60K | 61.2 s | **45.2** s | 30.9 tok/s | **61.7** tok/s |
+
+The 2.75 s are of the release's last change, a prompt's experts, attention and routers on the tensor cores, against 4.19 s without it, two runs each in turn; the texts of 4K and more were read before it. The same prompt takes 2.9 s instead of 4.1 with `UD-IQ2_XXS`, and 5.8 instead of 6.8 with `GSQ-RCO-IQ2_XXS`, one run.
 
 With unsloth's `UD-IQ2_XXS`, six questions of 34 to 60 tokens and answers of 256: 74.8 tok/s instead of 37.5, one run each. The engine is ready 5 s after it starts instead of 3.3. The RAM it keeps for the experts fills behind the first question, in about 10 s. A program that took 10 GB at once got them in 6 s, with an answer being written: the engine gave back 6.5 GB, the answer went on, and Windows had almost no RAM free for 3 s.
 
