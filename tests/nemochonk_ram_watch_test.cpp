@@ -58,6 +58,11 @@ int main() {
         w.soon(0, 6.0);
         check(std::fabs(w.soon(1, 4.0) - 2.0) < 1e-9, "once a second");
     }
+    {   // RAM given back at 1.4 GB free: not at 3 again, at 3.6 yes, though 5.2 were left at the start
+        check(!RamWatch::again(3.0, least, 5.2, 1.0), "too little for a piece");
+        check(RamWatch::again(3.6, least, 5.2, 1.0), "a piece again");
+        check(RamWatch::again(3.3, least, 1.75, 1.0) && RamWatch::again(2.8, least, 1.75, 1.0), "where less was left at the start");
+    }
     std::printf(bad ? "%d failed\n" : "ram watch ok\n", bad);
     return bad != 0;
 }

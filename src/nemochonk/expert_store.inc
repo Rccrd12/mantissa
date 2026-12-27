@@ -867,7 +867,7 @@
             if (!back && c.gone) back = &c;
             closing |= !c.gone && c.closed != 0;
         }
-        const bool fits = back && free_gb >= store.leave + back->bytes / 1073741824.0;
+        const bool fits = back && nemo::RamWatch::again(free_gb, store.least, store.leave, back->bytes / 1073741824.0);
         const bool second = now - store.calm_at >= 1.0;
         if (second) store.calm_at = now;
         store.calm = fits ? store.calm + second : 0;

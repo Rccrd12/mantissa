@@ -16,6 +16,7 @@ public:
     static constexpr double kStale = 3.0;   // and a look older than this says nothing
     static constexpr double kAhead = 1.0;   // what comes in this many seconds counts,
     static constexpr double kMost = 2.5;    // up to so many GB: a fall may end at once
+    static constexpr double kAgain = 1.0;   // GB over the least when it has some back
 
     // the GB free at t (seconds), and those to act on: less where they have been falling
     double soon(double t, double gb) {
@@ -26,6 +27,10 @@ public:
         looks_.push_back({t, gb});
         return gb - std::min(kMost, fall * kAhead);
     }
+    // whether RAM given back can be taken again, `piece` of it: if so much stays free that a little less doesn't send it back at
+    // once.  What the engine left free when it started (`leave`, 5 GB on a PC with 32) is seldom there again with the
+    // programs open that wanted the RAM: its experts stayed out until the model was loaded anew
+    static bool again(double gb, double least, double leave, double piece) { return gb - piece >= std::min(leave, least + kAgain); }
     // the engine itself took or gave RAM: what was free before says nothing
     void reset() { looks_.clear(); }
 
