@@ -17,6 +17,7 @@
 // DIR/tokens.txt.  --serve: Mantissa's engine protocol (serve/server.py's StrataEngine): INFO / READY, then
 // "GEN <max_new> [key=value ...] <ids>" in, "PP ...", "T <id>" and "DONE ..." out.
 #include "strata/moe/cpu_lane.hpp"
+#include "strata/moe/expert_lane.hpp"
 #include "strata/moe/group_launch.cuh"
 #include "prompt_attn.cuh"
 #include "strata/artifact/dequant.hpp"
@@ -3908,7 +3909,7 @@ struct Engine {
     }
 
     // the CPU lane's part of a layer: jobs (expert, token, weight) from host memory; h_moe [T][E] gets their sum
-    struct CpuJob { int e, t; float w; };
+    using CpuJob = g4cpu::ExpertLane::Job;
     std::vector<g4cpu::Q8> ln_zq, ln_aq;
     std::vector<char> ln_need;
     std::vector<float> ln_gu, ln_act, ln_y;
@@ -3929,8 +3930,18 @@ struct Engine {
             out[i] = (c.silu ? x / (1.0f + std::exp(-x)) : 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))) * u[i];
         }
     }
+    g4cpu::ExpertLane lane;
+    bool lane_one = true;   // (a trial's switch: the layer in one batch of long items, or as below)
     void cpu_experts_run(int li, const std::vector<CpuJob>& jobs, int T) {
         Layer& l = L[li];
+        if (lane_one && !old_rows) {
+            const size_t gr = strata::ggml_row_bytes(l.gu_type, c.n_embd);
+            const int F = (int) (l.gu_bytes / gr / 2);
+            lane.run(*pool, {l.host_gu, l.host_dn, l.gu_bytes, l.dn_bytes, gr, strata::ggml_row_bytes(l.dn_type, F), l.gu_type, l.dn_type, c.n_embd, F, c.silu},
+                     jobs, T, h_z, h_moe);
+            cpu_experts += (long) jobs.size();
+            return;
+        }
         const int E = c.n_embd;
         const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
         const size_t gu_rb = strata::ggml_row_bytes(l.gu_type, E), dn_rb = strata::ggml_row_bytes(l.dn_type, ffe);
@@ -6105,17 +6116,18 @@ struct Engine {
 // (tools/gemma4/ab_requests.py): split= and ahead= in the place of MANTISSA_G4_SPLIT and _AHEAD, up to what the engine
 // was started with.
 struct Ways {
-    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1;
+    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1;
     bool take(const std::string& kv) {
         const size_t eq = kv.find('=');
         const std::string k = kv.substr(0, eq);
-        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : nullptr;
+        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : nullptr;
         if (to && eq != std::string::npos) *to = std::atoi(kv.c_str() + eq + 1);
         return to != nullptr;
     }
     void set(Engine& e) const {
         e.move_ways(split < 0 ? e.split_pct : std::min(split, 100), ahead < 0 ? e.ahead_max : ahead, kern);
         e.old_rows = old != 0;
+        e.lane_one = lane != 0;
         e.rest_set(rest < 0 ? e.rest_mode : rest);
         if (two >= 0) e.head_way(two != 0);
         if (more >= 0) e.rest_use(more != 0);

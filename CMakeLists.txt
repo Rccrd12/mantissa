@@ -683,7 +683,7 @@ if(STRATA_ENABLE_CUDA)
   # mantissa-gemma4: Gemma 4's mixture-of-experts models (src/gemma4/gemma4_main.cu), on native_mmvq's kernels
   if(STRATA_ENABLE_CUDA)
     # (the CPU lane's kernels, src/moe/cpu_lane.cpp, with AVX2 on that file only: main checks the CPU before using them)
-    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/moe/cpu_lane.cpp src/moe/cpu_lane_old.cpp src/core/model_spec.cpp
+    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/moe/cpu_lane.cpp src/moe/expert_lane.cpp src/moe/cpu_lane_old.cpp src/core/model_spec.cpp
                    src/spec/suffix_drafter.cpp src/spec/draft_policy.cpp)
     target_include_directories(mantissa-gemma4 PRIVATE include src/gemma4 ${_strata_gpu_include_directories})
     target_link_libraries(mantissa-gemma4 PRIVATE strata_blocks strata_kernels ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target} Threads::Threads)
@@ -712,7 +712,7 @@ if(STRATA_ENABLE_CUDA)
       set_property(SOURCE src/moe/cpu_lane.cpp src/moe/cpu_lane_old.cpp APPEND PROPERTY COMPILE_DEFINITIONS G4_IQ256=1)
     endif()
     if(STRATA_BUILD_TESTS)
-      add_executable(moe_cpu_lane_test tests/moe/cpu_lane_test.cpp src/moe/cpu_lane.cpp)
+      add_executable(moe_cpu_lane_test tests/moe/cpu_lane_test.cpp src/moe/cpu_lane.cpp src/moe/expert_lane.cpp)
       if(TARGET gemma4_row4)
         target_sources(moe_cpu_lane_test PRIVATE $<TARGET_OBJECTS:gemma4_row4> $<TARGET_OBJECTS:gemma4_iq256>)
       endif()
