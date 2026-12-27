@@ -103,6 +103,8 @@ unsloth's repository has the model's image encoder, a Pixtral of 1.7B parameters
 
 The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine doesn't lend it GPU memory yet. On a GPU with room for it beside the model, `"gpu": true, "resident": true` in `"vision"` keeps it there. Pictures only, no videos.
 
+On the CPU, `mantissa-vision` keeps the inputs of the encoder's F16 weights within FP16's range, 65504. Its last layer works near that limit and passed it on some pictures: one row of the picture became NaN, and the answer made no sense. On `assets/social-preview.png` that row now matches a float32 run at cosine 0.999997, and the other 1,010 are the same bytes as before. On a GPU this isn't done; there too, a picture with such a row is refused.
+
 ## MTP
 
 AtomicChat's GGUFs leave out the model's MTP head, which guesses the next three tokens. unsloth's has it in a file of its own, `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.5 GB, its experts MXFP4): `--mtp FILE` loads it as it is; the BF16 one runs the same, as Q8_0. Otherwise, `tools/nemochonk_mtp_gguf.py` makes it from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`).
