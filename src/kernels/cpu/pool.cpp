@@ -581,6 +581,26 @@ void ExpertPool::tail_note(int n, int64_t t_pub, int64_t t_end) {
     tr_hist_[us < 25 ? 0 : us < 50 ? 1 : us < 100 ? 2 : us < 200 ? 3 : us < 500 ? 4 : us < 1000 ? 5 : 6] += 1;
     tr_sum_us_ += us;
     ++tr_phases_;
+    {
+        int64_t first[64], last[64], busy[64] = {};
+        int tasks[64] = {};
+        for (int i = 0; i < m; ++i) {
+            const int w = tr_who_[i] < 0 ? 0 : 1 + (std::min)(tr_who_[i], 62);
+            if (tasks[w]++ == 0) { first[w] = tr_start_[i]; last[w] = tr_end_[i]; }
+            first[w] = (std::min)(first[w], tr_start_[i]);
+            last[w] = (std::max)(last[w], tr_end_[i]);
+            busy[w] += tr_end_[i] - tr_start_[i];
+        }
+        for (int w = 0; w < 64; ++w) {
+            if (tasks[w] == 0) continue;
+            TailWho& b = tr_by_[w];
+            b.late_us += (double) (first[w] - t_pub) / 1000.0;
+            b.busy_us += (double) busy[w] / 1000.0;
+            b.idle_us += (double) (t_end - last[w]) / 1000.0;
+            b.tasks += tasks[w];
+            ++b.phases;
+        }
+    }
     if (us >= 100.0 && m > 0) {
         int slow = 0;
         std::vector<int64_t> dur((size_t) m);
@@ -617,6 +637,17 @@ void ExpertPool::tail_note(int n, int64_t t_pub, int64_t t_end) {
                  (long long) tr_phases_, tr_sum_us_ / (double) tr_phases_, tr_hist_[0], tr_hist_[1], tr_hist_[2], tr_hist_[3],
                  tr_hist_[4], tr_hist_[5], tr_hist_[6], tr_kind_[0], tr_kind_us_[0] / 1000.0, tr_kind_[1],
                  tr_kind_us_[1] / 1000.0, tr_kind_[2], tr_kind_us_[2] / 1000.0, th.c_str());
+    std::string by;
+    for (int w = 0; w < 64; ++w) {
+        const TailWho& b = tr_by_[w];
+        if (b.phases == 0) continue;
+        char l[160];
+        std::snprintf(l, sizeof l, "%s %s%d in %lld: first %.1f, busy %.1f (%.1f tasks of %.2f), early %.1f", w == 0 ? "" : ";", w == 0 ? "host" : "w",
+                      w == 0 ? 0 : w - 1, b.phases, b.late_us / (double) b.phases, b.busy_us / (double) b.phases,
+                      (double) b.tasks / (double) b.phases, b.busy_us / (double) b.tasks, b.idle_us / (double) b.phases);
+        by += l;
+    }
+    std::fprintf(stderr, "mantissa pool threads (us a phase):%s\n", by.c_str());
     std::fflush(stderr);
 }
 

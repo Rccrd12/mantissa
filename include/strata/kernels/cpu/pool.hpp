@@ -183,6 +183,8 @@ private:
     int tr_who_[kTraceMax] = {};
     long long tr_hist_[7] = {}, tr_kind_[3] = {}, tr_thread_[64] = {}, tr_phases_ = 0;
     double tr_sum_us_ = 0.0, tr_kind_us_[3] = {};
+    struct TailWho { double late_us = 0.0, busy_us = 0.0, idle_us = 0.0; long long phases = 0, tasks = 0; };
+    TailWho tr_by_[64];   ///< each thread's (0: the host): its first claim after the publish, its tasks, its end before the phase's
     /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
     void publish();
 
