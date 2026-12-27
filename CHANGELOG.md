@@ -32,6 +32,10 @@ it on.
 answer then starts a few seconds later; `"resident": true` under `vision` in the model's config keeps it loaded. Experts
 given back to other programs return once 3.5 GB are free, and a long prompt leaves less of the file in RAM.
 
+**Pictures are read faster on the CPU.** The image encoder takes three in four of the cores, 4 to 16, instead of always
+4: on a Core Ultra 9 285H Mistral 5 Nano's reads a photo in 26.6 s instead of 56.0, a small picture in 5.1 instead of
+11.4, with the same result. `"threads"` under `vision` in the model's config sets another number.
+
 **Add a model counts only what it downloads.** A file already on this PC is no longer in the total, and the Models page
 shows its quant instead of its path.
 

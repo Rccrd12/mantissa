@@ -119,6 +119,18 @@ unsloth's repository has the model's image encoder, a Pixtral of 1.7B parameters
 
 The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine doesn't lend it GPU memory yet. It starts when a picture arrives and ends once it has read it, as the 4.3 GB of RAM it takes hold 3,300 experts the rest of the time; `"resident": true` in `"vision"` keeps it running. On a GPU with room for it beside the model, `"gpu": true, "resident": true` in `"vision"` keeps it there. Pictures only, no videos.
 
+It reads with three in four of the cores, 4 to 16, unless `"vision"` has its own `"threads"`. On a Core Ultra 9 285H (6 P, 8 E and 2 LP-E cores), the encoder alone, medians of 2 rounds, the same bytes with every number of threads:
+
+| Threads | Start | 448x448, 271 tokens | 1260x924, 1,025 tokens |
+|---|---|---|---|
+| 4 | 4.5 s | 11.4 s | 56.0 s |
+| 6 | 4.0 s | 8.0 s | 39.6 s |
+| 8 | 3.9 s | 6.5 s | 33.6 s |
+| 12 | 4.1 s | 5.1 s | 26.6 s |
+| 16 | 3.9 s | 19.1 s | 38.4 s |
+
+Numbers between 12 and 16, and other processors, were not measured.
+
 On the CPU, `mantissa-vision` keeps the inputs of the encoder's F16 weights within FP16's range, 65504. Its last layer works near that limit and passed it on some pictures: one row of the picture became NaN, and the answer made no sense. On `assets/social-preview.png` that row now matches a float32 run at cosine 0.999997, and the other 1,010 are the same bytes as before. On a GPU this isn't done; there too, a picture with such a row is refused.
 
 ## MTP

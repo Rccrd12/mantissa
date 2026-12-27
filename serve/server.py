@@ -2255,13 +2255,28 @@ class Vision:
 CPU_VISION_MAX_TOKENS = 1024   # an encoder on the CPU: at most this many image tokens a picture (MANTISSA_VISION_CPU_MAX_TOKENS)
 
 
+def cpu_vision_threads() -> int | None:
+    """The threads an encoder on the CPU reads with: three in four of the cores, 4 to 16; None (mantissa-vision's own 4)
+    when they can't be counted.  On a Core Ultra 9 285H (16 cores: 6 P, 8 E, 2 LP-E) 12 read a photo in 26.6 s and a
+    small picture in 5.1, against 56.0 and 11.4 with 4, with the same rows; one a core, 16, took 38.4 and 19.1."""
+    try:
+        import psutil
+        cores = psutil.cpu_count(logical=False)
+    except Exception:  # noqa: BLE001 - psutil is optional
+        cores = None
+    return max(4, min(16, cores * 3 // 4)) if cores else None
+
+
 def cpu_vision(vcfg: dict) -> dict:
-    """The vision config for an encoder that runs on the CPU.  Without a "max_tokens" of its own a picture is read at
+    """The vision config for an encoder that runs on the CPU, with the threads it reads with (cpu_vision_threads, or the
+    config's own "threads").  Without a "max_tokens" of its own a picture is read at
     the projector's own limit - Inkling 2's is 4096 image tokens, and a picture under it is read at its own size: a
     full-size screenshot took ~80 s on a laptop's CPU, the ViT's attention growing with the square of the tokens.  On the CPU a picture is read at most at CPU_VISION_MAX_TOKENS (MANTISSA_VISION_CPU_MAX_TOKENS; 0 =
     the projector's own limit): mtmd scales it down to that, keeping its shape - several times faster to encode, and
     fewer tokens for the model to read.  A config's own "max_tokens" stays."""
     out = dict(vcfg, gpu=False)
+    if not out.get("threads"):
+        out["threads"] = cpu_vision_threads()
     if out.get("max_tokens"):
         return out
     try:
