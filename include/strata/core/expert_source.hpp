@@ -109,6 +109,12 @@ public:
     /// Writes the expert's blob [gate rows | up rows | down rows] into `dst` (blob_bytes(layer) bytes).  Safe to call
     /// from several threads at once for a source whose `stable()` is false; the default copies `blob()`.
     virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
+
+    /// MANTISSA_FETCH: keeps table[layer * n_expert + expert] at the pinned blob's device address (0: none), for the GPU to
+    /// fetch it on its own.  False: this source has no such addresses.
+    virtual bool alias_table(unsigned long long* table) { (void) table; return false; }
+    /// The layer's experts the GPU may be reading while the next begin_layer runs: their places in the RAM stay as they are.
+    virtual void in_flight(const int32_t* ids, int n) { (void) ids; (void) n; }
 };
 
 /// Plan v0.3 P6: what the GPU computes in a verify window's layer, written by the pool (mapped host memory) right
@@ -125,6 +131,11 @@ struct GpuPlanSink {
     /// copy engine.  counts[0] = VRAM groups, counts[1] = all entries, counts[2] = PCIe groups.
     unsigned long long* ptr2 = nullptr;
     int32_t* start2 = nullptr;
+    /// MANTISSA_FETCH: the experts the GPU has already fetched for a layer (kernels/guess.hpp's guess_pick), the i-th at
+    /// early_base + i blobs: the plan takes them as if they were in the VRAM.  Null: off.
+    int32_t* early = nullptr;
+    unsigned long long early_base = 0;
+    long long early_sent = 0, early_used = 0, early_missed = 0, early_layers = 0;
     int64_t staging_cap = 0;   ///< how many blobs a PCIe group's copy kernel may stage
     int64_t cap = 0;
     void (*publish)(void* ctx) = nullptr;
@@ -570,6 +581,8 @@ public:
     bool stable(int64_t layer, int64_t expert) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     int64_t reads() const override { return reads_; }
+    bool alias_table(unsigned long long* table) override;
+    void in_flight(const int32_t* ids, int n) override { fly_ = ids; n_fly_ = n; }
 
     bool mapped() const { return !maps_.empty(); }
     /// The GPU's residency table (per pair: its VRAM slot, or < 0), as the dispatch reads it: begin_layer then leaves
@@ -654,6 +667,14 @@ private:
     std::vector<uint8_t> held_;
     std::vector<size_t> held_list_;
     int64_t installed_ = 0, sync_reads_ = 0, no_victim_ = 0;
+    unsigned long long* alias_ = nullptr;   ///< alias_table's
+    const int32_t* fly_ = nullptr;          ///< in_flight's
+    int n_fly_ = 0;
+    void moved(size_t i) {
+        if (alias_ == nullptr) return;
+        const int64_t l = (int64_t) i / n_expert_, e = (int64_t) i % n_expert_;
+        alias_[i] = res_off_[i] != kNone ? (unsigned long long) device_alias(l, e) : 0ull;
+    }
     uint64_t off_of(size_t i) const {
         if (i < res_off_.size() && res_off_[i] != kNone) return res_off_[i];
         if (i < inst_off_.size()) return inst_off_[i];

@@ -655,7 +655,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     };
     const auto c0 = std::chrono::steady_clock::now();
     pt("begin");
+    // MANTISSA_FETCH: the layer's experts the GPU has on their way (the list is taken once: a window without a guess writes none)
+    int32_t early[64];
+    int n_early = 0;
+    if (d.plan != nullptr && d.plan->early != nullptr) {
+        volatile int32_t* list = d.plan->early;
+        if (list[0] == (int32_t) d.layers)
+            for (n_early = 0; n_early < list[1] && n_early < 64; ++n_early) early[n_early] = list[2 + n_early];
+        list[0] = -1;
+        d.src->in_flight(early, n_early);
+    }
+    const auto early_at = [&](int32_t e) { return (int) (std::find(early, early + n_early, e) - early); };
     d.src->begin_layer(d.layers, ids, n_tok * k);
+    if (n_early > 0) d.src->in_flight(nullptr, 0);
     pt("begun");
     const auto cb = std::chrono::steady_clock::now();
     if (!d.usage.empty())
@@ -676,8 +688,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (first_of[i] == i) {
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0) ++nmiss;
+                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0) {
+                    if (early_at(e) < n_early) ++d.plan->early_used;
+                    else ++nmiss;
+                }
             }
+        }
+        if (d.plan->early != nullptr) {
+            GpuPlanSink& s = *d.plan;
+            s.early_sent += n_early;
+            s.early_missed += nmiss;
+            if (++s.early_layers % 4000 == 0)
+                std::fprintf(stderr, "mantissa anticipo: %lld layers, %.2f experts a layer fetched ahead, %.2f of them used, %.2f missed\n",
+                             s.early_layers, (double) s.early_sent / (double) s.early_layers, (double) s.early_used / (double) s.early_layers,
+                             (double) s.early_missed / (double) s.early_layers);
         }
         const bool pcie_ok = d.pcie_num > 0 && d.src->device_aliases(d.layers);
         // as Basalt's batch windows: only a layer with kPcieMinMiss or more misses sends a share over PCIe (a
@@ -700,6 +724,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int64_t i0 = distinct[q];
                 const int32_t e = ids[i0];
                 if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
+                if (early_at(e) < n_early) continue;
                 // (only one the RAM holds now: blob() would wait for one still being read from the file, and the
                 // GPU's plan with it)
                 if (!d.src->stable(d.layers, e) || !d.src->pinned(d.layers, e) || d.src->blob(d.layers, e) == nullptr) continue;
@@ -727,6 +752,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
+                } else if (const int at = early_at(e); at < n_early) {
+                    kd = 0;
+                    ptr = P.early_base + (unsigned long long) at * (unsigned long long) lay.blob_bytes(d.layers);
                 } else {
                     if (by_rows[q] != 0 && fetches < P.staging_cap && fetches < 64 &&
                         d.src->stable(d.layers, e) && d.src->pinned(d.layers, e)) {   // (not one still being read)
@@ -2022,9 +2050,19 @@ bool GgufExpertSource::hand_over(int64_t layer, int64_t from, int64_t to) {
     if (!inst_off_.empty() && inst_off_[t] != kNone) return false;   // (the cache is reading it into a slot already)
     res_off_[t] = res_off_[f];
     res_off_[f] = kNone;
+    moved(f);
+    moved(t);
     if (!last_use_.empty()) last_use_[t] = pf_epoch_;
     // a ring slot still naming `to` holds the bytes the file has: right, but the RAM tier's are the ones read now
     if (const int32_t s0 = ring_of_[t]; s0 >= 0 && ring_owner_[(size_t) s0] == (int64_t) t) ring_of_[t] = -1;
+    return true;
+}
+
+bool GgufExpertSource::alias_table(unsigned long long* table) {
+    alias_ = nullptr;
+    if (dev_slice_.empty() || res_off_.empty() || table == nullptr) return false;
+    alias_ = table;
+    for (size_t i = 0; i < res_off_.size(); ++i) moved(i);
     return true;
 }
 
@@ -2095,6 +2133,7 @@ void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
             if (inst_busy_[i].load(std::memory_order_acquire) != 0) { installing_[keep++] = i; continue; }
             res_off_[i] = inst_off_[i];
             inst_off_[i] = kNone;
+            moved(i);
         }
         installing_.resize(keep);
         for (int64_t j = 0; j < k; ++j)
@@ -2147,6 +2186,7 @@ void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
             for (int64_t v = 0; v < n_expert_; ++v) {
                 const size_t vi = (size_t) layer * (size_t) n_expert_ + (size_t) v;
                 if (res_off_[vi] == kNone || last_use_[vi] >= epoch || held_[vi]) continue;
+                if (n_fly_ > 0 && std::find(fly_, fly_ + n_fly_, (int32_t) v) != fly_ + n_fly_) continue;
                 // (a pair the VRAM tier holds as well is a copy nothing reads: it goes first)
                 const int64_t age = gpu_res_ != nullptr && gpu_res_[vi] >= 0 ? INT64_MIN : last_use_[vi];
                 if (age < oldest) { oldest = age; victim = (int64_t) vi; }
@@ -2154,6 +2194,7 @@ void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
             if (victim >= 0) {
                 inst_off_[i] = res_off_[(size_t) victim];
                 res_off_[(size_t) victim] = kNone;
+                moved((size_t) victim);
                 if (const int32_t sv = ring_of_[(size_t) victim]; sv >= 0) ring_of_[(size_t) victim] = -1;
                 uint8_t* dst = const_cast<uint8_t*>(res_base_) + inst_off_[i];
                 installing_.push_back(i);

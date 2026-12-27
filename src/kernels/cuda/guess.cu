@@ -46,7 +46,43 @@ guess_count_kernel(const float* __restrict__ guess, const int32_t* __restrict__ 
     if (e < kGuessCounts) out[e] += sum[e];
 }
 
+// thread i = the i-th likeliest guess: every token's first, then every token's second ...
+__global__ void __launch_bounds__(128)
+guess_pick_kernel(const int32_t* __restrict__ ids, int T, int K, const int32_t* __restrict__ res,
+                  const unsigned long long* __restrict__ alias, int layer, int cap, unsigned long long* __restrict__ ptr,
+                  int32_t* __restrict__ count, int32_t* list) { STRATA_PDL_ENTRY();
+    __shared__ int32_t who[128];
+    __shared__ int take[128];
+    const int i = threadIdx.x, n = T * K;
+    const int32_t e = i < n ? ids[(i % T) * K + i / T] : -1;
+    const unsigned long long at = e >= 0 && e < 256 && res[e] < 0 ? alias[e] : 0ull;
+    who[i] = e;
+    __syncthreads();
+    bool first = at != 0;
+    for (int j = 0; j < i && first; ++j) first = who[j] != e;
+    take[i] = first ? 1 : 0;
+    __syncthreads();
+    int before = 0;
+    for (int j = 0; j < i; ++j) before += take[j];
+    if (first && before < cap) {
+        ptr[before] = at;
+        list[2 + before] = e;
+    }
+    if (i == 127) {
+        const int all = min(before + (first ? 1 : 0), cap);
+        *count = all;
+        list[1] = all;
+        list[0] = layer;
+    }
+    __threadfence_system();
+}
+
 }  // namespace
+
+void guess_pick(const int32_t* ids, int n_tok, int k, const int32_t* res_layer, const unsigned long long* alias, int layer,
+                int cap, unsigned long long* ptr, int32_t* count, int32_t* list, void* stream) {
+    pdl::launch(guess_pick_kernel, 1, 128, 0, (cudaStream_t) stream, ids, n_tok, k, res_layer, alias, layer, cap, ptr, count, list);
+}
 
 void guess_count(const float* guess, const int32_t* ids, const int32_t* res_layer, int n_tok, int k,
                  unsigned long long* out, void* stream) {

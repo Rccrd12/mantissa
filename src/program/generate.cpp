@@ -3793,6 +3793,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (n_stages == 1 && !s_df && (!s_mtp || mtp.own_head()) && !head_two_pass(native_head)) return 1;
+        if (n_stages == 1 && srcp != nullptr && !ver.start_fetch(*srcp, err)) {
+            std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
+            return 1;
+        }
         // every expert in VRAM (a card that holds the model): the windows plan on the device and never ring the host
         // (the verifier reads the table before each window; one GPU, the whole model only)
         if (!host_res.empty()) ver.set_residency(host_res.data());

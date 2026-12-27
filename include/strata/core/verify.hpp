@@ -152,6 +152,8 @@ public:
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
+    /// MANTISSA_FETCH, before the first window: the experts of `src` fetched ahead of the layer that uses them.
+    bool start_fetch(ExpertSource& src, std::string& err);
     /// the pool never plans a PCIe share (--pcie-frac 0, the DFlash 2 default): the window leaves out that path - the
     /// copy kernel and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. The windows are
     /// captured once with the path and once without, each at its first use, so it can change from a window to the next.
@@ -209,6 +211,15 @@ private:
     void* guess_ = nullptr;
     float *g_logits_[2] = {}, *g_mixed_ = nullptr, *g_inj_ = nullptr, *g_lo_ = nullptr, *g_rs_ = nullptr, *g_xn_ = nullptr;
     unsigned long long* g_count_ = nullptr;
+    // MANTISSA_FETCH=n: while a layer waits for its CPU experts, up to n of those the next one's guess lacks in the VRAM are
+    // copied from the RAM, beside the window; that layer then computes the ones it does use itself (start_fetch)
+    int fetch_cap_ = 0, fetch_t_ = 2;
+    int32_t *g_ids_ = nullptr, *f_count_ = nullptr, *h_early_ = nullptr, *m_early_ = nullptr;
+    float* g_w_ = nullptr;
+    unsigned long long *f_ptr_ = nullptr, *h_alias_ = nullptr, *m_alias_ = nullptr;
+    uint8_t* f_stage_ = nullptr;
+    cudaStream_t fetch_cs_ = nullptr;
+    cudaEvent_t ev_fetch_fork_ = nullptr, ev_fetch_join_ = nullptr;
     bool prof_on_ = false;
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
     std::vector<unsigned long long> prof_h_;
