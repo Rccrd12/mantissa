@@ -646,9 +646,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
     const auto cb = std::chrono::steady_clock::now();
+    static const int cap = [] { const char* e = std::getenv("MANTISSA_TIER_CAP"); return e != nullptr ? std::atoi(e) : 1 << 20; }();
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+            if (ids[i] >= 0 && ids[i] < d.n_expert) {
+                int before = 0;   // (a trial: a window's rows of an expert count `cap` at most)
+                for (int64_t j = 0; cap < n_tok && j < i; ++j) before += ids[j] == ids[i];
+                if (before < cap) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+            }
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;

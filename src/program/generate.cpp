@@ -1189,6 +1189,8 @@ struct TierRule {
         count = &usage;
         n_expert = g.n_expert;
         whole = all_in_ram;
+        if (const char* e = std::getenv("MANTISSA_TIER"); e != nullptr)
+            std::sscanf(e, "%f,%f,%f,%f,%f", &t_fade, &t_count, &t_gain, &t_slow, &t_share);
         const auto& lay = strata::kernels::cpu::expert_layout();
         uint64_t bytes = 0;   // of one expert of each layer
         for (int64_t l = 0; l < g.n_layers; ++l) bytes += lay.blob_bytes(l);
@@ -1206,7 +1208,10 @@ struct TierRule {
 
     /// A request starts, `reused` of its prompt's tokens already read: another conversation's experts say nothing about it.
     void request(int64_t prompt, int64_t reused) {
-        if (on() && reused + 16 < last_prompt) std::fill(count->begin(), count->end(), 0.0f);
+        if (on() && reused + 16 < last_prompt) {
+            std::fill(count->begin(), count->end(), 0.0f);
+            slow.clear();
+        }
         last_prompt = prompt;
         rounds = tokens = copied = moved = 0;
     }
@@ -1238,16 +1243,38 @@ struct TierRule {
     /// The swaps worth making now, best first.
     std::vector<strata::core::tier::Swap> swaps(const std::vector<int32_t>& res) {
         namespace tier = strata::core::tier;
-        std::vector<tier::Swap> s =
-            tier::plan(*count, group, (int) n_expert, [&](size_t i) { return res[i] < 0 ? 1 : -1; }, tier::kMinCount, tier::kMinGain,
-                       rounds <= tier::kFirstRounds ? most_first : most);
+        const std::vector<float>* by = count;
+        if (t_share > 0.0f) {   // (a trial: the slower count beside it, fed by what this round added)
+            const float w = t_share * (1.0f - t_slow) / (1.0f - t_fade);
+            if (slow.size() != count->size()) {   // (an answer's first round: the prompt's counts, as many tokens of it in both)
+                slow = left = score = *count;
+                for (float& c : slow) c *= (1.0f - t_fade) / (1.0f - t_slow);
+            }
+            for (size_t i = 0; i < slow.size(); ++i) {
+                slow[i] += (*count)[i] - left[i];
+                score[i] = (*count)[i] + w * slow[i];
+            }
+            by = &score;
+        }
+        std::vector<tier::Swap> s = tier::plan(*by, group, (int) n_expert, [&](size_t i) { return res[i] < 0 ? 1 : -1; }, t_count, t_gain,
+                                               rounds <= tier::kFirstRounds ? most_first : most);
         copied += (int64_t) s.size();
         return s;
     }
     void fade() {
-        strata::core::tier::fade(*count, tokens);
+        const auto by = [&](std::vector<float>& c, float keep) {
+            const float f = (float) std::pow((double) keep, (double) std::max<int64_t>(tokens, 0));
+            for (float& x : c) x *= f;
+        };
+        by(*count, t_fade);
+        if (t_share > 0.0f && slow.size() == count->size()) { by(slow, t_slow); left = *count; }
         tokens = 0;
     }
+    // Trial, MANTISSA_TIER=fade,count,gain[,slow,share]: other numbers than expert_tier.hpp's, and a second count that fades by
+    // `slow` a token, weighing `share` of the first (both as if they held as many picks)
+    float t_fade = (float) strata::core::tier::kFade, t_count = strata::core::tier::kMinCount, t_gain = strata::core::tier::kMinGain;
+    float t_slow = 0.0f, t_share = 0.0f;
+    std::vector<float> slow, left, score;
 };
 
 void mem_mark(const char* where) {
