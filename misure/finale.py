@@ -185,16 +185,16 @@ def leggi(a):
 
 
 # 2^(8-4): every trial on in 8 runs and off in 8, none's effect mixed with another's or with a pair's; the blank one shows the noise
-TRIALS = ("lettura in anticipo, attesa del processore", "lettura in anticipo, attesa del piano", "in parallelo: esperto condiviso", "in parallelo: commit",
-          "MTP veloce", "MTP: una riga sola", "copie: una bozza sola", "vuota")
+TRIALS = ("esperti Gyro decodificati una volta", "pesi chiesti prima: esperto condiviso e strato dopo", "pesi chiesti prima: dentro lo strato",
+          "pesi chiesti prima: in coda allo strato", "core piccoli senza gather", "mixer finale una volta sola", "senza attendere che i lavoratori si fermino", "vuota")
 
 
-def design():
+def design(gu, down):
     runs = []
     for n in range(16):
         a, b, c, d = (n >> i & 1 for i in range(4))
         on = (a, b, c, d, (b + c + d) % 2, (a + c + d) % 2, (a + b + c) % 2, (a + b + d) % 2)
-        env = {"AHEAD": on[0] + 2 * on[1], "FORK": on[2] + 8 * on[3], "MTP_TC": on[4], "MTP_ONCE": on[5], "COPY": on[6]}
+        env = {"TQ_GU": on[0] * gu, "TQ_DOWN": on[0] * down, "PREFETCH": on[1] + 2 * on[2] + 4 * on[3], "TQ_LOADS": on[4], "HEAD_ROWS": on[5], "POOL_PARK_WAIT": 1 - on[6]}
         runs.append(("".join(map(str, on)), {f"MANTISSA_{k}": str(v) for k, v in env.items()}, on))
     random.Random(27).shuffle(runs)
     return runs
@@ -231,12 +231,12 @@ def prove(a):
     texts = ("prosa", "code")
     for q in a.quant.split(","):
         s = m.Setup((HERE / f"{q}.json").resolve(), SRC)
-        for n, (name, env, _) in enumerate(design()):
+        for n, (name, env, _) in enumerate(design(*map(int, a.tq.split(",")))):
             if (time.time() - T0) / 60 > a.minuti:
                 print("time is up", flush=True)
                 break
-            m.campaign(copy.copy(a), [(f"{q}-{name}", s, BIN / "prova" / f"mantissa{m.EXT}", True, env, f"{s.name}-mtp")], f"prove2-{q}", list(texts), 1, a.gen)
-        rows = [r for r in map(json.loads, (OUT / f"prove2-{q}.jsonl").read_text(encoding="utf-8").splitlines()) if r["round"] > 0]
+            m.campaign(copy.copy(a), [(f"{q}-{name}", s, BIN / "prova" / f"mantissa{m.EXT}", True, env, f"{s.name}-mtp")], f"prove3-{q}", list(texts), 1, a.gen)
+        rows = [r for r in map(json.loads, (OUT / f"prove3-{q}.jsonl").read_text(encoding="utf-8").splitlines()) if r["round"] > 0]
         cells = {}
         for text in texts:
             got = [r for r in rows if r["prompt"] == text and r.get("ms_round") and r.get("avg_t")]
@@ -567,6 +567,7 @@ def main():
     p.add_argument("--nome", default="finale")
     p.add_argument("--gen", type=int, default=500)
     p.add_argument("--chat", action="store_true")
+    p.add_argument("--tq", default="4,8")    # prove: MANTISSA_TQ_GU, MANTISSA_TQ_DOWN (the best of banco's)
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
