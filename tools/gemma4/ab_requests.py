@@ -24,12 +24,14 @@ from pathlib import Path
 
 def keys_of(arm):
     """An arm's request keys: everything the engine's switches turned on, but what the arm names."""
-    k = {"split": 0, "ahead": 0, "kernel": 0, "rest": 0}
+    k = {"split": 0, "ahead": 0, "kernel": 0, "rest": 0, "head2": 0}
     for part in arm.split("+"):
         if part in ("base", ""):
             continue
         if part == "nomtp":
             k["mtp"] = 0
+        elif part == "head2":
+            k["head2"] = 1
         elif part == "oldrows":
             k["oldrows"] = 1
         elif m := re.fullmatch(r"(split|ahead|kernel|rest)(\d+)", part):
@@ -195,7 +197,7 @@ def main():
         prompts = {p: prompts[p] for p in a.only.split(",")}
     arms = a.arms.split(",")
     keys = {arm: keys_of(arm) for arm in arms}
-    env = {"MANTISSA_G4_STATS": "1", "MANTISSA_G4_SPLIT": str(max(k["split"] for k in keys.values())),
+    env = {"MANTISSA_G4_STATS": "1", "MANTISSA_G4_HEAD2": "2", "MANTISSA_G4_SPLIT": str(max(k["split"] for k in keys.values())),
            "MANTISSA_G4_AHEAD": str(max(k["ahead"] for k in keys.values())), **dict(x.split("=", 1) for x in a.env)}
     env["PATH"] = os.pathsep.join([*a.lib, os.environ.get("PATH", "")])
     args = ["--model", str(a.gguf.resolve()), "--max-context", str(a.context), *a.arg]
