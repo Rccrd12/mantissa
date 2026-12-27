@@ -7,6 +7,15 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Gemma 4, GLM-4.7-Flash and the MoE engine's other models write faster when their experts don't all fit the GPU.** On
+an RTX 5070 Laptop 8 GB, on 27 December: GLM-4.7-Flash from 54 to 67 tok/s on code and to 68 on prose, Gemma 4 with its
+MTP from 86 to 108 on code and from 84 to 96 on prose. The CPU has faster kernels for the experts, uses 10 threads
+instead of 8 on a Core Ultra 9 285H and rests while it waits; the GPU reads the list of possible words in two passes,
+as Qwen4's; and the VRAM left after loading, with the part of the conversation's memory not reached yet, holds more
+experts. `MANTISSA_G4_HEAD2=0` and `MANTISSA_CPU_REST=0` turn off the two passes and the rest.
+
 ## 2.2.0 (2026-12-24)
 
 The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.
@@ -44,13 +53,6 @@ by itself, and a laptop's CPU leaves the GPU more of the power they share. Mistr
 own, leaves a sixth of the PC's free, 3 GB at least, and gives some back when other programs need it. It is ready 2 s
 later than before, and the first answer comes while the RAM fills. The other cards write as before: this was only run on
 an RTX 5070 Laptop.
-
-**Gemma 4, GLM-4.7-Flash and the MoE engine's other models write faster when their experts don't all fit the GPU.** On
-an RTX 5070 Laptop 8 GB, on 27 December: GLM-4.7-Flash from 53 to 68 tok/s on code and from 55 to 69 on prose, Gemma 4
-with its MTP from 86 to 108 on code and from 84 to 96 on prose. The CPU has faster kernels for the experts, uses 10
-threads instead of 8 on a Core Ultra 9 285H and rests while it waits; the GPU reads the list of possible words in two
-passes, as Qwen4's; and the VRAM left after loading, with the part of the conversation's memory not reached yet, holds
-more experts. `MANTISSA_G4_HEAD2=0` and `MANTISSA_CPU_REST=0` turn off the two passes and the rest.
 
 **Qwen4 35B A3B reads a prompt of about 1,000 tokens 27% faster.** The CPU computes the experts with the fewest tokens
 while the GPU computes the others, as it already did while writing. `MANTISSA_PREFILL_CPU=0` turns it off.
