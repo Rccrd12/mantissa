@@ -39,7 +39,8 @@ HERE = Path.cwd()
 sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
-CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity", "dense_tc_parity", "fused_gr_q8_parity", "expert_cache_lend_test", "qsa_scores_multi_parity")}
+CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity", "dense_tc_parity", "fused_gr_q8_parity", "expert_cache_lend_test", "qsa_scores_multi_parity"),
+          "pulito": ("sampler_parity", "resident_plan_parity", "head2_parity", "gyro_experts_parity", "dense_tc_parity", "fused_gr_q8_parity", "expert_cache_lend_test", "qsa_scores_multi_parity", "tq_native_test")}
 EXTRA = {"prova": ("tq_banco", "cache_banco", "cpu_banco", "pdl_banco", "cache_sim")}
 T0 = time.time()
 
@@ -49,7 +50,7 @@ def git(*args):
 
 
 def costruisci(a):
-    kind = "nuovo" if a.dove.startswith("nuovo") else "prova"   # (prova-prima, nuovo-2: other folders of the same kind)
+    kind = next((k for k in CHECKS if a.dove.startswith(k)), "prova")   # (prova-prima, nuovo-2: other folders of the same kind)
     steps = (SRC / "costruisci-misure.bat").read_text(encoding="utf-8")
     if steps.count("--target mantissa ") != 2 or "-DSTRATA_BUILD_TESTS=OFF" not in steps:
         sys.exit("costruisci-misure.bat doesn't build the engine alone, as expected")
