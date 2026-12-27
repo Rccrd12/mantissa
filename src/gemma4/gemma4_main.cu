@@ -5848,10 +5848,10 @@ int main(int argc, char** argv) {
     std::string nextn_file;
     // the suffix drafter (src/spec/suffix_drafter.cpp, the Qwen4 engine's prompt lookup): any model's guesses, the
     // tokens that followed the longest earlier occurrence of the context's end - --suffix N: matches of N tokens or
-    // more (0: off), --suffix-k K: at most K guesses a round (K + 1 tokens: a pass the CPU lane still takes).  On by
-    // default without --mtp; with it, the MTP guesses.
+    // more (0: off), --suffix-k K: at most K guesses a round (K + 1 tokens: a pass the CPU lane still takes), -1: 3, or an
+    // MTP's.  Beside an MTP it takes the rounds where LookupGate expects more of it: they cost no draft.
     // --suffix: on with --serve (3) unless 0; a --tokens run drafts only when asked, so its tokens are one pass each
-    int suffix_min = -1, suffix_k = 3;
+    int suffix_min = -1, suffix_k = -1;
     float mtp_min_p = 0.6f;
     bool serve = false, profile = false, vision = false;
     std::vector<int> eos;
@@ -5915,8 +5915,9 @@ int main(int argc, char** argv) {
     e.cpu_threads = cpu_threads;
     // (a verify pass of the drafter's k guesses: k + 1 tokens, on the CPU lane as a token's pass is)
     if (suffix_min < 0) suffix_min = serve ? 3 : 0;
-    if (!mtp.empty()) suffix_min = 0;
+    if (!mtp.empty() && !serve) suffix_min = 0;   // (a --tokens run: the MTP's guesses alone)
     if (suffix_min == 0) suffix_k = 0;
+    else if (suffix_k < 0) suffix_k = mtp.empty() ? 3 : std::max(3, mtp_k);
     e.cpu_max_t = std::max(e.cpu_max_t, (mtp.empty() ? 0 : mtp_k) + 1);
     e.cpu_max_t = std::max(e.cpu_max_t, suffix_k + 1);
     e.nextn_want = (mtp_nextn < 0 ? serve : mtp_nextn == 1) && mtp.empty() && dump.empty();
@@ -5924,9 +5925,10 @@ int main(int argc, char** argv) {
     e.nextn_file = nextn_file;
     e.overlap = overlap;
     e.attn_blocks = attn_blocks;
-    e.logit_rows = dump.empty() ? (mtp.empty() ? std::max(suffix_k, e.nextn_want ? mtp_k : 0) + 1 : mtp_k + 1) : chunk;
+    const int guesses = std::max(suffix_k, !mtp.empty() || e.nextn_want ? mtp_k : 0);   // (the most a round)
+    e.logit_rows = dump.empty() ? guesses + 1 : chunk;
     e.m_min_p = mtp_min_p;
-    LookupGate look(std::max(suffix_k, e.nextn_want ? mtp_k : 0) + 1);
+    LookupGate look(guesses + 1);
     e.any_arch = any_arch;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
@@ -6516,7 +6518,7 @@ int main(int argc, char** argv) {
                 pk = k == kp ? kp : -1;   // (a round cut short by the budget is not measured)
                 pr0 = rn;
                 pn0 = n_out;
-                // the suffix drafter (no MTP): the context's tokens it has not seen, then t, and its guesses after t
+                // the suffix drafter: the context's tokens it has not seen, then t, and its guesses after t
                 int ks = 0;
                 if (sfx_on) {
                     for (size_t q = sfx.size(); q < ctx_ids.size(); ++q) sfx.append((int32_t) ctx_ids[q]);
