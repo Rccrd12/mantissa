@@ -24,6 +24,7 @@
 //   NEMO_LINK=0/auto/1-100   off, on (the default with NEMO_STEP's path), or a fixed share of a layer's absent experts in percent
 //   NEMO_LINK_GB             the RAM it may take, NEMO_LINK_FREE left to the rest (by default a tenth of the PC's is, 3 GB at least)
 //   NEMO_LINK_FREE           GB: with less RAM free than this it gives some back (1.5; 0: never)
+//   NEMO_ASIDE=0/1           what a prompt takes out of the VRAM leaves on a stream of its own, the products going on (on)
 //   NEMO_LINK_CHECK=1        after every step some of its experts held against the file, and who is where
 
     struct ExpertStore {
@@ -61,6 +62,8 @@
         struct Job { int entry, x, buf = -1, from = -1, slot = -1; };
         std::vector<Job> next, landed;               // to be handed to the threads; done by them
         std::vector<uint8_t> flying;                 // by entry: the jobs handed to them that read or write it
+        std::vector<Job> filled;                     // read by store_fill's threads (m)
+        int filling = 0;                             // the experts it has still to bring
         // the memory, a piece at a time: its entries, the step it was closed at (nothing new goes there), and freed
         struct Piece { void* p; int first, n; bool pinned; size_t bytes; unsigned closed = 0; bool gone = false; };
         std::vector<Piece> pieces;
@@ -251,9 +254,9 @@
         ++store.swapped;
     }
     // A prompt's pass writes over slot sl: its expert goes to the pinned RAM first, in the place of expert e of layer li, the
-    // slot's next one, or (li -1: nothing else reads these entries) of one picked less.  On s, that the host waits for before
-    // it looks for an expert again
-    void store_keep(int sl, int li = -1, int e = -1) {
+    // slot's next one, or (li -1: nothing else reads these entries) of one picked less.  On s, or on `on`; the host waits for it
+    // before it looks for an expert again
+    void store_keep(int sl, int li = -1, int e = -1, cudaStream_t on = nullptr) {
         if (!store.on) return;
         const int x = store_lacks(slot_key[sl]);
         if (x < 0) return;
@@ -261,7 +264,7 @@
         if (li < 0 || (entry < 0 && store_entry(L[li], e) >= 0)) entry = store_place(L[slot_key[sl] >> 16].cls, store_picks(x));
         if (entry < 0 || entry >= store.cap) return;
         store_give(entry, x);
-        CK(cudaMemcpyAsync(store.at[entry], slot_ptr(sl), store_bytes(x), cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(store.at[entry], slot_ptr(sl), store_bytes(x), cudaMemcpyDeviceToHost, on ? on : s));
         store_landed(x, entry);
         ++store.kept;
     }
@@ -366,6 +369,12 @@
         CK(cudaMalloc(&store.mixed, tok.moe.size() * FLAG * sizeof(unsigned)));
         CK(cudaMemset(store.mixed, 0, tok.moe.size() * FLAG * sizeof(unsigned)));
         const double rate = store_blocks(as_gpu[0], chunk);
+        if (env_on("NEMO_ASIDE", true) && !ring_ev.empty()) {
+            CK(cudaStreamCreateWithFlags(&s_out, cudaStreamNonBlocking));
+            ring_out.resize(ring_ev.size());
+            for (auto* ev : {&out_ev, &slots_ev}) CK(cudaEventCreateWithFlags(ev, cudaEventDisableTiming));
+            for (auto& ev : ring_out) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        }
         store.on = true;
         std::fprintf(stderr, "nemochonk: RAM pinned for up to %d experts the GPU reads itself (%.1f GB/s, %d blocks, %d reads at a time), "
                      "and %d more in ordinary RAM, %.1f s\n", store.cap, rate, store.blocks, store.deep, store.more, now_s() - t0);
@@ -419,8 +428,10 @@
         return pick.rate;
     }
 
-    // as the model starts, nobody reading: every entry filled, with the experts picked most that the cache doesn't hold (all
-    // the layers in turn where nothing is known).  How many
+    // as the model starts: every entry filled, with the experts picked most that the cache doesn't hold (all the layers in
+    // turn where nothing is known), the most picked first.  With --serve behind the first requests' back: until an expert is
+    // here (store_filled) it comes from the file.  How many
+    bool serving = false;
     int store_fill() {
         if (!store.on) return 0;
         if (!seen.empty())   // (what NEMO_PICKS knows, worth 1024 tokens)
@@ -429,7 +440,7 @@
                 const uint64_t sum = std::accumulate(a, a + n_expert, (uint64_t) 0);
                 for (int e = 0; sum > 0 && e < n_expert; ++e) store.n_sum += store.n[m * n_expert + e] = (uint32_t) (a[e] * 1024ull * n_used / sum);
             }
-        std::vector<int> want;
+        std::vector<int> want, rest;
         for (int e = 0; e < n_expert; ++e)
             for (int m = 0; m < (int) tok.moe.size(); ++m)
                 if (slot_of.find(tok.moe[m] << 16 | e) == slot_of.end()) want.push_back(m * n_expert + e);
@@ -439,58 +450,80 @@
             const int cls = L[tok.moe[x / n_expert]].cls;
             const bool pinned = (int) store.open[cls].size() > STORE_FREE;
             auto& open = (pinned ? store.open : store.spare)[cls];
-            if ((int) open.size() <= STORE_FREE) continue;
+            if ((int) open.size() <= STORE_FREE) {
+                rest.push_back(x);
+                continue;
+            }
             jobs.push_back({open.back(), x});
             open.pop_back();
             store.n_open -= pinned;
+            store.key[jobs.back().entry] = x;
+            store.state[x] = 1;
+            store_flies(jobs.back(), 1);
         }
-        std::sort(jobs.begin(), jobs.end(), [](const auto& a, const auto& b) { return a.x < b.x; });   // (the file's order)
-        strata::moe::FileReads rd;
-        rd.open(exp_files, STORE_FILL, true);
-        std::atomic<size_t> at{0};
-        std::vector<std::thread> th;
-        for (int t = 0; t < STORE_FILL; ++t)
-            th.emplace_back([&, t] {
-                for (size_t i; (i = at.fetch_add(1)) < jobs.size();) {
-                    const int x = jobs[i].x;
-                    read_expert(rd, t, L[tok.moe[x / n_expert]], x % n_expert, store.at[jobs[i].entry]);
-                }
-            });
-        for (auto& t : th) t.join();
-        for (const auto& j : jobs) {
-            store.key[j.entry] = j.x;
-            store_landed(j.x, j.entry);
-        }
-        store_warm(jobs.size() < want.size());
-        return (int) jobs.size();
-    }
-    // the experts that are neither in the VRAM nor pinned, read once behind the first requests' back: the system keeps them in
-    // the RAM nobody uses, where the lane finds them without the disk
-    void store_warm(bool any) {
-        if (!any) return;
-        std::vector<int> rest;
-        for (int x = 0; x < (int) store.of.size(); ++x)
-            if (store.state[x] == 0 && slot_of.find(tok.moe[x / n_expert] << 16 | x % n_expert) == slot_of.end()) rest.push_back(x);
-        std::stable_sort(rest.begin(), rest.end(), [&](int a, int b) { return store_picks(a) > store_picks(b); });
-        // (as many as fit, 1 GB aside, the most picked)
-        const double room = (double) g4cpu::free_ram_bytes() - 1073741824.0;
+        constexpr size_t TURN = 1024;   // (as many at a time in the file's order)
+        for (size_t i = 0; i < jobs.size(); i += TURN)
+            std::sort(jobs.begin() + (long) i, jobs.begin() + (long) std::min(jobs.size(), i + TURN), [](const auto& a, const auto& b) { return a.x < b.x; });
+        const int n = store.filling = (int) jobs.size();
+        // (the others as many as fit, 1 GB aside and what the ordinary RAM above will take, the most picked)
+        const double room = (double) g4cpu::free_ram_bytes() - 1073741824.0 - (double) store.more * slot_bytes;
         rest.resize(std::min(rest.size(), (size_t) std::max(0.0, room / slot_bytes)));
         std::sort(rest.begin(), rest.end());
-        std::thread([this, rest] {
+        const auto fill = [this, jobs = std::move(jobs)] {
             const double t0 = now_s();
-            std::atomic<size_t> at{0};
-            std::vector<std::thread> th;
-            for (int t = 0; t < 4; ++t)
-                th.emplace_back([&] {
-                    strata::moe::FileReads rd;
-                    if (!rd.open(exp_files, 1)) return;
-                    std::vector<uint8_t> b(slot_bytes);
-                    for (size_t i; (i = at.fetch_add(1)) < rest.size();)
-                        read_expert(rd, 0, L[tok.moe[rest[i] / n_expert]], rest[i] % n_expert, b.data());
-                });
-            for (auto& t : th) t.join();
+            store_read(jobs.size(), STORE_FILL, true, [&](strata::moe::FileReads& rd, int t, size_t i, uint8_t*) {
+                const int x = jobs[i].x;
+                read_expert(rd, t, L[tok.moe[x / n_expert]], x % n_expert, store.at[jobs[i].entry]);
+                std::lock_guard<std::mutex> lk(store.m);
+                store.filled.push_back(jobs[i]);
+            });
+            std::fprintf(stderr, "nemochonk: %zu experts read into the RAM kept for them, %.1f s\n", jobs.size(), now_s() - t0);
+        };
+        // the experts that are nowhere here, read once: the system keeps them in the RAM nobody uses, where the lane finds them
+        // without the disk
+        const auto warm = [this, rest = std::move(rest)] {
+            if (rest.empty()) return;
+            const double t0 = now_s();
+            store_read(rest.size(), 4, false, [&](strata::moe::FileReads& rd, int t, size_t i, uint8_t* b) {
+                read_expert(rd, t, L[tok.moe[rest[i] / n_expert]], rest[i] % n_expert, b);
+            });
             std::fprintf(stderr, "nemochonk: the other %zu experts read into the system's file cache, %.1f s\n", rest.size(), now_s() - t0);
-        }).detach();
+        };
+        if (serving) {
+            std::thread([fill, warm] { fill(); warm(); }).detach();
+            return n;
+        }
+        fill();
+        store_filled();
+        std::thread(warm).detach();
+        return n;
+    }
+    // each of n reads by one of so many threads, with a buffer of its own
+    void store_read(size_t n, int threads, bool direct, const std::function<void(strata::moe::FileReads&, int, size_t, uint8_t*)>& one) {
+        strata::moe::FileReads rd;
+        rd.open(exp_files, threads, direct);
+        std::atomic<size_t> at{0};
+        std::vector<std::thread> th;
+        for (int t = 0; t < threads; ++t)
+            th.emplace_back([&, t] {
+                std::vector<uint8_t> b(slot_bytes);
+                for (size_t i; (i = at.fetch_add(1)) < n;) one(rd, t, i, b.data());
+            });
+        for (auto& t : th) t.join();
+    }
+    // the experts store_fill has read since the last time, here now
+    void store_filled() {
+        if (store.filling == 0) return;
+        std::vector<ExpertStore::Job> in;
+        {
+            std::lock_guard<std::mutex> lk(store.m);
+            in.swap(store.filled);
+        }
+        for (const auto& j : in) {
+            store_flies(j, -1);
+            store_landed(j.x, j.entry);
+        }
+        store.filling -= (int) in.size();
     }
     // the experts whose bytes the threads have put where they go
     void store_arrived() {
@@ -513,6 +546,7 @@
     // came in, and which ones to bring in next
     void store_step() {
         if (!store.on) return;
+        store_filled();
         store_arrived();
         if (probe.on) store_check();
         if (tok.seq % 32 == 0) store_shrink();
@@ -651,7 +685,9 @@
     // no request, once a second: RAM back to the other programs at once, or a piece of it again where they have left enough
     // alone for STORE_CALM seconds
     void store_idle() {
-        if (!store.on || store.least <= 0) return;
+        if (!store.on) return;
+        store_filled();
+        if (store.filling > 0 || store.least <= 0) return;
         const double free_gb = store_free_gb();
         ExpertStore::Piece* back = nullptr;
         bool closing = false;
