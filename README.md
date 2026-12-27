@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/mantissa-logo.svg" width="40" align="top" alt=""> Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
-<b>Qwen4-35B-A3B Gyro-M-fast writes code at 158 tok/s on an 8 GB laptop GPU, and Mistral 5 Nano, a 95B model, runs on the same laptop.</b></p>
+<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 134 tok/s on an 8 GB laptop GPU, 158 with the smaller Gyro-M-fast.<br>Mistral 5 Nano, a 95B model, runs on the same laptop.</b></p>
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">Download for Windows</a></h3>
 
@@ -21,7 +21,7 @@
 
 <h1 align="center" id="why-mantissa">Why Mantissa</h1>
 
-<p align="center"><b>A local model that does the work, on the laptop you already have.</b><br>Qwen4-35B-A3B Gyro-M-fast writes code at 158 tok/s on an 8 GB laptop GPU. Mistral 5 Nano, a 95B MoE, writes twice as fast there as in 2.1.<br>Then it runs that code, fixes it and shows you the result.</p>
+<p align="center"><b>A local model that does the work, on the laptop you already have.</b><br>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 134 tok/s on an 8 GB laptop GPU, 158 with the smaller Gyro-M-fast.<br>Mistral 5 Nano, a 95B MoE, writes twice as fast there as in 2.1.<br>Then it runs that code, fixes it and shows you the result.</p>
 
 ### It works on your files, and your files stay safe
 
@@ -84,7 +84,7 @@ Four models on one laptop: an RTX 5070 Laptop with 8 GB, 32 GB of RAM and a Core
 
 Qwen4 is measured on 2026-12-27 with 2.2.0's engine, the others on 2026-12-23 and 24, before its last speedups. The long prompt is 6,300 tokens for Qwen4 and 8,000 for the others. Answers are greedy, 200 to 300 tokens; the figures are medians of 2 or 3 runs, means of 2 for GLM.
 
-* **Qwen4 is faster still with Gyro-M-fast:** 158 tok/s on code, 139 after the long prompt and 130 on average over eight prompts, measured in the same way. It isn't in the table because llama.cpp can't open that file. The setup's choice is IQ3_XXS, and Gyro-M-fast is a click away on the Models page.
+* **Qwen4 is faster still with Gyro-M-fast:** 158 tok/s on code, 139 after the long prompt and 130 on average over eight prompts, measured in the same way. It is [less precise on prose](#quality), and close on code. It isn't in the table because llama.cpp can't open that file. The setup's choice is IQ3_XXS, and Gyro-M-fast is a click away on the Models page.
 * **2.2.0 is faster than this table** on Gemma 4 and GLM-4.7-Flash. They are being measured again beside llama.cpp, and so is Mistral 5 Nano, whose engine changed the most: its speeds so far are in [its guide](docs/models/mistral-5-nano.md#what-to-expect).
 * **llama.cpp is b13654 at its best here:** its expert cache is on and tuned for this laptop. Started with only the model and the context, it writes Qwen4 at 31 tok/s on average. On Qwen4 its KV cache is full precision, its default, and Mantissa's is 4-bit, as the setup writes it.
 * **Drafters:** Mantissa drafts with the MTP on Qwen4 and Gemma 4. llama.cpp does on Gemma 4 alone, because it slows Qwen4 down.
