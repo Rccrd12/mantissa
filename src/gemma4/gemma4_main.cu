@@ -174,6 +174,15 @@ __global__ void k_add_rms(const float* __restrict__ base, const float* __restric
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = (base[i] + x[i] * r * w[i]) * s;
 }
 
+// k_rms at the end of another kernel: y = x / sqrt(mean(x^2) + eps) * w of the block's row, x this kernel's own output
+__device__ __forceinline__ void next_norm(const float* x, const float* __restrict__ w, float* __restrict__ y, int n, float eps) {
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += x[i] * x[i];   // (the values this thread wrote)
+    ss = block_sum(ss);
+    const float r = rsqrtf(ss / n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = x[i] * r * (w ? w[i] : 1.0f);
+}
+
 // Gemma 4's norms around a decode pass's feed-forward, fused (one launch each where there were four; each value the
 // same expression, the same block sums, so the same bits):
 // mid: a = base + rms(x) * w_pa (k_add_rms), then y = rms(a) * w_ffn, rt = rms(a) * w_rt * rt_scale, z = rms(a) * w_pre
@@ -203,7 +212,8 @@ __global__ void k_g4_mid(const float* __restrict__ base, const float* __restrict
 __global__ void k_g4_end(const float* __restrict__ mlp, const float* __restrict__ moe, const float* __restrict__ a,
                          const float* __restrict__ w1, const float* __restrict__ w2, const float* __restrict__ w3,
                          float* __restrict__ f, float* __restrict__ h, int n, float eps,
-                         const float* __restrict__ out_scale) { STRATA_PDL_ENTRY();
+                         const float* __restrict__ out_scale, const float* __restrict__ wn, float* __restrict__ xn) {
+    STRATA_PDL_ENTRY();
     const size_t o = (size_t) blockIdx.x * n;
     mlp += o; moe += o; a += o; f += o; h += o;
     float s1 = 0.0f, s2 = 0.0f;
@@ -222,6 +232,24 @@ __global__ void k_g4_end(const float* __restrict__ mlp, const float* __restrict_
     const float r3 = rsqrtf(s3 / n + eps);
     const float sc = out_scale ? out_scale[0] : 1.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) h[i] = (a[i] + f[i] * r3 * w3[i]) * sc;
+    if (wn) next_norm(h, wn, xn + o, n, eps);
+}
+// The same for the other models' plain sums.  mid: a = base + x, y = rms(a) * w; end: h = a + (moe + shared) (shared null:
+// a + moe).  Both ends, with wn, also leave the next layer's input after its norm: xn = rms(h) * wn
+__global__ void k_plain_mid(const float* __restrict__ base, const float* __restrict__ x, float* __restrict__ a,
+                            const float* __restrict__ w, float* __restrict__ y, int n, float eps) { STRATA_PDL_ENTRY();
+    const size_t o = (size_t) blockIdx.x * n;
+    base += o; x += o; a += o;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) a[i] = base[i] + x[i];
+    next_norm(a, w, y + o, n, eps);
+}
+__global__ void k_plain_end(const float* __restrict__ a, const float* __restrict__ moe, const float* __restrict__ shared,
+                            float* __restrict__ h, int n, float eps, const float* __restrict__ wn, float* __restrict__ xn) {
+    STRATA_PDL_ENTRY();
+    const size_t o = (size_t) blockIdx.x * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        h[o + i] = __fadd_rn(a[o + i], shared ? __fadd_rn(moe[o + i], shared[o + i]) : moe[o + i]);
+    if (wn) next_norm(h + o, wn, xn + o, n, eps);
 }
 
 __global__ void k_add(const float* a, const float* b, float* y, int n) { STRATA_PDL_ENTRY();
@@ -2363,6 +2391,9 @@ struct Engine {
     // the GPU not empty between them
     struct Out { const DW* w; float* y; };
     bool join_on = true;
+    bool chain_on = true;   // (a trial's switch: a decode pass's small kernels fused - k_plain_mid, k_plain_end, MlaPass)
+    double2* mla_tab = nullptr;   // [cpu_max_t][head_rope / 2]: a decode pass's angles for the MLA layers like mla_at
+    const strata::core::AttnSpec* mla_at = nullptr;
     bool pdl_on = true;   // (a trial's switch: a kernel launched while the one before ends, pdl.hpp)
     void mv_same(std::initializer_list<Out> to, const float* xin, int ncols) {
         const Out* o = to.begin();
@@ -2450,6 +2481,73 @@ struct Engine {
         join_on = was;
         CK(cudaFree(x));
         CK(cudaFree(y));
+    }
+    // MANTISSA_G4_JOIN=2: a decode pass's fused small kernels (chain_on) against the ones they stand for, on made-up rows:
+    // the first MLA layer's attention with a pass's angles and normed input, and both ends of the feed-forward
+    void chain_check() {
+        const int E = c.n_embd;
+        std::mt19937 rng(2);
+        std::vector<float> host((size_t) 5 * E * 5);
+        for (float& v : host) v = (float) ((int) (rng() % 4001) - 2000) / 500.0f;
+        float* d = nullptr;   // five rows in, then the outputs of the two ways
+        CK(cudaMalloc(&d, host.size() * 4 * 2));
+        CK(cudaMemcpy(d, host.data(), host.size() * 4, cudaMemcpyHostToDevice));
+        const size_t row = (size_t) 5 * E;
+        float *in = d, *in2 = d + row, *in3 = d + 2 * row, *out = d + 5 * row;
+        auto other = [&](const float* a, const float* b, size_t n) {
+            std::vector<float> x(n), y(n);
+            CK(cudaStreamSynchronize(s));
+            CK(cudaMemcpy(x.data(), a, n * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(y.data(), b, n * 4, cudaMemcpyDeviceToHost));
+            long k = 0;
+            for (size_t i = 0; i < n; ++i) k += std::memcmp(&x[i], &y[i], 4) != 0;
+            return k;
+        };
+        const auto add = [&](const float* a, const float* b, float* y, int T) {
+            strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, b, y, T * E);
+        };
+        for (const int T : {1, 5}) {
+            const size_t n = (size_t) T * E;
+            const float* w = L[0].attn_norm;
+            add(in, in2, out, T);
+            rms(out, w, out + row, E, T);
+            strata::kernels::pdl::launch(k_plain_mid, dim3(T), dim3(TB), 0, s, in, in2, out + 2 * row, w, out + 3 * row, E, c.eps);
+            long bad = other(out, out + 2 * row, n) + other(out + row, out + 3 * row, n);
+            add(in2, in3, out, T);
+            add(in, out, out, T);
+            rms(out, w, out + row, E, T);
+            strata::kernels::pdl::launch(k_plain_end, dim3(T), dim3(TB), 0, s, in, in2, in3, out + 2 * row, E, c.eps, w, out + 3 * row);
+            bad += other(out, out + 2 * row, n) + other(out + row, out + 3 * row, n);
+            size_t values = 4 * n;
+            double ms[2] = {0, 0};
+            if (mla_tab && T <= cpu_max_t) {
+                int li = 0;
+                while (!L[li].mla) ++li;
+                Layer& l = L[li];
+                rms(in, l.attn_norm, out + 2 * row, E, T);
+                for (const int on : {0, 1}) {
+                    strata::blocks::MlaPass ready;
+                    if (on) ready = {mla_tab, out + 2 * row};
+                    auto one = [&] {
+                        if (on) strata::blocks::mla_angles(*mla_at, mla_tab, T, 0, nullptr, s);
+                        if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, l.mc, in, out + on * row, T, 0, blk_scratch, s,
+                                                         nullptr, nullptr, {}, &ready))
+                            die("the chain check: the MLA block refused it");
+                    };
+                    one();
+                    CK(cudaStreamSynchronize(s));
+                    const double t0 = now_s();
+                    for (int i = 0; i < 40; ++i) one();
+                    CK(cudaStreamSynchronize(s));
+                    ms[on] = (now_s() - t0) / 40 * 1e3;
+                }
+                bad += other(out, out + row, n);
+                values += n;
+            }
+            std::fprintf(stderr, "gemma4: chain check: %d tokens: %ld of %zu values with other bits; an MLA attention %.3f ms, %.3f fused\n",
+                         T, bad, values, ms[0], ms[1]);
+        }
+        CK(cudaFree(d));
     }
     const float* q8_from = nullptr;   // what q8 holds: mv_vec's input, its width and columns
     int q8_nin = 0, q8_cols = 0;
@@ -3154,6 +3252,9 @@ struct Engine {
         dev_init();
         if (!attn_blocks && c.rot_swa / 2 <= 256 && c.rot_full / 2 <= 256)
             CK(cudaMalloc(&rope_tab, (size_t) 2 * cpu_max_t * 256 * sizeof(double2)));
+        for (int li = 0; li < n_trunk && !mla_at; ++li)
+            if (L[li].mla) mla_at = &spec.layers[li].attn;
+        if (mla_at) CK(cudaMalloc(&mla_tab, (size_t) cpu_max_t * std::max(1, mla_at->head_rope / 2) * sizeof(double2)));
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
         int widest = std::max(c.head_full, c.head_swa);
         for (const Layer& l : L) if (l.mla) widest = std::max(widest, 512);   // (its latent rows: mla_split)
@@ -4657,7 +4758,7 @@ struct Engine {
     // the decode passes' CUDA graphs (forward), by tokens and logits; gmode while one is captured
     bool gmode = false;
     int *d_pos = nullptr, *h_pos = nullptr, *h_pos_d = nullptr;
-    std::unordered_map<int, cudaGraphExec_t> gexec;
+    std::unordered_map<long long, cudaGraphExec_t> gexec;
     // a decode pass's attention in up to kAttnSplits blocks a (head, token)
     static constexpr int kAttnSplits = 32;
     float* attn_part = nullptr;
@@ -5006,16 +5107,16 @@ struct Engine {
         }
     }
     // A layer's router in a dev pass, and the next one's guess
-    void dev_router(int li, int T) {
+    void dev_router(int li, int T, const float* in) {
         const Layer& l = L[li];
         if (l.router.type != 0 || T > 8) {
-            mv(l.router, rt, rl, T);
+            mv(l.router, in, rl, T);
             return;
         }
         const __half* G = ahead_after(li) ? guess_w[li] : nullptr;
         const int E = c.n_embd, NE = c.n_expert, blocks = ((G ? 2 : 1) * NE + 7) / 8;
         const auto go = [&](auto t) {
-            strata::kernels::pdl::launch(k_routers<decltype(t)::value>, dim3(blocks), dim3(256), 0, s, (const float*) l.router.p, G, rt, E, NE, rl, d_ahl);
+            strata::kernels::pdl::launch(k_routers<decltype(t)::value>, dim3(blocks), dim3(256), 0, s, (const float*) l.router.p, G, in, E, NE, rl, d_ahl);
         };
         switch (T) {
         case 1: go(std::integral_constant<int, 1>{}); break;
@@ -5181,6 +5282,7 @@ struct Engine {
             else CK(cudaMemcpyAsync(dst, src, bytes, kind, s));
         };
         auto layers = [&](int l_from, int l_to, int T, int pos0, bool dev_pass) {
+        const float* x_ready = nullptr;
         for (int li = l_from; li < l_to; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
@@ -5188,10 +5290,20 @@ struct Engine {
             chk_layer = li;
             // a dev pass's norms around the feed-forward in two kernels (k_g4_mid, k_g4_end)
             const bool fuse_norms = c.gemma && dev_pass && !l.dense && !l.mla && !attn_blocks;
+            const bool plain = chain_on && dev_pass && !c.gemma;   // (the other models': k_plain_mid, k_plain_end)
+            const float* x_in = x_ready;   // (h after this layer's norm, when the layer before left it)
+            x_ready = nullptr;
+            // the next layer's attention norm, for the kernel that ends this one (null: that layer runs it itself)
+            const float* wn = chain_on && dev_pass && li + 1 < l_to && !attn_blocks ? L[li + 1].attn_norm : nullptr;
             chk_what = "attention";
             // attention
             if (l.mla) {
                 strata::blocks::MlaCache& mc = l.mc;
+                const strata::core::AttnSpec& at = spec.layers[li].attn;
+                strata::blocks::MlaPass ready;
+                ready.normed = x_in;
+                if (chain_on && dev_pass && mla_tab && at.head_rope == mla_at->head_rope && at.rope.base == mla_at->rope.base)
+                    ready.angles = mla_tab;
                 if (T >= mm_min && !gmode && mla_prompt_ok(spec.layers[li].attn))
                     mla_prompt(li, T, pos0);
                 else if (!strata::blocks::mla_forward(
@@ -5199,7 +5311,7 @@ struct Engine {
                              nullptr, [&](const float* qlat, const float* qrope, float* olat, float scale) {
                                  return mla_split(spec.layers[li].attn, mc, qlat, qrope, olat, scale, T, pos0,
                                                   gmode ? max_ctx : pos0 + T, gmode ? d_pos : nullptr);
-                             }))
+                             }, &ready))
                     die("layer " + std::to_string(li) + ": the MLA block refused it");
                 if (check_on() && !gmode && T <= cpu_max_t) {   // (mla_split against the block's attention, the products alike)
                     if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, chk_buf, T, pos0, blk_scratch, s))
@@ -5219,7 +5331,7 @@ struct Engine {
                                      gmode ? d_pos : nullptr))
                     die("layer " + std::to_string(li) + ": the GQA block refused it");
             } else {
-                rms(h, l.attn_norm, x, E, T);
+                if (!x_in) rms(h, l.attn_norm, x, E, T);
                 if (l.has_v) mv_same({{&l.q, q}, {&l.k, kk}, {&l.v, vv}}, x, T);
                 else mv_same({{&l.q, q}, {&l.k, kk}}, x, T);
                 if (!l.has_v) pass_copy(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice);
@@ -5326,6 +5438,8 @@ struct Engine {
                                                1.0f / std::sqrt((float) E), rt, l.pre_ffw2, z, E, c.eps);
                 else
                     strata::kernels::pdl::launch(k_add_rms, dim3(T), dim3(TB), 0, s, h, o, l.post_attn, a, E, c.eps, nullptr);
+            } else if (plain) {   // (the feed-forward's normed input too: a dense layer's y, a routed one's z)
+                strata::kernels::pdl::launch(k_plain_mid, dim3(T), dim3(TB), 0, s, h, o, a, l.ffn_norm, l.dense ? y : z, E, c.eps);
             } else {
                 strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, h, o, a, T * E);
             }
@@ -5343,11 +5457,16 @@ struct Engine {
             if (c.gemma && !mlp_late) dense_mlp();
             mark(1);
             if (l.dense) {   // a dense SwiGLU layer: h = a + down(silu(gate y) * up y), y = rms(a) * ffn_norm
-                rms(a, l.ffn_norm, y, E, T);
+                if (!plain) rms(a, l.ffn_norm, y, E, T);
                 mv_same({{&l.gate, g1}, {&l.up, u1}}, y, T);
                 strata::kernels::pdl::launch(k_silu_mul, dim3(nblk(T * l.gate.n_out)), dim3(TB), 0, s, g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
-                strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, mlp, h, T * E);
+                if (plain) {
+                    strata::kernels::pdl::launch(k_plain_end, dim3(T), dim3(TB), 0, s, a, mlp, nullptr, h, E, c.eps, wn, x);
+                    if (wn) x_ready = x;
+                } else {
+                    strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, mlp, h, T * E);
+                }
                 mark(3);
                 if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
                 continue;
@@ -5356,11 +5475,11 @@ struct Engine {
             // reads rms(a) / sqrt(n_embd) * scale; a plain MoE's the FFN's normed input, which is the experts' too
             chk_what = "router";
             if (c.gemma && !fuse_norms) rms(a, l.router_scale, rt, E, T, 1.0f / std::sqrt((float) E));
-            else if (!fuse_norms) rms(a, l.ffn_norm, rt, E, T);
-            if (dev_pass) dev_router(li, T);
+            else if (!fuse_norms && !plain) rms(a, l.ffn_norm, rt, E, T);
+            if (dev_pass) dev_router(li, T, plain ? z : rt);
             else mv(l.router, rt, rl, T);
             chk_what = "experts";
-            if (!c.gemma) pass_copy(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice);   // (the experts')
+            if (!c.gemma && !plain) pass_copy(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice);   // (the experts')
             if (c.gemma && !fuse_norms) rms(a, l.pre_ffw2, z, E, T);
             // the shared experts (a plain MoE's), on the experts' input: in a dev pass while the CPU computes its experts
             auto shared_experts = [&] {
@@ -5636,7 +5755,12 @@ struct Engine {
             }
             mark(3);
             if (c.gemma && fuse_norms) {
-                strata::kernels::pdl::launch(k_g4_end, dim3(T), dim3(TB), 0, s, mlp, moe, a, l.post_ffw1, l.post_ffw2, l.post_ffw, f, h, E, c.eps, l.out_scale);
+                strata::kernels::pdl::launch(k_g4_end, dim3(T), dim3(TB), 0, s, mlp, moe, a, l.post_ffw1, l.post_ffw2, l.post_ffw, f, h, E, c.eps, l.out_scale, wn, x);
+                if (wn) x_ready = x;
+            } else if (plain) {
+                if (l.shg.p && !shared_early) shared_experts();
+                strata::kernels::pdl::launch(k_plain_end, dim3(T), dim3(TB), 0, s, a, moe, l.shg.p ? mlp : nullptr, h, E, c.eps, wn, x);
+                if (wn) x_ready = x;
             } else if (c.gemma) {
                 rms(moe, l.post_ffw2, moe, E, T);
                 strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, mlp, moe, f, T * E);
@@ -5659,6 +5783,8 @@ struct Engine {
         h2d_small(h, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
         if (gmode) h2d_small(d_pos, h_pos, h_pos_d, 4);
         }
+        if (mla_tab && dev_pass && chain_on)
+            strata::blocks::mla_angles(*mla_at, mla_tab, T, gmode ? 0 : pos0, gmode ? d_pos : nullptr, s);
         if (rope_tab && dev_pass) {   // (the pass's rope angles, a table for each kind of layer: k_qkv_post's)
             const int* dp = gmode ? d_pos : nullptr;
             const int p0 = gmode ? 0 : pos0;
@@ -5702,7 +5828,7 @@ struct Engine {
         };
         if (graph) {
             *h_pos = pos0;
-            const int gkey = T * 16 + (lite_now ? 4 * lite : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0) +
+            const long long gkey = (chain_on ? 1ll << 32 : 0) + T * 16 + (lite_now ? 4 * lite : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0) +
                              ((split_on(T) ? split_now : 0) + 101 * ahead_now + 1717 * kern_now) * 4096 + (head.tiles ? 1 << 28 : 0) + (join_on ? 1 << 27 : 0) + (pdl_on ? 1 << 26 : 0);   // (a request may change these two)
             auto it = gexec.find(gkey);
             if (it == gexec.end()) {
@@ -6211,11 +6337,11 @@ struct Engine {
 // (tools/gemma4/ab_requests.py): split= and ahead= in the place of MANTISSA_G4_SPLIT and _AHEAD, up to what the engine
 // was started with.
 struct Ways {
-    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1, join = 1, threads = -1, pdl = 1;
+    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1, join = 1, threads = -1, pdl = 1, chain = 1;
     bool take(const std::string& kv) {
         const size_t eq = kv.find('=');
         const std::string k = kv.substr(0, eq);
-        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : k == "join" ? &join : k == "threads" ? &threads : k == "pdl" ? &pdl : nullptr;
+        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : k == "join" ? &join : k == "threads" ? &threads : k == "pdl" ? &pdl : k == "chain" ? &chain : nullptr;
         if (to && eq != std::string::npos) *to = std::atoi(kv.c_str() + eq + 1);
         return to != nullptr;
     }
@@ -6225,6 +6351,7 @@ struct Ways {
         e.lane_one = lane != 0;
         e.threads_set(threads < 0 ? e.cpu_threads : threads);
         e.join_on = join != 0;
+        e.chain_on = chain != 0;
         strata::kernels::pdl::use(e.pdl_on = pdl != 0);
         k::native_mmvq_join_off(join == 0);
         e.rest_set(rest < 0 ? e.rest_mode : rest);
@@ -6386,7 +6513,7 @@ int main(int argc, char** argv) {
     e.any_arch = any_arch;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
-    if (const char* v = std::getenv("MANTISSA_G4_JOIN"); v && std::atoi(v) == 2) e.join_check();
+    if (const char* v = std::getenv("MANTISSA_G4_JOIN"); v && std::atoi(v) == 2) e.join_check(), e.chain_check();
     e.head_start();
     e.cache_rest();
     if (eos.empty()) {

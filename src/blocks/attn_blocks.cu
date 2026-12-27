@@ -35,11 +35,8 @@ __device__ __forceinline__ float load_w(const void* w, int type, size_t i) {
                         : ((const float*) w)[i];
 }
 
-// y = x * rsqrt(mean(x^2) + eps) * w (w nullptr: 1), a row a block; in place allowed
-__global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w, float* y, int n, size_t x_stride,
-                      size_t y_stride, float eps) { STRATA_PDL_ENTRY();
-    const float* xr = x + blockIdx.x * x_stride;
-    float* yr = y + blockIdx.x * y_stride;
+// rsqrt(mean(x^2) + eps) of a row of n, every thread of the block gets it
+__device__ __forceinline__ float row_rms(const float* __restrict__ xr, int n, float eps) {
     __shared__ float red[32];
     float s = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
@@ -52,7 +49,15 @@ __global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w, 
         if (threadIdx.x == 0) red[0] = t;
     }
     __syncthreads();
-    const float r = rsqrtf(red[0] / n + eps);
+    return rsqrtf(red[0] / n + eps);
+}
+
+// y = x * rsqrt(mean(x^2) + eps) * w (w nullptr: 1), a row a block; in place allowed
+__global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w, float* y, int n, size_t x_stride,
+                      size_t y_stride, float eps) { STRATA_PDL_ENTRY();
+    const float* xr = x + blockIdx.x * x_stride;
+    float* yr = y + blockIdx.x * y_stride;
+    const float r = row_rms(xr, n, eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * (w ? w[i] : 1.0f);
 }
 
@@ -164,13 +169,70 @@ __global__ void k_attn(const float* __restrict__ q, size_t q_stride, int H, int 
     }
 }
 
-// MLA's absorbed query: qlat[t][h][r] = sum_i Wkb[h][r][i] * q[t][h][i] (i < nope), a warp a row r
-__global__ void k_absorb(const float* __restrict__ q, size_t q_stride, int head_k, const void* __restrict__ kb,
-                         int kb_type, int R, int nope, float* __restrict__ qlat, int H) { STRATA_PDL_ENTRY();
+// k_rope's angles for T tokens, once for a pass's layers: tab[t * n_rot / 2 + i] = (cos, sin), the same doubles
+__global__ void k_angles(double2* __restrict__ tab, int n_rot, int pos0, const int* dpos, double base,
+                         const float* __restrict__ factors) { STRATA_PDL_ENTRY();
+    const int half = n_rot / 2, t = blockIdx.x, pos = (dpos ? *dpos : pos0) + t;
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        double inv = pow(base, -2.0 * i / n_rot);
+        if (factors) inv /= (double) factors[i];
+        double sn, cs;
+        sincos((double) pos * inv, &sn, &cs);
+        tab[(size_t) t * half + i] = make_double2(cs, sn);
+    }
+}
+
+// An MLA layer after its first products, in one launch where there were five; the same expressions, the same bits.
+// Block (0, t): the query's low rank normed in place (k_rms).  Block (1, t): the KV row's latent part normed and its rope
+// key turned (k_rms, k_rope with k_angles' table), both into the cache (k_store).  nq 0: only the KV row.
+__global__ void k_mla_rows(float* __restrict__ qa, const float* __restrict__ w_qa, int nq, const float* __restrict__ kva,
+                           const float* __restrict__ w_kva, int R, int rope, float eps, const double2* __restrict__ tab, int neox,
+                           __half* __restrict__ latent, __half* __restrict__ key, int pos0, const int* dpos, int slots) {
+    STRATA_PDL_ENTRY();
+    const int t = blockIdx.y;
+    if (nq > 0 && blockIdx.x == 0) {
+        float* x = qa + (size_t) t * nq;
+        const float r = row_rms(x, nq, eps);
+        for (int i = threadIdx.x; i < nq; i += blockDim.x) x[i] = x[i] * r * (w_qa ? w_qa[i] : 1.0f);
+        return;
+    }
+    const float* x = kva + (size_t) t * (R + rope);
+    const float r = row_rms(x, R, eps);
+    const size_t slot = (size_t) (((dpos ? *dpos : pos0) + t) % slots);
+    for (int i = threadIdx.x; i < R; i += blockDim.x) latent[slot * R + i] = __float2half(x[i] * r * (w_kva ? w_kva[i] : 1.0f));
+    const float* xk = x + R;
+    const int half = rope / 2;
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        const double cs = tab[(size_t) t * half + i].x, sn = tab[(size_t) t * half + i].y;
+        const int a = neox ? i : 2 * i, b = neox ? i + half : 2 * i + 1;
+        const float x0 = xk[a], x1 = xk[b];
+        key[slot * rope + a] = __float2half((float) (x0 * cs - x1 * sn));
+        key[slot * rope + b] = __float2half((float) (x0 * sn + x1 * cs));
+    }
+}
+
+// MLA's absorbed query: qlat[t][h][r] = sum_i Wkb[h][r][i] * q[t][h][i] (i < nope), a warp a row r.  With tab
+// (k_angles) the last z block turns the head's rope part in place, q[t][h][nope ..], as k_rope does
+__global__ void k_absorb(float* q, size_t q_stride, int head_k, const void* __restrict__ kb,
+                         int kb_type, int R, int nope, float* __restrict__ qlat, int H, const double2* __restrict__ tab,
+                         int neox) { STRATA_PDL_ENTRY();
     const int h = blockIdx.x, t = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nz = gridDim.z - (tab ? 1 : 0);
+    if ((int) blockIdx.z == nz) {
+        float* xh = q + (size_t) t * q_stride + (size_t) h * head_k + nope;
+        const int half = (head_k - nope) / 2;
+        for (int i = threadIdx.x; i < half; i += blockDim.x) {
+            const double cs = tab[(size_t) t * half + i].x, sn = tab[(size_t) t * half + i].y;
+            const int a = neox ? i : 2 * i, b = neox ? i + half : 2 * i + 1;
+            const float x0 = xh[a], x1 = xh[b];
+            xh[a] = (float) (x0 * cs - x1 * sn);
+            xh[b] = (float) (x0 * sn + x1 * cs);
+        }
+        return;
+    }
     const float* qh = q + (size_t) t * q_stride + (size_t) h * head_k;
     float* o = qlat + ((size_t) t * H + h) * R;
-    for (int r = blockIdx.z * 8 + warp; r < R; r += gridDim.z * 8) {
+    for (int r = blockIdx.z * 8 + warp; r < R; r += nz * 8) {
         float s = 0.0f;
         for (int i = lane; i < nope; i += 32) s += load_w(kb, kb_type, ((size_t) h * R + r) * nope + i) * qh[i];
         s = warp_sum(s);
@@ -215,6 +277,11 @@ void attn_launch(const float* q, size_t q_stride, int H, int Hk, int dk, const _
 }
 
 }  // namespace
+
+void mla_angles(const core::AttnSpec& a, void* angles, int T, int pos0, const int* d_pos, Stream s) {
+    strata::kernels::pdl::launch(k_angles, dim3(T), dim3(64), 0, s, static_cast<double2*>(angles), a.head_rope, pos0, d_pos, a.rope.base,
+                                 (const float*) nullptr);
+}
 
 bool linear(const Linear& l, const float* x, float* y, int T, void* q8, Stream s) {
     if (!l.w || l.n_in <= 0 || l.n_out <= 0) return fail("a linear layer without weights");
@@ -309,7 +376,7 @@ std::size_t mla_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t) {
 
 bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeights& w, MlaCache& c, const float* x,
                  float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos, const MlaGiven* given,
-                 const MlaAttention& attn) {
+                 const MlaAttention& attn, const MlaPass* pass) {
     if (a.kind != core::AttnKind::Mla) return fail("mla_forward: not an MLA layer");
     const int H = a.n_head, R = a.kv_lora_rank, rope = a.head_rope, Dk = a.head_k, Dv = a.head_v, nope = Dk - rope;
     if (H <= 0 || R <= 0 || rope <= 0 || rope % 2 || nope <= 0 || R + rope > kMaxHead || R > kMaxHead || Dv <= 0)
@@ -325,27 +392,40 @@ bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeight
     float* olat = (float*) take((size_t) T * H * R * 4);
     float* att = (float*) take((size_t) T * H * Dv * 4);
     void* q8 = p;
-    if (w.attn_norm && !given) strata::kernels::pdl::launch(k_rms, dim3(T), dim3(256), 0, s, x, w.attn_norm, h, n_embd, n_embd, n_embd, eps);
-    const float* hin = w.attn_norm ? h : x;
+    const float* normed = pass && !given ? pass->normed : nullptr;
+    const double2* tab = pass && !given ? static_cast<const double2*>(pass->angles) : nullptr;
+    if (w.attn_norm && !given && !normed) strata::kernels::pdl::launch(k_rms, dim3(T), dim3(256), 0, s, x, w.attn_norm, h, n_embd, n_embd, n_embd, eps);
+    const float* hin = normed ? normed : w.attn_norm ? h : x;
+    // (with a pass's angles: the norms, the KV row's rope and the cache's rows in one launch, q's rope beside its absorption)
+    auto rows = [&] {
+        if (tab)
+            strata::kernels::pdl::launch(k_mla_rows, dim3(a.q_lora_rank > 0 ? 2 : 1, T), dim3(256), 0, s, qa, w.q_a_norm, std::max(0, a.q_lora_rank),
+                                         kva, w.kv_a_norm, R, rope, eps, tab, a.rope.neox ? 1 : 0, (__half*) c.latent, (__half*) c.k_rope,
+                                         pos0, d_pos, c.slots);
+        return tab != nullptr;
+    };
     // the query: its low-rank pair with the norm between, or one projection
     if (given) {
         cudaMemcpyAsync(q, given->q, (size_t) T * H * Dk * 4, cudaMemcpyDeviceToDevice, s);
         cudaMemcpyAsync(kva, given->kva, (size_t) T * (R + rope) * 4, cudaMemcpyDeviceToDevice, s);
     } else if (a.q_lora_rank > 0) {
         if (!linears({{&w.q_a, qa}, {&w.kv_a, kva}}, hin, T, q8, s)) return false;
-        strata::kernels::pdl::launch(k_rms, dim3(T), dim3(256), 0, s, qa, w.q_a_norm, qa, a.q_lora_rank, a.q_lora_rank, a.q_lora_rank, eps);
+        if (!rows()) strata::kernels::pdl::launch(k_rms, dim3(T), dim3(256), 0, s, qa, w.q_a_norm, qa, a.q_lora_rank, a.q_lora_rank, a.q_lora_rank, eps);
         if (!linear(w.q_b, qa, q, T, q8, s)) return false;
-    } else if (!linears({{&w.q, q}, {&w.kv_a, kva}}, hin, T, q8, s)) {
-        return false;
+    } else {
+        if (!linears({{&w.q, q}, {&w.kv_a, kva}}, hin, T, q8, s)) return false;
+        rows();
     }
-    // the KV: the latent row (normed) and the rope key, into the cache
-    strata::kernels::pdl::launch(k_rms, dim3(T), dim3(256), 0, s, kva, w.kv_a_norm, kva, R, (size_t) (R + rope), (size_t) (R + rope), eps);
-    strata::kernels::pdl::launch(k_rope, dim3(H, T), dim3(64), 0, s, q, (size_t) H * Dk, H, Dk, nope, rope, pos0, d_pos, a.rope.base, nullptr, a.rope.neox);
-    strata::kernels::pdl::launch(k_rope, dim3(1, T), dim3(64), 0, s, kva, (size_t) (R + rope), 1, R + rope, R, rope, pos0, d_pos, a.rope.base, nullptr, a.rope.neox);
-    strata::kernels::pdl::launch(k_store, dim3(std::max(1, (R + 255) / 256), T), dim3(256), 0, s, kva, (size_t) (R + rope), (__half*) c.latent, R, pos0, d_pos, c.slots);
-    strata::kernels::pdl::launch(k_store, dim3(1, T), dim3(256), 0, s, kva + R, (size_t) (R + rope), (__half*) c.k_rope, rope, pos0, d_pos, c.slots);
+    if (!tab) {   // the KV: the latent row (normed) and the rope key, into the cache
+        strata::kernels::pdl::launch(k_rms, dim3(T), dim3(256), 0, s, kva, w.kv_a_norm, kva, R, (size_t) (R + rope), (size_t) (R + rope), eps);
+        strata::kernels::pdl::launch(k_rope, dim3(H, T), dim3(64), 0, s, q, (size_t) H * Dk, H, Dk, nope, rope, pos0, d_pos, a.rope.base, nullptr, a.rope.neox);
+        strata::kernels::pdl::launch(k_rope, dim3(1, T), dim3(64), 0, s, kva, (size_t) (R + rope), 1, R + rope, R, rope, pos0, d_pos, a.rope.base, nullptr, a.rope.neox);
+        strata::kernels::pdl::launch(k_store, dim3(std::max(1, (R + 255) / 256), T), dim3(256), 0, s, kva, (size_t) (R + rope), (__half*) c.latent, R, pos0, d_pos, c.slots);
+        strata::kernels::pdl::launch(k_store, dim3(1, T), dim3(256), 0, s, kva + R, (size_t) (R + rope), (__half*) c.k_rope, rope, pos0, d_pos, c.slots);
+    }
     // attention in the latent space: q_nope through W_kb, the rope part as it is; the latent rows are the values
-    strata::kernels::pdl::launch(k_absorb, dim3(H, T, std::max(1, R / 64)), dim3(256), 0, s, q, (size_t) H * Dk, Dk, w.k_b, w.kb_type, R, nope, qlat, H);
+    strata::kernels::pdl::launch(k_absorb, dim3(H, T, std::max(1, R / 64) + (tab ? 1 : 0)), dim3(256), 0, s, q, (size_t) H * Dk, Dk, w.k_b, w.kb_type, R, nope, qlat, H,
+                                 tab, a.rope.neox ? 1 : 0);
     const float scale = a.scale > 0 ? a.scale : 1.0f / std::sqrt((float) Dk);
     if (!attn || !attn(qlat, q + nope, olat, scale))
         attn_launch(qlat, (size_t) H * R, H, 1, R, (const __half*) c.latent, (const __half*) c.latent, R, q + nope,
