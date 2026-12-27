@@ -310,6 +310,7 @@ MISTRAL5_QUANTS = {
     "UD-Q8_K_XL": (f"{MISTRAL5_STEM}-UD-Q8_K_XL-00001-of-00002.gguf", 58.02, "for 64 GB of RAM or more"),
     "Gyro-S": ("NemoChonk-Nano-95B-A7B-Gyro-S.gguf", 23.21, "the smallest, fits 32 GB of RAM; perplexity 8.05 on wikitext"),
     "Gyro-M": ("NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf", 27.43, "fits 32 GB of RAM"),
+    "GSQ-RCO-IQ2_XXS": (f"{MISTRAL5_STEM}-GSQ-RCO-IQ2_XXS.gguf", 28.14, "for 32 GB of RAM"),
 }
 # AgentionAI's Gyro quants (trellis types, the experts' rows stored rotated), at one commit: they were encoded again
 # under the same names.  {quant: (bytes, sha256)}
@@ -318,6 +319,13 @@ MISTRAL5_GYRO_REVISION = "14f5e253b3d18fb6e4910a55d51ad00d29eab231"
 MISTRAL5_GYRO = {
     "Gyro-S": (23206001120, "74f5f6fdc824ec2a5b07feb4f29644374f7de3b992f9c103a8313f45d1cfbed1"),
     "Gyro-M": (27433859552, "9e396ca74550438af8dccd9d83a289069b014f4eb7f125ef23521a2ebc7f9e8c"),
+}
+# the files that aren't unsloth's: {quant: (repository, commit, bytes, sha256)}.  ISTA-DASLab's GSQ-RCO IQ2_XXS is the
+# one measured in docs/models/mistral-5-nano.md; its tokenizer is unsloth's, token for token
+MISTRAL5_PINNED = {
+    **{q: (MISTRAL5_GYRO_REPO, MISTRAL5_GYRO_REVISION, *f) for q, f in MISTRAL5_GYRO.items()},
+    "GSQ-RCO-IQ2_XXS": ("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF", "e91443894077fb5c48c426c242fe05e277bf9137",
+                        28141301344, "b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906"),
 }
 MISTRAL5_QUANT = "UD-IQ2_XXS"                       # (the default: the installer record's quant)
 MISTRAL5_SHOWN = "Mistral 5 Nano"
@@ -3691,10 +3699,11 @@ def mistral5_form(quant: str) -> dict:
     """A quant's files as offer_download's form: bytes and sha256 from Hugging Face's API at the repo's commit (a split
     one in its folder), else the files at the repo's head, checked by their own headers."""
     names = mistral5_parts(quant)
-    if quant in MISTRAL5_GYRO:
-        size, sha = MISTRAL5_GYRO[quant]
-        return {"about": f"{MISTRAL5_SHOWN} in AgentionAI's {quant} GGUF; Mistral's own license",
-                "repo": MISTRAL5_GYRO_REPO, "revision": MISTRAL5_GYRO_REVISION, "folder": "", "files": {names[0]: size},
+    if quant in MISTRAL5_PINNED:
+        repo, revision, size, sha = MISTRAL5_PINNED[quant]
+        maker = Q.OTHERS[("mistral5", quant)].split(" ", 1)[0]
+        return {"about": f"{MISTRAL5_SHOWN} in {maker}'s {quant} GGUF; Mistral's own license",
+                "repo": repo, "revision": revision, "folder": "", "files": {names[0]: size},
                 "sha256": {names[0]: sha}, "download_gb": size / 1e9}
     about = f"{MISTRAL5_SHOWN} in unsloth's {quant} GGUF; Apache 2.0"
     try:
@@ -3734,7 +3743,7 @@ def mistral5_model_step(a, d: Path, quant: str) -> Path | None:
     step(5, f"the model ({MISTRAL5_SHOWN})")
     gb = MISTRAL5_QUANTS[quant][1]
     parts = [d / n for n in mistral5_parts(quant)]
-    repo = MISTRAL5_GYRO_REPO if quant in MISTRAL5_GYRO else MISTRAL5_REPO
+    repo = MISTRAL5_PINNED[quant][0] if quant in MISTRAL5_PINNED else MISTRAL5_REPO
     whole = lambda: mistral5_whole(parts[0]) and all(MI.whole_gguf(p) is None for p in parts[1:])   # noqa: E731
     if len(parts) == 1 and not whole() and not getattr(a, "no_search", False):
         src = next((p for p in MI.elsewhere(parts[0].name, repo) if mistral5_whole(p)), None)
