@@ -19,10 +19,12 @@ __device__ __forceinline__ void pdl_trigger() {
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
-// a kernel's first line: the next one may be placed on the GPU, this one goes on when the one before is done
+// the kernel before is done: this one goes on, and the next may be placed on the GPU.  Always in this order: a kernel that lets
+// the next in before its own wait puts three in a row on the GPU, and NVIDIA's own checker of schedules refuses it (CuTe's
+// Programmatic Dependent Launch page); Qwen4's engine wrote broken text with it
 __device__ __forceinline__ void pdl_enter() {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();
 }
 
 #if defined(__CUDACC__)

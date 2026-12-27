@@ -133,7 +133,6 @@ template <class F, int K, int R, int P, int W, bool OWN>
 __global__ void __launch_bounds__(W * 32) k_expert_rows(const unsigned char* const* __restrict__ at, size_t off, int used,
                                                         const int8_t* __restrict__ q, const float2* __restrict__ s,
                                                         const uint32_t* __restrict__ iq, int N, float* __restrict__ y) {
-    pdl_trigger();
     static_assert(R == 4 || R == 1);
     constexpr int PER = R == 4 ? 1 : 4, STEPS = K / (F::BLOCK * PER);   // (a step: a block a row, or four of the one row)
     static_assert(STEPS % P == 0);
@@ -145,7 +144,7 @@ __global__ void __launch_bounds__(W * 32) k_expert_rows(const unsigned char* con
     const int tid = threadIdx.x, lane = tid & 31, ib = lane & 7, r = R == 4 ? lane >> 3 : 0, b0 = R == 4 ? 0 : lane >> 3;
 #pragma unroll 1
     for (int i = tid; i < F::TAB / 4; i += W * 32) all[i] = expert_table<F>(iq, i);
-    pdl_wait();   // (the tables are nobody else's)
+    pdl_enter();   // (the tables are nobody else's)
     const int t = blockIdx.y;
     if (tid < 32) {
         const unsigned char* w = tid < used ? at[t * used + tid] : nullptr;

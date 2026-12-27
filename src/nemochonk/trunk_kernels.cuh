@@ -464,7 +464,7 @@ __device__ __forceinline__ void trunk_rows(const TrunkX& x, const uint8_t* raw, 
     };
     const bool some = row < N;   // (N is a multiple of R)
     if (some) weights(0);
-    pdl_wait();   // (the activations come from an earlier kernel, the weights don't)
+    pdl_enter();   // (the activations come from an earlier kernel, the weights don't)
     if (!some) return;
     float acc[R][NC];
 #pragma unroll
@@ -498,7 +498,6 @@ __device__ __forceinline__ void trunk_rows(const TrunkX& x, const uint8_t* raw, 
 }
 template <class F, int NC, int R, int W, int U>
 __global__ void __launch_bounds__(W * 32) k_trunk(const TrunkX x, const uint8_t* raw, int N, float* y) {
-    pdl_trigger();
     trunk_rows<F, NC, R, W, U>(x, raw, N, blockIdx.x, y);
 }
 
@@ -508,7 +507,6 @@ struct TrunkParts { TrunkPart p[TRUNK_MANY]; int n; };
 constexpr int MANY_R = 2, MANY_W = 8;
 template <int NC>
 __global__ void __launch_bounds__(MANY_W * 32) k_trunk_many(const TrunkX x, const __grid_constant__ TrunkParts g) {
-    pdl_trigger();
     int i = 0, first = 0;
     while (i < g.n - 1 && (int) blockIdx.x >= g.p[i].end) first = g.p[i++].end;
     const uint8_t* raw = g.p[i].raw;

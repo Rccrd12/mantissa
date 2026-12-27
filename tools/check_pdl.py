@@ -2,7 +2,8 @@
 launches starts with STRATA_PDL_ENTRY(), before anything else it does. A kernel launched with programmatic dependent
 launch but without the wait could read its inputs before the kernel before it has written them, so a launch that
 breaks the contract is an error here, not a slowdown on the card.  The same for mantissa-nemochonk's nemo::pdl_go
-(src/nemochonk/pdl_launch.cuh): its kernels start with pdl_enter(), or have a pdl_wait() of their own further on.
+(src/nemochonk/pdl_launch.cuh): its kernels start with pdl_enter(), or have one or a pdl_wait() further on,
+and none lets the next kernel in (pdl_trigger) before its own wait.
 
     python tools/check_pdl.py            # exit 1 and the offending launches, or "ok"
 """
@@ -79,9 +80,12 @@ def check_nemo(files) -> list[str]:
     for src in srcs.values():
         for m in re.finditer(r"__global__ void (?:__launch_bounds__\([^)]*\)\s*)?(\w+)\(", src):
             body = src[m.end():].split("\n}\n", 1)[0]
-            waits[m.group(1)] = bool(re.search(r"\{\s*(?:nemo::)?pdl_enter\(\);", body)) or "pdl_wait();" in body
-    return [f"{f}:{src.count(chr(10), 0, m.start()) + 1}: {m.group(1)} is launched with pdl_go but has no pdl_enter() or pdl_wait()"
-            for f, src in srcs.items() for m in NEMO.finditer(src) if not waits.get(m.group(1))]
+            waits[m.group(1)] = "pdl_enter();" in body or "pdl_wait();" in body
+    line = lambda src, m: src.count("\n", 0, m.start()) + 1
+    errors = [f"{f}:{line(src, m)}: {m.group(1)} is launched with pdl_go but has no pdl_enter() or pdl_wait()"
+              for f, src in srcs.items() for m in NEMO.finditer(src) if not waits.get(m.group(1))]
+    return errors + [f"{f}:{line(src, m)}: pdl_trigger() outside pdl_enter()" for f, src in srcs.items()
+                     if Path(f).name != "pdl_launch.cuh" for m in re.finditer(r"\bpdl_trigger\(", src)]
 
 
 def nemo_sources() -> list[Path]:

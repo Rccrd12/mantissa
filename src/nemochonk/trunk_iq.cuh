@@ -330,7 +330,6 @@ __global__ void __launch_bounds__(W * 32, PER) k_trunk_iq(const TrunkX a, const 
 #else
     constexpr int STEPS = P;
 #endif
-    pdl_trigger();
     TRUNK_SHARED(all);
     const int tid = threadIdx.x, nt = W * 32, K = KC ? KC : a.K, st = (K + 1023) >> 10;
     uint32_t* tb = reinterpret_cast<uint32_t*>(all);
@@ -339,7 +338,7 @@ __global__ void __launch_bounds__(W * 32, PER) k_trunk_iq(const TrunkX a, const 
     iq_rows<F, KC, NC, R, STEPS>(g, blockIdx.x * W + (tid >> 5), gridDim.x * W, SharedX{q, d, st}, K, M, tb, [&] {
 #pragma unroll 1
         for (int i = tid; i < F::TAB / 4; i += nt) reinterpret_cast<uint4*>(tb)[i] = reinterpret_cast<const uint4*>(tab)[i];
-        pdl_wait();   // (the activations come from an earlier kernel; the weights and the tables don't)
+        pdl_enter();   // (the activations come from an earlier kernel; the weights and the tables don't)
         const int e = K >> 4;
 #pragma unroll 1
         for (int i = tid; i < M * e; i += nt) {

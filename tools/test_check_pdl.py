@@ -54,8 +54,11 @@ class PdlContract(unittest.TestCase):
                          "__global__ void __launch_bounds__(256) k_two(float* x) {\n    x[0] = 1;\n}\n", encoding="utf-8")
             b.write_text("nemo::pdl_go(nemo::k_one, 1, 32, 0, s, x);\nnemo::pdl_go(k_two<4>, 1, 256, 0, s, x);\n", encoding="utf-8")
             errs = check_pdl.check_nemo([a, b])
+            a.write_text("__global__ void k_one(float* x) {\n    pdl_trigger();\n    pdl_wait();\n}\n", encoding="utf-8")
+            early = check_pdl.check_nemo([a])
         self.assertEqual(len(errs), 1)
         self.assertIn("k_two", errs[0])
+        self.assertEqual(len(early), 1)
 
 
 if __name__ == "__main__":
