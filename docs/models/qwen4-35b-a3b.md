@@ -63,6 +63,7 @@ Both engines on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, and beside the
 
 * **Mantissa** is 2.2.0's engine with the MTP drafter, the default. It starts with the experts that three of these texts, code, prose and chat, used before, as the app remembers the experts of your last chats.
 * **llama.cpp, tuned** is b13654 with its own cache of experts in VRAM (`--moe-cache-fit`), the CPU share it does best with and no MTP, which slows it on average. With the model and the context alone, on 24 December, it wrote at 31 tok/s on average.
+* **The KV cache** is each engine's own choice for this card: 4-bit in Mantissa (NVFP4), full precision in llama.cpp (F16), which leaves it less VRAM for experts.
 
 What it says:
 

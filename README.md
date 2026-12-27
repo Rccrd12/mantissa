@@ -86,7 +86,7 @@ Qwen4 is measured on 2026-12-27 with 2.2.0's engine, the others on 2026-12-23 an
 
 * **Qwen4 is faster still with Gyro-M-fast:** 158 tok/s on code, 139 after the long prompt and 130 on average over eight prompts, measured in the same way. It isn't in the table because llama.cpp can't open that file. The setup's choice is IQ3_XXS, and Gyro-M-fast is a click away on the Models page.
 * **2.2.0 is faster than this table** on Gemma 4 and GLM-4.7-Flash. They are being measured again beside llama.cpp, and so is Mistral 5 Nano, whose engine changed the most: its speeds so far are in [its guide](docs/models/mistral-5-nano.md#what-to-expect).
-* **llama.cpp is b13654 at its best here:** its expert cache is on and tuned for this laptop. Started with only the model and the context, it writes Qwen4 at 31 tok/s on average.
+* **llama.cpp is b13654 at its best here:** its expert cache is on and tuned for this laptop. Started with only the model and the context, it writes Qwen4 at 31 tok/s on average. On Qwen4 its KV cache is full precision, its default, and Mantissa's is 4-bit, as the setup writes it.
 * **Drafters:** Mantissa drafts with the MTP on Qwen4 and Gemma 4. llama.cpp does on Gemma 4 alone, because it slows Qwen4 down.
 * **The gap depends on the text.** Qwen4 is closest on Italian prose, 88 tok/s against 65. Over eight prompts it averages 114 against 64.
 * **Your PC will differ.** The same laptop moves by 10–18% from one session to the next.
