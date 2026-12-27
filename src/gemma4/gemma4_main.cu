@@ -1215,6 +1215,15 @@ __device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uin
 // in place.
 __device__ __forceinline__ float route_sig(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// Experts on their way to the card while a layer is picked (k_ahead_copy): slot q of `n` at base + q slot has landed
+// when left[q] is 0.  One that hasn't is not on the card for this layer, and *stop tells the copy that nobody waits.
+struct OnTheWay {
+    unsigned long long base = 0;
+    size_t slot = 0;
+    int n = 0;
+    uint32_t *left = nullptr, *stop = nullptr;
+};
+
 __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl, int T, int NE, int K, int norm_topk,
                                                    int sigmoid, const float* __restrict__ ebias, int n_group,
                                                    int n_group_used,
@@ -1223,7 +1232,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
                                                    const uint8_t* hgu, size_t gub, const uint8_t* hdn, size_t dnb,
                                                    size_t dn_off, bool pcie,
                                                    int list2, uint8_t* stage, size_t stage_slot, int nstage,
-                                                   int32_t* __restrict__ sid,
+                                                   int32_t* __restrict__ sid, OnTheWay way,
                                                    const float* __restrict__ z, int E, int layer,
                                                    int32_t* __restrict__ pid, float* __restrict__ pw,
                                                    int32_t* __restrict__ pgpu, int32_t* __restrict__ toff,
@@ -1234,10 +1243,19 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
                                                    Bell* bell, uint32_t* seq, int32_t* __restrict__ log) {
     __shared__ int cnt[kRouteMaxE], coff[kRouteMaxE], start[kRouteMaxE];
     __shared__ unsigned char pc[kRouteMaxE];
+    __shared__ unsigned long long tb[kRouteMaxE];   // the layer's row of the table, as it is now
     __shared__ int any_off;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-    for (int e = threadIdx.x; e < NE; e += blockDim.x) { cnt[e] = 0; coff[e] = 0; pc[e] = 0; }
-    if (threadIdx.x == 0) any_off = 0;
+    for (int e = threadIdx.x; e < NE; e += blockDim.x) {
+        cnt[e] = 0; coff[e] = 0; pc[e] = 0;
+        unsigned long long te = tab[e];
+        if (te >= way.base && te < way.base + way.n * way.slot && vload(way.left + (te - way.base) / way.slot) != 0) te = 0;
+        tb[e] = te;
+    }
+    if (threadIdx.x == 0) {
+        any_off = 0;
+        if (way.n) vstore(way.stop, 1u);
+    }
     __syncthreads();
     const int gsz = sigmoid && n_group > 1 ? NE / n_group : 0;
     for (int t = warp; t < T; t += nw) {
@@ -1302,7 +1320,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
         if (lane < K) {
             const int e = pid[t * K + lane];
             pw[t * K + lane] = mine / sum * dscale[e] * wsc;
-            atomicAdd(tab[e] ? &cnt[e] : &coff[e], 1);
+            atomicAdd(tb[e] ? &cnt[e] : &coff[e], 1);
         }
     }
     __syncthreads();
@@ -1311,10 +1329,9 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
     __syncthreads();
     // each expert's entries (start: their first, by an exclusive scan in expert order) and its group (gi: a scan of
     // the experts that have any) - in parallel, one thread an expert (a serial loop on one thread took ~27 us a layer)
-    __shared__ unsigned long long tb[kRouteMaxE];
     __shared__ int gi[kRouteMaxE];
     for (int e = threadIdx.x; e < kRouteMaxE; e += blockDim.x) {
-        const unsigned long long te = e < NE ? tab[e] : 0ull;
+        const unsigned long long te = e < NE ? tb[e] : 0ull;
         tb[e] = te;
         const int ne = e < NE ? (te ? cnt[e] : (pc[e] ? coff[e] : 0)) : 0;
         const int sh = list2 && !te ? 16 : 0;   // (the second list's counts in the high halves: one scan for both)
@@ -1481,13 +1498,13 @@ __global__ void __launch_bounds__(256) k_ahead_router(const float* __restrict__ 
         __syncthreads();
     }
 }
-// The layer's likely experts off the card, the best ranks first: the first A to staging slots of `stage` (sid their
-// numbers, ng[2] how many, as k_stage_experts takes them) and atab the layer's row of the table with those slots in it.
+// The layer's likely experts off the card, the best ranks first: the first A get the slots of `way` (sid their numbers,
+// *n_sid how many; `units` 16-byte reads each, k_ahead_copy's) and atab is the layer's row of the table with those in it.
 // With G, a list for the host as k_guess_experts' too, without the ones that are copied.
 __global__ void __launch_bounds__(256) k_ahead_pick(const float* __restrict__ rl, int T, int NE, int K, int A, int G,
                                                     int sigmoid, const float* __restrict__ ebias,
-                                                    const unsigned long long* __restrict__ tab, uint8_t* stage,
-                                                    size_t stage_slot, int32_t* __restrict__ sid, int32_t* __restrict__ ng,
+                                                    const unsigned long long* __restrict__ tab, OnTheWay way,
+                                                    uint32_t units, int32_t* __restrict__ sid, int32_t* __restrict__ n_sid,
                                                     unsigned long long* __restrict__ atab, unsigned long long* count,
                                                     int layer, int32_t* m_gid, Bell* bell, uint32_t* seq) {
     constexpr int kMax = 64 * 8;
@@ -1502,10 +1519,12 @@ __global__ void __launch_bounds__(256) k_ahead_pick(const float* __restrict__ rl
     for (int i = 0; i < K * T && n < A; ++i) {   // (never one no token has in its best K)
         const int e = best[i];
         if (e < 0 || atab[e] != 0) continue;
-        atab[e] = (unsigned long long) (stage + (size_t) n * stage_slot);
+        atab[e] = way.base + n * way.slot;
+        way.left[n] = units;
         sid[n++] = e;
     }
-    ng[2] = n;
+    *n_sid = n;
+    *way.stop = 0;
     count[0] += n;
     if (G <= 0) return;
     bool any = false;
@@ -1534,6 +1553,32 @@ __global__ void __launch_bounds__(256) k_stage_experts(const int32_t* __restrict
         uint8_t* slot = stage + (size_t) q * stage_slot;
         *(up ? (uint4*) slot + o : (uint4*) (slot + dn_off) + (o - wg)) = *src;
     }
+}
+
+// k_ahead_pick's experts into their slots, in their order, until the layer that may use them has been picked.
+__global__ void __launch_bounds__(256) k_ahead_copy(const int32_t* __restrict__ sid, const int32_t* __restrict__ n_sid,
+                                                    const uint8_t* hgu, size_t gub, const uint8_t* hdn, size_t dnb,
+                                                    size_t dn_off, OnTheWay way) {
+    const uint32_t wg = (uint32_t) (gub / 16), per = wg + (uint32_t) (dnb / 16), all = (uint32_t) *n_sid * per;
+    uint32_t q = 0, got = 0, turn = 0;
+    const auto landed = [&] {
+        if (!got) return;
+        __threadfence();
+        atomicSub(way.left + q, got);
+        got = 0;
+    };
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < all; i += gridDim.x * blockDim.x) {
+        if ((++turn & 15u) == 0 && vload(way.stop) != 0) return;   // (what this thread has left keeps its slot from landing)
+        if (i / per != q) { landed(); q = i / per; }
+        const uint32_t o = i - q * per;
+        const size_t e = (size_t) sid[q];
+        const bool up = o < wg;
+        const uint4* src = up ? (const uint4*) (hgu + e * gub) + o : (const uint4*) (hdn + e * dnb) + (o - wg);
+        uint8_t* slot = (uint8_t*) (way.base + q * way.slot);
+        *(up ? (uint4*) slot + o : (uint4*) (slot + dn_off) + (o - wg)) = *src;
+        ++got;
+    }
+    landed();
 }
 
 // Block t: token t's experts, sum_j w * out of its pairs on the GPU, plus the host's rows (their sum, already
@@ -1708,10 +1753,11 @@ struct Engine {
     bool guess_early = false, early_now = false;
     uint8_t* a_stage = nullptr;               // [2][ahead_n] slots
     float *d_ahx = nullptr, *d_ahl = nullptr;   // the router's input [2], and its logits
-    int32_t *d_asid = nullptr, *d_ang = nullptr;
+    int32_t *d_asid = nullptr, *d_an = nullptr;
+    uint32_t *d_aleft = nullptr, *d_astop = nullptr;
     unsigned long long *d_atab = nullptr, *d_acount = nullptr;
     cudaStream_t as = nullptr;
-    cudaEvent_t ev_afork = nullptr, ev_apick[2] = {}, ev_acopy[2] = {};
+    cudaEvent_t ev_afork = nullptr, ev_apick[2] = {};
     int ahead_layer[2] = {-1, -1};            // the layers whose slots those are
     std::vector<g4cpu::LaneJob> lane_jobs;
     g4cpu::LaneExperts lane_experts(const Layer& l) const {
@@ -4000,17 +4046,15 @@ struct Engine {
         CK(cudaMalloc(&d_ahx, (size_t) 2 * cpu_max_t * E * 4));
         CK(cudaMalloc(&d_ahl, (size_t) cpu_max_t * NE * 4));
         CK(cudaMalloc(&d_asid, (size_t) 2 * n * 4));
-        CK(cudaMalloc(&d_ang, 2 * 3 * 4));
-        CK(cudaMemset(d_ang, 0, 2 * 3 * 4));
+        CK(cudaMalloc(&d_an, 2 * 4));
+        CK(cudaMalloc(&d_aleft, (size_t) 2 * n * 4));
+        CK(cudaMalloc(&d_astop, 2 * 4));
         CK(cudaMalloc(&d_atab, (size_t) 2 * NE * 8));
         CK(cudaMalloc(&d_acount, 8));
         CK(cudaMemset(d_acount, 0, 8));
         CK(cudaStreamCreateWithFlags(&as, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&ev_afork, cudaEventDisableTiming));
-        for (int i = 0; i < 2; ++i) {
-            CK(cudaEventCreateWithFlags(&ev_apick[i], cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&ev_acopy[i], cudaEventDisableTiming));
-        }
+        for (cudaEvent_t& ev : ev_apick) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
         ahead_now = ahead_n = n;
         std::fprintf(stderr, "gemma4: up to %d experts a layer copied ahead over PCIe (%.0f MiB of slots)\n", n,
                      (double) (2 * n) * slot_bytes / 1048576.0);
@@ -4403,7 +4447,12 @@ struct Engine {
         return d_atab + (size_t) (li & 1) * c.n_expert;
     }
     // At the start of layer li - 1 in a dev pass: layer li's likely experts, guessed from this layer's input, and those
-    // not on the card copied to it on a stream of its own while the layer runs (k_ahead_pick, k_stage_experts).
+    // not on the card copied to it on a stream of its own while the layer runs (k_ahead_pick, k_ahead_copy).  Nothing
+    // waits for them: one that has not landed when layer li picks its experts is the CPU's, as without this.
+    OnTheWay on_the_way(int li) const {
+        const int par = li & 1;
+        return {(unsigned long long) (a_stage + (size_t) par * ahead_n * slot_bytes), slot_bytes, ahead_n, d_aleft + par * ahead_n, d_astop + par};
+    }
     void dev_ahead(int li, int T) {
         ahead_layer[li & 1] = -1;
         if (ahead_now <= 0 || li >= n_trunk || T > 8 || !ahead_takes(L[li])) return;
@@ -4415,15 +4464,15 @@ struct Engine {
         CK(cudaEventRecord(ev_afork, s));
         CK(cudaStreamWaitEvent(as, ev_afork, 0));
         k_ahead_router<<<std::min(NE, 32), 256, 0, as>>>((const float*) l.router.p, x2, T, E, NE, d_ahl);
-        uint8_t* slots = a_stage + (size_t) par * ahead_n * slot_bytes;
-        int32_t *sid = d_asid + par * ahead_n, *ng = d_ang + 3 * par;
+        const OnTheWay way = on_the_way(li);
         k_ahead_pick<<<1, 256, 0, as>>>(d_ahl, T, NE, c.n_used, ahead_now, early_now && lane_use ? guess_now : 0, c.sigmoid ? 1 : 0,
-                                        d_ebias ? d_ebias + (size_t) li * NE : nullptr, d_tab + (size_t) li * NE, slots, slot_bytes,
-                                        sid, ng, d_atab + (size_t) par * NE, d_acount, li,
+                                        d_ebias ? d_ebias + (size_t) li * NE : nullptr, d_tab + (size_t) li * NE, way,
+                                        (uint32_t) ((l.gu_bytes + l.dn_bytes) / 16), d_asid + par * ahead_n, d_an + par,
+                                        d_atab + (size_t) par * NE, d_acount, li,
                                         m_gid_d ? m_gid_d + (size_t) par * cpu_max_t * guess_n : nullptr, bell_d, d_hseq);
         CK(cudaEventRecord(ev_apick[par], as));
-        k_stage_experts<<<ahead_blocks, 256, 0, as>>>(sid, ng, l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, slots, slot_bytes, l.dn_off);
-        CK(cudaEventRecord(ev_acopy[par], as));
+        k_ahead_copy<<<ahead_blocks, 256, 0, as>>>(d_asid + par * ahead_n, d_an + par, l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes,
+                                                   l.dn_off, way);
         ahead_layer[par] = li;
     }
     // A layer's experts in a dev pass: from moe's input z (rt the router's logits in rl), the sum into moe.
@@ -4438,7 +4487,8 @@ struct Engine {
                                       d_ebias ? d_ebias + (size_t) li * NE : nullptr, c.n_group, c.n_group_used,
                                       d_dscale + (size_t) li * NE, c.w_scale, tb,
                                       l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off,
-                                      pcie, list2, stage, slot_bytes, n_stage, d_sid, z, E,
+                                      pcie, list2, stage, slot_bytes, n_stage, d_sid,
+                                      ahead_layer[li & 1] == li ? on_the_way(li) : OnTheWay{}, z, E,
                                       li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
                                       m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
         mark(2);
@@ -4452,7 +4502,6 @@ struct Engine {
             stage_on(ss);
             CK(cudaEventRecord(ev_join, ss));
         }
-        if (ahead_layer[li & 1] == li) CK(cudaStreamWaitEvent(s, ev_acopy[li & 1], 0));
         if (while_cpu) while_cpu();   // (the GPU's other work of the layer while the CPU computes its experts)
         k::native_quantize_q8_1(z, d_zq, E, T, s);
         auto grouped = [&](int at, const int32_t* n, int cap) {
