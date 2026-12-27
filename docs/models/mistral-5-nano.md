@@ -28,7 +28,7 @@ On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Downlo
 |---|---:|---:|---:|---:|
 | Short questions | 0.53 s | **0.20** s | 32.3 tok/s | **75.6** tok/s |
 | After 250 tokens | 1.29 s | **0.53** s | 33.5 tok/s | **80.0** tok/s |
-| After 6,000 tokens | 6.3 s | **4.2** s | 32.1 tok/s | **72.0** tok/s |
+| After 6,000 tokens | 6.3 s | **2.75** s | 32.1 tok/s | **72.0** tok/s |
 | After a text of 4K | 4.9 s | **3.5** s | 26.4 tok/s | **63.5** tok/s |
 | 16K | 15.7 s | **11.2** s | 33.3 tok/s | **69.1** tok/s |
 | 32K | 31.5 s | **23.1** s | 32.2 tok/s | **66.1** tok/s |
@@ -156,7 +156,7 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_LINK=0`, `auto` or `1` to `100`, with `NEMO_STEP`: experts the card doesn't hold wait in RAM, and the GPU brings some of them in by itself while the CPU computes the others; the share of each layer follows whichever ends last (a number fixes it, in percent). On by default (`auto`) where there are 4 GB of RAM to take.
 - `NEMO_LINK_GB`: the RAM those experts take. By default what they need, as long as a sixth of the PC's RAM, 3 GB at least, is left free. Windows lets the GPU have half of the RAM: what is asked for past it is ordinary RAM, which only the CPU reads. Experts that fit in neither come from the disk; `NEMO_DIRECT=1` reads them past the system's file cache, slower on the laptop: 68.0 tok/s against 79.5 with `GSQ-RCO`.
 - `NEMO_LINK_FREE`: with less than this many GB of RAM free, 1.5 by default, some of it goes back to the other programs, while the model writes and between two requests, and is taken again when they are done with it. `0`: never. `NEMO_LINK_CHECK=1` holds some of these experts against the file after every step, for a test.
-- `NEMO_PICKS=FILE`: how often each expert was picked in the answers so far, kept in that file, so the card and the RAM start with the right ones. The server sets it beside the config, as `<config>.experts-learned.bin`; `MANTISSA_LEARNED_EXPERTS=0` turns it off.
+- `NEMO_PICKS=FILE`: how often each expert was picked in the answers so far, kept in that file, so the card and the RAM start with the right ones. A chat's system prompt and tools barely count when experts are chosen, since they say little of the answer; `NEMO_COUNT_ALL=1` counts them as the rest. The server sets it beside the config, as `<config>.experts-learned.bin`, and at the first start copies `serve/mistral5-experts.bin` there, the experts our own test texts used; `MANTISSA_LEARNED_EXPERTS=0` turns it off.
 - `NEMO_SLOT_FIT=0` or `1`: places in the card's cache as large as each layer's experts, not all as large as the largest, which matters where a quant's layers mix types. On with `NEMO_STEP`.
 - `NEMO_CPU_REST=0` or `1`: the CPU rests while it waits for the GPU instead of spinning, where it has UMWAIT. On with `NEMO_STEP`.
 - `NEMO_CPU_PLACE`: where the CPU lane's threads run. `0` leaves it to the system; `1` asks Windows for the fast cores; `2` gives each a core of its own; `3` asks for the clock that saves power, but for the thread that drives the GPU. `3` on laptops with `NEMO_STEP`, where the power the CPU leaves goes to the GPU: with `NEMO_CPU_REST` 4.5% faster with `GSQ-RCO` on the RTX 5070 Laptop. `0` elsewhere.
@@ -168,6 +168,7 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_MTP_EXPERTS`: the experts a guess of the MTP head runs on, 0 to 10: 3 by default with `NEMO_STEP`, all 10 otherwise. They run on the CPU and are most of what a guess costs; fewer make it faster and less often right.
 - `NEMO_MTP_VOCAB`: the first tokens of the vocabulary a guess is chosen among, 32768 by default. The trunk always scores them all.
 - `NEMO_HEAD_GRAPH=0`, with `NEMO_STEP`: the MTP head's guess a kernel at a time, as without the graphs. By default it is one graph.
+- `NEMO_TILES`, `NEMO_ATTN_TILES` and `NEMO_ROUTER_TILES`: a long prompt's experts, attention and routers on the GPU's tensor cores, with kernels of their own for `Gyro-S` and the `IQ1_S` to `IQ2_S` files. On by default; `0` turns each off, and `NEMO_TILES=N` takes only the experts N tokens or more picked, 16 by default. `NEMO_DENSE_TILES=17` does the same with the matrices every token takes, and `NEMO_SEND_AHEAD=2048` sends a layer's experts before its routers have chosen: both off. `NEMO_TILE_CHECK=1` holds these products against exact ones, slowly, for a test.
 - `NEMO_PROMPT_SPLIT=0` or `1`: an expert only one or two of a prompt's tokens picked is computed by the CPU, or copied to the GPU too where the CPU would end last. On with `NEMO_STEP`; it matters for short messages.
 - `NEMO_KV_SLOTS=0`, with `NEMO_STEP`: no experts in the part of the attention caches a chat hasn't reached yet. By default they go there and leave as it grows.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, one every 128 generated tokens, 0 for none.

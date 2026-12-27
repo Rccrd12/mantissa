@@ -209,9 +209,10 @@ __global__ void __launch_bounds__(W * 32) k_expert_rows(const unsigned char* con
     const typename F::Place pl = F::place(ib);
     const auto row = [&](int u) { return l.w[u / per] + (size_t) (uint32_t) (u % per * R + r) * RB + b0 * F::BYTES; };
     typename F::Xv kept[KEEP ? STEPS : 1];
-    if constexpr (KEEP)
+    if constexpr (KEEP) {
 #pragma unroll
         for (int c = 0; c < STEPS; ++c) F::loadx(q + (size_t) t * K, s + (size_t) t * (K / 32), c * PER + b0, ib, kept[c]);
+    }
     typename F::Raw raw[P];
     const uint8_t* p = nullptr;
     if (v < units) {

@@ -83,7 +83,7 @@
         std::mutex m;
         std::condition_variable cv;
         strata::moe::FileReads rd;
-        std::vector<uint32_t> n;                     // by expert, how often it was picked: slower to forget than the cache's (freq)
+        std::vector<uint32_t> n;                     // by expert, how often it was picked (PICK for each): slower to forget than the cache's (freq)
         uint64_t n_sum = 0;
         long swapped = 0, kept = 0, more_n = 0;
         long brought_n = 0, asked_n = 0, idle_n = 0, late_n = 0, taken_in = 0;   // (the report's)
@@ -133,10 +133,10 @@
     }
     uint32_t store_picks(int x) const { return store.n[x]; }
     size_t store_bytes(int x) const { return L[tok.moe[x / n_expert]].up_bytes + L[tok.moe[x / n_expert]].dn_bytes; }
-    void store_picked(int li, int e) {
+    void store_picked(int li, int e, uint32_t w) {
         if (!store.on || tok.nth[li] < 0) return;
-        ++store.n[(size_t) tok.nth[li] * n_expert + e];
-        ++store.n_sum;
+        store.n[(size_t) tok.nth[li] * n_expert + e] += w;
+        store.n_sum += w;
     }
     // (as of the last step, but for those a prompt took out since)
     bool store_cached(int x) const {
@@ -172,7 +172,7 @@
             ++looked;
             const int old = store.key[c];
             if (old < 0 || store.of[old] != c || store.state[old] == 1) continue;   // (free, or its expert on its way)
-            const uint32_t picks = store_cached(old) ? 0 : store_picks(old) + 1;
+            const uint32_t picks = store_cached(old) ? 0 : store_picks(old) + PICK;
             if (picks >= least) continue;
             if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->from == store.at[c]; })) continue;
             least = picks;
@@ -533,9 +533,9 @@
         if (!store.on) return 0;
         if (!seen.empty())   // (what NEMO_PICKS knows, worth 1024 tokens)
             for (size_t m = 0; m < tok.moe.size(); ++m) {
-                const uint32_t* a = seen.data() + (size_t) tok.moe[m] * n_expert;
-                const uint64_t sum = std::accumulate(a, a + n_expert, (uint64_t) 0);
-                for (int e = 0; sum > 0 && e < n_expert; ++e) store.n_sum += store.n[m * n_expert + e] = (uint32_t) (a[e] * 1024ull * n_used / sum);
+                uint32_t* n = store.n.data() + m * n_expert;
+                nemo::known_picks(seen.data() + (size_t) tok.moe[m] * n_expert, n_expert, 1024 * n_used, PICK, n);
+                store.n_sum += std::accumulate(n, n + n_expert, (uint64_t) 0);
             }
         std::vector<int> want, rest;
         for (int e = 0; e < n_expert; ++e)
@@ -711,7 +711,7 @@
         if (probe.on) store_check();
         if (tok.seq % 8 == 0) store_shrink();
         store.asks += 0.2 * ((double) (tok.from_file - std::exchange(tok.from_file_then, tok.from_file)) - store.asks);
-        if (store.n_sum > 4096ull * n_used * tok.moe.size()) {   // (the older half as much every 4096 tokens or fewer)
+        if (store.n_sum > 4096ull * PICK * n_used * tok.moe.size()) {   // (the older half as much every 4096 tokens or fewer)
             for (uint32_t& n : store.n) n /= 2;
             store.n_sum /= 2;
         }

@@ -28,12 +28,13 @@ experts go to the GPU 16 at a time while the next layer's are copied. GLM-4.7-Fl
 46 tok/s where it fell to 9. The drafter guesses up to 4 tokens a round and stops at an unlikely one, and the guesses
 taken from the conversation are as many as pay for themselves.
 
-**The MoE engine's models write faster when their experts don't all fit the GPU.** On 27 December, GLM-4.7-Flash writes
-75 tok/s instead of 53 on code and 75 instead of 55 on prose, Gemma 4 with its MTP 107 instead of 86 and 93 instead of
-84. A message of 400 tokens gets its first word in 0.57 s instead of 0.89 with GLM-4.7-Flash, and in 0.40 instead of 0.84
-with Gemma 4. The CPU has faster kernels for the experts, uses 10 threads instead of 8 on a Core Ultra 9 285H, rests while
-it waits and helps read messages of up to 512 tokens; the GPU reads the list of possible words in two passes, as Qwen4's;
-and the VRAM left after loading, with the part of the conversation's memory not reached yet, holds more experts.
+**The MoE engine's models write faster when their experts don't all fit the GPU, and start sooner.** On 27 December,
+GLM-4.7-Flash writes 75 tok/s instead of 53 on code and 75 instead of 55 on prose, Gemma 4 with its MTP 107 instead of 86
+and 93 instead of 84. A message of 400 tokens gets its first word in 0.34 s instead of 0.89 with GLM-4.7-Flash, and in
+0.32 instead of 0.84 with Gemma 4; GLM-4.7-Flash reads an 8,000-token prompt in 4.3 s instead of 6.4. The CPU has faster
+kernels for the experts, uses 10 threads instead of 8 on a Core Ultra 9 285H, rests while it waits and helps read messages
+of up to 2,048 tokens; the GPU reads the list of possible words in two passes, as Qwen4's; and the VRAM left after
+loading, with the part of the conversation's memory not reached yet, holds more experts.
 `MANTISSA_G4_HEAD2=0` and `MANTISSA_CPU_REST=0` turn off the two passes and the rest.
 
 **Mantissa for Windows runs Gemma 4 26B-A4B, GLM-4.7-Flash and the MoE engine's other models.** The setup left their
@@ -41,6 +42,11 @@ engine out until now: Gemma 4 is on the Models page, and Add a model takes the o
 
 **GLM-4.7-Flash and other files with an MTP block of their own no longer draft with it by default.** `--mtp-nextn 1` turns
 it on.
+
+**Mistral 5 Nano reads a long prompt faster on an RTX 50.** On an RTX 5070 Laptop, the first word after 6,000 tokens
+comes in 2.75 s with `Gyro-S` instead of 6.3 with 2.1's engine, and in 2.9 s with `UD-IQ2_XXS`. The experts, the
+attention and the routers of a prompt now run on the card's tensor cores. `NEMO_TILES=0`, `NEMO_ATTN_TILES=0` and
+`NEMO_ROUTER_TILES=0` turn that off.
 
 **Mistral 5 Nano leaves more RAM free in the app.** Its image encoder, 4.3 GB, runs only while it reads a picture, whose
 answer then starts a few seconds later; `"resident": true` under `vision` in the model's config keeps it loaded. Experts
@@ -69,7 +75,7 @@ setup now gives the CPU part 8 threads instead of 12.
 **Mistral 5 Nano writes twice as fast on an RTX 50, and its answers start sooner.** On 27 December, with MTP: 76 tok/s
 instead of 32 with `Gyro-S`, 75 instead of 37 with unsloth's `UD-IQ2_XXS`. That is the engine alone: in the app, with
 pictures on, `Gyro-S` writes 71 tok/s with 21 GB of RAM free at the start and 65 with 17. The first word of a short question
-comes in 0.2 s instead of 0.5, after a 6,000-token prompt in 4.2 s instead of 6.3, after 60,000 in 45 s instead of 61. A
+comes in 0.2 s instead of 0.5, after a 6,000-token prompt in 2.75 s instead of 6.3, after 60,000 in 45 s instead of 61. A
 token's work goes to the GPU as one list, the experts the card can't hold wait in RAM where the GPU reads part of them
 by itself, and a laptop's CPU leaves the GPU more of the power they share. Mistral now keeps those experts in RAM of its
 own, leaves a sixth of the PC's free, 3 GB at least, and gives some back when other programs need it. It is ready 2 s
