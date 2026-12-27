@@ -30,6 +30,18 @@ constexpr int EXPERT_Q8 = 16;
 bool expert_q8_supported(int type);
 void expert_q8(int type, const unsigned char* const* w, int n, long weights, void* y, std::size_t stride, CUstream_st* stream);
 
+/// The rows of a prompt through several experts of one of Gyro's types on the tensor cores: rows[i] of them with w[i], one after
+/// another, row r being x's row pick[r] (on the GPU; r itself for nullptr).  q, s: x as expert_tiles_quant makes it.  With
+/// out_s the products come activated, rotated by signs [n_out] (unless nullptr) and rounded, as q and s are: out int8
+/// [rows][n_out], out_s [rows][n_out / 128]; without, out is float [rows][n_out].  At most EXPERT_TILES experts, and
+/// expert_tiles_units of their rows at most EXPERT_TILE_UNITS in all.
+constexpr int EXPERT_TILES = 48, EXPERT_TILE_UNITS = 128;
+inline int expert_tiles_units(int rows) { return (rows + 127) / 128; }
+bool expert_tiles_supported(int type, int n_in, int n_out);
+void expert_tiles_quant(const float* x, int rows, int n, void* q, float* s, CUstream_st* stream);
+void expert_tiles(int type, const unsigned char* const* w, const int* rows, int n, const void* q, const float* s, const int* pick,
+                  int n_in, int n_out, const float* signs, void* out, float* out_s, CUstream_st* stream);
+
 /// n pieces of `bytes` each (a multiple of 16) from pinned RAM, from[i] as the GPU addresses it, to to[i] in the VRAM: a kernel
 /// of `blocks` blocks reads them, `deep` (2, 4 or 8) reads at a time, where the copy engine would be slower.
 constexpr int FETCH_SET = 16;

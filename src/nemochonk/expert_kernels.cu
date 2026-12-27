@@ -9,6 +9,7 @@
 #include <string>
 
 #include "expert_kernels.cuh"   // (and trunk_kernels.hpp)
+#include "expert_tiles.cuh"
 
 namespace nemo {
 namespace {
@@ -111,6 +112,38 @@ void launch_q8(const Q8& a) {
     check(cudaGetLastError());
 }
 
+struct Tiles {
+    const TileSet& set;
+    int units;
+    const int8_t* q;
+    const float* s;
+    const int* pick;
+    const float* signs;
+    void* out;
+    float* out_s;
+    cudaStream_t st;
+};
+// (a launch gets 48 KB of shared memory unless its kernel asks for more)
+template <class... P>
+bool ask_shared(void (*kernel)(P...), int bytes) {
+    check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    return true;
+}
+template <class F, int K, int N, bool ACT>
+void launch_tiles(const Tiles& a) {
+    constexpr auto kernel = k_expert_tiles<F, K, N, ACT>;
+    constexpr int shared = F::TAB * 4 + 2 * (TILE_ROWS * (128 + 4) + TILE_OUT * 48);
+    static const bool asked = ask_shared(kernel, shared);
+    (void) asked;
+    kernel<<<a.units * (N / TILE_OUT), TILE_WARPS * 32, shared, a.st>>>(a.set, a.q, a.s, a.pick, a.signs, a.out, a.out_s);
+    check(cudaGetLastError());
+}
+template <class F>
+void launch_tiles(const Tiles& a, int K) {
+    if (K == 768) launch_tiles<F, 768, 4096, true>(a);
+    else launch_tiles<F, 4096, 768, false>(a);
+}
+
 }  // namespace
 
 bool expert_supported(int type, int n_in, int n_out) {
@@ -162,6 +195,52 @@ void expert_q8(int type, const unsigned char* const* w, int n, long weights, voi
         case 150: launch_q8<ExpertTq<150>>(a); break;
         case 151: launch_q8<ExpertTq<151>>(a); break;
         default: throw std::invalid_argument("experts: no kernel for the type");
+    }
+}
+
+bool expert_tiles_supported(int type, int n_in, int n_out) {
+    static const bool cores = [] {   // (mma.sync's m16n8k32: Ampere on)
+        int d = 0, v = 0;
+        check(cudaGetDevice(&d));
+        check(cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, d));
+        return v >= 8;
+    }();
+    const bool trellis = type == 144 || type == 145 || type == 146 || type == 150 || type == 151;
+    return cores && trellis && ((n_in == 768 && n_out == 4096) || (n_in == 4096 && n_out == 768));
+}
+
+void expert_tiles_quant(const float* x, int rows, int n, void* q, float* s, cudaStream_t st) {
+    if (n % 128 != 0) throw std::invalid_argument("experts: the width");
+    const int blocks = rows * (n / 128);
+    k_tile_quant<<<(blocks + 7) / 8, 256, 0, st>>>(x, (int8_t*) q, s, blocks);
+    check(cudaGetLastError());
+}
+
+void expert_tiles(int type, const unsigned char* const* w, const int* rows, int n, const void* q, const float* s, const int* pick,
+                  int n_in, int n_out, const float* signs, void* out, float* out_s, cudaStream_t st) {
+    if (n < 1 || n > EXPERT_TILES || !expert_tiles_supported(type, n_in, n_out) || (out_s != nullptr) != (n_in == 768))
+        throw std::invalid_argument("experts: no such product on the tensor cores");
+    TileSet set{};
+    int units = 0, at = 0;
+    for (int i = 0; i < n; ++i) {
+        set.w[i] = w[i];
+        // (alike in rows, whole eights)
+        const int parts = expert_tiles_units(rows[i]), eights = (rows[i] + 7) / 8;
+        if (units + parts > EXPERT_TILE_UNITS) throw std::invalid_argument("experts: too many rows for a launch");
+        for (int p = 0; p < parts; ++p) {
+            const int r0 = eights * p / parts * 8, r1 = p + 1 == parts ? rows[i] : eights * (p + 1) / parts * 8;
+            set.u[units++] = {i, at + r0, r1 - r0};
+        }
+        at += rows[i];
+    }
+    if (units == 0) return;
+    const Tiles a{set, units, (const int8_t*) q, s, pick, signs, out, out_s, st};
+    switch (type) {
+        case 144: launch_tiles<ExpertTq<144>>(a, n_in); break;
+        case 145: launch_tiles<ExpertTq<145>>(a, n_in); break;
+        case 146: launch_tiles<ExpertTq<146>>(a, n_in); break;
+        case 150: launch_tiles<ExpertTq<150>>(a, n_in); break;
+        default: launch_tiles<ExpertTq<151>>(a, n_in);
     }
 }
 

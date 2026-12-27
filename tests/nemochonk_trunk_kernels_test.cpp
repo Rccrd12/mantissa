@@ -12,7 +12,9 @@ static std::atomic<int> g_bad{0};
         if ((p) < g_lo || (p) + (n) > g_hi || reinterpret_cast<uintptr_t>(p) % (n)) ++g_bad; \
     } while (0)
 #include "expert_kernels.cuh"
+#include "expert_tiles.cuh"
 #include "trunk_head.cuh"
+#include "strata/artifact/hadamard.hpp"
 #include "strata/moe/cpu_lane.hpp"
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -443,6 +445,70 @@ template <class F> static void test_q8(const Format& f) {
     if (!ok) { std::printf("FAIL %s as Q8_0\n", f.name); ++fails; }
     if (g_bad) { std::printf("FAIL %s as Q8_0: %d loads out of the matrices or not aligned\n", f.name, g_bad.exchange(0)); ++fails; }
 }
+// k_expert_tiles: 128 rows of x and fewer, two experts, the products with the matrices' floats, or activated and rounded
+template <class F, int K, int N, bool ACT> static void test_tiles(const Format& f) {
+    constexpr int X = 5;
+    const int rows[] = {ACT ? 45 : 130, 3};
+    const size_t slot = row_bytes(f, K) * N;
+    Vec<uint8_t> all(slot * 2);
+    for (size_t b = 0; b < all.size(); b += slot) {
+        const auto w = matrix(f, K, N);
+        std::copy(w.begin(), w.end(), all.begin() + (long) b);
+    }
+    TileSet set{};
+    int units = 0, M = 0;
+    for (int e = 0; e < 2; ++e) {
+        set.w[e] = all.data() + (size_t) (1 - e) * slot;
+        for (int r = 0; r < rows[e]; r += TILE_ROWS) set.u[units++] = {e, M + r, std::min(TILE_ROWS, rows[e] - r)};
+        M += rows[e];
+    }
+    std::vector<int> pick(M);
+    for (int& p : pick) p = (int) (rng() % X);
+    const auto x = rnd((size_t) X * K);
+    Vec<int8_t> q((size_t) X * K);
+    Vec<float> s((size_t) X * (K / 128)), y((size_t) M * N, 1e30f), ys((size_t) M * (N / 128), 1e30f), signs(N);
+    for (float& g : signs) g = rng() & 1 ? 1.0f : -1.0f;
+    launch((X * (K / 128) + 7) / 8, 1, 256, [&] { k_tile_quant(x.data(), q.data(), s.data(), X * (K / 128)); });
+    Vec<int8_t> yq((size_t) M * N, 99);
+    g_lo = all.data();
+    g_hi = all.data() + all.size();
+    void* out = ACT ? (void*) yq.data() : (void*) y.data();
+    launch(units * (N / TILE_OUT), 1, TILE_WARPS * 32, [&] {
+        k_expert_tiles<F, K, N, ACT>(set, q.data(), s.data(), pick.data(), signs.data(), out, ys.data());
+    });
+    std::vector<float> w((size_t) N * K);
+    bool ok = true;
+    for (int e = 0, r0 = 0; e < 2; r0 += rows[e++]) {
+        CHECK(dequant(f, set.w[e], (size_t) N * K, w.data()));
+        std::vector<std::vector<float>> want(X);
+        for (int i = 0; i < X; ++i) {
+            auto& h = want[i];
+            h.resize(N);
+            for (int n = 0; n < N; ++n) {
+                double a = 0;
+                for (int k = 0; k < K; ++k) a += (double) w[(size_t) n * K + k] * q[(size_t) i * K + k] * s[(size_t) i * (K / 128) + k / 128];
+                h[n] = (float) a;
+            }
+            if (!ACT) continue;
+            for (float& v : h) v = std::max(16.0f * std::tanh(v / 16.0f), 0.0f), v *= v;
+            strata::hadamard128(h.data(), signs.data(), N);
+        }
+        for (int r = r0; r < r0 + rows[e]; ++r)
+            for (int b = 0; b < N / 128; ++b) {
+                const float* h = want[pick[r]].data() + b * 128;
+                float top = 0;
+                for (int i = 0; i < 128; ++i) top = std::max(top, std::fabs(h[i]));
+                for (int i = 0; i < 128; ++i) {
+                    const size_t at = (size_t) r * N + b * 128 + i;
+                    if (ACT) ok &= std::fabs(yq[at] * ys[(size_t) r * (N / 128) + b] - h[i]) <= 0.52f * top / 127.0f;
+                    else ok &= std::fabs(y[at] - h[i]) <= 1e-5f * top + 1e-6f;
+                }
+                if (ACT) ok &= std::fabs(ys[(size_t) r * (N / 128) + b] * 127.0f - top) <= 1e-4f * top;
+            }
+    }
+    if (!ok) { std::printf("FAIL %s on the tensor cores, %d in\n", f.name, K); ++fails; }
+    if (g_bad) { std::printf("FAIL %s on the tensor cores, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
+}
 template <class F> static void test_expert_format(const Format& f) {
     CHECK(F::BYTES == f.bytes && F::BLOCK == f.per);
     test_experts<F, 768, 4, 3, false>(f);
@@ -450,6 +516,10 @@ template <class F> static void test_expert_format(const Format& f) {
     test_cols<F, 768, 4, 3>(f);
     test_cols<F, 4096, 1, F::TRELLIS ? 4 : 2>(f);
     if constexpr (F::BLOCK == 128) test_q8<F>(f);
+    if constexpr (F::TRELLIS) {
+        test_tiles<F, 768, 512, true>(f);
+        test_tiles<F, 1024, 256, false>(f);
+    }
 }
 static void test_hidden() {
     const int F = 512, n = 3;

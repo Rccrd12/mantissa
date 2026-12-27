@@ -76,7 +76,7 @@ static Dim blockDim, gridDim;   // (one launch at a time)
 struct Warp {
     explicit Warp(int n) : sync(n) {}
     std::barrier<> sync;
-    uint32_t v[32] = {};
+    uint32_t v[32] = {}, m[32][6] = {};
 };
 static thread_local Warp* t_warp;
 static thread_local std::barrier<>* t_block;
@@ -95,6 +95,21 @@ template <class T> static T __shfl_down_sync(unsigned, T v, int o) { return warp
     uint32_t r = 0;
     for (int i = 0; i < 32; ++i) r |= (uint32_t) (warp_get<uint32_t>(b, i) & 1u) << i;
     return r & mask;
+}
+// mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32, c += a b^T: a [16][32], b [8][32], c [16][8], each lane with its fragments
+[[maybe_unused]] static void cpu_mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    const int lane = threadIdx.x & 31;
+    const uint32_t mine[6] = {a[0], a[1], a[2], a[3], b0, b1};
+    std::copy(mine, mine + 6, t_warp->m[lane]);
+    t_warp->sync.arrive_and_wait();
+    for (int l = 0; l < 4; ++l) {
+        const int row = lane / 4, col = lane % 4 * 2 + l % 2;
+        for (int k = 0; k < 8; ++k) {   // (words of four)
+            const uint32_t x = t_warp->m[row * 4 + k % 4][k / 4 * 2 + l / 2], y = t_warp->m[col * 4 + k % 4][4 + k / 4];
+            for (int i = 0; i < 4; ++i) c[l] += (int) (int8_t) (x >> (8 * i)) * (int8_t) (y >> (8 * i));
+        }
+    }
+    t_warp->sync.arrive_and_wait();
 }
 [[maybe_unused]] static void __syncwarp() { t_warp->sync.arrive_and_wait(); }
 static void __syncthreads() { t_block->arrive_and_wait(); }

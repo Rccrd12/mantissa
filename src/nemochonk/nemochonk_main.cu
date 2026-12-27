@@ -1070,6 +1070,9 @@ struct Engine : RowBufs {
     // written token's kernels (nemo::expert_cols), where MMQ has none for the type
     static constexpr int FEW_CACHED = 16;
     static constexpr int few_rows = 16;
+    // Gyro's types: tiles_min rows or more on the tensor cores as the file has them (nemo::expert_tiles; NEMO_TILES, 0: written
+    // out as Q8_0 for MMQ)
+    int tiles_min = env_int("NEMO_TILES", 16, 0, 1 << 20);
     // a pass of at most so many tokens has its experts brought from the pinned RAM by a kernel, faster than the copy engine; in
     // a longer one the GPU has the experts before them to compute meanwhile
     static constexpr int FETCH_MOST = 1024;
@@ -1084,6 +1087,10 @@ struct Engine : RowBufs {
     bool can_few(const Layer& l) const {
         return wide_experts(l) && trunk && nemo::expert_supported(l.up_type, latent, l.n_ff_exp) &&
                nemo::expert_supported(l.dn_type, l.n_ff_exp, latent);
+    }
+    bool can_tile(const Layer& l) const {
+        return tiles_min > 0 && can_few(l) && nemo::expert_tiles_supported(l.up_type, latent, l.n_ff_exp) &&
+               nemo::expert_tiles_supported(l.dn_type, l.n_ff_exp, latent);
     }
 #if defined(NEMO_MMQ)
     std::unique_ptr<strata::prefill::mmq::Context> mmq_ctx;
@@ -1105,7 +1112,7 @@ struct Engine : RowBufs {
     bool prof = false;
     double t_wait = 0, t_lane = 0, t_copy = 0, t_route = 0;
     long prof_tokens = 0;
-    long mmq_experts = 0, few_experts = 0;
+    long mmq_experts = 0, few_experts = 0, tile_experts = 0;
     // (a prompt's long batches: the fill threads' copies out of the map and their waits for the GPU, summed over the
     // threads; the ring loop's waits for a fill; the GPU's time on the grouped experts, from events)
     std::atomic<long long> fill_ns{0}, fillwait_ns{0};
@@ -2067,7 +2074,7 @@ struct Engine : RowBufs {
     // the counters, and with NEMO_PROFILE=1 where a token's time went
     void report() {
         std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU, %ld staged, %ld products on MMQ, %ld of "
-                     "few rows together\n", hits, misses, cpu_experts, staged_experts, mmq_experts, few_experts);
+                     "few rows together, %ld as they are on the tensor cores\n", hits, misses, cpu_experts, staged_experts, mmq_experts, few_experts, tile_experts);
         if (prof && prof_tokens > 0)
             std::fprintf(stderr, "nemochonk: per token: GPU waits %.1f ms, routing %.2f ms, CPU lane %.1f ms, copies %.1f ms\n",
                          1e3 * t_wait / prof_tokens, 1e3 * t_route / prof_tokens, 1e3 * t_lane / prof_tokens,
@@ -3348,7 +3355,9 @@ struct Engine : RowBufs {
         using strata::moe::Group;
         std::vector<Group> groups;   // (place: in the ring)
         const bool grouped = can_group(l), wide = grouped && wide_experts(l), few = grouped && can_few(l);
-        const auto is_few = [&](const Group& g) { return few && g.most < few_rows; };
+        const bool tiles = grouped && T <= RMAX && can_tile(l);
+        const int few_most = tiles ? tiles_min : few_rows;
+        const auto is_few = [&](const Group& g) { return few && g.most < few_most; };
         const auto in_slots = [&](const Group& g) { return (wide || is_few(g)) && g.i0 < (int) cached.size(); };   // (read there)
         const int n_items = (int) (cached.size() + copied.size());
         const auto item = [&](int i) -> const std::pair<int, int>& {
@@ -3359,10 +3368,11 @@ struct Engine : RowBufs {
             std::vector<int> rows;
             for (int i = 0; i < n_items; ++i) rows.push_back((int) by[item(i).first].size());
             // (those of few rows after them, on the weights as they are: several a launch, or alone)
-            const int least = few ? few_rows : wide ? mmq_min : 0, n_here = n_cached + n_pinned;
+            const int least = few ? few_most : wide ? mmq_min : 0, n_here = n_cached + n_pinned;
             for (const auto& [i0, i1] : {std::pair(0, n_cached), std::pair(n_cached, n_here), std::pair(n_here, n_items)}) {   // (each the most rows first)
                 const int big = (int) (std::partition_point(rows.begin() + i0, rows.begin() + i1, [&](int r) { return r >= least; }) - rows.begin());
-                strata::moe::add_groups(groups, rows, i0, big, wide ? std::min(most, tq_n) : most, RMAX);
+                if (tiles) strata::moe::add_few_groups(groups, rows, i0, big, i0 < n_cached ? nemo::EXPERT_TILES : most, RMAX, nemo::EXPERT_TILE_UNITS, 128);
+                else strata::moe::add_groups(groups, rows, i0, big, wide ? std::min(most, tq_n) : most, RMAX);
                 if (few) strata::moe::add_few_groups(groups, rows, big, i1, i0 < n_cached ? FEW_CACHED : most, RMAX, nemo::EXPERT_SET, nemo::EXPERT_COLS);
                 else strata::moe::add_groups(groups, rows, big, i1, 1, RMAX);
             }
@@ -3403,6 +3413,8 @@ struct Engine : RowBufs {
         if (std::any_of(groups.begin(), groups.end(), is_few)) nemo::trunk_quant(lat_b, false, g_qall, few_s, latent, T, s);
         else if (!grouped || std::any_of(groups.begin(), groups.end(), [&](const Group& g) { return wide && g.most < mmq_min; }))
             k::quantize_q8_1_rows(lat_b, T, latent, g_qall, s);
+        float* tile_s = tiles ? (float*) ((uint8_t*) mq_x + (size_t) T * latent) : nullptr;   // (the same for the tensor cores)
+        if (tiles) nemo::expert_tiles_quant(lat_b, T, latent, mq_x, tile_s, s);
         auto run = [&](int e, const uint8_t* d) {
           for (int q0 = 0; q0 < (int) by[e].size(); q0 += RMAX) {
             const int n = std::min(RMAX, (int) by[e].size() - q0), F = l.n_ff_exp;
@@ -3475,22 +3487,29 @@ struct Engine : RowBufs {
 #endif
         const auto run_group = [&](const Group& g) {
             const auto from = [&](int k) { return in_slots(g) ? (const uint8_t*) slot_ptr(cached[g.i0 + k].second) : in_ring(g, k); };
-            if (is_few(g)) {
-                const unsigned char* w[nemo::EXPERT_SET];
-                int rows[nemo::EXPERT_SET];
+            if (tiles || is_few(g)) {
+                constexpr int MOST = std::max(nemo::EXPERT_SET, nemo::EXPERT_TILES);
+                const unsigned char* w[MOST];
+                int rows[MOST];
                 for (int k = 0; k < g.n; ++k) { w[k] = from(k); rows[k] = (int) by[item(g.i0 + k).first].size(); }
                 const int F = l.n_ff_exp;
                 float* hs = (float*) (g_q3 + (size_t) g.rows * F);
-                nemo::expert_cols(l.up_type, w, rows, g.n, g_qall, few_s, g_tok + g.at, latent, F, g_t3, s);
-                nemo::expert_hidden(nullptr, g_t3, l.dn_signs, g_q3, hs, F, g.rows, s);
+                const bool tile = !is_few(g);
+                if (tile) {
+                    nemo::expert_tiles(l.up_type, w, rows, g.n, mq_x, tile_s, g_tok + g.at, latent, F, l.dn_signs, g_q3, hs, s);
+                } else {
+                    nemo::expert_cols(l.up_type, w, rows, g.n, g_qall, few_s, g_tok + g.at, latent, F, g_t3, s);
+                    nemo::expert_hidden(nullptr, g_t3, l.dn_signs, g_q3, hs, F, g.rows, s);
+                }
                 for (int k = 0; k < g.n; ++k) w[k] += l.up_bytes;
-                nemo::expert_cols(l.dn_type, w, rows, g.n, g_q3, hs, nullptr, F, latent, g_t4, s);
+                if (tile) nemo::expert_tiles(l.dn_type, w, rows, g.n, g_q3, hs, nullptr, F, latent, nullptr, g_t4, nullptr, s);
+                else nemo::expert_cols(l.dn_type, w, rows, g.n, g_q3, hs, nullptr, F, latent, g_t4, s);
                 if (g.n == 1)
                     k_scatter_axpy<<<nblk((long) g.rows * latent), TB, 0, s>>>(acc_b, g_t4, g_tok + g.at, g_w + g.at, g.rows, latent);
                 else
                     strata::moe::k_group_add<<<g.n_tok, strata::moe::GROUP_BLOCK, 0, s>>>(
                         g_t4, g_grp + np + g.tok, g_grp + np + g.tok + g.n_tok, g_grp + g.at, g_w + g.at, acc_b, latent);
-                few_experts += g.n;
+                (tile ? tile_experts : few_experts) += g.n;
                 return;
             }
             if (g.n == 1) return run(item(g.i0).first, from(0));
