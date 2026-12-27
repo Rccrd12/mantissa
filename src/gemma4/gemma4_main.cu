@@ -2358,6 +2358,97 @@ struct Engine {
     void mv(const DW& w, const float* xin, float* yout, int ncols = 1, bool same_x = false) {
         mv_raw(w.p, w.type, w.n_in, w.n_out, xin, yout, ncols, same_x);
     }
+    // Matrices that read the same x (q, k and v; a gate and its up), those of a type in one launch: the bits mv gives, and
+    // the GPU not empty between them
+    struct Out { const DW* w; float* y; };
+    bool join_on = true;
+    void mv_same(std::initializer_list<Out> to, const float* xin, int ncols) {
+        const Out* o = to.begin();
+        const int n = (int) to.size();
+        q8_from = nullptr;
+        uint32_t done = 0;
+        for (int i = 0; i < n; ++i) {
+            if (done >> i & 1u) continue;
+            const DW& w = *o[i].w;
+            k::MmvqPart part[3];
+            uint32_t group = 0;
+            int ng = 0;
+            for (int j = i; j < n && ng < 3; ++j)
+                if (!(done >> j & 1u) && o[j].w->type == w.type && o[j].w->n_in == w.n_in) {
+                    part[ng++] = {o[j].w->p, o[j].y, o[j].w->n_out};
+                    group |= 1u << j;
+                }
+            if (ng > 1 && join_on && ncols <= 8 && k::native_mmvq_joins(w.type, w.n_in)) {
+                quant(xin, w.n_in, ncols, true);
+                if (k::native_mmvq_join(w.type, part, ng, q8, w.n_in, ncols, s)) { done |= group; continue; }
+            }
+            mv(w, xin, o[i].y, ncols, q8_from == xin);
+        }
+    }
+    // x's int8 copy in q8, unless it is there (same_x: x is what it was)
+    void quant(const float* x, int n_in, int cols, bool same_x) {
+        if (same_x && q8_from == x && q8_nin == n_in && q8_cols == cols) return;
+        k::native_quantize_q8_1(x, q8, n_in, cols, s);
+        q8_from = x;
+        q8_nin = n_in;
+        q8_cols = cols;
+    }
+    // MANTISSA_G4_JOIN=2 (a trial's check): every layer's joined products against each alone, bit for bit, and both times
+    void join_check() {
+        std::vector<std::vector<DW>> sets;
+        auto dw = [](const strata::blocks::Linear& l) { DW d; d.p = l.w; d.type = l.type; d.n_in = l.n_in; d.n_out = l.n_out; return d; };
+        for (const Layer& l : L) {
+            if (l.mla) sets.push_back({l.mw.q_a.w ? dw(l.mw.q_a) : dw(l.mw.q), dw(l.mw.kv_a)});
+            else if (l.has_v) sets.push_back({l.q, l.k, l.v});
+            else sets.push_back({l.q, l.k});
+            if (l.gate.p) sets.push_back({l.gate, l.up});
+            if (l.shg.p) sets.push_back({l.shg, l.shu});
+        }
+        size_t in = 0, out = 0;
+        for (const auto& v : sets) {
+            size_t o = 0;
+            for (const DW& w : v) in = std::max(in, (size_t) w.n_in), o += (size_t) w.n_out;
+            out = std::max(out, o);
+        }
+        std::vector<float> xs(in * 8), a(out * 8), b(out * 8);
+        std::mt19937 rng(1);
+        for (float& v : xs) v = (float) ((int) (rng() % 4001) - 2000) / 1000.0f;
+        float *x = nullptr, *y = nullptr;
+        CK(cudaMalloc(&x, xs.size() * 4));
+        CK(cudaMalloc(&y, a.size() * 4));
+        CK(cudaMemcpy(x, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice));
+        const bool was = join_on;
+        for (const int T : {1, 5}) {
+            double ms[2] = {0, 0};
+            long other = 0, joined = 0, n = 0;
+            for (const auto& v : sets) {
+                size_t total = 0;
+                Out o[3];
+                for (size_t i = 0; i < v.size(); ++i) { o[i] = {&v[i], y + total * T}; total += (size_t) v[i].n_out; }
+                auto run = [&](bool on, std::vector<float>& to) {
+                    join_on = on;
+                    auto one = [&] { v.size() == 3 ? mv_same({o[0], o[1], o[2]}, x, T) : mv_same({o[0], o[1]}, x, T); };
+                    one();
+                    CK(cudaStreamSynchronize(s));
+                    const double t0 = now_s();
+                    for (int i = 0; i < 20; ++i) one();
+                    CK(cudaStreamSynchronize(s));
+                    ms[on] += (now_s() - t0) / 20 * 1e3;
+                    CK(cudaMemcpy(to.data(), y, total * T * 4, cudaMemcpyDeviceToHost));
+                };
+                run(false, a);
+                run(true, b);
+                joined += v[0].type == v[1].type && k::native_mmvq_joins(v[0].type, v[0].n_in);
+                n += (long) (total * T);
+                for (size_t i = 0; i < total * T; ++i) other += std::memcmp(&a[i], &b[i], 4) != 0;
+            }
+            std::fprintf(stderr, "gemma4: join check: %d tokens, %zu groups of products, %ld joined: %ld of %ld values with other bits; %.3f ms each alone, %.3f joined\n",
+                         T, sets.size(), joined, other, n, ms[0], ms[1]);
+        }
+        join_on = was;
+        CK(cudaFree(x));
+        CK(cudaFree(y));
+    }
     const float* q8_from = nullptr;   // what q8 holds: mv_vec's input, its width and columns
     int q8_nin = 0, q8_cols = 0;
     void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1,
@@ -5120,10 +5211,9 @@ struct Engine {
                     die("layer " + std::to_string(li) + ": the GQA block refused it");
             } else {
                 rms(h, l.attn_norm, x, E, T);
-                mv(l.q, x, q, T);
-                mv(l.k, x, kk, T, true);
-                if (l.has_v) mv(l.v, x, vv, T, true);
-                else pass_copy(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice);
+                if (l.has_v) mv_same({{&l.q, q}, {&l.k, kk}, {&l.v, vv}}, x, T);
+                else mv_same({{&l.q, q}, {&l.k, kk}}, x, T);
+                if (!l.has_v) pass_copy(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice);
                 const int n_rot = l.rot ? (l.swa ? c.rot_swa : c.rot_full) : 0;   // (0: a NoPE layer)
                 const double base = l.swa ? c.base_swa : c.base_full;
                 const float* fac = l.swa ? nullptr : rope_freqs;
@@ -5234,8 +5324,7 @@ struct Engine {
             chk_what = "dense MLP";
             auto dense_mlp = [&] {   // Gemma 4's dense MLP, beside the experts on the same input
                 if (!fuse_norms) rms(a, l.ffn_norm, y, E, T);
-                mv(l.gate, y, g1, T);
-                mv(l.up, y, u1, T, true);
+                mv_same({{&l.gate, g1}, {&l.up, u1}}, y, T);
                 k_gelu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
                 if (!fuse_norms) rms(mlp, l.post_ffw1, mlp, E, T);
@@ -5246,8 +5335,7 @@ struct Engine {
             mark(1);
             if (l.dense) {   // a dense SwiGLU layer: h = a + down(silu(gate y) * up y), y = rms(a) * ffn_norm
                 rms(a, l.ffn_norm, y, E, T);
-                mv(l.gate, y, g1, T);
-                mv(l.up, y, u1, T);
+                mv_same({{&l.gate, g1}, {&l.up, u1}}, y, T);
                 k_silu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
                 k_add<<<nblk(T * E), TB, 0, s>>>(a, mlp, h, T * E);
@@ -5267,8 +5355,7 @@ struct Engine {
             if (c.gemma && !fuse_norms) rms(a, l.pre_ffw2, z, E, T);
             // the shared experts (a plain MoE's), on the experts' input: in a dev pass while the CPU computes its experts
             auto shared_experts = [&] {
-                mv(l.shg, z, g1, T);
-                mv(l.shu, z, u1, T);
+                mv_same({{&l.shg, g1}, {&l.shu, u1}}, z, T);
                 k_silu_mul<<<nblk(T * l.shg.n_out), TB, 0, s>>>(g1, u1, m1, T * l.shg.n_out);
                 mv(l.shd, m1, mlp, T);
             };
@@ -5607,7 +5694,7 @@ struct Engine {
         if (graph) {
             *h_pos = pos0;
             const int gkey = T * 16 + (lite_now ? 4 * lite : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0) +
-                             ((split_on(T) ? split_now : 0) + 101 * ahead_now + 1717 * kern_now) * 4096 + (head.tiles ? 1 << 28 : 0);   // (a request may change these two)
+                             ((split_on(T) ? split_now : 0) + 101 * ahead_now + 1717 * kern_now) * 4096 + (head.tiles ? 1 << 28 : 0) + (join_on ? 1 << 27 : 0);   // (a request may change these two)
             auto it = gexec.find(gkey);
             if (it == gexec.end()) {
                 cudaGraph_t gr = nullptr;
@@ -6008,8 +6095,7 @@ struct Engine {
                 mv(l.o, m_att, m_o);
                 k_add_rms<<<1, TB, 0, s>>>(m_x, m_o, l.post_attn, m_a, mE, c.eps, nullptr);
                 rms(m_a, l.ffn_norm, m_y, mE);
-                mv(l.gate, m_y, m_g);
-                mv(l.up, m_y, m_u);
+                mv_same({{&l.gate, m_g}, {&l.up, m_u}}, m_y, 1);
                 k_gelu_mul<<<nblk(l.gate.n_out), TB, 0, s>>>(m_g, m_u, m_m, l.gate.n_out);
                 mv(l.down, m_m, m_f);
                 k_add_rms<<<1, TB, 0, s>>>(m_a, m_f, l.post_ffw, m_x, mE, c.eps, l.out_scale);
@@ -6116,11 +6202,11 @@ struct Engine {
 // (tools/gemma4/ab_requests.py): split= and ahead= in the place of MANTISSA_G4_SPLIT and _AHEAD, up to what the engine
 // was started with.
 struct Ways {
-    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1;
+    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1, join = 1;
     bool take(const std::string& kv) {
         const size_t eq = kv.find('=');
         const std::string k = kv.substr(0, eq);
-        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : nullptr;
+        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : k == "join" ? &join : nullptr;
         if (to && eq != std::string::npos) *to = std::atoi(kv.c_str() + eq + 1);
         return to != nullptr;
     }
@@ -6128,6 +6214,8 @@ struct Ways {
         e.move_ways(split < 0 ? e.split_pct : std::min(split, 100), ahead < 0 ? e.ahead_max : ahead, kern);
         e.old_rows = old != 0;
         e.lane_one = lane != 0;
+        e.join_on = join != 0;
+        k::native_mmvq_join_off(join == 0);
         e.rest_set(rest < 0 ? e.rest_mode : rest);
         if (two >= 0) e.head_way(two != 0);
         if (more >= 0) e.rest_use(more != 0);
@@ -6286,6 +6374,7 @@ int main(int argc, char** argv) {
     e.any_arch = any_arch;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
+    if (const char* v = std::getenv("MANTISSA_G4_JOIN"); v && std::atoi(v) == 2) e.join_check();
     e.head_start();
     e.cache_rest();
     if (eos.empty()) {

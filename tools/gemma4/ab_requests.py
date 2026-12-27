@@ -24,13 +24,13 @@ from pathlib import Path
 
 def keys_of(arm):
     """An arm's request keys: everything the engine's switches turned on, but what the arm names."""
-    k = {"split": 0, "ahead": 0, "kernel": 0, "rest": 0, "head2": 0, "more": 0, "lane1": 0}
+    k = {"split": 0, "ahead": 0, "kernel": 0, "rest": 0, "head2": 0, "more": 0, "lane1": 0, "join": 0}
     for part in arm.split("+"):
         if part in ("base", ""):
             continue
         if part == "nomtp":
             k["mtp"] = 0
-        elif part in ("head2", "more", "lane1"):
+        elif part in ("head2", "more", "lane1", "join"):
             k[part] = 1
         elif part == "oldrows":
             k["oldrows"] = 1
@@ -197,7 +197,7 @@ def main():
         prompts = {p: prompts[p] for p in a.only.split(",")}
     arms = a.arms.split(",")
     keys = {arm: keys_of(arm) for arm in arms}
-    env = {"MANTISSA_G4_STATS": "1", "MANTISSA_G4_HEAD2": "2", "MANTISSA_G4_SPLIT": str(max(k["split"] for k in keys.values())),
+    env = {"MANTISSA_G4_STATS": "1", "MANTISSA_G4_HEAD2": "2", "MANTISSA_G4_JOIN": "2", "MANTISSA_G4_SPLIT": str(max(k["split"] for k in keys.values())),
            "MANTISSA_G4_AHEAD": str(max(k["ahead"] for k in keys.values())), **dict(x.split("=", 1) for x in a.env)}
     if any(k["more"] for k in keys.values()):
         env.setdefault("MANTISSA_G4_VRAM_KEEP_MB", "200")

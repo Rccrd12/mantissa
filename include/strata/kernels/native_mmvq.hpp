@@ -110,5 +110,12 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
+// Up to three matrices of one type and n_in times the same x, in one launch: each part's y as native_mmvq fills it, to
+// the bit, and the GPU doesn't run empty between one matrix and the next.  False, and nothing launched, for a type or
+// a shape it does not take (native_mmvq_joins).
+struct MmvqPart { const void* w; float* y; int n_out; };
+bool native_mmvq_joins(int ggml_type, int n_in) noexcept;
+void native_mmvq_join_off(bool off);   // (a trial's switch)
+bool native_mmvq_join(int ggml_type, const MmvqPart* parts, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
 
 } // namespace strata::kernels
