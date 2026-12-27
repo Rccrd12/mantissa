@@ -1170,11 +1170,12 @@ __global__ void __launch_bounds__(256) tq2t_rows_kernel(const unsigned long long
                                                         const int32_t* __restrict__ grp_start,
                                                         const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent,
                                                         const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                        float* __restrict__ out, float* __restrict__ up) { STRATA_PDL_ENTRY();
+                                                        float* __restrict__ out, float* __restrict__ up) { STRATA_PDL_WEIGHTS_FIRST();
+    __shared__ uint4 buf[256];
+    buf[threadIdx.x] = ((const uint4*) tq_lut_i8)[threadIdx.x];   // (a constant: it is in before the wait is over)
+    STRATA_PDL_ENTRY();
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
-    __shared__ uint4 buf[256];
-    buf[threadIdx.x] = ((const uint4*) tq_lut_i8)[threadIdx.x];
     __syncthreads();
     const uint16_t* lut = (const uint16_t*) buf;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;

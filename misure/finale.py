@@ -36,7 +36,7 @@ HERE = Path.cwd()
 sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
-CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity")}
+CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity", "dense_tc_parity", "fused_gr_q8_parity")}
 EXTRA = {"prova": ("tq_banco", "cache_banco", "cpu_banco")}
 T0 = time.time()
 
@@ -46,6 +46,7 @@ def git(*args):
 
 
 def costruisci(a):
+    kind = "nuovo" if a.dove.startswith("nuovo") else "prova"   # (prova-prima, nuovo-2: other folders of the same kind)
     steps = (SRC / "costruisci-misure.bat").read_text(encoding="utf-8")
     if steps.count("--target mantissa ") != 2 or "-DSTRATA_BUILD_TESTS=OFF" not in steps:
         sys.exit("costruisci-misure.bat doesn't build the engine alone, as expected")
@@ -53,7 +54,7 @@ def costruisci(a):
     git("fetch", "-q", "origin", f"+{BRANCH}:refs/remotes/origin/{BRANCH}")
     git("checkout", "-q", "--force", "--detach", a.commit)
     mine = SRC / "costruisci-finale.bat"
-    mine.write_text(steps.replace("--target mantissa ", f"--target mantissa {' '.join(CHECKS[a.dove] + EXTRA.get(a.dove, ()))} "), encoding="utf-8")
+    mine.write_text(steps.replace("--target mantissa ", f"--target mantissa {' '.join(CHECKS[kind] + EXTRA.get(kind, ()))} "), encoding="utf-8")
     try:
         if subprocess.run(["cmd", "/c", str(mine)], cwd=SRC).returncode:
             sys.exit("the build stopped")
@@ -61,11 +62,11 @@ def costruisci(a):
         mine.unlink(missing_ok=True)
     to = BIN / a.dove
     to.mkdir(parents=True, exist_ok=True)
-    for n in ("mantissa", *CHECKS[a.dove], *EXTRA.get(a.dove, ())):
+    for n in ("mantissa", *CHECKS[kind], *EXTRA.get(kind, ())):
         shutil.copy2(next(p for p in (SRC / "build").rglob(n + ".exe") if p.is_file()), to / (n + ".exe"))
     (to / "commit.txt").write_text(git("rev-parse", "HEAD") + "\n", encoding="utf-8")
     print(f"ready in {to}: {git('rev-parse', '--short', 'HEAD')}, {time.time() - T0:.0f} s", flush=True)
-    for n in CHECKS[a.dove]:
+    for n in CHECKS[kind]:
         r = subprocess.run([str(to / (n + ".exe"))], cwd=SRC, env={**os.environ, "MANTISSA_PDL": "1"}, capture_output=True, text=True, errors="replace")
         lines = r.stdout.splitlines()
         print("\n".join([f"## {n}: exit {r.returncode}", *(x for x in lines if "FAIL" in x or "drawn drafts" in x), *lines[-1:], *r.stderr.splitlines()[-3:]]), flush=True)
