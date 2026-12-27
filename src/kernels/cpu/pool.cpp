@@ -7,6 +7,7 @@
 #include <cmath>
 #include <chrono>
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/cpu_rest.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -312,8 +313,8 @@ void ExpertPool::worker(int id) {
     // first call, which is the good case; a version that deadlocked on the second would be far worse.
     parked_.fetch_add(1, std::memory_order_acq_rel);
     for (;;) {
-        // Park: wait for work.  `_mm_pause` rather than a bare spin because it yields the pipeline to the
-        // sibling hyperthread; `epoch_` is bumped once per LAYER, not once per expert, so most of these
+        // Park: wait for work.  A rest until `epoch_` is written (cpu_rest.hpp), or `_mm_pause` rather than a bare
+        // spin because it yields the pipeline to the sibling hyperthread; `epoch_` is bumped once per LAYER, not once per expert, so most of these
         // iterations are spent here with nothing to do.
         //
         // **AND NOTHING ELSE HAPPENS IN HERE.**  This loop used to do `pauses_.fetch_add(1)` on every iteration
@@ -327,8 +328,8 @@ void ExpertPool::worker(int id) {
         uint32_t spins = 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
-            strata_cpu_pause();
-            if ((++spins & 1023u) != 0) continue;
+            spins += strata_cpu_wait(&epoch_, seen);
+            if ((spins & 1023u) != 0) continue;
             if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
             std::unique_lock<std::mutex> lk(sleep_mu_);
             wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
@@ -384,9 +385,9 @@ void ExpertPool::wait_parked(const char* what) {
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     uint32_t spins = 0;
     std::chrono::steady_clock::time_point t0{};
-    while (parked_.load(std::memory_order_acquire) != (uint32_t) n_) {
-        strata_cpu_pause();
-        if ((++spins & 1023u) != 0) continue;
+    for (uint32_t in; (in = parked_.load(std::memory_order_acquire)) != (uint32_t) n_;) {
+        spins += strata_cpu_wait(&parked_, in);
+        if ((spins & 1023u) != 0) continue;
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u) t0 = now;
         else if (now - t0 > kStall) {
@@ -407,8 +408,8 @@ void ExpertPool::wait_done(int n) {
     for (;;) {
         const uint32_t d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
-        strata_cpu_pause();
-        if ((++spins & 1023u) != 0) continue;
+        spins += strata_cpu_wait(&done_, d);
+        if ((spins & 1023u) != 0) continue;
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u || d != seen) { t0 = now; seen = d; }     // progress restarts the clock
         else if (now - t0 > kStall) {

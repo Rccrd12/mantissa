@@ -1254,15 +1254,25 @@ class _Asks:
         self.lock, self.waiting, self.allowed = threading.Lock(), {}, set()   # allowed: chats said Allow for this chat
         self.tools_allowed = set()                 # (chat, MCP tool) said Allow for this chat
 
-    def open(self, chat: str, call: str):
+    def open(self, chat: str | None, call: str, command: bool = False):
         import threading
         with self.lock:
-            self.waiting[(chat, call)] = {"event": threading.Event(), "answer": None}
+            self.waiting[(chat, call)] = {"event": threading.Event(), "answer": None, "command": command}
             return self.waiting[(chat, call)]
+
+    def _of(self, chat: str, call: str):
+        # (a request with the chat's files off names no chat: its call's own random id is enough)
+        return self.waiting.get((chat, call)) or self.waiting.get((None, call))
+
+    def is_command(self, chat: str, call: str) -> bool:
+        """Whether that card is a command's: only a device that may reach this PC's files answers it."""
+        with self.lock:
+            w = self._of(chat, call)
+            return w is not None and w["command"]
 
     def answer(self, chat: str, call: str, answer: str) -> bool:
         with self.lock:
-            w = self.waiting.get((chat, call))
+            w = self._of(chat, call)
             if w is None:
                 return False
             w["answer"] = answer
@@ -1301,13 +1311,14 @@ class ChatTools:
     and the chat's folder of copies.  It answers as McpHub does: `settings`, `routes()`, `call()`."""
 
     def __init__(self, hub, workspaces: Workspaces | None, chat: str | None, may_copy: bool, commands: bool = False,
-                 mode: str = "ask", agent=None, asks_tools: bool = True, turn: str | None = None):
+                 mode: str = "ask", agent=None, asks_tools: bool = True, turn: str | None = None, watch=None):
         from serve import agent as A
         self.hub, self.workspaces, self.chat, self.may_copy = hub, workspaces, chat, may_copy
         self.turn = turn if isinstance(turn, str) and turn else None   # the answer: what it changes can be undone
         self.mode = A.mode_of(mode)                # the chat's permissions: chat, ask or run (serve/agent.py)
         self.agent = agent                         # the plan and the guards the tool loop asks (run_with_mcp)
         self.asks_tools = asks_tools               # (an app that sends no permissions: MCP tools run as they always did)
+        self.watch = watch                         # what looks for orders in the tools' results (serve/injection.py), or None
         self.commands = commands and self.workspaces is not None and bool(chat) and self.mode != "chat"
         self.call_id, self.asking = None, None   # the call running, and the card it waits on (run_with_mcp shows it)
         self.refused = 0                           # commands in a row the sandbox refused something (REFUSED_MAX)
@@ -1334,8 +1345,8 @@ class ChatTools:
         """Waits for the user's click on a card (the tool loop shows `asking`): the answer, or None."""
         import time
         call = self.call_id or f"c{int(time.monotonic() * 1000)}"
-        w = ASKS.open(self.chat, call)
-        self.asking = card
+        w = ASKS.open(self.chat, call, command="command" in card)
+        self.asking = {**card, "alert": True} if self.alert else card
         try:
             waited = 0.0
             while not w["event"].wait(0.5):
@@ -1347,10 +1358,19 @@ class ChatTools:
             ASKS.close(self.chat, call)
         return w["answer"]
 
+    def _says(self, what: str, name: str) -> bool:
+        f = getattr(self.hub, what, None)
+        return bool(f(name)) if callable(f) else False
+
     def _read_only(self, name: str) -> bool:
         """A tool that only reads (its server says so); a hub that can't tell: none is."""
-        f = getattr(self.hub, "read_only", None)
-        return bool(f(name)) if callable(f) else False
+        return self._says("read_only", name)
+
+    @property
+    def alert(self) -> bool:
+        """The chat read something that gives the model orders, and the user didn't call it safe (serve/injection.py):
+        what may leave the chat waits for a click, in every permission."""
+        return self.watch is not None and self.watch.alert
 
     def begin(self, call_id: str):
         """The tool loop names the call it is about to run (a command's card is answered by it)."""
@@ -1381,8 +1401,8 @@ class ChatTools:
                               "and no more will in this answer. Stop trying other ways: tell the user what failed "
                               "and what they can do.")
         # Ask: a command in the sandbox runs without a card (the copies only, no internet); one that wants the internet
-        # asks every time.  Run never asks.  (serve/agent.py)
-        if internet and self.mode != "run":
+        # asks every time.  Run asks only on alert.  (serve/agent.py)
+        if internet and (self.mode != "run" or self.alert):
             answer = self._card({"command": command, "reason": reason[:300], "internet": internet}, cancel)
             if answer not in ("once", "chat"):
                 return out(False, "The user didn't allow this command: it didn't run. Don't run it another way; ask "
@@ -1397,7 +1417,7 @@ class ChatTools:
                 pass
         # running: its card shows Stop (answered "stop" by the page), and the chat's own stop ends it too
         call = self.call_id or f"c{int(t0 * 1000)}"
-        w = ASKS.open(self.chat, call)
+        w = ASKS.open(self.chat, call, command=True)
         self.asking = {"command": command, "reason": reason[:300], "internet": internet, "running": True}
 
         class _Stop:
@@ -1420,6 +1440,31 @@ class ChatTools:
         return out(ran.ok, text, files, ran.code if ran_out else None)
 
     def call(self, name: str, arguments, cancel=None) -> dict:
+        """One tool call, its result looked at for orders to the model (the plan's and the changes' are Mantissa's words)."""
+        from serve import agent as A
+        r = self._call(name, arguments, cancel)
+        if self.watch is None or name == A.PLAN or name in CHANGES:
+            return r
+        args = arguments if isinstance(arguments, dict) else {}
+        s = self.hub.routes().get(name, (None, name))[0] if self.hub is not None and name not in NAMES else None
+        source = (s.name if s else "A command" if name == RUN else
+                  next((str(args[k]) for k in ("path", "url") if args.get(k)), name))
+        return self.watch.result(r, source)
+
+    def _asks_first(self, name: str, arguments) -> dict | None:
+        """The card a call of the hub's waits on, or None.  Ask: an MCP tool that acts, once for the chat if the user says
+        so.  On alert, in every permission and every time: the web, and an MCP tool that may reach outside."""
+        if self.hub is None or name in NAMES or name == RUN:
+            return None
+        acts = (self.mode == "ask" and self.asks_tools and not self._read_only(name)
+                and (self.chat, name) not in ASKS.tools_allowed)
+        if not acts and not (self.alert and not self._says("stays_here", name)):
+            return None
+        s, tool = self.hub.routes().get(name, (None, name))
+        return {"tool": tool, "server": s.name if s else None, "name": name,
+                "arguments": arguments if isinstance(arguments, dict) else {}}
+
+    def _call(self, name: str, arguments, cancel=None) -> dict:
         import time
         from serve import agent as A
         t0 = time.monotonic()
@@ -1435,16 +1480,14 @@ class ChatTools:
         if self.mode == "chat" and (name in CHANGES or name == RUN):
             return out(False, "error: the chat's permissions are Chat: you can't change files or run commands. Make "
                               "the plan with update_plan and tell the user they can start it.")
-        if (self.hub is not None and name not in NAMES and name != RUN and self.mode == "ask" and self.asks_tools
-                and not self._read_only(name) and (self.chat, name) not in ASKS.tools_allowed):
-            # an MCP tool that acts outside the copies, with the user's rights: the user's click first
-            s, tool = self.hub.routes().get(name, (None, name))
-            answer = self._card({"tool": tool, "server": s.name if s else None, "name": name,
-                                 "arguments": arguments if isinstance(arguments, dict) else {}}, cancel)
+        card = self._asks_first(name, arguments)
+        if card is not None:                           # it acts outside the copies: the user's click first
+            alert = self.alert
+            answer = self._card(card, cancel)
             if answer not in ("once", "chat"):
                 return out(False, "The user didn't allow this tool: it didn't run. Don't try it another way; ask the "
                                   "user, or go on without it.")
-            if answer == "chat":                       # Allow for this chat: this tool, until Mantissa quits
+            if answer == "chat" and not alert:         # Allow for this chat: this tool, until Mantissa quits
                 ASKS.tools_allowed.add((self.chat, name))
         if self.commands and name == RUN:
             return self.run_command(arguments if isinstance(arguments, dict) else {}, cancel)

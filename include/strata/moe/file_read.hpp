@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -34,14 +35,17 @@ public:
     FileReads(const FileReads&) = delete;
     FileReads& operator=(const FileReads&) = delete;
     ~FileReads() { close(); }
-    // false: a file didn't open, and read() reads nothing
-    bool open(const std::vector<std::string>& files, int n_threads) {
+    // false: a file didn't open, and read() reads nothing.  direct: past the system's file cache, for what the process
+    // keeps itself (cached too, it would take twice the RAM and push out the rest of the file); on Windows only
+    bool open(const std::vector<std::string>& files, int n_threads, bool direct = false) {
         close();
         n_files_ = files.size();
+        direct_ = direct;
         for (int t = 0; t < n_threads; ++t)
             for (const std::string& f : files) {
 #if defined(_WIN32)
-                const Handle h = CreateFileA(f.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+                const Handle h = CreateFileA(f.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                             direct ? FILE_FLAG_NO_BUFFERING : 0, nullptr);
                 if (h == INVALID_HANDLE_VALUE) { close(); return false; }
 #else
                 const Handle h = ::open(f.c_str(), O_RDONLY);
@@ -56,23 +60,15 @@ public:
     bool read(int t, int f, uint64_t at, void* dst, size_t n) const {
         const size_t k = (size_t) t * n_files_ + (size_t) f;
         if (f < 0 || (size_t) f >= n_files_ || k >= h_.size()) return false;
-        uint8_t* d = (uint8_t*) dst;
-        while (n > 0) {
-#if defined(_WIN32)
-            OVERLAPPED ov{};
-            ov.Offset = (DWORD) at;
-            ov.OffsetHigh = (DWORD) (at >> 32);
-            DWORD got = 0;
-            const DWORD ask = (DWORD) (n < ((size_t) 1 << 30) ? n : (size_t) 1 << 30);
-            if (!ReadFile(h_[k], d, ask, &got, &ov) || got == 0) return false;
-#else
-            const ssize_t got = ::pread(h_[k], d, n, (off_t) at);
-            if (got <= 0) return false;
-#endif
-            d += got;
-            at += (uint64_t) got;
-            n -= (size_t) got;
-        }
+        if (!direct_) return read_all(h_[k], at, dst, n, n);
+        // (whole pages into a buffer that starts at one; the file's last page may be shorter)
+        thread_local std::vector<uint8_t> room;
+        const uint64_t from = at / PAGE * PAGE;
+        const size_t skip = (size_t) (at - from), pages = (skip + n + PAGE - 1) / PAGE * PAGE;
+        if (room.size() < pages + PAGE) room.resize(pages + PAGE);
+        uint8_t* b = room.data() + (PAGE - (uintptr_t) room.data() % PAGE) % PAGE;
+        if (!read_all(h_[k], from, b, pages, skip + n)) return false;
+        std::memcpy(dst, b + skip, n);
         return true;
     }
 
@@ -82,6 +78,29 @@ private:
 #else
     using Handle = int;
 #endif
+    static constexpr size_t PAGE = 4096;
+    // up to n bytes, at least `least`
+    static bool read_all(Handle h, uint64_t at, void* dst, size_t n, size_t least) {
+        uint8_t* d = (uint8_t*) dst;
+        for (size_t have = 0; have < least;) {
+#if defined(_WIN32)
+            OVERLAPPED ov{};
+            ov.Offset = (DWORD) at;
+            ov.OffsetHigh = (DWORD) (at >> 32);
+            DWORD got = 0;
+            const DWORD ask = (DWORD) (n < ((size_t) 1 << 30) ? n : (size_t) 1 << 30);
+            if (!ReadFile(h, d, ask, &got, &ov) || got == 0) return false;
+#else
+            const ssize_t got = ::pread(h, d, n, (off_t) at);
+            if (got <= 0) return false;
+#endif
+            d += got;
+            at += (uint64_t) got;
+            n -= (size_t) got;
+            have += (size_t) got;
+        }
+        return true;
+    }
     void close() {
         for (const Handle h : h_)
 #if defined(_WIN32)
@@ -94,6 +113,7 @@ private:
     }
     std::vector<Handle> h_;   // [thread][file]
     size_t n_files_ = 0;
+    bool direct_ = false;
 };
 
 }  // namespace strata::moe

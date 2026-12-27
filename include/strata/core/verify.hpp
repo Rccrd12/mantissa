@@ -95,6 +95,10 @@ public:
         hist_len_ = history_len;
         if (next_) next_->set_history(history, history_len);
     }
+    /// The next window's first `rows` drafts were drawn, draft t from the list q[t] (MtpDrafter::set_draw): a sampled request
+    /// then keeps each with the chance min(1, p / q) and draws the token from what is left where it doesn't
+    /// (sample_verify), so its tokens are spread as without drafts and more drafts hold.  One window only; one stage.
+    void set_drawn(const strata::kernels::SpecList* q, int rows) { drawn_ = q; drawn_n_ = q != nullptr ? rows : 0; }
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
@@ -134,10 +138,8 @@ public:
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err, bool defer = false);
     /// `defer`: the commit graph is launched but not waited for (one host sync less a round).  The next `run`
-    /// waits for it; so does `finish_commit`.  `commit_event` is recorded after it, for a stream that must follow
-    /// it (the MTP drafter's round).
+    /// waits for it; so does `finish_commit`.  The MTP drafter's round reads nothing it writes: they run side by side.
     bool finish_commit(std::string& err);
-    cudaEvent_t commit_event() const { return commit_pending_ ? commit_ev_ : nullptr; }
 
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
@@ -148,6 +150,8 @@ public:
     /// The last window's head logits, rows [0, rows) (n_vocab floats each, raw: before any sampling), copied to
     /// `host`; valid until the next `run` (--dump-logits, issue #658).
     bool read_head_logits(int rows, float* host, std::string& err);
+    /// Whether the head's logits get the language correction (MANTISSA_LANGFIX).
+    bool langfix() const { return lf_on_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -186,6 +190,9 @@ private:
     }();   ///< greedy by default; per-request via set_sampling
     const int32_t* hist_d_ = nullptr;   ///< penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
+    const strata::kernels::SpecList* drawn_ = nullptr;   ///< set_drawn
+    int drawn_n_ = 0;
+    int32_t* h_draft_ = nullptr; int32_t* m_draft_ = nullptr;   ///< the window's drafts for it (mapped)
     bool head_sampling_ = true;          ///< set_head_sampling
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     bool no_pcie_ = false;                ///< set_no_pcie: the windows are captured without the PCIe share's path
@@ -234,6 +241,8 @@ private:
     cudaStream_t side_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     int side_blocks_ = 0;
+    cudaStream_t shared_cs_ = nullptr;    ///< the shared expert's, beside the layer's experts (null: after them)
+    cudaEvent_t ev_shared_[2] = {};
     bool commit_pending_ = false;
 
     // mapped staging (host pointer, device alias)
@@ -284,6 +293,7 @@ private:
     uint8_t* nat_xq_ = nullptr;   // plan v0.3 P6: q8_1 activations for a native pack's grouped experts
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
+    float *head_gated_ = nullptr;         ///< the final mixer's gates, T rows
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     bool lf_on_ = false;      ///< MANTISSA_LANGFIX: the head's logits get the language correction (kernels/langfix.hpp)
     float* lf_p_ = nullptr;   ///< its per-row probe scratch, in the arena (null when off)

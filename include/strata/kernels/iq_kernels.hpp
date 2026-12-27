@@ -32,6 +32,11 @@ void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_i
 /// iq_mmvq with one column.  False (nothing launched) for a type it doesn't cover.
 bool iq_mmvq_experts(int ggml_type, const void* const* w, int n, const void* x_q8_1, int x_stride_blocks, float* y,
                      int n_in, int n_out, void* stream);
+/// iq_mmvq_experts for experts the GPU itself picks: matrix e at w[e] + off, w in the GPU's memory and read as the kernel
+/// runs (a CUDA graph can hold the launch), y's row e left alone where w[e] is null; its column is x's (e / per)-th.
+/// n 0: only whether the type has a kernel.
+bool iq_mmvq_experts_at(int ggml_type, const void* const* w, std::size_t off, int n, const void* x_q8_1,
+                        int x_stride_blocks, int per, float* y, int n_in, int n_out, void* stream);
 
 /// Gyro's trellis types (tq_types.hpp): iq_mmvq, iq_mmvq_experts and iq_row_bytes take them.  Not in
 /// iq_supported() or native_mmvq_supported(): their files store the rows rotated (strata/artifact/hadamard.hpp), so an
@@ -40,6 +45,10 @@ bool tq_supported(int ggml_type) noexcept;
 /// `n` weights of a trellis type (n a multiple of 128) as Q8_0 blocks at dst: the same int8 weights iq_mmvq multiplies,
 /// for the products of many tokens on the MMQ kernels, which have no trellis type.
 void tq_to_q8_0(int ggml_type, const void* w, void* dst, int64_t n, void* stream);
+/// tq_to_q8_0 for n matrices (n <= 16) of `weights` each in one launch: matrix i from w[i] + off (host array of device
+/// pointers) to dst + i * stride bytes, whole Q8_0 blocks.
+void tq_to_q8_0_experts(int ggml_type, const void* const* w, std::size_t off, int n, void* dst, std::size_t stride,
+                        int64_t weights, void* stream);
 
 /// Rows of n values (a multiple of 128) rotated in place, the input such a file's matrix wants: each 128-value piece
 /// times its signs (n of them, a row's), then the orthonormal Hadamard transform.

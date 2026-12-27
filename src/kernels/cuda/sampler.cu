@@ -13,6 +13,7 @@
 // Both kernels put ONE BLOCK per token over the vocabulary: `sampler_greedy_kernel` is the plain argmax,
 // `sampler_kernel` runs the sampled chain as `top_k` block-argmax rounds followed by the top_p / temperature /
 // draw chain (its header says why the selection must be parallel and why the tie rule keeps the semantics).
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -69,6 +70,33 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
     return logit;
 }
 
+// f(v, a row's score of token v with its bias) for the tokens of this thread, v ascending.  A block walks 248,320 scores:
+// 16 bytes a load and two loads of each array at once, or every step waits for a load of 4 bytes (some 110 us a row on an
+// RTX 5070 Laptop, the whole card waiting for the one block).
+template <class F>
+__device__ __forceinline__ void each_score(const float* __restrict__ l, const float* __restrict__ bias, int n_vocab, F&& f) {
+    int from = 0;
+    if ((((uintptr_t) l | (uintptr_t) bias) & 15) == 0) {
+        constexpr int AHEAD = 2;
+        const float4 *l4 = reinterpret_cast<const float4*>(l), *b4 = reinterpret_cast<const float4*>(bias);
+        const int n4 = n_vocab >> 2, nt = (int) blockDim.x;
+        for (int i = threadIdx.x; i < n4; i += AHEAD * nt) {
+            const int i2 = i + nt;
+            const bool two = i2 < n4;
+            const float4 a = l4[i], a2 = two ? l4[i2] : a;
+            const float4 b = bias ? b4[i] : a, b2 = bias && two ? b4[i2] : b;
+            f(4 * i, bias ? a.x + b.x : a.x); f(4 * i + 1, bias ? a.y + b.y : a.y);
+            f(4 * i + 2, bias ? a.z + b.z : a.z); f(4 * i + 3, bias ? a.w + b.w : a.w);
+            if (two) {
+                f(4 * i2, bias ? a2.x + b2.x : a2.x); f(4 * i2 + 1, bias ? a2.y + b2.y : a2.y);
+                f(4 * i2 + 2, bias ? a2.z + b2.z : a2.z); f(4 * i2 + 3, bias ? a2.w + b2.w : a2.w);
+            }
+        }
+        from = 4 * n4;
+    }
+    for (int v = from + (int) threadIdx.x; v < n_vocab; v += blockDim.x) f(v, bias ? l[v] + bias[v] : l[v]);
+}
+
 /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
 ///
 /// **WHY THIS IS A SEPARATE KERNEL AND NOT A BRANCH.**  `sampler_kernel` is launched as a grid over TOKENS
@@ -88,9 +116,9 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 /// ascending with `if (s > bv)`, so the LOWEST index wins a tie.  Each thread keeps that rule over its own
 /// strided subset and the reduction resolves two candidates by taking the larger value and, on equality, the
 /// SMALLER index - the same total order, so `sampler_parity` and C1 see no change.
-__global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
+__global__ void __launch_bounds__(1024) sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
                                       const int* __restrict__ history, int history_len, const SamplerParams p,
-                                      int pmin, int plen, int* __restrict__ out) {
+                                      int pmin, int plen, int* __restrict__ out) { STRATA_PDL_ENTRY();
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
     (void) pmin;
@@ -129,10 +157,10 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     // elements contributes nothing rather than contributing a bogus zero.
     float bv = __int_as_float(0xff800000);   // -inf
     int best = n_vocab;
-    for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+    each_score(l, p.logit_bias, n_vocab, [&](int v, float x) {
+        const float s = apply_penalties(x, hit_count(v), p);
         if (s > bv) { bv = s; best = v; }
-    }
+    });
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
         const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
@@ -171,7 +199,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
 /// order - is unchanged; `top_p`'s cut reads that order in double arithmetic as before; temperature and the
 /// Philox draw apply after the cut.  `sampler_parity` pins all of it against the host reference.
 // MODE 0 = the draw (sample_tokens, unchanged); 1 = speculative sampling's draft (sample_draft: the draw from the
-// draft block's logits, on a Philox stream of its own, and its kept list in ql[t]); 2 = its verify (sample_verify:
+// draft block's logits, on a Philox stream of its own, and its kept list in ql[t]; draft[] = the columns' tokens); 2 = its verify (sample_verify:
 // the draft draft[t] with probability min(1, p/q), else a draw from max(0, p - q)).  The selection is shared.
 constexpr uint64_t kSpecDraftKey = 0x5bd1e9955bd1e995ull, kSpecAcceptKey = 0x9e3779b97f4a7c15ull,
                    kSpecResidKey = 0xc2b2ae3d27d4eb4full;
@@ -181,7 +209,7 @@ constexpr uint64_t kSpecDraftKey = 0x5bd1e9955bd1e995ull, kSpecAcceptKey = 0x9e3
 template <int MODE>
 __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
                                const int* __restrict__ history, int history_len, const SamplerParams p,
-                               int* __restrict__ out, SpecList* __restrict__ ql, const int* __restrict__ draft) {
+                               int* __restrict__ out, SpecList* __restrict__ ql, const int* __restrict__ draft) { STRATA_PDL_ENTRY();
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
     const float* l = logits + (size_t) t * n_vocab;
@@ -244,7 +272,7 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     //                 in the fallback, the byte histogram and the k candidates
     //   [2048, 3072)  the block scan
     constexpr int kBins = 2048, kCap = 1024;   // the coarse histogram: the ordered score's top 11 bits
-    __shared__ unsigned int pool[kBins + 1024];
+    __shared__ __align__(8) unsigned int pool[kBins + 1024];
     unsigned int* coarse = pool;
     unsigned int* ccand_u = pool;
     int* ccand_i = (int*) pool + kCap;
@@ -267,7 +295,16 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     for (int b = threadIdx.x; b < kBins; b += blockDim.x) coarse[b] = 0u;
     if (threadIdx.x == 0) sh_ncoarse = 0u;
     __syncthreads();
-    for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) atomicAdd(&coarse[ordered(score(v)) >> 21], 1u);
+    {   // (the two-pass head leaves -inf for most of the vocabulary: counted here, not one by one in the same bin)
+        const unsigned int lowest = ordered(__int_as_float(0xff800000));
+        unsigned int none = 0u;
+        each_score(l, p.logit_bias, n_vocab, [&](int v, float x) {
+            const unsigned int u = ordered(apply_penalties(x, hit_count(v), p));
+            if (u == lowest) ++none;
+            else atomicAdd(&coarse[u >> 21], 1u);
+        });
+        if (none > 0u) atomicAdd(&coarse[lowest >> 21], none);
+    }
     __syncthreads();
     {   // the bin holding the k-th largest: suffix counts over the bins (2 bins a thread, a block scan)
         const int nt = (int) blockDim.x, per = (kBins + nt - 1) / nt;
@@ -294,13 +331,13 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     const int bin = sh_bin;
     const bool coarse_ok = sh_tie_base <= (unsigned int) kCap;   // the tokens in that bin and above fit
     if (coarse_ok) {
-        for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-            const unsigned int u = ordered(score(v));
+        each_score(l, p.logit_bias, n_vocab, [&](int v, float x) {
+            const unsigned int u = ordered(apply_penalties(x, hit_count(v), p));
             if ((int) (u >> 21) >= bin) {
                 const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
                 if (at < (unsigned int) kCap) { ccand_u[at] = u; ccand_i[at] = v; }
             }
-        }
+        });
         __syncthreads();
         const int nc = (int) min(sh_ncoarse, (unsigned int) kCap);
         for (int i = threadIdx.x; i < nc; i += blockDim.x) {
@@ -399,55 +436,64 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     }
 
     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
-    // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
-    // redundantly over `sel_*` - the arithmetic is the serial kernel's, instruction for instruction - so they
-    // agree on `pick` and thread 0 writes it.
-    // (one thread: the chain is serial and in double precision, which consumer cards run at 1/64 rate - 1024
-    // threads computing it redundantly cost more than the whole selection above)
-    if (threadIdx.x != 0) return;
-    int n_keep = k;
+    // then temperature and one Philox draw - llama.cpp's order (issue #53).  The arithmetic is the serial chain's, in
+    // double precision, which consumer cards run at 1/64 rate: an exponential a thread, then thread 0 alone adds them
+    // up in their order.
     float mx = sel_logit[0];
     for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
-    if (p.top_p < 1.0f) {
-        double sum = 0.0;
-        for (int i = 0; i < k; ++i) sum += exp((double) sel_logit[i] - (double) mx);
-        double cum = 0.0;
-        int cut = k;
-        for (int i = 0; i < k; ++i) {
-            cum += exp((double) sel_logit[i] - (double) mx) / sum;
-            if (cum >= (double) p.top_p) { cut = i + 1; break; }
+    double* const ex = reinterpret_cast<double*>(pool);   // [KMAX], the selection being over
+    const int me = (int) threadIdx.x;
+    if (p.top_p < 1.0f && me < k) ex[me] = exp((double) sel_logit[me] - (double) mx);
+    __syncthreads();
+    if (me == 0) {
+        int n_keep = k;
+        if (p.top_p < 1.0f) {
+            double sum = 0.0;
+            for (int i = 0; i < k; ++i) sum += ex[i];
+            double cum = 0.0;
+            int cut = k;
+            for (int i = 0; i < k; ++i) {
+                cum += ex[i] / sum;
+                if (cum >= (double) p.top_p) { cut = i + 1; break; }
+            }
+            if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
+            n_keep = cut;
         }
-        if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
-        n_keep = cut;
+        // ---- min_p on top_p's survivors: the descending prefix whose probability is at least `min_p` of the top
+        // token's.  In logit space the threshold is `sel_logit[0] + logf(min_p)` - equivalent to `p >= min_p * p_max`
+        // without the overflow an exp of raw logits risks.  0 disables, and the head itself always survives
+        // (`expf(0) == 1 >= min_p` for min_p in 0..1), so the count never reaches zero.
+        if (p.min_p > 0.0f) {
+            const float thresh = sel_logit[0] + logf(p.min_p);
+            for (int i = 0; i < n_keep; ++i)
+                if (sel_logit[i] < thresh) { n_keep = i; break; }
+        }
+        sh_ncand = (unsigned int) n_keep;
     }
-    // ---- min_p on top_p's survivors: the descending prefix whose probability is at least `min_p` of the top
-    // token's.  In logit space the threshold is `sel_logit[0] + logf(min_p)` - equivalent to `p >= min_p * p_max`
-    // without the overflow an exp of raw logits risks.  0 disables, and the head itself always survives
-    // (`expf(0) == 1 >= min_p` for min_p in 0..1), so the count never reaches zero.
-    if (p.min_p > 0.0f) {
-        const float thresh = sel_logit[0] + logf(p.min_p);
-        for (int i = 0; i < n_keep; ++i)
-            if (sel_logit[i] < thresh) { n_keep = i; break; }
-    }
+    __syncthreads();
+    const int n_keep = (int) sh_ncand;
     // temperature only: the penalties were applied once, before the selection (issue #53: they were applied a
     // second time here, after the temperature scaling - llama.cpp's chain has one penalties stage)
     auto scaled = [&](int i) { return sel_logit[i] * inv_t; };
     float smx = scaled(0);
     for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, scaled(i));
+    if (me < n_keep) ex[me] = exp((double) scaled(me) - (double) smx);
+    __syncthreads();
+    if (me != 0) return;
     double sum = 0.0;
-    for (int i = 0; i < n_keep; ++i) sum += exp((double) scaled(i) - (double) smx);
+    for (int i = 0; i < n_keep; ++i) sum += ex[i];
     if constexpr (MODE == 0) {
         const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
         double cum = 0.0;
         int pick = sel_ids[n_keep - 1];
         for (int i = 0; i < n_keep; ++i) {
-            cum += exp((double) scaled(i) - (double) smx) / sum;
+            cum += ex[i] / sum;
             if ((double) u < cum) { pick = sel_ids[i]; break; }
         }
         if (threadIdx.x == 0) out[t] = pick;
     } else {
         double w[KMAX];   // the kept list's probabilities, as the plain draw computes them
-        for (int i = 0; i < n_keep; ++i) w[i] = exp((double) scaled(i) - (double) smx) / sum;
+        for (int i = 0; i < n_keep; ++i) w[i] = ex[i] / sum;
         // the plain draw over w with a given uniform (MODE 0's loop)
         auto draw = [&](float u) -> int {
             double cum = 0.0;
@@ -461,6 +507,8 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
         if constexpr (MODE == 1) {
             SpecList* q = ql + t;
             q->n = n_keep;
+            if (draft != nullptr)
+                for (int i = 0; i < n_keep; ++i) sel_ids[i] = draft[sel_ids[i]];
             for (int i = 0; i < n_keep; ++i) { q->ids[i] = sel_ids[i]; q->p[i] = w[i]; }
             out[t] = draw(philox_uniform(p.seed ^ kSpecDraftKey, p.counter + (uint64_t) t));
         } else {
@@ -523,12 +571,12 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     if (p.greedy || p.temperature <= 0.0f) {
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
+        strata::kernels::pdl::launch(sampler_greedy_kernel, (unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream,
             logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
     } else {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
-        sampler_kernel<0><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+        strata::kernels::pdl::launch(sampler_kernel<0>, (unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream,
             logits, n_vocab, n_tokens, history, history_len, p, out, nullptr, nullptr);
     }
     const cudaError_t e = cudaGetLastError();
@@ -560,11 +608,11 @@ void spec_launched(const char* who, void* stream) {
 }  // namespace
 
 void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, SpecList* q, int* out,
-                  void* stream) {
+                  void* stream, const int* words) {
     if (n_tokens <= 0) return;
     spec_check("sample_draft", n_tokens, n_vocab, p);
-    sampler_kernel<1><<<(unsigned) n_tokens, 1024, 0, (cudaStream_t) stream>>>(
-        logits, n_vocab, n_tokens, nullptr, 0, p, out, q, nullptr);
+    strata::kernels::pdl::launch(sampler_kernel<1>, (unsigned) n_tokens, 1024, 0, (cudaStream_t) stream,
+        logits, n_vocab, n_tokens, nullptr, 0, p, out, q, words);
     spec_launched("sample_draft", stream);
 }
 
@@ -574,7 +622,7 @@ void sample_verify(const float* logits, int n_tokens, int n_vocab, const Sampler
     const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
     spec_check("sample_verify", n_tokens, n_vocab, p, pen);
     const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;   // the penalty bitmap
-    sampler_kernel<2><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+    strata::kernels::pdl::launch(sampler_kernel<2>, (unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream,
         logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
         draft);
     spec_launched("sample_verify", stream);

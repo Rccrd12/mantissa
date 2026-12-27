@@ -268,7 +268,7 @@ class SetUpMoE(unittest.TestCase):
         self.assertEqual((got["offers"], cfg["args"][:2]), ([], ["--model", str(f)]))
         tok = self.d / "models" / "local--qwen3-coder-30b-a3b-q4_k_m"
         self.assertEqual(cfg["tokenizer"], str(tok / "tokenizer"))
-        self.assertEqual(Q.config_label(cfg), "Qwen3-Coder-30B-A3B-Q4_K_M · local file")
+        self.assertEqual(Q.config_label(cfg), "Qwen3-Coder-30B-A3B-Q4_K_M · Q4_K_M")
 
     def test_contexts_stop_at_what_it_was_trained_for(self):
         v = verdict("moe")
@@ -324,6 +324,26 @@ class SetUpMoE(unittest.TestCase):
         d = M.describe(path, None)
         self.assertEqual((d["family"], d["quant"]), ("llama", "someone Q4_K_M"))
         self.assertNotIn("cache_gb", d["settings"])
+
+    def test_a_setup_again_keeps_llama_cpps_settings(self):
+        v = verdict("llama", arch="llama")
+        path, cfg, _ = self.on_llama(v)
+        mine = ["--threads", "6", "--ubatch-size", "1024", "--flash-attn", "on"]       # (tuned, and written by hand)
+        path.write_text(json.dumps({**cfg, "args": cfg["args"] + mine, "env": {"A": "1"},
+                                    "installer": {**cfg["installer"], "tuned": {"tok_s": 30}}}))
+        _, new, _ = self.on_llama(v, context=32768)
+        self.assertEqual(new["args"], [*cfg["args"][:2], "--max-context", "32768", *mine])
+        self.assertEqual((new["env"], new["installer"]["tuned"]), ({"A": "1"}, {"tok_s": 30}))
+
+    def test_a_setup_again_keeps_the_engine_picked(self):
+        path, cfg, _ = self.run_setup(verdict("moe"))
+        self.assertNotIn("llama", cfg)
+        mine = {"on": True, "args": ["--max-context", "8192", "--threads", "6"]}
+        path.write_text(json.dumps({**cfg, "llama": mine}))
+        with patch("engine_choice.why_not", return_value=None):
+            self.assertEqual(self.run_setup(verdict("moe"))[1]["llama"], mine)
+        with patch("engine_choice.why_not", return_value="It can't read Gyro files."):   # (another file now)
+            self.assertEqual(self.run_setup(verdict("moe"))[1]["llama"], {**mine, "on": False})
 
 
 if __name__ == "__main__":

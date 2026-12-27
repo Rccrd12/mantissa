@@ -29,6 +29,10 @@ void iq256_set_q5k_fused(bool fused) noexcept;
 // engine's start-up line
 bool iq256_k_vnni() noexcept;
 
+/// iq256_rows' GFNI form of the i-quants with signs, on where the CPU has GFNI and AVX-VNNI (MANTISSA_GFNI=0: off).
+/// Returns whether it was on; for the bench and the tests.
+bool iq256_set_gfni(bool on) noexcept;
+
 /// Decode-step rows for IQ1_M, IQ2_XS, IQ3_XXS and IQ3_S with cheaper decoding; iq256_rows' arguments and exactness.
 bool iq256_rows1_supported(int ggml_type) noexcept;
 void iq256_rows1(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,

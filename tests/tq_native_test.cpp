@@ -3,6 +3,7 @@
 // against the blob; two types in one layer.  `--time`: one thread's speed.
 #include "strata/artifact/hadamard.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "../src/kernels/cpu/tq_native.hpp"
 #include "../src/kernels/cpu/tq_rows.hpp"
 
 #include <chrono>
@@ -115,6 +116,20 @@ static void run(int tg, int tu, int td, bool timed) {
     check(rel(y, yr) < 1e-2, "down against floating point", rel(y, yr));
     check(std::memcmp(ff.data(), ff1.data(), ff.size() * 4) == 0, "gate/up: a window as its tokens one at a time", rel(ff, ff1));
     check(std::memcmp(y.data(), y1.data(), y.size() * 4) == 0, "down: a window as its tokens one at a time", rel(y, y1));
+    if (const auto fn = tg == 144 ? cpu::tq_rows_e_core() : nullptr; fn != nullptr) {
+        for (int nt = 1; nt <= NT; ++nt) {
+            std::vector<float> a((size_t) NT * FF), b(a);
+            std::vector<float*> ap, bp;
+            for (int t = 0; t < nt; ++t) { ap.push_back(a.data() + (size_t) t * FF); bp.push_back(b.data() + (size_t) t * FF); }
+            fn(tg, blob.data(), f.gu_row, H, xp.data(), nt, ap.data(), 0, FF);
+            cpu::tq_rows()(tg, blob.data(), f.gu_row, H, xp.data(), nt, bp.data(), 0, FF);
+            check(std::memcmp(a.data(), b.data(), a.size() * 4) == 0, "gate: an E-core's code as the others'", rel(a, b));
+        }
+    }
+    std::vector<float> r0(x.begin(), x.begin() + H), r1(r0);
+    cpu::tq_rotate(r0.data(), sx.data(), H);
+    strata::hadamard128(r1.data(), sx.data(), H);
+    check(std::memcmp(r0.data(), r1.data(), r0.size() * 4) == 0, "the rotation as hadamard128", rel(r0, r1));
     if (!f.mixed()) {
         cpu::native_gu_rows_split(f, blob.data(), blob.data() + f.up_off, xp.data(), NT, fsp.data(), 0, FF);
         cpu::native_down_rows_split(f, blob.data() + f.down_off, hp.data(), NT, ysp.data(), 0, H);

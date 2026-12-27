@@ -53,7 +53,7 @@ WEB = ROOT / "serve" / "web"
 STEPS = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing", 7: "Preparing",
          8: "Preparing", 9: "Speed test"}     # (the page lists the steps of one name as one)
 TUNE_LABEL = "Tune Mantissa for this PC at the end"      # the choices card's box (mantissa.py's pc_tuning)
-TUNE_ABOUT = ("About 5 minutes, with the PC busy: Mantissa measures a few engine settings on this PC (the CPU "
+TUNE_ABOUT = ("5 to 8 minutes, with the PC busy: Mantissa measures a few engine settings on this PC (the CPU "
               "threads, and for some models the CPU lane or the PCIe share) and keeps one only when it is faster. "
               "Without it, the settings measured on the PC Mantissa is made on.")
 CAN_PICK = os.name == "nt"          # Browse...: Windows' own folder dialog (--demo shows it anywhere)

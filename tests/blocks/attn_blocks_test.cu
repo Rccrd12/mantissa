@@ -321,6 +321,25 @@ void run_mla(const MlaCase& g, const std::vector<int>& passes, cudaStream_t st) 
         for (size_t i = 0; i < vb.size(); ++i) { vh[i] = __float2half(vb[i]); vb[i] = __half2float(vh[i]); }
         w.k_b = dev(kh.data(), kh.size() * 2);
         w.v_b = dev(vh.data(), vh.size() * 2);
+    } else if (g.kb_type == 8) {   // a GGUF's Q8_0, packed: the reference has the values its blocks hold
+        const auto packed = [](std::vector<float>& v) {
+            std::vector<uint8_t> file(v.size() / 32 * 34), out(sb::head_q8_bytes(v.size()));
+            for (size_t b = 0; b < v.size() / 32; ++b) {
+                float top = 0.0f;
+                for (int i = 0; i < 32; ++i) top = std::max(top, std::fabs(v[32 * b + i]));
+                const __half d = __float2half(top / 127.0f);
+                std::memcpy(&file[34 * b], &d, 2);
+                for (int i = 0; i < 32; ++i) {
+                    const int8_t q = (int8_t) std::lround(std::clamp(v[32 * b + i] / __half2float(d), -127.0f, 127.0f));
+                    file[34 * b + 2 + i] = (uint8_t) q;
+                    v[32 * b + i] = q * __half2float(d);
+                }
+            }
+            sb::head_q8_pack(file.data(), v.size(), out.data());
+            return dev(out.data(), out.size());
+        };
+        w.k_b = packed(kb);
+        w.v_b = packed(vb);
     } else {
         w.k_b = dev(kb.data(), kb.size() * 4);
         w.v_b = dev(vb.data(), vb.size() * 4);
@@ -431,6 +450,8 @@ int main() {
     run_mla({"DeepSeek-like (q rank, interleaved)",   128, 4, 64, 16, 32, 32, 48, false, 0, 0, 2e-3}, passes, st);
     run_mla({"one q projection, F16 W_kb / W_vb",     128, 4, 128, 32, 64, 64, 0, true, 1, 1, 2e-3}, passes, st);
     run_mla({"DeepSeek shape (512 + 64), Q8_0",       256, 2, 512, 64, 128, 128, 96, false, 8, 1, 4e-2}, passes, st);
+    run_mla({"DeepSeek shape, W_kb / W_vb in Q8_0",   256, 2, 512, 64, 128, 128, 96, false, 1, 8, 2e-3}, passes, st);
+    run_mla({"GLM-4.7-Flash shape, the same",         256, 2, 512, 64, 192, 256, 96, true, 1, 8, 2e-3}, passes, st);
     std::printf(failures ? "attn_blocks_test: %d FAILED\n" : "attn_blocks_test: all passed\n", failures);
     return failures ? 1 : 0;
 }

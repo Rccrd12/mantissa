@@ -1,9 +1,15 @@
 // tests/moe/cpu_lane_test.cpp - the CPU lane (src/moe/cpu_lane.cpp): each integer row kernel against the type's
-// dequantizer times the unquantized x, and the pool (many small batches, every item once).
+// dequantizer times the unquantized x, the pool (many small batches, every item once), and a layer's
+// experts (src/moe/expert_lane.cpp) against the same rows one after another.
 #include "strata/moe/cpu_lane.hpp"
+#include "strata/moe/expert_lane.hpp"
+#if defined(G4_IQ256)
+#include "strata/kernels/cpu/iq_avx2.hpp"
+#endif
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -110,12 +116,94 @@ int main() {
                     for (int r = 0; r < rowsn; ++r) eq &= std::memcmp(&ov[k][r], &rv[k][r], 4) == 0;
                 ++checks;
                 if (!eq) { ++fails; std::printf("FAIL %-20s n %4d: rows_multi of %d differs from rows\n", t.name, n, nx); }
+#if defined(G4_IQ256)
+                // ... and without GFNI
+                if (strata::kernels::cpu::iq256_set_gfni(false)) {
+                    g4cpu::rows_multi(t.type, W.data(), rb, 0, rowsn, xp.data(), nx, op.data());
+                    bool alike = true;
+                    for (int k = 0; k < nx; ++k) alike &= std::memcmp(ov[k].data(), rv[k].data(), rowsn * 4) == 0;
+                    ++checks;
+                    if (!alike) { ++fails; std::printf("FAIL %-20s n %4d: %d rows without GFNI differ\n", t.name, n, nx); }
+                    strata::kernels::cpu::iq256_set_gfni(true);
+                }
+#endif
             }
         }
     }
+    // relu2_tanh16 against libm: (16 tanh(max(x, 0) / 16))^2, over what a row gives and far past it, any length
+    {
+        std::vector<float> x, y;
+        for (int i = -4000; i <= 40000; ++i) x.push_back((float) i * 0.005f);
+        for (float v : {0.0f, -0.0f, 1e-20f, 1e-6f, 10.0f, 9.9999f, 144.0f, 1e6f, 3e38f, -3e38f}) x.push_back(v);
+        double worst = 0;
+        for (int n : {(int) x.size(), 1, 7, 8, 9, 4096}) {
+            y.assign(x.end() - n, x.end());
+            g4cpu::relu2_tanh16(y.data(), n);
+            for (int i = 0; i < n; ++i) {
+                const double c = 16.0 * std::tanh(std::fmax((double) x[x.size() - n + i], 0.0) / 16.0), want = c * c;
+                worst = std::fmax(worst, std::fabs(y[i] - want) / std::fmax(want, 1e-30));
+            }
+        }
+        ++checks;
+        const bool ok = worst < 1e-6;
+        if (!ok) ++fails;
+        std::printf("%s relu2_tanh16: worst relative error %.2g\n", ok ? "ok  " : "FAIL", worst);
+    }
+    // peak and largest against the plain ways, on rows of logits: a few far above the rest, equal ones, a rising row (every
+    // value a new largest), any length
+    {
+        std::mt19937 rng(5);
+        std::normal_distribution<float> g(0.0f, 3.0f);
+        bool same = true;
+        double worst = 0;
+        for (int n : {262144, 32768, 4099, 65, 64, 7, 1})
+            for (int kind = 0; kind < 4; ++kind) {
+                std::vector<float> v(n);
+                for (float& x : v) x = g(rng);
+                if (kind == 1) for (int i = 0; i < 5; ++i) v[rng() % n] += 20.0f;
+                if (kind == 2) for (float& x : v) x = std::round(x);
+                if (kind == 3) std::sort(v.begin(), v.end());
+                double z = 0;
+                const int at = (int) (std::max_element(v.begin(), v.end()) - v.begin());
+                for (float x : v) z += std::exp((double) x - v[at]);
+                float p = 0;
+                same = same && g4cpu::peak(v.data(), n) == at && g4cpu::peak(v.data(), n, &p) == at;
+                worst = std::max(worst, std::fabs(p * z - 1));
+                std::vector<int> want(n), got;
+                for (int i = 0; i < n; ++i) want[i] = i;
+                std::stable_sort(want.begin(), want.end(), [&](int a, int b) { return v[a] > v[b]; });
+                for (int k : {64, 1}) {
+                    g4cpu::largest(v.data(), n, k, got);
+                    same = same && (int) got.size() == std::min(k, n) && std::equal(got.begin(), got.end(), want.begin());
+                }
+            }
+        ++checks;
+        const bool ok = same && worst < 1e-5;
+        if (!ok) ++fails;
+        std::printf("%s peak and largest: worst relative error of a share %.2g\n", ok ? "ok  " : "FAIL", worst);
+    }
+    // an expert's hidden values: act(gate) x up against the libm's, for SiLU and GELU, 8 at a time and the rest one by one
+    for (const bool silu : {true, false}) {
+        const int n = 2003;
+        std::vector<float> g(n), u(n), y(n);
+        double worst = 0;
+        for (int i = 0; i < n; ++i) { g[i] = (float) (i - 1000) * (i % 7 == 0 ? 0.5f : 0.01f); u[i] = nd(rng); }
+        g4cpu::gate_up(g.data(), u.data(), y.data(), n, silu);
+        for (int i = 0; i < n; ++i) {
+            const double x = g[i], e = silu ? x : 2 * 0.7978845608028654 * (x + 0.044715 * x * x * x);
+            const double want = x / (1.0 + std::exp(-std::fmax(-700.0, std::fmin(700.0, e)))) * u[i];
+            worst = std::fmax(worst, std::fabs(y[i] - want) / (1e-30 + std::fmax(1.0, std::fabs(x)) * std::fabs(u[i])));
+        }
+        ++checks;
+        const bool ok = worst < 1e-6;
+        if (!ok) ++fails;
+        std::printf("%s %s x up: worst error %.2e\n", ok ? "ok  " : "FAIL", silu ? "SiLU" : "GELU", worst);
+    }
     // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must
     // take nothing from the next, nor read its count)
-    for (int threads : {4, 16}) {
+    for (int threads : {4, 16, -4}) {   // (-4: resting where the CPU can)
+        const bool rests = threads < 0 && g4cpu::rest_waits(true);
+        threads = std::abs(threads);
         g4cpu::Pool pool(threads);
         std::vector<std::atomic<int>> hits(64);
         bool ok = true;
@@ -128,7 +216,65 @@ int main() {
         }
         ++checks;
         if (!ok) ++fails;
-        std::printf("%s pool of %d: 20000 batches, every item exactly once\n", ok ? "ok  " : "FAIL", threads);
+        std::printf("%s pool of %d%s: 20000 batches, every item exactly once\n", ok ? "ok  " : "FAIL", threads, rests ? ", resting" : "");
+    }
+    // a layer's experts: the bits of each job's rows computed alone, one after another, and its tokens' sums in order.
+    // Gemma 4's, GLM-4.7-Flash's, Qwen3 MoE's and Nemotron 3 Nano's (no gate) shapes, and one of no round size; 1 to 40 jobs, 1 to 6 tokens and 40
+    {
+        struct S { int E, F, gu, dn; bool silu, gateless = false; };
+        const S shapes[] = {{2816, 704, 12, 8, false}, {2048, 1536, 12, 12, true}, {2048, 768, 23, 14, true}, {2688, 1856, 2, 3, false, true}, {1056, 352, 2, 6, true}};
+        auto row = [&](int type, int n) {
+            for (const T& t : types) if (t.type == type) return (size_t) n / t.be * t.bb;
+            return (size_t) 0;
+        };
+        // (random codes, and scales no larger than 2^-6 wherever a half can stand)
+        auto fill = [&](std::vector<uint8_t>& W, size_t n) {
+            W.resize(n);
+            for (size_t i = 0; i + 2 <= n; i += 2) { const uint16_t v = (uint16_t) (rng() & 0xa7ff); std::memcpy(W.data() + i, &v, 2); }
+        };
+        for (const S& s : shapes) {
+            constexpr int kExperts = 12;
+            g4cpu::ExpertLane::Layer l{};
+            l.n_embd = s.E; l.n_ff = s.F; l.gu_type = s.gu; l.dn_type = s.dn; l.silu = s.silu; l.gateless = s.gateless;
+            l.gu_row = row(s.gu, s.E); l.dn_row = row(s.dn, s.F);
+            l.gu_bytes = l.gu_row * (s.gateless ? 1 : 2) * s.F; l.dn_bytes = l.dn_row * s.E;
+            std::vector<uint8_t> G, D;
+            fill(G, l.gu_bytes * kExperts);
+            fill(D, l.dn_bytes * kExperts);
+            l.gu = G.data(); l.dn = D.data();
+            bool same = true, some = false;
+            for (int threads : {1, 4, 11}) {
+                g4cpu::Pool pool(threads);
+                g4cpu::ExpertLane lane;
+                for (int round = 0; round < 12; ++round) {
+                    const int T = round == 11 ? 40 : 1 + round % 6, nj = 1 + (round * 7) % 40;
+                    std::vector<float> z((size_t) T * s.E), out(z.size(), 7.0f), want(z.size(), 0.0f);
+                    for (auto& v : z) v = nd(rng);
+                    std::vector<g4cpu::ExpertLane::Job> jobs(nj);
+                    for (auto& j : jobs) j = {(int) (rng() % kExperts), (int) (rng() % T), nd(rng)};
+                    lane.run(pool, l, jobs, T, z.data(), out.data());
+                    for (const auto& j : jobs) {
+                        g4cpu::Q8 zq, aq;
+                        const int rows = (s.gateless ? 1 : 2) * s.F;
+                        std::vector<float> gu(rows), a(s.F), y(s.E);
+                        g4cpu::quantize(z.data() + (size_t) j.t * s.E, s.E, zq);
+                        g4cpu::rows(s.gu, l.gu + j.e * l.gu_bytes, l.gu_row, 0, rows, zq, gu.data());
+                        if (s.gateless) g4cpu::relu_sq(gu.data(), a.data(), s.F);
+                        else g4cpu::gate_up(gu.data(), gu.data() + s.F, a.data(), s.F, s.silu);
+                        g4cpu::quantize(a.data(), s.F, aq);
+                        g4cpu::rows(s.dn, l.dn + j.e * l.dn_bytes, l.dn_row, 0, s.E, aq, y.data());
+                        g4cpu::add_scaled(want.data() + (size_t) j.t * s.E, y.data(), j.w, s.E);
+                    }
+                    same &= std::memcmp(out.data(), want.data(), out.size() * 4) == 0;
+                    for (float v : want) some |= v != 0.0f && std::isfinite(v);
+                }
+            }
+            ++checks;
+            const bool ok = same && some;
+            if (!ok) ++fails;
+            std::printf("%s a layer's experts, %d x %d, types %d and %d: the bits of one after another\n", ok ? "ok  " : "FAIL",
+                        s.E, s.F, s.gu, s.dn);
+        }
     }
     std::printf("%d of %d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;
