@@ -95,7 +95,7 @@ struct RowsOut { float* p; size_t tok, head; };
 // a decode pass's keys over n blocks: split z's sums at part[((token * Hq + head) * n + z) * (D + 2)] - the values', then
 // the largest score they are scaled to and the weights' sum (0: no key).  pos (null: 0) is added to pos0 on the device, as
 // a graph replayed at other positions needs; keys past `last` are not read (the MTP drafter's queries are past the
-// model's last position); scale multiplies the queries
+// model's last position; below 0, it counts from *pos); scale multiplies the queries
 struct Dec {
     float* part = nullptr;
     const int* pos = nullptr;
@@ -132,7 +132,10 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
     const int tb = NQ / hb, t0 = blockIdx.x * tb, nt = min(tb, T - t0), h0 = blockIdx.y * hb, kh = h0 / (Hq / Hk);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gid = lane >> 2, tig = lane & 3, dim0 = warp * DW;
     if constexpr (DEC)
-        if (dec.pos) pos0 += *dec.pos;
+        if (dec.pos) {
+            pos0 += *dec.pos;
+            if (dec.last < 0) dec.last += *dec.pos;
+        }
     int hi = pos0 + t0 + nt - 1, lo = window > 0 ? max(0, pos0 + t0 - window + 1) : 0;   // the keys' positions
     if constexpr (DEC) {
         hi = min(hi, dec.last);

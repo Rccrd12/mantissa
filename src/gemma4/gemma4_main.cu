@@ -1506,12 +1506,30 @@ __global__ void k_zero(float* x, int n) {
     if (i < n) x[i] = 0.0f;
 }
 
+// n words read once, as fast as the memory brings them (past_vram's: where a piece of memory really is)
+__global__ void k_read_all(const uint64_t* p, size_t n, uint64_t* out) {
+    uint64_t a = 0;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) a += p[i];
+    if (a == 0x9e3779b97f4a7c15ull) *out = a;   // (never, or no harm: a value nothing reads)
+}
+
 // A small host-to-device copy done by a kernel reading mapped host memory: a decode pass's few inputs (its embedding,
 // its position, the cache's table) do not queue on the copy engine behind the cache's admissions (tens of MB a token,
 // which held each token's first copy ~4 ms on an RTX 5070 Laptop).
 __global__ void k_copy_mapped(uint32_t* __restrict__ dst, const uint32_t* src, size_t n) {
     for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
         dst[i] = __ldcv(src + i);
+}
+
+// ... and a device-to-host one, written to mapped host memory: a prompt's router scores behind the 60 copies of the next
+// layer's experts reached the host 8-12 ms late (GLM-4.7-Flash on the same GPU: its copy engine takes one direction at a time)
+__global__ void k_copy_back(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) dst[i] = src[i];
+}
+// y = a + b, b in mapped host memory (the CPU lane's part of a prompt's layer, which waited for those copies too)
+__global__ void k_add_mapped(const float* a, const float* b, float* y, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        y[i] = a[i] + __ldcv(b + i);
 }
 
 struct Engine {
@@ -1556,7 +1574,7 @@ struct Engine {
     int* d_rows;             // the layer's experts' token lists, on the device
     float* d_wts;            //   and their weights
     void* q8;                // Q8_1 scratch
-    float *h_logits = nullptr, *h_rl = nullptr, *h_embd = nullptr;   // pinned host
+    float *h_logits = nullptr, *h_rl = nullptr, *h_rl_d = nullptr, *h_embd = nullptr;   // pinned host (_d: mapped, its device address)
     float* h_embd_d = nullptr;   // (h_embd is mapped: its device address)
     // ... by a kernel whatever their size: a prompt layer's token lists (up to 1 MB), which on the copy engine waited for
     // every copy of an expert queued before them, the next layer's included - 42 ms a layer on Gemma 4's 8K prompt
@@ -1564,6 +1582,10 @@ struct Engine {
         const size_t n = bytes / 4;
         k_copy_mapped<<<(unsigned) std::min<size_t>((n + 255) / 256, 64), 256, 0, s>>>((uint32_t*) dst,
                                                                                      (const uint32_t*) host_d, n);
+    }
+    static unsigned copy_blocks(size_t words) { return (unsigned) std::min<size_t>((words + 255) / 256, 512); }
+    void d2h_kernel(void* dst_d, const void* src, size_t words) {
+        k_copy_back<<<copy_blocks(words), 256, 0, s>>>((uint32_t*) dst_d, (const uint32_t*) src, words);
     }
     // bytes (a multiple of 4) from mapped host memory to the device on s: by a kernel when small, else a copy
     void h2d_small(void* dst, const void* host, const void* host_d, size_t bytes) {
@@ -1646,7 +1668,7 @@ struct Engine {
     cudaStream_t cs = nullptr;                 // the cache's admissions
     std::vector<cudaEvent_t> slot_ev;          // a slot's admission copy, done
     std::vector<char> slot_pending;
-    float *h_z = nullptr, *h_moe = nullptr, *d_moe_cpu = nullptr;
+    float *h_z = nullptr, *h_moe = nullptr;
     cudaEvent_t ev_now = nullptr, ev_next = nullptr;
     int cpu_threads = -1;   // -1: g4cpu::lane_threads(); 0: no CPU lane
 
@@ -2769,7 +2791,8 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_TOPK_CHECK")) topk_check = std::atoi(v) != 0;
         // (the host's side of a pass: as many rows as the biggest prompt pass may take)
         const int hrows = std::max(chunk, pchunk < 0 ? kBigMax : pchunk);
-        CK(cudaHostAlloc(&h_rl, (size_t) hrows * c.n_expert * 4, 0));
+        CK(cudaHostAlloc(&h_rl, (size_t) hrows * c.n_expert * 4, cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer((void**) &h_rl_d, h_rl, 0));
         CK(cudaHostAlloc(&h_embd, (size_t) hrows * c.n_embd * 4, cudaHostAllocMapped));
         CK(cudaHostGetDevicePointer((void**) &h_embd_d, h_embd, 0));
         CK(cudaHostAlloc(&h_rows, (size_t) hrows * c.n_used * 4, cudaHostAllocMapped));
@@ -2853,7 +2876,8 @@ struct Engine {
             if (const char* v = std::getenv("MANTISSA_G4_LANE_ROWS"); lane_prompt > 0) lane_rows = std::max(lane_rows, v ? std::atoi(v) : kLaneRows);
             CK(cudaHostAlloc(&h_z, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
             CK(cudaHostAlloc(&h_moe, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
-            CK(cudaMalloc(&d_moe_cpu, (size_t) lane_rows * c.n_embd * 4));
+            CK(cudaHostGetDevicePointer((void**) &h_z_d, h_z, 0));
+            CK(cudaHostGetDevicePointer((void**) &h_moe_d, h_moe, 0));
         }
         big_plan(hrows);
         kv_lend_setup();
@@ -2885,7 +2909,7 @@ struct Engine {
             // (the best of 0.3 s of copies: a link that rested during the load - a laptop's - takes a while to come to its
             // speed, and one probe read 6 GB/s off one of 24: a prompt then left the CPU experts the link brings sooner)
             const size_t m = std::min(n, pl->gu_bytes * c.n_expert);
-            for (const double t0 = now_s(); now_s() - t0 < 0.3;) {
+            for (const double began = now_s(); now_s() - began < 0.3;) {
                 const double t1 = now_s();
                 CK(cudaMemcpyAsync(cache, pl->host_gu, m, cudaMemcpyHostToDevice, s));
                 CK(cudaStreamSynchronize(s));
@@ -3293,30 +3317,110 @@ struct Engine {
         CK(cudaStreamSynchronize(s));
         size_t free0 = 0, free1 = 0, total = 0;
         CK(cudaMemGetInfo(&free0, &total));
-        int n = (int) std::min(std::max(0ll, (long long) free0 - keep) / (long long) sz, (long long) std::max(0, c.n_layers * c.n_expert - n_slots));
+        const auto room = [&] { return std::max(0, c.n_layers * c.n_expert - n_slots); };
+        int n = (int) std::min(std::max(0ll, (long long) free0 - keep) / (long long) sz, (long long) room());
         uint8_t* p = nullptr;
         while (n > 0 && cudaMalloc(&p, (size_t) n * sz) != cudaSuccess) { cudaGetLastError(); n -= (n + 7) / 8; }
-        if (n > 0) {
-            CK(cudaMemsetAsync(p, 0, (size_t) n * sz, s));
-            CK(cudaStreamSynchronize(s));
-            const int at = n_slots;
-            for (int i = 0; i < n; ++i) { kv_ptr.push_back(p + (size_t) i * sz); kv_pos.push_back(INT_MAX / 2); }
-            n_slots += n;
-            slot_key.resize(n_slots, -1);
-            slot_cls.resize(n_slots, (int) cls_size.size() - 1);
-            slot_off.resize(n_slots, 0);
-            slot_pending.resize(n_slots, 0);
-            slot_ev.resize(n_slots);
-            for (int sl = at; sl < n_slots; ++sl) CK(cudaEventCreateWithFlags(&slot_ev[sl], cudaEventDisableTiming));
-            kv_live.resize(kv_ptr.size(), 1);
-            std::vector<int> fr;
-            for (int sl = n_slots - 1; sl >= at; --sl) fr.push_back(sl);
-            free_slots.insert(free_slots.begin(), fr.begin(), fr.end());
-        }
+        if (n > 0) more_slots(p, n);
         CK(cudaMemGetInfo(&free1, &total));
-        std::fprintf(stderr, "gemma4: %d more slots in the VRAM the load left: %.0f MiB free, now %.0f of %.0f\n", n, free0 / 1048576.0,
-                     free1 / 1048576.0, total / 1048576.0);
+        std::fprintf(stderr, "gemma4: %d more slots in the VRAM the load left: %.0f MiB free, now %.0f of %.0f\n", std::max(0, n),
+                     free0 / 1048576.0, free1 / 1048576.0, total / 1048576.0);
+        if (!v || !*v) past_vram(room);
     }
+    // n slots of the smallest class at p, for good (no conversation reaches them)
+    void more_slots(uint8_t* p, int n) {
+        const size_t sz = cls_size.back();
+        CK(cudaMemsetAsync(p, 0, (size_t) n * sz, s));
+        CK(cudaStreamSynchronize(s));
+        const int at = n_slots;
+        for (int i = 0; i < n; ++i) { kv_ptr.push_back(p + (size_t) i * sz); kv_pos.push_back(INT_MAX / 2); }
+        n_slots += n;
+        slot_key.resize(n_slots, -1);
+        slot_cls.resize(n_slots, (int) cls_size.size() - 1);
+        slot_off.resize(n_slots, 0);
+        slot_pending.resize(n_slots, 0);
+        slot_ev.resize(n_slots);
+        for (int sl = at; sl < n_slots; ++sl) CK(cudaEventCreateWithFlags(&slot_ev[sl], cudaEventDisableTiming));
+        kv_live.resize(kv_ptr.size(), 1);
+        std::vector<int> fr;
+        for (int sl = n_slots - 1; sl >= at; --sl) fr.push_back(sl);
+        free_slots.insert(free_slots.begin(), fr.begin(), fr.end());
+    }
+
+    // Windows counts less VRAM for a process than the card has, and CUDA calls free what is left of that count: on an RTX
+    // 5070 Laptop 8 GB with nothing else on it, 349 MiB more could be had, read as fast as the rest.  They are taken a piece
+    // at a time, each read once to see that it is in VRAM, until one is refused (Linux: the first) or slow, with kPastKeep
+    // left for what the engine allocates later.  Another program that wants VRAM may push them out into the PC's memory:
+    // past_check, before a prompt, reads them again and gives them back.  MANTISSA_G4_VRAM_PAST=0: none.
+    static constexpr size_t kPastPiece = (size_t) 48 << 20, kPastKeep = (size_t) 128 << 20;
+    struct Past { uint8_t* p; size_t bytes; int first, n; };   // (first: into kv_ptr)
+    std::vector<Past> past;
+    int past_slow = 0;         // (checks in a row that found them slow)
+    cudaEvent_t past_e0 = nullptr, past_e1 = nullptr;
+    double read_ms(const uint8_t* p, size_t bytes, int times) {   // (a MiB; the best of `times`)
+        double best = 1e30;
+        for (int i = 0; i < times; ++i) {
+            float ms = 0;
+            CK(cudaEventRecord(past_e0, s));
+            k_read_all<<<2048, 256, 0, s>>>((const uint64_t*) p, bytes / 8, (uint64_t*) x);
+            CK(cudaEventRecord(past_e1, s));
+            CK(cudaEventSynchronize(past_e1));
+            CK(cudaEventElapsedTime(&ms, past_e0, past_e1));
+            best = std::min(best, (double) ms);
+        }
+        return best / (bytes / 1048576.0);
+    }
+    template <class Room>
+    void past_vram(Room&& room) {
+        const char* v = std::getenv("MANTISSA_G4_VRAM_PAST");
+        const size_t sz = cls_size.back();
+        const int per = (int) std::max<size_t>(1, kPastPiece / sz);
+        if ((v && v[0] == '0') || !cache) return;
+        void* hold = nullptr;
+        if (cudaMalloc(&hold, kPastKeep) != cudaSuccess) { cudaGetLastError(); return; }
+        CK(cudaEventCreate(&past_e0));
+        CK(cudaEventCreate(&past_e1));
+        const double own = read_ms(cache, std::min(cache_bytes, kPastPiece), 5);
+        size_t got = 0;
+        const char* why = "no more";
+        while (room() >= per) {
+            uint8_t* p = nullptr;
+            const size_t bytes = (size_t) per * sz;
+            if (cudaMalloc(&p, bytes) != cudaSuccess) { cudaGetLastError(); why = "the next refused"; break; }
+            CK(cudaMemsetAsync(p, 0, bytes, s));
+            if (read_ms(p, bytes, 3) > 2 * own) { CK(cudaFree(p)); why = "the next not in VRAM"; break; }
+            past.push_back({p, bytes, (int) kv_ptr.size(), per});
+            more_slots(p, per);
+            got += bytes;
+        }
+        CK(cudaFree(hold));
+        if (got) std::fprintf(stderr, "gemma4: %d more slots in %.0f MiB of VRAM past what CUDA calls free (%s)\n",
+                              (int) past.size() * per, got / 1048576.0, why);
+    }
+    // before a prompt whose last position is end - 1, in kv_fit's place: are those pieces still in VRAM?  Slow twice in a
+    // row, they go
+    void past_check(int end) {
+        const bool out = past_out();
+        if (out)
+            for (const Past& q : past)
+                for (int i = q.first; i < q.first + q.n; ++i) kv_pos[i] = -1;   // (their experts out, and never lent again)
+        kv_fit(end);
+        if (!out) return;
+        if (cs) CK(cudaStreamSynchronize(cs));
+        CK(cudaStreamSynchronize(s));
+        for (const Past& q : past) CK(cudaFree(q.p));
+        std::fprintf(stderr, "gemma4: the slots past the free VRAM given back: they were no longer in it\n");
+        past.clear();
+    }
+    bool past_out() {
+        if (past.empty()) return false;
+        const double own = read_ms(cache, std::min(cache_bytes, kPastPiece), 2);   // (now: a GPU that rested reads slower)
+        double worst = 0;
+        for (const Past& q : past) worst = std::max(worst, read_ms(q.p, q.bytes, 1));
+        past_slow = worst > 3 * own ? past_slow + 1 : 0;
+        return past_slow >= 2;
+    }
+
     // before a pass whose last position is end - 1: the lent slots it may reach back to the KV cache, the ones far
     // past it lent again
     void kv_fit(int end) {
@@ -3986,8 +4090,6 @@ struct Engine {
         CK(cudaHostGetDevicePointer((void**) &m_pid_d, m_pid, 0));
         CK(cudaHostAlloc(&m_pw, (size_t) dev_cap * 4, cudaHostAllocMapped));
         CK(cudaHostGetDevicePointer((void**) &m_pw_d, m_pw, 0));
-        CK(cudaHostGetDevicePointer((void**) &h_z_d, h_z, 0));
-        CK(cudaHostGetDevicePointer((void**) &h_moe_d, h_moe, 0));
         CK(cudaMalloc(&d_seq, 4));
         CK(cudaMemset(d_seq, 0, 4));
         CK(cudaMalloc(&d_tab, (size_t) NL * NE * 8));
@@ -4289,7 +4391,8 @@ struct Engine {
             die("a pass of " + std::to_string(T) + " tokens");
         if (pos0 + T > max_ctx) die("past --max-context");
         if (all_logits && T > logit_rows) die("all logits of more than logit_rows tokens");
-        kv_fit(pos0 + T);
+        if (T > cpu_max_t && nx_mode == 0) past_check(pos0 + T);
+        else kv_fit(pos0 + T);
         const bool group_pass = !big_pass && grp_borrow > 0 && T > cpu_max_t && T >= mm_min;
         if (big_pass) big_begin(T);
         if (group_pass) group_begin();
@@ -4565,8 +4668,8 @@ struct Engine {
                 };
                 const double t_copy = copy_s(l);
                 const auto lane_s = [&](double n) { return x_bytes * (kLaneRead + lane_tok_s * n); };   // (an expert of n tokens)
-                CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
-                if (lane) CK(cudaMemcpyAsync(h_z, z, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
+                d2h_kernel(h_rl_d, rl, (size_t) T * c.n_expert);
+                if (lane) d2h_kernel(h_z_d, z, (size_t) T * E);
                 CK(cudaStreamSynchronize(s));
                 if (trace && li == 0) trace_buf.assign((size_t) c.n_layers * T * c.n_used, 0);
                 pick_e.resize((size_t) T * c.n_used);
@@ -4755,7 +4858,9 @@ struct Engine {
                         if (T > cpu_max_t) copies_go();
                     }
                     order.insert(order.end(), miss.begin(), miss.end());
-                    if (big && li + 1 < l_to && !L[li + 1].dense) {
+                    // (in a shorter pass too, where an expert gets 4 tokens or more on average: most of a layer's are used,
+                    // and the CPU has the ones least likely to)
+                    if ((big || (lane && T * c.n_used >= 4 * c.n_expert)) && li + 1 < l_to && !L[li + 1].dense) {
                         // (in groups, after this layer's launches: queueing 130 copies took the host 5 ms a layer, and
                         // the GPU waited for them)
                         CK(cudaEventRecord(ev_next, s));
@@ -4829,8 +4934,7 @@ struct Engine {
                         lane_prompt_jobs += (long) cpu_jobs.size();
                         if (left > 0) left_s = 0.5 * (left_s + t / left);
                     }
-                    CK(cudaMemcpyAsync(d_moe_cpu, h_moe, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
-                    strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, moe, d_moe_cpu, moe, T * E);
+                    k_add_mapped<<<copy_blocks((size_t) T * E), 256, 0, s>>>(moe, h_moe_d, moe, (size_t) T * E);
                 }
             }
             mark(3);
@@ -4992,7 +5096,8 @@ struct Engine {
     int* h_tok = nullptr;
     float *d_p = nullptr, *h_p = nullptr;   // each guess's probability under the drafter
     float m_min_p = 0.0f;                   // --mtp-min-p
-    bool m_log = false;                     // MANTISSA_G4_MTP_LOG: a line a round on stderr
+    // MANTISSA_G4_MTP_LOG=1: a line a round on stderr
+    const bool m_log = [] { const char* v = std::getenv("MANTISSA_G4_MTP_LOG"); return v && std::atoi(v) != 0; }();
     // whether guess i, whose chance is p, ends the round before it (the first never does: a pass verifies one token
     // anyway).  Held against the product of the round's chances instead, 812 rounds of Gemma 4 gained 1% at best
     float m_ps[16] = {};                    // (each guess's chance in the last draft)
@@ -5045,7 +5150,6 @@ struct Engine {
         // instead of 1.03, the same 108 of 155 guesses kept
         m_head = upload_q4_0("token_embd.weight");
         if (const char* v = std::getenv("MANTISSA_G4_MTP_PROF")) m_prof = std::atoi(v) != 0;
-        if (const char* v = std::getenv("MANTISSA_G4_MTP_LOG")) m_log = std::atoi(v) != 0;
         if (m_prof)
             for (auto& ev : m_pev) CK(cudaEventCreate(&ev));
         m_out_norm = upload_f32("output_norm.weight", mE);
@@ -5088,6 +5192,8 @@ struct Engine {
         }
         CK(cudaMalloc(&d_tok, 64 * 4));
         CK(cudaHostAlloc(&h_tok, 64 * 4, 0));
+        CK(cudaHostAlloc(&h_draft, 8, cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer((void**) &h_draft_d, h_draft, 0));
         CK(cudaMalloc(&d_p, 64 * 4));
         CK(cudaHostAlloc(&h_p, 64 * 4, 0));
         std::fprintf(stderr, "gemma4: MTP drafter %s, %d layers, %d wide (reads the KV of target layers", path.c_str(),
@@ -5258,6 +5364,9 @@ struct Engine {
         return out;
     }
 
+    int *h_draft = nullptr, *h_draft_d = nullptr;   // (mapped: a round's position and token)
+    std::unordered_map<int, cudaGraphExec_t> draft_graph;   // a round's guesses, by their number
+    bool draft_split = false;
     // the target's embedding of `tok` (* sqrt(n_embd)) into m_in[0, E), on the stream
     void embed_into(int tok, float* dst) {
         const int E = c.n_embd;
@@ -5284,77 +5393,108 @@ struct Engine {
         // (the target's token table on the GPU in Q8_0 - its tied head: each guess's input taken from it on the
         // device, and the round's guesses read back once at its end, not one stop on the host a guess)
         const bool on_dev = head_tied && head.type == 8 && head.n_in == E && embd && (int) embd->type == 8 && n <= 16;
-        int* chain = d_tok + 32;   // chain[i]: guess i's input token; chain[i + 1] its output
-        if (on_dev) {
-            CK(cudaStreamSynchronize(s));   // (h_embd is reused)
-            std::memcpy(h_embd, &tok, 4);
-            h2d_small(chain, h_embd, h_embd_d, 4);
-        }
+        int* chain = d_tok + 32;   // chain[i]: guess i's input token; chain[i + 1] its output; chain[-1]: pos
         const bool prof = m_prof && n <= 16;
         int ran = 0;
-        for (int i = 0; i < n; ++i) {
-            if (prof) CK(cudaEventRecord(m_pev[3 * i], s));
-            if (on_dev && head.tiles)
-                g4hd::k_embed<<<(E + 255) / 256, 256, 0, s>>>((const uint4*) head.p, E / 256, chain + i, E, std::sqrt((float) E), m_in);
-            else if (on_dev)
-                k_embed_q8_0<<<(E + 255) / 256, 256, 0, s>>>((const uint8_t*) head.p, (size_t) E / 32 * 34, chain + i, E,
-                                                          std::sqrt((float) E), m_in);
-            else
-                embed_into(tok, m_in);
-            CK(cudaMemcpyAsync(m_in + E, bb, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
-            mv(m_pre, m_in, m_x);
-            for (MtpLayer& l : ML) {
-                const Layer& tl = L[l.src];
-                const int Hq = l.q.n_out / l.D;
-                rms(m_x, l.attn_norm, m_y, mE);
-                mv(l.q, m_y, m_q);
-                rms(m_q, l.q_norm, m_q, l.D, Hq);
-                k_rope<<<dim3(Hq, 1), 128, 0, s>>>(m_q, Hq, l.D, l.swa ? m_rot_swa : m_rot_full, pos + i,
-                                                   l.swa ? m_base_swa : m_base_full, l.swa ? nullptr : m_rope_freqs);
-                // (the query at pos + i sees the target's positions up to pos - 1 - on a sliding layer the window
-                // back from pos + i - as llama.cpp's gemma4-assistant does with the target's KV cells)
-                // (the keys split over blocks of at least 256, as the target's decode: one block a head left most
-                // of the GPU idle, a guess's attention growing with the context)
-                const int keys = l.swa ? std::min(m_window, pos) : pos;
-                if (!attn_split_d(l.D, m_q, tl.Kc, tl.Vc, m_att, 1, Hq, l.Hk, pos + i, l.swa ? m_window : 0, tl.slots, keys,
-                                  nullptr, pos - 1, nullptr)) {
-                    int ns = std::max(1, std::min(kAttnSplits, (keys + 255) / 256));
-                    if ((size_t) Hq * ns * (l.D + 2) >
-                        (size_t) cpu_max_t * c.n_head * kAttnSplits * (std::max(c.head_full, c.head_swa) + 2))
-                        ns = 1;
-                    k_attn<<<dim3(Hq, 1, ns), TB, (size_t) (TB / 32) * l.D * 4, s>>>(
-                        m_q, tl.Kc, tl.Vc, m_att, Hq, l.Hk, l.D, Hq / l.Hk, pos + i, l.swa ? m_window : 0, tl.slots, pos - 1,
-                        -1, -1, ns, ns > 1 ? attn_part : nullptr);
-                    if (ns > 1) strata::kernels::pdl::launch(k_attn_merge, dim3(Hq, 1), dim3(TB), 0, s, attn_part, m_att, Hq, l.D, ns, nullptr);
+        // the guesses, the first at p0 (+ *dp); false: a layer's attention is not the decode's kernel
+        const auto guesses = [&](int p0, const int* dp) {
+            bool split = true;
+            for (int i = 0; i < n; ++i) {
+                if (prof) CK(cudaEventRecord(m_pev[3 * i], s));
+                if (on_dev && head.tiles)
+                    g4hd::k_embed<<<(E + 255) / 256, 256, 0, s>>>((const uint4*) head.p, E / 256, chain + i, E, std::sqrt((float) E), m_in);
+                else if (on_dev)
+                    k_embed_q8_0<<<(E + 255) / 256, 256, 0, s>>>((const uint8_t*) head.p, (size_t) E / 32 * 34, chain + i, E,
+                                                              std::sqrt((float) E), m_in);
+                else
+                    embed_into(tok, m_in);
+                CK(cudaMemcpyAsync(m_in + E, bb, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+                mv(m_pre, m_in, m_x);
+                for (MtpLayer& l : ML) {
+                    const Layer& tl = L[l.src];
+                    const int Hq = l.q.n_out / l.D;
+                    rms(m_x, l.attn_norm, m_y, mE);
+                    mv(l.q, m_y, m_q);
+                    rms(m_q, l.q_norm, m_q, l.D, Hq);
+                    k_rope<<<dim3(Hq, 1), 128, 0, s>>>(m_q, Hq, l.D, l.swa ? m_rot_swa : m_rot_full, p0 + i,
+                                                       l.swa ? m_base_swa : m_base_full, l.swa ? nullptr : m_rope_freqs, dp);
+                    // (the query at pos + i sees the target's positions up to pos - 1 - on a sliding layer the window
+                    // back from pos + i - as llama.cpp's gemma4-assistant does with the target's KV cells)
+                    // (the keys split over blocks of at least 256, as the target's decode: one block a head left most
+                    // of the GPU idle, a guess's attention growing with the context)
+                    const int seen = dp ? max_ctx : p0, keys = l.swa ? std::min(m_window, seen) : seen;
+                    if (!attn_split_d(l.D, m_q, tl.Kc, tl.Vc, m_att, 1, Hq, l.Hk, p0 + i, l.swa ? m_window : 0, tl.slots, keys,
+                                      dp, p0 - 1, nullptr)) {
+                        split = false;
+                        int ns = std::max(1, std::min(kAttnSplits, (keys + 255) / 256));
+                        if ((size_t) Hq * ns * (l.D + 2) >
+                            (size_t) cpu_max_t * c.n_head * kAttnSplits * (std::max(c.head_full, c.head_swa) + 2))
+                            ns = 1;
+                        k_attn<<<dim3(Hq, 1, ns), TB, (size_t) (TB / 32) * l.D * 4, s>>>(
+                            m_q, tl.Kc, tl.Vc, m_att, Hq, l.Hk, l.D, Hq / l.Hk, p0 + i, l.swa ? m_window : 0, tl.slots, p0 - 1,
+                            -1, -1, ns, ns > 1 ? attn_part : nullptr);
+                        if (ns > 1) strata::kernels::pdl::launch(k_attn_merge, dim3(Hq, 1), dim3(TB), 0, s, attn_part, m_att, Hq, l.D, ns, nullptr);
+                    }
+                    mv(l.o, m_att, m_o);
+                    strata::kernels::pdl::launch(k_add_rms, dim3(1), dim3(TB), 0, s, m_x, m_o, l.post_attn, m_a, mE, c.eps, nullptr);
+                    rms(m_a, l.ffn_norm, m_y, mE);
+                    mv_same({{&l.gate, m_g}, {&l.up, m_u}}, m_y, 1);
+                    strata::kernels::pdl::launch(k_gelu_mul, dim3(nblk(l.gate.n_out)), dim3(TB), 0, s, m_g, m_u, m_m, l.gate.n_out);
+                    mv(l.down, m_m, m_f);
+                    strata::kernels::pdl::launch(k_add_rms, dim3(1), dim3(TB), 0, s, m_a, m_f, l.post_ffw, m_x, mE, c.eps, l.out_scale);
                 }
-                mv(l.o, m_att, m_o);
-                strata::kernels::pdl::launch(k_add_rms, dim3(1), dim3(TB), 0, s, m_x, m_o, l.post_attn, m_a, mE, c.eps, nullptr);
-                rms(m_a, l.ffn_norm, m_y, mE);
-                mv_same({{&l.gate, m_g}, {&l.up, m_u}}, m_y, 1);
-                strata::kernels::pdl::launch(k_gelu_mul, dim3(nblk(l.gate.n_out)), dim3(TB), 0, s, m_g, m_u, m_m, l.gate.n_out);
-                mv(l.down, m_m, m_f);
-                strata::kernels::pdl::launch(k_add_rms, dim3(1), dim3(TB), 0, s, m_a, m_f, l.post_ffw, m_x, mE, c.eps, l.out_scale);
+                if (prof) CK(cudaEventRecord(m_pev[3 * i + 1], s));
+                rms(m_x, m_out_norm, m_y, mE);
+                mv(m_head, m_y, m_logits);
+                best_tokens(m_logits, 1, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
+                if (prof) { CK(cudaEventRecord(m_pev[3 * i + 2], s)); ran = i + 1; }
+                mv(m_post, m_y, bb);
+                if (on_dev) continue;
+                CK(cudaMemcpyAsync(h_tok + i, d_tok + i, 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(h_p + i, d_p + i, 4, cudaMemcpyDeviceToHost, s));
+                card_done();
+                // --mtp-min-p: a guess the drafter gives less than this chance ends the round (the first is always kept:
+                // a pass verifies one token anyway) - the target's pass over fewer tokens reads fewer experts
+                if (guess_ends(i, h_p[i])) break;
+                tok = h_tok[i];
+                out.push_back(tok);
             }
-            if (prof) CK(cudaEventRecord(m_pev[3 * i + 1], s));
-            rms(m_x, m_out_norm, m_y, mE);
-            mv(m_head, m_y, m_logits);
-            best_tokens(m_logits, 1, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
-            if (prof) { CK(cudaEventRecord(m_pev[3 * i + 2], s)); ran = i + 1; }
-            mv(m_post, m_y, bb);
-            if (on_dev) continue;
-            CK(cudaMemcpyAsync(h_tok + i, d_tok + i, 4, cudaMemcpyDeviceToHost, s));
-            CK(cudaMemcpyAsync(h_p + i, d_p + i, 4, cudaMemcpyDeviceToHost, s));
+            if (on_dev) {
+                CK(cudaMemcpyAsync(h_tok, chain + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(h_p, d_p, (size_t) n * 4, cudaMemcpyDeviceToHost, s));
+            }
+            return split;
+        };
+        if (!on_dev) {
+            guesses(pos, nullptr);
+        } else {
+            // A round's ~80 launches a guess as a CUDA graph, captured once for each number of guesses, as the model's
+            // passes: its token and its position read from h_draft (MANTISSA_G4_MTP_GRAPH=0: launched one by one)
+            static const bool graphs = [] { const char* v = std::getenv("MANTISSA_G4_MTP_GRAPH"); return !v || v[0] != '0'; }();
+            CK(cudaStreamSynchronize(s));   // (h_draft is reused)
+            h_draft[0] = pos;
+            h_draft[1] = tok;
+            const auto given = [&] { h2d_small(chain - 1, h_draft, h_draft_d, 8); };
+            if (graphs && draft_split && !prof && !check_on()) {
+                auto it = draft_graph.find(n);
+                if (it == draft_graph.end()) {
+                    cudaGraph_t gr = nullptr;
+                    cudaGraphExec_t ex = nullptr;
+                    CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+                    given();
+                    guesses(0, chain - 1);
+                    CK(cudaStreamEndCapture(s, &gr));
+                    CK(cudaGraphInstantiate(&ex, gr, 0));
+                    CK(cudaGraphDestroy(gr));
+                    it = draft_graph.emplace(n, ex).first;
+                }
+                CK(cudaGraphLaunch(it->second, s));
+            } else {
+                given();
+                draft_split = guesses(pos, nullptr);   // (the first round: is every layer's attention one a graph can hold?)
+            }
             card_done();
-            // --mtp-min-p: a guess the drafter gives less than this chance ends the round (the first is always kept:
-            // a pass verifies one token anyway) - the target's pass over fewer tokens reads fewer experts
-            if (guess_ends(i, h_p[i])) break;
-            tok = h_tok[i];
-            out.push_back(tok);
-        }
-        if (on_dev) {   // (every guess computed; the same ones kept as one at a time would: up to the first unlikely)
-            CK(cudaMemcpyAsync(h_tok, chain + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, s));
-            CK(cudaMemcpyAsync(h_p, d_p, (size_t) n * 4, cudaMemcpyDeviceToHost, s));
-            card_done();
+            // (every guess computed; the same ones kept as one at a time would: up to the first unlikely)
             for (int i = 0; i < n; ++i) {
                 if (guess_ends(i, h_p[i])) break;
                 out.push_back(h_tok[i]);
