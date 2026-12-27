@@ -1415,8 +1415,9 @@ struct Engine : RowBufs {
     // (NEMO_DENSE_TILES.  0, never, by default: with 17 Gyro-S reads 6,000 tokens in 2.65 s instead of 2.75 at a perplexity of
     // 4.860 against 4.879, 27 December; the other files weren't run with it)
     int dense_min = env_int("NEMO_DENSE_TILES", 0, 0, 1 << 20);
+    // (IQ1_M always: MMQ hasn't got it, and the rows went eight at a time)
     bool on_tiles(const DW& w, int T) const {
-        return dense_min > 0 && T >= dense_min && mmq_ctx && w.n_in <= mq_cols && nemo::dense_tiles_supported(w.type, w.n_in, w.n_out);
+        return ((dense_min > 0 && T >= dense_min) || (w.type == 29 && T > GROUP_FROM)) && mmq_ctx && w.n_in <= mq_cols && nemo::dense_tiles_supported(w.type, w.n_in, w.n_out);
     }
     void tiles_of(const Mv* m, int n, const float* xin, int T, bool relu2 = false) {
         nemo::DenseProduct p[nemo::DENSE_TILES];
