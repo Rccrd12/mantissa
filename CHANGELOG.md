@@ -7,6 +7,12 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**The Models page marks the Qwen4 35B A3B quant recommended for this PC**, the same one the setup recommends: on a GPU
+under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS. Gyro-M-fast stays in the list for speed on code. It writes 14% faster on
+average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full model, in Italian most of all.
+
 ## 2.2.0 (2026-12-24)
 
 The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.

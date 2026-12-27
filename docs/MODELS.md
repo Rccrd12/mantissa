@@ -19,19 +19,20 @@ Any of unsloth's eight Q3 and Q4 quants runs, ISTA-DASLab's GSQ-RCO IQ3_XXS and 
 the MTP block, which differ, and the per-layer n-gram table (11.5 GB, IQ4_NL), which is the same file in all of them, so
 a second quant downloads only its first file. The setup asks which one. On a GPU under 10 GB it recommends GSQ-RCO
 IQ3_XXS whatever the RAM: it leaves about 4 GB more RAM free than UD-IQ4_XS (below). UD-IQ4_XS answers a little better,
-but on 32 GB of RAM its 16 GiB of experts leave too little for Windows and the app, and the answers slow down. On a larger GPU it recommends the largest whose experts
+but on 32 GB of RAM its 16 GiB of experts leave too little for Windows and the app, and the answers slow down.
+Gyro-M-fast writes faster, but on prose it is further from the full model (below). On a larger GPU it recommends the largest whose experts
 leave about 13 GiB of the RAM free, less the experts the GPU caches beyond an 8 GB one's (its VRAM less ~3.3 GiB for
 the engine and the desktop's reserve), never less than UD-IQ4_XS from 32 GB of RAM, and the smallest when none fits
 (16 GB + 32 GB: UD-Q4_K_XL; never UD-Q5_K_M, offered for PCs with the RAM for it); `--qwen-quant` (or `--model`)
-names one without asking. Any other quant on Hugging Face: `python tools/hf_quant.py manifest REPO QUANT` writes its
+names one without asking. The Models page marks the same quant as Recommended. Any other quant on Hugging Face: `python tools/hf_quant.py manifest REPO QUANT` writes its
 manifest (the commit, each file's bytes and sha256) and reads its header first, about a MB, to say whether an engine
 runs it (its architecture, the experts' types the GPU kernels take) before anything is downloaded.
 
 | `--qwen-quant` | Files | Download | Experts in RAM |
 | --- | --- | ---: | ---: |
 | `qwen4-35b-gsq-iq3_xxs` | **ISTA-DASLab GSQ-RCO IQ3_XXS** (the choice under 10 GB of VRAM): IQ1_M ... IQ3_S experts and down, per layer | 27.1 GB | 11.3 GiB |
-| `qwen4-35b-gyro-m-fast` | AgentionAI Gyro-M-fast (offered, not recommended yet): TQ2_T experts, 2.1 bits a weight | 22.9 GB | 8.0 GiB |
-| `qwen4-35b-gyro-l-fast` | AgentionAI Gyro-L-fast (offered, not recommended yet): TQP6 experts, TQP7 down, 3.1-3.6 bits a weight | 27.6 GB | 12.3 GiB |
+| `qwen4-35b-gyro-m-fast` | AgentionAI Gyro-M-fast (offered, for speed on code): TQ2_T experts, 2.1 bits a weight | 22.9 GB | 8.0 GiB |
+| `qwen4-35b-gyro-l-fast` | AgentionAI Gyro-L-fast (offered, its speed not measured yet): TQP6 experts, TQP7 down, 3.1-3.6 bits a weight | 27.6 GB | 12.3 GiB |
 | `qwen4-35b-iq3_xxs` | UD-IQ3_XXS: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / Q4_K / IQ4_XS down | 28.7 GB | 13.2 GiB |
 | `qwen4-35b-iq3_s` | UD-IQ3_S: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / IQ4_XS / Q4_K down | 29.8 GB | 14.5 GiB |
 | `qwen4-35b-q3_k_xl` | UD-Q3_K_XL: IQ3_S / IQ4_XS experts, Q4_K down | 30.9 GB | 15.0 GiB |

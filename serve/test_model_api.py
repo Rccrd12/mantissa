@@ -520,6 +520,25 @@ class OtherQuantsTest(unittest.TestCase):
         self.assertEqual([m["id"] for m in self.cat(ccs=(61, 89))], every)
         self.assertEqual([m["id"] for m in self.cat(ccs=())], every)  # (no GPU readable: the setup's check says)
 
+    def test_the_recommended_quant_is_the_setups(self):
+        """One quant marked, the one the setup recommends for this PC's RAM and the GPU the model runs on: on 8 GB
+        ISTA-DASLab's GSQ-RCO IQ3_XXS, never the faster Gyro-M-fast."""
+        sys.path.insert(0, str(model_pull.ROOT))
+        import mantissa
+        gsq, q4 = model_pull.Q.QWEN4_GSQ, "qwen4-35b-q4_k_xl"
+        gpu = lambda i, gb, unified=False: {"index": i, "vram_gb": gb, "arch": 120, "unified_memory": unified}  # noqa: E731
+        for ram, gpus, cfg, want in ((31.6, [gpu(0, 7.96)], None, [gsq]), (15.6, [gpu(0, 7.96)], None, [gsq]),
+                                     (31.6, [gpu(0, 16.0)], None, [q4]),
+                                     (31.6, [gpu(0, 16.0), gpu(1, 8.0)], {"gpu": [1]}, [gsq]),   # (the one it runs on)
+                                     (31.6, [gpu(0, 8.0), gpu(1, 16.0)], None, [q4]),            # (none said: the largest)
+                                     (31.6, [gpu(0, 4.0)], None, []),                            # (Qwen4 doesn't start there)
+                                     (31.6, [], None, []), (0.0, [gpu(0, 8.0)], None, []),       # (not readable)
+                                     (31.6, [gpu(0, 31.6, True)], None, [])):
+            with self.subTest(ram=ram, gpus=gpus, cfg=cfg), mock.patch.object(mantissa, "mem_gb", return_value=(ram, ram)), \
+                    mock.patch.object(model_pull, "_nvidia_gpus", return_value=gpus):
+                got = [m["id"] for m in model_pull.catalog(self.root, cfg, [120], other_sizes={}) if m["recommended"]]
+                self.assertEqual(got, want)
+
     def test_inkling_where_its_engine_and_gpu_are(self):
         """Inkling 2 Mini: a model of its own (not under Qwen4's quants), offered with its engine and an RTX 30 on."""
         exe = self.root / "mantissa-ik2"
