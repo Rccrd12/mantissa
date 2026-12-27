@@ -9,6 +9,7 @@
     python -B finale.py nsight [--quant gyro] [--bracci nuovo,prova]    a prose round kernel by kernel, and where the card stands still
     python -B finale.py attese [--quant gyro] [--bracci nuovo,prova]    those recordings again, no card: what the engine does while the
                                                          card stands still between two graphs
+    python -B finale.py strada [--quant gyro] [--bracci nuovo,prova]    those recordings again, no card: how long each kernel holds the round up
     python -B finale.py risposte [--quant gyro] [--bracci oggi,oggi,nuovo]    the same text read word by word by each engine: how far the
                                                          chances of the next word are from the first's (oggi twice: its own spread)
     python -B finale.py rumore [--quant gyro] [--bracci oggi,oggi@prefill-until=0,oggi:DENSE_TC=0]    each engine reads the same words
@@ -344,6 +345,43 @@ def attese(a, last=2.5):
                 print(f"| {a0} | {b0}{'' if late else ' (lanciato prima)'} | {len(v)} | " + " | ".join(mid([x[j] for x in v]) for j in range(5)) + f" | {', '.join(most[5][:12])} |")
 
 
+def strada(a, last=2.5):
+    """In a recording of `nsight`: the time each kernel holds the round up, from the end of the one before to its own end (kernels
+    overlap with programmatic launches, so their own lengths count time twice); summed they are the round without the gaps."""
+    import statistics
+    for q in a.quant.split(","):
+        for name, _, _ in arms_of(a.bracci, ""):
+            db = OUT / f"nsight-{q}-{name}.sqlite"
+            if not db.is_file():
+                continue
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            names = dict(con.execute("SELECT id, value FROM StringIds"))
+            end = con.execute("SELECT MAX(end) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()[0]
+            k = con.execute("SELECT start, end, shortName, gridX * gridY * gridZ FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE start >= ? ORDER BY end, start",
+                            (end - int(last * 1e9),)).fetchall()
+            con.close()
+            rounds = sum(names.get(x[2], "").startswith("head2_rough") for x in k) or 1
+            at, idle, by, prev = k[0][0], 0, {}, "-"
+            for x, y, n, grid in k:
+                n = names.get(n, "?").replace("_kernel", "")
+                if x > at:
+                    idle += x - at
+                    at = x
+                key = (n, grid)
+                by.setdefault(key, []).append((y - at, prev))
+                at, prev = y, n
+            span = (k[-1][1] - k[0][0]) / 1e6 / rounds
+            print(f"\n## {q}, {name}: {rounds} rounds, {span:.2f} ms each, the card still {idle / 1e6 / rounds:.2f}\n| Kernel | griglia | a giro | us, mediana | us, minimo | ms a giro | dopo di |\n" + "|---" * 7 + "|")
+            rest = 0
+            for (n, grid), v in sorted(by.items(), key=lambda g: -sum(x[0] for x in g[1])):
+                ms, us = sum(x[0] for x in v) / 1e6 / rounds, sorted(x[0] / 1e3 for x in v)
+                if ms < 0.04:
+                    rest += ms
+                    continue
+                print(f"| {n} | {grid} | {len(v) / rounds:.1f} | {us[len(us) // 2]:.1f} | {us[len(us) // 20]:.1f} | {ms:.2f} | {statistics.mode(x[1] for x in v)} |")
+            print(f"| (gli altri) | | | | | {rest:.2f} | |")
+
+
 def risposte(a):
     """Every engine reads the same words through its decode path (nothing is chosen); its scores against the first arm's."""
     sys.path.insert(0, str(SRC / "tools"))
@@ -464,7 +502,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "nsight", "attese", "risposte", "rumore", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -478,7 +516,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "nsight": nsight, "attese": attese, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":
