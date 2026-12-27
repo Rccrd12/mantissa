@@ -37,6 +37,13 @@ def args(**kw):
     return types.SimpleNamespace(**{**base, **kw})
 
 
+def setUpModule():
+    """A PC with 32 GB, whatever runs the tests: with 16 GB another file is recommended (SmallRam)."""
+    p = patch.object(mantissa, "mem_gb", return_value=(32.0, 20.0))
+    p.start()
+    unittest.addModuleCleanup(p.stop)
+
+
 class Choice(unittest.TestCase):
     def test_model_option(self):
         a = args(model="Inkling-2-Mini")
@@ -157,6 +164,19 @@ class Choice(unittest.TestCase):
                 patch.object(mantissa, "choose_family", side_effect=AssertionError("asked")):
             self.assertEqual(mantissa.set_up(args(), {}), "q")
             q.assert_called_once()
+
+
+class SmallRam(unittest.TestCase):
+    def test_the_file_for_this_pc(self):
+        for ram, vram, want in ((15.3, 4.0, "Gyro-S"), (15.3, 8.0, "Gyro-S"), (15.3, 24.0, mantissa.INKLING_QUANT),
+                                (23.4, 4.0, mantissa.INKLING_QUANT), (31.4, 8.0, mantissa.INKLING_QUANT),
+                                (0.0, 4.0, mantissa.INKLING_QUANT)):   # (RAM not read: the usual one)
+            self.assertEqual(mantissa.recommended_inkling_quant(ram, vram), want, (ram, vram))
+
+    def test_yes_takes_it(self):
+        with patch.object(mantissa, "mem_gb", return_value=(15.3, 9.0)):
+            self.assertEqual(mantissa.inkling_quant(args(yes=True), {}, 4.0), "Gyro-S")
+            self.assertEqual(mantissa.inkling_quant(args(yes=True), {"installer": {"quant": "UD-IQ1_S"}}, 4.0), "UD-IQ1_S")
 
 
 class SetUp(unittest.TestCase):

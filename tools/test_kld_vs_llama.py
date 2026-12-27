@@ -1,6 +1,8 @@
 """kld_vs_llama tests (no GPU, no model): the kept positions are the engine's, the scores against a direct computation,
 a dump's header is checked, and the engine's command drops the server's and the drafters' flags.
 Run: python -m unittest discover -s tools -p test_kld_vs_llama.py"""
+import contextlib
+import io
 import math
 import struct
 import sys
@@ -98,6 +100,28 @@ class Commands(unittest.TestCase):
                          ("q4_0", "off", "1", "16", "30720", "8", "2048"))
         self.assertGreaterEqual(int(flag("--max-context")), 32768 + 1)
         self.assertEqual(c.count("--kv"), 1)
+
+    def test_f16_engines(self):
+        cfg = {"exe": r"C:\M\build\mantissa-nemochonk.exe", "args": ["--model", "G", "--max-context", "65536", "--mtp", "M", "--vision"]}
+        self.assertTrue(K.f16_engine(cfg))
+        self.assertFalse(K.f16_engine({"exe": r"C:\mantissa-gemma4\mantissa.exe"}))
+        self.assertEqual(K.mantissa_cmd(cfg, Path("i.txt"), Path("o.bin"), 8192, 4, 4096)[1:],
+                         ["--model", "G", "--max-context", "9216", "--tokens", "@i.txt", "--dump-logits", "o.bin",
+                          "--logits-stride", "4", "--prefill-until", "4096"])
+        c = K.llama_cmd(Path("d"), Path("m"), Path("i"), Path("o"), 8192, 4, "f16", gpu=True, cache=(2048, 0.95))
+        self.assertEqual(c[c.index("--moe-cache-mib") + 1:c.index("--moe-cache-mib") + 4], ["2048", "--moe-cache-cpu-share", "0.95"])
+
+    def test_also(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = Path(d) / "gyro.json"
+            c.write_text('{"exe": "mantissa.exe", "args": ["--native", "G"]}', encoding="utf-8")
+            base = ["--gguf", "g", "--dump", "d", "--out", d, "--config", str(c), "--also", f"gyro:{c}"]
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                K.main(base)                         # (needs a better quant to compare with)
+            (Path(d) / "stats").mkdir()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(K.main(base + ["--hq-gguf", "h", "--report-only"]), 0)
+            self.assertEqual(list(K.ALSO), ["gyro"])
 
     def test_llama(self):
         c = K.llama_cmd(Path("d"), Path("m.gguf"), Path("ids.txt"), Path("o.bin"), 8192, 4, "q4_0", gpu=True)
