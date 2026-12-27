@@ -262,8 +262,7 @@ static void test_indexer() {
 }
 // k_idx_scores_64: every token at every position
 // k_hc_turn: a write of the streams, then one or two reads
-static void test_streams() {
-    constexpr int S = 4;
+template <int S> static void test_streams() {
     const int n = 1100, T = 2;   // (more than a round of the block's threads)
     const float eps = 1e-6f;
     const auto old = rnd((size_t) T * S * n), mix = rnd(S * S), w = rnd(S), u = rnd((size_t) T * n);
@@ -297,8 +296,8 @@ static void test_streams() {
         std::vector<float> y[2] = {std::vector<float>((size_t) T * n), std::vector<float>((size_t) T * n)};
         const nemo::HcRead r0{rw[0].data(), norm[0].data(), y[0].data()}, r1{rw[1].data(), norm[1].data(), y[1].data()};
         launch(T, 1, 256, [&] {
-            if (reads == 1) nemo::k_hc_turn<1>(st.data(), n, mix.data(), w.data(), u.data(), r0, {}, eps);
-            else nemo::k_hc_turn<2>(st.data(), n, mix.data(), w.data(), u.data(), r0, r1, eps);
+            if (reads == 1) nemo::k_hc_turn<1, S>(st.data(), n, mix.data(), w.data(), u.data(), r0, {}, eps);
+            else nemo::k_hc_turn<2, S>(st.data(), n, mix.data(), w.data(), u.data(), r0, r1, eps);
         });
         CHECK(off(st, want) < 1e-5);
         for (int r = 0; r < reads; ++r) CHECK(off(y[r], wy[r]) < 1e-5);
@@ -336,7 +335,8 @@ int main() {
     test_attention_tiles();
     test_indexer();
     test_indexer_square();
-    test_streams();
+    test_streams<3>();
+    test_streams<4>();
     std::printf(fails ? "%d FAILED\n" : "nemochonk_prompt_kernels_test: ok\n", fails);
     return fails ? 1 : 0;
 }

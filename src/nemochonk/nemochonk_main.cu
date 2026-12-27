@@ -829,7 +829,8 @@ struct Engine : RowBufs {
     std::unique_ptr<Gguf> g;
     cudaStream_t s = nullptr;
     // the model's sizes
-    int E = 0, n_layer = 0, n_head = 0, head = 0, n_vocab = 0, n_stream = 3;
+    static constexpr int STREAMS = 3;   // (the model's: what nemo::k_hc_turn is compiled for)
+    int E = 0, n_layer = 0, n_head = 0, head = 0, n_vocab = 0, n_stream = STREAMS;
     int H = 0, DK = 0, DV = 0, R = 3, C = 0;          // DeltaProduct: heads, key / value dims, updates, conv channels
     int n_expert = 0, n_used = 0, latent = 0;
     int idx_heads = 0, idx_dim = 0, idx_top_k = 0;
@@ -1421,8 +1422,9 @@ struct Engine : RowBufs {
     struct Mv { const DW* w; float* y; };
 #if defined(NEMO_MMQ)
     // the matrices every token takes, a prompt's rows on nemo::dense_tiles where it has the type, with dense_min rows or more
-    // (NEMO_DENSE_TILES, 0: never)
-    int dense_min = env_int("NEMO_DENSE_TILES", GROUP_FROM + 1, 0, 1 << 20);
+    // (NEMO_DENSE_TILES.  0, never, by default: a scale for 128 columns of x lost too much on Gyro-S, perplexity 6.74 against
+    // 4.86, 27 December)
+    int dense_min = env_int("NEMO_DENSE_TILES", 0, 0, 1 << 20);
     bool on_tiles(const DW& w, int T) const {
         return dense_min > 0 && T >= dense_min && mmq_ctx && w.n_in <= mq_cols && nemo::dense_tiles_supported(w.type, w.n_in, w.n_out);
     }
@@ -1433,6 +1435,64 @@ struct Engine : RowBufs {
         float* d = (float*) ((uint8_t*) mq_x + (size_t) T * K);   // (codes and scales take less than MMQ's blocks)
         nemo::expert_tiles_quant(xin, T, K, mq_x, d, s, relu2);
         nemo::dense_tiles(m[0].w->type, p, n, mq_x, d, K, T, s);
+        for (int i = 0; i < n && dense_probe.on; ++i) dense_check(m[i], xin, T, relu2);
+    }
+    // NEMO_DENSE_CHECK=1: two rows of every matrix's first pass there against the exact products, beside what rounding x
+    // alone (a scale every 128 columns, every 32) and the weights alone (every 128) would do
+    struct { bool on = env_on("NEMO_DENSE_CHECK", false); std::vector<const void*> seen; } dense_probe;
+    void dense_check(const Mv& m, const float* xin, int T, bool relu2) {
+        if (std::count(dense_probe.seen.begin(), dense_probe.seen.end(), m.w->p)) return;
+        dense_probe.seen.push_back(m.w->p);
+        constexpr int R = 2;
+        const int K = m.w->n_in, N = m.w->n_out, type = m.w->type;
+        const size_t rb = strata::ggml_row_bytes(type, K);
+        std::vector<float> x(R * K), y(R * N);
+        std::vector<uint8_t> w(rb * N);
+        CK(cudaStreamSynchronize(s));
+        for (int r = 0; r < R; ++r) {
+            const size_t t = r ? T - 1 : T / 3;
+            CK(cudaMemcpy(&x[(size_t) r * K], xin + t * K, (size_t) K * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(&y[(size_t) r * N], m.y + t * N, (size_t) N * 4, cudaMemcpyDeviceToHost));
+        }
+        CK(cudaMemcpy(w.data(), m.w->p, w.size(), cudaMemcpyDeviceToHost));
+        for (float& v : x)
+            if (relu2) { const float c = std::max(16.0f * std::tanh(v / 16.0f), 0.0f); v = c * c; }
+        const auto rounded = [](std::vector<float> v, int each) {
+            for (size_t b = 0; b < v.size(); b += each) {
+                float top = 0;
+                for (int i = 0; i < each; ++i) top = std::max(top, std::fabs(v[b + i]));
+                const float d = top / 127.0f;
+                for (int i = 0; i < each && d > 0; ++i) v[b + i] = std::nearbyint(v[b + i] / d) * d;
+            }
+            return v;
+        };
+        const std::vector<float> x128 = rounded(x, 128), x32 = rounded(x, 32);
+        double off[5] = {}, most = 0, all = 0;   // (squares: the products, then the tiles' and each rounding's distance)
+        for (float v : x) { most = std::max(most, (double) std::fabs(v)); all += (double) v * v; }
+        std::vector<float> row(K);
+        for (int n = 0; n < N; ++n) {
+            const uint8_t* p = &w[rb * n];
+            for (int k = 0, per = type == 8 ? 32 : 256; k < K; k += per, p += strata::ggml_row_bytes(type, per))
+                (type == 8 ? strata::dequantize_q8_0 : type == 12 ? strata::dequantize_q4_K : type == 13 ? strata::dequantize_q5_K : strata::dequantize_q6_K)(p, &row[k]);
+            const std::vector<float> less = rounded(row, 128);
+            for (int r = 0; r < R; ++r) {
+                double z[4] = {};
+                for (int k = 0; k < K; ++k) {
+                    const size_t i = (size_t) r * K + k;
+                    z[0] += (double) row[k] * x[i];
+                    z[1] += (double) row[k] * x128[i];
+                    z[2] += (double) row[k] * x32[i];
+                    z[3] += (double) less[k] * x[i];
+                }
+                const double e = y[(size_t) r * N + n] - z[0];
+                off[0] += z[0] * z[0];
+                off[1] += e * e;
+                for (int j = 1; j < 4; ++j) off[j + 1] += (z[j] - z[0]) * (z[j] - z[0]);
+            }
+        }
+        const auto part = [&](int j) { return 100.0 * std::sqrt(off[j] / std::max(off[0], 1e-30)); };
+        std::fprintf(stderr, "nemochonk: NEMO_DENSE_CHECK %zu: type %d, %d in, %d out: off by %.2f%%; x at 128 %.2f%%, at 32 %.2f%%, weights at 128 %.2f%%; "
+                     "x's largest is %.1f times its middle\n", dense_probe.seen.size(), type, K, N, part(1), part(2), part(3), part(4), most / std::sqrt(all / x.size()));
     }
     bool on_mmq(const DW& w, int T) const {
         namespace mq = strata::prefill::mmq;
@@ -1638,7 +1698,7 @@ struct Engine : RowBufs {
         if (meta_i("expert_shared_count") != 1) die("other than one shared expert");
         if (const strata::MetaValue* v = g->get("nemochonk.router_bias_space")) bias_on_logits = v->s == "logit";
         // the sizes the kernels compile in (llama.cpp's load_arch_hparams refuses the others too)
-        if (DK != 128 || DV != 64 || n_stream != 3 || n_stream > 4 || head > TB || n_used > 64)
+        if (DK != 128 || DV != 64 || n_stream != STREAMS || head > TB || n_used > 64)
             die("NemoChonk sizes this engine does not take (state " + std::to_string(DK) + " x " + std::to_string(DV) +
                 ", " + std::to_string(n_stream) + " streams, heads of " + std::to_string(head) + ")");
         C = H * DK + R * H * (DK + DV);
@@ -3925,7 +3985,7 @@ struct Engine : RowBufs {
         if (l.mixer == Mixer::Gdp) gdp_batch(l, T);
         else mqa_batch(l, T, p);
         if (y)
-            nemo::k_hc_turn<1><<<T, 256, 0, s>>>(streams_at(c), E, l.hc_attn_mix, l.hc_attn_write, mix_b,
+            nemo::k_hc_turn<1, STREAMS><<<T, 256, 0, s>>>(streams_at(c), E, l.hc_attn_mix, l.hc_attn_write, mix_b,
                                                 {l.hc_ffn_read, l.ffn_norm, y_b}, {}, eps);
         else
             k_hc_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_at(c), n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b, sst, E);
@@ -3959,10 +4019,10 @@ struct Engine : RowBufs {
         const Layer &l = L[li], &nx = L[li + 1];
         const nemo::HcRead mix{nx.hc_attn_read, nx.attn_norm, x_b};
         if (nx.ffn == Ffn::Moe)
-            nemo::k_hc_turn<2><<<T, 256, 0, s>>>(streams_at(c), E, l.hc_ffn_mix, l.hc_ffn_write, f_b, mix,
+            nemo::k_hc_turn<2, STREAMS><<<T, 256, 0, s>>>(streams_at(c), E, l.hc_ffn_mix, l.hc_ffn_write, f_b, mix,
                                                 {nx.hc_moe_read, nx.pre_exp_norm, sc_b}, eps);
         else
-            nemo::k_hc_turn<1><<<T, 256, 0, s>>>(streams_at(c), E, l.hc_ffn_mix, l.hc_ffn_write, f_b, mix, {}, eps);
+            nemo::k_hc_turn<1, STREAMS><<<T, 256, 0, s>>>(streams_at(c), E, l.hc_ffn_mix, l.hc_ffn_write, f_b, mix, {}, eps);
     }
     // the work fn queues, captured into a CUDA graph the first time and replayed after (one launch for all of it)
     std::vector<cudaGraphExec_t> g_pre, g_post;   // [T][layer], T up to GRAPH_T
@@ -4239,9 +4299,9 @@ struct Engine : RowBufs {
         for (const Part& a : parts) put_streams(toks + a.c, a.n, p + a.c, a.c);
         rows_ahead.end();
         size_t at = 0;   // (where a layer's states go in a checkpoint)
-        // The streams are 48 KB a token, and a layer went over them seven times.  A write and the reads after it are one trip
+        // The streams are 36 KB a token, and a layer went over them seven times.  A write and the reads after it are one trip
         // where the reads have room for the whole pass, x_b and y_b then a part's rows of it
-        const bool turns = n_stream == 4 && E % 4 == 0 && E <= 4096 && XMAX >= T;
+        const bool turns = E % 4 == 0 && E <= 4096 && XMAX >= T;
         const auto rows_of = [&](const Part& a) {
             if (!turns) return;
             x_b = back.x + (size_t) a.c * E;

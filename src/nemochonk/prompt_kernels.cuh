@@ -621,17 +621,17 @@ __global__ void __launch_bounds__(256) k_idx_scores_64(const float* __restrict__
 
 // ---- the wide residual ----
 
-// a read of the four streams: y = rms(sum_s w[s] streams_s) * norm
+// a read of the S streams: y = rms(sum_s w[s] streams_s) * norm
 struct HcRead { const float *w, *norm; float* y; };
 
 // What a sublayer leaves and the next ones start from, in one trip over the streams: for the token of each block,
 // streams_s = sum_k mix[s][k] streams_k + w[s] u, then READS reads of what they are now.  A launch for each went over the
-// VRAM four times.  streams [T][4][n], u and the y's [T][n], n (at most 4096) a multiple of 4
-template <int READS>
+// VRAM four times.  streams [T][S][n], u and the y's [T][n], n (at most 4096) a multiple of 4
+template <int READS, int S>
 __global__ void __launch_bounds__(256) k_hc_turn(float* __restrict__ streams, int n, const float* __restrict__ mix,
                                                  const float* __restrict__ w, const float* __restrict__ u, HcRead r0, HcRead r1,
                                                  float eps) {
-    constexpr int S = 4, M = 4;
+    constexpr int M = 4;
     __shared__ float red[READS][8];
     const HcRead rd[2] = {r0, r1};
     const int tid = threadIdx.x, lane = tid & 31;
