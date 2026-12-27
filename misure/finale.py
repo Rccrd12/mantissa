@@ -7,6 +7,8 @@
     python -B finale.py prove [--quant gyro]             the trials in bin/prova all at once: 16 runs, each trial on in 8 of them
     python -B finale.py banco                            Gyro's experts alone: other kernels against the engine's (bin/prova)
     python -B finale.py nsight [--quant gyro] [--bracci nuovo,prova]    a prose round kernel by kernel, and where the card stands still
+    python -B finale.py risposte [--quant gyro] [--bracci oggi,oggi,nuovo]    the same text read word by word by each engine: how far the
+                                                         chances of the next word are from the first's (oggi twice: its own spread)
     python -B finale.py voci                             every number of the engine's, by arm and text
     python -B finale.py leggi                            the tables again: each arm against the first
 
@@ -76,7 +78,7 @@ def arms_of(text, ext):
 def traccia(a):
     import copy
     import misura_qwen as m
-    a.out, a.src, a.bin, a.pause = OUT, SRC, BIN, 3
+    a.out, a.src, a.bin, a.pause, a.fermo = OUT, SRC, BIN, 3, 0
     m.free_gpu()
     for q in a.quant.split(","):
         s = m.Setup((HERE / f"{q}.json").resolve(), SRC)
@@ -104,7 +106,7 @@ def traccia(a):
 def confronta(a):
     import copy
     import misura_qwen as m
-    a.out, a.src, a.bin, a.pause = OUT, SRC, BIN, 3
+    a.out, a.src, a.bin, a.pause, a.fermo = OUT, SRC, BIN, 3, 0
     m.free_gpu()
     setups = {q: m.Setup((HERE / f"{q}.json").resolve(), SRC) for q in a.quant.split(",")}
     arms = arms_of(a.bracci, m.EXT)
@@ -191,7 +193,7 @@ def fit(xs, y):
 def prove(a):
     import copy
     import misura_qwen as m
-    a.out, a.src, a.bin, a.pause = OUT, SRC, BIN, 3
+    a.out, a.src, a.bin, a.pause, a.fermo = OUT, SRC, BIN, 3, 0
     m.free_gpu()
     texts = ("prosa", "code")
     for q in a.quant.split(","):
@@ -290,6 +292,51 @@ def buchi(db, r, last=2.5):
     return out
 
 
+def risposte(a):
+    """Every engine reads the same words through its decode path (nothing is chosen); its scores against the first arm's."""
+    sys.path.insert(0, str(SRC / "tools"))
+    import kld_vs_llama as k
+    import misura_qwen as m
+    m.free_gpu()
+    k.MANTISSA_KV = "config"
+    every = 4
+    for q in a.quant.split(","):
+        s = m.Setup((HERE / f"{q}.json").resolve(), SRC)
+        said = next((json.loads(x)["ids"] for f in sorted(OUT.glob(f"finale-{q}.jsonl")) for x in f.read_text(encoding="utf-8").splitlines()
+                     if json.loads(x)["prompt"] == "prosa" and json.loads(x)["round"] > 0), [])
+        text = lambda f, at, n: s.encode((SRC / f).read_text(encoding="utf-8")[at:at + 12000])[:n]
+        ids = text("docs/SETTINGS.md", 0, 1500) + text("serve/server.py", 100000, 1500) + m.prompts_of(s, OUT)["prosa"] + said
+        first = min(512, len(ids) // 4)
+        words = OUT / f"risposte-{q}.txt"
+        words.write_text(",".join(map(str, ids)), encoding="utf-8")
+        at = k.kept_positions(len(ids), every)
+        print(f"\n## {q}: {len(ids)} words, the scores of {len(at)}; from word {first} on through the decode path\n"
+              "| Motore | distanza media (KL) | ± | KL p99 | stessa prima scelta % | perplessita' | s |\n|---|---|---|---|---|---|---|", flush=True)
+        base = None
+        for n, (name, exe, env) in enumerate(arms_of(a.bracci, m.EXT)):
+            dump, log = OUT / f"risposte-{q}-{n}.bin", OUT / f"risposte-{q}-{n}-{name}.log"
+            cfg = {"exe": str(exe), "args": s.args}
+            _, e, cwd = s.command(exe, False, env, OUT, f"{s.name}-mtp")
+            t0 = time.time()
+            with open(log, "w", encoding="utf-8") as f:
+                r = subprocess.run(k.mantissa_cmd(cfg, words, dump, len(ids), every, first), env=e, cwd=cwd, stdout=f, stderr=f, timeout=240)
+            if r.returncode:
+                print(f"| {name} | exit {r.returncode}: " + " / ".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-3:]) + " |", flush=True)
+                continue
+            took = time.time() - t0
+            rows = k.read_dump(dump)[1]
+            if base is None:
+                base = rows
+            x = k.score_pair(base, rows, at, ids)
+            v = k.summarize(x, __import__("numpy").asarray(at) >= first)
+            print(f"| {name} | {v['kld_mean']:.5f} | {v['kld_se']:.5f} | {v['kld_p99']:.4f} | {100 * v['top1_same']:.2f} | {v['ppl_b']:.4f} | {took:.0f} |", flush=True)
+            del rows
+            if n:
+                dump.unlink(missing_ok=True)
+        base = None
+        (OUT / f"risposte-{q}-0.bin").unlink(missing_ok=True)
+
+
 def voci(a):
     """Every number the engine gives, its mean by arm and text."""
     for f in sorted(OUT.glob("finale*.jsonl")):
@@ -302,7 +349,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "nsight", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "nsight", "risposte", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -316,7 +363,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "nsight": nsight, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "nsight": nsight, "risposte": risposte, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":
