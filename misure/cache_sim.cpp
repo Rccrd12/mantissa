@@ -1,6 +1,6 @@
 // misure/cache_sim.cpp - which experts the card should hold: MANTISSA_EXPERT_TRACE's file (generate.cpp's ExpertTrace) replayed with
 // other rules than the engine's (expert_tier.hpp), the misses each would have had and the best any rule could do.
-//   cache_sim <trace> [copies a round=48] [us a missed expert=40] [us a copy=6]
+//   cache_sim <trace> [copies a round=48] [us a missed expert=40] [us a copy=6] [breve]
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -86,9 +86,18 @@ struct Rule {
     int cap = 99;                      // a window's rows of an expert count this much at most
     float seed = 1.0f;                 // the prompt's counts
     bool accepted = false;             // only the tokens kept
+    float even = 0.0f;                 // a layer's counts times (its misses lately / the mean layer's) to this power
     int most = 48, first = 96;
 };
-struct Result { double miss = 0, copies = 0, windows = 0, wait = 0; };
+struct Result { double miss = 0, copies = 0, windows = 0, wait = 0; };   // wait: us the card stands still for the processor (layer_wait)
+
+/// What a layer with `miss` experts for the processor and `hit` for the card makes the card wait, us: the two work side by side, so the
+/// first missing expert is nearly hidden and the ones after it are not.  Measured alone on the laptop on 27 December (Gyro): 1 | 2 | 3 experts
+/// 46 | 85 | 126 us with 8 workers, the card's 8 | 13 | 24 in 44 | 65 | 105 us with the weights held; 15 us for the bell and the answer's way back.
+double layer_wait(int miss, int hit) {
+    if (miss == 0) return 0;
+    return std::max(0.0, 15 + 46 + 39.5 * (miss - 1) - (hit > 0 ? 15 + 3.8 * hit : 0));
+}
 
 void swaps(const std::vector<float>& s, std::vector<uint8_t>& res, float min_count, float min_gain, int most, Result& r) {
     static thread_local std::vector<std::pair<float, int32_t>> in, out;
@@ -115,11 +124,19 @@ Result run(const Answer& a, const Rule& u) {
     for (int i = 0; i < N; ++i) fast[(size_t) i] = slow[(size_t) i] = a.seed[(size_t) i] * u.seed;
     std::vector<int32_t> mark((size_t) N);
     std::vector<std::pair<int32_t, int32_t>> ex;
+    std::vector<int> lm((size_t) NL), lh((size_t) NL);
+    std::vector<float> late((size_t) NL, 0.5f);
     const float w2 = u.share > 0 ? u.share * (1 - u.slow) / (1 - u.fade) : 0;
     if (w2 > 0) for (float& c : slow) c *= (1 - u.fade) / (1 - u.slow);
     for (size_t w = 0; w < a.w.size(); ++w) {
         experts(a.w[w], ex, mark);
-        for (const auto& [e, rows] : ex) r.miss += !res[(size_t) e];
+        std::fill(lm.begin(), lm.end(), 0);
+        std::fill(lh.begin(), lh.end(), 0);
+        for (const auto& [e, rows] : ex) {
+            r.miss += !res[(size_t) e];
+            ++(res[(size_t) e] ? lh : lm)[(size_t) (e / NE)];
+        }
+        for (int l = 0; l < NL; ++l) { r.wait += layer_wait(lm[(size_t) l], lh[(size_t) l]); late[(size_t) l] = 0.95f * late[(size_t) l] + 0.05f * (float) lm[(size_t) l]; }
         r.windows += 1;
         if (u.accepted) experts(a.w[w], ex, mark, true);
         for (const auto& [e, rows] : ex) {
@@ -128,7 +145,12 @@ Result run(const Answer& a, const Rule& u) {
             if (w2 > 0) slow[(size_t) e] += c;
         }
         if (w2 > 0) for (int i = 0; i < N; ++i) s[(size_t) i] = fast[(size_t) i] + w2 * slow[(size_t) i];
-        swaps(w2 > 0 ? s : fast, res, u.min_count, u.min_gain, (int) w < 10 ? u.first : u.most, r);
+        if (u.even > 0) {
+            float mean = 0;
+            for (const float v : late) mean += v / (float) NL;
+            for (int i = 0; i < N; ++i) s[(size_t) i] = (w2 > 0 ? s : fast)[(size_t) i] * std::pow((0.1f + late[(size_t) (i / NE)]) / (0.1f + mean), u.even);
+        }
+        swaps(w2 > 0 || u.even > 0 ? s : fast, res, u.min_count, u.min_gain, (int) w < 10 ? u.first : u.most, r);
         const float f = std::pow(u.fade, (float) a.w[w].kept);
         for (float& c : fast) c *= f;
         if (w2 > 0) { const float g = std::pow(u.slow, (float) a.w[w].kept); for (float& c : slow) c *= g; }
@@ -152,7 +174,9 @@ Result belady(const Answer& a, int most) {
     for (int i = 0; i < N; ++i) seen[(size_t) i] = a.seed[(size_t) i] > 0;
     std::vector<float> s((size_t) N);
     for (size_t w = 0; w < a.w.size(); ++w) {
-        for (const auto& [e, rows] : ex[w]) { r.miss += !res[(size_t) e]; seen[(size_t) e] = 1; }
+        std::vector<int> lm((size_t) NL), lh((size_t) NL);
+        for (const auto& [e, rows] : ex[w]) { r.miss += !res[(size_t) e]; ++(res[(size_t) e] ? lh : lm)[(size_t) (e / NE)]; seen[(size_t) e] = 1; }
+        for (int l = 0; l < NL; ++l) r.wait += layer_wait(lm[(size_t) l], lh[(size_t) l]);
         r.windows += 1;
         for (int i = 0; i < N; ++i) {
             auto& u = uses[(size_t) i];
@@ -361,6 +385,9 @@ int main(int argc, char** argv) {
                 for (const int cap : {1, 99})
                     for (const float g : {0.5f, 1.0f}) { Rule r; r.fade = f; r.slow = s; r.share = w; r.cap = cap; r.min_gain = g; r.min_count = g + 0.25f; add(r, "%.2f + %.2f x %.3f cap %d gain %.1f", f, w, s, cap, g); }
     for (const float s : {0.0f, 0.3f, 3.0f}) { Rule r; r.seed = s; add(r, "today, prompt x %.1f", s); }
+    for (const float f : {0.98f, 0.99f, 0.995f})
+        for (const float g : {0.25f, 0.5f, 1.0f})
+            for (const float e : {0.1f, 0.25f, 0.5f, 1.0f}) { Rule r; r.fade = f; r.min_gain = g; r.min_count = g + 0.25f; r.even = e; add(r, "even %.2f fade %.3f gain %.2f", e, f, g); }
     { Rule r; r.accepted = true; add(r, "today, only tokens kept%s", ""); }
 
     std::vector<std::vector<Result>> out(rules.size() + 2, std::vector<Result>(all.size()));
@@ -380,6 +407,10 @@ int main(int argc, char** argv) {
     const auto line = [&](const std::string& name, const std::vector<Result>& r) {
         std::printf("%-44s %6.2f ms |", name.c_str(), cost(r));
         for (const Result& x : r) std::printf(" %5.1f+%-4.1f", x.miss / x.windows, x.copies / x.windows);
+        if (r[0].wait > 0) {
+            std::printf(" | waits, ms:");
+            for (const Result& x : r) std::printf(" %5.2f", x.wait / x.windows / 1000);
+        }
         std::printf("\n");
     };
     std::printf("\nMisses + copies a window, by answer (windows:");
@@ -393,10 +424,16 @@ int main(int argc, char** argv) {
     for (size_t u = 2; u < rules.size(); ++u) order.push_back(u);
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return cost(out[a]) < cost(out[b]); });
     for (size_t i = 0; i < order.size() && i < 25; ++i) line(rules[order[i]].name, out[order[i]]);
+    std::printf("... by the waits (the copies beside the drafter, free):\n");
+    const auto waits = [&](size_t u) { double c = 0; for (const Result& x : out[u]) c += x.wait / x.windows / 1000; return c; };
+    std::vector<size_t> by_wait = order;
+    std::sort(by_wait.begin(), by_wait.end(), [&](size_t a, size_t b) { return waits(a) < waits(b); });
+    for (size_t i = 0; i < by_wait.size() && i < 20; ++i) line(rules[by_wait[i]].name, out[by_wait[i]]);
     std::printf("...\n");
     for (const size_t u : order) if (rules[u].name.rfind("today", 0) == 0 || rules[u].name.rfind("fade 0.97", 0) == 0) line(rules[u].name, out[u]);
 
-    if (all.size() > 1) {
+    const bool brief = argc > 5;   // (any fifth word: without the learned rules)
+    if (all.size() > 1 && !brief) {
         const int aheads[] = {1, 8, 32};
         const float gains[] = {0.005f, 0.01f, 0.02f, 0.05f, 0.1f};
         std::vector<Learned> model(3 * all.size());
@@ -427,7 +464,7 @@ int main(int argc, char** argv) {
     std::printf(")\n");
     Rule better;
     better.fade = 0.99f; better.min_count = 0.75f; better.min_gain = 0.5f; better.most = most; better.first = 2 * most;
-    for (const int more : {-1000, -500, -250, 0, 100, 250, 500, 1000, 1500, 2000}) {
+    for (const int more : {-1000, -750, -500, -250, 0, 100, 250, 500, 750, 1000, 1500, 2000}) {
         std::vector<Result> now(all.size()), next1(all.size()), best(all.size());
         for (size_t k = 0; k < all.size(); ++k) {
             Answer a = all[k];
@@ -446,6 +483,7 @@ int main(int argc, char** argv) {
     }
 
     where(all, rules[0]);
+    if (brief) return 0;
     std::printf("\nExperts asked before the window, from its tokens:\n");
     by_token(all, rules[0], false, false);
     by_token(all, rules[0], true, false);
