@@ -1,7 +1,8 @@
 """tools/check_pdl.py - the contract of strata::kernels::pdl::launch (include/strata/kernels/pdl.hpp): every kernel it
 launches starts with STRATA_PDL_ENTRY(), before anything else it does. A kernel launched with programmatic dependent
 launch but without the wait could read its inputs before the kernel before it has written them, so a launch that
-breaks the contract is an error here, not a slowdown on the card.
+breaks the contract is an error here, not a slowdown on the card.  The same for mantissa-nemochonk's nemo::pdl_go
+(src/nemochonk/pdl_launch.cuh): its kernels start with pdl_enter(), or have a pdl_wait() of their own further on.
 
     python tools/check_pdl.py            # exit 1 and the offending launches, or "ok"
 """
@@ -14,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCH = re.compile(r"pdl::launch\(\s*([A-Za-z_]\w*)")
 GLOBAL = re.compile(r"__global__\b")
+NEMO = re.compile(r"\bpdl_go\(\s*(?:nemo::)?(k_\w+)")
 
 
 def kernel_bodies(src: str) -> dict[str, str]:
@@ -70,12 +72,28 @@ def check(files) -> list[str]:
     return errors
 
 
+def check_nemo(files) -> list[str]:
+    """nemo::pdl_go's launches, whose kernels may be in another of the files."""
+    srcs = {f: Path(f).read_text(encoding="utf-8", errors="replace") for f in files}
+    waits = {}
+    for src in srcs.values():
+        for m in re.finditer(r"__global__ void (?:__launch_bounds__\([^)]*\)\s*)?(\w+)\(", src):
+            body = src[m.end():].split("\n}\n", 1)[0]
+            waits[m.group(1)] = bool(re.search(r"\{\s*(?:nemo::)?pdl_enter\(\);", body)) or "pdl_wait();" in body
+    return [f"{f}:{src.count(chr(10), 0, m.start()) + 1}: {m.group(1)} is launched with pdl_go but has no pdl_enter() or pdl_wait()"
+            for f, src in srcs.items() for m in NEMO.finditer(src) if not waits.get(m.group(1))]
+
+
+def nemo_sources() -> list[Path]:
+    return sorted(p for p in (ROOT / "src" / "nemochonk").iterdir() if p.suffix in (".cu", ".cuh", ".inc"))
+
+
 def sources() -> list[Path]:
     return sorted(p for d in ("src", "include") for p in (ROOT / d).rglob("*") if p.suffix in (".cu", ".cuh"))
 
 
 def main() -> int:
-    errors = check(sources())
+    errors = check(sources()) + check_nemo(nemo_sources())
     for e in errors:
         print(e)
     print("ok" if not errors else f"{len(errors)} launch(es) break the PDL contract")
