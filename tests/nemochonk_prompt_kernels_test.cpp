@@ -1,8 +1,9 @@
 // nemochonk_prompt_kernels_test.cpp - the kernels a prompt runs in mantissa-nemochonk (src/nemochonk/prompt_kernels.cuh)
 // on the CPU: a block's threads as threads of the host, a warp's shuffles and the block's barriers between them, against
-// plain loops.  The recurrence has to give the bits of the kernel it replaces, so the loops add in the same order.  No GPU needed.
+// plain loops.  No GPU needed.
 #include "cuda_on_cpu.hpp"
 #include "prompt_kernels.cuh"
+#include "prompt_tiles.cuh"
 
 static int fails = 0;
 #define CHECK(x)                                                              \
@@ -39,7 +40,7 @@ static float tree(const float* v) {
     return a[0];
 }
 
-// k_gdp, a token at a time: the same operations in the same order
+// k_gdp, a token at a time
 static void ref_gdp(const float* mixed, const float* alpha, const float* beta, const float* dt_b, const float* a,
                     float decay_min, float* state, float* out, int H) {
     constexpr int DK = 128, DV = 64, R = 3;
@@ -81,7 +82,7 @@ static void ref_gdp(const float* mixed, const float* alpha, const float* beta, c
 
 static void test_gdp() {
     constexpr int DK = 128, DV = 64, R = 3;
-    const int H = 2, T = 3, C = H * DK + R * H * (DK + DV), na = H + 1, nb = R * H + 2;   // (rows wider than used)
+    const int H = 2, T = 19, C = H * DK + R * H * (DK + DV), na = H + 1, nb = R * H + 2;   // (rows wider than used)
     auto mixed = rnd((size_t) T * C), alpha = rnd((size_t) T * na, 3.0f), beta = rnd((size_t) T * nb);
     alpha[1] = 25.0f;   // (past the softplus' short cut)
     const auto dt_b = rnd(H), state0 = rnd((size_t) H * DK * DV, 0.1f);
@@ -91,14 +92,35 @@ static void test_gdp() {
     for (int t = 0; t < T; ++t)
         ref_gdp(&mixed[(size_t) t * C], &alpha[(size_t) t * na], &beta[(size_t) t * nb], dt_b.data(), a.data(), -4.0f,
                 want_state.data(), &want[(size_t) t * H * DV], H);
-    launch((1 + R) * H, T, DK, [&] {
-        nemo::k_gdp_prep<DK, R>(mixed.data(), alpha.data(), beta.data(), dt_b.data(), a.data(), -4.0f, H, C, na, nb);
+    std::vector<nemo::GdpPair> pair((size_t) T * H);
+    launch(H, T, DK, [&] {
+        nemo::k_gdp_prep<DK, R>(mixed.data(), alpha.data(), beta.data(), pair.data(), dt_b.data(), a.data(), -4.0f, H, C, na, nb);
     });
     launch(4 * H, 1, DV, [&] {
-        nemo::k_gdp_seq<DK, DV, R, DV / 4>(mixed.data(), alpha.data(), beta.data(), state.data(), got.data(), H, T, C, na, nb,
-                                   (size_t) H * DV);
+        nemo::k_gdp_seq<DK, DV, R, DV / 4>(mixed.data(), pair.data(), state.data(), got.data(), H, T, C, (size_t) H * DV);
     });
-    CHECK(same_bits(got, want));
+    // (its updates are k_gdp's in another order: the same numbers to a float's rounding, not the same bits)
+    CHECK(worst(got, want) < 2e-4);
+    CHECK(worst(state, want_state) < 2e-4);
+}
+
+static void test_conv() {
+    const int nq = 40, nk = 100, nv = 60, C = nq + nk + nv, T = 21;   // (a last step of five tokens, a last block of 72)
+    const auto q = rnd((size_t) T * nq), k = rnd((size_t) T * nk), v = rnd((size_t) T * nv), w = rnd((size_t) C * 4);
+    auto want_state = rnd((size_t) 3 * C), state = want_state;
+    std::vector<float> want((size_t) T * C), got(want.size());
+    for (int t = 0; t < T; ++t)
+        for (int c = 0; c < C; ++c) {
+            float* s = &want_state[c];
+            const float x = c < nq ? q[(size_t) t * nq + c] : c < nq + nk ? k[(size_t) t * nk + c - nq] : v[(size_t) t * nv + c - nq - nk];
+            const float y = w[c * 4] * s[0] + w[c * 4 + 1] * s[C] + w[c * 4 + 2] * s[2 * C] + w[c * 4 + 3] * x;
+            s[0] = s[C]; s[C] = s[2 * C]; s[2 * C] = x;
+            want[(size_t) t * C + c] = y / (1.0f + expf(-y));
+        }
+    launch(2, 1, 128, [&] {
+        nemo::k_conv_silu_seq(q.data(), k.data(), v.data(), nq, nk, state.data(), w.data(), got.data(), C, T);
+    });
+    CHECK(worst(got, want) < 1e-4);
     CHECK(same_bits(state, want_state));
 }
 
@@ -120,11 +142,14 @@ static void test_router() {
         for (size_t i = 0; i < got.size(); ++i) w = std::max(w, std::fabs((double) got[i] - want[i]));
         return w;
     };
-    launch(2, 2, 256, [&] { nemo::k_router_batch<128>(W.data(), x.data(), got.data(), n_out, T); });
+    launch(2, 2, 64, [&] { nemo::k_router_batch<128>(W.data(), x.data(), got.data(), n_out, T); });
     CHECK(off() < 5e-5);
     std::fill(got.begin(), got.end(), 0.0f);
-    launch(2, 2, 256, [&] { nemo::k_router_batch<128>(B.data(), x.data(), got.data(), n_out, T); });
+    launch(2, 2, 64, [&] { nemo::k_router_batch<128>(B.data(), x.data(), got.data(), n_out, T); });
     CHECK(off() < 5e-5);
+    std::fill(got.begin(), got.end(), 0.0f);
+    launch(1, 1, 256, [&] { nemo::k_router_tiles<128>(B.data(), x.data(), got.data(), n_out, T); });
+    CHECK(off() < 1e-3);   // (17 bits of a token's value)
 }
 
 static void test_attention() {
@@ -173,6 +198,46 @@ static void test_attention() {
     CHECK(worst(got, want) < 2e-3);
 }
 
+// k_attn_tiles: the two kernels above in one, its queries and weights as halves
+static void test_attention_tiles() {
+    constexpr int H = 16, D = 256;
+    const float scale = 1.0f / 16;
+    // (n0: a token's positions at first; k: the most it reads - fewer than the warps' steps, a few more, many)
+    for (const auto& [T, n0, k] : {std::array{2, 5, 40}, {2, 290, 340}, {1, 900, 700}}) {
+        const int P = n0 + T + 30;
+        const auto q = rnd((size_t) T * H * D, 3.0f);
+        const auto K = rnd_half((size_t) P * D), V = rnd_half((size_t) P * D);
+        std::vector<int> idx((size_t) T * k);
+        for (int& i : idx) i = (int) (rng() % P);
+        std::vector<float> want((size_t) T * H * D), got(want.size());
+        for (int t = 0; t < T; ++t) {
+            const int cnt = std::min(n0 + t, k);
+            for (int h = 0; h < H; ++h) {
+                std::vector<double> e(cnt);
+                double top = -1e30, z = 0;
+                for (int j = 0; j < cnt; ++j) {
+                    double v = 0;
+                    for (int d = 0; d < D; ++d)
+                        v += (double) q[((size_t) t * H + h) * D + d] * __half2float(K[(size_t) idx[(size_t) t * k + j] * D + d]);
+                    top = std::max(top, e[j] = v * scale);
+                }
+                for (double& v : e) z += v = std::exp(v - top);
+                for (int d = 0; d < D; ++d) {
+                    double o = 0;
+                    for (int j = 0; j < cnt; ++j) o += e[j] * __half2float(V[(size_t) idx[(size_t) t * k + j] * D + d]);
+                    want[((size_t) t * H + h) * D + d] = (float) (o / z);
+                }
+            }
+        }
+        launch(T, 1, 256, [&] {
+            nemo::k_attn_tiles(q.data(), K.data(), V.data(), idx.data(), got.data(), n0, k, scale, (size_t) H * D, k, (size_t) H * D);
+        });
+        double off = 0;
+        for (size_t i = 0; i < got.size(); ++i) off = std::max(off, std::fabs((double) got[i] - want[i]));
+        CHECK(off < 3e-3);   // (values up to 2: a half's rounding)
+    }
+}
+
 static void test_indexer() {
     constexpr int H = 4, D = 128;
     const int T = 2, n0 = 150, per = 10, P = n0 + T;
@@ -196,6 +261,50 @@ static void test_indexer() {
     CHECK(worst(got, want) < 1e-3);   // (a token's row past its positions: untouched)
 }
 // k_idx_scores_64: every token at every position
+// k_hc_turn: a write of the streams, then one or two reads
+static void test_streams() {
+    constexpr int S = 4;
+    const int n = 1100, T = 2;   // (more than a round of the block's threads)
+    const float eps = 1e-6f;
+    const auto old = rnd((size_t) T * S * n), mix = rnd(S * S), w = rnd(S), u = rnd((size_t) T * n);
+    const std::vector<float> rw[2] = {rnd(S), rnd(S)}, norm[2] = {rnd(n), rnd(n)};
+    auto want = old;
+    std::vector<float> wy[2] = {std::vector<float>((size_t) T * n), std::vector<float>((size_t) T * n)};
+    for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < n; ++i)
+            for (int s = 0; s < S; ++s) {
+                double v = (double) w[s] * u[(size_t) t * n + i];
+                for (int k = 0; k < S; ++k) v += (double) mix[s * S + k] * old[((size_t) t * S + k) * n + i];
+                want[((size_t) t * S + s) * n + i] = (float) v;
+            }
+        for (int r = 0; r < 2; ++r) {
+            std::vector<double> v(n);
+            double ss = 0;
+            for (int i = 0; i < n; ++i) {
+                for (int s = 0; s < S; ++s) v[i] += (double) rw[r][s] * want[((size_t) t * S + s) * n + i];
+                ss += v[i] * v[i];
+            }
+            for (int i = 0; i < n; ++i) wy[r][(size_t) t * n + i] = (float) (v[i] / std::sqrt(ss / n + eps) * norm[r][i]);
+        }
+    }
+    const auto off = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double d = 0;
+        for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::fabs((double) a[i] - b[i]));
+        return d;
+    };
+    for (int reads = 1; reads <= 2; ++reads) {
+        auto st = old;
+        std::vector<float> y[2] = {std::vector<float>((size_t) T * n), std::vector<float>((size_t) T * n)};
+        const nemo::HcRead r0{rw[0].data(), norm[0].data(), y[0].data()}, r1{rw[1].data(), norm[1].data(), y[1].data()};
+        launch(T, 1, 256, [&] {
+            if (reads == 1) nemo::k_hc_turn<1>(st.data(), n, mix.data(), w.data(), u.data(), r0, {}, eps);
+            else nemo::k_hc_turn<2>(st.data(), n, mix.data(), w.data(), u.data(), r0, r1, eps);
+        });
+        CHECK(off(st, want) < 1e-5);
+        for (int r = 0; r < reads; ++r) CHECK(off(y[r], wy[r]) < 1e-5);
+    }
+}
+
 static void test_indexer_square() {
     constexpr int H = 4, D = 128;
     const int T = 18, P = 70, sst = 72;
@@ -220,11 +329,14 @@ static void test_indexer_square() {
 }
 
 int main() {
+    test_conv();
     test_gdp();
     test_router();
     test_attention();
+    test_attention_tiles();
     test_indexer();
     test_indexer_square();
+    test_streams();
     std::printf(fails ? "%d FAILED\n" : "nemochonk_prompt_kernels_test: ok\n", fails);
     return fails ? 1 : 0;
 }

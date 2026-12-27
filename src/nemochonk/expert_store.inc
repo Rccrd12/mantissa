@@ -76,7 +76,9 @@
         std::vector<std::pair<uint8_t*, void*>> ahead;   // pieces pinned while the weights load (store_ahead), as store_pinned gives them
         std::thread aheads;
         double least = 1.5, leave = 3.0;             // NEMO_LINK_FREE; what is left to the other programs at first (GB)
+        nemo::RamWatch watch;                        // what is free, and how fast it goes
         int calm = 0;                                // the seconds in a row a piece given back would fit again
+        double calm_at = 0;                          // the last one counted
         std::deque<Job> q;
         std::mutex m;
         std::condition_variable cv;
@@ -707,7 +709,7 @@
         store_filled();
         store_arrived();
         if (probe.on) store_check();
-        if (tok.seq % 32 == 0) store_shrink();
+        if (tok.seq % 8 == 0) store_shrink();
         store.asks += 0.2 * ((double) (tok.from_file - std::exchange(tok.from_file_then, tok.from_file)) - store.asks);
         if (store.n_sum > 4096ull * n_used * tok.moe.size()) {   // (the older half as much every 4096 tokens or fewer)
             for (uint32_t& n : store.n) n /= 2;
@@ -803,7 +805,14 @@
             if (busy) closing = true;
             else store_release(c);
         }
-        if (!closing) store_close(store_free_gb());
+        const double free_gb = store_free_gb(), soon = store_soon(free_gb);
+        if (!closing) store_close(free_gb, soon);
+    }
+    // the GB to act on, of those free now: fewer while another program takes them
+    double store_soon(double free_gb) {
+        if (store.filling == 0) return store.watch.soon(now_s(), free_gb);
+        store.watch.reset();   // (it is the engine that takes them)
+        return free_gb;
     }
     void store_release(ExpertStore::Piece& c) {
         if (c.pinned) CK(cudaHostUnregister(c.p));
@@ -811,11 +820,11 @@
         c.gone = true;
     }
     // no expert in the last pieces any more, as many as bring what is free back to NEMO_LINK_FREE
-    void store_close(double free_gb) {
-        if (store.least <= 0 || free_gb >= store.least) return;
+    void store_close(double free_gb, double soon) {
+        if (store.least <= 0 || soon >= store.least) return;
         int pinned = 0, had = 0, closed = 0;
         for (const auto& c : store.pieces) pinned += c.pinned && !c.gone && c.closed == 0;
-        double room = free_gb;
+        double room = soon;
         for (size_t k = store.pieces.size(); k-- > 0 && room < store.least;) {
             auto& c = store.pieces[k];
             if (c.gone || c.closed != 0) continue;
@@ -844,24 +853,26 @@
         store.n_open = 0;
         for (const auto& v : store.open) store.n_open += v.size();
     }
-    // no request, once a second: RAM back to the other programs at once, or a piece of it again where they have left enough
-    // alone for STORE_CALM seconds
+    // no request, a few times a second: RAM back to the other programs at once, or a piece of it again, one a second, where
+    // they have left enough alone for STORE_CALM seconds
     void store_idle() {
         if (!store.on) return;
         store.writing = false;
         store_filled();
         if (store.filling > 0 || store.least <= 0) return;
-        const double free_gb = store_free_gb();
+        const double free_gb = store_free_gb(), soon = store_soon(free_gb), now = now_s();
         ExpertStore::Piece* back = nullptr;
         bool closing = false;
         for (auto& c : store.pieces) {
             if (!back && c.gone) back = &c;
             closing |= !c.gone && c.closed != 0;
         }
-        const bool fits = back && free_gb >= store.leave + back->bytes / 1073741824.0;
-        store.calm = fits ? store.calm + 1 : 0;
-        const bool take = store.calm >= STORE_CALM;
-        if (free_gb >= store.least && !closing && !take) return;
+        const bool fits = back && nemo::RamWatch::again(free_gb, store.least, store.leave, back->bytes / 1073741824.0);
+        const bool second = now - store.calm_at >= 1.0;
+        if (second) store.calm_at = now;
+        store.calm = fits ? store.calm + second : 0;
+        const bool take = second && store.calm >= STORE_CALM;
+        if (soon >= store.least && !closing && !take) return;
         // (nothing reads or writes an expert here from now on: not the GPU, not the threads)
         CK(cudaStreamSynchronize(s));
         while (!adm_jobs.empty()) {
@@ -874,10 +885,12 @@
             if (store.coming == 0) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        store_close(free_gb);
+        store_close(free_gb, soon);
         for (auto& c : store.pieces)
             if (!c.gone && c.closed != 0) store_release(c);
-        if (take) store_reopen(*back);
+        if (!take) return;
+        store_reopen(*back);
+        store.watch.reset();
     }
     // a piece given back, taken again: its entries are free
     void store_reopen(ExpertStore::Piece& c) {

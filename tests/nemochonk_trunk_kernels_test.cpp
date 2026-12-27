@@ -12,7 +12,11 @@ static std::atomic<int> g_bad{0};
         if ((p) < g_lo || (p) + (n) > g_hi || reinterpret_cast<uintptr_t>(p) % (n)) ++g_bad; \
     } while (0)
 #include "expert_kernels.cuh"
+#include "dense_tiles.cuh"
+#include "expert_tiles.cuh"
+#include "iq_tiles.cuh"
 #include "trunk_head.cuh"
+#include "strata/artifact/hadamard.hpp"
 #include "strata/moe/cpu_lane.hpp"
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -54,11 +58,17 @@ static size_t row_bytes(const Format& f, int K) { return (size_t) K / f.per * f.
 static Vec<uint8_t> matrix(const Format& f, int K, int N) {
     Vec<uint8_t> w(row_bytes(f, K) * N);
     for (auto& b : w) b = (uint8_t) rng();
+    if (f.type == 8)   // (its codes go from -127 to 127)
+        for (auto& b : w) b = b == 128 ? 129 : b;
     const auto half = [&](uint8_t* p) {
         const uint16_t h = (uint16_t) ((rng() & 1) << 15 | (6 + rng() % 4) << 10 | (rng() & 1023));
         std::memcpy(p, &h, 2);
     };
     for (size_t b = 0; b < w.size(); b += f.bytes) {
+        if (f.type == 39) {   // (four blocks of 32: a power of two each)
+            for (int k = 0; k < 4; ++k) w[b + 17 * k] = (uint8_t) (116 + rng() % 10);
+            continue;
+        }
         if (f.type == 14) half(&w[b + 208]);
         else if (f.type == 29) {   // (its half in the high nibbles of its last four words)
             uint8_t h[2];
@@ -136,7 +146,7 @@ static void iq_block(int type, const uint8_t* b, float* y) {
         }
 }
 static bool dequant(const Format& f, const uint8_t* p, int K, float* row) {
-    if (f.type < 16 || f.type == 23 || f.type >= 144) return g4cpu::dequant_row(f.type, p, K, row);
+    if (f.type < 16 || f.type == 23 || f.type == 39 || f.type >= 144) return g4cpu::dequant_row(f.type, p, K, row);
     for (int b = 0; b < K / 256; ++b) iq_block(f.type, p + b * f.bytes, row + b * 256);
     return true;
 }
@@ -429,7 +439,8 @@ template <class F> static void test_q8(const Format& f) {
         CHECK(dequant(f, set.w[i], N, want.data()));
         for (int b = 0; b < N / 32; ++b) {
             const uint8_t* p = y.data() + (size_t) i * stride + (size_t) b * 34;
-            const float s = rd_half(set.w[i] + b / 4 * f.bytes) * TQ_LUT_I8_SCALE;
+            const uint8_t* at = set.w[i] + b / 4 * f.bytes;
+            const float s = f.type == 39 ? std::ldexp(1.0f, at[b % 4 * 17] - 128) : rd_half(at) * TQ_LUT_I8_SCALE;
             ok &= rd16(p) == __float2half(s).b;
             for (int j = 0; j < 32; ++j) ok &= std::fabs((float) (int8_t) p[2 + j] * s - want[(size_t) b * 32 + j]) <= 1e-3f * std::fabs(s);
         }
@@ -438,13 +449,151 @@ template <class F> static void test_q8(const Format& f) {
     if (!ok) { std::printf("FAIL %s as Q8_0\n", f.name); ++fails; }
     if (g_bad) { std::printf("FAIL %s as Q8_0: %d loads out of the matrices or not aligned\n", f.name, g_bad.exchange(0)); ++fails; }
 }
+// an IQ matrix's weights w as TileIq has them: multiples of a 127th of the largest its 128 could be
+template <int T> static void tile_weights(const uint8_t* p, size_t n, float* w) {
+    using F = TrunkIq<T>;
+    for (size_t b = 0; b < n / 128; ++b) {
+        const uint8_t* at = p + b / 2 * F::BYTES;
+        const int h = (int) (b % 2);
+        const auto word = [&](int o) { return at[o] | at[o + 1] << 8; };
+        int half = word(0), top = 0;
+        if (F::M1) half = word(48) >> 12 | (word(50) >> 12) << 4 | (word(52) >> 12) << 8 | (word(54) >> 12) << 12;
+        for (int g = 0; g < 8; ++g)
+            top = std::max(top, F::XXS ? at[2 + h * 32 + g / 2 * 8 + 7] >> 4
+                              : F::S1  ? word(34 + h * 8 + g / 2 * 2) >> 12 & 7
+                              : F::M1  ? word(48 + h * 4 + g / 4 * 2) >> 3 * (g % 4) & 7
+                                       : at[(F::XS ? 66 : 74) + h * 4 + g / 2] >> 4 * (g % 2) & 15);
+        const double unit = std::fabs(__half2float({(uint16_t) half})) / 8 * (F::ONE ? 9 : 43) * (2 * top + 1) / 127;
+        for (int i = 0; i < 128; ++i) w[b * 128 + i] = (float) (std::nearbyint(w[b * 128 + i] / unit) * unit);
+    }
+}
+template <class F> constexpr int IQ_TYPE = 0;
+template <int T> constexpr int IQ_TYPE<TileIq<T>> = T;
+// k_expert_tiles: 128 rows of x and fewer, two experts, the products with the matrices' floats, or activated and rounded
+template <class F, int K, int N, bool ACT> static void test_tiles(const Format& f) {
+    constexpr bool IQ = IQ_TYPE<F> != 0;
+    constexpr int X = 5;
+    const int rows[] = {ACT ? 45 : 130, 3};
+    const size_t slot = row_bytes(f, K) * N;
+    Vec<uint8_t> all(slot * 2);
+    for (size_t b = 0; b < all.size(); b += slot) {
+        const auto w = matrix(f, K, N);
+        std::copy(w.begin(), w.end(), all.begin() + (long) b);
+    }
+    TileSet set{};
+    int units = 0, M = 0;
+    for (int e = 0; e < 2; ++e) {
+        set.w[e] = all.data() + (size_t) (1 - e) * slot;
+        for (int r = 0; r < rows[e]; r += TILE_ROWS) set.u[units++] = {e, M + r, std::min(TILE_ROWS, rows[e] - r)};
+        M += rows[e];
+    }
+    std::vector<int> pick(M);
+    for (int& p : pick) p = (int) (rng() % X);
+    const auto x = rnd((size_t) X * K);
+    Vec<int8_t> q((size_t) X * K);
+    Vec<float> s((size_t) X * (K / 128)), y((size_t) M * N, 1e30f), ys((size_t) M * (N / 128), 1e30f), signs(N);
+    for (float& g : signs) g = !IQ && rng() & 1 ? -1.0f : 1.0f;
+    launch((X * (K / 128) + 7) / 8, 1, 256, [&] { k_tile_quant<false>(x.data(), q.data(), s.data(), X * (K / 128)); });
+    Vec<int8_t> yq((size_t) M * N, 99);
+    g_lo = all.data();
+    g_hi = all.data() + all.size();
+    void* out = ACT ? (void*) yq.data() : (void*) y.data();
+    launch(units * (N / TILE_OUT), 1, TILE_WARPS * 32, [&] {
+        if constexpr (IQ) k_expert_iq_tiles<F, K, N, ACT>(set, q.data(), s.data(), pick.data(), g_tables.data(), out, ys.data());
+        else k_expert_tiles<F, K, N, ACT>(set, q.data(), s.data(), pick.data(), signs.data(), out, ys.data());
+    });
+    std::vector<float> w((size_t) N * K);
+    bool ok = true;
+    for (int e = 0, r0 = 0; e < 2; r0 += rows[e++]) {
+        CHECK(dequant(f, set.w[e], (size_t) N * K, w.data()));
+        if constexpr (IQ) tile_weights<IQ_TYPE<F>>(set.w[e], w.size(), w.data());
+        std::vector<std::vector<float>> want(X);
+        for (int i = 0; i < X; ++i) {
+            auto& h = want[i];
+            h.resize(N);
+            for (int n = 0; n < N; ++n) {
+                double a = 0;
+                for (int k = 0; k < K; ++k) a += (double) w[(size_t) n * K + k] * q[(size_t) i * K + k] * s[(size_t) i * (K / 128) + k / 128];
+                h[n] = (float) a;
+            }
+            if (!ACT) continue;
+            for (float& v : h) v = std::max(16.0f * std::tanh(v / 16.0f), 0.0f), v *= v;
+            if (!IQ) strata::hadamard128(h.data(), signs.data(), N);
+        }
+        for (int r = r0; r < r0 + rows[e]; ++r)
+            for (int b = 0; b < N / 128; ++b) {
+                const float* h = want[pick[r]].data() + b * 128;
+                float top = 0;
+                for (int i = 0; i < 128; ++i) top = std::max(top, std::fabs(h[i]));
+                for (int i = 0; i < 128; ++i) {
+                    const size_t at = (size_t) r * N + b * 128 + i;
+                    if (ACT) ok &= std::fabs(yq[at] * ys[(size_t) r * (N / 128) + b] - h[i]) <= 0.52f * top / 127.0f;
+                    else ok &= std::fabs(y[at] - h[i]) <= 1e-5f * top + 1e-6f;
+                }
+                if (ACT) ok &= std::fabs(ys[(size_t) r * (N / 128) + b] * 127.0f - top) <= 1e-4f * top;
+            }
+    }
+    if (!ok) { std::printf("FAIL %s on the tensor cores, %d in\n", f.name, K); ++fails; }
+    if (g_bad) { std::printf("FAIL %s on the tensor cores, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
+}
+// k_dense_tiles: two matrices, some rows of x more than a tile has.  A weight moves by half a 127th of the largest its groups' codes
+// can say, or less: the sums by what so many roundings add up to
+template <class F> static void test_dense(const Format& f, int K) {
+    const int T = 131, Ns[] = {512, 256};
+    CHECK(F::TYPE == f.type && F::row_bytes(K) == row_bytes(f, K));
+    const auto all_w = matrix(f, K, Ns[0] + Ns[1]);
+    const uint8_t* w[] = {all_w.data(), all_w.data() + row_bytes(f, K) * Ns[0]};
+    std::vector<Vec<float>> y;
+    DenseSet set{};
+    int parts = 0;
+    for (int i = 0; i < 2; ++i) y.emplace_back((size_t) T * Ns[i], 1e30f);
+    for (int i = 0; i < 2; ++i) set.m[i] = {w[i], y[i].data(), Ns[i], parts += Ns[i] / TILE_OUT};
+    const auto x = rnd((size_t) T * K);
+    Vec<int8_t> q((size_t) T * K);
+    Vec<float> s((size_t) T * (K / 128));
+    launch((T * (K / 128) + 7) / 8, 1, 256, [&] { k_tile_quant<false>(x.data(), q.data(), s.data(), T * (K / 128)); });
+    CHECK((int) sizeof cpu_shared >= F::BYTES + tile_x_bytes(F::ROWS));
+    g_lo = all_w.data();
+    g_hi = all_w.data() + all_w.size();
+    launch(parts * ((T + F::ROWS - 1) / F::ROWS), 1, TILE_WARPS * 32, [&] { k_dense_tiles<F>(set, q.data(), s.data(), K, T); });
+    double worst = 0, all = 0;
+    for (int i = 0; i < 2; ++i) {
+        std::vector<float> v((size_t) Ns[i] * K);
+        CHECK(dequant(f, w[i], v.size(), v.data()));
+        for (int t = 0; t < T; ++t)
+            for (int n = 0; n < Ns[i]; ++n) {
+                double sum = 0, off = 0;
+                for (int b = 0; b < K; b += 128) {
+                    const float *r = &v[(size_t) n * K + b], d = s[(size_t) t * (K / 128) + b / 128];
+                    double top = 0, xx = 0;
+                    for (int k = 0; k < 128; ++k) {
+                        const double c = q[(size_t) t * K + b + k] * d;
+                        top = std::max(top, (double) std::fabs(r[k]));
+                        sum += r[k] * c;
+                        xx += c * c;
+                    }
+                    off += xx * top * top / (127.0 * 127.0 * 12.0);
+                }
+                const double e = (y[i][(size_t) t * Ns[i] + n] - sum) / std::sqrt(off);
+                worst = std::max(worst, std::fabs(e));
+                all += e * e;
+            }
+    }
+    all = std::sqrt(all / (T * (Ns[0] + Ns[1])));
+    if (!(worst < 7 && all < 1.2)) { std::printf("FAIL %s, %d in, on the tensor cores: %.1f roundings off, %.2f in the middle\n", f.name, K, worst, all); ++fails; }
+    if (g_bad) { std::printf("FAIL %s on the tensor cores, %d in: %d loads out of the matrices or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
+}
 template <class F> static void test_expert_format(const Format& f) {
     CHECK(F::BYTES == f.bytes && F::BLOCK == f.per);
     test_experts<F, 768, 4, 3, false>(f);
     test_experts<F, 4096, 1, F::TRELLIS ? 4 : 2, true>(f);
     test_cols<F, 768, 4, 3>(f);
     test_cols<F, 4096, 1, F::TRELLIS ? 4 : 2>(f);
-    if constexpr (F::TRELLIS) test_q8<F>(f);
+    if constexpr (F::BLOCK == 128) test_q8<F>(f);
+    if constexpr (F::TRELLIS) {
+        test_tiles<F, 768, 512, true>(f);
+        if (F::K >= 7) test_tiles<F, 1024, 256, false>(f);
+    }
 }
 static void test_hidden() {
     const int F = 512, n = 3;
@@ -484,6 +633,23 @@ static void test_hidden() {
             for (int i = 0; i < 32; ++i) ok &= std::fabs(q[b * 32 + i] * (am / 127.0f) - h[b * 32 + i]) <= 0.501f * am / 127.0f;
         }
         CHECK(ok);
+        for (const bool sums : {false, true}) {   // (the same for MMQ, every row)
+            Vec<MmqBlock> y(x.size() / 128);
+            const auto run = [&] { sums ? k_hidden_mmq<true>(x.data(), sg, y.data(), F, n) : k_hidden_mmq<false>(x.data(), sg, y.data(), F, n); };
+            launch(2, 1, 256, run);
+            ok = true;
+            for (size_t b = 0; b < s.size(); ++b) {
+                const int r = (int) (b * 32 / F), c = (int) (b * 32 % F / 128), g = (int) (b % 4);
+                const MmqBlock& m = y[(size_t) c * n + r];
+                float am = 0, sum = 0;
+                for (int i = 0; i < 32; ++i) am = std::max(am, std::fabs(h[b * 32 + i])), sum += h[b * 32 + i];
+                const float d = sums ? __half2float({(uint16_t) m.d[g]}) : __uint_as_float(m.d[g]);
+                ok &= std::fabs(d - am / 127.0f) <= (sums ? 1e-3f : 1e-5f) * am;
+                if (sums) ok &= std::fabs(__half2float({(uint16_t) (m.d[g] >> 16)}) - sum) <= 1e-3f * (32 * am);
+                for (int i = 0; i < 32; ++i) ok &= std::fabs(m.q[g * 32 + i] * (am / 127.0f) - h[b * 32 + i]) <= 0.501f * am / 127.0f;
+            }
+            CHECK(ok);
+        }
     }
 }
 
@@ -495,13 +661,24 @@ int main(int argc, char** argv) {
         test_expert_format<ExpertTq<146>>(TQ_FORMATS[2]);
         test_expert_format<ExpertTq<150>>(TQ_FORMATS[3]);
         test_expert_format<ExpertTq<151>>(TQ_FORMATS[4]);
+        test_expert_format<ExpertMx>({39, 128, 68, "MXFP4"});
         test_expert_format<ExpertIq<16>>(IQ_FORMATS[0]);
+        test_tiles<TileIq<16>, 768, 512, true>(IQ_FORMATS[0]);
+        test_tiles<TileIq<16>, 1024, 256, false>(IQ_FORMATS[0]);
         test_expert_format<ExpertIq<17>>(IQ_FORMATS[1]);
+        test_tiles<TileIq<17>, 768, 512, true>(IQ_FORMATS[1]);
+        test_tiles<TileIq<17>, 1024, 256, false>(IQ_FORMATS[1]);
         test_expert_format<ExpertIq<18>>(IQ_FORMATS[2]);
         test_expert_format<ExpertIq<19>>(IQ_FORMATS[3]);
+        test_tiles<TileIq<19>, 768, 512, true>(IQ_FORMATS[3]);
+        test_tiles<TileIq<19>, 1024, 256, false>(IQ_FORMATS[3]);
         test_expert_format<ExpertIq<21>>(IQ_FORMATS[4]);
         test_expert_format<ExpertIq<22>>(IQ_FORMATS[5]);
+        test_tiles<TileIq<22>, 768, 512, true>(IQ_FORMATS[5]);
+        test_tiles<TileIq<22>, 1024, 256, false>(IQ_FORMATS[5]);
         test_expert_format<ExpertIq<29>>(IQ_FORMATS[6]);
+        test_tiles<TileIq<29>, 768, 512, true>(IQ_FORMATS[6]);
+        test_tiles<TileIq<29>, 1024, 256, false>(IQ_FORMATS[6]);
         test_hidden();
     }
     if (only == 0 || only == 2) {
@@ -523,6 +700,10 @@ int main(int argc, char** argv) {
         test_format<TrunkQ8>(FORMATS[3], "Q8_0", false);
         test_format<TrunkQ50>(FORMATS[4], "Q5_0", false);
         test_format<TrunkIQ4>(FORMATS[5], "IQ4_XS", false);
+        test_dense<TileQ4>(FORMATS[0], 512);
+        test_dense<TileQ5>(FORMATS[1], 512);
+        test_dense<TileQ6>(FORMATS[2], 768);
+        test_dense<TileQ8>(FORMATS[3], 768);
         test_head<HeadQ6, 1>(40);
         test_head<HeadQ6, 3>(40);
         test_head<HeadQ6, 2>(32 * 21);
