@@ -4612,7 +4612,7 @@ int main(int argc, char** argv) {
         const bool keep_all = !dump.empty();
         const double t0 = now_s();
         if (score_from >= 0 || check_ckpt > 0) {
-            if (e.mtp) die("--score-from and --check-ckpt without --mtp");
+            if (e.mtp && !check_step) die("--score-from and --check-ckpt without --mtp");
             const int n = (int) toks.size();
             // the log-probability of target under a row of logits, and the row's top token
             auto nll_of = [&](const float* lg, int target, int* top) {
