@@ -770,14 +770,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
     }
     const auto c1 = std::chrono::steady_clock::now();
-    if (native && lay.fmt[(size_t) d.layers].gu_type == 42 && q2_own_kernels())   // a native Q2_0 pack: the Q2_0 kernels' activations
-        for (int64_t t = 0; t < n_tok; ++t) act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
-    else if (native)
-        for (int64_t t = 0; t < n_tok; ++t)
-            native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
-    else
-        for (int64_t t = 0; t < n_tok; ++t) act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
-    const auto c2 = std::chrono::steady_clock::now();
+    bool here[MAXT] = {};
     int njobs = 0;
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
@@ -821,7 +814,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             jb.out[jb.nt] = row;
             ++jb.nt;
             ++d.multi_entries;
+            here[t] = true;
         }
+    const auto c2 = std::chrono::steady_clock::now();
+    // the activations of the tokens with an expert here (after the jobs' list: most of a window's rows are the GPU's)
+    const bool q2_own = native && lay.fmt[(size_t) d.layers].gu_type == 42 && q2_own_kernels();   // a native Q2_0 pack
+    for (int64_t t = 0; t < n_tok; ++t) {
+        if (!here[t]) continue;
+        if (native && !q2_own)
+            native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
+        else if (native) act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+        else act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+    }
     const auto c3 = std::chrono::steady_clock::now();
     pt("run", njobs);
     if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
@@ -832,8 +836,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_plan += ms(c0, c1);
     d.ms_begin += ms(c0, cb);
     if (cp > cb) d.ms_publish += ms(cp, c1);
-    d.ms_actq += ms(c1, c2);
-    d.ms_jobs += ms(c2, c3);
+    d.ms_jobs += ms(c1, c2);
+    d.ms_actq += ms(c2, c3);
     d.ms_run += ms(c3, c4);
     if (d.link.on && njobs > 0) d.link.learn((double) njobs * (double) lay.blob_bytes(d.layers) / 1e6, 1000.0 * ms(c1, c4));
     for (int64_t i = 0; i < n_tok * k; ++i) {

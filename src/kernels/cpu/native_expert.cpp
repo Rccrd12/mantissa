@@ -219,7 +219,7 @@ void quant(int act, const float* x, const float* signs, void* dst, int64_t n) {
     thread_local std::vector<float> r;
     if (signs != nullptr) {
         r.assign(x, x + n);
-        hadamard128(r.data(), signs, (int) n);
+        tq_rotate(r.data(), signs, (int) n);
         x = r.data();
     }
     if (tq_type(act)) tq_quant(x, dst, (int) n);
