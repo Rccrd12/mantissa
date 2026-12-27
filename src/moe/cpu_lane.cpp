@@ -420,7 +420,7 @@ void quantize_prepare(int n, Q8& o) {
 #endif
 }
 void quantize_range(const float* x, int k0, int k1, Q8& o) {
-    o.x = x;
+    if (o.x != x) o.x = x;   // (threads that share o only read it)
     if (o.blocks) quantize_blocks(x, k0 * 8, k1 * 8, o);
     for (int b = k0; b < k1; ++b) quantize_k(x, b, o);
 }
