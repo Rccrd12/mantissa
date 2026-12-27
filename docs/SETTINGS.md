@@ -9,8 +9,8 @@ Most settings are a click away, and each one says what it does on screen:
 
 | Where | What you can change |
 | --- | --- |
-| **Models** page, an open model, or the model menu over a chat | the **Quant**, **Drafting** and **Images**, each with the GB it adds, loaded together with one button; a quant not on the PC is downloaded from the same list, with only the parts picked. The menu's **Context size** changes the running model's |
-| **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded |
+| **Models** page, an open model, or the model menu over a chat | the **Quant**, **Drafting** and **Images**, each with the GB it adds, and the **Engine** (Mantissa's, or [llama.cpp in its place](MODELS.md#llamacpp-in-place-of-mantissas-engine)), loaded together with one button; a quant not on the PC is downloaded from the same list, with only the parts picked. The menu's **Context size** changes the running model's |
+| **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded; a model on llama.cpp has [its own](#a-model-on-llamacpp) |
 | **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
 | **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question), and **Free the memory when idle** (Never): the model unloads after 5 minutes to an hour without a request, and the next message loads it again; **Keep the PC awake while it answers** (on, Windows): the PC doesn't go to sleep during an answer or in the two minutes after it, and the screen still turns off |
 | **Settings** › Engines | Mantissa Engine's and llama.cpp's versions, and its update when a newer stable one is out ([more](MODELS.md#models-on-llamacpp)) |
@@ -48,7 +48,7 @@ A model's config (the JSON file the setup writes next to the engine) has three p
   Settings page also changes without a restart.
 
 Each model runs on its own engine: Qwen4-35B-A3B on `mantissa` (`src/program`), the Inkling models on `mantissa-ik2`
-(`src/ik2`), the models Mantissa has no engine for on [llama.cpp](MODELS.md#models-on-llamacpp). `build/mantissa --help` lists every flag of the first; the Inkling engine is tuned with `IK2_*` variables.
+(`src/ik2`), the models Mantissa has no engine for on [llama.cpp](MODELS.md#models-on-llamacpp). A model switched to llama.cpp on the Models page keeps its own engine's part as it is, and llama.cpp's is in `"llama"`: `"on"`, `"args"`, `"env"`, `"gpu"` and `"images"`. `build/mantissa --help` lists every flag of the first; the Inkling engine is tuned with `IK2_*` variables.
 
 ## Qwen4-35B-A3B
 
@@ -123,6 +123,25 @@ earlier tuning's value it did not confirm, for instance), while nothing was set 
 forgets the tuning for this PC (the setup no longer applies it again); the running model restarts with them.
 
 #### A model on llama.cpp
+
+Its **Engine settings** on the Models page. An empty one is llama.cpp's own choice, and a setup run again keeps them all:
+
+| Setting | llama-server's option | Empty, or the default |
+| --- | --- | --- |
+| **Context size** | `--ctx-size` | what the setup chose; for a model switched to llama.cpp, the one it had, 64K at most |
+| **Images** | `--mmproj` | on, when the model has its image encoder |
+| **Drafting** | `--spec-type draft-mtp`, 2 tokens a round | Off. Only for Qwen4 and Gemma 4, with their own MTP. On an 8 GB laptop Qwen4 GSQ-RCO IQ3_XXS gained at most 5% from it and lost up to 30% after a short prompt ([measured](models/qwen4-35b-a3b.md#llamacpp-with-qwen4s-mtp-drafter)); on a cloud GPU UD-IQ4_XS gained between 6% and about 30%, most with the whole model in VRAM ([measured](models/qwen4-35b-a3b.md#on-other-card-sizes)) |
+| **GPUs** | `CUDA_VISIBLE_DEVICES` | every GPU it can use |
+| **VRAM kept free** | `--fit-target` | 1024 MiB, or 256 with images on |
+| **KV cache** | `--cache-type-k` and `--cache-type-v` | FP16 |
+| **Expert cache** (mixture-of-experts models) | `--moe-cache-mib` | off |
+| **CPU threads** | `--threads` | chosen by llama.cpp |
+| **Prompt batch** | `--ubatch-size` | 512 tokens |
+| **More llama.cpp options** | any other, as `llama-server --help` lists them | none |
+
+**More llama.cpp options** refuses an option this llama.cpp doesn't have, and those Mantissa sets itself or that would
+open `llama-server` to others: the model, the port, the address, the API key, its tools and its log. The same goes for
+their `LLAMA_ARG_*` variables in **Environment**.
 
 llama.cpp's own choices are the same for every PC, so Mantissa tunes each of these models by itself, once, on the PC it
 runs on: when the Models page's Load has loaded it, or when it has been idle for two minutes. It waits for a download, for

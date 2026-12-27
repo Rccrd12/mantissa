@@ -2,7 +2,8 @@
 launches starts with STRATA_PDL_ENTRY(), before anything else it does - or with STRATA_PDL_WEIGHTS_FIRST(), when it starts
 the loads of weights nothing writes before STRATA_PDL_ENTRY() (in it or in a function of the same file it calls). A kernel launched with programmatic dependent
 launch but without the wait could read its inputs before the kernel before it has written them, so a launch that
-breaks the contract is an error here, not a slowdown on the card.
+breaks the contract is an error here, not a slowdown on the card.  mantissa-nemochonk's kernels (src/nemochonk) may read
+their weights before the wait, but none lets the next kernel in (pdl_trigger) before it: only pdl_enter() does, after it.
 
     python tools/check_pdl.py            # exit 1 and the offending launches, or "ok"
 """
@@ -96,12 +97,27 @@ def check(files) -> list[str]:
     return errors
 
 
+def check_order(files) -> list[str]:
+    """src/nemochonk's pdl_trigger() calls that aren't pdl_enter()'s, right after its pdl_wait()."""
+    errors = []
+    for f in files:
+        src = Path(f).read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r"\bpdl_trigger\(\);", src):
+            if not re.search(r"void pdl_enter\(\) \{\s*pdl_wait\(\);\s*$", src[:m.start()]):
+                errors.append(f"{f}:{src.count(chr(10), 0, m.start()) + 1}: pdl_trigger() outside pdl_enter()")
+    return errors
+
+
+def nemo_sources() -> list[Path]:
+    return sorted(p for p in (ROOT / "src" / "nemochonk").iterdir() if p.suffix in (".cu", ".cuh", ".inc"))
+
+
 def sources() -> list[Path]:
     return sorted(p for d in ("src", "include") for p in (ROOT / d).rglob("*") if p.suffix in (".cu", ".cuh"))
 
 
 def main() -> int:
-    errors = check(sources())
+    errors = check(sources()) + check_order(nemo_sources())
     for e in errors:
         print(e)
     print("ok" if not errors else f"{len(errors)} launch(es) break the PDL contract")

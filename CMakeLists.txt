@@ -292,10 +292,11 @@ if(STRATA_CPU_X86 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ik2_cpu_test.cpp
   set_tests_properties(ik2_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-# ---- moe_read_ahead_test, moe_prompt_groups_test -----------------------------
+# ---- moe_read_ahead_test, moe_prompt_groups_test, moe_prompt_split_test, moe_incoming_test ------
 # The engines' shared parts (include/strata/moe/): what a prompt asks of the file ahead of use, and how the cache forgets
-# a prompt; a prompt's experts cut into launches.  Host code only.
-foreach(_t read_ahead prompt_groups)
+# a prompt; a prompt's experts cut into launches; which of them the CPU computes; a written token's experts read from the
+# file.  Host code only.
+foreach(_t read_ahead prompt_groups prompt_split incoming)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/moe/${_t}_test.cpp")
     add_executable(moe_${_t}_test EXCLUDE_FROM_ALL tests/moe/${_t}_test.cpp)
     target_include_directories(moe_${_t}_test PRIVATE include)
@@ -308,18 +309,22 @@ foreach(_t read_ahead prompt_groups)
   endif()
 endforeach()
 
-# ---- nemochonk_prompt_kernels_test -------------------------------------------
-# mantissa-nemochonk's kernels for a prompt (src/nemochonk/prompt_kernels.cuh), a block's threads emulated on the CPU.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_prompt_kernels_test.cpp")
-  find_package(Threads)
-  if(Threads_FOUND)
-    add_executable(nemochonk_prompt_kernels_test EXCLUDE_FROM_ALL tests/nemochonk_prompt_kernels_test.cpp)
-    target_include_directories(nemochonk_prompt_kernels_test PRIVATE src/nemochonk)
-    target_compile_features(nemochonk_prompt_kernels_test PRIVATE cxx_std_20)
-    target_link_libraries(nemochonk_prompt_kernels_test PRIVATE Threads::Threads)
-    add_test(NAME nemochonk_prompt_kernels_test COMMAND nemochonk_prompt_kernels_test)
+# ---- nemochonk_prompt_kernels_test, nemochonk_token_kernels_test, nemochonk_guess_policy_test, nemochonk_slot_plan_test
+# mantissa-nemochonk's kernels for a prompt and for a written token (src/nemochonk/prompt_kernels.cuh, token_kernels.cuh),
+# a block's threads emulated on the CPU (tests/cuda_on_cpu.hpp); how many guesses
+# a step checks (guess_policy.hpp); and the expert cache's places (slot_plan.hpp).
+foreach(_t nemochonk_prompt_kernels nemochonk_token_kernels nemochonk_guess_policy nemochonk_slot_plan)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_t}_test.cpp")
+    find_package(Threads)
+    if(Threads_FOUND)
+      add_executable(${_t}_test EXCLUDE_FROM_ALL tests/${_t}_test.cpp)
+      target_include_directories(${_t}_test PRIVATE src/nemochonk)
+      target_compile_features(${_t}_test PRIVATE cxx_std_20)
+      target_link_libraries(${_t}_test PRIVATE Threads::Threads)
+      add_test(NAME ${_t}_test COMMAND ${_t}_test)
+    endif()
   endif()
-endif()
+endforeach()
 
 # ---- strata_plan ----------------------------------------------------------
 # Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
@@ -716,6 +721,19 @@ if(STRATA_ENABLE_CUDA)
       set_property(TARGET moe_cpu_lane_test APPEND PROPERTY COMPILE_OPTIONS $<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>)
       add_test(NAME moe_cpu_lane_test COMMAND moe_cpu_lane_test)
       set_tests_properties(moe_cpu_lane_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+      # mantissa-nemochonk's products with the matrices on the GPU (src/nemochonk/trunk_kernels.cuh, expert_kernels.cuh),
+      # emulated on the CPU, against cpu_lane.cpp's dequantizers
+      add_executable(nemochonk_trunk_kernels_test tests/nemochonk_trunk_kernels_test.cpp src/moe/cpu_lane.cpp
+                     src/nemochonk/iq_tables.cpp)
+      if(TARGET gemma4_row4)
+        target_sources(nemochonk_trunk_kernels_test PRIVATE $<TARGET_OBJECTS:gemma4_row4> $<TARGET_OBJECTS:gemma4_iq256>)
+      endif()
+      target_include_directories(nemochonk_trunk_kernels_test PRIVATE include src/nemochonk third_party/ggml)
+      target_compile_features(nemochonk_trunk_kernels_test PRIVATE cxx_std_20)
+      target_link_libraries(nemochonk_trunk_kernels_test PRIVATE Threads::Threads)
+      set_property(TARGET nemochonk_trunk_kernels_test APPEND PROPERTY COMPILE_OPTIONS $<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>)
+      add_test(NAME nemochonk_trunk_kernels_test COMMAND nemochonk_trunk_kernels_test)
+      set_tests_properties(nemochonk_trunk_kernels_test PROPERTIES TIMEOUT 120)
       # Gyro's trellis blocks, their row products and the rotation, against the format's specification
       add_executable(gyro_test tests/gyro_test.cpp src/moe/cpu_lane.cpp)
       if(TARGET gemma4_row4)
@@ -743,7 +761,9 @@ if(STRATA_ENABLE_CUDA)
   # kernels; ref/nemochonk.py is its specification
   if(STRATA_ENABLE_CUDA)
     # (its CPU lane: cpu_lane.cpp's kernels, with the AVX2 options and objects mantissa-gemma4's lines give that file)
-    add_executable(mantissa-nemochonk src/nemochonk/nemochonk_main.cu src/moe/cpu_lane.cpp)
+    add_executable(mantissa-nemochonk src/nemochonk/nemochonk_main.cu src/nemochonk/trunk_kernels.cu src/nemochonk/expert_kernels.cu
+                   src/nemochonk/iq_tables.cpp src/moe/cpu_lane.cpp src/spec/suffix_drafter.cpp)
+    set_source_files_properties(src/nemochonk/iq_tables.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
     if(TARGET gemma4_row4)
       target_sources(mantissa-nemochonk PRIVATE $<TARGET_OBJECTS:gemma4_row4> $<TARGET_OBJECTS:gemma4_iq256>)
     endif()

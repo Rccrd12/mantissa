@@ -207,6 +207,8 @@ size_t q8_bytes(int64_t rows, int64_t cols) {
 
 size_t q8_block_bytes() { return sizeof(block_q8_1_mmq); }
 
+bool same_rows(int a, int b) { return mmq_get_q8_1_ds_layout((ggml_type) a) == mmq_get_q8_1_ds_layout((ggml_type) b); }
+
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
     if (rows <= 0) return;
     quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,

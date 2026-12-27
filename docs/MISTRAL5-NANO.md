@@ -766,6 +766,8 @@ Environment variables of `mantissa-nemochonk`, set through the config's `env`. I
 | `NEMO_ADMIT_ASYNC` | on | cache admissions on a background thread |
 | `NEMO_MTP_DRAFT` | 2 | drafts per step with `--mtp`, 1 to 3 |
 | `NEMO_CKPT` | 8 | recurrent-state snapshots kept, one every 128 decoded tokens; 0 for none |
+| `NEMO_STEP` | on with an RTX 50 | a decoded token as a fixed list of CUDA graphs, the experts picked on the GPU; with it the settings of [Mistral 5 Nano's page](models/mistral-5-nano.md#settings) |
+| `NEMO_LINK` | `auto` with `NEMO_STEP` | experts outside VRAM kept in RAM, part of them read by the GPU itself; `0` for none |
 | `NEMO_PROFILE` | off | per-token time breakdown in the log |
 | `NEMO_LANE_BENCH2`, `NEMO_DISK_BENCH` | off | benchmarks, then exit |
 

@@ -528,11 +528,9 @@ __device__ __forceinline__ float vec_dot_tq_q8_1(const void* __restrict__ vbq, c
     for (int j = 0; j < 4; ++j) sumi = ggml_cuda_dp4a(w[j], get_int_b4(y->qs, 4 * (l & 1) + j), sumi);
     return __half2float(*(const __half*) b) * TQ_LUT_I8_SCALE * __low2float(y->ds) * (float) sumi;
 }
-// a matrix of n weights as Q8_0 blocks, with the same int8 weights: block x's lane of 16 by a warp's lane
+// weights 16 at .. + 15 of a matrix as Q8_0 blocks, with the same int8 weights
 template<int TY>
-__global__ void tq_to_q8_0_kernel(const uint8_t* __restrict__ w, block_q8_0* __restrict__ y, int64_t n) {
-    const int64_t at = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // (a thread: 16 weights)
-    if (at >= n / 16) return;
+__device__ __forceinline__ void tq_to_q8_0_at(const uint8_t* __restrict__ w, block_q8_0* __restrict__ y, int64_t at) {
     const uint8_t* b = w + (size_t) (at / 8) * tq_block_bytes(TY);
     int v[4];
     tq_lane<TY>(b, (int) (at % 8), v);
@@ -544,6 +542,12 @@ __global__ void tq_to_q8_0_kernel(const uint8_t* __restrict__ w, block_q8_0* __r
         out[2 * j + 1] = (uint16_t) ((uint32_t) v[j] >> 16);
     }
     if ((at & 1) == 0) *(__half*) &q->d = __float2half(__half2float(*(const __half*) b) * TQ_LUT_I8_SCALE);
+}
+// a matrix of n weights, a thread 16 of them
+template<int TY>
+__global__ void tq_to_q8_0_kernel(const uint8_t* __restrict__ w, block_q8_0* __restrict__ y, int64_t n) {
+    const int64_t at = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (at < n / 16) tq_to_q8_0_at<TY>(w, y, at);
 }
 
 // rows of n values, a multiple of 128, in place: a warp a 128-value piece, the signs those of a row
@@ -887,6 +891,25 @@ __global__ void __launch_bounds__(128) mmvq_experts_kernel(MvPtrs w, size_t row_
     const int e = blockIdx.y, lane = threadIdx.x;
     const int nb = n_in / Fmt<TY>::qk;
     const float s = row_dot<TY>(w.p[e] + (size_t) row * row_bytes, x + (size_t) e * x_stride, nb, lane);
+    if (lane == 0) y[(size_t) e * n_out + row] = s;
+}
+// tq_to_q8_0_kernel for several matrices at once (blockIdx.y a matrix): from w.p[y] + off to y + y * stride blocks
+template<int TY>
+__global__ void tq_to_q8_0_experts_kernel(MvPtrs w, size_t off, block_q8_0* __restrict__ y, size_t stride, int64_t n) {
+    const int64_t at = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (at < n / 16) tq_to_q8_0_at<TY>(w.p[blockIdx.y] + off, y + blockIdx.y * stride, at);
+}
+// mmvq_experts_kernel with the matrices' addresses read from the GPU's memory as it runs (w[e] + off, `per` of them a
+// column), so a CUDA graph can hold the launch while the experts change; nothing done for a null one
+template<int TY>
+__global__ void __launch_bounds__(128) mmvq_experts_at_kernel(const uint8_t* const* __restrict__ w, size_t off,
+                                                              size_t row_bytes, const block_q8_1* __restrict__ x,
+                                                              int x_stride, int per, float* __restrict__ y, int n_in,
+                                                              int n_out) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y, lane = threadIdx.x, e = blockIdx.y;
+    const uint8_t* m = w[e];
+    if (row >= n_out || m == nullptr) return;
+    const float s = row_dot<TY>(m + off + (size_t) row * row_bytes, x + (size_t) (e / per) * x_stride, n_in / Fmt<TY>::qk, lane);
     if (lane == 0) y[(size_t) e * n_out + row] = s;
 }
 
@@ -2009,6 +2032,25 @@ bool iq_mmvq_experts(int t, const void* const* w, int n, const void* x_q8_1, int
     return true;
 }
 
+bool iq_mmvq_experts_at(int t, const void* const* w, size_t off, int n, const void* x_q8_1, int x_stride_blocks, int per,
+                        float* y, int n_in, int n_out, void* stream) {
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) std::max(n, 1)), block(32, 4);
+    const size_t rb = iq_row_bytes(t, n_in);
+    cudaStream_t s = (cudaStream_t) stream;
+    const auto* W = (const uint8_t* const*) w;
+    const auto* X = (const block_q8_1*) x_q8_1;
+    switch (t) {
+#define MVA(T) case T: if (n > 0) mmvq_experts_at_kernel<T><<<grid, block, 0, s>>>(W, off, rb, X, x_stride_blocks, per, y, n_in, n_out); break;
+        MVA(16) MVA(17) MVA(18) MVA(19) MVA(20) MVA(21) MVA(22) MVA(23) MVA(29) MVA(10) MVA(39) MVA(42) MVA(13)
+        MVA(2) MVA(3) MVA(6) MVA(7) MVA(8) MVA(144) MVA(145) MVA(146) MVA(147) MVA(148) MVA(149)
+        MVA(150) MVA(151)
+#undef MVA
+        default: return false;
+    }
+    check("iq_mmvq_experts_at");
+    return true;
+}
+
 bool tq_supported(int t) noexcept { return tq_type(t); }
 
 void tq_to_q8_0(int t, const void* w, void* dst, int64_t n, void* stream) {
@@ -2021,6 +2063,23 @@ void tq_to_q8_0(int t, const void* w, void* dst, int64_t n, void* stream) {
 #undef TQ8
     }
     check("tq_to_q8_0");
+}
+
+void tq_to_q8_0_experts(int t, const void* const* w, size_t off, int n, void* dst, size_t stride, int64_t weights, void* stream) {
+    if (weights % 128 != 0 || !tq_supported(t) || n < 1 || n > 16 || stride % sizeof(block_q8_0) != 0) {
+        std::fprintf(stderr, "tq_to_q8_0_experts: bad arguments\n");
+        std::exit(1);
+    }
+    MvPtrs P{};
+    for (int i = 0; i < n; ++i) P.p[i] = (const uint8_t*) w[i];
+    const dim3 grid((unsigned) ((weights / 16 + 255) / 256), (unsigned) n);
+    cudaStream_t s = (cudaStream_t) stream;
+    switch (t) {
+#define TQ8(T) case T: tq_to_q8_0_experts_kernel<T><<<grid, 256, 0, s>>>(P, off, (block_q8_0*) dst, stride / sizeof(block_q8_0), weights); break;
+        TQ8(144) TQ8(145) TQ8(146) TQ8(147) TQ8(148) TQ8(149) TQ8(150) TQ8(151)
+#undef TQ8
+    }
+    check("tq_to_q8_0_experts");
 }
 
 void rotate128(float* x, const float* signs, int n, int rows, void* stream) {
