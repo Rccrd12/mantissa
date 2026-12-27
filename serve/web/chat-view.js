@@ -1022,10 +1022,12 @@ function note() {
   if (S.hint) return S.hint;
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
   if (S.current.incognito) return "Incognito chat. It's deleted when you leave it.";
-  const mcp = S.health.mcp_tools && mcpOn();
-  if (webOn()) return remote ? "Runs on your PC. The model can search the web." : "Runs on this machine. The model can search the web.";
-  if (remote) return mcp ? "Runs on your PC. MCP tools can reach the web." : "Runs on your PC.";
-  return mcp ? "Runs on this machine. Only MCP tools can reach the web." : "Runs on this machine. Nothing leaves it.";
+  const where = here("Runs on this machine.", "Runs on your PC."), mode = modeOf();
+  if (webOn()) return `${where} The model can search the web.`;
+  if (S.health.mcp_tools && mcpOn()) return `${where} MCP tools can reach the web.`;
+  if (P.files !== false && mode !== "chat")          // (its commands: serve/sandbox.py)
+    return `${where} ${mode === "run" ? "It won't ask before using the internet." : "It asks before using the internet."}`;
+  return remote ? where : `${where} Nothing leaves it.`;
 }
 
 // ------------------------------------------------------------------ a new chat: the model and the box, ideas
