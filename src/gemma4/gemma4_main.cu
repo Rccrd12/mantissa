@@ -3126,15 +3126,23 @@ struct Engine {
         const int kc = (int) cls_size.size() - 1;
         const size_t sz = cls_size[kc];
         const int cap = c.n_layers * c.n_expert - n_main;
-        for (Layer& l : L) {
-            if (l.mla || l.swa || !l.Kc || !l.Vc || l.slots < max_ctx) continue;
-            const size_t row = (size_t) l.Hk * l.D * 2, end = (size_t) l.slots * row;
-            for (__half* buf : {l.Kc, l.Vc})
-                for (size_t off = ((size_t) 2 * kv_head * row + 255) / 256 * 256;
-                     off + sz <= end && (int) kv_ptr.size() < cap; off = (off + sz + 255) / 256 * 256) {
-                    kv_ptr.push_back((uint8_t*) buf + off);
-                    kv_pos.push_back((int) (off / row));
-                }
+        const auto lend = [&](void* buf, size_t row, int rows) {   // (row: a position's bytes)
+            if (!buf || rows < max_ctx) return;
+            for (size_t off = ((size_t) 2 * kv_head * row + 255) / 256 * 256;
+                 off + sz <= (size_t) rows * row && (int) kv_ptr.size() < cap; off = (off + sz + 255) / 256 * 256) {
+                kv_ptr.push_back((uint8_t*) buf + off);
+                kv_pos.push_back((int) (off / row));
+            }
+        };
+        for (int li = 0; li < (int) L.size(); ++li) {
+            const Layer& l = L[li];
+            if (l.mla) {   // (its latent rows, and the rope keys the heads share)
+                lend(l.mc.latent, (size_t) spec.layers[li].attn.kv_lora_rank * 2, l.mc.slots);
+                lend(l.mc.k_rope, (size_t) spec.layers[li].attn.head_rope * 2, l.mc.slots);
+            } else if (!l.swa) {
+                lend(l.Kc, (size_t) l.Hk * l.D * 2, l.slots);
+                lend(l.Vc, (size_t) l.Hk * l.D * 2, l.slots);
+            }
         }
         const int n = (int) kv_ptr.size();
         if (n == 0) return;
