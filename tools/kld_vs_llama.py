@@ -285,6 +285,7 @@ def mantissa_env(cfg: dict) -> dict:
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in gpus)
     mantissa_names.export_env(env, cfg.get("env"))
+    env["MANTISSA_HEAD2"] = "0"          # every word's exact score (an answer leaves the unlikely words out)
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"

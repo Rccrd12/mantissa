@@ -85,6 +85,8 @@ CHANGES = {
     "src/nemochonk/nemochonk_main.cu": [
         OPTIONS,
         before("    int score_from = -1,", VARS),
+        # (every word's exact score: an answer reads the vocabulary's matrix in two passes, the unlikely words left out)
+        ("    e.every_score = !dump.empty() ||", "    e.every_score = !dump.empty() || !kld_file.empty() ||"),
         before("        if (score_from >= 0 || check_ckpt > 0) {\n", MISTRAL)],
     "src/gemma4/gemma4_main.cu": [
         OPTIONS,
