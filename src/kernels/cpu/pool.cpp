@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -224,6 +225,11 @@ bool tail_trace() {
     static const bool v = [] { const char* e = std::getenv("MANTISSA_POOL_TAIL"); return e && e[0] == '1'; }();
     return v;
 }
+// MANTISSA_POOL_RESCUE (a trial): after how many us a running part is done again by an idle thread; 0 never
+int rescue_us() {
+    static const int v = [] { const char* e = std::getenv("MANTISSA_POOL_RESCUE"); return e ? std::atoi(e) : 0; }();
+    return v;
+}
 }  // namespace
 
 void ExpertPool::diag(std::FILE* f) const {
@@ -272,6 +278,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     strata::core::diag_pool_fn().store(&diag_active_pool);
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
+    parts_.reset(new Part[(size_t) kMaxRescue]);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
@@ -422,8 +429,87 @@ void ExpertPool::wait_done(int n) {
     }
 }
 
+void ExpertPool::rescue_part(const Batch& b, int i, int id, bool helper) {
+    const uint64_t running = (uint64_t) b.epoch << 2 | 1;
+    const bool gu = i < b.n * b.pg;
+    const int k = gu ? i : i - b.n * b.pg, parts = gu ? b.pg : b.pd, e = k / parts, part = k % parts;
+    const int rows = (int) (gu ? b.f->n_ff : b.f->n_embd), r0 = part_row(part, parts, rows), r1 = part_row(part + 1, parts, rows);
+    const ExpertJobMulti j = mjobs_[e];
+    // (a helper: if the batch still runs, what was just copied is its own)
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (helper && (epoch_.load(std::memory_order_acquire) != b.epoch || done_.load(std::memory_order_acquire) >= (uint32_t) (b.n * (b.pg + b.pd)))) return;
+    FusedExpert& fe = fused_[(size_t) e];
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    Part& p = parts_[(size_t) i];
+    if (!gu && fe.ready.load(std::memory_order_acquire) == 0) {
+        prefetch_until_ready(e, j.blob + b.f->down_off + (size_t) r0 * b.f->d_row, (size_t) (r1 - r0) * b.f->d_row);
+        while (fe.ready.load(std::memory_order_acquire) == 0) {
+            if (epoch_.load(std::memory_order_acquire) != b.epoch) return;
+            if (!rescue_help(b, e * b.pg, (e + 1) * b.pg, id)) strata_cpu_pause();
+        }
+    }
+    const int64_t t0 = now_ns();
+    if (!helper) {
+        p.start.store(t0, std::memory_order_relaxed);
+        p.state.store(running, std::memory_order_release);
+    }
+    alignas(64) thread_local float out[MAXT][H];
+    float* o[MAXT];
+    for (int t = 0; t < j.nt; ++t) o[t] = out[t];
+    if (gu) native_gu_rows(*b.f, j.blob, j.nact, j.nt, o, r0, r1);
+    else {
+        const void* hq[MAXT];
+        for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+        native_down_rows(*b.f, j.blob, hq, j.nt, o, r0, r1);
+    }
+    uint64_t want = running;
+    if (!p.state.compare_exchange_strong(want, running + 1, std::memory_order_acq_rel)) return;   // the other one was first
+    // the batch cannot end before this part's `done`, so its buffers are its own from here on
+    for (int t = 0; t < j.nt; ++t) std::memcpy((gu ? sb.ff[t] : j.out[t]) + r0, o[t] + r0, (size_t) (r1 - r0) * sizeof(float));
+    if (gu && fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        for (int t = 0; t < j.nt; ++t) native_quant_h(*b.f, sb.ff[t], sb.hq[t]);
+        fe.ready.store(1, std::memory_order_release);
+    }
+    if (helper) rescued_.fetch_add(1, std::memory_order_relaxed);
+    if (tail_trace() && i < kTraceMax) { tr_start_[i] = t0; tr_who_[i] = id; tr_end_[i] = now_ns(); }
+    done_.fetch_add(1, std::memory_order_release);
+}
+
+// One part of [lo, hi) that has run too long, done again; false where there is none.
+bool ExpertPool::rescue_help(const Batch& b, int lo, int hi, int id) {
+    const uint64_t running = (uint64_t) b.epoch << 2 | 1;
+    const int64_t late = now_ns() - (int64_t) rescue_us() * 1000;
+    for (int i = lo; i < hi; ++i) {
+        Part& p = parts_[(size_t) i];
+        if (p.state.load(std::memory_order_acquire) != running || p.start.load(std::memory_order_relaxed) > late) continue;
+        uint32_t was = p.helper.load(std::memory_order_relaxed);
+        if (was == b.epoch || !p.helper.compare_exchange_strong(was, b.epoch, std::memory_order_acq_rel)) continue;
+        rescue_part(b, i, id, true);
+        return true;
+    }
+    return false;
+}
+
+void ExpertPool::rescue_drain(int id, uint32_t epoch) {
+    // (what the host wrote before it published this epoch: whole, if a claim of it succeeds)
+    const Batch b{epoch, nfmt_, fused_n_, fused_gu_parts_, fused_d_parts_};
+    const uint64_t head = head_.load(std::memory_order_acquire);
+    if ((uint32_t) (head >> 32) != epoch) return;
+    const uint32_t n = (uint32_t) (head >> 16) & 0xffffu;
+    for (int i; (i = claim(epoch)) >= 0;) {
+        if (id >= 0) wstate_[(size_t) id].store(i, std::memory_order_relaxed);
+        else { hstate_.store(i, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
+        rescue_part(b, i, id, false);
+    }
+    // nothing left to claim: until the batch is over, a part that takes too long is done here as well
+    while (epoch_.load(std::memory_order_acquire) == epoch && done_.load(std::memory_order_acquire) < n)
+        if (!rescue_help(b, 0, (int) n, id))
+            for (int k = 0; k < 8; ++k) strata_cpu_pause();
+}
+
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     (void) id;
+    if (mode_ == 10) return rescue_drain(id, epoch);
     for (;;) {
         const int ci = claim(epoch);
         if (ci < 0) break;
@@ -647,12 +733,13 @@ void ExpertPool::tail_note(int n, int64_t t_pub, int64_t t_end) {
                       (double) b.tasks / (double) b.phases, b.busy_us / (double) b.tasks, b.idle_us / (double) b.phases);
         by += l;
     }
-    std::fprintf(stderr, "mantissa pool threads (us a phase):%s\n", by.c_str());
+    std::fprintf(stderr, "mantissa pool threads (us a phase; %lld parts done again):%s\n", rescued_.load(), by.c_str());
     std::fflush(stderr);
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
-    if (park_wait()) wait_parked("before a phase");
+    const bool park = park_wait() && mode != 10;   // (a worker the system holds is not waited for there)
+    if (park) wait_parked("before a phase");
     mode_ = mode;
     njobs_ = n_tasks;
     const int64_t t_pub = tail_trace() ? now_ns() : 0;
@@ -660,7 +747,7 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     if (host_works_) drain(-1, host_scratch_, e);
     wait_done(n_tasks);
     if (tail_trace()) tail_note(n_tasks, t_pub, now_ns());
-    if (park_wait()) wait_parked("after a phase");
+    if (park) wait_parked("after a phase");
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
@@ -750,7 +837,9 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
         }
         const auto a = std::chrono::steady_clock::now();
-        run_phase(8, nb * (fused_gu_parts_ + fused_d_parts_));   // (begin_batch's release publishes the counters above)
+        const int tasks = nb * (fused_gu_parts_ + fused_d_parts_);
+        const bool rescue = rescue_us() > 0 && tasks <= kMaxRescue && nb <= 12 && !((f.gu_type == 42 || f.d_type == 42) && q2_own_kernels());
+        run_phase(rescue ? 10 : 8, tasks);   // (begin_batch's release publishes the counters above)
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
         ms_multi_gu += ms * gu_share;
         ms_multi_down += ms * (1.0 - gu_share);

@@ -274,6 +274,23 @@ private:
     void prefetch_until_ready(int e, const uint8_t* p, size_t bytes);
     void wait_ready(int e);
     std::atomic<uint64_t> warm_sink_{0};
+    // Trial, MANTISSA_POOL_RESCUE=us (mode 10): the same batch, but a part that has run longer than that is done again by
+    // a thread with nothing left to claim, and the first of the two to finish counts.  A thread the system stops in the
+    // middle of a part (0.6 ms each on the 285H, a fifth of the experts' time) then holds nobody.  Every part is computed into
+    // its thread's own memory and copied out by the one that wins, so a thread that comes back after the batch - or the next
+    // ones - is over touches nothing.
+    struct alignas(64) Part {
+        std::atomic<uint64_t> state{0};      // the batch's epoch << 2 | 1 running, 2 done
+        std::atomic<int64_t> start{0};       // steady-clock ns
+        std::atomic<uint32_t> helper{0};     // the epoch in which somebody took it over
+    };
+    struct Batch { uint32_t epoch = 0; const NativeFmt* f = nullptr; int n = 0, pg = 1, pd = 1; };
+    static constexpr int kMaxRescue = 512;
+    std::unique_ptr<Part[]> parts_;
+    std::atomic<long long> rescued_{0};
+    void rescue_drain(int id, uint32_t epoch);
+    void rescue_part(const Batch& b, int i, int id, bool helper);
+    bool rescue_help(const Batch& b, int lo, int hi, int id);
 };
 
 }  // namespace strata::kernels::cpu
