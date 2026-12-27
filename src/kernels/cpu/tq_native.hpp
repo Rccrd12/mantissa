@@ -21,8 +21,12 @@ constexpr size_t tq_act_bytes(int64_t n) { return (size_t) (n / 32) * sizeof(flo
 void tq_quant(const float* x, void* dst, int n);
 TqRowsFn tq_rows();
 
+/// hadamard128 (strata/artifact/hadamard.hpp), the same bits: 2048 values in some 0.3 us instead of 4.5.
+void tq_rotate(float* x, const float* signs, int n);
+
 /// (tq_native_avx2.cpp, only on a CPU with AVX2)
 void tq_quant_avx2(const float* x, void* dst, int n);
+void tq_rotate_avx2(float* x, const float* signs, int n);
 void tq_rows_avx2(int type, const uint8_t* W, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                   int r0, int r1);
 
