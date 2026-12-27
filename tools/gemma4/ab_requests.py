@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Compare ways of running a decode pass's experts in one mantissa-gemma4 process, a request at a time.
+
+    python tools/gemma4/ab_requests.py --exe build/mantissa-gemma4.exe --gguf MODEL.gguf --prompts prompts.json --out DIR
+                                       [--mtp MTP.gguf] [--arms base,lane,guess8] [--rounds 3] [--gen 200] [--threads N]
+
+An arm is request keys joined by +: base (the engine as it ships), lane, guessN, rest, nomtp ("lane+guess8+rest").  The arms
+take turns on every prompt in one process, so they share its cache, clocks and temperature, and a round's order is the
+last one's rotated.  prompts.json: {"warmup": [ids], name: [ids], ...}.  DIR/results.jsonl keeps every answer with what
+the engine counted (MANTISSA_G4_STATS); a summary is printed at the end, and at any time from the file with --summary.
+"""
+import argparse
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+GUESS_MAX = 32
+
+
+def keys_of(arm):
+    """An arm's request keys: everything the engine's switches turned on, but what the arm names."""
+    k = {"lane_layer": 0, "guess": 0, "rest": 0, "ahead": 0}
+    for part in arm.split("+"):
+        if part in ("base", ""):
+            continue
+        if part == "nomtp":
+            k["mtp"] = 0
+        elif part == "lane":
+            k["lane_layer"] = 1
+        elif part == "rest":
+            k["rest"] = 1
+        elif m := re.fullmatch(r"(guess|ahead)(\d+)", part):
+            k["lane_layer"] = 1 if m[1] == "guess" else k["lane_layer"]
+            k[m[1]] = int(m[2])
+        else:
+            sys.exit(f"unknown arm part {part!r} in {arm!r}")
+    return k
+
+
+class Engine:
+    def __init__(self, exe, args, env, log):
+        self.stats = []
+        self.log = open(log, "w", encoding="utf-8", errors="replace")
+        # (an end-of-text id no token has: every answer is as long as asked)
+        self.p = subprocess.Popen([str(exe), *args, "--serve", "--eos", "999999999"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+                                  cwd=str(exe.parent), env={**os.environ, **env})
+        self.err = threading.Thread(target=self.read_err, daemon=True)
+        self.err.start()
+        self.until("READY")
+
+    def read_err(self):
+        for line in self.p.stderr:
+            self.log.write(line)
+            self.log.flush()
+            if "gemma4: stats" in line:
+                self.stats.append({k: float(v) for k, v in re.findall(r"(\w+)=([-\d.e+]+)", line)})
+
+    def until(self, word):
+        ids = []
+        for line in self.p.stdout:
+            if line.startswith("T "):
+                ids.append(int(line.split()[1]))
+            elif line.startswith("ERR"):
+                raise RuntimeError(line.strip())
+            elif line.startswith(word):
+                return line.split(), ids
+        raise RuntimeError(f"the engine stopped, see {self.log.name}")
+
+    def run(self, ids, n, keys):
+        seen = len(self.stats)
+        extra = " ".join(f"{k}={v}" for k, v in keys.items())
+        self.p.stdin.write(f"GEN {n} temperature=0 {extra} {','.join(map(str, ids))}\n")
+        self.p.stdin.flush()
+        d, out = self.until("DONE")
+        for _ in range(200):
+            if len(self.stats) > seen:
+                break
+            time.sleep(0.005)
+        return {"prompt_ms": float(d[3]), "gen_ms": float(d[4]), "gen_n": int(d[1]), "ids": out,
+                "stats": self.stats[-1] if len(self.stats) > seen else {}}
+
+    def close(self):
+        if self.p.poll() is None:
+            try:
+                self.p.stdin.write("QUIT\n")
+                self.p.stdin.flush()
+                self.p.wait(60)
+            except (OSError, subprocess.TimeoutExpired):
+                self.p.kill()
+        self.p.wait(60)
+        self.log.close()
+
+
+def summary(rows):
+    arms = list(dict.fromkeys(r["arm"] for r in rows))
+    prompts = list(dict.fromkeys(r["prompt"] for r in rows))
+
+    def med(v):
+        return statistics.median(v) if v else float("nan")
+    print("\ntokens a second: median (min-max); against the first arm, the median of each round's ratio")
+    for arm in arms:
+        cells, ratio = [], []
+        for p in prompts:
+            v = {r["round"]: r["gen_n"] / r["gen_ms"] * 1e3 for r in rows if r["arm"] == arm and r["prompt"] == p}
+            b = {r["round"]: r["gen_n"] / r["gen_ms"] * 1e3 for r in rows if r["arm"] == arms[0] and r["prompt"] == p}
+            ratio += [v[k] / b[k] for k in v if k in b]
+            cells.append(f"{p} {med(list(v.values())):.1f} ({min(v.values()):.1f}-{max(v.values()):.1f})")
+        print(f"  {arm:22s} {100 * (med(ratio) - 1):+5.1f}%  " + "  ".join(cells))
+    print("\na pass: ms, tokens; of its experts in VRAM; the CPU's ms, MB and GB/s; read ahead: ms, MB, of the CPU's experts")
+    for arm in arms:
+        s, ms, n = {}, 0.0, 0
+        for r in rows:
+            if r["arm"] == arm and r["stats"]:
+                ms += r["gen_ms"]
+                n += r["gen_n"]
+                for k, v in r["stats"].items():
+                    s[k] = s.get(k, 0) + v
+        if not s.get("passes"):
+            continue
+        q = s["passes"]
+        print(f"  {arm:22s} {ms / q:6.2f} ms, {n / q:.2f} tokens; {100 * s['gpu'] / max(1, s['gpu'] + s['cpu']):4.1f}% in VRAM; "
+              f"CPU {s['cpu_ms'] / q:5.2f} ms, {s['cpu'] / q:.1f} experts, {s['run_mb'] / q:.0f} MB, "
+              f"{s['run_mb'] / max(1e-9, s['run_ms']):.0f} GB/s; ahead {s['guess_ms'] / q:.2f} ms, "
+              f"{s['guess_mb'] / q:.0f} MB, {100 * s['right'] / max(1, s['computed']):.0f}%"
+              + (f"; copied {s['copied'] / q:.1f}, used {s['used'] / q:.1f}" if s.get("copied") else ""))
+    print("\nfirst token that differs from the first arm's, by round (- none)")
+    for arm in arms[1:]:
+        cells = []
+        for p in prompts:
+            a = {r["round"]: r["ids"] for r in rows if r["arm"] == arms[0] and r["prompt"] == p}
+            b = {r["round"]: r["ids"] for r in rows if r["arm"] == arm and r["prompt"] == p}
+            d = [next((i for i, (x, y) in enumerate(zip(a[k], b[k])) if x != y), "-") for k in b if k in a]
+            cells.append(f"{p} " + ",".join(map(str, d)))
+        print(f"  {arm:22s} " + "  ".join(cells))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--exe", type=Path)
+    ap.add_argument("--gguf", type=Path)
+    ap.add_argument("--mtp", type=Path)
+    ap.add_argument("--prompts", type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--arms", default="base,lane,guess8,lane+rest,guess8+rest")
+    ap.add_argument("--only", help="these prompts, by name")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--gen", type=int, default=200)
+    ap.add_argument("--threads", type=int)
+    ap.add_argument("--context", type=int, default=32768)
+    ap.add_argument("--env", action="append", default=[], help="NAME=VALUE for the engine")
+    ap.add_argument("--lib", action="append", default=[], help="a folder for its PATH")
+    ap.add_argument("--arg", action="append", default=[])
+    ap.add_argument("--summary", action="store_true", help="only print what DIR/results.jsonl holds")
+    a = ap.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    res = a.out / "results.jsonl"
+    if a.summary:
+        return summary([json.loads(x) for x in res.read_text(encoding="utf-8").splitlines()])
+    prompts = json.loads(a.prompts.read_text(encoding="utf-8"))
+    warm = prompts.pop("warmup", None) or next(iter(prompts.values()))
+    if a.only:
+        prompts = {p: prompts[p] for p in a.only.split(",")}
+    arms = a.arms.split(",")
+    keys = {arm: keys_of(arm) for arm in arms}
+    env = {"MANTISSA_G4_LANE": "1", "MANTISSA_G4_STATS": "1", **dict(x.split("=", 1) for x in a.env)}
+    if g := max(k["guess"] for k in keys.values()):
+        env["MANTISSA_G4_GUESS"] = str(min(g, GUESS_MAX))
+    if g := max(k["ahead"] for k in keys.values()):
+        env["MANTISSA_G4_AHEAD"] = str(min(g, GUESS_MAX))
+    env["PATH"] = os.pathsep.join([*a.lib, os.environ.get("PATH", "")])
+    args = ["--model", str(a.gguf.resolve()), "--max-context", str(a.context), *a.arg]
+    if a.mtp:
+        args += ["--mtp", str(a.mtp.resolve())]
+    if a.threads is not None:
+        args += ["--cpu-threads", str(a.threads)]
+    t0 = time.time()
+    eng = Engine(a.exe.resolve(), args, env, a.out / "engine.log")
+    print(f"ready in {time.time() - t0:.0f} s", flush=True)
+    rows = []
+    try:
+        eng.run(warm, 64, keys[arms[0]])
+        for p, ids in prompts.items():   # (every prompt once first: the cache starts the first round as it starts the others)
+            eng.run(ids, 32, keys[arms[0]])
+        with open(res, "a", encoding="utf-8") as f:
+            for rnd in range(a.rounds):
+                k = rnd % len(arms)
+                for arm in arms[k:] + arms[:k]:
+                    for p, ids in prompts.items():
+                        r = {"round": rnd + 1, "arm": arm, "prompt": p, **eng.run(ids, a.gen, keys[arm])}
+                        rows.append(r)
+                        f.write(json.dumps(r) + "\n")
+                        f.flush()
+                    print(f"round {rnd + 1} {arm:22s} " + "  ".join(
+                        f"{r['prompt']} {r['gen_n'] / r['gen_ms'] * 1e3:.1f}" for r in rows[-len(prompts):]), flush=True)
+    finally:
+        eng.close()
+    summary(rows)
+
+
+if __name__ == "__main__":
+    main()

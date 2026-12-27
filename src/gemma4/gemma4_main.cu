@@ -17,6 +17,7 @@
 // DIR/tokens.txt.  --serve: Mantissa's engine protocol (serve/server.py's StrataEngine): INFO / READY, then
 // "GEN <max_new> [key=value ...] <ids>" in, "PP ...", "T <id>" and "DONE ..." out.
 #include "strata/moe/cpu_lane.hpp"
+#include "strata/moe/lane_layer.hpp"
 #include "strata/moe/group_launch.cuh"
 #include "prompt_attn.cuh"
 #include "strata/artifact/dequant.hpp"
@@ -1186,6 +1187,7 @@ static int block_elems(int type) {
 struct Bell {
     alignas(64) uint32_t ring;    // 1 once a layer's choices and inputs are out, for the host
     uint32_t ticket, T, layer;
+    uint32_t hint, hint_layer, hint_n;   // counts the guesses (k_guess_experts): the last one's layer and entries
     alignas(64) uint32_t done;    // the ticket, once the host's rows are in
     uint32_t abort;               // non-zero: every wait gives up
 };
@@ -1398,6 +1400,52 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
     }
 }
 
+// A layer's likely experts, named before its attention: rl the router's logits for the layer's input (the attention's
+// part of what it will read is missing: on Gemma 4 the best K hold 75% of the K it then picks), G a token, the ones in
+// the cache as -1.  The host reads the others into its cores' caches while the GPU does the attention (LaneLayer::guess).
+// Entries by rank, then token; nothing is rung when the cache holds them all.  Only a guess: a group-limited router's
+// groups are not looked at, and a list read while the next one is written costs a reading for nothing.
+__global__ void __launch_bounds__(256) k_guess_experts(const float* __restrict__ rl, int T, int NE, int G, int sigmoid,
+                                                       const float* __restrict__ ebias,
+                                                       const unsigned long long* __restrict__ tab, int layer,
+                                                       int32_t* m_gid, Bell* bell, uint32_t* seq) {
+    __shared__ int any;
+    if (threadIdx.x == 0) any = 0;
+    __syncthreads();
+    const int lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    for (int t = threadIdx.x >> 5; t < T; t += nw) {
+        const float* r = rl + (size_t) t * NE;
+        uint32_t taken = 0;
+        for (int j = 0; j < G; ++j) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+            for (int i = 0, e = lane; e < NE; ++i, e += 32) {
+                const float v = sigmoid ? route_sig(r[e]) + (ebias ? ebias[e] : 0.0f) : r[e];
+                if (!((taken >> i) & 1u) && (v > bv || (v == bv && e < bi))) { bv = v; bi = e; }
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
+            if (lane == 0) {
+                const bool out = bi < NE && tab[bi] == 0;
+                m_gid[j * T + t] = out ? bi : -1;
+                if (out) any = 1;
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && any) {
+        bell->hint_layer = (uint32_t) layer;
+        bell->hint_n = (uint32_t) (T * G);
+        __threadfence_system();
+        vstore(&bell->hint, ++*seq);
+        __threadfence_system();
+    }
+}
+
 // The experts read over PCIe, from mapped host memory into their staging slots, 16 bytes a read with every thread's read
 // in flight at once: a copy's speed (~22 GB/s on a PCIe 5.0 x8 link), where the matmuls reading the experts in place
 // get ~8.  On the GPU, as the experts are picked there and no copy can be queued from the host for them.  (As the
@@ -1573,6 +1621,31 @@ struct Engine {
     // the CPU from host memory while the GPU runs the cached ones; its copy goes to the cache on a stream of its own
     // (at most admit_per_layer a layer), so the cache keeps learning
     std::unique_ptr<g4cpu::Pool> pool;
+    // MANTISSA_G4_LANE=1: a layer's experts through LaneLayer (lane_layer.hpp), one batch of work whatever the types.
+    // MANTISSA_G4_GUESS=N: with it, N experts a token guessed before each layer's attention, and the ones off the card
+    // read ahead by the lane's threads, at most MANTISSA_G4_GUESS_MB a layer.
+    std::unique_ptr<g4cpu::LaneLayer> lane;
+    int guess_n = 0, guess_now = 0;   // (now: this request's, at most guess_n)
+    bool lane_use = true, rest = false;
+    size_t guess_bytes = (size_t) 24 << 20;
+    int32_t *m_gid = nullptr, *m_gid_d = nullptr;
+    uint32_t* d_hseq = nullptr;
+    std::vector<g4cpu::LaneJob> lane_jobs;
+    g4cpu::LaneExperts lane_experts(const Layer& l) const {
+        g4cpu::LaneExperts x;
+        x.gu_type = l.gu_type;
+        x.dn_type = l.dn_type;
+        x.n_embd = c.n_embd;
+        x.gu_row = strata::ggml_row_bytes(l.gu_type, c.n_embd);
+        x.n_ff = (int) (l.gu_bytes / x.gu_row / 2);
+        x.dn_row = strata::ggml_row_bytes(l.dn_type, x.n_ff);
+        x.gu_bytes = l.gu_bytes;
+        x.dn_bytes = l.dn_bytes;
+        x.gu = l.host_gu;
+        x.dn = l.host_dn;
+        x.silu = c.silu;
+        return x;
+    }
     static constexpr int kLaneSpin = 2000;   // (us: longer than a layer's gap, so the lane's threads sleep only after a pass)
     bool lane_on = true;    // a request's cpu_lane=0 (tools/calibrate.py): this request's misses copied, not computed
     int cpu_max_t = 4;
@@ -1606,6 +1679,7 @@ struct Engine {
     // q / k / v projections with their norms and rotary, attention's kernel (the KV store and the scores)
     double prof[8] = {};
     double bell_cpu_s = 0;   // the CPU lane's time in dev passes (the bell's thread)
+    long bell_rings = 0;     // the layers it computed something for
     double prof_t = 0;
     void mark(int part) {
         if (!profile) return;
@@ -2661,6 +2735,13 @@ struct Engine {
             // a driver or another program had taken the core of)
             pool = std::make_unique<g4cpu::Pool>(cpu_threads);
             pool->set_spin_us(kLaneSpin);
+            // MANTISSA_G4_REST=1: the lane's waits rest the core (UMWAIT); MANTISSA_G4_SAVING=1: its workers at the clock
+            // that saves power.  On a laptop both leave the GPU watts it shares with the CPU
+            if (const char* v = std::getenv("MANTISSA_G4_REST"); v && std::atoi(v) != 0) rest = g4cpu::rest_waits(true);
+            if (const char* v = std::getenv("MANTISSA_G4_SAVING"); v && std::atoi(v) != 0) pool->place(g4cpu::Place::Saving);
+            if (const char* v = std::getenv("MANTISSA_G4_LANE"); v && std::atoi(v) != 0) lane = std::make_unique<g4cpu::LaneLayer>(*pool);
+            if (const char* v = std::getenv("MANTISSA_G4_GUESS"); v && lane) guess_now = guess_n = std::max(0, std::min(std::atoi(v), c.n_expert));
+            if (const char* v = std::getenv("MANTISSA_G4_GUESS_MB")) guess_bytes = (size_t) std::max(1, std::atoi(v)) << 20;
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
             if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX"); v && std::atoi(v) <= 0) lane_prompt = 0;
             lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, chunk) : cpu_max_t;
@@ -3492,6 +3573,16 @@ struct Engine {
     std::atomic<uint64_t> ln_sink{0};
     void cpu_experts_run(int li, const std::vector<CpuJob>& jobs, int T) {
         Layer& l = L[li];
+        if (lane && lane_use) {
+            const g4cpu::LaneExperts x = lane_experts(l);
+            if (g4cpu::LaneLayer::takes(x)) {
+                lane_jobs.clear();
+                for (const CpuJob& j : jobs) lane_jobs.push_back({j.e, j.t, j.w});
+                lane->run(x, li, lane_jobs.data(), (int) lane_jobs.size(), T, h_z, h_moe);
+                cpu_experts += (long) jobs.size();
+                return;
+            }
+        }
         const int E = c.n_embd;
         const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
         const size_t gu_rb = strata::ggml_row_bytes(l.gu_type, E), dn_rb = strata::ggml_row_bytes(l.dn_type, ffe);
@@ -3922,6 +4013,12 @@ struct Engine {
         CK(cudaHostGetDevicePointer((void**) &h_moe_d, h_moe, 0));
         CK(cudaMalloc(&d_seq, 4));
         CK(cudaMemset(d_seq, 0, 4));
+        if (guess_n > 0) {
+            CK(cudaHostAlloc(&m_gid, (size_t) cpu_max_t * guess_n * 4, cudaHostAllocMapped));
+            CK(cudaHostGetDevicePointer((void**) &m_gid_d, m_gid, 0));
+            CK(cudaMalloc(&d_hseq, 4));
+            CK(cudaMemset(d_hseq, 0, 4));
+        }
         CK(cudaMalloc(&d_tab, (size_t) NL * NE * 8));
         CK(cudaMemset(d_tab, 0, (size_t) NL * NE * 8));
         CK(cudaHostAlloc(&h_tab, (size_t) NL * NE * 8, cudaHostAllocMapped));
@@ -3993,9 +4090,13 @@ struct Engine {
         auto busy = clk::now();
         uint32_t seen = bell_wakes.load();
         std::vector<CpuJob> jobs;
+        std::atomic_ref<uint32_t> hint(bell->hint);
+        uint32_t hinted = 0;
+        std::vector<int32_t> ids;
         for (unsigned spins = 0;;) {
             if (ring.load(std::memory_order_acquire)) {
                 ring.store(0, std::memory_order_relaxed);
+                hinted = hint.load(std::memory_order_relaxed);   // (this layer's at most: the next waits for done)
                 const int li = (int) bell->layer, T = (int) bell->T, K = c.n_used;
                 const uint32_t ticket = bell->ticket;
                 jobs.clear();
@@ -4006,11 +4107,24 @@ struct Engine {
                 else cpu_experts_run(li, jobs, T);
                 done.store(ticket, std::memory_order_release);
                 bell_cpu_s += now_s() - t0;
+                ++bell_rings;
+                busy = clk::now();
+                continue;
+            }
+            if (const uint32_t h = hint.load(std::memory_order_acquire); h != hinted) {   // (a layer's likely experts)
+                hinted = h;
+                const int li = (int) bell->hint_layer, n = std::min((int) bell->hint_n, cpu_max_t * guess_n);
+                if (lane && li >= 0 && li < c.n_layers && !L[li].dense && L[li].cpu_ok) {
+                    ids.assign(m_gid, m_gid + n);
+                    for (int32_t& e : ids)
+                        if (e >= c.n_expert) e = -1;
+                    lane->guess(lane_experts(L[li]), li, ids.data(), n, guess_bytes, {&bell->ring, &bell->hint, 0, h});
+                }
                 busy = clk::now();
                 continue;
             }
             if (bell_stop.load(std::memory_order_relaxed)) return;
-            G4_PAUSE();
+            g4cpu::wait_turn(&bell->ring, 0);   // (the guess's count is on the same cache line)
             if ((++spins & 63u) != 0) continue;
             const auto now = clk::now();
             if (const uint32_t wk = bell_wakes.load(); wk != seen) { seen = wk; busy = now; }
@@ -4018,7 +4132,8 @@ struct Engine {
             std::unique_lock<std::mutex> lk(bell_mu);
             bell_nap.store(true);
             bell_cv.wait_for(lk, std::chrono::milliseconds(1), [&] {
-                return bell_wakes.load() != seen || bell_stop.load() || ring.load(std::memory_order_acquire) != 0;
+                return bell_wakes.load() != seen || bell_stop.load() || ring.load(std::memory_order_acquire) != 0 ||
+                       hint.load(std::memory_order_acquire) != hinted;
             });
             bell_nap.store(false);
         }
@@ -4145,6 +4260,18 @@ struct Engine {
             tab_dev = tab_now;
         }
     }
+    // Before a layer's attention in a dev pass: its router on the layer's own input h, for the lane to read ahead what
+    // it will probably pick (k_guess_experts).  In rt and rl, which the router itself writes after the attention.
+    void dev_guess(int li, int T) {
+        const Layer& l = L[li];
+        if (guess_now <= 0 || !lane_use || l.dense || !l.cpu_ok) return;
+        const int E = c.n_embd, NE = c.n_expert;
+        if (c.gemma) rms(h, l.router_scale, rt, E, T, 1.0f / std::sqrt((float) E));
+        else rms(h, l.ffn_norm, rt, E, T);
+        mv(l.router, rt, rl, T);
+        k_guess_experts<<<1, 256, 0, s>>>(rl, T, NE, guess_now, c.sigmoid ? 1 : 0, d_ebias ? d_ebias + (size_t) li * NE : nullptr,
+                                          d_tab + (size_t) li * NE, li, m_gid_d, bell_d, d_hseq);
+    }
     // A layer's experts in a dev pass: from moe's input z (rt the router's logits in rl), the sum into moe.
     void dev_experts(int li, int T, float* moe_out, const std::function<void()>& while_cpu) {
         const Layer& l = L[li];
@@ -4265,6 +4392,7 @@ struct Engine {
             chk_layer = li;
             // a dev pass's norms around the feed-forward in two kernels (k_g4_mid, k_g4_end)
             const bool fuse_norms = c.gemma && dev_pass && !l.dense && !l.mla && !attn_blocks;
+            if (dev_pass) dev_guess(li, T);
             chk_what = "attention";
             // attention
             if (l.mla) {
@@ -5092,6 +5220,24 @@ struct Engine {
 
     // n greedy guesses after `tok`, the token at position `pos` (the target's KV cache holds positions up to pos - 1,
     // bb the target's final hidden state at pos - 1).  bb is left as the last guess's next state (verify sets it again).
+    // MANTISSA_G4_STATS=1: what the decode passes did since the last answer, on a line of key=value
+    std::array<double, 14> stats0{};
+    void stats_print(FILE* f) {
+        static const char* const names[14] = {"passes", "gpu", "cpu", "rings", "cpu_ms", "run_ms", "run_mb", "guessed",
+                                              "right", "computed", "guess_ms", "guess_mb", "drafted", "kept"};
+        std::array<double, 14> now = {(double) dev_passes, (double) dev_gpu, (double) dev_cpu, (double) bell_rings, bell_cpu_s * 1e3};
+        if (lane) {
+            const double l[7] = {lane->run_s * 1e3, lane->run_bytes / 1e6, (double) lane->guessed, (double) lane->guessed_right,
+                                 (double) lane->computed, lane->guess_s * 1e3, lane->guess_bytes / 1e6};
+            std::copy(l, l + 7, now.begin() + 5);
+        }
+        now[12] = (double) m_drafted;
+        now[13] = (double) m_accepted;
+        std::fprintf(f, "gemma4: stats");
+        for (int i = 0; i < 14; ++i) std::fprintf(f, " %s=%.6g", names[i], now[i] - stats0[i]);
+        std::fprintf(f, "\n");
+        stats0 = now;
+    }
     void mtp_prof_print(FILE* f) const {
         if (m_prof && m_prof_n)
             std::fprintf(f, "mtp guesses on the GPU: %.3f ms a guess, its head %.3f ms (%ld guesses)\n",
@@ -5678,6 +5824,8 @@ int main(int argc, char** argv) {
             ctx_ids.clear();
             ctx_img.clear();
             e.lane_on = true;
+            e.lane_use = true;
+            e.guess_now = e.guess_n;
             e.lite = 0;   // (every row's logits back to the host)
             const size_t N = ids.size(), pass = (size_t) e.pass_tokens(false), R = (size_t) std::max(1, e.logit_rows);
             size_t p = 0;
@@ -5722,6 +5870,7 @@ int main(int argc, char** argv) {
         // N tokens of thinking the next one is ID (Gemma 4's <channel|>), whatever the model would have written
         long think_budget = 0, think_end = -1;
         int req_lane = -1;
+        int req_layer = -1, req_guess = -1, req_rest = -1;   // (tests: MANTISSA_G4_LANE, _GUESS and _REST for this answer)
         float req_min_p = -1.0f;
         int req_suffix = -1;   // suffix=0: no suffix drafter's guesses for this request
         int req_mtp = -1;      // mtp=0 (or spec=1): no guesses of the GGUF's MTP block for it
@@ -5742,12 +5891,18 @@ int main(int argc, char** argv) {
             else if (k == "think_end") think_end = std::atol(v.c_str());
             // tools/calibrate.py's per-request settings (the server's strata_tune): this request only
             else if (k == "cpu_lane") req_lane = std::atoi(v.c_str());
+            else if (k == "lane_layer") req_layer = std::atoi(v.c_str());
+            else if (k == "guess") req_guess = std::atoi(v.c_str());
+            else if (k == "rest") req_rest = std::atoi(v.c_str());
             else if (k == "mtp_min_p") req_min_p = std::strtof(v.c_str(), nullptr);
             else if (k == "suffix") req_suffix = std::atoi(v.c_str());
             else if (k == "mtp") req_mtp = std::atoi(v.c_str());
             else if (k == "spec" && std::atoi(v.c_str()) <= 1) req_suffix = req_mtp = 0;   // (the Qwen4 engine's "no drafting")
         }
         e.lane_on = req_lane != 0;
+        e.lane_use = req_layer != 0;
+        e.guess_now = req_guess < 0 ? e.guess_n : std::min(req_guess, e.guess_n);
+        if (e.pool) strata::moe::cpu::rest_waits(req_rest < 0 ? e.rest : req_rest != 0);
         // (greedy with no penalties: only each row's best token comes back from the GPU)
         // (no penalties: greedy needs only each row's best token from the GPU, sampling its best 64)
         e.lite = pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f) ? 0 : temp <= 0.0f ? 1 : 2;
@@ -5872,6 +6027,7 @@ int main(int argc, char** argv) {
         const char* reason = "length";
         // the suffix drafter's history: the context (the prompt here), then each token the context takes
         const bool sfx_on = suffix_k > 0 && req_suffix != 0;
+        static const bool stats_on = [] { const char* v = std::getenv("MANTISSA_G4_STATS"); return v && std::atoi(v) != 0; }();
         if (sfx_on) {
             sfx.reset();
             sfx.append(ctx_ids.data(), ctx_ids.size());
@@ -6027,6 +6183,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "gemma4: mtp %ld of %ld guesses kept\n", e.m_accepted - acc0, e.m_drafted - dr0);
             e.mtp_prof_print(stderr);
         }
+        if (stats_on) e.stats_print(stderr);
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
         std::fflush(stdout);
         e.cache_check("after the answer");

@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -62,6 +65,20 @@ uint64_t ram_bytes() {
 #endif
 }
 
+uint64_t free_ram_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? (uint64_t) m.ullAvailPhys : 0;
+#else
+    std::ifstream f("/proc/meminfo");
+    std::string k, unit;
+    for (uint64_t v; f >> k >> v >> unit;)
+        if (k == "MemAvailable:") return v << 10;
+    return 0;
+#endif
+}
+
 void drop_mapped(const void* p, size_t n) {
 #if defined(_WIN32)
     const uintptr_t pg = 4096, a = ((uintptr_t) p + pg - 1) / pg * pg, b = ((uintptr_t) p + n) / pg * pg;
@@ -90,25 +107,247 @@ bool available() {
 #endif
 }
 
+void pause() {
+#if defined(__AVX2__)
+    _mm_pause();
+#endif
+}
+namespace {
+std::atomic<bool> g_rest{false};
+#if defined(__AVX2__)
+bool has_waitpkg() {
+#if defined(_MSC_VER)
+    int r[4];
+    __cpuidex(r, 0, 0);
+    if (r[0] < 7) return false;
+    __cpuidex(r, 7, 0);
+    return (r[2] >> 5) & 1;
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && ((c >> 5) & 1u);
+#endif
+}
+#if !defined(_MSC_VER)
+__attribute__((target("waitpkg")))
+#endif
+void rest(const volatile unsigned* word, unsigned was) {
+    _umonitor(const_cast<unsigned*>(word));
+    if (*word == was) (void) _umwait(0, __rdtsc() + 30000);
+}
+#endif
+}  // namespace
+bool rest_waits(bool on) {
+#if defined(__AVX2__)
+    g_rest.store(on && has_waitpkg());
+#else
+    (void) on;
+#endif
+    return g_rest.load();
+}
+void wait_turn(const volatile unsigned* word, unsigned was) {
+#if defined(__AVX2__)
+    if (g_rest.load(std::memory_order_relaxed)) return rest(word, was);
+#endif
+    (void) word;
+    (void) was;
+    pause();
+}
+void rest_turn(const volatile unsigned* word, unsigned was) {
+#if defined(__AVX2__)
+    static const bool can = has_waitpkg();
+    if (can) return rest(word, was);
+#endif
+    (void) word;
+    (void) was;
+    pause();
+}
+#if defined(__AVX2__)
+// e^v, v in -87 .. 88 (Cephes' expf)
+static inline __m256 exp8(__m256 v) {
+    const __m256 k = _mm256_round_ps(_mm256_mul_ps(v, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 f = _mm256_fnmadd_ps(k, _mm256_set1_ps(-2.12194440e-4f), _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693359375f), v));
+    __m256 e = _mm256_fmadd_ps(_mm256_set1_ps(1.9875691500e-4f), f, _mm256_set1_ps(1.3981999507e-3f));
+    e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(8.3334519073e-3f));
+    e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(4.1665795894e-2f));
+    e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(1.6666665459e-1f));
+    e = _mm256_fmadd_ps(e, f, _mm256_set1_ps(5.0000001201e-1f));
+    e = _mm256_fmadd_ps(_mm256_mul_ps(e, f), f, _mm256_add_ps(f, _mm256_set1_ps(1.0f)));
+    return _mm256_mul_ps(e, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)), 23)));
+}
+#endif
+void relu2_tanh16(float* x, int n) {
+    int i = 0;
+#if defined(__AVX2__)
+    // tanh as Cephes' tanhf: a polynomial below 0.625, 1 - 2 / (exp(2 y) + 1) above it; past 9 it is 1
+    const __m256 one = _mm256_set1_ps(1.0f), two = _mm256_set1_ps(2.0f);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 y = _mm256_min_ps(_mm256_mul_ps(_mm256_max_ps(_mm256_loadu_ps(x + i), _mm256_setzero_ps()), _mm256_set1_ps(1.0f / 16.0f)),
+                                       _mm256_set1_ps(9.0f));
+        const __m256 z = _mm256_mul_ps(y, y);
+        __m256 p = _mm256_fmadd_ps(_mm256_set1_ps(-5.70498872745e-3f), z, _mm256_set1_ps(2.06390887954e-2f));
+        p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(-5.37397155531e-2f));
+        p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.33314422036e-1f));
+        p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(-3.33332819422e-1f));
+        __m256 t = _mm256_fmadd_ps(_mm256_mul_ps(p, z), y, y);
+        const __m256 big = _mm256_cmp_ps(y, _mm256_set1_ps(0.625f), _CMP_GE_OQ);
+        if (_mm256_movemask_ps(big)) {
+            const __m256 e = exp8(_mm256_mul_ps(y, two));
+            t = _mm256_blendv_ps(t, _mm256_sub_ps(one, _mm256_div_ps(two, _mm256_add_ps(e, one))), big);
+        }
+        t = _mm256_mul_ps(t, _mm256_set1_ps(16.0f));
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(t, t));
+    }
+#endif
+    for (; i < n; ++i) {
+        const float c = std::max(16.0f * std::tanh(x[i] * (1.0f / 16.0f)), 0.0f);
+        x[i] = c * c;
+    }
+}
+int peak(const float* v, int n, float* prob) {
+    float m = -INFINITY;
+    int i = 0;
+#if defined(__AVX2__)
+    __m256 a = _mm256_set1_ps(m), b = a;
+    for (; i + 16 <= n; i += 16) {
+        a = _mm256_max_ps(a, _mm256_loadu_ps(v + i));
+        b = _mm256_max_ps(b, _mm256_loadu_ps(v + i + 8));
+    }
+    float r[8];
+    _mm256_storeu_ps(r, _mm256_max_ps(a, b));
+    m = *std::max_element(r, r + 8);
+#endif
+    for (; i < n; ++i) m = std::max(m, v[i]);
+    int at = 0;
+    while (at < n - 1 && v[at] != m) ++at;
+    if (prob == nullptr) return at;
+    double z = 0;
+    i = 0;
+#if defined(__AVX2__)
+    const __m256 top = _mm256_set1_ps(m), least = _mm256_set1_ps(-30.0f);   // (e^-30 of the largest: nothing, 262,144 times over)
+    for (int stop; i + 8 <= n; ) {
+        __m256 sum = _mm256_setzero_ps();
+        for (stop = std::min(n - 7, i + 4096); i < stop; i += 8) {
+            const __m256 x = _mm256_sub_ps(_mm256_loadu_ps(v + i), top), in = _mm256_cmp_ps(x, least, _CMP_GT_OQ);
+            if (_mm256_movemask_ps(in)) sum = _mm256_add_ps(sum, _mm256_and_ps(exp8(_mm256_max_ps(x, least)), in));
+        }
+        _mm256_storeu_ps(r, sum);
+        for (float x : r) z += x;
+    }
+#endif
+    for (; i < n; ++i) z += std::exp((double) v[i] - m);
+    *prob = (float) (1.0 / z);
+    return at;
+}
+void largest(const float* v, int n, int k, std::vector<int>& ids) {
+    k = std::min(k, n);
+    const auto before = [&](int a, int b) { return v[a] > v[b] || (v[a] == v[b] && a < b); };
+    const size_t full = (size_t) k * 8;
+    ids.clear();
+    if (k <= 0) return;
+    ids.reserve(full + 8);
+    float least = -INFINITY;   // (once k are in hand, nothing below the k-th of them can be one)
+    const auto cut = [&] {
+        std::nth_element(ids.begin(), ids.begin() + (k - 1), ids.end(), before);
+        ids.resize(k);
+        least = v[ids[k - 1]];
+    };
+    int i = 0;
+#if defined(__AVX2__)
+    for (; i + 8 <= n; i += 8) {
+        unsigned in = (unsigned) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(v + i), _mm256_set1_ps(least), _CMP_GE_OQ));
+        for (int j = i; in; ++j, in >>= 1)
+            if (in & 1) ids.push_back(j);
+        if (ids.size() >= full) cut();
+    }
+#endif
+    for (; i < n; ++i) {
+        if (v[i] >= least) ids.push_back(i);
+        if (ids.size() >= full) cut();
+    }
+    if ((int) ids.size() > k) cut();
+    std::sort(ids.begin(), ids.end(), before);
+}
+#if defined(__AVX2__)
+// 32 floats times id, rounded as lrintf does, into 32 int8 (|v id| <= 127)
+static inline __m256i round32(const float* v, __m256 id) {
+    const auto r = [&](int k) { return _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(v + k), id)); };
+    const __m256i q = _mm256_packs_epi16(_mm256_packs_epi32(r(0), r(8)), _mm256_packs_epi32(r(16), r(24)));
+    return _mm256_permutevar8x32_epi32(q, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+}
+static inline float largest_abs(const float* v, int n) {   // (n a multiple of 32)
+    const __m256 abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    __m256 m[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int i = 0; i < n; i += 32)
+        for (int k = 0; k < 4; ++k) m[k] = _mm256_max_ps(m[k], _mm256_and_ps(_mm256_loadu_ps(v + i + 8 * k), abs));
+    alignas(32) float a[8];
+    _mm256_store_ps(a, _mm256_max_ps(_mm256_max_ps(m[0], m[1]), _mm256_max_ps(m[2], m[3])));
+    return *std::max_element(a, a + 8);
+}
+static inline __m256i sums16(__m256i q) {   // (the sum of each two of 32 int8)
+    return _mm256_maddubs_epi16(_mm256_set1_epi8(1), q);
+}
+#else
+static inline float largest_abs(const float* v, int n) {
+    float m = 0.0f;
+    for (int i = 0; i < n; ++i) m = std::max(m, std::fabs(v[i]));
+    return m;
+}
+#endif
 void quantize_blocks(const float* x, int b0, int b1, Q8& o) {
     for (int b = b0; b < b1; ++b) {
         const float* v = x + b * 32;
-        float amax = 0.0f, s = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            amax = std::max(amax, std::fabs(v[i]));
-            s += v[i];
-        }
-        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        float s = 0.0f;
+        for (int i = 0; i < 32; ++i) s += v[i];
+        const float amax = largest_abs(v, 32), d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        int8_t* to = o.q.data() + (size_t) b * 32;
         int qs = 0;
-        for (int i = 0; i < 32; ++i) {
-            const int q = (int) std::lrintf(v[i] * id);
-            o.q[(size_t) b * 32 + i] = (int8_t) q;
-            qs += q;
-        }
+#if defined(__AVX2__)
+        const __m256i q = round32(v, _mm256_set1_ps(id)), w = _mm256_madd_epi16(sums16(q), _mm256_set1_epi16(1));
+        _mm256_storeu_si256((__m256i*) to, q);
+        const __m128i h = _mm_add_epi32(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1));
+        const __m128i l = _mm_add_epi32(h, _mm_shuffle_epi32(h, 0x4e));
+        qs = _mm_cvtsi128_si32(_mm_add_epi32(l, _mm_shuffle_epi32(l, 0xb1)));
+#else
+        for (int i = 0; i < 32; ++i) qs += to[i] = (int8_t) std::lrintf(v[i] * id);
+#endif
         o.qsum[b] = qs;
         o.d[b] = d;
         o.sum[b] = s;
     }
+}
+// the K types' view: one scale a 256 (llama.cpp's Q8_K), and each 32's sum of the int8 values; for the 4-row and the
+// multi-token kernels ggml's block_q8_K: float d, int8 qs[256], int16 bsums[16] (each 16's sum)
+static void quantize_k(const float* x, int b, Q8& o) {
+    const float* v = x + b * 256;
+    const float d = largest_abs(v, 256) / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+    int8_t* to = o.qk.data() + (size_t) b * 256;
+    alignas(16) int16_t s16[16];
+#if defined(__AVX2__)
+    const __m256 by = _mm256_set1_ps(id);
+    for (int j = 0; j < 4; ++j) {
+        const __m256i q0 = round32(v + 64 * j, by), q1 = round32(v + 64 * j + 32, by);
+        _mm256_storeu_si256((__m256i*) (to + 64 * j), q0);
+        _mm256_storeu_si256((__m256i*) (to + 64 * j + 32), q1);
+        // (4 sums a lane of each, then the lanes in order)
+        const __m256i one = _mm256_set1_epi16(1);
+        __m256i w = _mm256_packs_epi32(_mm256_madd_epi16(sums16(q0), one), _mm256_madd_epi16(sums16(q1), one));
+        w = _mm256_permute4x64_epi64(w, 0xd8);
+        _mm_storel_epi64((__m128i*) (s16 + 4 * j), _mm_hadd_epi16(_mm_hadd_epi16(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1)), _mm_setzero_si128()));
+    }
+#else
+    for (int j = 0; j < 16; ++j) {
+        s16[j] = 0;
+        for (int i = 0; i < 16; ++i) s16[j] = (int16_t) (s16[j] + (to[j * 16 + i] = (int8_t) std::lrintf(v[j * 16 + i] * id)));
+    }
+#endif
+    for (int j = 0; j < 8; ++j) o.bsum[(size_t) b * 8 + j] = s16[2 * j] + s16[2 * j + 1];
+    o.dk[b] = d;
+#if defined(G4_HAVE_ROW4)
+    uint8_t* blk = o.q8k.data() + (size_t) b * row4::kQ8K;
+    std::memcpy(blk, &d, 4);
+    std::memcpy(blk + 4, to, 256);
+    std::memcpy(blk + 260, s16, 32);
+#endif
 }
 void quantize_prepare(int n, Q8& o) {
     const int nb = n / 32, nk = n / 256;
@@ -126,78 +365,14 @@ void quantize_prepare(int n, Q8& o) {
 }
 void quantize_range(const float* x, int k0, int k1, Q8& o) {
     o.x = x;
-    quantize_blocks(x, k0 * 8, k1 * 8, o);
-    for (int b = k0; b < k1; ++b) {
-        const float* v = x + b * 256;
-        float amax = 0.0f;
-        for (int i = 0; i < 256; ++i) amax = std::max(amax, std::fabs(v[i]));
-        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
-        for (int j = 0; j < 8; ++j) {
-            int sj = 0;
-            for (int i = 0; i < 32; ++i) {
-                const int q = (int) std::lrintf(v[j * 32 + i] * id);
-                o.qk[(size_t) b * 256 + j * 32 + i] = (int8_t) q;
-                sj += q;
-            }
-            o.bsum[(size_t) b * 8 + j] = sj;
-        }
-        o.dk[b] = d;
-#if defined(G4_HAVE_ROW4)
-        uint8_t* blk = o.q8k.data() + (size_t) b * row4::kQ8K;
-        std::memcpy(blk, &o.dk[b], 4);
-        std::memcpy(blk + 4, o.qk.data() + (size_t) b * 256, 256);
-        for (int j = 0; j < 16; ++j) {
-            int16_t s16 = 0;
-            for (int i = 0; i < 16; ++i) s16 = (int16_t) (s16 + o.qk[(size_t) b * 256 + j * 16 + i]);
-            std::memcpy(blk + 260 + 2 * j, &s16, 2);
-        }
-#endif
-    }
+    if (o.blocks) quantize_blocks(x, k0 * 8, k1 * 8, o);
+    for (int b = k0; b < k1; ++b) quantize_k(x, b, o);
 }
 void quantize(const float* x, int n, Q8& o) {
-    const int nb = n / 32;
-    o.n = n;
+    quantize_prepare(n, o);
     o.x = x;
-    o.q.resize((size_t) n);
-    o.d.resize(nb);
-    o.sum.resize(nb);
-    o.qsum.resize(nb);
-    quantize_blocks(x, 0, nb, o);
-    // the K types' view: one scale a 256 (llama.cpp's Q8_K), and each 32's sum of the int8 values
-    const int nk = n / 256;
-    o.qk.resize(nk ? (size_t) n : 0);
-    o.dk.resize(nk);
-    o.bsum.resize((size_t) nk * 8);
-    for (int b = 0; b < nk; ++b) {
-        const float* v = x + b * 256;
-        float amax = 0.0f;
-        for (int i = 0; i < 256; ++i) amax = std::max(amax, std::fabs(v[i]));
-        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
-        for (int j = 0; j < 8; ++j) {
-            int sj = 0;
-            for (int i = 0; i < 32; ++i) {
-                const int q = (int) std::lrintf(v[j * 32 + i] * id);
-                o.qk[(size_t) b * 256 + j * 32 + i] = (int8_t) q;
-                sj += q;
-            }
-            o.bsum[(size_t) b * 8 + j] = sj;
-        }
-        o.dk[b] = d;
-    }
-#if defined(G4_HAVE_ROW4)
-    // ggml's block_q8_K for the 4-row kernels: float d, int8 qs[256], int16 bsums[16] (each 16's sum)
-    o.q8k.resize((size_t) nk * row4::kQ8K);
-    for (int b = 0; b < nk; ++b) {
-        uint8_t* blk = o.q8k.data() + (size_t) b * row4::kQ8K;
-        std::memcpy(blk, &o.dk[b], 4);
-        std::memcpy(blk + 4, o.qk.data() + (size_t) b * 256, 256);
-        for (int j = 0; j < 16; ++j) {
-            int16_t s16 = 0;
-            for (int i = 0; i < 16; ++i) s16 = (int16_t) (s16 + o.qk[(size_t) b * 256 + j * 16 + i]);
-            std::memcpy(blk + 260 + 2 * j, &s16, 2);
-        }
-    }
-#endif
+    if (o.blocks) quantize_blocks(x, 0, n / 32, o);
+    for (int b = 0; b < n / 256; ++b) quantize_k(x, b, o);
 }
 
 // a type the 4-row kernels take (nullptr: none, or not built in)
@@ -238,6 +413,13 @@ static bool iq256_rows_q8(int type, const uint8_t* W, size_t row_bytes, int r0, 
     return true;
 }
 #endif
+
+bool reads_blocks(int type) {
+#if defined(G4_HAVE_ROW4)
+    if (row4_kernel(type) != nullptr) return false;
+#endif
+    return !iq256_take(type);
+}
 
 bool fast(int type) {
 #if defined(G4_HAVE_IQ256)
@@ -955,6 +1137,54 @@ int perf_cores() {
     return 0;
 #endif
 }
+namespace {
+#if defined(_WIN32)
+// the PC's cores, a logical processor each, the fastest first
+std::vector<int> cores() {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    std::vector<char> buf(len);
+    if (len == 0 ||
+        !GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
+        return {};
+    std::vector<std::pair<int, int>> v;   // (minus the class, the processor)
+    for (DWORD at = 0; at < len;) {
+        const auto* i = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) (buf.data() + at);
+        unsigned long bit = 0;
+        if (i->Processor.GroupMask[0].Group == 0 && _BitScanForward64(&bit, i->Processor.GroupMask[0].Mask))
+            v.emplace_back(-(int) i->Processor.EfficiencyClass, (int) bit);
+        at += i->Size;
+    }
+    std::sort(v.begin(), v.end());
+    std::vector<int> ids;
+    for (const auto& c : v) ids.push_back(c.second);
+    return ids;
+}
+void place_thread(Place p, const std::vector<int>& ids, int k) {
+    THREAD_POWER_THROTTLING_STATE q{};
+    q.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    q.ControlMask = p == Place::Free ? 0 : THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    q.StateMask = p == Place::Saving ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0;   // (0: never throttled)
+    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &q, sizeof(q));
+    if (p == Place::Pinned && k < (int) ids.size()) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << ids[k]);
+}
+#else
+std::vector<int> cores() { return {}; }
+void place_thread(Place, const std::vector<int>&, int) {}
+#endif
+}  // namespace
+void Pool::place(Place p) {
+    if (p == Place::Free) return;
+    // (an item a thread: each waits in its own until all are there)
+    const std::vector<int> ids = cores();
+    std::atomic<int> here{0};
+    const auto caller = std::this_thread::get_id();
+    run(size(), [&](int k) {
+        if (p != Place::Saving || std::this_thread::get_id() != caller) place_thread(p, ids, k);
+        here.fetch_add(1);
+        while (here.load() < size()) pause();
+    });
+}
 Pool::Pool(int threads) {
     for (int i = 1; i < threads; ++i) th_.emplace_back([this] { work(); });
 }
@@ -971,12 +1201,12 @@ void Pool::work() {
         // spin for the next batch for spin_us_ (a decode's come a layer apart), then sleep
         const auto t0 = std::chrono::steady_clock::now();
         const auto lim = std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed));
+        const unsigned look = g_rest.load(std::memory_order_relaxed) ? 0u : 255u;   // (a turn at rest is some 10 us)
+        static_assert(sizeof(gen_) == sizeof(unsigned));
         unsigned spins = 0;
         while (gen_.load(std::memory_order_acquire) == seen) {
-#if defined(__AVX2__)
-            _mm_pause();
-#endif
-            if ((++spins & 255u) == 0 && std::chrono::steady_clock::now() - t0 >= lim) break;
+            wait_turn(reinterpret_cast<const volatile unsigned*>(&gen_), seen);
+            if ((++spins & look) == 0 && std::chrono::steady_clock::now() - t0 >= lim) break;
         }
         // (asleep on the counter itself - WaitOnAddress / futex - not on a mutex and a condition: woken workers left
         // the condition one at a time through the mutex, and the caller's wake took 40% of its time on the laptop)
