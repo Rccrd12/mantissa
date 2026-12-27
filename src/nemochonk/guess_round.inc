@@ -60,7 +60,7 @@
                 int n = 0;
                 double t = t0;
                 for (;;) {
-                    d[n + 1] = guess_of(conf[n]);
+                    d[n + 1] = guess_of(conf[n], n);
                     const double now = now_s();
                     policy.head_took(n, conf[n], (now - t) * 1e3);
                     t = now;
