@@ -1836,6 +1836,7 @@ struct Engine : RowBufs {
             }
         if (mtp) {
             mtp_used = env_int("NEMO_MTP_EXPERTS", n_used, 0, n_used);
+            mtp_vocab = env_int("NEMO_MTP_VOCAB", 32768, 1024, 1 << 20) / 1024 * 1024;
             if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
             m_hin = dalloc((size_t) (std::max(rows_cfg, SMALL_T) + GRAPH_T + MTP_REST_ROWS) * E);
             logits_all = dalloc((size_t) (GRAPH_T) * n_vocab);
@@ -3854,7 +3855,7 @@ struct Engine : RowBufs {
     // special tokens first, then the bytes, then its pieces from the commonest; the whole 262,144-row projection, its
     // copy to the host and its softmax took about 3.5 ms of a 6.4 ms head step, as long as the trunk's own. The
     // trunk still scores every token, so a word past these rows is never guessed, never wrong
-    static constexpr int mtp_vocab = 32768;
+    int mtp_vocab = 32768;       // (NEMO_MTP_VOCAB)
     std::vector<float> h_dlog;   // (the guess's logits, mtp_vocab rows)
     static constexpr float mtp_p = 0.85f;   // (see mtp_round; on code 24.2 tok/s against 23.4 with every guess and 22.4 without
 
