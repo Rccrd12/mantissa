@@ -1759,8 +1759,9 @@ struct Engine {
     uint32_t *d_aleft = nullptr, *d_astop = nullptr;
     unsigned long long *d_atab = nullptr, *d_acount = nullptr;
     cudaStream_t as = nullptr;
-    cudaEvent_t ev_afork = nullptr, ev_apick[2] = {};
+    cudaEvent_t ev_afork = nullptr, ev_ajoin = nullptr, ev_apick[2] = {};
     int ahead_layer[2] = {-1, -1};            // the layers whose slots those are
+    bool ahead_open = false;                  // this pass has work on `as`
     std::vector<g4cpu::LaneJob> lane_jobs;
     g4cpu::LaneExperts lane_experts(const Layer& l) const {
         g4cpu::LaneExperts x;
@@ -4056,6 +4057,7 @@ struct Engine {
         CK(cudaMemset(d_acount, 0, 8));
         CK(cudaStreamCreateWithFlags(&as, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&ev_afork, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_ajoin, cudaEventDisableTiming));
         for (cudaEvent_t& ev : ev_apick) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
         ahead_now = ahead_n = n;
         std::fprintf(stderr, "gemma4: up to %d experts a layer copied ahead over PCIe (%.0f MiB of slots)\n", n,
@@ -4477,6 +4479,7 @@ struct Engine {
         k_ahead_copy<<<ahead_blocks, 256, 0, as>>>(d_asid + par * ahead_n, d_an + par, l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes,
                                                    l.dn_off, way);
         ahead_layer[par] = li;
+        ahead_open = true;
     }
     // A layer's experts in a dev pass: from moe's input z (rt the router's logits in rl), the sum into moe.
     void dev_experts(int li, int T, float* moe_out, const std::function<void()>& while_cpu) {
@@ -5073,6 +5076,7 @@ struct Engine {
         }
         };
         auto body = [&]() {
+        ahead_open = false;
         if (nx_mode == 1) {   // (an MTP guess: its input from the token's embedding and bb)
             h2d_small(a, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
             nx_input(a, bb, T);
@@ -5119,6 +5123,10 @@ struct Engine {
                     CK(cudaMemcpyAsync(h_topi, d_topi, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost, s));
                 }
             }
+        }
+        if (ahead_open) {   // (a graph takes no work its stream does not end with; the last copy stopped when its layer was picked)
+            CK(cudaEventRecord(ev_ajoin, as));
+            CK(cudaStreamWaitEvent(s, ev_ajoin, 0));
         }
         };
         if (graph) {
