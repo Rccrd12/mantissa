@@ -3,6 +3,7 @@
 #include "strata/core/on_device.hpp"
 
 #include "strata/core/native_head.hpp"
+#include "strata/platform/cpu_rest.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -744,6 +745,8 @@ bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, 
     const OnDevice on_device(device_);
     if (!pend_) { err = "mtp: no draft in flight"; return false; }
     pend_ = false;
+    const auto ended = [&] { return cudaStreamQuery(cs_) != cudaErrorNotReady; };
+    strata_rest_until(ended);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -766,7 +769,9 @@ bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, 
         if (!capture_step(j, err)) return false;
         put(max_t_ + j - 1, p + a + j);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (cudaGraphLaunch(step_exec_[j], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
+        const bool launched = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
+        if (launched) strata_rest_until(ended);
+        if (!launched || cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }

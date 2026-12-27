@@ -1225,6 +1225,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     release_ple();
     progress_at("verify window: waiting for the GPU to finish the window (flags A/M raised)", (int64_t) T);
+    strata_rest_until([&] { return cudaStreamQuery(cs_) != cudaErrorNotReady; });
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (!ple_ok) { err = "verify: the n-gram rows: " + ple_err; return false; }

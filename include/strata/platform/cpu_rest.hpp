@@ -3,7 +3,8 @@
 // spin between two layers leave the GPU 50 W of the 70 it could draw.
 //
 // MANTISSA_CPU_REST, a sum: 1 the pool's workers between two batches, 2 the host waiting for the pool, 4 the host waiting
-// for the GPU to reach a layer, 8 the lighter sleep (C0.1: a faster wake, less saved).  0 or unset: they spin as before.
+// for the GPU to reach a layer, 8 the lighter sleep (C0.1: a faster wake, less saved), 16 the host waiting for a window's or
+// a draft's end.  0 or unset: they spin as before.
 #pragma once
 
 #include "strata/platform/cpu_relax.hpp"
@@ -66,4 +67,23 @@ inline uint32_t strata_cpu_wait(const volatile void* word, uint32_t was, int who
     }
     strata_cpu_rest(word, was);
     return 128;
+}
+
+#if defined(STRATA_X86) && !defined(_MSC_VER)
+__attribute__((target("waitpkg")))
+#endif
+inline void strata_cpu_nap(uint32_t ticks) {
+#if defined(STRATA_X86)
+    (void) _tpause((strata_rest_mask() & 8) ? 1u : 0u, __rdtsc() + ticks);
+#else
+    (void) ticks;
+    strata_cpu_pause();
+#endif
+}
+
+/// Waits until ready() with naps of some 3 us between two questions, if the host rests there (16); else returns at once.
+template <class F>
+inline void strata_rest_until(const F& ready) {
+    if ((strata_rest_mask() & 16) == 0) return;
+    while (!ready()) strata_cpu_nap(8000);
 }
