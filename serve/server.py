@@ -4399,7 +4399,9 @@ class Service:
         if not v.get("ok"):
             raise ValueError("Mantissa can't run it: " + "; ".join(v.get("problems") or ["no engine for it"]))
         cfg = models.read(Path(self.config_path)) if self.config_path else None
-        return self.pull_slot().start_add(v["source"], v["family"], cfg, v.get("size_gb")).snapshot()
+        # (a file on this PC is used where it is: only its drafter and image encoder may download, sizes the setup says)
+        size = None if v.get("path") else v.get("size_gb")
+        return self.pull_slot().start_add(v["source"], v["family"], cfg, size).snapshot()
 
     def delete_installed(self, name) -> dict:
         """DELETE /api/delete and the Models page: the model's config and its own files (models.delete_plan
