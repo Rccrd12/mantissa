@@ -3152,6 +3152,41 @@ struct Engine {
         std::fprintf(stderr, "gemma4: %d more slots in the KV cache's positions past %d, until a conversation reaches them\n",
                      n, *std::min_element(kv_pos.begin(), kv_pos.end()));
     }
+    // What the load left free of the VRAM, known only at its end (the cache's margin is taken before the drafter's weights and
+    // the decode's buffers), as more slots, beside the KV cache's: an expert in VRAM is one less for the CPU, pass after pass.
+    // MANTISSA_G4_VRAM_KEEP_MB: what stays free (default 200, or the margin when one is asked for)
+    void cache_rest() {
+        const char* v = std::getenv("MANTISSA_G4_VRAM_KEEP_MB");
+        if (!v || !*v) v = std::getenv("MANTISSA_G4_VRAM_MARGIN_MB");
+        if (n_slots == 0 || attn_blocks || cls_size.empty()) return;
+        const size_t keep = (size_t) (v && *v ? std::max(0, std::atoi(v)) : 200) << 20, sz = cls_size.back();
+        CK(cudaStreamSynchronize(s));
+        size_t free0 = 0, free1 = 0, total = 0;
+        CK(cudaMemGetInfo(&free0, &total));
+        int n = (int) std::min<size_t>(free0 > keep ? (free0 - keep) / sz : 0, (size_t) std::max(0, c.n_layers * c.n_expert - n_slots));
+        uint8_t* p = nullptr;
+        while (n > 0 && cudaMalloc(&p, (size_t) n * sz) != cudaSuccess) { cudaGetLastError(); n -= (n + 7) / 8; }
+        if (n > 0) {
+            CK(cudaMemsetAsync(p, 0, (size_t) n * sz, s));
+            CK(cudaStreamSynchronize(s));
+            const int at = n_slots;
+            for (int i = 0; i < n; ++i) { kv_ptr.push_back(p + (size_t) i * sz); kv_pos.push_back(INT_MAX / 2); }
+            n_slots += n;
+            slot_key.resize(n_slots, -1);
+            slot_cls.resize(n_slots, (int) cls_size.size() - 1);
+            slot_off.resize(n_slots, 0);
+            slot_pending.resize(n_slots, 0);
+            slot_ev.resize(n_slots);
+            for (int sl = at; sl < n_slots; ++sl) CK(cudaEventCreateWithFlags(&slot_ev[sl], cudaEventDisableTiming));
+            kv_live.resize(kv_ptr.size(), 1);
+            std::vector<int> fr;
+            for (int sl = n_slots - 1; sl >= at; --sl) fr.push_back(sl);
+            free_slots.insert(free_slots.begin(), fr.begin(), fr.end());
+        }
+        CK(cudaMemGetInfo(&free1, &total));
+        std::fprintf(stderr, "gemma4: %d more slots in the VRAM the load left: %.0f MiB free, now %.0f of %.0f\n", n, free0 / 1048576.0,
+                     free1 / 1048576.0, total / 1048576.0);
+    }
     // before a pass whose last position is end - 1: the lent slots it may reach back to the KV cache, the ones far
     // past it lent again
     void kv_fit(int end) {
@@ -5329,6 +5364,7 @@ int main(int argc, char** argv) {
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
     e.head_start();
+    if (cache_gb < 0) e.cache_rest();
     if (eos.empty()) {
         const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id");
         if (v && v->is_num()) eos.push_back((int) v->num());
