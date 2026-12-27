@@ -43,6 +43,9 @@ namespace strata::kernels::pdl {
 /// The engine wants it on the cards it was measured on; called by its main, before the first launch.
 void wanted();
 
+/// A trial's switch: false launches the ordinary way until use(true).
+void use(bool on);
+
 /// Whether the current device launches with PDL (decided once per device: wanted(), compute capability, runtime and driver
 /// 12.3 or newer for PDL inside graph capture, MANTISSA_PDL).
 bool enabled();

@@ -132,6 +132,7 @@ static void copy_wait2() {
 
 // (the kernel declares `extern unsigned char smem[]`: the block's shared memory, one array for the test)
 #define smem test_smem
+#define STRATA_PDL_ENTRY()
 #include "prompt_attn.cuh"
 #undef smem
 namespace g4pa { alignas(16) unsigned char test_smem[128 << 10]; }

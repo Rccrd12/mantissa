@@ -123,6 +123,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
     k_prompt_attn(RowsIn q, const uint16_t* __restrict__ K, const uint16_t* __restrict__ V, RowsOut out, int T, int Hq,
                   int Hk, int hb, int pos0, int window, int ring, const float* __restrict__ sinks, RowsIn q2,
                   const uint16_t* __restrict__ K2, Dec dec = Dec()) {
+    STRATA_PDL_ENTRY();
     constexpr int W = D / DW, PER = CH / W;   // warps (and threads a row of the softmax); keys a thread of it
     static_assert(D % DW == 0 && (W == 1 || W == 2 || W == 4 || W == 8), "heads of 64, 128, 256 or 512");
     static_assert(DR % 16 == 0 && DR / 16 <= W, "a warp takes at most 16 rope dims");
