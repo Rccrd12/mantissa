@@ -64,7 +64,7 @@ class AppNote(unittest.TestCase):
             self.assertFalse(self.note.exists())
             SRV.app_note(url="http://127.0.0.1:8080/", pid=os.getpid())
             svc = SRV.Service.__new__(SRV.Service)
-            svc.response_jobs = svc.engine = svc.vision = svc.mcp = None
+            svc.response_jobs = svc.read_ahead = svc.engine = svc.vision = svc.mcp = None
             svc.close_for_restart()                            # (a switch, new settings, an update)
             self.assertEqual(self.read(), {"state": "restarting"})
             SRV.app_note()                                     # (not its address any more: left for the next server)

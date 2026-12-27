@@ -1,9 +1,13 @@
 // tests/moe/cpu_lane_test.cpp - the CPU lane (src/moe/cpu_lane.cpp): each integer row kernel against the type's
 // dequantizer times the unquantized x, and the pool (many small batches, every item once).
 #include "strata/moe/cpu_lane.hpp"
+#if defined(G4_IQ256)
+#include "strata/kernels/cpu/iq_avx2.hpp"
+#endif
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -110,12 +114,77 @@ int main() {
                     for (int r = 0; r < rowsn; ++r) eq &= std::memcmp(&ov[k][r], &rv[k][r], 4) == 0;
                 ++checks;
                 if (!eq) { ++fails; std::printf("FAIL %-20s n %4d: rows_multi of %d differs from rows\n", t.name, n, nx); }
+#if defined(G4_IQ256)
+                // ... and without GFNI
+                if (strata::kernels::cpu::iq256_set_gfni(false)) {
+                    g4cpu::rows_multi(t.type, W.data(), rb, 0, rowsn, xp.data(), nx, op.data());
+                    bool alike = true;
+                    for (int k = 0; k < nx; ++k) alike &= std::memcmp(ov[k].data(), rv[k].data(), rowsn * 4) == 0;
+                    ++checks;
+                    if (!alike) { ++fails; std::printf("FAIL %-20s n %4d: %d rows without GFNI differ\n", t.name, n, nx); }
+                    strata::kernels::cpu::iq256_set_gfni(true);
+                }
+#endif
             }
         }
     }
+    // relu2_tanh16 against libm: (16 tanh(max(x, 0) / 16))^2, over what a row gives and far past it, any length
+    {
+        std::vector<float> x, y;
+        for (int i = -4000; i <= 40000; ++i) x.push_back((float) i * 0.005f);
+        for (float v : {0.0f, -0.0f, 1e-20f, 1e-6f, 10.0f, 9.9999f, 144.0f, 1e6f, 3e38f, -3e38f}) x.push_back(v);
+        double worst = 0;
+        for (int n : {(int) x.size(), 1, 7, 8, 9, 4096}) {
+            y.assign(x.end() - n, x.end());
+            g4cpu::relu2_tanh16(y.data(), n);
+            for (int i = 0; i < n; ++i) {
+                const double c = 16.0 * std::tanh(std::fmax((double) x[x.size() - n + i], 0.0) / 16.0), want = c * c;
+                worst = std::fmax(worst, std::fabs(y[i] - want) / std::fmax(want, 1e-30));
+            }
+        }
+        ++checks;
+        const bool ok = worst < 1e-6;
+        if (!ok) ++fails;
+        std::printf("%s relu2_tanh16: worst relative error %.2g\n", ok ? "ok  " : "FAIL", worst);
+    }
+    // peak and largest against the plain ways, on rows of logits: a few far above the rest, equal ones, a rising row (every
+    // value a new largest), any length
+    {
+        std::mt19937 rng(5);
+        std::normal_distribution<float> g(0.0f, 3.0f);
+        bool same = true;
+        double worst = 0;
+        for (int n : {262144, 32768, 4099, 65, 64, 7, 1})
+            for (int kind = 0; kind < 4; ++kind) {
+                std::vector<float> v(n);
+                for (float& x : v) x = g(rng);
+                if (kind == 1) for (int i = 0; i < 5; ++i) v[rng() % n] += 20.0f;
+                if (kind == 2) for (float& x : v) x = std::round(x);
+                if (kind == 3) std::sort(v.begin(), v.end());
+                double z = 0;
+                const int at = (int) (std::max_element(v.begin(), v.end()) - v.begin());
+                for (float x : v) z += std::exp((double) x - v[at]);
+                float p = 0;
+                same = same && g4cpu::peak(v.data(), n) == at && g4cpu::peak(v.data(), n, &p) == at;
+                worst = std::max(worst, std::fabs(p * z - 1));
+                std::vector<int> want(n), got;
+                for (int i = 0; i < n; ++i) want[i] = i;
+                std::stable_sort(want.begin(), want.end(), [&](int a, int b) { return v[a] > v[b]; });
+                for (int k : {64, 1}) {
+                    g4cpu::largest(v.data(), n, k, got);
+                    same = same && (int) got.size() == std::min(k, n) && std::equal(got.begin(), got.end(), want.begin());
+                }
+            }
+        ++checks;
+        const bool ok = same && worst < 1e-5;
+        if (!ok) ++fails;
+        std::printf("%s peak and largest: worst relative error of a share %.2g\n", ok ? "ok  " : "FAIL", worst);
+    }
     // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must
     // take nothing from the next, nor read its count)
-    for (int threads : {4, 16}) {
+    for (int threads : {4, 16, -4}) {   // (-4: resting where the CPU can)
+        const bool rests = threads < 0 && g4cpu::rest_waits(true);
+        threads = std::abs(threads);
         g4cpu::Pool pool(threads);
         std::vector<std::atomic<int>> hits(64);
         bool ok = true;
@@ -128,7 +197,7 @@ int main() {
         }
         ++checks;
         if (!ok) ++fails;
-        std::printf("%s pool of %d: 20000 batches, every item exactly once\n", ok ? "ok  " : "FAIL", threads);
+        std::printf("%s pool of %d%s: 20000 batches, every item exactly once\n", ok ? "ok  " : "FAIL", threads, rests ? ", resting" : "");
     }
     std::printf("%d of %d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;

@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
+## 2.2.0 (2026-12-24)
 
 The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.
 
@@ -22,8 +22,27 @@ experts go to the GPU 16 at a time while the next layer's are copied. GLM-4.7-Fl
 46 tok/s where it fell to 9. The drafter guesses up to 4 tokens a round and stops at an unlikely one, and the guesses
 taken from the conversation are as many as pay for themselves.
 
-**GLM-4.7-Flash and other files with an MTP block of their own no longer draft with it by default**: on 8 GB GLM writes 40
-tok/s with it and 51 without. `--mtp-nextn 1` turns it on.
+**Mantissa for Windows runs Gemma 4 26B-A4B, GLM-4.7-Flash and the MoE engine's other models.** The setup left their
+engine out until now: Gemma 4 is on the Models page, and Add a model takes the others.
+
+**GLM-4.7-Flash and other files with an MTP block of their own no longer draft with it by default.** `--mtp-nextn 1` turns
+it on.
+
+**Mistral 5 Nano leaves more RAM free in the app.** Its image encoder, 4.3 GB, runs only while it reads a picture, whose
+answer then starts a few seconds later; `"resident": true` under `vision` in the model's config keeps it loaded. Experts
+given back to other programs return once 3.5 GB are free, and a long prompt leaves less of the file in RAM.
+
+**Pictures are read faster on the CPU.** The image encoder takes three in four of the cores, 4 to 16, instead of always
+4: on a Core Ultra 9 285H Mistral 5 Nano's reads a photo in 26.6 s instead of 56.0, a small picture in 5.1 instead of
+11.4, with the same result. `"threads"` under `vision` in the model's config sets another number.
+
+**A photo is read while you write about it.** With an image encoder on the CPU, as Mistral 5 Nano's, the chat reads a
+picture as soon as you attach it. Sent once it is read, a photo gets its first word in 1.6 s instead of 36. Take it out
+of the message and the reading stops and its RAM is free again; edit a message and its picture isn't read twice. Stop
+ends the reading of a picture at once.
+
+**Add a model counts only what it downloads.** A file already on this PC is no longer in the total, and the Models page
+shows its quant instead of its path.
 
 **Inkling 2 Mini writes about 10% faster**, with the same tokens: the CPU computes the NVFP4 experts with 16-bit
 integers.
@@ -33,12 +52,29 @@ prompt is read in passes of up to 8,192 tokens (`NEMO_BATCH`), each expert cross
 buffers are lent by the expert cache. On unsloth's `UD-IQ2_XXS` it writes 35 tok/s against 28 of llama.cpp tuned, and the
 setup now gives the CPU part 8 threads instead of 12.
 
+**Mistral 5 Nano writes twice as fast on an RTX 50, and its answers start sooner.** On 27 December, with MTP: 76 tok/s
+instead of 32 with `Gyro-S`, 75 instead of 37 with unsloth's `UD-IQ2_XXS`. That is the engine alone: in the app, with
+pictures on, `Gyro-S` writes 71 tok/s with 21 GB of RAM free at the start and 65 with 17. The first word of a short question
+comes in 0.2 s instead of 0.5, after a 6,000-token prompt in 4.2 s instead of 6.3, after 60,000 in 45 s instead of 61. A
+token's work goes to the GPU as one list, the experts the card can't hold wait in RAM where the GPU reads part of them
+by itself, and a laptop's CPU leaves the GPU more of the power they share. Mistral now keeps those experts in RAM of its
+own, leaves a sixth of the PC's free, 3 GB at least, and gives some back when other programs need it. It is ready 2 s
+later than before, and the first answer comes while the RAM fills. The other cards write as before: this was only run on
+an RTX 5070 Laptop.
+
 **Qwen4 35B A3B reads a prompt of about 1,000 tokens 27% faster.** The CPU computes the experts with the fewest tokens
 while the GPU computes the others, as it already did while writing. `MANTISSA_PREFILL_CPU=0` turns it off.
 
 **Qwen4 35B A3B writes about 7% faster with DFlash 2 and 5% with the MTP**, with the same tokens: an answer starts with the
 experts its prompt used already in the GPU's cache, and the cache follows the text more closely while it is written. Code
 gained most, 106 to 120 tok/s; Italian prose gained nothing.
+
+**Qwen4 35B A3B writes 10-16% faster on laptops with an RTX 50.** On an RTX 5070 Laptop Gyro-M-fast goes from 73.5 to 85.4
+tok/s on prose and from 128 to 144.5 on code, IQ3_XXS from 75.1 to 82.5 and from 114.9 to 133.2; the scores Gyro-M-fast
+gives a 3,500-word text are the same bits as before. The processor rests while it waits for the GPU instead of spinning,
+which leaves the GPU the power it lacked; the list of possible words is read in two passes, the second only for the likely
+ones; Gyro-M-fast's experts have faster kernels; and on code part of the experts outside the VRAM cross to the GPU when
+that ends sooner.
 
 **Qwen4 35B A3B's MTP drafter guesses up to 7 tokens a round instead of 2**, as many as pay on the text. Eight prompts
 write 92.8 tok/s on average with it, 89.9 with DFlash 2: it is ahead on prose, stories and chat, DFlash 2 on maths and long
@@ -60,9 +96,50 @@ waited one more token before it was used.
 **Every engine asks Windows for full speed behind other windows**, as Qwen's already did: Windows runs a program whose
 windows are all in the background on the slow cores.
 
+**A new look.** Flat dark grey panels on a near-black ground, neutral greys, tighter corners and lighter text; the light
+theme follows, and so do the setup window and the app's start. The closed sidebar is a narrow rail of icons, and only the
+last answer shows its buttons until the mouse is on another. Settings has three groups instead of five: "Connect your
+tools" is now "Use in other apps", and "Tools" is "Model tools".
+
+**Diagrams in the chat.** A `mermaid` block is drawn in the app's colours, with buttons for its code, a larger view and a
+PNG. The small mistakes models make in one are mended first; one that still can't be drawn stays code, with a button that
+asks the model for it again.
+
+**The model can ask before it starts.** When something only you can decide changes the work, it may end its answer with
+up to three questions, each with options to click. Settings › Global instructions › Questions turns it off.
+
+**Regenerate keeps the earlier answer.** The arrows under an answer go through its versions, each with the messages after
+it and the files it changed in the chat's folder.
+
+**Drafts, and an index of the questions.** Each chat keeps what you typed and did not send, except incognito ones. At the
+chat's left edge an index goes to any of your questions, a mark shows where the day changes, and Ctrl K finds settings,
+pages and actions too.
+
+**Long pasted text becomes a file**, from 4,000 characters; Ctrl Shift V pastes it as text. Settings › Appearance turns it
+off, and has the chats' Text size and Chat width too.
+
+**The PC stays awake while the model answers**, on Windows: the screen still turns off. Two more settings are off until
+you turn them on: Free the memory when idle unloads the model after 5 minutes to an hour without requests, and Tell me
+when an answer is ready sends a notification while you are in another window.
+
+**AgentionAI's Gyro quants.** Qwen4 35B A3B in Gyro-M-fast and Gyro-L-fast, Inkling 2 Mini and Mistral 5 Nano in Gyro-S and
+Gyro-M run as they are downloaded, from the Models page. Qwen's Gyro-M-fast leaves about 10 GB of RAM free on a PC with
+32, against 6-7 with GSQ-RCO's IQ3_XXS, and is better on code by perplexity (6.58 against 7.02); neither of Qwen's is the
+recommended one yet.
+
 **llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
 Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
-the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine of Mantissa's stay on it.
+the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine
+of Mantissa's start on it.
+
+**Choose the engine.** A model with an engine of Mantissa's can run on llama.cpp instead, from the Models page or the
+chat's model menu, and back: each engine keeps its settings. Mantissa's stays the default, and the Gyro quants run only
+on it.
+
+**llama.cpp's settings are on the Models page**: the VRAM kept free, the KV cache, the expert cache, the CPU threads, the
+prompt batch, drafting with the MTP of Qwen4 and Gemma 4, and any other option of `llama-server`. A new setup keeps them.
+
+**A new install gets the latest stable llama.cpp**, and v1.2.0 when that one can't be had or doesn't start.
 
 **Settings › Engines.** Mantissa Engine and llama.cpp, each with its version. Mantissa looks for a newer stable one by
 itself, says so, and installs it with a click; if the model does not start with it, the version before comes back.
@@ -76,6 +153,10 @@ how much VRAM to use, the CPU threads and the prompt batch, and keeps only what 
 changed is drawn, and the answers away from the screen cost nothing: in a 250-question chat, on a processor slowed four
 times as when the model runs on it, a letter shows in about 50 ms instead of 240, and an answer starts showing
 in about 1.4 s instead of 3.
+
+**Mistral 5 Nano no longer answers about nothing on some pictures.** A number of its image encoder could pass the largest
+one 16 bits hold, and one unreadable row spoiled the whole picture. It now stays within them, with the file you already
+have; the other pictures are read as before. A picture that still can't be read is refused with a message.
 
 **A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
 showed 30 GB after a 34 GB download.

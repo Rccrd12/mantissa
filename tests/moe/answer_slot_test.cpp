@@ -43,7 +43,7 @@ int main() {
     CHECK(answer_slot({50, 100, 256, 128}, 100) == 3);
     CHECK(answer_slot({100, 128}, 100) == 1);   // (no room for a second)
 
-    for (int round : {1, 2, 3}) {
+    for (int round : {1, 2, 3, 4}) {
         // a long answer after a chat's first prompt: the next message goes back to the prompt's end
         std::vector<int> pos(8, -1);
         pos[0] = 700;

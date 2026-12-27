@@ -6,6 +6,7 @@ import {inlineSprite, isPhone} from "./lib.js";
 import {S, applyScheme, applyTextSize, applyTheme, applyWidth, closeDialog, emit, toast, useStore} from "./state.js";
 import {announceEngines, announceUpdate, loadEngines, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
 import {startSync} from "./sync.js";
+import "./read-ahead.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";

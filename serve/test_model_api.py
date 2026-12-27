@@ -440,6 +440,16 @@ class AddModel(Pull):
         self.assertEqual(p.snapshot()["state"], "success")
         self.assertEqual(p.expected, 3 * 10 ** 9)
 
+    def test_a_file_on_this_pc_is_not_a_download(self):
+        """Its size is not in the total: only its drafter and image encoder come in."""
+        self.look(dict(self.V, repo=None, quant=None, path="/models/mine.gguf", source="/models/mine.gguf", size_gb=17.0))
+        self.hook()
+        s, _ = self.req("POST", "/api/models/add", {"source": "/models/mine.gguf"})
+        self.assertEqual(s, 202)
+        p = self.svc.pull_slot().current
+        p.proc.wait(10)
+        self.assertEqual(p.expected, 0)
+
     def test_what_will_not_run_is_refused_saying_why(self):
         self.look(dict(self.V, ok=False, family=None, problems=["no Mantissa engine runs the architecture llama"]))
         s, b = self.req("POST", "/api/models/add", {"source": "x/y:Q"})

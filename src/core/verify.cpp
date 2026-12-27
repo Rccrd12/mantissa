@@ -23,6 +23,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_tc.hpp"
+#include "strata/kernels/head2.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -51,6 +52,7 @@
 #include <cstring>
 #include <exception>
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/cpu_rest.hpp"
 
 namespace strata::core {
 namespace {
@@ -891,7 +893,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         if (head_ != nullptr && head_->loaded()) {
             try {
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
-                dense_mm(64, head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                if (head_->tiles() == nullptr)
+                    dense_mm(64, head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                else   // (the words that cannot be among the best get -inf)
+                    for (int t = 0; t < T; t += kHead2MaxCols)
+                        head2_logits(head_->type(), head_->tiles(), xq_ + (size_t) t * (size_t) (N / 32) * 36,
+                                     head_logits_ + (size_t) t * n_vocab_, (int) n_vocab_, std::min(T - t, kHead2MaxCols),
+                                     bias_, kHead2Want, head_->counts(), cs);
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;
@@ -1184,9 +1192,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify window: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
-            strata_cpu_pause();
-            if ((++spins & 1023u) != 0) continue;
+        for (uint32_t at; (at = *seq) < want;) {
+            spins += strata_cpu_wait(seq, at);
+            if ((spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
@@ -1224,6 +1232,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     release_ple();
     progress_at("verify window: waiting for the GPU to finish the window (flags A/M raised)", (int64_t) T);
+    strata_rest_until([&] { return cudaStreamQuery(cs_) != cudaErrorNotReady; });
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (!ple_ok) { err = "verify: the n-gram rows: " + ple_err; return false; }

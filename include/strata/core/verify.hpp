@@ -148,6 +148,8 @@ public:
     /// The last window's head logits, rows [0, rows) (n_vocab floats each, raw: before any sampling), copied to
     /// `host`; valid until the next `run` (--dump-logits, issue #658).
     bool read_head_logits(int rows, float* host, std::string& err);
+    /// Whether the head's logits get the language correction (MANTISSA_LANGFIX).
+    bool langfix() const { return lf_on_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.

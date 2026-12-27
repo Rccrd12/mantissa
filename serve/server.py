@@ -89,7 +89,9 @@ from serve.mcp import McpHub, settings_from  # noqa: E402  (Settings > Tools: se
 from serve import mcp_script  # noqa: E402  (a server picked as a file: how to start it, the Open dialog)
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
+from serve.read_ahead import ReadAhead  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
+import engine_choice  # noqa: E402  (tools/) a model on its own engine, or on llama.cpp picked in its place
 import llamacpp as llama_release  # noqa: E402  (tools/) llama.cpp's release: what is installed, newer ones
 import mantissa_names  # noqa: E402  (tools/) the settings' names users see (MANTISSA_*) and the older ones the code reads
 import mantissa_privacy  # noqa: E402  (tools/) the report without the user's or PC's name, nor a secret
@@ -2007,10 +2009,15 @@ class Vision:
     needs encoding; the engine first empties the tail of its expert cache on the first GPU and frees it, the encoder
     starts in that memory, and once the request's pictures are encoded (`active()`) it ends and the engine takes the
     memory back.  The decode keeps the whole cache between pictures (~18% faster on Mercury than with the encoder
-    resident), for a second or two of start-up per request with new pictures."""
+    resident), for a second or two of start-up per request with new pictures.
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
+    stay=False: the same on the CPU, for a model that keeps its experts in the RAM an encoder would hold: no process
+    until a picture needs encoding, and it ends with the request."""
+
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, stay: bool = True):
         self.args, self.log, self.env = self.command_line(cfg), log, env
+        self.stay = stay
+        self.on_cpu = not cfg.get("gpu")  # (its pictures are read ahead, and can be stopped: serve/read_ahead.py)
         # (on demand: a picture the model cannot lend the GPU's memory for this time is read on the CPU instead)
         self.cpu_args = self.command_line(cpu_vision(dict(cfg, max_tokens=cfg.get("cpu_max_tokens"))))
         self.dir = picture_dir("mantissa-vision-")
@@ -2019,7 +2026,7 @@ class Vision:
         self.owed = False                 # the engine's memory is not back yet (a reclaim that kept failing)
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
-        if start:
+        if start and stay:
             self._start()
 
     @staticmethod
@@ -2058,6 +2065,18 @@ class Vision:
             self._stop()
             raise
 
+    def abort(self):
+        """Ends the encoder at once, from another thread than the one an encode waits in: that encode raises."""
+        p = self.proc
+        if p is not None:
+            with contextlib.suppress(OSError):
+                p.kill()
+
+    def settle_aborted(self):
+        """After abort(), in the encode's thread: the ended process is let go, and the next picture starts a new one."""
+        with self.lock:
+            self._stop()
+
     def _stop(self):
         if self.proc is not None:
             try:
@@ -2067,6 +2086,9 @@ class Vision:
             except Exception:
                 self.proc.kill()
                 self.proc.wait()
+            for f in (self.proc.stdin, self.proc.stdout):
+                with contextlib.suppress(Exception):   # (its QUIT, never read, when it had ended by itself)
+                    f.close()
             self.proc = None
         if self.reclaim is not None:
             self.owed = True
@@ -2096,7 +2118,7 @@ class Vision:
             try:
                 yield self
             finally:
-                if self.lend is not None and self.proc is not None:
+                if (self.lend is not None or not self.stay) and self.proc is not None:
                     self._stop()
 
     @staticmethod
@@ -2143,7 +2165,14 @@ class Vision:
     def encode(self, source: str) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens)."""
         data = self.normalize(self.load(source))
-        key = hashlib.sha256(data).hexdigest()[:32]
+        return self.encode_data(data, self.key_of(data))
+
+    @staticmethod
+    def key_of(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()[:32]
+
+    def encode_data(self, data: bytes, key: str) -> tuple[Path, int]:
+        """encode() of a picture already loaded and normalized, `key` its key_of."""
         with self.lock:
             if key in self.cache:
                 return self.cache[key]
@@ -2250,13 +2279,28 @@ class Vision:
 CPU_VISION_MAX_TOKENS = 1024   # an encoder on the CPU: at most this many image tokens a picture (MANTISSA_VISION_CPU_MAX_TOKENS)
 
 
+def cpu_vision_threads() -> int | None:
+    """The threads an encoder on the CPU reads with: three in four of the cores, 4 to 16; None (mantissa-vision's own 4)
+    when they can't be counted.  On a Core Ultra 9 285H (16 cores: 6 P, 8 E, 2 LP-E) 12 read a photo in 26.6 s and a
+    small picture in 5.1, against 56.0 and 11.4 with 4, with the same rows; one a core, 16, took 38.4 and 19.1."""
+    try:
+        import psutil
+        cores = psutil.cpu_count(logical=False)
+    except Exception:  # noqa: BLE001 - psutil is optional
+        cores = None
+    return max(4, min(16, cores * 3 // 4)) if cores else None
+
+
 def cpu_vision(vcfg: dict) -> dict:
-    """The vision config for an encoder that runs on the CPU.  Without a "max_tokens" of its own a picture is read at
+    """The vision config for an encoder that runs on the CPU, with the threads it reads with (cpu_vision_threads, or the
+    config's own "threads").  Without a "max_tokens" of its own a picture is read at
     the projector's own limit - Inkling 2's is 4096 image tokens, and a picture under it is read at its own size: a
     full-size screenshot took ~80 s on a laptop's CPU, the ViT's attention growing with the square of the tokens.  On the CPU a picture is read at most at CPU_VISION_MAX_TOKENS (MANTISSA_VISION_CPU_MAX_TOKENS; 0 =
     the projector's own limit): mtmd scales it down to that, keeping its shape - several times faster to encode, and
     fewer tokens for the model to read.  A config's own "max_tokens" stays."""
     out = dict(vcfg, gpu=False)
+    if not out.get("threads"):
+        out["threads"] = cpu_vision_threads()
     if out.get("max_tokens"):
         return out
     try:
@@ -2451,7 +2495,8 @@ def learned_experts_env(cfg: dict, config_path: str | os.PathLike | None, env: d
       requests and at QUIT;
     - Inkling (`mantissa-ik2`): IK2_WARM and IK2_WARM_SAVE on the same file - the cache filled at load with the experts
       the prompts picked most (it starts empty otherwise), their counts written there after requests and at QUIT;
-    - the MoE engine (`mantissa-gemma4`): MANTISSA_G4_WARM - the same, its LFU's counts.
+    - the MoE engine (`mantissa-gemma4`): MANTISSA_G4_WARM - the same, its LFU's counts;
+    - Mistral 5 Nano (`mantissa-nemochonk`): NEMO_PICKS - the same, written after each answer.
     Engines without the feature ignore the variables.  MANTISSA_LEARNED_EXPERTS=0 (environment or config "env"): off,
     every start from the pack's profile (Qwen4) or an empty cache (Inkling)."""
     if not config_path:
@@ -2466,6 +2511,8 @@ def learned_experts_env(cfg: dict, config_path: str | os.PathLike | None, env: d
         return {"IK2_WARM": path, "IK2_WARM_SAVE": path}
     if models.family(cfg) == "gemma4":
         return {} if have.get("MANTISSA_G4_WARM") else {"MANTISSA_G4_WARM": path}
+    if models.family(cfg) == "mistral5":
+        return {} if have.get("NEMO_PICKS") else {"NEMO_PICKS": path}
     args = [str(x) for x in cfg.get("args") or []]
     if "--expert-profile" not in args or "--expert-profile-learned" in args or \
             mantissa_names.lookup(have, "MANTISSA_EXPERT_PROFILE_LEARNED"):
@@ -2792,6 +2839,7 @@ class Service:
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.start_path = None                        # the app's chats' start, for the warm-up (remember_start)
         self.fifo = FairLock()
+        self.read_ahead = ReadAhead(self)                 # (a picture in the chat's box, read before it is sent)
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -3206,7 +3254,7 @@ class Service:
         if tc is not None:
             tc.set()
         app_note(state="restarting")                    # (Mantissa.exe's window keeps the page: it starts again)
-        for part in (self.response_jobs, self.engine, self.vision, self.mcp):
+        for part in (self.response_jobs, self.read_ahead, self.engine, self.vision, self.mcp):
             try:
                 if part is not None and hasattr(part, "close"):
                     part.close()
@@ -3584,7 +3632,8 @@ class Service:
             return
         try:
             p = Path(self.config_path)
-            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+            own = json.loads(p.read_text(encoding="utf-8-sig"))
+            cfg = engine_choice.running(own)             # (what runs: its own engine's part, or llama.cpp's)
             inst = cfg.setdefault("installer", {})       # (the first change from the page: what the setup wrote first,
             if "as_set_up" not in inst:                  #  the Models page's Reset - as models.save keeps it)
                 inst["as_set_up"] = models.settings_of(cfg)
@@ -3594,6 +3643,7 @@ class Service:
             else:
                 args += ["--max-context", str(int(n))]
             cfg["args"] = models.kv_for_context(cfg, args, n)
+            cfg = engine_choice.kept(own, cfg)
             tmp = p.with_name(p.name + ".tmp")
             tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
             os.replace(tmp, p)
@@ -3820,7 +3870,7 @@ class Service:
         if not self.config_path:
             return None
         p = Path(self.config_path)
-        cfg = models.read(p)
+        cfg = engine_choice.running(models.read(p))
         if not cfg:
             return None
         try:
@@ -3862,9 +3912,10 @@ class Service:
         the last tuning changed put back as it was before it instead, and remembered so for this PC.  The running model
         starts again with them, as a saved engine setting does."""
         p = self._model_path(name)
-        cfg = models.read(p)
-        if not cfg:
+        own = models.read(p)
+        if not own:
             raise ValueError(f"{p.name}: not a config Mantissa can read")
+        cfg = engine_choice.running(own)
         fam = models.family(cfg)
         if fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
@@ -3907,7 +3958,7 @@ class Service:
         except Exception:                                   # (the config is what runs: reset all the same)
             pass
         self._tuned_hit = None
-        out = models._commit(p, cfg, new)
+        out = models._commit(p, own, engine_choice.kept(own, new))
         restarts = bool(running and out["changed"] and os.environ.get("MANTISSA_RESTART_ON_UPDATE"))
         if restarts:
             self._restart_into(p, "settings")
@@ -3939,7 +3990,7 @@ class Service:
         cfg = models.read(p)
         if cfg:
             new = json.loads(json.dumps(cfg))
-            new.setdefault("installer", {})["no_auto_tune"] = True
+            engine_choice.notes(new)["no_auto_tune"] = True
             models._commit(p, cfg, new)
 
     def tuning(self) -> bool:
@@ -3984,7 +4035,7 @@ class Service:
         p = self._model_path(name)
         if not self._is_running(p):
             raise ValueError(f"{p.name} is not the model running now: switch to it, then tune it")
-        cfg = models.read(p)
+        cfg = engine_choice.running(models.read(p))
         fam = models.family(cfg) if cfg else ""
         if not cfg or fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
@@ -4064,7 +4115,7 @@ class Service:
             except Exception as e:  # noqa: BLE001
                 err = str(e)
             self._tuned_hit = None
-            new_cfg = models.read(p)
+            new_cfg = engine_choice.running(models.read(p))
             if not ok and not cancel_ev.is_set() and err is None:
                 tuned_rec = ((new_cfg or {}).get("installer") or {}).get("tuned") or {}
                 err = tuned_rec.get("failed") or "Tuning did not finish"
@@ -4199,12 +4250,12 @@ class Service:
         return {**self.turbo_info(), "restarting_now": restarts, "changed": out["changed"]}
 
     def _picked(self, settings) -> dict:
-        """What the model picker chooses with a quant: its drafter ("draft") and whether it reads images ("images").
-        The other engine settings are model_settings'."""
+        """What the model picker chooses with a quant: the engine it runs on ("engine": engine_choice.pick), its drafter
+        ("draft") and whether it reads images ("images").  The other engine settings are model_settings'."""
         if settings is None:
             return {}
-        if not isinstance(settings, dict) or set(settings) - {"draft", "images"}:
-            raise ValueError('a switch takes the "draft" and "images" settings only')
+        if not isinstance(settings, dict) or set(settings) - {"engine", "draft", "images"}:
+            raise ValueError('a switch takes the "engine", "draft" and "images" settings only')
         if not isinstance(settings.get("images", False), bool):
             raise ValueError("Images: on or off")
         return settings
@@ -4219,7 +4270,7 @@ class Service:
         picked = self._picked(settings)
         if picked:
             models.applied(p, cfg, picked)               # (a ValueError: what is wrong, nothing saved)
-        now = models.settings_of(cfg)
+        now = {**models.settings_of(cfg), "engine": engine_choice.engine_of(cfg)}
         same = all(now.get(k) == v for k, v in picked.items())
         if self._is_running(p) and same:
             raise ValueError(f"{p.name} is the model running now")
@@ -4254,7 +4305,7 @@ class Service:
         cfg = models.read(p)
         new = models.quant_config(cfg, self.models_root(), str(key or ""))   # (a ValueError: why not)
         picked = self._picked(settings)
-        new = models.apply(new, picked) if picked else new
+        new = models.applied(p, new, picked) if picked else new
         self._restart_busy()
         running = self._is_running(p)
         models._commit(p, cfg, new)
@@ -4388,7 +4439,9 @@ class Service:
         if not v.get("ok"):
             raise ValueError("Mantissa can't run it: " + "; ".join(v.get("problems") or ["no engine for it"]))
         cfg = models.read(Path(self.config_path)) if self.config_path else None
-        return self.pull_slot().start_add(v["source"], v["family"], cfg, v.get("size_gb")).snapshot()
+        # (a file on this PC is used where it is: only its drafter and image encoder may download, sizes the setup says)
+        size = None if v.get("path") else v.get("size_gb")
+        return self.pull_slot().start_add(v["source"], v["family"], cfg, size).snapshot()
 
     def delete_installed(self, name) -> dict:
         """DELETE /api/delete and the Models page: the model's config and its own files (models.delete_plan
@@ -4579,7 +4632,7 @@ class Service:
         out += self.report_speed()
         if self.config_path:
             try:
-                cfg = json.loads(Path(self.config_path).read_text(encoding="utf-8-sig"))
+                cfg = engine_choice.running(json.loads(Path(self.config_path).read_text(encoding="utf-8-sig")))
                 env = mantissa_privacy.secret_env({mantissa_names.shown(k): v for k, v in (cfg.get("env") or {}).items()})
                 out.append(f"Config: {Path(self.config_path).name}: args {' '.join(map(str, cfg.get('args') or []))}; "
                            f"gpu {cfg.get('gpu')}; env {json.dumps(env)}")
@@ -5065,18 +5118,26 @@ class Service:
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
-            with self._turn([False, False], cancel, units=None):
-                if cancel is not None and cancel.is_set():
+            # (a picture being read ahead goes on while this waits, and is in the cache by then: serve/read_ahead.py)
+            stopped = cancel.is_set if cancel is not None else lambda: False
+            with self.read_ahead.request([src for kind, src in media if kind == "image"]), \
+                    self._turn([False, False], cancel, units=None):
+                if stopped():
                     raise ValueError("image preparation was cancelled")
                 self.ensure_engine()                     # (the encoder borrows the engine's memory: it must run)
-                with self.vision.active():
-                    enc = []
-                    for kind, src in media:
-                        if cancel is not None and cancel.is_set():
-                            raise ValueError("image preparation was cancelled")
-                        enc.append((kind, self.vision.encode(src) if kind == "image"
-                                    else self.vision.encode_video(src)))
-                if cancel is not None and cancel.is_set():
+                try:
+                    with self.vision.active(), self.read_ahead.stoppable(stopped):
+                        enc = []
+                        for kind, src in media:
+                            if stopped():
+                                raise ValueError("image preparation was cancelled")
+                            enc.append((kind, self.vision.encode(src) if kind == "image"
+                                        else self.vision.encode_video(src)))
+                except (ValueError, RuntimeError, OSError):
+                    if stopped():                        # (the encoder ended in the middle of a picture)
+                        raise ValueError("image preparation was cancelled") from None
+                    raise
+                if stopped():
                     raise ValueError("image preparation was cancelled")
             literal = self.tok.encode(image_pad, parse_special=False)
             encoded = [e for kind, e in enc if kind == "image"]
@@ -6423,7 +6484,7 @@ class LlamaService(Service):
         put in by hand, nor after the user cancelled or reset a tuning."""
         if not self.config_path or os.environ.get("MANTISSA_AUTO_TUNE", "1").strip().lower() in ("0", "off", "no", "false"):
             return False
-        cfg = models.read(Path(self.config_path)) or {}
+        cfg = engine_choice.running(models.read(Path(self.config_path)))
         inst = cfg.get("installer") or {}
         tuned = inst.get("tuned") or {}
         import calibrate as CAL
@@ -8910,6 +8971,7 @@ def make_handler(svc: Service):
                                  "max_text_file": text_file_limit(svc.engine.max_context),
                                  "model_label": svc.model_label,
                                  "images": svc.images_on(),
+                                 "read_ahead": svc.read_ahead.on(),   # (the page says which pictures its box holds)
                                  "api_key": bool(svc.api_key), "defaults": rec,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities)
                                  "videos": isinstance(svc.vision, Vision),
@@ -9179,17 +9241,39 @@ def make_handler(svc: Service):
                 if path == "/api/update":
                     self._update()
                     return
-                if path == "/api/engines":              # (update llama.cpp: only the app's own page)
+                if path == "/api/engines":              # (install or update llama.cpp: only the app's own page)
                     self._body()
                     if not self._own_page("an engine can be updated"):
                         return
                     try:
+                        if llama_release.installed() is None and svc.pull_slot().busy():   # (its setup may download it too)
+                            raise ValueError("a model is downloading: try again when it is done")
                         self._json(202, {"state": svc.llama_updates.start(svc.swap_llama)})
                     except ValueError as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return
                 if path == "/api/turbo":
                     self._turbo()
+                    return
+                if path == "/api/pictures":
+                    # the pictures in the page's box, read while the question is written (serve/read_ahead.py):
+                    # {"id": the page's name for it, "url": its data: URL}, or {"drop": [ids]} when they left the box
+                    body = self._body()
+                    if not self._own_page("pictures are read ahead"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        if not isinstance(req, dict):
+                            raise ValueError("the request body must be a JSON object")
+                        if isinstance(req.get("drop"), list):
+                            svc.read_ahead.drop([str(x) for x in req["drop"]])
+                            self._json(200, {"state": "dropped"})
+                        elif req.get("id") and isinstance(req.get("url"), str):
+                            self._json(200, {"state": svc.read_ahead.want(str(req["id"]), req["url"])})
+                        else:
+                            raise ValueError("send {\"id\", \"url\"} or {\"drop\": [ids]}")
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
                             "/api/models/tune", "/api/models/tune/cancel", "/api/models/tune-reset", "/api/models/tune-undo",
@@ -10579,14 +10663,17 @@ def main() -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "mantissa"
     mantissa_names.alias_env(os.environ)   # (MANTISSA_* settings under the names the code and the engine read)
-    if a.config and a.engine == "mantissa" and models.family(models.read(Path(a.config))) == "llama":
+    if a.config and a.engine == "mantissa" and models.engine(models.read(Path(a.config))) == "llama":
         try:                                            # (tuned here before, with this context and images: as it was)
             import setup as SU
             if SU.reuse_calibration(Path(a.config)):
                 print("[mantissa] the settings an earlier tuning found for this PC are back", flush=True)
         except Exception as e:  # noqa: BLE001 - the config runs as it is
             print(f"[mantissa] the earlier tuning was not read: {e}", flush=True)
-    cfg = mantissa_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    own_cfg = mantissa_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    cfg = engine_choice.running(own_cfg)                # (llama.cpp's, where it was picked in place of the model's engine)
+    if (own_cfg.get(engine_choice.KEY) or {}).get("on") and cfg is own_cfg and a.engine == "mantissa":
+        print("[mantissa] llama.cpp is not on this PC: the model runs on its own engine", flush=True)
     apply_server_env(cfg)
     with contextlib.suppress(Exception):                # (earlier runs' picture folders, a day old and their server gone)
         clean_stale_picture_dirs()
@@ -10641,6 +10728,8 @@ def main() -> int:
     # the model's own chat template (exported with its tokenizer), else the original model's.  Read before the load:
     # the config's reasoning_effort is checked here, not after the minutes of loading (#807)
     template = ChatTemplate(chat_template_path(tpath))
+    if "reasoning_effort" not in cfg and cfg is not own_cfg:   # (the model's own level, whichever engine runs it)
+        cfg = dict(cfg, reasoning_effort=mantissa_quants.model_defaults(own_cfg)[1])
     cfg = checked_config_effort(cfg, template, a.engine == "mantissa")
     if a.engine == "mantissa":
         if not cfg:
@@ -10656,7 +10745,7 @@ def main() -> int:
                   f" ({lp.name}, MANTISSA_LEARNED_EXPERTS=0: off)", flush=True)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
-            sampling_defaults = mantissa_quants.model_defaults(cfg)[0]
+            sampling_defaults = mantissa_quants.model_defaults(own_cfg)[0]
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[mantissa] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
@@ -10684,6 +10773,15 @@ def main() -> int:
         # measured on this GPU ("resident": true keeps the encoder running beside the model, holding its VRAM)
         on_demand = bool(vcfg) and vcfg.get("gpu") and not vcfg.get("resident")
 
+        def cpu_encoder() -> Vision:
+            """The encoder on the CPU.  Mistral 5 Nano's holds 4.3 GB, which its engine keeps 3,300 experts in: it starts
+            when a picture arrives, unless the config says "resident"."""
+            stay = bool(vcfg.get("resident")) or not is_nemochonk_engine(cfg)
+            cap = vcfg.get("max_tokens") or "the projector's"
+            print("loading the vision encoder ..." if stay else "[mantissa] images: the vision encoder starts when a picture arrives",
+                  f"(on the CPU, up to {cap} image tokens a picture)", flush=True)
+            return Vision(vcfg, log=vlog, env=venv, stay=stay)
+
         def vision_before() -> dict:
             """The image encoder before the engine starts - measured on the GPU (on demand), or started (resident, or on
             the CPU) - and the engine's environment."""
@@ -10702,12 +10800,12 @@ def main() -> int:
                     print(f"[mantissa] images: the vision encoder needs {fp[1] / 2**30:.2f} GB on this GPU at up to "
                           f"{fp[0]} image tokens", flush=True)
             if vcfg and not on_demand and vision is None:
-                if not vcfg.get("gpu"):
+                if vcfg.get("gpu"):
+                    print("loading the vision encoder ...", flush=True)
+                    vision = Vision(vcfg, log=vlog, env=venv)
+                else:
                     vcfg = cpu_vision(vcfg)
-                print("loading the vision encoder ..." + (f" (on the CPU, up to {vcfg['max_tokens']} image tokens a "
-                                                          "picture)" if not vcfg.get("gpu") and vcfg.get("max_tokens")
-                                                         else ""), flush=True)
-                vision = Vision(vcfg, log=vlog, env=venv)
+                    vision = cpu_encoder()
             if len(gpu_list(cfg)) > 1:
                 print(f"[mantissa] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})",
                       flush=True)
@@ -10731,11 +10829,9 @@ def main() -> int:
             else:   # the model's GPU memory is too small to lend that much (or an engine without lending)
                 # (the cap measured for the GPU is not the CPU's: the config's own, else CPU_VISION_MAX_TOKENS)
                 vcfg = cpu_vision(dict(vcfg, max_tokens=vcap))
-                cap = vcfg.get("max_tokens") or "the projector's"
-                print("[mantissa] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
-                      f"runs on the CPU (up to {cap} image tokens a picture; \"resident\": true in the config's "
-                      "\"vision\" keeps it on the GPU beside the model)", flush=True)
-                vision = Vision(vcfg, log=vlog, env=venv)
+                print("[mantissa] images: the model cannot lend the vision encoder its GPU memory here (\"resident\": true in "
+                      "the config's \"vision\" keeps it on the GPU beside the model)", flush=True)
+                vision = cpu_encoder()
 
         if a.start_unloaded:
             # Mantissa for Windows (the app): the page opens at once, and the model loads when it is chosen - the Models
@@ -10792,7 +10888,7 @@ def main() -> int:
               f"{'' if level == svc.default_effort else f' (the config says {svc.default_effort})'}",
               flush=True)
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
-                           mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else
+                           mantissa_quants.default_thinking_budget(own_cfg) if a.engine == "mantissa" else
                            mantissa_quants.DEFAULT_THINK_BUDGET)         if svc.think_end_id is not None else 0
     if svc.think_budget:
         print(f"[mantissa] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
@@ -10820,11 +10916,11 @@ def main() -> int:
         print("[mantissa] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
-    svc.model_label = mantissa_quants.config_label(cfg)     # (configs of every release: by their installer record)
+    svc.model_label = mantissa_quants.config_label(own_cfg)     # (configs of every release: by their installer record)
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves (Settings > Usage)
-        svc.usage = usage.Ledger(usage.ledger_path(p), p.name, svc.model, models.quant_label(cfg, p))
+        svc.usage = usage.Ledger(usage.ledger_path(p), p.name, svc.model, models.quant_label(own_cfg, p))
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
@@ -10834,7 +10930,7 @@ def main() -> int:
     args = [str(x) for x in cfg.get("args") or []]
     if on_llama:
         svc.model_dir = Path(getattr(engine, "model_path", "")).resolve().parent
-        threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(cfg)), daemon=True).start()
+        threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(own_cfg)), daemon=True).start()
     elif "--gguf" in args[:-1]:                        # the model's folder: the parent of the GGUF file
         svc.model_dir = Path(args[args.index("--gguf") + 1]).resolve().parent
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(svc.model_dir)),

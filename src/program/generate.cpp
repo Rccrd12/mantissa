@@ -16,6 +16,7 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/platform/env_alias.hpp"
+#include "strata/platform/cpu_rest.hpp"
 #include "strata/platform/idle_gate.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/on_device.hpp"
@@ -59,6 +60,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dense_tc.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/core/progress.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
@@ -1594,6 +1596,8 @@ static bool cuda_context_broken(const std::string& why) {
 
 int main(int argc, char** argv) {
     strata::platform::env_aliases();   // (MANTISSA_* settings under their older names too)
+    strata_cpu_rest_wanted() = true;    // both measured on this engine; the others keep their waits and launches
+    strata::kernels::pdl::wanted();
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -3781,6 +3785,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
             return 1;
         }
+        // the vocabulary head in two passes (kernels/head2.hpp), where its rows are nobody else's and nothing changes the
+        // scores after it
+        const char* head2 = std::getenv("MANTISSA_HEAD2");
+        if ((head2 == nullptr || *head2 != '0') && n_stages == 1 && native_head.loaded() && !s_df && (!s_mtp || mtp.own_head()) &&
+            (strata::kernels::dense_tc_mask() & 64) != 0 && !ver.langfix()) {
+            std::string why;
+            const bool ok = native_head.two_pass(why);
+            std::fprintf(stderr, "mantissa serve: the vocabulary head is read %s%s%s\n", ok ? "in two passes" : "whole", ok ? "" : ": ",
+                         why.c_str());
+        }
         // every expert in VRAM (a card that holds the model): the windows plan on the device and never ring the host
         // (the verifier reads the table before each window; one GPU, the whole model only)
         if (!host_res.empty()) ver.set_residency(host_res.data());
@@ -3984,6 +3998,18 @@ int main(int argc, char** argv) {
         }
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);   // (a layer split's stages keep the path)
+        // without a share of its own (--pcie-frac, DFlash 2's rule) and with every expert in RAM, each window splits its
+        // missed experts between the CPU and the link by what the two take (LinkSplit)
+        if (const char* e = std::getenv("MANTISSA_LINK"); (e == nullptr || *e != '0') && native_pack && !o.pcie_given && !o.pcie_auto &&
+            o.pcie_frac == 0.0 && split_drive.n <= 1 && strata::kernels::dense_tc_mask() != 0 &&
+            (!from_gguf || gguf_src.resident_blobs() == g.n_layers * g.n_expert)) {
+            const double bw = probe_pcie_h2d_gbps(nullptr);
+            drive.d.link.gbps = 0.85 * bw;   // (a kernel reads the link a little slower than the copy engine)
+            drive.d.link.on = bw >= 4.0;
+            if (drive.d.link.on)
+                std::fprintf(stderr, "mantissa serve: a window's missed experts are shared with the link (%.1f GB/s) where that "
+                                     "ends sooner\n", bw);
+        }
         ReadShare read_share;
         PcieAuto pcie_auto;   // (across the server's requests: the ones after a change start with it)
         pcie_auto.start(o.pcie_auto && split_drive.n <= 1, o.pcie_auto_frac, o.pcie_link_gbps, pool, pcie_on0);
@@ -5460,10 +5486,21 @@ int main(int argc, char** argv) {
                                cudaMemcpyHostToDevice);
                 }
                 tr("window", p, T);
+                const bool link = drive.d.link.on && req_pcie_frac == o.pcie_frac;
+                if (link) {
+                    drive.d.link.begin(T);
+                    drive.d.pcie_num = drive.d.link.use ? 128 : 0;   // (above 0: the split says how many)
+                    ver.set_no_pcie(!drive.d.link.use);
+                }
                 const Clock::time_point tw0 = Clock::now();
                 // A failure in the window (the graph's first use allocates, and the memory may be gone) ends this
                 // request, not the engine: the next request reads its prompt again and runs.
                 const bool win_ok = guarded([&] { return ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err); }, err);
+                if (link) {   // (the next prompt's windows start without a share, as without the split)
+                    drive.d.link.end(T);
+                    drive.d.pcie_num = 0;
+                    ver.set_no_pcie(true);
+                }
                 if (!win_ok || drive.d.failed) {
                     const std::string why = drive.d.failed && drive.d.fail ? drive.d.fail : err;
                     std::printf("ERR %s\n", why.c_str());

@@ -210,6 +210,26 @@ def source_of(key: str | None) -> tuple:
     return ("unsloth", k)
 
 
+# a quant's name in a GGUF's file name: NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf -> IQ2_S, ...-MXFP4_MOE-00001-of-00002.gguf
+# -> MXFP4_MOE, ...-Gyro-S.gguf -> Gyro-S, Inkling-2-Mini-UD-Q4_K_XL.gguf -> UD-Q4_K_XL
+GGUF_QUANT = re.compile(r"[-_.]((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|MXFP4(?:_MOE)?|NVFP4|BF16|F16|F32)|Gyro-[SML](?:-Fast)?)$", re.I)
+
+
+def gguf_stem(gguf) -> str:
+    """A GGUF's name without its folder, its shard's number and its extension (a Windows path read on any system)."""
+    return re.sub(r"(?i)(-\d{5}-of-\d{5})?\.gguf$", "", re.split(r"[\\/]", str(gguf))[-1])
+
+
+def gguf_quant(gguf) -> str | None:
+    m = GGUF_QUANT.search(gguf_stem(gguf))
+    return (m.group(1).title() if m.group(1).lower().startswith("gyro") else m.group(1).upper()) if m else None
+
+
+def local_label(path: str) -> str:
+    """A GGUF on this PC beside its model's name: its quant, else the file's name. Never its folder."""
+    return gguf_quant(path) or gguf_stem(path)
+
+
 def source_label(key: str | None) -> str | None:
     """A file of anyone else's as users see it: "synthetic0x Heretic IQ4_XS", "local MyMix.gguf"; None for unsloth's."""
     src = source_of(key)
@@ -414,7 +434,9 @@ def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
     """The files as users see them, the model's name first: "Qwen4-35B-A3B · unsloth UD-Q4_K_S", with gb "... (21
     GB)"; no key: the model."""
     name = qwen_model(key) if family == "qwen" and key else SHOWN.get(family, family)
-    what = (tier(family, key) or OTHERS.get((family, key)) or source_label(key) or
+    src = source_of(key)
+    what = (tier(family, key) or OTHERS.get((family, key)) or
+            (local_label(src[1]) if src[0] == "local" else source_label(key)) or
             (f"unsloth {key}" if family in ("gemma4", "mistral5") and key else key))
     return (name + SEP + what if what else name) + (f" ({gb:.0f} GB)" if gb else "")
 
@@ -468,13 +490,13 @@ def engine_family(family: str) -> str:
 
 
 def moe_label(key: str | None) -> str | None:
-    """A MoE model's file after its name: "someone Q4_K_M" (the repository's owner and the quant), "local file"; None
-    for a key that names neither."""
+    """A MoE model's file after its name: "someone Q4_K_M" (the repository's owner and the quant), a file on
+    this PC's quant (local_label); None for a key that names neither."""
     src = source_of(key)
     if src[0] == "repo":
         return f"{src[1].split('/', 1)[0]} {src[2]}"
     if src[0] == "local":
-        return "local file"
+        return local_label(src[1])
     return None
 
 

@@ -51,6 +51,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "tools"))
 import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, downloads (nothing runs on import)
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
+import engine_choice as EC  # noqa: E402  a model on its own engine, or on llama.cpp picked in its place
 import mantissa_import as MI  # noqa: E402  --import-model: model files downloaded some other way, found by size + sha256
 import mantissa_names as N  # noqa: E402  the settings' names users see (MANTISSA_*) and the older ones the code reads
 import mantissa_privacy as P  # noqa: E402  --report and --bench: no user's or PC's name, API key or token in what people post
@@ -2066,7 +2067,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     if os.environ.get("MANTISSA_START_UNLOADED") == "1":
         cmd.append("--start-unloaded")                 # (Mantissa for Windows: the page at once, the model when chosen)
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
+    ctx = EC.value(EC.running(cfg).get("args"), "--max-context")   # (on llama.cpp in place of its engine: llama.cpp's)
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")
     info = {"model": cfg.get("model_name", QWEN4_MODEL_NAME), "quant": (cfg.get("installer") or {}).get("quant"),
             "label": Q.config_label(cfg),                # (what the screen's card shows)
@@ -3133,6 +3134,7 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
                         **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
                            else {})}
+    EC.carry(old, cfg)                                 # (llama.cpp's settings, where it was picked for this model)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -3633,6 +3635,7 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    EC.carry(old, cfg)                                 # (llama.cpp's settings, where it was picked for this model)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -3872,6 +3875,7 @@ def write_config_mistral5(a, g: dict, gguf: Path, tok: Path, ctx: int, models: P
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    EC.carry(old, cfg)                                 # (llama.cpp's settings, where it was picked for this model)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -4353,12 +4357,16 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
     step(8, "the configuration" if in_window() else "the configuration and the start script")   # 8
     port = a.port or old.get("port") or 8080
     args = ["--model", str(gguf), "--max-context", str(ctx)] + (["--arch-untested"] if v.get("untested") else [])
-    for f in () if on_llama else GEMMA4_KEPT_FLAGS:    # (the Models page's engine settings, kept)
+    if on_llama:                                       # (the Models page's engine settings, and those written by hand, kept)
+        args += EC.without(old_args, "--model", "--max-context") if Q.family_of(old) == "llama" else []
+    for f in () if on_llama else GEMMA4_KEPT_FLAGS:
         if f in old_args[:-1]:
             args += [f, old_args[old_args.index(f) + 1]]
     sampling = moe_sampling(gguf, v["family"])
+    notes = {k: inst[k] for k in ("tuned", "no_auto_tune") if on_llama and k in inst}   # (what its tuning found)
     inst = {"family": v["family"], "quant": v["source"], "external": True, "shown": name,
-            "architecture": v["architecture"], "untested": bool(v.get("untested")), "model_sampling": sampling}
+            "architecture": v["architecture"], "untested": bool(v.get("untested")), "model_sampling": sampling,
+            **notes}
     cfg = {"exe": str(GEMMA4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok), "model_name": Q.slug(name),
            "gpu": [g["index"]], "sampling": sampling, "reasoning_effort": Q.MODEL_DEFAULTS["moe"][1],
            "lib_dirs": [str(BUILD)], "port": port}
@@ -4381,6 +4389,7 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    EC.carry(old, cfg)                                 # (llama.cpp's settings, where it was picked for this model)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -5049,6 +5058,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
                         **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
                            else {})}
+    EC.carry(old, cfg)                                 # (llama.cpp's settings, where it was picked for this model)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
