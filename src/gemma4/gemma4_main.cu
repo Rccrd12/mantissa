@@ -1712,13 +1712,15 @@ struct Engine {
     // tokens, measured).  Only those tokens' rows cross the link, lane_rows a layer at most.  A pass bigger than `chunk`,
     // whose next layer is copied ahead, leaves that layer's least used experts out of the copies, as many as the lane does
     // while the others arrive.  Copying them all, a message of a hundred tokens waited for nine tenths of the model over the
-    // link; and with 1,500 tokens a fifth to a third of a layer's experts still have 16 or fewer.
+    // link.  A pass longer than lane_pass keeps the GPU busy while its copies come, and the lane only adds to it: on the RTX
+    // 5070 Laptop, ms with it and without: Gemma 4 800 tokens 378 and 681, 1,600 589 and 727, 4,000 1,272 and 1,252;
+    // GLM-4.7-Flash 523 and 660, 767 and 701, 1,641 and 1,531.
     // An expert with up to lane_prompt of the pass's tokens may go to the lane.  The split follows measured times, so
     // MANTISSA_G4_ADMIT_MAX=0, for a run that repeats, turns it off: every missing expert copied.  MANTISSA_G4_LANE_ROWS:
     // the longest pass with a lane.
     static constexpr int kLaneRows = 512;
     static constexpr double kLaneRead = 1.0 / 60e9;   // (s a byte: the lane reading host memory)
-    int lane_prompt = 16, lane_rows = 0, lane_pass = INT_MAX;
+    int lane_prompt = 16, lane_rows = 0, lane_pass = 2048;
     int *h_ltok = nullptr, *h_ltok_d = nullptr;   // (mapped: the tokens of the lane's rows)
     double lane_tok_s = 1.0 / 150e9;
     double lane_job_s = 0;   // (the lane's measured seconds a job, for --profile)

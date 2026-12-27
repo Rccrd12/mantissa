@@ -518,7 +518,7 @@ Its flags and switches for reading a prompt:
 | `MANTISSA_G4_MLA_HEADS` | on | a long prompt of a model with MLA (DeepSeek 2, GLM-4.7-Flash) reads each head's own keys and values, made again from the latents for the pass, where that takes fewer products than reading the latents. `0`: always the latents |
 | `MANTISSA_G4_GROUP_DIRECT`, `MANTISSA_G4_GROUP_GLU` | on | a launch multiplies 16 experts where they are in the cache, and applies the gate's activation in the same launch. `0`: gathered side by side first, and the activation in a kernel of its own |
 | `MANTISSA_G4_SWEEP` | on | while a prompt is read, an expert copied to the card takes the place of one of a layer already passed, not of one of the layers to come. `0`: of the least used of all |
-| `MANTISSA_G4_LANE_ROWS` | the longest pass | the longest pass whose least used experts the CPU computes instead of copying them: it takes those that few tokens picked, as long as the copies of the others last. `512`: as before 2026-12-27 |
+| `MANTISSA_G4_LANE_ROWS` | 2048 | the longest pass, in tokens, whose least used experts the CPU computes instead of copying them: it takes those that few tokens picked, as long as the copies of the others last. A longer one is quicker without its help |
 | `MANTISSA_G4_CHECK` | off | a debugging aid, slow: every product and attention of a pass of 16 tokens or more is done again the old way and compared; the ones that differ by more than `MANTISSA_G4_CHECK_TOL` (0.02) of their largest value, or hold a NaN, are printed |
 
 Its settings for generating:
