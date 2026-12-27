@@ -268,7 +268,7 @@ class SetUpMoE(unittest.TestCase):
         self.assertEqual((got["offers"], cfg["args"][:2]), ([], ["--model", str(f)]))
         tok = self.d / "models" / "local--qwen3-coder-30b-a3b-q4_k_m"
         self.assertEqual(cfg["tokenizer"], str(tok / "tokenizer"))
-        self.assertEqual(Q.config_label(cfg), "Qwen3-Coder-30B-A3B-Q4_K_M · local file")
+        self.assertEqual(Q.config_label(cfg), "Qwen3-Coder-30B-A3B-Q4_K_M · Q4_K_M")
 
     def test_contexts_stop_at_what_it_was_trained_for(self):
         v = verdict("moe")

@@ -1207,6 +1207,16 @@ class Quants(Served):
         with self.assertRaisesRegex(ValueError, "DFlash 2"):
             M.apply(cfg, {"draft": "auto"})
 
+    def test_a_file_on_this_pc_shows_its_quant_not_its_path(self):
+        for fam, exe, f, want in (("gemma4", "mantissa-gemma4.exe", "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf", "UD-Q4_K_XL"),
+                                  ("moe", "mantissa-gemma4.exe", "GLM-4.7-Flash-UD-Q4_K_XL.gguf", "UD-Q4_K_XL"),
+                                  ("llama", "llama-server.exe", "Qwen3.5-9B-Q4_K_M.gguf", "Q4_K_M"),
+                                  ("ik2", "mantissa-ik2.exe", "MyMix.gguf", "MyMix")):
+            key = "C:\\Users\\someone\\models\\" + f
+            cfg = {"exe": exe, "args": ["--model", key], "installer": {"family": fam, "quant": key}}
+            self.assertEqual(M.quant_label(cfg, Path(f"mantissa-{fam}.json")), want)
+            self.assertNotIn("someone", M.mantissa_quants.config_label(cfg))
+
     def test_quant_label_reads_manifest_written_after_start(self):
         """A Qwen model added by the setup subprocess writes its manifest into tools/qwen after the server started:
         listing() and quant_label() register it immediately instead of showing the raw qwen4-35b-hf-... key."""

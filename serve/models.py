@@ -674,15 +674,7 @@ def with_shared_parts(cfg: dict, root: Path) -> dict:
     return out
 
 
-# a quant's name in a GGUF's file name: NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf -> IQ2_S, ...-MXFP4_MOE-00001-of-00002.gguf
-# -> MXFP4_MOE, ...-Gyro-S.gguf -> Gyro-S, Inkling-2-Mini-UD-Q4_K_XL.gguf -> UD-Q4_K_XL
-GGUF_QUANT = re.compile(r"[-_.]((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|MXFP4(?:_MOE)?|NVFP4|BF16|F16|F32)|Gyro-[SML](?:-Fast)?)$", re.I)
-
-
-def gguf_quant(gguf) -> str | None:
-    stem = re.sub(r"(?i)(-\d{5}-of-\d{5})?\.gguf$", "", Path(str(gguf)).name)
-    m = GGUF_QUANT.search(stem)
-    return (m.group(1).title() if m.group(1).lower().startswith("gyro") else m.group(1).upper()) if m else None
+gguf_quant = mantissa_quants.gguf_quant
 
 
 def gguf_parts(p: Path) -> list:
@@ -710,6 +702,9 @@ def quant_label(cfg: dict, path: Path) -> str:
         what = mantissa_quants.moe_label(key)
     if not what and not key and not flag(cfg.get("args") or [], "--pack"):   # (a config written by hand: its GGUF's quant)
         what = gguf_quant(flag(cfg.get("args") or [], "--model") or "")
+    src = mantissa_quants.source_of(key)
+    if not what and src[0] != "unsloth":               # (a file on this PC, or of anyone else's repository: never its path)
+        what = mantissa_quants.local_label(src[1]) if src[0] == "local" else mantissa_quants.source_label(key)
     return str(what or key or mantissa_names.bare_config_name(path.stem))
 
 
@@ -745,7 +740,9 @@ def describe(path: Path, running: str | None) -> dict:
     return {"file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
             "engine": engine_choice.engine_of(cfg), "engines": engines(cfg),
             "shown": inst.get("shown") if family(cfg) in ("moe", "qwen", "llama") else None,   # (another model: its own name)
-            "quant": quant_label(cfg, path), "key": mantissa_quants.config_key(cfg), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
+            "quant": quant_label(cfg, path), "key": mantissa_quants.config_key(cfg),
+            "source": src[1] if (src := mantissa_quants.source_of(mantissa_quants.config_key(cfg)))[0] == "local" else None,   # (its file, when added from this PC)
+            "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(folder) if folder else None,
             "size": folder_size(cfg), "parts": parts(cfg), "weights": weights_id(cfg), "ok": why is None, "missing": why,
