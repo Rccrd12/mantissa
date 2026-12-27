@@ -22,6 +22,14 @@ experts go to the GPU 16 at a time while the next layer's are copied. GLM-4.7-Fl
 46 tok/s where it fell to 9. The drafter guesses up to 4 tokens a round and stops at an unlikely one, and the guesses
 taken from the conversation are as many as pay for themselves.
 
+**The MoE engine's models write faster when their experts don't all fit the GPU.** On 27 December, GLM-4.7-Flash writes
+75 tok/s instead of 53 on code and 75 instead of 55 on prose, Gemma 4 with its MTP 107 instead of 86 and 93 instead of
+84. A message of 400 tokens gets its first word in 0.57 s instead of 0.89 with GLM-4.7-Flash, and in 0.40 instead of 0.84
+with Gemma 4. The CPU has faster kernels for the experts, uses 10 threads instead of 8 on a Core Ultra 9 285H, rests while
+it waits and helps read messages of up to 512 tokens; the GPU reads the list of possible words in two passes, as Qwen4's;
+and the VRAM left after loading, with the part of the conversation's memory not reached yet, holds more experts.
+`MANTISSA_G4_HEAD2=0` and `MANTISSA_CPU_REST=0` turn off the two passes and the rest.
+
 **Mantissa for Windows runs Gemma 4 26B-A4B, GLM-4.7-Flash and the MoE engine's other models.** The setup left their
 engine out until now: Gemma 4 is on the Models page, and Add a model takes the others.
 

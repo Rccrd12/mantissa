@@ -406,7 +406,7 @@ puts a newline after its opening bracket, then writes the same items). On the la
 default on compute capability 12.x (the RTX 50, where it was measured); `MANTISSA_DENSE_TC=1` takes it on 9.0 and
 newer, `=0` turns it off.
 
-**Writing: the CPU rests while it waits (Qwen4, on by default on Intel CPUs since Alder Lake).** The threads that compute
+**Writing: the CPU rests while it waits (Qwen4 and the MoE engine, on by default on Intel CPUs since Alder Lake).** The threads that compute
 the experts outside the VRAM waited for the next layer, and the engine for the GPU, by spinning. A laptop's CPU and GPU
 share their power, so on an RTX 5070 Laptop the spinning left the GPU 47-50 W; now the threads sleep on the address the
 next layer is written to (UMWAIT, a wake of about a microsecond) and the GPU takes about 60 W. `MANTISSA_CPU_REST=0`
@@ -423,8 +423,9 @@ expert outside the VRAM. Each window now sends some of them to the GPU, as many 
 by what each was measured to take, and none where that would save less than sending costs, as in most prose. It needs an
 RTX 50 and every expert in RAM; `--pcie-frac` sets a fixed share instead, and `MANTISSA_LINK=0` leaves them all to the CPU.
 
-**RTX 50: programmatic dependent launch (Qwen4, on by default on an RTX 50).** A window is about a thousand short kernels
-in a row, and each now starts its launch while the one before ends, then waits for its results: the same bits.
+**RTX 50: programmatic dependent launch (Qwen4 and the MoE engine, on by default on an RTX 50).** A window is about a
+thousand short kernels in a row, and each now starts its launch while the one before ends, then waits for its results: the
+same bits.
 `MANTISSA_PDL=0` launches them one after the other; `=1` turns it on in the other engines and on every card that has it.
 
 **The hyper-connection weights** (`hc_*`, 240 small matrices) are read straight from the GGUF's Q8_0 blocks instead
@@ -522,7 +523,9 @@ Its settings for generating:
 | `MANTISSA_G4_ADMIT_MAX` | 16 | the CPU's most used experts copied into the cache after a pass, ranked over all layers. `0`, to compare two builds: the cache stops learning and the CPU lane takes no part of a prompt, since both follow measured times. With the MTP drafter a greedy run can still differ from the last one |
 | `MANTISSA_PIN_LIMIT_GB` | half the RAM less 0.5 GB under Windows, no cap elsewhere | the experts kept in pinned memory, layer by layer up to this many GB, and none past a layer whose pinning took VRAM away; the rest stay in pageable memory and the CPU lane computes them. Under Windows pinned memory comes out of the GPU's shared memory, half the RAM: Flint 1.1's 20 GB of experts on a 31 GB laptop, all pinned, failed to load with CUDA out of memory. Pinned layers are faster: with none pinned GLM-4.7-Flash read prompts 2-3x slower. `0`: none pinned. A layer of a type the lane does not compute, in pageable memory, keeps the lane off |
 | `MANTISSA_G4_WARM` | the server sets it to `<config>.experts-learned.bin` | how much each expert has been used, written after requests and at the end: the next start's cache begins with the experts this PC uses most instead of empty. `MANTISSA_LEARNED_EXPERTS=0`: off |
-| `MANTISSA_G4_VRAM_MARGIN_MB` | 450 | the VRAM the cache leaves free |
+| `MANTISSA_G4_VRAM_MARGIN_MB` | 450 | the VRAM the cache leaves free when it is sized, before the drafter and the decode's buffers are loaded |
+| `MANTISSA_G4_VRAM_KEEP_MB` | 200, or the margin above when it is set | the VRAM left free once everything is loaded: what is free past it becomes more room for the experts. With `--cache-gb` the cache keeps the size asked for |
+| `MANTISSA_G4_HEAD2` | on | the vocabulary's matrix (Q8_0, Q6_K, Q5_K) read in two passes: the first reads the two high bits of each weight and scores every word roughly, the second gives the 8,192 best their exact score. `0`: read whole |
 | `--attn-blocks 1` | off | every layer's attention through the shared GQA block (src/blocks). Without it the engine's own kernels run every model whose layers they take: Q / K norms or none, NEOX or NORM rope or none, V as wide as K, a learned sink a head or none (Flint, gpt-oss); another model takes the block by itself and says why at start |
 | `--suffix N`, `--suffix-k K` | 3 with `--serve`, 3 | the suffix drafter, without `--mtp`: when the conversation's last N tokens or more appeared earlier, the K tokens that followed them are guessed and checked in one pass with the next token. It costs nothing when there is no match, and how many of the K are checked follows how often guesses after such a match held and what a round of that many tokens takes. `--suffix 0`: off; a request's `suffix=0` or `spec=1`: off for it. A `--tokens` run drafts only with `--suffix N` |
 | `--mtp-nextn 0\|1\|FILE` | 0 | `1`: a model whose GGUF carries its own MTP block (`nextn_predict_layers`: GLM-4.7-Flash, DeepSeek V3, Ling 2) drafts with it: the block runs as one more layer, its experts in the same cache, its KV cache kept up after every pass, and its guesses are checked as the suffix drafter's are. It drafts when the suffix drafter has no match. Off since 2026-12-24: on the 8 GB laptop GLM-4.7-Flash writes 40 tok/s with it and 51 without. A request's `mtp=0` or `spec=1`: off for it. A GGUF quantized without its block, as unsloth's GLM-4.7-Flash, takes it from an MTP-only GGUF: `--mtp-nextn GLM-4.7-Flash-MTP-only-Q8_0.gguf`. |
