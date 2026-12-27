@@ -4,9 +4,9 @@
     python tools/gemma4/ab_requests.py --exe build/mantissa-gemma4.exe --gguf MODEL.gguf --prompts prompts.json --out DIR
                                        [--mtp MTP.gguf] [--arms base,lane,guess8] [--rounds 3] [--gen 200] [--threads N]
 
-An arm is request keys joined by +: base (the engine as it ships), lane, guessN, rest, nomtp ("lane+guess8+rest").  The arms
-take turns on every prompt in one process, so they share its cache, clocks and temperature, and a round's order is the
-last one's rotated.  prompts.json: {"warmup": [ids], name: [ids], ...}.  DIR/results.jsonl keeps every answer with what
+An arm is request keys joined by +: base (the engine as it ships), lane, guessN, aheadN, early, rest, nomtp
+("guess8+ahead4+rest").  The arms take turns on every prompt in one process, so they share its cache, clocks and
+temperature, and a round's order is the last one's rotated.  prompts.json: {"warmup": [ids], name: [ids], ...}.  DIR/results.jsonl keeps every answer with what
 the engine counted (MANTISSA_G4_STATS); a summary is printed at the end, and at any time from the file with --summary.
 """
 import argparse
@@ -25,7 +25,7 @@ GUESS_MAX = 32
 
 def keys_of(arm):
     """An arm's request keys: everything the engine's switches turned on, but what the arm names."""
-    k = {"lane_layer": 0, "guess": 0, "rest": 0, "ahead": 0}
+    k = {"lane_layer": 0, "guess": 0, "rest": 0, "ahead": 0, "early": 0}
     for part in arm.split("+"):
         if part in ("base", ""):
             continue
@@ -35,6 +35,8 @@ def keys_of(arm):
             k["lane_layer"] = 1
         elif part == "rest":
             k["rest"] = 1
+        elif part == "early":   # (the guesses for the CPU a layer before too: with guessN and aheadN)
+            k["early"] = 1
         elif m := re.fullmatch(r"(guess|ahead)(\d+)", part):
             k["lane_layer"] = 1 if m[1] == "guess" else k["lane_layer"]
             k[m[1]] = int(m[2])
@@ -86,6 +88,20 @@ class Engine:
         return {"prompt_ms": float(d[3]), "gen_ms": float(d[4]), "gen_n": int(d[1]), "ids": out,
                 "stats": self.stats[-1] if len(self.stats) > seen else {}}
 
+    def score(self, ids, skip, keys):
+        """The given text read in passes of an answer's size: the same tokens and passes whatever the arm."""
+        seen = len(self.stats)
+        extra = " ".join(f"{k}={v}" for k, v in keys.items() if k != "mtp")
+        self.p.stdin.write(f"PPL {skip} {extra} {','.join(map(str, ids))}\n")
+        self.p.stdin.flush()
+        d, _ = self.until("PPL")
+        for _ in range(200):
+            if len(self.stats) > seen:
+                break
+            time.sleep(0.005)
+        st = self.stats[-1]
+        return {"prompt_ms": 0.0, "gen_ms": st["ms"], "gen_n": int(d[3]), "ids": [], "nll": float(d[1]), "hits": int(d[2]), "stats": st}
+
     def close(self):
         if self.p.poll() is None:
             try:
@@ -129,7 +145,14 @@ def summary(rows):
               f"CPU {s['cpu_ms'] / q:5.2f} ms, {s['cpu'] / q:.1f} experts, {s['run_mb'] / q:.0f} MB, "
               f"{s['run_mb'] / max(1e-9, s['run_ms']):.0f} GB/s; ahead {s['guess_ms'] / q:.2f} ms, "
               f"{s['guess_mb'] / q:.0f} MB, {100 * s['right'] / max(1, s['computed']):.0f}%"
-              + (f"; copied {s['copied'] / q:.1f}, used {s['used'] / q:.1f}" if s.get("copied") else ""))
+              + (f"; copied {s['copied'] / q:.1f}, used {(s['cpu'] - s['computed']) / q:.1f}" if s.get("copied") else ""))
+    if any("nll" in r for r in rows):
+        print("\nthe text's mean -log p, and how many tokens were the model's first choice: median")
+        for arm in arms:
+            print(f"  {arm:22s} " + "  ".join(
+                f"{p} {med([r['nll'] for r in rows if r['arm'] == arm and r['prompt'] == p]):.5f} "
+                f"{med([r['hits'] for r in rows if r['arm'] == arm and r['prompt'] == p]):.0f}" for p in prompts))
+        return
     print("\nfirst token that differs from the first arm's, by round (- none)")
     for arm in arms[1:]:
         cells = []
@@ -157,6 +180,8 @@ def main():
     ap.add_argument("--env", action="append", default=[], help="NAME=VALUE for the engine")
     ap.add_argument("--lib", action="append", default=[], help="a folder for its PATH")
     ap.add_argument("--arg", action="append", default=[])
+    ap.add_argument("--score", action="store_true", help="read one answer to each prompt again in every arm, in passes of "
+                    "an answer's size, instead of writing one: the same tokens for all, and how likely each arm finds them")
     ap.add_argument("--summary", action="store_true", help="only print what DIR/results.jsonl holds")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -186,14 +211,16 @@ def main():
     rows = []
     try:
         eng.run(warm, 64, keys[arms[0]])
+        texts = {}
         for p, ids in prompts.items():   # (every prompt once first: the cache starts the first round as it starts the others)
-            eng.run(ids, 32, keys[arms[0]])
+            texts[p] = ids + eng.run(ids, a.gen if a.score else 32, keys[arms[0]])["ids"]
         with open(res, "a", encoding="utf-8") as f:
             for rnd in range(a.rounds):
                 k = rnd % len(arms)
                 for arm in arms[k:] + arms[:k]:
                     for p, ids in prompts.items():
-                        r = {"round": rnd + 1, "arm": arm, "prompt": p, **eng.run(ids, a.gen, keys[arm])}
+                        got = eng.score(texts[p], len(ids), keys[arm]) if a.score else eng.run(ids, a.gen, keys[arm])
+                        r = {"round": rnd + 1, "arm": arm, "prompt": p, **got}
                         rows.append(r)
                         f.write(json.dumps(r) + "\n")
                         f.flush()
