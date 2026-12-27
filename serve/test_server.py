@@ -2415,6 +2415,33 @@ class CpuVision(unittest.TestCase):
         self.assertNotIn("--gpu", v.args)
 
 
+class BriefCpuVision(unittest.TestCase):
+    """stay=False (Mistral 5 Nano): the encoder on the CPU runs only while a request's pictures are read, so the RAM is
+    the model's between them; a picture read before is not read again."""
+
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for mantissa-vision")
+    def test_it_ends_with_the_request(self):
+        import base64
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        exe = d / "fake-vision"
+        exe.write_text('#!/bin/sh\necho x >> "%s"\necho READY 8\nwhile read c rest; do [ "$c" = QUIT ] && exit 0; echo OK 3; done\n'
+                       % (d / "starts"))
+        exe.chmod(0o755)
+        v = S.Vision(S.cpu_vision({"exe": str(exe), "mmproj": "m.gguf", "model": "t.gguf"}), stay=False)
+        self.addCleanup(v.close)
+        self.assertIsNone(v.proc)
+        self.assertFalse((d / "starts").exists())
+        picture = lambda i: "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes([i])).decode()
+        for asked, starts in (((1, 2), 1), ((1,), 1), ((3,), 2)):
+            with v.active():
+                for i in asked:
+                    self.assertEqual(v.encode(picture(i))[1], 3)
+            self.assertIsNone(v.proc)
+            self.assertEqual((d / "starts").read_text().count("x"), starts)
+
+
 class OnDemandVisionFallback(unittest.TestCase):
     """The on-demand encoder: when the model cannot lend the GPU's memory this time (another program took some), the
     request's pictures are read on the CPU - not a failed request - and the engine is asked for its memory back."""
