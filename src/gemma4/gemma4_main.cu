@@ -18,6 +18,7 @@
 // "GEN <max_new> [key=value ...] <ids>" in, "PP ...", "T <id>" and "DONE ..." out.
 #include "strata/moe/expert_lane.hpp"
 #include "strata/moe/group_launch.cuh"
+#include "strata/kernels/pdl.hpp"
 #include "prompt_attn.cuh"
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -25,7 +26,6 @@
 #include "strata/core/model_spec.hpp"
 #include "strata/platform/power.hpp"
 #include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/pdl.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -138,7 +138,7 @@ __device__ float block_max(float v) {
 
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * (w ? w : 1) * scale, one block a row of n (rows: heads, or 1)
 __global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int n, float eps,
-                      float scale) {
+                      float scale) { STRATA_PDL_ENTRY();
     const float* xr = x + (size_t) blockIdx.x * n;
     float* yr = y + (size_t) blockIdx.x * n;
     float ss = 0.0f;
@@ -150,7 +150,7 @@ __global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w, 
 
 // y = base + rms(x, w), then * out_scale (out_scale: a device scalar or null); a block a row of n
 __global__ void k_add_rms(const float* __restrict__ base, const float* __restrict__ x, const float* __restrict__ w,
-                          float* __restrict__ y, int n, float eps, const float* __restrict__ out_scale) {
+                          float* __restrict__ y, int n, float eps, const float* __restrict__ out_scale) { STRATA_PDL_ENTRY();
     const size_t o = (size_t) blockIdx.x * n;
     base += o;
     x += o;
@@ -169,7 +169,7 @@ __global__ void k_add_rms(const float* __restrict__ base, const float* __restric
 __global__ void k_g4_mid(const float* __restrict__ base, const float* __restrict__ x, const float* __restrict__ w_pa,
                          float* __restrict__ a, const float* __restrict__ w_ffn, float* __restrict__ y,
                          const float* __restrict__ w_rt, float rt_scale, float* __restrict__ rt,
-                         const float* __restrict__ w_pre, float* __restrict__ z, int n, float eps) {
+                         const float* __restrict__ w_pre, float* __restrict__ z, int n, float eps) { STRATA_PDL_ENTRY();
     const size_t o = (size_t) blockIdx.x * n;
     base += o; x += o; a += o; y += o; rt += o; z += o;
     float ss = 0.0f;
@@ -192,7 +192,7 @@ __global__ void k_g4_mid(const float* __restrict__ base, const float* __restrict
 __global__ void k_g4_end(const float* __restrict__ mlp, const float* __restrict__ moe, const float* __restrict__ a,
                          const float* __restrict__ w1, const float* __restrict__ w2, const float* __restrict__ w3,
                          float* __restrict__ f, float* __restrict__ h, int n, float eps,
-                         const float* __restrict__ out_scale) {
+                         const float* __restrict__ out_scale) { STRATA_PDL_ENTRY();
     const size_t o = (size_t) blockIdx.x * n;
     mlp += o; moe += o; a += o; f += o; h += o;
     float s1 = 0.0f, s2 = 0.0f;
@@ -213,7 +213,7 @@ __global__ void k_g4_end(const float* __restrict__ mlp, const float* __restrict_
     for (int i = threadIdx.x; i < n; i += blockDim.x) h[i] = (a[i] + f[i] * r3 * w3[i]) * sc;
 }
 
-__global__ void k_add(const float* a, const float* b, float* y, int n) {
+__global__ void k_add(const float* a, const float* b, float* y, int n) { STRATA_PDL_ENTRY();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = a[i] + b[i];
 }
@@ -232,7 +232,7 @@ __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(c * (x + 0.044715f * x * x * x)));
 }
 // y = gelu(g) * u
-__global__ void k_gelu_mul(const float* g, const float* u, float* y, int n) {
+__global__ void k_gelu_mul(const float* g, const float* u, float* y, int n) { STRATA_PDL_ENTRY();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = gelu_tanh(g[i]) * u[i];
 }
@@ -319,7 +319,7 @@ __global__ void k_embed_q8_0(const uint8_t* __restrict__ W, size_t row_bytes, co
 // 0.12 ms over 262,144 tokens, five times a round): block (b, r) leaves its part's largest value, softcapped, its
 // token and, with `sums`, the sum of exp(value - largest) at part[r * parts + b], and k_best_join puts them together
 constexpr int kBestParts = 64;
-__global__ void k_best_part(const float* __restrict__ x, int n, float4* __restrict__ part, int parts, bool sums, float cap) {
+__global__ void k_best_part(const float* __restrict__ x, int n, float4* __restrict__ part, int parts, bool sums, float cap) { STRATA_PDL_ENTRY();
     __shared__ float sv[32];
     __shared__ int si[32];
     __shared__ float best;
@@ -357,7 +357,7 @@ __global__ void k_best_part(const float* __restrict__ x, int n, float4* __restri
     }
 }
 // (block r: row r's token to out[r]; with pout its chance)
-__global__ void k_best_join(const float4* __restrict__ part, int parts, int* __restrict__ out, float* __restrict__ pout) {
+__global__ void k_best_join(const float4* __restrict__ part, int parts, int* __restrict__ out, float* __restrict__ pout) { STRATA_PDL_ENTRY();
     const float4* p = part + (size_t) blockIdx.x * parts;
     float bv = -INFINITY, m = -INFINITY;
     int bi = 0x7fffffff;
@@ -499,7 +499,7 @@ __global__ void k_rope_table(double2* __restrict__ tab, int T, int n_rot, int po
 __global__ void k_qkv_post(float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
                            const float* __restrict__ wq, const float* __restrict__ wk, int Hq, int Hk, int D, float eps,
                            const double2* __restrict__ tab, int n_rot, __half* __restrict__ Kc, __half* __restrict__ Vc,
-                           int pos0, int ring, const int* dpos, int norms = 7, int neox = 1, float qscale = 1.0f) {
+                           int pos0, int ring, const int* dpos, int norms = 7, int neox = 1, float qscale = 1.0f) { STRATA_PDL_ENTRY();
     const int hh = blockIdx.x, t = blockIdx.y;
     float* x;
     const float* w;
@@ -733,7 +733,7 @@ __global__ void __launch_bounds__(128) k_attn_dec(const float* __restrict__ q, c
 
 // k_attn's splits of a (head, token) summed: the outputs and sums scaled to the largest maximum
 __global__ void k_attn_merge(const float* __restrict__ part, float* __restrict__ out, int Hq, int D, int nsplit,
-                             const float* __restrict__ sinks = nullptr) {
+                             const float* __restrict__ sinks = nullptr) { STRATA_PDL_ENTRY();
     const int h = blockIdx.x, t = blockIdx.y;
     const float* pp = part + ((size_t) t * Hq + h) * nsplit * (D + 2);
     float M = -INFINITY;
@@ -767,7 +767,7 @@ __global__ void k_scatter_add(const float* __restrict__ src, const int* __restri
     if (i < n) dst[(size_t) rows[blockIdx.y] * n + i] += w[blockIdx.y] * src[(size_t) blockIdx.y * n + i];
 }
 // y = silu(g) * u
-__global__ void k_silu_mul(const float* g, const float* u, float* y, int n) {
+__global__ void k_silu_mul(const float* g, const float* u, float* y, int n) { STRATA_PDL_ENTRY();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = g[i] / (1.0f + expf(-g[i])) * u[i];
 }
@@ -787,16 +787,23 @@ __device__ __forceinline__ float to_f(T v);
 template <> __device__ __forceinline__ float to_f<float>(float v) { return v; }
 template <> __device__ __forceinline__ float to_f<__half>(__half v) { return __half2float(v); }
 template <> __device__ __forceinline__ float to_f<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
-template <typename T>
+template <typename T, int N>
 __global__ void k_mv_plain(const T* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n_in,
-                           int n_out) {
+                           int n_out) { STRATA_PDL_ENTRY();
     const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= n_out) return;
     const T* wr = w + (size_t) row * n_in;
-    float s = 0.0f;
-    for (int i = lane; i < n_in; i += 32) s += to_f(wr[i]) * x[i];
-    s = warp_sum(s);
-    if (lane == 0) y[row] = s;
+    float s[N] = {};
+    for (int i = lane; i < n_in; i += 32) {
+        const float v = to_f(wr[i]);
+#pragma unroll
+        for (int c = 0; c < N; ++c) s[c] += v * x[(size_t) c * n_in + i];
+    }
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+        const float v = warp_sum(s[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
 }
 
 // x moved by a millionth, up or down (MANTISSA_G4_CHECK)
@@ -1226,7 +1233,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
                                                    unsigned long long* __restrict__ gdptr, int32_t* __restrict__ gst,
                                                    int32_t* __restrict__ ng, int32_t* __restrict__ etok,
                                                    int32_t* __restrict__ edst, int32_t* m_pid, float* m_pw, float* m_z,
-                                                   Bell* bell, uint32_t* seq, int32_t* __restrict__ log) {
+                                                   Bell* bell, uint32_t* seq, int32_t* __restrict__ log) { STRATA_PDL_ENTRY();
     __shared__ int cnt[kRouteMaxE], coff[kRouteMaxE], start[kRouteMaxE];
     __shared__ unsigned char pc[kRouteMaxE];
     __shared__ int any_off;
@@ -1421,7 +1428,7 @@ __global__ void __launch_bounds__(256) k_stage_experts(const int32_t* __restrict
 __global__ void __launch_bounds__(256) k_moe_mix(const int32_t* __restrict__ pgpu, const float* __restrict__ pw,
                                                  const float* __restrict__ eo,
                                                  const int32_t* __restrict__ toff, const float* m_moe, Bell* bell,
-                                                 const uint32_t* seq, float* __restrict__ moe, int K, int E) {
+                                                 const uint32_t* seq, float* __restrict__ moe, int K, int E) { STRATA_PDL_ENTRY();
     const int t = blockIdx.x;
     const bool off = toff[t] != 0;
     if (off) {
@@ -1987,10 +1994,11 @@ struct Engine {
         dec.last = last;
         dec.scale = scale;
         const int tb = g4pa::NQ / hb;
-        g4pa::k_prompt_attn<D, DR, true, true><<<dim3((T + tb - 1) / tb, Hq / hb, n), D / 2, sizeof(g4pa::Smem<D / 64, DR>), s>>>(
-            qq, (const uint16_t*) K, (const uint16_t*) V, {out, (size_t) Hq * D, D}, T, Hq, Hk, hb, pos0, window, ring, sinks,
-            q2, (const uint16_t*) K2, dec);
-        if (n > 1) k_attn_merge<<<dim3(Hq, T), TB, 0, s>>>(attn_part, out, Hq, D, n, sinks);
+        strata::kernels::pdl::launch(g4pa::k_prompt_attn<D, DR, true, true>, dim3((T + tb - 1) / tb, Hq / hb, n), dim3(D / 2),
+                                     sizeof(g4pa::Smem<D / 64, DR>), s, qq, (const uint16_t*) K, (const uint16_t*) V,
+                                     g4pa::RowsOut{out, (size_t) Hq * D, (size_t) D}, T, Hq, Hk, hb, pos0, window, ring, sinks, q2,
+                                     (const uint16_t*) K2, dec);
+        if (n > 1) strata::kernels::pdl::launch(k_attn_merge, dim3(Hq, T), dim3(TB), 0, s, attn_part, out, Hq, D, n, sinks);
         return true;
     }
     bool attn_split_d(int D, const float* qq, const void* K, const void* V, float* out, int T, int Hq, int Hk, int pos0,
@@ -2191,7 +2199,14 @@ struct Engine {
         check_cmp(y, chk_buf, n, "product", type, n_in, n_out, ncols);
     }
 
-    // Y = W X the decode's way: native_mmvq 8 columns at a time (F32 / F16 / BF16: a column at a time)
+    // (cols of 1 to 8: a row of W read once for all of them)
+    template <typename W, int N = 8> void mv_plain(const W* p, const float* xin, float* yout, int n_in, int n_out, int cols) {
+        if constexpr (N > 1)
+            if (cols < N) return mv_plain<W, N - 1>(p, xin, yout, n_in, n_out, cols);
+        strata::kernels::pdl::launch(k_mv_plain<W, N>, dim3((n_out + 7) / 8), dim3(256), 0, s, p, xin, yout, n_in, n_out);
+    }
+
+    // Y = W X the decode's way: native_mmvq 8 columns at a time (F32 / F16 / BF16 in k_mv_plain)
     void mv_vec(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols,
                 bool same_x = false) {
         for (int c0 = 0; c0 < ncols; c0 += 8) {
@@ -2202,13 +2217,9 @@ struct Engine {
             case 0:
             case 1:
             case 30:
-                for (int j = 0; j < nc; ++j) {
-                    const float* xj = xc + (size_t) j * n_in;
-                    float* yj = yc + (size_t) j * n_out;
-                    if (type == 0) k_mv_plain<float><<<(n_out + 7) / 8, 256, 0, s>>>((const float*) p, xj, yj, n_in, n_out);
-                    else if (type == 1) k_mv_plain<__half><<<(n_out + 7) / 8, 256, 0, s>>>((const __half*) p, xj, yj, n_in, n_out);
-                    else k_mv_plain<__nv_bfloat16><<<(n_out + 7) / 8, 256, 0, s>>>((const __nv_bfloat16*) p, xj, yj, n_in, n_out);
-                }
+                if (type == 0) mv_plain((const float*) p, xc, yc, n_in, n_out, nc);
+                else if (type == 1) mv_plain((const __half*) p, xc, yc, n_in, n_out, nc);
+                else mv_plain((const __nv_bfloat16*) p, xc, yc, n_in, n_out, nc);
                 break;
             default:
                 quant(xc, n_in, nc, same_x && ncols <= 8);
@@ -2257,7 +2268,7 @@ struct Engine {
     }
 
     void rms(const float* xin, const float* w, float* yout, int n, int rows = 1, float scale = 1.0f) {
-        k_rms<<<rows, TB, 0, s>>>(xin, w, yout, n, c.eps, scale);
+        strata::kernels::pdl::launch(k_rms, dim3(rows), dim3(TB), 0, s, xin, w, yout, n, c.eps, scale);
     }
 
     void load(const std::string& path, double cache_gb) {
@@ -4067,7 +4078,7 @@ struct Engine {
         const bool pcie = l.pinned && !l.cpu_ok;
         const bool staged = stage && pcie && l.gu_bytes % 16 == 0 && l.dn_bytes % 16 == 0;
         const int list2 = staged ? dev_cap + 1 : 0;
-        k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, c.sigmoid ? 1 : 0,
+        strata::kernels::pdl::launch(k_route_dev, dim3(1), dim3(256), 0, s, rl, T, NE, K, c.norm_topk ? 1 : 0, c.sigmoid ? 1 : 0,
                                       d_ebias ? d_ebias + (size_t) li * NE : nullptr, c.n_group, c.n_group_used,
                                       d_dscale + (size_t) li * NE, c.w_scale, tb,
                                       l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off,
@@ -4099,7 +4110,7 @@ struct Engine {
             else stage_on(s);
             grouped(list2, d_ng + 1, std::min(kRouteMaxE, T * K));
         }
-        k_moe_mix<<<dim3(T, 4), 256, 0, s>>>(d_pgpu, d_pw, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
+        strata::kernels::pdl::launch(k_moe_mix, dim3(T, 4), dim3(256), 0, s, d_pgpu, d_pw, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
     }
 
     void dump_vec(std::vector<float>& to, const float* dev, int n) {
@@ -4222,7 +4233,7 @@ struct Engine {
                 const int sub = l.swa && l.slots < max_ctx ? l.slots - c.window : T;
                 const bool qkv_fused = rope_tab && dev_pass && T <= sub && (n_rot / 2) <= 256;
                 if (qkv_fused) {   // (norms, rope and the KV cache's rows in one launch)
-                    k_qkv_post<<<dim3(Hq + 2 * Hk, T), TB, 0, s>>>(q, kk, vv, l.q_norm, l.k_norm, Hq, Hk, D, c.eps,
+                    strata::kernels::pdl::launch(k_qkv_post, dim3(Hq + 2 * Hk, T), dim3(TB), 0, s, q, kk, vv, l.q_norm, l.k_norm, Hq, Hk, D, c.eps,
                                                                     rope_tab + (l.swa ? 0 : (size_t) cpu_max_t * 256),
                                                                     n_rot, l.Kc, l.Vc, p0, l.slots, dp, l.norms,
                                                                     l.neox, l.qscale);
@@ -4297,7 +4308,7 @@ struct Engine {
                                 qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk, p0 + t0, l.swa ? c.window : 0, l.slots,
                                 0x7fffffff, span_lo, span_hi, ns, pt, dp, l.sinks);
                         }
-                        if (ns > 1 && !split) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns, l.sinks);
+                        if (ns > 1 && !split) strata::kernels::pdl::launch(k_attn_merge, dim3(Hq, n), dim3(TB), 0, s, attn_part, at, Hq, D, ns, l.sinks);
                         if (check_on() && !gmode && (size_t) n * Hq * D <= chk_cap) {
                             // (MANTISSA_G4_CHECK: a decode pass's attention against k_attn in one block a head, the
                             // reference the prompt's kernels are checked with too)
@@ -4313,19 +4324,19 @@ struct Engine {
             }
             if (c.gemma) {
                 if (fuse_norms)
-                    k_g4_mid<<<T, TB, 0, s>>>(h, o, l.post_attn, a, l.ffn_norm, y, l.router_scale,
+                    strata::kernels::pdl::launch(k_g4_mid, dim3(T), dim3(TB), 0, s, h, o, l.post_attn, a, l.ffn_norm, y, l.router_scale,
                                                1.0f / std::sqrt((float) E), rt, l.pre_ffw2, z, E, c.eps);
                 else
-                    k_add_rms<<<T, TB, 0, s>>>(h, o, l.post_attn, a, E, c.eps, nullptr);
+                    strata::kernels::pdl::launch(k_add_rms, dim3(T), dim3(TB), 0, s, h, o, l.post_attn, a, E, c.eps, nullptr);
             } else {
-                k_add<<<nblk(T * E), TB, 0, s>>>(h, o, a, T * E);
+                strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, h, o, a, T * E);
             }
             mark(0);
             chk_what = "dense MLP";
             auto dense_mlp = [&] {   // Gemma 4's dense MLP, beside the experts on the same input
                 if (!fuse_norms) rms(a, l.ffn_norm, y, E, T);
                 mv_same({{&l.gate, g1}, {&l.up, u1}}, y, T);
-                k_gelu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
+                strata::kernels::pdl::launch(k_gelu_mul, dim3(nblk(T * l.gate.n_out)), dim3(TB), 0, s, g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
                 if (!fuse_norms) rms(mlp, l.post_ffw1, mlp, E, T);
             };
@@ -4336,9 +4347,9 @@ struct Engine {
             if (l.dense) {   // a dense SwiGLU layer: h = a + down(silu(gate y) * up y), y = rms(a) * ffn_norm
                 rms(a, l.ffn_norm, y, E, T);
                 mv_same({{&l.gate, g1}, {&l.up, u1}}, y, T);
-                k_silu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
+                strata::kernels::pdl::launch(k_silu_mul, dim3(nblk(T * l.gate.n_out)), dim3(TB), 0, s, g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
-                k_add<<<nblk(T * E), TB, 0, s>>>(a, mlp, h, T * E);
+                strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, mlp, h, T * E);
                 mark(3);
                 if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
                 continue;
@@ -4355,7 +4366,7 @@ struct Engine {
             // the shared experts (a plain MoE's), on the experts' input: in a dev pass while the CPU computes its experts
             auto shared_experts = [&] {
                 mv_same({{&l.shg, g1}, {&l.shu, u1}}, z, T);
-                k_silu_mul<<<nblk(T * l.shg.n_out), TB, 0, s>>>(g1, u1, m1, T * l.shg.n_out);
+                strata::kernels::pdl::launch(k_silu_mul, dim3(nblk(T * l.shg.n_out)), dim3(TB), 0, s, g1, u1, m1, T * l.shg.n_out);
                 mv(l.shd, m1, mlp, T);
             };
             const bool shared_early = !c.gemma && dev_pass && l.shg.p;
@@ -4621,22 +4632,22 @@ struct Engine {
                         lane_prompt_jobs += (long) cpu_jobs.size();
                     }
                     CK(cudaMemcpyAsync(d_moe_cpu, h_moe, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
-                    k_add<<<nblk(T * E), TB, 0, s>>>(moe, d_moe_cpu, moe, T * E);
+                    strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, moe, d_moe_cpu, moe, T * E);
                 }
             }
             mark(3);
             if (c.gemma && fuse_norms) {
-                k_g4_end<<<T, TB, 0, s>>>(mlp, moe, a, l.post_ffw1, l.post_ffw2, l.post_ffw, f, h, E, c.eps, l.out_scale);
+                strata::kernels::pdl::launch(k_g4_end, dim3(T), dim3(TB), 0, s, mlp, moe, a, l.post_ffw1, l.post_ffw2, l.post_ffw, f, h, E, c.eps, l.out_scale);
             } else if (c.gemma) {
                 rms(moe, l.post_ffw2, moe, E, T);
-                k_add<<<nblk(T * E), TB, 0, s>>>(mlp, moe, f, T * E);
-                k_add_rms<<<T, TB, 0, s>>>(a, f, l.post_ffw, h, E, c.eps, l.out_scale);
+                strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, mlp, moe, f, T * E);
+                strata::kernels::pdl::launch(k_add_rms, dim3(T), dim3(TB), 0, s, a, f, l.post_ffw, h, E, c.eps, l.out_scale);
             } else {
                 if (l.shg.p) {   // the shared experts, on the experts' input
                     if (!shared_early) shared_experts();
-                    k_add<<<nblk(T * E), TB, 0, s>>>(moe, mlp, moe, T * E);
+                    strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, moe, mlp, moe, T * E);
                 }
-                k_add<<<nblk(T * E), TB, 0, s>>>(a, moe, h, T * E);
+                strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, moe, h, T * E);
             }
             if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
         }
@@ -4933,7 +4944,7 @@ struct Engine {
         rms(hrows, nx_hnorm, o, E, Tn);
         mv(nx_eh_e, x, h, Tn);
         mv(nx_eh_h, o, emb, Tn);
-        k_add<<<nblk(Tn * E), TB, 0, s>>>(h, emb, h, Tn * E);
+        strata::kernels::pdl::launch(k_add, dim3(nblk(Tn * E)), dim3(TB), 0, s, h, emb, h, Tn * E);
     }
 
     // after a pass of the model over T tokens at pos0 (h its final rows, h_embd their embeddings): the block's rows at
@@ -5056,15 +5067,15 @@ struct Engine {
                     k_attn<<<dim3(Hq, 1, ns), TB, (size_t) (TB / 32) * l.D * 4, s>>>(
                         m_q, tl.Kc, tl.Vc, m_att, Hq, l.Hk, l.D, Hq / l.Hk, pos + i, l.swa ? m_window : 0, tl.slots, pos - 1,
                         -1, -1, ns, ns > 1 ? attn_part : nullptr);
-                    if (ns > 1) k_attn_merge<<<dim3(Hq, 1), TB, 0, s>>>(attn_part, m_att, Hq, l.D, ns);
+                    if (ns > 1) strata::kernels::pdl::launch(k_attn_merge, dim3(Hq, 1), dim3(TB), 0, s, attn_part, m_att, Hq, l.D, ns, nullptr);
                 }
                 mv(l.o, m_att, m_o);
-                k_add_rms<<<1, TB, 0, s>>>(m_x, m_o, l.post_attn, m_a, mE, c.eps, nullptr);
+                strata::kernels::pdl::launch(k_add_rms, dim3(1), dim3(TB), 0, s, m_x, m_o, l.post_attn, m_a, mE, c.eps, nullptr);
                 rms(m_a, l.ffn_norm, m_y, mE);
                 mv_same({{&l.gate, m_g}, {&l.up, m_u}}, m_y, 1);
-                k_gelu_mul<<<nblk(l.gate.n_out), TB, 0, s>>>(m_g, m_u, m_m, l.gate.n_out);
+                strata::kernels::pdl::launch(k_gelu_mul, dim3(nblk(l.gate.n_out)), dim3(TB), 0, s, m_g, m_u, m_m, l.gate.n_out);
                 mv(l.down, m_m, m_f);
-                k_add_rms<<<1, TB, 0, s>>>(m_a, m_f, l.post_ffw, m_x, mE, c.eps, l.out_scale);
+                strata::kernels::pdl::launch(k_add_rms, dim3(1), dim3(TB), 0, s, m_a, m_f, l.post_ffw, m_x, mE, c.eps, l.out_scale);
             }
             if (prof) CK(cudaEventRecord(m_pev[3 * i + 1], s));
             rms(m_x, m_out_norm, m_y, mE);
@@ -5137,8 +5148,8 @@ struct Engine {
     float4* d_best = nullptr;           // best_tokens' parts, [logit_rows][kBestParts]
     // each row's best token into tok, its chance into prob when not null (k_best_part)
     void best_tokens(const float* lg, int rows, int* tok, float* prob, float cap) {
-        k_best_part<<<dim3(kBestParts, rows), 256, 0, s>>>(lg, c.n_vocab, d_best, kBestParts, prob != nullptr, cap);
-        k_best_join<<<rows, 32, 0, s>>>(d_best, kBestParts, tok, prob);
+        strata::kernels::pdl::launch(k_best_part, dim3(kBestParts, rows), dim3(256), 0, s, lg, c.n_vocab, d_best, kBestParts, prob != nullptr, cap);
+        strata::kernels::pdl::launch(k_best_join, dim3(rows), dim3(32), 0, s, d_best, kBestParts, tok, prob);
     }
     float *d_aprob = nullptr, *h_aprob = nullptr;   // the chance of a guess's best token (the model's own MTP block)
     int *d_amax = nullptr, *h_amax = nullptr, *d_topi = nullptr, *h_topi = nullptr;
@@ -5220,6 +5231,7 @@ struct LookupGate {
 
 int main(int argc, char** argv) {
     strata::platform::no_power_throttling();
+    strata::kernels::pdl::wanted();
     std::string model, tokens, dump, trace;
     int gen = 0, max_ctx = 4096, chunk = 256, cpu_threads = -1, prompt_chunk = -1;
     bool overlap = true, attn_blocks = false, any_arch = false;
