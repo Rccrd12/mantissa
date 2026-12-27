@@ -2066,7 +2066,6 @@ struct Engine : RowBufs {
         if (mtp) {
             mtp_used = env_int("NEMO_MTP_EXPERTS", step_on ? std::min(3, n_used) : n_used, 0, n_used);
             mtp_vocab = env_int("NEMO_MTP_VOCAB", 32768, 1024, 1 << 20) / 1024 * 1024;
-            mtp_draw = env_on("NEMO_MTP_DRAW", false);
             if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
             m_hin = dalloc((size_t) (std::max(rows_cfg, SMALL_T) + GRAPH_T + MTP_REST_ROWS) * E);
             logits_all = dalloc((size_t) (GRAPH_T) * n_vocab);
@@ -4632,7 +4631,7 @@ struct Engine : RowBufs {
             std::vector<int> tk = pend_tok;
             tk.push_back(a);
             mtp_step(tk.data(), m_hin, pend_n, pend_pos, true);
-            d[0] = guess_of(prob, 0);
+            d[0] = guess_of(prob);
         }
         // (mtp_p: a guess the head gives less than this probability ends the guesses there, the round checking
         // only those before it, none at all for the first: each checked token picks experts of its own, which the CPU
@@ -4641,7 +4640,7 @@ struct Engine : RowBufs {
         for (int j = 1; j < D; ++j) {
             CK(cudaMemcpyAsync(m_hin, m_out + (size_t) m_out_row * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
             mtp_step(&d[j - 1], m_hin, 1, P - 1 + j, true);
-            d[j] = guess_of(prob, j);
+            d[j] = guess_of(prob);
             if (prob < mtp_p) {
                 D = j;
                 break;
@@ -4681,54 +4680,15 @@ struct Engine : RowBufs {
         pend_tok.assign(d.begin(), d.begin() + k);
         return out;
     }
-    // the head's guess for the token `ahead` after the next one, and its chance
-    //   NEMO_MTP_DRAW=1  drawn from its chances with the random number that token will be drawn with (not at temperature 0)
-    bool mtp_draw = false;
-    std::function<int(const float*, int, int, float&)> guess_draw;
-    int guess_of(float& p, int ahead) const {
-        const int nv = std::min(mtp_vocab, n_vocab), row = guess_draw ? guess_draw(dlog, nv, ahead, p) : g4cpu::peak(dlog, nv, &p);
+    // the head's guess, and its probability in p
+    int guess_of(float& p) const {
+        const int row = g4cpu::peak(dlog, std::min(mtp_vocab, n_vocab), &p);
         return row_is_word() ? row : head_words[row];
     }
     bool row_is_word() const { return head_words.empty() || mtp_vocab >= n_vocab; }   // (of dlog)
 
 #include "guess_round.inc"
 
-    // what the app's own sampling keeps of a row of logits (temperature 0.7, top-p 0.95), the likeliest first
-    static std::vector<std::pair<int, double>> usual(const float* lg, int n) {
-        std::vector<int> ids;
-        g4cpu::largest(lg, n, 64, ids);
-        std::vector<std::pair<int, double>> r;
-        double all = 0, sum = 0;
-        for (int i : ids) r.emplace_back(i, std::exp(((double) lg[i] - lg[ids[0]]) / 0.7)), all += r.back().second;
-        size_t k = 0;
-        while (k < r.size() && sum < 0.95 * all) sum += r[k++].second;
-        r.resize(k);
-        for (auto& x : r) x.second /= sum;
-        return r;
-    }
-    // how often a draw from p is the one from q: their likeliest-first shares under the same random number, the same noise on
-    // every token (the largest of log p + noise), and the most that any rule gives
-    static void drawn_alike(const std::vector<std::pair<int, double>>& p, const std::vector<std::pair<int, double>>& q, double* sum) {
-        double a = 0;
-        for (const auto& [i, x] : p) {
-            double b = 0, most = 0;
-            for (const auto& [j, y] : q) {
-                if (i == j) {
-                    sum[0] += std::max(0.0, std::min(a + x, b + y) - std::max(a, b));
-                    sum[2] += std::min(x, y);
-                    for (const auto& [k, z] : p) {
-                        const auto it = std::find_if(q.begin(), q.end(), [&, k = k](const auto& o) { return o.first == k; });
-                        most += std::max(z / x, it == q.end() ? 0.0 : it->second / y);
-                    }
-                    for (const auto& [k, z] : q)
-                        if (std::none_of(p.begin(), p.end(), [&, k = k](const auto& o) { return o.first == k; })) most += z / y;
-                    sum[1] += 1 / most;
-                }
-                b += y;
-            }
-            a += x;
-        }
-    }
     // --check-guesses: the text's last n tokens a step at a time, and the three the head would guess before each.  How often
     // they are the text's own (each where the ones before it were), whatever their confidence, and the trunk's own choice
     void guess_check(const std::vector<int>& toks, int n) {
@@ -4738,22 +4698,19 @@ struct Engine : RowBufs {
         prefill(toks.data(), from, 0);
         const int nv = std::min(mtp_vocab, n_vocab);
         long tried[3] = {}, held[3] = {}, top = 0, reach = 0, bin_n[10] = {}, bin_ok[10] = {};
-        double chance = 0, ms = 0, hot = 0, alike[3] = {};
+        double chance = 0, ms = 0;
         for (int q = from; q + 3 < end; ++q) {
             int g[3];
             float conf[3];
             const double t0 = now_s();
             pend_tok.push_back(toks[q]);
             mtp_step(pend_tok.data(), m_hin, pend_n, pend_pos, true);
-            g[0] = guess_of(conf[0], 0);
+            g[0] = guess_of(conf[0]);
             ms += (now_s() - t0) * 1e3;
-            auto mine = usual(dlog, nv);
-            if (!row_is_word())
-                for (auto& m : mine) m.first = head_words[m.first];
             for (int j = 1; j < 3; ++j) {
                 CK(cudaMemcpyAsync(m_hin, m_out + (size_t) m_out_row * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
                 mtp_step(g + j - 1, m_hin, 1, q - 1 + j, true);
-                g[j] = guess_of(conf[j], j);
+                g[j] = guess_of(conf[j]);
             }
             step_batch(&toks[q], 1, q, true);
             CK(cudaMemcpyAsync(m_hin, hid_b, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
@@ -4766,9 +4723,6 @@ struct Engine : RowBufs {
             double all = 0;
             for (int i = 0; i < n_vocab; ++i) all += std::exp((double) lg[i] - lg[best]);
             chance += std::exp((double) lg[g[0]] - lg[best]) / all;
-            const auto its = usual(lg, n_vocab);
-            for (const auto& [i, x] : its) hot += i == g[0] ? x : 0;
-            drawn_alike(its, mine, alike);
             top += g[0] == best;
             reach += (row_is_word() ? toks[q + 1] : head_row[toks[q + 1]]) < nv;
             ++bin_n[b];
@@ -4784,9 +4738,6 @@ struct Engine : RowBufs {
                     "%.1f%%, its chance there %.3f; %.1f%% of the text in the head's %d words; %d experts, %.2f ms a guess\n", held[0], tried[0],
                     100 * held[0] / all, 100.0 * held[1] / std::max(1L, tried[1]), 100.0 * held[2] / std::max(1L, tried[2]), 100 * top / all,
                     chance / all, 100 * reach / all, nv, mtp_used, ms / all);
-        std::printf("guesses at temperature 0.7 and top-p 0.95: the likeliest word is the one drawn %.1f%% of the times; a word drawn from the "
-                    "head's own chances %.1f%% with the trunk's random number, %.1f%% with the same noise on every word, %.1f%% at most\n",
-                    100 * hot / all, 100 * alike[0] / all, 100 * alike[1] / all, 100 * alike[2] / all);
         std::printf("guesses by confidence, how many held (of):");
         for (int b = 0; b < 10; ++b) std::printf(" %.1f %.0f%% (%ld)", b / 10.0, 100.0 * bin_ok[b] / std::max(1L, bin_n[b]), bin_n[b]);
         std::printf("\n");
@@ -5635,32 +5586,30 @@ int main(int argc, char** argv) {
         std::vector<int> recent(ids.end() - std::min<size_t>(ids.size(), (size_t) std::max(pen_n, 0)), ids.end());
         std::vector<float> lg_pen;
         std::vector<int> all;   // (the most likely tokens, the first one first)
-        // a token from a row of n logits: penalties, temperature, top-k / min-p / top-p, and r's next number (share: its chance)
-        auto draw = [&](const float* logits_in, int n, std::mt19937_64& r_from, float* share) {
+        // the next token from a position's logits: penalties, temperature, top-k / min-p / top-p, the thinking budget
+        auto sample = [&](const float* logits_in) {
             int t;
             const bool pens = pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f);
             if (temp <= 0.0f && !pens) {
-                t = g4cpu::peak(logits_in, n, share);
+                t = g4cpu::peak(logits_in, e.n_vocab);
             } else {
                 const float* lg = logits_in;
                 if (pens) {
-                    lg_pen.assign(logits_in, logits_in + n);
+                    lg_pen.assign(logits_in, logits_in + e.n_vocab);
                     lg = lg_pen.data();
                     std::unordered_map<int, int> cnt;
                     for (int r : recent) ++cnt[r];
-                    for (auto& [id, times] : cnt) {
-                        const int at = n == e.n_vocab || e.row_is_word() ? id : e.head_row[id];
-                        if (at >= n) continue;
-                        float& v = lg_pen[at];
+                    for (auto& [id, n] : cnt) {
+                        float& v = lg_pen[id];
                         v = v > 0 ? v / pen_rep : v * pen_rep;
-                        v -= pen_freq * times + pen_pres;
+                        v -= pen_freq * n + pen_pres;
                     }
                 }
                 if (temp <= 0.0f) {
-                    t = g4cpu::peak(lg, n, share);
+                    t = g4cpu::peak(lg, e.n_vocab);
                 } else {
                     const int K = 64;
-                    g4cpu::largest(lg, n, K, all);
+                    g4cpu::largest(lg, e.n_vocab, K, all);
                     const int kk = (top_k > 0 && top_k < K) ? top_k : K;
                     std::vector<double> pr(kk);
                     double z = 0;
@@ -5678,19 +5627,12 @@ int main(int argc, char** argv) {
                     }
                     double zk = 0;
                     for (int i = 0; i < keepn; ++i) zk += pr[i];
-                    double r = std::uniform_real_distribution<double>(0.0, zk)(r_from);
-                    int at = keepn - 1;
+                    double r = std::uniform_real_distribution<double>(0.0, zk)(rng);
+                    t = all[keepn - 1];
                     for (int i = 0; i < keepn; ++i)
-                        if ((r -= pr[i]) <= 0) { at = i; break; }
-                    t = all[at];
-                    if (share != nullptr) *share = (float) (pr[at] / zk);
+                        if ((r -= pr[i]) <= 0) { t = all[i]; break; }
                 }
             }
-            return t;
-        };
-        // the next token from a position's logits: drawn, and the thinking budget
-        auto sample = [&](const float* logits_in) {
-            int t = draw(logits_in, e.n_vocab, rng, nullptr);
             if (force_end) {
                 t = (int) think_end;
                 force_end = false;
@@ -5710,15 +5652,6 @@ int main(int argc, char** argv) {
             ++n_out;
         };
         const long acc0 = e.mtp_accepted, off0 = e.mtp_drafted;
-        // (the head's guess drawn as the token it guesses will be, with the same random number: the two are the same more often
-        // than the likeliest word is the one drawn, and the text is what it would be without guesses)
-        e.guess_draw = nullptr;
-        if (e.mtp_draw && temp > 0.0f)
-            e.guess_draw = [&](const float* lg, int n, int ahead, float& share) {
-                std::mt19937_64 then = rng;
-                then.discard((unsigned long long) ahead);
-                return draw(lg, n, then, &share);
-            };
         if (e.guesses() && max_new > 0) {
             // (each step emits the guesses the sampler agrees with and one token more)
             int a = sample(e.h_logits.data());
