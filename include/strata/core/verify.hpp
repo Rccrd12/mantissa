@@ -204,6 +204,11 @@ private:
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, bool ar, std::string& err);
     static constexpr int kProfPer = 32;              // stamps per layer
+    // MANTISSA_GUESS=1: how much of a layer's experts its router says one read earlier (kernels/guess.hpp).  Two guesses:
+    // [0] once the layer before is complete, [1] while the window still waits for that layer's CPU experts
+    void* guess_ = nullptr;
+    float *g_logits_[2] = {}, *g_mixed_ = nullptr, *g_inj_ = nullptr, *g_lo_ = nullptr, *g_rs_ = nullptr, *g_xn_ = nullptr;
+    unsigned long long* g_count_ = nullptr;
     bool prof_on_ = false;
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
     std::vector<unsigned long long> prof_h_;

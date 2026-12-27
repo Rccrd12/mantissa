@@ -18,6 +18,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/guess.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_nvfp4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -150,6 +151,7 @@ Verifier::~Verifier() {
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     if (cs_) cudaStreamSynchronize(cs_);
+    if (guess_) cudaFree(guess_);
     for (auto& with : exec_)
         for (auto& e : with)
             if (e) cudaGraphExecDestroy(e);
@@ -320,6 +322,20 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
+    if (const char* e = std::getenv("MANTISSA_GUESS"); e != nullptr && *e == '1' && g.n_expert == 256) {
+        auto cut = [&](Bump& b) {
+            for (float*& l : g_logits_) l = b.take<float>(T * (uint64_t) g.n_expert);
+            g_mixed_ = b.take<float>(T * N); g_inj_ = b.take<float>(T * HC); g_lo_ = b.take<float>(T * (uint64_t) g.hc_lr);
+            g_rs_ = b.take<float>(T * HC); g_xn_ = b.take<float>(T * HC * N);
+            g_count_ = b.take<unsigned long long>(2 * strata::kernels::kGuessCounts);
+        };
+        Bump size, at;
+        cut(size);
+        if (cudaMalloc(&guess_, size.used) != cudaSuccess) { err = "verify: MANTISSA_GUESS's buffers do not fit"; return false; }
+        cudaMemset(guess_, 0, size.used);
+        at.base = (uint8_t*) guess_;
+        cut(at);
+    }
     Bump real;
     real.base = (uint8_t*) arena_;
     carve(real);
@@ -462,6 +478,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         }
     }
 
+    // MANTISSA_GUESS: layer l's router on the streams as they are now
+    auto guess = [&](int64_t l, float* scores) -> bool {
+        const LayerView v(wt, l);
+        const WeightRef *wn = need(v, "hc_ffn_norm.weight", err), *wd = need(v, "hc_ffn_down.weight", err),
+                        *wu = need(v, "hc_ffn_up.weight", err), *wi = need(v, "hc_ffn_inject.weight", err),
+                        *wr = need(v, "ffn_gate_inp.weight", err);
+        if (!wn || !wd || !wu || !wi || !wr) return false;
+        FusedGrArgs fa[kFusedGrMaxT];
+        for (int t = 0; t < T; ++t) {
+            FusedGrArgs& a = fa[t];
+            a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
+            a.w_norm = (const float*) wn->data; a.w_down = hc_bytes(wd); a.w_up = hc_bytes(wu); a.w_inject = hc_bytes(wi);
+            a.q8 = hc_q8(wd); a.eps = EPS; a.lo = g_lo_ + t * g.hc_lr; a.rs = g_rs_ + t * HC;
+            a.inject_out = g_inj_ + t * HC; a.mixed = g_mixed_ + t * N;
+            a.n_embd = (int) g.n_embd; a.hc_lr = (int) g.hc_lr;
+        }
+        fused_gr_read_multi(fa, T, g_xn_, cs);
+        for (int t = 0; t < T; ++t)
+            bf16_gemv_fp32_mmvf(g_mixed_ + t * N, (const uint16_t*) wr->data, scores + t * NE, (int) N, (int) NE, cs);
+        return true;
+    };
+
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l) -> bool {
         const int n = T;
@@ -524,6 +562,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         gr_read_group(0, pending, inj2_, inj_);
+        if (g_count_ != nullptr && !guess(l, g_logits_[0])) return false;
         stamp(l, 1);
         if (df_taps_ != nullptr && !df_output_)   // --dflash2: this layer's block input is a target layer's tap
             for (size_t k = 0; k < df_targets_.size(); ++k)
@@ -720,6 +759,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
+        for (int k = 0; g_count_ != nullptr && k < (l > lb_ ? 2 : 1); ++k)
+            guess_count(g_logits_[k], ids_, hits_.d_res + l * g.n_expert, T, (int) K, g_count_ + k * kGuessCounts, cs);
         if (ar) {   // every expert in VRAM: the plan on the device, no doorbell (the host is not asked)
             resident_plan(ids_, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -832,6 +873,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 grouped(p_ptr2, p_start2, p_counts + 2, hit_out);
             }
             stamp(l, 22);
+            if (g_count_ != nullptr && l + 1 < le_ && !guess(l + 1, g_logits_[1])) return false;
             wait_flag_ge(m_flag_, ring, cs);                   // the CPU's share is in the mapped rows
             stamp(l, 23);
             // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
@@ -1241,6 +1283,23 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!ar_said_) {
             ar_said_ = true;
             std::fprintf(stderr, "mantissa verify: every expert in VRAM: the windows run without the host between layers\n");
+        }
+    }
+    if (g_count_ != nullptr && windows % 100 == 99) {
+        using namespace strata::kernels;
+        unsigned long long c[2 * kGuessCounts];
+        cudaMemcpy(c, g_count_, sizeof c, cudaMemcpyDeviceToHost);
+        for (int k = 0; k < 2; ++k) {
+            const unsigned long long* p = c + k * kGuessCounts;
+            std::fprintf(stderr, "mantissa guess %s: %lld windows, %.2f experts a layer not in the VRAM;",
+                         k == 0 ? "before the attention" : "while the layer before waits", (long long) windows + 1,
+                         (double) p[1] / (double) (windows + 1) / (double) (le_ - lb_ - k));
+            for (int m = 0; m < kGuessWidths; ++m)
+                std::fprintf(stderr, " best %d: %.1f%% of all, %.1f%% of those, %.2f for nothing;", kGuessWidth[m],
+                             100.0 * (double) p[2 + m] / (double) std::max(p[0], 1ull),
+                             100.0 * (double) p[2 + kGuessWidths + m] / (double) std::max(p[1], 1ull),
+                             (double) p[2 + 2 * kGuessWidths + m] / (double) (windows + 1) / (double) (le_ - lb_ - k));
+            std::fprintf(stderr, "\n");
         }
     }
     if (prof_on_) {       // the window's GPU stage stamps
