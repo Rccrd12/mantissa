@@ -41,6 +41,7 @@ SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
 CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity", "dense_tc_parity", "fused_gr_q8_parity", "expert_cache_lend_test", "qsa_scores_multi_parity"),
           "pulito": ("sampler_parity", "resident_plan_parity", "head2_parity", "gyro_experts_parity", "dense_tc_parity", "fused_gr_q8_parity", "expert_cache_lend_test", "qsa_scores_multi_parity", "tq_native_test")}
+CHECKS["bozza"] = CHECKS["nuovo"]   # (the 2.2.0 draft's engine, PR 241)
 EXTRA = {"prova": ("tq_banco", "cache_banco", "cpu_banco", "pdl_banco", "cache_sim")}
 T0 = time.time()
 
@@ -55,7 +56,8 @@ def costruisci(a):
     if steps.count("--target mantissa ") != 2 or "-DSTRATA_BUILD_TESTS=OFF" not in steps:
         sys.exit("costruisci-misure.bat doesn't build the engine alone, as expected")
     steps = steps.replace("-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_BUILD_TESTS=ON")   # (the checks; only more programs)
-    git("fetch", "-q", "origin", f"+{BRANCH}:refs/remotes/origin/{BRANCH}")
+    for branch in (BRANCH, *(["claude/project-thread-w0irea"] if kind == "bozza" else [])):
+        git("fetch", "-q", "origin", f"+{branch}:refs/remotes/origin/{branch}")
     git("checkout", "-q", "--force", "--detach", a.commit)
     mine = SRC / "costruisci-finale.bat"
     mine.write_text(steps.replace("--target mantissa ", f"--target mantissa {' '.join(CHECKS[kind] + EXTRA.get(kind, ()))} "), encoding="utf-8")
