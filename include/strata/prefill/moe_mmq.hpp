@@ -84,6 +84,8 @@ public:
     /// the plain product's values through a SwiGLU kernel built without fast math, bit for bit.  Only where
     /// glu_supported(p.type, n_ff).
     void run_glu(const Product& p, float limit, void* stream);
+    /// The same with gelu(gate) * up, ggml_gelu's tanh form, no clamp.
+    void run_geglu(const Product& p, void* stream) { run_glu(p, -1.0f, stream); }
 
 private:
     void* ctx_ = nullptr;

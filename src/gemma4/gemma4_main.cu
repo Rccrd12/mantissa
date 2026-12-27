@@ -4025,9 +4025,11 @@ struct Engine {
         gl.x = z; gl.tok = d_grp; gl.row = d_grp + np; gl.wt = (const float*) (d_grp + 2 * (size_t) np);
         gl.ints = d_grp + 3 * (size_t) np; gl.ids = mq_ids; gl.xq = gl.hq = mq_x;
         gl.up = gu; gl.hidden = act; gl.down = eo; gl.sum = moe;
-        // (MANTISSA_G4_GROUP_GLU=0: the SwiGLU by a kernel of its own, the same values)
+        // (MANTISSA_G4_GROUP_GLU=0: the gate's activation by a kernel of its own - SiLU's the same values, GELU's to a rounding)
         static const bool glu_on = [] { const char* v = std::getenv("MANTISSA_G4_GROUP_GLU"); return !v || v[0] != '0'; }();
-        gl.swiglu = glu_on && c.silu && strata::prefill::mmq::glu_supported(l.gu_type, ffe);
+        const bool glu = glu_on && strata::prefill::mmq::glu_supported(l.gu_type, ffe);
+        gl.swiglu = glu && c.silu;
+        gl.geglu = glu && !c.silu;
         for (const strata::moe::Group& g : groups) {
             strata::moe::GroupSlots from{};
             int64_t at[strata::moe::GROUP_MAX];   // (from the first one's slot to each)

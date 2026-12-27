@@ -50,8 +50,9 @@ struct GroupLayer {
     const int32_t* ids = nullptr;                // 0, 1, 2, ..: MMQ's rows
     void *xq = nullptr, *hq = nullptr;           // the products' quantized inputs (may be the same memory)
     float *up = nullptr, *hidden = nullptr, *down = nullptr;   // up's rows, what `act` makes of them, down's
-    bool swiglu = false;                         // `act` is silu(gate) * up, its rows gate then up, and glu_supported(up_type, n_ff):
-                                                 // up's product writes hidden at once, neither `up` nor `act` used
+    // `act` is silu(gate) * up, or gelu(gate) * up, its rows gate then up, and glu_supported(up_type, n_ff): up's product writes
+    // hidden at once, neither `up` nor `act` used
+    bool swiglu = false, geglu = false;
     float* sum = nullptr;                        // [T][n_embd]: added to
 };
 
@@ -67,9 +68,10 @@ void run_group_of(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const
     mq::quantize(l.x, l.tok + g.at, l.xq, l.up_type, l.n_embd, l.n_embd, g.rows, s);
     pr.w = weights(false); pr.type = l.up_type; pr.w_rows = l.n_up; pr.w_cols = l.n_embd;
     pr.xq = l.xq;
-    if (l.swiglu) {
+    if (l.swiglu || l.geglu) {
         pr.dst = l.hidden; pr.ld_dst = l.n_ff;
-        ctx.run_glu(pr, std::numeric_limits<float>::infinity(), s);
+        if (l.geglu) ctx.run_geglu(pr, s);
+        else ctx.run_glu(pr, std::numeric_limits<float>::infinity(), s);
     } else {
         pr.dst = l.up; pr.ld_dst = l.n_up;
         ctx.run(pr, s);
