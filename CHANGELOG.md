@@ -51,6 +51,13 @@ while the GPU computes the others, as it already did while writing. `MANTISSA_PR
 experts its prompt used already in the GPU's cache, and the cache follows the text more closely while it is written. Code
 gained most, 106 to 120 tok/s; Italian prose gained nothing.
 
+**Qwen4 35B A3B writes 10-16% faster on laptops with an RTX 50.** On an RTX 5070 Laptop Gyro-M-fast goes from 73.5 to 85.4
+tok/s on prose and from 128 to 144.5 on code, IQ3_XXS from 75.1 to 82.5 and from 114.9 to 133.2; the scores Gyro-M-fast
+gives a 3,500-word text are the same bits as before. The processor rests while it waits for the GPU instead of spinning,
+which leaves the GPU the power it lacked; the list of possible words is read in two passes, the second only for the likely
+ones; Gyro-M-fast's experts have faster kernels; and on code part of the experts outside the VRAM cross to the GPU when
+that ends sooner.
+
 **Qwen4 35B A3B's MTP drafter guesses up to 7 tokens a round instead of 2**, as many as pay on the text. Eight prompts
 write 92.8 tok/s on average with it, 89.9 with DFlash 2: it is ahead on prose, stories and chat, DFlash 2 on maths and long
 JSON. Saving a model's settings brings an older config to it.

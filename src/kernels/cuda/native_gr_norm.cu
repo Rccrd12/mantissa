@@ -22,6 +22,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 
 #include <cuda_runtime.h>
@@ -45,7 +46,7 @@ __device__ __forceinline__ float norm_warp_sum(float value) {
 template<int BlockSize>
 __global__ void weighted_rms_norm(const float* __restrict__ input,
                                    const float* __restrict__ gamma,
-                                   float* __restrict__ output, int n_cols, float epsilon) {
+                                   float* __restrict__ output, int n_cols, float epsilon) { STRATA_PDL_ENTRY();
     const int tid = threadIdx.x;
     const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
     input += row_offset;
@@ -91,9 +92,9 @@ void native_gr_rms_norm_weighted(const float* input, const float* gamma, float* 
     check_pointer(output);
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
     if (n_cols < 1024)
-        weighted_rms_norm<256><<<unsigned(n_rows), 256, 0, cuda_stream>>>(input, gamma, output, n_cols, epsilon);
+        strata::kernels::pdl::launch(weighted_rms_norm<256>, unsigned(n_rows), 256, 0, cuda_stream, input, gamma, output, n_cols, epsilon);
     else
-        weighted_rms_norm<1024><<<unsigned(n_rows), 1024, 0, cuda_stream>>>(input, gamma, output, n_cols, epsilon);
+        strata::kernels::pdl::launch(weighted_rms_norm<1024>, unsigned(n_rows), 1024, 0, cuda_stream, input, gamma, output, n_cols, epsilon);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess)
         throw std::runtime_error(std::string("native GR RMSNorm launch: ") + cudaGetErrorString(error));
