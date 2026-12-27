@@ -1954,6 +1954,11 @@ struct Engine {
     // k_attn's.  prompt_attn.cuh's kernel, or on a card before sm_80 k_attn_tc when it has the shared memory.
     // MANTISSA_G4_ATTN_TC=0: k_attn for every pass; 1: k_attn_tc.
     int attn_tc_on = -1, sm_count = 1;
+    // MANTISSA_G4_ATTN_F16=0: every sum of the prompt attention in FP32 (prompt_attn.cuh)
+    static bool attn_f16() {
+        static const bool on = [] { const char* v = std::getenv("MANTISSA_G4_ATTN_F16"); return !v || v[0] != '0'; }();
+        return on;
+    }
     template <int D>
     bool attn_prompt(const float* qq, const Layer& l, float* out, int T, int pos0) {
         const int Hq = c.n_head, rep = Hq / l.Hk;
@@ -1962,17 +1967,15 @@ struct Engine {
         attn_heads<D>(qq, out, (size_t) Hq * D, l.Kc, l.Vc, T, Hq, l.Hk, hb, pos0, l.swa ? c.window : 0, l.slots, l.sinks);
         return true;
     }
-    // MANTISSA_G4_ATTN_LO=0: a query as its FP16 rounding alone, a third fewer products
     template <int D>
     void attn_heads(const float* qq, float* out, size_t tok, const void* K, const void* V, int T, int Hq, int Hk, int hb, int pos0,
                     int window, int ring, const float* sinks) {
-        static const bool lo = [] { const char* v = std::getenv("MANTISSA_G4_ATTN_LO"); return !v || v[0] != '0'; }();
         const int tb = g4pa::NQ / hb;
         const dim3 grid((T + tb - 1) / tb, Hq / hb);
         const g4pa::RowsIn from{qq, tok, (size_t) D}, none{nullptr, 0, 0};
         const g4pa::RowsOut to{out, tok, (size_t) D};
         const uint16_t *k = (const uint16_t*) K, *v = (const uint16_t*) V;
-        if (lo)
+        if (attn_f16())
             g4pa::k_prompt_attn<D, 0, true><<<grid, D / 2, sizeof(g4pa::Smem<D / 64>), s>>>(
                 from, k, v, to, T, Hq, Hk, hb, pos0, window, ring, sinks, none, nullptr);
         else
@@ -2025,9 +2028,16 @@ struct Engine {
         int hb = 1;
         while (hb < g4pa::NQ && H % (2 * hb) == 0) hb *= 2;
         const int tb = g4pa::NQ / hb;
-        g4pa::k_prompt_attn<512, DR, true><<<dim3((n + tb - 1) / tb, H / hb), 256, sizeof(g4pa::Smem<8, DR>), s>>>(
-            {r.qlat, 512, (size_t) n * 512}, (const uint16_t*) mc.latent, nullptr, {r.olat, 512, (size_t) n * 512}, n, H, 1,
-            hb, pos0, 0, mc.slots, nullptr, {r.q2, DR, (size_t) n * DR}, (const uint16_t*) mc.k_rope);
+        const dim3 grid((n + tb - 1) / tb, H / hb);
+        const g4pa::RowsIn q{r.qlat, 512, (size_t) n * 512}, q2{r.q2, DR, (size_t) n * DR};
+        const g4pa::RowsOut to{r.olat, 512, (size_t) n * 512};
+        const uint16_t *k = (const uint16_t*) mc.latent, *kr = (const uint16_t*) mc.k_rope;
+        if (attn_f16())
+            g4pa::k_prompt_attn<512, DR, true><<<grid, 256, sizeof(g4pa::Smem<8, DR>), s>>>(q, k, nullptr, to, n, H, 1, hb, pos0, 0,
+                                                                                            mc.slots, nullptr, q2, kr);
+        else
+            g4pa::k_prompt_attn<512, DR, false><<<grid, 256, sizeof(g4pa::Smem<8, DR>), s>>>(q, k, nullptr, to, n, H, 1, hb, pos0, 0,
+                                                                                             mc.slots, nullptr, q2, kr);
     }
     // A long pass's attention over each head's own keys and values, made again from the latents: a key of a head is then
     // head_k and head_v values rather than the 512 latents twice and the rope dims (GLM-4.7-Flash: 1,536 operations a query
@@ -2050,9 +2060,10 @@ struct Engine {
     static bool mla_heads_worth(const strata::core::AttnSpec& at, int T, int pos0) {
         const int D = mla_head_dim(at);
         if (D == 0 || (at.head_k - at.head_rope) % 2 || at.head_v % 2) return false;
-        const double pairs = T * (pos0 + 0.5 * T), over_latents = 4.0 * (at.kv_lora_rank + at.head_rope) + 2.0 * at.kv_lora_rank,
+        // (an operation with an FP16 sum is half of one: a query's low half, the values)
+        const double pairs = T * (pos0 + 0.5 * T), over_latents = 3.0 * (at.kv_lora_rank + at.head_rope) + at.kv_lora_rank,
                      made = 2.0 * at.kv_lora_rank * (at.head_k - at.head_rope + at.head_v);
-        return pairs * (over_latents - 6.0 * D) > 1.5 * made * (pos0 + T);
+        return pairs * (over_latents - 4.0 * D) > 1.5 * made * (pos0 + T);
     }
     // the pass's buffers of R rows from take(bytes)
     template <class Take>
@@ -2261,7 +2272,7 @@ struct Engine {
         dec.last = last;
         dec.scale = scale;
         const int tb = g4pa::NQ / hb;
-        strata::kernels::pdl::launch(g4pa::k_prompt_attn<D, DR, true, true>, dim3((T + tb - 1) / tb, Hq / hb, n), dim3(D / 2),
+        strata::kernels::pdl::launch(g4pa::k_prompt_attn<D, DR, false, true>, dim3((T + tb - 1) / tb, Hq / hb, n), dim3(D / 2),
                                      sizeof(g4pa::Smem<D / 64, DR>), s, qq, (const uint16_t*) K, (const uint16_t*) V,
                                      g4pa::RowsOut{out, (size_t) Hq * D, (size_t) D}, T, Hq, Hk, hb, pos0, window, ring, sinks, q2,
                                      (const uint16_t*) K2, dec);
@@ -2313,9 +2324,9 @@ struct Engine {
         return true;
     }
     // (a block's shared memory past the 48 KB a kernel gets unasked: heads of 512)
-    template <int DR, bool LO, bool DEC = false>
+    template <int DR, bool F16, bool DEC = false>
     static bool attn_prompt_ready() {
-        const bool ok = cudaFuncSetAttribute(g4pa::k_prompt_attn<512, DR, LO, DEC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        const bool ok = cudaFuncSetAttribute(g4pa::k_prompt_attn<512, DR, F16, DEC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int) sizeof(g4pa::Smem<8, DR>)) == cudaSuccess;
         if (!ok) cudaGetLastError();
         return ok;
@@ -2331,8 +2342,8 @@ struct Engine {
             if (attn_tc_on > 1)
                 attn_tc_on = major >= 8 && attn_prompt_ready<0, true>() && attn_prompt_ready<0, false>() && attn_prompt_ready<32, true>() &&
                                      attn_prompt_ready<64, true>() && attn_prompt_ready<32, false>() &&
-                                     attn_prompt_ready<64, false>() && attn_prompt_ready<0, true, true>() &&
-                                     attn_prompt_ready<32, true, true>() && attn_prompt_ready<64, true, true>()
+                                     attn_prompt_ready<64, false>() && attn_prompt_ready<0, false, true>() &&
+                                     attn_prompt_ready<32, false, true>() && attn_prompt_ready<64, false, true>()
                                  ? 2 : 1;
         }
         return attn_tc_on;

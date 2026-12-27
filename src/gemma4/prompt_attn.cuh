@@ -7,8 +7,10 @@
 // the weights cross warps.  Shared memory is 32 KB for a head of 256, three blocks an SM on the GeForce cards' 100 KB.
 //
 // The numbers are k_attn's (gemma4_main.cu): scale 1, a query as two FP16 halves (q = hi + lo: Gemma 4's scores reach
-// the hundreds, where one FP16 query moves them by tenths), FP32 sums; position p in slot p % ring, causal, and with a
-// window only the last `window` positions.
+// the hundreds, where one FP16 query moves them by tenths); position p in slot p % ring, causal, and with a window only
+// the last `window` positions.  What needs FP32 sums has them: hi's products and the values' sum over the steps.  With
+// F16 the rest, lo's products (4,096 times smaller) and a step's 16 weighted values (FP16 weights already), are FP16
+// sums, which a GeForce card's tensor cores do twice as fast.
 //
 // MLA's attention in its latent space (DeepSeek 2, GLM-4.7-Flash) is the same kernel with DR > 0: the values are the
 // keys' latent rows, copied once, and DR rope dims that all the heads share join the scores (a few warps take 16 each).
@@ -50,6 +52,18 @@ __device__ __forceinline__ void mma(float* c, const uint32_t* a, const uint32_t*
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    __trap();
+#endif
+}
+// C[16][8] = A[16][16] B[16][8] + C with FP16 sums, two a register as a's and b's: c = C[gid][2 tig, + 1], C[gid + 8][same].
+// Twice as fast as FP32 sums on a GeForce card, whose tensor cores do those at half their rate
+__device__ __forceinline__ void mma16(uint32_t* c, const uint32_t* a, const uint32_t* b) {
+#if G4PA_SM80
+    const uint32_t c0 = c[0], c1 = c[1];
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
+                 : "=r"(c[0]), "=r"(c[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(c0), "r"(c1));
 #else
     __trap();
 #endif
@@ -102,6 +116,7 @@ struct Dec {
     int n = 1, last = 0x7fffffff;
     float scale = 1.0f;
 };
+constexpr float kStepScale = 1.0f / 16;   // the weights of an FP16 step: its 16 values' sum is then in FP16's range
 constexpr int kSplitKeys = 64;   // keys a split at least
 __device__ __forceinline__ int split_keys(int len, int n) {   // ... and how many: whole steps
     const int k = (len + n - 1) / n;
@@ -116,9 +131,8 @@ __device__ __forceinline__ int at(int key, int dim) {
 
 // q, out: T tokens x Hq heads x D; K, V [ring][Hk][D]; grid: ceil(T / (32 / hb)) x Hq / hb, hb a power of two that
 // divides Hq / Hk, x dec.n in a decode pass; blocks of D / 2 threads.  sinks: one more score a head, with no value (null: none).  DR > 0 (one KV
-// head): V is not read, the values are K's rows; q2 (rows of DR) . K2 [ring][DR] joins the scores.  LO false: a query is
-// its FP16 rounding alone.
-template <int D, int DR = 0, bool LO = true, bool DEC = false>
+// head): V is not read, the values are K's rows; q2 (rows of DR) . K2 [ring][DR] joins the scores.
+template <int D, int DR = 0, bool F16 = true, bool DEC = false>
 __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
     k_prompt_attn(RowsIn q, const uint16_t* __restrict__ K, const uint16_t* __restrict__ V, RowsOut out, int T, int Hq,
                   int Hk, int hb, int pos0, int window, int ring, const float* __restrict__ sinks, RowsIn q2,
@@ -126,6 +140,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
     STRATA_PDL_ENTRY();
     constexpr int W = D / DW, PER = CH / W;   // warps (and threads a row of the softmax); keys a thread of it
     static_assert(D % DW == 0 && (W == 1 || W == 2 || W == 4 || W == 8), "heads of 64, 128, 256 or 512");
+    static_assert(!(F16 && DEC), "a decode pass's sums are FP32");
     static_assert(DR % 16 == 0 && DR / 16 <= W, "a warp takes at most 16 rope dims");
     extern __shared__ __align__(16) unsigned char smem[];
     Smem<W, DR>& S = *reinterpret_cast<Smem<W, DR>*>(smem);
@@ -216,8 +231,13 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
         {
             const uint16_t* kt = S.kv[jk % NBUF][warp];
             float sc[2][2][4];
+            uint32_t sl[2][2][2] = {};   // (F16: lo's part)
 #pragma unroll
             for (int i = 0; i < 16; ++i) sc[i >> 3][(i >> 2) & 1][i & 3] = 0.0f;
+            auto low = [&](int m, int n, const uint32_t* a, const uint32_t* b) {
+                if constexpr (F16) mma16(sl[m][n], a, b);
+                else mma(sc[m][n], a, b);
+            };
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk)
 #pragma unroll
@@ -228,7 +248,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
 #pragma unroll
                     for (int m = 0; m < 2; ++m) {
                         mma(sc[m][n], qh[m][kk], b);
-                        if constexpr (LO) mma(sc[m][n], ql[m][kk], b);
+                        low(m, n, ql[m][kk], b);
                     }
                 }
             if constexpr (DR > 0) {
@@ -242,7 +262,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
 #pragma unroll
                         for (int m = 0; m < 2; ++m) {
                             mma(sc[m][n], rh[m], b);
-                            if constexpr (LO) mma(sc[m][n], rl[m], b);
+                            low(m, n, rl[m], b);
                         }
                     }
                 }
@@ -252,6 +272,13 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
 #pragma unroll
                 for (int n = 0; n < 2; ++n) {
                     float* p = &S.part[warp][16 * m + gid][8 * n + 2 * tig];
+                    if constexpr (F16) {
+                        const float2 l0 = h2_floats(sl[m][n][0]), l1 = h2_floats(sl[m][n][1]);
+                        sc[m][n][0] += l0.x;
+                        sc[m][n][1] += l0.y;
+                        sc[m][n][2] += l1.x;
+                        sc[m][n][3] += l1.y;
+                    }
                     p[0] = sc[m][n][0];
                     p[1] = sc[m][n][1];
                     p[8 * CH] = sc[m][n][2];
@@ -277,7 +304,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
 #pragma unroll
             for (int j = 0; j < PER; ++j) {
                 const float e = x[j] > -INFINITY ? expf(x[j] - mx) : 0.0f;
-                S.part[0][row][sub * PER + j] = e;
+                S.part[0][row][sub * PER + j] = F16 ? e * kStepScale : e;
                 sum += e;
             }
 #pragma unroll
@@ -313,11 +340,18 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
                 b[1] = (uint32_t) vt[at(2 * tig + 8, d)] | (uint32_t) vt[at(2 * tig + 9, d)] << 16;
 #pragma unroll
                 for (int m = 0; m < 2; ++m) {
-                    acc[m][j][0] *= al[m][0];
-                    acc[m][j][1] *= al[m][0];
-                    acc[m][j][2] *= al[m][1];
-                    acc[m][j][3] *= al[m][1];
-                    mma(acc[m][j], p[m], b);
+                    float2 s0 = make_float2(0.0f, 0.0f), s1 = s0;   // (F16: the step's sums)
+                    if constexpr (F16) {
+                        uint32_t st[2] = {0, 0};
+                        mma16(st, p[m], b);
+                        s0 = h2_floats(st[0]);
+                        s1 = h2_floats(st[1]);
+                    }
+                    acc[m][j][0] = acc[m][j][0] * al[m][0] + s0.x;
+                    acc[m][j][1] = acc[m][j][1] * al[m][0] + s0.y;
+                    acc[m][j][2] = acc[m][j][2] * al[m][1] + s1.x;
+                    acc[m][j][3] = acc[m][j][3] * al[m][1] + s1.y;
+                    if constexpr (!F16) mma(acc[m][j], p[m], b);
                 }
             }
         }
@@ -348,7 +382,7 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
             const float sk = sinks[h0 + row % hb], mn = fmaxf(r_max, sk), a = expf(r_max - mn);
             f = a / (r_sum * a + expf(sk - mn));
         }
-        S.alpha[row] = f;
+        S.alpha[row] = F16 ? f * (1.0f / kStepScale) : f;
     }
     __syncthreads();
 #pragma unroll

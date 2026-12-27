@@ -113,6 +113,12 @@ static void mma(float* c, const uint32_t* a, const uint32_t* b) {
     }
     emu::warp_barrier();
 }
+static void mma16(uint32_t* c, const uint32_t* a, const uint32_t* b) {   // (c + the products, rounded once)
+    float f[4] = {half_f((uint16_t) c[0]), half_f((uint16_t) (c[0] >> 16)), half_f((uint16_t) c[1]), half_f((uint16_t) (c[1] >> 16))};
+    mma(f, a, b);
+    c[0] = h2_bits(f[0], f[1]);
+    c[1] = h2_bits(f[2], f[3]);
+}
 static void copy16(void* to, const void* from, bool valid) {
     emu::Copy c;
     c.to = to;
@@ -212,7 +218,7 @@ static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, b
                 run_block(D / 2, [&] {
                     g4pa::Dec dec;
                     dec.part = part.data(), dec.pos = &dpos, dec.n = split, dec.last = pos0 + last, dec.scale = scale;
-                    g4pa::k_prompt_attn<D, DR, true, true>({q.data(), tok, head}, K.data(), DR ? nullptr : V.data(),
+                    g4pa::k_prompt_attn<D, DR, false, true>({q.data(), tok, head}, K.data(), DR ? nullptr : V.data(),
                                                            {nullptr, 0, 0}, T, Hq, Hk, hb, pos0 - dpos, window, ring, nullptr,
                                                            {q2.data(), (size_t) DR, (size_t) T * DR}, K2.data(), dec);
                 });
