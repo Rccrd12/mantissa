@@ -4,6 +4,7 @@
     python -B finale.py confronta [--quant gyro,iq3] [--bracci oggi,nuovo,nuovo:LINK=0] [--giri 5] [--testi prosa,code]
                                   [--minuti 15] [--nome finale] [--chat]   (--chat: the app's temperature 1)
     python -B finale.py traccia [--quant gyro] [--bracci prova:COPY=0,prova]    rounds by size while the answer copies a file
+    python -B finale.py voci                             every number of the engine's, by arm and text
     python -B finale.py leggi                            the tables again: each arm against the first
 
 Run in the folder that holds sorgenti-mantissa and misura_qwen.py, after prova_notte.py was there once.  bin/main/mantissa.exe is
@@ -140,9 +141,19 @@ def leggi(a):
                       f"{mean('sm_mhz'):.0f} | {mean('prompt_ms'):.0f} | {eq} |")
 
 
+def voci(a):
+    """Every number the engine gives, its mean by arm and text."""
+    for f in sorted(OUT.glob("finale*.jsonl")):
+        rows = [r for r in map(json.loads, f.read_text(encoding="utf-8").splitlines()) if r["round"] > 0]
+        for key in dict.fromkeys((r["prompt"], r["arm"]) for r in rows):
+            mine = [r for r in rows if (r["prompt"], r["arm"]) == key]
+            names = [k for k, v in mine[0].items() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+            print(f"{f.stem} {key[0]} {key[1]}: " + ", ".join(f"{k} {sum(r.get(k) or 0 for r in mine) / len(mine):.3g}" for k in names))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "leggi"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -156,7 +167,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":
