@@ -36,11 +36,12 @@ prompt is read in passes of up to 8,192 tokens (`NEMO_BATCH`), each expert cross
 buffers are lent by the expert cache. On unsloth's `UD-IQ2_XXS` it writes 35 tok/s against 28 of llama.cpp tuned, and the
 setup now gives the CPU part 8 threads instead of 12.
 
-**Mistral 5 Nano writes twice as fast on an RTX 50.** On 27 December, with MTP: 75 tok/s instead of 35 with `Gyro-S`,
-75 instead of 37 with unsloth's `UD-IQ2_XXS`, and a short question is read in 380 and 280 ms instead of 515 and 500. A
+**Mistral 5 Nano writes twice as fast on an RTX 50, and its answers start sooner.** On 27 December, with MTP: 76 tok/s
+instead of 32 with `Gyro-S`, 75 instead of 37 with unsloth's `UD-IQ2_XXS`. With `Gyro-S` the first word of a short question
+comes in 0.2 s instead of 0.5, after a 6,000-token prompt in 4.2 s instead of 6.3, after 60,000 in 45 s instead of 61. A
 token's work goes to the GPU as one list, the experts the card can't hold wait in RAM where the GPU reads part of them
 by itself, and a laptop's CPU leaves the GPU more of the power they share. Mistral now keeps those experts in RAM of its
-own, leaves a sixth of the PC's free, 3 GB at least, and gives some back when other programs need it. It is ready 4 s
+own, leaves a sixth of the PC's free, 3 GB at least, and gives some back when other programs need it. It is ready 2 s
 later than before, and the first answer comes while the RAM fills. The other cards write as before: this was only run on
 an RTX 5070 Laptop.
 

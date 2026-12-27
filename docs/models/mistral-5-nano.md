@@ -22,18 +22,21 @@ On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Downlo
 
 ## What to expect
 
-**On an RTX 50, from 2.2.0.** RTX 5070 Laptop 8 GB, 32 GB of RAM, Core Ultra 9 285H, 2026-12-27: the config the setup writes with a 64K context and MTP, six questions of 34 to 60 tokens with answers of 256, means of the six (three greedy, three with the app's sampling). 2.1.0's path ran once, the new one four times on `Gyro-S` and once on `UD-IQ2_XXS`.
+**On an RTX 50, from 2.2.0.** RTX 5070 Laptop 8 GB, 32 GB of RAM, Core Ultra 9 285H, 2026-12-27, with a 64K context, MTP and answers of 200 tokens. `Gyro-S`: before, the path the other cards still run, and the new one took turns, means of two runs each; the texts of 4K and more were read once by each, three hours apart.
 
-| | Before | 2.2.0 |
-|---|---:|---:|
-| Writing, `Gyro-S` | 35.2 tok/s | **73-76** tok/s |
-| Writing, `UD-IQ2_XXS` | 37.5 tok/s | **74.8** tok/s |
-| Reading a short question, `Gyro-S` | 515 ms | **376-410** ms |
-| Reading a short question, `UD-IQ2_XXS` | about 500 ms | **277** ms |
-| Reading 5,979 tokens, `Gyro-S` | 6.1 s | 6.2 s |
-| From the start to ready, `Gyro-S` | 2.5-3.2 s | 7 s |
+| `Gyro-S` | First word, before | First word, 2.2.0 | Writing, before | Writing, 2.2.0 |
+|---|---:|---:|---:|---:|
+| Short questions | 0.53 s | **0.20** s | 32.3 tok/s | **75.6** tok/s |
+| After 250 tokens | 1.29 s | **0.53** s | 33.5 tok/s | **80.0** tok/s |
+| After 6,000 tokens | 6.3 s | **4.2** s | 32.1 tok/s | **72.0** tok/s |
+| After a text of 4K | 4.9 s | **3.5** s | 26.4 tok/s | **63.5** tok/s |
+| 16K | 15.7 s | **11.2** s | 33.3 tok/s | **69.1** tok/s |
+| 32K | 31.5 s | **23.1** s | 32.2 tok/s | **66.1** tok/s |
+| 60K | 61.2 s | **45.2** s | 30.9 tok/s | **61.7** tok/s |
 
-The RAM it keeps for the experts fills behind the first question, in about 5 s. The numbers below are of the engine before, which other cards still run.
+With unsloth's `UD-IQ2_XXS`, six questions of 34 to 60 tokens and answers of 256: 74.8 tok/s instead of 37.5, one run each. The engine is ready 5 s after it starts instead of 3.3. The RAM it keeps for the experts fills behind the first question, in about 10 s. A program that took 10 GB at once got them in 6 s, with an answer being written: the engine gave back 6.5 GB, the answer went on, and Windows had almost no RAM free for 3 s.
+
+The numbers below are of the engine before, which other cards still run.
 
 On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
 
