@@ -73,6 +73,8 @@ public:
     void share_head(const uint8_t* rows, const int32_t* ids, int64_t n) { sh_head_ = rows; sh_ids_ = ids; sh_n_ = n; }
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
+    /// Whether it scores with rows of its own, not the main head's.
+    bool own_head() const { return dhead_ != nullptr; }
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
     /// the token at position cell+1).  Runs in batches of up to max_t rows.

@@ -23,12 +23,23 @@ public:
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_; }
     int type() const { return type_; }
+    /// The head read in two passes (kernels/head2.hpp): its weights laid out again in place, after which weights() is not
+    /// the GGUF's blocks any more; `check` keeps them and lays out a copy.  False (and no change) where it cannot be.
+    bool two_pass(bool check, std::string& err);
+    const void* tiles() const { return tiles_; }
+    void* counts() const { return counts_; }
+    /// `check`: the exact head's logits (kHead2MaxCols rows) and head2_check's 24 counts, else null.
+    float* check_logits() const { return check_logits_; }
+    unsigned long long* check_counts() const { return check_counts_; }
     /// Bytes of one vocabulary row.
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
 
 private:
     void* weights_ = nullptr;
     void* scratch_ = nullptr;
+    void *tiles_ = nullptr, *counts_ = nullptr;
+    float* check_logits_ = nullptr;
+    unsigned long long* check_counts_ = nullptr;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;

@@ -630,6 +630,17 @@ bool pcie_start_on(bool from_gguf, int64_t resident, int64_t all) {
     return from_gguf && resident < all;
 }
 
+/// MANTISSA_HEAD2=1: the head read in two passes (kernels/head2.hpp); 2: beside the whole one, and compared with it.
+bool head_two_pass(strata::core::NativeHead& head) {
+    const char* e = std::getenv("MANTISSA_HEAD2");
+    const int how = e != nullptr ? std::atoi(e) : 0;
+    if (how == 0 || !head.loaded() || (strata::kernels::dense_tc_mask() & 64) == 0) return true;
+    std::string err;
+    if (!head.two_pass(how == 2, err)) { std::fprintf(stderr, "mantissa: %s\n", err.c_str()); return false; }
+    std::fprintf(stderr, "mantissa: the vocabulary head is read in two passes%s\n", how == 2 ? ", and checked" : "");
+    return true;
+}
+
 bool window_trace() {
     static const bool on = std::getenv("MANTISSA_WINDOW_TRACE") != nullptr;
     return on;
@@ -3781,6 +3792,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
             return 1;
         }
+        if (n_stages == 1 && !s_df && (!s_mtp || mtp.own_head()) && !head_two_pass(native_head)) return 1;
         // every expert in VRAM (a card that holds the model): the windows plan on the device and never ring the host
         // (the verifier reads the table before each window; one GPU, the whole model only)
         if (!host_res.empty()) ver.set_residency(host_res.data());
@@ -6369,6 +6381,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
+        if (!use_df && (!use_mtp || mtp.own_head()) && !head_two_pass(native_head)) return 1;
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         drive.d.plan = ver.plan_sink();

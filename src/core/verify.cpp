@@ -19,6 +19,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/guess.hpp"
+#include "strata/kernels/head2.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_nvfp4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -934,7 +935,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         if (head_ != nullptr && head_->loaded()) {
             try {
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
-                dense_mm(64, head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                if (head_->tiles() == nullptr)
+                    dense_mm(64, head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                else for (int t = 0; t < T; t += kHead2MaxCols) {
+                    const int n = std::min(T - t, kHead2MaxCols);
+                    const uint8_t* xq = xq_ + (size_t) t * (size_t) (N / 32) * 36;
+                    float* y = head_logits_ + (size_t) t * n_vocab_;
+                    head2_logits(head_->tiles(), xq, y, (int) n_vocab_, n, bias_, kHead2Want, head_->counts(), cs);
+                    if (head_->check_logits() != nullptr) {
+                        dense_mm(64, head_->type(), head_->weights(), xq, head_->check_logits(), (int) N, (int) n_vocab_, n, cs);
+                        head2_check(y, head_->check_logits(), (int) n_vocab_, n, bias_, head_->check_counts(), cs);
+                    }
+                }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;
@@ -1284,6 +1296,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ar_said_ = true;
             std::fprintf(stderr, "mantissa verify: every expert in VRAM: the windows run without the host between layers\n");
         }
+    }
+    if (head_ != nullptr && head_->check_counts() != nullptr && windows % 100 == 99) {
+        unsigned long long c[24];
+        cudaMemcpy(c, head_->check_counts(), sizeof c, cudaMemcpyDeviceToHost);
+        std::fprintf(stderr, "mantissa head2: %llu tokens, %llu scores with other bits, %llu lost their best word, %llu one of "
+                             "the best 64; words above the first one lost, below 2^i:", c[0], c[1], c[2], c[3]);
+        for (int i = 4; i < 24; ++i) std::fprintf(stderr, " %llu", c[i]);
+        std::fprintf(stderr, "\n");
     }
     if (g_count_ != nullptr && windows % 100 == 99) {
         using namespace strata::kernels;
