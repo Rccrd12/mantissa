@@ -48,6 +48,10 @@ comes in 2.75 s with `Gyro-S` instead of 6.3 with 2.1's engine, and in 2.9 s wit
 attention and the routers of a prompt now run on the card's tensor cores. `NEMO_TILES=0`, `NEMO_ATTN_TILES=0` and
 `NEMO_ROUTER_TILES=0` turn that off.
 
+**A chat with Mistral 5 Nano and the MTP no longer starts again from the beginning**, mostly on cards other than the
+RTX 50. When an answer ended on one of the drafter's guesses, or reached its token limit there, the next message read the
+whole conversation again. It now goes on from the end of the previous prompt, or of the answer.
+
 **Mistral 5 Nano leaves more RAM free in the app.** Its image encoder, 4.3 GB, runs only while it reads a picture, whose
 answer then starts a few seconds later; `"resident": true` under `vision` in the model's config keeps it loaded. Experts
 given back to other programs return once 3.5 GB are free, and a long prompt leaves less of the file in RAM.
@@ -95,6 +99,12 @@ gives a 3,500-word text are the same bits as before. The processor rests while i
 which leaves the GPU the power it lacked; the list of possible words is read in two passes, the second only for the likely
 ones; Gyro-M-fast's experts have faster kernels; and on code part of the experts outside the VRAM cross to the GPU when
 that ends sooner.
+
+**Qwen4 35B A3B writes another 21-29% faster with a 128K context**, with the same scores. On the same laptop Gyro-M-fast
+with the MTP goes from 83.7 to 101.6 tok/s on prose, from 136.3 to 167.5 on code and from 111.9 to 144.4 after a
+6,000-token prompt; prompts read as fast as before. The conversation's memory takes VRAM as the text grows instead of
+about 1 GB from the first word, and experts use the rest; the experts, the drafter and the last step of each window have
+faster kernels, and more of the GPU's work overlaps.
 
 **Qwen4 35B A3B's MTP drafter guesses up to 7 tokens a round instead of 2**, as many as pay on the text. Eight prompts
 write 92.8 tok/s on average with it, 89.9 with DFlash 2: it is ahead on prose, stories and chat, DFlash 2 on maths and long

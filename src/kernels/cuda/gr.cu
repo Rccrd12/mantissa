@@ -411,6 +411,19 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
     }
 }
 
+bool gr_read_rows(const float* R, int T, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up, float eps,
+                  const GrShapes& s, float* xn, float* lo, float* gated, float* mixed, void* stream) {
+    const int64_t dim = s.hc * s.n_embd;
+    if (!native_mmvf || T < 2 || T > 8 || (dim & 1) != 0 || (s.hc_lr & 1) != 0) return false;
+    const int n = (int) s.n_embd, hc = (int) s.hc, lr = (int) s.hc_lr;
+    for (int t = 0; t < T; ++t) native_gr_rms_norm_weighted(R + t * dim, w_norm, xn + t * dim, n, hc, eps, stream);
+    bf16_gemv_fp32_mmvf_multi(xn, dim, w_down, lo, lr, dim, lr, T, stream);
+    for (int t = 0; t < T; ++t) native_gr_down_silu(lo + (size_t) t * lr, lr, hc, stream);
+    bf16_gemv_fp32_mmvf_multi(lo, lr, w_up, gated, dim, lr, dim, T, stream);
+    for (int t = 0; t < T; ++t) native_gr_pre_gated(xn + t * dim, gated + t * dim, mixed + (size_t) t * n, n, hc, false, stream);
+    return true;
+}
+
 void gr_write(const float* R, const float* block_out, const float* inject, const GrShapes& s, float* R_out,
               void* stream) {
     if (s.n_embd <= 0 || s.hc <= 0) return;

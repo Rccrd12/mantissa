@@ -424,6 +424,10 @@ expert outside the VRAM. Each window now sends some of them to the GPU, as many 
 by what each was measured to take, and none where that would save less than sending costs, as in most prose. It needs an
 RTX 50 and every expert in RAM; `--pcie-frac` sets a fixed share instead, and `MANTISSA_LINK=0` leaves them all to the CPU.
 
+**A conversation's memory grows with the text (Qwen4, in the app and its server).** With a context above 16K and the expert
+cache on auto, the K/V and the indexer's keys take VRAM for the text there is instead of the whole context, and the rest
+holds experts; a long chat takes it back from the expert cache as it grows. `MANTISSA_KV_GROW=0` takes it all at the start.
+
 **RTX 50: programmatic dependent launch (Qwen4 and the MoE engine, on by default on an RTX 50).** A window is about a
 thousand short kernels in a row, and each now starts its launch while the one before ends, then waits for its results: the
 same bits.
@@ -515,7 +519,7 @@ Its flags and switches for reading a prompt:
 | `--chunk N` | 256 | the passes of a prompt with pictures (a picture's tokens all in one pass) and of `--dump`; with `--prompt-chunk 0`, every prompt's |
 | `MANTISSA_G4_MMQ` | on | a pass of 16 tokens or more multiplies its quantized weights with llama.cpp's MMQ kernels (int8 tensor cores) and its F32 / F16 / BF16 ones (the router) with cuBLAS, instead of the decode's kernels 8 tokens at a time. `0`: the decode's kernels for every pass, as before 2.0.1 |
 | `MANTISSA_G4_ATTN_TC` | 2 | a pass of 16 tokens or more computes its attention on tensor cores (heads of 64 to 512, and MLA's latent space); each query is multiplied as two FP16 halves, so the scores stay as close to the FP32 kernel's as the cache's FP16 lets them. `1`: the kernel before it, two passes over the keys, for the cards older than the RTX 30 series. `0`: the FP32 kernel |
-| `MANTISSA_G4_ATTN_F16` | on | that attention adds up in FP16 where it is enough, which a GeForce's tensor cores do twice as fast: the small half of each query and the weighted values, 16 keys at a time. `0`: every sum in FP32 |
+| `MANTISSA_G4_ATTN_F16` | off | `1`: that attention adds up in FP16 where it is enough. On an RTX 5070 Laptop it is a tenth faster in short prompts and with a window, 6% slower in long ones and 38% slower with heads of 128 values (Qwen3 MoE) |
 | `MANTISSA_G4_MLA_HEADS` | on | a long prompt of a model with MLA (DeepSeek 2, GLM-4.7-Flash) reads each head's own keys and values, made again from the latents for the pass, where that takes fewer products than reading the latents. `0`: always the latents |
 | `MANTISSA_G4_GROUP_DIRECT`, `MANTISSA_G4_GROUP_GLU` | on | a launch multiplies 16 experts where they are in the cache, and applies the gate's activation in the same launch. `0`: gathered side by side first, and the activation in a kernel of its own |
 | `MANTISSA_G4_SWEEP` | on | while a prompt is read, an expert copied to the card takes the place of one of a layer already passed, not of one of the layers to come. `0`: of the least used of all |
