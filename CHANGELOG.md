@@ -94,6 +94,12 @@ which leaves the GPU the power it lacked; the list of possible words is read in 
 ones; Gyro-M-fast's experts have faster kernels; and on code part of the experts outside the VRAM cross to the GPU when
 that ends sooner.
 
+**Qwen4 35B A3B writes another 21-29% faster with a 128K context.** On the same laptop Gyro-M-fast with the MTP goes from
+83.7 to 101.6 tok/s on prose, from 136.3 to 167.5 on code and from 111.9 to 144.4 after a 6,000-token prompt; the prompt
+reads as fast as before. The conversation's memory takes VRAM as the text grows instead of about 1 GB from the first word,
+and experts use the rest; the experts, the drafter and the last step of each window have faster kernels, and more of the
+GPU's work overlaps. At a temperature above 0 the drafter's guesses are drawn as the words are, so more of them hold.
+
 **Qwen4 35B A3B's MTP drafter guesses up to 7 tokens a round instead of 2**, as many as pay on the text. Eight prompts
 write 92.8 tok/s on average with it, 89.9 with DFlash 2: it is ahead on prose, stories and chat, DFlash 2 on maths and long
 JSON. Saving a model's settings brings an older config to it.

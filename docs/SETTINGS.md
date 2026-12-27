@@ -424,6 +424,10 @@ expert outside the VRAM. Each window now sends some of them to the GPU, as many 
 by what each was measured to take, and none where that would save less than sending costs, as in most prose. It needs an
 RTX 50 and every expert in RAM; `--pcie-frac` sets a fixed share instead, and `MANTISSA_LINK=0` leaves them all to the CPU.
 
+**A conversation's memory grows with the text (Qwen4, in the app and its server).** With a context above 16K and the expert
+cache on auto, the K/V and the indexer's keys take VRAM for the text there is instead of the whole context, and the rest
+holds experts; a long chat takes it back from the expert cache as it grows. `MANTISSA_KV_GROW=0` takes it all at the start.
+
 **RTX 50: programmatic dependent launch (Qwen4 and the MoE engine, on by default on an RTX 50).** A window is about a
 thousand short kernels in a row, and each now starts its launch while the one before ends, then waits for its results: the
 same bits.
