@@ -3183,7 +3183,7 @@ struct Engine : RowBufs {
             std::stable_sort(copied.begin(), copied.end(), more);
         }
         // (those in the pinned RAM first: the file's are read meanwhile)
-        std::stable_partition(copied.begin(), copied.end(), [&](const auto& c) { return store_has(l, c.first) != nullptr; });
+        const int n_pinned = (int) (std::stable_partition(copied.begin(), copied.end(), [&](const auto& c) { return store_has(l, c.first) != nullptr; }) - copied.begin());
         // the GPU's pairs, expert after expert: tokens and weights in one copy
         std::vector<int> at(n_expert, 0);
         int np = 0;
@@ -3209,8 +3209,8 @@ struct Engine : RowBufs {
             std::vector<int> rows;
             for (int i = 0; i < n_items; ++i) rows.push_back((int) by[item(i).first].size());
             // (those of few rows after them, on the weights as they are: several a launch, or alone)
-            const int least = few ? few_rows : wide ? mmq_min : 0;
-            for (const auto& [i0, i1] : {std::pair(0, n_cached), std::pair(n_cached, n_items)}) {
+            const int least = few ? few_rows : wide ? mmq_min : 0, n_here = n_cached + n_pinned;
+            for (const auto& [i0, i1] : {std::pair(0, n_cached), std::pair(n_cached, n_here), std::pair(n_here, n_items)}) {   // (each the most rows first)
                 const int big = (int) (std::partition_point(rows.begin() + i0, rows.begin() + i1, [&](int r) { return r >= least; }) - rows.begin());
                 strata::moe::add_groups(groups, rows, i0, big, wide ? std::min(most, tq_n) : most, RMAX);
                 if (few) strata::moe::add_few_groups(groups, rows, big, i1, i0 < n_cached ? FEW_CACHED : most, RMAX, nemo::EXPERT_SET, nemo::EXPERT_COLS);
