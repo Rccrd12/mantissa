@@ -134,27 +134,28 @@ __global__ void __launch_bounds__(256) k_tile_quant(const float* __restrict__ x,
     if (lane == 0) s[i] = d;
 }
 
-// A tile: up to TILE_ROWS rows of x times TILE_OUT of a matrix's, a block; a warp has 32 of the matrix's, and every row of x.
-// 128 columns a step, whose weights and codes are in the shared memory while the next step's are on their way
-constexpr int TILE_ROWS = 128, TILE_OUT = 256, TILE_WARPS = TILE_OUT / 32, TILE_NJ = TILE_ROWS / 8;
-constexpr int TILE_X = TILE_ROWS * 8;                                  // (16 bytes each: a step's rows of x)
-constexpr int TILE_X_BYTES = 2 * TILE_ROWS * (128 + 4);
-template <bool PICK>
+// A tile: up to ROWS rows of x (TILE_ROWS, or half of them) times TILE_OUT of a matrix's, a block; a warp has 32 of the
+// matrix's, and every row of x.  128 columns a step, whose weights and codes are in the shared memory while the next step's
+// are on their way
+constexpr int TILE_ROWS = 128, TILE_OUT = 256, TILE_WARPS = TILE_OUT / 32;
+constexpr int tile_x_bytes(int rows) { return 2 * rows * (128 + 4); }
+template <int ROWS> using TileSums = float[ROWS / 8][2][4];   // (rows of x, eight at a time; of the matrix, sixteen)
+template <bool PICK, int ROWS>
 struct TileX {
-    uint4* x;    // [2][TILE_ROWS][8]: this step's and the next one's
-    float* xs;   // [2][TILE_ROWS]
-    int tid, r0, n, at[4], at_s;
-    uint4 nx[4];
+    uint4* x;    // [2][ROWS][8]: this step's and the next one's
+    float* xs;   // [2][ROWS]
+    int tid, r0, n, at[ROWS / 32], at_s;
+    uint4 nx[ROWS / 32];
     float ns;
     // the rows a thread copies: 16 bytes of rows tid / 8 and every 32nd after it, a scale of row tid; the block's row r is
     // x's r0 + r, r under n (PICK: x's pick[r0 + r], unless pick is nullptr)
     __device__ __forceinline__ TileX(uint4* mem, int tid, const int* pick, int r0, int n)
-        : x(mem), xs(reinterpret_cast<float*>(mem + 2 * TILE_X)), tid(tid), r0(r0), n(n), ns(0.0f) {
+        : x(mem), xs(reinterpret_cast<float*>(mem + 2 * ROWS * 8)), tid(tid), r0(r0), n(n), ns(0.0f) {
         const auto row = [&](int r) { return r >= n ? -1 : PICK && pick ? pick[r0 + r] : r0 + r; };
         if constexpr (PICK)
 #pragma unroll
-            for (int m = 0; m < 4; ++m) at[m] = row((tid >> 3) + 32 * m);
-        at_s = tid < TILE_ROWS ? row(tid) : -1;
+            for (int m = 0; m < ROWS / 32; ++m) at[m] = row((tid >> 3) + 32 * m);
+        at_s = tid < ROWS ? row(tid) : -1;
     }
     __device__ __forceinline__ bool has(int m) const {
         if constexpr (PICK) return at[m] >= 0;
@@ -162,7 +163,7 @@ struct TileX {
     }
     __device__ __forceinline__ void load(const int8_t* q, const float* s, int K, int k) {
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < ROWS / 32; ++m) {
             if (!has(m)) continue;
             const size_t to = (size_t) (k * 128 + (tid & 7) * 16);
             // (rows in a row from one address: four of them took the registers the sums wait in)
@@ -173,21 +174,21 @@ struct TileX {
     }
     // (a row's halves of 16 bytes change places in every other row: a warp's reads then find all the memory's banks)
     __device__ __forceinline__ void put(int k) const {
-        uint4* now = x + (k & 1) * TILE_X;
+        uint4* now = x + (k & 1) * ROWS * 8;
 #pragma unroll
-        for (int m = 0; m < 4; ++m)
+        for (int m = 0; m < ROWS / 32; ++m)
             if (has(m)) now[(tid >> 3) * 8 + m * 256 + ((tid & 7) ^ (tid >> 3 & 1))] = nx[m];
-        if (at_s >= 0) xs[(k & 1) * TILE_ROWS + tid] = ns;
+        if (at_s >= 0) xs[(k & 1) * ROWS + tid] = ns;
     }
-    // step k's products added to acc [rows of x, eight at a time][of the matrix, sixteen][]: a, da the lane's weights [16 rows]
+    // step k's products added to acc: a, da the lane's weights [16 rows]
     // [instruction][word] and the scales of its rows of the matrix
-    __device__ __forceinline__ void add(int k, const uint32_t (&a)[2][4][4], const float (&da)[2][2], float (&acc)[TILE_NJ][2][4]) const {
+    __device__ __forceinline__ void add(int k, const uint32_t (&a)[2][4][4], const float (&da)[2][2], TileSums<ROWS>& acc) const {
         constexpr int ONE = 0x4B400000;   // 12582912.0f, whose last bits count ones: a sum added to it is a float already
         const int gid = (tid & 31) >> 2, lid = tid & 3, odd = gid & 1;
-        const uint4* now = x + (k & 1) * TILE_X;
-        const float* nows = xs + (k & 1) * TILE_ROWS;
+        const uint4* now = x + (k & 1) * ROWS * 8;
+        const float* nows = xs + (k & 1) * ROWS;
 #pragma unroll
-        for (int t = 0; t < TILE_NJ; ++t) {
+        for (int t = 0; t < ROWS / 8; ++t) {
             if (t * 8 >= n) break;
             const uint4* b = now + (t * 8 + gid) * 8 + 2 * lid;
             const uint4 b0 = b[odd], b1 = b[odd ^ 1];
@@ -207,11 +208,12 @@ struct TileX {
     }
 };
 // the sums as floats: y [rows of x][N], the block's first value there
-__device__ __forceinline__ void tile_write(float* y, int N, int tid, int n, const float (&acc)[TILE_NJ][2][4]) {
+template <int ROWS>
+__device__ __forceinline__ void tile_write(float* y, int N, int tid, int n, const float (&acc)[ROWS / 8][2][4]) {
     const int lid = tid & 3;
     y += (tid >> 5) * 32 + ((tid & 31) >> 2);
 #pragma unroll
-    for (int t = 0; t < TILE_NJ; ++t)
+    for (int t = 0; t < ROWS / 8; ++t)
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
             const int r = t * 8 + 2 * lid + c;
@@ -226,7 +228,7 @@ __device__ __forceinline__ void tile_write(float* y, int N, int tid, int n, cons
 // [rows][N / 128], the products activated, rotated by signs [N] and rounded; else out is float [rows][N]
 struct TileUnit { int e, r0, n; };
 struct TileSet { const unsigned char* w[EXPERT_TILES]; TileUnit u[EXPERT_TILE_UNITS]; };
-template <class F> constexpr int EXPERT_TILE_BYTES = F::TAB * 4 + 2 * TILE_OUT * 48 + TILE_X_BYTES;   // (the shared memory)
+template <class F> constexpr int EXPERT_TILE_BYTES = F::TAB * 4 + 2 * TILE_OUT * 48 + tile_x_bytes(TILE_ROWS);   // (the shared memory)
 template <class F, int K, int N, bool ACT>
 __global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_expert_tiles(TileSet set, const int8_t* __restrict__ q, const float* __restrict__ s,
                                                                      const int* __restrict__ pick, const float* __restrict__ signs,
@@ -248,7 +250,7 @@ __global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_expert_tiles(TileSet set
     const uint32_t first = (uint32_t) (reinterpret_cast<uintptr_t>(w) & 15) + gid * (uint32_t) RB;   // (the lane's rows: gid, 8, 16 and 24 more)
     const typename T::Place pl = T::place(lid);
 
-    TileX<true> x(bits + 2 * TILE_OUT * 3, tid, pick, u.r0, u.n);
+    TileX<true, TILE_ROWS> x(bits + 2 * TILE_OUT * 3, tid, pick, u.r0, u.n);
     uint4 nw[3];
     const auto load = [&](int k) {   // (of the matrix three pieces of 16 bytes in 768)
 #pragma unroll
@@ -261,9 +263,9 @@ __global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_expert_tiles(TileSet set
     };
     load(0);
 
-    float acc[TILE_NJ][2][4];
+    TileSums<TILE_ROWS> acc;
 #pragma unroll
-    for (int t = 0; t < TILE_NJ; ++t)
+    for (int t = 0; t < TILE_ROWS / 8; ++t)
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[t][i >> 2][i & 3] = 0.0f;
 
@@ -291,14 +293,14 @@ __global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_expert_tiles(TileSet set
     }
 
     if constexpr (!ACT) {
-        tile_write((float*) out + (size_t) u.r0 * N + part * TILE_OUT, N, tid, u.n, acc);
+        tile_write<TILE_ROWS>((float*) out + (size_t) u.r0 * N + part * TILE_OUT, N, tid, u.n, acc);
     } else {
         // 32 rows of x at a time through the shared memory [32][TILE_OUT], then a warp has 128 values of one of them
         // (the values' places moved by a row's number, as above)
         float* f = reinterpret_cast<float*>(x.x);
         const auto shift = [](int r) { return (r >> 1 & 3) << 3; };
 #pragma unroll
-        for (int c0 = 0; c0 < TILE_NJ; c0 += 4) {
+        for (int c0 = 0; c0 < TILE_ROWS / 8; c0 += 4) {
             if (c0 * 8 >= u.n) break;
             __syncthreads();
 #pragma unroll

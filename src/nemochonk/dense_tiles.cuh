@@ -27,25 +27,39 @@ __device__ __forceinline__ uint32_t tile_ab(float s, float o, float inv) {
 
 // A format's half of the tile: load(k) starts step k's reads of row tid (128 of its weights), put(k) has them in the shared
 // memory with the row's scale, get(k) gives the lane its 32 weights of four rows, 8 apart
-struct TileQ4 {
-    static constexpr int TYPE = 12, BYTES = 2 * TILE_OUT * (64 + 16 + 4);
-    static __host__ __device__ size_t row_bytes(int K) { return (size_t) (K >> 8) * 144; }
+// Q4_K (144 bytes for 256 weights) and Q5_K (176, 32 of them the fifth bits)
+template <bool Q5>
+struct TileQ45 {
+    static constexpr int ROWS = TILE_ROWS, TYPE = Q5 ? 13 : 12, BLOCK = Q5 ? 176 : 144, TOP = Q5 ? 31 : 15, BYTES = 2 * TILE_OUT * (64 + 16 + 4 + (Q5 ? 32 : 0));
+    static __host__ __device__ size_t row_bytes(int K) { return (size_t) (K >> 8) * BLOCK; }
     uint4 *q, *g;   // [2][4][TILE_OUT]: 32 weights' low or high halves; [2][TILE_OUT]: tile_ab of the four groups
+    uint4* h;       // [2][2][TILE_OUT]: a block's fifth bits, for two steps
     float* d;       // [2][TILE_OUT]
     int tid;
-    uint4 hd, nq[4];
-    __device__ __forceinline__ TileQ4(uint4* mem, int tid)
-        : q(mem), g(mem + 2 * 4 * TILE_OUT), d(reinterpret_cast<float*>(mem + 2 * 5 * TILE_OUT)), tid(tid) {}
+    uint4 hd, nq[4], nh[Q5 ? 2 : 1];
+    __device__ __forceinline__ TileQ45(uint4* mem, int tid)
+        : q(mem), g(mem + 2 * 4 * TILE_OUT), h(mem + 2 * 5 * TILE_OUT), d(reinterpret_cast<float*>(mem + 2 * (Q5 ? 7 : 5) * TILE_OUT)), tid(tid) {}
     __device__ __forceinline__ void load(const uint8_t* row, int k) {
-        const uint8_t* p = row + (size_t) (k >> 1) * 144;
-        if (!(k & 1)) hd = ldw16(p);
+        const uint8_t* p = row + (size_t) (k >> 1) * BLOCK;
+        if (!(k & 1)) {
+            hd = ldw16(p);
+            if constexpr (Q5) {
+                nh[0] = ldw16(p + 16);
+                nh[1] = ldw16(p + 32);
+            }
+        }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) nq[i] = ldw16(p + 16 + (k & 1) * 64 + 16 * i);
+        for (int i = 0; i < 4; ++i) nq[i] = ldw16(p + (Q5 ? 48 : 16) + (k & 1) * 64 + 16 * i);
     }
-    __device__ __forceinline__ void put(int k) const {
+    __device__ __forceinline__ void put(int k, const uint8_t*) const {
         const int at = (k & 1) * TILE_OUT + tid;
 #pragma unroll
         for (int i = 0; i < 4; ++i) q[(k & 1) * 4 * TILE_OUT + i * TILE_OUT + tid] = nq[i];
+        if constexpr (Q5)
+            if (!(k & 1)) {
+                h[(k & 2) * TILE_OUT + tid] = nh[0];
+                h[(k & 2) * TILE_OUT + TILE_OUT + tid] = nh[1];
+            }
         const uint32_t sc = k & 1 ? (hd.w & 0x0F0F0F0Fu) | ((hd.y >> 2) & 0x30303030u) : hd.y & 0x3F3F3F3Fu;
         const uint32_t mn = k & 1 ? ((hd.w >> 4) & 0x0F0F0F0Fu) | ((hd.z >> 2) & 0x30303030u) : hd.z & 0x3F3F3F3Fu;
         const float ds = half_lo(hd.x), dm = half_hi(hd.x);
@@ -54,7 +68,7 @@ struct TileQ4 {
         for (int i = 0; i < 4; ++i) {
             s[i] = ds * (float) ((sc >> (8 * i)) & 0xFFu);
             o[i] = -dm * (float) ((mn >> (8 * i)) & 0xFFu);
-            top = fmaxf(top, fmaxf(fabsf(o[i]), fabsf(fmaf(s[i], 15.0f, o[i]))));
+            top = fmaxf(top, fmaxf(fabsf(o[i]), fabsf(fmaf(s[i], (float) TOP, o[i]))));
         }
         const float inv = top > 0.0f ? 127.0f / top : 0.0f;
         g[at] = uint4{tile_ab(s[0], o[0], inv), tile_ab(s[1], o[1], inv), tile_ab(s[2], o[2], inv), tile_ab(s[3], o[3], inv)};
@@ -63,47 +77,154 @@ struct TileQ4 {
     __device__ __forceinline__ void get(int k, uint32_t (&a)[2][4][4], float (&da)[2][2]) const {
         const int lane = tid & 31, lid = lane & 3, row = (tid >> 5) * 32 + (lane >> 2);
         const uint4* qs = q + (k & 1) * 4 * TILE_OUT + (lid >> 1) * 2 * TILE_OUT + row;
+        const uint4* hs = h + (k & 2) * TILE_OUT + row;
         const uint32_t* gs = reinterpret_cast<const uint32_t*>(g + (k & 1) * TILE_OUT + row) + lid;
         const float* ds = d + (k & 1) * TILE_OUT + row;
+        const int sh = (lid & 1) * 4, bit = (k & 1) * 4 + lid;   // (the group lid: 32 bytes hold two, one in either half of the bytes)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {   // (the group lid: 32 bytes hold two, one in either half of the bytes)
-            const uint4 l = qs[8 * i], h = qs[8 * i + TILE_OUT];
-            const uint32_t w[8] = {l.x, l.y, l.z, l.w, h.x, h.y, h.z, h.w}, ab = gs[4 * 8 * i];
-            const int m = (int) (int16_t) (ab & 0xFFFFu), sh = (lid & 1) * 4;
-            const uint32_t b2 = __byte_perm(ab, 0u, 0x3232u);
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t ab = gs[4 * 8 * i], b2 = __byte_perm(ab, 0u, 0x3232u);
+            const int m = (int) (int16_t) (ab & 0xFFFFu);
             da[i >> 1][i & 1] = ds[8 * i];
 #pragma unroll
-            for (int j = 0; j < 8; ++j) a[i >> 1][j >> 1][(j & 1) * 2 + (i & 1)] = tile_codes((w[j] >> sh) & 0x0F0F0F0Fu, m, b2);
+            for (int c = 0; c < 2; ++c) {
+                const uint4 l = qs[8 * i + c * TILE_OUT];
+                const uint32_t w[4] = {l.x, l.y, l.z, l.w};
+                uint32_t up[4] = {0u, 0u, 0u, 0u};
+                if constexpr (Q5) {
+                    const uint4 f = hs[8 * i + c * TILE_OUT];
+                    up[0] = ((f.x >> bit) & 0x01010101u) << 4;
+                    up[1] = ((f.y >> bit) & 0x01010101u) << 4;
+                    up[2] = ((f.z >> bit) & 0x01010101u) << 4;
+                    up[3] = ((f.w >> bit) & 0x01010101u) << 4;
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    a[i >> 1][c * 2 + (j >> 1)][(j & 1) * 2 + (i & 1)] = tile_codes(((w[j] >> sh) & 0x0F0F0F0Fu) | up[j], m, b2);
+            }
+        }
+    }
+};
+using TileQ4 = TileQ45<false>;
+using TileQ5 = TileQ45<true>;
+
+// Q6_K (210 bytes for 256 weights: four bits each, two more, 16 scales, the half they share), at any even address: ten pieces
+// of 16 bytes a step where Q4_K has five, so half the rows of x
+struct TileQ6 {
+    static constexpr int ROWS = TILE_ROWS / 2, TYPE = 14, BYTES = 2 * TILE_OUT * (64 + 32 + 32 + 4);
+    static __host__ __device__ size_t row_bytes(int K) { return (size_t) (K >> 8) * 210; }
+    uint4 *q, *g;   // [2][6][TILE_OUT]: the low bits, then the high; [2][2][TILE_OUT]: tile_ab of the eight groups of 16
+    float* d;       // [2][TILE_OUT]
+    int tid;
+    uint4 nl[5], nh[3], ns[2];
+    __device__ __forceinline__ TileQ6(uint4* mem, int tid)
+        : q(mem), g(mem + 2 * 6 * TILE_OUT), d(reinterpret_cast<float*>(mem + 2 * 8 * TILE_OUT)), tid(tid) {}
+    // the pieces that hold n bytes from p on
+    template <int N> static __device__ __forceinline__ void pieces(const uint8_t* p, int n, uint4 (&to)[N]) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p) & ~(uintptr_t) 15;
+#pragma unroll
+        for (int i = 0; i < N; ++i)
+            if (at + 16 * i < reinterpret_cast<uintptr_t>(p) + n) to[i] = ldw16(reinterpret_cast<const uint8_t*>(at + 16 * i));
+    }
+    // and their words from p on
+    template <int N, int M> static __device__ __forceinline__ void words(const uint4 (&v)[N], uint32_t p, uint32_t (&to)[M]) {
+        uint32_t w[4 * N];
+#pragma unroll
+        for (int i = 0; i < N; ++i) { w[4 * i] = v[i].x; w[4 * i + 1] = v[i].y; w[4 * i + 2] = v[i].z; w[4 * i + 3] = v[i].w; }
+#pragma unroll
+        for (int i = 0; i < M + 2; ++i) w[i] = p & 8u && i + 2 < 4 * N ? w[i + 2] : w[i];
+#pragma unroll
+        for (int i = 0; i < M + 1; ++i) w[i] = p & 4u && i + 1 < 4 * N ? w[i + 1] : w[i];
+        const uint32_t sk = p & 2u;
+#pragma unroll
+        for (int i = 0; i < M; ++i) to[i] = i + 1 < 4 * N ? join(w[i], w[i + 1], sk) : w[i];
+    }
+    __device__ __forceinline__ void load(const uint8_t* row, int k) {
+        const uint8_t* p = row + (size_t) (k >> 1) * 210;
+        pieces(p + (k & 1) * 64, 64, nl);
+        pieces(p + 128 + (k & 1) * 32, 32, nh);
+        pieces(p + 192, 18, ns);
+    }
+    __device__ __forceinline__ void put(int k, const uint8_t* row) const {
+        const uint32_t p = (uint32_t) (reinterpret_cast<uintptr_t>(row) & 15) + (uint32_t) (k >> 1) * 210u;
+        const int to = (k & 1) * 6 * TILE_OUT + tid;
+        uint32_t l[16], u[8], sd[5];
+        words(nl, p, l);   // (64 and 128 bytes further on are at the same place in 16)
+        words(nh, p, u);
+        words(ns, p, sd);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) q[to + i * TILE_OUT] = uint4{l[4 * i], l[4 * i + 1], l[4 * i + 2], l[4 * i + 3]};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) q[to + (4 + i) * TILE_OUT] = uint4{u[4 * i], u[4 * i + 1], u[4 * i + 2], u[4 * i + 3]};
+        const uint32_t sc[2] = {k & 1 ? sd[2] : sd[0], k & 1 ? sd[3] : sd[1]};
+        const float ds = half_lo(sd[4]);
+        float s[8], top = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s[i] = ds * scale8(sc[i >> 2], 8 * (i & 3));
+            top = fmaxf(top, fabsf(s[i]));
+        }
+        top *= 32.0f;
+        const float inv = top > 0.0f ? 127.0f / top : 0.0f;
+        uint32_t ab[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ab[i] = tile_ab(s[i], -32.0f * s[i], inv);
+        uint4* gs = g + (k & 1) * 2 * TILE_OUT + tid;   // (a group of 32's two, in the same word of either)
+        gs[0] = uint4{ab[0], ab[2], ab[4], ab[6]};
+        gs[TILE_OUT] = uint4{ab[1], ab[3], ab[5], ab[7]};
+        d[(k & 1) * TILE_OUT + tid] = top * (1.0f / 127.0f);
+    }
+    __device__ __forceinline__ void get(int k, uint32_t (&a)[2][4][4], float (&da)[2][2]) const {
+        const int lane = tid & 31, lid = lane & 3, row = (tid >> 5) * 32 + (lane >> 2);
+        const uint4 *us = q + ((k & 1) * 6 + 4) * TILE_OUT + row, *qs = q + ((k & 1) * 6 + (lid & 1) * 2) * TILE_OUT + row;
+        const uint32_t* gs = reinterpret_cast<const uint32_t*>(g + (k & 1) * 2 * TILE_OUT + row) + lid;
+        const float* ds = d + (k & 1) * TILE_OUT + row;
+        const int sh = (lid >> 1) * 4, bit = 2 * lid;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            da[i >> 1][i & 1] = ds[8 * i];
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const uint32_t ab = gs[4 * (8 * i + c * TILE_OUT)], b2 = __byte_perm(ab, 0u, 0x3232u);
+                const int m = (int) (int16_t) (ab & 0xFFFFu);
+                const uint4 l = qs[8 * i + c * TILE_OUT], u = us[8 * i + c * TILE_OUT];
+                const uint32_t w[4] = {l.x, l.y, l.z, l.w}, v[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    a[i >> 1][c * 2 + (j >> 1)][(j & 1) * 2 + (i & 1)] =
+                        tile_codes(((w[j] >> sh) & 0x0F0F0F0Fu) | ((v[j] >> bit) & 0x03030303u) << 4, m, b2);
+            }
         }
     }
 };
 
-// Up to DENSE_TILES matrices with the same K and the same rows of x: a block has TILE_OUT outputs of one of them for TILE_ROWS
+// Up to DENSE_TILES matrices with the same K and the same rows of x: a block has TILE_OUT outputs of one of them for F::ROWS
 // rows, the blocks of the same outputs next to each other (they read the same weights, at the same time)
 struct DenseMat { const unsigned char* w; float* y; int N, end; };   // (end: the parts of TILE_OUT outputs up to its last)
 struct DenseSet { DenseMat m[DENSE_TILES]; };
 template <class F>
 __global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_dense_tiles(DenseSet set, const int8_t* __restrict__ q, const float* __restrict__ s,
                                                                     int K, int T) {
+    constexpr int ROWS = F::ROWS;
     TRUNK_SHARED(all);
-    const int tid = threadIdx.x, tiles = (T + TILE_ROWS - 1) / TILE_ROWS, tile = blockIdx.x % tiles, unit = blockIdx.x / tiles;
+    const int tid = threadIdx.x, tiles = (T + ROWS - 1) / ROWS, tile = blockIdx.x % tiles, unit = blockIdx.x / tiles;
     int i = 0;
     while (unit >= set.m[i].end) ++i;
     const DenseMat m = set.m[i];
-    const int part = unit - (i > 0 ? set.m[i - 1].end : 0), r0 = tile * TILE_ROWS, n = min(TILE_ROWS, T - r0), KB = K >> 7;
+    const int part = unit - (i > 0 ? set.m[i - 1].end : 0), r0 = tile * ROWS, n = min(ROWS, T - r0), KB = K >> 7;
     const uint8_t* row = m.w + (size_t) (part * TILE_OUT + tid) * F::row_bytes(K);
     F f(all, tid);
-    TileX<false> x(all + F::BYTES / 16, tid, nullptr, r0, n);
+    TileX<false, ROWS> x(all + F::BYTES / 16, tid, nullptr, r0, n);
     f.load(row, 0);
     x.load(q, s, K, 0);
-    float acc[TILE_NJ][2][4];
+    TileSums<ROWS> acc;
 #pragma unroll
-    for (int t = 0; t < TILE_NJ; ++t)
+    for (int t = 0; t < ROWS / 8; ++t)
 #pragma unroll
         for (int c = 0; c < 8; ++c) acc[t][c >> 2][c & 3] = 0.0f;
 #pragma unroll 1
     for (int k = 0; k < KB; ++k) {
-        f.put(k);
+        f.put(k, row);
         x.put(k);
         __syncthreads();
         if (k + 1 < KB) {   // (on their way meanwhile)
@@ -115,7 +236,7 @@ __global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_dense_tiles(DenseSet set
         f.get(k, a, da);
         x.add(k, a, da, acc);
     }
-    tile_write(m.y + (size_t) r0 * m.N + part * TILE_OUT, m.N, tid, n, acc);
+    tile_write<ROWS>(m.y + (size_t) r0 * m.N + part * TILE_OUT, m.N, tid, n, acc);
 }
 
 }  // namespace nemo

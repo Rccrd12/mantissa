@@ -510,7 +510,7 @@ template <class F, int K, int N, bool ACT> static void test_tiles(const Format& 
     if (!ok) { std::printf("FAIL %s on the tensor cores, %d in\n", f.name, K); ++fails; }
     if (g_bad) { std::printf("FAIL %s on the tensor cores, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
 }
-// k_dense_tiles: two matrices, 128 rows of x and a few more.  A weight moves by half a 127th of the largest its groups' codes
+// k_dense_tiles: two matrices, some rows of x more than a tile has.  A weight moves by half a 127th of the largest its groups' codes
 // can say, or less: the sums by what so many roundings add up to
 template <class F> static void test_dense(const Format& f, int K) {
     const int T = 131, Ns[] = {512, 256};
@@ -526,10 +526,10 @@ template <class F> static void test_dense(const Format& f, int K) {
     Vec<int8_t> q((size_t) T * K);
     Vec<float> s((size_t) T * (K / 128));
     launch((T * (K / 128) + 7) / 8, 1, 256, [&] { k_tile_quant<false>(x.data(), q.data(), s.data(), T * (K / 128)); });
-    CHECK((int) sizeof cpu_shared >= F::BYTES + TILE_X_BYTES);
+    CHECK((int) sizeof cpu_shared >= F::BYTES + tile_x_bytes(F::ROWS));
     g_lo = all_w.data();
     g_hi = all_w.data() + all_w.size();
-    launch(parts * 2, 1, TILE_WARPS * 32, [&] { k_dense_tiles<F>(set, q.data(), s.data(), K, T); });
+    launch(parts * ((T + F::ROWS - 1) / F::ROWS), 1, TILE_WARPS * 32, [&] { k_dense_tiles<F>(set, q.data(), s.data(), K, T); });
     double worst = 0, all = 0;
     for (int i = 0; i < 2; ++i) {
         std::vector<float> v((size_t) Ns[i] * K);
@@ -665,6 +665,8 @@ int main(int argc, char** argv) {
         test_format<TrunkQ50>(FORMATS[4], "Q5_0", false);
         test_format<TrunkIQ4>(FORMATS[5], "IQ4_XS", false);
         test_dense<TileQ4>(FORMATS[0], 512);
+        test_dense<TileQ5>(FORMATS[1], 512);
+        test_dense<TileQ6>(FORMATS[2], 768);
         test_head<HeadQ6, 1>(40);
         test_head<HeadQ6, 3>(40);
         test_head<HeadQ6, 2>(32 * 21);
