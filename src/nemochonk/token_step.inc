@@ -240,12 +240,20 @@
         CK(cudaMalloc(&trunk_q, (size_t) GRAPH_T * TRUNK_K));
         trunk_s = dalloc((size_t) GRAPH_T * TRUNK_K / 32 * 2);
         nemo::trunk_init(cuda_major() >= 9 && env_on("NEMO_PDL", true));
+        CK(cudaMalloc(&head_counts, nemo::trunk_head_counts()));
+        CK(cudaMemset(head_counts, 0, nemo::trunk_head_counts()));
         trunk = true;
     }
     bool trunk_has(const DW& w) const { return trunk && w.n_in <= TRUNK_K && nemo::trunk_supported(w.type, w.n_in, w.n_out); }
     // the output head for T rows, its first n_out rows of logits
+    //   NEMO_HEAD2=0/1  a Q6_K or Q5_K one read in two passes: the best words of a row have the scores they had, the others -inf (on with
+    //                   NEMO_TRUNK).  The sampler looks at 64, a guess' chance at those worth e^-30 of the best and more
+    static constexpr int HEAD_WANT = 8192, GUESS_WANT = 2048;
+    bool every_score = false;     // (a run that writes the scores out or compares them)
+    uint32_t* head_counts = nullptr;
     void head_lin(const float* xin, float* yout, int T, int n_out) {
-        if (!trunk_has(head_w)) {
+        const bool two = head_w.type == nemo::Q6_K_TILES || head_w.type == nemo::Q5_K_TILES;
+        if (!two && !trunk_has(head_w)) {
             for (int c = 0; c < T; c += 8) {
                 const int nc = std::min(8, T - c);
                 k::native_quantize_q8_1(xin + (size_t) c * head_w.n_in, q8, head_w.n_in, nc, s);
@@ -256,7 +264,10 @@
         for (int c = 0; c < T; c += GRAPH_T) {
             const int nc = std::min(GRAPH_T, T - c);
             nemo::trunk_quant(xin + (size_t) c * head_w.n_in, false, trunk_q, trunk_s, head_w.n_in, nc, s);
-            nemo::trunk_lin({head_w.p, head_w.type, head_w.n_in, n_out}, trunk_q, trunk_s, yout + (size_t) c * n_out, nc, s);
+            float* y = yout + (size_t) c * n_out;
+            const nemo::TrunkMat w{head_w.p, head_w.type, head_w.n_in, n_out};
+            if (two) nemo::trunk_head(w, trunk_q, trunk_s, every_score ? n_out : n_out < n_vocab ? GUESS_WANT : HEAD_WANT, y, nc, head_counts, s);
+            else nemo::trunk_lin(w, trunk_q, trunk_s, y, nc, s);
         }
     }
     // w x for T rows, by the matrices that read the same ones (relu: k_relu2's activation on x first, in place or not)

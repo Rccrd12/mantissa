@@ -1319,12 +1319,16 @@ struct Engine : RowBufs {
             src = conv.data();
             bytes = conv.size();
         }
-        if (trunk && w.type == 14 && name == "output.weight" && nemo::trunk_supported(w.type, n_in, n_out)) {
-            // (only head_lin reads it: its rows laid out for wide loads.  A prompt's kernels read the others in the file's order)
-            conv = nemo::trunk_lay_q6(src, n_in, n_out, 8);
-            w.type = nemo::Q6_K_LAID;
-            src = conv.data();
-            bytes = conv.size();
+        if (trunk && name == "output.weight" && nemo::trunk_supported(w.type, n_in, n_out)) {
+            // (only head_lin reads it: its rows laid out for two passes, or for wide loads.  A prompt's kernels read the others
+            // in the file's order)
+            const int two = env_on("NEMO_HEAD2", true) ? nemo::trunk_head_type(w.type, n_in, n_out) : -1;
+            if (two >= 0 || w.type == 14) {
+                conv = two >= 0 ? nemo::trunk_lay_head(src, w.type, n_in, n_out, 8) : nemo::trunk_lay_q6(src, n_in, n_out, 8);
+                w.type = two >= 0 ? two : nemo::Q6_K_LAID;
+                src = conv.data();
+                bytes = conv.size();
+            }
         }
         void* d = nullptr;
         CK(cudaMalloc(&d, bytes));
@@ -4561,6 +4565,7 @@ int main(int argc, char** argv) {
     }
     if (model.empty() || (tokens_s.empty() && !serve)) die("--model and --tokens or --serve");
     Engine e;
+    e.every_score = !dump.empty() || score_from >= 0 || check_ckpt > 0 || check_batch || check_attn || check_step;
     e.max_ctx = std::max(16, max_ctx);
     e.mtp_path = mtp_file;
     e.serving = serve;

@@ -12,6 +12,7 @@ static std::atomic<int> g_bad{0};
         if ((p) < g_lo || (p) + (n) > g_hi || reinterpret_cast<uintptr_t>(p) % (n)) ++g_bad; \
     } while (0)
 #include "expert_kernels.cuh"
+#include "trunk_head.cuh"
 #include "strata/moe/cpu_lane.hpp"
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -237,6 +238,53 @@ template <int NC> static void test_many() {
     CHECK(same(y[4], product<TrunkQ50, NC>(r, w[4], K, N[4]), y[4].size()));
     CHECK(same(y[5], product<TrunkIQ4, NC>(r, w[5], K, N[5]), y[5].size()));
     CHECK(g_bad.exchange(0) == 0);
+}
+
+// the head in two passes: the best words' scores are trunk_rows' bits, at least `want` of them, -inf for the others
+template <class F, int NC> static void test_head(int want) {
+    constexpr int K = 3072, NSB = K / 256, N = 32 * 21;
+    constexpr bool Q6 = F::TYPE == 14;
+    const Format& f = FORMATS[Q6 ? 2 : 1];
+    const auto w = matrix(f, K, N);
+    Vec<uint8_t> tiles(head_tile<F>(NSB) * 16 * (N / 32), 0xA5), laid;
+    CHECK(tiles.size() == (Q6 ? TrunkQ6Laid::row_bytes(K) : row_bytes(f, K)) * N);
+    for (int t = 0; t < N / 32; ++t) lay_head_tile<F>(w.data(), NSB, t, tiles.data());
+    const auto r = rounded(rnd((size_t) NC * K));
+    if (Q6) {
+        laid.resize(TrunkQ6Laid::row_bytes(K) * N);
+        for (int n = 0; n < N; ++n) lay_q6_row(w.data() + n * row_bytes(f, K), NSB, laid.data() + n * TrunkQ6Laid::row_bytes(K));
+    }
+    const Vec<float> all = product<typename F::T, NC>(r, Q6 ? laid : w, K, N);
+    Vec<float> rough((size_t) NC * N, 1e30f);
+    Vec<uint32_t> count(HEAD_COUNTS);
+    const TrunkX x{r.q.data(), r.s.data(), K};
+    CHECK(sizeof cpu_shared >= head_shared(NC, K));
+    g_lo = tiles.data();
+    g_hi = tiles.data() + tiles.size();
+    launch(2, 1, 256, [&] { k_head_rough<F, NC, NSB>(x, tiles.data(), N, rough.data(), count.data()); });
+    CHECK(std::accumulate(count.begin(), count.end(), 0u) == (uint32_t) NC * N);
+    Vec<float> y = rough;
+    launch(2, 1, 256, [&] { k_head_exact<F, NC, NSB>(x, tiles.data(), N, want, y.data(), count.data()); });
+    CHECK(std::all_of(count.begin(), count.end(), [](uint32_t c) { return c == 0; }));
+    if (g_bad) { std::printf("FAIL the head: %d loads out of the matrix or not aligned\n", g_bad.exchange(0)); ++fails; }
+    for (int c = 0; c < NC; ++c) {
+        int kept = 0, off = 0, least = HEAD_BINS, most = -1;   // (the bins kept and those left out)
+        double miss = 0, size = 0;
+        for (int n = 0; n < N; ++n) {
+            const size_t i = (size_t) c * N + n;
+            const int bin = head_bin(rough[i]);
+            miss += (rough[i] - all[i]) * (double) (rough[i] - all[i]);
+            size += all[i] * (double) all[i];
+            if (y[i] == -INFINITY) { most = std::max(most, bin); continue; }
+            ++kept;
+            least = std::min(least, bin);
+            off += std::memcmp(&y[i], &all[i], 4) != 0;
+        }
+        CHECK(off == 0);
+        CHECK(kept >= std::min(want, N) && most < least);
+        CHECK(want < N || kept == N);
+        CHECK(miss < 0.2 * size);
+    }
 }
 
 // IQ1_S to IQ3_S: ms are the matrices, one after another in memory; W and P: the warps of a block, the steps on their way
@@ -475,6 +523,11 @@ int main(int argc, char** argv) {
         test_format<TrunkQ8>(FORMATS[3], "Q8_0", false);
         test_format<TrunkQ50>(FORMATS[4], "Q5_0", false);
         test_format<TrunkIQ4>(FORMATS[5], "IQ4_XS", false);
+        test_head<HeadQ6, 1>(40);
+        test_head<HeadQ6, 3>(40);
+        test_head<HeadQ6, 2>(32 * 21);
+        test_head<HeadQ5, 1>(40);
+        test_head<HeadQ5, 4>(40);
         test_many<1>();
         test_many<3>();
     }

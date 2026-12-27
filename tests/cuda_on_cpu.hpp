@@ -83,12 +83,13 @@ template <class T> static T warp_get(T v, int from) {   // lane `from`'s v, its 
     const int lane = threadIdx.x & 31;
     t_warp->v[lane] = std::bit_cast<uint32_t>(v);
     t_warp->sync.arrive_and_wait();
-    const T r = std::bit_cast<T>(t_warp->v[from < 0 ? lane : from]);
+    const T r = std::bit_cast<T>(t_warp->v[from < 0 || from > 31 ? lane : from]);
     t_warp->sync.arrive_and_wait();
     return r;
 }
 template <class T> static T __shfl_xor_sync(unsigned, T v, int o) { return warp_get(v, (threadIdx.x & 31) ^ o); }
 template <class T> static T __shfl_up_sync(unsigned, T v, int o) { return warp_get(v, (threadIdx.x & 31) - o); }
+template <class T> static T __shfl_down_sync(unsigned, T v, int o) { return warp_get(v, (threadIdx.x & 31) + o); }
 [[maybe_unused]] static uint32_t __ballot_sync(uint32_t mask, bool b) {
     uint32_t r = 0;
     for (int i = 0; i < 32; ++i) r |= (uint32_t) (warp_get<uint32_t>(b, i) & 1u) << i;

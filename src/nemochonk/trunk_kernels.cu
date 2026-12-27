@@ -11,6 +11,7 @@
 #include <string>
 #include <thread>
 
+#include "trunk_head.cuh"
 #include "trunk_iq.cuh"
 
 namespace nemo {
@@ -114,6 +115,36 @@ void lin_iq(int type, const TrunkX& x, int M, TrunkParts& g, cudaStream_t s) {
     }
 }
 
+// ---- the head in two passes
+constexpr int HEAD_IN = 3072, HEAD_PER = 3;   // (blocks a multiprocessor: up to 27 KB of shared memory each)
+template <class F, int NC>
+void head(const TrunkX& x, const uint8_t* w, int N, int want, float* y, uint32_t* counts, cudaStream_t s) {
+    const int blocks = std::min(HEAD_PER * (g_sms - g_spare), blocks_of(N, HEAD_ROWS * 8));
+    go_shared(k_head_rough<F, NC, HEAD_IN / 256>, blocks, 256, head_shared(NC, HEAD_IN), s, x, w, N, y, counts);
+    go(k_head_exact<F, NC, HEAD_IN / 256>, blocks, 256, s, x, w, N, want, y, counts);
+}
+template <class F>
+void head_rows(const TrunkX& x, const uint8_t* w, int N, int want, float* y, int rows, uint32_t* counts, cudaStream_t s) {
+    switch (rows) {
+        case 1: head<F, 1>(x, w, N, want, y, counts, s); break;
+        case 2: head<F, 2>(x, w, N, want, y, counts, s); break;
+        case 3: head<F, 3>(x, w, N, want, y, counts, s); break;
+        case 4: head<F, 4>(x, w, N, want, y, counts, s); break;
+        default: throw std::invalid_argument("trunk products: 1 to 4 rows");
+    }
+}
+template <class F>
+std::vector<uint8_t> lay_head(const uint8_t* src, int nsb, size_t tiles, int threads) {
+    std::vector<uint8_t> out(tiles * head_tile<F>(nsb) * 16);
+    std::vector<std::thread> th;
+    for (int k = 0; k < threads; ++k)
+        th.emplace_back([&, k] {
+            for (size_t t = tiles * k / threads; t < tiles * (k + 1) / threads; ++t) lay_head_tile<F>(src, nsb, t, out.data());
+        });
+    for (auto& t : th) t.join();
+    return out;
+}
+
 }  // namespace
 
 const uint32_t* trunk_iq_tables() { return g_iq; }
@@ -207,6 +238,20 @@ std::vector<uint8_t> trunk_lay_q6(const uint8_t* src, int n_in, int n_out, int t
         });
     for (auto& t : th) t.join();
     return out;
+}
+
+int trunk_head_type(int type, int n_in, int n_out) {
+    return n_in != HEAD_IN || n_out % HEAD_ROWS != 0 ? -1 : type == HeadQ6::TYPE ? Q6_K_TILES : type == HeadQ5::TYPE ? Q5_K_TILES : -1;
+}
+size_t trunk_head_counts() { return HEAD_COUNTS * 4; }
+void trunk_head(const TrunkMat& w, const void* q, const float* s, int want, float* y, int rows, void* counts, cudaStream_t st) {
+    const TrunkX x{(const int8_t*) q, (const float2*) s, w.n_in};
+    const auto run = w.type == Q6_K_TILES ? head_rows<HeadQ6> : head_rows<HeadQ5>;
+    run(x, (const uint8_t*) w.p, w.n_out, want, y, rows, (uint32_t*) counts, st);
+}
+std::vector<uint8_t> trunk_lay_head(const uint8_t* src, int type, int n_in, int n_out, int threads) {
+    const size_t tiles = (size_t) n_out / HEAD_ROWS;
+    return type == HeadQ6::TYPE ? lay_head<HeadQ6>(src, n_in / 256, tiles, threads) : lay_head<HeadQ5>(src, n_in / 256, tiles, threads);
 }
 
 }  // namespace nemo

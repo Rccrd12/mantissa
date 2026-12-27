@@ -13,6 +13,7 @@ namespace nemo {
 constexpr int TRUNK_ROWS = 4;    // the most rows of activations
 constexpr int TRUNK_MANY = 6;    // the most matrices in one launch
 constexpr int Q6_K_LAID = 60;    // Q6_K with each row's codes first, then its scales, then its halves (trunk_lay_q6)
+constexpr int Q6_K_TILES = 61, Q5_K_TILES = 62;   // trunk_lay_head's, for trunk_head alone
 
 struct TrunkMat {
     const void* p = nullptr;   // [n_out][n_in], in GGUF order (type Q6_K_LAID: trunk_lay_q6's)
@@ -42,6 +43,15 @@ void trunk_lin_many(const TrunkMat* w, float* const* y, int n, const void* q, co
 /// from src, on the host.
 size_t trunk_q6_bytes(int n_in, int n_out);
 std::vector<uint8_t> trunk_lay_q6(const uint8_t* src, int n_in, int n_out, int threads);
+
+/// The vocabulary's matrix read in two passes (trunk_head.cuh): y [rows][w.n_out], the scores trunk_lin gives for the best
+/// `want` words of a row and a few more, -inf for the others (want = n_out: every score).  w: rows laid out by trunk_lay_head,
+/// or the first of them; q, s: trunk_quant's; counts: trunk_head_counts() bytes on the GPU, zeroed once.
+void trunk_head(const TrunkMat& w, const void* q, const float* s, int want, float* y, int rows, void* counts, CUstream_st* stream);
+size_t trunk_head_counts();
+/// The type a matrix of `type` has once trunk_lay_head has laid it out, as many bytes; -1: it doesn't.
+int trunk_head_type(int type, int n_in, int n_out);
+std::vector<uint8_t> trunk_lay_head(const uint8_t* src, int type, int n_in, int n_out, int threads);
 
 /// The tables trunk_iq.cuh decodes IQ1_S to IQ3_S with (iq_tables.cpp).
 std::vector<uint32_t> iq_tables();
