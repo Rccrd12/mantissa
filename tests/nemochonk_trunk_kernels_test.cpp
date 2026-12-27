@@ -258,7 +258,9 @@ template <class F, int NC> static void test_head(int want) {
     const auto w = matrix(f, K, N);
     Vec<uint8_t> tiles(head_tile<F>(NSB) * 16 * (N / 32), 0xA5), laid;
     CHECK(tiles.size() == (Q6 ? TrunkQ6Laid::row_bytes(K) : row_bytes(f, K)) * N);
-    for (int t = 0; t < N / 32; ++t) lay_head_tile<F>(w.data(), NSB, t, tiles.data());
+    std::vector<int> words(N);   // (with more rows than one: the matrix's in another order)
+    for (int n = 0; n < N; ++n) words[n] = NC > 1 ? (n * 5 + 3) % N : n;
+    for (int t = 0; t < N / 32; ++t) lay_head_tile<F>(w.data(), NSB, t, tiles.data(), NC > 1 ? words.data() : nullptr);
     const auto r = rounded(rnd((size_t) NC * K));
     if (Q6) {
         laid.resize(TrunkQ6Laid::row_bytes(K) * N);
@@ -276,6 +278,11 @@ template <class F, int NC> static void test_head(int want) {
     Vec<float> y = rough;
     launch(2, 1, 256, [&] { k_head_exact<F, NC, NSB>(x, tiles.data(), N, want, y.data(), count.data()); });
     CHECK(std::all_of(count.begin(), count.end(), [](uint32_t c) { return c == 0; }));
+    for (Vec<float>* v : {&rough, &y}) {
+        Vec<float> back((size_t) NC * N, 1e30f);
+        launch(3, NC, 256, [&] { k_head_words(v->data(), words.data(), back.data(), N); });
+        *v = back;
+    }
     if (g_bad) { std::printf("FAIL the head: %d loads out of the matrix or not aligned\n", g_bad.exchange(0)); ++fails; }
     for (int c = 0; c < NC; ++c) {
         int kept = 0, off = 0, least = HEAD_BINS, most = -1;   // (the bins kept and those left out)

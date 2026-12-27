@@ -165,6 +165,7 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
 - `NEMO_MTP_EXPERTS`: the experts a guess of the MTP head runs on, 0 to 10: 3 by default with `NEMO_STEP`, all 10 otherwise. They run on the CPU and are most of what a guess costs; fewer make it faster and less often right.
 - `NEMO_MTP_VOCAB`: the first tokens of the vocabulary a guess is chosen among, 32768 by default. The trunk always scores them all.
+- `NEMO_MTP_WORDS=FILE`: token ids of 32 bits, the commonest first. The output head's rows are laid out in that order, so the tokens a guess is chosen among have more of a text at the same cost: of Italian web pages 92% with the 32,768 commonest and 98% with 65,536, against 75% and 84% in the vocabulary's order. The answer's own scores don't change. `serve/mistral5-words.bin` is such a list.
 - `NEMO_MTP_DRAW=1`: at a temperature above 0 the head's guess is drawn from its own chances with the random number the token it guesses will be drawn with, not always its likeliest word. The answer is the same for the same seed. Off by default.
 - `--check-guesses N`, with `--mtp` and `--tokens`: how often the head is right about a text's last N tokens, whatever its confidence, and how much of the text its share of the vocabulary has.
 - `NEMO_HEAD_GRAPH=0`, with `NEMO_STEP`: the MTP head's guess a kernel at a time, as without the graphs. By default it is one graph.

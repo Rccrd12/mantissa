@@ -1332,7 +1332,8 @@ struct Engine : RowBufs {
             // in the file's order)
             const int two = env_on("NEMO_HEAD2", true) ? nemo::trunk_head_type(w.type, n_in, n_out) : -1;
             if (two >= 0 || w.type == 14) {
-                conv = two >= 0 ? nemo::trunk_lay_head(src, w.type, n_in, n_out, 8) : nemo::trunk_lay_q6(src, n_in, n_out, 8);
+                if (two >= 0) words_load();
+                conv = two >= 0 ? nemo::trunk_lay_head(src, w.type, n_in, n_out, 8, head_words.empty() ? nullptr : head_words.data()) : nemo::trunk_lay_q6(src, n_in, n_out, 8);
                 w.type = two >= 0 ? two : nemo::Q6_K_LAID;
                 src = conv.data();
                 bytes = conv.size();
@@ -4685,9 +4686,10 @@ struct Engine : RowBufs {
     bool mtp_draw = false;
     std::function<int(const float*, int, int, float&)> guess_draw;
     int guess_of(float& p, int ahead) const {
-        const int nv = std::min(mtp_vocab, n_vocab);
-        return guess_draw ? guess_draw(dlog, nv, ahead, p) : g4cpu::peak(dlog, nv, &p);
+        const int nv = std::min(mtp_vocab, n_vocab), row = guess_draw ? guess_draw(dlog, nv, ahead, p) : g4cpu::peak(dlog, nv, &p);
+        return row_is_word() ? row : head_words[row];
     }
+    bool row_is_word() const { return head_words.empty() || mtp_vocab >= n_vocab; }   // (of dlog)
 
 #include "guess_round.inc"
 
@@ -4745,7 +4747,9 @@ struct Engine : RowBufs {
             mtp_step(pend_tok.data(), m_hin, pend_n, pend_pos, true);
             g[0] = guess_of(conf[0], 0);
             ms += (now_s() - t0) * 1e3;
-            const auto mine = usual(dlog, nv);
+            auto mine = usual(dlog, nv);
+            if (!row_is_word())
+                for (auto& m : mine) m.first = head_words[m.first];
             for (int j = 1; j < 3; ++j) {
                 CK(cudaMemcpyAsync(m_hin, m_out + (size_t) m_out_row * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
                 mtp_step(g + j - 1, m_hin, 1, q - 1 + j, true);
@@ -4766,7 +4770,7 @@ struct Engine : RowBufs {
             for (const auto& [i, x] : its) hot += i == g[0] ? x : 0;
             drawn_alike(its, mine, alike);
             top += g[0] == best;
-            reach += toks[q + 1] < nv;
+            reach += (row_is_word() ? toks[q + 1] : head_row[toks[q + 1]]) < nv;
             ++bin_n[b];
             bin_ok[b] += g[0] == toks[q + 1];
             for (int j = 0; j < 3; ++j) {
@@ -5645,8 +5649,9 @@ int main(int argc, char** argv) {
                     std::unordered_map<int, int> cnt;
                     for (int r : recent) ++cnt[r];
                     for (auto& [id, times] : cnt) {
-                        if (id >= n) continue;
-                        float& v = lg_pen[id];
+                        const int at = n == e.n_vocab || e.row_is_word() ? id : e.head_row[id];
+                        if (at >= n) continue;
+                        float& v = lg_pen[at];
                         v = v > 0 ? v / pen_rep : v * pen_rep;
                         v -= pen_freq * times + pen_pres;
                     }
