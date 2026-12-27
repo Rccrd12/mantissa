@@ -2522,6 +2522,25 @@ def learned_experts_env(cfg: dict, config_path: str | os.PathLike | None, env: d
     return {"MANTISSA_EXPERT_PROFILE_LEARNED": path}
 
 
+# The experts our own test texts used, for a PC that has no list of its own yet: half Italian answers, a quarter English
+# documentation, a quarter Python, in the engine's format (NEMO_PICKS), 2,048 tokens' worth.  In each layer 48 experts have
+# 43% of the picks, the next 48 have 17%, the next 288 have 37%
+START_EXPERTS = {"mistral5": Path(__file__).with_name("mistral5-experts.bin")}
+
+
+def start_experts(cfg: dict, learned: dict) -> bool:
+    """Before a model's first start on this PC: its list of learned experts (learned_experts_env) starts as START_EXPERTS'
+    one, so the first answer finds the expert cache full.  This PC's own conversations count on from there."""
+    seed, to = START_EXPERTS.get(models.family(cfg)), learned.get("NEMO_PICKS")
+    if not seed or not to or not seed.is_file() or Path(to).exists():
+        return False
+    try:
+        shutil.copyfile(seed, to)
+    except OSError:
+        return False
+    return True
+
+
 class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
@@ -10808,7 +10827,9 @@ def main() -> int:
         if learned:
             env.update(learned)
             lp = learned_experts_path(a.config)
-            print("[mantissa] expert cache: " + ("starts from the experts the last runs used" if lp.exists() else
+            first = start_experts(cfg, learned)
+            print("[mantissa] expert cache: " + ("starts from the experts our test texts used, then learns this PC's" if first else
+                                                 "starts from the experts the last runs used" if lp.exists() else
                                                  "the experts this PC uses are kept for the next start") +
                   f" ({lp.name}, MANTISSA_LEARNED_EXPERTS=0: off)", flush=True)
         sampling_defaults = sampling_defaults_from_config(cfg)

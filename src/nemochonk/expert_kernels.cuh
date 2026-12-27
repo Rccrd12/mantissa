@@ -1,5 +1,5 @@
 // expert_kernels.cuh - a written token's experts on the GPU, and those few of a prompt's tokens picked: the products with
-// their two matrices, and the activation between them (launched by expert_kernels.cu, declared in expert_kernels.hpp).
+// their two matrices, and the activation between them, a prompt's others' too (launched by expert_kernels.cu, declared in expert_kernels.hpp).
 //
 // mmvq_experts_at_kernel (src/kernels/cuda/iq_kernels.cu) has a block for every four rows of every expert, the absent ones
 // too, and looks the codes up through the L1 cache.  Here the blocks are a few a multiprocessor, each with its format's
@@ -117,6 +117,53 @@ template <int TYPE> struct ExpertTq {
     }
 };
 
+// MXFP4 (ggml's 39): 32 weights a power of two and 32 codes of 4 bits, 17 bytes, the low halves first.  Four of them are a
+// block here, 68 bytes: a lane has eight codes' bytes of one, wherever they start, so weights 0-7 and 16-23 or the others
+struct ExpertMx {
+    static constexpr int BLOCK = 128, BYTES = 68, TAB = 0, T0 = 0;
+    static constexpr bool TRELLIS = false;
+    struct Raw { uint32_t a, b, c, e; };
+    struct Dec { uint32_t w[4]; float s; };
+    struct Xv { int4 a; float d; };
+    struct Place { int o, last, sh, e; };   // where a lane's words are in a block (the last one twice where two hold it all)
+    static __device__ __forceinline__ Place place(int ib) {
+        const int e = 17 * (ib >> 1), at = e + 1 + 8 * (ib & 1), sh = (at & 3) * 8;
+        return {at & ~3, (at & ~3) + (sh ? 8 : 4), sh, e};
+    }
+    static __device__ __forceinline__ void load(const uint8_t* p, int, const Place& at, Raw& r) {
+        r.a = ldw4(p + at.o);
+        r.b = ldw4(p + at.o + 4);
+        r.c = ldw4(p + at.last);
+        r.e = ldw1(p + at.e);
+    }
+    // the values of four codes, twice what they stand for (their scale is half): 0 1 2 3 4 6 8 12 and those below 0
+    static __device__ __forceinline__ uint32_t four(uint32_t c) {
+        uint32_t i = c & 0x07070707u;
+        i = (i | i >> 4) & 0x00770077u;
+        i = (i | i >> 8) & 0x7777u;
+        const uint32_t v = __byte_perm(0x03020100u, 0x0C080604u, i), n = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, i);
+        const uint32_t below = (c >> 3 & 0x01010101u) * 255u;
+        return (n & below) | (v & ~below);
+    }
+    static __device__ __forceinline__ void decode(const Raw& r, int, const Place& at, const uint32_t*, Dec& d) {
+        const uint32_t lo = (uint32_t) (((uint64_t) r.b << 32 | r.a) >> at.sh), hi = (uint32_t) (((uint64_t) r.c << 32 | r.b) >> at.sh);
+        d.w[0] = four(lo);
+        d.w[1] = four(hi);
+        d.w[2] = four(lo >> 4);
+        d.w[3] = four(hi >> 4);
+        d.s = __uint_as_float(r.e < 2u ? 0x00200000u << r.e : (r.e - 1u) << 23);
+    }
+    static __device__ __forceinline__ void loadx(const int8_t* q, const float2* s, int b, int ib, Xv& v) {
+        const int2* c = reinterpret_cast<const int2*>(q + b * 128 + (ib >> 1) * 32) + (ib & 1);
+        const int2 lo = c[0], hi = c[2];
+        v.a = {lo.x, lo.y, hi.x, hi.y};
+        v.d = s[b * 4 + (ib >> 1)].x;
+    }
+    static __device__ __forceinline__ float dot(const Dec& d, const Xv& v, float acc) {
+        return fmaf(dot16({d.w[0], d.w[1], d.w[2], d.w[3]}, v.a), d.s * v.d, acc);
+    }
+};
+
 // the table of a format, words of it: the trellis' is in the program, the others' is iq_tables()'s
 template <class F> __device__ __forceinline__ uint4 expert_table(const uint32_t* iq, int i) {
     if constexpr (F::TRELLIS) return reinterpret_cast<const uint4*>(tq_lut_i8)[i];
@@ -162,9 +209,10 @@ __global__ void __launch_bounds__(W * 32) k_expert_rows(const unsigned char* con
     const typename F::Place pl = F::place(ib);
     const auto row = [&](int u) { return l.w[u / per] + (size_t) (uint32_t) (u % per * R + r) * RB + b0 * F::BYTES; };
     typename F::Xv kept[KEEP ? STEPS : 1];
-    if constexpr (KEEP)
+    if constexpr (KEEP) {
 #pragma unroll
         for (int c = 0; c < STEPS; ++c) F::loadx(q + (size_t) t * K, s + (size_t) t * (K / 32), c * PER + b0, ib, kept[c]);
+    }
     typename F::Raw raw[P];
     const uint8_t* p = nullptr;
     if (v < units) {
@@ -274,15 +322,15 @@ __global__ void __launch_bounds__(W * 32) k_expert_cols(ExpertSet set, const int
     }
 }
 
-// Matrices of a trellis type written out as Q8_0, the same int8 weights: set.n of them of per * 512 weights, the i-th from
-// set.w[i] to y + i * stride.  A warp has 512 weights, four of the trellis' blocks and 16 of Q8_0's: a pair of those is 17
+// Matrices of a trellis type or MXFP4 written out as Q8_0, the same int8 weights: set.n of them of per * 512 weights, the i-th from
+// set.w[i] to y + i * stride.  A warp has 512 weights, four blocks and 16 of Q8_0's: a pair of those is 17
 // words, a half in the first one's low bytes and in the ninth's high ones.  The warp puts its 136 words together in shared
 // memory and stores them side by side
 constexpr int Q8_WORDS = 136;
 struct ExpertQ8 { const unsigned char* w[EXPERT_Q8]; int n; };
 template <class F, int W>
 __global__ void __launch_bounds__(W * 32) k_expert_q8(ExpertQ8 set, uint8_t* __restrict__ y, size_t stride, int per) {
-    static_assert(F::TRELLIS && F::BLOCK == 128);
+    static_assert(F::BLOCK == 128);
     TRUNK_SHARED(all);
     const int tid = threadIdx.x, lane = tid & 31, ib = lane & 7, k = lane & 3, hop = gridDim.x * W, units = set.n * per;
 #pragma unroll 1
@@ -306,7 +354,15 @@ __global__ void __launch_bounds__(W * 32) k_expert_q8(ExpertQ8 set, uint8_t* __r
         u = v - e * per;
         if (v < units) load();   // (the next ones, on their way meanwhile)
         const __half h = __float2half(d.s);
-        const uint32_t s = *reinterpret_cast<const unsigned short*>(&h), before = __shfl_up_sync(0xffffffffu, d.w[3], 1);
+        const uint32_t s = *reinterpret_cast<const unsigned short*>(&h);
+        uint32_t next = s;   // (the pair's second half)
+        if constexpr (!F::TRELLIS) {   // (a lane has a quarter of each half of 32 weights, and those a half of their own)
+            const uint32_t a = __shfl_xor_sync(0xffffffffu, lane & 1 ? d.w[0] : d.w[2], 1), b = __shfl_xor_sync(0xffffffffu, lane & 1 ? d.w[1] : d.w[3], 1);
+            d.w[lane & 1 ? 0 : 2] = a;
+            d.w[lane & 1 ? 1 : 3] = b;
+            next = __shfl_down_sync(0xffffffffu, s, 1);
+        }
+        const uint32_t before = __shfl_up_sync(0xffffffffu, d.w[3], 1);
         if (k >= 2) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) out[j] = d.w[j];
@@ -314,7 +370,7 @@ __global__ void __launch_bounds__(W * 32) k_expert_q8(ExpertQ8 set, uint8_t* __r
             out[0] = (k ? before >> 16 : s) | d.w[0] << 16;
 #pragma unroll
             for (int j = 1; j < 4; ++j) out[j] = d.w[j - 1] >> 16 | d.w[j] << 16;
-            if (k) out[4] = d.w[3] >> 16 | s << 16;
+            if (k) out[4] = d.w[3] >> 16 | next << 16;
         }
         __syncwarp();
         to[lane] = line[lane];
@@ -385,6 +441,63 @@ __global__ void __launch_bounds__(256) k_expert_hidden(const unsigned char* cons
         q[(size_t) i * 128 + 32 * j + lane] = (int8_t) max(-127, min(127, __float2int_rn(v[j] * inv)));
         if (lane == 0) s[(size_t) i * 4 + j] = float2{d, 0.0f};
     }
+}
+
+// An MMQ product's rounded input (llama.cpp's block_q8_1_mmq, ggml-cuda mmq.cuh, MIT): 128 values and what each 32 of them
+// are to be multiplied by, with SUMS as a half beside their sum's
+struct MmqBlock {
+    uint32_t d[4];
+    int8_t q[128];
+};
+static_assert(sizeof(MmqBlock) == 144);
+
+// The first product's rows x [rows][F] through the experts' activation, rotated where the next matrix is stored so, and
+// rounded for MMQ, in one launch: apart, each step wrote the rows out for the next one to read, more than a prompt's L2
+// holds.  The bits of k_relu2, rotate128 and quantize_mmq_q8_1.  A warp has 128 values, a lane four side by side; y: a row's
+// blocks `rows` apart
+template <bool SUMS>
+__global__ void __launch_bounds__(256) k_hidden_mmq(const float* __restrict__ x, const float* __restrict__ signs,
+                                                    MmqBlock* __restrict__ y, int F, int rows) {
+    const int lane = threadIdx.x & 31, i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), per = F >> 7, r = i / per, c = i % per;
+    if (r >= rows) return;
+    const float4 in = *(const float4*) (x + (size_t) i * 128 + lane * 4);
+    float v[4] = {in.x, in.y, in.z, in.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float h = fmaxf(16.0f * tanhf(v[j] * (1.0f / 16.0f)), 0.0f);
+        v[j] = h * h;
+    }
+    if (signs) {
+        const float4 g = *(const float4*) (signs + c * 128 + lane * 4);
+        const float w[4] = {v[0] * g.x, v[1] * g.y, v[2] * g.z, v[3] * g.w};
+        const float a = w[0] + w[1], b = w[0] - w[1], e = w[2] + w[3], d = w[2] - w[3];
+        v[0] = a + e; v[1] = b + d; v[2] = a - e; v[3] = b - d;
+#pragma unroll
+        for (int h = 1; h < 32; h <<= 1)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float o = __shfl_xor_sync(0xffffffffu, v[j], h);
+                v[j] = lane & h ? o - v[j] : v[j] + o;
+            }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= 0.08838834764831845f;   // 1 / sqrt(128)
+    }
+    // (eight lanes have the 32 values of a scale)
+    float top = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))), sum = v[0] + v[1] + v[2] + v[3];
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+        top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+        if (SUMS) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float inv = top > 0.0f ? 127.0f / top : 0.0f, d = top > 0.0f ? 1.0f / inv : 0.0f;
+    uint32_t q = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) q |= ((uint32_t) (int) roundf(v[j] * inv) & 255u) << (8 * j);
+    MmqBlock* to = y + (size_t) c * rows + r;
+    *(uint32_t*) (to->q + lane * 4) = q;
+    if ((lane & 7) == 0)
+        to->d[lane >> 3] = SUMS ? (uint32_t) __half_as_ushort(__float2half(d)) | (uint32_t) __half_as_ushort(__float2half(sum)) << 16
+                                : __float_as_uint(d);
 }
 
 }  // namespace nemo

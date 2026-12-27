@@ -305,9 +305,10 @@ Two things now happen at load:
   idle unload or a context change) the server has the engine answer "Say hello in five languages." (48 tokens, thinking
   off, the run's sampling) and throws the answer away: it counts nowhere. `MANTISSA_WARMUP=0`: off.
 - **The experts the last runs used.** Beside the run's config, `<config>.experts-learned.bin` keeps what the expert
-  cache learned (Qwen4: `--expert-profile-learned`; Inkling: `IK2_WARM` and `IK2_WARM_SAVE`), written after requests
-  and when the engine ends; the next start fills the VRAM with them. Delete the file to start again from the pack's
-  profile (Qwen4) or an empty cache (Inkling). `MANTISSA_LEARNED_EXPERTS=0`: off.
+  cache learned (Qwen4: `--expert-profile-learned`; Inkling: `IK2_WARM` and `IK2_WARM_SAVE`; Mistral 5 Nano:
+  `NEMO_PICKS`), written after requests and when the engine ends; the next start fills the VRAM with them. Delete the
+  file to start again from the pack's profile (Qwen4), an empty cache (Inkling) or the experts our test texts used
+  (Mistral 5 Nano, `serve/mistral5-experts.bin`). `MANTISSA_LEARNED_EXPERTS=0`: off.
 
 ## The Responses API
 
