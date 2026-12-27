@@ -3282,16 +3282,18 @@ struct Engine {
     }
     // What the load left free of the VRAM, known only at its end (the cache's margin is taken before the drafter's weights and
     // the decode's buffers), as more slots, beside the KV cache's: an expert in VRAM is one less for the CPU, pass after pass.
-    // MANTISSA_G4_VRAM_KEEP_MB: what stays free (default 200, or the margin when one is asked for)
+    // MANTISSA_G4_VRAM_KEEP_MB: what stays free (default 200, or the margin when one is asked for; below 0, for a measurement:
+    // more than CUDA calls free, which on Windows is less than the card has)
     void cache_rest() {
         const char* v = std::getenv("MANTISSA_G4_VRAM_KEEP_MB");
         if (!v || !*v) v = std::getenv("MANTISSA_G4_VRAM_MARGIN_MB");
         if (n_slots == 0 || attn_blocks || cls_size.empty()) return;
-        const size_t keep = (size_t) (v && *v ? std::max(0, std::atoi(v)) : 200) << 20, sz = cls_size.back();
+        const long long keep = (long long) (v && *v ? std::atoi(v) : 200) * (1 << 20);
+        const size_t sz = cls_size.back();
         CK(cudaStreamSynchronize(s));
         size_t free0 = 0, free1 = 0, total = 0;
         CK(cudaMemGetInfo(&free0, &total));
-        int n = (int) std::min<size_t>(free0 > keep ? (free0 - keep) / sz : 0, (size_t) std::max(0, c.n_layers * c.n_expert - n_slots));
+        int n = (int) std::min(std::max(0ll, (long long) free0 - keep) / (long long) sz, (long long) std::max(0, c.n_layers * c.n_expert - n_slots));
         uint8_t* p = nullptr;
         while (n > 0 && cudaMalloc(&p, (size_t) n * sz) != cudaSuccess) { cudaGetLastError(); n -= (n + 7) / 8; }
         if (n > 0) {
