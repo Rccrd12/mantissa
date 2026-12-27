@@ -38,7 +38,7 @@ HERE = Path.cwd()
 sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
-CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity", "dense_tc_parity", "fused_gr_q8_parity")}
+CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity", "dense_tc_parity", "fused_gr_q8_parity", "expert_cache_lend_test")}
 EXTRA = {"prova": ("tq_banco", "cache_banco", "cpu_banco", "pdl_banco", "cache_sim")}
 T0 = time.time()
 
@@ -186,8 +186,8 @@ def leggi(a):
 
 # 2^(8-4): every trial on in 8 runs and off in 8, none's effect mixed with another's or with a pair's (with IQ3 the first and the
 # fifth, Gyro's alone, show the noise)
-TRIALS = ("esperti Gyro decodificati una volta", "pesi chiesti prima: esperto condiviso e strato dopo", "pesi chiesti prima: dentro lo strato",
-          "pesi chiesti prima: in coda allo strato", "core piccoli senza gather", "mixer finale una volta sola", "senza attendere che i lavoratori si fermino", "10 lavoratori invece di 8")
+TRIALS = ("esperti Gyro decodificati una volta", "regola nuova degli esperti", "memoria della conversazione che cresce",
+          "parti ferme rifatte da chi e' libero", "core piccoli senza gather", "mixer finale una volta sola", "senza attendere che i lavoratori si fermino", "10 lavoratori invece di 8")
 
 
 def design(gu, down):
@@ -195,7 +195,7 @@ def design(gu, down):
     for n in range(16):
         a, b, c, d = (n >> i & 1 for i in range(4))
         on = (a, b, c, d, (b + c + d) % 2, (a + c + d) % 2, (a + b + c) % 2, (a + b + d) % 2)
-        env = {"TQ_GU": on[0] * gu, "TQ_DOWN": on[0] * down, "PREFETCH": on[1] + 2 * on[2] + 4 * on[3], "TQ_LOADS": on[4], "HEAD_ROWS": on[5], "POOL_PARK_WAIT": 1 - on[6], "POOL_WORKERS": 10 if on[7] else 0}
+        env = {"TQ_GU": on[0] * gu, "TQ_DOWN": on[0] * down, "TIER": "0.99,0.75,0.5" if on[1] else "0.97,2,1.5", "KV_GROW": on[2], "POOL_RESCUE": 30 * on[3], "TQ_LOADS": on[4], "HEAD_ROWS": on[5], "POOL_PARK_WAIT": 1 - on[6], "POOL_WORKERS": 10 if on[7] else 0}
         runs.append(("".join(map(str, on)), {f"MANTISSA_{k}": str(v) for k, v in env.items()}, on))
     random.Random(27).shuffle(runs)
     return runs
@@ -236,8 +236,8 @@ def prove(a):
             if (time.time() - T0) / 60 > a.minuti:
                 print("time is up", flush=True)
                 break
-            m.campaign(copy.copy(a), [(f"{q}-{name}", s, BIN / "prova" / f"mantissa{m.EXT}", True, env, f"{s.name}-mtp")], f"prove3-{q}", list(texts), 1, a.gen)
-        rows = [r for r in map(json.loads, (OUT / f"prove3-{q}.jsonl").read_text(encoding="utf-8").splitlines()) if r["round"] > 0]
+            m.campaign(copy.copy(a), [(f"{q}-{name}", s, BIN / "prova" / f"mantissa{m.EXT}", True, env, f"{s.name}-mtp")], f"prove4-{q}", list(texts), 1, a.gen)
+        rows = [r for r in map(json.loads, (OUT / f"prove4-{q}.jsonl").read_text(encoding="utf-8").splitlines()) if r["round"] > 0]
         cells = {}
         for text in texts:
             got = [r for r in rows if r["prompt"] == text and r.get("ms_round") and r.get("avg_t")]
@@ -591,10 +591,14 @@ def main():
     p.add_argument("--nome", default="finale")
     p.add_argument("--gen", type=int, default=500)
     p.add_argument("--chat", action="store_true")
+    p.add_argument("--contesto", type=int, default=0)    # --max-context (the app's: 131072); 0: misura_qwen's own, 32768
     p.add_argument("--tq", default="4,8")    # prove: MANTISSA_TQ_GU, MANTISSA_TQ_DOWN (the best of banco's)
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if a.contesto:
+        import misura_qwen
+        misura_qwen.q4.CTX = a.contesto
     {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
 
 
