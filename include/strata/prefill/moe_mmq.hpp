@@ -45,6 +45,10 @@ bool same_rows(int ggml_type_a, int ggml_type_b);
 /// `total_rows`: the rows of xq; `max_rows`: the most rows one expert has (the launch grid).  `tile_rows`: the width of
 /// the tiles, 8 to 128 in steps of 8 (tile_groups.hpp picks one for a launch over several experts); 0: max_rows' own,
 /// which leaves an expert with few rows a tile mostly empty.
+/// `at`: each expert's weights where they are - expert e < n <= OWN_MAX starts at[e] bytes after `w` (expert_bytes is
+/// not read) - so experts lying anywhere, the slots of a cache, share a launch without being gathered first.  Read during
+/// the call.  Only where own_addresses().
+constexpr int OWN_MAX = 32;
 struct Product {
     const void* w = nullptr;
     int type = -1;
@@ -57,7 +61,10 @@ struct Product {
     int64_t total_rows = 0, max_rows = 0, tile_rows = 0;
     float* dst = nullptr;
     int64_t ld_dst = 0;
+    const int64_t* at = nullptr;
 };
+/// This build's MMQ takes Product::at (it is compiled with third_party/ggml/mmq-fused-swiglu.patch).
+bool own_addresses();
 
 /// This build and the current device have the fused gate/up + SwiGLU product (Context::run_glu) for `ggml_type` with
 /// `n_ff` output rows: CUDA on an NVIDIA GPU with int8 tensor cores (Turing or later), n_ff a multiple of 128.
@@ -77,6 +84,8 @@ public:
     /// the plain product's values through a SwiGLU kernel built without fast math, bit for bit.  Only where
     /// glu_supported(p.type, n_ff).
     void run_glu(const Product& p, float limit, void* stream);
+    /// The same with gelu(gate) * up, ggml_gelu's tanh form, no clamp.
+    void run_geglu(const Product& p, void* stream) { run_glu(p, -1.0f, stream); }
 
 private:
     void* ctx_ = nullptr;
