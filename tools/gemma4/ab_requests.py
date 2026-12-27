@@ -24,6 +24,8 @@ from pathlib import Path
 
 def keys_of(arm):
     """An arm's request keys: everything the engine's switches turned on, but what the arm names."""
+    if arm == "plain":   # (no keys: an engine as it ships)
+        return {}
     k = {"split": 0, "ahead": 0, "kernel": 0, "rest": 0, "head2": 0, "more": 0, "lane1": 0, "join": 0, "pdl": 0, "chain": 0}
     for part in arm.split("+"):
         if part in ("base", ""):
@@ -35,7 +37,9 @@ def keys_of(arm):
         elif part == "oldrows":
             k["oldrows"] = 1
         elif part == "speed":   # (what costs no speed anywhere, together)
-            k.update(lane1=1, join=1, head2=1, more=1, pdl=1, chain=1)
+            k.update(lane1=1, join=1, head2=1, more=1, pdl=1, rest=1)
+        elif part == "nopdl":
+            k["pdl"] = 0
         elif m := re.fullmatch(r"(split|ahead|kernel|rest|threads)(\d+)", part):
             k[m[1]] = int(m[2])
         else:

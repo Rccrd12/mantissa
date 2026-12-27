@@ -2506,7 +2506,7 @@ struct Engine {
         const auto add = [&](const float* a, const float* b, float* y, int T) {
             strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, b, y, T * E);
         };
-        for (const int T : {1, 5}) {
+        for (const int T : {1, std::max(2, std::min(5, cpu_max_t))}) {
             const size_t n = (size_t) T * E;
             const float* w = L[0].attn_norm;
             add(in, in2, out, T);
@@ -2674,7 +2674,7 @@ struct Engine {
         const int way = v ? std::atoi(v) : 1;
         if (way == 0) return;
         const bool one = nx_head.p == head.p;
-        DW* w[3] = {&head, one ? nullptr : &nx_head, &m_head};
+        DW* w[3] = {&head, one ? nullptr : &nx_head, nullptr};   // (the MTP drafter's reads one row at a time: 0.55 ms whole, 0.69 in two passes)
         for (int i = 0; i < 3; ++i) {
             if (!w[i] || !w[i]->p || w[i]->n_in % 256) continue;
             if (way == 2) {
@@ -2691,7 +2691,7 @@ struct Engine {
         if (head_file[0].empty() || two == head.tiles) return;
         CK(cudaStreamSynchronize(s));
         const bool one = nx_head.p == head.p;
-        DW* w[3] = {&head, one ? nullptr : &nx_head, &m_head};
+        DW* w[3] = {&head, one ? nullptr : &nx_head, nullptr};   // (the MTP drafter's reads one row at a time: 0.55 ms whole, 0.69 in two passes)
         for (int i = 0; i < 3; ++i) {
             if (head_file[i].empty()) continue;
             if (two) { head_lay(*w[i]); continue; }
