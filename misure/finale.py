@@ -117,7 +117,83 @@ def traccia(a):
                 print(f"| {'si' if sfx else 'no'} | {t} | {len(v)} | {ms[len(ms) // 2]:.1f} | {sum(k for _, k in v) / len(v):.2f} |")
 
 
+class Spy:
+    """A line a second on the PC while the engines run: the RAM left, the pages read back from the disk, the CPU's speed, and
+    every 5 seconds the five programs with the most RAM.  Windows' own counters, by their English names."""
+
+    COUNTERS = {"available MB": r"\Memory\Available MBytes", "pages in/s": r"\Memory\Pages Input/sec",
+                "pages out/s": r"\Memory\Pages Output/sec", "standby MB": r"\Memory\Standby Cache Normal Priority Bytes",
+                "modified MB": r"\Memory\Modified Page List Bytes",
+                "CPU speed %": r"\Processor Information(_Total)\% Processor Performance",
+                "CPU busy %": r"\Processor Information(_Total)\% Processor Time"}
+
+    def __init__(self, path):
+        import threading
+        self.path, self.end = path, threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def __enter__(self):
+        if os.name == "nt":
+            self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.end.set()
+        if self.thread.is_alive():
+            self.thread.join(3)
+
+    def run(self):
+        import ctypes as c
+        from ctypes import wintypes as w
+        try:
+            import psutil
+        except ImportError:
+            psutil = None
+
+        class Value(c.Structure):   # PDH_FMT_COUNTERVALUE with its double
+            _fields_ = [("status", w.DWORD), ("value", c.c_double)]
+        pdh, query = c.WinDLL("pdh"), c.c_void_p()
+        pdh.PdhOpenQueryW(None, c.c_size_t(0), c.byref(query))
+        pdh.PdhAddEnglishCounterW.argtypes = [c.c_void_p, w.LPCWSTR, c.c_size_t, c.POINTER(c.c_void_p)]
+        pdh.PdhGetFormattedCounterValue.argtypes = [c.c_void_p, w.DWORD, c.c_void_p, c.POINTER(Value)]
+        pdh.PdhCollectQueryData.argtypes = pdh.PdhCloseQuery.argtypes = [c.c_void_p]
+        have = {}
+        for name, path in self.COUNTERS.items():
+            h = c.c_void_p()
+            if pdh.PdhAddEnglishCounterW(query, path, 0, c.byref(h)) & 0xFFFFFFFF == 0:
+                have[name] = h
+        pdh.PdhCollectQueryData(query)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write("time;" + ";".join(have) + ";programs\n")
+            n = 0
+            while not self.end.wait(1):
+                pdh.PdhCollectQueryData(query)
+                row = []
+                for name, h in have.items():
+                    v = Value()
+                    ok = pdh.PdhGetFormattedCounterValue(h, 0x200 | 0x8000, None, c.byref(v)) & 0xFFFFFFFF == 0   # (double, over 100% too)
+                    row.append(f"{v.value / (1048576 if name.split()[0] in ('standby', 'modified') else 1):.0f}" if ok else "")
+                top = ""
+                if psutil and n % 5 == 0:
+                    size = {}
+                    for x in psutil.process_iter(["name", "memory_info"]):
+                        if x.info["memory_info"]:
+                            size[x.info["name"]] = size.get(x.info["name"], 0) + x.info["memory_info"].rss
+                    top = ", ".join(f"{k} {v >> 20}" for k, v in sorted(size.items(), key=lambda kv: -kv[1])[:5])
+                f.write(time.strftime("%H:%M:%S;") + ";".join(row) + ";" + top + "\n")
+                f.flush()
+                n += 1
+        pdh.PdhCloseQuery(query)
+
+
 def confronta(a):
+    if a.spia:
+        with Spy(OUT / f"spia-{a.nome}.csv"):
+            return confronta_(a)
+    return confronta_(a)
+
+
+def confronta_(a):
     import copy
     import misura_qwen as m
     a.out, a.src, a.bin, a.pause, a.fermo = OUT, SRC, BIN, 3, 0
@@ -941,6 +1017,7 @@ def main():
     p.add_argument("--nome", default="finale")
     p.add_argument("--gen", type=int, default=500)
     p.add_argument("--chat", action="store_true")
+    p.add_argument("--spia", action="store_true")        # confronta: the PC's RAM and CPU a second at a time, in misure/spia-<nome>.csv
     p.add_argument("--registro", action="store_true")    # cresce: MANTISSA_TRACE=1, the free memory at each step of the start
     p.add_argument("--pieno", action="store_true")       # cresce: a prompt that fills the context, twice, with short chats around it
     p.add_argument("--ids", default="")                  # ppl: the quality test's folder of token ids
