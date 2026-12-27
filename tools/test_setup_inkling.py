@@ -472,6 +472,17 @@ class Another(unittest.TestCase):
         self.assertEqual(names, ["mantissa-inkling-2-mini.json", "mantissa-inkling-2-mini-gyro-s.json"] +
                          ["mantissa-inkling-2-mini-gyro-s.json", "mantissa-inkling-2-mini.json"])
 
+    def test_another_quant_starts_without_the_first_ones_tuning(self):
+        d = Path(tempfile.mkdtemp())
+        first = {"args": ["--model", "m.gguf", "--cpu-threads", "0", "--chunk", "512"],
+                 "installer": {"family": "gemma4", "quant": "UD-Q2_K_XL", "tuned": {"settings": {"--cpu-threads": "0"}}}}
+        (d / "mantissa-gemma-4-26b-a4b.json").write_text(json.dumps(first))
+        with patch.object(mantissa, "ROOT", d):
+            _, same = mantissa.quant_config("mantissa-gemma-4-26b-a4b", "UD-Q2_K_XL")
+            _, other = mantissa.quant_config("mantissa-gemma-4-26b-a4b", "UD-Q6_K")
+        self.assertEqual(same["args"], first["args"])
+        self.assertEqual(other["args"], ["--model", "m.gguf", "--chunk", "512"])
+
 
 if __name__ == "__main__":
     unittest.main()
