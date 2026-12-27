@@ -3173,6 +3173,9 @@ struct Engine : RowBufs {
             for (const auto& c : cpu) want[c.first] = !in_ram(l, c.first);
             prefetch_picks(l, li, want);
             prefetch_ahead(li, picked);
+            if (store.filling > 0 && T < 1024 && tok.nth[li] >= 0)
+                for (int e = 0; e < n_expert; ++e)
+                    if (want[e]) store.wanted.push_back(tok.nth[li] * n_expert + e);
         }
         // (experts with alike numbers of tokens next to each other, for the launches they share)
         if (can_group(l)) {

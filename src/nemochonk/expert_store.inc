@@ -64,6 +64,10 @@
         std::vector<uint8_t> flying;                 // by entry: the jobs handed to them that read or write it
         std::vector<Job> filled;                     // read by store_fill's threads (m)
         int filling = 0;                             // the experts it has still to bring
+        std::vector<int> due;                        // expert: the entry it brings it to
+        std::unique_ptr<std::atomic<char>[]> take;   // expert: 1 its read is still nobody's; who sets it to 0 brings it
+        std::vector<int> wanted;                     // experts a prompt read from the file meanwhile
+        double asks = 0.0;                           // the experts a step read from the file, over the last few steps
         std::atomic<bool> hold{false};               // a prompt is being read: the disk is its own
         std::atomic<bool> writing{false};            // an answer is being written: most of the disk is its lane's
         // the memory, a piece at a time: its entries, the step it was closed at (nothing new goes there), and freed
@@ -487,6 +491,10 @@
             store_flies(jobs.back(), 1);
         }
         const int n = store.filling = (int) jobs.size();
+        store.due.assign(store.of.size(), -1);
+        store.take = std::make_unique<std::atomic<char>[]>(store.of.size());
+        for (const auto& j : jobs) store.due[j.x] = j.entry, store.take[j.x] = 1;
+        store.asks = 100.0;
         // (the others as many as fit, 1 GB aside and what the ordinary RAM above will take, the most picked)
         const double room = (double) g4cpu::free_ram_bytes() - 1073741824.0 - (double) store.more * slot_bytes;
         rest.resize(std::min(rest.size(), (size_t) std::max(0.0, room / slot_bytes)));
@@ -545,8 +553,12 @@
     // (while an answer is written one thread reads a little at a time: what its lane asks for waits behind it)
     const int soft_threads = env_int("NEMO_FILL_THREADS", 1, 0, STORE_FILL);
     const size_t soft_bytes = (size_t) env_int("NEMO_FILL_MB", 2, 1, 16) << 20;
-    void store_span(strata::moe::FileReads& rd, int t, const std::vector<ExpertStore::Job>& v) {
+    void store_span(strata::moe::FileReads& rd, int t, const std::vector<ExpertStore::Job>& all) {
         thread_local std::vector<uint8_t> b;
+        std::vector<ExpertStore::Job> v;
+        for (const auto& j : all)
+            if (store.take[j.x].exchange(0)) v.push_back(j);
+        if (v.empty()) return;
         const Layer& l = L[tok.moe[v[0].x / n_expert]];
         const int first = v.front().x % n_expert, n = v.back().x - v.front().x + 1;
         bool ok = l.exp_file >= 0;
@@ -597,6 +609,15 @@
         }
         store.filling -= (int) in.size();
     }
+    // expert x, that a lane (or a short prompt) has just read from the file, to the place store_fill has for it, ahead of the others: it was read
+    // again and again until its turn came, and the cache takes in only what is here
+    void store_first(int x) {
+        if (store.filling == 0 || !store.take[x].exchange(0)) return;
+        const int entry = store.due[x];
+        store_flies({entry, x}, -1);
+        --store.filling;
+        store.next.push_back({entry, x, -1, -1, incoming_held(x)});
+    }
     // the experts whose bytes the threads have put where they go
     void store_arrived() {
         std::lock_guard<std::mutex> lk(store.m);
@@ -622,6 +643,7 @@
         store_arrived();
         if (probe.on) store_check();
         if (tok.seq % 32 == 0) store_shrink();
+        store.asks += 0.2 * ((double) (tok.from_file - std::exchange(tok.from_file_then, tok.from_file)) - store.asks);
         if (store.n_sum > 4096ull * n_used * tok.moe.size()) {   // (the older half as much every 4096 tokens or fewer)
             for (uint32_t& n : store.n) n /= 2;
             store.n_sum /= 2;
@@ -629,6 +651,7 @@
         const auto room = [&] { return store.coming + (int) store.next.size() < STORE_JOBS; };
         const auto bring = [&](int x) {
             const int from = store.of[x], cls = L[tok.moe[x / n_expert]].cls;
+            if (store.state[x] == 1 && from < 0) store_first(x);
             if (store.state[x] == 1 || (from >= 0 && from < store.cap)) return;
             // (in the place of one picked half as much at most: x is in RAM by now, in `incoming` or the system's file cache if
             // not here, where the lane reads it almost as fast.  The one it replaces goes to the ordinary RAM)
@@ -650,6 +673,8 @@
             if (!room()) break;
             bring(tok.nth[li] * n_expert + e);
         }
+        for (; !store.wanted.empty() && room(); store.wanted.pop_back())
+            if (store.state[store.wanted.back()] == 1) store_first(store.wanted.back());
         store_make_room();
         if (store.n_open <= STORE_FREE * store.open.size()) return;
         if (store.rest.empty() && (store.rest_at == 0 || tok.seq - store.rest_at > 64)) {   // (a prompt's picks, above all)

@@ -41,8 +41,8 @@
     std::vector<int> guess_round(int a, int P, const std::function<int(const float*)>& pick) {
         if (mtp && (pend_n == 0 || pend_pos + pend_n != P)) die("the MTP head is behind the trunk");
         const double t0 = now_s();
-        // (none while the RAM still fills: a guess asks the disk for experts of its own)
-        const bool filling = store.filling > 0;
+        // (none while the RAM still fills and the lane waits for the disk: a guess asks it for experts of its own)
+        const bool filling = store.filling > 0 && store.asks > 8.0;
         const int most = filling ? 0 : std::min(GRAPH_T - 1, max_ctx - P - 1);
         int d[GRAPH_T] = {a}, k = 0, match = 0, asked = 0;   // (d: a, then its guesses; asked: the head's)
         float conf[GRAPH_T] = {};

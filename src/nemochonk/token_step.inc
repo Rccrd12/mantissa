@@ -74,6 +74,7 @@
         // the lane's layers: [0] every expert in RAM of ours, [1] one or more read from the file
         struct { long n = 0, late = 0; double t = 0, most = 0; } lane[2];
         long on_way = 0;                                            // (experts read in the buffer they left the VRAM through)
+        long from_file_then = 0;                                   // (from_file at the last step's end)
         long from_file = 0, met = 0, guessed = 0;                  // (experts: read from the file; of them already there or on their way; guessed)
     } tok;
     static constexpr double LANE_LATE = 300e-6;   // (a layer's lane, in tok.lane's late: past it the GPU has nothing left to do)
