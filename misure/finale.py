@@ -37,7 +37,7 @@ sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
 CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity")}
-EXTRA = {"prova": ("tq_banco", "cache_banco")}
+EXTRA = {"prova": ("tq_banco", "cache_banco", "cpu_banco")}
 T0 = time.time()
 
 
@@ -253,6 +253,13 @@ def cache(a):
     print(text.stderr[-300:], "| Kernel | parole | MB | dalla VRAM, us | dalla L2, us | dopo altri 8 MB | 16 MB | 24 MB | guadagno |\n" + "|---" * 9 + "|", sep="\n")
     for r in (r for r in rows if "vram_us" in r):
         print(f"| {r['kernel']} | {r['parole']} | {r['MB']} | " + " | ".join(f"{r[k]:.1f}" for k in keys) + f" | {r['vram_us'] / r['l2_dopo_0MB_us']:.1f}x |")
+
+
+def processore(a):
+    for how in ("rest", "spin"):
+        text = subprocess.run([str(BIN / "prova" / "cpu_banco.exe"), how], cwd=HERE, capture_output=True, text=True, errors="replace")
+        (OUT / f"cpu_banco-{how}.txt").write_text(text.stdout + text.stderr, encoding="utf-8")
+        print(f"## {how}", text.stdout, text.stderr[-300:], sep="\n")
 
 
 def nsight(a):
@@ -516,7 +523,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "processore", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -530,7 +537,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "processore": processore, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":
