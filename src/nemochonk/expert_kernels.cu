@@ -9,6 +9,7 @@
 #include <string>
 
 #include "expert_kernels.cuh"   // (and trunk_kernels.hpp)
+#include "dense_tiles.cuh"
 #include "expert_tiles.cuh"
 
 namespace nemo {
@@ -132,7 +133,7 @@ bool ask_shared(void (*kernel)(P...), int bytes) {
 template <class F, int K, int N, bool ACT>
 void launch_tiles(const Tiles& a) {
     constexpr auto kernel = k_expert_tiles<F, K, N, ACT>;
-    constexpr int shared = F::TAB * 4 + 2 * (TILE_ROWS * (128 + 4) + TILE_OUT * 48);
+    constexpr int shared = EXPERT_TILE_BYTES<F>;
     static const bool asked = ask_shared(kernel, shared);
     (void) asked;
     kernel<<<a.units * (N / TILE_OUT), TILE_WARPS * 32, shared, a.st>>>(a.set, a.q, a.s, a.pick, a.signs, a.out, a.out_s);
@@ -198,21 +199,24 @@ void expert_q8(int type, const unsigned char* const* w, int n, long weights, voi
     }
 }
 
-bool expert_tiles_supported(int type, int n_in, int n_out) {
-    static const bool cores = [] {   // (mma.sync's m16n8k32: Ampere on)
+static bool tensor_cores() {   // (mma.sync's m16n8k32: Ampere on)
+    static const bool cores = [] {
         int d = 0, v = 0;
         check(cudaGetDevice(&d));
         check(cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, d));
         return v >= 8;
     }();
+    return cores;
+}
+bool expert_tiles_supported(int type, int n_in, int n_out) {
     const bool trellis = type == 144 || type == 145 || type == 146 || type == 150 || type == 151;
-    return cores && trellis && ((n_in == 768 && n_out == 4096) || (n_in == 4096 && n_out == 768));
+    return trellis && tensor_cores() && ((n_in == 768 && n_out == 4096) || (n_in == 4096 && n_out == 768));
 }
 
-void expert_tiles_quant(const float* x, int rows, int n, void* q, float* s, cudaStream_t st) {
+void expert_tiles_quant(const float* x, int rows, int n, void* q, float* s, cudaStream_t st, bool relu2) {
     if (n % 128 != 0) throw std::invalid_argument("experts: the width");
     const int blocks = rows * (n / 128);
-    k_tile_quant<<<(blocks + 7) / 8, 256, 0, st>>>(x, (int8_t*) q, s, blocks);
+    (relu2 ? k_tile_quant<true> : k_tile_quant<false>)<<<(blocks + 7) / 8, 256, 0, st>>>(x, (int8_t*) q, s, blocks);
     check(cudaGetLastError());
 }
 
@@ -242,6 +246,31 @@ void expert_tiles(int type, const unsigned char* const* w, const int* rows, int 
         case 150: launch_tiles<ExpertTq<150>>(a, n_in); break;
         default: launch_tiles<ExpertTq<151>>(a, n_in);
     }
+}
+
+bool dense_tiles_supported(int type, int n_in, int n_out) {
+    return type == TileQ4::TYPE && n_in % 256 == 0 && n_out % TILE_OUT == 0 && tensor_cores();
+}
+
+template <class F>
+static void launch_dense(const DenseSet& set, int parts, const void* q, const float* s, int K, int T, cudaStream_t st) {
+    constexpr auto kernel = k_dense_tiles<F>;
+    constexpr int shared = F::BYTES + TILE_X_BYTES;
+    static const bool asked = ask_shared(kernel, shared);
+    (void) asked;
+    kernel<<<parts * ((T + TILE_ROWS - 1) / TILE_ROWS), TILE_WARPS * 32, shared, st>>>(set, (const int8_t*) q, s, K, T);
+    check(cudaGetLastError());
+}
+void dense_tiles(int type, const DenseProduct* m, int n, const void* q, const float* s, int n_in, int rows, cudaStream_t st) {
+    if (n < 1 || n > DENSE_TILES || rows < 1) throw std::invalid_argument("products on the tensor cores: how many");
+    DenseSet set{};
+    int parts = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!dense_tiles_supported(type, n_in, m[i].n_out)) throw std::invalid_argument("products on the tensor cores: the matrix");
+        parts += m[i].n_out / TILE_OUT;
+        set.m[i] = {m[i].w, m[i].y, m[i].n_out, parts};
+    }
+    launch_dense<TileQ4>(set, parts, q, s, n_in, rows, st);
 }
 
 void fetch(const void* const* from, void* const* to, int n, std::size_t bytes, int blocks, int deep, cudaStream_t st) {

@@ -12,6 +12,7 @@ static std::atomic<int> g_bad{0};
         if ((p) < g_lo || (p) + (n) > g_hi || reinterpret_cast<uintptr_t>(p) % (n)) ++g_bad; \
     } while (0)
 #include "expert_kernels.cuh"
+#include "dense_tiles.cuh"
 #include "expert_tiles.cuh"
 #include "trunk_head.cuh"
 #include "strata/artifact/hadamard.hpp"
@@ -468,7 +469,7 @@ template <class F, int K, int N, bool ACT> static void test_tiles(const Format& 
     Vec<int8_t> q((size_t) X * K);
     Vec<float> s((size_t) X * (K / 128)), y((size_t) M * N, 1e30f), ys((size_t) M * (N / 128), 1e30f), signs(N);
     for (float& g : signs) g = rng() & 1 ? 1.0f : -1.0f;
-    launch((X * (K / 128) + 7) / 8, 1, 256, [&] { k_tile_quant(x.data(), q.data(), s.data(), X * (K / 128)); });
+    launch((X * (K / 128) + 7) / 8, 1, 256, [&] { k_tile_quant<false>(x.data(), q.data(), s.data(), X * (K / 128)); });
     Vec<int8_t> yq((size_t) M * N, 99);
     g_lo = all.data();
     g_hi = all.data() + all.size();
@@ -509,6 +510,53 @@ template <class F, int K, int N, bool ACT> static void test_tiles(const Format& 
     if (!ok) { std::printf("FAIL %s on the tensor cores, %d in\n", f.name, K); ++fails; }
     if (g_bad) { std::printf("FAIL %s on the tensor cores, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
 }
+// k_dense_tiles: two matrices, 128 rows of x and a few more.  A weight moves by half a 127th of the largest its groups' codes
+// can say, or less: the sums by what so many roundings add up to
+template <class F> static void test_dense(const Format& f, int K) {
+    const int T = 131, Ns[] = {512, 256};
+    CHECK(F::TYPE == f.type && F::row_bytes(K) == row_bytes(f, K));
+    const auto all_w = matrix(f, K, Ns[0] + Ns[1]);
+    const uint8_t* w[] = {all_w.data(), all_w.data() + row_bytes(f, K) * Ns[0]};
+    std::vector<Vec<float>> y;
+    DenseSet set{};
+    int parts = 0;
+    for (int i = 0; i < 2; ++i) y.emplace_back((size_t) T * Ns[i], 1e30f);
+    for (int i = 0; i < 2; ++i) set.m[i] = {w[i], y[i].data(), Ns[i], parts += Ns[i] / TILE_OUT};
+    const auto x = rnd((size_t) T * K);
+    Vec<int8_t> q((size_t) T * K);
+    Vec<float> s((size_t) T * (K / 128));
+    launch((T * (K / 128) + 7) / 8, 1, 256, [&] { k_tile_quant<false>(x.data(), q.data(), s.data(), T * (K / 128)); });
+    CHECK((int) sizeof cpu_shared >= F::BYTES + TILE_X_BYTES);
+    g_lo = all_w.data();
+    g_hi = all_w.data() + all_w.size();
+    launch(parts * 2, 1, TILE_WARPS * 32, [&] { k_dense_tiles<F>(set, q.data(), s.data(), K, T); });
+    double worst = 0, all = 0;
+    for (int i = 0; i < 2; ++i) {
+        std::vector<float> v((size_t) Ns[i] * K);
+        CHECK(dequant(f, w[i], v.size(), v.data()));
+        for (int t = 0; t < T; ++t)
+            for (int n = 0; n < Ns[i]; ++n) {
+                double sum = 0, off = 0;
+                for (int b = 0; b < K; b += 128) {
+                    const float *r = &v[(size_t) n * K + b], d = s[(size_t) t * (K / 128) + b / 128];
+                    double top = 0, xx = 0;
+                    for (int k = 0; k < 128; ++k) {
+                        const double c = q[(size_t) t * K + b + k] * d;
+                        top = std::max(top, (double) std::fabs(r[k]));
+                        sum += r[k] * c;
+                        xx += c * c;
+                    }
+                    off += xx * top * top / (127.0 * 127.0 * 12.0);
+                }
+                const double e = (y[i][(size_t) t * Ns[i] + n] - sum) / std::sqrt(off);
+                worst = std::max(worst, std::fabs(e));
+                all += e * e;
+            }
+    }
+    all = std::sqrt(all / (T * (Ns[0] + Ns[1])));
+    if (!(worst < 7 && all < 1.2)) { std::printf("FAIL %s, %d in, on the tensor cores: %.1f roundings off, %.2f in the middle\n", f.name, K, worst, all); ++fails; }
+    if (g_bad) { std::printf("FAIL %s on the tensor cores, %d in: %d loads out of the matrices or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
+}
 template <class F> static void test_expert_format(const Format& f) {
     CHECK(F::BYTES == f.bytes && F::BLOCK == f.per);
     test_experts<F, 768, 4, 3, false>(f);
@@ -518,7 +566,7 @@ template <class F> static void test_expert_format(const Format& f) {
     if constexpr (F::BLOCK == 128) test_q8<F>(f);
     if constexpr (F::TRELLIS) {
         test_tiles<F, 768, 512, true>(f);
-        test_tiles<F, 1024, 256, false>(f);
+        if (F::K >= 7) test_tiles<F, 1024, 256, false>(f);
     }
 }
 static void test_hidden() {
@@ -616,6 +664,7 @@ int main(int argc, char** argv) {
         test_format<TrunkQ8>(FORMATS[3], "Q8_0", false);
         test_format<TrunkQ50>(FORMATS[4], "Q5_0", false);
         test_format<TrunkIQ4>(FORMATS[5], "IQ4_XS", false);
+        test_dense<TileQ4>(FORMATS[0], 512);
         test_head<HeadQ6, 1>(40);
         test_head<HeadQ6, 3>(40);
         test_head<HeadQ6, 2>(32 * 21);

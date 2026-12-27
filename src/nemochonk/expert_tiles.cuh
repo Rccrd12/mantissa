@@ -122,106 +122,76 @@ __device__ __forceinline__ void tile_act(float (&v)[4], const float* signs, int 
     for (int j = 0; j < 4; ++j) v[j] *= 0.08838834764831845f;   // 1 / sqrt(128)
 }
 
-// x [rows][n] (n a multiple of 128) as k_expert_tiles reads it: int8, a scale every 128
+// x [rows][n] (n a multiple of 128) as the tiles read it: int8, a scale every 128 (ACT: the experts' activation first)
+template <bool ACT>
 __global__ void __launch_bounds__(256) k_tile_quant(const float* __restrict__ x, int8_t* __restrict__ q, float* __restrict__ s, int blocks) {
     const int lane = threadIdx.x & 31, i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (i >= blocks) return;
     const float4 in = *(const float4*) (x + (size_t) i * 128 + lane * 4);
-    const float v[4] = {in.x, in.y, in.z, in.w};
-    float d;
+    float v[4] = {in.x, in.y, in.z, in.w}, d;
+    if constexpr (ACT) tile_act(v, nullptr, lane);
     *(uint32_t*) (q + (size_t) i * 128 + lane * 4) = tile_round(v, d);
     if (lane == 0) s[i] = d;
 }
 
-// The products of up to TILE_ROWS rows of x with TILE_OUT rows of an expert's matrix [N][K], a block: a warp has 32 of the
-// matrix's, and every row of x.  Unit i is rows u[i].r0 .. + n of those the launch makes, matrix w[u[i].e], and row r of them
-// is x's row pick[r] (r itself for nullptr).  ACT: out is int8 [rows][N] and out_s [rows][N / 128], the products activated,
-// rotated by signs [N] and rounded; else out is float [rows][N]
-constexpr int TILE_ROWS = 128, TILE_OUT = 256, TILE_WARPS = TILE_OUT / 32;
-struct TileUnit { int e, r0, n; };
-struct TileSet { const unsigned char* w[EXPERT_TILES]; TileUnit u[EXPERT_TILE_UNITS]; };
-template <class F, int K, int N, bool ACT>
-__global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_expert_tiles(TileSet set, const int8_t* __restrict__ q, const float* __restrict__ s,
-                                                                     const int* __restrict__ pick, const float* __restrict__ signs,
-                                                                     void* __restrict__ out, float* __restrict__ out_s) {
-    using T = TileTq<F>;
-    static_assert(F::BLOCK == 128 && N % TILE_OUT == 0);
-    constexpr int KB = K / 128, PARTS = N / TILE_OUT, NJ = TILE_ROWS / 8, WIDE = TILE_ROWS * 8;   // (WIDE: 16 bytes each, a step's rows)
-    static_assert(F::BYTES <= 34 && KB * F::BYTES * 8 % 16 == 0);   // (a block and what is before it in its first 16 bytes: 48)
-    constexpr size_t RB = (size_t) KB * F::BYTES;
-    constexpr int ONE = 0x4B400000;   // 12582912.0f, whose last bits count ones: a sum added to it is a float already
-    TRUNK_SHARED(all);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, lid = lane & 3, odd = gid & 1;
-#pragma unroll 1
-    for (int i = tid; i < F::TAB / 4; i += TILE_WARPS * 32) all[i] = expert_table<F>(nullptr, i);
-    const uint32_t* tb = reinterpret_cast<const uint32_t*>(all);
-    uint4* x = all + F::TAB / 4;                          // [2][TILE_ROWS][8]: this step's and the next one's
-    uint4* bits = x + 2 * WIDE;                           // [2][TILE_OUT][3]: the matrix's blocks
-    float* xs = reinterpret_cast<float*>(bits + 2 * TILE_OUT * 3);   // [2][TILE_ROWS]
-    const TileUnit u = set.u[blockIdx.x / PARTS];
-    const int part = blockIdx.x % PARTS;
-    const uint8_t* w = set.w[u.e] + (size_t) (part * TILE_OUT) * RB;
-    const uint32_t first = (uint32_t) (reinterpret_cast<uintptr_t>(w) & 15) + gid * (uint32_t) RB;   // (the lane's rows: gid, 8, 16 and 24 more)
-    const typename T::Place pl = T::place(lid);
-
-    // the rows a thread copies to the shared memory: 16 bytes of rows tid / 8 and every 32nd after it, a scale of row tid
-    const auto row = [&](int r) { return r >= u.n ? -1 : pick ? pick[u.r0 + r] : u.r0 + r; };
-    const int at[4] = {row(tid >> 3), row((tid >> 3) + 32), row((tid >> 3) + 64), row((tid >> 3) + 96)};
-    const int at_s = tid < TILE_ROWS ? row(tid) : -1;
-    uint4 nx[4], nw[3];
-    float ns = 0.0f;
-    const auto load = [&](int k) {   // (and of the matrix three pieces of 16 bytes in 768)
+// A tile: up to TILE_ROWS rows of x times TILE_OUT of a matrix's, a block; a warp has 32 of the matrix's, and every row of x.
+// 128 columns a step, whose weights and codes are in the shared memory while the next step's are on their way
+constexpr int TILE_ROWS = 128, TILE_OUT = 256, TILE_WARPS = TILE_OUT / 32, TILE_NJ = TILE_ROWS / 8;
+constexpr int TILE_X = TILE_ROWS * 8;                                  // (16 bytes each: a step's rows of x)
+constexpr int TILE_X_BYTES = 2 * TILE_ROWS * (128 + 4);
+template <bool PICK>
+struct TileX {
+    uint4* x;    // [2][TILE_ROWS][8]: this step's and the next one's
+    float* xs;   // [2][TILE_ROWS]
+    int tid, r0, n, at[4], at_s;
+    uint4 nx[4];
+    float ns;
+    // the rows a thread copies: 16 bytes of rows tid / 8 and every 32nd after it, a scale of row tid; the block's row r is
+    // x's r0 + r, r under n (PICK: x's pick[r0 + r], unless pick is nullptr)
+    __device__ __forceinline__ TileX(uint4* mem, int tid, const int* pick, int r0, int n)
+        : x(mem), xs(reinterpret_cast<float*>(mem + 2 * TILE_X)), tid(tid), r0(r0), n(n), ns(0.0f) {
+        const auto row = [&](int r) { return r >= n ? -1 : PICK && pick ? pick[r0 + r] : r0 + r; };
+        if constexpr (PICK)
 #pragma unroll
-        for (int m = 0; m < 3; ++m) {
-            const int i = tid + m * TILE_WARPS * 32;
-            const uintptr_t p = reinterpret_cast<uintptr_t>(w) + (size_t) (i / 3) * RB + (size_t) (k * F::BYTES), from = (p & ~(uintptr_t) 15) + i % 3 * 16;
-            if (from < p + F::BYTES) nw[m] = ldw16(reinterpret_cast<const uint8_t*>(from));
+            for (int m = 0; m < 4; ++m) at[m] = row((tid >> 3) + 32 * m);
+        at_s = tid < TILE_ROWS ? row(tid) : -1;
+    }
+    __device__ __forceinline__ bool has(int m) const {
+        if constexpr (PICK) return at[m] >= 0;
+        else return (tid >> 3) + 32 * m < n;
+    }
+    __device__ __forceinline__ void load(const int8_t* q, const float* s, int K, int k) {
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (!has(m)) continue;
+            const size_t to = (size_t) (k * 128 + (tid & 7) * 16);
+            // (rows in a row from one address: four of them took the registers the sums wait in)
+            if constexpr (PICK) nx[m] = *(const uint4*) (q + (size_t) at[m] * K + to);
+            else nx[m] = *(const uint4*) (q + (size_t) (r0 + (tid >> 3)) * K + to + (size_t) (m * 32 * K));
         }
+        if (at_s >= 0) ns = s[(size_t) at_s * (K >> 7) + k];
+    }
+    // (a row's halves of 16 bytes change places in every other row: a warp's reads then find all the memory's banks)
+    __device__ __forceinline__ void put(int k) const {
+        uint4* now = x + (k & 1) * TILE_X;
 #pragma unroll
         for (int m = 0; m < 4; ++m)
-            if (at[m] >= 0) nx[m] = *(const uint4*) (q + (size_t) at[m] * K + (size_t) (k * 128 + (tid & 7) * 16));
-        if (at_s >= 0) ns = s[(size_t) at_s * KB + k];
-    };
-    load(0);
-
-    float acc[NJ][2][4];   // (rows of x eight at a time, of the matrix sixteen)
+            if (has(m)) now[(tid >> 3) * 8 + m * 256 + ((tid & 7) ^ (tid >> 3 & 1))] = nx[m];
+        if (at_s >= 0) xs[(k & 1) * TILE_ROWS + tid] = ns;
+    }
+    // step k's products added to acc [rows of x, eight at a time][of the matrix, sixteen][]: a, da the lane's weights [16 rows]
+    // [instruction][word] and the scales of its rows of the matrix
+    __device__ __forceinline__ void add(int k, const uint32_t (&a)[2][4][4], const float (&da)[2][2], float (&acc)[TILE_NJ][2][4]) const {
+        constexpr int ONE = 0x4B400000;   // 12582912.0f, whose last bits count ones: a sum added to it is a float already
+        const int gid = (tid & 31) >> 2, lid = tid & 3, odd = gid & 1;
+        const uint4* now = x + (k & 1) * TILE_X;
+        const float* nows = xs + (k & 1) * TILE_ROWS;
 #pragma unroll
-    for (int t = 0; t < NJ; ++t)
-#pragma unroll
-        for (int i = 0; i < 8; ++i) acc[t][i >> 2][i & 3] = 0.0f;
-
-#pragma unroll 1
-    for (int k = 0; k < KB; ++k) {
-        uint4* now = x + (k & 1) * WIDE;
-        float* nows = xs + (k & 1) * TILE_ROWS;
-        // (a row's halves of 16 bytes change places in every other row: a warp's reads below then find all the memory's banks)
-#pragma unroll
-        for (int m = 0; m < 4; ++m)
-            if (at[m] >= 0) now[(tid >> 3) * 8 + m * 256 + ((tid & 7) ^ (tid >> 3 & 1))] = nx[m];
-        if (at_s >= 0) nows[tid] = ns;
-        uint4* nowb = bits + (k & 1) * TILE_OUT * 3;
-#pragma unroll
-        for (int m = 0; m < 3; ++m) nowb[tid + m * TILE_WARPS * 32] = nw[m];
-        __syncthreads();
-        if (k + 1 < KB) load(k + 1);   // (on their way meanwhile)
-        const uint8_t* b8 = reinterpret_cast<const uint8_t*>(nowb + (warp * 32 + gid) * 3) + ((first + k * F::BYTES) & 15);
-        uint32_t a[2][4][4];   // [16 rows][instruction][word]
-        float da[2][2];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            uint32_t v[8];
-            typename T::Raw raw;
-            T::load(b8 + i * 8 * 48, pl, raw);
-            da[i >> 1][i & 1] = T::decode(raw, pl, tb, v);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) a[i >> 1][j & 3][(j >> 2) * 2 + (i & 1)] = v[j];
-        }
-#pragma unroll
-        for (int t = 0; t < NJ; ++t) {
-            if (t * 8 >= u.n) break;
+        for (int t = 0; t < TILE_NJ; ++t) {
+            if (t * 8 >= n) break;
             const uint4* b = now + (t * 8 + gid) * 8 + 2 * lid;
             const uint4 b0 = b[odd], b1 = b[odd ^ 1];
-            const uint32_t v0[4] = {b0.x, b0.y, b0.z, b0.w}, v1[4] = {b1.x, b1.y, b1.z, b1.w};
+            const uint32_t v0[4] = {b0.x, b0.z, b1.x, b1.z}, v1[4] = {b0.y, b0.w, b1.y, b1.w};   // (pairs as they were loaded)
             const float2 db = *(const float2*) (nows + t * 8 + 2 * lid);
             int c[2][4] = {{ONE, ONE, ONE, ONE}, {ONE, ONE, ONE, ONE}};
 #pragma unroll
@@ -235,25 +205,100 @@ __global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_expert_tiles(TileSet set
                     acc[t][i][l] = fmaf(__int_as_float(c[i][l]) - 12582912.0f, da[i][l >> 1] * (l & 1 ? db.y : db.x), acc[t][i][l]);
         }
     }
+};
+// the sums as floats: y [rows of x][N], the block's first value there
+__device__ __forceinline__ void tile_write(float* y, int N, int tid, int n, const float (&acc)[TILE_NJ][2][4]) {
+    const int lid = tid & 3;
+    y += (tid >> 5) * 32 + ((tid & 31) >> 2);
+#pragma unroll
+    for (int t = 0; t < TILE_NJ; ++t)
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int r = t * 8 + 2 * lid + c;
+            if (r >= n) continue;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) y[(size_t) r * N + 8 * i] = acc[t][i >> 1][(i & 1) * 2 + c];
+        }
+}
+
+// Up to TILE_ROWS rows with TILE_OUT rows of an expert's matrix [N][K].  Unit i is rows u[i].r0 .. + n of those the launch
+// makes, matrix w[u[i].e], and row r of them is x's row pick[r] (r itself for nullptr).  ACT: out is int8 [rows][N] and out_s
+// [rows][N / 128], the products activated, rotated by signs [N] and rounded; else out is float [rows][N]
+struct TileUnit { int e, r0, n; };
+struct TileSet { const unsigned char* w[EXPERT_TILES]; TileUnit u[EXPERT_TILE_UNITS]; };
+template <class F> constexpr int EXPERT_TILE_BYTES = F::TAB * 4 + 2 * TILE_OUT * 48 + TILE_X_BYTES;   // (the shared memory)
+template <class F, int K, int N, bool ACT>
+__global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_expert_tiles(TileSet set, const int8_t* __restrict__ q, const float* __restrict__ s,
+                                                                     const int* __restrict__ pick, const float* __restrict__ signs,
+                                                                     void* __restrict__ out, float* __restrict__ out_s) {
+    using T = TileTq<F>;
+    static_assert(F::BLOCK == 128 && N % TILE_OUT == 0);
+    constexpr int KB = K / 128, PARTS = N / TILE_OUT;
+    static_assert(F::BYTES <= 34 && KB * F::BYTES * 8 % 16 == 0);   // (a block and what is before it in its first 16 bytes: 48)
+    constexpr size_t RB = (size_t) KB * F::BYTES;
+    TRUNK_SHARED(all);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, lid = lane & 3;
+#pragma unroll 1
+    for (int i = tid; i < F::TAB / 4; i += TILE_WARPS * 32) all[i] = expert_table<F>(nullptr, i);
+    const uint32_t* tb = reinterpret_cast<const uint32_t*>(all);
+    uint4* bits = all + F::TAB / 4;   // [2][TILE_OUT][3]: the matrix's blocks
+    const TileUnit u = set.u[blockIdx.x / PARTS];
+    const int part = blockIdx.x % PARTS;
+    const uint8_t* w = set.w[u.e] + (size_t) (part * TILE_OUT) * RB;
+    const uint32_t first = (uint32_t) (reinterpret_cast<uintptr_t>(w) & 15) + gid * (uint32_t) RB;   // (the lane's rows: gid, 8, 16 and 24 more)
+    const typename T::Place pl = T::place(lid);
+
+    TileX<true> x(bits + 2 * TILE_OUT * 3, tid, pick, u.r0, u.n);
+    uint4 nw[3];
+    const auto load = [&](int k) {   // (of the matrix three pieces of 16 bytes in 768)
+#pragma unroll
+        for (int m = 0; m < 3; ++m) {
+            const int i = tid + m * TILE_WARPS * 32;
+            const uintptr_t p = reinterpret_cast<uintptr_t>(w) + (size_t) (i / 3) * RB + (size_t) (k * F::BYTES), from = (p & ~(uintptr_t) 15) + i % 3 * 16;
+            if (from < p + F::BYTES) nw[m] = ldw16(reinterpret_cast<const uint8_t*>(from));
+        }
+        x.load(q, s, K, k);
+    };
+    load(0);
+
+    float acc[TILE_NJ][2][4];
+#pragma unroll
+    for (int t = 0; t < TILE_NJ; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[t][i >> 2][i & 3] = 0.0f;
+
+#pragma unroll 1
+    for (int k = 0; k < KB; ++k) {
+        uint4* nowb = bits + (k & 1) * TILE_OUT * 3;
+#pragma unroll
+        for (int m = 0; m < 3; ++m) nowb[tid + m * TILE_WARPS * 32] = nw[m];
+        x.put(k);
+        __syncthreads();
+        if (k + 1 < KB) load(k + 1);   // (on their way meanwhile)
+        const uint8_t* b8 = reinterpret_cast<const uint8_t*>(nowb + (warp * 32 + gid) * 3) + ((first + k * F::BYTES) & 15);
+        uint32_t a[2][4][4];
+        float da[2][2];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t v[8];
+            typename T::Raw raw;
+            T::load(b8 + i * 8 * 48, pl, raw);
+            da[i >> 1][i & 1] = T::decode(raw, pl, tb, v);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) a[i >> 1][j >> 1][(j & 1) * 2 + (i & 1)] = v[j];
+        }
+        x.add(k, a, da, acc);
+    }
 
     if constexpr (!ACT) {
-        float* y = (float*) out + (size_t) u.r0 * N + part * TILE_OUT + warp * 32 + gid;
-#pragma unroll
-        for (int t = 0; t < NJ; ++t)
-#pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                const int r = t * 8 + 2 * lid + c;
-                if (r >= u.n) continue;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) y[(size_t) r * N + 8 * i] = acc[t][i >> 1][(i & 1) * 2 + c];
-            }
+        tile_write((float*) out + (size_t) u.r0 * N + part * TILE_OUT, N, tid, u.n, acc);
     } else {
         // 32 rows of x at a time through the shared memory [32][TILE_OUT], then a warp has 128 values of one of them
         // (the values' places moved by a row's number, as above)
-        float* f = reinterpret_cast<float*>(x);
+        float* f = reinterpret_cast<float*>(x.x);
         const auto shift = [](int r) { return (r >> 1 & 3) << 3; };
 #pragma unroll
-        for (int c0 = 0; c0 < NJ; c0 += 4) {
+        for (int c0 = 0; c0 < TILE_NJ; c0 += 4) {
             if (c0 * 8 >= u.n) break;
             __syncthreads();
 #pragma unroll

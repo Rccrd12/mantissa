@@ -38,9 +38,16 @@ void expert_q8(int type, const unsigned char* const* w, int n, long weights, voi
 constexpr int EXPERT_TILES = 48, EXPERT_TILE_UNITS = 128;
 inline int expert_tiles_units(int rows) { return (rows + 127) / 128; }
 bool expert_tiles_supported(int type, int n_in, int n_out);
-void expert_tiles_quant(const float* x, int rows, int n, void* q, float* s, CUstream_st* stream);
+void expert_tiles_quant(const float* x, int rows, int n, void* q, float* s, CUstream_st* stream, bool relu2 = false);
 void expert_tiles(int type, const unsigned char* const* w, const int* rows, int n, const void* q, const float* s, const int* pick,
                   int n_in, int n_out, const float* signs, void* out, float* out_s, CUstream_st* stream);
+
+/// A prompt's rows of x (expert_tiles_quant's q and s, relu2: of its activation) through n matrices of one type with the same
+/// n_in, on the tensor cores: y [rows][n_out] each, floats.  A row's 128 weights get one scale on the way (dense_tiles.cuh).
+constexpr int DENSE_TILES = 8;
+struct DenseProduct { const unsigned char* w; float* y; int n_out; };
+bool dense_tiles_supported(int type, int n_in, int n_out);
+void dense_tiles(int type, const DenseProduct* m, int n, const void* q, const float* s, int n_in, int rows, CUstream_st* stream);
 
 /// n pieces of `bytes` each (a multiple of 16) from pinned RAM, from[i] as the GPU addresses it, to to[i] in the VRAM: a kernel
 /// of `blocks` blocks reads them, `deep` (2, 4 or 8) reads at a time, where the copy engine would be slower.

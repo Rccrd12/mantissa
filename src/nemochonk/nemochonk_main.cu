@@ -804,7 +804,7 @@ struct RowBufs {
     size_t p_attn_bytes = 0;
     // a prompt's experts (moe_grouped): n_ring of them on the GPU at a time, copied in or waiting to run
     int n_ring = 0;
-    uint8_t *ring = nullptr, *g_qall = nullptr, *g_qg = nullptr, *g_q3 = nullptr;
+    uint8_t *ring = nullptr, *g_qall = nullptr, *g_qg = nullptr, *g_q3 = nullptr, *g_qt = nullptr;
     float *g_t3 = nullptr, *g_t4 = nullptr, *g_w = nullptr;
     int *g_tok = nullptr, *g_grp = nullptr;   // (g_grp: each group's bounds, tokens, first rows and rows)
     uint8_t *mq_x = nullptr, *mq_h = nullptr;   // an expert's tokens, then its hidden rows, as MMQ's q8_1 blocks
@@ -1388,7 +1388,22 @@ struct Engine : RowBufs {
         k::native_quantize_q8_1(xin, q8, n_in, 1, s);
         k::native_mmvq(type, p, q8, yout, n_in, n_out, 1, s);
     }
+    struct Mv { const DW* w; float* y; };
 #if defined(NEMO_MMQ)
+    // the matrices every token takes, a prompt's rows on nemo::dense_tiles where it has the type, with dense_min rows or more
+    // (NEMO_DENSE_TILES, 0: never)
+    int dense_min = env_int("NEMO_DENSE_TILES", GROUP_FROM + 1, 0, 1 << 20);
+    bool on_tiles(const DW& w, int T) const {
+        return dense_min > 0 && T >= dense_min && mmq_ctx && w.n_in <= mq_cols && nemo::dense_tiles_supported(w.type, w.n_in, w.n_out);
+    }
+    void tiles_of(const Mv* m, int n, const float* xin, int T, bool relu2 = false) {
+        nemo::DenseProduct p[nemo::DENSE_TILES];
+        for (int i = 0; i < n; ++i) p[i] = {(const uint8_t*) m[i].w->p, m[i].y, m[i].w->n_out};
+        const int K = m[0].w->n_in;
+        float* d = (float*) ((uint8_t*) mq_x + (size_t) T * K);   // (codes and scales take less than MMQ's blocks)
+        nemo::expert_tiles_quant(xin, T, K, mq_x, d, s, relu2);
+        nemo::dense_tiles(m[0].w->type, p, n, mq_x, d, K, T, s);
+    }
     bool on_mmq(const DW& w, int T) const {
         namespace mq = strata::prefill::mmq;
         return T > GROUP_FROM && mmq_ctx && w.n_in <= mq_cols && w.n_in % 256 == 0 && (mq::supported(w.type) || mq::supported_extra(w.type));
@@ -1400,6 +1415,10 @@ struct Engine : RowBufs {
     void mvb(const DW& w, const float* xin, float* yout, int T, bool mmq_ok = true, bool rounded = false) {
 #if defined(NEMO_MMQ)
         namespace mq = strata::prefill::mmq;
+        if (mmq_ok && on_tiles(w, T)) {
+            const Mv m{&w, yout};
+            return tiles_of(&m, 1, xin, T);
+        }
         if (mmq_ok && on_mmq(w, T)) {
             if (!rounded) mq::quantize(xin, nullptr, mq_x, w.type, w.n_in, w.n_in, T, s);
             mq::Product pr;
@@ -1423,18 +1442,32 @@ struct Engine : RowBufs {
     // mvb of the activation of xin (overwritten)
     void mvb_squashed(const DW& w, float* xin, float* yout, int T) {
 #if defined(NEMO_MMQ)
+        if (on_tiles(w, T)) {
+            const Mv m{&w, yout};
+            return tiles_of(&m, 1, xin, T, true);
+        }
         if (on_mmq(w, T) && squash_mmq(xin, nullptr, mq_x, w.type, w.n_in, T, s)) return mvb(w, xin, yout, T, true, true);
 #endif
         k_relu2<<<nblk((long) T * w.n_in), TB, 0, s>>>(xin, T * w.n_in);
         mvb(w, xin, yout, T);
     }
     // several matrices with the same columns: these are rounded once for all the types that take them alike
-    struct Mv { const DW* w; float* y; };
     void mvb(std::initializer_list<Mv> to, const float* xin, int T) {
 #if defined(NEMO_MMQ)
         namespace mq = strata::prefill::mmq;
         unsigned done = 0;
         int i = 0;
+        {
+            Mv m[nemo::DENSE_TILES];   // (one launch for all of these)
+            int n = 0;
+            for (const Mv *a = to.begin(); a != to.end(); ++a, ++i)
+                if (n < nemo::DENSE_TILES && on_tiles(*a->w, T) && (n == 0 || (a->w->type == m[0].w->type && a->w->n_in == m[0].w->n_in))) {
+                    m[n++] = *a;
+                    done |= 1u << i;
+                }
+            if (n > 0) tiles_of(m, n, xin, T);
+            i = 0;
+        }
         for (const Mv *a = to.begin(); a != to.end(); ++a, ++i) {
             if (done >> i & 1) continue;
             mvb(*a->w, xin, a->y, T);
@@ -2175,6 +2208,9 @@ struct Engine : RowBufs {
         take(b.g_qall, std::max(k::native_q8_1_bytes(latent, 1), (size_t) latent / 32 * 40) * P);
         take(b.g_qg, k::native_q8_1_bytes(latent, 1) * R);
         take(b.g_q3, std::max(k::native_q8_1_bytes(ffmax, 1), (size_t) ffmax / 32 * 40) * R);
+        b.g_qt = nullptr;
+        if (P > GROUP_FROM && std::any_of(L.begin(), L.end(), [&](const Layer& l) { return !l.no_cache && l.up_type >= 0 && can_tile(l); }))
+            take(b.g_qt, (size_t) P * (latent + latent / 128 * 4));   // (as nemo::expert_tiles reads them)
         take(b.g_t3, (size_t) R * ffmax * 4);
         take(b.g_t4, R * lt);
         take(b.g_tok, (size_t) P * n_used * 4);
@@ -3355,7 +3391,7 @@ struct Engine : RowBufs {
         using strata::moe::Group;
         std::vector<Group> groups;   // (place: in the ring)
         const bool grouped = can_group(l), wide = grouped && wide_experts(l), few = grouped && can_few(l);
-        const bool tiles = grouped && T <= RMAX && can_tile(l);
+        const bool tiles = grouped && g_qt && can_tile(l);
         const int few_most = tiles ? tiles_min : few_rows;
         const auto is_few = [&](const Group& g) { return few && g.most < few_most; };
         const auto in_slots = [&](const Group& g) { return (wide || is_few(g)) && g.i0 < (int) cached.size(); };   // (read there)
@@ -3413,8 +3449,8 @@ struct Engine : RowBufs {
         if (std::any_of(groups.begin(), groups.end(), is_few)) nemo::trunk_quant(lat_b, false, g_qall, few_s, latent, T, s);
         else if (!grouped || std::any_of(groups.begin(), groups.end(), [&](const Group& g) { return wide && g.most < mmq_min; }))
             k::quantize_q8_1_rows(lat_b, T, latent, g_qall, s);
-        float* tile_s = tiles ? (float*) ((uint8_t*) mq_x + (size_t) T * latent) : nullptr;   // (the same for the tensor cores)
-        if (tiles) nemo::expert_tiles_quant(lat_b, T, latent, mq_x, tile_s, s);
+        float* tile_s = tiles ? (float*) (g_qt + (size_t) T * latent) : nullptr;   // (the same for the tensor cores)
+        if (tiles) nemo::expert_tiles_quant(lat_b, T, latent, g_qt, tile_s, s);
         auto run = [&](int e, const uint8_t* d) {
           for (int q0 = 0; q0 < (int) by[e].size(); q0 += RMAX) {
             const int n = std::min(RMAX, (int) by[e].size() - q0), F = l.n_ff_exp;
@@ -3485,6 +3521,10 @@ struct Engine : RowBufs {
             return false;
         };
 #endif
+        const auto add_group = [&](const Group& g) {   // (g_t4's rows, by token)
+            strata::moe::k_group_add<<<g.n_tok, strata::moe::GROUP_BLOCK, 0, s>>>(
+                g_t4, g_grp + np + g.tok, g_grp + np + g.tok + g.n_tok, g_grp + g.at, g_w + g.at, acc_b, latent);
+        };
         const auto run_group = [&](const Group& g) {
             const auto from = [&](int k) { return in_slots(g) ? (const uint8_t*) slot_ptr(cached[g.i0 + k].second) : in_ring(g, k); };
             if (tiles || is_few(g)) {
@@ -3493,23 +3533,32 @@ struct Engine : RowBufs {
                 int rows[MOST];
                 for (int k = 0; k < g.n; ++k) { w[k] = from(k); rows[k] = (int) by[item(g.i0 + k).first].size(); }
                 const int F = l.n_ff_exp;
-                float* hs = (float*) (g_q3 + (size_t) g.rows * F);
-                const bool tile = !is_few(g);
-                if (tile) {
-                    nemo::expert_tiles(l.up_type, w, rows, g.n, mq_x, tile_s, g_tok + g.at, latent, F, l.dn_signs, g_q3, hs, s);
-                } else {
-                    nemo::expert_cols(l.up_type, w, rows, g.n, g_qall, few_s, g_tok + g.at, latent, F, g_t3, s);
-                    nemo::expert_hidden(nullptr, g_t3, l.dn_signs, g_q3, hs, F, g.rows, s);
+                const auto add_one = [&](int q0, int n) {
+                    k_scatter_axpy<<<nblk((long) n * latent), TB, 0, s>>>(acc_b, g_t4, g_tok + g.at + q0, g_w + g.at + q0, n, latent);
+                };
+                if (!is_few(g)) {
+                    tile_experts += g.n;
+                    const unsigned char* dn[MOST];
+                    for (int k = 0; k < g.n; ++k) dn[k] = w[k] + l.up_bytes;
+                    for (int q0 = 0; q0 < g.rows; q0 += RMAX) {   // (one expert may have more)
+                        const int n = std::min(RMAX, g.rows - q0);
+                        if (g.rows > RMAX) rows[0] = n;
+                        float* hs = (float*) (g_q3 + (size_t) n * F);
+                        nemo::expert_tiles(l.up_type, w, rows, g.n, g_qt, tile_s, g_tok + g.at + q0, latent, F, l.dn_signs, g_q3, hs, s);
+                        nemo::expert_tiles(l.dn_type, dn, rows, g.n, g_q3, hs, nullptr, F, latent, nullptr, g_t4, nullptr, s);
+                        if (g.n == 1) add_one(q0, n);
+                    }
+                    if (g.n > 1) add_group(g);
+                    return;
                 }
+                float* hs = (float*) (g_q3 + (size_t) g.rows * F);
+                nemo::expert_cols(l.up_type, w, rows, g.n, g_qall, few_s, g_tok + g.at, latent, F, g_t3, s);
+                nemo::expert_hidden(nullptr, g_t3, l.dn_signs, g_q3, hs, F, g.rows, s);
                 for (int k = 0; k < g.n; ++k) w[k] += l.up_bytes;
-                if (tile) nemo::expert_tiles(l.dn_type, w, rows, g.n, g_q3, hs, nullptr, F, latent, nullptr, g_t4, nullptr, s);
-                else nemo::expert_cols(l.dn_type, w, rows, g.n, g_q3, hs, nullptr, F, latent, g_t4, s);
-                if (g.n == 1)
-                    k_scatter_axpy<<<nblk((long) g.rows * latent), TB, 0, s>>>(acc_b, g_t4, g_tok + g.at, g_w + g.at, g.rows, latent);
-                else
-                    strata::moe::k_group_add<<<g.n_tok, strata::moe::GROUP_BLOCK, 0, s>>>(
-                        g_t4, g_grp + np + g.tok, g_grp + np + g.tok + g.n_tok, g_grp + g.at, g_w + g.at, acc_b, latent);
-                (tile ? tile_experts : few_experts) += g.n;
+                nemo::expert_cols(l.dn_type, w, rows, g.n, g_q3, hs, nullptr, F, latent, g_t4, s);
+                if (g.n == 1) add_one(0, g.rows);
+                else add_group(g);
+                few_experts += g.n;
                 return;
             }
             if (g.n == 1) return run(item(g.i0).first, from(0));
