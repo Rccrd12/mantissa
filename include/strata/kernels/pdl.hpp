@@ -31,8 +31,8 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define STRATA_PDL_ENTRY()                                                                                            \
     do {                                                                                                              \
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");                                              \
         asm volatile("griddepcontrol.wait;" ::: "memory");                                                           \
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");                                              \
     } while (0)
 #else
 #define STRATA_PDL_ENTRY() \
@@ -41,9 +41,8 @@
 #endif
 
 // A kernel whose first reads are weights, which nothing writes, starts with STRATA_PDL_WEIGHTS_FIRST() instead: it starts
-// their loads and only then comes STRATA_PDL_ENTRY(), so they cross from the VRAM while the kernels before it still
-// run.  STRATA_PDL_ENTRY() lets the next kernel in before its own wait: that one waits for this whole grid, so for
-// everything this grid waits for, and a kernel some places ahead starts its loads that much earlier.
+// their loads and only then comes STRATA_PDL_ENTRY(), so they cross from the VRAM while the kernel before it still runs.
+// The next kernel is let in only after the wait: let in before it (three grids in flight), the engine wrote broken text.
 #define STRATA_PDL_WEIGHTS_FIRST() \
     do {                           \
     } while (0)

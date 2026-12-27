@@ -1470,6 +1470,8 @@ if(TARGET strata_kernels_cpu AND STRATA_ENABLE_CUDA AND EXISTS ${CMAKE_CURRENT_S
   add_executable(cache_banco EXCLUDE_FROM_ALL misure/cache_banco.cu)
   target_include_directories(cache_banco PRIVATE include)
   target_link_libraries(cache_banco PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(pdl_banco EXCLUDE_FROM_ALL misure/pdl_banco.cu)
+  target_link_libraries(pdl_banco PRIVATE ${_strata_gpu_runtime_target})
   add_executable(cpu_banco EXCLUDE_FROM_ALL misure/cpu_banco.cpp)
   target_include_directories(cpu_banco PRIVATE include)
   target_link_libraries(cpu_banco PRIVATE strata_kernels_cpu)
