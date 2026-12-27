@@ -1745,6 +1745,8 @@ struct Engine {
     int guess_n = 0, guess_now = 0;   // (now: this request's, at most guess_n)
     bool lane_use = true, rest = false;
     size_t guess_bytes = (size_t) 24 << 20;
+    // a guess read by the bell's thread may outlive its pass: a pass that uses the pool from its own thread holds this
+    std::mutex pool_mu;
     int32_t *m_gid = nullptr, *m_gid_d = nullptr;   // two lists, a layer's by its number's last bit
     uint32_t* d_hseq = nullptr;
     // MANTISSA_G4_AHEAD=N: up to N of a layer's likely experts that are not on the card copied to it over PCIe while the
@@ -4285,7 +4287,8 @@ struct Engine {
                     ids.assign(from, from + n);
                     for (int32_t& e : ids)
                         if (e >= c.n_expert) e = -1;
-                    lane->guess(lane_experts(L[li]), li, ids.data(), n, guess_bytes, {&bell->ring});
+                    if (std::unique_lock<std::mutex> own(pool_mu, std::try_to_lock); own.owns_lock())
+                        lane->guess(lane_experts(L[li]), li, ids.data(), n, guess_bytes, {&bell->ring});
                 }
                 busy = clk::now();
                 continue;
@@ -4531,6 +4534,8 @@ struct Engine {
     void forward(const int* toks, int T, int pos0, bool want_logits, bool all_logits = false) {
         if (nx_mode == 0) next_pass(T > cpu_max_t ? T : 1);   // (an MTP guess is not a pass of the model's)
         const bool big_pass = T > chunk;
+        std::unique_lock<std::mutex> own_pool(pool_mu, std::defer_lock);
+        if (guess_n > 0 && T > cpu_max_t) own_pool.lock();
         if (T < 1 || T > (pchunk > 0 && !all_logits ? std::max(chunk, pchunk) : chunk))
             die("a pass of " + std::to_string(T) + " tokens");
         if (pos0 + T > max_ctx) die("past --max-context");
@@ -4571,6 +4576,7 @@ struct Engine {
         }
         // (a decode pass: its experts picked on the GPU, the ones not cached on the CPU while it runs - dev_learn)
         const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && nx_mode == 0;
+        if (guess_n > 0 && !dev_pass && !own_pool.owns_lock()) own_pool.lock();
         if (nx_mode == 1 && T != 1) die("an MTP guess of more than one token");
         if (dev_ok) dev_learn();
         if (dev_pass) {
