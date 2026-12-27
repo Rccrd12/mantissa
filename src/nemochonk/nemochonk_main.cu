@@ -1132,7 +1132,7 @@ struct Engine : RowBufs {
     bool prof = false;
     double t_wait = 0, t_lane = 0, t_copy = 0, t_route = 0;
     long prof_tokens = 0;
-    long mmq_experts = 0, few_experts = 0, tile_experts = 0;
+    long mmq_experts = 0, few_experts = 0, tile_experts = 0, alone_experts = 0;
     // (a prompt's long batches: the fill threads' copies out of the map and their waits for the GPU, summed over the
     // threads; the ring loop's waits for a fill; the GPU's time on the grouped experts, from events)
     std::atomic<long long> fill_ns{0}, fillwait_ns{0};
@@ -1958,7 +1958,7 @@ struct Engine : RowBufs {
                 CK(cudaMalloc(&mq_bnd, bnd.size() * 4));
                 CK(cudaMemcpy(mq_bnd, bnd.data(), bnd.size() * 4, cudaMemcpyHostToDevice));
                 int n_grp = 0;
-                for (const Layer& l : L) n_grp += can_group(l);
+                for (const Layer& l : L) n_grp += can_group(l) || (l.ffn == Ffn::Moe && l.up_type >= 0 && can_tile(l));
                 std::fprintf(stderr, "nemochonk: a prompt's passes of up to %d tokens, %d a dense product; on MMQ: experts "
                              "picked by %d tokens or more, %d a launch in %d layers, the dense products\n", PMAX, rows_cfg, mmq_min,
                              group_n, n_grp);
@@ -2235,7 +2235,8 @@ struct Engine : RowBufs {
     // the counters, and with NEMO_PROFILE=1 where a token's time went
     void report() {
         std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU, %ld staged, %ld products on MMQ, %ld of "
-                     "few rows together, %ld as they are on the tensor cores\n", hits, misses, cpu_experts, staged_experts, mmq_experts, few_experts, tile_experts);
+                     "few rows together, %ld as they are on the tensor cores, %ld alone, eight rows at a time\n", hits, misses, cpu_experts,
+                     staged_experts, mmq_experts, few_experts, tile_experts, alone_experts);
         if (prof && prof_tokens > 0)
             std::fprintf(stderr, "nemochonk: per token: GPU waits %.1f ms, routing %.2f ms, CPU lane %.1f ms, copies %.1f ms\n",
                          1e3 * t_wait / prof_tokens, 1e3 * t_route / prof_tokens, 1e3 * t_lane / prof_tokens,
@@ -3415,12 +3416,13 @@ struct Engine : RowBufs {
     }
 
     // whether a prompt runs layer l's experts group_n a launch
-    // Gyro's types: they have no MMQ kernels, so a group's matrices are written out as Q8_0, the same int8 weights
+    // Gyro's types: they have no MMQ kernels, so a group's matrices are written out as Q8_0, the same int8 weights.  IQ1_M has
+    // none either: on the tensor cores as the file has it, or else an expert at a time
     bool can_group(const Layer& l) const {
 #if defined(NEMO_MMQ)
         namespace mq = strata::prefill::mmq;
         return group_n > 1 && mmq_ctx && mmq_min > 0 && l.grp_bytes > 0 &&
-               (wide_experts(l) || (mq::supported(l.up_type) && mq::supported(l.dn_type)));
+               (wide_experts(l) || (mq::supported(l.up_type) && mq::supported(l.dn_type)) || (g_qt && can_tile(l)));
 #else
         (void) l;
         return false;
@@ -3632,6 +3634,7 @@ struct Engine : RowBufs {
                 continue;
             }
 #endif
+            alone_experts += q0 == 0;
             k_gather_cols<<<nblk((long) n * (cb / 4)), TB, 0, s>>>((const uint32_t*) g_qall, (uint32_t*) g_qg, tk, n, (int) (cb / 4));
             for (int c = 0; c < n; c += 8)
                 k::native_mmvq(l.up_type, d, g_qg + c * cb, g_t3 + (size_t) c * F, latent, F, std::min(8, n - c), s);
