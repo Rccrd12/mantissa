@@ -769,7 +769,16 @@ def poesia(a):
     folder = folder if folder.is_absolute() else Path(cfg.get("cwd") or SRC) / folder
     own = folder / "chat_template.jinja"
     tok, template = Tokenizer.from_dir(folder), ChatTemplate(own if own.exists() else SRC / "serve" / "chat_template.jinja")
-    q = tok.encode(template.render([{"role": "user", "content": a.chiedi}], enable_thinking=a.pensa), parse_special=True)
+    ask = [{"role": "user", "content": a.chiedi}]
+    if a.app:   # (the app's own start: its instructions, its tools and the thinking it was asked with)
+        app = json.loads(Path(a.app).read_text(encoding="utf-8"))
+        lead = app["system"] if isinstance(app["system"], list) else [{"role": "system", "content": app["system"]}]
+        ask, more = lead + ask, dict(app.get("kwargs") or {}, tools=app.get("tools") or None)
+        a.pensa = more.get("enable_thinking", True) is not False
+    else:
+        more = {"enable_thinking": a.pensa}
+    q = tok.encode(template.render(ask, **more), parse_special=True)
+    print(f"the prompt: {len(q)} tokens", flush=True)
     how = "temperature=1 top_p=0.95 top_k=20" if a.pensa else "temperature=0.7 top_p=0.8 top_k=20 penalty_present=1.5 penalty_last_n=64"
     how = a.come.replace("+", " ") or how
     names = a.bracci.split(",")
@@ -882,6 +891,7 @@ def main():
     p.add_argument("--ids", default="")                  # ppl: the quality test's folder of token ids
     p.add_argument("--chiedi", default="Scrivi una poesia di otto versi sul mare.")   # poesia: the request
     p.add_argument("--pensa", action="store_true")       # poesia: with Thinking
+    p.add_argument("--app", default="")                  # poesia: the installed app's .chat-start.json, read before the request
     p.add_argument("--come", default="")                 # poesia: the sampling, temperature=0.6+top_p=0.9
     p.add_argument("--contesto", type=int, default=0)    # --max-context (the app's: 131072); 0: misura_qwen's own, 32768
     p.add_argument("--tq", default="4,8")    # prove: MANTISSA_TQ_GU, MANTISSA_TQ_DOWN (the best of banco's)
