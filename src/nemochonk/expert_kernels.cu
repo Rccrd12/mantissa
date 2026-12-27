@@ -271,7 +271,8 @@ void expert_tiles(int type, const unsigned char* const* w, const int* rows, int 
 }
 
 bool dense_tiles_supported(int type, int n_in, int n_out) {
-    return (type == TileQ4::TYPE || type == TileQ5::TYPE || type == TileQ6::TYPE) && n_in % 256 == 0 && n_out % TILE_OUT == 0 && tensor_cores();
+    return (type == TileQ4::TYPE || type == TileQ5::TYPE || type == TileQ6::TYPE || type == TileQ8::TYPE) && n_in % 256 == 0 &&
+           n_out % TILE_OUT == 0 && tensor_cores();
 }
 
 template <class F>
@@ -295,7 +296,8 @@ void dense_tiles(int type, const DenseProduct* m, int n, const void* q, const fl
     switch (type) {
         case TileQ4::TYPE: launch_dense<TileQ4>(set, parts, q, s, n_in, rows, st); break;
         case TileQ5::TYPE: launch_dense<TileQ5>(set, parts, q, s, n_in, rows, st); break;
-        default: launch_dense<TileQ6>(set, parts, q, s, n_in, rows, st);
+        case TileQ6::TYPE: launch_dense<TileQ6>(set, parts, q, s, n_in, rows, st); break;
+        default: launch_dense<TileQ8>(set, parts, q, s, n_in, rows, st);
     }
 }
 

@@ -199,6 +199,53 @@ struct TileQ6 {
     }
 };
 
+// Q8_0 (34 bytes for 32 weights: the scale they share, then a byte each): nine pieces or ten a step, so half the rows of x too.
+// The weights (-127 to 127) are at the row's scale already in the shared memory
+struct TileQ8 {
+    static constexpr int ROWS = TILE_ROWS / 2, TYPE = 8, BYTES = 2 * TILE_OUT * (128 + 4);
+    static __host__ __device__ size_t row_bytes(int K) { return (size_t) (K >> 5) * 34; }
+    uint4* q;   // [2][8][TILE_OUT]
+    float* d;   // [2][TILE_OUT]
+    int tid;
+    uint4 nq[10];
+    __device__ __forceinline__ TileQ8(uint4* mem, int tid) : q(mem), d(reinterpret_cast<float*>(mem + 2 * 8 * TILE_OUT)), tid(tid) {}
+    __device__ __forceinline__ void load(const uint8_t* row, int k) { tile_pieces(row + (size_t) k * 136, 136, nq); }
+    __device__ __forceinline__ void put(int k, const uint8_t* row) const {
+        uint32_t w[34];
+        tile_words(nq, (uint32_t) (reinterpret_cast<uintptr_t>(row) & 15) + (uint32_t) k * 136u, w);
+        const float s[4] = {half_lo(w[0]), half_hi(w[8]), half_lo(w[17]), half_hi(w[25])};
+        const float top = fmaxf(fmaxf(fabsf(s[0]), fabsf(s[1])), fmaxf(fabsf(s[2]), fabsf(s[3]))), inv = top > 0.0f ? 1.0f / top : 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t ab = tile_ab(s[i], -128.0f * s[i], inv), b2 = __byte_perm(ab, 0u, 0x3232u);
+            const int m = (int) (int16_t) (ab & 0xFFFFu), at = 8 * i + (i + 1) / 2;   // (34 i + 2 bytes in: half a word further for 0 and 2)
+            uint32_t v[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = tile_codes((i & 1 ? w[at + j] : join(w[at + j], w[at + j + 1], 2u)) ^ 0x80808080u, m, b2);
+#pragma unroll
+            for (int c = 0; c < 2; ++c)
+                q[((k & 1) * 8 + 2 * i + c) * TILE_OUT + tid] = uint4{v[4 * c], v[4 * c + 1], v[4 * c + 2], v[4 * c + 3]};
+        }
+        d[(k & 1) * TILE_OUT + tid] = top;
+    }
+    __device__ __forceinline__ void get(int k, uint32_t (&a)[2][4][4], float (&da)[2][2]) const {
+        const int lane = tid & 31, lid = lane & 3, row = (tid >> 5) * 32 + (lane >> 2);
+        const uint4* qs = q + ((k & 1) * 8 + 2 * lid) * TILE_OUT + row;
+        const float* ds = d + (k & 1) * TILE_OUT + row;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            da[i >> 1][i & 1] = ds[8 * i];
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const uint4 l = qs[8 * i + c * TILE_OUT];
+                const uint32_t w[4] = {l.x, l.y, l.z, l.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) a[i >> 1][c * 2 + (j >> 1)][(j & 1) * 2 + (i & 1)] = w[j];
+            }
+        }
+    }
+};
+
 // Up to DENSE_TILES matrices with the same K and the same rows of x: a block has TILE_OUT outputs of one of them for F::ROWS
 // rows, the blocks of the same outputs next to each other (they read the same weights, at the same time)
 struct DenseMat { const unsigned char* w; float* y; int N, end; };   // (end: the parts of TILE_OUT outputs up to its last)

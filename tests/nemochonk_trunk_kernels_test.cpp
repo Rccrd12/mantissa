@@ -58,6 +58,8 @@ static size_t row_bytes(const Format& f, int K) { return (size_t) K / f.per * f.
 static Vec<uint8_t> matrix(const Format& f, int K, int N) {
     Vec<uint8_t> w(row_bytes(f, K) * N);
     for (auto& b : w) b = (uint8_t) rng();
+    if (f.type == 8)   // (its codes go from -127 to 127)
+        for (auto& b : w) b = b == 128 ? 129 : b;
     const auto half = [&](uint8_t* p) {
         const uint16_t h = (uint16_t) ((rng() & 1) << 15 | (6 + rng() % 4) << 10 | (rng() & 1023));
         std::memcpy(p, &h, 2);
@@ -701,6 +703,7 @@ int main(int argc, char** argv) {
         test_dense<TileQ4>(FORMATS[0], 512);
         test_dense<TileQ5>(FORMATS[1], 512);
         test_dense<TileQ6>(FORMATS[2], 768);
+        test_dense<TileQ8>(FORMATS[3], 768);
         test_head<HeadQ6, 1>(40);
         test_head<HeadQ6, 3>(40);
         test_head<HeadQ6, 2>(32 * 21);
