@@ -3696,6 +3696,7 @@ struct Engine : RowBufs {
     // and the rest of the layer follows TMAX at a time.  The logits of the last token in h_logits when want_logits, the MTP
     // head's cache brought up to it, and a checkpoint at each of the marks (positions within the pass, in order).
     // False when `stop` was set on the way: the states are then no conversation's, reset() comes next
+    const bool store_hold = env_on("NEMO_FILL_HOLD", true);
     std::atomic<bool>* stop = nullptr;
     std::function<void(int)> on_pass;   // (called after each layer with the prompt's position it amounts to)
     bool pass(const int* toks, int T, int p, bool want_logits, const std::vector<Mark>& marks = {}) {
@@ -3795,7 +3796,9 @@ struct Engine : RowBufs {
     // a prompt's T tokens at p .. (up to PMAX): a pass of them, or a batch when they are few
     bool read(const int* toks, int T, int p, bool want_logits, const std::vector<Mark>& marks = {}) {
         if (prompt_chunked && T > GROUP_FROM && n_moe > 0) {
+            store.hold = store_hold && T < 1024;   // (a longer one wants nearly every expert, as the fill does)
             const bool whole = pass(toks, T, p, want_logits, marks);
+            store.hold = false;
             out_done();
             return whole;
         }

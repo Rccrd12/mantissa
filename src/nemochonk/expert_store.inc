@@ -64,6 +64,7 @@
         std::vector<uint8_t> flying;                 // by entry: the jobs handed to them that read or write it
         std::vector<Job> filled;                     // read by store_fill's threads (m)
         int filling = 0;                             // the experts it has still to bring
+        std::atomic<bool> hold{false};               // a prompt is being read: the disk is its own
         // the memory, a piece at a time: its entries, the step it was closed at (nothing new goes there), and freed
         struct Piece { void* p; int first, n; bool pinned; size_t bytes; unsigned closed = 0; bool gone = false; };
         std::vector<Piece> pieces;
@@ -468,7 +469,10 @@
         std::sort(rest.begin(), rest.end());
         const auto fill = [this, spans = store_spans(std::move(jobs)), n] {
             const double t0 = now_s();
-            store_read(spans.size(), STORE_FILL, true, [&](strata::moe::FileReads& rd, int t, size_t i, uint8_t*) { store_span(rd, t, spans[i]); });
+            store_read(spans.size(), STORE_FILL, true, [&](strata::moe::FileReads& rd, int t, size_t i, uint8_t*) {
+                while (store.hold.load(std::memory_order_relaxed)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                store_span(rd, t, spans[i]);
+            });
             std::fprintf(stderr, "nemochonk: %d experts read into the RAM kept for them, %.1f s\n", n, now_s() - t0);
         };
         // the experts that are nowhere here, read once: the system keeps them in the RAM nobody uses, where the lane finds them
