@@ -24,6 +24,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/blocks/attn_blocks.hpp"
 #include "strata/core/model_spec.hpp"
+#include "strata/platform/cpu_rest.hpp"
 #include "strata/platform/power.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -2738,8 +2739,8 @@ struct Engine {
             // a driver or another program had taken the core of)
             pool = std::make_unique<g4cpu::Pool>(cpu_threads);
             pool->set_spin_us(kLaneSpin);
-            if (const char* v = std::getenv("MANTISSA_G4_REST")) rest_mode = std::max(0, std::min(std::atoi(v), 2));
-            rest_set(rest_mode);
+            strata_cpu_rest_wanted() = true;   // (measured on this engine; MANTISSA_CPU_REST=0: they spin)
+            resting = strata_cpu_rests() && g4cpu::rest_waits(true);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
             if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX"); v && std::atoi(v) <= 0) lane_prompt = 0;
             lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, chunk) : cpu_max_t;
@@ -3914,17 +3915,9 @@ struct Engine {
         bell_thr.join();
     }
     ~Engine() { dev_stop(); }
-    // MANTISSA_G4_REST: what the CPU's threads do while they wait for the GPU or for each other.  0: spin; 1: rest (UMWAIT,
-    // where the CPU has it); 2: the lane's workers at the clock that saves power too.  A laptop's CPU and GPU share their
-    // power, and with less of it the GPU's memory runs slower.  Between passes only.
-    int rest_mode = 0, rest_now = 0;
-    std::atomic<bool> resting{false};
-    void rest_set(int mode) {
-        if (mode == rest_now || !pool) return;
-        rest_now = mode;
-        resting = g4cpu::rest_waits(mode > 0);
-        pool->place(mode > 1 ? g4cpu::Place::Saving : g4cpu::Place::Free);
-    }
+    // The CPU's threads rest while they wait for the GPU or for each other (UMWAIT, cpu_rest.hpp) instead of spinning: a
+    // laptop's CPU and GPU share their power, and with less of it the GPU's memory runs slower.
+    bool resting = false;
     cudaEvent_t ev_done = nullptr;
     // the compute stream's end, as cudaStreamSynchronize, which keeps a core at its highest clock
     void card_done() {

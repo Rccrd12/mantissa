@@ -951,8 +951,7 @@ void place_thread(Place, const std::vector<int>&, int) {}
 #endif
 }  // namespace
 void Pool::place(Place p) {
-    if (p == placed_) return;
-    placed_ = p;
+    if (p == Place::Free) return;
     // (an item a thread: each waits in its own until all are there)
     const std::vector<int> ids = cores();
     std::atomic<int> here{0};

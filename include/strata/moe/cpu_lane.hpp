@@ -136,7 +136,6 @@ private:
     std::atomic<unsigned> gen_{0};
     std::atomic<int> sleeping_{0};
     std::atomic<int> spin_us_{50};
-    Place placed_ = Place::Free;
     std::atomic<bool> stop_{false};
 };
 
