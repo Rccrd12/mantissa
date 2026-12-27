@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -19,6 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import model_api  # noqa: E402
 from serve import models as M  # noqa: E402
 import mantissa_quants  # noqa: E402  (tools/, on the path once serve.models is imported)
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -1014,6 +1016,168 @@ def stamp(folder: Path, names) -> None:
     st = {n: (folder / n).stat() for n in names}
     (pack / "sources.json").write_text(json.dumps({"files": [{"name": n, "size": st[n].st_size,
                                                               "mtime_ns": st[n].st_mtime_ns} for n in names]}))
+
+
+class TuneOffer(Served):
+    """The card that offers Tune for this PC (Service.offer_tuning), and the tuning it starts: a request stops it, and it
+    runs again when the model is idle."""
+
+    def setUp(self):
+        super().setUp()
+        import setup as SU
+        self.p = self.d / "mantissa-glm.json"
+        self.put()
+        svc, eng = self.svc, self.svc.engine
+        svc.config_path, svc.started_at = str(self.p), time.time() - 3600
+        eng.up, eng.info = True, {"cpu_lane": 9, "mtp": 0, "tune": "cpu_lane,mtp_min_p"}
+        eng.alive, eng.close = (lambda: eng.up), (lambda: setattr(eng, "up", False))
+        eng.restart = lambda *a, **kw: setattr(eng, "up", True)
+        svc.history.extend({"decode_tok_s": 40.0, "output_tokens": 200} for _ in range(SV.TUNE_OFFER_ANSWERS))
+        self.began, self.go, self.budget = threading.Event(), threading.Event(), "not run"
+        for m in (mock.patch.dict(os.environ, {"MANTISSA_RESTART_ON_UPDATE": "1"}), mock.patch.object(SU, "calibrate_config", self.tune),
+                  mock.patch.object(SU, "saved_calibration", return_value=None), mock.patch.object(SV, "wait_gpu_release"),
+                  mock.patch.object(svc, "expected_load_s", return_value=20.0),
+                  mock.patch.object(svc, "_pc_busy", side_effect=lambda gpu: self.busy(gpu))):
+            m.start()
+            self.addCleanup(m.stop)
+        self.busy = lambda gpu: False
+        self.addCleanup(self.go.set)
+
+    def put(self, *args, **installer):
+        self.p.write_text(json.dumps({"exe": "x", "args": ["--model", "g.gguf", *args], "model_name": "glm-4.7-flash-q4_k_m",
+                                      "installer": {"family": "moe", "quant": "Q4_K_M", **installer}}))
+
+    def tune(self, path, on_progress=None, cancel=None, budget_s=None, drafters=False):
+        self.budget = budget_s
+        self.began.set()
+        while not cancel.is_set() and not self.go.wait(0.02):
+            pass
+        if cancel.is_set():
+            return False
+        self.put("--cpu-threads", "0", tuned={"time": 5, "settings": {"--cpu-threads": "0"}})
+        return True
+
+    def offered(self):
+        self.svc.offer_tuning()
+        return self.svc.tune_offer is not None
+
+    def card(self):
+        return self.req("GET", "/metrics")[1]["tune"]
+
+    def ended(self):
+        for _ in range(200):
+            if not self.svc.tuning() and self.svc.engine.up:
+                return
+            time.sleep(0.02)
+        self.fail("the tuning did not end")
+
+    def test_offered_after_a_few_answers_when_idle(self):
+        self.assertIsNone(self.card())
+        self.assertTrue(self.offered())
+        c = self.card()
+        self.assertEqual((c["phase"], c["file"]), ("offer", self.p.name))
+        self.assertTrue(3 * 60 < c["seconds"] < 12 * 60, c)
+        self.svc.last_request_at = time.time()                        # (a chat goes on: the card stays)
+        self.assertTrue(self.offered())
+        self.busy = lambda gpu: not gpu                               # (off its charger: gone, and not back while in use)
+        self.assertFalse(self.offered())
+        self.busy = lambda gpu: False
+        self.assertFalse(self.offered())
+
+    def test_not_offered(self):
+        svc = self.svc
+        for what, args, installer in (("tuned", (), {"tuned": {"time": 1, "settings": {}}}), ("failed", (), {"tuned": {"failed": "x"}}),
+                                      ("cancelled", (), {"no_auto_tune": True}), ("by hand", ("--cpu-threads", "4"), {}),
+                                      ("Qwen4", (), {"family": "qwen"}), ("Inkling", (), {"family": "ik2"})):
+            self.put(*args, **installer)
+            self.assertFalse(self.offered(), what)
+        self.put()
+        with mock.patch.dict(os.environ, {"MANTISSA_AUTO_TUNE": "0"}):
+            self.assertFalse(self.offered())
+        with mock.patch.dict(svc.engine.info, {"cpu_lane": 0}):       # (every expert in VRAM)
+            self.assertFalse(self.offered())
+        svc.usage = mock.Mock(**{"answers.return_value": SV.TUNE_OFFER_ANSWERS - 1})
+        self.assertFalse(self.offered())
+        svc.usage = None
+        svc.last_request_at = time.time()
+        self.assertFalse(self.offered())
+        svc.last_request_at = None
+        self.assertTrue(self.offered())
+
+    def test_later_is_a_week_and_twice_is_never(self):
+        self.assertTrue(self.offered())
+        self.assertEqual(self.req("POST", "/api/models/tune-later", {}), (200, {"times": 1}))
+        self.assertIsNone(self.card())
+        self.assertFalse(self.offered())
+        now = time.time()
+        with mock.patch.object(SV.time, "time", lambda: now + SV.TUNE_OFFER_AGAIN_S + 60):
+            self.assertTrue(self.offered())
+            self.req("POST", "/api/models/tune-later", {})
+        with mock.patch.object(SV.time, "time", lambda: now + 99 * SV.TUNE_OFFER_AGAIN_S):
+            self.assertFalse(self.offered())
+
+    def accept(self):
+        self.assertTrue(self.offered())
+        self.assertEqual(self.req("POST", "/api/models/tune", {"file": self.p.name, "give_way": True})[0], 202)
+        self.assertTrue(self.began.wait(5))
+
+    def test_a_message_stops_it_and_it_runs_again(self):
+        self.accept()
+        self.assertIsNone(self.budget)                                # (every step, not a tuning by itself's 5 minutes)
+        self.assertEqual(self.card()["phase"], "running")
+        s, b = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20})
+        self.assertEqual((s, b["choices"][0]["message"]["content"]), (200, "hello"))
+        self.ended()
+        self.assertEqual(self.card()["phase"], "waiting")
+        self.assertFalse(self.offered())
+        self.assertFalse(self.svc.auto_tune(SV.AUTO_TUNE_IDLE_S))     # (not at once)
+        self.svc.tune_after, self.svc.last_request_at = 0, time.time() - 600
+        self.began.clear()
+        self.assertTrue(self.svc.auto_tune(SV.AUTO_TUNE_IDLE_S))
+        self.assertTrue(self.began.wait(5))
+        self.go.set()
+        self.ended()
+        for _ in range(100):
+            if self.card() is None:
+                break
+            time.sleep(0.02)
+        self.assertIsNone(self.card())
+        self.assertEqual(self.req("GET", "/api/models")[1]["tuned"]["settings"], {"--cpu-threads": "0"})
+        self.svc.tune_after = 0
+        self.assertFalse(self.svc.auto_tune(SV.AUTO_TUNE_IDLE_S))
+
+    def test_the_ollama_api_stops_it_too(self):
+        self.svc.model_management = True
+        self.accept()
+        s, b = self.req("POST", "/api/chat", {"model": model_api.public_name(self.p), "stream": False,
+                                              "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual((s, b["message"]["content"]), (200, "hello"))
+
+    def test_cancelled_it_is_not_offered_again(self):
+        self.accept()
+        self.assertEqual(self.req("POST", "/api/models/tune/cancel", {})[0], 200)
+        self.ended()
+        self.assertTrue(json.loads(self.p.read_text())["installer"]["no_auto_tune"])
+        self.assertFalse(self.offered())
+        self.svc.tune_after = 0
+        self.assertFalse(self.svc.auto_tune(SV.AUTO_TUNE_IDLE_S))
+
+    def test_waiting_it_can_be_put_off(self):
+        self.accept()
+        self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20})
+        self.ended()
+        self.assertEqual(self.req("POST", "/api/models/tune-later", {})[0], 200)
+        self.assertIsNone(self.card())
+        self.svc.tune_after, self.svc.last_request_at = 0, None
+        self.assertFalse(self.svc.auto_tune(SV.AUTO_TUNE_IDLE_S))
+
+    def test_a_tuning_asked_for_does_not_stop(self):
+        self.assertEqual(self.req("POST", "/api/models/tune", {"file": self.p.name})[0], 202)
+        self.assertTrue(self.began.wait(5))
+        self.assertIsNone(self.card())
+        self.assertEqual(self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})[0], 503)
+        self.go.set()
+        self.ended()
 
 
 class Quants(Served):

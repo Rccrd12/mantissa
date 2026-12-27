@@ -361,6 +361,33 @@ const fmtEst = (s) => {
   return `~${Math.max(1, sec)}s`;
 };
 
+function followTune(out) {
+  if (!out || !out.live || !out.tuning) return false;
+  MS.tune = out.tuning;
+  MS.tuneAt = Date.now();
+  MS.tuneCancelling = false;
+  emit();
+  startTunePoll();
+  return true;
+}
+// the tuning card in the corner (tune-card.js): Tune now, and its result - read without this page's dialog coming by itself
+export async function tuneFromCard(file) {
+  const out = await api("api/models/tune", {method: "POST", body: {file, give_way: true}});
+  if (S.view === "models") followTune(out);
+}
+export async function lastTuning() {
+  try { MS.data = await api("api/models"); } catch (e) { return null; }
+  const t = MS.data.tuned;
+  if (t && t.time) seenTuning(t);
+  return t;
+}
+export function showLastTuning() {
+  const m = MS.data && MS.data.models.find((x) => x.running);
+  if (m) showTuneResult(m);
+}
+// whether Tune for this PC has settings to measure for this model (serve/server.py's TUNED_FAMILIES)
+export const canTune = (m) => !!m && (onLlama(m) || ["qwen", "gemma4", "moe", "ik2"].includes(m.family));
+
 async function tuneModel(m) {
   if (MS.restart || isTuning()) return;
   const ok = await confirmDialog(`Tune ${titleOf(m)} for this PC?`,
@@ -373,14 +400,7 @@ async function tuneModel(m) {
   try {
     const out = await api("api/models/tune", {method: "POST", body: {file: m.file}});
     closeSheet();
-    if (out && out.live && out.tuning) {
-      MS.tune = out.tuning;
-      MS.tuneAt = Date.now();
-      MS.tuneCancelling = false;
-      emit();
-      startTunePoll();
-      return;
-    }
+    if (followTune(out)) return;
     watchRestart({why: "tune", file: m.file, name: titleOf(m)});
   } catch (e) {
     toast("error", "Not tuned", e.message, 8000);
@@ -391,7 +411,7 @@ export async function tuneRunning() {
   showView("models");
   if (!MS.data) await loadModels();
   const m = MS.data && MS.data.models.find((x) => x.running);
-  if (m && MS.data.restarts) tuneModel(m);
+  if (canTune(m) && MS.data.restarts) tuneModel(m);
   else if (m) openSheet(m, "engine");
 }
 // what the last tuning found, under Tune for this PC
@@ -471,8 +491,11 @@ function newTuneResult() {
   let seen = 0;
   try { seen = Number(localStorage.getItem("mantissa.tuneSeen") || 0); } catch (e) { /* ignore */ }
   if (t.time <= seen) return;
-  try { localStorage.setItem("mantissa.tuneSeen", String(t.time)); } catch (e) { /* ignore */ }
+  seenTuning(t);
   showTuneResult(m);
+}
+function seenTuning(t) {
+  try { localStorage.setItem("mantissa.tuneSeen", String(t.time)); } catch (e) { /* ignore */ }
 }
 
 // Reset to defaults (POST /api/models/tune-reset): what a tuning sets back to the defaults, the tuning forgotten; or Undo
@@ -871,7 +894,7 @@ function Editor({m}) {
           <${Command} c=${MS.preview} saved=${m.command}/></div>`
       : tabs[tab].rows}
     </div>
-    ${restarts ? html`<${Row} label="Tune for this PC" hint=${tunedLine()}>
+    ${restarts && canTune(m) ? html`<${Row} label="Tune for this PC" hint=${tunedLine()}>
         ${MS.data.tuned ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
           onClick=${() => showTuneResult(m)}>See result</button>` : null}
         ${MS.data.tuned && !MS.data.tuned.at_defaults ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
@@ -1453,7 +1476,7 @@ function Acts({m}) {
       <div class="mdl-acts">
         ${m.running ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
         ${tab("engine", "sliders", "Engine settings", !m.ok)}${tab("overview", "info", "Details")}${tab("storage", "disk", "Storage")}
-        ${m.running && (onLlama(m) || ["qwen", "gemma4", "ik2"].includes(m.family)) ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
+        ${m.running && canTune(m) ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
           disabled=${!!r || isTuning() || !!busyWord()} title=${tunedLine()} onClick=${() => tuneOrResult(m)}><${Icon} name="gauge" sm/>Tune for this PC</button>` : null}
         ${m.running && MS.data.can_unload && MS.data.loaded && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!busyWord() || isTuning()}
           onClick=${() => loadOrUnload("unload")}><${Icon} name="stop" sm/>Unload</button>` : null}

@@ -811,6 +811,21 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["day"], ["10 December", "2 March 2025", ""])
         self.assertEqual(got["lead"], "Mantissa 2.1.0: faster.")
 
+    def test_the_tuning_card_says_what_happens(self):
+        got = self.node("""
+const tc = await import(web + "/tune-card.js");
+const w = (t) => tc.tuneWords(t, "Gemma 4 26B-A4B");
+console.log(JSON.stringify({offer: w({phase: "offer", seconds: 441}).lead, unknown: w({phase: "offer"}).lead,
+  left: [{phase: "running", eta_s: 50}, {phase: "running"}, {phase: "saving", eta_s: 9}].map((t) => w(t).left),
+  faster: w({done: {tok_s: 85, gain: 1.7, settings: {"--cpu-threads": "0"}}}).lead,
+  same: w({done: {tok_s: 50, gain: 1.02, settings: {}}}).lead, failed: w({done: {failed: "out of memory"}}).title}));""")
+        self.assertEqual(got, {"offer": "Gemma 4 26B-A4B may answer faster after about 7 minutes of measuring.",
+                               "unknown": "Gemma 4 26B-A4B may answer faster after a few minutes of measuring.",
+                               "left": ["About 1 minute left", "Getting ready", "Loading the model again"],
+                               "faster": "Gemma 4 26B-A4B writes 70% faster than with the default settings.",
+                               "same": "The default settings are already the fastest for Gemma 4 26B-A4B.",
+                               "failed": "The tuning did not finish"})
+
     def test_the_model_names_a_chat_from_its_start(self):
         got = self.node("""
 const cn = await import(web + "/chat-names.js");
