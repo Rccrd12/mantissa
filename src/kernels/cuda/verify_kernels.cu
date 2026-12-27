@@ -292,6 +292,17 @@ __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t strid
     }
 }
 
+__global__ void row_to_front_kernel(float* a, int64_t na, float* b, int64_t nb, float* c, int64_t nc,
+                                    const int32_t* __restrict__ row_dev) { STRATA_PDL_ENTRY();
+    const int64_t row = *row_dev;
+    if (row <= 0) return;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < na || i < nb || i < nc; i += (int64_t) gridDim.x * blockDim.x) {
+        if (i < na) a[i] = a[row * na + i];
+        if (i < nb) b[i] = b[row * nb + i];
+        if (i < nc) c[i] = c[row * nc + i];
+    }
+}
+
 __global__ void dense_steps_kernel(const int32_t* __restrict__ cells, int n, int32_t* __restrict__ steps) { STRATA_PDL_ENTRY();
     const int i = threadIdx.x;
     if (i >= n) return;
@@ -335,6 +346,11 @@ void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const 
     strata::kernels::pdl::launch(mtp_select_kernel, 16, 256, 0, (cudaStream_t) stream, R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
                                                              probs, out_p);
     check("mtp_select");
+}
+
+void row_to_front(float* a, int64_t na, float* b, int64_t nb, float* c, int64_t nc, const int32_t* row_dev, void* stream) {
+    strata::kernels::pdl::launch(row_to_front_kernel, 16, 256, 0, (cudaStream_t) stream, a, na, b, nb, c, nc, row_dev);
+    check("row_to_front");
 }
 
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {

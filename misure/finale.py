@@ -159,7 +159,7 @@ def design():
     for n in range(16):
         a, b, c, d = (n >> i & 1 for i in range(4))
         on = (a, b, c, d, (b + c + d) % 2, (a + c + d) % 2, (a + b + c) % 2, (a + b + d) % 2)
-        env = {"OWN_PLAN": on[0], "FORK": on[1] + 2 * on[2] + 4 * on[3] + 8 * on[4], "MTP_TC": on[5], "SHORT": 3 * on[6]}
+        env = {"OWN_PLAN": on[0], "FORK": on[1] + 2 * on[2] + 4 * on[3] + 8 * on[4], "MTP_TC": on[5], "SHORT": 3 * on[6], "MTP_ONCE": on[6]}
         runs.append(("".join(map(str, on)), {f"MANTISSA_{k}": str(v) for k, v in env.items()}, on))
     random.Random(27).shuffle(runs)
     return runs

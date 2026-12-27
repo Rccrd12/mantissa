@@ -435,7 +435,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
 }
 
 // The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
-bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::string& err) {
+// begun: the row went through that K/V part already, and R_, mixed_ and inj_ hold it: the full layer from there on.
+bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::string& err, bool begun) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -448,7 +449,14 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const int32_t* step = step_ + row0 * 4;
     const int32_t* pos = pos_ + row0 * NH;
+    // ---- attention: K/V into the layer's own cache, then (full) dense attention over every cell
+    auto norm_rope = [&](float* data, const float* gamma, int rows, int cols, const int32_t* p) {
+        native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
+        if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, (float) qsa_freq_base(), p, cs);
+        else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
+    };
     try {
+        if (!begun) {
         // ---- the two input branches
         const WeightRef* we = wt_->find("token_embd.weight");
         if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
@@ -486,13 +494,9 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
-        // ---- attention: K/V into the layer's own cache, then (full) dense attention over every cell
-        auto norm_rope = [&](float* data, const float* gamma, int rows, int cols, const int32_t* p) {
-            native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
-            if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, (float) qsa_freq_base(), p, cs);
-            else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
-        };
+        }
         native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+        if (!begun) {
         project(GGML_Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
         project(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         for (int t = 0; t < T; ++t) {
@@ -513,6 +517,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             else
                 kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                vcur_ + t * NKV * HD, s, cs, &st_.host);
+        }
         }
         if (!full) return true;
         project(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
@@ -569,7 +574,20 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         nsw.down_type = GGML_Q8_0; nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
         nsw.q8_1 = xq_;
         const SForm none{};
+        static const bool shorter = [] {
+            const char* e = std::getenv("MANTISSA_SHORT");
+            return e == nullptr || (std::atoi(e) & 1) != 0;
+        }();
         for (int t = 0; t < T; ++t) {
+            float* sh_up = sh_scratch_ + ((g.n_ff + 3) & ~3ll);
+            float* sh_g = sh_up + ((g.n_ff + 3) & ~3ll);
+            if (shorter && native_moe_combine_enabled() &&   // (fewer launches, the same bits)
+                shared_expert_short(1, mixed_ + t * N, nsw, bf16("mlp.shared_expert_gate.weight"), sh_scratch_, sh_up, sh_g,
+                                    shared_ + t * N, N, g.n_ff, cs)) {
+                native_moe_combine_multi(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, 1, cs, sh_g);
+                gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);
+                continue;
+            }
             f32_to_bf16_bulk(mixed_ + t * N, x_bf16_, N, cs);
             shared_expert(nullptr, nullptr, x_bf16_, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr, none,
                           nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"), sh_scratch_, shared_ + t * N,
@@ -650,11 +668,17 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
     // (`capture_step`) so the host can stop it when a draft is unlikely
     const int ra = 2 * max_t_ - 1;
     ok = record_forward(T, -1, cs_, err);
-    if (ok) mtp_select(Rin_, HCN, tok_, row_, Rin_, tok_, nullptr, 0, cs_);
+    // (row a's first half is the catch-up's: MANTISSA_MTP_ONCE=0 computes it a second time, as before)
+    static const bool once = [] {
+        const char* e = std::getenv("MANTISSA_MTP_ONCE");
+        return e == nullptr || *e != '0';
+    }();
+    if (ok && once) row_to_front(R_, HCN, mixed_, g_->n_embd, inj_, g_->hc, row_, cs_);
+    else if (ok) mtp_select(Rin_, HCN, tok_, row_, Rin_, tok_, nullptr, 0, cs_);
     if (ok) {
         copy_i32_from_mapped(step_ + ra * 4, m_step_ + ra * 4, 4, cs_);
         copy_i32_from_mapped(pos_ + ra * g_->n_head, m_pos_ + ra * g_->n_head, g_->n_head, cs_);
-        ok = record_forward(1, ra, cs_, err);
+        ok = record_forward(1, ra, cs_, err, once);
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     return finish_capture(cs_, ok, round_exec_[T], "round", err);
