@@ -572,7 +572,7 @@ def rumore(a):
 
 def lati(a):
     """Which side is off, the card or the processor: the standard texts of tools/kld_vs_llama.py read with every expert on the
-    card (the prompt's path), nearly all on the processor (one word at a time, a small cache) and as they divide them today.
+    card (the prompt's path), nearly all on the processor (the answer's path, a small cache) and as they divide them today.
     The perplexity judges: a side that computes worse reads worse.  --gen: the words of each text."""
     sys.path.insert(0, str(SRC / "tools"))
     import kld_vs_llama as k
@@ -584,7 +584,7 @@ def lati(a):
     texts = k.make_texts(OUT / "kld")
     names = [x for x in a.testi.split(",") if x in texts] or ["wiki", "code"]
     ways = [("scheda", n, []), ("divisi", first, []), ("divisi, meta' cache", first, [("expert-cache", "1500")]),
-            ("processore", first, [("expert-cache", "256")])]
+            ("processore", first, [("expert-cache", "256")]), ("divisi, due parole alla volta", first, [("spec", "2")])]
     fixed = [("adapt-swaps", "0")]
     for q in a.quant.split(","):
         s = m.Setup((HERE / f"{q}.json").resolve(), SRC)
@@ -612,9 +612,14 @@ def lati(a):
                         continue
                     got[i] = k.read_dump(dump)[1]
                     took = time.time() - t0
-                    x = k.summarize(k.score_pair(got.get(0, got[i]), got[i], at, ids), mask)
+                    v = k.score_pair(got.get(0, got[i]), got[i], at, ids)
+                    np.savez_compressed(OUT / f"lati-{q}-{text}-{name.replace(':', '_')}-{i}.npz", at=at, **v)
+                    x = k.summarize(v, mask)
                     y = f"{k.summarize(k.score_pair(got[1], got[i], at, ids), mask)['kld_mean']:.4f}" if i > 1 and 1 in got else ""
                     print(f"| {name} | {way} | {x['ppl_b']:.3f} | {x['kld_mean']:.4f} | {x['kld_median']:.5f} | {x['kld_p99']:.3f} | {100 * x['top1_same']:.1f} | {y} | {took:.0f} |", flush=True)
+                    if i:   # the words that move most: near one another, or at one place of the window, it isn't chance
+                        far = sorted(np.nonzero(mask)[0], key=lambda j: -v["kld"][j])[:12]
+                        print("  le piu' lontane, parola:KL: " + " ".join(f"{at[j]}:{v['kld'][j]:.2f}" for j in sorted(far)), flush=True)
                 got.clear()
                 for i in range(len(ways)):
                     (OUT / f"lati-{q}-{text}-{i}.bin").unlink(missing_ok=True)
