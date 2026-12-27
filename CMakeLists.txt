@@ -1453,7 +1453,7 @@ endif()
 
 # ---- misure (trials of the night of 27 December, not for main) ----
 if(TARGET strata_kernels_cpu AND STRATA_ENABLE_CUDA AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/misure/tq_banco.cu)
-  add_executable(tq_banco EXCLUDE_FROM_ALL misure/tq_banco.cu)
+  add_executable(tq_banco EXCLUDE_FROM_ALL misure/tq_banco.cu src/kernels/cuda/pdl.cu)
   target_include_directories(tq_banco PRIVATE include third_party/ggml)
   target_link_libraries(tq_banco PRIVATE ${_strata_gpu_runtime_target})
 endif()
