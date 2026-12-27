@@ -140,7 +140,9 @@ __global__ void __launch_bounds__(4 * CB) k_gdp_seq(const float* __restrict__ mi
 
 // ---- the routers ----
 
-// four of a router's weights: F32, or BF16 where the file's values fit it
+// a router's weight, and four of them: F32, or BF16 where the file's values fit it
+__device__ __forceinline__ float router_w(const float* w, size_t i) { return w[i]; }
+__device__ __forceinline__ float router_w(const uint16_t* w, size_t i) { return __uint_as_float((uint32_t) w[i] << 16); }
 __device__ __forceinline__ float4 router_w4(const float* w) { return *(const float4*) w; }
 __device__ __forceinline__ float4 router_w4(const uint16_t* w) {
     const uint2 u = *(const uint2*) w;
