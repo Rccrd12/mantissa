@@ -241,7 +241,7 @@ def confronta_(a):
         m.answer = answer
     texts = a.testi.split(",")
     for giro in range(1, a.giri + 1):
-        for q, s in setups.items():
+        for q, s in (list(setups.items()) if giro % 2 else list(setups.items())[::-1]):   # (the files in turn, too)
             if a.minuti - (time.time() - T0) / 60 < len(arms) * (0.2 + 0.12 * len(texts)):
                 print("time is up", flush=True)
                 return leggi(a)
