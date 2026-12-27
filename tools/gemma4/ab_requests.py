@@ -30,6 +30,8 @@ def keys_of(arm):
             continue
         if part == "nomtp":
             k["mtp"] = 0
+        elif part == "oldrows":
+            k["oldrows"] = 1
         elif m := re.fullmatch(r"(split|ahead|kernel)(\d+)", part):
             k[m[1]] = int(m[2])
         else:

@@ -73,6 +73,10 @@
 #endif
 
 namespace k = strata::kernels;
+namespace strata::moe_old::cpu {
+struct Q8;
+bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx, float* const* outs);
+}
 namespace g4cpu = strata::moe::cpu;
 
 #define CK(x)                                                                                              \
@@ -3751,6 +3755,19 @@ struct Engine {
     static constexpr int kLaneGroups = 512;   // (a layer's distinct CPU experts in one pass: at most cpu_max_t K)
     std::unique_ptr<std::atomic<int>[]> ln_left{new std::atomic<int>[kLaneGroups]};
     std::atomic<uint64_t> ln_sink{0};
+    // (a trial, to come out: the lane's rows and activation as they were)
+    bool old_rows = false;
+    void lane_rows_of(int type, const uint8_t* W, size_t rb, int r0, int r1, const g4cpu::Q8* const* xs, int nx, float* const* os) {
+        if (old_rows) strata::moe_old::cpu::rows_multi(type, W, rb, r0, r1, (const strata::moe_old::cpu::Q8* const*) xs, nx, os);
+        else g4cpu::rows_multi(type, W, rb, r0, r1, xs, nx, os);
+    }
+    void lane_act(const float* g, const float* u, float* out, int n) {
+        if (!old_rows) { g4cpu::gate_up(g, u, out, n, c.silu); return; }
+        for (int i = 0; i < n; ++i) {
+            const float x = g[i];
+            out[i] = (c.silu ? x / (1.0f + std::exp(-x)) : 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))) * u[i];
+        }
+    }
     void cpu_experts_run(int li, const std::vector<CpuJob>& jobs, int T) {
         Layer& l = L[li];
         const int E = c.n_embd;
@@ -3766,7 +3783,7 @@ struct Engine {
         for (auto& j : jobs) need[j.t] = 1;
         for (int t = 0; t < T; ++t)
             if (need[t]) {
-                zq[t].blocks = g4cpu::reads_blocks(l.gu_type);
+                zq[t].blocks = old_rows || g4cpu::reads_blocks(l.gu_type);
                 g4cpu::quantize(h_z + (size_t) t * E, E, zq[t]);
             }
         ph(0);
@@ -3808,7 +3825,7 @@ struct Engine {
                     os[k] = y.data() + (size_t) j * E + r0;
                 }
                 const uint8_t* W = l.host_dn + (size_t) jobs[grp_of[q0]].e * l.dn_bytes;
-                g4cpu::rows_multi(l.dn_type, W, dn_rb, r0, r1, xs, nk, os);
+                lane_rows_of(l.dn_type, W, dn_rb, r0, r1, xs, nk, os);
             }
         };
         bool one = false;   // (the down rows in the same batch as the gate / up rows)
@@ -3841,14 +3858,14 @@ struct Engine {
                         ou[k] = gu.data() + (size_t) j * 2 * ffe + ffe + r0;
                     }
                     const uint8_t* W = l.host_gu + (size_t) jobs[grp_of[q0]].e * l.gu_bytes;
-                    g4cpu::rows_multi(l.gu_type, W, gu_rb, r0, r0 + RC, xs, nk, og);
-                    g4cpu::rows_multi(l.gu_type, W, gu_rb, ffe + r0, ffe + r0 + RC, xs, nk, ou);
+                    lane_rows_of(l.gu_type, W, gu_rb, r0, r0 + RC, xs, nk, og);
+                    lane_rows_of(l.gu_type, W, gu_rb, ffe + r0, ffe + r0 + RC, xs, nk, ou);
                 }
                 for (int k = 0; k < nq; ++k) {
                     const int j = grp_of[q0 + k];
                     const float* g = gu.data() + (size_t) j * 2 * ffe;
                     float* a = act.data() + (size_t) j * ffe;
-                    g4cpu::gate_up(g + r0, g + ffe + r0, a + r0, RC, c.silu);
+                    lane_act(g + r0, g + ffe + r0, a + r0, RC);
                     g4cpu::quantize_blocks(a, r0 / 32, (r0 + RC) / 32, aq[j]);
                 }
             };
@@ -3899,15 +3916,15 @@ struct Engine {
                         os[k] = gu.data() + (size_t) j * 2 * ffe + r0;
                     }
                     const uint8_t* W = l.host_gu + (size_t) jobs[grp_of[q0]].e * l.gu_bytes;
-                    g4cpu::rows_multi(l.gu_type, W, gu_rb, r0, r1, xs, nk, os);
+                    lane_rows_of(l.gu_type, W, gu_rb, r0, r1, xs, nk, os);
                 }
             });
             ph(1);
             pool->run(nj, [&](int j) {   // (each job's GELU and quantizing, in parallel)
                 const float* g = gu.data() + (size_t) j * 2 * ffe;
                 float* a = act.data() + (size_t) j * ffe;
-                g4cpu::gate_up(g, g + ffe, a, ffe, c.silu);
-                aq[j].blocks = g4cpu::reads_blocks(l.dn_type);
+                lane_act(g, g + ffe, a, ffe);
+                aq[j].blocks = old_rows || g4cpu::reads_blocks(l.dn_type);
                 g4cpu::quantize(a, ffe, aq[j]);
             });
         }
@@ -5899,16 +5916,17 @@ struct Engine {
 // (tools/gemma4/ab_requests.py): split= and ahead= in the place of MANTISSA_G4_SPLIT and _AHEAD, up to what the engine
 // was started with.
 struct Ways {
-    int split = -1, ahead = -1, kern = 0;
+    int split = -1, ahead = -1, kern = 0, old = 0;
     bool take(const std::string& kv) {
         const size_t eq = kv.find('=');
         const std::string k = kv.substr(0, eq);
-        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : nullptr;
+        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : nullptr;
         if (to && eq != std::string::npos) *to = std::atoi(kv.c_str() + eq + 1);
         return to != nullptr;
     }
     void set(Engine& e) const {
         e.move_ways(split < 0 ? e.split_pct : std::min(split, 100), ahead < 0 ? e.ahead_max : ahead, kern);
+        e.old_rows = old != 0;
     }
 };
 
