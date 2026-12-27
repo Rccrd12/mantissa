@@ -263,11 +263,33 @@ static std::atomic<int> g_refused{0};
 int launch_errors() { return g_refused.load(std::memory_order_relaxed); }
 static bool stride_refused(const Product& p) {
     const ggml_type t = (ggml_type) p.type;
-    if (!supported(p.type) || p.expert_bytes % ggml_type_size(t) == 0) return false;
+    if (p.at || !supported(p.type) || p.expert_bytes % ggml_type_size(t) == 0) return false;
     if (g_refused.fetch_add(1, std::memory_order_relaxed) < 8)
         std::fprintf(stderr, "prefill mmq: type %d: expert stride %zu B is not whole %zu-B blocks (refused)\n", (int) t,
                      p.expert_bytes, ggml_type_size(t));
     return true;
+}
+
+bool own_addresses() {
+#if defined(STRATA_MMQ_GLU)
+    return true;
+#else
+    return false;
+#endif
+}
+// Product::at into the launch's arguments
+static void own_at(mmq_args& a, const Product& p) {
+    if (!p.at) return;
+#if defined(STRATA_MMQ_GLU)
+    static_assert(OWN_MAX == mmq_x_at::max);
+    if (p.n > OWN_MAX) strata::prefill::fail("prefill mmq: " + std::to_string(p.n) + " experts at their own addresses in a launch");
+    a.stride_channel_x = 0;
+    a.x_at.n = p.n;
+    for (int e = 0; e < p.n; ++e) a.x_at.at[e] = p.at[e];
+#else
+    (void) a;
+    strata::prefill::fail("prefill mmq: this build's experts share a launch side by side only");
+#endif
 }
 
 void Context::run(const Product& p, void* stream) {
@@ -275,11 +297,12 @@ void Context::run(const Product& p, void* stream) {
     if (stride_refused(p)) return;
     const ggml_type t = (ggml_type) p.type;
     const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
-    const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, nullptr,
-                        p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
-                        p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
-                        1, 1, 0, 0, 0,
-                        p.max_rows, p.tile_rows > 0 ? p.tile_rows : p.max_rows};
+    mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, nullptr,
+                  p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
+                  p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
+                  1, 1, 0, 0, 0,
+                  p.max_rows, p.tile_rows > 0 ? p.tile_rows : p.max_rows};
+    own_at(a, p);
     dispatch(*(ggml_backend_cuda_context*) ctx_, a, (cudaStream_t) stream);
 }
 
@@ -312,6 +335,7 @@ void Context::run_glu(const Product& p, float limit, void* stream) {
                   p.max_rows, p.tile_rows > 0 ? p.tile_rows : p.max_rows};
     a.x_gate = (const char*) p.w;
     a.glu_limit = limit;
+    own_at(a, p);
     dispatch(*(ggml_backend_cuda_context*) ctx_, a, (cudaStream_t) stream);
 #else
     (void) p;

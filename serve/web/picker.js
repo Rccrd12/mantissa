@@ -250,7 +250,7 @@ function QuantList({g, p, small}) {
     if (!x.m && !x.q) return html`<${Icon} name="download" sm cls="pick-get"/>`;
     return x.m && x.m.used && !small ? html`<span class="pick-tag">used ${relTime(x.m.used * 1000).replace("Yesterday", "yesterday")}</span>` : null;
   };
-  const row = ({x}) => html`<span class="pick-row__text"><code>${x.name}</code>${x.by && !small ? html`<small>by ${x.by}</small>` : null}</span>
+  const row = ({x}) => html`<span class="pick-row__text"><code title=${(x.m && x.m.source) || undefined}>${x.name}</code>${x.by && !small ? html`<small>by ${x.by}</small>` : null}</span>
     ${state(x)}<${Weight} n=${gb(x.parts.model)}/>`;
   const also = ({x}) => (small ? null : x.also.map((m) => html`<div class="pick-also" key=${m.file}>
     <span>Also set up in <code>${m.file}</code></span><${RowMenu} m=${m} load/></div>`));

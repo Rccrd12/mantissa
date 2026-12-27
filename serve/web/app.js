@@ -6,6 +6,7 @@ import {inlineSprite, isPhone} from "./lib.js";
 import {S, applyScheme, applyTextSize, applyTheme, applyWidth, closeDialog, emit, toast, useStore} from "./state.js";
 import {announceEngines, announceUpdate, loadEngines, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
 import {startSync} from "./sync.js";
+import "./read-ahead.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
@@ -177,6 +178,7 @@ loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); sta
   if (startQuestion) {
     if (S.current.messages.length) openChat(newChatObj());
     S.draft = startQuestion;
+    S.pasted = [startQuestion];                    // (a link's words, not the user's: guard.js)
     emit();
     updateCtxMeter();
     focusInput();

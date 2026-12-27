@@ -37,6 +37,13 @@ def args(**kw):
     return types.SimpleNamespace(**{**base, **kw})
 
 
+def setUpModule():
+    """A PC with 32 GB, whatever runs the tests: with 16 GB another file is recommended (SmallRam)."""
+    p = patch.object(mantissa, "mem_gb", return_value=(32.0, 20.0))
+    p.start()
+    unittest.addModuleCleanup(p.stop)
+
+
 class Choice(unittest.TestCase):
     def test_model_option(self):
         a = args(model="Inkling-2-Mini")
@@ -157,6 +164,19 @@ class Choice(unittest.TestCase):
                 patch.object(mantissa, "choose_family", side_effect=AssertionError("asked")):
             self.assertEqual(mantissa.set_up(args(), {}), "q")
             q.assert_called_once()
+
+
+class SmallRam(unittest.TestCase):
+    def test_the_file_for_this_pc(self):
+        for ram, vram, want in ((15.3, 4.0, "Gyro-S"), (15.3, 8.0, "Gyro-S"), (15.3, 24.0, mantissa.INKLING_QUANT),
+                                (23.4, 4.0, mantissa.INKLING_QUANT), (31.4, 8.0, mantissa.INKLING_QUANT),
+                                (0.0, 4.0, mantissa.INKLING_QUANT)):   # (RAM not read: the usual one)
+            self.assertEqual(mantissa.recommended_inkling_quant(ram, vram), want, (ram, vram))
+
+    def test_yes_takes_it(self):
+        with patch.object(mantissa, "mem_gb", return_value=(15.3, 9.0)):
+            self.assertEqual(mantissa.inkling_quant(args(yes=True), {}, 4.0), "Gyro-S")
+            self.assertEqual(mantissa.inkling_quant(args(yes=True), {"installer": {"quant": "UD-IQ1_S"}}, 4.0), "UD-IQ1_S")
 
 
 class SetUp(unittest.TestCase):
@@ -471,6 +491,17 @@ class Another(unittest.TestCase):
                      for q in ("UD-Q4_K_XL", "Gyro-S", "Gyro-S", "UD-Q4_K_XL")]
         self.assertEqual(names, ["mantissa-inkling-2-mini.json", "mantissa-inkling-2-mini-gyro-s.json"] +
                          ["mantissa-inkling-2-mini-gyro-s.json", "mantissa-inkling-2-mini.json"])
+
+    def test_another_quant_starts_without_the_first_ones_tuning(self):
+        d = Path(tempfile.mkdtemp())
+        first = {"args": ["--model", "m.gguf", "--cpu-threads", "0", "--chunk", "512"],
+                 "installer": {"family": "gemma4", "quant": "UD-Q2_K_XL", "tuned": {"settings": {"--cpu-threads": "0"}}}}
+        (d / "mantissa-gemma-4-26b-a4b.json").write_text(json.dumps(first))
+        with patch.object(mantissa, "ROOT", d):
+            _, same = mantissa.quant_config("mantissa-gemma-4-26b-a4b", "UD-Q2_K_XL")
+            _, other = mantissa.quant_config("mantissa-gemma-4-26b-a4b", "UD-Q6_K")
+        self.assertEqual(same["args"], first["args"])
+        self.assertEqual(other["args"], ["--model", "m.gguf", "--chunk", "512"])
 
 
 if __name__ == "__main__":

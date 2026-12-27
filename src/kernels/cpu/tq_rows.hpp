@@ -54,6 +54,18 @@ inline const uint32_t* state_table() {
     return t.data();
 }
 
+/// TQ2_T: the two bytes of a step's window as they lie in memory -> its four weights (its state is the same bytes the
+/// other way round).  256 KB, for the decode by plain loads.
+inline const uint32_t* bytes_table() {
+    static const std::vector<uint32_t> t = [] {
+        const uint32_t* s = state_table();
+        std::vector<uint32_t> v(1u << 16);
+        for (uint32_t b = 0; b < v.size(); ++b) v[b] = s[((b & 255u) << 8 | b >> 8) & 0x7FFFu];
+        return v;
+    }();
+    return t.data();
+}
+
 /// step t's state, as the specification writes it
 inline uint32_t state(const uint8_t* qs, int K, int t, int steps = 32) {
     if (K == 8) return ((uint32_t) qs[(t + 31) & 31] << 8 | qs[t]) & 0x7FFFu;

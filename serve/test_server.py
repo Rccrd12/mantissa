@@ -2414,6 +2414,17 @@ class CpuVision(unittest.TestCase):
         self.assertEqual(v.args[v.args.index("--max-tokens") + 1], str(S.CPU_VISION_MAX_TOKENS))
         self.assertNotIn("--gpu", v.args)
 
+    def test_threads_follow_the_cores(self):
+        cfg = {"exe": "mantissa-vision", "mmproj": "m.gguf", "model": "t.gguf"}
+        for cores, threads in ((2, 4), (4, 4), (6, 4), (8, 6), (12, 9), (16, 12), (24, 16), (64, 16)):
+            with self.subTest(cores=cores), unittest.mock.patch.dict(
+                    sys.modules, psutil=unittest.mock.Mock(cpu_count=lambda logical=True, n=cores: n if not logical else n * 2)):
+                v = S.Vision(S.cpu_vision(cfg), start=False)
+                self.assertEqual(v.args[v.args.index("--threads") + 1], str(threads))
+        with unittest.mock.patch.dict(sys.modules, psutil=None):    # (not installed: mantissa-vision's own 4)
+            self.assertNotIn("--threads", S.Vision(S.cpu_vision(cfg), start=False).args)
+        self.assertEqual(S.cpu_vision(dict(cfg, threads=5))["threads"], 5)     # (the config's own stays)
+
 
 class BriefCpuVision(unittest.TestCase):
     """stay=False (Mistral 5 Nano): the encoder on the CPU runs only while a request's pictures are read, so the RAM is

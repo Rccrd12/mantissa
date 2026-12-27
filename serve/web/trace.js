@@ -139,23 +139,25 @@ export function askHtml(t, k) {
     `<div class="ask__head">${ico("tool")}<span class="ask__title">${esc(a.reason || "Run a command")}</span>` +
     (a.internet ? `<span class="ask__net">${ico("globe")}Internet</span>` : "") + `</div>` +
     `<pre class="tool__pre ask__cmd">${esc(a.command)}</pre>` +
-    `<div class="ask__foot"><span class="ask__note">${a.internet ? "Runs in the sandbox, in this chat's folder, with the internet."
+    `<div class="ask__foot"><span class="ask__note">${a.alert && !a.running ? ALERT : a.internet ? "Runs in the sandbox, in this chat's folder, with the internet."
       : "Runs in the sandbox: it sees only this chat's folder."}</span>` +
     (sent || buttons) + `</div></div>`;
 }
-// An MCP tool that acts outside the chat's folder, with this PC's rights (Ask): its name, server and arguments, and the
-// user's answer - it runs only after a click
+// (asked because of suspicious text in the chat, in Run too: guard.js)
+const ALERT = "This chat has suspicious text, so check what leaves it.";
+// An MCP tool that acts outside the chat's folder, with this PC's rights (Ask), or on alert the web too: its name, server
+// and arguments, and the user's answer - it runs only after a click
 function toolAskHtml(t, k) {
   const a = t.ask, args = Object.entries(a.arguments || {});
   const sent = a.sent ? `<span class="ask__sent">${a.sent === "deny" ? "Not allowed" : "Allowed"}</span>` : "";
   const buttons = `<button type="button" class="btn btn--sm btn--ghost" data-a="ask-deny">Deny</button>` +
-    `<button type="button" class="btn btn--sm btn--secondary" data-a="ask-chat">Allow for this chat</button>` +
+    (a.alert ? "" : `<button type="button" class="btn btn--sm btn--secondary" data-a="ask-chat">Allow for this chat</button>`) +
     `<button type="button" class="btn btn--sm btn--primary" data-a="ask-once">Allow</button>`;
   return `<div class="ask" data-tool="${k}" role="group" aria-label="A tool to allow">` +
     `<div class="ask__head">${ico("tool")}<span class="ask__title">${esc(a.tool)}</span>` +
     (a.server ? `<span class="tool__server">${esc(a.server)}</span>` : "") + `</div>` +
     (args.length ? `<pre class="tool__pre ask__cmd">${esc(args.map(([n, v]) => `${n}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n"))}</pre>` : "") +
-    `<div class="ask__foot"><span class="ask__note">It acts outside this chat's copies, as you.</span>` +
+    `<div class="ask__foot"><span class="ask__note">${a.alert ? ALERT : "It acts outside this chat's copies, as you."}</span>` +
     (sent || buttons) + `</div></div>`;
 }
 

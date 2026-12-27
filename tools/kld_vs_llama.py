@@ -32,10 +32,16 @@ scored (--keep-dumps keeps them).
 --dump: tools/llm_logits_dump.cpp built with llama.cpp (tools/kld/CMakeLists.txt).  --config: the setup's
 mantissa-qwen4-35b.json (default: the one beside this repository, else %LOCALAPPDATA%\\Programs\\Mantissa\\).
 --hq-gguf <file>: also score every run against a higher-precision GGUF of the same model (BF16 or Q8_0), read by
-llama.cpp with an F16 cache - it needs RAM for the whole file.
+llama.cpp with an F16 cache - it needs RAM for the whole file (--hq-gpu: only its experts there, the rest on the GPU).
+--also NAME:CONFIG (with --hq-gguf, repeatable): another config of the same model, scored against `hq`.  This is how two
+quants are compared: `ref` says how faithfully an engine computes one file, `hq` how close a file is to a better one.
 --arm NAME:VAR=VALUE[,VAR=VALUE...] (repeatable): one more Mantissa run with those environment variables, scored against
 `ref` and against `mantissa` - an engine option that changes the answers, measured on the same texts (Fast routing:
 --arm tail:MANTISSA_FAST_ROUTING=tail; bench/fast-routing.md).  --no-llama-q4 leaves out the llama.cpp q4_0 run.
+Mistral 5 Nano and the models of the general engine (a config whose engine is mantissa-nemochonk or mantissa-gemma4): both
+engines keep an F16 KV cache there, so `llama` is llama.cpp's own other way through the same file, with its cache of
+experts in VRAM (--moe-cache-mib, --moe-cache-cpu-share) where `ref` computes every expert on the CPU.  How far apart
+those two are is the measure for `mantissa` against `ref`.  The engine is a build with tools/kld/add_dump.py's options.
 --kv config: Mantissa with its config's own KV cache (what the app runs: NVFP4 in the Qwen4 setup, where some prompt
 kernels differ from q4_0's) instead of q4_0; --kv <type> any other.  The `llama` run keeps q4_0 either way.
 """
@@ -87,11 +93,19 @@ DROP_FLAGS = {"--mtp": 1, "--dflash2": 1, "--dflash2-vocab": 1, "--dflash2-t": 1
               "--kv": 1, "--kv-resident": 1, "--kv-streaming": 1, "--max-context": 1, "--max-new": 1,
               "--tokens": 1, "--tokens-file": 1, "--dump-logits": 1, "--logits-stride": 1, "--prefill-until": 1,
               "--seed": 1, "--temperature": 1, "--top-k": 1, "--top-p": 1, "--greedy": 0, "--draft-log": 1,
-              "--control-vector": 1, "--control-vector-scaled": 1, "--turn-token": 1, "--suffix-draft": 1}
+              "--serve": 0, "--eos": 1, "--control-vector": 1, "--control-vector-scaled": 1, "--turn-token": 1, "--suffix-draft": 1}
 
 
 def say(*a):
     print("[kld]", *a, flush=True)
+
+
+# the engines without a 4-bit KV cache, by the words in their program's name
+F16_ENGINES = ("nemochonk", "gemma4")
+
+
+def f16_engine(cfg: dict) -> bool:
+    return any(w in Path(str(cfg["exe"]).replace("\\", "/")).name for w in F16_ENGINES)
 
 
 # ------------------------------------------------------------------ positions (the engine's logits_selection)
@@ -233,6 +247,9 @@ def mantissa_cmd(cfg: dict, ids_file: Path, dump: Path, n: int, every: int, unti
         args.append(a)
         i += 1
     ctx = (n + 64 + 1023) // 1024 * 1024
+    if f16_engine(cfg):
+        return [str(cfg["exe"])] + args + ["--max-context", str(ctx), "--tokens", "@" + str(ids_file), "--dump-logits",
+                                           str(dump), "--logits-stride", str(every), "--prefill-until", str(until)]
     kv = mantissa_kv(cfg)
     if kv is not None:
         args += ["--kv", kv]
@@ -270,6 +287,7 @@ def mantissa_env(cfg: dict) -> dict:
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in gpus)
     mantissa_names.export_env(env, cfg.get("env"))
+    env["MANTISSA_HEAD2"] = "0"          # every word's exact score (an answer leaves the unlikely words out)
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -277,11 +295,14 @@ def mantissa_env(cfg: dict) -> dict:
     return env
 
 
-def llama_cmd(dump_exe: Path, gguf: Path, ids_file: Path, out: Path, n: int, every: int, kv: str, gpu: bool) -> list[str]:
+def llama_cmd(dump_exe: Path, gguf: Path, ids_file: Path, out: Path, n: int, every: int, kv: str, gpu: bool,
+              cache: tuple[int, float] | None = None) -> list[str]:
     cmd = [str(dump_exe), "--ctk", kv, "--ctv", kv, "--fa", "on", "--ubatch", "512", "--ctx", str(n + 8),
            "--keep-every", str(every), "--header", "--quiet"]
     if gpu:
         cmd += ["--ngl", "999", "--ot", LLAMA_OT]
+    if cache:
+        cmd += ["--moe-cache-mib", str(cache[0]), "--moe-cache-cpu-share", str(cache[1])]
     return cmd + [str(gguf), str(out), "@" + str(ids_file)]
 
 
@@ -357,6 +378,7 @@ def summarize(s: dict, mask=None) -> dict:
 
 # ------------------------------------------------------------------ the report
 ARMS: dict[str, dict] = {}   # --arm: more Mantissa runs, by name, with their environment
+ALSO: dict[str, dict] = {}   # --also: Mantissa runs with other quants of the model, by name, with their config
 LABEL = {"ref": "llama.cpp F16 KV", "llama": "llama.cpp q4_0 KV", "mantissa": "Mantissa q4_0 KV",
          "hq": "llama.cpp, the high-precision GGUF"}
 
@@ -396,7 +418,7 @@ def report(out: Path, meta: dict, pairs: list[tuple[str, str]]):
             summary[f"all.{a}-{b}"] = m
             lines.append(fmt_row("**all**", m))
         lines.append("")
-        if b == "mantissa" or a == "mantissa" or b in ARMS:
+        if b == "mantissa" or a == "mantissa" or b in ARMS or b in ALSO:
             lines += ["Mantissa's two paths (the same positions for the other engine):", "", head]
             for seg, _t, _f, _n, _e, until in SEGMENTS:
                 f = out / "stats" / f"{seg}.{a}-{b}.npz"
@@ -411,7 +433,7 @@ def report(out: Path, meta: dict, pairs: list[tuple[str, str]]):
         f = out / "stats" / f"long.{a}-{b}.npz"
         if f.exists():
             s = dict(np.load(f))
-            lines += ["By depth in `long` (the 4-bit cache filling up):", "", head]
+            lines += ["By depth in `long`:", "", head]
             for lo, hi in ((0, 2048), (2048, 8192), (8192, 16384), (16384, 24576), (24576, 32768)):
                 m = summarize(s, (s["pos"] >= lo) & (s["pos"] < hi))
                 summary[f"long.{a}-{b}.{lo}"] = m
@@ -445,6 +467,11 @@ def main(argv=None) -> int:
     ap.add_argument("--no-llama-q4", action="store_true", help="leave out llama.cpp with a q4_0 cache")
     ap.add_argument("--kv", default="q4_0", help="Mantissa's KV cache: q4_0 (default), another --kv value, or config "
                                                   "(the config's own: what the app runs)")
+    ap.add_argument("--hq-gpu", action="store_true", help="--hq-gguf with everything but its experts on the GPU, as ref")
+    ap.add_argument("--also", action="append", default=[], metavar="NAME:CONFIG",
+                    help="one more Mantissa run with another config of the same model (another quant), scored against hq")
+    ap.add_argument("--moe-cache-mib", type=int, default=2048, help="F16 engines: llama.cpp's cache of experts in the llama run")
+    ap.add_argument("--moe-cache-cpu-share", type=float, default=0.5, help="the share of its misses the CPU computes")
     a = ap.parse_args(argv)
     global MANTISSA_KV
     MANTISSA_KV = a.kv
@@ -459,6 +486,16 @@ def main(argv=None) -> int:
         ARMS[name] = env
         LABEL[name] = kv_label + ", " + name + " (" + ",".join(f"{k}={v}" for k, v in env.items()) + ")"
 
+    ALSO.clear()
+    for spec in a.also:
+        name, sep, path = spec.partition(":")
+        if not sep or not name.replace("_", "").replace("-", "").isalnum() or name in RUNS or name in ARMS or name == "hq":
+            ap.error(f"--also {spec!r}: NAME:CONFIG, a name of its own")
+        if not a.hq_gguf:
+            ap.error("--also needs --hq-gguf: two quants are compared by how far each is from a better one")
+        ALSO[name] = mantissa_names.env_in(json.loads(Path(path).read_text(encoding="utf-8-sig")))
+        LABEL[name] = kv_label + ", " + name
+
     want = a.segments.split(",")
     SEGMENTS = [s for s in SEGMENTS if s[0] in want]
     out = Path(a.out).resolve()
@@ -466,14 +503,19 @@ def main(argv=None) -> int:
     gguf, dump_exe = Path(a.gguf).resolve(), Path(a.dump).resolve()
     cfg_path = find_config(a.config)
     cfg = mantissa_names.env_in(json.loads(cfg_path.read_text(encoding="utf-8-sig")))
+    f16 = f16_engine(cfg)
+    if f16:
+        for name in ("mantissa", *ARMS):
+            LABEL[name] = LABEL[name].replace(kv_label, "Mantissa F16 KV")
+        LABEL["ref"], LABEL["llama"] = "llama.cpp, experts on the CPU", "llama.cpp, its cache of experts on"
     ver = (Path(cfg.get("cwd") or cfg_path.parent) / "VERSION")
     meta = {"gguf": gguf.name, "config": str(cfg_path), "llama_cpp": a.llama_desc or "(not given: --llama-desc)",
             "mantissa": (ver.read_text().strip() if ver.is_file() else "?") + f", {Path(cfg['exe']).name}",
             "segments": SEGMENTS}
     base_runs = [r for r in RUNS if not (a.no_llama_q4 and r == "llama")]
-    runs = base_runs + list(ARMS) + (["hq"] if a.hq_gguf else [])
+    runs = base_runs + list(ARMS) + list(ALSO) + (["hq"] if a.hq_gguf else [])
     pairs = [p for p in PAIRS if all(x in base_runs for x in p)] + [(x, arm) for arm in ARMS for x in ("ref", "mantissa")]
-    pairs += [("hq", r) for r in base_runs + list(ARMS)] if a.hq_gguf else []
+    pairs += [("hq", r) for r in base_runs + list(ARMS) + list(ALSO)] if a.hq_gguf else []
     meta["arms"] = ARMS
     if a.report_only:
         report(out, meta, pairs)
@@ -502,18 +544,20 @@ def main(argv=None) -> int:
                 except ValueError:
                     dumps[r].unlink()        # (cut short by a stop: again)
             check_gpu_free(a.force)
-            check_disk(out, len(positions) * 248_320 * 4 + (1 << 30))
-            if r == "mantissa" or r in ARMS:
-                cmd, env = mantissa_cmd(cfg, ids_file, dumps[r], n, every, until), mantissa_env(cfg)
+            check_disk(out, len(positions) * 262_144 * 4 + (1 << 30))
+            if r == "mantissa" or r in ARMS or r in ALSO:
+                c = ALSO.get(r, cfg)
+                cmd, env = mantissa_cmd(c, ids_file, dumps[r], n, every, until), mantissa_env(c)
                 env.update(ARMS.get(r, {}))
             else:
                 g = Path(a.hq_gguf).resolve() if r == "hq" else gguf
-                cmd = llama_cmd(dump_exe, g, ids_file, dumps[r], n, every, "q4_0" if r == "llama" else "f16",
-                                gpu=not a.llama_cpu and r != "hq")
+                cmd = llama_cmd(dump_exe, g, ids_file, dumps[r], n, every, "q4_0" if r == "llama" and not f16 else "f16",
+                                gpu=not a.llama_cpu and (r != "hq" or a.hq_gpu),
+                                cache=(a.moe_cache_mib, a.moe_cache_cpu_share) if f16 and r == "llama" else None)
                 env = None
             say(f"{seg}: {LABEL[r]}, {n} tokens, {len(positions)} rows ...")
             dt = run(cmd, out / "logs" / f"{seg}.{r}.log", env=env,
-                     cwd=cfg.get("cwd") if r == "mantissa" or r in ARMS else None)
+                     cwd=ALSO.get(r, cfg).get("cwd") if r == "mantissa" or r in ARMS or r in ALSO else None)
             timings[f"{seg}.{r}"] = round(dt, 1)
             (out / "timings.json").write_text(json.dumps(timings, indent=1))
             nv, rows = read_dump(dumps[r])

@@ -198,6 +198,9 @@ struct QsaState {
     /// The host copy's growth (qsa_kv_host_reserve) when it is mapped as the sequence reaches it (CUDA virtual
     /// memory on the host); null when the whole context's copy was pinned at the start.
     void* host_grow = nullptr;
+    /// The K/V pools' own memory, and idx_pooled's, when it grows with the sequence (qsa_kv_vram_grow; mode 0); null: whole,
+    /// in the state's arena.
+    void* vram_grow = nullptr;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
@@ -206,7 +209,7 @@ struct QsaState {
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
     int32_t* idx_block_pos = nullptr;
 
-    float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
+    float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64; null when only native kernels rotate
     float* sin_tab = nullptr;
 
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
@@ -279,6 +282,17 @@ bool qsa_kv_host_reserve(const QsaState& st, int64_t cells, std::string& err);
 bool qsa_kv_host_reserve(const QsaState* states, int64_t n, int64_t cells, std::string& err);
 /// The RAM the growing host copies will still take at a full context (the arena's choice counts it as taken).
 uint64_t qsa_kv_host_pending();
+/// K/V all in VRAM (mode 0) and the indexer's keys, backed only as far as the sequence reaches: set before sizing and initializing the states.  The
+/// reason when this driver or GPU cannot (the states are then whole).
+const char* qsa_kv_vram_grow(bool on);
+/// The cells of a state that have memory (max_cells for one that does not grow).
+int64_t qsa_kv_vram_cells(const QsaState& st);
+/// The bytes that backing cells [0, cells) would still take, and backing them - before anything writes or reads those cells;
+/// false (with `err`) when the GPU has no room for them.
+uint64_t qsa_kv_vram_missing(const QsaState& st, int64_t cells);
+bool qsa_kv_vram_reserve(const QsaState& st, int64_t cells, std::string& err);
+/// Gives back the memory past cells [0, cells), the GPU idle; the bytes freed.
+uint64_t qsa_kv_vram_drop(const QsaState& st, int64_t cells);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
