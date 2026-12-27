@@ -1,5 +1,5 @@
 // serve/web/models.js - the Models page: the models set up on this machine (the run configs the setup wrote, GET
-// /api/models), the running one marked; each one opened is a picker of its quant, drafter and images (picker.js), which
+// /api/models), the running one marked; each one opened is a picker of its quant, engine, drafter and images (picker.js), which
 // loads it (POST /api/models/switch: Mantissa starts again with it) or downloads it (POST /api/pull); each one's sheet - Overview (its facts), Engine (its engine settings: POST /api/models/settings, a dry run first for
 // the command they make; the running model's context size alone reloads in place, as Settings > Chat defaults does) and
 // Storage (what deleting it frees and what stays because another model uses it); deleting one (POST /api/models/delete:
@@ -233,7 +233,7 @@ function closeEditor() {
 }
 
 // the draft as the server takes it: "" -> the default (null), a number typed -> a number
-const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "prefill_chunk", "cpu_threads", "ram_gb"];
+const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "prefill_chunk", "cpu_threads", "ram_gb", "expert_mib"];
 const DECS = ["cache_gb"];   // (a decimal: 1.5)
 function toSend(d) {
   const out = {...d};
@@ -615,7 +615,7 @@ function contextRow(m, d, ch, cost, keys = [], extra = null, note = null) {
 function fieldsOf(m, d) {
   const s = m.settings, ch = (...ks) => ks.some((k) => !same(d[k], s[k]));
   const gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint="The model is split across the GPUs picked."
-    warn=${m.family === "mistral5" && d.gpus.length > 1 ? "Mistral 5 Nano's engine runs on one GPU: pick one." : null}
+    warn=${m.family === "mistral5" && !onLlama(m) && d.gpus.length > 1 ? "Mistral 5 Nano's engine runs on one GPU: pick one." : null}
     below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
       const on = d.gpus.includes(g.index);
       return html`<button type="button" role="checkbox" aria-checked=${String(on)} class="mdl-gpu"
@@ -623,15 +623,40 @@ function fieldsOf(m, d) {
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
     })}</div>`}/>`;
-  return m.family === "qwen" ? qwenFields(m, d, s, ch, gpus) : m.family === "gemma4" || m.family === "moe" ? gemma4Fields(m, d, s, ch, gpus)
-    : m.family === "mistral5" ? mistral5Fields(m, d, s, ch, gpus) : m.family === "llama" ? llamaFields(m, d, s, ch, gpus)
-    : ik2Fields(m, d, s, ch, gpus);
+  return onLlama(m) ? llamaFields(m, d, s, ch, gpus) : m.family === "qwen" ? qwenFields(m, d, s, ch, gpus)
+    : m.family === "gemma4" || m.family === "moe" ? gemma4Fields(m, d, s, ch, gpus)
+    : m.family === "mistral5" ? mistral5Fields(m, d, s, ch, gpus) : ik2Fields(m, d, s, ch, gpus);
 }
 
-// a model on llama.cpp: it places the model in the free memory by itself, so only the context and the GPUs are set here
-const llamaFields = (m, d, s, ch, gpus) => [{label: "Model", rows: [contextRow(m, d, ch, {}),
-  m.choices.images ? html`<${Row} label="Images" flag="vision" changed=${ch("images")} hint="Lets the model read images.">
-    <${Switch} label="Images" on=${d.images} onChange=${(v) => setDraft({images: v})}/><//>` : null].filter(Boolean)}, {label: "GPUs and memory", rows: [gpus]}];
+// a model on llama.cpp, which places it in the free memory by itself: every setting empty is llama.cpp's own (what it has
+// no field for is the Advanced tab's "More llama.cpp options"; a KV cache pair without a button is written there)
+const LLAMA_KV = [{id: "fp16", label: "FP16", title: "Exact, the largest"}, {id: "q8_0", label: "Q8_0", title: "About half the size"},
+                  {id: "q4_0", label: "Q4_0", title: "The smallest"}];
+function llamaFields(m, d, s, ch, gpus) {
+  const free = d.images ? "256" : "1024";              // (serve/llamacpp.py's FIT_TARGET_MIB beside an image encoder)
+  const num = ({label, k, flag, hint, ph, unit}) => html`<${Row} label=${label} flag=${flag} changed=${ch(k)} hint=${hint}
+      warn=${whole(d[k]) ? null : "A whole number, or empty."}>
+      <${Num} label=${label} value=${d[k]} ph=${ph} unit=${unit} on=${(v) => setDraft({[k]: v})}/><//>`;
+  return [
+    {label: "Model", rows: [contextRow(m, d, ch, {}, ["kv"]),
+      m.choices.images ? html`<${Row} label="Images" flag="vision" changed=${ch("images")} hint="Lets the model read images.">
+        <${Switch} label="Images" on=${d.images} onChange=${(v) => setDraft({images: v})}/><//>` : null,
+      m.choices.draft.includes("mtp") ? html`<${Row} label="Drafting" flag="--spec-type" changed=${ch("draft")}
+        hint="Guesses the next words. Helps most when the whole model fits in VRAM.">
+        <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, {id: "none", label: "Off"}]}
+          onChange=${(v) => setDraft({draft: v})}/><//>` : null].filter(Boolean)},
+    {label: "GPUs and memory", rows: [gpus,
+      num({label: "VRAM kept free", k: "reserve_mib", flag: "--fit-target", ph: free, unit: "MiB", hint: `For other programs. Empty: ${free} MiB.`}),
+      html`<${Row} label="KV cache" flag="--cache-type-k" changed=${ch("kv")} hint="Smaller formats leave more VRAM for the model.">
+        <${Seg} label="KV cache" value=${d.kv} options=${LLAMA_KV} onChange=${(v) => setDraft({kv: v})}/><//>`,
+      m.choices.experts ? num({label: "Expert cache", k: "expert_mib", flag: "--moe-cache-mib", ph: "off", unit: "MiB",
+        hint: "VRAM for the experts in use. Empty: off."}) : null].filter(Boolean)},
+    {label: "Speed", rows: [
+      num({label: "CPU threads", k: "cpu_threads", flag: "--threads", ph: "auto", unit: "threads", hint: "Empty: llama.cpp picks."}),
+      num({label: "Prompt batch", k: "prefill_chunk", flag: "--ubatch-size", ph: "512", unit: "tokens",
+        hint: "Larger reads prompts faster and takes more VRAM. Empty: 512."})]},
+  ];
+}
 
 // Mistral 5 Nano's (mantissa-nemochonk: one GPU; it stops at a flag it does not know, so only --mtp is offered, its
 // other settings are environment variables; pictures through its "vision" entry)
@@ -804,7 +829,9 @@ function Editor({m}) {
   const restarts = m.running && MS.data.restarts;
   // (the running model's context size alone, on a server that reloads it in place: Settings' reload, not a restart)
   const ctxOnly = m.running && changed.length === 1 && changed[0] === "context" && !envChanged && !!S.ctxInfo && !S.reload;
-  const tabDot = (t) => (t.adv ? envChanged : t.rows.some((r) => r && r.props && r.props.changed));
+  const more = onLlama(m), moreChanged = more && !same(sent.more, s.more);
+  const moreBad = more && tabs[tab].adv && /^More llama\.cpp options: (.)(.*)$/.exec(MS.check);   // (said under its own field)
+  const tabDot = (t) => (t.adv ? envChanged || moreChanged : t.rows.some((r) => r && r.props && r.props.changed));
   const tabWarn = (t) => !t.adv && t.rows.some((r) => r && r.props && r.props.warn);
   const keysOf = (e) => {
     if (!["ArrowRight", "ArrowLeft"].includes(e.key)) return;
@@ -824,6 +851,10 @@ function Editor({m}) {
     </div>
     <div class="mdl-panel" role="tabpanel" id=${`${id}-p`} aria-labelledby=${`${id}-t${tab}`}>
       ${tabs[tab].adv ? html`
+        ${more ? html`<${Row} label="More llama.cpp options" flag="args" changed=${moreChanged} hint="Added to llama-server's command as you write them."
+          below=${html`<textarea class="input mdl-mono mdl-more-opts" rows="2" spellcheck="false" aria-label="More llama.cpp options"
+            placeholder="--flash-attn on --n-cpu-moe 12" value=${d.more} onInput=${(e) => setDraft({more: e.target.value})}></textarea>`}
+          warn=${moreBad ? `${moreBad[1].toUpperCase()}${moreBad[2]}.` : null}/>` : null}
         <${Row} label="Environment" flag="env" changed=${envChanged} hint=${html`Variables the engine starts with, as <code>--env KEY=VALUE</code>.`}
           below=${html`<div class="mdl-env">${rows.map(([k, v], i) => html`<div class="mdl-env__row" key=${i}>
               <input class="input mdl-mono" aria-label="Variable name" placeholder="NAME" value=${k}
@@ -847,7 +878,7 @@ function Editor({m}) {
           onClick=${() => resetTuning(m)}>Reset to defaults</button>` : null}
         <button type="button" class="btn btn--secondary btn--sm" disabled=${!!MS.restart || MS.saving || changed.length > 0}
           title=${changed.length ? "Save or cancel the changes first" : ""} onClick=${() => tuneModel(m)}>Tune now</button><//>` : null}
-    ${MS.check ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.check}</div>` : null}
+    ${MS.check && !moreBad ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.check}</div>` : null}
     ${changed.length ? html`<p class="mdl-note">${ctxOnly
       ? `The model reloads with a ${ctxfmt(sent.context)} context, a few minutes.`
       : restarts
@@ -1025,7 +1056,7 @@ function DeleteDialog() {
 function Overview({m}) {
   const w = weigh({parts: m.parts}, m.settings.draft, m.settings.images).total;
   const about = ["CUDA", w ? gbText(w) : null, setUpOn(m.written)].filter(Boolean).join(" · ");
-  const facts = [["Engine", onLlama(m.family) ? "llama.cpp" : "Mantissa's own"], ["Config", m.path, true], ["Start script", m.script ? `./${m.script}` : "–", !!m.script], ["Model folder", m.folder || "–", true],
+  const facts = [["Engine", onLlama(m) ? "llama.cpp" : "Mantissa's own"], ["Config", m.path, true], ["Start script", m.script ? `./${m.script}` : "–", !!m.script], ["Model folder", m.folder || "–", true],
                  ["Port", m.port ? String(m.port) : "8080"], ["API model name", m.model, true],
                  ["Last used", m.running ? "running now" : m.used ? relTime(m.used * 1000) : "not yet"]];
   return html`<div class="mdl-sheet__sec">
@@ -1343,10 +1374,10 @@ function gpuCell(s) {
 // and closes the one open before.  MS.open: the open model's key; undefined (the page as it opens) - the running one's,
 // else the first's; null - none (the open one closed again)
 // the engine that runs a model: one of Mantissa's own, or llama.cpp (Settings > Engines says more of them)
-const onLlama = (family) => family === "llama";
-const EngineTag = ({family}) => html`<span class=${`mdl-eng${onLlama(family) ? "" : " mdl-eng--own"}`}
-  title=${onLlama(family) ? "Runs on llama.cpp" : "Runs on Mantissa's own engine"}><${Icon} name=${onLlama(family) ? "box" : "mantissa"} sm/>${
-  onLlama(family) ? "llama.cpp" : "Mantissa Engine"}</span>`;
+const onLlama = (m) => m.engine === "llama";
+const EngineTag = ({llama}) => html`<span class=${`mdl-eng${llama ? "" : " mdl-eng--own"}`}
+  title=${llama ? "Runs on llama.cpp" : "Runs on Mantissa's own engine"}><${Icon} name=${llama ? "box" : "mantissa"} sm/>${
+  llama ? "llama.cpp" : "Mantissa Engine"}</span>`;
 const openKey = (gs) => MS.open !== undefined ? MS.open : (gs.length ? (gs.find((g) => g.head && g.head.running) || gs[0]).key : null);
 const fold = (key, open) => { MS.open = open ? null : key; emit(); };
 
@@ -1381,7 +1412,7 @@ function ModelGroup({g, open}) {
                                                        //  a model the setup offers, not here: to download)
     const n = g.items.length;
     return html`<${Fold} g=${g} open=${open} cls=" is-away" state=${dl}
-      sub=${html`<${EngineTag} family=${g.family}/>${g.avail ? " · to download" : " · not set up"}`}
+      sub=${html`<${EngineTag} llama=${g.family === "llama"}/>${g.avail ? " · to download" : " · not set up"}`}
       cells=${columns().map((k) => cell(k, k === "Quant" ? `${n} ${n === 1 ? "quant" : "quants"}` : "–"))}>
       <${Picker} g=${g}/></${Fold}>`;
   }
@@ -1401,7 +1432,7 @@ function ModelGroup({g, open}) {
     : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`
     : dl || (m.used ? html`<span class="mdl-used">used ${relTime(m.used * 1000).replace("Yesterday", "yesterday")}</span>` : null);
   return html`<${Fold} g=${g} open=${open} cls=${`${m.running ? " is-running" : ""}${loading ? " is-loading" : ""}`} state=${state}
-      sub=${html`<${EngineTag} family=${m.family}/>${s.parallel > 1 ? ` · ${s.parallel} answers at once` : ""}`}
+      sub=${html`<${EngineTag} llama=${onLlama(m)}/>${s.parallel > 1 ? ` · ${s.parallel} answers at once` : ""}`}
       cells=${columns().map((k) => cell(k, ...cells[k]))}>
     <${Picker} g=${g}/>
     <${Acts} m=${pickOf(g).it.m}/>
@@ -1421,7 +1452,7 @@ function Acts({m}) {
       <div class="mdl-acts">
         ${m.running ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
         ${tab("engine", "sliders", "Engine settings", !m.ok)}${tab("overview", "info", "Details")}${tab("storage", "disk", "Storage")}
-        ${m.running && ["qwen", "gemma4", "ik2", "llama"].includes(m.family) ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
+        ${m.running && (onLlama(m) || ["qwen", "gemma4", "ik2"].includes(m.family)) ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
           disabled=${!!r || isTuning() || !!busyWord()} title=${tunedLine()} onClick=${() => tuneOrResult(m)}><${Icon} name="gauge" sm/>Tune for this PC</button>` : null}
         ${m.running && MS.data.can_unload && MS.data.loaded && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!busyWord() || isTuning()}
           onClick=${() => loadOrUnload("unload")}><${Icon} name="stop" sm/>Unload</button>` : null}

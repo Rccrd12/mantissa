@@ -22,6 +22,19 @@ On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Downlo
 
 ## What to expect
 
+**On an RTX 50, from 2.2.0.** RTX 5070 Laptop 8 GB, 32 GB of RAM, Core Ultra 9 285H, 2026-12-27: the config the setup writes with a 64K context and MTP, six questions of 34 to 60 tokens with answers of 256, means of the six (three greedy, three with the app's sampling). 2.1.0's path ran once, the new one four times on `Gyro-S` and once on `UD-IQ2_XXS`.
+
+| | Before | 2.2.0 |
+|---|---:|---:|
+| Writing, `Gyro-S` | 35.2 tok/s | **73-76** tok/s |
+| Writing, `UD-IQ2_XXS` | 37.5 tok/s | **74.8** tok/s |
+| Reading a short question, `Gyro-S` | 515 ms | **376-410** ms |
+| Reading a short question, `UD-IQ2_XXS` | about 500 ms | **277** ms |
+| Reading 5,979 tokens, `Gyro-S` | 6.1 s | 6.2 s |
+| From the start to ready, `Gyro-S` | 2.5-3.2 s | 7 s |
+
+The RAM it keeps for the experts fills behind the first question, in about 5 s. The numbers below are of the engine before, which other cards still run.
+
 On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
 
 | GGUF | Prompt, 4K / 16K / 32K / 64K tokens | Answer, code |
@@ -103,6 +116,8 @@ unsloth's repository has the model's image encoder, a Pixtral of 1.7B parameters
 
 The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine doesn't lend it GPU memory yet. On a GPU with room for it beside the model, `"gpu": true, "resident": true` in `"vision"` keeps it there. Pictures only, no videos.
 
+On the CPU, `mantissa-vision` keeps the inputs of the encoder's F16 weights within FP16's range, 65504. Its last layer works near that limit and passed it on some pictures: one row of the picture became NaN, and the answer made no sense. On `assets/social-preview.png` that row now matches a float32 run at cosine 0.999997, and the other 1,010 are the same bytes as before. On a GPU this isn't done; there too, a picture with such a row is refused.
+
 ## MTP
 
 AtomicChat's GGUFs leave out the model's MTP head, which guesses the next three tokens. unsloth's has it in a file of its own, `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.5 GB, its experts MXFP4): `--mtp FILE` loads it as it is; the BF16 one runs the same, as Q8_0. Otherwise, `tools/nemochonk_mtp_gguf.py` makes it from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`).
@@ -118,5 +133,23 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.
 - `NEMO_DENSE_Q=5`: the dense layers on the GPU in Q5_0 instead of Q8_0, which leaves room for twice the experts: 19.6 tok/s against 16.8 on the laptop, perplexity 1.2-1.6% higher on code and technical prose. The config sets it; `4` loses about 9%.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
+- `NEMO_STEP=0` or `1`: a written token as a fixed list of CUDA graphs, the experts picked on the GPU, so the host is only asked for the experts the card doesn't hold. On by default with an RTX 50, the only cards it was run on; `1` tries it on the others. It needs the CPU lane, and kernels for the quant's expert types; without them the log says why and a token goes a launch at a time, as before. The settings below that say "with `NEMO_STEP`" follow it.
+- `NEMO_LINK=0`, `auto` or `1` to `100`, with `NEMO_STEP`: experts the card doesn't hold wait in RAM, and the GPU brings some of them in by itself while the CPU computes the others; the share of each layer follows whichever ends last (a number fixes it, in percent). On by default (`auto`) where there are 4 GB of RAM to take.
+- `NEMO_LINK_GB`: the RAM those experts take. By default what they need, as long as a sixth of the PC's RAM, 3 GB at least, is left free. Windows lets the GPU have half of the RAM: what is asked for past it is ordinary RAM, which only the CPU reads. Experts that fit in neither come from the disk; `NEMO_DIRECT=1` reads them past the system's file cache, slower on the laptop: 68.0 tok/s against 79.5 with `GSQ-RCO`.
+- `NEMO_LINK_FREE`: with less than this many GB of RAM free, 1.5 by default, some of it goes back to the other programs, while the model writes and between two requests, and is taken again when they are done with it. `0`: never. `NEMO_LINK_CHECK=1` holds some of these experts against the file after every step, for a test.
+- `NEMO_PICKS=FILE`: how often each expert was picked in the answers so far, kept in that file, so the card and the RAM start with the right ones. The server sets it beside the config, as `<config>.experts-learned.bin`; `MANTISSA_LEARNED_EXPERTS=0` turns it off.
+- `NEMO_SLOT_FIT=0` or `1`: places in the card's cache as large as each layer's experts, not all as large as the largest, which matters where a quant's layers mix types. On with `NEMO_STEP`.
+- `NEMO_CPU_REST=0` or `1`: the CPU rests while it waits for the GPU instead of spinning, where it has UMWAIT. On with `NEMO_STEP`.
+- `NEMO_CPU_PLACE`: where the CPU lane's threads run. `0` leaves it to the system; `1` asks Windows for the fast cores; `2` gives each a core of its own; `3` asks for the clock that saves power, but for the thread that drives the GPU. `3` on laptops with `NEMO_STEP`, where the power the CPU leaves goes to the GPU: with `NEMO_CPU_REST` 4.5% faster with `GSQ-RCO` on the RTX 5070 Laptop. `0` elsewhere.
+- `NEMO_STEP_GUESS=0` or `1`, with `NEMO_STEP`: the next layer's likely experts read ahead from the file. On where the experts take more than 60% of the RAM and `NEMO_LINK` is off.
+- `NEMO_TRUNK=0`, `NEMO_EXPERTS=0` and `NEMO_PDL=0`, with `NEMO_STEP`: back to the usual products with the matrices that stay on the GPU and with the experts, and to a kernel starting only once the one before it has ended. `NEMO_PDL=2`: every kernel of a step starts while the one before it ends, not only those products.
+- `NEMO_HEAD2=0`, with `NEMO_TRUNK`: the matrix that scores the vocabulary read whole. By default a `Q6_K` or `Q5_K` one, as in `Gyro-S` and `UD-IQ2_XXS`, is read in two passes: two bits of each weight for every word, then the other bits for the best 8,192, whose scores are the same as before. The sampler looks at 64.
+- `NEMO_SPEC=0` or `1`, with `--mtp`: how many guesses a step checks follows what they are worth, from the times measured as it writes, and the head rests where it doesn't pay. On with `NEMO_STEP`; otherwise a step checks two guesses above a fixed chance. The answers don't change. `NEMO_COPIES=0` turns off the guesses copied from the text so far, which cost no step of the head: with `NEMO_STEP` they are there without `--mtp` too.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
+- `NEMO_MTP_EXPERTS`: the experts a guess of the MTP head runs on, 0 to 10: 3 by default with `NEMO_STEP`, all 10 otherwise. They run on the CPU and are most of what a guess costs; fewer make it faster and less often right.
+- `NEMO_MTP_VOCAB`: the first tokens of the vocabulary a guess is chosen among, 32768 by default. The trunk always scores them all.
+- `NEMO_HEAD_GRAPH=0`, with `NEMO_STEP`: the MTP head's guess a kernel at a time, as without the graphs. By default it is one graph.
+- `NEMO_PROMPT_SPLIT=0` or `1`: an expert only one or two of a prompt's tokens picked is computed by the CPU, or copied to the GPU too where the CPU would end last. On with `NEMO_STEP`; it matters for short messages.
+- `NEMO_ASIDE=0`, with `NEMO_LINK`: a prompt's work on the GPU stops while an expert leaves its memory for the RAM. By default the two go on together.
+- `NEMO_KV_SLOTS=0`, with `NEMO_STEP`: no experts in the part of the attention caches a chat hasn't reached yet. By default they go there and leave as it grows.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, one every 128 generated tokens, 0 for none.

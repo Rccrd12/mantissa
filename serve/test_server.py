@@ -2445,6 +2445,32 @@ class OnDemandVisionFallback(unittest.TestCase):
         self.assertIsNone(v.proc)
 
 
+class UnreadablePicture(unittest.TestCase):
+    """A picture the encoder gives no numbers for (an ERR) fails the request with the encoder's words, and is not kept:
+    sent again, it is encoded again."""
+
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for mantissa-vision")
+    def test_the_encoders_words_reach_the_user(self):
+        import base64
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        exe = d / "fake-vision"
+        exe.write_text('#!/bin/sh\necho READY 8\nwhile read c rest; do [ "$c" = QUIT ] && exit 0; echo x >> "%s"\n'
+                       'echo "ERR the encoder failed on it, try it cropped or at another size"; done\n' % (d / "asked"))
+        exe.chmod(0o755)
+        v = S.Vision(S.cpu_vision({"exe": str(exe), "mmproj": "m.gguf", "model": "t.gguf"}))
+        self.addCleanup(v.close)
+        picture = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+        for _ in range(2):
+            with self.assertRaises(ValueError) as e:
+                v.encode(picture)
+            self.assertEqual(str(e.exception), "the image could not be read: the encoder failed on it, try it cropped "
+                                               "or at another size")
+        self.assertEqual((d / "asked").read_text().count("x"), 2)
+        self.assertEqual(v.cache, {})
+
+
 class VisionFootprint(unittest.TestCase):
     """The on-demand encoder's measurement: a failed or malformed one, or a damaged vision-memory.json, is no
     measurement (the encoder runs on the CPU), never a server that does not start."""

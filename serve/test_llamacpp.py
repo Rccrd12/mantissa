@@ -517,6 +517,61 @@ class OnLlama(unittest.TestCase):
         self.assertIn("unknown model architecture", str(e.exception))
 
     # -------------------------------------------------------------------------------- Settings > Engines
+    def test_picked_for_a_model_with_an_engine_of_its_own(self):
+        """A config whose engine is another, with llama.cpp on: context, tuning and Reset change llama.cpp's part only."""
+        p = self.tunable()
+        own = {"exe": "/b/mantissa", "args": ["--pack", str(self.d / "pack"), "--native", str(self.gguf), "--kv", "int8"],
+               "model_name": "m", "installer": {"family": "qwen", "tuned": {"tok_s": 90}}}
+        m = mock.patch.object(THERE, "HOME", self.home)
+        m.start()
+        self.addCleanup(m.stop)
+
+        def left():
+            """llama.cpp's part of the config on disk; the rest is what it was."""
+            cfg = json.loads(p.read_text())
+            part = cfg.pop("llama")
+            self.assertEqual(cfg, own)
+            return part
+        p.write_text(json.dumps({**own, "llama": {"on": True, "args": ["--max-context", "4096"]}}))
+        self.assertEqual(self.svc.models_info()["models"][0]["engine"], "llama")
+        self.svc._save_context(8192)
+        self.assertEqual(left()["args"], ["--max-context", "8192"])
+        self.assertTrue(self.svc.auto_tune())
+        self.assertTrue(self.began.wait(5))
+        self.assertEqual(self.req("/api/models/tune/cancel", {})[0], 200)
+        self.assertEqual(self.tuned()["phase"], "cancelled")
+        self.assertTrue(left()["installer"]["no_auto_tune"])
+        part = {"on": True, "args": ["--max-context", "4096", "--ubatch-size", "1024"],
+                "installer": {"tuned": {"settings": {"--ubatch-size": "1024"}, "before": {"--ubatch-size": None}, "key": "here"}}}
+        p.write_text(json.dumps({**own, "llama": part}))
+        self.assertEqual(self.req("/api/models/tune-reset", {"file": p.name})[0], 200)
+        self.assertEqual(left()["args"], ["--max-context", "4096"])
+
+    def test_the_first_install(self):
+        """No llama.cpp here: POST /api/engines downloads the newest, the model on its own engine left alone."""
+        home, asked = self.d / "new" / "build-llama", []
+        home.parent.mkdir()
+
+        def install(where, progress=None):
+            asked.append(where)
+            progress(5, 10, 0, 2)
+            self.build(where, "b120", "1.1.0")
+            return {"tag": "b120"}
+        self.svc.llama_updates = THERE.Updates(home)
+        with mock.patch.object(THERE, "HOME", home), mock.patch.object(THERE, "install", install), \
+                mock.patch.object(self.svc, "swap_llama", side_effect=AssertionError):
+            with mock.patch.object(self.svc, "pull_slot", return_value=mock.Mock(busy=lambda: True)):
+                self.assertIn("downloading", self.req("/api/engines", {"update": "llama.cpp"})[1]["error"]["message"])
+            s, b = self.req("/api/engines", {"update": "llama.cpp"})
+            self.assertEqual((s, b["state"]["first"]), (202, True), b)
+            for _ in range(200):
+                state = self.svc.llama_updates.state
+                if state["state"] != "updating":
+                    break
+                time.sleep(0.05)
+            self.assertEqual((state["state"], asked), ("done", [home]))
+            self.assertEqual(self.req("/api/engines")[1]["llama"]["installed"]["shown"], "v1.1.0")
+
     def update(self, fail=False):
         """POST /api/engines with 1.1.0 out; the build prepare() leaves, which loads nothing when `fail`."""
         def prepare(tag, version, home, progress=None):

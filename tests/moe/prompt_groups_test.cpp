@@ -113,6 +113,16 @@ int main() {
         CHECK(group_tables(g, p.rows, p.T, p.tok.data(), p.wt.data(), row.data(), wt.data(), ints.data(), false) == 6);
         CHECK(row[0] == -1 && wt[0] == -1.0f && g[1].bnd == 0 && g[1].n_tok == 1 && ints[3] == 2);
     }
+    // experts of few rows: every launch within its experts, rows and parts, and full before the next begins
+    {
+        const std::vector<int> rows{40, 15, 9, 9, 8, 1, 1, 1, 12};
+        std::vector<Group> g;
+        add_groups(g, rows, 0, 1, 16, 64);
+        add_few_groups(g, rows, 1, 8, 4, 40, 6, 8);   // (15 | 9 9 are 6 parts, 8 opens the next)
+        add_few_groups(g, rows, 8, 9, 4, 40, 6, 8);
+        CHECK(g.size() == 4 && g[1].i0 == 1 && g[1].n == 3 && g[1].at == 40 && g[1].rows == 33 && g[1].most == 15);
+        CHECK(g[2].i0 == 4 && g[2].n == 4 && g[2].rows == 11 && g[3].i0 == 8 && g[3].n == 1 && g[3].at == 84);
+    }
     std::mt19937 r(5);
     for (int it = 0; it < 400; ++it) {
         const Pass p = random_pass(r, 1 + (int) (r() % 200), 1 + (int) (r() % 60));

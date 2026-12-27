@@ -33,7 +33,8 @@ const STATE = {writing: ["run", "Writing"], running: ["run", "Running"], done: [
 function preview(t) {
   const a = t.arguments;
   if (a && typeof a === "object") {
-    const v = Object.values(a).filter((x) => x != null && typeof x !== "object").map(String);
+    // (a flag's true or false says nothing without its name)
+    const v = Object.values(a).filter((x) => x != null && typeof x !== "object").map(String).filter((x) => !/^(true|false)$/i.test(x));
     if (v.length) return v.join(" · ");
   }
   return t.result != null ? t.result : a == null ? "" : JSON.stringify(a);

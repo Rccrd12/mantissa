@@ -1,82 +1,7 @@
 // nemochonk_prompt_kernels_test.cpp - the kernels a prompt runs in mantissa-nemochonk (src/nemochonk/prompt_kernels.cuh)
 // on the CPU: a block's threads as threads of the host, a warp's shuffles and the block's barriers between them, against
-// plain loops.  The recurrence and the routers have to give the bits of the kernels they replace, so theirs add in the
-// same order.  No GPU needed.
-#include <algorithm>
-#include <barrier>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <functional>
-#include <memory>
-#include <random>
-#include <thread>
-#include <vector>
-
-// ---- the little of CUDA those kernels use ----
-#define __global__ static
-#define __device__ static
-#define __forceinline__ inline
-#define __launch_bounds__(...)
-#define __shared__ static
-#define __restrict__
-struct float2 { float x, y; };
-struct float4 { float x, y, z, w; };
-struct uint2 { uint32_t x, y; };
-struct uint4 { uint32_t x, y, z, w; };
-struct __half { uint16_t b; };
-struct __half2 { __half x, y; };
-static float __half2float(__half h) {
-    const int e = (h.b >> 10) & 31, m = h.b & 1023;
-    const float v = e == 0 ? std::ldexp((float) m, -24) : std::ldexp((float) (m + 1024), e - 25);
-    return h.b & 0x8000 ? -v : v;
-}
-static float2 __half22float2(__half2 h) { return {__half2float(h.x), __half2float(h.y)}; }
-static float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
-using std::min;
-
-struct Dim { int x = 0, y = 0; };
-static thread_local Dim blockIdx, threadIdx;
-struct Warp {
-    explicit Warp(int n) : sync(n) {}
-    std::barrier<> sync;
-    float v[32] = {};
-};
-static thread_local Warp* t_warp;
-static thread_local std::barrier<>* t_block;
-static float __shfl_xor_sync(unsigned, float v, int o) {
-    const int lane = threadIdx.x & 31;
-    t_warp->v[lane] = v;
-    t_warp->sync.arrive_and_wait();
-    const float r = t_warp->v[lane ^ o];
-    t_warp->sync.arrive_and_wait();
-    return r;
-}
-static void __syncthreads() { t_block->arrive_and_wait(); }
-
-// the kernel fn over a grid of blocks, one after another
-static void launch(int gx, int gy, int threads, const std::function<void()>& fn) {
-    for (int y = 0; y < gy; ++y)
-        for (int x = 0; x < gx; ++x) {
-            std::barrier<> block(threads);
-            std::vector<std::unique_ptr<Warp>> warps;
-            for (int w = 0; w < threads / 32; ++w) warps.push_back(std::make_unique<Warp>(32));
-            std::vector<std::thread> th;
-            for (int t = 0; t < threads; ++t)
-                th.emplace_back([&, t, x, y] {
-                    blockIdx = {x, y};
-                    threadIdx = {t, 0};
-                    t_warp = warps[(size_t) t / 32].get();
-                    t_block = &block;
-                    fn();
-                    t_warp->sync.arrive_and_drop();
-                    block.arrive_and_drop();
-                });
-            for (auto& t : th) t.join();
-        }
-}
-
+// plain loops.  The recurrence has to give the bits of the kernel it replaces, so the loops add in the same order.  No GPU needed.
+#include "cuda_on_cpu.hpp"
 #include "prompt_kernels.cuh"
 
 static int fails = 0;
@@ -169,8 +94,8 @@ static void test_gdp() {
     launch((1 + R) * H, T, DK, [&] {
         nemo::k_gdp_prep<DK, R>(mixed.data(), alpha.data(), beta.data(), dt_b.data(), a.data(), -4.0f, H, C, na, nb);
     });
-    launch(H, 1, 4 * DV, [&] {
-        nemo::k_gdp_seq<DK, DV, R>(mixed.data(), alpha.data(), beta.data(), state.data(), got.data(), H, T, C, na, nb,
+    launch(4 * H, 1, DV, [&] {
+        nemo::k_gdp_seq<DK, DV, R, DV / 4>(mixed.data(), alpha.data(), beta.data(), state.data(), got.data(), H, T, C, na, nb,
                                    (size_t) H * DV);
     });
     CHECK(same_bits(got, want));
@@ -178,18 +103,28 @@ static void test_gdp() {
 }
 
 static void test_router() {
-    constexpr int N = 4;
-    const int E = N * 32, n_out = 10, T = 19;
-    const auto W = rnd((size_t) n_out * E), x = rnd((size_t) T * E);
+    const int E = 128, n_out = 68, T = 71;   // (a block of whole tokens and rows, and the ends of others)
+    const auto x = rnd((size_t) T * E);
+    auto W = rnd((size_t) n_out * E);
+    std::vector<uint16_t> B(W.size());
+    for (size_t i = 0; i < W.size(); ++i) B[i] = (uint16_t) (__float_as_uint(W[i]) >> 16), W[i] = __uint_as_float((uint32_t) B[i] << 16);
     std::vector<float> want((size_t) T * n_out), got(want.size());
     for (int t = 0; t < T; ++t)
         for (int r = 0; r < n_out; ++r) {
-            float v[32] = {};
-            for (int i = 0; i < E; ++i) v[i & 31] += W[(size_t) r * E + i] * x[(size_t) t * E + i];
-            want[(size_t) t * n_out + r] = tree(v);
+            double v = 0;
+            for (int i = 0; i < E; ++i) v += (double) W[(size_t) r * E + i] * x[(size_t) t * E + i];
+            want[(size_t) t * n_out + r] = (float) v;
         }
-    launch(2, 2, 256, [&] { nemo::k_mv_f32_batch<N>(W.data(), x.data(), got.data(), n_out, 8, T); });
-    CHECK(same_bits(got, want));
+    const auto off = [&] {   // (sums of 128 products of about 1)
+        double w = 0;
+        for (size_t i = 0; i < got.size(); ++i) w = std::max(w, std::fabs((double) got[i] - want[i]));
+        return w;
+    };
+    launch(2, 2, 256, [&] { nemo::k_router_batch<128>(W.data(), x.data(), got.data(), n_out, T); });
+    CHECK(off() < 5e-5);
+    std::fill(got.begin(), got.end(), 0.0f);
+    launch(2, 2, 256, [&] { nemo::k_router_batch<128>(B.data(), x.data(), got.data(), n_out, T); });
+    CHECK(off() < 5e-5);
 }
 
 static void test_attention() {
@@ -260,12 +195,36 @@ static void test_indexer() {
     });
     CHECK(worst(got, want) < 1e-3);   // (a token's row past its positions: untouched)
 }
+// k_idx_scores_64: every token at every position
+static void test_indexer_square() {
+    constexpr int H = 4, D = 128;
+    const int T = 18, P = 70, sst = 72;
+    const auto q = rnd((size_t) T * H * D);
+    const auto w = rnd((size_t) T * H);
+    const auto K = rnd_half((size_t) P * D);
+    std::vector<float> want((size_t) T * sst, 0.0f), got(want);
+    for (int t = 0; t < T; ++t)
+        for (int p = 0; p < P; ++p) {
+            double tot = 0;
+            for (int h = 0; h < H; ++h) {
+                double v = 0;
+                for (int d = 0; d < D; ++d) v += (double) q[((size_t) t * H + h) * D + d] * __half2float(K[(size_t) p * D + d]);
+                tot += std::max(v, 0.0) * w[(size_t) t * H + h];
+            }
+            want[(size_t) t * sst + p] = (float) tot;
+        }
+    launch((P + 63) / 64, (T + 15) / 16, 256, [&] {
+        nemo::k_idx_scores_64(q.data(), K.data(), w.data(), got.data(), P, T, (size_t) H * D, H, sst);
+    });
+    CHECK(worst(got, want) < 1e-3);
+}
 
 int main() {
     test_gdp();
     test_router();
     test_attention();
     test_indexer();
+    test_indexer_square();
     std::printf(fails ? "%d FAILED\n" : "nemochonk_prompt_kernels_test: ok\n", fails);
     return fails ? 1 : 0;
 }

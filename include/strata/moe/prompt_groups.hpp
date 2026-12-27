@@ -45,6 +45,30 @@ inline void add_groups(std::vector<Group>& out, const std::vector<int>& rows, in
     }
 }
 
+// The same for experts of a few rows on kernels that take them as they come: in the list's order, a launch full at group_n
+// experts, rows_max rows or `parts` parts, an expert being one part for every part_rows of its rows
+inline void add_few_groups(std::vector<Group>& out, const std::vector<int>& rows, int i0, int i1, int group_n, int rows_max,
+                           int parts, int part_rows) {
+    int used = 0;
+    bool open = false;
+    for (int i = i0; i < i1; ++i) {
+        const int r = rows[(size_t) i], p = (r + part_rows - 1) / part_rows;
+        if (!open || out.back().n == group_n || out.back().rows + r > rows_max || used + p > parts) {
+            Group g;
+            g.i0 = i;
+            g.at = out.empty() ? 0 : out.back().at + out.back().rows;
+            out.push_back(g);
+            open = true;
+            used = 0;
+        }
+        Group& g = out.back();
+        ++g.n;
+        g.rows += r;
+        g.most = std::max(g.most, r);
+        used += p;
+    }
+}
+
 // The groups' tables.  tok, wt: every row's token (under T) and weight, in the list's order.  For a group's rows from its
 // `at` on, row and wt_by_token get them by token: the row's number in the group, and its weight; ints gets the groups'
 // bounds, tokens and first rows, and the return value is how many.  singles false: nothing for a group of one expert.
