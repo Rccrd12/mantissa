@@ -25,6 +25,10 @@ bool available();
 /// A hybrid CPU's fastest cores (Windows: those of the highest EfficiencyClass, a Core Ultra's P-cores); 0 where all
 /// cores are alike or it can't be told.
 int perf_cores();
+/// The lane's threads when none are asked for: half the processors.  On a hybrid CPU each fast core and half the others that
+/// share the L3 with it: the same half where a fast core counts as two processors, more where it is one (a Core Ultra 9
+/// 285H's 6 + 8 / 2 = 10 instead of 8).
+int lane_threads();
 
 /// The PC's RAM in bytes, 0 when it can't be read.
 uint64_t ram_bytes();

@@ -914,6 +914,30 @@ int perf_cores() {
     return 0;
 #endif
 }
+int lane_threads() {
+    const int half = std::max(1, (int) std::thread::hardware_concurrency() / 2);
+#if defined(_WIN32)
+    const int fast = perf_cores();
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
+    std::vector<char> buf(len);
+    if (fast == 0 || len == 0 ||
+        !GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
+        return half;
+    KAFFINITY l3 = 0;   // (group 0: a hybrid CPU has no more processors than one group holds)
+    int in_l3 = 0;
+    for (const int pass : {0, 1})
+        for (DWORD at = 0; at < len;) {
+            const auto* i = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) (buf.data() + at);
+            if (pass == 0 && i->Relationship == RelationCache && i->Cache.Level == 3) l3 |= i->Cache.GroupMask.Mask;
+            if (pass == 1 && i->Relationship == RelationProcessorCore) in_l3 += (i->Processor.GroupMask[0].Mask & l3) != 0;
+            at += i->Size;
+        }
+    return in_l3 > fast ? fast + (in_l3 - fast) / 2 : half;
+#else
+    return half;
+#endif
+}
 namespace {
 #if defined(_WIN32)
 // the PC's cores, a logical processor each, the fastest first

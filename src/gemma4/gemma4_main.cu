@@ -1602,7 +1602,7 @@ struct Engine {
     std::vector<char> slot_pending;
     float *h_z = nullptr, *h_moe = nullptr, *d_moe_cpu = nullptr;
     cudaEvent_t ev_now = nullptr, ev_next = nullptr;
-    int cpu_threads = -1;   // -1: half the hardware threads; 0: no CPU lane
+    int cpu_threads = -1;   // -1: g4cpu::lane_threads(); 0: no CPU lane
 
     // dumps
     // --profile: the GPU synchronized after each part of a layer, the wall time of each summed (slower, but says where
@@ -2708,7 +2708,7 @@ struct Engine {
             CK(cudaEventCreateWithFlags(&ev_next, cudaEventDisableTiming));
         }
         // the CPU lane
-        if (cpu_threads < 0) cpu_threads = std::max(1, (int) std::thread::hardware_concurrency() / 2);
+        if (cpu_threads < 0) cpu_threads = g4cpu::lane_threads();
         // a layer whose experts' types the CPU lane does not compute (MXFP4; any without a kernel): its experts off
         // the card read in place over PCIe by the GPU, the others' on the CPU - before, one such layer turned the
         // lane off for the whole model
