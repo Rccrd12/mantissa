@@ -31,6 +31,14 @@ std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
+/// silu(gate) * up as Q8_1 blocks, in one launch: the bits of the two (shared_expert.cu's swiglu, then the above).
+void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* y_q8_1, int n_in, int ncols, void* stream);
+
+/// Two matrices of one type and shape on the same input in one launch, each as native_mmvq.  False, nothing launched: a
+/// type (Q8_0, Q4_K, Q5_K and Q6_K have it) or a shape without it.
+bool native_mmvq_pair(int ggml_type, const void* wa, const void* wb, const void* x_q8_1, float* ya, float* yb, int n_in,
+                      int n_out, int ncols, void* stream);
+
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 

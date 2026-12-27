@@ -248,6 +248,7 @@ private:
     int side_blocks_ = 0;
     cudaStream_t fork_cs_ = nullptr;      ///< short kernels beside a long one: the shared expert, a mixer's small steps
     cudaEvent_t ev_br_[3] = {};
+    bool short_ = false;                  ///< MANTISSA_SHORT: the shared expert in fewer launches
     int fork_ = 0;                        ///< MANTISSA_FORK: 1 shared expert, 2 GDN layers, 4 QSA layers, 8 the commit beside the drafter
     bool commit_pending_ = false;
 

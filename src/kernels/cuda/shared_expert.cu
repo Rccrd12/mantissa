@@ -198,6 +198,19 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
 }
 
+bool shared_expert_short(int n_tok, const float* x, const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16, float* gate,
+                         float* up, float* g, float* out, int64_t n_embd, int64_t n_ff, void* stream) {
+    const int t = nw.gate_type;
+    if (!native_bf16 || t != nw.up_type || (t != 8 && t != 12 && t != 13 && t != 14) || n_embd % 2048 != 0) return false;
+    native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    if (!native_mmvq_pair(t, nw.gate_data, nw.up_data, nw.q8_1, gate, up, (int) n_embd, (int) n_ff, n_tok, stream))
+        throw std::invalid_argument("shared_expert_short: the gate and up have no kernel");
+    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+    return true;
+}
+
 uint64_t shared_expert_scratch_bytes(int64_t n_ff) {
     // gate (n_ff f32) | up (n_ff f32) | q8_0 (n_ff/32*34) | q8k (n_ff/256*292) | g (1 f32), 16-byte aligned
     const uint64_t a = ((uint64_t) n_ff * 4 + 15) & ~15ull;

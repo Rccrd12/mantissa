@@ -483,6 +483,12 @@ if(STRATA_ENABLE_CUDA)
     target_link_libraries(resident_plan_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME resident_plan_parity COMMAND resident_plan_parity)
     set_tests_properties(resident_plan_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    # the shared expert in fewer launches against the one launch a step (GPU, synthetic); skips with 77 without a GPU
+    add_executable(shared_short_parity src/kernels/shared_short_parity.cpp)
+    target_include_directories(shared_short_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(shared_short_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME shared_short_parity COMMAND shared_short_parity)
+    set_tests_properties(shared_short_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     # the DFlash 2 drafter's window attention against a CPU reference (GPU, synthetic); skips with 77 without a GPU
     add_executable(dflash2_attn_parity src/kernels/dflash2_attn_parity.cpp)
     target_include_directories(dflash2_attn_parity PRIVATE ${_strata_gpu_include_directories})

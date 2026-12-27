@@ -358,6 +358,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         side_blocks_ = sms;
     }
     {
+        const char* sh = std::getenv("MANTISSA_SHORT");
+        short_ = sh == nullptr || *sh != '0';
         const char* e = std::getenv("MANTISSA_FORK");
         fork_ = e != nullptr ? std::atoi(e) : 15;
         bool ok = (fork_ & 7) == 0 || cudaStreamCreateWithFlags(&fork_cs_, cudaStreamNonBlocking) == cudaSuccess;
@@ -485,6 +487,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         cudaEventRecord(ev_br_[i], a);
         cudaStreamWaitEvent(b, ev_br_[i], 0);
     };
+    bool raw_gate = false;   // the layer's shared part waits for its gate in the combine (shared_expert_short)
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l) -> bool {
         const int n = T;
@@ -783,9 +786,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             nsw.q8_1 = xq_;
             const cudaStream_t sh = (fork_ & 1) != 0 ? br : cs;        // beside the layer's experts: post() joins it
             if (sh != cs) after(cs, sh, 0);
-            f32_to_bf16_bulk(mixed_, sh_bf16_, (int64_t) n * N, sh);   // contiguous rows
             try {
-                shared_expert_multi(n, xm, sh_bf16_, nsw, (const uint16_t*) wgi->data, sh_gate_,
+                raw_gate = short_ && native_moe_combine_enabled() &&
+                           shared_expert_short(n, xm, nsw, (const uint16_t*) wgi->data, sh_gate_, sh_up_, sh_g_, shared_, N, g.n_ff, sh);
+                if (!raw_gate) f32_to_bf16_bulk(mixed_, sh_bf16_, (int64_t) n * N, sh);   // contiguous rows
+                if (!raw_gate) shared_expert_multi(n, xm, sh_bf16_, nsw, (const uint16_t*) wgi->data, sh_gate_,
                                     sh_up_, sh_g_, shared_, N, g.n_ff, sh);
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
@@ -892,9 +897,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             if (!own_plan) moe_hit_add(parts_, hit_out, p2_dst, p2_counts + 1, cap, N, cs);
         }
         if ((fork_ & 1) != 0) after(br, cs, 2);
-        if (n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
+        if (raw_gate || (n > 1 && native_moe_combine_enabled())) {   // one launch for the window's rows
             try {
-                native_moe_combine_multi(parts_, w_, shared_, bo_, N, K, n, cs);
+                native_moe_combine_multi(parts_, w_, shared_, bo_, N, K, n, cs, raw_gate ? sh_g_ : nullptr);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
         for (int t = 0; t < T; ++t) {

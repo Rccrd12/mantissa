@@ -150,18 +150,31 @@ __device__ __forceinline__ float warp_max(float x) {
     return x;
 }
 
-__launch_bounds__(QUANT_THREADS, 1)
-__global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
-                                           Q81Block* __restrict__ y, int n_in) { STRATA_PDL_ENTRY();
-    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
-    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
-    const float xi = x[i];
+__device__ __forceinline__ void quantize_lane(Q81Block* __restrict__ y, int i, float xi) {   // value i, its warp's 32
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
     const float d = fminf(amax / 127.0f, 65504.0f);   // finite in FP16 (Strata #1448); below that nothing changes
     const int8_t q = amax == 0.0f ? 0 : fmaxf(-127.0f, fminf(127.0f, roundf(xi / d)));
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+}
+
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
+                                           Q81Block* __restrict__ y, int n_in) { STRATA_PDL_ENTRY();
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
+    quantize_lane(y, i, x[i]);
+}
+
+// a gated unit's activation (shared_expert.cu's native_swiglu_kernel) and its Q8_1 blocks, in one
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                                  Q81Block* __restrict__ y, int n) { STRATA_PDL_ENTRY();
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n) return;
+    const float g = gate[i];
+    quantize_lane(y, i, __fmul_rn(__fdividef(g, 1.0f + __expf(-g)), up[i]));   // (rounded here, never fused with the sum)
 }
 
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
@@ -1047,13 +1060,11 @@ struct SmallTraits {
 // NW warps per block and ROWS rows per block: NW = 4, ROWS = 1 (or 4 for small K) is the ncols = 1 layout and keeps
 // every column bitwise equal to a single-column call.
 template<typename F, int NCOLS, int NW, int ROWS>
-__launch_bounds__(NW * WARP, 1)
-__global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
-                                         const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+__device__ __forceinline__ void mmvq_multi_block(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                 float* __restrict__ y, int n_in, int n_out, int block_row) {
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
+    const int row0 = ROWS * block_row;
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
     float tmp[NCOLS][ROWS] = {};
@@ -1089,6 +1100,49 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
             tmp[j][i] = warp_sum(tmp[j][i]);
             if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
         }
+    }
+}
+
+template<typename F, int NCOLS, int NW, int ROWS>
+__launch_bounds__(NW * WARP, 1)
+__global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
+                                         const Q81Block* __restrict__ x,
+                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+    mmvq_multi_block<F, NCOLS, NW, ROWS>(w, x, y, n_in, n_out, int(blockIdx.x));
+}
+
+// two matrices of one type and shape on the same input, in one launch: `half` blocks each
+template<typename F, int NCOLS>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_mmvq_pair_kernel(const typename F::Block* __restrict__ wa, const typename F::Block* __restrict__ wb,
+                                        const Q81Block* __restrict__ x, float* __restrict__ ya, float* __restrict__ yb,
+                                        int n_in, int n_out, int half) { STRATA_PDL_ENTRY();
+    const int b = int(blockIdx.x);
+    mmvq_multi_block<F, NCOLS, WARPS, 1>(b < half ? wa : wb, x, b < half ? ya : yb, n_in, n_out, b < half ? b : b - half);
+}
+
+template<typename F, int NCOLS>
+void launch_pair_n(const void* wa, const void* wb, const void* x_q8_1, float* ya, float* yb, int n_in, int n_out, cudaStream_t s) {
+    using B = typename F::Block;
+    strata::kernels::pdl::launch(native_mmvq_pair_kernel<F, NCOLS>, unsigned(2 * n_out), dim3(WARP, WARPS), 0, s,
+                                 static_cast<const B*>(wa), static_cast<const B*>(wb), static_cast<const Q81Block*>(x_q8_1), ya, yb,
+                                 n_in, n_out, n_out);
+}
+
+template<typename F>
+bool launch_pair(const void* wa, const void* wb, const void* x_q8_1, float* ya, float* yb, int n_in, int n_out, int ncols,
+                 cudaStream_t s) {
+    if (n_in % F::DIV != 0 || n_in / F::DIV < F::BPI) return false;   // (such short rows go four a block)
+    switch (ncols) {
+        case 1: launch_pair_n<F, 1>(wa, wb, x_q8_1, ya, yb, n_in, n_out, s); return true;
+        case 2: launch_pair_n<F, 2>(wa, wb, x_q8_1, ya, yb, n_in, n_out, s); return true;
+        case 3: launch_pair_n<F, 3>(wa, wb, x_q8_1, ya, yb, n_in, n_out, s); return true;
+        case 4: launch_pair_n<F, 4>(wa, wb, x_q8_1, ya, yb, n_in, n_out, s); return true;
+        case 5: launch_pair_n<F, 5>(wa, wb, x_q8_1, ya, yb, n_in, n_out, s); return true;
+        case 6: launch_pair_n<F, 6>(wa, wb, x_q8_1, ya, yb, n_in, n_out, s); return true;
+        case 7: launch_pair_n<F, 7>(wa, wb, x_q8_1, ya, yb, n_in, n_out, s); return true;
+        case 8: launch_pair_n<F, 8>(wa, wb, x_q8_1, ya, yb, n_in, n_out, s); return true;
+        default: return false;
     }
 }
 
@@ -1202,6 +1256,39 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     strata::kernels::pdl::launch(native_quantize_q8_1_kernel, blocks, QUANT_THREADS, 0, static_cast<cudaStream_t>(stream),
         x, static_cast<Q81Block*>(x_q8_1), n_total);
     launch_check();
+}
+
+void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* y_q8_1, int n_in, int ncols, void* stream) {
+    validate_shape(n_in, ncols);
+    validate_pointer(gate);
+    validate_pointer(up);
+    validate_pointer(y_q8_1);
+    validate_stream(stream);
+    const int n_total = n_in * ncols;
+    strata::kernels::pdl::launch(native_swiglu_quantize_q8_1_kernel, unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS),
+                                 QUANT_THREADS, 0, static_cast<cudaStream_t>(stream), gate, up, static_cast<Q81Block*>(y_q8_1), n_total);
+    launch_check();
+}
+
+bool native_mmvq_pair(int ggml_type, const void* wa, const void* wb, const void* x_q8_1, float* ya, float* yb, int n_in,
+                      int n_out, int ncols, void* stream) {
+    validate_pointer(wa);
+    validate_pointer(wb);
+    validate_pointer(x_q8_1);
+    validate_pointer(ya);
+    validate_pointer(yb);
+    validate_stream(stream);
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool ok = false;
+    switch (ggml_type) {
+    case 8: ok = launch_pair<SmallTraits<Q80Block, 8>>(wa, wb, x_q8_1, ya, yb, n_in, n_out, ncols, s); break;
+    case 12: ok = launch_pair<Q4KTraits>(wa, wb, x_q8_1, ya, yb, n_in, n_out, ncols, s); break;
+    case 13: ok = launch_pair<Q5KTraits>(wa, wb, x_q8_1, ya, yb, n_in, n_out, ncols, s); break;
+    case 14: ok = launch_pair<Q6KTraits>(wa, wb, x_q8_1, ya, yb, n_in, n_out, ncols, s); break;
+    default: break;
+    }
+    launch_check();
+    return ok;
 }
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,

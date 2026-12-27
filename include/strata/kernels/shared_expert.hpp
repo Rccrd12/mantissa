@@ -76,6 +76,12 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream);
 
+/// shared_expert_multi in 5 launches instead of 9, for a window that combines right after: `out` is not yet multiplied by
+/// the token's gate, whose raw scalar stays in `g` for native_moe_combine_multi.  The same bits.  False, nothing launched:
+/// weights or settings it has no kernels for.
+bool shared_expert_short(int n_tok, const float* x, const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16, float* gate,
+                         float* up, float* g, float* out, int64_t n_embd, int64_t n_ff, void* stream);
+
 /// The MoE block's final combination, `ref/moe.py::moe` L156:
 ///
 ///     y = sum over the k routed experts of  w[k] * parts[k]  +  shared

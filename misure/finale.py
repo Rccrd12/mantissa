@@ -28,7 +28,7 @@ HERE = Path.cwd()
 sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
-CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity")}
+CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity")}
 EXTRA = {"prova": ("tq_banco",)}
 T0 = time.time()
 
@@ -151,7 +151,7 @@ def leggi(a):
 
 # 2^(8-4): every trial on in 8 runs and off in 8, none's effect mixed with another's or with a pair's; the blank one shows the noise
 TRIALS = ("piano della scheda", "in parallelo: esperto condiviso", "in parallelo: GDN", "in parallelo: attenzione", "in parallelo: commit",
-          "MTP veloce", "copie senza MTP", "vuota")
+          "MTP veloce", "esperto condiviso in meno lanci", "vuota")
 
 
 def design():
@@ -159,7 +159,7 @@ def design():
     for n in range(16):
         a, b, c, d = (n >> i & 1 for i in range(4))
         on = (a, b, c, d, (b + c + d) % 2, (a + c + d) % 2, (a + b + c) % 2, (a + b + d) % 2)
-        env = {"OWN_PLAN": on[0], "FORK": on[1] + 2 * on[2] + 4 * on[3] + 8 * on[4], "MTP_TC": on[5], "COPY": on[6]}
+        env = {"OWN_PLAN": on[0], "FORK": on[1] + 2 * on[2] + 4 * on[3] + 8 * on[4], "MTP_TC": on[5], "SHORT": on[6]}
         runs.append(("".join(map(str, on)), {f"MANTISSA_{k}": str(v) for k, v in env.items()}, on))
     random.Random(27).shuffle(runs)
     return runs
