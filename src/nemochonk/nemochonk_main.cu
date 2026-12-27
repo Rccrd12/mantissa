@@ -1125,8 +1125,7 @@ struct Engine : RowBufs {
     // while the GPU runs those and the mixers.  For the layers nemo::expert_tiles runs, as it takes experts from anywhere.
     // What else the GPU needs of the host then, it reads by itself (k_words, k_add_rows): a copy would wait for them all, 22
     // ms a layer (the CPU lane's sums, 27 December)
-    // Off by default: on the laptop 6,000 tokens took 3.37 s with it and 2.94 without (27 December), as a launch waited for the
-    // last of its experts to arrive, wherever it was in the line.  Now they run in the order they come
+    // Off by default: on the laptop 6,000 tokens took 3.20 s with it and 2.75 without (Gyro-S, 27 December)
     int ahead_from = env_int("NEMO_SEND_AHEAD", 0, 0, 1 << 20);
     struct Sent {
         static constexpr int STEP = 16;
@@ -1424,8 +1423,8 @@ struct Engine : RowBufs {
     struct Mv { const DW* w; float* y; };
 #if defined(NEMO_MMQ)
     // the matrices every token takes, a prompt's rows on nemo::dense_tiles where it has the type, with dense_min rows or more
-    // (NEMO_DENSE_TILES.  0, never, by default until it is measured again: Gyro-S read at a perplexity of 6.74 against 4.86 with
-    // it on 27 December, when a Q5_0 matrix after a Q6_K one was given the tiles' codes for MMQ's)
+    // (NEMO_DENSE_TILES.  0, never, by default: with 17 Gyro-S reads 6,000 tokens in 2.65 s instead of 2.75 at a perplexity of
+    // 4.860 against 4.879, 27 December; the other files weren't run with it)
     int dense_min = env_int("NEMO_DENSE_TILES", 0, 0, 1 << 20);
     bool on_tiles(const DW& w, int T) const {
         return dense_min > 0 && T >= dense_min && mmq_ctx && w.n_in <= mq_cols && nemo::dense_tiles_supported(w.type, w.n_in, w.n_out);
