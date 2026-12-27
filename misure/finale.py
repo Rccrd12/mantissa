@@ -80,12 +80,13 @@ def costruisci(a):
 
 
 def arms_of(text, ext):
-    """oggi: bin/main; nuovo, prova: the folders of that name, with MANTISSA_X=1 for nuovo:X=1+..."""
+    """oggi: bin/main; nuovo, prova: the folders of that name, with MANTISSA_X=1 for nuovo:X=1+...; nuovo@pool-workers=13:
+    with that engine option too (with_options, confronta alone)"""
     arms = []
     for w in text.split(","):
         which, _, env = w.partition(":")
         env = {f"MANTISSA_{k}": v.replace("_", ",") for k, v in (x.split("=", 1) for x in env.split("+") if x)}   # (TIER=0.99_0.75_0.5)
-        arms.append((w.replace(":", "-").replace("=", ""), BIN / {"oggi": "main"}.get(which, which) / f"mantissa{ext}", env))
+        arms.append((w.replace(":", "-").replace("=", ""), BIN / {"oggi": "main"}.get(which, which).partition("@")[0] / f"mantissa{ext}", env))
     return arms
 
 
@@ -193,6 +194,23 @@ def confronta(a):
     return confronta_(a)
 
 
+def with_options(s, arm, a):
+    """Setup `s` with the options an arm names after its "@": pool-workers=13, vram-reserve-mib=350; dflash2: that drafter
+    (--dflash2 FOLDER) in place of the MTP."""
+    import copy
+    import misura_qwen as m
+    t = copy.copy(s)
+    for x in filter(None, arm.partition(":")[0].partition("@")[2].split("@")):
+        k, _, v = x.partition("=")
+        if k == "dflash2":
+            if not (Path(a.dflash2) / "model.safetensors").is_file():
+                sys.exit(f"--dflash2 {a.dflash2}: no model.safetensors")
+            t.args = t.args + ["--dflash2", str(Path(a.dflash2).resolve())]
+        else:
+            t.args = m.q4.put(t.args, "--" + k, v)
+    return t
+
+
 def confronta_(a):
     import copy
     import misura_qwen as m
@@ -210,13 +228,24 @@ def confronta_(a):
                 (OUT / f"prompts-{s.name}.json").write_text(json.dumps(ids), encoding="utf-8")
     if a.chat:
         m.q4.Engine.ask.__defaults__ = ("temperature=1 top_p=0.95 top_k=20",)
+    if a.sveglia:   # (beside each answer: how late an ordinary thread wakes)
+        plain = m.answer
+
+        def answer(eng, ids, n):
+            p = subprocess.Popen([sys.executable, str(HERE / "sveglia.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            try:
+                r = plain(eng, ids, n)
+            finally:
+                said = p.communicate(timeout=20)[0]
+            return {**r, **json.loads(said or "{}")}
+        m.answer = answer
     texts = a.testi.split(",")
     for giro in range(1, a.giri + 1):
         for q, s in setups.items():
             if a.minuti - (time.time() - T0) / 60 < len(arms) * (0.2 + 0.12 * len(texts)):
                 print("time is up", flush=True)
                 return leggi(a)
-            plan = [(f"{q}-{n}", s, exe, True, env, f"{s.name}-mtp") for n, exe, env in arms]
+            plan = [(f"{q}-{n}", with_options(s, w, a), exe, True, env, f"{s.name}-mtp") for w, (n, exe, env) in zip(a.bracci.split(","), arms)]
             m.campaign(copy.copy(a), plan, f"{a.nome}-{q}", texts, giro, a.gen)
     leggi(a)
 
@@ -270,6 +299,13 @@ def leggi(a):
                 print(f"| {text} | {x} | {len(both)} | {mean('gen_tps'):.1f} | {mean('ms_round'):.2f} | "
                       + " ".join(f"{v:+.1f}" for v in d) + f" | {sum(d) / len(d):+.1f} | {mean('avg_t'):.2f} | {mean('tokens_round'):.3f} | {mean('draft_ms'):.2f} | {mean('wait_ms'):.2f} | {mean('vram_pct'):.1f} | {mean('cpu_ms'):.2f} | {mean('watt'):.0f} | "
                       f"{mean('sm_mhz'):.0f} | {mean('prompt_ms'):.0f} | {eq} |")
+        if any("wake_p99" in r for r in rows):
+            print("\n| Testo | Braccio | sveglia p50 ms | p99, giro per giro | la peggiore |\n|---|---|---|---|---|")
+            for text in dict.fromkeys(r["prompt"] for r in rows):
+                for x in arms:
+                    v = [r for r in rows if r["prompt"] == text and r["arm"] == x and "wake_p99" in r]
+                    if v:
+                        print(f"| {text} | {x} | {sum(r['wake_p50'] for r in v) / len(v):.2f} | {' '.join(str(r['wake_p99']) for r in v)} | {max(r['wake_max'] for r in v)} |")
         print("\n".join(["", *(f"BROKEN? {r['arm']}, {r['prompt']}, round {r['round']}: {w}" for r in rows if (w := broken(r)))]))
 
 
@@ -1017,6 +1053,8 @@ def main():
     p.add_argument("--nome", default="finale")
     p.add_argument("--gen", type=int, default=500)
     p.add_argument("--chat", action="store_true")
+    p.add_argument("--sveglia", action="store_true")     # confronta: how late an ordinary thread wakes beside each answer (sveglia.py)
+    p.add_argument("--dflash2", default="")              # confronta: that drafter's folder, for the arms with @dflash2
     p.add_argument("--spia", action="store_true")        # confronta: the PC's RAM and CPU a second at a time, in misure/spia-<nome>.csv
     p.add_argument("--registro", action="store_true")    # cresce: MANTISSA_TRACE=1, the free memory at each step of the start
     p.add_argument("--pieno", action="store_true")       # cresce: a prompt that fills the context, twice, with short chats around it
