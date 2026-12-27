@@ -15,7 +15,7 @@
                                                          chances of the next word are from the first's (oggi twice: its own spread)
     python -B finale.py rumore [--quant gyro] [--bracci oggi,oggi@prefill-until=0,oggi:DENSE_TC=0]    each engine reads the same words
                                                          twice: how far it is from itself, and from which word on
-    python -B finale.py lingua [--bracci nuovo,pulito] [--giri 6]    Italian answers at temperature 1: the foreign words in a thousand
+    python -B finale.py lingua [--quant gyro,iq3] [--bracci pulito] [--giri 6]    Italian answers at temperature 1: the foreign words in a thousand
     python -B finale.py cresce [--bracci prova:KV_GROW=0,prova] [--pieno]    the context's memory that grows, at the app's 128K
     python -B finale.py voci                             every number of the engine's, by arm and text
     python -B finale.py leggi                            the tables again: each arm against the first
@@ -711,17 +711,16 @@ def lingua(a):
     import misura_qwen as m
     m.free_gpu()
     m.q4.CTX = a.contesto or 131072
-    s = m.Setup((HERE / f"{a.quant.split(',')[0]}.json").resolve(), SRC)
-    ids = m.prompts_of(s, OUT)
-    ask = [s.encode(t) for t in STORIES]
-    arms = arms_of(a.bracci, m.EXT)
-    said = {n: [] for n, _, _ in arms}
+    setups = {q: m.Setup((HERE / f"{q}.json").resolve(), SRC) for q in a.quant.split(",")}
+    arms = [(f"{q} {n}", s, exe, env) for q, s in setups.items() for n, exe, env in arms_of(a.bracci, m.EXT)]
+    said = {n: [] for n, *_ in arms}
     half = max(1, a.giri // 2)
     for block in range(2):   # (each arm twice, in opposite orders)
-        for name, exe, env in arms if block == 0 else arms[::-1]:
-            eng = m.q4.Engine(*s.command(exe, True, env, OUT, f"{s.name}-mtp"), OUT / f"lingua-{name}-{block}.log")
+        for name, s, exe, env in arms if block == 0 else arms[::-1]:
+            ask = [s.encode(t) for t in STORIES]
+            eng = m.q4.Engine(*s.command(exe, True, env, OUT, f"{s.name}-mtp"), OUT / f"lingua-{name.replace(' ', '-').replace(':', '_')}-{block}.log")
             try:
-                eng.ask(ids["warmup"], 64)
+                eng.ask(m.prompts_of(s, OUT)["warmup"], 64)
                 for _ in range(half):
                     for n, q in enumerate(ask):
                         r = eng.ask(q, a.gen, "temperature=1 top_p=0.95 top_k=20")
@@ -742,7 +741,7 @@ def lingua(a):
         n = letters + english
         print(f"| {name} | {len(rows)} | {words} | {letters} | {english} | {1e3 * n / max(words, 1):.2f} +- {1e3 * max(n, 1) ** 0.5 / max(words, 1):.2f} | {bad} | "
               f"{sum(r[2] or 0 for r in rows) / max(len(rows), 1):.1f} | {' '.join(found[:12])} |")
-    (OUT / "lingua.json").write_text(json.dumps(said, ensure_ascii=False), encoding="utf-8")
+    (OUT / f"lingua-{a.nome}.json").write_text(json.dumps(said, ensure_ascii=False), encoding="utf-8")
 
 
 def ppl(a):
