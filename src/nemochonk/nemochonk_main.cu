@@ -312,30 +312,6 @@ __global__ void k_conv_silu(const float* __restrict__ x, float* __restrict__ sta
     out[c] = silu(v);
 }
 
-// k_conv_silu for T tokens in order, a thread a channel: token t's input is q, k, v's rows t (nq | nk | nv wide), its
-// output row t of out (C wide).  The same operations as T launches of k_conv_silu
-__global__ void k_conv_silu_seq(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-                                int nq, int nk, float* __restrict__ state, const float* __restrict__ w,
-                                float* __restrict__ out, int C, int T) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    const int nv = C - nq - nk;
-    float s0 = state[c], s1 = state[C + c], s2 = state[2 * C + c];
-    const float* wc = w + (size_t) c * 4;
-    for (int t = 0; t < T; ++t) {
-        const float xi = c < nq ? q[(size_t) t * nq + c] : c < nq + nk ? k[(size_t) t * nk + c - nq]
-                                                                       : v[(size_t) t * nv + c - nq - nk];
-        const float val = wc[0] * s0 + wc[1] * s1 + wc[2] * s2 + wc[3] * xi;
-        s0 = s1;
-        s1 = s2;
-        s2 = xi;
-        out[(size_t) t * C + c] = silu(val);
-    }
-    state[c] = s0;
-    state[C + c] = s1;
-    state[2 * C + c] = s2;
-}
-
 // The gated DeltaProduct's recurrence, a token, one block a head (H blocks, DK = 128 key dims, DV = 64 value dims,
 // R = 3 updates): the state S [DK][DV] decays by exp(g) once, then per update i: S += k_i (beta_i (v_i - S^T k_i))^T;
 // the output S^T q / sqrt(DK).  q and the k_i L2-normed here.  mixed: the convolution's output, [q: H DK | k: R H DK |
@@ -822,6 +798,7 @@ struct RowBufs {
     float *hid_b = nullptr, *m_e = nullptr, *m_cat = nullptr, *m_h0 = nullptr, *m_h1 = nullptr, *m_out = nullptr;   // (MTP)
     // a prompt's mixers: the convolution's output for conv_tok tokens; the attention's scratch
     float* t_conv = nullptr;
+    nemo::GdpPair* t_pair = nullptr;
     int conv_tok = 0;
     void* p_attn = nullptr;
     size_t p_attn_bytes = 0;
@@ -2144,6 +2121,7 @@ struct Engine : RowBufs {
         if (prompt_chunked) {   // (a generated token's set: for the MTP head when it wakes)
             b.conv_tok = prompt ? (int) std::max<size_t>(1, std::min<size_t>(m, (16u << 20) / ((size_t) C * 4))) : 1;
             take(b.t_conv, (size_t) b.conv_tok * C * 4);
+            take(b.t_pair, (size_t) b.conv_tok * H * sizeof(nemo::GdpPair));
             b.p_attn_bytes = std::max(attn_token_bytes(max_ctx),
                                       std::min((size_t) 32 << 20, std::max((size_t) 2 << 20, (size_t) (prompt ? P : 1) << 16)));
             take(b.p_attn, b.p_attn_bytes);
@@ -2846,15 +2824,13 @@ struct Engine : RowBufs {
             // kept on chip between them, then the gate and the norm for all of them (the same operations, token by token)
             for (int t0 = 0; t0 < T; t0 += conv_tok) {
                 const int n = std::min(conv_tok, T - t0);
-                k_conv_silu_seq<<<nblk(C), TB, 0, s>>>(bq + (size_t) t0 * nq, bk + (size_t) t0 * nk, bv + (size_t) t0 * nv,
-                                                       nq, nk, l.conv_state, l.conv_w, t_conv, C, n);
-                // (the bits of k_gdp, a generated token's)
-                float *al = ba + (size_t) t0 * l.alpha.n_out, *be = bb + (size_t) t0 * l.beta.n_out;
-                nemo::k_gdp_prep<128, 3><<<dim3(4 * H, n), 128, 0, s>>>(t_conv, al, be, l.dt_b, l.ssm_a, decay_min, H, (size_t) C,
-                                                                        (size_t) l.alpha.n_out, (size_t) l.beta.n_out);
-                nemo::k_gdp_seq<128, 64, 3, 16><<<4 * H, 64, 0, s>>>(t_conv, al, be, l.state, bo + (size_t) t0 * H * DV, H, n,
-                                                              (size_t) C, (size_t) l.alpha.n_out, (size_t) l.beta.n_out,
-                                                              (size_t) H * DV);
+                nemo::k_conv_silu_seq<<<nblk(C), TB, 0, s>>>(bq + (size_t) t0 * nq, bk + (size_t) t0 * nk, bv + (size_t) t0 * nv,
+                                                             nq, nk, l.conv_state, l.conv_w, t_conv, C, n);
+                nemo::k_gdp_prep<128, 3><<<dim3(H, n), 128, 0, s>>>(t_conv, ba + (size_t) t0 * l.alpha.n_out,
+                                                                    bb + (size_t) t0 * l.beta.n_out, t_pair, l.dt_b, l.ssm_a, decay_min,
+                                                                    H, (size_t) C, (size_t) l.alpha.n_out, (size_t) l.beta.n_out);
+                nemo::k_gdp_seq<128, 64, 3, 16><<<4 * H, 64, 0, s>>>(t_conv, t_pair, l.state, bo + (size_t) t0 * H * DV, H, n,
+                                                              (size_t) C, (size_t) H * DV);
             }
             k_mul_silu<<<nblk((long) T * H * DV), TB, 0, s>>>(bo, bg, T * H * DV);
             k_rms_rows<<<H * T, 64, 0, s>>>(bo, nullptr, bo, DV, eps);

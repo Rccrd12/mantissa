@@ -1,6 +1,6 @@
 // nemochonk_prompt_kernels_test.cpp - the kernels a prompt runs in mantissa-nemochonk (src/nemochonk/prompt_kernels.cuh)
 // on the CPU: a block's threads as threads of the host, a warp's shuffles and the block's barriers between them, against
-// plain loops.  The recurrence has to give the bits of the kernel it replaces, so the loops add in the same order.  No GPU needed.
+// plain loops.  No GPU needed.
 #include "cuda_on_cpu.hpp"
 #include "prompt_kernels.cuh"
 
@@ -39,7 +39,7 @@ static float tree(const float* v) {
     return a[0];
 }
 
-// k_gdp, a token at a time: the same operations in the same order
+// k_gdp, a token at a time
 static void ref_gdp(const float* mixed, const float* alpha, const float* beta, const float* dt_b, const float* a,
                     float decay_min, float* state, float* out, int H) {
     constexpr int DK = 128, DV = 64, R = 3;
@@ -81,7 +81,7 @@ static void ref_gdp(const float* mixed, const float* alpha, const float* beta, c
 
 static void test_gdp() {
     constexpr int DK = 128, DV = 64, R = 3;
-    const int H = 2, T = 3, C = H * DK + R * H * (DK + DV), na = H + 1, nb = R * H + 2;   // (rows wider than used)
+    const int H = 2, T = 9, C = H * DK + R * H * (DK + DV), na = H + 1, nb = R * H + 2;   // (rows wider than used)
     auto mixed = rnd((size_t) T * C), alpha = rnd((size_t) T * na, 3.0f), beta = rnd((size_t) T * nb);
     alpha[1] = 25.0f;   // (past the softplus' short cut)
     const auto dt_b = rnd(H), state0 = rnd((size_t) H * DK * DV, 0.1f);
@@ -91,14 +91,35 @@ static void test_gdp() {
     for (int t = 0; t < T; ++t)
         ref_gdp(&mixed[(size_t) t * C], &alpha[(size_t) t * na], &beta[(size_t) t * nb], dt_b.data(), a.data(), -4.0f,
                 want_state.data(), &want[(size_t) t * H * DV], H);
-    launch((1 + R) * H, T, DK, [&] {
-        nemo::k_gdp_prep<DK, R>(mixed.data(), alpha.data(), beta.data(), dt_b.data(), a.data(), -4.0f, H, C, na, nb);
+    std::vector<nemo::GdpPair> pair((size_t) T * H);
+    launch(H, T, DK, [&] {
+        nemo::k_gdp_prep<DK, R>(mixed.data(), alpha.data(), beta.data(), pair.data(), dt_b.data(), a.data(), -4.0f, H, C, na, nb);
     });
     launch(4 * H, 1, DV, [&] {
-        nemo::k_gdp_seq<DK, DV, R, DV / 4>(mixed.data(), alpha.data(), beta.data(), state.data(), got.data(), H, T, C, na, nb,
-                                   (size_t) H * DV);
+        nemo::k_gdp_seq<DK, DV, R, DV / 4>(mixed.data(), pair.data(), state.data(), got.data(), H, T, C, (size_t) H * DV);
     });
-    CHECK(same_bits(got, want));
+    // (its updates are k_gdp's in another order: the same numbers to a float's rounding, not the same bits)
+    CHECK(worst(got, want) < 2e-4);
+    CHECK(worst(state, want_state) < 2e-4);
+}
+
+static void test_conv() {
+    const int nq = 40, nk = 100, nv = 60, C = nq + nk + nv, T = 21;   // (a last step of five tokens, a last block of 72)
+    const auto q = rnd((size_t) T * nq), k = rnd((size_t) T * nk), v = rnd((size_t) T * nv), w = rnd((size_t) C * 4);
+    auto want_state = rnd((size_t) 3 * C), state = want_state;
+    std::vector<float> want((size_t) T * C), got(want.size());
+    for (int t = 0; t < T; ++t)
+        for (int c = 0; c < C; ++c) {
+            float* s = &want_state[c];
+            const float x = c < nq ? q[(size_t) t * nq + c] : c < nq + nk ? k[(size_t) t * nk + c - nq] : v[(size_t) t * nv + c - nq - nk];
+            const float y = w[c * 4] * s[0] + w[c * 4 + 1] * s[C] + w[c * 4 + 2] * s[2 * C] + w[c * 4 + 3] * x;
+            s[0] = s[C]; s[C] = s[2 * C]; s[2 * C] = x;
+            want[(size_t) t * C + c] = y / (1.0f + expf(-y));
+        }
+    launch(2, 1, 128, [&] {
+        nemo::k_conv_silu_seq(q.data(), k.data(), v.data(), nq, nk, state.data(), w.data(), got.data(), C, T);
+    });
+    CHECK(worst(got, want) < 1e-4);
     CHECK(same_bits(state, want_state));
 }
 
@@ -220,6 +241,7 @@ static void test_indexer_square() {
 }
 
 int main() {
+    test_conv();
     test_gdp();
     test_router();
     test_attention();
