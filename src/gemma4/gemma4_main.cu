@@ -1816,6 +1816,7 @@ struct Engine {
     double prof[8] = {};
     double bell_cpu_s = 0;   // the CPU lane's time in dev passes (the bell's thread)
     long bell_rings = 0;     // the layers it computed something for
+    double dev_learn_s = 0, dev_host_s = 0;   // dev passes: dev_learn, and from there to the launch
     double prof_t = 0;
     void mark(int part) {
         if (!profile) return;
@@ -4684,10 +4685,13 @@ struct Engine {
         // (a decode pass: its experts picked on the GPU, the ones not cached on the CPU while it runs - dev_learn)
         const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && nx_mode == 0;
         if (nx_mode == 1 && T != 1) die("an MTP guess of more than one token");
+        double t_host = now_s();
         if (dev_ok) dev_learn();
         if (dev_pass) {
+            dev_learn_s += now_s() - t_host;
             bell_wake();
             ++dev_passes;
+            t_host = now_s();
         }
         // A decode pass runs as a CUDA graph, captured once for its number of tokens and logits: its ~1,000 launches
         // become one, and its position is read on the device (d_pos).
@@ -5244,6 +5248,7 @@ struct Engine {
         } else {
             body();
         }
+        if (dev_pass) dev_host_s += now_s() - t_host;
         // the MTP block's own KV cache follows the model's: its rows for this pass's positions, from the tokens and the
         // final hidden states (before big_end: a big pass's rows live in the experts' lent slots)
         if (nx && nx_mode == 0) nx_catch_up(T, pos0, layers);
@@ -5537,10 +5542,10 @@ struct Engine {
     // n greedy guesses after `tok`, the token at position `pos` (the target's KV cache holds positions up to pos - 1,
     // bb the target's final hidden state at pos - 1).  bb is left as the last guess's next state (verify sets it again).
     // MANTISSA_G4_STATS=1: what the decode passes did since the last answer, on a line of key=value
-    static constexpr int kStats = 23;
+    static constexpr int kStats = 25;
     std::array<double, kStats> stats0{};
     void stats_print(FILE* f, double ms) {
-        static const char* const names[kStats] = {"passes", "gpu", "cpu", "rings", "cpu_ms", "drafted", "kept", "copied", "landed",
+        static const char* const names[kStats] = {"passes", "gpu", "cpu", "rings", "cpu_ms", "learn_ms", "host_ms", "drafted", "kept", "copied", "landed",
                                                   "flying", "split", "gave_up", "wait_kc", "moves", "bursts", "move_us", "call_us",
                                                   "late", "mb", "cpu_at", "cpu_per", "copy_at", "copy_per"};
         unsigned long long n[kMoveCounts] = {};
@@ -5550,6 +5555,7 @@ struct Engine {
         for (const Layer& l : L)
             if (!l.dense) { mb += (double) (l.gu_bytes + l.dn_bytes) / 1e6; ++moe; }
         const std::array<double, kStats> now = {(double) dev_passes, (double) dev_gpu, (double) dev_cpu, (double) bell_rings, bell_cpu_s * 1e3,
+                                                dev_learn_s * 1e3, dev_host_s * 1e3,
                                                 (double) m_drafted, (double) m_accepted, (double) n[0], (double) n[1], (double) n[2],
                                                 (double) n[3], (double) n[4], (double) n[5], (double) mv_n.load(),
                                                 (double) mv_bursts.load(), (double) mv_us.load(), (double) mv_call_us.load(),

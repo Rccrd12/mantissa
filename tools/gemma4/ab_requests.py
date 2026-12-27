@@ -5,8 +5,8 @@
                                        [--mtp MTP.gguf] [--arms base,split33,split33+ahead2] [--rounds 3] [--gen 200]
 
 An arm is request keys joined by +: base (every expert off the card on the CPU), split1 or splitP
-(MANTISSA_G4_SPLIT), aheadN (MANTISSA_G4_AHEAD), nomtp.  The arms take turns on every prompt in one process, so they share its cache, clocks and
-temperature, and a round's order is the last one's rotated.  prompts.json: {"warmup": [ids], name: [ids], ...}.
+(MANTISSA_G4_SPLIT), aheadN (MANTISSA_G4_AHEAD), nomtp.  The arms take turns on every prompt in one
+process, so they share its cache, clocks and temperature, and a round's order is the last one's rotated.  prompts.json: {"warmup": [ids], name: [ids], ...}.
 DIR/results.jsonl keeps every answer with what the engine counted (MANTISSA_G4_STATS); a summary is printed at the end,
 and at any time from the file with --summary.
 """
@@ -135,7 +135,7 @@ def summary(rows):
             continue
         q, mb = s["passes"], next(r["stats"]["mb"] for r in rows if r["stats"])
         print(f"  {arm:22s} {ms / q:6.2f} ms, {n / q:.2f} tokens; {100 * s['gpu'] / max(1, s['gpu'] + s['cpu']):4.1f}% in VRAM; "
-              f"{s['cpu'] / q:.0f} not; CPU {s['rings'] / q:.1f} layers, {s['cpu_ms'] / q:5.2f} ms"
+              f"{s['cpu'] / q:.0f} not; launched after {s['learn_ms'] / q:.2f} + {s['host_ms'] / q:.2f} ms; CPU {s['rings'] / q:.1f} layers, {s['cpu_ms'] / q:5.2f} ms"
               + (f"; {statistics.median(r['stats']['cpu_at'] for r in rows if r['arm'] == arm):.0f} us + "
                  f"{statistics.median(r['stats']['cpu_per'] for r in rows if r['arm'] == arm):.1f} a MB on the CPU, "
                  f"{statistics.median(r['stats']['copy_at'] for r in rows if r['arm'] == arm):.0f} + "
@@ -208,6 +208,8 @@ def main():
         texts = {}
         for p, ids in prompts.items():   # (every prompt once first: the cache starts the first round as it starts the others)
             texts[p] = ids + eng.run(ids, a.gen if a.score else 32, keys[arms[0]])["ids"]
+        for arm in arms[1:]:   # (an arm's first passes also build its graphs)
+            eng.run(warm, 48, keys[arm])
         with open(res, "a", encoding="utf-8") as f:
             for rnd in range(a.rounds):
                 k = rnd % len(arms)
