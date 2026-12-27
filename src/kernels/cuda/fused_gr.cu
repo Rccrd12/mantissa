@@ -56,8 +56,10 @@ __device__ __forceinline__ float dot8(const uint4 w, const float* x) {
 struct WBf16 {
     using C = uint4;
     __host__ __device__ static constexpr int row_u16(int n) { return n; }
+    template <bool EARLY = false>   // (before the kernel's wait: strata/kernels/pdl.hpp)
     __device__ __forceinline__ static C load(const uint16_t* row, int j) {
-        return __ldg(reinterpret_cast<const uint4*>(row) + j);
+        const uint4* p = reinterpret_cast<const uint4*>(row) + j;
+        return EARLY ? pdl::early(p) : __ldg(p);
     }
     __device__ __forceinline__ static float dot(const C& w, const float* x) { return dot8(w, x); }
     __device__ __forceinline__ static C zero() { return make_uint4(0, 0, 0, 0); }
@@ -76,13 +78,15 @@ struct WBf16 {
 struct WQ8 {
     struct C { float d; uint32_t a, b; };
     __host__ __device__ static constexpr int row_u16(int n) { return n / 32 * 17; }   // 34 bytes per 32 weights
+    template <bool EARLY = false>
     __device__ __forceinline__ static C load(const uint16_t* row, int j) {
+        const auto ld = [](const uint16_t* p) { return EARLY ? pdl::early(p) : __ldg(p); };
         const uint16_t* blk = row + (j >> 2) * 17;
         const uint16_t* q = blk + 1 + (j & 3) * 4;
         C c;
-        c.d = __half2float(__ushort_as_half(__ldg(blk)));
-        c.a = (uint32_t) __ldg(q) | ((uint32_t) __ldg(q + 1) << 16);
-        c.b = (uint32_t) __ldg(q + 2) | ((uint32_t) __ldg(q + 3) << 16);
+        c.d = __half2float(__ushort_as_half(ld(blk)));
+        c.a = (uint32_t) ld(q) | ((uint32_t) ld(q + 1) << 16);
+        c.b = (uint32_t) ld(q + 2) | ((uint32_t) ld(q + 3) << 16);
         return c;
     }
     // The 8 codes as floats, exactly: the code's byte with its sign bit flipped (0..255, the code + 128) goes in
@@ -571,7 +575,7 @@ constexpr size_t qs_smem() { return ((size_t) R * TT * QS_NQ<N> * 32 + (SC ? (si
 // memory; then a warp a (row, token) adds them up in the same order and runs the same xor tree.  Rows LR .. LR + 3
 // are the inject's.  The same bits as gr_down_db_kernel.
 template <int N, int LR, class P, int TT, int R>
-__global__ void __launch_bounds__(THREADS) gr_down_qs_kernel(GrMulti m) { STRATA_PDL_ENTRY();
+__global__ void __launch_bounds__(THREADS) gr_down_qs_kernel(GrMulti m) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int D = D_OF<N>;
     constexpr int NQ = QS_NQ<N>;
     constexpr int QW = NQ / WARPS;
@@ -590,8 +594,9 @@ __global__ void __launch_bounds__(THREADS) gr_down_qs_kernel(GrMulti m) { STRATA
         const uint16_t* wrow = row < LR ? m.a[0].w_down + (size_t) row * P::row_u16(D)
                                         : w_inj + (size_t) (row < rows ? row - LR : 0) * P::row_u16(D);
 #pragma unroll
-        for (int qi = 0; qi < QW; ++qi) wv[r][qi] = row < rows ? P::load(wrow, lane + 32 * (warp * QW + qi)) : P::zero();
+        for (int qi = 0; qi < QW; ++qi) wv[r][qi] = row < rows ? P::template load<true>(wrow, lane + 32 * (warp * QW + qi)) : P::zero();
     }
+    STRATA_PDL_ENTRY();
 #pragma unroll
     for (int qi = 0; qi < QW; ++qi) {
         const int q = warp * QW + qi, j = lane + 32 * q;
@@ -637,7 +642,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_qs_kernel(GrMulti m) { STRATA
 // are staged in shared memory with the activations, and the weight chunks of PF rows are loaded together before
 // their sums.  The same dots, the same tree, the same epilogue, so the same bits.
 template <int N, int LR, class P, int TT, int PF>
-__global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_pf_kernel(GrMulti m) { STRATA_PDL_ENTRY();
+__global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_pf_kernel(GrMulti m) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int ROWS = HC * UPM_COLS;                 // the block's rows: 4 streams x 16 columns
     constexpr int RPW = ROWS / UPR_WARPS;               // 16 a warp
     static_assert(RPW % PF == 0, "gr_up_pf_kernel: whole batches of rows");
@@ -646,6 +651,19 @@ __global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_pf_kernel(GrMulti m) { S
     __shared__ float e_r[TT][ROWS], e_wn[ROWS], e_bo[TT][UPM_COLS], e_rs[TT][HC], e_ip[TT][HC];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UPM_COLS;
+    const bool two = lane < LR / 8 - 32;
+    typename P::C wa[PF], wb[PF];
+    const auto load = [&]<bool EARLY>(int b) {   // the weights of the warp's rows b .. b + PF - 1
+#pragma unroll
+        for (int ii = 0; ii < PF; ++ii) {
+            const int r = warp + UPR_WARPS * (b + ii), c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+            const uint16_t* wr = m.a[0].w_up + (size_t) i * P::row_u16(LR);
+            wa[ii] = P::template load<EARLY>(wr, lane);
+            wb[ii] = (LR / 8 > 32 && two) ? P::template load<EARLY>(wr, 32 + lane) : P::zero();
+        }
+    };
+    load.template operator()<true>(0);
+    STRATA_PDL_ENTRY();
     for (int i = t; i < TT * LR; i += UPR_THREADS) {
         const int k = i / LR, e = i % LR;
         lo[k][((e >> 2) & 1) * (LR / 2) + (e >> 3) * 4 + (e & 3)] = m.a[k].lo[e];
@@ -672,19 +690,11 @@ __global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_pf_kernel(GrMulti m) { S
         xl[k] = l4[lane];
         xh[k] = l4[LR / 8 + lane];
     }
-    const bool two = lane < LR / 8 - 32;
     const bool apply = lane < TT && m.a[lane < TT ? lane : 0].apply;
     float* R_out = lane < TT ? m.a[lane].R_out : nullptr;
 #pragma unroll 1
     for (int b = 0; b < RPW; b += PF) {
-        typename P::C wa[PF], wb[PF];
-#pragma unroll
-        for (int ii = 0; ii < PF; ++ii) {
-            const int r = warp + UPR_WARPS * (b + ii), c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-            const uint16_t* wr = m.a[0].w_up + (size_t) i * P::row_u16(LR);
-            wa[ii] = P::load(wr, lane);
-            wb[ii] = (LR / 8 > 32 && two) ? P::load(wr, 32 + lane) : P::zero();
-        }
+        if (b > 0) load.template operator()<false>(b);
 #pragma unroll
         for (int ii = 0; ii < PF; ++ii) {
             const int r = warp + UPR_WARPS * (b + ii), c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
@@ -781,7 +791,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_reg_kernel(GrMulti m) { STRAT
 // fused_gr_bench on an A100 (Q8_0, 2048 / 256), us a read before / after: T=1 37.3 / 22.6, T=4 48.7 / 29.6,
 // T=8 65.7 / 38.1 (406 / 243 for the 8 sizes together); 1 and 2 rows a block within the noise of each other at T <= 2,
 // 4 rows ahead from T = 3, and 4, 8 or 16 rows of the up step within 1% of each other (8: no spill at any T).
-FusedGrChoice g_choice = {{2, 2, 4, 4, 4, 4, 4, 4}, {8, 8, 8, 8, 8, 8, 8, 8}};
+FusedGrChoice g_choice = {{2, 2, 4, 4, 4, 4, 4, 4}, {16, 16, 16, 16, 8, 8, 8, 8}};   // (16: a block has all its weights on their way before its wait)
 bool g_choice_explicit = false;   // set by fused_gr_set_choice
 
 // The choice for an (n_embd, hc_lr) instance: the defaults were measured on Qwen4 35B-A3B's 2048 / 256, so the

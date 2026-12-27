@@ -1,5 +1,6 @@
 """tools/check_pdl.py - the contract of strata::kernels::pdl::launch (include/strata/kernels/pdl.hpp): every kernel it
-launches starts with STRATA_PDL_ENTRY(), before anything else it does. A kernel launched with programmatic dependent
+launches starts with STRATA_PDL_ENTRY(), before anything else it does - or with STRATA_PDL_WEIGHTS_FIRST(), when it starts
+the loads of weights nothing writes before STRATA_PDL_ENTRY() (in it or in a function of the same file it calls). A kernel launched with programmatic dependent
 launch but without the wait could read its inputs before the kernel before it has written them, so a launch that
 breaks the contract is an error here, not a slowdown on the card.  mantissa-nemochonk's kernels (src/nemochonk) may read
 their weights before the wait, but none lets the next kernel in (pdl_trigger) before it: only pdl_enter() does, after it.
@@ -18,8 +19,31 @@ BESIDE = re.compile(r'^#include "([\w.]+\.cuh)"', re.M)   # kernels in a header 
 GLOBAL = re.compile(r"__global__\b")
 
 
+def block(src: str, k: int) -> str:
+    """The text between the brace at k and the one that closes it."""
+    depth, j = 0, k
+    while j < len(src):
+        depth += src[j] == "{"
+        depth -= src[j] == "}"
+        if depth == 0:
+            break
+        j += 1
+    return src[k + 1:j]
+
+
+def waits(src: str, body: str) -> bool:
+    """STRATA_PDL_ENTRY() in a body, or in a __device__ function of src that it calls."""
+    if "STRATA_PDL_ENTRY()" in body:
+        return True
+    for name in set(re.findall(r"([A-Za-z_]\w*)\s*(?:<[^;{}()]*>)?\s*\(", body)):
+        for m in re.finditer(r"__device__[^;{}]*?\b" + name + r"\s*\([^;{}]*\)\s*\{", src):
+            if "STRATA_PDL_ENTRY()" in block(src, m.end() - 1):
+                return True
+    return False
+
+
 def kernel_bodies(src: str) -> dict[str, str]:
-    """name -> the first statement of its body, for every __global__ function defined in src."""
+    """name -> its body, for every __global__ function defined in src."""
     out: dict[str, str] = {}
     for m in GLOBAL.finditer(src):
         lp = src.find("(", m.end())
@@ -49,8 +73,7 @@ def kernel_bodies(src: str) -> dict[str, str]:
             k += 1
         if k >= len(src) or src[k] != "{":
             continue   # a declaration
-        body = src[k + 1:k + 200].lstrip()
-        out.setdefault(names[0], body.split(";", 1)[0] + ";")
+        out.setdefault(names[0], block(src, k).lstrip())
     return out
 
 
@@ -70,6 +93,9 @@ def check(files) -> list[str]:
             first = bodies.get(name)
             if first is None:
                 errors.append(f"{f}:{line}: pdl::launch of {name}, which is not defined in this file or a header beside it")
+            elif first.startswith("STRATA_PDL_WEIGHTS_FIRST()"):
+                if not waits(src, first):
+                    errors.append(f"{f}:{line}: {name} starts with STRATA_PDL_WEIGHTS_FIRST() but never comes to STRATA_PDL_ENTRY()")
             elif not first.startswith("STRATA_PDL_ENTRY()"):
                 errors.append(f"{f}:{line}: {name} is launched with PDL but does not start with STRATA_PDL_ENTRY()")
     return errors
