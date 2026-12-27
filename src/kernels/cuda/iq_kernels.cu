@@ -530,7 +530,7 @@ __device__ __forceinline__ float vec_dot_tq_q8_1(const void* __restrict__ vbq, c
 }
 // a matrix of n weights as Q8_0 blocks, with the same int8 weights: block x's lane of 16 by a warp's lane
 template<int TY>
-__global__ void tq_to_q8_0_kernel(const uint8_t* __restrict__ w, block_q8_0* __restrict__ y, int64_t n) { STRATA_PDL_ENTRY();
+__global__ void tq_to_q8_0_kernel(const uint8_t* __restrict__ w, block_q8_0* __restrict__ y, int64_t n) {
     const int64_t at = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // (a thread: 16 weights)
     if (at >= n / 16) return;
     const uint8_t* b = w + (size_t) (at / 8) * tq_block_bytes(TY);
@@ -1896,7 +1896,7 @@ void tq_to_q8_0(int t, const void* w, void* dst, int64_t n, void* stream) {
     const unsigned grid = (unsigned) ((n / 16 + 255) / 256);
     cudaStream_t s = (cudaStream_t) stream;
     switch (t) {
-#define TQ8(T) case T: strata::kernels::pdl::launch(tq_to_q8_0_kernel<T>, grid, 256, 0, s, (const uint8_t*) w, (block_q8_0*) dst, n); break;
+#define TQ8(T) case T: tq_to_q8_0_kernel<T><<<grid, 256, 0, s>>>((const uint8_t*) w, (block_q8_0*) dst, n); break;
         TQ8(144) TQ8(145) TQ8(146) TQ8(147) TQ8(148) TQ8(149) TQ8(150) TQ8(151)
 #undef TQ8
     }
