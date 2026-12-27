@@ -1,9 +1,9 @@
 // guess_round.inc - a step with guesses of mantissa-nemochonk sized by what they are worth (members of Engine, included by
 // nemochonk_main.cu; guess_policy.hpp decides).
 //
-//   NEMO_SPEC=0/1    this, or two guesses of the MTP head kept above a fixed chance (mtp_round's; on with NEMO_STEP=1)
+//   NEMO_SPEC=0/1    this, or two guesses of the MTP head kept above a fixed chance (mtp_round's; on with NEMO_STEP's path)
 //   NEMO_COPIES=0/1  guesses copied from the text so far too: where its last tokens were there before, the ones that
-//                    followed them.  They cost no step of the head, and with NEMO_STEP=1 they don't need one (on with
+//                    followed them.  They cost no step of the head, and with NEMO_STEP's path they don't need one (on with
 //                    NEMO_SPEC=1)
 
     bool spec = false;
@@ -14,7 +14,7 @@
     double head_ms = 0;
     void guess_init() {
         static_assert(GRAPH_T <= nemo::GuessPolicy::kRows);
-        spec = env_on("NEMO_SPEC", env_on("NEMO_STEP", false)) && (mtp || tok.on);
+        spec = env_on("NEMO_SPEC", step_on) && (mtp || tok.on);
         if (!mtp) policy.headless();
         if (spec && env_on("NEMO_COPIES", true))
             copies = std::make_unique<strata::spec::SuffixDrafter>(3, 64, (size_t) max_ctx + 4096);

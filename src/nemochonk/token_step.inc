@@ -19,7 +19,8 @@
 // what each layer finds.  An expert admitted to the cache is copied into its slot on another stream, and joins the table
 // at the first step after its copy is done.
 //
-//   NEMO_STEP=0/1        this path off or on
+//   NEMO_STEP=0/1        this path off or on (on with an RTX 50, the cards it was run on, where the file and the CPU can:
+//                        step_start)
 //   NEMO_SPLIT=0/1       with NEMO_LINK, the cached experts before the mixer and those it brings in after it (on), or all after
 //   NEMO_AHEAD=0/1       a graph launched before the host's part of the layer is done (on)
 //   NEMO_STEP_GUESS=0/1  the next layer's experts guessed and read ahead from the file (on where the RAM can't hold them,
@@ -87,10 +88,43 @@
         h = (P*) p;
         d = (P*) q;
     }
+    bool step_on = false;
+    int cuda_major() const {
+        int d = 0, major = 0;
+        CK(cudaGetDevice(&d));
+        CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d));
+        return major;
+    }
+    // what this model or this PC has that the graphs can't take, nullptr: nothing.  ffe: each layer's experts' width, 0: none
+    const char* step_lacks(const std::vector<int>& ffe) {
+        if (lane_threads() <= 0 || !g4cpu::available()) return "no CPU lane";
+        if (n_head != 16 || head != 256 || idx_heads != 4 || idx_dim != 128 || R != 3) return "the attention's sizes";
+        size_t layers = 0;
+        for (int i = 0; i < n_layer; ++i) {
+            if (ffe[i] <= 0) continue;
+            ++layers;
+            if (ffe[i] % 256 != 0) return "the experts' width";
+            for (const char* w : {"up", "down"}) {
+                const auto* t = T("blk." + std::to_string(i) + ".ffn_" + w + "_exps.weight");
+                if (!g4cpu::fast(t->type) || !k::iq_mmvq_experts_at(t->type, nullptr, 0, 0, nullptr, 0, 1, nullptr, 256, 256, s))
+                    return "an expert type";
+            }
+        }
+        if (layers == 0) return "no experts";
+        if (latent % 256 != 0 || latent > 1024 || n_expert > 1024 || n_used > nemo::TOK_USED || layers > nemo::TOK_LAYERS)
+            return "the experts' sizes";
+        return nullptr;
+    }
+    void step_start(const std::vector<int>& ffe) {
+        const bool ran = cuda_major() == 12;
+        if (!env_on("NEMO_STEP", ran)) return;
+        const char* why = step_lacks(ffe);
+        step_on = !why;
+        if (why) std::fprintf(stderr, "nemochonk: a token one launch at a time, not in graphs: %s\n", why);
+    }
     // the buffers of this path, before the expert cache takes the rest of the VRAM
     void tok_init() {
-        if (!env_on("NEMO_STEP", false) || n_moe == 0) return;
-        const char* why = nullptr;
+        if (!step_on) return;
         int F = 0;
         uint64_t experts = 0;
         for (int i = 0; i < n_layer; ++i) {
@@ -99,15 +133,6 @@
             tok.moe.push_back(i);
             F = std::max(F, l.n_ff_exp);
             experts += (uint64_t) n_expert * (l.up_bytes + l.dn_bytes);
-            for (int t : {l.up_type, l.dn_type})
-                if (!k::iq_mmvq_experts_at(t, nullptr, 0, 0, nullptr, 0, 1, nullptr, 256, 256, s)) why = "an expert type";
-            if (l.n_ff_exp % 256 != 0) why = "the experts' width";
-        }
-        if (n_head != 16 || head != 256 || idx_heads != 4 || idx_dim != 128 || R != 3) why = "the attention's sizes";
-        if (latent % 256 != 0 || latent > 1024 || n_expert > 1024 || n_used > nemo::TOK_USED || tok.moe.size() > nemo::TOK_LAYERS) why = "the experts' sizes";
-        if (why) {
-            std::fprintf(stderr, "nemochonk: NEMO_STEP: no graphs for %s of this model\n", why);
-            return;
         }
         const size_t nm = tok.moe.size(), T = GRAPH_T, np = T * n_used;
         tok.nth.assign(L.size(), -1);
@@ -201,7 +226,7 @@
     }
 
     // ---- the products with the matrices that stay on the GPU
-    //   NEMO_TRUNK=0/1  trunk_kernels.hpp's, or native_mmvq's (with NEMO_STEP=1, on by default)
+    //   NEMO_TRUNK=0/1  trunk_kernels.hpp's, or native_mmvq's (on with NEMO_STEP's path)
     //   NEMO_EXPERTS=0/1  the same for the experts: expert_kernels.hpp's, or iq_mmvq_experts_at's (on with NEMO_TRUNK)
     //   NEMO_PDL=0/1    a product starts reading its weights while the kernel before it ends (the RTX 50 series, on)
     bool trunk = false;
@@ -209,14 +234,11 @@
     float* trunk_s = nullptr;     // and their scales
     static constexpr int TRUNK_K = 12288;
     void trunk_start() {   // (before the output head is loaded: it may be laid out for them)
-        if (!env_on("NEMO_STEP", false) || !env_on("NEMO_TRUNK", true)) return;
+        if (!step_on || !env_on("NEMO_TRUNK", true)) return;
         static_assert(GRAPH_T <= nemo::TRUNK_ROWS);
         CK(cudaMalloc(&trunk_q, (size_t) GRAPH_T * TRUNK_K));
         trunk_s = dalloc((size_t) GRAPH_T * TRUNK_K / 32 * 2);
-        int d = 0, major = 0;
-        CK(cudaGetDevice(&d));
-        CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d));
-        nemo::trunk_init(major >= 9 && env_on("NEMO_PDL", true));
+        nemo::trunk_init(cuda_major() >= 9 && env_on("NEMO_PDL", true));
         trunk = true;
     }
     bool trunk_has(const DW& w) const { return trunk && w.n_in <= TRUNK_K && nemo::trunk_supported(w.type, w.n_in, w.n_out); }

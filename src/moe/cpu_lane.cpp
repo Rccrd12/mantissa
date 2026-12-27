@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #if defined(__AVX2__)
@@ -76,6 +78,31 @@ uint64_t free_ram_bytes() {
     for (uint64_t v; f >> k >> v >> unit;)
         if (k == "MemAvailable:") return v << 10;
     return 0;
+#endif
+}
+
+uint64_t free_commit_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? (uint64_t) m.ullAvailPageFile : 0;
+#else
+    return free_ram_bytes();
+#endif
+}
+
+bool has_battery() {
+#if defined(_WIN32)
+    SYSTEM_POWER_STATUS p{};
+    return GetSystemPowerStatus(&p) && p.BatteryFlag != 255 && !(p.BatteryFlag & 128);   // (255: unknown; 128: none)
+#else
+    std::error_code ec;
+    for (const auto& d : std::filesystem::directory_iterator("/sys/class/power_supply", ec)) {
+        std::string type;
+        std::ifstream(d.path() / "type") >> type;
+        if (type == "Battery" && !std::filesystem::exists(d.path() / "scope", ec)) return true;   // (scope: a mouse's or a phone's)
+    }
+    return false;
 #endif
 }
 

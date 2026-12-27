@@ -864,7 +864,7 @@ struct Engine : RowBufs {
     int pos = 0;   // the positions the caches hold
     // the expert cache: slots of up + down, the least recently used out
     // (NEMO_SLOT_FIT=1: a slot as large as its layers' experts, slot_plan.hpp; else all as large as the largest.
-    // NEMO_KV_SLOTS=0: none in the attention caches' free rows, where there are some with NEMO_STEP=1)
+    // NEMO_KV_SLOTS=0: none in the attention caches' free rows, where there are some with NEMO_STEP's path)
     uint8_t* slots = nullptr;
     size_t slot_bytes = 0;   // the largest expert
     nemo::PlaceSizes sizes;
@@ -921,7 +921,7 @@ struct Engine : RowBufs {
     static constexpr int RING_FROM = 1024, RING_FEW = 32;
     static constexpr int ring_min = 3;   // (the tokens that make a missing expert worth its copy)
     // NEMO_PROMPT_SPLIT=0/1: one of fewer tokens is copied too where the CPU would end after the GPU (prompt_split.hpp; on
-    // with NEMO_STEP=1)
+    // with NEMO_STEP's path)
     bool prompt_split = false;
     strata::moe::PromptSplit split;
     cudaEvent_t ev_own = nullptr;   // (the GPU is done with a layer's cached and copied experts)
@@ -1147,6 +1147,12 @@ struct Engine : RowBufs {
         const strata::TensorInfo* t = g->find(name);
         if (!t && required) die("missing tensor " + name);
         return t;
+    }
+    // the CPU lane's threads: a hybrid CPU's P-cores only (on a Core Ultra 9 285H 6 threads made 11.5 tok/s, 8 made 10.7, 12
+    // made 9.6), else half the hardware threads
+    static int lane_threads() {
+        const int cores = g4cpu::perf_cores();
+        return env_int("NEMO_CPU_THREADS", cores > 0 ? cores : (int) std::thread::hardware_concurrency() / 2, 0, 256);
     }
     int meta_i(const std::string& key, long dflt = -1) {
         const strata::MetaValue* v = g->get("nemochonk." + key);
@@ -1525,6 +1531,7 @@ struct Engine : RowBufs {
         if ((int) embd->shape[0] != E) die("token_embd's width");
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         const double t0 = now_s();
+        step_start(ffe);
         trunk_start();
         head_w = upload_w("output.weight", E, n_vocab);
         out_norm = upload_f32("output_norm.weight", E);
@@ -1757,7 +1764,7 @@ struct Engine : RowBufs {
                     each.push_back(l.up_bytes + l.dn_bytes);
                     of.push_back(&l);
                 }
-            sizes = nemo::place_sizes(each, env_on("NEMO_SLOT_FIT", false));
+            sizes = nemo::place_sizes(each, env_on("NEMO_SLOT_FIT", step_on));
             for (size_t i = 0; i < of.size(); ++i) of[i]->cls = sizes.of[i];
         }
         tok_init();
@@ -1835,7 +1842,7 @@ struct Engine : RowBufs {
                 }
             }
         if (mtp) {
-            mtp_used = env_int("NEMO_MTP_EXPERTS", n_used, 0, n_used);
+            mtp_used = env_int("NEMO_MTP_EXPERTS", step_on ? std::min(3, n_used) : n_used, 0, n_used);
             mtp_vocab = env_int("NEMO_MTP_VOCAB", 32768, 1024, 1 << 20) / 1024 * 1024;
             if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
             m_hin = dalloc((size_t) (std::max(rows_cfg, SMALL_T) + GRAPH_T + MTP_REST_ROWS) * E);
@@ -1843,10 +1850,7 @@ struct Engine : RowBufs {
             h_logits_all.resize((size_t) GRAPH_T * n_vocab);
             std::fprintf(stderr, "nemochonk: MTP on, %d guesses a step\n", mtp_draft);
         }
-        // (a hybrid CPU: its P-cores only - on a Core Ultra 9 285H 6 threads made 11.5 tok/s, 8 made 10.7, 12 made 9.6;
-        // else half the hardware threads)
-        int threads = g4cpu::perf_cores() > 0 ? g4cpu::perf_cores() : (int) std::thread::hardware_concurrency() / 2;
-        if (const char* v = std::getenv("NEMO_CPU_THREADS")) threads = std::atoi(v);
+        const int threads = lane_threads();
         if (threads > 0 && types_ok && g4cpu::available()) {
             // (the workers aren't tied to cores: on the 285H a pinned worker a DPC or another process took its core from
             // held the whole phase, and unpinned the lane ran 16.9 tok/s against 14.6)
@@ -1856,10 +1860,11 @@ struct Engine : RowBufs {
             // (2000 us: longer than a layer's gap, so the workers don't sleep between layers - 1000-3000 measured the
             // lane ~3 ms a token faster than 50 on the 285H)
             pool->set_spin_us(2000);
-            pool->place((g4cpu::Place) env_int("NEMO_CPU_PLACE", 0, 0, 3));
-            prompt_split = env_on("NEMO_PROMPT_SPLIT", env_on("NEMO_STEP", false));
+            // (a laptop's CPU and GPU share their power: what the workers leave, the GPU takes)
+            pool->place((g4cpu::Place) env_int("NEMO_CPU_PLACE", step_on && g4cpu::has_battery() ? 3 : 0, 0, 3));
+            prompt_split = env_on("NEMO_PROMPT_SPLIT", step_on);
             // (NEMO_CPU_REST=1: the lane's threads and the one that waits for the GPU rest instead of spinning)
-            if (env_on("NEMO_CPU_REST", false) && !g4cpu::rest_waits(true))
+            if (env_on("NEMO_CPU_REST", step_on) && !g4cpu::rest_waits(true) && std::getenv("NEMO_CPU_REST"))
                 std::fprintf(stderr, "nemochonk: NEMO_CPU_REST: this CPU can't (no UMWAIT)\n");
             lane = true;
             q_lat_b.resize(PMAX);
@@ -4589,7 +4594,11 @@ int main(int argc, char** argv) {
         std::string line;
         {
             std::unique_lock<std::mutex> lk(qm);
-            qcv.wait(lk, [&] { return eof || !lines.empty(); });
+            while (!qcv.wait_for(lk, std::chrono::seconds(1), [&] { return eof || !lines.empty(); })) {
+                lk.unlock();
+                e.store_idle();
+                lk.lock();
+            }
             if (lines.empty()) break;
             line = lines.front();
             lines.pop_front();

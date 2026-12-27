@@ -17,9 +17,13 @@
 // less: the lane alone reads those, and one picked more changes places with a pinned one.  An expert that is nowhere here
 // comes from the file, through the system's cache if it is there.
 //
-//   NEMO_LINK=0/auto/1-100   off, on, or a fixed share of a layer's absent experts in percent
-//   NEMO_LINK_GB             the RAM it may take (12, and 6 GB of what is free left to the rest; as asked for, NEMO_LINK_FREE left)
-//   NEMO_LINK_FREE           GB: with less RAM free than this while it writes, it gives some back, for good (1; 0: never)
+// It takes what the experts the VRAM won't hold need, and leaves some of the RAM that is free as the model loads to the
+// other programs.  When they want more it gives it back a piece at a time, while it writes and between two requests, and
+// takes it again once they have been done with it for a while.
+//
+//   NEMO_LINK=0/auto/1-100   off, on (the default with NEMO_STEP's path), or a fixed share of a layer's absent experts in percent
+//   NEMO_LINK_GB             the RAM it may take, NEMO_LINK_FREE left to the rest (by default a tenth of the PC's is, 3 GB at least)
+//   NEMO_LINK_FREE           GB: with less RAM free than this it gives some back (1.5; 0: never)
 //   NEMO_LINK_CHECK=1        after every step some of its experts held against the file, and who is where
 
     struct ExpertStore {
@@ -58,9 +62,10 @@
         std::vector<Job> next, landed;               // to be handed to the threads; done by them
         std::vector<uint8_t> flying;                 // by entry: the jobs handed to them that read or write it
         // the memory, a piece at a time: its entries, the step it was closed at (nothing new goes there), and freed
-        struct Piece { void* p; int first, n; bool pinned; unsigned closed = 0; bool gone = false; };
+        struct Piece { void* p; int first, n; bool pinned; size_t bytes; unsigned closed = 0; bool gone = false; };
         std::vector<Piece> pieces;
-        double least = 1.0;                          // NEMO_LINK_FREE
+        double least = 1.5, leave = 3.0;             // NEMO_LINK_FREE; what is left to the other programs at first (GB)
+        int calm = 0;                                // the seconds in a row a piece given back would fit again
         std::deque<Job> q;
         std::mutex m;
         std::condition_variable cv;
@@ -72,7 +77,8 @@
     } store;
     static constexpr int STORE_THREADS = 2, STORE_JOBS = 64, STORE_FILL = 8;
     static constexpr int STORE_FREE = 3;        // (the entries of each size kept free, of the pinned RAM and of the ordinary)
-    static constexpr int STORE_KEEP = 4;        // (the pieces of 1 GB store_shrink leaves)
+    static constexpr int STORE_KEEP = 4;        // (the pieces of 1 GB store_shrink leaves, and the fewest worth taking)
+    static constexpr int STORE_CALM = 10;       // (the seconds other programs left the RAM alone before it is taken again)
     static constexpr uint8_t NO_PLACE = 0xff;   // (the size of an entry whose piece is closed)
 
     int store_entry(const Layer& l, int e) const {
@@ -260,9 +266,13 @@
         ++store.kept;
     }
 
+    // the RAM other programs could take now, and be promised
+    static double store_free_gb() { return std::min(g4cpu::free_ram_bytes(), g4cpu::free_commit_bytes()) / 1073741824.0; }
+
     void store_init() {
         const char* v = std::getenv("NEMO_LINK");
-        if (!v || !*v || std::strcmp(v, "0") == 0) return;
+        if (!v || !*v) v = "auto";
+        if (std::strcmp(v, "0") == 0) return;
         // (what loading the model left of the file in this process, some 3 GB: the system's again, and so free)
         for (const auto& t : g->tensors())
             if (t.name.find("_exps.") == std::string::npos && t.name.find("token_embd") == std::string::npos)
@@ -270,14 +280,23 @@
         store.adapt = std::strcmp(v, "auto") == 0;
         for (auto& share : store.share) share.assign(tok.moe.size(), store.adapt ? 0.4 : std::max(1, std::min(100, std::atoi(v))) / 100.0);
         store.waited.assign(tok.moe.size(), 0);
+        const double ram = g4cpu::ram_bytes() / 1073741824.0;
         if (const char* f = std::getenv("NEMO_LINK_FREE")) store.least = std::atof(f);
-        double gb = 12.0, leave = 6.0;
-        if (const char* g = std::getenv("NEMO_LINK_GB")) {
-            gb = std::max(0.0, std::atof(g));
-            leave = store.least + ckpt_bytes() / 1073741824.0 + 0.25;   // (the checkpoints are still to come)
-        }
+        const char* asked = std::getenv("NEMO_LINK_GB");
+        store.leave = asked ? store.least + 0.25 : std::max(3.0, ram / 10);
+        const double leave = store.leave + ckpt_bytes() / 1073741824.0;   // (the checkpoints are still to come)
+        // (those the cache won't hold, and a few: it takes the VRAM that is free now, but for some buffers)
+        size_t fr = 0, tot = 0, bytes = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        for (int i : tok.moe) bytes += (L[i].up_bytes + L[i].dn_bytes) * n_expert;
+        const double cached = std::min(1.0, (double) (fr - std::min(fr, (size_t) 1 << 30)) / bytes);
+        const double gb = asked ? std::max(0.0, std::atof(asked)) : cached == 1.0 ? 0.0 : (1.0 - cached) * bytes / 1073741824.0 + 1.0;
         // (Windows lets the GPU have half of the RAM: past it the driver's own allocations fail)
-        const double left = std::min(g4cpu::free_ram_bytes() / 1073741824.0 - leave, g4cpu::ram_bytes() / 1073741824.0 / 2 - 1.5);
+        const double left = std::min(store_free_gb() - leave, ram / 2 - 1.5);
+        if (!asked && (gb <= 0 || left < std::min(gb, (double) STORE_KEEP))) {
+            if (gb > 0) std::fprintf(stderr, "nemochonk: %.1f GB of RAM free, too little to keep experts in it\n", store_free_gb());
+            return;
+        }
         const size_t chunk = (size_t) 1 << 30, all = tok.moe.size() * n_expert;
         const double t0 = now_s();
         std::vector<const uint8_t*> as_gpu;
@@ -287,7 +306,7 @@
             if (cudaHostAlloc(&p, chunk, cudaHostAllocMapped) != cudaSuccess) { (void) cudaGetLastError(); break; }
             CK(cudaHostGetDevicePointer(&q, p, 0));
             const nemo::Places in = nemo::deal_places(sizes, chunk, all - store.at.size());
-            store.pieces.push_back({p, (int) store.at.size(), in.n(), true});
+            store.pieces.push_back({p, (int) store.at.size(), in.n(), true, chunk});
             for (int i = 0; i < in.n(); ++i) {
                 store.at.push_back((uint8_t*) p + in.at[i]);
                 as_gpu.push_back((const uint8_t*) q + in.at[i]);
@@ -296,7 +315,7 @@
         }
         store.cap = (int) store.at.size();
         if (store.cap == 0) {
-            std::fprintf(stderr, "nemochonk: NEMO_LINK: no RAM to pin for the experts (%.1f GB free)\n", g4cpu::free_ram_bytes() / 1073741824.0);
+            std::fprintf(stderr, "nemochonk: no RAM to pin for the experts (%.1f GB free)\n", store_free_gb());
             return;
         }
         CK(cudaMalloc(&store.d_at, as_gpu.size() * sizeof(as_gpu[0])));
@@ -307,7 +326,7 @@
         CK(cudaStreamCreateWithFlags(&store.s, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&store.picked, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&store.brought, cudaEventDisableTiming));
-        store_more(std::min(gb - chunks, g4cpu::free_ram_bytes() / 1073741824.0 - leave), all);
+        store_more(std::min(gb - chunks, store_free_gb() - leave), all);
         store.of.assign(all, -1);
         store.state.assign(all, 0);
         store.n.assign(all, 0);
@@ -351,14 +370,17 @@
         std::fprintf(stderr, "nemochonk: RAM pinned for up to %d experts the GPU reads itself (%.1f GB/s, %d blocks, %d reads at a time), "
                      "and %d more in ordinary RAM, %.1f s\n", store.cap, rate, store.blocks, store.deep, store.more, now_s() - t0);
     }
+    static constexpr size_t STORE_PLAIN = (size_t) 256 << 20;   // (a piece of ordinary RAM)
+    static uint8_t* store_plain() {   // (+ 64: the lane's loads may end past a row)
+        return (uint8_t*) ::operator new(STORE_PLAIN + 64, std::align_val_t(4096), std::nothrow);
+    }
     // up to gb of ordinary RAM too
     void store_more(double gb, size_t all) {
-        const size_t piece = (size_t) 256 << 20;
         for (; gb >= 0.25 && store.at.size() < all; gb -= 0.25) {
-            auto* p = (uint8_t*) ::operator new(piece + 64, std::align_val_t(4096), std::nothrow);   // (+ 64: the lane's loads may end past a row)
+            auto* p = store_plain();
             if (!p) break;
-            const nemo::Places in = nemo::deal_places(sizes, piece, all - store.at.size());
-            store.pieces.push_back({p, (int) store.at.size(), in.n(), false});
+            const nemo::Places in = nemo::deal_places(sizes, STORE_PLAIN, all - store.at.size());
+            store.pieces.push_back({p, (int) store.at.size(), in.n(), false, STORE_PLAIN});
             for (int i = 0; i < in.n(); ++i) {
                 store.at.push_back(p + in.at[i]);
                 store.cls.push_back(in.cls[i]);
@@ -470,26 +492,28 @@
             std::fprintf(stderr, "nemochonk: the other %zu experts read into the system's file cache, %.1f s\n", rest.size(), now_s() - t0);
         }).detach();
     }
+    // the experts whose bytes the threads have put where they go
+    void store_arrived() {
+        std::lock_guard<std::mutex> lk(store.m);
+        for (const auto& j : store.landed) {
+            store_flies(j, -1);
+            const bool stays = store.of[j.x] >= 0 && store.cls[j.entry] == NO_PLACE;   // (closed on its way: where it was)
+            const bool left = store.of[j.x] >= 0 && !stays;
+            if (j.from >= 0) --(j.from < store.cap ? store.leaving : store.leaving2)[store.was[j.from]];
+            if (stays) store.state[j.x] = 2;
+            else store_landed(j.x, j.entry);
+            if (left) store_free(j.from);
+            if (j.buf >= 0) adm_buf_busy[j.buf] = 0, store.still[j.x] = nullptr;
+            else ++store.taken_in;
+        }
+        store.coming -= (int) store.landed.size();
+        store.landed.clear();
+    }
     // once a step's last layer with experts is done, before its absent experts (tok.missed) are forgotten: the experts that
     // came in, and which ones to bring in next
     void store_step() {
         if (!store.on) return;
-        {
-            std::lock_guard<std::mutex> lk(store.m);
-            for (const auto& j : store.landed) {
-                store_flies(j, -1);
-                const bool stays = store.of[j.x] >= 0 && store.cls[j.entry] == NO_PLACE;   // (closed on its way: where it was)
-                const bool left = store.of[j.x] >= 0 && !stays;
-                if (j.from >= 0) --(j.from < store.cap ? store.leaving : store.leaving2)[store.was[j.from]];
-                if (stays) store.state[j.x] = 2;
-                else store_landed(j.x, j.entry);
-                if (left) store_free(j.from);
-                if (j.buf >= 0) adm_buf_busy[j.buf] = 0, store.still[j.x] = nullptr;
-                else ++store.taken_in;
-            }
-            store.coming -= (int) store.landed.size();
-            store.landed.clear();
-        }
+        store_arrived();
         if (probe.on) store_check();
         if (tok.seq % 32 == 0) store_shrink();
         if (store.n_sum > 4096ull * n_used * tok.moe.size()) {   // (the older half as much every 4096 tokens or fewer)
@@ -558,22 +582,20 @@
             if (std::memcmp(p, l.host_up + (size_t) e * l.up_bytes, l.up_bytes) != 0 ||
                 std::memcmp(p + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes) != 0)
                 bad(store.of[x] >= 0 ? "not the file's bytes" : "not the file's bytes on its way", x);
+            g4cpu::drop_mapped(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);   // (or the check takes the RAM it checks)
+            g4cpu::drop_mapped(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
         }
     }
     void store_flies(const ExpertStore::Job& j, int by) {
         for (int i : {j.entry, j.from})
             if (i >= 0) store.flying[i] = (uint8_t) (store.flying[i] + by);
     }
-    // Other programs want the RAM: a piece of it back, the ordinary first.  Its experts leave the GPU's table with the next
-    // step's first kernel, so its memory goes once the step after that one is done, and no thread is at it
+    // Other programs want the RAM: pieces of it back, the ordinary ones first.  Their experts leave the GPU's table with the
+    // next step's first kernel, so the memory goes once the step after that one is done, and no thread is at it
     void store_shrink() {
         bool closing = false;
-        int pinned = 0;
         for (auto& c : store.pieces) {
-            if (c.gone) continue;
-            pinned += c.pinned;
-            if (c.closed == 0) continue;
-            closing = true;
+            if (c.gone || c.closed == 0) continue;
             const auto in = [&](int entry) { return entry >= c.first && entry < c.first + c.n; };
             bool busy = tok.seq - c.closed < 2;
             for (int i = c.first; i < c.first + c.n; ++i) busy |= store.flying[i] != 0;
@@ -582,18 +604,26 @@
                 busy |= j->entry >= 0 && in(j->entry);
                 for (int i = c.first; j->from && i < c.first + c.n; ++i) busy |= j->from == store.at[i];
             }
-            if (busy) continue;
-            if (c.pinned) CK(cudaFreeHost(c.p));
-            else ::operator delete(c.p, std::align_val_t(4096));
-            c.gone = true;
+            if (busy) closing = true;
+            else store_release(c);
         }
-        const double free_gb = g4cpu::free_ram_bytes() / 1073741824.0;
-        if (closing || free_gb >= store.least) return;
-        for (size_t k = store.pieces.size(); k-- > 0;) {
+        if (!closing) store_close(store_free_gb());
+    }
+    void store_release(ExpertStore::Piece& c) {
+        if (c.pinned) CK(cudaFreeHost(c.p));
+        else ::operator delete(c.p, std::align_val_t(4096));
+        c.gone = true;
+    }
+    // no expert in the last pieces any more, as many as bring what is free back to NEMO_LINK_FREE
+    void store_close(double free_gb) {
+        if (store.least <= 0 || free_gb >= store.least) return;
+        int pinned = 0, had = 0, closed = 0;
+        for (const auto& c : store.pieces) pinned += c.pinned && !c.gone && c.closed == 0;
+        double room = free_gb;
+        for (size_t k = store.pieces.size(); k-- > 0 && room < store.least;) {
             auto& c = store.pieces[k];
             if (c.gone || c.closed != 0) continue;
-            if (c.pinned && pinned <= STORE_KEEP) return;   // (the cache takes in only experts that are here)
-            int had = 0;
+            if (c.pinned && pinned-- <= STORE_KEEP) break;   // (the cache takes in only experts that are here)
             for (int i = c.first; i < c.first + c.n; ++i) {
                 if (const int x = store.key[i]; x >= 0 && store.of[x] == i) {
                     const char state = store.state[x];
@@ -603,15 +633,85 @@
                 }
                 store.cls[i] = NO_PLACE;
             }
-            for (auto* list : {&store.open, &store.spare})
-                for (auto& v : *list) v.erase(std::remove_if(v.begin(), v.end(), [&](int i) { return store.cls[i] == NO_PLACE; }), v.end());
-            store.n_open = 0;
-            for (const auto& v : store.open) store.n_open += v.size();
             store.shut += c.pinned ? c.n : 0;
-            c.closed = tok.seq;
-            std::fprintf(stderr, "nemochonk: %.1f GB of RAM free: %d experts leave it\n", free_gb, had);
+            c.closed = std::max(1u, tok.seq);
+            room += c.bytes / 1073741824.0;
+            ++closed;
+        }
+        if (closed == 0) return;
+        for (auto* list : {&store.open, &store.spare})
+            for (auto& v : *list) v.erase(std::remove_if(v.begin(), v.end(), [&](int i) { return store.cls[i] == NO_PLACE; }), v.end());
+        store_count();
+        std::fprintf(stderr, "nemochonk: %.1f GB of RAM free: %d experts leave it\n", free_gb, had);
+    }
+    void store_count() {
+        store.n_open = 0;
+        for (const auto& v : store.open) store.n_open += v.size();
+    }
+    // no request, once a second: RAM back to the other programs at once, or a piece of it again where they have left enough
+    // alone for STORE_CALM seconds
+    void store_idle() {
+        if (!store.on || store.least <= 0) return;
+        const double free_gb = store_free_gb();
+        ExpertStore::Piece* back = nullptr;
+        bool closing = false;
+        for (auto& c : store.pieces) {
+            if (!back && c.gone) back = &c;
+            closing |= !c.gone && c.closed != 0;
+        }
+        const bool fits = back && free_gb >= store.leave + back->bytes / 1073741824.0;
+        store.calm = fits ? store.calm + 1 : 0;
+        const bool take = store.calm >= STORE_CALM;
+        if (free_gb >= store.least && !closing && !take) return;
+        // (nothing reads or writes an expert here from now on: not the GPU, not the threads)
+        CK(cudaStreamSynchronize(s));
+        while (!adm_jobs.empty()) {
+            adm_poll();
+            std::this_thread::yield();
+        }
+        store_go();
+        for (;;) {
+            store_arrived();
+            if (store.coming == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        store_close(free_gb);
+        for (auto& c : store.pieces)
+            if (!c.gone && c.closed != 0) store_release(c);
+        if (take) store_reopen(*back);
+    }
+    // a piece given back, taken again: its entries are free
+    void store_reopen(ExpertStore::Piece& c) {
+        void *p = nullptr, *q = nullptr;
+        if (!c.pinned) {
+            p = store_plain();
+        } else if (cudaHostAlloc(&p, c.bytes, cudaHostAllocMapped) != cudaSuccess) {
+            (void) cudaGetLastError();
+            p = nullptr;
+        }
+        if (!p) {
+            store.calm = -60;   // (not before a minute)
             return;
         }
+        if (c.pinned) CK(cudaHostGetDevicePointer(&q, p, 0));
+        std::vector<const uint8_t*> as_gpu;
+        for (int i = c.first; i < c.first + c.n; ++i) {
+            const size_t at = (size_t) (store.at[i] - (uint8_t*) c.p);
+            store.at[i] = (uint8_t*) p + at;
+            as_gpu.push_back((const uint8_t*) q + at);
+            store.cls[i] = store.was[i];
+            store.key[i] = -1;
+            (c.pinned ? store.open : store.spare)[store.cls[i]].push_back(i);
+        }
+        if (c.pinned) {
+            CK(cudaMemcpy(store.d_at + c.first, as_gpu.data(), as_gpu.size() * sizeof(as_gpu[0]), cudaMemcpyHostToDevice));
+            store.shut -= c.n;
+        }
+        store_count();
+        c.p = p;
+        c.closed = 0;
+        c.gone = false;
+        std::fprintf(stderr, "nemochonk: %.1f GB of RAM free: %.2f GB of it for the experts again\n", store_free_gb(), c.bytes / 1073741824.0);
     }
     // once the step's first graph has published: no kernel reads the entries that change hands any more
     void store_go() {

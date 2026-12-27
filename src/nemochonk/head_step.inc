@@ -6,7 +6,7 @@
 // meanwhile; with NEMO_MTP_EXPERTS=0 nothing of the head's is the CPU's.  The sums are in another order: a guess may
 // differ in its last bits, which only says what the trunk checks.
 //
-//   NEMO_HEAD_GRAPH=0/1   (on with NEMO_STEP=1)
+//   NEMO_HEAD_GRAPH=0/1   (on with NEMO_STEP's path)
 
     struct {
         bool on = false;

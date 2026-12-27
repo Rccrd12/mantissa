@@ -30,6 +30,11 @@ int perf_cores();
 uint64_t ram_bytes();
 /// What of it other programs and this one could take now (the file cache included), 0 when it can't be read.
 uint64_t free_ram_bytes();
+/// What of it can still be promised to a program (Windows: RAM and page file, less what every program asked for), 0 when it
+/// can't be read: past it allocations fail, everyone's.
+uint64_t free_commit_bytes();
+/// Whether this PC runs on a battery too: a laptop.
+bool has_battery();
 
 /// The whole pages of [p, p + n), a file's mapping already copied elsewhere, out of this process's memory: Windows counts
 /// them as taken until then, and other programs find no RAM.  They stay in its file cache.  Elsewhere nothing to do.
