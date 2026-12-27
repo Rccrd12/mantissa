@@ -36,6 +36,12 @@ prompt is read in passes of up to 8,192 tokens (`NEMO_BATCH`), each expert cross
 buffers are lent by the expert cache. On unsloth's `UD-IQ2_XXS` it writes 35 tok/s against 28 of llama.cpp tuned, and the
 setup now gives the CPU part 8 threads instead of 12.
 
+**Mistral 5 Nano writes twice as fast on an RTX 50**: @G@ tok/s instead of 35 with `Gyro-S`, and @U@ instead of @V@ with
+unsloth's `UD-IQ2_XXS`, MTP on, on 27 December. A token's work goes to the GPU as one list, the experts the card can't
+hold wait in RAM where the GPU reads part of them by itself, and a laptop's CPU leaves the GPU more of the power they
+share. Mistral now keeps those experts in RAM of its own, with a tenth of the PC's left free, 3 GB at least, and gives it
+back when other programs run short. The other cards write as before: this was only run on an RTX 5070 Laptop.
+
 **Qwen4 35B A3B reads a prompt of about 1,000 tokens 27% faster.** The CPU computes the experts with the fewest tokens
 while the GPU computes the others, as it already did while writing. `MANTISSA_PREFILL_CPU=0` turns it off.
 

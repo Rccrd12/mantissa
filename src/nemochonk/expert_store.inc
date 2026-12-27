@@ -78,7 +78,7 @@
         long swapped = 0, kept = 0, more_n = 0;
         long brought_n = 0, asked_n = 0, idle_n = 0, late_n = 0, taken_in = 0;   // (the report's)
     } store;
-    static constexpr int STORE_THREADS = 2, STORE_JOBS = 64, STORE_FILL = 8;
+    static constexpr int STORE_THREADS = 2, STORE_JOBS = 64, STORE_FILL = 3;
     static constexpr int STORE_FREE = 3;        // (the entries of each size kept free, of the pinned RAM and of the ordinary)
     static constexpr int STORE_KEEP = 4;        // (the pieces of 1 GB store_shrink leaves, and the fewest worth taking)
     static constexpr int STORE_CALM = 10;       // (the seconds other programs left the RAM alone before it is taken again)
@@ -461,23 +461,15 @@
             store.state[x] = 1;
             store_flies(jobs.back(), 1);
         }
-        constexpr size_t TURN = 1024;   // (as many at a time in the file's order)
-        for (size_t i = 0; i < jobs.size(); i += TURN)
-            std::sort(jobs.begin() + (long) i, jobs.begin() + (long) std::min(jobs.size(), i + TURN), [](const auto& a, const auto& b) { return a.x < b.x; });
         const int n = store.filling = (int) jobs.size();
         // (the others as many as fit, 1 GB aside and what the ordinary RAM above will take, the most picked)
         const double room = (double) g4cpu::free_ram_bytes() - 1073741824.0 - (double) store.more * slot_bytes;
         rest.resize(std::min(rest.size(), (size_t) std::max(0.0, room / slot_bytes)));
         std::sort(rest.begin(), rest.end());
-        const auto fill = [this, jobs = std::move(jobs)] {
+        const auto fill = [this, spans = store_spans(std::move(jobs)), n] {
             const double t0 = now_s();
-            store_read(jobs.size(), STORE_FILL, true, [&](strata::moe::FileReads& rd, int t, size_t i, uint8_t*) {
-                const int x = jobs[i].x;
-                read_expert(rd, t, L[tok.moe[x / n_expert]], x % n_expert, store.at[jobs[i].entry]);
-                std::lock_guard<std::mutex> lk(store.m);
-                store.filled.push_back(jobs[i]);
-            });
-            std::fprintf(stderr, "nemochonk: %zu experts read into the RAM kept for them, %.1f s\n", jobs.size(), now_s() - t0);
+            store_read(spans.size(), STORE_FILL, true, [&](strata::moe::FileReads& rd, int t, size_t i, uint8_t*) { store_span(rd, t, spans[i]); });
+            std::fprintf(stderr, "nemochonk: %d experts read into the RAM kept for them, %.1f s\n", n, now_s() - t0);
         };
         // the experts that are nowhere here, read once: the system keeps them in the RAM nobody uses, where the lane finds them
         // without the disk
@@ -497,6 +489,47 @@
         store_filled();
         std::thread(warm).detach();
         return n;
+    }
+    // The experts to read, a few that are next to each other in the file at a time: an SSD's speed goes by a read's size (on
+    // the laptop 2.1 GB/s at 832 KB, 4.4 at 4 MB, however many are asked for at once).  Those picked most first
+    static constexpr size_t SPAN = (size_t) 16 << 20;
+    static constexpr int SPAN_GAP = 2;   // (experts nobody asked for read along with the others)
+    std::vector<std::vector<ExpertStore::Job>> store_spans(std::vector<ExpertStore::Job> jobs) const {
+        std::sort(jobs.begin(), jobs.end(), [](const auto& a, const auto& b) { return a.x < b.x; });
+        std::vector<std::vector<ExpertStore::Job>> spans;
+        for (const auto& j : jobs) {
+            const auto* v = spans.empty() ? nullptr : &spans.back();
+            if (!v || v->front().x / n_expert != j.x / n_expert || j.x - v->back().x > SPAN_GAP + 1 ||
+                (j.x - v->front().x + 1) * store_bytes(j.x) > SPAN)
+                spans.emplace_back();
+            spans.back().push_back(j);
+        }
+        std::vector<std::pair<double, size_t>> order;
+        for (size_t i = 0; i < spans.size(); ++i) {
+            double picks = 0;
+            for (const auto& j : spans[i]) picks += store_picks(j.x);
+            order.emplace_back(-picks / spans[i].size(), i);
+        }
+        std::sort(order.begin(), order.end());
+        std::vector<std::vector<ExpertStore::Job>> out;
+        for (const auto& [_, i] : order) out.push_back(std::move(spans[i]));
+        return out;
+    }
+    void store_span(strata::moe::FileReads& rd, int t, const std::vector<ExpertStore::Job>& v) {
+        thread_local std::vector<uint8_t> b;
+        const Layer& l = L[tok.moe[v[0].x / n_expert]];
+        const int first = v.front().x % n_expert, n = v.back().x - v.front().x + 1;
+        bool ok = l.exp_file >= 0;
+        for (const auto& [from, bytes, to] : {std::tuple(l.up_foff, l.up_bytes, (size_t) 0), std::tuple(l.dn_foff, l.dn_bytes, l.up_bytes)}) {
+            if (b.size() < n * bytes) b.resize(n * bytes);
+            ok = ok && rd.read(t, l.exp_file, from + (uint64_t) first * bytes, b.data(), n * bytes);
+            for (const auto& j : v)
+                if (ok) std::memcpy(store.at[j.entry] + to, b.data() + (size_t) (j.x - v.front().x) * bytes, bytes);
+        }
+        if (!ok)
+            for (const auto& j : v) read_expert(rd, t, l, j.x % n_expert, store.at[j.entry]);
+        std::lock_guard<std::mutex> lk(store.m);
+        store.filled.insert(store.filled.end(), v.begin(), v.end());
     }
     // each of n reads by one of so many threads, with a buffer of its own
     void store_read(size_t n, int threads, bool direct, const std::function<void(strata::moe::FileReads&, int, size_t, uint8_t*)>& one) {
