@@ -1308,6 +1308,24 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_pool += ms_since(b);
     }
     release_ple();
+    // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
+    // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
+    // the POSITION it samples, not to how the text was cut into windows, so a seed replays the same text whatever
+    // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
+    // Launched here, every flag being raised: the GPU goes from the head to it without a stop at the host.
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    if (le_ == g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr)) {
+        SamplerParams sp = sampling_;
+        sp.counter = (uint64_t) pos0;
+        if (sampled && drawn_n_ > 0) {
+            for (int t = 0; t < T; ++t) h_draft_[t] = t < drawn_n_ && t + 1 < T ? tokens[t + 1] : -1;   // (-1: the plain draw)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            sample_verify(head_logits_, T, (int) n_vocab_, sp, drawn_, m_draft_, m_out_, cs_, hist_d_, hist_len_);
+        } else {
+            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        }
+    }
+    drawn_n_ = 0;
     progress_at("verify window: waiting for the GPU to finish the window (flags A/M raised)", (int64_t) T);
     strata_rest_until([&] { return cudaStreamQuery(cs_) != cudaErrorNotReady; });
     const cudaError_t se = cudaStreamSynchronize(cs_);
@@ -1349,30 +1367,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         prof_sum_[0][26] += (double) (at(L, 1) - at(L, 0));
         ++prof_windows_;
     }
-    // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
-    // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
-    // the POSITION it samples, not to how the text was cut into windows, so a seed replays the same text whatever
-    // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
         ++windows;
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
-    }
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr)) {
-        SamplerParams sp = sampling_;
-        sp.counter = (uint64_t) pos0;
-        if (sampled && drawn_n_ > 0) {
-            for (int t = 0; t < T; ++t) h_draft_[t] = t < drawn_n_ && t + 1 < T ? tokens[t + 1] : -1;   // (-1: the plain draw)
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            sample_verify(head_logits_, T, (int) n_vocab_, sp, drawn_, m_draft_, m_out_, cs_, hist_d_, hist_len_);
-        } else {
-            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        }
-        drawn_n_ = 0;
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
-            err = "verify: the head sampling failed";
-            return false;
-        }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (static const bool dbg = std::getenv("MANTISSA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
