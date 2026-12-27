@@ -8,7 +8,7 @@
 // 7 of its 12 seconds of kernels were in the ones they replace.
 //
 // Every k_ kernel here can run on a CPU too: tests/nemochonk_prompt_kernels_test.cpp emulates a block's threads and holds
-// them to plain loops, and the recurrence to the bits of the kernel it replaces.
+// them to plain loops.
 #pragma once
 
 namespace nemo {
@@ -214,35 +214,38 @@ __device__ __forceinline__ float4 router_w4(const uint16_t* w) {
     return {__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u)};
 }
 
-// y [T][n_out] = x [T][N] W^T: block (r, t) has 64 rows of W from 64 r on and 64 tokens from 64 t on, side by side in the
-// block's memory 64 columns at a time, and a thread the sums of four of the tokens with four of the rows.  The next
-// columns are on their way while it adds these
+// y [T][n_out] = x [T][N] W^T: block (r, t), 64 threads, has 64 rows of W from 64 r on and 64 tokens from 64 t on, side by
+// side in the block's memory KC columns at a time, and a thread the sums of eight of the tokens with eight of the rows: 64
+// sums for the 16 values it reads (with four and four, 256 threads read as much for a quarter each, and that was the
+// kernel's time).  The next columns are on their way while it adds these
 template <int N, class V>
-__global__ void __launch_bounds__(256) k_router_batch(const V* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
-                                                      int n_out, int T) {
-    constexpr int SIDE = 64, KC = 64;
+__global__ void __launch_bounds__(64) k_router_batch(const V* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+                                                     int n_out, int T) {
+    constexpr int SIDE = 64, KC = 32, G = SIDE * KC / 4 / 64;   // (the float4s of either a thread brings in)
     static_assert(N % KC == 0);
     __shared__ float4 xs[KC][SIDE / 4], ws[KC][SIDE / 4];
-    const int tid = threadIdx.x, t0 = blockIdx.y * SIDE, r0 = blockIdx.x * SIDE, tg = tid & 15, rg = tid >> 4;
-    float4 px[4], pw[4];
+    const int tid = threadIdx.x, t0 = blockIdx.y * SIDE, r0 = blockIdx.x * SIDE, tg = tid & 7, rg = tid >> 3;
+    float4 px[G], pw[G];
     const auto load = [&](int c) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int i = tid + 256 * q, at = i >> 4, k = c + (i & 15) * 4;
+        for (int q = 0; q < G; ++q) {
+            const int i = tid + 64 * q, at = i / (KC / 4), k = c + i % (KC / 4) * 4;
             px[q] = t0 + at < T ? *(const float4*) (x + (size_t) (t0 + at) * N + k) : float4{0.0f, 0.0f, 0.0f, 0.0f};
             pw[q] = r0 + at < n_out ? router_w4(W + (size_t) (r0 + at) * N + k) : float4{0.0f, 0.0f, 0.0f, 0.0f};
         }
     };
-    float4 acc[4];
+    float acc[8][8];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) acc[i] = float4{0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) acc[i][r] = 0.0f;
     load(0);
 #pragma unroll 1
     for (int c = 0; c < N; c += KC) {
         __syncthreads();
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int i = tid + 256 * q, at = i >> 4, k = (i & 15) * 4;
+        for (int q = 0; q < G; ++q) {
+            const int i = tid + 64 * q, at = i / (KC / 4), k = i % (KC / 4) * 4;
             float *a = (float*) xs + (size_t) k * SIDE + at, *b = (float*) ws + (size_t) k * SIDE + at;
             a[0] = px[q].x; a[SIDE] = px[q].y; a[2 * SIDE] = px[q].z; a[3 * SIDE] = px[q].w;
             b[0] = pw[q].x; b[SIDE] = pw[q].y; b[2 * SIDE] = pw[q].z; b[3 * SIDE] = pw[q].w;
@@ -251,21 +254,21 @@ __global__ void __launch_bounds__(256) k_router_batch(const V* __restrict__ W, c
         __syncthreads();
 #pragma unroll 4
         for (int k = 0; k < KC; ++k) {
-            const float4 a = xs[k][tg], w = ws[k][rg];
-            const float t[4] = {a.x, a.y, a.z, a.w};
+            const float4 a = xs[k][tg * 2], b = xs[k][tg * 2 + 1], u = ws[k][rg * 2], v = ws[k][rg * 2 + 1];
+            const float t[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}, w[8] = {u.x, u.y, u.z, u.w, v.x, v.y, v.z, v.w};
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                acc[i].x += t[i] * w.x;
-                acc[i].y += t[i] * w.y;
-                acc[i].z += t[i] * w.z;
-                acc[i].w += t[i] * w.w;
-            }
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) acc[i][r] += t[i] * w[r];
         }
     }
-    const int t = t0 + tg * 4, r = r0 + rg * 4;
+    const int t = t0 + tg * 8, r = r0 + rg * 8;
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        if (t + i < T && r < n_out) *(float4*) (y + (size_t) (t + i) * n_out + r) = acc[i];
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int h = 0; h < 8; h += 4)
+            if (t + i < T && r + h < n_out)
+                *(float4*) (y + (size_t) (t + i) * n_out + r + h) = {acc[i][h], acc[i][h + 1], acc[i][h + 2], acc[i][h + 3]};
 }
 
 // ---- the attention ----

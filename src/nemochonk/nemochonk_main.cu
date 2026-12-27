@@ -3033,8 +3033,8 @@ struct Engine : RowBufs {
         float* lat_c = lat_b + (size_t) c * latent;
         if (T > GROUP_FROM && E == 3072 && n_expert % 4 == 0) {
             const dim3 grid((n_expert + 63) / 64, (T + 63) / 64);
-            if (l.router.b) nemo::k_router_batch<3072><<<grid, 256, 0, s>>>(l.router.b, sc_b, bq, n_expert, T);
-            else nemo::k_router_batch<3072><<<grid, 256, 0, s>>>(l.router.f, sc_b, bq, n_expert, T);
+            if (l.router.b) nemo::k_router_batch<3072><<<grid, 64, 0, s>>>(l.router.b, sc_b, bq, n_expert, T);
+            else nemo::k_router_batch<3072><<<grid, 64, 0, s>>>(l.router.f, sc_b, bq, n_expert, T);
         } else {
             route(l.router, sc_b, bq, T);
         }

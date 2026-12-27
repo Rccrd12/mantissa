@@ -141,10 +141,10 @@ static void test_router() {
         for (size_t i = 0; i < got.size(); ++i) w = std::max(w, std::fabs((double) got[i] - want[i]));
         return w;
     };
-    launch(2, 2, 256, [&] { nemo::k_router_batch<128>(W.data(), x.data(), got.data(), n_out, T); });
+    launch(2, 2, 64, [&] { nemo::k_router_batch<128>(W.data(), x.data(), got.data(), n_out, T); });
     CHECK(off() < 5e-5);
     std::fill(got.begin(), got.end(), 0.0f);
-    launch(2, 2, 256, [&] { nemo::k_router_batch<128>(B.data(), x.data(), got.data(), n_out, T); });
+    launch(2, 2, 64, [&] { nemo::k_router_batch<128>(B.data(), x.data(), got.data(), n_out, T); });
     CHECK(off() < 5e-5);
 }
 
