@@ -99,6 +99,16 @@ class Commands(unittest.TestCase):
         self.assertGreaterEqual(int(flag("--max-context")), 32768 + 1)
         self.assertEqual(c.count("--kv"), 1)
 
+    def test_f16_engines(self):
+        cfg = {"exe": r"C:\M\build\mantissa-nemochonk.exe", "args": ["--model", "G", "--max-context", "65536", "--mtp", "M", "--vision"]}
+        self.assertTrue(K.f16_engine(cfg))
+        self.assertFalse(K.f16_engine({"exe": r"C:\mantissa-gemma4\mantissa.exe"}))
+        self.assertEqual(K.mantissa_cmd(cfg, Path("i.txt"), Path("o.bin"), 8192, 4, 4096)[1:],
+                         ["--model", "G", "--max-context", "9216", "--tokens", "@i.txt", "--dump-logits", "o.bin",
+                          "--logits-stride", "4", "--prefill-until", "4096"])
+        c = K.llama_cmd(Path("d"), Path("m"), Path("i"), Path("o"), 8192, 4, "f16", gpu=True, cache=(2048, 0.95))
+        self.assertEqual(c[c.index("--moe-cache-mib") + 1:c.index("--moe-cache-mib") + 4], ["2048", "--moe-cache-cpu-share", "0.95"])
+
     def test_llama(self):
         c = K.llama_cmd(Path("d"), Path("m.gguf"), Path("ids.txt"), Path("o.bin"), 8192, 4, "q4_0", gpu=True)
         flag = lambda f: c[c.index(f) + 1]
