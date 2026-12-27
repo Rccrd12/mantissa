@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/mantissa-logo.svg" width="40" align="top" alt=""> Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
-<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 109 tok/s, and the 95B Mistral 5 Nano UD-IQ2_XXS at 33, on the same 8 GB laptop GPU.</b></p>
+<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 109 tok/s, and Mistral 5 Nano 95B-A7B UD-IQ2_XXS at 33, on the same 8 GB laptop GPU.</b></p>
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">Download for Windows</a></h3>
 
@@ -21,7 +21,7 @@
 
 <h1 align="center" id="why-mantissa">Why Mantissa</h1>
 
-<p align="center"><b>A local model that does the work, on the laptop you already have.</b><br>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 109 tok/s on an 8 GB laptop GPU.<br>Then it runs that code, fixes it and shows you the result.</p>
+<p align="center"><b>A local model that does the work, on the laptop you already have.</b><br>Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at 109 tok/s on an 8 GB laptop GPU, and Mistral 5 Nano UD-IQ2_XXS, a 95B MoE, at 33.<br>Then it runs that code, fixes it and shows you the result.</p>
 
 ### It works on your files, and your files stay safe
 
@@ -47,11 +47,11 @@ Each chat has its own permissions. **Chat** only reads and plans. **Ask**, the d
 
 <p align="center"><img src="docs/media/why-ask.png" width="760" alt="The card of a command that wants the internet, pip install matplotlib, with Deny and Allow"></p>
 
-### Fast where it shouldn't be
+### Faster than 8 GB should allow
 
 Qwen4-35B-A3B is bigger than an 8 GB card, and so are the other four here. Mantissa has its own engines for them: the parts in use stay on the GPU, and the rest waits in RAM. The GGUF you download is the one that runs, with no pruning and no requantizing.
 
-<p align="center"><a href="#speed-at-a-glance"><img src="assets/why-speed.svg" width="760" alt="Writing code on an 8 GB laptop GPU, in tok/s, Mantissa against llama.cpp b13654 tuned: Qwen4-35B-A3B GSQ-RCO IQ3_XXS 109 against 62; Mistral 5 Nano UD-IQ2_XXS 33 against 27; Gemma 4 26B-A4B UD-Q4_K_XL 80 against 64; GLM-4.7-Flash UD-Q4_K_XL 49 against 35; Inkling 2 Mini UD-Q4_K_XL 43 against 29"></a></p>
+<p align="center"><a href="#speed-at-a-glance"><img src="assets/why-speed.svg" width="760" alt="Writing code on an 8 GB laptop GPU, in tok/s, Mantissa against llama.cpp b13654 tuned: Qwen4-35B-A3B GSQ-RCO IQ3_XXS 109 against 62; Mistral 5 Nano 95B-A7B UD-IQ2_XXS 33 against 27; Gemma 4 26B-A4B UD-Q4_K_XL 80 against 64; GLM-4.7-Flash UD-Q4_K_XL 49 against 35; Inkling 2 Mini UD-Q4_K_XL 43 against 29"></a></p>
 
 ### Almost any model, dense or MoE
 
@@ -78,7 +78,7 @@ Five models on one laptop: an RTX 5070 Laptop with 8 GB, 32 GB of RAM and a Core
 | Model and file | Writing code | Writing after a long prompt | Reading that prompt |
 |---|---:|---:|---:|
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md#against-llamacpp), GSQ-RCO IQ3_XXS | **109** / 62 | **96** / 61 | **2,442** / 1,179 |
-| [Mistral 5 Nano](docs/models/mistral-5-nano.md#what-to-expect), UD-IQ2_XXS | **33** / 27 | **35** / 28 | **1,123** / 407 |
+| [Mistral 5 Nano 95B-A7B](docs/models/mistral-5-nano.md#what-to-expect), UD-IQ2_XXS | **33** / 27 | **35** / 28 | **1,123** / 407 |
 | [Gemma 4 26B-A4B](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **80** / 64 | **72** / 59 | **2,678** / 1,328 |
 | [GLM-4.7-Flash](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **49** / 35 | **46** / 35 | **1,206** / 1,038 |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md#against-llamacpp), UD-Q4_K_XL | **43** / 29 | **43** / 28 | **1,282** / 728 |
@@ -120,7 +120,7 @@ Add a model by its Hugging Face address or from a file on your disk, fine-tunes 
 ### Windows
 
 1. Download **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** and double-click it. It installs for your user, with no admin rights and nothing else to install: the NVIDIA driver 580 or newer is enough. The installer isn't signed yet, so Windows may say it protected your PC: click **More info**, then **Run anyway**.
-2. Start **Mantissa** from the Start menu. The first time it checks the PC and asks how long your conversations may be. It then finds the model on the PC or downloads it after showing the size: Qwen4-35B-A3B GSQ-RCO IQ3_XXS, 27.1 GB, on a GPU under 10 GB.
+2. Start **Mantissa** from the Start menu. The first time it checks the PC and asks how long your conversations may be. It then finds the model on the PC or downloads it after showing the size: Qwen4-35B-A3B GSQ-RCO IQ3_XXS, 27.1 GB of which 11.5 are its n-gram table, on a GPU under 10 GB.
 3. Pick a model on the Models page and chat. Other apps reach it at `http://127.0.0.1:8080/v1` (OpenAI) or `/v1/messages` (Anthropic), coding agents as [docs/HARNESSES.md](docs/HARNESSES.md) shows, and your phone or another device from Settings › Use on other devices.
 
 Updates happen in the app: **Update** downloads the new version while you chat and opens Mantissa again, with your models and settings.
