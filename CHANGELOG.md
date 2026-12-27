@@ -33,10 +33,6 @@ prompt is read in passes of up to 8,192 tokens (`NEMO_BATCH`), each expert cross
 buffers are lent by the expert cache. On unsloth's `UD-IQ2_XXS` it writes 35 tok/s against 28 of llama.cpp tuned, and the
 setup now gives the CPU part 8 threads instead of 12.
 
-**Mistral 5 Nano no longer answers about nothing on some pictures.** A number of its image encoder could pass the largest
-one 16 bits hold, and one unreadable row spoiled the whole picture. It now stays within them, with the file you already
-have; the other pictures are read as before. A picture that still can't be read is refused with a message.
-
 **Qwen4 35B A3B reads a prompt of about 1,000 tokens 27% faster.** The CPU computes the experts with the fewest tokens
 while the GPU computes the others, as it already did while writing. `MANTISSA_PREFILL_CPU=0` turns it off.
 
@@ -80,6 +76,10 @@ how much VRAM to use, the CPU threads and the prompt batch, and keeps only what 
 changed is drawn, and the answers away from the screen cost nothing: in a 250-question chat, on a processor slowed four
 times as when the model runs on it, a letter shows in about 50 ms instead of 240, and an answer starts showing
 in about 1.4 s instead of 3.
+
+**Mistral 5 Nano no longer answers about nothing on some pictures.** A number of its image encoder could pass the largest
+one 16 bits hold, and one unreadable row spoiled the whole picture. It now stays within them, with the file you already
+have; the other pictures are read as before. A picture that still can't be read is refused with a message.
 
 **A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
 showed 30 GB after a 34 GB download.
