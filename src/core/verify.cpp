@@ -148,7 +148,58 @@ bool Verifier::set_bias(const float* host, std::string& err) {
     return ok;
 }
 
+// ---- MANTISSA_SPLIT: the second graph's launch, by a thread of its own
+void Verifier::launch_rest(cudaGraphExec_t e) {
+    if (!launcher_.joinable())
+        launcher_ = std::thread([this] {
+            if (device_ >= 0) cudaSetDevice(device_);
+            std::unique_lock<std::mutex> lk(launch_mu_);
+            for (;;) {
+                launch_cv_.wait(lk, [&] { return launch_stop_ || launch_next_ != nullptr; });
+                if (launch_stop_) return;
+                const cudaGraphExec_t next = launch_next_;
+                launch_next_ = nullptr;
+                lk.unlock();
+                launch_err_ = cudaGraphLaunch(next, cs_);
+                (void) cudaStreamQuery(cs_);
+                launched_.fetch_add(1, std::memory_order_release);
+                lk.lock();
+            }
+        });
+    ++launch_asked_;
+    {
+        std::lock_guard<std::mutex> lk(launch_mu_);
+        launch_next_ = e;
+    }
+    launch_cv_.notify_one();
+}
+void Verifier::launch_wait() {   // (before anything else goes on the window's stream)
+    while (launched_.load(std::memory_order_acquire) != launch_asked_) strata_cpu_pause();
+}
+
+std::string Verifier::launch_report() {
+    if (launch_n_ == 0) return std::string();
+    char b[200];
+    std::snprintf(b, sizeof b, "launch %.3f, its start to the first ring %.3f, the last layer's answer to the end %.3f ms/window",
+                  launch_ms_[0] / (double) launch_n_, launch_ms_[1] / (double) launch_n_, launch_ms_[2] / (double) launch_n_);
+    launch_ms_[0] = launch_ms_[1] = launch_ms_[2] = 0;
+    launch_n_ = 0;
+    return b;
+}
+
 Verifier::~Verifier() {
+    if (launcher_.joinable()) {
+        launch_wait();
+        {
+            std::lock_guard<std::mutex> lk(launch_mu_);
+            launch_stop_ = true;
+        }
+        launch_cv_.notify_one();
+        launcher_.join();
+    }
+    for (auto& with : exec_rest_)
+        for (auto& e : with)
+            if (e) { cudaStreamSynchronize(cs_); cudaGraphExecDestroy(e); }
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     if (cs_) cudaStreamSynchronize(cs_);
@@ -363,6 +414,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     {
         const char* sh = std::getenv("MANTISSA_SHORT");
         short_ = sh != nullptr ? std::atoi(sh) : 0;
+        const char* sl = std::getenv("MANTISSA_SPLIT");
+        split_ = sl != nullptr ? std::atoi(sl) : 0;
         const char* ah = std::getenv("MANTISSA_AHEAD");
         ahead_ = ah != nullptr ? std::atoi(ah) : 1;
         const char* e = std::getenv("MANTISSA_FORK");
@@ -439,9 +492,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
     tapc_graph_[ar ? 1 : 0][T] = false;
 
     // ---- the window's inputs, from mapped staging
+    const bool first = rec_from_ == lb_;   // (else the second graph of MANTISSA_SPLIT: from its first layer on)
+    if (first) {
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, cs);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
+    }
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
@@ -450,7 +506,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
     const int64_t HB = Verifier::handoff_floats(g);
-    if (lb_ > 0) {
+    if (!first) {
+    } else if (lb_ > 0) {
         for (int t = 0; t < T; ++t) {
             copy_from_mapped(Rt(t), hand_in_ + (size_t) t * HB, HC * N, cs);
             copy_from_mapped(bo_ + (size_t) t * N, hand_in_ + (size_t) t * HB + HC * N, N, cs);
@@ -946,11 +1003,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         return end_layer(l);
     };
 
-    if (!pre(lb_)) return false;
-    for (int64_t l = lb_; l < le_; ++l) {
+    if (!pre(rec_from_)) return false;
+    for (int64_t l = rec_from_; l < rec_to_; ++l) {
         if (!post(l)) return false;
-        if (l + 1 < le_ && !pre(l + 1)) return false;
+        if (l + 1 < rec_to_ && !pre(l + 1)) return false;
     }
+    if (rec_to_ < le_) return true;
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         for (int t = 0; t < T; ++t) {
             copy_from_mapped(hand_out_ + (size_t) t * HB, Rt(t), HC * N, cs);
@@ -1060,7 +1118,20 @@ void Verifier::set_dflash2_commit(TapCommitFn fn, void* ctx) {
 }
 
 bool Verifier::capture(int T, bool ar, std::string& err) {
-    cudaGraphExec_t& exec = ar ? exec_ar_[T] : exec_[no_pcie_][T];
+    if (splits(ar) && exec_rest_[no_pcie_][T] == nullptr) {
+        cudaGraphExec_t& whole = exec_[no_pcie_][T];
+        if (whole != nullptr) { cudaGraphExecDestroy(whole); whole = nullptr; }
+        rec_from_ = split_;
+        rec_to_ = le_;
+        if (!capture_graph(T, ar, whole, err)) return false;
+        std::swap(whole, exec_rest_[no_pcie_][T]);
+    }
+    rec_from_ = lb_;
+    rec_to_ = splits(ar) ? (int64_t) split_ : le_;
+    return capture_graph(T, ar, ar ? exec_ar_[T] : exec_[no_pcie_][T], err);
+}
+
+bool Verifier::capture_graph(int T, bool ar, cudaGraphExec_t& exec, std::string& err) {
     if (exec != nullptr) return true;
     if (!ar && lb_ == 0 && le_ == g_->n_layers && !list_ahead(err)) return false;
     ++captures_;
@@ -1343,9 +1414,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_ple += ms_since(tp);
     };
     struct PleGuard { decltype(release_ple)& f; ~PleGuard() { f(); } } ple_guard{release_ple};
+    const Clock::time_point tl = Clock::now();
     const cudaError_t le = cudaGraphLaunch(ar ? exec_ar_[T] : exec_[no_pcie_][T], cs_);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
+    launch_ms_[0] += ms_since(tl);
+    const bool in_two = splits(ar);
+    struct RestGuard { Verifier* v; ~RestGuard() { if (v != nullptr) v->launch_wait(); } } rest_guard{in_two ? this : nullptr};
+    if (in_two) launch_rest(exec_rest_[no_pcie_][T]);
+    Clock::time_point t_end = tl;
     VDBG("launched\n");
     if (ar) release_ple();
     volatile uint32_t* const seq = h_seq_;
@@ -1373,6 +1450,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (now - a > std::chrono::seconds(20)) { err = "verify: timed out at layer " + std::to_string(l); return false; }
         }
         const Clock::time_point b = Clock::now();
+        if (l == lb_) launch_ms_[1] += std::chrono::duration<double, std::milli>(b - tl).count();
         VDBG("layer %lld rang\n", (long long) l);
         cur_layer_ = want - 1;
         progress_at("verify window: the CPU experts of layer", l);
@@ -1396,6 +1474,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_pool += ms_since(b);
     }
     release_ple();
+    t_end = Clock::now();
+    if (in_two) {
+        launch_wait();
+        if (launch_err_ != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(launch_err_); return false; }
+    }
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
     // the POSITION it samples, not to how the text was cut into windows, so a seed replays the same text whatever
@@ -1418,6 +1501,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     strata_rest_until([&] { return cudaStreamQuery(cs_) != cudaErrorNotReady; });
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    launch_ms_[2] += ms_since(t_end);
+    ++launch_n_;
     if (!ple_ok) { err = "verify: the n-gram rows: " + ple_err; return false; }
     if (ar) {
         ++windows_ar;

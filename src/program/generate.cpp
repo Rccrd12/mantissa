@@ -5829,6 +5829,7 @@ int main(int argc, char** argv) {
                                      "%.2f ms/window and swapped in %.1f experts (%lld at the prompt's refill)\n",
                              (decode_ms - dt_run - dt_commit - dt_draft) / w, dt_adapt / w, (double) tier.copied / w,
                              (long long) tier.moved);
+                if (const std::string lr = ver.launch_report(); !lr.empty()) std::fprintf(stderr, "mantissa decode timing: %s\n", lr.c_str());
                 if (srcp == &arena_src && arena_src.spill_armed())
                     std::fprintf(stderr, "mantissa decode timing: RAM free %.2f GiB; experts given back to the OS now %lld "
                                          "(%.2f GiB), read from the SSD %.2f per window (%lld this request), RAM-short "

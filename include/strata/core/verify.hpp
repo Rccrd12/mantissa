@@ -30,8 +30,12 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::core {
@@ -180,9 +184,15 @@ public:
     /// MANTISSA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
+    /// Since the last call, ms a window: the graph's launch, from the launch's start to the first layer's ring, from the
+    /// last layer's answer to the window's end.
+    std::string launch_report();
 
 private:
+    double launch_ms_[3] = {};
+    int64_t launch_n_ = 0;
     bool capture(int T, bool ar, std::string& err);
+    bool capture_graph(int T, bool ar, cudaGraphExec_t& exec, std::string& err);   ///< of rec_from_ .. rec_to_
     bool own_plan() const;     ///< the VRAM groups' plan is made on the device from own_res_, not waited for
     bool send_residency(std::string& err);
     bool all_resident_now();   ///< set_residency's table has every expert of the window's layers in VRAM
@@ -233,6 +243,22 @@ private:
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaGraphExec_t exec_[2][9] = {};    ///< by no_pcie_, then by the window's rows
+    /// MANTISSA_SPLIT=n: the window's graph in two, the layers before n and the rest, the second launched by a thread of
+    /// its own while the GPU runs the first: a launch takes the longer the more a graph holds, and the GPU waits for its end.
+    int split_ = 0;
+    cudaGraphExec_t exec_rest_[2][9] = {};
+    int64_t rec_from_ = 0, rec_to_ = 0;   ///< the layers record_window records
+    std::thread launcher_;
+    std::mutex launch_mu_;
+    std::condition_variable launch_cv_;
+    cudaGraphExec_t launch_next_ = nullptr;   ///< asked of launcher_ (under launch_mu_)
+    std::atomic<uint32_t> launched_{0};       ///< windows whose second graph launcher_ has launched
+    uint32_t launch_asked_ = 0;
+    bool launch_stop_ = false;
+    cudaError_t launch_err_ = cudaSuccess;
+    void launch_rest(cudaGraphExec_t e);
+    void launch_wait();
+    bool splits(bool ar) const { return split_ > 0 && !ar && lb_ == 0 && next_ == nullptr && g_ != nullptr && le_ == g_->n_layers && split_ < le_ && tapc_fn_ == nullptr; }
     cudaGraphExec_t exec_ar_[9] = {};    ///< the all-resident windows (set_residency)
     const int32_t* host_res_ = nullptr;  ///< set_residency
     std::vector<int32_t> sent_res_;      ///< own_res_'s contents
