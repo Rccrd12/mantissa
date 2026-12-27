@@ -745,6 +745,59 @@ def lingua(a):
     (OUT / "lingua.json").write_text(json.dumps(said, ensure_ascii=False), encoding="utf-8")
 
 
+def ppl(a):
+    """The perplexity of plain texts and of `rumore`'s own words, part by part: is a high number the text's, the chat format's or the
+    engine's?  The three plain texts are the ones of the quality test (--ids: its folder of token ids)."""
+    sys.path.insert(0, str(SRC / "tools"))
+    import kld_vs_llama as k
+    import misura_qwen as m
+    import numpy as np
+    m.free_gpu()
+    k.MANTISSA_KV = "config"
+    print("| File | motore | testo | parte | parole contate | perplessita' | mediana di -log p | indovinate % | s |\n" + "|---" * 9 + "|", flush=True)
+    for q in a.quant.split(","):
+        s = m.Setup((HERE / f"{q}.json").resolve(), SRC)
+        x, y = s.encode("Alfa"), s.encode("Zeta zero")
+        head = next(i for i, (u, v) in enumerate(zip(x, y)) if u != v)   # (the chat format's words before the text)
+        raw = lambda f, at: s.encode((SRC / f).read_text(encoding="utf-8")[at:at + 12000])[head:head + 1500]
+        doc, code = raw("docs/SETTINGS.md", 0), raw("serve/server.py", 100000)
+        mine = [int(v) for v in (OUT / f"risposte-{q}.txt").read_text(encoding="utf-8").split(",")]
+        ask = 3000 + len(m.prompts_of(s, OUT)["prosa"])
+        jobs = {"rumore": (mine, 4, 512, {"documento": (0, 1500), "codice": (1500, 3000), "domanda": (3000, ask), "risposta sua": (ask, len(mine))}),
+                "senza formato chat": (doc + code, 4, 512, {"documento": (0, 1500), "codice": (1500, 3000)})}
+        for seg, _text, _first, n, every, until in k.SEGMENTS:
+            f = Path(a.ids) / f"{seg}.txt" if a.ids else None
+            if f and f.is_file() and seg in a.testi.split(","):
+                ids = [int(v) for v in f.read_text(encoding="utf-8").replace(",", " ").split()][:n]
+                jobs = {seg: (ids, every, until, {"prima meta'": (0, n // 2), "seconda meta'": (n // 2, n)}), **jobs}   # (first)
+        for name, exe, env in arms_of(a.bracci, m.EXT):
+            for text, (ids, every, until, parts) in jobs.items():
+                words, dump, log = OUT / f"ppl-{q}.txt", OUT / f"ppl-{q}.bin", OUT / f"ppl-{q}-{text.replace(' ', '-')}.log"
+                words.write_text(",".join(map(str, ids)), encoding="utf-8")
+                _, e, cwd = s.command(exe, False, env, OUT, f"{s.name}-mtp")
+                t0 = time.time()
+                with open(log, "w", encoding="utf-8") as f:
+                    r = subprocess.run(k.mantissa_cmd({"exe": str(exe), "args": s.args}, words, dump, len(ids), every, until), env=e, cwd=cwd,
+                                       stdout=f, stderr=f, timeout=240)
+                if r.returncode:
+                    print(f"| {q} | {name} | {text} | exit {r.returncode}: " + " / ".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-3:]) + " |", flush=True)
+                    continue
+                took = time.time() - t0
+                rows, at = k.read_dump(dump)[1], k.kept_positions(len(ids), every)
+                nll, top = [], []
+                for r0 in range(0, len(at), 32):
+                    lp = k.log_softmax(np.asarray(rows[r0:r0 + 32]))
+                    for row, p in zip(lp, at[r0:r0 + 32]):
+                        nll.append(-row[ids[p + 1]] if p + 1 < len(ids) else np.nan)
+                        top.append(p + 1 < len(ids) and int(row.argmax()) == ids[p + 1])
+                nll, top, at = np.asarray(nll), np.asarray(top), np.asarray(at)
+                for part, (lo, hi) in {"insieme": (0, len(ids)), **parts}.items():
+                    here = (at >= lo) & (at + 1 < hi) & ~np.isnan(nll)
+                    print(f"| {q} | {name} | {text} | {part} | {here.sum()} | {math.exp(nll[here].mean()):.2f} | {np.median(nll[here]):.2f} | {100 * top[here].mean():.0f} | {took:.0f} |", flush=True)
+                del rows
+                dump.unlink(missing_ok=True)
+
+
 def voci(a):
     """Every number the engine gives, its mean by arm and text."""
     for f in sorted(OUT.glob("finale*.jsonl")):
@@ -757,7 +810,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci", "cresce", "lati", "lingua"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci", "cresce", "lati", "lingua", "ppl"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -770,6 +823,7 @@ def main():
     p.add_argument("--chat", action="store_true")
     p.add_argument("--registro", action="store_true")    # cresce: MANTISSA_TRACE=1, the free memory at each step of the start
     p.add_argument("--pieno", action="store_true")       # cresce: a prompt that fills the context, twice, with short chats around it
+    p.add_argument("--ids", default="")                  # ppl: the quality test's folder of token ids
     p.add_argument("--contesto", type=int, default=0)    # --max-context (the app's: 131072); 0: misura_qwen's own, 32768
     p.add_argument("--tq", default="4,8")    # prove: MANTISSA_TQ_GU, MANTISSA_TQ_DOWN (the best of banco's)
     a = p.parse_args()
@@ -778,7 +832,7 @@ def main():
     if a.contesto:
         import misura_qwen
         misura_qwen.q4.CTX = a.contesto
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi, "cresce": cresce, "lati": lati, "lingua": lingua}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi, "cresce": cresce, "lati": lati, "lingua": lingua, "ppl": ppl}[a.che](a)
 
 
 if __name__ == "__main__":
