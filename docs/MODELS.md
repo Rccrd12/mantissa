@@ -65,7 +65,7 @@ standard errors.
 By KL divergence from UD-Q4_K_XL, which looks at every possible word and not only the text's own, Gyro-M-fast is further than
 IQ3_XXS: 0.243 nats against 0.151, close on code (0.142 and 0.129) and further on prose ([kld.md](../bench/kld.md)).
 
-Gyro-M-fast writes code at 158 tok/s and IQ3_XXS at 134 ([the guide](models/qwen4-35b-a3b.md#against-llamacpp)).
+Gyro-M-fast writes code at 179 tok/s and IQ3_XXS at 152 ([the guide](models/qwen4-35b-a3b.md#against-llamacpp)).
 Gyro-L-fast's speed isn't measured with the current engine yet.
 
 **ISTA-DASLab's GSQ-RCO IQ3_XXS** (`qwen4-35b-gsq-iq3_xxs`). [Their GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) uses the

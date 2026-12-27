@@ -39,7 +39,7 @@ gif.seek(TERMINAL)
 save(rounded(gif.convert("RGB").crop((585, 115, 1790, 700))), "why-terminal.png")
 
 # the README's table, writing code, Qwen4 and Mistral 2026-12-27, the others 2026-12-23 and 24: Mantissa, llama.cpp
-ROWS = [("Qwen4-35B-A3B", "GSQ-RCO IQ3_XXS", 134, 63), ("Mistral 5 Nano 95B-A7B", "GSQ-RCO IQ2_XXS", 83, 32),
+ROWS = [("Qwen4-35B-A3B", "GSQ-RCO IQ3_XXS", 152, 62), ("Mistral 5 Nano 95B-A7B", "GSQ-RCO IQ2_XXS", 83, 32),
         ("Gemma 4 26B-A4B", "UD-Q4_K_XL", 80, 64),
         ("GLM-4.7-Flash", "UD-Q4_K_XL", 49, 35), ("Inkling 2 Mini", "UD-Q4_K_XL", 43, 29)]
 old = (REPO / "assets/qwen4-35b-8gb-bench.svg").read_text(encoding="utf-8")
