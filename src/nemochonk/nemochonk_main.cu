@@ -240,6 +240,16 @@ __global__ void k_add(float* y, const float* x, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];
 }
+// rows of the host's memory, read over PCIe with no copy call: y's row c added to acc's row tok[c]
+__global__ void k_add_rows(float* __restrict__ acc, const float* __restrict__ y, const int* __restrict__ tok, int m) {
+    const int c = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < m) acc[(long) tok[c] * m + j] += y[(long) c * m + j];
+}
+// and n words of it to the GPU
+__global__ void k_words(int* __restrict__ dst, const int* __restrict__ src, long n) {
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
 __global__ void k_axpy(float* y, const float* x, float a, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += a * x[i];
@@ -887,18 +897,20 @@ struct Engine : RowBufs {
     int PMAX = 16, rows_cfg = 16, group_rows_cfg = 16;
     float *h_router_b = nullptr, *h_lat_b = nullptr, *h_acc_b = nullptr;
     float *m_router_b = nullptr, *m_lat_b = nullptr, *m_acc_b = nullptr;   // (their device addresses)
+    int *h_acc_tok = nullptr, *m_acc_tok = nullptr;   // the tokens of h_acc_b's rows, where lane_experts packs them,
+    int acc_rows = 0;                                 // and how many
     std::vector<int> pick_rank;   // [t][expert]: where the token's picks put it
     cudaStream_t s2 = nullptr;
     // a long batch (more than GROUP_FROM tokens: a prompt): each expert run once on the GPU for all its tokens, the
     // ones the cache doesn't hold copied through a ring of slots; those only a token or two picked go to the CPU lane
     static constexpr int GROUP_FROM = 16;
-    float* h_gw = nullptr;
-    int* h_gtok = nullptr;
+    float *h_gw = nullptr, *m_gw = nullptr;
+    int *h_gtok = nullptr, *m_gtok = nullptr;
     // a long batch's experts group_n at a time: side by side in the ring, their up products in one MMQ launch, their
     // down products in another, their tokens' sums in one more.  An expert has ~40 of a 2,048-token batch's tokens: its
     // own launches left most of the GPU idle, ~8 of them an expert, 57,000 experts in an 8K prompt
     int group_n = 8;
-    int* h_grp = nullptr;
+    int *h_grp = nullptr, *m_grp = nullptr;
     size_t ring_slot = 0;                     // (a place of the ring: the widest layer's grp_bytes)
     // The ring's places. A long pass runs a layer's mixer for ~0.1 s while the host reads that layer's experts: with 32
     // places it filled them and waited, then the GPU waited for the other 400. Where the cache lends the room, a pass of
@@ -1107,10 +1119,12 @@ struct Engine : RowBufs {
     // ring_ev[r]: the products that read ring slot r are done
     cudaStream_t s_in = nullptr;
     std::vector<cudaEvent_t> ring_ev, in_ev;   // (in_ev[r]: the copy into slot r is done)
-    // A pass of ahead_from tokens or more (NEMO_AHEAD, 0: none) picks nearly every expert, so a layer's in the pinned RAM set
+    // A pass of ahead_from tokens or more (NEMO_SEND_AHEAD, 0: none) picks nearly every expert, so a layer's in the pinned RAM set
     // off for the ring as soon as the layer before has queued its own, not once its routers have said which: the link is busy
-    // while the GPU runs those and the mixers.  For the layers nemo::expert_tiles runs, as it takes experts from anywhere
-    int ahead_from = env_int("NEMO_AHEAD", 2048, 0, 1 << 20);
+    // while the GPU runs those and the mixers.  For the layers nemo::expert_tiles runs, as it takes experts from anywhere.
+    // What else the GPU needs of the host then, it reads by itself (k_words, k_add_rows): a copy would wait for them all, 22
+    // ms a layer (the CPU lane's sums, 27 December)
+    int ahead_from = env_int("NEMO_SEND_AHEAD", 2048, 0, 1 << 20);
     struct Sent {
         static constexpr int STEP = 16;
         int li = -1;                   // the layer
@@ -1765,6 +1779,8 @@ struct Engine : RowBufs {
         CK(cudaHostGetDevicePointer((void**) &m_router_b, h_router_b, 0));
         CK(cudaHostGetDevicePointer((void**) &m_lat_b, h_lat_b, 0));
         CK(cudaHostGetDevicePointer((void**) &m_acc_b, h_acc_b, 0));
+        CK(cudaHostAlloc(&h_acc_tok, (size_t) PMAX * 4, cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer((void**) &m_acc_tok, h_acc_tok, 0));
         pick_rank.assign((size_t) PMAX * n_expert, 0);
         {
             // each buffer as wide as the widest row written into it (a batch of 2048 with every one as wide as the
@@ -1822,10 +1838,13 @@ struct Engine : RowBufs {
             in_ev.resize(places);
             for (auto& ev : ring_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             for (auto& ev : in_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
-            CK(cudaMallocHost(&h_gtok, (size_t) PMAX * n_used * 4));
-            CK(cudaMallocHost(&h_gw, (size_t) PMAX * n_used * 4));
+            CK(cudaHostAlloc(&h_gtok, (size_t) PMAX * n_used * 4, cudaHostAllocMapped));
+            CK(cudaHostAlloc(&h_gw, (size_t) PMAX * n_used * 4, cudaHostAllocMapped));
             group_n = std::min(group_n, ring_for(1));
-            CK(cudaMallocHost(&h_grp, group_ints(PMAX) * 4));
+            CK(cudaHostAlloc(&h_grp, group_ints(PMAX) * 4, cudaHostAllocMapped));
+            CK(cudaHostGetDevicePointer((void**) &m_gtok, h_gtok, 0));
+            CK(cudaHostGetDevicePointer((void**) &m_gw, h_gw, 0));
+            CK(cudaHostGetDevicePointer((void**) &m_grp, h_grp, 0));
 #if defined(NEMO_MMQ)
             mmq_min = env_int("NEMO_MMQ_MIN", 16, 0, 1 << 20);
             {
@@ -2696,9 +2715,10 @@ struct Engine : RowBufs {
     // the CPU lane's part of a layer: each expert (from the mapped file) for the tokens that picked it, its weights
     // read once for all of them (a chunk of rows stays in the core's cache from one token to the next); each token's
     // weighted sum, in the order of its own picks, into h_acc_b
-    // (launch: the GPU's own experts, queued by this thread once the workers have the up products)
+    // (launch: the GPU's own experts, queued by this thread once the workers have the up products.  packed: h_acc_b has the
+    // rows of the tokens with a sum alone, acc_rows of them, h_acc_tok says which)
     void lane_experts(const Layer& l, const std::vector<std::pair<int, std::vector<std::pair<int, float>>>>& cpu, int T,
-                      const std::function<void()>* launch = nullptr) {
+                      const std::function<void()>* launch = nullptr, bool packed = false) {
         const int ne = (int) cpu.size(), F = l.n_ff_exp;
         const size_t up_rb = l.up_bytes / F, dn_rb = l.dn_bytes / latent;
         std::vector<int> first(ne + 1, 0);   // each expert's pairs: first[m] .. first[m + 1] - 1
@@ -2788,13 +2808,16 @@ struct Engine : RowBufs {
                 const auto& tw = cpu[m].second[k - first[m]];
                 mine[tw.first].emplace_back(k, tw.second);
             }
+        acc_rows = 0;
         for (int t = 0; t < T; ++t) {
             auto& v = mine[t];
+            if (packed && v.empty()) continue;
             std::sort(v.begin(), v.end(), [&](const std::pair<int, float>& a, const std::pair<int, float>& b) {
                 return pick_rank[(size_t) t * n_expert + pair_expert(cpu, first, a.first)] <
                        pick_rank[(size_t) t * n_expert + pair_expert(cpu, first, b.first)];
             });
-            float* out = h_acc_b + (size_t) t * latent;
+            h_acc_tok[acc_rows] = t;
+            float* out = h_acc_b + (size_t) acc_rows++ * latent;
             for (int j = 0; j < latent; ++j) {
                 float a = 0.0f;
                 for (const auto& [k, w] : v) a += w * dout[k][j];
@@ -3491,17 +3514,19 @@ struct Engine : RowBufs {
             // expert alone: run's rows are its tokens)
             const std::vector<float> wt(h_gw, h_gw + np);
             const int ni = strata::moe::group_tables(groups, rows, T, h_gtok, wt.data(), h_grp, h_gw, h_grp + np, false);
-            CK(cudaMemcpyAsync(g_grp, h_grp, (size_t) (np + ni) * 4, cudaMemcpyHostToDevice, s));
+            if (np + ni > 0) k_words<<<nblk(np + ni), TB, 0, s>>>(g_grp, m_grp, np + ni);
         }
-        CK(cudaMemcpyAsync(g_tok, h_gtok, (size_t) np * 4, cudaMemcpyHostToDevice, s));
-        CK(cudaMemcpyAsync(g_w, h_gw, (size_t) np * 4, cudaMemcpyHostToDevice, s));
+        if (np > 0) {
+            k_words<<<nblk(np), TB, 0, s>>>(g_tok, m_gtok, np);
+            k_words<<<nblk(np), TB, 0, s>>>((int*) g_w, (const int*) m_gw, np);
+        }
         if (prof) t_route += now_s() - tm;
         // the CPU lane's experts on their own thread meanwhile
         std::thread side;
         if (!cpu.empty())
             side = std::thread([&] {
                 const double t0 = prof ? now_s() : 0;
-                lane_experts(l, cpu, T);
+                lane_experts(l, cpu, T, nullptr, true);
                 if (prof) laps.lane += now_s() - t0;
             });
         if (prof) {
@@ -3792,11 +3817,7 @@ struct Engine : RowBufs {
             if (prof) t_lane += now_s() - tl;
             if (balance) split.ended(cudaEventQuery(ev_own) == cudaSuccess);
             for (const auto& c : cpu) cpu_experts += (long) c.second.size();
-            for (int t = 0; t < T; t += TMAX) {
-                const int n = std::min(TMAX, T - t) * latent;
-                CK(cudaMemcpyAsync(dcpu_b, h_acc_b + (size_t) t * latent, (size_t) n * 4, cudaMemcpyHostToDevice, s));
-                k_add<<<nblk((long) n), TB, 0, s>>>(acc_b + (size_t) t * latent, dcpu_b, n);
-            }
+            k_add_rows<<<dim3(nblk(latent), acc_rows), TB, 0, s>>>(acc_b, m_acc_b, m_acc_tok, latent);
             for (const auto& c : cpu) {
                 if (l.no_cache || hold_cache()) break;
                 const int sl = admit_slot(li, c.first);
