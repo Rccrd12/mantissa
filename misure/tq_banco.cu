@@ -111,6 +111,21 @@ int banco(double gib, int layers, int reps) {
                 V("tenute-4-avanti-16", 4, true, 16)
                 V("tenute-4-avanti-4", 4, true, 4)
 #undef V
+#define W(NAME, DOWN, RS, PART) \
+                vars.push_back({NAME, DOWN, [](const NativeExpertLayout& L, const Layer& P, const block_q8_1* x, float* a, float* b, dim3 g, int, cudaStream_t s) { \
+                    tq2t_held_kernel<DOWN, RS, PART><<<dim3((DOWN ? 2048 : 1024) / (8 * RS), g.y), 256, 0, s>>>(P.p, P.st, P.ng, DOWN ? P.dst : P.tok, x, L, a, b); }});
+                W("pesi-2", false, 2, 0)
+                W("pesi-4", false, 4, 0)
+                W("pesi-8", false, 8, 0)
+                W("pesi-4, senza leggerli", false, 4, 1)
+                W("pesi-4, senza tabella", false, 4, 2)
+                W("pesi-2", true, 2, 0)
+                W("pesi-4", true, 4, 0)
+                W("pesi-8", true, 8, 0)
+                W("pesi-16", true, 16, 0)
+                W("pesi-8, senza leggerli", true, 8, 1)
+                W("pesi-8, senza tabella", true, 8, 2)
+#undef W
             } else {
                 vars.push_back({"oggi", false, [](const NativeExpertLayout& L, const Layer& P, const block_q8_1* x, float* a, float* b, dim3 g, int, cudaStream_t s) {
                     native_gu_kernel<18><<<g, 256, 0, s>>>(P.p, P.st, P.ng, P.tok, x, L, a, b); }});
@@ -147,7 +162,7 @@ int banco(double gib, int layers, int reps) {
                 auto& R = ref[V.down];
                 if (R.empty()) R = got;
                 const bool same = std::memcmp(R.data(), got.data(), got.size() * 4) == 0;
-                all_same = all_same && same;
+                all_same = all_same && (same || std::strstr(V.name, "senza") != nullptr);
                 std::sort(us[v].begin(), us[v].end());
                 const double med = us[v][us[v].size() / 2], mb = (double) groups * (V.down ? L.bytes - L.down_off : L.down_off) / 1e6;
                 std::printf("{\"tipo\": %d, \"parte\": \"%s\", \"esperti\": %d, \"token\": %d, \"variante\": \"%s\", \"us\": %.2f, \"us_min\": %.2f, "
