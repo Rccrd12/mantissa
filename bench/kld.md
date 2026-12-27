@@ -141,6 +141,23 @@ is deleted once its text is scored. A stopped run resumes where it stopped. `--s
 and every run scored against it too: how far each is from the unquantized model, not only from each other. It needs RAM
 for the whole file (BF16: ~70 GB), so a bigger machine than the laptop.
 
+## Mistral 5 Nano and the general engine
+
+`mantissa-nemochonk` (Mistral 5 Nano) and `mantissa-gemma4` (Gemma 4, GLM and the other MoE models) keep their KV cache in
+F16, so a 4-bit cache in llama.cpp would be no yardstick for them. There the three runs are llama.cpp with every expert on
+the CPU (`ref`), llama.cpp with its own cache of experts on the GPU (`llama`: `--moe-cache-mib`,
+`--moe-cache-cpu-share`) and Mantissa, all with an F16 cache, on the same texts and positions. `llama` against `ref` is how
+far llama.cpp moves from itself when its experts run elsewhere. `kld_vs_llama.py` picks this from the config's engine.
+
+These two engines write no logits as shipped. `python tools/kld/add_dump.py SOURCES` adds `--dump-logits` to a checkout made
+for the measurement, which is then built as usual; the arithmetic stays the engine's own. No numbers yet.
+
+## Comparing two quants
+
+The runs above say how faithfully an engine computes one file, not how good the file is. For two quants of one model, add
+a better one as the reference: `--hq-gguf UD-Q4_K_XL.gguf --hq-gpu --also gyro:gyro.json` scores the config's own file and
+the one in `gyro.json` against llama.cpp on the Q4, on the same texts and positions.
+
 ## Reading the report
 
 `kld-out/report.md` (and `report.json`): one table per pair, by text and in all; Mantissa's two paths; `long` by depth;

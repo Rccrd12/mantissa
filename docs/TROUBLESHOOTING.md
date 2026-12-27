@@ -13,7 +13,7 @@ full the GPU is. Most of what follows starts from what it shows.
 ## Answers are slow
 
 What to expect: on an 8 GB RTX 5070 Laptop with 32 GB of RAM, Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at about
-113 tok/s and chats at 72-97 tok/s. Code is always the fastest, because the drafter guesses more of it right.
+109 tok/s, chats at 85 and writes prose at 72. Code is faster than prose because the drafter guesses more of it right.
 `./mantissa.sh --bench` (Windows: `START-MANTISSA.bat --bench`) runs a standard test you can compare with the
 [README's numbers](../README.md#speed-at-a-glance) and with other people's [speed reports](https://github.com/Rccrd12/mantissa/issues?q=label%3Aspeed-report).
 
@@ -21,10 +21,10 @@ What to expect: on an 8 GB RTX 5070 Laptop with 32 GB of RAM, Qwen4-35B-A3B GSQ-
 | --- | --- |
 | **The GPU's memory is full.** On Windows the driver moves GPU memory to system RAM instead of failing, and the decode falls to a few tok/s, often from the second answer on. | Close other programs that use the GPU (games, another model server, a browser with heavy tabs). Raise **VRAM kept free** on the Models page (Engine settings), or `--vram-reserve-mib 1500` in the config's `"args"`. |
 | **The RAM is full.** The experts that don't fit on the GPU need their RAM: 11.3 GiB for Qwen4 GSQ-RCO IQ3_XXS, 16.2 GiB for UD-IQ4_XS. With UD-IQ4_XS on a 32 GB PC Windows starts paging the engine out. | Switch to GSQ-RCO IQ3_XXS on the Models page (it is what the setup recommends under 10 GB of VRAM), or close programs that hold a lot of RAM. |
-| **16 GB of RAM.** Part of the experts is read from the SSD as the answer needs them. | Expected: Qwen4 GSQ-RCO IQ3_XXS decodes 33-38 tok/s in a conversation there. Keep the model on an NVMe SSD, not a hard disk or a USB drive. [The numbers](models/qwen4-35b-a3b.md#when-the-ram-is-short) |
+| **16 GB of RAM.** Part of the experts is read from the SSD as the answer needs them. | Expected: it is slower than with 32 GB. Keep the model on an NVMe SSD, not a hard disk or a USB drive. [How it works](models/qwen4-35b-a3b.md#when-the-ram-is-short) |
 | **A new topic.** The VRAM cache learns which experts the conversation uses. | Expected: it speeds up over the next answers. After a load the [warm start](SETTINGS.md#a-warm-start) already brings back the experts the last runs used. |
-| **A long conversation.** Each token reads the whole context. | Expected: Qwen4 UD-IQ4_XS decodes 50-54 tok/s at 120K tokens. Start a new chat for a new task. |
-| **Drafting off.** | Set **Drafting** to Auto on the Models page. Without it the model writes one token at a time. |
+| **A long conversation.** Each token reads the whole context. | Expected: answers slow down as it grows. Start a new chat for a new task. |
+| **Drafting off.** | Set **Drafting** to MTP on the Models page. Without it the model writes one token at a time. |
 | **Someone else's GGUF** (a fine-tune, a custom quant). | Not measured by Mantissa: it may be slower, and the drafters, trained on Qwen's own weights, may guess fewer of its tokens. Compare with one of the listed quants. |
 | **A laptop on battery or in a quiet power mode** caps the GPU's clock. | Plug it in and pick the best-performance power mode. |
 | **The defaults are not the best for this PC.** | Measure them (below). |
@@ -101,7 +101,7 @@ After any crash the engine's log, `mantissa-<model>.log` beside the config, usua
   the model to answer in English in every chat. Fixed in 2.0.1: update.
 - **The language correction** (`--setup --langfix`, a 30 MB download) lowers the scripts the language being written
   never uses. It is off by default: on Italian with Qwen4 GSQ-RCO IQ3_XXS it did not lower the errors in our test and
-  cost 8% of the speed, but it may help another language. [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b)
+  made the answers slower, but it may help another language. [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b)
 - **Say which language you want.** Settings › Global instructions (for new chats) or a chat's own instructions (its ⋯
   menu): "Always answer in Italian."
 - **A model tuned for your language** runs on the same engine: see [someone else's GGUF](#the-model-doesnt-load).

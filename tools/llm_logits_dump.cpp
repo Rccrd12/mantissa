@@ -20,6 +20,8 @@
 //                       the other positions are still read, their logits not computed)
 //   --header            start the file with int32 n_vocab, int32 n_rows (the engine's --dump-logits header)
 //   --quiet             no line per position on stdout
+//   --moe-cache-mib N   llama.cpp's cache of experts in VRAM, for the experts --ot keeps in RAM; --moe-cache-cpu-share F the
+//                       share of its misses the CPU computes, as llama.cpp's own options (a llama.cpp that has them)
 //
 // Tokenizing (no logits): llm_logits_dump --tokenize <text.txt> <model.gguf> <ids.txt> writes the text's token ids
 // (llama.cpp's tokenizer, no BOS/EOS added, special tokens not parsed) to ids.txt, whitespace-separated.
@@ -130,11 +132,22 @@ static bool eval_cb(struct ggml_tensor* t, bool ask, void*) {
     return true;
 }
 
+// (a llama.h from before the cache has no such fields: false)
+template <class P>
+static auto set_moe_cache(P& p, size_t bytes, float share, int) -> decltype((void) p.moe_cache_size, true) {
+    p.moe_cache_size = bytes;
+    p.moe_cache_cpu_share = share;
+    return true;
+}
+template <class P>
+static bool set_moe_cache(P&, size_t, float, long) { return false; }
+
 static void usage(const char* a0) {
     std::fprintf(stderr,
                  "usage: %s [--ngl N] [--ot PATTERN=BUFT[,...]] [--ubatch N] [--threads N] [--ctx N] [--fa on|off|auto]\n"
                  "          [--split-mode layer|none] [--ts a,b,c] [--main-gpu N] [--ctk TYPE] [--ctv TYPE]\n"
-                 "          [--keep-every N] [--header] [--quiet] <model.gguf> <out.bin> <token>... | @tokens.txt\n"
+                 "          [--keep-every N] [--header] [--quiet] [--moe-cache-mib N] [--moe-cache-cpu-share F]\n"
+                 "          <model.gguf> <out.bin> <token>... | @tokens.txt\n"
                  "       %s --tokenize <text.txt> <model.gguf> <ids.txt>\n",
                  a0, a0);
 }
@@ -166,6 +179,7 @@ static int tokenize_file(const char* text_path, const char* model_path, const ch
     }
     const std::string text((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
     llama_backend_init();
+    ggml_backend_load_all();
     llama_model_params mp = llama_model_default_params();
     mp.vocab_only = true;
     llama_model* model = llama_model_load_from_file(model_path, mp);
@@ -231,7 +245,8 @@ static bool add_overrides(const std::string& value, std::vector<llama_model_tens
 int main(int argc, char** argv) {
     if (argc == 5 && std::strcmp(argv[1], "--tokenize") == 0) return tokenize_file(argv[2], argv[3], argv[4]);
     int ngl = 0, ubatch = 1, threads = 0, n_ctx = 0, main_gpu = 0;
-    int64_t keep_every = 1;
+    int64_t keep_every = 1, moe_mib = 0;
+    float moe_share = 0.0f;
     bool header = false, quiet = false;
     ggml_type type_k = GGML_TYPE_F16, type_v = GGML_TYPE_F16;
     std::string fa = "auto", split = "layer";
@@ -260,6 +275,8 @@ int main(int argc, char** argv) {
         else if (a == "--ctk") { if (!kv_type(v, type_k)) return 2; }
         else if (a == "--ctv") { if (!kv_type(v, type_v)) return 2; }
         else if (a == "--keep-every") keep_every = std::max<int64_t>(1, std::atoll(v));
+        else if (a == "--moe-cache-mib") moe_mib = std::atoll(v);
+        else if (a == "--moe-cache-cpu-share") moe_share = (float) std::atof(v);
         else if (a == "--ts") {
             for (const char* p = v; *p;) {
                 ts.push_back((float) std::atof(p));
@@ -332,6 +349,10 @@ int main(int argc, char** argv) {
     cp.no_perf  = true;
     cp.type_k   = type_k;
     cp.type_v   = type_v;
+    if (moe_mib > 0 && !set_moe_cache(cp, (size_t) moe_mib << 20, moe_share, 0)) {
+        std::fprintf(stderr, "llm_logits_dump: this llama.cpp has no cache of experts\n");
+        return 2;
+    }
     if (threads > 0) {
         cp.n_threads = threads;
         cp.n_threads_batch = threads;
