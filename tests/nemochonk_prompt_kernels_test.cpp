@@ -261,6 +261,50 @@ static void test_indexer() {
     CHECK(worst(got, want) < 1e-3);   // (a token's row past its positions: untouched)
 }
 // k_idx_scores_64: every token at every position
+// k_hc_turn: a write of the streams, then one or two reads
+static void test_streams() {
+    constexpr int S = 4;
+    const int n = 1100, T = 2;   // (more than a round of the block's threads)
+    const float eps = 1e-6f;
+    const auto old = rnd((size_t) T * S * n), mix = rnd(S * S), w = rnd(S), u = rnd((size_t) T * n);
+    const std::vector<float> rw[2] = {rnd(S), rnd(S)}, norm[2] = {rnd(n), rnd(n)};
+    auto want = old;
+    std::vector<float> wy[2] = {std::vector<float>((size_t) T * n), std::vector<float>((size_t) T * n)};
+    for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < n; ++i)
+            for (int s = 0; s < S; ++s) {
+                double v = (double) w[s] * u[(size_t) t * n + i];
+                for (int k = 0; k < S; ++k) v += (double) mix[s * S + k] * old[((size_t) t * S + k) * n + i];
+                want[((size_t) t * S + s) * n + i] = (float) v;
+            }
+        for (int r = 0; r < 2; ++r) {
+            std::vector<double> v(n);
+            double ss = 0;
+            for (int i = 0; i < n; ++i) {
+                for (int s = 0; s < S; ++s) v[i] += (double) rw[r][s] * want[((size_t) t * S + s) * n + i];
+                ss += v[i] * v[i];
+            }
+            for (int i = 0; i < n; ++i) wy[r][(size_t) t * n + i] = (float) (v[i] / std::sqrt(ss / n + eps) * norm[r][i]);
+        }
+    }
+    const auto off = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double d = 0;
+        for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::fabs((double) a[i] - b[i]));
+        return d;
+    };
+    for (int reads = 1; reads <= 2; ++reads) {
+        auto st = old;
+        std::vector<float> y[2] = {std::vector<float>((size_t) T * n), std::vector<float>((size_t) T * n)};
+        const nemo::HcRead r0{rw[0].data(), norm[0].data(), y[0].data()}, r1{rw[1].data(), norm[1].data(), y[1].data()};
+        launch(T, 1, 256, [&] {
+            if (reads == 1) nemo::k_hc_turn<1>(st.data(), n, mix.data(), w.data(), u.data(), r0, {}, eps);
+            else nemo::k_hc_turn<2>(st.data(), n, mix.data(), w.data(), u.data(), r0, r1, eps);
+        });
+        CHECK(off(st, want) < 1e-5);
+        for (int r = 0; r < reads; ++r) CHECK(off(y[r], wy[r]) < 1e-5);
+    }
+}
+
 static void test_indexer_square() {
     constexpr int H = 4, D = 128;
     const int T = 18, P = 70, sst = 72;
@@ -292,6 +336,7 @@ int main() {
     test_attention_tiles();
     test_indexer();
     test_indexer_square();
+    test_streams();
     std::printf(fails ? "%d FAILED\n" : "nemochonk_prompt_kernels_test: ok\n", fails);
     return fails ? 1 : 0;
 }

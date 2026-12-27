@@ -792,6 +792,7 @@ static std::vector<int> parse_ids(const std::string& s0) {
 // (Engine::lend_for) - half a gigabyte that the answer's experts have back
 struct RowBufs {
     int TMAX = 16, RMAX = 16;   // the rows of a dense product, of an expert's
+    int XMAX = 16;              // and of x_b and y_b: a prompt keeps them for the whole pass
     float *streams_b = nullptr, *sc_b = nullptr, *y_b = nullptr, *f_b = nullptr, *lat_b = nullptr, *acc_b = nullptr,
           *dcpu_b = nullptr;
     float *x_b = nullptr, *mix_b = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr, *ba = nullptr, *bb = nullptr,
@@ -2183,7 +2184,9 @@ struct Engine : RowBufs {
         take(b.lat_b, P * lt);
         take(b.acc_b, P * lt);
         take(b.dcpu_b, T * lt);
-        for (float** p : {&b.sc_b, &b.y_b, &b.f_b, &b.x_b, &b.mix_b}) take(*p, T * e);
+        for (float** p : {&b.sc_b, &b.f_b, &b.mix_b}) take(*p, T * e);
+        b.XMAX = prompt ? P : T;
+        for (float** p : {&b.y_b, &b.x_b}) take(*p, b.XMAX * e);
         take(b.bq, std::max((size_t) T * n_expert, (size_t) m * row_w[0]) * 4);   // (the routers' too)
         float** mix[6] = {&b.bk, &b.bv, &b.ba, &b.bb, &b.bg, &b.bo};
         for (int i = 0; i < 6; ++i) take(*mix[i], (size_t) m * row_w[i + 1] * 4);
@@ -3892,20 +3895,24 @@ struct Engine : RowBufs {
         k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_at(c), n_stream, E, l.hc_moe_read, l.pre_exp_norm, sc_b, eps,
                                             (size_t) n_stream * E, E);
     }
-    // a layer's mixer: its read, the mixer at positions p .., its write
-    void layer_mix(int li, int T, int p, int c = 0) {
+    // a layer's mixer: its read (unless x_b has it), the mixer at positions p .., its write (y: and the ffn's read, into y_b)
+    void layer_mix(int li, int T, int p, int c = 0, bool have = false, bool y = false) {
         Layer& l = L[li];
         // (each token a block row: the same operations as a launch a token)
         const size_t sst = (size_t) n_stream * E;
-        k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_at(c), n_stream, E, l.hc_attn_read, l.attn_norm, x_b, eps, sst, E);
+        if (!have) k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_at(c), n_stream, E, l.hc_attn_read, l.attn_norm, x_b, eps, sst, E);
         if (l.mixer == Mixer::Gdp) gdp_batch(l, T);
         else mqa_batch(l, T, p);
-        k_hc_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_at(c), n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b, sst, E);
+        if (y)
+            nemo::k_hc_turn<1><<<T, 256, 0, s>>>(streams_at(c), E, l.hc_attn_mix, l.hc_attn_write, mix_b,
+                                                {l.hc_ffn_read, l.ffn_norm, y_b}, {}, eps);
+        else
+            k_hc_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_at(c), n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b, sst, E);
     }
-    // the ffn's read (and a dense ffn)
-    void layer_ffn(int li, int T, int c = 0) {
+    // the ffn's read, unless y_b has it (and a dense ffn)
+    void layer_ffn(int li, int T, int c = 0, bool have = false) {
         Layer& l = L[li];
-        if (l.ffn != Ffn::None)
+        if (l.ffn != Ffn::None && !have)
             k_hc_read<<<dim3(1, T), TB, 0, s>>>(streams_at(c), n_stream, E, l.hc_ffn_read, l.ffn_norm, y_b, eps,
                                                 (size_t) n_stream * E, E);
         if (l.ffn == Ffn::Dense) {
@@ -3925,6 +3932,16 @@ struct Engine : RowBufs {
         if (l.ffn == Ffn::None) return;
         k_hc_write<<<dim3(nblk(E), T), TB, 0, s>>>(streams_at(c), n_stream, E, l.hc_ffn_mix, l.hc_ffn_write, f_b,
                                                    (size_t) n_stream * E, E);
+    }
+    // the same, and what the next layer reads first: its mixer's input into x_b, its routers' into sc_b
+    void layer_turn(int li, int T, int c) {
+        const Layer &l = L[li], &nx = L[li + 1];
+        const nemo::HcRead mix{nx.hc_attn_read, nx.attn_norm, x_b};
+        if (nx.ffn == Ffn::Moe)
+            nemo::k_hc_turn<2><<<T, 256, 0, s>>>(streams_at(c), E, l.hc_ffn_mix, l.hc_ffn_write, f_b, mix,
+                                                {nx.hc_moe_read, nx.pre_exp_norm, sc_b}, eps);
+        else
+            nemo::k_hc_turn<1><<<T, 256, 0, s>>>(streams_at(c), E, l.hc_ffn_mix, l.hc_ffn_write, f_b, mix, {}, eps);
     }
     // the work fn queues, captured into a CUDA graph the first time and replayed after (one launch for all of it)
     std::vector<cudaGraphExec_t> g_pre, g_post;   // [T][layer], T up to GRAPH_T
@@ -4172,8 +4189,13 @@ struct Engine : RowBufs {
         lend_for(T);
         struct Back {   // (whatever way it ends: a generated token's buffers)
             Engine* e;
-            ~Back() { if (e->lending) e->RowBufs::operator=(e->tok_bufs); }
-        } back{this};
+            float *x, *y;
+            ~Back() {
+                e->x_b = x;
+                e->y_b = y;
+                if (e->lending) e->RowBufs::operator=(e->tok_bufs);
+            }
+        } back{this, x_b, y_b};
         struct Part { int c, n; const Mark* m; };   // (n tokens from c on; m: the mark at their end)
         std::vector<Part> parts;
         size_t mk = 0;
@@ -4192,17 +4214,32 @@ struct Engine : RowBufs {
         for (const Part& a : parts) put_streams(toks + a.c, a.n, p + a.c, a.c);
         rows_ahead.end();
         size_t at = 0;   // (where a layer's states go in a checkpoint)
+        // The streams are 48 KB a token, and a layer went over them seven times.  A write and the reads after it are one trip
+        // where the reads have room for the whole pass, x_b and y_b then a part's rows of it
+        const bool turns = n_stream == 4 && E % 4 == 0 && E <= 4096 && XMAX >= T;
+        const auto rows_of = [&](const Part& a) {
+            if (!turns) return;
+            x_b = back.x + (size_t) a.c * E;
+            y_b = back.y + (size_t) a.c * E;
+        };
+        bool have = false;   // (the layer before left this one's x_b and, for experts, its routers queued)
         for (int li = 0; li < n_layer; ++li) {
             Layer& l = L[li];
             const bool moe = l.ffn == Ffn::Moe;
             if (stop && *stop) return false;
+            const bool y = turns && l.ffn != Ffn::None, turn = y && li + 1 < n_layer;
             if (moe) {
-                for (const Part& a : parts) { moe_read(li, a.n, a.c); moe_route(li, a.n, a.c); }
+                for (const Part& a : parts) {
+                    if (have) break;
+                    moe_read(li, a.n, a.c);
+                    moe_route(li, a.n, a.c);
+                }
                 CK(cudaEventRecord(ev_route, s));
                 cudaStreamQuery(s);   // (Windows: off to the GPU now)
             }
             for (const Part& a : parts) {
-                layer_mix(li, a.n, p + a.c, a.c);
+                rows_of(a);
+                layer_mix(li, a.n, p + a.c, a.c, have, y);
                 if (a.m && l.mixer == Mixer::Gdp) ckpt_layer(a.m->c, l, at);
             }
             send(s);
@@ -4215,13 +4252,22 @@ struct Engine : RowBufs {
                 moe_grouped(l, li, T);
             }
             for (const Part& a : parts) {
-                layer_ffn(li, a.n, a.c);
+                rows_of(a);
+                layer_ffn(li, a.n, a.c, y);
                 if (moe) { moe_shared(li, a.n); moe_post(li, a.n, a.c); }
-                layer_back(li, a.n, a.c);
+                if (!turn) {
+                    layer_back(li, a.n, a.c);
+                    continue;
+                }
+                layer_turn(li, a.n, a.c);
+                if (L[li + 1].ffn == Ffn::Moe) moe_route(li + 1, a.n, a.c);
             }
+            have = turn;
             if (on_pass) on_pass(p + (int) ((long long) T * (li + 1) / (n_layer + 1)));
         }
         pos = p + T;
+        x_b = back.x;
+        y_b = back.y;
         for (const Part& a : parts) {
             const bool last = a.c + a.n == T;
             if (mtp) {

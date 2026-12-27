@@ -619,4 +619,82 @@ __global__ void __launch_bounds__(256) k_idx_scores_64(const float* __restrict__
     *(float4*) (sc + (size_t) t * sst + p) = o;
 }
 
+// ---- the wide residual ----
+
+// a read of the four streams: y = rms(sum_s w[s] streams_s) * norm
+struct HcRead { const float *w, *norm; float* y; };
+
+// What a sublayer leaves and the next ones start from, in one trip over the streams: for the token of each block,
+// streams_s = sum_k mix[s][k] streams_k + w[s] u, then READS reads of what they are now.  A launch for each went over the
+// VRAM four times.  streams [T][4][n], u and the y's [T][n], n (at most 4096) a multiple of 4
+template <int READS>
+__global__ void __launch_bounds__(256) k_hc_turn(float* __restrict__ streams, int n, const float* __restrict__ mix,
+                                                 const float* __restrict__ w, const float* __restrict__ u, HcRead r0, HcRead r1,
+                                                 float eps) {
+    constexpr int S = 4, M = 4;
+    __shared__ float red[READS][8];
+    const HcRead rd[2] = {r0, r1};
+    const int tid = threadIdx.x, lane = tid & 31;
+    const size_t at = (size_t) blockIdx.x * n;
+    float4* const st = (float4*) (streams + at * S);
+    const auto add = [](float4& y, float a, const float4& x) {
+        y.x += a * x.x;
+        y.y += a * x.y;
+        y.z += a * x.z;
+        y.w += a * x.w;
+    };
+    float4 x[M][S], y[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const int i = tid + 256 * m;
+        const bool on = i * 4 < n;
+#pragma unroll
+        for (int s = 0; s < S; ++s) x[m][s] = on ? st[s * (n / 4) + i] : float4{0.0f, 0.0f, 0.0f, 0.0f};
+        y[m] = on ? ((const float4*) (u + at))[i] : float4{0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    float4 v[READS][M];
+    float ss[READS];
+#pragma unroll
+    for (int r = 0; r < READS; ++r) ss[r] = 0.0f;
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const int i = tid + 256 * m;
+#pragma unroll
+        for (int r = 0; r < READS; ++r) v[r][m] = float4{0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            float4 now = {w[s] * y[m].x, w[s] * y[m].y, w[s] * y[m].z, w[s] * y[m].w};
+#pragma unroll
+            for (int k = 0; k < S; ++k) add(now, mix[s * S + k], x[m][k]);
+            if (i * 4 < n) st[s * (n / 4) + i] = now;
+#pragma unroll
+            for (int r = 0; r < READS; ++r) add(v[r][m], rd[r].w[s], now);
+        }
+#pragma unroll
+        for (int r = 0; r < READS; ++r)
+            ss[r] += v[r][m].x * v[r][m].x + v[r][m].y * v[r][m].y + v[r][m].z * v[r][m].z + v[r][m].w * v[r][m].w;
+    }
+#pragma unroll
+    for (int r = 0; r < READS; ++r) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss[r] += __shfl_xor_sync(0xffffffffu, ss[r], o);
+        if (lane == 0) red[r][tid >> 5] = ss[r];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int r = 0; r < READS; ++r) {
+        float q = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q += red[r][i];
+        q = rsqrtf(q / n + eps);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const int i = tid + 256 * m;
+            if (i * 4 >= n) break;
+            const float4 g = ((const float4*) rd[r].norm)[i];
+            ((float4*) (rd[r].y + at))[i] = {v[r][m].x * q * g.x, v[r][m].y * q * g.y, v[r][m].z * q * g.z, v[r][m].w * q * g.w};
+        }
+    }
+}
+
 }   // namespace nemo
