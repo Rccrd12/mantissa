@@ -2879,7 +2879,7 @@ struct Engine {
         want = std::min(want, free_b > ((size_t) 300 << 20) ? free_b - ((size_t) 300 << 20) : 0);
         plan_slots(want);
         bool all_pinned = true;
-        for (auto& l : L) all_pinned &= l.pinned;
+        for (auto& l : L) all_pinned &= l.dense || l.pinned;   // (a dense layer has no experts to pin)
         if (n_slots == 0 && !all_pinned) die("no room for an expert cache, and the experts are not in pinned memory");
         if (n_slots == 0) mm_experts = false;   // (experts read in place over PCIe: no padding after them for MMQ)
         if (n_slots > 0) {
