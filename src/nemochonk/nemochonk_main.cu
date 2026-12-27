@@ -4027,6 +4027,7 @@ struct Engine : RowBufs {
                     CK(cudaMemcpyAsync(h_score.data(), sc_logits, (size_t) n * n_vocab * 4, cudaMemcpyDeviceToHost, s));
                     CK(cudaStreamSynchronize(s));
                     for (int t = 0; t < n; ++t) score_row(p + a.c + t0 + t, h_score.data() + (size_t) t * n_vocab);
+                    head_look(n);
                     if (last && t0 + n == a.n)
                         std::memcpy(h_logits.data(), h_score.data() + (size_t) (n - 1) * n_vocab, (size_t) n_vocab * 4);
                 }
@@ -4172,6 +4173,35 @@ struct Engine : RowBufs {
         sc_hid = dalloc((size_t) SCORE_ROWS * E);
         sc_logits = dalloc((size_t) SCORE_ROWS * n_vocab);
         h_score.resize((size_t) SCORE_ROWS * n_vocab);
+    }
+
+    // --score-from: h_score's n rows again as an answer has them, the head in two passes (trunk_head.cuh), and what is missing
+    struct { long rows = 0, first = 0, some = 0, kept = 0, off = 0; } looked;
+    void head_look(int n) {
+        if (head_w.type != nemo::Q6_K_TILES && head_w.type != nemo::Q5_K_TILES) return;
+        std::vector<float> two((size_t) n * n_vocab);
+        const bool every = std::exchange(every_score, false);
+        head_lin(sc_hid, sc_logits, n, n_vocab);
+        every_score = every;
+        CK(cudaMemcpyAsync(two.data(), sc_logits, two.size() * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        std::vector<int> best;
+        for (size_t t = 0; t < (size_t) n; ++t) {
+            const float *a = h_score.data() + t * n_vocab, *b = two.data() + t * n_vocab;
+            g4cpu::largest(a, n_vocab, 64, best);
+            ++looked.rows;
+            looked.first += b[best[0]] == -INFINITY;
+            looked.some += std::any_of(best.begin(), best.end(), [&](int i) { return b[i] == -INFINITY; });
+            for (int i = 0; i < n_vocab; ++i) {
+                looked.kept += b[i] != -INFINITY;
+                looked.off += b[i] != -INFINITY && b[i] != a[i];
+            }
+        }
+    }
+    void head_looked() const {
+        if (looked.rows == 0) return;
+        std::fprintf(stderr, "nemochonk: the head in two passes, %ld rows: the best word missing in %ld, one of the best 64 in %ld; %.0f words a "
+                     "row kept, %ld of them with another score\n", looked.rows, looked.first, looked.some, (double) looked.kept / looked.rows, looked.off);
     }
 
     // the head for T positions q0 ..: toks[t] the token after position q0 + t, hin's row t the trunk's (or the head's
@@ -4706,6 +4736,7 @@ int main(int argc, char** argv) {
                             (r.nll_pf + r.nll_tl) / std::max(1L, r.n_pf + r.n_tl),
                             std::exp((r.nll_pf + r.nll_tl) / std::max(1L, r.n_pf + r.n_tl)), r.secs);
                 std::fflush(stdout);
+                e.head_looked();
             };
             auto cmp = [&](const char* name, const Pass& a, const Pass& b) {
                 double worst = 0, sum = 0;

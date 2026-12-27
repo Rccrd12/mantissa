@@ -4,8 +4,8 @@
 // It is the largest matrix of a token, 661 MB in Q6_K for 262,144 words of which the sampler looks at 64.  A first pass reads
 // the two high bits of each weight and the scales, 82 bytes of a block's 210 (Q5_K: 80 of 176), and scores every word roughly,
 // the low bits taken as their mean.  The best `want` of a row get their score from all of the bits, the same float operations
-// as k_trunk with TrunkQ6Laid or TrunkQ45<true>, so the same bits; the others get -inf.  The idea is this repository's own, from Qwen4's head
-// (include/strata/kernels/head2.hpp).
+// as k_trunk with TrunkQ6Laid or TrunkQ45<true>, so the same bits; the others get -inf.  The idea is this repository's own, from
+// Qwen4's head; mantissa-nemochonk --score-from says what the first pass misses of a text's best words.
 //
 // tests/nemochonk_trunk_kernels_test.cpp runs the kernels on the CPU.
 #pragma once
