@@ -360,7 +360,7 @@ def strada(a, last=2.5):
             k = con.execute("SELECT start, end, shortName, gridX * gridY * gridZ FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE start >= ? ORDER BY end, start",
                             (end - int(last * 1e9),)).fetchall()
             con.close()
-            rounds = sum(names.get(x[2], "").startswith("head2_rough") for x in k) or 1
+            rounds = max(1, round(sum(names.get(x[2], "").startswith("doorbell_publish") for x in k) / 40))   # (one a layer)
             at, idle, by, prev = k[0][0], 0, {}, "-"
             for x, y, n, grid in k:
                 n = names.get(n, "?").replace("_kernel", "")
