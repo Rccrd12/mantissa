@@ -30,6 +30,9 @@ constexpr int EXPERT_Q8 = 16;
 bool expert_q8_supported(int type);
 void expert_q8(int type, const unsigned char* const* w, int n, long weights, void* y, std::size_t stride, CUstream_st* stream);
 
+/// Whether the card has mma.sync as the kernels here use it: Ampere on.
+bool tensor_cores();
+
 /// The rows of a prompt through several experts of one of Gyro's types on the tensor cores: rows[i] of them with w[i], one after
 /// another, row r being x's row pick[r] (on the GPU; r itself for nullptr).  q, s: x as expert_tiles_quant makes it.  With
 /// out_s the products come activated, rotated by signs [n_out] (unless nullptr) and rounded, as q and s are: out int8

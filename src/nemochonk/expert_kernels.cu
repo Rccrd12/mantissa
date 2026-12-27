@@ -199,7 +199,7 @@ void expert_q8(int type, const unsigned char* const* w, int n, long weights, voi
     }
 }
 
-static bool tensor_cores() {   // (mma.sync's m16n8k32: Ampere on)
+bool tensor_cores() {
     static const bool cores = [] {
         int d = 0, v = 0;
         check(cudaGetDevice(&d));

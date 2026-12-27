@@ -3,6 +3,7 @@
 // plain loops.  No GPU needed.
 #include "cuda_on_cpu.hpp"
 #include "prompt_kernels.cuh"
+#include "attn_tiles.cuh"
 
 static int fails = 0;
 #define CHECK(x)                                                              \
@@ -194,6 +195,46 @@ static void test_attention() {
     CHECK(worst(got, want) < 2e-3);
 }
 
+// k_attn_tiles: the two kernels above in one, its queries and weights as halves
+static void test_attention_tiles() {
+    constexpr int H = 16, D = 256;
+    const float scale = 1.0f / 16;
+    // (n0: a token's positions at first; k: the most it reads - fewer than the warps' steps, a few more, many)
+    for (const auto& [T, n0, k] : {std::array{2, 5, 40}, {2, 290, 340}, {1, 900, 700}}) {
+        const int P = n0 + T + 30;
+        const auto q = rnd((size_t) T * H * D, 3.0f);
+        const auto K = rnd_half((size_t) P * D), V = rnd_half((size_t) P * D);
+        std::vector<int> idx((size_t) T * k);
+        for (int& i : idx) i = (int) (rng() % P);
+        std::vector<float> want((size_t) T * H * D), got(want.size());
+        for (int t = 0; t < T; ++t) {
+            const int cnt = std::min(n0 + t, k);
+            for (int h = 0; h < H; ++h) {
+                std::vector<double> e(cnt);
+                double top = -1e30, z = 0;
+                for (int j = 0; j < cnt; ++j) {
+                    double v = 0;
+                    for (int d = 0; d < D; ++d)
+                        v += (double) q[((size_t) t * H + h) * D + d] * __half2float(K[(size_t) idx[(size_t) t * k + j] * D + d]);
+                    top = std::max(top, e[j] = v * scale);
+                }
+                for (double& v : e) z += v = std::exp(v - top);
+                for (int d = 0; d < D; ++d) {
+                    double o = 0;
+                    for (int j = 0; j < cnt; ++j) o += e[j] * __half2float(V[(size_t) idx[(size_t) t * k + j] * D + d]);
+                    want[((size_t) t * H + h) * D + d] = (float) (o / z);
+                }
+            }
+        }
+        launch(T, 1, 256, [&] {
+            nemo::k_attn_tiles(q.data(), K.data(), V.data(), idx.data(), got.data(), n0, k, scale, (size_t) H * D, k, (size_t) H * D);
+        });
+        double off = 0;
+        for (size_t i = 0; i < got.size(); ++i) off = std::max(off, std::fabs((double) got[i] - want[i]));
+        CHECK(off < 3e-3);   // (values up to 2: a half's rounding)
+    }
+}
+
 static void test_indexer() {
     constexpr int H = 4, D = 128;
     const int T = 2, n0 = 150, per = 10, P = n0 + T;
@@ -245,6 +286,7 @@ int main() {
     test_gdp();
     test_router();
     test_attention();
+    test_attention_tiles();
     test_indexer();
     test_indexer_square();
     std::printf(fails ? "%d FAILED\n" : "nemochonk_prompt_kernels_test: ok\n", fails);

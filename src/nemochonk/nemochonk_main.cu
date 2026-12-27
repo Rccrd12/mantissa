@@ -80,6 +80,7 @@
 #include <vector>
 
 #include "prompt_kernels.cuh"
+#include "attn_tiles.cuh"
 #include "token_kernels.cuh"
 #include "expert_kernels.hpp"
 #include "trunk_kernels.hpp"
@@ -836,6 +837,8 @@ struct Engine : RowBufs {
     // attention over the indexer's top k positions only, listed in order (a_idx), instead of over every position with
     // the others masked (--check-attn compares the two) - the same sums but the softmax's denominator
     bool attn_idx = true;
+    // a prompt's attention on the tensor cores (nemo::k_attn_tiles; NEMO_ATTN_TILES=0: k_attn_scores_16 and k_attn_out_16)
+    bool attn_tiles = env_int("NEMO_ATTN_TILES", 1, 0, 1) != 0;
     int* a_idx = nullptr;
     float *pv_z = nullptr, *pv_part = nullptr;   // (a generated token's indexed attention: k_pv_split)
     void* q8 = nullptr;
@@ -2999,15 +3002,17 @@ struct Engine : RowBufs {
         const float scale = 1.0f / std::sqrt((float) head), isc = 1.0f / std::sqrt((float) (idx_dim * idx_heads));
         const int last = p + T;   // (the batch's last token reads this many positions)
         // (attn_idx: a token's scores a row of its top k, not of every position - more tokens at once at long contexts)
-        int tc = (int) std::max<size_t>(1, std::min<size_t>(T, p_attn_bytes / attn_token_bytes(last)));
+        const bool tiles = n_head == 16 && head == 256, cores = tiles && attn_idx && attn_tiles && nemo::tensor_cores();
+        // (on the tensor cores a token's scores never leave its block)
+        const size_t token = attn_token_bytes(last) - (cores ? (size_t) std::min(last, idx_top_k) * n_head * 4 : 0);
+        int tc = (int) std::max<size_t>(1, std::min<size_t>(T, p_attn_bytes / token));
         if (tc < T && tc > 16) tc = tc / 16 * 16;   // (k_idx_scores_64's blocks)
-        const bool tiles = n_head == 16 && head == 256;
         for (int t0 = 0; t0 < T; t0 += tc) {
             const int n = std::min(tc, T - t0), n0 = p + t0 + 1, nmax = n0 + n - 1;
             if (attn_idx) {
                 const int k = idx_top_k, ks = std::min(nmax, k);   // (ks: a token's row of scores)
                 float* sc = (float*) p_attn;
-                float* isc_b = sc + (size_t) n * n_head * ks;
+                float* isc_b = sc + (cores ? 0 : (size_t) n * n_head * ks);
                 const size_t row = (size_t) (nmax + 3) / 4 * 4;   // (an indexer's scores, whole float4s)
                 int* ix = (int*) (isc_b + n * row);
                 uint8_t* kp = (uint8_t*) (ix + (size_t) n * ks);
@@ -3034,6 +3039,11 @@ struct Engine : RowBufs {
                 // (a row's positions: its keep's, or all of them for a token at k or fewer)
                 if (square) nemo::k_tok_topk<<<n, 256, 0, s>>>(isc_b, row, ix, ks, nullptr, n0);
                 else k_keep_idx<<<n, 1024, 0, s>>>(idx ? kp : nullptr, n0, ks, ix, (size_t) nmax, (size_t) ks);
+                if (cores) {
+                    nemo::k_attn_tiles<<<n, 256, 0, s>>>(bq + (size_t) t0 * nq, l.Kc, l.Vc, ix, bo + (size_t) t0 * nq, n0, ks,
+                                                         scale, (size_t) nq, (size_t) ks, (size_t) nq);
+                    continue;
+                }
                 if (tiles) {
                     nemo::k_attn_scores_16<<<dim3((ks + 511) / 512, n), 256, 0, s>>>(
                         bq + (size_t) t0 * nq, l.Kc, ix, sc, n0, ks, 64, scale, (size_t) nq, (size_t) ks, (size_t) n_head * ks);

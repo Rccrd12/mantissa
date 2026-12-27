@@ -111,6 +111,22 @@ template <class T> static T __shfl_down_sync(unsigned, T v, int o) { return warp
     }
     t_warp->sync.arrive_and_wait();
 }
+// mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, c += a b: a [16][16], b [16][8], c [16][8]
+[[maybe_unused]] static void cpu_mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    const int lane = threadIdx.x & 31;
+    const uint32_t mine[6] = {a[0], a[1], a[2], a[3], b0, b1};
+    std::copy(mine, mine + 6, t_warp->m[lane]);
+    t_warp->sync.arrive_and_wait();
+    for (int l = 0; l < 4; ++l) {
+        const int row = lane / 4, col = lane % 4 * 2 + l % 2;
+        for (int k = 0; k < 8; ++k) {   // (words of two)
+            const uint32_t x = t_warp->m[row * 4 + k % 4][k / 4 * 2 + l / 2], y = t_warp->m[col * 4 + k % 4][4 + k / 4];
+            for (int i = 0; i < 2; ++i)
+                c[l] += __half2float({(uint16_t) (x >> (16 * i))}) * __half2float({(uint16_t) (y >> (16 * i))});
+        }
+    }
+    t_warp->sync.arrive_and_wait();
+}
 [[maybe_unused]] static void __syncwarp() { t_warp->sync.arrive_and_wait(); }
 static void __syncthreads() { t_block->arrive_and_wait(); }
 template <class T> static T __ldcv(const T* p) {
