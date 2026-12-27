@@ -1,10 +1,9 @@
-// include/strata/platform/cpu_rest.hpp - a wait that rests the core instead of spinning, where the CPU has UMWAIT (Intel
-// since Alder Lake; its Atom line since Tremont).  On a laptop the CPU and the GPU share their power: eight workers that
-// spin between two layers leave the GPU 50 W of the 70 it could draw.
+// include/strata/platform/cpu_rest.hpp - a wait that rests the core instead of spinning, where the CPU can wait for a write
+// to an address (UMWAIT: Intel since Alder Lake, its Atom line since Tremont).
 //
-// MANTISSA_CPU_REST, a sum: 1 the pool's workers between two batches, 2 the host waiting for the pool, 4 the host waiting
-// for the GPU to reach a layer, 8 the lighter sleep (C0.1: a faster wake, less saved), 16 the host waiting for a window's or
-// a draft's end.  0 or unset: they spin as before.
+// A laptop's CPU and GPU share their power: eight workers that spin between two layers left the GPU 50 W of the 60-70 it
+// draws when they rest.  Qwen4 35B A3B's rounds took 6% less, prose and code alike (Gyro-M-fast with the MTP, Core Ultra 9
+// 285H and RTX 5070 Laptop).  A core wakes within a microsecond of the write.  MANTISSA_CPU_REST=0: they spin.
 #pragma once
 
 #include "strata/platform/cpu_relax.hpp"
@@ -15,53 +14,57 @@
 #if defined(STRATA_X86)
 #if defined(_MSC_VER)
 #include <intrin.h>
+#define STRATA_WAITPKG
 #else
 #include <cpuid.h>
 #include <x86intrin.h>
+#define STRATA_WAITPKG __attribute__((target("waitpkg")))
 #endif
+#else
+#define STRATA_WAITPKG
 #endif
 
-inline int strata_rest_mask() {
-    static const int mask = [] {
+inline bool strata_cpu_rests() {
+    static const bool on = [] {
         const char* v = std::getenv("MANTISSA_CPU_REST");
-        const int m = v ? std::atoi(v) : 0;
-#if defined(STRATA_X86)
+        if (v != nullptr && *v == '0') return false;
         unsigned c = 0;
-#if defined(_MSC_VER)
+#if defined(STRATA_X86) && defined(_MSC_VER)
         int r[4];
         __cpuidex(r, 0, 0);
         if (r[0] >= 7) { __cpuidex(r, 7, 0); c = (unsigned) r[2]; }
-#else
+#elif defined(STRATA_X86)
         unsigned a = 0, b = 0, d = 0;
         if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) c = 0;
 #endif
-        return ((c >> 5) & 1u) != 0 ? m : 0;   // CPUID.(EAX=7,ECX=0):ECX.WAITPKG
-#else
-        return 0 * m;
-#endif
+        return ((c >> 5) & 1u) != 0;   // CPUID.(EAX=7,ECX=0):ECX.WAITPKG
     }();
-    return mask;
+    return on;
 }
 
-#if defined(STRATA_X86) && !defined(_MSC_VER)
-__attribute__((target("waitpkg")))
-#endif
-inline void strata_cpu_rest(const volatile void* word, uint32_t was) {
+STRATA_WAITPKG inline void strata_cpu_rest(const volatile void* word, uint32_t was) {
 #if defined(STRATA_X86)
     // armed first, read again after: a write between the two is seen by one or the other
     _umonitor(const_cast<void*>(word));
-    if (*(const volatile uint32_t*) word == was) (void) _umwait((strata_rest_mask() & 8) ? 1u : 0u, __rdtsc() + 30000);   // ~10 us at most
+    if (*(const volatile uint32_t*) word == was) (void) _umwait(0, __rdtsc() + 30000);   // some 10 us at most
 #else
     (void) word;
     (void) was;
-    strata_cpu_pause();
 #endif
 }
 
-/// One turn of a wait for *word (4 bytes) to stop being `was`: a pause, or a rest of up to some 10 us if `who` (a bit of
-/// MANTISSA_CPU_REST) rests.  Returns the pauses it stands for, for the loops that look at the clock every 1024.
-inline uint32_t strata_cpu_wait(const volatile void* word, uint32_t was, int who) {
-    if ((strata_rest_mask() & who) == 0) {
+STRATA_WAITPKG inline void strata_cpu_nap(uint32_t ticks) {
+#if defined(STRATA_X86)
+    (void) _tpause(0, __rdtsc() + ticks);
+#else
+    (void) ticks;
+#endif
+}
+
+/// One turn of a wait for *word (4 bytes) to stop being `was`: a rest until it is written, some 10 us at most, or a pause.
+/// Returns the pauses it stands for, for the loops that look at the clock every 1024.
+inline uint32_t strata_cpu_wait(const volatile void* word, uint32_t was) {
+    if (!strata_cpu_rests()) {
         strata_cpu_pause();
         return 1;
     }
@@ -69,21 +72,9 @@ inline uint32_t strata_cpu_wait(const volatile void* word, uint32_t was, int who
     return 128;
 }
 
-#if defined(STRATA_X86) && !defined(_MSC_VER)
-__attribute__((target("waitpkg")))
-#endif
-inline void strata_cpu_nap(uint32_t ticks) {
-#if defined(STRATA_X86)
-    (void) _tpause((strata_rest_mask() & 8) ? 1u : 0u, __rdtsc() + ticks);
-#else
-    (void) ticks;
-    strata_cpu_pause();
-#endif
-}
-
-/// Waits until ready() with naps of some 3 us between two questions, if the host rests there (16); else returns at once.
+/// Waits until ready() with naps of some 3 us between two questions, where the CPU can; else returns at once.
 template <class F>
 inline void strata_rest_until(const F& ready) {
-    if ((strata_rest_mask() & 16) == 0) return;
+    if (!strata_cpu_rests()) return;
     while (!ready()) strata_cpu_nap(8000);
 }

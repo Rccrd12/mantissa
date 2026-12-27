@@ -23,7 +23,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -152,7 +151,7 @@ __device__ __forceinline__ float warp_max(float x) {
 
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
-                                           Q81Block* __restrict__ y, int n_in) { STRATA_PDL_ENTRY();
+                                           Q81Block* __restrict__ y, int n_in) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float xi = x[i];
@@ -233,7 +232,7 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                        float* __restrict__ y, int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -301,7 +300,7 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                        float* __restrict__ y, int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 2;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -389,7 +388,7 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                        float* __restrict__ y, int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 16;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -470,7 +469,7 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                         float* __restrict__ y, int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = 4 * WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -565,7 +564,7 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                        float* __restrict__ y, int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -640,7 +639,7 @@ template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                        float* __restrict__ y, int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -793,7 +792,7 @@ template<typename Weight, int Qi, bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                         float* __restrict__ y, int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -1050,7 +1049,7 @@ template<typename F, int NCOLS, int NW, int ROWS>
 __launch_bounds__(NW * WARP, 1)
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                         float* __restrict__ y, int n_in, int n_out) {
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -1099,9 +1098,9 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     const dim3 threads(WARP, WARPS);
     if (n_in / F::DIV < F::BPI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        strata::kernels::pdl::launch(native_mmvq_multi_kernel<F, NCOLS, WARPS, WARPS>, blocks, threads, 0, s, w, x, y, n_in, n_out);
+        native_mmvq_multi_kernel<F, NCOLS, WARPS, WARPS><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        strata::kernels::pdl::launch(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1>, unsigned(n_out), threads, 0, s, w, x, y, n_in, n_out);
+        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
 }
 
@@ -1162,9 +1161,9 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        strata::kernels::pdl::launch(native_small_mmvq_kernel<Weight, Qi, true>, blocks, threads, 0, s, w, x, y, n_in, n_out);
+        native_small_mmvq_kernel<Weight, Qi, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        strata::kernels::pdl::launch(native_small_mmvq_kernel<Weight, Qi, false>, unsigned(n_out), threads, 0, s, w, x, y, n_in, n_out);
+        native_small_mmvq_kernel<Weight, Qi, false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -1199,7 +1198,7 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
-    strata::kernels::pdl::launch(native_quantize_q8_1_kernel, blocks, QUANT_THREADS, 0, static_cast<cudaStream_t>(stream), 
+    native_quantize_q8_1_kernel<<<blocks, QUANT_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
         x, static_cast<Q81Block*>(x_q8_1), n_total);
     launch_check();
 }
@@ -1223,9 +1222,9 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / QK < VDR * WARPS * WARP / QI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        strata::kernels::pdl::launch(native_q5_k_mmvq_kernel<true>, blocks, threads, 0, s, w, x, y, n_in, n_out);
+        native_q5_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        strata::kernels::pdl::launch(native_q5_k_mmvq_kernel<false>, unsigned(n_out), threads, 0, s, w, x, y, n_in, n_out);
+        native_q5_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -1263,9 +1262,9 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 64 < WARPS * WARP / 2) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        strata::kernels::pdl::launch(native_q2_0_mmvq_kernel<true>, blocks, threads, 0, s, w, x, y, n_in, n_out);
+        native_q2_0_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        strata::kernels::pdl::launch(native_q2_0_mmvq_kernel<false>, unsigned(n_out), threads, 0, s, w, x, y, n_in, n_out);
+        native_q2_0_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -1302,9 +1301,9 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        strata::kernels::pdl::launch(native_q3_k_mmvq_kernel<true>, blocks, threads, 0, s, w, x, y, n_in, n_out);
+        native_q3_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        strata::kernels::pdl::launch(native_q3_k_mmvq_kernel<false>, unsigned(n_out), threads, 0, s, w, x, y, n_in, n_out);
+        native_q3_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -1341,9 +1340,9 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < 4 * WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        strata::kernels::pdl::launch(native_iq4_xs_mmvq_kernel<true>, blocks, threads, 0, s, w, x, y, n_in, n_out);
+        native_iq4_xs_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        strata::kernels::pdl::launch(native_iq4_xs_mmvq_kernel<false>, unsigned(n_out), threads, 0, s, w, x, y, n_in, n_out);
+        native_iq4_xs_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -1380,9 +1379,9 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        strata::kernels::pdl::launch(native_q4_k_mmvq_kernel<true>, blocks, threads, 0, s, w, x, y, n_in, n_out);
+        native_q4_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        strata::kernels::pdl::launch(native_q4_k_mmvq_kernel<false>, unsigned(n_out), threads, 0, s, w, x, y, n_in, n_out);
+        native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -1419,9 +1418,9 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        strata::kernels::pdl::launch(native_q6_k_mmvq_kernel<true>, blocks, threads, 0, s, w, x, y, n_in, n_out);
+        native_q6_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        strata::kernels::pdl::launch(native_q6_k_mmvq_kernel<false>, unsigned(n_out), threads, 0, s, w, x, y, n_in, n_out);
+        native_q6_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }

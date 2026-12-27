@@ -21,7 +21,6 @@
 //      `rintf` differs from the reference wherever the f32 quotient rounds across a .5 boundary.
 //   3. The DEQUANTIZED value is `q * d16`, the fp16 scale, not `q * d32`.  The block stores fp16 and that is
 //      what a reader multiplies by.
-#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
@@ -46,7 +45,7 @@ constexpr int QK8_0 = 32;
 
 
 __global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
-                                     long long n_blocks) { STRATA_PDL_ENTRY();
+                                     long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     const float* xb = x + b * QK8_0;
@@ -99,7 +98,7 @@ __global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __res
 /// because a hit and a miss for the same expert on the same layer have to produce the same number.  The CPU
 /// path is the reference - C1 passes on it - so the hit path is brought to it, not the reverse.
 __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
-                                            float* __restrict__ scales, long long n_blocks) { STRATA_PDL_ENTRY();
+                                            float* __restrict__ scales, long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     const float* xb = x + b * QK8_0;
@@ -128,7 +127,7 @@ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t
 }
 
 __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
-                                    long long n_blocks) { STRATA_PDL_ENTRY();
+                                    long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     const uint8_t* blk = blocks + b * 34;
@@ -160,7 +159,7 @@ __device__ __forceinline__ int nearest_int_dev(float fval) {
 }
 
 __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
-                                     long long n_blocks) { STRATA_PDL_ENTRY();
+                                     long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     const float* xb = x + b * QK_K;
@@ -209,7 +208,7 @@ __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __res
 }
 
 __global__ void dequant_q8_K_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
-                                    long long n_blocks) { STRATA_PDL_ENTRY();
+                                    long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     const uint8_t* blk = blocks + b * Q8K_BYTES;
@@ -231,7 +230,7 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     const long long nb = n / QK8_0;
     const int threads = 128;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    strata::kernels::pdl::launch(quantize_q8_0_kernel, grid, threads, 0, (cudaStream_t) stream, x, blocks, nb);
+    quantize_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "quantize_q8_0 launch: %s\n", cudaGetErrorString(e));
@@ -256,7 +255,7 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
     const long long nb = n / QK8_0;
     const int threads = 128;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    strata::kernels::pdl::launch(quantize_q8_0_scaled_kernel, grid, threads, 0, (cudaStream_t) stream, x, blocks, scales, nb);
+    quantize_q8_0_scaled_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "quantize_q8_0_scaled launch: %s\n", cudaGetErrorString(e));
@@ -270,7 +269,7 @@ void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     const long long nb = n / QK8_0;
     const int threads = 128;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    strata::kernels::pdl::launch(dequant_q8_0_kernel, grid, threads, 0, (cudaStream_t) stream, blocks, x, nb);
+    dequant_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "dequant_q8_0 launch: %s\n", cudaGetErrorString(e));
@@ -288,7 +287,7 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     const long long nb = n / QK_K;
     const int threads = 64;                       // one block per thread, and a block is 256 elements
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    strata::kernels::pdl::launch(quantize_q8_K_kernel, grid, threads, 0, (cudaStream_t) stream, x, blocks, nb);
+    quantize_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "quantize_q8_K launch: %s\n", cudaGetErrorString(e));
@@ -302,7 +301,7 @@ void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     const long long nb = n / QK_K;
     const int threads = 64;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    strata::kernels::pdl::launch(dequant_q8_K_kernel, grid, threads, 0, (cudaStream_t) stream, blocks, x, nb);
+    dequant_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "dequant_q8_K launch: %s\n", cudaGetErrorString(e));

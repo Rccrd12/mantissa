@@ -1,5 +1,4 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
-#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -81,7 +80,7 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
 }
 
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
-                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size) { STRATA_PDL_ENTRY();
+                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
@@ -159,7 +158,7 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
 }
 
 // One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
-__global__ void copy_kernel(KvStreamMap m, Runs r) { STRATA_PDL_ENTRY();
+__global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
@@ -171,7 +170,7 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) { STRATA_PDL_ENTRY();
     }
 }
 
-__global__ void reset_kernel(KvStreamMap m) { STRATA_PDL_ENTRY();
+__global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
     for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
     for (long long i = i0; i < m.n_slots; i += st) {
@@ -182,7 +181,7 @@ __global__ void reset_kernel(KvStreamMap m) { STRATA_PDL_ENTRY();
     if (i0 < kKvCtlInts) m.ctl[i0] = 0;
 }
 
-__global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) { STRATA_PDL_ENTRY();
+__global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
          i += (long long) gridDim.x * blockDim.x)
         table[i] = (int32_t) (i % n_slots);
@@ -198,7 +197,7 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 }
 
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
-    strata::kernels::pdl::launch(reset_kernel, 128, 256, 0, (cudaStream_t) stream, m);
+    reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset");
 }
 
@@ -210,14 +209,14 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
         std::fprintf(stderr, "kv_stream: a block's scale run must be a multiple of 16 bytes\n");
         std::exit(1);
     }
-    strata::kernels::pdl::launch(resolve_kernel, 1, RT, 0, (cudaStream_t) stream, m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
-    strata::kernels::pdl::launch(copy_kernel, 96, 128, 0, (cudaStream_t) stream, m, runs_of(slots, host, fmt, s));
+    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {
-    strata::kernels::pdl::launch(ring_kernel, 64, 256, 0, (cudaStream_t) stream, page_table, n_blocks, n_slots);
+    ring_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(page_table, n_blocks, n_slots);
     check("ring table");
 }
 

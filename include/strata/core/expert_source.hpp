@@ -109,12 +109,6 @@ public:
     /// Writes the expert's blob [gate rows | up rows | down rows] into `dst` (blob_bytes(layer) bytes).  Safe to call
     /// from several threads at once for a source whose `stable()` is false; the default copies `blob()`.
     virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
-
-    /// MANTISSA_FETCH: keeps table[layer * n_expert + expert] at the pinned blob's device address (0: none), for the GPU to
-    /// fetch it on its own.  False: this source has no such addresses.
-    virtual bool alias_table(unsigned long long* table) { (void) table; return false; }
-    /// The layer's experts the GPU may be reading while the next begin_layer runs: their places in the RAM stay as they are.
-    virtual void in_flight(const int32_t* ids, int n) { (void) ids; (void) n; }
 };
 
 /// Plan v0.3 P6: what the GPU computes in a verify window's layer, written by the pool (mapped host memory) right
@@ -131,29 +125,24 @@ struct GpuPlanSink {
     /// copy engine.  counts[0] = VRAM groups, counts[1] = all entries, counts[2] = PCIe groups.
     unsigned long long* ptr2 = nullptr;
     int32_t* start2 = nullptr;
-    /// MANTISSA_FETCH: the experts the GPU has already fetched for a layer (kernels/guess.hpp's guess_pick), the i-th at
-    /// early_base + i blobs: the plan takes them as if they were in the VRAM.  Null: off.
-    int32_t* early = nullptr;
-    unsigned long long early_base = 0;
-    long long early_sent = 0, early_used = 0, early_missed = 0, early_layers = 0;
     int64_t staging_cap = 0;   ///< how many blobs a PCIe group's copy kernel may stage
     int64_t cap = 0;
     void (*publish)(void* ctx) = nullptr;
     void* ctx = nullptr;
 };
 
-/// A layer's missed experts shared between the CPU and the link so that both end together (trial, MANTISSA_LINK=1; the
-/// fixed share of --pcie-frac stays what it was).  The CPU's time is learned as it writes, fixed part and MB; the link's
-/// comes from the start's probe.  A window's graph has the link's path only where the layers would gain more than the
-/// path costs (some 1 ms a window on the laptop, empty or not): what each layer would gain is counted either way.
+/// A layer's missed experts shared between the CPU and the link so that both end together, window by window: the CPU's time
+/// is learned as it writes, a fixed part and one a MB, the link's speed comes from the start's probe.  A window's graph
+/// has the link's path only where its layers would gain more than the path costs, empty or not; what each layer would
+/// gain is counted either way.
 struct LinkSplit {
-    double gbps = 0.0;         ///< the link; 0: off
-    double cost_us = 1000.0;   ///< the path's, a window
+    bool on = false;
+    double gbps = 0.0;         ///< the link's
+    double cost_us = 2000.0;   ///< a window's: the path's own (some 1 ms on an RTX 5070 Laptop) and what split() overestimates
     bool use = false;          ///< this window has the path
     double gain_us = 0.0;      ///< this window's so far
     double ema[17] = {};       ///< a window's, by its rows
     int seen[17] = {};
-    long long windows = 0, used = 0, sent = 0, missed = 0;
     double w = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;   ///< the CPU's fit: us = a + b MB
     void learn(double mb, double us);
     void fit(double& a, double& b) const;
@@ -274,7 +263,7 @@ struct ExpertDispatch {
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;
-    LinkSplit link;                ///< MANTISSA_LINK: that share by what each side takes
+    LinkSplit link;                ///< that share window by window instead, by what each side takes
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     double ms_begin = 0, ms_publish = 0, ms_blob = 0;   ///< inside plan: begin_layer, publish+fetch; inside jobs: blob()
@@ -433,7 +422,6 @@ public:
     int64_t reads() const { return reads_; }
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
-    bool alias_table(unsigned long long* table) override;
 
     /// What backing was obtained and why, for the startup print.  "The engine adapts to the machine it is on" is
     /// only true if the engine says what it got.
@@ -582,8 +570,6 @@ public:
     bool stable(int64_t layer, int64_t expert) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     int64_t reads() const override { return reads_; }
-    bool alias_table(unsigned long long* table) override;
-    void in_flight(const int32_t* ids, int n) override { fly_ = ids; n_fly_ = n; }
 
     bool mapped() const { return !maps_.empty(); }
     /// The GPU's residency table (per pair: its VRAM slot, or < 0), as the dispatch reads it: begin_layer then leaves
@@ -668,14 +654,6 @@ private:
     std::vector<uint8_t> held_;
     std::vector<size_t> held_list_;
     int64_t installed_ = 0, sync_reads_ = 0, no_victim_ = 0;
-    unsigned long long* alias_ = nullptr;   ///< alias_table's
-    const int32_t* fly_ = nullptr;          ///< in_flight's
-    int n_fly_ = 0;
-    void moved(size_t i) {
-        if (alias_ == nullptr) return;
-        const int64_t l = (int64_t) i / n_expert_, e = (int64_t) i % n_expert_;
-        alias_[i] = res_off_[i] != kNone ? (unsigned long long) device_alias(l, e) : 0ull;
-    }
     uint64_t off_of(size_t i) const {
         if (i < res_off_.size() && res_off_[i] != kNone) return res_off_[i];
         if (i < inst_off_.size()) return inst_off_[i];

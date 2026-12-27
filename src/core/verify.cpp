@@ -18,13 +18,12 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/gr.hpp"
-#include "strata/kernels/guess.hpp"
-#include "strata/kernels/head2.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_nvfp4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_tc.hpp"
+#include "strata/kernels/head2.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -152,10 +151,6 @@ Verifier::~Verifier() {
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     if (cs_) cudaStreamSynchronize(cs_);
-    if (fetch_cs_) { cudaStreamSynchronize(fetch_cs_); cudaStreamDestroy(fetch_cs_); }
-    if (ev_fetch_fork_) cudaEventDestroy(ev_fetch_fork_);
-    if (ev_fetch_join_) cudaEventDestroy(ev_fetch_join_);
-    if (guess_) cudaFree(guess_);
     for (auto& with : exec_)
         for (auto& e : with)
             if (e) cudaGraphExecDestroy(e);
@@ -326,29 +321,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
-    const auto env = [](const char* name) { const char* e = std::getenv(name); return e != nullptr ? std::atoi(e) : 0; };
-    const bool count_guesses = env("MANTISSA_GUESS") == 1;
-    fetch_cap_ = g.n_expert == 256 && K == 8 ? std::min(std::max(env("MANTISSA_FETCH"), 0), 32) : 0;
-    if (env("MANTISSA_FETCH_T") > 0) fetch_t_ = std::max(env("MANTISSA_FETCH_T"), 2);
-    if ((count_guesses || fetch_cap_ > 0) && g.n_expert == 256) {
-        const uint64_t F = (uint64_t) fetch_cap_;
-        auto cut = [&](Bump& b) {
-            g_ids_ = b.take<int32_t>(T * K); g_w_ = b.take<float>(T * K);
-            f_ptr_ = b.take<unsigned long long>(F + 1); f_count_ = b.take<int32_t>(4);
-            f_stage_ = b.take<uint8_t>(F * strata::kernels::cpu::expert_layout().max_blob);
-            for (float*& l : g_logits_) l = b.take<float>(T * (uint64_t) g.n_expert);
-            g_mixed_ = b.take<float>(T * N); g_inj_ = b.take<float>(T * HC); g_lo_ = b.take<float>(T * (uint64_t) g.hc_lr);
-            g_rs_ = b.take<float>(T * HC); g_xn_ = b.take<float>(T * HC * N);
-            g_count_ = b.take<unsigned long long>(2 * strata::kernels::kGuessCounts);
-        };
-        Bump size, at;
-        cut(size);
-        if (cudaMalloc(&guess_, size.used) != cudaSuccess) { err = "verify: MANTISSA_GUESS's buffers do not fit"; return false; }
-        cudaMemset(guess_, 0, size.used);
-        at.base = (uint8_t*) guess_;
-        cut(at);
-        if (!count_guesses) g_count_ = nullptr;
-    }
     Bump real;
     real.base = (uint8_t*) arena_;
     carve(real);
@@ -394,32 +366,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     std::fprintf(stderr, "mantissa verify: window up to %d tokens, %.1f MiB of device buffers\n", max_t,
                  (double) count.used / 1048576.0);
-    return true;
-}
-
-bool Verifier::start_fetch(ExpertSource& src, std::string& err) {
-    if (fetch_cap_ == 0) return true;
-    const size_t table = (size_t) g_->n_layers * (size_t) g_->n_expert * sizeof(unsigned long long);
-    if (!strata::kernels::cpu::expert_layout().native || lb_ != 0 || le_ != g_->n_layers) {
-        err = "verify: MANTISSA_FETCH needs a native pack and the whole model on one card";
-        return false;
-    }
-    if (!mapped(table, (void**) &h_alias_, (void**) &m_alias_) ||
-        !mapped((size_t) (2 + fetch_cap_) * 4, (void**) &h_early_, (void**) &m_early_)) {
-        err = "verify: MANTISSA_FETCH's tables could not be pinned";
-        return false;
-    }
-    if (!src.alias_table(h_alias_)) { err = "verify: MANTISSA_FETCH needs the experts in pinned RAM"; return false; }
-    if (cudaStreamCreateWithFlags(&fetch_cs_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_fetch_fork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_fetch_join_, cudaEventDisableTiming) != cudaSuccess) {
-        err = std::string("verify: MANTISSA_FETCH's stream: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    h_early_[0] = -1;
-    sink_.early = h_early_;
-    sink_.early_base = (unsigned long long) f_stage_;
-    std::fprintf(stderr, "mantissa verify: up to %d experts a layer fetched ahead, windows of %d tokens and more\n", fetch_cap_, fetch_t_);
     return true;
 }
 
@@ -517,41 +463,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         }
     }
 
-    // MANTISSA_GUESS: layer l's router on the streams as they are now
-    auto guess = [&](int64_t l, float* scores) -> bool {
-        const LayerView v(wt, l);
-        const WeightRef *wn = need(v, "hc_ffn_norm.weight", err), *wd = need(v, "hc_ffn_down.weight", err),
-                        *wu = need(v, "hc_ffn_up.weight", err), *wi = need(v, "hc_ffn_inject.weight", err),
-                        *wr = need(v, "ffn_gate_inp.weight", err);
-        if (!wn || !wd || !wu || !wi || !wr) return false;
-        FusedGrArgs fa[kFusedGrMaxT];
-        for (int t = 0; t < T; ++t) {
-            FusedGrArgs& a = fa[t];
-            a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
-            a.w_norm = (const float*) wn->data; a.w_down = hc_bytes(wd); a.w_up = hc_bytes(wu); a.w_inject = hc_bytes(wi);
-            a.q8 = hc_q8(wd); a.eps = EPS; a.lo = g_lo_ + t * g.hc_lr; a.rs = g_rs_ + t * HC;
-            a.inject_out = g_inj_ + t * HC; a.mixed = g_mixed_ + t * N;
-            a.n_embd = (int) g.n_embd; a.hc_lr = (int) g.hc_lr;
-        }
-        fused_gr_read_multi(fa, T, g_xn_, cs);
-        if (T > 1) bf16_gemv_fp32_mmvf_multi(g_mixed_, N, (const uint16_t*) wr->data, scores, NE, N, NE, T, cs);
-        else bf16_gemv_fp32_mmvf(g_mixed_, (const uint16_t*) wr->data, scores, (int) N, (int) NE, cs);
-        return true;
-    };
-    // MANTISSA_FETCH: what the guess for layer l lacks in the VRAM, copied beside the window; joined where layer l computes
-    const bool fetching = h_early_ != nullptr && !ar && T >= fetch_t_ && T * K <= 128;
-    auto fetch_ahead = [&](int64_t l) -> bool {
-        if (!guess(l, g_logits_[1])) return false;
-        native_router_topk_multi(g_logits_[1], g_ids_, g_w_, T, NE, K, cs);
-        guess_pick(g_ids_, T, (int) K, hits_.d_res + l * NE, m_alias_ + l * NE, (int) l, fetch_cap_, f_ptr_, f_count_, m_early_, cs);
-        cudaEventRecord(ev_fetch_fork_, cs);
-        cudaStreamWaitEvent(fetch_cs_, ev_fetch_fork_, 0);
-        fetch_blobs(f_ptr_, f_count_, f_stage_, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l), fetch_cap_, fetch_cs_,
-                    side_blocks_);
-        cudaEventRecord(ev_fetch_join_, fetch_cs_);
-        return true;
-    };
-
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l) -> bool {
         const int n = T;
@@ -614,7 +525,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         gr_read_group(0, pending, inj2_, inj_);
-        if (g_count_ != nullptr && !guess(l, g_logits_[0])) return false;
         stamp(l, 1);
         if (df_taps_ != nullptr && !df_output_)   // --dflash2: this layer's block input is a target layer's tap
             for (size_t k = 0; k < df_targets_.size(); ++k)
@@ -811,8 +721,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
-        for (int k = 0; g_count_ != nullptr && k < (l > lb_ ? 2 : 1); ++k)
-            guess_count(g_logits_[k], ids_, hits_.d_res + l * g.n_expert, T, (int) K, g_count_ + k * kGuessCounts, cs);
         if (ar) {   // every expert in VRAM: the plan on the device, no doorbell (the host is not asked)
             resident_plan(ids_, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -913,7 +821,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 stage_share(side_, side_blocks_);
                 cudaEventRecord(ev_join_, side_);
             }
-            if (fetching && l > lb_) cudaStreamWaitEvent(cs, ev_fetch_join_, 0);
             if (!grouped(p_ptr, p_start, p_counts, hit_out)) {   // (the PCIe call below has the same types: it cannot fail then)
                 err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
                 return false;
@@ -926,8 +833,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 grouped(p_ptr2, p_start2, p_counts + 2, hit_out);
             }
             stamp(l, 22);
-            if (fetching && l + 1 < le_) { if (!fetch_ahead(l + 1)) return false; }
-            else if (g_count_ != nullptr && l + 1 < le_ && !guess(l + 1, g_logits_[1])) return false;
             wait_flag_ge(m_flag_, ring, cs);                   // the CPU's share is in the mapped rows
             stamp(l, 23);
             // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
@@ -990,16 +895,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
                 if (head_->tiles() == nullptr)
                     dense_mm(64, head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
-                else for (int t = 0; t < T; t += kHead2MaxCols) {
-                    const int n = std::min(T - t, kHead2MaxCols);
-                    const uint8_t* xq = xq_ + (size_t) t * (size_t) (N / 32) * 36;
-                    float* y = head_logits_ + (size_t) t * n_vocab_;
-                    head2_logits(head_->type(), head_->tiles(), xq, y, (int) n_vocab_, n, bias_, kHead2Want, head_->counts(), cs);
-                    if (head_->check_logits() != nullptr) {
-                        dense_mm(64, head_->type(), head_->weights(), xq, head_->check_logits(), (int) N, (int) n_vocab_, n, cs);
-                        head2_check(y, head_->check_logits(), (int) n_vocab_, n, bias_, head_->check_counts(), cs);
-                    }
-                }
+                else   // (the words that cannot be among the best get -inf)
+                    for (int t = 0; t < T; t += kHead2MaxCols)
+                        head2_logits(head_->type(), head_->tiles(), xq_ + (size_t) t * (size_t) (N / 32) * 36,
+                                     head_logits_ + (size_t) t * n_vocab_, (int) n_vocab_, std::min(T - t, kHead2MaxCols),
+                                     bias_, kHead2Want, head_->counts(), cs);
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;
@@ -1293,7 +1193,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         uint32_t spins = 0;
         progress_at("verify window: waiting for the GPU to reach layer", l);
         for (uint32_t at; (at = *seq) < want;) {
-            spins += strata_cpu_wait(seq, at, 4);
+            spins += strata_cpu_wait(seq, at);
             if ((spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
@@ -1348,31 +1248,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!ar_said_) {
             ar_said_ = true;
             std::fprintf(stderr, "mantissa verify: every expert in VRAM: the windows run without the host between layers\n");
-        }
-    }
-    if (head_ != nullptr && head_->check_counts() != nullptr && windows % 100 == 99) {
-        unsigned long long c[24];
-        cudaMemcpy(c, head_->check_counts(), sizeof c, cudaMemcpyDeviceToHost);
-        std::fprintf(stderr, "mantissa head2: %llu tokens, %llu scores with other bits, %llu lost their best word, %llu one of "
-                             "the best 64; words above the first one lost, below 2^i:", c[0], c[1], c[2], c[3]);
-        for (int i = 4; i < 24; ++i) std::fprintf(stderr, " %llu", c[i]);
-        std::fprintf(stderr, "\n");
-    }
-    if (g_count_ != nullptr && windows % 100 == 99) {
-        using namespace strata::kernels;
-        unsigned long long c[2 * kGuessCounts];
-        cudaMemcpy(c, g_count_, sizeof c, cudaMemcpyDeviceToHost);
-        for (int k = 0; k < 2; ++k) {
-            const unsigned long long* p = c + k * kGuessCounts;
-            std::fprintf(stderr, "mantissa guess %s: %lld windows, %.2f experts a layer not in the VRAM;",
-                         k == 0 ? "before the attention" : "while the layer before waits", (long long) windows + 1,
-                         (double) p[1] / (double) (windows + 1) / (double) (le_ - lb_ - k));
-            for (int m = 0; m < kGuessWidths; ++m)
-                std::fprintf(stderr, " best %d: %.1f%% of all, %.1f%% of those, %.2f for nothing;", kGuessWidth[m],
-                             100.0 * (double) p[2 + m] / (double) std::max(p[0], 1ull),
-                             100.0 * (double) p[2 + kGuessWidths + m] / (double) std::max(p[1], 1ull),
-                             (double) p[2 + 2 * kGuessWidths + m] / (double) (windows + 1) / (double) (le_ - lb_ - k));
-            std::fprintf(stderr, "\n");
         }
     }
     if (prof_on_) {       // the window's GPU stage stamps

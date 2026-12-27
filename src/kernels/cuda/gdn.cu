@@ -2,7 +2,6 @@
 //
 // See include/strata/kernels/gdn.hpp for the state layout (S, h_v, S) and for why the recurrence needs no
 // barrier at all: every line of it touches only one (j, h) column, so one thread owns a column end to end.
-#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/gdn.hpp"
 
 #include <cuda_runtime.h>
@@ -44,7 +43,7 @@ __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf
 __global__ void gdn_step_kernel(float* __restrict__ state, const float* __restrict__ q,
                                 const float* __restrict__ k, const float* __restrict__ v,
                                 const float* __restrict__ gate, const float* __restrict__ beta,
-                                float* __restrict__ o, int S, int h_k, int h_v) { STRATA_PDL_ENTRY();
+                                float* __restrict__ o, int S, int h_k, int h_v) {
     __shared__ float ks[MAX_H][128];
     __shared__ float qs[MAX_H][128];
     __shared__ float dec_s[MAX_H];
@@ -98,7 +97,7 @@ __global__ void gdn_step_kernel(float* __restrict__ state, const float* __restri
 /// `ggml_ssm_conv`: out[c] = sum_i inp[i][c] * kW[c*d_conv + i], inp = [conv_state | x], and the state slides.
 /// One thread per channel; d_conv is 4, so the serial work per thread is a 4-tap dot and an unrolled shift.
 __global__ void gdn_conv_kernel(float* __restrict__ cs, const float* __restrict__ x,
-                                const float* __restrict__ kW, float* __restrict__ out, int C, int dc) { STRATA_PDL_ENTRY();
+                                const float* __restrict__ kW, float* __restrict__ out, int C, int dc) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float* st = cs + (size_t) c * (dc - 1);
@@ -116,7 +115,7 @@ __global__ void gdn_conv_kernel(float* __restrict__ cs, const float* __restrict_
 /// The sum is accumulated in DOUBLE, as `ref/gdn.py` does (`l2_norm(q.astype(np.float64), eps)`), because the
 /// reference deliberately computes this one in float64 and then casts - so matching its precision is part of
 /// transcribing it.
-__global__ void gdn_l2_kernel(float* __restrict__ x, int cols, float eps) { STRATA_PDL_ENTRY();
+__global__ void gdn_l2_kernel(float* __restrict__ x, int cols, float eps) {
     const int row = blockIdx.x;
     float* p = x + (size_t) row * cols;
     double acc = 0.0;
@@ -133,7 +132,7 @@ __global__ void gdn_l2_kernel(float* __restrict__ x, int cols, float eps) { STRA
 /// y = rms_norm(o, eps) * ssm_norm * sigmoid(z), one warp per head, norm over that head's S values.
 __global__ void gdn_out_norm_kernel(const float* __restrict__ o, const float* __restrict__ z,
                                     const float* __restrict__ ssm_norm, float* __restrict__ y, int S,
-                                    float eps) { STRATA_PDL_ENTRY();
+                                    float eps) {
     const int h = blockIdx.x;
     const float* po = o + (size_t) h * S;
     const float* pz = z + (size_t) h * S;
@@ -161,7 +160,7 @@ void gdn_step(float* state, const float* q, const float* k, const float* v, cons
     }
     const dim3 grid((unsigned) ((s.S + JTHREADS - 1) / JTHREADS),
                     (unsigned) ((s.h_v + MAX_H - 1) / MAX_H));
-    strata::kernels::pdl::launch(gdn_step_kernel, grid, JTHREADS, 0, (cudaStream_t) stream, state, q, k, v, gate, beta, o, (int) s.S,
+    gdn_step_kernel<<<grid, JTHREADS, 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta, o, (int) s.S,
                                                                   (int) s.h_k, (int) s.h_v);
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
@@ -176,7 +175,7 @@ void gdn_conv_step(float* conv_state, const float* x, const float* kW, float* ou
                    int64_t d_conv, void* stream) {
     if (channels <= 0 || d_conv < 1) return;
     const int blocks = (int) ((channels + 255) / 256);
-    strata::kernels::pdl::launch(gdn_conv_kernel, blocks, 256, 0, (cudaStream_t) stream, conv_state, x, kW, out, (int) channels,
+    gdn_conv_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(conv_state, x, kW, out, (int) channels,
                                                                (int) d_conv);
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
@@ -193,7 +192,7 @@ void gdn_l2_norm(float* x, int64_t rows, int64_t cols, float eps, void* stream) 
         std::fprintf(stderr, "gdn_l2_norm: cols = %lld exceeds the 1024-wide warp reduction\n", (long long) cols);
         std::exit(1);
     }
-    strata::kernels::pdl::launch(gdn_l2_kernel, (unsigned) rows, 32, 0, (cudaStream_t) stream, x, (int) cols, eps);
+    gdn_l2_kernel<<<(unsigned) rows, 32, 0, (cudaStream_t) stream>>>(x, (int) cols, eps);
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
@@ -215,7 +214,7 @@ void gdn_l2_norm(float* x, int64_t rows, int64_t cols, float eps, void* stream) 
 /// the glue between the projection and the kernel was wrong, and `ref/gdn.py` (`beta = sigmoid(wbeta @ x)`) and
 /// `ref/model.py` (`beta = G.sigmoid(proj(...))`) both get it right - so the two transcriptions agreed with
 /// each other and neither was ever compared against the C++ that actually runs.
-__global__ void gdn_beta_gate_kernel(float* __restrict__ beta, int n) { STRATA_PDL_ENTRY();
+__global__ void gdn_beta_gate_kernel(float* __restrict__ beta, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) beta[i] = sigmoid_f(beta[i]);
 }
@@ -223,7 +222,7 @@ __global__ void gdn_beta_gate_kernel(float* __restrict__ beta, int n) { STRATA_P
 void gdn_beta_gate(float* beta, int64_t h_v, void* stream) {
     if (beta == nullptr || h_v <= 0) return;
     const int n = (int) h_v;
-    strata::kernels::pdl::launch(gdn_beta_gate_kernel, (unsigned) ((n + 127) / 128), 128, 0, (cudaStream_t) stream, beta, n);
+    gdn_beta_gate_kernel<<<(unsigned) ((n + 127) / 128), 128, 0, (cudaStream_t) stream>>>(beta, n);
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
@@ -236,7 +235,7 @@ void gdn_beta_gate(float* beta, int64_t h_v, void* stream) {
 void gdn_out_norm(const float* o, const float* z, const float* ssm_norm, float* y, int64_t h_v, int64_t S,
                   float eps, void* stream) {
     if (h_v <= 0 || S <= 0) return;
-    strata::kernels::pdl::launch(gdn_out_norm_kernel, (unsigned) h_v, 32, 0, (cudaStream_t) stream, o, z, ssm_norm, y, (int) S, eps);
+    gdn_out_norm_kernel<<<(unsigned) h_v, 32, 0, (cudaStream_t) stream>>>(o, z, ssm_norm, y, (int) S, eps);
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {

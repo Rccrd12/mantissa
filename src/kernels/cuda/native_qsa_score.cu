@@ -18,7 +18,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/native_qsa_score.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -54,7 +53,7 @@ __device__ __forceinline__ void mma(TileC& c,const TileA& a,const TileB& b) {
 __global__ __launch_bounds__(64,1) void score_kernel(
         const float* __restrict__ pooled,const float* __restrict__ query,
         const float* __restrict__ bias,const int32_t* __restrict__ step,
-        int max_cells,float* __restrict__ cells) { STRATA_PDL_ENTRY();
+        int max_cells,float* __restrict__ cells) {
     const int n=step[kStepNKv],full=step[kStepNBid];
     if(n<1||n>max_cells||step[kStepPos]!=n-1||full!=n/R||
        step[kStepWidth]!=(n<2051?n:2051))return;
@@ -164,7 +163,7 @@ void native_qsa_score(const float* pooled,const float* query,const float* bias,
     for(int i=0;i<count;++i)validate(spans[i]);
     for(int i=0;i<count;++i)for(int j=i+1;j<count;++j)
         if(overlaps(spans[i],spans[j]))throw std::invalid_argument("native QSA score spans overlap");
-    strata::kernels::pdl::launch(score_kernel, unsigned((max_blocks+ROWS-1)/ROWS), dim3(32,WARPS), 0, static_cast<cudaStream_t>(stream), 
+    score_kernel<<<unsigned((max_blocks+ROWS-1)/ROWS),dim3(32,WARPS),0,static_cast<cudaStream_t>(stream)>>>(
         pooled,query,bias,step,int(max_cells),cells);
     const auto error=cudaGetLastError();
     if(error!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(error));

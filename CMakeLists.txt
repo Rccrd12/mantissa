@@ -383,8 +383,6 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/s2_gemv_q8.cu
     src/kernels/cuda/s2_expert_grouped.cu
                           src/kernels/cuda/shared_expert.cu
-                          src/kernels/cuda/pdl.cu
-                          src/kernels/cuda/guess.cu
                           src/kernels/cuda/head2.cu
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/gdn.cu
@@ -490,6 +488,11 @@ if(STRATA_ENABLE_CUDA)
     target_link_libraries(dflash2_attn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME dflash2_attn_parity COMMAND dflash2_attn_parity)
     set_tests_properties(dflash2_attn_parity PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    add_executable(head2_parity src/kernels/head2_parity.cpp)
+    target_include_directories(head2_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(head2_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME head2_parity COMMAND head2_parity)
+    set_tests_properties(head2_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     add_executable(dense_tc_parity src/kernels/dense_tc_parity.cpp)
     target_include_directories(dense_tc_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(dense_tc_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1449,11 +1452,4 @@ if(STRATA_NATIVE_EXPERTS AND TARGET strata_kernels_cpu AND TARGET ggml-cpu)
       add_test(NAME lane_row4_test COMMAND lane_row4_test)
     endif()
   endif()
-endif()
-
-# ---- misure (trials of the night of 27 December, not for main) ----
-if(TARGET strata_kernels_cpu AND STRATA_ENABLE_CUDA AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/misure/tq_banco.cu)
-  add_executable(tq_banco EXCLUDE_FROM_ALL misure/tq_banco.cu src/kernels/cuda/pdl.cu)
-  target_include_directories(tq_banco PRIVATE include third_party/ggml)
-  target_link_libraries(tq_banco PRIVATE ${_strata_gpu_runtime_target})
 endif()

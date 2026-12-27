@@ -33,6 +33,11 @@ prompt is read in passes of up to 8,192 tokens (`NEMO_BATCH`), each expert cross
 buffers are lent by the expert cache. On unsloth's `UD-IQ2_XXS` it writes 35 tok/s against 28 of llama.cpp tuned, and the
 setup now gives the CPU part 8 threads instead of 12.
 
+**Qwen4 35B A3B writes faster on laptops with an RTX 50.**
+The processor rests while it waits for the GPU instead of spinning, which leaves the GPU the power it lacked; the list
+of possible words is read in two passes, the second only for the likely ones; Gyro-M-fast's experts have faster kernels;
+and on code part of the experts outside the VRAM cross to the GPU when that ends sooner.
+
 **Qwen4 35B A3B reads a prompt of about 1,000 tokens 27% faster.** The CPU computes the experts with the fewest tokens
 while the GPU computes the others, as it already did while writing. `MANTISSA_PREFILL_CPU=0` turns it off.
 

@@ -1,6 +1,5 @@
 // src/kernels/cuda/head2.cu - see include/strata/kernels/head2.hpp.
 #include "strata/kernels/head2.hpp"
-#include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -43,8 +42,8 @@ template <int TYPE, int NC>
 void rough(const void* w, const void* x, float* y, int n_out, const float* bias, void* counts, cudaStream_t s) {
     const size_t smem = (size_t) NC * (128 * 16 + 128 * 8 + kH2Bins * 2);
     const int g = grid(head2_rough_kernel<TYPE, NC>, smem, n_out / 32);
-    pdl::launch(head2_rough_kernel<TYPE, NC>, dim3((unsigned) g), dim3(kH2Threads), smem, s, (const uint4*) w,
-                (const H2Block*) x, y, n_out, bias, (uint32_t*) counts);
+    head2_rough_kernel<TYPE, NC><<<g, kH2Threads, smem, s>>>((const uint4*) w, (const H2Block*) x, y, n_out, bias,
+                                                             (uint32_t*) counts);
 }
 
 template <int TYPE>
@@ -70,8 +69,8 @@ void logits(const void* w, const void* x, float* y, int n_out, int n_tok, const 
         default: std::fprintf(stderr, "mantissa head2: %d tokens\n", n_tok); std::abort();
     }
     const int g = grid(head2_exact_kernel<TYPE>, 0, n_out / 32);
-    pdl::launch(head2_exact_kernel<TYPE>, dim3((unsigned) g), dim3(kH2Threads), 0, s, (const uint4*) w, (const H2Block*) x, y,
-                n_out, n_tok, bias, std::min(want, n_out), (uint32_t*) counts);
+    head2_exact_kernel<TYPE><<<g, kH2Threads, 0, s>>>((const uint4*) w, (const H2Block*) x, y, n_out, n_tok, bias,
+                                                      std::min(want, n_out), (uint32_t*) counts);
     check(cudaPeekAtLastError(), "launch");
 }
 
@@ -91,11 +90,6 @@ void head2_logits(int type, const void* w, const void* x, float* y, int n_out, i
                   void* counts, void* stream) {
     type == 13 ? logits<13>(w, x, y, n_out, n_tok, bias, want, counts, (cudaStream_t) stream)
                : logits<14>(w, x, y, n_out, n_tok, bias, want, counts, (cudaStream_t) stream);
-}
-
-void head2_check(const float* y, const float* exact, int n_out, int n_tok, const float* bias, unsigned long long* out,
-                 void* stream) {
-    pdl::launch(head2_check_kernel, dim3((unsigned) n_tok), dim3(1024), 0, (cudaStream_t) stream, y, exact, n_out, bias, out);
 }
 
 }  // namespace strata::kernels

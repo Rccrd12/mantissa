@@ -383,6 +383,23 @@ puts a newline after its opening bracket, then writes the same items). On the la
 default on compute capability 12.x (the RTX 50, where it was measured); `MANTISSA_DENSE_TC=1` takes it on 9.0 and
 newer, `=0` turns it off.
 
+**Writing: the CPU rests while it waits (on by default on Intel CPUs since Alder Lake).** The threads that compute the
+experts outside the VRAM waited for the next layer, and the engine for the GPU, by spinning. A laptop's CPU and GPU share
+their power, so on an RTX 5070 Laptop the spinning left the GPU 47-50 W; now the threads sleep on the address the next
+layer is written to (UMWAIT, a wake of about a microsecond) and the GPU takes about 60 W. `MANTISSA_CPU_REST=0` makes
+them spin.
+
+**Writing: the vocabulary head in two passes (on by default where its tensor cores are).** The head is the largest matrix
+a word needs, 350 MB in Gyro-M-fast and 417 in IQ3_XXS, all of it read to keep one word. A first pass reads the two high
+bits of each weight and scores every word roughly; the 8,192 best get their exact score, with the bits the whole head
+gives them, and the others can't be picked. The best word was the same on each of 1,512 tokens. With DFlash 2 the head is
+still read whole. `MANTISSA_HEAD2=0` reads it whole.
+
+**Writing: a window's missed experts shared with the PCIe link.** With the MTP, or no drafter, the CPU computed every
+expert outside the VRAM. Each window now sends some of them to the GPU, as many as let the CPU and the link end together
+by what each was measured to take, and none where that would save less than sending costs, as in most prose. It needs an
+RTX 50 and every expert in RAM; `--pcie-frac` sets a fixed share instead, and `MANTISSA_LINK=0` leaves them all to the CPU.
+
 **The hyper-connection weights** (`hc_*`, 240 small matrices) are read straight from the GGUF's Q8_0 blocks instead
 of the pack's BF16 copy: about 320 MB of VRAM goes to the expert cache instead (on the 8 GB laptop 1354 slots instead
 of 1187, and +5-6 tok/s decode in the field tests). Answers can differ slightly from the BF16 copy, because they use

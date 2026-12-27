@@ -1,5 +1,4 @@
-// src/kernels/cuda/head2.cuh - the kernels of head2.cu (see include/strata/kernels/head2.hpp), apart so that their test
-// can run them on the CPU.
+// src/kernels/cuda/head2.cuh - the kernels of head2.cu (see include/strata/kernels/head2.hpp).
 #pragma once
 
 namespace strata::kernels {
@@ -105,7 +104,7 @@ __global__ void __launch_bounds__(kH2Threads) head2_layout_kernel(const uint4* s
 template <int TYPE, int NC>
 __global__ void __launch_bounds__(kH2Threads)
 head2_rough_kernel(const uint4* __restrict__ w, const H2Block* __restrict__ x, float* __restrict__ y, int n_out,
-                   const float* __restrict__ bias, uint32_t* __restrict__ count) { STRATA_PDL_ENTRY();
+                   const float* __restrict__ bias, uint32_t* __restrict__ count) {
     constexpr float kHigh = TYPE == 14 ? 16.0f : 8.0f, kRest = TYPE == 14 ? -24.5f : 3.5f;
     extern __shared__ uint4 smem[];
     uint4* codes = smem;                                                    // [column][block][half]
@@ -263,7 +262,7 @@ __device__ __forceinline__ float h2_exact_q6(const uint4* tile, int row, const u
 template <int TYPE>
 __global__ void __launch_bounds__(kH2Threads)
 head2_exact_kernel(const uint4* __restrict__ w, const H2Block* __restrict__ x, float* __restrict__ y, int n_out, int nc,
-                   const float* __restrict__ bias, int want, uint32_t* count) { STRATA_PDL_ENTRY();
+                   const float* __restrict__ bias, int want, uint32_t* count) {
     __shared__ uint4 codes[kHead2MaxCols * 128];
     __shared__ float d8[kHead2MaxCols * 64];
     __shared__ int sums[TYPE == 13 ? kHead2MaxCols * 64 : 1];   // Q5_K: the sums of the blocks' codes
@@ -324,52 +323,6 @@ head2_exact_kernel(const uint4* __restrict__ w, const H2Block* __restrict__ x, f
                 if (lane == row) out[row] = v;
             }
         }
-    }
-}
-
-// a block a token: what the words without a score would have changed
-__global__ void __launch_bounds__(1024)
-head2_check_kernel(const float* __restrict__ y, const float* __restrict__ exact, int n_out, const float* __restrict__ bias,
-                   unsigned long long* out) { STRATA_PDL_ENTRY();
-    __shared__ float top;
-    __shared__ int bits, over;
-    __shared__ float lane_top[32];
-    const int tid = threadIdx.x, lane = tid & 31;
-    if (tid == 0) { bits = 0; over = 0; }
-    y += (size_t) blockIdx.x * n_out;
-    exact += (size_t) blockIdx.x * n_out;
-    const float none = __int_as_float((int) 0xff800000);
-    float lost = none;   // the best score of a word the first pass dropped
-    int other = 0;
-    for (int v = tid; v < n_out; v += 1024) {
-        const float e = exact[v];
-        if (y[v] == none) lost = fmaxf(lost, e + (bias != nullptr ? bias[v] : 0.0f));
-        else other += __float_as_int(e) != __float_as_int(y[v]);
-    }
-#pragma unroll
-    for (int d = 16; d > 0; d >>= 1) lost = fmaxf(lost, __shfl_xor_sync(0xffffffffu, lost, d));
-    if (lane == 0) lane_top[tid >> 5] = lost;
-    __syncthreads();
-    if (tid < 32) {
-        lost = lane_top[tid];
-#pragma unroll
-        for (int d = 16; d > 0; d >>= 1) lost = fmaxf(lost, __shfl_xor_sync(0xffffffffu, lost, d));
-        if (tid == 0) top = lost;
-    }
-    __syncthreads();
-    int better = 0;
-    for (int v = tid; v < n_out; v += 1024) better += exact[v] + (bias != nullptr ? bias[v] : 0.0f) > top;
-    atomicAdd(&bits, other);
-    atomicAdd(&over, better);
-    __syncthreads();
-    if (tid == 0) {
-        atomicAdd(&out[0], 1ull);
-        atomicAdd(&out[1], (unsigned long long) bits);
-        atomicAdd(&out[2], (unsigned long long) (over < 1));
-        atomicAdd(&out[3], (unsigned long long) (over < 64));
-        int b = 0;
-        while (b < 19 && over >= (1 << b)) ++b;
-        atomicAdd(&out[4 + b], 1ull);
     }
 }
 

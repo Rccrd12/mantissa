@@ -13,7 +13,6 @@
 //
 // The opt-in native BF16 path replaces only ple_value with the pinned CUDA single-token BF16/F32 MMVF.
 // A separate opt-in native postops path follows the pinned CUDA arithmetic after both projections.
-#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -45,7 +44,7 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
 }
 
 __global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized,
-                                       int hc_dim) { STRATA_PDL_ENTRY();
+                                       int hc_dim) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= hc_dim) return;
     float* column = history + (size_t) channel * NG_HIST;
@@ -92,7 +91,7 @@ __device__ double block_sum(double v, double* scratch) {
 /// `rms_norm(..., eps) * w`, so ne0 = n_embd is the reduction axis and each hc stream is normalised on its
 /// own.  In the flat ggml layout (ne0 fastest) stream c occupies [c*n_embd, (c+1)*n_embd).
 __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restrict__ w,
-                             float* __restrict__ y, int n_embd, float eps) { STRATA_PDL_ENTRY();
+                             float* __restrict__ y, int n_embd, float eps) {
     __shared__ double scratch[8];
     const int c = blockIdx.x;
     const float* xc = x + (size_t) c * n_embd;
@@ -115,7 +114,7 @@ __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restric
 /// `mag = sqrt(clamp(|s|, 1e-6, inf))` and `gate = sigmoid(sgn(s) * mag)`.  The clamp is a floor on |s|, so
 /// it only bites near zero; the SIGN is carried separately, which is what keeps the gate symmetric about 0.5.
 __global__ void gate_kernel(const float* __restrict__ key, const float* __restrict__ query,
-                            float* __restrict__ gate, int n_embd, float inv_sqrt_n) { STRATA_PDL_ENTRY();
+                            float* __restrict__ gate, int n_embd, float inv_sqrt_n) {
     __shared__ double scratch[8];
     const int c = blockIdx.x;
     const float* kc = key + (size_t) c * n_embd;
@@ -130,7 +129,7 @@ __global__ void gate_kernel(const float* __restrict__ key, const float* __restri
 
 /// `gated[c][d] = value[d] * gate[c]` - the value broadcast across the hc streams.
 __global__ void bcast_kernel(const float* __restrict__ value, const float* __restrict__ gate,
-                             float* __restrict__ gated, int n_embd, int hc) { STRATA_PDL_ENTRY();
+                             float* __restrict__ gated, int n_embd, int hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_embd * hc) return;
     gated[i] = value[i % n_embd] * gate[i / n_embd];
@@ -148,7 +147,7 @@ __global__ void bcast_kernel(const float* __restrict__ value, const float* __res
 /// (`ggml_view_2d(model.layers[il].ple_conv1d, 1, hc_dim, nb[1], k*nb[0])`) settles which one is meant.
 __global__ void conv_kernel(const float* __restrict__ hist, const float* __restrict__ norm,
                             const uint16_t* __restrict__ kW, float* __restrict__ out, int hc_dim, int kern,
-                            int dil, int nhist) { STRATA_PDL_ENTRY();
+                            int dil, int nhist) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= hc_dim) return;
     float acc = 0.0f;
@@ -166,7 +165,7 @@ __global__ void conv_kernel(const float* __restrict__ hist, const float* __restr
 
 /// `result = hidden + gated + conv`, elementwise over hc_dim.
 __global__ void add3_kernel(const float* __restrict__ hidden, const float* __restrict__ gated,
-                            const float* __restrict__ conv, float* __restrict__ result, int n) { STRATA_PDL_ENTRY();
+                            const float* __restrict__ conv, float* __restrict__ result, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) result[i] = hidden[i] + gated[i] + conv[i];
 }
@@ -175,7 +174,7 @@ __global__ void add3_kernel(const float* __restrict__ hidden, const float* __res
 /// the contract for a BF16 tensor (`docs/activation-contract.md`); with both sides bf16 the products are
 /// exact in f32 and only the summation order differs from ggml's.
 __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
-                                 float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                 float* __restrict__ y, int n_in, int n_out) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= n_out) return;
     const uint16_t* row = w + (size_t) o * n_in;
@@ -184,7 +183,7 @@ __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t*
     y[o] = (float) acc;
 }
 
-__global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int n) { STRATA_PDL_ENTRY();
+__global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = bf16_bits(x[i]);
 }
@@ -209,7 +208,7 @@ void ple_history_advance(float* hist, const float* normalized, void* stream) {
     if (overlap(hist, (size_t) NG_HIST * hc_dim * sizeof(float),
                 normalized, (size_t) hc_dim * sizeof(float)))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
-    strata::kernels::pdl::launch(history_advance_kernel, (hc_dim + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream, hist, normalized,
+    history_advance_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized,
                                                                                                     hc_dim);
     ck(cudaGetLastError(), "history advance launch");
 }
@@ -321,16 +320,16 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);
     }
     if (!native_postops) {
-        strata::kernels::pdl::launch(gnorm_kernel, hc, THREADS, 0, st, d_key, w.norm_key, d_key, n_embd, NG_RMS_EPS);
-        strata::kernels::pdl::launch(gnorm_kernel, hc, THREADS, 0, st, hidden, w.norm_query, d_query, n_embd, NG_RMS_EPS);
+        gnorm_kernel<<<hc, THREADS, 0, st>>>(d_key, w.norm_key, d_key, n_embd, NG_RMS_EPS);
+        gnorm_kernel<<<hc, THREADS, 0, st>>>(hidden, w.norm_query, d_query, n_embd, NG_RMS_EPS);
     }
 
     // The value projection's independent option leaves the nonlinear PLE operations unchanged.
     if (native_bf16) {
         bf16_gemv_fp32_mmvf(emb, w.value_bf16, d_value, n_embd, n_embd, stream);
     } else {
-        strata::kernels::pdl::launch(to_bf16_kernel, (n_embd + THREADS - 1) / THREADS, THREADS, 0, st, emb, d_emb16, n_embd);
-        strata::kernels::pdl::launch(bf16_gemv_kernel, (n_embd + THREADS - 1) / THREADS, THREADS, 0, st, d_emb16, w.value_bf16, d_value,
+        to_bf16_kernel<<<(n_embd + THREADS - 1) / THREADS, THREADS, 0, st>>>(emb, d_emb16, n_embd);
+        bf16_gemv_kernel<<<(n_embd + THREADS - 1) / THREADS, THREADS, 0, st>>>(d_emb16, w.value_bf16, d_value,
                                                                               n_embd, n_embd);
     }
 
@@ -342,13 +341,13 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         native_ple_postops(d_key,hidden,d_value,hist_rows,w,buffers,stream);
         normalized_key = d_query;
     } else {
-        strata::kernels::pdl::launch(gate_kernel, hc, THREADS, 0, st, d_key, d_query, d_gate, n_embd, 1.0f / sqrtf((float) n_embd));
-        strata::kernels::pdl::launch(bcast_kernel, (hc_dim + THREADS - 1) / THREADS, THREADS, 0, st, d_value, d_gate, d_gated, n_embd, hc);
-        strata::kernels::pdl::launch(gnorm_kernel, hc, THREADS, 0, st, d_gated, w.norm_conv, d_norm, n_embd, NG_RMS_EPS);
-        strata::kernels::pdl::launch(conv_kernel, (hc_dim + THREADS - 1) / THREADS, THREADS, 0, st, hist_rows, d_norm, w.conv1d_f16, d_conv,
+        gate_kernel<<<hc, THREADS, 0, st>>>(d_key, d_query, d_gate, n_embd, 1.0f / sqrtf((float) n_embd));
+        bcast_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(d_value, d_gate, d_gated, n_embd, hc);
+        gnorm_kernel<<<hc, THREADS, 0, st>>>(d_gated, w.norm_conv, d_norm, n_embd, NG_RMS_EPS);
+        conv_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hist_rows, d_norm, w.conv1d_f16, d_conv,
                                                                          hc_dim, PLE_CONV_KERNEL, NGRAM_SIZE,
                                                                          NG_HIST);
-        strata::kernels::pdl::launch(add3_kernel, (hc_dim + THREADS - 1) / THREADS, THREADS, 0, st, hidden, d_gated, d_conv, out.result,
+        add3_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hidden, d_gated, d_conv, out.result,
                                                                          hc_dim);
     }
 

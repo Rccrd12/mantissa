@@ -630,17 +630,6 @@ bool pcie_start_on(bool from_gguf, int64_t resident, int64_t all) {
     return from_gguf && resident < all;
 }
 
-/// MANTISSA_HEAD2=1: the head read in two passes (kernels/head2.hpp); 2: beside the whole one, and compared with it.
-bool head_two_pass(strata::core::NativeHead& head) {
-    const char* e = std::getenv("MANTISSA_HEAD2");
-    const int how = e != nullptr ? std::atoi(e) : 0;
-    if (how == 0 || !head.loaded() || (strata::kernels::dense_tc_mask() & 64) == 0) return true;
-    std::string err;
-    if (!head.two_pass(how == 2, err)) { std::fprintf(stderr, "mantissa: %s\n", err.c_str()); return false; }
-    std::fprintf(stderr, "mantissa: the vocabulary head is read in two passes%s\n", how == 2 ? ", and checked" : "");
-    return true;
-}
-
 bool window_trace() {
     static const bool on = std::getenv("MANTISSA_WINDOW_TRACE") != nullptr;
     return on;
@@ -3792,10 +3781,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
             return 1;
         }
-        if (n_stages == 1 && !s_df && (!s_mtp || mtp.own_head()) && !head_two_pass(native_head)) return 1;
-        if (n_stages == 1 && srcp != nullptr && !ver.start_fetch(*srcp, err)) {
-            std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
-            return 1;
+        // the vocabulary head in two passes (kernels/head2.hpp), where its rows are nobody else's and nothing changes the
+        // scores after it
+        const char* head2 = std::getenv("MANTISSA_HEAD2");
+        if ((head2 == nullptr || *head2 != '0') && n_stages == 1 && native_head.loaded() && !s_df && (!s_mtp || mtp.own_head()) &&
+            (strata::kernels::dense_tc_mask() & 64) != 0 && !ver.langfix()) {
+            std::string why;
+            const bool ok = native_head.two_pass(why);
+            std::fprintf(stderr, "mantissa serve: the vocabulary head is read %s%s%s\n", ok ? "in two passes" : "whole", ok ? "" : ": ",
+                         why.c_str());
         }
         // every expert in VRAM (a card that holds the model): the windows plan on the device and never ring the host
         // (the verifier reads the table before each window; one GPU, the whole model only)
@@ -4000,11 +3994,17 @@ int main(int argc, char** argv) {
         }
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);   // (a layer split's stages keep the path)
-        if (const char* v = std::getenv("MANTISSA_LINK"); v != nullptr && std::atoi(v) != 0 && split_drive.n <= 1) {
-            const char *bw = std::getenv("MANTISSA_LINK_GBPS"), *cost = std::getenv("MANTISSA_LINK_COST_US");
-            drive.d.link.gbps = bw ? std::atof(bw) : 0.85 * probe_pcie_h2d_gbps();   // (a kernel reads the link a little slower)
-            if (cost) drive.d.link.cost_us = std::atof(cost);
-            std::fprintf(stderr, "mantissa generate: MANTISSA_LINK: missed experts shared with the link, %.1f GB/s\n", drive.d.link.gbps);
+        // without a share of its own (--pcie-frac, DFlash 2's rule) and with every expert in RAM, each window splits its
+        // missed experts between the CPU and the link by what the two take (LinkSplit)
+        if (const char* e = std::getenv("MANTISSA_LINK"); (e == nullptr || *e != '0') && native_pack && !o.pcie_given && !o.pcie_auto &&
+            o.pcie_frac == 0.0 && split_drive.n <= 1 && strata::kernels::dense_tc_mask() != 0 &&
+            (!from_gguf || gguf_src.resident_blobs() == g.n_layers * g.n_expert)) {
+            const double bw = probe_pcie_h2d_gbps(nullptr);
+            drive.d.link.gbps = 0.85 * bw;   // (a kernel reads the link a little slower than the copy engine)
+            drive.d.link.on = bw >= 4.0;
+            if (drive.d.link.on)
+                std::fprintf(stderr, "mantissa serve: a window's missed experts are shared with the link (%.1f GB/s) where that "
+                                     "ends sooner\n", bw);
         }
         ReadShare read_share;
         PcieAuto pcie_auto;   // (across the server's requests: the ones after a change start with it)
@@ -5482,16 +5482,17 @@ int main(int argc, char** argv) {
                                cudaMemcpyHostToDevice);
                 }
                 tr("window", p, T);
-                if (drive.d.link.gbps > 0.0) {
+                const bool link = drive.d.link.on && req_pcie_frac == o.pcie_frac;
+                if (link) {
                     drive.d.link.begin(T);
-                    drive.d.pcie_num = drive.d.link.use ? 128 : 0;
+                    drive.d.pcie_num = drive.d.link.use ? 128 : 0;   // (above 0: the split says how many)
                     ver.set_no_pcie(!drive.d.link.use);
                 }
                 const Clock::time_point tw0 = Clock::now();
                 // A failure in the window (the graph's first use allocates, and the memory may be gone) ends this
                 // request, not the engine: the next request reads its prompt again and runs.
                 const bool win_ok = guarded([&] { return ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err); }, err);
-                if (drive.d.link.gbps > 0.0) drive.d.link.end(T);
+                if (link) drive.d.link.end(T);
                 if (!win_ok || drive.d.failed) {
                     const std::string why = drive.d.failed && drive.d.fail ? drive.d.fail : err;
                     std::printf("ERR %s\n", why.c_str());
@@ -6385,7 +6386,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
-        if (!use_df && (!use_mtp || mtp.own_head()) && !head_two_pass(native_head)) return 1;
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         drive.d.plan = ver.plan_sink();
