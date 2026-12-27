@@ -19,4 +19,10 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
 /// a row's shared part is still to be multiplied by sigmoid(shared_gate[row]) (shared_expert_short).
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream, const float* shared_gate = nullptr);
+/// The same for a window whose missed experts the CPU computes, waiting for it: once *flag is `value` or more, the rows
+/// not among gpu_rows[0, *n_gpu) are read from cpu_parts, host memory the card maps.  Instead of a launch that waits, one
+/// that copies the rows and one that combines.
+void native_moe_combine_wait(const float* parts, const float* cpu_parts, const int32_t* gpu_rows, const int32_t* n_gpu,
+                             const uint32_t* flag, uint32_t value, const float* weights, const float* shared,
+                             const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok, void* stream);
 }

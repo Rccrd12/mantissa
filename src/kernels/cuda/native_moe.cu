@@ -51,6 +51,40 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     }
     output[col] = sum;
 }
+__global__ void combine_wait(const float* __restrict__ parts, const float* cpu_parts, const int32_t* __restrict__ gpu_rows,
+                             const int32_t* __restrict__ n_gpu, const volatile uint32_t* flag, uint32_t value,
+                             const float* __restrict__ weights, const float* __restrict__ shared,
+                             const float* __restrict__ shared_gate, float* __restrict__ output, int n_embd, int k) { STRATA_PDL_ENTRY();
+    __shared__ uint32_t on_gpu;   // bit e: the token's e-th expert is the card's
+    const int tk = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (threadIdx.x == 0) {
+        uint32_t m = 0;
+        for (int i = 0, c = *n_gpu; i < c; ++i) {
+            const int e = gpu_rows[i] - tk * k;
+            if (e >= 0 && e < k) m |= 1u << e;
+        }
+        on_gpu = m;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+        while (*flag < value) {}
+#else
+        while (*flag < value) __nanosleep(100);
+#endif
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (col >= n_embd) return;
+    const size_t at = size_t(tk) * k * n_embd + col;
+    const auto part = [&](int e) { return ((on_gpu >> e) & 1u ? parts : cpu_parts)[at + size_t(e) * n_embd]; };
+    const float* w = weights + tk * k;
+    float sum = part(0) * w[0];
+    for (int e = 1; e < k; ++e) sum += part(e) * w[e];
+    if (shared) {
+        float s = shared[size_t(tk) * n_embd + col];
+        if (shared_gate) s = __fmul_rn(s, __fdividef(1.0f, 1.0f + __expf(-shared_gate[tk])));
+        sum += s;
+    }
+    output[size_t(tk) * n_embd + col] = sum;
+}
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
@@ -85,6 +119,16 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
     strata::kernels::pdl::launch(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream),
         parts, weights, shared, output, n_embd, int(k), shared_gate);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void native_moe_combine_wait(const float* parts, const float* cpu_parts, const int32_t* gpu_rows, const int32_t* n_gpu,
+                             const uint32_t* flag, uint32_t value, const float* weights, const float* shared,
+                             const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok, void* stream) {
+    if (!stream || !parts || !cpu_parts || !gpu_rows || !n_gpu || !flag || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
+        throw std::invalid_argument("native MoE combine (wait) requires a stream, its rows, width, 1..15 experts, tokens");
+    strata::kernels::pdl::launch(combine_wait, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream),
+        parts, cpu_parts, gpu_rows, n_gpu, flag, value, weights, shared, shared_gate, output, int(n_embd), int(k));
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

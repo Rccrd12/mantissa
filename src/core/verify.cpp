@@ -359,7 +359,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     {
         const char* sh = std::getenv("MANTISSA_SHORT");
-        short_ = sh == nullptr || *sh != '0';
+        short_ = sh != nullptr ? std::atoi(sh) : 3;
         const char* e = std::getenv("MANTISSA_FORK");
         fork_ = e != nullptr ? std::atoi(e) : 15;
         bool ok = (fork_ & 7) == 0 || cudaStreamCreateWithFlags(&fork_cs_, cudaStreamNonBlocking) == cudaSuccess;
@@ -787,7 +787,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             const cudaStream_t sh = (fork_ & 1) != 0 ? br : cs;        // beside the layer's experts: post() joins it
             if (sh != cs) after(cs, sh, 0);
             try {
-                raw_gate = short_ && native_moe_combine_enabled() &&
+                raw_gate = (short_ & 1) != 0 && native_moe_combine_enabled() &&
                            shared_expert_short(n, xm, nsw, (const uint16_t*) wgi->data, sh_gate_, sh_up_, sh_g_, shared_, N, g.n_ff, sh);
                 if (!raw_gate) f32_to_bf16_bulk(mixed_, sh_bf16_, (int64_t) n * N, sh);   // contiguous rows
                 if (!raw_gate) shared_expert_multi(n, xm, sh_bf16_, nsw, (const uint16_t*) wgi->data, sh_gate_,
@@ -806,6 +806,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         return true;
     };
 
+    auto end_layer = [&](int64_t l) -> bool {   // after the layer's MoE write
+        stamp(l, 24);
+        if (l == g.n_layers - 1) {
+            for (int t = 0; t < T; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+            if (cvec().covers(l)) cvec_apply(Rt(0), l, T, HC * N, nullptr, 0, nullptr, 0, false, cs);
+        } else if (cvec().covers(l)) {
+            cvec_apply(Rt(0), l, T, HC * N, bo_, N, inj2_, HC, true, cs);
+        }
+        return true;
+    };
     // ---------------------------------------------------------------- post(l): experts, combine
     auto post = [&](int64_t l) -> bool {
         const int n = T;
@@ -890,6 +900,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 grouped(p_ptr2, p_start2, p2_counts + 2, p2_dst, p2_tok, hit_out);
             }
             stamp(l, 22);
+            if (own_plan && (short_ & 2) != 0 && native_moe_combine_enabled()) {   // the three below and the combine in one
+                if ((fork_ & 1) != 0) after(br, cs, 2);
+                try {
+                    native_moe_combine_wait(parts_, m_ymiss_, p2_dst, p2_counts + 1, m_flag_, ring, w_, shared_, raw_gate ? sh_g_ : nullptr,
+                                            bo_, N, K, n, cs);
+                } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+                return end_layer(l);
+            }
             wait_flag_ge(m_flag_, ring, cs);                   // the CPU's share is in the mapped rows
             stamp(l, 23);
             // only the CPU rows cross PCIe (p2_dst[0, counts[1]) = the GPU's own rows)
@@ -907,14 +925,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             mb.weights = w_ + t * K; mb.shared = shared_ + t * N;
             if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
         }
-        stamp(l, 24);
-        if (l == g.n_layers - 1) {
-            for (int t = 0; t < T; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-            if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
-        } else if (cvec().covers(l)) {
-            cvec_apply(Rt(0), l, n, HC * N, bo_, N, inj2_, HC, true, cs);
-        }
-        return true;
+        return end_layer(l);
     };
 
     if (!pre(lb_)) return false;

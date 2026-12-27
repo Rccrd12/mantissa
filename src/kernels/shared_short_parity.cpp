@@ -1,5 +1,6 @@
 // src/kernels/shared_short_parity.cpp - the shared expert of a verify window in 5 launches (shared_expert_short, its gate
-// applied by the combine) against shared_expert_multi and the plain combine, bit for bit (GPU, synthetic).
+// applied by the combine) against shared_expert_multi and the plain combine, bit for bit; then the combine that waits for
+// the CPU's rows and reads them itself (GPU, synthetic).
 //
 // Random weights in the four formats that have it, 1 to 8 tokens.  Exits 77 (skipped) without a GPU.
 #include "strata/kernels/native_mmvq.hpp"
@@ -8,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -69,6 +71,13 @@ int main() {
     int bad = 0;
     float *gate = room(8 * F), *up = room(8 * F), *g = room(8), *one = room(8 * N), *other = room(8 * N), *y1 = room(8 * N),
           *y2 = room(8 * N), *q8 = room(8 * (N / 32) * 9);
+    float *h_rows = nullptr, *m_rows = nullptr;
+    uint32_t *h_flag = nullptr, *m_flag = nullptr;
+    CK(cudaHostAlloc((void**) &h_rows, 8 * K * N * 4, cudaHostAllocMapped));
+    CK(cudaHostGetDevicePointer((void**) &m_rows, h_rows, 0));
+    CK(cudaHostAlloc((void**) &h_flag, 64, cudaHostAllocMapped));
+    CK(cudaHostGetDevicePointer((void**) &m_flag, h_flag, 0));
+    const std::vector<float> junk(N, 1e30f);
     for (const int type : {8, 12, 13, 14}) {
         const auto wg = weights(type, N, F, rng), wu = weights(type, N, F, rng), wd = weights(type == 14 ? 13 : type, F, N, rng);
         std::vector<uint16_t> wi(N);   // BF16
@@ -101,6 +110,35 @@ int main() {
             std::vector<float> a((size_t) n * N), b((size_t) n * N);
             CK(cudaMemcpy(a.data(), y1, a.size() * 4, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(b.data(), y2, b.size() * 4, cudaMemcpyDeviceToHost));
+            // the CPU's rows in host memory, the card's in y's place, the flag raised already
+            float* yw = y1;
+            std::vector<int32_t> mine;
+            for (int r = 0; r < n * K; ++r)
+                if (rng() % 4 != 0) mine.push_back(r);
+            std::shuffle(mine.begin(), mine.end(), rng);
+            const int32_t count = (int32_t) mine.size();
+            mine.push_back(-1);
+            std::vector<float> holes(parts.begin(), parts.begin() + (size_t) n * K * N);
+            for (int r = 0; r < n * K; ++r) {
+                const bool gpu = std::find(mine.begin(), mine.end(), r) != mine.end();
+                std::memcpy(h_rows + (size_t) r * N, gpu ? junk.data() : parts.data() + (size_t) r * N, N * 4);
+                if (!gpu) std::memcpy(holes.data() + (size_t) r * N, junk.data(), N * 4);
+            }
+            *h_flag = 5;
+            int32_t* d_mine = to_card(mine);
+            const int32_t* d_count = to_card(std::vector<int32_t>{count});
+            float* d_holes = to_card(holes);
+            native_moe_combine_wait(d_holes, m_rows, d_mine, d_count, m_flag, 5, dw, other, g, yw, N, K, n, s);
+            CK(cudaStreamSynchronize(s));
+            std::vector<float> c((size_t) n * N);
+            CK(cudaMemcpy(c.data(), yw, c.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::memcmp(b.data(), c.data(), c.size() * 4) != 0) {
+                std::printf("FAIL type %d, %d tokens: the combine that waits differs\n", type, n);
+                ++bad;
+            }
+            CK(cudaFree(d_mine));
+            CK(cudaFree((void*) d_count));
+            CK(cudaFree(d_holes));
             int differ = 0, odd = 0;
             for (size_t i = 0; i < a.size(); ++i) {
                 differ += std::memcmp(&a[i], &b[i], 4) != 0;
