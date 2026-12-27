@@ -129,6 +129,10 @@ changed is drawn, and the answers away from the screen cost nothing: in a 250-qu
 times as when the model runs on it, a letter shows in about 50 ms instead of 240, and an answer starts showing
 in about 1.4 s instead of 3.
 
+**Mistral 5 Nano no longer answers about nothing on some pictures.** A number of its image encoder could pass the largest
+one 16 bits hold, and one unreadable row spoiled the whole picture. It now stays within them, with the file you already
+have; the other pictures are read as before. A picture that still can't be read is refused with a message.
+
 **A model's size counts its MTP drafter.** The Models page left it out for Mistral 5 Nano and Gemma 4: Mistral 5 Nano
 showed 30 GB after a 34 GB download.
 
