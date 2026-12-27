@@ -16,6 +16,10 @@ instead of 8 on a Core Ultra 9 285H and rests while it waits; the GPU reads the 
 as Qwen4's; and the VRAM left after loading, with the part of the conversation's memory not reached yet, holds more
 experts. `MANTISSA_G4_HEAD2=0` and `MANTISSA_CPU_REST=0` turn off the two passes and the rest.
 
+**GLM-4.7-Flash, DeepSeek V3 and other files with an MTP block of their own draft with it again.** GLM writes 13 to 20%
+faster with it on the same laptop: 2.2.0 turned it off for a loss that was an error of its attention, fixed since. The
+Models page has Drafting for them.
+
 ## 2.2.0 (2026-12-24)
 
 The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.

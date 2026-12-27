@@ -287,6 +287,20 @@ def engines(cfg: dict) -> dict | None:
             "llama": {"why": why, "draft": ["mtp", "none"] if not why and engine_choice.can_draft(cfg) else [], "now": there}}
 
 
+def own_mtp(cfg: dict) -> bool | None:
+    """Whether a model on mantissa-gemma4 drafts with an MTP block that is a layer of the model (GLM-4.7-Flash, DeepSeek V3):
+    its GGUF's, which the engine takes by itself, or an MTP-only GGUF's (--mtp-nextn FILE).  None: it has none."""
+    args = cfg.get("args") or []
+    if engine(cfg) != "gemma4" or flag(args, "--mtp") or cfg.get("mtp_off"):
+        return None
+    v = flag(args, "--mtp-nextn")
+    if v not in (None, "0", "1"):
+        return True
+    if not cfg.get("mtp_nextn_off") and not (engine_choice.header(cfg) or {}).get("mtp"):
+        return None
+    return v != "0"
+
+
 def _choices(cfg: dict) -> dict:
     if family(cfg) == "llama":
         images = bool(cfg.get("vision") or cfg.get("vision_off"))
@@ -298,7 +312,7 @@ def _choices(cfg: dict) -> dict:
                          (["mtp", "none"] if mtp else ["none"]),
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     if engine(cfg) in ("gemma4", "mistral5"):          # (its MTP drafter: --mtp, or kept off in "mtp_off")
-        mtp = bool(flag(cfg.get("args") or [], "--mtp") or cfg.get("mtp_off"))
+        mtp = bool(flag(cfg.get("args") or [], "--mtp") or cfg.get("mtp_off") or own_mtp(cfg) is not None)
         return {"draft": ["mtp", "none"] if mtp else [], "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     # Inkling: mantissa-ik2's --draft is Inkling-2-Mini's drafter, given by hand (not offered); images: the vision entry
     return {"draft": [], "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
@@ -330,7 +344,7 @@ def settings_of(cfg: dict) -> dict:
     if engine(cfg) == "gemma4":                         # (mantissa-gemma4's own defaults where the config names none)
         out.update(images=bool(cfg.get("vision")), cache_gb=_float(flag(args, "--cache-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
-                   draft="mtp" if flag(args, "--mtp") else "none")
+                   draft="mtp" if flag(args, "--mtp") or own_mtp(cfg) else "none")
         return out
     # (mantissa-ik2's own defaults where the config names none: its expert cache and prompt chunk from the free memory)
     out.update(images=bool(cfg.get("vision")), parallel=_int(flag(args, "--parallel"), 1),
@@ -530,10 +544,20 @@ def apply(cfg: dict, settings: dict) -> dict:
 
 def _mtp_switch(out: dict, args: list, draft: str, can: dict) -> list:
     """Drafting MTP or off for an engine that takes --mtp FILE (Gemma 4's, Mistral 5 Nano's): off keeps the file in
-    the config's "mtp_off", so it can be switched on again."""
+    the config's "mtp_off", so it can be switched on again.  A block of the model's own (own_mtp) is --mtp-nextn's."""
     if draft not in ("mtp", "none") or (draft == "mtp" and "mtp" not in can["draft"]):
         raise ValueError("Drafting: this model was set up without its MTP drafter (the setup downloads it)"
                          if draft == "mtp" else "Drafting: MTP or off")
+    own = own_mtp(out | {"args": args})
+    if own is not None:
+        if draft == "none" and own:
+            if (file := flag(args, "--mtp-nextn")) not in (None, "1"):
+                out["mtp_nextn_off"] = file
+            args = set_flag(args, "--mtp-nextn", "0")
+        elif draft == "mtp" and not own:
+            file = out.pop("mtp_nextn_off", None)
+            args = set_flag(args, "--mtp-nextn", file) if file else drop_flag(args, "--mtp-nextn")
+        return args
     if draft == "mtp" and not flag(args, "--mtp"):
         args = set_flag(args, "--mtp", out.pop("mtp_off"))
     elif draft == "none" and flag(args, "--mtp"):

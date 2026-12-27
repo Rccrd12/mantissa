@@ -1596,7 +1596,7 @@ struct Engine {
     bool attn_blocks = false;
     // --arch-untested: an architecture not in load()'s checked list, composed from its ModelSpec all the same
     bool any_arch = false;
-    // --mtp-nextn 1: a GGUF's own MTP block (nextn_predict_layers: DeepSeek V3, GLM-4.x, Ling 2 ...) as the
+    // --mtp-nextn 1 (--serve's default): a GGUF's own MTP block (nextn_predict_layers: DeepSeek V3, GLM-4.x, Ling 2 ...) as the
     // drafter.  The block is one more layer of the model's kinds, run by the same code as the others (its experts in
     // the same cache, the CPU lane beside it), after the model's own: layer n_trunk.  nextn_want asks, nx says it runs.
     bool nextn_want = false, nx = false;
@@ -1950,12 +1950,25 @@ struct Engine {
         const int Hq = c.n_head, rep = Hq / l.Hk;
         int hb = 1;   // (the query heads a block takes: what they share, the KV head's keys and values, is read once)
         while (hb < g4pa::NQ && rep % (2 * hb) == 0) hb *= 2;
-        const int tb = g4pa::NQ / hb;
-        const size_t tok = (size_t) Hq * D;
-        g4pa::k_prompt_attn<D><<<dim3((T + tb - 1) / tb, Hq / hb), D / 2, sizeof(g4pa::Smem<D / 64>), s>>>(
-            {qq, tok, D}, (const uint16_t*) l.Kc, (const uint16_t*) l.Vc, {out, tok, D}, T, Hq, l.Hk, hb, pos0,
-            l.swa ? c.window : 0, l.slots, l.sinks, {nullptr, 0, 0}, nullptr);
+        attn_heads<D>(qq, out, (size_t) Hq * D, l.Kc, l.Vc, T, Hq, l.Hk, hb, pos0, l.swa ? c.window : 0, l.slots, l.sinks);
         return true;
+    }
+    // MANTISSA_G4_ATTN_LO=0: a query as its FP16 rounding alone, a third fewer products
+    template <int D>
+    void attn_heads(const float* qq, float* out, size_t tok, const void* K, const void* V, int T, int Hq, int Hk, int hb, int pos0,
+                    int window, int ring, const float* sinks) {
+        static const bool lo = [] { const char* v = std::getenv("MANTISSA_G4_ATTN_LO"); return !v || v[0] != '0'; }();
+        const int tb = g4pa::NQ / hb;
+        const dim3 grid((T + tb - 1) / tb, Hq / hb);
+        const g4pa::RowsIn from{qq, tok, (size_t) D}, none{nullptr, 0, 0};
+        const g4pa::RowsOut to{out, tok, (size_t) D};
+        const uint16_t *k = (const uint16_t*) K, *v = (const uint16_t*) V;
+        if (lo)
+            g4pa::k_prompt_attn<D, 0, true><<<grid, D / 2, sizeof(g4pa::Smem<D / 64>), s>>>(
+                from, k, v, to, T, Hq, Hk, hb, pos0, window, ring, sinks, none, nullptr);
+        else
+            g4pa::k_prompt_attn<D, 0, false><<<grid, D / 2, sizeof(g4pa::Smem<D / 64>), s>>>(
+                from, k, v, to, T, Hq, Hk, hb, pos0, window, ring, sinks, none, nullptr);
     }
 
     // MLA's attention of a prompt pass (DeepSeek 2, GLM-4.7-Flash), what strata::blocks::mla_forward computes: the
@@ -2086,10 +2099,8 @@ struct Engine {
         spread(V, nope, mc.k_rope, K);
         made(v_b, (size_t) h0 * Dv * R, false, nh * Dv, short_v ? short_v : V, nh * Dv);
         if (short_v) spread(short_v, Dv, nullptr, V);
-        const size_t tok = (size_t) H * D;
         float* rows = mh_q + (size_t) h0 * D;   // (a block reads its queries first and writes their values last)
-        g4pa::k_prompt_attn<D><<<dim3((n + g4pa::NQ - 1) / g4pa::NQ, nh), D / 2, sizeof(g4pa::Smem<D / 64>), s>>>(
-            {rows, tok, (size_t) D}, K, V, {rows, tok, (size_t) D}, n, nh, nh, 1, p0, 0, N, nullptr, {nullptr, 0, 0}, nullptr);
+        attn_heads<D>(rows, rows, (size_t) H * D, K, V, n, nh, nh, 1, p0, 0, N, nullptr);
     }
     void mla_prompt(int li, int T, int pos0) {
         const Layer& l = L[li];
@@ -2309,7 +2320,7 @@ struct Engine {
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
             cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
             if (attn_tc_on > 1)
-                attn_tc_on = major >= 8 && attn_prompt_ready<0, true>() && attn_prompt_ready<32, true>() &&
+                attn_tc_on = major >= 8 && attn_prompt_ready<0, true>() && attn_prompt_ready<0, false>() && attn_prompt_ready<32, true>() &&
                                      attn_prompt_ready<64, true>() && attn_prompt_ready<32, false>() &&
                                      attn_prompt_ready<64, false>() && attn_prompt_ready<0, true, true>() &&
                                      attn_prompt_ready<32, true, true>() && attn_prompt_ready<64, true, true>()
@@ -5830,9 +5841,10 @@ int main(int argc, char** argv) {
     // (Gemma 4 26B-A4B on the RTX 5070 Laptop, min-p 0.6, 3 prompts x 4 answers: k 2 59 tok/s, k 3 64, k 4 68, with 82, 79
     //  and 78% of the guesses kept; k 6 54 against k 4's 67)
     int mtp_k = 4;   // (the most guesses a round)
-    // --mtp-nextn: the GGUF's own MTP block as the drafter.  Off by default: GLM-4.7-Flash UD-Q4_K_XL on the RTX 5070 Laptop
-    // writes 40 tok/s with it and 51 without (55% of its guesses hold, and its experts are missed as the others')
-    bool mtp_nextn = false;
+    // --mtp-nextn: the GGUF's own MTP block as the drafter, when it has one - with --serve unless 0; a --tokens run only
+    // with 1 (its tokens then come from passes of several, which may round a near tie the other way).  GLM-4.7-Flash
+    // UD-Q4_K_XL on the RTX 5070 Laptop: 77-90 tok/s with it, 64-76 without
+    int mtp_nextn = -1;
     std::string nextn_file;
     // the suffix drafter (src/spec/suffix_drafter.cpp, the Qwen4 engine's prompt lookup): any model's guesses, the
     // tokens that followed the longest earlier occurrence of the context's end - --suffix N: matches of N tokens or
@@ -5872,7 +5884,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-nextn") {   // 0, 1 or an MTP-only GGUF
             const std::string v = next();
             if (v == "0" || v == "1") mtp_nextn = v == "1";
-            else { mtp_nextn = true; nextn_file = v; }
+            else { mtp_nextn = 1; nextn_file = v; }
         }
         else if (a == "--suffix-k") suffix_k = std::max(1, std::min(8, std::atoi(next().c_str())));
         else if (a == "--mtp-min-p") mtp_min_p = (float) std::atof(next().c_str());
@@ -5888,7 +5900,7 @@ int main(int argc, char** argv) {
                       "                [--cpu-threads N (0: no CPU lane)]\n"
                       "                [--arch-untested (INFO arch_checked=0: --serve's PPL SKIP IDS lets the server check it)]\n"
                       "                [--mtp ASSISTANT.gguf [--mtp-k 4] [--mtp-min-p 0.6]] [--suffix 3 (0: off)] [--suffix-k 3]\n"
-                      "                [--mtp-nextn 0|1|MTP.gguf (the GGUF's own MTP block as the drafter, or an MTP-only GGUF's; off by default)]\n"
+                      "                [--mtp-nextn 0|1|MTP.gguf (the GGUF's own MTP block as the drafter, or an MTP-only GGUF's; --serve's default 1)]\n"
                       "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]\n"
                       "                [--vision (--serve takes pictures: GENI requests, embeddings from mantissa-vision)]");
             return 0;
@@ -5907,7 +5919,7 @@ int main(int argc, char** argv) {
     if (suffix_min == 0) suffix_k = 0;
     e.cpu_max_t = std::max(e.cpu_max_t, (mtp.empty() ? 0 : mtp_k) + 1);
     e.cpu_max_t = std::max(e.cpu_max_t, suffix_k + 1);
-    e.nextn_want = mtp_nextn && mtp.empty() && dump.empty();
+    e.nextn_want = (mtp_nextn < 0 ? serve : mtp_nextn == 1) && mtp.empty() && dump.empty();
     if (e.nextn_want) e.cpu_max_t = std::max(e.cpu_max_t, mtp_k + 1);
     e.nextn_file = nextn_file;
     e.overlap = overlap;
