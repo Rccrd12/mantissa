@@ -121,6 +121,14 @@ def confronta(a):
     m.free_gpu()
     setups = {q: m.Setup((HERE / f"{q}.json").resolve(), SRC) for q in a.quant.split(",")}
     arms = arms_of(a.bracci, m.EXT)
+    if "agente" in a.testi.split(","):   # (a coding agent's request: some 25,000 tokens of source, a short answer)
+        for s in setups.values():
+            ids = m.prompts_of(s, OUT)
+            if "agente" not in ids:
+                code = s.encode((SRC / "serve" / "server.py").read_text(encoding="utf-8")[:140000])[:25000]
+                ids["agente"] = code + s.encode("\n\nWrite a function that returns the server's uptime and its number of open requests as JSON, "
+                                                "in the style of the code above, and the test that checks it. Code only.")
+                (OUT / f"prompts-{s.name}.json").write_text(json.dumps(ids), encoding="utf-8")
     if a.chat:
         m.q4.Engine.ask.__defaults__ = ("temperature=1 top_p=0.95 top_k=20",)
     texts = a.testi.split(",")
