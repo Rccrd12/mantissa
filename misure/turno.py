@@ -190,7 +190,7 @@ def tutto(a):
     say(f"tq_banco: scelta TQ={best_tq()}")
     # what is counted, not timed: the guesses, and the words the two-pass head loses
     for q in ("gyro", "iq3"):
-        potenza(q, "GUESS=1+HEAD2=2", f"conta-{q}", 1)
+        potenza(q, "GUESS=1,HEAD2=2" if q == "gyro" else "GUESS=1", f"conta-{q}", 1)   # (the check of the head: one file, it takes 425 MB more)
         last_lines(f"conta-{q}", "mantissa guess before", "mantissa guess while", "mantissa head2")
         factors(q)
     potenza("gyro", "VERIFY_PROFILE=1,VERIFY_PROFILE=1+HEAD2=1", "tappe-testa-gyro", 1)
