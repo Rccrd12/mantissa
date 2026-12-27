@@ -1099,13 +1099,14 @@ struct Engine : RowBufs {
     // a longer one the GPU has the experts before them to compute meanwhile
     int fetch_most = 1024;
     bool by_kernel() const { return fetch_most > 0; }
-    // A long pass (hold_from tokens or more: NEMO_HOLD, 0 never) leaves the cache as it is: every layer's experts pushed the
-    // others' out, some 5 GB back to the RAM in a pass, and none was there when its layer came.  cache_renew follows at the end
-    int hold_from = 1024;
+    // A pass of hold_from tokens or more (NEMO_HOLD, 0: none) leaves the cache as it is: every layer's experts pushed the others'
+    // out, some 5 GB back to the RAM in a pass, and none was there when its layer came.  cache_renew follows at the end
+    int hold_from = GROUP_FROM + 1;
+    const int renew_most = env_int("NEMO_RENEW", 640, 0, 1 << 14);   // (the experts it moves, some 0.12 ms each)
     bool held = false;
     bool hold_cache(int T) const { return hold_from > 0 && T >= hold_from && lane && store.on; }
     // And as such a pass picks nearly all of a layer's experts, those of the pinned RAM go into the ring while the GPU runs the
-    // layer before and this one's mixer (NEMO_AHEAD=0: once they are picked), each to the place of its number
+    // layer before and this one's mixer (NEMO_RING_AHEAD=0: once they are picked), each to the place of its number
     bool ahead_on = true;
     std::vector<int> came;   // expert: the event of ring_ahead's copy that brings it for layer came_li, -1: none
     int came_li = -1;
@@ -1763,8 +1764,8 @@ struct Engine : RowBufs {
             few_on = env_int("NEMO_FEW", 1, 0, 2);
             tq8_on = env_on("NEMO_TQ8", true);
             fetch_most = env_int("NEMO_FETCH", 1024, 0, 1 << 20);
-            hold_from = env_int("NEMO_HOLD", 1024, 0, 1 << 20);
-            ahead_on = env_on("NEMO_AHEAD", true);
+            hold_from = env_int("NEMO_HOLD", GROUP_FROM + 1, 0, 1 << 20);
+            ahead_on = env_on("NEMO_RING_AHEAD", true);
             few_rows = env_int("NEMO_FEW_ROWS", mmq_min, 1, 128);
             {
                 namespace mq = strata::prefill::mmq;
@@ -2349,12 +2350,39 @@ struct Engine : RowBufs {
         if (prof)
             std::fprintf(stderr, "nemochonk: %zu experts into the %d slots the prompt had, %d in the place of others, %.0f ms\n", n,
                          n_slots - first, swapped, (now_s() - t0) * 1e3);
+        slots_check();
     }
+    // NEMO_LINK_CHECK=1: after a prompt, the VRAM's experts and those of the pinned RAM have the file's bytes
+    void slots_check() {
+        if (!probe.on || !bounce) return;
+        std::vector<uint8_t> want(slot_bytes);
+        long looked = 0, wrong = 0;
+        const auto look = [&](const char* where, int at, int li, int e, const uint8_t* got) {
+            const Layer& l = L[li];
+            read_expert(fill_rd, 0, l, e, want.data());
+            ++looked;
+            const auto [a, b] = std::mismatch(got, got + l.up_bytes + l.dn_bytes, want.data());
+            if (a == got + l.up_bytes + l.dn_bytes || ++wrong > 20) return;
+            size_t last = l.up_bytes + l.dn_bytes;
+            while (got[last - 1] == want[last - 1]) --last;
+            std::fprintf(stderr, "nemochonk: NEMO_LINK_CHECK: %s %d, layer %d expert %d: not the file's bytes, %zu to %zu of %zu\n", where, at, li,
+                         e, (size_t) (a - got), last, l.up_bytes + l.dn_bytes);
+        };
+        for (int i = 0; i < n_slots; ++i) {
+            if (slot_key[i] < 0 || (!adm_busy.empty() && adm_busy[i])) continue;
+            CK(cudaMemcpy(bounce, slot_ptr(i), slot_bytes_of(slot_key[i]), cudaMemcpyDeviceToHost));
+            look("slot", i, slot_key[i] >> 16, slot_key[i] & 0xFFFF, bounce);
+        }
+        for (int k = 0; store.on && k < std::min(2048, (int) store.of.size()); ++k)   // (in turn: 15 GB of them take 10 s)
+            if (const int x = (int) (probe.next++ % store.of.size()); store.of[x] >= 0 && store.of[x] < store.cap) look("place", store.of[x], tok.moe[x / n_expert], x % n_expert, store.at[store.of[x]]);
+        std::fprintf(stderr, "nemochonk: NEMO_LINK_CHECK: %ld experts of the VRAM and the pinned RAM held against the file, %ld wrong\n", looked, wrong);
+    }
+    size_t slot_bytes_of(int key) const { return L[key >> 16].up_bytes + L[key >> 16].dn_bytes; }
     // The cache as a long prompt leaves it: nothing went in while it was read (hold_cache), so now the experts of the pinned
     // RAM it picked most change places with those of the VRAM it picked least, by way of the room k_tok_fetch has.  How many
     int cache_renew() {
         if (!store.on || !by_kernel()) return 0;
-        constexpr int MOST = 640, SET = std::min(nemo::FETCH_SET, GRAPH_T * nemo::TOK_OWN);   // (some 80 ms)
+        constexpr int SET = std::min(nemo::FETCH_SET, GRAPH_T * nemo::TOK_OWN);
         struct Swap { uint32_t gain; int key, slot; };
         std::vector<Swap> swaps;
         for (size_t c = 0; c < sizes.bytes.size(); ++c) {
@@ -2375,7 +2403,7 @@ struct Engine : RowBufs {
                 swaps.push_back({in[i].first - out[i].first, in[i].second, out[i].second});
         }
         std::stable_sort(swaps.begin(), swaps.end(), [&](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-        if (swaps.size() > (size_t) MOST) swaps.resize(MOST);
+        if (swaps.size() > (size_t) renew_most) swaps.resize(renew_most);
         std::stable_sort(swaps.begin(), swaps.end(), [&](const Swap& a, const Swap& b) { return slot_cls[a.slot] < slot_cls[b.slot]; });
         for (size_t i = 0; i < swaps.size();) {
             const size_t bytes = sizes.bytes[slot_cls[swaps[i].slot]];
@@ -3946,6 +3974,9 @@ struct Engine : RowBufs {
         std::fill(pf_whole.begin(), pf_whole.end(), 0);
     }
     // T tokens' input rows, at positions p .., into every one of their streams, from the pass's token c on
+    uint8_t* h_embs = nullptr;         // [PMAX] their rows of the table
+    int embs_end = 0;                  // (after the last ones written)
+    cudaEvent_t embs_ev = nullptr;     // (which are on the GPU)
     void put_streams(const int* toks, int T, int p, int c = 0) {
         for (int t = 0; t < T; ++t)
             if (toks[t] < 0 || toks[t] >= n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
@@ -3964,12 +3995,20 @@ struct Engine : RowBufs {
             // waited a quarter of a second in a prompt of 6,000 tokens)
             const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
             const uint8_t* base = g->tensor_data(*embd);
-            std::vector<uint8_t> raw((size_t) T * rb);
+            // (pinned: a copy from memory of the host's own may still be reading it when the call returns)
+            if (!h_embs) {
+                CK(cudaMallocHost(&h_embs, (size_t) PMAX * rb));
+                CK(cudaEventCreateWithFlags(&embs_ev, cudaEventDisableTiming));
+            }
+            if (c < embs_end) CK(cudaEventSynchronize(embs_ev));
+            embs_end = c + T;
+            uint8_t* raw = h_embs + (size_t) c * rb;
             // (from the mapped file, on the lane's threads: a row that isn't in the RAM yet is a wait for the disk)
-            const auto row = [&](int t) { std::memcpy(raw.data() + (size_t) t * rb, base + (size_t) toks[t] * rb, rb); };
+            const auto row = [&](int t) { std::memcpy(raw + (size_t) t * rb, base + (size_t) toks[t] * rb, rb); };
             if (lane && pool) pool->run((T + 3) / 4, [&](int i) { for (int t = i * 4; t < std::min(T, i * 4 + 4); ++t) row(t); });
             else for (int t = 0; t < T; ++t) row(t);
-            CK(cudaMemcpyAsync(y_b, raw.data(), raw.size(), cudaMemcpyHostToDevice, s));   // (pageable: raw is read when it returns)
+            CK(cudaMemcpyAsync(y_b, raw, (size_t) T * rb, cudaMemcpyHostToDevice, s));
+            CK(cudaEventRecord(embs_ev, s));
             k::iq_dequant_f32(embd->type, y_b, (int64_t) T * E, x_b, s);
             spread();
             return;
