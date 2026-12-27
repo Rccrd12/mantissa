@@ -24,13 +24,13 @@ from pathlib import Path
 
 def keys_of(arm):
     """An arm's request keys: everything the engine's switches turned on, but what the arm names."""
-    k = {"split": 0, "ahead": 0}
+    k = {"split": 0, "ahead": 0, "kernel": 0}
     for part in arm.split("+"):
         if part in ("base", ""):
             continue
         if part == "nomtp":
             k["mtp"] = 0
-        elif m := re.fullmatch(r"(split|ahead)(\d+)", part):
+        elif m := re.fullmatch(r"(split|ahead|kernel)(\d+)", part):
             k[m[1]] = int(m[2])
         else:
             sys.exit(f"unknown arm part {part!r} in {arm!r}")
@@ -133,9 +133,11 @@ def summary(rows):
                     s[k] = s.get(k, 0) + v
         if not s.get("passes"):
             continue
+        n_arm = sum(r["arm"] == arm for r in rows)
         q, mb = s["passes"], next(r["stats"]["mb"] for r in rows if r["stats"])
         print(f"  {arm:22s} {ms / q:6.2f} ms, {n / q:.2f} tokens; {100 * s['gpu'] / max(1, s['gpu'] + s['cpu']):4.1f}% in VRAM; "
               f"{s['cpu'] / q:.0f} not; launched after {s['learn_ms'] / q:.2f} + {s['host_ms'] / q:.2f} ms; CPU {s['rings'] / q:.1f} layers, {s['cpu_ms'] / q:5.2f} ms"
+              + (f"; {s['split'] / q:.0f} over PCIe; own work {s['own_us'] / n_arm:.0f} us, {s['kern_per'] / n_arm:.1f} us a MB" if s["split"] else "")
               + (f"; {statistics.median(r['stats']['cpu_at'] for r in rows if r['arm'] == arm):.0f} us + "
                  f"{statistics.median(r['stats']['cpu_per'] for r in rows if r['arm'] == arm):.1f} a MB on the CPU, "
                  f"{statistics.median(r['stats']['copy_at'] for r in rows if r['arm'] == arm):.0f} + "
