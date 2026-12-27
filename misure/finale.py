@@ -4,6 +4,7 @@
     python -B finale.py confronta [--quant gyro,iq3] [--bracci oggi,nuovo,nuovo:LINK=0] [--giri 5] [--testi prosa,code]
                                   [--minuti 15] [--nome finale] [--chat]   (--chat: the app's temperature 1)
     python -B finale.py traccia [--quant gyro] [--bracci prova:COPY=0,prova]    rounds by size while the answer copies a file
+    python -B finale.py prove [--quant gyro]             the trials in bin/prova all at once: 16 runs, each trial on in 8 of them
     python -B finale.py voci                             every number of the engine's, by arm and text
     python -B finale.py leggi                            the tables again: each arm against the first
 
@@ -11,6 +12,8 @@ Run in the folder that holds sorgenti-mantissa and misura_qwen.py, after prova_n
 main as built on the evening of 26 December; nothing is installed."""
 import argparse
 import json
+import math
+import random
 import shutil
 import subprocess
 import sys
@@ -21,7 +24,7 @@ HERE = Path.cwd()
 sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
-CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity",)}
+CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity")}
 T0 = time.time()
 
 
@@ -141,6 +144,80 @@ def leggi(a):
                       f"{mean('sm_mhz'):.0f} | {mean('prompt_ms'):.0f} | {eq} |")
 
 
+# 2^(8-4): every trial on in 8 runs and off in 8, none's effect mixed with another's or with a pair's; the blank one shows the noise
+TRIALS = ("piano della scheda", "in parallelo: esperto condiviso", "in parallelo: GDN", "in parallelo: attenzione", "in parallelo: commit",
+          "MTP veloce", "copie senza MTP", "vuota")
+
+
+def design():
+    runs = []
+    for n in range(16):
+        a, b, c, d = (n >> i & 1 for i in range(4))
+        on = (a, b, c, d, (b + c + d) % 2, (a + c + d) % 2, (a + b + c) % 2, (a + b + d) % 2)
+        env = {"OWN_PLAN": on[0], "FORK": on[1] + 2 * on[2] + 4 * on[3] + 8 * on[4], "MTP_TC": on[5], "COPY": on[6]}
+        runs.append(("".join(map(str, on)), {f"MANTISSA_{k}": str(v) for k, v in env.items()}, on))
+    random.Random(27).shuffle(runs)
+    return runs
+
+
+def solve(m, v):
+    n = len(v)
+    m = [r[:] + [x] for r, x in zip(m, v)]
+    for i in range(n):
+        p = max(range(i, n), key=lambda k: abs(m[k][i]))
+        m[i], m[p] = m[p], m[i]
+        for k in range(n):
+            if k != i:
+                q = m[k][i] / m[i][i]
+                m[k] = [x - q * y for x, y in zip(m[k], m[i])]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def fit(xs, y):
+    k = len(xs[0])
+    if len(y) <= k:
+        return None
+    xx = [[sum(x[i] * x[j] for x in xs) for j in range(k)] for i in range(k)]
+    b = solve(xx, [sum(x[i] * v for x, v in zip(xs, y)) for i in range(k)])
+    s2 = sum((v - sum(p * q for p, q in zip(b, x))) ** 2 for x, v in zip(xs, y)) / (len(y) - k)
+    return b, [math.sqrt(s2 * solve(xx, [float(i == j) for j in range(k)])[i]) for i in range(k)]
+
+
+def prove(a):
+    import copy
+    import misura_qwen as m
+    a.out, a.src, a.bin, a.pause = OUT, SRC, BIN, 3
+    m.free_gpu()
+    texts = ("prosa", "code")
+    for q in a.quant.split(","):
+        s = m.Setup((HERE / f"{q}.json").resolve(), SRC)
+        for n, (name, env, _) in enumerate(design()):
+            if (time.time() - T0) / 60 > a.minuti:
+                print("time is up", flush=True)
+                break
+            m.campaign(copy.copy(a), [(f"{q}-{name}", s, BIN / "prova" / f"mantissa{m.EXT}", True, env, f"{s.name}-mtp")], f"prove-{q}", list(texts), 1, a.gen)
+        rows = [r for r in map(json.loads, (OUT / f"prove-{q}.jsonl").read_text(encoding="utf-8").splitlines()) if r["round"] > 0]
+        cells = {}
+        for text in texts:
+            got = [r for r in rows if r["prompt"] == text and r.get("ms_round") and r.get("avg_t")]
+            mean = sum(math.log(r["avg_t"]) for r in got) / max(len(got), 1)
+            for key in ("ms_round", "gen_tps"):
+                xs = [[1.0, *(float(c) for c in r["arm"].rsplit("-", 1)[-1])] + ([math.log(r["avg_t"]) - mean] if key == "ms_round" and len({r["avg_t"] for r in got}) > 1 else []) for r in got]
+                try:
+                    f = fit(xs, [math.log(r[key]) for r in got])
+                except ZeroDivisionError:
+                    f = None
+                for i in range(len(TRIALS)):
+                    cells[i, key, text] = f"{100 * (math.exp(f[0][i + 1]) - 1):+.1f} ({100 * f[1][i + 1]:.1f})" if f else "-"
+        print(f"\n## {q}: effetto di ogni prova, % (errore); sui ms il meno vuol dire piu' veloce\n| Prova | ms a giro, prosa | codice | token/s, prosa | codice |\n|---|---|---|---|---|")
+        for i, name in enumerate(TRIALS):
+            print(f"| {name} | " + " | ".join(cells[i, k, t] for k in ("ms_round", "gen_tps") for t in texts) + " |")
+        print("\n| Misura | testo | token/s | ms a giro | righe | CPU ms | attesa ms | bozza ms | W |\n" + "|---" * 9 + "|")
+        for r in rows:
+            print(f"| {r['arm']} | {r['prompt']} | " + " | ".join(str(round(r[k], 2)) if r.get(k) is not None else "-" for k in (
+                "gen_tps", "ms_round", "avg_t", "cpu_ms", "wait_ms", "draft_ms", "watt")) + " |")
+
+
 def voci(a):
     """Every number the engine gives, its mean by arm and text."""
     for f in sorted(OUT.glob("finale*.jsonl")):
@@ -153,7 +230,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -167,7 +244,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":
