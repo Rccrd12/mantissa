@@ -1964,9 +1964,11 @@ struct Engine {
     // k_attn's.  prompt_attn.cuh's kernel, or on a card before sm_80 k_attn_tc when it has the shared memory.
     // MANTISSA_G4_ATTN_TC=0: k_attn for every pass; 1: k_attn_tc.
     int attn_tc_on = -1, sm_count = 1;
-    // MANTISSA_G4_ATTN_F16=0: every sum of the prompt attention in FP32 (prompt_attn.cuh)
+    // MANTISSA_G4_ATTN_F16=1: the prompt attention's sums in FP16 where that is enough (prompt_attn.cuh).  Twice as fast for
+    // the tensor cores alone, but on the RTX 5070 Laptop the kernel takes 0.9 times as long for a window or a short prompt,
+    // 1.06 for a long one and 1.38 for heads of 128
     static bool attn_f16() {
-        static const bool on = [] { const char* v = std::getenv("MANTISSA_G4_ATTN_F16"); return !v || v[0] != '0'; }();
+        static const bool on = [] { const char* v = std::getenv("MANTISSA_G4_ATTN_F16"); return v && v[0] == '1'; }();
         return on;
     }
     template <int D>
@@ -2071,9 +2073,10 @@ struct Engine {
         const int D = mla_head_dim(at);
         if (D == 0 || (at.head_k - at.head_rope) % 2 || at.head_v % 2) return false;
         // (an operation with an FP16 sum is half of one: a query's low half, the values)
-        const double pairs = T * (pos0 + 0.5 * T), over_latents = 3.0 * (at.kv_lora_rank + at.head_rope) + at.kv_lora_rank,
+        const double lo = attn_f16() ? 1.0 : 2.0;
+        const double pairs = T * (pos0 + 0.5 * T), over_latents = (2.0 + lo) * (at.kv_lora_rank + at.head_rope) + lo * at.kv_lora_rank,
                      made = 2.0 * at.kv_lora_rank * (at.head_k - at.head_rope + at.head_v);
-        return pairs * (over_latents - 4.0 * D) > 1.5 * made * (pos0 + T);
+        return pairs * (over_latents - (2.0 + 2.0 * lo) * D) > 1.5 * made * (pos0 + T);
     }
     // the pass's buffers of R rows from take(bytes)
     template <class Take>
