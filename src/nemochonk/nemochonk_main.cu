@@ -4677,7 +4677,9 @@ int main(int argc, char** argv) {
             const int npf = n - tail;   // (read in batches)
             e.score_init();
             struct Pass { double nll_pf = 0, nll_tl = 0; long n_pf = 0, n_tl = 0; std::vector<int> top; std::vector<float> keep; double secs = 0, step_s = 0; };
-            auto run = [&](bool keep) {
+            // (guessed: the tail in steps with one guess or two after the token, of which none, the first or both are the
+            // text's, as an answer with MTP is written: the logits after what holds, the recurrence taken back to there)
+            auto run = [&](bool keep, bool guessed = false) {
                 Pass r;
                 const double ta = now_s();
                 e.reset();
@@ -4693,15 +4695,29 @@ int main(int argc, char** argv) {
                     if (!e.prompt_chunked || !e.pass(toks.data() + p, std::min(e.PMAX, npf - p), p, true))
                         die("--score-from needs NEMO_BATCH over 16");
                 e.score_row = nullptr;
-                for (int q = npf; q + 1 < n; ++q) {   // (h_logits: position q - 1's, the batch's last row)
+                const auto score = [&](const float* lg, int q) {
+                    int top;
+                    r.nll_tl += nll_of(lg, toks[q + 1], &top);
+                    ++r.n_tl;
+                    r.top.push_back(top);
+                    if (keep) r.keep.insert(r.keep.end(), lg, lg + e.n_vocab);
+                };
+                for (int q = npf; !guessed && q + 1 < n; ++q) {   // (h_logits: position q - 1's, the batch's last row)
                     const double ts = now_s();
                     e.step(toks[q], q, true);
                     r.step_s += now_s() - ts;
-                    int top;
-                    r.nll_tl += nll_of(e.h_logits.data(), toks[q + 1], &top);
-                    ++r.n_tl;
-                    r.top.push_back(top);
-                    if (keep) r.keep.insert(r.keep.end(), e.h_logits.begin(), e.h_logits.end());
+                    score(e.h_logits.data(), q);
+                }
+                for (int q = npf, i = 0; guessed && q + 1 < n; ++i) {
+                    int d[3] = {toks[q]};
+                    const int k = std::min({1 + i % 2, Engine::GRAPH_T - 1, n - 2 - q}), right = k > 0 ? i / 2 % (k + 1) : 0;
+                    for (int j = 1; j <= k; ++j) d[j] = j <= right ? toks[q + j] : toks[q + j] == toks[(q * 31 + j) % n] ? toks[q + j] + 1 : toks[(q * 31 + j) % n];
+                    const double ts = now_s();
+                    e.step_batch(d, k + 1, q, true, true);
+                    if (right < k) e.mtp_rewind(right);
+                    r.step_s += now_s() - ts;
+                    for (int j = 0; j <= right; ++j) score(e.all_at + (size_t) j * e.n_vocab, q + j);
+                    q += right + 1;
                 }
                 r.secs = now_s() - ta;
                 return r;
@@ -4749,10 +4765,14 @@ int main(int argc, char** argv) {
                 const Pass b = run(true);
                 show("graphs", b);
                 e.report();
+                const bool guesses = e.guesses();
+                const Pass g = guesses ? run(true, true) : Pass{};
+                if (guesses) show("graphs with guesses", g);
                 e.tok.on = false;
                 const Pass c = run(true);
                 show("layer by layer again", c);
                 cmp("graphs vs layer by layer", a, b);
+                if (guesses) cmp("graphs with guesses vs layer by layer", a, g);
                 cmp("layer by layer vs again (the noise)", a, c);
                 return 0;
             }
