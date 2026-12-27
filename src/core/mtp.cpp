@@ -757,6 +757,12 @@ bool MtpDrafter::set_draw(const strata::kernels::SamplerParams* sp, std::string&
     draw_sp_.penalty_last_n = 0;   // (the verifier applies the penalties and the bias, to its own side)
     draw_sp_.logit_bias = nullptr;
     draw_sp_.host_history = nullptr;
+    // trial: the guesses drawn from a sharper distribution than the request's (the verifier is given the one they came from, so
+    // the answer's own doesn't change).  MANTISSA_DRAFT_TEMP times its temperature, MANTISSA_DRAFT_TOP_P at most its top_p
+    static const float temp = [] { const char* e = std::getenv("MANTISSA_DRAFT_TEMP"); return e ? (float) std::atof(e) : 1.0f; }();
+    static const float top_p = [] { const char* e = std::getenv("MANTISSA_DRAFT_TOP_P"); return e ? (float) std::atof(e) : 1.0f; }();
+    if (temp > 0.0f) draw_sp_.temperature *= temp;
+    if (top_p > 0.0f) draw_sp_.top_p = std::min(draw_sp_.top_p, top_p);
     draw_ = true;
     return true;
 }
