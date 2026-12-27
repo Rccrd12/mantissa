@@ -2723,6 +2723,23 @@ struct Engine {
 #endif
         if (const char* v = std::getenv("MANTISSA_PIN_LIMIT_GB"); v && *v && std::atof(v) >= 0)
             pin_cap = (size_t) (std::atof(v) * 1073741824.0);
+        // MANTISSA_G4_PIN_FIRST=1 (a trial): the experts' pinned memory all taken before any of the file is read
+        std::vector<std::pair<void*, size_t>> early((size_t) c.n_layers, {nullptr, 0});
+        if (const char* v = std::getenv("MANTISSA_G4_PIN_FIRST"); v && v[0] == '1') {
+            size_t sum = 0;
+            for (int i = 0; i < c.n_layers; ++i) {
+                size_t all = 0;
+                for (const char* n : {"ffn_gate_up_exps", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"})
+                    if (const strata::TensorInfo* t = g->find("blk." + std::to_string(i) + "." + n + ".weight"))
+                        all += strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1] * t->shape[2];
+                if (all == 0 || sum + all > pin_cap) continue;
+                void* hp = nullptr;
+                if (cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) { cudaGetLastError(); break; }
+                early[(size_t) i] = {hp, all};
+                sum += all;
+            }
+            std::fprintf(stderr, "gemma4: %.2f GiB pinned before the file is read\n", sum / 1073741824.0);
+        }
         for (int i = 0; i < c.n_layers; ++i) {
             Layer& l = L[i];
             const std::string p = "blk." + std::to_string(i) + ".";
@@ -2909,7 +2926,9 @@ struct Engine {
                 size_t vfree0 = 0, vfree1 = 0, vtot = 0;
                 if (pinned_bytes + all + (nx && i < n_trunk ? all : 0) <= pin_cap) {   // (the MTP block, read more often, keeps its place)
                     cudaMemGetInfo(&vfree0, &vtot);
-                    if (cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                    if (early[(size_t) i].first && early[(size_t) i].second == all) {
+                        hp = early[(size_t) i].first;
+                    } else if (cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                         cudaGetLastError();
                         hp = nullptr;
                     } else if (cudaMemGetInfo(&vfree1, &vtot) == cudaSuccess && vfree1 + (256ull << 20) < vfree0) {
@@ -3156,6 +3175,30 @@ struct Engine {
                 CK(cudaStreamSynchronize(s));
                 pcie_gbs = std::max(pcie_gbs, (double) m / (now_s() - t1) / 1e9);
             }
+        }
+        // MANTISSA_G4_LINK_BENCH=1: the copies' speed layer by layer, in order, backwards and in order again
+        if (std::getenv("MANTISSA_G4_LINK_BENCH") && n_slots > 0) {
+            std::vector<int> ls;
+            for (int i = 0; i < c.n_layers; ++i)
+                if (!L[i].dense && L[i].pinned) ls.push_back(i);
+            std::vector<std::vector<double>> gbs(3, std::vector<double>((size_t) c.n_layers, 0.0));
+            for (int pass = 0; pass < 3; ++pass) {
+                const double t0 = now_s();
+                double sum = 0;
+                for (const int i : ls) {
+                    const Layer& l = L[pass == 1 ? ls[ls.size() - 1 - (size_t) (&i - ls.data())] : i];
+                    const size_t m = std::min(cache_bytes, (l.gu_bytes + l.dn_bytes) * c.n_expert);
+                    const double t1 = now_s();
+                    CK(cudaMemcpyAsync(cache, l.host_gu, m, cudaMemcpyHostToDevice, s));
+                    CK(cudaStreamSynchronize(s));
+                    gbs[(size_t) pass][(size_t) (&l - L.data())] = (double) m / (now_s() - t1) / 1e9;
+                    sum += (double) m;
+                }
+                std::fprintf(stderr, "gemma4: link bench, pass %d: %.2f GB in %.0f ms, %.1f GB/s\n", pass, sum / 1e9, (now_s() - t0) * 1e3,
+                             sum / (now_s() - t0) / 1e9);
+            }
+            for (const int i : ls)
+                std::fprintf(stderr, "gemma4: link bench, layer %2d: %.1f %.1f %.1f GB/s\n", i, gbs[0][(size_t) i], gbs[1][(size_t) i], gbs[2][(size_t) i]);
         }
         // (zeros: every slot's MMQ padding, the probe's bytes gone)
         if (n_slots > 0) {
