@@ -2891,13 +2891,15 @@ struct Engine {
             if (!l.dense && l.pinned) { pl = &l; break; }
         if (n_slots > 0 && pl) {
             const size_t n = std::min<size_t>(slot_bytes * 16, cache_bytes);
-            CK(cudaMemcpyAsync(cache, pl->host_gu, std::min(n, pl->gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
-            CK(cudaStreamSynchronize(s));
-            const double t1 = now_s();
-            for (int r = 0; r < 4; ++r)
-                CK(cudaMemcpyAsync(cache, pl->host_gu, std::min(n, pl->gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
-            CK(cudaStreamSynchronize(s));
-            pcie_gbs = 4.0 * std::min(n, pl->gu_bytes * c.n_expert) / (now_s() - t1) / 1e9;
+            // (the best of 0.3 s of copies: a link that rested during the load - a laptop's - takes a while to come to its
+            // speed, and one probe read 6 GB/s off one of 24: a prompt then left the CPU experts the link brings sooner)
+            const size_t m = std::min(n, pl->gu_bytes * c.n_expert);
+            for (const double t0 = now_s(); now_s() - t0 < 0.3;) {
+                const double t1 = now_s();
+                CK(cudaMemcpyAsync(cache, pl->host_gu, m, cudaMemcpyHostToDevice, s));
+                CK(cudaStreamSynchronize(s));
+                pcie_gbs = std::max(pcie_gbs, (double) m / (now_s() - t1) / 1e9);
+            }
         }
         // (zeros: every slot's MMQ padding, the probe's bytes gone)
         if (n_slots > 0) {
@@ -5843,8 +5845,8 @@ int main(int argc, char** argv) {
                 n = std::min((size_t) skip - p, pass);
                 e.forward(ids.data() + p, (int) n, (int) p, false);
             }
-            double nll = 0;
-            long hits = 0, scored = 0;
+            double nll = 0, worst = 0;
+            long hits = 0, scored = 0, worst_at = 0;
             for (size_t n = 0; p + 1 < N; p += n) {
                 n = std::min(N - 1 - p, R);
                 e.forward(ids.data() + p, (int) n, (int) p, true, true);
@@ -5854,11 +5856,14 @@ int main(int argc, char** argv) {
                     const float mx = *std::max_element(lr, lr + e.c.n_vocab);
                     double z = 0;
                     for (int v = 0; v < e.c.n_vocab; ++v) z += std::exp((double) lr[v] - mx);
-                    nll += std::log(z) - ((double) lr[want] - mx);
+                    const double one = std::log(z) - ((double) lr[want] - mx);
+                    nll += one;
+                    if (one > worst) { worst = one; worst_at = scored; }
                     hits += (int) (std::max_element(lr, lr + e.c.n_vocab) - lr) == want;
                     ++scored;
                 }
             }
+            std::fprintf(stderr, "gemma4: PPL's least likely token: -log p %.2f, token %ld of %ld\n", worst, worst_at, scored);
             std::printf("PPL %.6f %ld %ld\n", nll / (double) std::max(1L, scored), hits, scored);
             std::fflush(stdout);
             continue;
