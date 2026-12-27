@@ -441,6 +441,9 @@ static void test_topk() {
         }
         launch(T, 1, 256, [&] { nemo::k_tok_topk(sc.data(), sst, got.data(), k, row.data()); });
         CHECK(got == want);
+        std::fill(got.begin(), got.end(), -7);
+        launch(T, 1, 256, [&] { nemo::k_tok_topk(sc.data(), sst, got.data(), k, nullptr, p + 1); });
+        CHECK(got == want);
     };
     auto sc = rnd((size_t) 2 * sst);
     check(sc, 2399, 2);

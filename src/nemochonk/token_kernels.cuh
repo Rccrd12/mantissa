@@ -576,10 +576,11 @@ __device__ __forceinline__ void tok_bin(const unsigned* hist, unsigned* grp, uns
     __syncthreads();
 }
 // A block a row (256 threads): the k positions with the highest of a row's scores, in order, the lower position first among
-// equal scores (what k_topk_keep and k_keep_idx choose).  A row at k positions or fewer reads all of them, -1 after them
+// equal scores (what k_topk_keep and k_keep_idx choose).  A row at k positions or fewer reads all of them, -1 after them.
+// Without rows (a prompt's tokens, row nullptr) token r reads n0 + r positions
 __global__ void __launch_bounds__(256) k_tok_topk(const float* __restrict__ sc, size_t sst, int* __restrict__ idx, int k,
-                                                  const TokRow* __restrict__ row) {
-    const int r = blockIdx.x, n = row[r].n, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+                                                  const TokRow* __restrict__ row, int n0 = 0) {
+    const int r = blockIdx.x, n = row ? row[r].n : n0 + r, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     sc += (size_t) r * sst;
     idx += (size_t) r * k;
     if (n <= k) {

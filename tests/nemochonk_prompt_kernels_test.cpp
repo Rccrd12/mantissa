@@ -195,12 +195,36 @@ static void test_indexer() {
     });
     CHECK(worst(got, want) < 1e-3);   // (a token's row past its positions: untouched)
 }
+// k_idx_scores_64: every token at every position
+static void test_indexer_square() {
+    constexpr int H = 4, D = 128;
+    const int T = 18, P = 70, sst = 72;
+    const auto q = rnd((size_t) T * H * D);
+    const auto w = rnd((size_t) T * H);
+    const auto K = rnd_half((size_t) P * D);
+    std::vector<float> want((size_t) T * sst, 0.0f), got(want);
+    for (int t = 0; t < T; ++t)
+        for (int p = 0; p < P; ++p) {
+            double tot = 0;
+            for (int h = 0; h < H; ++h) {
+                double v = 0;
+                for (int d = 0; d < D; ++d) v += (double) q[((size_t) t * H + h) * D + d] * __half2float(K[(size_t) p * D + d]);
+                tot += std::max(v, 0.0) * w[(size_t) t * H + h];
+            }
+            want[(size_t) t * sst + p] = (float) tot;
+        }
+    launch((P + 63) / 64, (T + 15) / 16, 256, [&] {
+        nemo::k_idx_scores_64(q.data(), K.data(), w.data(), got.data(), P, T, (size_t) H * D, H, sst);
+    });
+    CHECK(worst(got, want) < 1e-3);
+}
 
 int main() {
     test_gdp();
     test_router();
     test_attention();
     test_indexer();
+    test_indexer_square();
     std::printf(fails ? "%d FAILED\n" : "nemochonk_prompt_kernels_test: ok\n", fails);
     return fails ? 1 : 0;
 }

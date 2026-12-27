@@ -425,4 +425,68 @@ __global__ void __launch_bounds__(256) k_idx_scores_4(const float* __restrict__ 
     }
 }
 
+// The same scores as a product of matrices: block (x, y) has the 64 positions from 64 x on and the 16 tokens from 16 y on,
+// both side by side in its memory 64 dimensions at a time, and a thread a token's four heads at four of the positions.  A
+// key is read once for 16 tokens: k_idx_scores_4 read them all for every token, 0.5 TB in 8,192 tokens at position 30,000.
+// Every token gets the scores of all P positions, those past its own too (sst >= P rounded up to 4)
+__global__ void __launch_bounds__(256) k_idx_scores_64(const float* __restrict__ q, const __half* __restrict__ K,
+                                                       const float* __restrict__ w, float* __restrict__ sc, int P, int T,
+                                                       size_t qst, size_t wst, size_t sst) {
+    constexpr int SIDE = 64, KC = 64, D = 128;
+    __shared__ float4 xs[KC][SIDE / 4], ks[KC][SIDE / 4];   // (four heads of a token, four positions)
+    const int tid = threadIdx.x, t0 = blockIdx.y * (SIDE / 4), p0 = blockIdx.x * SIDE, tg = tid & 15, pg = tid >> 4;
+    float4 px[4];
+    uint2 pk[4];
+    const auto load = [&](int c) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = tid + 256 * i, at = j >> 4, d = c + (j & 15) * 4, t = t0 + (at >> 2);
+            px[i] = t < T ? *(const float4*) (q + (size_t) t * qst + (size_t) ((at & 3) * D + d)) : float4{0.0f, 0.0f, 0.0f, 0.0f};
+            pk[i] = p0 + at < P ? *(const uint2*) (K + (size_t) (p0 + at) * D + d) : uint2{0u, 0u};
+        }
+    };
+    float4 acc[4];   // (a head's, the positions')
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i] = float4{0.0f, 0.0f, 0.0f, 0.0f};
+    load(0);
+#pragma unroll 1
+    for (int c = 0; c < D; c += KC) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = tid + 256 * i, at = j >> 4, d = (j & 15) * 4;
+            float *a = (float*) xs + (size_t) d * SIDE + at, *b = (float*) ks + (size_t) d * SIDE + at;
+            const float2 lo = __half22float2(*(const __half2*) &pk[i].x), hi = __half22float2(*(const __half2*) &pk[i].y);
+            a[0] = px[i].x; a[SIDE] = px[i].y; a[2 * SIDE] = px[i].z; a[3 * SIDE] = px[i].w;
+            b[0] = lo.x; b[SIDE] = lo.y; b[2 * SIDE] = hi.x; b[3 * SIDE] = hi.y;
+        }
+        if (c + KC < D) load(c + KC);
+        __syncthreads();
+#pragma unroll 4
+        for (int d = 0; d < KC; ++d) {
+            const float4 a = xs[d][tg], k = ks[d][pg];
+            const float h[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                acc[i].x += h[i] * k.x;
+                acc[i].y += h[i] * k.y;
+                acc[i].z += h[i] * k.z;
+                acc[i].w += h[i] * k.w;
+            }
+        }
+    }
+    const int t = t0 + tg, p = p0 + pg * 4;
+    if (t >= T || p >= P) return;
+    float4 o = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float wh = w[(size_t) t * wst + i];
+        o.x += fmaxf(acc[i].x, 0.0f) * wh;
+        o.y += fmaxf(acc[i].y, 0.0f) * wh;
+        o.z += fmaxf(acc[i].z, 0.0f) * wh;
+        o.w += fmaxf(acc[i].w, 0.0f) * wh;
+    }
+    *(float4*) (sc + (size_t) t * sst + p) = o;
+}
+
 }   // namespace nemo

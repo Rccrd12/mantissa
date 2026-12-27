@@ -1092,6 +1092,7 @@ struct Engine : RowBufs {
     // fewer than few_rows: up to FEW_CACHED such experts a launch where the cache has them, group_n in the ring, on the
     // written token's kernels (nemo::expert_cols).  NEMO_FEW: 0 as before them, 1 Gyro's types, 2 every type they take
     static constexpr int FEW_CACHED = 16;
+    const bool idx_square = env_on("NEMO_IDX64", true);   // (the indexer's scores by k_idx_scores_64)
     int few_on = 1, few_rows = 16;
     bool tq8_on = true;
     // a pass of at most so many tokens has its experts brought from the pinned RAM by a kernel, faster than the copy engine; in
@@ -2920,7 +2921,8 @@ struct Engine : RowBufs {
         const float scale = 1.0f / std::sqrt((float) head), isc = 1.0f / std::sqrt((float) (idx_dim * idx_heads));
         const int last = p + T;   // (the batch's last token reads this many positions)
         // (attn_idx: a token's scores a row of its top k, not of every position - more tokens at once at long contexts)
-        const int tc = (int) std::max<size_t>(1, std::min<size_t>(T, p_attn_bytes / attn_token_bytes(last)));
+        int tc = (int) std::max<size_t>(1, std::min<size_t>(T, p_attn_bytes / attn_token_bytes(last)));
+        if (tc < T && tc > 16) tc = tc / 16 * 16;   // (k_idx_scores_64's blocks)
         const bool tiles = n_head == 16 && head == 256;
         for (int t0 = 0; t0 < T; t0 += tc) {
             const int n = std::min(tc, T - t0), n0 = p + t0 + 1, nmax = n0 + n - 1;
@@ -2928,9 +2930,10 @@ struct Engine : RowBufs {
                 const int k = idx_top_k, ks = std::min(nmax, k);   // (ks: a token's row of scores)
                 float* sc = (float*) p_attn;
                 float* isc_b = sc + (size_t) n * n_head * ks;
-                int* ix = (int*) (isc_b + (size_t) n * nmax);
+                const size_t row = (size_t) (nmax + 3) / 4 * 4;   // (an indexer's scores, whole float4s)
+                int* ix = (int*) (isc_b + n * row);
                 uint8_t* kp = (uint8_t*) (ix + (size_t) n * ks);
-                const bool idx = nmax > k;
+                const bool idx = nmax > k, square = idx_square && tiles && idx_heads == 4 && idx_dim == 128;
                 if (idx) {
                     const float* xin = xb + (size_t) t0 * E;
                     k_layernorm<<<dim3(1, n), TB, 0, s>>>(xin, l.iq_norm, l.iq_norm_b, bk, E, ln_eps, E, E);
@@ -2938,17 +2941,21 @@ struct Engine : RowBufs {
                     mvb(l.iproj, xin, bg, n, tiles);
                     CK(cudaMemsetAsync(bb, 0, (size_t) n * idx_heads * 4, s));
                     k_axpy<<<nblk(n * idx_heads), TB, 0, s>>>(bb, bg, isc, n * idx_heads);
-                    if (tiles && idx_heads == 4 && idx_dim == 128)
+                    if (square)
+                        nemo::k_idx_scores_64<<<dim3((nmax + 63) / 64, (n + 15) / 16), 256, 0, s>>>(
+                            bv, l.IKc, bb, isc_b, nmax, n, (size_t) l.iq_b.n_out, (size_t) idx_heads, row);
+                    else if (tiles && idx_heads == 4 && idx_dim == 128)
                         nemo::k_idx_scores_4<<<dim3((nmax + 511) / 512, n), 256, 0, s>>>(
                             bv, l.IKc, bb, isc_b, n0, 64, (size_t) l.iq_b.n_out, (size_t) idx_heads, (size_t) nmax);
                     else
                         k_idx_scores<<<dim3(nblk((long) nmax * 32), n), TB, 0, s>>>(
                             bv, l.IKc, bb, isc_b, idx_heads, idx_dim, n0, (size_t) l.iq_b.n_out, (size_t) idx_heads,
                             (size_t) nmax);
-                    k_topk_keep<<<n, 1024, 0, s>>>(isc_b, n0, k, kp, (size_t) nmax, (size_t) nmax);
+                    if (!square) k_topk_keep<<<n, 1024, 0, s>>>(isc_b, n0, k, kp, (size_t) nmax, (size_t) nmax);
                 }
                 // (a row's positions: its keep's, or all of them for a token at k or fewer)
-                k_keep_idx<<<n, 1024, 0, s>>>(idx ? kp : nullptr, n0, ks, ix, (size_t) nmax, (size_t) ks);
+                if (square) nemo::k_tok_topk<<<n, 256, 0, s>>>(isc_b, row, ix, ks, nullptr, n0);
+                else k_keep_idx<<<n, 1024, 0, s>>>(idx ? kp : nullptr, n0, ks, ix, (size_t) nmax, (size_t) ks);
                 if (tiles) {
                     nemo::k_attn_scores_16<<<dim3((ks + 511) / 512, n), 256, 0, s>>>(
                         bq + (size_t) t0 * nq, l.Kc, ix, sc, n0, ks, 64, scale, (size_t) nq, (size_t) ks, (size_t) n_head * ks);
