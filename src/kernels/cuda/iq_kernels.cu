@@ -1170,11 +1170,12 @@ __global__ void __launch_bounds__(256) tq2t_rows_kernel(const unsigned long long
                                                         const int32_t* __restrict__ grp_start,
                                                         const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent,
                                                         const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                        float* __restrict__ out, float* __restrict__ up) { STRATA_PDL_ENTRY();
+                                                        float* __restrict__ out, float* __restrict__ up) { STRATA_PDL_WEIGHTS_FIRST();
+    __shared__ uint4 buf[256];
+    buf[threadIdx.x] = ((const uint4*) tq_lut_i8)[threadIdx.x];   // (a constant: it is in before the wait is over)
+    STRATA_PDL_ENTRY();
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
-    __shared__ uint4 buf[256];
-    buf[threadIdx.x] = ((const uint4*) tq_lut_i8)[threadIdx.x];
     __syncthreads();
     const uint16_t* lut = (const uint16_t*) buf;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1194,6 +1195,125 @@ __global__ void __launch_bounds__(256) tq2t_rows_kernel(const unsigned long long
             e = tq2t_entries<2, DOWN>(wr, xq, xb, nb, lane, ent, e, e1, dst, n, r, lut);
             tq2t_entries<1, DOWN>(wr, xq, xb, nb, lane, ent, e, e1, dst, n, r, lut);
         }
+}
+
+// The same rows with their weights decoded once, into registers, RS rows a warp: every entry of the expert then only
+// multiplies, an entry's activations are read once for the RS rows, and the RS sums cross the warp together.  A lane's
+// five bytes and its block's scale come in two aligned words and one shuffle.  The bits of tq2t_rows_kernel.
+template<int N>
+__device__ __forceinline__ void warp_sums(float (&s)[N], int lane) {   // s[r] of warp_sum, on lane tq2t_lane(r)
+    int o = 16;
+#pragma unroll
+    for (int n = N; n > 1; n /= 2, o /= 2) {
+        const bool hi = (lane & o) != 0;
+#pragma unroll
+        for (int j = 0; j < n / 2; ++j) {
+            const float a = s[2 * j], b = s[2 * j + 1];
+            s[j] = (hi ? b : a) + __shfl_xor_sync(0xffffffffu, hi ? a : b, o);
+        }
+    }
+#pragma unroll
+    for (; o > 0; o /= 2) s[0] += __shfl_xor_sync(0xffffffffu, s[0], o);
+}
+
+template<bool DOWN, int RS>
+__global__ void __launch_bounds__(256) tq2t_held_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                                        const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent,
+                                                        const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                        float* __restrict__ out, float* __restrict__ up) { STRATA_PDL_WEIGHTS_FIRST();
+    __shared__ uint4 buf[256];
+    buf[threadIdx.x] = ((const uint4*) tq_lut_i8)[threadIdx.x];   // (a constant: it is in before the wait is over)
+    STRATA_PDL_ENTRY();
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    __syncthreads();
+    constexpr int IT = DOWN ? 1 : 4;                       // 512 or 2048 weights a row, 16 a lane at a time
+    constexpr int ROW = DOWN ? 136 : 544;
+    const uint16_t* lut = (const uint16_t*) buf;
+    const int lane = threadIdx.x & 31, l = lane & 7, h = lane >> 3;
+    const int row = (blockIdx.x * 8 + (threadIdx.x >> 5)) * RS;
+    const bool is_up = !DOWN && row >= 512;
+    const int r0 = is_up ? row - 512 : row;
+    const size_t off = (DOWN ? L.down_off : is_up ? L.up_off : 0) + (size_t) r0 * ROW;
+    const int64_t n = DOWN ? 2048 : 512;
+    float* dst = is_up ? up : out;
+    // a block starts 2 bytes past a word when h is odd, so the lane's four bytes are one word there, and two halves of two otherwise
+    const bool half = (h & 1) == 0;
+    const int from = l == 0 ? lane + 7 : lane & ~7;         // the byte before the block's first one is its last; the scale is lane 0's
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* p = (const uint8_t*) (uintptr_t) grp_ptr[g] + off + 34 * h + 4 * l + (half ? 0 : 2);
+        uint32_t a[RS][IT], b[RS][IT];
+#pragma unroll
+        for (int q = 0; q < RS; ++q)
+#pragma unroll
+            for (int i = 0; i < IT; ++i) {
+                const uint32_t* at = (const uint32_t*) (p + q * ROW + i * 136);
+                a[q][i] = __ldg(at);
+                b[q][i] = __ldg(at + (half ? 1 : -1));
+            }
+        int4 w[RS][IT];
+        float dw[RS][IT];
+#pragma unroll
+        for (int q = 0; q < RS; ++q)
+#pragma unroll
+            for (int i = 0; i < IT; ++i) {
+                const uint32_t lo = a[q][i], other = b[q][i];
+                const uint32_t v = half ? lo >> 16 | other << 16 : lo;
+                const uint32_t mine = l == 0 ? (half ? lo & 0xFFFFu : other >> 16) : v >> 24;
+                const uint32_t got = __shfl_sync(0xffffffffu, mine, from);
+                const uint32_t before = l == 0 ? got : (half ? lo >> 8 & 0xFFu : other >> 24), scale = l == 0 ? mine : got;
+                const uint32_t be = (v & 0xFFu) << 24 | (v & 0xFF00u) << 8 | (v >> 8 & 0xFF00u) | v >> 24;
+                const uint32_t st[4] = {before << 8 | be >> 24, be >> 16, be >> 8, be};
+                int d[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t x = (st[j] & 0x7FFFu) * 0x9E3779B1u;
+                    d[j] = (int) ((uint32_t) lut[x >> 21] | (uint32_t) lut[(x >> 10) & 2047u] << 16);
+                }
+                w[q][i] = make_int4(d[0], d[1], d[2], d[3]);
+                __half ds;
+                *(uint16_t*) &ds = (uint16_t) scale;
+                dw[q][i] = __half2float(ds) * TQ_LUT_I8_SCALE;
+            }
+        const int e1 = grp_start[g + 1];
+        for (int e = grp_start[g]; e < e1; ++e) {
+            const block_q8_1* x = xq + (size_t) (DOWN ? e : ent[e]) * (16 * IT) + 4 * h + l / 2;
+            float s[RS];
+#pragma unroll
+            for (int q = 0; q < RS; ++q) s[q] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < IT; ++i) {
+                const block_q8_1* y = x + 16 * i;
+                const int* c = (const int*) y->qs + 4 * (l & 1);
+                const int c0 = c[0], c1 = c[1], c2 = c[2], c3 = c[3];
+                const float d = __low2float(y->ds);
+#pragma unroll
+                for (int q = 0; q < RS; ++q) {
+                    int sum = ggml_cuda_dp4a(w[q][i].x, c0, 0);
+                    sum = ggml_cuda_dp4a(w[q][i].y, c1, sum);
+                    sum = ggml_cuda_dp4a(w[q][i].z, c2, sum);
+                    sum = ggml_cuda_dp4a(w[q][i].w, c3, sum);
+                    s[q] += dw[q][i] * d * (float) sum;
+                }
+            }
+            warp_sums<RS>(s, lane);
+            if ((lane & (32 / RS - 1)) == 0) {
+                int r = 0;
+#pragma unroll
+                for (int o = 16, bit = 1; bit < RS; o /= 2, bit *= 2) r += (lane & o) != 0 ? bit : 0;
+                dst[(size_t) (DOWN ? ent[e] : e) * n + r0 + r] = s[0];
+            }
+        }
+    }
+}
+
+// The rows a warp takes together, for Qwen4 35B-A3B's experts (2048 x 512): 4 of the gate's and the up's, 8 of the down's.
+template<bool DOWN>
+static bool launch_tq2t_held(const NativeExpertLayout& L, unsigned gy, cudaStream_t s, const unsigned long long* p, const int32_t* st,
+                             const int32_t* ng, const int32_t* ent, const block_q8_1* x, float* out, float* up) {
+    if (L.n_embd != 2048 || L.n_ff != 512) return false;
+    strata::kernels::pdl::launch(tq2t_held_kernel<DOWN, DOWN ? 8 : 4>, dim3(32, gy), 256, 0, s, p, st, ng, ent, x, L, out, up);
+    return true;
 }
 
 // ---------------------------------------------------------------- q8_1 (quantize.cu)
@@ -2106,6 +2226,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         case 39: strata::kernels::pdl::launch(native_gu_kernel<39>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         case 30: strata::kernels::pdl::launch(native_gu_kernel<30>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         case 144:
+            if (launch_tq2t_held<false>(L, (unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up)) break;
             strata::kernels::pdl::launch(tq2t_rows_kernel<false>, dim3((unsigned) ((2 * L.n_ff + TQ2T_ROWS - 1) / TQ2T_ROWS), (unsigned) gy),
                                          256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             break;
@@ -2176,6 +2297,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                                            h16); break;
         case 144:
             if (grp_dptr == nullptr && !h16) {
+                if (launch_tq2t_held<true>(L, (unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out, nullptr)) break;
                 strata::kernels::pdl::launch(tq2t_rows_kernel<true>, dim3((unsigned) ((L.n_embd + TQ2T_ROWS - 1) / TQ2T_ROWS), (unsigned) gy),
                                              256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
                 break;

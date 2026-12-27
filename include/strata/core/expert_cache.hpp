@@ -88,7 +88,7 @@ public:
     LendableArena& operator=(const LendableArena&) = delete;
 
     /// Reserves and maps `bytes` (rounded up to the granularity) on the current device; false with `err`.
-    bool open(uint64_t bytes, std::string& err);
+    bool open(uint64_t bytes, std::string& err, uint64_t piece = (uint64_t) 64 << 20);
     void close();
     uint8_t* data() const { return base_; }
     bool ok() const { return !pieces_.empty(); }
@@ -103,6 +103,12 @@ public:
     uint64_t lendable_bytes(uint64_t keep_bytes) const;
     bool lent() const { return lent_from_ != UINT64_MAX; }
     uint64_t lent_from() const { return lent_from_; }
+    /// The other end, for memory the engine itself wants (a context that grows): unmaps whole pieces from the start until at
+    /// least `bytes` are given back, never past `most` (an offset); the bytes given.  The tail's lend and reclaim leave them out.
+    uint64_t give_head(uint64_t bytes, uint64_t most);
+    /// Maps pieces before the head again while they fit in `bytes`; the bytes taken.
+    uint64_t take_head(uint64_t bytes);
+    uint64_t head() const { return head_; }   ///< the first byte that is mapped
 
 private:
     struct Piece { uint64_t off, size; bool mapped; };
@@ -111,6 +117,7 @@ private:
     std::vector<Piece> pieces_;
     uint64_t va_bytes_ = 0;
     uint64_t lent_from_ = UINT64_MAX;
+    uint64_t head_ = 0;
     int dev_ = 0;
 };
 
@@ -195,10 +202,18 @@ public:
     /// Bytes `lend_tail` could give back at most, keeping the first `keep_bytes` (0 without lending).
     uint64_t lendable_bytes(uint64_t keep_bytes) const { return arena_.lendable_bytes(keep_bytes); }
     bool lent() const { return arena_.lent(); }
+    /// Memory of the first slots, for a context that grows (LendableArena::give_head): the slots before `first_slot()` are gone
+    /// until `take_head` maps them again (their contents lost).  `most`: slots that stay.  With `set_lendable(true, piece)`.
+    void set_lendable(bool on, uint64_t piece) { want_lend_ = on; piece_ = piece; }
+    uint64_t give_head(uint64_t bytes, int64_t stay);
+    uint64_t take_head(uint64_t bytes) { return arena_.ok() ? arena_.take_head(bytes) : 0; }
+    int64_t first_slot() const;
+    uint64_t head_bytes() const { return arena_.head(); }
 
 private:
     std::string vmm_err_;
     bool want_lend_ = false;
+    uint64_t piece_ = (uint64_t) 64 << 20;
     LendableArena arena_;                 ///< the slots' memory when it is lendable (not ok: one cudaMalloc)
     uint8_t* base_ = nullptr;
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident

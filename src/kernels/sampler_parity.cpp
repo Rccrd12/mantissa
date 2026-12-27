@@ -846,6 +846,92 @@ int main(int argc, char** argv) {
         cudaFree(input); cudaFree(output);
     }
 
+    // Speculative sampling: with the draft drawn from another distribution q (over a part of the vocabulary, its columns in
+    // another order) the tokens must be spread as the plain draw's, and the draft must hold sum(min(p, q)) of the time.
+    for (const float temperature : {1.0f, 0.7f}) {
+        constexpr int V = 400, Q = 150, ROWS = 4096, ROUNDS = 16;
+        strata::kernels::SamplerParams sp;
+        sp.temperature = temperature; sp.top_k = 20; sp.top_p = 0.95f; sp.seed = 991;
+        std::mt19937 rng(5);
+        std::normal_distribution<float> nd;
+        std::vector<float> lp(V), lq(Q);
+        std::vector<int> words(Q);
+        for (int v = 0; v < V; ++v) lp[(size_t) v] = 2.0f * nd(rng);
+        for (int i = 0; i < Q; ++i) {
+            words[(size_t) i] = (i * 7 + 3) % V;
+            lq[(size_t) i] = lp[(size_t) words[(size_t) i]] + 1.0f * nd(rng);
+        }
+        const auto chances = [&](const std::vector<float>& l, const std::vector<int>* names) {   // the chain, on the host
+            std::vector<int> id(l.size());
+            for (size_t i = 0; i < id.size(); ++i) id[i] = (int) i;
+            std::sort(id.begin(), id.end(), [&](int x, int y) { return l[(size_t) x] > l[(size_t) y]; });
+            id.resize((size_t) sp.top_k);
+            const auto weigh = [&](double t) {
+                std::vector<double> w;
+                double sum = 0.0;
+                for (int i : id) { w.push_back(std::exp((double) (l[(size_t) i] - l[(size_t) id[0]]) / t)); sum += w.back(); }
+                for (double& x : w) x /= sum;
+                return w;
+            };
+            std::vector<double> w = weigh(1.0);
+            double cum = 0.0;
+            size_t n = 0;
+            while (n < w.size() && cum < (double) sp.top_p) cum += w[n++];
+            id.resize(n);
+            w = weigh(sp.temperature);
+            std::vector<double> out(V, 0.0);
+            for (size_t i = 0; i < n; ++i) out[(size_t) (names ? (*names)[(size_t) id[i]] : id[i])] = w[i];
+            return out;
+        };
+        const std::vector<double> P = chances(lp, nullptr), D = chances(lq, &words);
+        std::vector<float> many((size_t) ROWS * V), manyq((size_t) ROWS * Q);
+        for (int r = 0; r < ROWS; ++r) {
+            std::copy(lp.begin(), lp.end(), many.begin() + (size_t) r * V);
+            std::copy(lq.begin(), lq.end(), manyq.begin() + (size_t) r * Q);
+        }
+        float *dp = nullptr, *dq = nullptr;
+        int *dw = nullptr, *dd = nullptr, *out = nullptr;
+        strata::kernels::SpecList* lists = nullptr;
+        check(cudaMalloc(&dp, many.size() * 4), "p"); check(cudaMalloc(&dq, manyq.size() * 4), "q");
+        check(cudaMalloc(&dw, Q * 4), "words"); check(cudaMalloc(&dd, ROWS * 4), "drafts"); check(cudaMalloc(&out, ROWS * 4), "out");
+        check(cudaMalloc(&lists, ROWS * sizeof(*lists)), "lists");
+        check(cudaMemcpy(dp, many.data(), many.size() * 4, cudaMemcpyHostToDevice), "p up");
+        check(cudaMemcpy(dq, manyq.data(), manyq.size() * 4, cudaMemcpyHostToDevice), "q up");
+        check(cudaMemcpy(dw, words.data(), Q * 4, cudaMemcpyHostToDevice), "words up");
+        std::vector<int> hd(ROWS), ho(ROWS);
+        std::vector<double> seen(V, 0.0), drew(V, 0.0);
+        double held = 0.0, want = 0.0, n = 0.0;
+        for (int round = 0; round < ROUNDS; ++round) {
+            sp.counter = (uint64_t) round * ROWS;
+            strata::kernels::sample_draft(dq, ROWS, Q, sp, lists, dd, nullptr, dw);
+            strata::kernels::sample_verify(dp, ROWS, V, sp, lists, dd, out, nullptr);
+            check(cudaMemcpy(hd.data(), dd, ROWS * 4, cudaMemcpyDeviceToHost), "drafts down");
+            check(cudaMemcpy(ho.data(), out, ROWS * 4, cudaMemcpyDeviceToHost), "out down");
+            for (int r = 0; r < ROWS; ++r) {
+                n += 1.0; held += hd[(size_t) r] == ho[(size_t) r];
+                if (ho[(size_t) r] >= 0 && ho[(size_t) r] < V) seen[(size_t) ho[(size_t) r]] += 1.0;
+                if (hd[(size_t) r] >= 0 && hd[(size_t) r] < V) drew[(size_t) hd[(size_t) r]] += 1.0;
+            }
+        }
+        const auto far = [&](const std::vector<double>& got, const std::vector<double>& chance) {   // chi-square; -1: a token of chance 0
+            double x = 0.0;
+            for (int v = 0; v < V; ++v) {
+                const double e = n * chance[(size_t) v];
+                if (e <= 0.0) { if (got[(size_t) v] > 0.0) return -1.0; continue; }
+                x += (got[(size_t) v] - e) * (got[(size_t) v] - e) / e;
+            }
+            return x;
+        };
+        for (int v = 0; v < V; ++v) want += std::min(P[(size_t) v], D[(size_t) v]);
+        const double cp = far(seen, P), cd = far(drew, D);   // (19 degrees of freedom at most: 60 is one in a million)
+        const bool ok = cp >= 0.0 && cp < 60.0 && cd >= 0.0 && cd < 60.0 &&
+                        std::fabs(held / n - want) < 5.0 * std::sqrt(want * (1.0 - want) / n);
+        std::printf("  drawn drafts at temperature %.1f: tokens chi2 %.1f, drafts chi2 %.1f, held %.4f of %.4f: %s\n", temperature, cp, cd,
+                    held / n, want, ok ? "PASS" : "FAIL");
+        bad += !ok;
+        for (void* q : {(void*) dp, (void*) dq, (void*) dw, (void*) dd, (void*) out, (void*) lists}) cudaFree(q);
+    }
+
     std::printf("\nsampler: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("sampler_parity OK\n");
