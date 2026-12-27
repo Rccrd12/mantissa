@@ -5182,6 +5182,13 @@ int main(int argc, char** argv) {
                                                ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
             const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
             ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
+            // speculative sampling: a sampled request's MTP guesses are drawn, not the likeliest word, and more of them hold.
+            // Its text then depends on what was guessed, so a request with a seed of its own keeps the plain draw
+            // (MANTISSA_DRAW=0: they all do).
+            static const bool draws = [] { const char* e = std::getenv("MANTISSA_DRAW"); return e == nullptr || *e != '0'; }();
+            const bool drawn = draws && s_mtp && !s_df && n_stages == 1 && !req_sp.greedy && req_seed == 0 &&
+                               mtp.set_draw(&req_sp, err);
+            if (s_mtp && !drawn) mtp.set_draw(nullptr, err);
             bool cancelled = false;
             tr("prompt start", n - 1);
             // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
@@ -5457,10 +5464,12 @@ int main(int argc, char** argv) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
                     if (k > 0 && (lookup_alone || s_none || sbuf[0] == drafts[0])) {
-                        const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
+                        // (drawn guesses: whether the second is checked must not depend on it, and T does)
+                        const strata::spec::DraftPolicy::Pick pk = policy.choose(drawn ? std::min(T, 2) : T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
                     }
                 }
+                if (drawn) ver.set_drawn(mtp.drawn(), from_sfx ? 1 : T - 1);
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 const long long caps0 = ver.captures();   // (a round that captures its graph: not a cost)

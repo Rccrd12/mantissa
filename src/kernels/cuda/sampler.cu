@@ -172,7 +172,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
 /// order - is unchanged; `top_p`'s cut reads that order in double arithmetic as before; temperature and the
 /// Philox draw apply after the cut.  `sampler_parity` pins all of it against the host reference.
 // MODE 0 = the draw (sample_tokens, unchanged); 1 = speculative sampling's draft (sample_draft: the draw from the
-// draft block's logits, on a Philox stream of its own, and its kept list in ql[t]); 2 = its verify (sample_verify:
+// draft block's logits, on a Philox stream of its own, and its kept list in ql[t]; draft[] = the columns' tokens); 2 = its verify (sample_verify:
 // the draft draft[t] with probability min(1, p/q), else a draw from max(0, p - q)).  The selection is shared.
 constexpr uint64_t kSpecDraftKey = 0x5bd1e9955bd1e995ull, kSpecAcceptKey = 0x9e3779b97f4a7c15ull,
                    kSpecResidKey = 0xc2b2ae3d27d4eb4full;
@@ -462,6 +462,8 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
         if constexpr (MODE == 1) {
             SpecList* q = ql + t;
             q->n = n_keep;
+            if (draft != nullptr)
+                for (int i = 0; i < n_keep; ++i) sel_ids[i] = draft[sel_ids[i]];
             for (int i = 0; i < n_keep; ++i) { q->ids[i] = sel_ids[i]; q->p[i] = w[i]; }
             out[t] = draw(philox_uniform(p.seed ^ kSpecDraftKey, p.counter + (uint64_t) t));
         } else {
@@ -561,11 +563,11 @@ void spec_launched(const char* who, void* stream) {
 }  // namespace
 
 void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, SpecList* q, int* out,
-                  void* stream) {
+                  void* stream, const int* words) {
     if (n_tokens <= 0) return;
     spec_check("sample_draft", n_tokens, n_vocab, p);
     strata::kernels::pdl::launch(sampler_kernel<1>, (unsigned) n_tokens, 1024, 0, (cudaStream_t) stream,
-        logits, n_vocab, n_tokens, nullptr, 0, p, out, q, nullptr);
+        logits, n_vocab, n_tokens, nullptr, 0, p, out, q, words);
     spec_launched("sample_draft", stream);
 }
 

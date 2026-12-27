@@ -167,7 +167,7 @@ Verifier::~Verifier() {
     if (ev_join_) cudaEventDestroy(ev_join_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_plan_err_, h_pleflag_};
+                     h_flagA_, h_plan_, h_plan_err_, h_pleflag_, h_draft_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -246,7 +246,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
-              mapped(64, (void**) &h_pleflag_, (void**) &m_pleflag_);
+              mapped(64, (void**) &h_pleflag_, (void**) &m_pleflag_) &&
+              mapped(T * 4 + 16, (void**) &h_draft_, (void**) &m_draft_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
@@ -1284,7 +1285,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (head_sampling_ && (sampled || hist_d_ != nullptr)) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
-        sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        if (sampled && drawn_n_ > 0) {
+            for (int t = 0; t < T; ++t) h_draft_[t] = t < drawn_n_ && t + 1 < T ? tokens[t + 1] : -1;   // (-1: the plain draw)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            sample_verify(head_logits_, T, (int) n_vocab_, sp, drawn_, m_draft_, m_out_, cs_, hist_d_, hist_len_);
+        } else {
+            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        }
+        drawn_n_ = 0;
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;

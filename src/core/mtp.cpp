@@ -113,6 +113,7 @@ MtpDrafter::~MtpDrafter() {
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
+    if (lists_) cudaFree(lists_);
     if (dhead_ && dhead_owned_) cudaFree(dhead_);
     if (dvocab_ && dhead_owned_) cudaFree(dvocab_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_};
@@ -699,6 +700,32 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     return true;
 }
 
+bool MtpDrafter::set_draw(const strata::kernels::SamplerParams* sp, std::string& err) {
+    const OnDevice on_device(device_);
+    draw_ = false;
+    if (sp == nullptr) return true;
+    if (lists_ == nullptr && cudaMalloc((void**) &lists_, (size_t) max_t_ * sizeof(*lists_)) != cudaSuccess) {
+        cudaGetLastError();
+        lists_ = nullptr;
+        err = "mtp: the drafts' lists do not fit";
+        return false;
+    }
+    draw_sp_ = *sp;
+    draw_sp_.penalty_last_n = 0;   // (the verifier applies the penalties and the bias, to its own side)
+    draw_sp_.logit_bias = nullptr;
+    draw_sp_.host_history = nullptr;
+    draw_ = true;
+    return true;
+}
+
+void MtpDrafter::draw(int j, int64_t pos) {
+    using namespace strata::kernels;
+    SamplerParams sp = draw_sp_;
+    sp.counter = (uint64_t) pos;
+    sample_draft(head_logits_, 1, (int) (dhead_ ? n_dvocab_ : n_vocab_), sp, lists_ + j, out_ids_, cs_, dhead_ ? dvocab_ : nullptr);
+    mtp_select(R_, g_->hc * g_->n_embd, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_);
+}
+
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, const More& more) {
     return draft_launch(T, tokens, p, a, err) && draft_collect(drafts, err, probs, more);
@@ -734,6 +761,7 @@ bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, st
         err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (draw_) draw(0, p + a + 1);
     pend_T_ = T;
     pend_p_ = p;
     pend_a_ = a;
@@ -770,6 +798,7 @@ bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, 
         put(max_t_ + j - 1, p + a + j);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const bool launched = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
+        if (launched && draw_) draw(j, p + a + 1 + j);
         if (launched) strata_rest_until(ended);
         if (!launched || cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());

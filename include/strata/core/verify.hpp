@@ -95,6 +95,10 @@ public:
         hist_len_ = history_len;
         if (next_) next_->set_history(history, history_len);
     }
+    /// The next window's first `rows` drafts were drawn, draft t from the list q[t] (MtpDrafter::set_draw): a sampled request
+    /// then keeps each with the chance min(1, p / q) and draws the token from what is left where it doesn't
+    /// (sample_verify), so its tokens are spread as without drafts and more drafts hold.  One window only; one stage.
+    void set_drawn(const strata::kernels::SpecList* q, int rows) { drawn_ = q; drawn_n_ = q != nullptr ? rows : 0; }
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
@@ -188,6 +192,9 @@ private:
     }();   ///< greedy by default; per-request via set_sampling
     const int32_t* hist_d_ = nullptr;   ///< penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
+    const strata::kernels::SpecList* drawn_ = nullptr;   ///< set_drawn
+    int drawn_n_ = 0;
+    int32_t* h_draft_ = nullptr; int32_t* m_draft_ = nullptr;   ///< the window's drafts for it (mapped)
     bool head_sampling_ = true;          ///< set_head_sampling
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     bool no_pcie_ = false;                ///< set_no_pcie: the windows are captured without the PCIe share's path
