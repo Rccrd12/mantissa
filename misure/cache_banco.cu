@@ -5,6 +5,7 @@
 #include "strata/kernels/dense_tc.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/read_ahead.hpp"
 
 #include <cuda_runtime.h>
@@ -57,6 +58,15 @@ double us(const std::vector<Clocked>& c, size_t skip) {
 
 /// `run(l)` reads the matrix of layer l: timed with the matrix cold, then read into the L2 just before with `between` bytes
 /// of other weights read in the middle.
+__global__ void spin_kernel(unsigned long long ns) {
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do {
+        __nanosleep(100);
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    } while (t - t0 < ns);
+}
+
 void one(const char* name, int T, uint8_t* w, size_t bytes, int layers, int reps, uint8_t* other, size_t other_bytes,
          const std::function<void(int)>& run) {
     const size_t stride = (bytes + 255) & ~(size_t) 255;
@@ -85,6 +95,32 @@ void one(const char* name, int T, uint8_t* w, size_t bytes, int layers, int reps
         line += b;
         for (auto& e : c) { cudaEventDestroy(e.a); cudaEventDestroy(e.b); }
     }
+    for (const int wait : {0, 20, 60}) {   // cold, asked for by one bulk prefetch, then so many us in which the card does nothing
+        std::vector<Clocked> c((size_t) layers * reps);
+        for (auto& e : c) { CK(cudaEventCreate(&e.a)); CK(cudaEventCreate(&e.b)); }
+        size_t at = 0;
+        const size_t junk = (size_t) 40 << 20;             // (more than the L2)
+        for (int r = 0; r < reps; ++r)
+            for (int l = 0; l < layers; ++l) {
+                if (at + junk > other_bytes) at = 0;
+                strata::kernels::read_ahead(other + at, junk, s);
+                at += junk;
+                CK(cudaStreamSynchronize(s));
+                strata::kernels::Prefetch a;
+                a.add(w + stride * l, bytes);
+                strata::kernels::prefetch_l2(a, s);
+                if (wait > 0) spin_kernel<<<1, 32, 0, s>>>((unsigned long long) wait * 1000);
+                Clocked& e = c[(size_t) r * layers + l];
+                CK(cudaEventRecord(e.a, s));
+                run(l);
+                CK(cudaEventRecord(e.b, s));
+            }
+        CK(cudaStreamSynchronize(s));
+        char b[96];
+        std::snprintf(b, sizeof b, ", \"chiesti_%dus_prima\": %.1f", wait, us(c, layers));
+        line += b;
+        for (auto& e : c) { cudaEventDestroy(e.a); cudaEventDestroy(e.b); }
+    }
     std::printf("{\"kernel\": \"%s\", \"parole\": %d, \"MB\": %.2f%s}\n", name, T, bytes / 1e6, line.c_str());
     std::fflush(stdout);
 }
@@ -98,6 +134,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--reps")) reps = std::atoi(argv[i + 1]);
     }
     CK(cudaStreamCreate(&s));
+    strata::kernels::pdl::wanted();
     cudaDeviceProp p;
     CK(cudaGetDeviceProperties(&p, 0));
     int l2 = 0;

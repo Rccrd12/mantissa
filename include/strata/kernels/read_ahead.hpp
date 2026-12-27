@@ -29,4 +29,17 @@ struct ReadAhead {
 /// wait_flag_ge, with `blocks` more blocks that read `a`'s chunks until the flag is up.
 void wait_flag_read_ahead(const uint32_t* flag, uint32_t value, const ReadAhead& a, int blocks, void* stream);
 
+/// Up to 12 matrices asked into the L2 by one instruction a MB (cp.async.bulk.prefetch), without waiting for them: a kernel of
+/// one block between two others, whose requests leave while the one before it still runs.  Nothing without PDL (an RTX 50).
+struct Prefetch {
+    static constexpr int kMost = 12;
+    const uint8_t* p[kMost] = {};
+    uint32_t bytes[kMost] = {};
+    int n = 0;
+    void add(const void* w, size_t b) {
+        if (w != nullptr && b >= 4096 && n < kMost) { p[n] = (const uint8_t*) w; bytes[n++] = (uint32_t) b; }
+    }
+};
+void prefetch_l2(const Prefetch& a, void* stream);
+
 }  // namespace strata::kernels

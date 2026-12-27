@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <vector>
@@ -550,6 +551,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         cudaStreamWaitEvent(b, ev_br_[i], 0);
     };
     bool raw_gate = false;   // the layer's shared part waits for its gate in the combine (shared_expert_short)
+    // Trial, MANTISSA_PREFETCH: matrices asked into the L2 while the card's memory has little to do - 1 at the router the shared
+    // expert's and the next layer's first read, 2 in the layer's recurrence or attention what follows it, 4 while the layer's
+    // tail waits the next layer's first projection as well
+    static const int prefetch = [] { const char* e = std::getenv("MANTISSA_PREFETCH"); return e != nullptr ? std::atoi(e) : 0; }();
+    auto ahead_l2 = [&](int which, int64_t l, std::initializer_list<const char*> names, cudaStream_t st) {
+        if ((prefetch & which) == 0 || l >= g.n_layers) return;
+        const LayerView v(wt, l);
+        Prefetch a;
+        for (const char* name : names) {
+            const WeightRef* w = v.get(name);
+            if (w == nullptr) continue;
+            const size_t blocks = (size_t) (w->ne0 * w->ne1) / 256;
+            const int per = w->native_type == 8 ? 272 : w->native_type == 12 ? 144 : w->native_type == 13 ? 176 : w->native_type == 14 ? 210 : 0;
+            if (w->native_data != nullptr) a.add(w->native_data, blocks * (size_t) per);
+            else if (w->data != nullptr && w->resident) a.add(w->data, (size_t) w->bytes);
+        }
+        prefetch_l2(a, st);
+    };
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l) -> bool {
         const int n = T;
@@ -657,6 +676,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 native_quantize_q8_1(xm, xq_, (int) N, n, cs);
                 dense_mm(1, wqkv->native_type, wqkv->native_data, xq_, qkv, (int) N, (int) C, n, cs);
                 stamp(l, 2);
+                ahead_l2(2, l, {"attn_gate.weight"}, cs);
                 if (forks) after(cs, br, 1);
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, forks ? br : cs);
                 stamp(l, 3);
@@ -665,12 +685,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 dense_mm(2, wg->native_type, wg->native_data, xq_, z_, (int) N, (int) ZV, n, cs);
                 stamp(l, 5);
                 if (forks) after(br, cs, 2);
+                ahead_l2(2, l, {"ssm_out.weight", "hc_ffn_down.weight"}, cs);
                 // the recurrence, from the untouched state
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, n, nullptr, cs);
                 stamp(l, 6);
                 native_quantize_q8_1(y_, xq_, (int) ZV, n, cs);
                 dense_mm(4, wout->native_type, wout->native_data, xq_, bo_, (int) ZV, (int) N, n, cs);
+                ahead_l2(2, l, {"hc_ffn_up.weight", "ffn_gate_inp.weight"}, cs);
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
@@ -695,6 +717,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 // window's rows each - row-wise identical arithmetic
                 // (the 4-bit KV too: its query rotation is per row)
                 const bool qb = n > 1 && native_qsa_enabled() && native_rope_enabled();
+                ahead_l2(2, l, {"attn_q.weight"}, cs);
                 native_quantize_q8_1(xm, xq_, (int) N, n, cs);
                 const cudaStream_t ks = (fork_ & 4) != 0 ? br : cs;   // the keys' and values' side, beside the queries' projection
                 if (ks != cs) after(cs, ks, 0);
@@ -772,6 +795,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 }
                 if (ks != cs) after(ks, cs, 2);
                 stamp(l, 10);
+                ahead_l2(2, l, {"attn_output.weight", "hc_ffn_down.weight", "hc_ffn_up.weight", "ffn_gate_inp.weight"}, cs);
                 qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_, step_, n, max_blocks_,
                                  s, scores_, cs);
                 qsa_block_topk(scores_, step_, n, max_blocks_, cap_, s,
@@ -805,6 +829,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         }
         stamp(l, 16);
         gr_read_group(1, true, inj_, inj2_);
+        ahead_l2(1, l, {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}, cs);
+        ahead_l2(1, l + 1, {"hc_attn_down.weight", "hc_attn_up.weight"}, cs);
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
@@ -963,6 +989,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 stage_share(side_, side_blocks_);
                 cudaEventRecord(ev_join_, side_);
             }
+            ahead_l2(4, l + 1, {"hc_attn_down.weight", "hc_attn_up.weight", "attn_qkv.weight", "attn_q.weight"}, cs);
             if (!grouped(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out)) {   // (the PCIe call below has the same types: it cannot fail then)
                 err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
                 return false;

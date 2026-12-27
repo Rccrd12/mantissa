@@ -282,8 +282,8 @@ def cache(a):
     for r in rows:
         if "vram_us" not in r:
             print(", ".join(f"{k} {v}" for k, v in r.items()))
-    keys = ("vram_us", "l2_dopo_0MB_us", "l2_dopo_8MB_us", "l2_dopo_16MB_us", "l2_dopo_24MB_us")
-    print(text.stderr[-300:], "| Kernel | parole | MB | dalla VRAM, us | dalla L2, us | dopo altri 8 MB | 16 MB | 24 MB | guadagno |\n" + "|---" * 9 + "|", sep="\n")
+    keys = ("vram_us", "l2_dopo_0MB_us", "l2_dopo_8MB_us", "l2_dopo_16MB_us", "l2_dopo_24MB_us", "chiesti_0us_prima", "chiesti_20us_prima", "chiesti_60us_prima")
+    print(text.stderr[-300:], "| Kernel | parole | MB | dalla VRAM, us | dalla L2, us | dopo altri 8 MB | 16 MB | 24 MB | chiesti subito prima | 20 us prima | 60 us prima | guadagno |\n" + "|---" * 12 + "|", sep="\n")
     for r in (r for r in rows if "vram_us" in r):
         print(f"| {r['kernel']} | {r['parole']} | {r['MB']} | " + " | ".join(f"{r[k]:.1f}" for k in keys) + f" | {r['vram_us'] / r['l2_dopo_0MB_us']:.1f}x |")
 

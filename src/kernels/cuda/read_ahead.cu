@@ -51,6 +51,20 @@ __global__ void wait_read_kernel(const volatile uint32_t* flag, uint32_t value, 
     }
 }
 
+__global__ void prefetch_kernel(Prefetch a) { STRATA_PDL_WEIGHTS_FIRST();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr uint32_t kMost = 1u << 19;   // (an instruction's size is 16 bits of 16 bytes)
+    for (int i = 0; i < a.n; ++i) {
+        const uint8_t* p = (const uint8_t*) ((uintptr_t) a.p[i] & ~(uintptr_t) 15);
+        for (uint32_t o = 0; o < a.bytes[i]; o += kMost) {
+            const uint32_t left = a.bytes[i] - o, b = (left < kMost ? left : kMost) & ~15u;
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p + o), "r"(b));
+        }
+    }
+#endif
+    STRATA_PDL_ENTRY();
+}
+
 int sm_count() {
     int dev = 0, n = 0;
     cudaGetDevice(&dev);
@@ -78,6 +92,11 @@ void read_ahead(const void* p, size_t bytes, void* stream) {
 void wait_flag_read_ahead(const uint32_t* flag, uint32_t value, const ReadAhead& a, int blocks, void* stream) {
     strata::kernels::pdl::launch(wait_read_kernel, (unsigned) (1 + blocks), kThreads, 0, (cudaStream_t) stream, flag, value, a);
     check("wait_flag_read_ahead");
+}
+
+void prefetch_l2(const Prefetch& a, void* stream) {
+    if (a.n == 0 || !pdl::enabled()) return;
+    pdl::launch(prefetch_kernel, 1, 32, 0, (cudaStream_t) stream, a);
 }
 
 }  // namespace strata::kernels
