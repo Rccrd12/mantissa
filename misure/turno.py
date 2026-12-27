@@ -1,6 +1,8 @@
 """turno.py - a turn of measurements on the laptop, one command: builds, picks Gyro's kernels, then tries many settings at once.
 
     python -B turno.py tutto [--minuti 43]             the turn, in order, no new run after that many minutes
+    python -B turno.py prove --quant gyro --scelte CPU_REST=23+LINK=1,HEAD2=1,FETCH=6 [--minuti 20] [--compila]
+                                                       two to four settings (one can be several together), 8 or 16 runs
     python -B turno.py leggi                           the tables again, from what is measured
     python -B turno.py conferma --quant gyro --arm CPU_REST=23+HEAD2=1 [--giri 5] [--minuti 10]
     python -B turno.py risposte --quant gyro --arm ...   the same greedy answers, today and with the arm
@@ -60,7 +62,7 @@ def works(quant, arm):
         return True
     name = f"funziona-{quant}"
     potenza(quant, arm, name, 1, gen=120, prompts="prosa")
-    r = next((x for x in rows_of(name) if x["arm"].endswith("-" + label(arm))), None)
+    r = next((x for x in reversed(rows_of(name)) if x["arm"].endswith("-" + label(arm))), None)
     good = r is not None and len(r["ids"]) >= 60 and len(set(r["ids"])) > 0.3 * len(r["ids"])
     say(f"{quant} {arm}: {'funziona' if good else 'NON FUNZIONA, lasciata fuori'}. " + (r["text"][:220].replace(chr(10), " ") if r else ""))
     return good
@@ -128,35 +130,52 @@ def fit(rows, y, xs):
     return b, [math.sqrt(s2 * solve(xx, [float(i == j) for j in range(k)])[i]) for i in range(k)]
 
 
+def small_design(facs):
+    """Two to four settings: 8 runs with every one on in 4 (four settings: half of the 16 cases, the other half after)."""
+    k = len(facs)
+    runs = [tuple(n >> i & 1 for i in range(4)) for n in range(16)]
+    halves = [[r for r in runs if sum(r) % 2 == h] for h in (0, 1)]
+    if k < 4:
+        halves = [[r for r in runs if r[3] == h] for h in (0, 1)]
+    for h, half in enumerate(halves):
+        random.Random(h).shuffle(half)
+    return [("+".join(x for x, on in zip(facs, r) if on) or "oggi", r[:k]) for r in halves[0] + halves[1]]
+
+
+def table(title, rows, facs, runs):
+    plan = {label(a): r for a, r in runs}
+    rows = [(r, on) for r in rows for on in [plan.get(r["arm"].rsplit("-", 1)[-1])] if on is not None]
+    print(f"\n## {title}: {len(rows)} misure. Effetto di ogni scelta, % (errore standard); negativo sui ms = piu' veloce")
+    print("| Scelta | ms a giro, prosa | codice | token/s, prosa | codice | CPU ms, prosa | codice | GPU W, prosa | codice |\n" + "|---" * 9 + "|")
+    cells = {}
+    for key, cov in (("ms_round", True), ("gen_tps", False), ("cpu_ms", True), ("watt", False)):
+        for text in ("prosa", "code"):
+            got = [(r, on) for r, on in rows if r["prompt"] == text and r.get(key) and r.get("avg_t")]
+            mean_t = sum(math.log(r["avg_t"]) for r, _ in got) / max(len(got), 1)
+            cov = cov and len({r["avg_t"] for r, _ in got}) > 1
+            xs = [[1.0, *map(float, on), *([math.log(r["avg_t"]) - mean_t] if cov else [])] for r, on in got]
+            try:
+                f = fit(got, [math.log(r[key]) for r, _ in got], xs)
+            except ZeroDivisionError:              # (too few runs yet to tell the settings apart)
+                f = None
+            for i in range(len(facs)):
+                cells[i, key, text] = f"{100 * (math.exp(f[0][i + 1]) - 1):+.1f} ({100 * f[1][i + 1]:.1f})" if f else "-"
+    for i, fac in enumerate(facs):
+        print(f"| {fac} | " + " | ".join(cells[i, k, t] for k in ("ms_round", "gen_tps", "cpu_ms", "watt") for t in ("prosa", "code")) + " |")
+    print("\n| Misura | testo | tok/s | ms a giro | T | CPU ms | W | SM MHz | memoria | sveglia p99 | peggiore |\n" + "|---" * 11 + "|")
+    for r, _ in rows:
+        print(f"| {r['arm']} | {r['prompt']} | " + " | ".join(str(round(r[k], 2)) if r.get(k) is not None else "-" for k in (
+            "gen_tps", "ms_round", "avg_t", "cpu_ms", "watt", "sm_mhz", "mem_mhz", "wake_p99", "wake_max")) + " |")
+
+
 def leggi():
     for quant in ("gyro", "iq3"):
-        name = f"fattori-{quant}"
-        rows = rows_of(name)
-        if not rows:
-            continue
-        plan = {label(a): r for a, r in design(quant)}
-        rows = [(r, on) for r in rows for tail, on in plan.items() if r["arm"].endswith("-" + tail)]
-        print(f"\n## {quant}: {len(rows)} misure. Effetto di ogni scelta, % (errore standard); negativo sui ms = piu' veloce")
-        print("| Scelta | ms a giro, prosa | codice | token/s, prosa | codice | CPU ms, prosa | codice | GPU W, prosa | codice |\n" + "|---" * 9 + "|")
-        cells = {}
-        for key, cov in (("ms_round", True), ("gen_tps", False), ("cpu_ms", True), ("watt", False)):
-            for text in ("prosa", "code"):
-                got = [(r, on) for r, on in rows if r["prompt"] == text and r.get(key) and r.get("avg_t")]
-                mean_t = sum(math.log(r["avg_t"]) for r, _ in got) / max(len(got), 1)
-                cov = cov and len({r["avg_t"] for r, _ in got}) > 1
-                xs = [[1.0, *map(float, on), *([math.log(r["avg_t"]) - mean_t] if cov else [])] for r, on in got]
-                try:
-                    f = fit(got, [math.log(r[key]) for r, _ in got], xs)
-                except ZeroDivisionError:              # (too few runs yet to tell the settings apart)
-                    f = None
-                for i in range(8):
-                    cells[i, key, text] = f"{100 * (math.exp(f[0][i + 1]) - 1):+.1f} ({100 * f[1][i + 1]:.1f})" if f else "-"
-        for i, fac in enumerate(factors(quant)):
-            print(f"| {fac} | " + " | ".join(cells[i, k, t] for k in ("ms_round", "gen_tps", "cpu_ms", "watt") for t in ("prosa", "code")) + " |")
-        print("\n| Misura | testo | tok/s | ms a giro | T | CPU ms | W | SM MHz | memoria | sveglia p99 | peggiore |\n" + "|---" * 11 + "|")
-        for r, _ in rows:
-            print(f"| {r['arm']} | {r['prompt']} | " + " | ".join(str(round(r[k], 2)) if r.get(k) is not None else "-" for k in (
-                "gen_tps", "ms_round", "avg_t", "cpu_ms", "watt", "sm_mhz", "mem_mhz", "wake_p99", "wake_max")) + " |")
+        rows = rows_of(f"fattori-{quant}")
+        if rows:
+            table(quant, rows, factors(quant), design(quant))
+    for f in sorted(OUT.glob("prove-*.json")):
+        facs = json.loads(f.read_text(encoding="utf-8"))
+        table(f.stem, rows_of(f.stem), facs, small_design(facs))
 
 
 def last_lines(name, *starts):
@@ -209,7 +228,40 @@ def tutto(a):
         leggi()
 
 
+def compila(a):
+    if a.compila:
+        say("compilo")
+        if run([sys.executable, "-B", "prova_notte.py", "--solo-motore"], "turno-compila.txt", 1500):
+            say("la compilazione non e' riuscita: misure\\turno-compila.txt")
+            sys.exit(1)
+        say("compilato")
+
+
+def prove(a):
+    left = lambda: a.minuti - (time.time() - T0) / 60
+    compila(a)
+    want = a.scelte.split(",")
+    facs = [x for x in want if all(works(a.quant, p) for p in ("+".join(q for q in x.split("+") if q.startswith(k)) for k in ("HEAD2", "FETCH", "PDL", "TQ", "GFNI")) if p)]
+    if any("HEAD2=1" in x for x in facs) and not rows_of(f"testa-{a.quant}"):   # the words it loses, and its bits
+        potenza(a.quant, "HEAD2=2", f"testa-{a.quant}", 1)
+        last_lines(f"testa-{a.quant}", "mantissa head2")
+    if not 2 <= len(facs) <= 4:
+        sys.exit(f"prove: two to four settings, not {facs}")
+    name = f"prove-{a.quant}-" + "-".join("".join(c for c in x if c.isalnum()) for x in facs)
+    (OUT / f"{name}.json").write_text(json.dumps(facs), encoding="utf-8")
+    runs = small_design(facs)
+    for n in range(len(rows_of(name)) // 2, len(runs)):
+        if left() < 1.2:
+            break
+        potenza(a.quant, runs[n][0], name, 1 if len(facs) == 4 else 1 + n // 8)   # (under four settings the second 8 repeat the first)
+        for r in rows_of(name)[-2:]:
+            say(f"{a.quant} {n + 1}/{len(runs)} {r['arm']} {r['prompt']}: {r['gen_tps'] or 0:.1f} tok/s, {r.get('ms_round')} ms a giro")
+    last_lines(name, "mantissa anticipo", "mantissa link")
+    table(name, rows_of(name), facs, runs)
+
+
 def conferma(a):
+    compila(a)
     name = f"conferma-{a.quant}-" + "".join(c if c.isalnum() else "_" for c in a.arm)
     for g in range(1, a.giri + 1):
         if a.minuti - (time.time() - T0) / 60 < 2.4:
@@ -244,18 +296,19 @@ def risposte(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("tutto", "leggi", "conferma", "risposte"))
+    p.add_argument("che", choices=("tutto", "prove", "leggi", "conferma", "risposte"))
     p.add_argument("--minuti", type=float, default=43)
     p.add_argument("--compila", action="store_true")
     p.add_argument("--quant", default="gyro", choices=("gyro", "iq3", "q4"))
     p.add_argument("--arm")
+    p.add_argument("--scelte", default="HEAD2=1,FETCH=6")
     p.add_argument("--giri", type=int, default=5)
     p.add_argument("--testi", default="prosa,code")
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     OUT.mkdir(exist_ok=True)
-    {"tutto": lambda: tutto(a), "leggi": leggi, "conferma": lambda: conferma(a), "risposte": lambda: risposte(a)}[a.che]()
+    {"tutto": lambda: tutto(a), "prove": lambda: prove(a), "leggi": leggi, "conferma": lambda: conferma(a), "risposte": lambda: risposte(a)}[a.che]()
 
 
 if __name__ == "__main__":
