@@ -1114,18 +1114,6 @@ struct Engine : RowBufs {
     // ring_ev[r]: the products that read ring slot r are done
     cudaStream_t s_in = nullptr;
     std::vector<cudaEvent_t> ring_ev, in_ev;   // (in_ev[r]: the copy into slot r is done)
-    // the cache's experts on their way to the pinned RAM during a prompt, and those of the ring into their slots, beside
-    // the products (expert_store.inc sets it up; nullptr: on s, between them).  out_ev: the last ones are done; ring_out[r]:
-    // they have read ring slot r
-    cudaStream_t s_out = nullptr;
-    cudaEvent_t out_ev = nullptr, slots_ev = nullptr;   // (slots_ev: a layer's products have read the slots)
-    std::vector<cudaEvent_t> ring_out;
-    bool outs = false;                                  // (some since the last out_done)
-    // nothing on its way out: where it went and what took its place can be read, by the host too
-    void out_done() {
-        if (!std::exchange(outs, false)) return;
-        CK(cudaEventSynchronize(out_ev));
-    }
     // a token's GPU experts (moe_batch): their hidden rows, codes and outputs side by side
     float *e_t3 = nullptr, *e_t4 = nullptr;
     uint8_t* e_q3 = nullptr;
@@ -2255,9 +2243,9 @@ struct Engine : RowBufs {
                 const int key = slot_key[from];
                 slot_of.erase(key);
                 if (to < 0 || !(rank(to) < rank(from))) {
-                    store_keep(from, -1, -1, nullptr, &out);
+                    store_keep(from, -1, -1, &out);
                 } else {
-                    store_keep(to, -1, -1, nullptr, &out);
+                    store_keep(to, -1, -1, &out);
                     if (slot_key[to] >= 0) slot_of.erase(slot_key[to]);
                     moved.emplace_back(from, to);
                     slot_key[to] = key;
@@ -2285,7 +2273,11 @@ struct Engine : RowBufs {
         if (lent == 0) return;
         CK(cudaStreamSynchronize(s));
         if (s_in) CK(cudaStreamSynchronize(s_in));
-        out_done();
+        // (the copies on their way into the cache, of the prompt's last tokens: cache_renew writes over the places they read)
+        while (!adm_jobs.empty()) {
+            adm_poll();
+            std::this_thread::yield();
+        }
         const int first = n_slots - lent;
         lent = 0;
         if (!lane || !bounce) return;   // (without the lane every expert picked is copied in anyway)
@@ -2430,7 +2422,7 @@ struct Engine : RowBufs {
                 in.from.push_back(store_gpu(L[li], e));
                 in.to.push_back(room);
                 in.bytes.push_back(bytes);
-                store_keep(sl, li, e, nullptr, &out);   // (into e's entry, read before)
+                store_keep(sl, li, e, &out);   // (into e's entry, read before)
                 slot_of.erase(slot_key[sl]);
                 slot_key[sl] = key;
                 slot_used[sl] = ++tick;
@@ -2536,7 +2528,6 @@ struct Engine : RowBufs {
                     h = b;
                 }
                 CK(cudaStreamWaitEvent(s2, j->ready, 0));
-                if (s_out) CK(cudaStreamWaitEvent(s2, out_ev, 0));
                 if (j->old >= 0)
                     CK(cudaMemcpyAsync(adm_h + (size_t) j->buf * slot_bytes, slot_ptr(j->sl), store_bytes(j->old), cudaMemcpyDeviceToHost, s2));
                 CK(cudaMemcpyAsync(slot_ptr(j->sl), h, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s2));
@@ -2564,10 +2555,7 @@ struct Engine : RowBufs {
         for (auto& j : adm_jobs) {
             if (j->state.load(std::memory_order_acquire) != 1) continue;
             if (landed && cudaEventQuery(j->done) != cudaSuccess) continue;
-            if (!landed) {
-                CK(cudaStreamWaitEvent(s, j->done, 0));
-                if (s_out) CK(cudaStreamWaitEvent(s_out, j->done, 0));
-            }
+            if (!landed) CK(cudaStreamWaitEvent(s, j->done, 0));
             const int key = j->li << 16 | j->e;
             slot_key[j->sl] = key;
             slot_used[j->sl] = ++tick;
@@ -2625,13 +2613,13 @@ struct Engine : RowBufs {
         if (prof) t_copy += now_s() - t;
     }
 
-    void copy_in(int sl, int li, int e, const uint8_t* dsrc = nullptr, cudaStream_t on = nullptr) {   // (dsrc: from the GPU, a ring slot; on: s)
+    void copy_in(int sl, int li, int e, const uint8_t* dsrc = nullptr) {   // (dsrc: from the GPU, a ring slot)
         const double t = prof ? now_s() : 0;
         if (slot_key[sl] >= 0) slot_of.erase(slot_key[sl]);
         const Layer& l = L[li];
         uint8_t* d = slot_ptr(sl);
         if (dsrc) {
-            CK(cudaMemcpyAsync(d, dsrc, l.up_bytes + l.dn_bytes, cudaMemcpyDeviceToDevice, on ? on : s));
+            CK(cudaMemcpyAsync(d, dsrc, l.up_bytes + l.dn_bytes, cudaMemcpyDeviceToDevice, s));
         } else {
             CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s));
             CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
@@ -3278,7 +3266,6 @@ struct Engine : RowBufs {
                 picked(li, e);
                 by[e].emplace_back(t, w);
             }
-        out_done();
         store_filled();
         std::vector<std::pair<int, int>> cached, copied;   // (expert, slot)
         std::vector<strata::moe::Missing> missing;
@@ -3559,38 +3546,18 @@ struct Engine : RowBufs {
             CK(cudaEventRecord(bounce_ev[b], s_in));
             issued.store(i + 1, std::memory_order_release);
         };
-        // (into the cache from the ring: no second read of the file.  k: its ring slot; arrived: the copy into it)
-        const auto admit_from = [&](int e, const uint8_t* d, int k, cudaEvent_t arrived) {
+        // (into the cache from the ring: no second read of the file)
+        const auto admit_from = [&](int e, const uint8_t* d) {
             staged_experts += (long) by[e].size();
             if (hold_cache()) return;
             const int sl = admit_slot(li, e);
             if (sl < 0) return;
-            if (slot_key[sl] >= 0 && !may_admit(li, e)) return;
-            // (or it is on its way in already, read from the place store_keep would write over)
-            if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->li == li && j->e == e; })) return;
+            if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->li == li && j->e == e; })) return;   // (on its way in)
             ++misses;
-            if (!s_out) {
-                store_keep(sl, li, e);
-                copy_in(sl, li, e, d);
-                return;
-            }
-            if (!outs) {   // (the layer's first: every product that reads a slot is queued by now)
-                CK(cudaEventRecord(slots_ev, s));
-                CK(cudaStreamWaitEvent(s_out, slots_ev, 0));
-            }
-            CK(cudaStreamWaitEvent(s_out, arrived, 0));
-            store_keep(sl, li, e, s_out);
-            copy_in(sl, li, e, d, s_out);
-            CK(cudaEventRecord(ring_out[k], s_out));
-            CK(cudaEventRecord(out_ev, s_out));
-            outs = true;
-            send(s_out);
+            copy_in(sl, li, e, d);
         };
         // (the place's last expert, of any layer: used, and in the cache if it went there)
-        const auto ring_free = [&](int k) {
-            CK(cudaStreamWaitEvent(s_in, ring_ev[k], 0));
-            if (s_out) CK(cudaStreamWaitEvent(s_in, ring_out[k], 0));
-        };
+        const auto ring_free = [&](int k) { CK(cudaStreamWaitEvent(s_in, ring_ev[k], 0)); };
         for (const Group& g : groups) {
             const int c0 = std::max(0, (int) cached.size() - g.i0);   // (its first copied expert)
             if (c0 > 0 && !in_slots(g)) {
@@ -3627,7 +3594,7 @@ struct Engine : RowBufs {
             }
             run_group(g);
             for (int k = c0; k < g.n; ++k)
-                admit_from(copied[g.i0 + k - (int) cached.size()].first, in_ring(g, k), g.place + k, in_ev[g.place]);
+                admit_from(copied[g.i0 + k - (int) cached.size()].first, in_ring(g, k));
             for (int k = 0; k < g.n && !in_slots(g); ++k) CK(cudaEventRecord(ring_ev[g.place + k], s));
             send(s);
         }
@@ -3639,7 +3606,7 @@ struct Engine : RowBufs {
             CK(cudaEventRecord(in_ev[r], s_in));
             CK(cudaStreamWaitEvent(s, in_ev[r], 0));
             run(e, d);
-            admit_from(e, d, r, in_ev[r]);
+            admit_from(e, d);
             CK(cudaEventRecord(ring_ev[r], s));
         }
         for (auto& th : fillers) th.join();
@@ -4066,7 +4033,6 @@ struct Engine : RowBufs {
             store.hold = T < 1024;   // (a longer one wants nearly every expert, as the fill does)
             const bool whole = pass(toks, T, p, want_logits, marks);
             store.hold = false;
-            out_done();
             return whole;
         }
         step_batch(toks, T, p, want_logits);
