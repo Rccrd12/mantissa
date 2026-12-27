@@ -2086,7 +2086,41 @@ struct Engine {
     void mv(const DW& w, const float* xin, float* yout, int ncols = 1, bool same_x = false) {
         mv_raw(w.p, w.type, w.n_in, w.n_out, xin, yout, ncols, same_x);
     }
-    const float* q8_from = nullptr;   // what q8 holds: mv_vec's input, its width and columns
+    // Matrices that read the same x (q, k and v; a gate and its up), those of a type in one launch: the bits mv gives, and
+    // the GPU not empty between them
+    struct Out { const DW* w; float* y; };
+    void mv_same(std::initializer_list<Out> to, const float* xin, int ncols) {
+        const Out* o = to.begin();
+        const int n = (int) to.size();
+        q8_from = nullptr;
+        uint32_t done = 0;
+        for (int i = 0; i < n; ++i) {
+            if (done >> i & 1u) continue;
+            const DW& w = *o[i].w;
+            k::MmvqPart part[3];
+            uint32_t group = 0;
+            int ng = 0;
+            for (int j = i; j < n && ng < 3; ++j)
+                if (!(done >> j & 1u) && o[j].w->type == w.type && o[j].w->n_in == w.n_in) {
+                    part[ng++] = {o[j].w->p, o[j].y, o[j].w->n_out};
+                    group |= 1u << j;
+                }
+            if (ng > 1 && ncols <= 8 && k::native_mmvq_joins(w.type, w.n_in)) {
+                quant(xin, w.n_in, ncols, true);
+                if (k::native_mmvq_join(w.type, part, ng, q8, w.n_in, ncols, s)) { done |= group; continue; }
+            }
+            mv(w, xin, o[i].y, ncols, q8_from == xin);
+        }
+    }
+    // x's int8 copy in q8, unless it is there (same_x: x is what it was)
+    void quant(const float* x, int n_in, int cols, bool same_x) {
+        if (same_x && q8_from == x && q8_nin == n_in && q8_cols == cols) return;
+        k::native_quantize_q8_1(x, q8, n_in, cols, s);
+        q8_from = x;
+        q8_nin = n_in;
+        q8_cols = cols;
+    }
+    const float* q8_from = nullptr;   // what q8 holds: the last product's input, its width and columns
     int q8_nin = 0, q8_cols = 0;
     void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1,
                 bool same_x = false) {
@@ -2177,12 +2211,7 @@ struct Engine {
                 }
                 break;
             default:
-                if (!(same_x && ncols <= 8 && q8_from == xc && q8_nin == n_in && q8_cols == nc)) {
-                    k::native_quantize_q8_1(xc, q8, n_in, nc, s);
-                    q8_from = xc;
-                    q8_nin = n_in;
-                    q8_cols = nc;
-                }
+                quant(xc, n_in, nc, same_x && ncols <= 8);
                 k::native_mmvq(type, p, q8, yc, n_in, n_out, nc, s);
             }
         }
@@ -4182,10 +4211,9 @@ struct Engine {
                     die("layer " + std::to_string(li) + ": the GQA block refused it");
             } else {
                 rms(h, l.attn_norm, x, E, T);
-                mv(l.q, x, q, T);
-                mv(l.k, x, kk, T, true);
-                if (l.has_v) mv(l.v, x, vv, T, true);
-                else CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
+                if (l.has_v) mv_same({{&l.q, q}, {&l.k, kk}, {&l.v, vv}}, x, T);
+                else mv_same({{&l.q, q}, {&l.k, kk}}, x, T);
+                if (!l.has_v) CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
                 const int n_rot = l.rot ? (l.swa ? c.rot_swa : c.rot_full) : 0;   // (0: a NoPE layer)
                 const double base = l.swa ? c.base_swa : c.base_full;
                 const float* fac = l.swa ? nullptr : rope_freqs;
@@ -4296,8 +4324,7 @@ struct Engine {
             chk_what = "dense MLP";
             auto dense_mlp = [&] {   // Gemma 4's dense MLP, beside the experts on the same input
                 if (!fuse_norms) rms(a, l.ffn_norm, y, E, T);
-                mv(l.gate, y, g1, T);
-                mv(l.up, y, u1, T, true);
+                mv_same({{&l.gate, g1}, {&l.up, u1}}, y, T);
                 k_gelu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
                 if (!fuse_norms) rms(mlp, l.post_ffw1, mlp, E, T);
@@ -4308,8 +4335,7 @@ struct Engine {
             mark(1);
             if (l.dense) {   // a dense SwiGLU layer: h = a + down(silu(gate y) * up y), y = rms(a) * ffn_norm
                 rms(a, l.ffn_norm, y, E, T);
-                mv(l.gate, y, g1, T);
-                mv(l.up, y, u1, T);
+                mv_same({{&l.gate, g1}, {&l.up, u1}}, y, T);
                 k_silu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
                 k_add<<<nblk(T * E), TB, 0, s>>>(a, mlp, h, T * E);
@@ -4328,8 +4354,7 @@ struct Engine {
             if (c.gemma && !fuse_norms) rms(a, l.pre_ffw2, z, E, T);
             // the shared experts (a plain MoE's), on the experts' input: in a dev pass while the CPU computes its experts
             auto shared_experts = [&] {
-                mv(l.shg, z, g1, T);
-                mv(l.shu, z, u1, T);
+                mv_same({{&l.shg, g1}, {&l.shu, u1}}, z, T);
                 k_silu_mul<<<nblk(T * l.shg.n_out), TB, 0, s>>>(g1, u1, m1, T * l.shg.n_out);
                 mv(l.shd, m1, mlp, T);
             };
@@ -5036,8 +5061,7 @@ struct Engine {
                 mv(l.o, m_att, m_o);
                 k_add_rms<<<1, TB, 0, s>>>(m_x, m_o, l.post_attn, m_a, mE, c.eps, nullptr);
                 rms(m_a, l.ffn_norm, m_y, mE);
-                mv(l.gate, m_y, m_g);
-                mv(l.up, m_y, m_u);
+                mv_same({{&l.gate, m_g}, {&l.up, m_u}}, m_y, 1);
                 k_gelu_mul<<<nblk(l.gate.n_out), TB, 0, s>>>(m_g, m_u, m_m, l.gate.n_out);
                 mv(l.down, m_m, m_f);
                 k_add_rms<<<1, TB, 0, s>>>(m_a, m_f, l.post_ffw, m_x, mE, c.eps, l.out_scale);

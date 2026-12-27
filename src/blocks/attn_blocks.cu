@@ -231,6 +231,25 @@ bool linear(const Linear& l, const float* x, float* y, int T, void* q8, Stream s
     return launched("linear (native_mmvq)");
 }
 
+// linear() for up to three layers on the same x: its int8 copy made once, and those of one type in one launch
+struct LinearOut { const Linear* l; float* y; };
+static bool linears(std::initializer_list<LinearOut> to, const float* x, int T, void* q8, Stream s) {
+    const LinearOut* o = to.begin();
+    const int n = (int) to.size();
+    bool same = T <= 8 && n <= 3;
+    for (int i = 0; i < n; ++i)
+        same = same && o[i].l->w && o[i].l->type == o[0].l->type && o[i].l->n_in == o[0].l->n_in;
+    if (same && strata::kernels::native_mmvq_joins(o[0].l->type, o[0].l->n_in)) {
+        strata::kernels::MmvqPart part[3];
+        for (int i = 0; i < n; ++i) part[i] = {o[i].l->w, o[i].y, o[i].l->n_out};
+        strata::kernels::native_quantize_q8_1(x, q8, o[0].l->n_in, T, s);
+        return strata::kernels::native_mmvq_join(o[0].l->type, part, n, q8, o[0].l->n_in, T, s) && launched("linears (native_mmvq_join)");
+    }
+    for (int i = 0; i < n; ++i)
+        if (!linear(*o[i].l, x, o[i].y, T, q8, s)) return false;
+    return true;
+}
+
 std::size_t gqa_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t) {
     const size_t T = (size_t) max_t, qd = (size_t) a.n_head * a.head_k, kd = (size_t) a.n_head_kv * a.head_k,
                  vd = (size_t) a.n_head_kv * a.head_v, od = (size_t) a.n_head * a.head_v;
@@ -259,9 +278,8 @@ bool gqa_forward(const core::AttnSpec& a, int n_embd, float eps, float attn_soft
     void* q8 = p;
     if (w.attn_norm) k_rms<<<T, 256, 0, s>>>(x, w.attn_norm, h, n_embd, n_embd, n_embd, eps);
     const float* hin = w.attn_norm ? h : x;
-    if (!linear(w.q, hin, q, T, q8, s) || !linear(w.k, hin, k, T, q8, s)) return false;
+    if (!(a.v_is_k ? linears({{&w.q, q}, {&w.k, k}}, hin, T, q8, s) : linears({{&w.q, q}, {&w.k, k}, {&w.v, v}}, hin, T, q8, s))) return false;
     if (a.v_is_k) cudaMemcpyAsync(v, k, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s);   // (before K's norm)
-    else if (!linear(w.v, hin, v, T, q8, s)) return false;
     if (a.q_norm) k_rms<<<T * H, 128, 0, s>>>(q, w.q_norm, q, D, D, D, eps);
     if (a.k_norm) k_rms<<<T * Hk, 128, 0, s>>>(k, w.k_norm, k, D, D, D, eps);
     if (a.v_norm) k_rms<<<T * Hk, 128, 0, s>>>(v, nullptr, v, Dv, Dv, Dv, eps);
@@ -313,14 +331,13 @@ bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeight
         cudaMemcpyAsync(q, given->q, (size_t) T * H * Dk * 4, cudaMemcpyDeviceToDevice, s);
         cudaMemcpyAsync(kva, given->kva, (size_t) T * (R + rope) * 4, cudaMemcpyDeviceToDevice, s);
     } else if (a.q_lora_rank > 0) {
-        if (!linear(w.q_a, hin, qa, T, q8, s)) return false;
+        if (!linears({{&w.q_a, qa}, {&w.kv_a, kva}}, hin, T, q8, s)) return false;
         k_rms<<<T, 256, 0, s>>>(qa, w.q_a_norm, qa, a.q_lora_rank, a.q_lora_rank, a.q_lora_rank, eps);
         if (!linear(w.q_b, qa, q, T, q8, s)) return false;
-    } else if (!linear(w.q, hin, q, T, q8, s)) {
+    } else if (!linears({{&w.q, q}, {&w.kv_a, kva}}, hin, T, q8, s)) {
         return false;
     }
     // the KV: the latent row (normed) and the rope key, into the cache
-    if (!given && !linear(w.kv_a, hin, kva, T, q8, s)) return false;
     k_rms<<<T, 256, 0, s>>>(kva, w.kv_a_norm, kva, R, (size_t) (R + rope), (size_t) (R + rope), eps);
     k_rope<<<dim3(H, T), 64, 0, s>>>(q, (size_t) H * Dk, H, Dk, nope, rope, pos0, d_pos, a.rope.base, nullptr, a.rope.neox);
     k_rope<<<dim3(1, T), 64, 0, s>>>(kva, (size_t) (R + rope), 1, R + rope, R, rope, pos0, d_pos, a.rope.base, nullptr, a.rope.neox);
