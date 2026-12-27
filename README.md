@@ -97,9 +97,11 @@ Only this laptop is measured with the current engines. Speeds from other cards a
 
 ## Quality
 
-The speed doesn't cost accuracy. With a 4-bit KV cache in both engines, on the same Qwen4 GSQ-RCO IQ3_XXS file, Mantissa's output is as close to llama.cpp's with a full-precision cache as llama.cpp's own: a KL divergence of 0.0271 nats against 0.0257, within two standard errors. They pick the reference's most likely token 93.6% and 93.9% of the time. Measured on 2026-12-12.
+The speed costs next to no accuracy. On the same Qwen4 GSQ-RCO IQ3_XXS file, both with a 4-bit KV cache, Mantissa and llama.cpp end up equally far from a better quant, UD-Q4_K_XL: a KL divergence of 0.151 nats and 0.149, within the measurement error. Held directly against llama.cpp with a full-precision cache, Mantissa is slightly further than llama.cpp's own 4-bit cache, 0.0289 against 0.0252.
 
-<p align="center"><a href="bench/kld.md"><img src="assets/qwen4-kld-vs-llama.svg" width="860" alt="On Qwen4-35B-A3B GSQ-RCO IQ3_XXS with a 4-bit KV cache in both engines, the KL divergence from llama.cpp with an F16 cache is 0.0271 nats for Mantissa and 0.0257 for llama.cpp: 0.0202 and 0.0190 on English, 0.0436 and 0.0394 on Italian, 0.0251 and 0.0243 on code, and from 0.025 in the first 2K tokens to 0.017 past 24K on a 32K-token text"></a></p>
+**The faster file is less precise.** Gyro-M-fast is at 0.243 from the same quant. On code it is close to IQ3_XXS, 0.142 against 0.129; the gap is on prose, in Italian most of all. Measured on 2026-12-27 with 2.2.0.
+
+<p align="center"><a href="bench/kld.md"><img src="assets/qwen4-kld-vs-llama.svg" width="860" alt="KL divergence on Qwen4-35B-A3B with a 4-bit KV cache, in nats, over four texts. From llama.cpp with an F16 cache on the same IQ3_XXS file: Mantissa 0.0289, llama.cpp 0.0252. From the larger UD-Q4_K_XL: IQ3_XXS 0.151 in Mantissa and 0.149 in llama.cpp, Gyro-M-fast 0.243"></a></p>
 
 **[How it was measured →](bench/kld.md)**
 
