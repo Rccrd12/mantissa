@@ -25,6 +25,7 @@
 #include "strata/core/model_spec.hpp"
 #include "strata/platform/power.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -34,6 +35,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
+#define HEAD_SHARED(name) extern __shared__ uint4 name[]
+#include "head_passes.cuh"
 #if defined(G4_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/tile_groups.hpp"
@@ -1018,6 +1021,7 @@ struct Cfg {
 struct DW {
     const void* p = nullptr;
     int type = -1, n_in = 0, n_out = 0;
+    bool tiles = false;   // (head_passes.cuh's layout, not the file's)
 };
 
 struct Layer {
@@ -2187,6 +2191,45 @@ struct Engine {
                 }
                 k::native_mmvq(type, p, q8, yc, n_in, n_out, nc, s);
             }
+        }
+    }
+
+    // The vocabulary's matrix in two passes (head_passes.cuh): the best kHeadWant words of a row get their exact score, the
+    // bits native_mmvq would give them; a sampler looks at 64.  MANTISSA_G4_HEAD2=0: read whole.
+    static constexpr int kHeadWant = 8192;
+    uint32_t* d_head_count = nullptr;
+    // w's bytes laid out for it, where it has a type and a size the passes take
+    void head_lay(DW& w) {
+        const int nsb = w.n_in / 256, tiles = w.n_out / g4hd::ROWS;
+        if (w.tiles || w.n_in % 256 || w.n_out % g4hd::ROWS || w.n_out < 4 * kHeadWant || ((uintptr_t) w.p & 15)) return;
+        if (w.type == 8) w.tiles = g4hd::lay<g4hd::Q8>(w.p, nsb, tiles, s);
+        else if (w.type == 13) w.tiles = g4hd::lay<g4hd::Q5>(w.p, nsb, tiles, s);
+        else if (w.type == 14) w.tiles = g4hd::lay<g4hd::Q6>(w.p, nsb, tiles, s);
+        if (!w.tiles || d_head_count) return;
+        CK(cudaMalloc(&d_head_count, g4hd::COUNTS * 4));
+        CK(cudaMemsetAsync(d_head_count, 0, g4hd::COUNTS * 4, s));
+    }
+    // the model's own and its MTP block's, at the end of the load
+    void head_start() {
+        const char* v = std::getenv("MANTISSA_G4_HEAD2");
+        if (v && std::atoi(v) == 0) return;
+        const bool one = nx_head.p == head.p;
+        head_lay(head);
+        if (one) nx_head = head;
+        else if (nx_head.p) head_lay(nx_head);
+        if (head.tiles) std::fprintf(stderr, "gemma4: the vocabulary's matrix (%s) read in two passes\n", strata::ggml_type_name(head.type));
+    }
+    // logits = head x, for rows rows: all of them exact, or the kHeadWant best and -inf (`keep`: their rough score) for the others
+    void head_mv(const DW& w, const float* xin, float* y, int rows, bool all, bool keep) {
+        if (!w.tiles) return mv(w, xin, y, rows);
+        q8_from = nullptr;
+        for (int c = 0; c < rows; c += g4hd::COLS) {
+            const int nc = std::min(g4hd::COLS, rows - c), want = all ? w.n_out : kHeadWant;
+            float* yc = y + (size_t) c * w.n_out;
+            k::native_quantize_q8_1(xin + (size_t) c * w.n_in, q8, w.n_in, nc, s);
+            if (w.type == 8) g4hd::logits<g4hd::Q8>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
+            else if (w.type == 13) g4hd::logits<g4hd::Q5>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
+            else g4hd::logits<g4hd::Q6>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
         }
     }
 
@@ -4756,7 +4799,7 @@ struct Engine {
         if (want_logits) {
             const float* hin = h + (size_t) (T - rows) * E;
             rms(hin, nx_mode == 1 ? nx_onorm : out_norm, x, E, rows);
-            mv(nx_mode == 1 ? nx_head : head, x, logits, rows);
+            head_mv(nx_mode == 1 ? nx_head : head, x, logits, rows, !lite_now, nx_mode == 1);
             if (nx_mode == 1)   // (the next guess starts from this one's state: after the head's norm, as llama.cpp)
                 CK(cudaMemcpyAsync(bb, x, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
@@ -5114,7 +5157,9 @@ struct Engine {
         int ran = 0;
         for (int i = 0; i < n; ++i) {
             if (prof) CK(cudaEventRecord(m_pev[3 * i], s));
-            if (on_dev)
+            if (on_dev && head.tiles)
+                g4hd::k_embed<<<(E + 255) / 256, 256, 0, s>>>((const uint4*) head.p, E / 256, chain + i, E, std::sqrt((float) E), m_in);
+            else if (on_dev)
                 k_embed_q8_0<<<(E + 255) / 256, 256, 0, s>>>((const uint8_t*) head.p, (size_t) E / 32 * 34, chain + i, E,
                                                           std::sqrt((float) E), m_in);
             else
@@ -5404,6 +5449,7 @@ int main(int argc, char** argv) {
     e.any_arch = any_arch;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
+    e.head_start();
     if (eos.empty()) {
         const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id");
         if (v && v->is_num()) eos.push_back((int) v->num());
