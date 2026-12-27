@@ -177,6 +177,7 @@ loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); sta
   if (startQuestion) {
     if (S.current.messages.length) openChat(newChatObj());
     S.draft = startQuestion;
+    S.pasted = [startQuestion];                    // (a link's words, not the user's: guard.js)
     emit();
     updateCtxMeter();
     focusInput();

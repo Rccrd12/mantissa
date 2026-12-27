@@ -5,7 +5,8 @@ The server's tool loop (server.py run_with_mcp) asks an `Agent` after each round
 
 - **Permissions.**  `chat` reads and plans only: no tool that changes a copy, no command, and of the MCP tools only those
   that say they only read (`readOnlyHint`).  `ask` (the default) does everything on the copies without asking and asks
-  only when something leaves them: a command that wants the internet, an MCP tool that acts.  `run` never asks.  Writing
+  only when something leaves them: a command that wants the internet, an MCP tool that acts.  `run` never asks, except
+  after text that gives the model orders (serve/injection.py).  Writing
   a copy over its original is always the user's click, in every mode (workspace.py put_back).
 - **The plan.**  The model shows its plan with `update_plan` (every step and where it stands) and the page draws it at
   the top of the answer.  A list of steps written before the first tools becomes the plan; a job that changes things for
