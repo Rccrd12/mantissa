@@ -456,7 +456,7 @@
         auto& c = tok.missed;
         const auto f = [&](const std::pair<int, int>& x) { return freq[(size_t) x.first * n_expert + x.second]; };
         c.erase(std::remove_if(c.begin(), c.end(), [&](const std::pair<int, int>& x) {
-            return f(x) < 2 || !may_admit(x.first, x.second) || slot_of.count(x.first << 16 | x.second) ||
+            return f(x) < 2 * PICK || !may_admit(x.first, x.second) || slot_of.count(x.first << 16 | x.second) ||
                    std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->li == x.first && j->e == x.second; });
         }), c.end());
         const size_t room = adm_async ? (size_t) std::min<std::ptrdiff_t>(8, std::count(adm_buf_busy.begin(), adm_buf_busy.end(), 0)) : 0;
@@ -477,7 +477,7 @@
                 if (next[k] >= out[k].size()) continue;
                 const auto& [picks, used, sl] = out[k][next[k]];
                 // (the rest of this size are picked less, for slots picked more)
-                if (used > 0 && f(c[i]) <= picks + 1 + (picks * admit_over >> 4)) {
+                if (used > 0 && f(c[i]) <= picks + PICK + (picks * admit_over >> 4)) {
                     next[k] = out[k].size();
                     continue;
                 }

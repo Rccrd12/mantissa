@@ -85,6 +85,7 @@
 #include "expert_kernels.hpp"
 #include "trunk_kernels.hpp"
 #include "guess_policy.hpp"
+#include "pick_counts.hpp"
 #include "ram_watch.hpp"
 #include "slot_plan.hpp"
 
@@ -873,7 +874,7 @@ struct Engine : RowBufs {
     std::vector<std::string> exp_files;    // the files that hold the experts (Layer::exp_file)
     // the CPU lane: an expert the cache doesn't hold is computed by the CPU from the mapped file (RAM, or the SSD
     // through the page cache) while the GPU runs the cached ones; the cache takes in at most admit_max of them a token,
-    // the ones picked more often than the slot they replace (freq: picks per layer and expert)
+    // the ones picked more often than the slot they replace (freq: picks per layer and expert, PICK for each)
     std::unique_ptr<g4cpu::Pool> pool;
     bool lane = false;
     static constexpr int admit_max = 16;   // (16 against 8 +1-2% after a 4K prompt, 32 no more)
@@ -2346,8 +2347,8 @@ struct Engine : RowBufs {
         std::vector<std::pair<uint32_t, int>> want;   // (picks, key)
         for (int li = 0; li < n_layer; ++li) {
             if (L[li].ffn != Ffn::Moe || L[li].no_cache) continue;
-            for (int e = 0; e < n_expert; ++e)
-                if (const uint32_t f = freq[(size_t) li * n_expert + e]; f > 1 && slot_of.find(li << 16 | e) == slot_of.end())
+            for (int e = 0; e < n_expert; ++e)   // (one pick isn't worth the copy)
+                if (const uint32_t f = freq[(size_t) li * n_expert + e]; f > 1 && f != PICK && slot_of.find(li << 16 | e) == slot_of.end())
                     want.emplace_back(f, li << 16 | e);
         }
         std::sort(want.begin(), want.end(), std::greater<>());
@@ -2459,14 +2460,14 @@ struct Engine : RowBufs {
                 const Layer& l = L[li];
                 if (l.ffn != Ffn::Moe || l.no_cache || l.cls != (int) c || tok.nth[li] < 0) continue;
                 for (int e = 0; e < n_expert; ++e)
-                    if (const uint32_t f = freq[(size_t) li * n_expert + e]; f > 2 && !slot_of.count(li << 16 | e))
+                    if (const uint32_t f = freq[(size_t) li * n_expert + e]; f > 2 * PICK && !slot_of.count(li << 16 | e))
                         if (const int at = store_settled(l, e); at >= 0 && at < store.cap) in.emplace_back(f, li << 16 | e);
             }
             for (int i = 0; i < n_slots; ++i)
                 if (slot_cls[i] == (int) c && slot_key[i] >= 0 && !shut(i) && tok.nth[slot_key[i] >> 16] >= 0) out.emplace_back(slot_freq(i), i);
             std::sort(in.begin(), in.end(), std::greater<>());
             std::sort(out.begin(), out.end());
-            for (size_t i = 0; i < std::min(in.size(), out.size()) && in[i].first > 2 * out[i].first + 2; ++i)
+            for (size_t i = 0; i < std::min(in.size(), out.size()) && in[i].first > 2 * out[i].first + 2 * PICK; ++i)
                 swaps.push_back({in[i].first - out[i].first, in[i].second, out[i].second});
         }
         std::stable_sort(swaps.begin(), swaps.end(), [&](const Swap& a, const Swap& b) { return a.gain > b.gain; });
@@ -2528,7 +2529,7 @@ struct Engine : RowBufs {
             const uint32_t f = freq[(size_t) (slot_key[i] >> 16) * n_expert + (slot_key[i] & 0xFFFF)];
             if (lf < 0 || f < lfv || (f == lfv && slot_used[i] < slot_used[lf])) { lf = i; lfv = f; }
         }
-        if (lf < 0 || freq[(size_t) li * n_expert + e] <= lfv + 1) return -1;
+        if (lf < 0 || freq[(size_t) li * n_expert + e] <= lfv + PICK) return -1;
         --admit_left;
         return lf;
     }
@@ -3234,7 +3235,7 @@ struct Engine : RowBufs {
                 const int e = ord[i];
                 const float w = (w_norm ? prob[e] / sum : prob[e]) * w_scale;
                 pick_rank[(size_t) t * n_expert + e] = i;
-                picked(li, e);
+                picked(li, e, t);
                 int sl = l.no_cache ? -1 : find_slot(li, e);
                 if (sl >= 0) {
                     ++hits;
@@ -3387,7 +3388,7 @@ struct Engine : RowBufs {
         for (int t = 0; t < T; ++t)
             for (int i = 0; i < n_used; ++i) {
                 const auto& [e, w] = picks[(size_t) t * n_used + i];
-                picked(li, e);
+                picked(li, e, t);
                 by[e].emplace_back(t, w);
             }
         store_filled();
@@ -3978,15 +3979,19 @@ struct Engine : RowBufs {
     // prompt 85 of a token's 280 experts ran on the GPU and 23 were admitted in 120 tokens, against ~148 and 15 a token
     // after a short one.  (8, less after a prompt under 4,096 tokens: prompt_fade_shift)
     static constexpr int freq_shift = 8, freq_half = 128;   // (after 16K 26.0 / 24.9 tok/s against 24.2 / 24.0)
+    static constexpr uint32_t PICK = nemo::PICK;
+    std::vector<char> aside;   // the prompt being read, by position: a system prompt's tokens (pick_counts.hpp)
+    int pass_at = 0;           // (the position of the pass's first token)
     // NEMO_PICKS=<file>: how often each expert was picked in every answer so far, read as the model loads and written after
     // each answer: the cache and the pinned RAM start with the experts picked most
     std::string picks_path;
     std::vector<uint32_t> seen;   // [layers][n_expert], empty without NEMO_PICKS
-    void picked(int li, int e) {
-        const size_t i = (size_t) li * n_expert + e;
-        ++freq[i];
-        if (!seen.empty()) ++seen[i];
-        store_picked(li, e);
+    void picked(int li, int e, int t = 0) {
+        const size_t i = (size_t) li * n_expert + e, p = (size_t) (pass_at + t);
+        const uint32_t w = p < aside.size() && aside[p] ? 1 : PICK;
+        freq[i] += w;
+        if (!seen.empty() && kv_hold == 0) ++seen[i];   // (written: what is read says less of the next answer)
+        store_picked(li, e, w);
     }
     bool picks_load() {
         const char* v = std::getenv("NEMO_PICKS");
@@ -3997,15 +4002,13 @@ struct Engine : RowBufs {
         std::ifstream f(std::filesystem::path(std::u8string(picks_path.begin(), picks_path.end())), std::ios::binary);
         uint32_t head[3] = {};
         std::vector<uint32_t> got(nl * n_expert);
-        if (!f.read((char*) head, sizeof(head)) || head[0] != PICKS_MAGIC || head[1] != nl || head[2] != (uint32_t) n_expert ||
-            !f.read((char*) got.data(), (std::streamsize) (got.size() * 4)))
+        if (!f.read((char*) head, sizeof(head)) || (head[0] != PICKS_MAGIC && head[0] != PICKS_BEFORE) || head[1] != nl ||
+            head[2] != (uint32_t) n_expert || !f.read((char*) got.data(), (std::streamsize) (got.size() * 4)))
             return false;
         std::copy(got.begin(), got.end(), seen.begin());
-        for (size_t li = 0; li < nl; ++li) {   // (worth 64 tokens, so what is picked now soon counts more)
-            uint64_t sum = 0;
-            for (int e = 0; e < n_expert; ++e) sum += seen[li * n_expert + e];
-            for (int e = 0; sum > 0 && e < n_expert; ++e)
-                freq[li * n_expert + e] = (uint32_t) ((seen[li * n_expert + e] * 64ull * n_used + sum / 2) / sum);
+        for (size_t at = 0; at < got.size(); at += n_expert) {
+            if (head[0] == PICKS_BEFORE) nemo::known_picks(got.data() + at, n_expert, 1000 * n_used, 1, seen.data() + at);
+            nemo::known_picks(seen.data() + at, n_expert, 256 * n_used, PICK, freq.data() + at);   // (what is picked now soon counts more)
         }
         return true;
     }
@@ -4020,7 +4023,8 @@ struct Engine : RowBufs {
         f.write((const char*) head, sizeof(head));
         f.write((const char*) seen.data(), (std::streamsize) ((size_t) n_layer * n_expert * 4));
     }
-    static constexpr uint32_t PICKS_MAGIC = 0x314B504Eu;   // "NPK1"
+    static constexpr uint32_t PICKS_MAGIC = 0x324B504Eu;    // "NPK2": the picks of written tokens
+    static constexpr uint32_t PICKS_BEFORE = 0x314B504Eu;   // "NPK1": those of the prompts too
     // the model is loaded: the experts picked most in the runs before into the VRAM, the next ones into the pinned RAM
     void start_warm() {
         const double t0 = now_s();
@@ -4181,6 +4185,7 @@ struct Engine : RowBufs {
         admit_left = admit_max * T;
         prof_tokens += T;
         const double ts0 = prof ? now_s() : 0;
+        pass_at = p;
         laps.n = 0;
         laps.lane = 0;
         laps.cached = laps.copied = laps.pinned = laps.cpu = laps.rows = 0;
@@ -4326,6 +4331,7 @@ struct Engine : RowBufs {
         if (T < 1 || T > TMAX) die("a batch of " + std::to_string(T) + " tokens");
         if (p + T > max_ctx) die("past --max-context");
         kv_fit(p + T);
+        pass_at = p;
         if (T <= GRAPH_T && (freq_gen += T) >= freq_half) {
             freq_gen = 0;
             freq_fade(1);
@@ -5382,6 +5388,9 @@ int main(int argc, char** argv) {
             progress((size_t) p);
         };
         e.kv_hold = (int) ids.size();
+        // (NEMO_COUNT_ALL=1: a system prompt's picks as much as the others')
+        e.aside = Engine::env_on("NEMO_COUNT_ALL", false) ? std::vector<char>() : nemo::aside_tokens(ids, e.user_token, e.tools_token);
+        const int counted = (int) (ids.size() - from) - (e.aside.empty() ? 0 : (int) std::count(e.aside.begin() + (long) from, e.aside.end(), 1));
         for (size_t p = from; p < ids.size();) {   // (in passes: read)
             if (stop_flag) { cancelled = true; break; }
             size_t T = std::min<size_t>((size_t) e.PMAX, ids.size() - p);
@@ -5403,7 +5412,7 @@ int main(int argc, char** argv) {
         double t1 = 0;
         const auto settle = [&] {
             if (t1 > 0) return;
-            e.prompt_done((int) (ctx_ids.size() - from));
+            e.prompt_done(counted);
             t1 = now_s();
         };
         if (cancelled) {
