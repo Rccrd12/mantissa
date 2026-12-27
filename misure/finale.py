@@ -16,7 +16,7 @@
     python -B finale.py rumore [--quant gyro] [--bracci oggi,oggi@prefill-until=0,oggi:DENSE_TC=0]    each engine reads the same words
                                                          twice: how far it is from itself, and from which word on
     python -B finale.py lingua [--bracci nuovo,pulito] [--giri 6]    Italian answers at temperature 1: the foreign words in a thousand
-    python -B finale.py cresce [--bracci prova:KV_GROW=0,prova]    the context's memory that grows, at the app's 128K
+    python -B finale.py cresce [--bracci prova:KV_GROW=0,prova] [--pieno]    the context's memory that grows, at the app's 128K
     python -B finale.py voci                             every number of the engine's, by arm and text
     python -B finale.py leggi                            the tables again: each arm against the first
 
@@ -651,6 +651,9 @@ def cresce(a):
     m.q4.CTX = a.contesto or 131072
     s = m.Setup((HERE / f"{a.quant.split(',')[0]}.json").resolve(), SRC)
     docs = "\n\n".join(f.read_text(encoding="utf-8") for f in sorted((SRC / "docs").glob("*.md")))
+    if a.pieno:   # (a prompt that fills the context: the docs aren't enough)
+        docs += "\n\n" + "\n\n".join((SRC / f).read_text(encoding="utf-8") for f in ("serve/server.py", "mantissa.py"))
+        docs = docs[:600000]
     ids = m.prompts_of(s, OUT)
 
     def cut(n, ask):   # (a prompt of about n tokens)
@@ -660,9 +663,15 @@ def cresce(a):
             lo, hi = (mid, hi) if len(s.encode(docs[:mid] + ask)) <= n else (lo, mid)
         return s.encode(docs[:lo] + ask)
 
-    steps = [("prosa", ids["prosa"], a.gen), ("lungo 40K", cut(40000, "\n\nSummarize the text above in ten points."), a.gen),
-             ("a cavallo di 7K", cut(6100, "\n\nExplain every setting in the text above, one paragraph each."), 1600),
-             ("prosa dopo", ids["prosa"], a.gen), ("codice", ids["code"], a.gen)]
+    if not a.pieno:
+        steps = [("prosa", ids["prosa"], a.gen), ("lungo 40K", cut(40000, "\n\nSummarize the text above in ten points."), a.gen),
+                 ("a cavallo di 7K", cut(6100, "\n\nExplain every setting in the text above, one paragraph each."), 1600),
+                 ("prosa dopo", ids["prosa"], a.gen), ("codice", ids["code"], a.gen)]
+    else:
+        n = m.q4.CTX - a.gen - 200
+        steps = [("prosa", ids["prosa"], a.gen), (f"lungo {n // 1000}K", cut(n, "\n\nSummarize the text above in ten points."), a.gen),
+                 ("prosa dopo", ids["prosa"], a.gen), (f"di nuovo {n // 1000}K", cut(n - 300, "\n\nList the ten most important settings in the text above."), a.gen),
+                 ("codice", ids["code"], a.gen)]
     smi = lambda: subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout.strip()
     print("| Braccio | testo | parole lette | lettura, token/s | token/s | ms a giro | esperti in VRAM % | CPU ms | attesa ms | MiB liberi | diverso dal primo braccio da | sembra rotto |\n" + "|---" * 12 + "|", flush=True)
     first = {}
@@ -760,6 +769,7 @@ def main():
     p.add_argument("--gen", type=int, default=500)
     p.add_argument("--chat", action="store_true")
     p.add_argument("--registro", action="store_true")    # cresce: MANTISSA_TRACE=1, the free memory at each step of the start
+    p.add_argument("--pieno", action="store_true")       # cresce: a prompt that fills the context, twice, with short chats around it
     p.add_argument("--contesto", type=int, default=0)    # --max-context (the app's: 131072); 0: misura_qwen's own, 32768
     p.add_argument("--tq", default="4,8")    # prove: MANTISSA_TQ_GU, MANTISSA_TQ_DOWN (the best of banco's)
     a = p.parse_args()
