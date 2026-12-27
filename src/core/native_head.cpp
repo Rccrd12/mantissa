@@ -35,7 +35,7 @@ bool NativeHead::two_pass(bool check, std::string& err) {
              cudaMalloc((void**) &check_logits_, kHead2MaxCols * row) == cudaSuccess &&
              cudaMalloc((void**) &check_counts_, counts) == cudaSuccess && cudaMemset(check_counts_, 0, counts) == cudaSuccess;
     if (!ok) { err = std::string("native head in two passes: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-    head2_layout(weights_, tiles, n_out_, nullptr);
+    head2_layout(type_, weights_, tiles, n_out_, nullptr);
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "native head in two passes: the layout failed"; return false; }
     tiles_ = tiles;
     return true;
@@ -107,7 +107,7 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
     try {
         if (tiles_ == weights_) {   // (laid out again: every word gets its exact score)
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
-            strata::kernels::head2_logits(tiles_, scratch_, logits, n_out_, 1, nullptr, n_out_, counts_, stream);
+            strata::kernels::head2_logits(type_, tiles_, scratch_, logits, n_out_, 1, nullptr, n_out_, counts_, stream);
         } else if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {

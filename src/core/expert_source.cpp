@@ -1219,6 +1219,13 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
 }
 
+// (the registered experts never move: what the spill gives back is never one of them)
+bool ArenaExpertSource::alias_table(unsigned long long* table) {
+    if (dev_slice_.empty() || table == nullptr) return false;
+    for (int64_t i = 0; i < blobs_; ++i) table[i] = (unsigned long long) device_alias(i / n_expert_, i % n_expert_);
+    return true;
+}
+
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     if (base_ == nullptr) return nullptr;
     if (layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;

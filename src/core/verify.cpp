@@ -400,13 +400,22 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 bool Verifier::start_fetch(ExpertSource& src, std::string& err) {
     if (fetch_cap_ == 0) return true;
     const size_t table = (size_t) g_->n_layers * (size_t) g_->n_expert * sizeof(unsigned long long);
-    const bool ok = strata::kernels::cpu::expert_layout().native && lb_ == 0 && le_ == g_->n_layers &&
-                    mapped(table, (void**) &h_alias_, (void**) &m_alias_) &&
-                    mapped((size_t) (2 + fetch_cap_) * 4, (void**) &h_early_, (void**) &m_early_) && src.alias_table(h_alias_) &&
-                    cudaStreamCreateWithFlags(&fetch_cs_, cudaStreamNonBlocking) == cudaSuccess &&
-                    cudaEventCreateWithFlags(&ev_fetch_fork_, cudaEventDisableTiming) == cudaSuccess &&
-                    cudaEventCreateWithFlags(&ev_fetch_join_, cudaEventDisableTiming) == cudaSuccess;
-    if (!ok) { err = "verify: MANTISSA_FETCH needs a whole model on one card with its other experts in pinned RAM"; return false; }
+    if (!strata::kernels::cpu::expert_layout().native || lb_ != 0 || le_ != g_->n_layers) {
+        err = "verify: MANTISSA_FETCH needs a native pack and the whole model on one card";
+        return false;
+    }
+    if (!mapped(table, (void**) &h_alias_, (void**) &m_alias_) ||
+        !mapped((size_t) (2 + fetch_cap_) * 4, (void**) &h_early_, (void**) &m_early_)) {
+        err = "verify: MANTISSA_FETCH's tables could not be pinned";
+        return false;
+    }
+    if (!src.alias_table(h_alias_)) { err = "verify: MANTISSA_FETCH needs the experts in pinned RAM"; return false; }
+    if (cudaStreamCreateWithFlags(&fetch_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_fetch_fork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_fetch_join_, cudaEventDisableTiming) != cudaSuccess) {
+        err = std::string("verify: MANTISSA_FETCH's stream: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
     h_early_[0] = -1;
     sink_.early = h_early_;
     sink_.early_base = (unsigned long long) f_stage_;
@@ -985,7 +994,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                     const int n = std::min(T - t, kHead2MaxCols);
                     const uint8_t* xq = xq_ + (size_t) t * (size_t) (N / 32) * 36;
                     float* y = head_logits_ + (size_t) t * n_vocab_;
-                    head2_logits(head_->tiles(), xq, y, (int) n_vocab_, n, bias_, kHead2Want, head_->counts(), cs);
+                    head2_logits(head_->type(), head_->tiles(), xq, y, (int) n_vocab_, n, bias_, kHead2Want, head_->counts(), cs);
                     if (head_->check_logits() != nullptr) {
                         dense_mm(64, head_->type(), head_->weights(), xq, head_->check_logits(), (int) N, (int) n_vocab_, n, cs);
                         head2_check(y, head_->check_logits(), (int) n_vocab_, n, bias_, head_->check_counts(), cs);
