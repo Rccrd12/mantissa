@@ -6,6 +6,7 @@
     python -B finale.py traccia [--quant gyro] [--bracci prova:COPY=0,prova]    rounds by size while the answer copies a file
     python -B finale.py prove [--quant gyro]             the trials in bin/prova all at once: 16 runs, each trial on in 8 of them
     python -B finale.py banco                            Gyro's experts alone: other kernels against the engine's (bin/prova)
+    python -B finale.py nsight [--quant gyro] [--bracci nuovo,prova]    a prose round kernel by kernel, and where the card stands still
     python -B finale.py voci                             every number of the engine's, by arm and text
     python -B finale.py leggi                            the tables again: each arm against the first
 
@@ -14,8 +15,10 @@ main as built on the evening of 26 December; nothing is installed."""
 import argparse
 import json
 import math
+import os
 import random
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -55,7 +58,7 @@ def costruisci(a):
     (to / "commit.txt").write_text(git("rev-parse", "HEAD") + "\n", encoding="utf-8")
     print(f"ready in {to}: {git('rev-parse', '--short', 'HEAD')}, {time.time() - T0:.0f} s", flush=True)
     for n in CHECKS[a.dove]:
-        r = subprocess.run([str(to / (n + ".exe"))], cwd=SRC, capture_output=True, text=True, errors="replace")
+        r = subprocess.run([str(to / (n + ".exe"))], cwd=SRC, env={**os.environ, "MANTISSA_PDL": "1"}, capture_output=True, text=True, errors="replace")
         lines = r.stdout.splitlines()
         print("\n".join([f"## {n}: exit {r.returncode}", *(x for x in lines if "FAIL" in x or "drawn drafts" in x), *lines[-1:], *r.stderr.splitlines()[-3:]]), flush=True)
 
@@ -231,6 +234,62 @@ def banco(a):
         print(f"| {v} | {all(r['stessi_bit'] for r in mine.values())} | " + " | ".join(f"{mine[c]['us']:.1f}" for c in cases) + f" | {sum(r['us'] for r in mine.values()):.1f} |")
 
 
+def nsight(a):
+    import misura_qwen as m
+    m.free_gpu()
+    nsys = m.find_nsys(None) or sys.exit("Nsight Systems (nsys) not found")
+    for q in a.quant.split(","):
+        s = m.Setup((HERE / f"{q}.json").resolve(), SRC)
+        ids = m.prompts_of(s, OUT)
+        for name, exe, env in arms_of(a.bracci, m.EXT):
+            tag = OUT / f"nsight-{q}-{name}"
+            db, said, eng = Path(f"{tag}.sqlite"), Path(f"{tag}.json"), None
+            if not db.is_file():
+                cmd, e, cwd = s.command(exe, True, env, OUT, f"{s.name}-mtp")
+                look = [nsys, "profile", "--trace=cuda", "--cuda-graph-trace=node", "--sample=none", "--force-overwrite=true", "-o", f"{tag}.nsys-rep"]
+                try:
+                    eng = m.Bridged(look, cmd, e, cwd, Path(f"{tag}.log"))
+                    eng.ask(ids["warmup"], 64)
+                    said.write_text(json.dumps(m.answer(eng, ids["prosa"], 300)), encoding="utf-8")
+                finally:
+                    if eng is not None:
+                        m.quit_slowly(eng)
+                        eng.close()
+                subprocess.run([nsys, "export", "--type", "sqlite", "--force-overwrite=true", "-o", str(db), f"{tag}.nsys-rep"], check=True)
+            r = json.loads(said.read_text(encoding="utf-8"))
+            print("\n".join([f"\n## {q}, {name}, prosa", "", *m.kernels(db, r), "", *buchi(db, r)]), flush=True)
+
+
+def buchi(db, r, last=2.5):
+    """Where the card has no kernel: the gaps by length, and the long ones by the kernels on their two sides."""
+    con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
+    names = dict(con.execute("SELECT id, value FROM StringIds"))
+    end = con.execute("SELECT MAX(end) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()[0]
+    k = con.execute("SELECT start, end, shortName, streamId FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE start >= ? ORDER BY start", (end - int(last * 1e9),)).fetchall()
+    con.close()
+    rounds = (end - k[0][0]) / 1e6 / r["ms_round"]
+    gaps, at, who, both = [], k[0][1], k[0][2], 0
+    for x, y, n, _ in k[1:]:
+        if x > at:
+            gaps.append(((x - at) / 1e3, names.get(who, "?"), names.get(n, "?")))
+        else:
+            both += min(y, at) - x
+        if y > at:
+            at, who = y, n
+    out = [f"Kernel sovrapposti {both / 1e6 / rounds:.2f} ms a giro; stream {len({v[3] for v in k})}.", "", "| Vuoto, us | a giro | ms a giro |", "|---|---|---|"]
+    for lo, hi in ((0, 1), (1, 2), (2, 5), (5, 20), (20, 100), (100, 1e9)):
+        v = [g for g, _, _ in gaps if lo <= g < hi]
+        out.append(f"| {lo}-{hi:g} | {len(v) / rounds:.1f} | {sum(v) / 1e3 / rounds:.2f} |")
+    by = {}
+    for g, a, b in gaps:
+        if g >= 5:
+            by.setdefault((a, b), []).append(g)
+    out += ["", "| Vuoti da 5 us in su: dopo | prima di | a giro | mediana us | ms a giro |", "|---|---|---|---|---|"]
+    for (a, b), v in sorted(by.items(), key=lambda g: -sum(g[1]))[:15]:
+        out.append(f"| {a} | {b} | {len(v) / rounds:.1f} | {sorted(v)[len(v) // 2]:.0f} | {sum(v) / 1e3 / rounds:.2f} |")
+    return out
+
+
 def voci(a):
     """Every number the engine gives, its mean by arm and text."""
     for f in sorted(OUT.glob("finale*.jsonl")):
@@ -243,7 +302,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "nsight", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -257,7 +316,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "nsight": nsight, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":
