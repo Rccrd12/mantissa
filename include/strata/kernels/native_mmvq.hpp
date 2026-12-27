@@ -115,7 +115,6 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 // a shape it does not take (native_mmvq_joins).
 struct MmvqPart { const void* w; float* y; int n_out; };
 bool native_mmvq_joins(int ggml_type, int n_in) noexcept;
-void native_mmvq_join_off(bool off);   // (a trial's switch)
 bool native_mmvq_join(int ggml_type, const MmvqPart* parts, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
 
 } // namespace strata::kernels

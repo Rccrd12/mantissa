@@ -16,7 +16,6 @@ constexpr int kMaxDevices = 64;
 std::atomic<signed char> g_state[kMaxDevices];   // 0 unknown, 1 on, 2 off (zero-initialized: static storage)
 std::atomic<long long> g_launches{0};
 std::atomic<bool> g_wanted{false};
-std::atomic<bool> g_use{true};
 
 bool decide(int dev) {
     cudaDeviceProp p{};
@@ -46,10 +45,8 @@ bool decide(int dev) {
 }  // namespace
 
 void wanted() { g_wanted.store(true); }
-void use(bool on) { g_use.store(on); }
 
 bool enabled() {
-    if (!g_use.load(std::memory_order_relaxed)) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         cudaGetLastError();

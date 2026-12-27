@@ -35,12 +35,7 @@ template <class F> static void block(uint8_t* b) {
     std::normal_distribution<float> nd;
     const auto code = [&](float mid, float dev, int top) { return (int) std::clamp(std::lround(mid + dev * nd(rng)), 0l, (long) top); };
     std::memset(b, 0, F::BYTES);
-    if constexpr (F::TYPE == 2)
-        for (int g = 0; g < 8; ++g) {
-            put_half(b + 18 * g, 8e-3f * (1.0f + (float) (rng() % 100) / 100.0f) * (rng() % 2 ? 1.0f : -1.0f));
-            for (int i = 0; i < 32; ++i) b[18 * g + 2 + (i & 15)] |= (uint8_t) (code(7.5f, 3.4f, 15) << (4 * (i >> 4)));
-        }
-    else if constexpr (F::TYPE == 8)
+    if constexpr (F::TYPE == 8)
         for (int g = 0; g < 8; ++g) {
             put_half(b + 34 * g, 1e-3f * (1.0f + (float) (rng() % 100) / 100.0f));
             for (int i = 0; i < 32; ++i) b[34 * g + 2 + i] = (uint8_t) (code(127.5f, 55.0f, 255) - 128);
@@ -71,19 +66,7 @@ template <class F> static void block(uint8_t* b) {
 template <class F> static float thread_dot(const uint8_t* row, const Q81* x, int nsb, int tid) {
     float acc = 0.0f;
     const auto word = [&](int g, int k) { return (int) x[g].q[k]; };
-    if constexpr (F::TYPE == 2)
-        for (int b = tid / 2; b < nsb * 8; b += 64) {
-            const uint8_t* w = row + 18 * (size_t) b;
-            const int k = 2 * (tid % 2);
-            int s = 0;
-            for (int i = 0; i < 2; ++i) {
-                const uint32_t v = u32(w + 2 + 4 * (k + i));
-                s = __dp4a((int) (v & 0x0f0f0f0fu), word(b, k + i), s);
-                s = __dp4a((int) ((v >> 4) & 0x0f0f0f0fu), word(b, k + i + 4), s);
-            }
-            acc = fmaf(half_at(w), fmaf((float) s, __half2float(x[b].ds.x), -(4.0f * __half2float(x[b].ds.y))), acc);
-        }
-    else if constexpr (F::TYPE == 8)
+    if constexpr (F::TYPE == 8)
         for (int b = tid / 4; b < nsb * 8; b += 32) {
             const uint8_t* w = row + 34 * (size_t) b;
             const int k = 2 * (tid % 4);
@@ -153,18 +136,13 @@ template <class F, int NC> static void test(int nsb, int N, int want) {
         b.ds.y = {0x7E00};   // (a NaN: not to be read)
         for (uint32_t& w : b.q)
             for (int e = 0; w = e ? w : 0, e < 4; ++e) w |= (uint32_t) (uint8_t) (int8_t) std::clamp((int) (nd(rng) * 40.0f), -127, 127) << (8 * e);
-        if (sums<F>()) {
-            int sum = 0;
-            for (uint32_t w : b.q) sum = __dp4a(0x01010101, (int) w, sum);
-            b.ds.y = __float2half(__half2float(b.ds.x) * (float) sum);
-        }
     }
     Vec<float> all((size_t) NC * N);
     for (int c = 0; c < NC; ++c)
         for (int r = 0; r < N; ++r) all[(size_t) c * N + r] = native<F>(file.data() + r * row, x.data() + (size_t) c * nsb * 8, nsb);
 
     Vec<uint8_t> tiles = file;
-    CHECK(sizeof cpu_shared >= tile_bytes<F>(nsb) && sizeof cpu_shared >= rough_shared(NC, nsb) && sizeof cpu_shared >= exact_shared<F>(NC, nsb));
+    CHECK(sizeof cpu_shared >= tile_bytes<F>(nsb) && sizeof cpu_shared >= rough_shared(NC, nsb) && sizeof cpu_shared >= exact_shared(NC, nsb));
     CHECK(tile_bytes<F>(nsb) * (N / ROWS) == tiles.size());
     launch(N / ROWS, 1, 256, [&] { k_lay<F>((const uint4*) tiles.data(), (uint4*) tiles.data(), nsb); });
     Vec<uint32_t> count(COUNTS);
@@ -224,9 +202,6 @@ int main() {
     test<Q6, 5>(8, 32 * 6, 40);
     test<Q5, 2>(8, 32 * 9, 64);
     test<Q5, 4>(11, 32 * 6, 40);
-    test<Q4, 1>(4, 32 * 9, 64);
-    test<Q4, 3>(8, 32 * 6, 40);
-    test<Q4, 5>(11, 32 * 6, 40);
     std::printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

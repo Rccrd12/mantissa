@@ -1588,10 +1588,8 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     return row_bytes * std::size_t(n_out);
 }
 
-static bool g_join_off = false;
-void native_mmvq_join_off(bool off) { g_join_off = off; }
 bool native_mmvq_joins(int ggml_type, int n_in) noexcept {
-    if (g_join_off || n_in <= 0 || n_in % 32) return false;
+    if (n_in <= 0 || n_in % 32) return false;
     switch (ggml_type) {
     case 2: case 8: return true;
     case 11: case 12: case 13: case 14: case 23: return n_in % 256 == 0;

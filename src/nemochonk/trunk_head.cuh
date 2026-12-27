@@ -130,7 +130,6 @@ __host__ __device__ constexpr size_t head_shared(int NC, int K) { return (size_t
 // The first pass: a lane a row, a warp a tile.  Sixteen weights that share a scale are scale * d * (HIGH dot(high, x) + REST sum(x))
 template <class F, int NC, int NSB>
 __global__ void __launch_bounds__(256) k_head_rough(const TrunkX x, const uint8_t* raw, int N, float* y, uint32_t* count) {
-    pdl_trigger();
     constexpr int G = NSB * 16;                  // (the sixteens of a row)
     TRUNK_SHARED(codes);                         // [NC][G]
     float2* coef = reinterpret_cast<float2*>(codes + NC * G);
@@ -138,7 +137,7 @@ __global__ void __launch_bounds__(256) k_head_rough(const TrunkX x, const uint8_
     const int tid = threadIdx.x, lane = tid & 31;
 #pragma unroll 1
     for (int i = tid; i < NC * HEAD_BINS / 2; i += 256) bins[i] = 0;
-    pdl_wait();
+    pdl_enter();
 #pragma unroll 1
     for (int i = tid; i < NC * G; i += 256) {
         const int4 v = reinterpret_cast<const int4*>(x.q)[i];

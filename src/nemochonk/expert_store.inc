@@ -24,7 +24,6 @@
 //   NEMO_LINK=0/auto/1-100   off, on (the default with NEMO_STEP's path), or a fixed share of a layer's absent experts in percent
 //   NEMO_LINK_GB             the RAM it may take, NEMO_LINK_FREE left to the rest (by default a sixth of the PC's is, 3 GB at least)
 //   NEMO_LINK_FREE           GB: with less RAM free than this it gives some back (1.5; 0: never)
-//   NEMO_ASIDE=0/1           what a prompt takes out of the VRAM leaves on a stream of its own, the products going on (on)
 //   NEMO_LINK_CHECK=1        after every step some of its experts held against the file, and who is where
 
     struct ExpertStore {
@@ -268,10 +267,10 @@
         ++store.swapped;
     }
     // A prompt's pass writes over slot sl: its expert goes to the pinned RAM first, in the place of expert e of layer li, the
-    // slot's next one, or (li -1: nothing else reads these entries) of one picked less.  On s, or on `on`; the host waits for it
-    // before it looks for an expert again.  later: the copy is left to the caller, from and to as nemo::fetch takes them
+    // slot's next one, or (li -1: nothing else reads these entries) of one picked less.  On s; the host waits for it before it
+    // looks for an expert again.  later: the copy is left to the caller, from and to as nemo::fetch takes them
     struct Later { std::vector<const void*> from; std::vector<void*> to; std::vector<size_t> bytes; };
-    void store_keep(int sl, int li = -1, int e = -1, cudaStream_t on = nullptr, Later* later = nullptr) {
+    void store_keep(int sl, int li = -1, int e = -1, Later* later = nullptr) {
         if (!store.on) return;
         const int x = store_lacks(slot_key[sl]);
         if (x < 0) return;
@@ -290,7 +289,7 @@
             later->from[i] = slot_ptr(sl);
             later->bytes[i] = sizes.bytes[store.cls[entry]];   // (the place's and the slot's: whole 256s)
         } else {
-            CK(cudaMemcpyAsync(store.at[entry], slot_ptr(sl), store_bytes(x), cudaMemcpyDeviceToHost, on ? on : s));
+            CK(cudaMemcpyAsync(store.at[entry], slot_ptr(sl), store_bytes(x), cudaMemcpyDeviceToHost, s));
         }
         store_landed(x, entry);
         ++store.kept;
@@ -471,12 +470,6 @@
         CK(cudaMalloc(&store.mixed, tok.moe.size() * FLAG * sizeof(unsigned)));
         CK(cudaMemset(store.mixed, 0, tok.moe.size() * FLAG * sizeof(unsigned)));
         const double rate = store_blocks(as_gpu[0], chunk);
-        if (env_on("NEMO_ASIDE", true) && !ring_ev.empty()) {
-            CK(cudaStreamCreateWithFlags(&s_out, cudaStreamNonBlocking));
-            ring_out.resize(ring_ev.size());
-            for (auto* ev : {&out_ev, &slots_ev}) CK(cudaEventCreateWithFlags(ev, cudaEventDisableTiming));
-            for (auto& ev : ring_out) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
-        }
         store.on = true;
         std::fprintf(stderr, "nemochonk: RAM pinned for up to %d experts the GPU reads itself (%.1f GB/s, %d blocks, %d reads at a time), "
                      "and %d more in ordinary RAM, %.1f s\n", store.cap, rate, store.blocks, store.deep, store.more, now_s() - t0);

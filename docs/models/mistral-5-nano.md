@@ -22,18 +22,21 @@ On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Downlo
 
 ## What to expect
 
-**On an RTX 50, from 2.2.0.** RTX 5070 Laptop 8 GB, 32 GB of RAM, Core Ultra 9 285H, 2026-12-27: the config the setup writes with a 64K context and MTP, six questions of 34 to 60 tokens with answers of 256, means of the six (three greedy, three with the app's sampling). 2.1.0's path ran once, the new one four times on `Gyro-S` and once on `UD-IQ2_XXS`.
+**On an RTX 50, from 2.2.0.** RTX 5070 Laptop 8 GB, 32 GB of RAM, Core Ultra 9 285H, 2026-12-27, with a 64K context, MTP and answers of 200 tokens. `Gyro-S`: before, the path the other cards still run, and the new one took turns, means of two runs each; the texts of 4K and more were read once by each, three hours apart.
 
-| | Before | 2.2.0 |
-|---|---:|---:|
-| Writing, `Gyro-S` | 35.2 tok/s | **73-76** tok/s |
-| Writing, `UD-IQ2_XXS` | 37.5 tok/s | **74.8** tok/s |
-| Reading a short question, `Gyro-S` | 515 ms | **376-410** ms |
-| Reading a short question, `UD-IQ2_XXS` | about 500 ms | **277** ms |
-| Reading 5,979 tokens, `Gyro-S` | 6.1 s | 6.2 s |
-| From the start to ready, `Gyro-S` | 2.5-3.2 s | 7 s |
+| `Gyro-S` | First word, before | First word, 2.2.0 | Writing, before | Writing, 2.2.0 |
+|---|---:|---:|---:|---:|
+| Short questions | 0.53 s | **0.20** s | 32.3 tok/s | **75.6** tok/s |
+| After 250 tokens | 1.29 s | **0.53** s | 33.5 tok/s | **80.0** tok/s |
+| After 6,000 tokens | 6.3 s | **4.2** s | 32.1 tok/s | **72.0** tok/s |
+| After a text of 4K | 4.9 s | **3.5** s | 26.4 tok/s | **63.5** tok/s |
+| 16K | 15.7 s | **11.2** s | 33.3 tok/s | **69.1** tok/s |
+| 32K | 31.5 s | **23.1** s | 32.2 tok/s | **66.1** tok/s |
+| 60K | 61.2 s | **45.2** s | 30.9 tok/s | **61.7** tok/s |
 
-The RAM it keeps for the experts fills behind the first question, in about 5 s. The numbers below are of the engine before, which other cards still run.
+With unsloth's `UD-IQ2_XXS`, six questions of 34 to 60 tokens and answers of 256: 74.8 tok/s instead of 37.5, one run each. The engine is ready 5 s after it starts instead of 3.3. The RAM it keeps for the experts fills behind the first question, in about 10 s. A program that took 10 GB at once got them in 6 s, with an answer being written: the engine gave back 6.5 GB, the answer went on, and Windows had almost no RAM free for 3 s.
+
+The numbers below are of the engine before, which other cards still run.
 
 On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
 
@@ -142,7 +145,7 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_CPU_REST=0` or `1`: the CPU rests while it waits for the GPU instead of spinning, where it has UMWAIT. On with `NEMO_STEP`.
 - `NEMO_CPU_PLACE`: where the CPU lane's threads run. `0` leaves it to the system; `1` asks Windows for the fast cores; `2` gives each a core of its own; `3` asks for the clock that saves power, but for the thread that drives the GPU. `3` on laptops with `NEMO_STEP`, where the power the CPU leaves goes to the GPU: with `NEMO_CPU_REST` 4.5% faster with `GSQ-RCO` on the RTX 5070 Laptop. `0` elsewhere.
 - `NEMO_STEP_GUESS=0` or `1`, with `NEMO_STEP`: the next layer's likely experts read ahead from the file. On where the experts take more than 60% of the RAM and `NEMO_LINK` is off.
-- `NEMO_TRUNK=0`, `NEMO_EXPERTS=0` and `NEMO_PDL=0`, with `NEMO_STEP`: back to the usual products with the matrices that stay on the GPU and with the experts, and to a kernel starting only once the one before it has ended. `NEMO_PDL=2`: every kernel of a step starts while the one before it ends, not only those products.
+- `NEMO_TRUNK=0`, `NEMO_EXPERTS=0` and `NEMO_PDL=0`, with `NEMO_STEP`: back to the usual products with the matrices that stay on the GPU and with the experts, and to a kernel starting only once the one before it has ended.
 - `NEMO_HEAD2=0`, with `NEMO_TRUNK`: the matrix that scores the vocabulary read whole. By default a `Q6_K` or `Q5_K` one, as in `Gyro-S` and `UD-IQ2_XXS`, is read in two passes: two bits of each weight for every word, then the other bits for the best 8,192, whose scores are the same as before. The sampler looks at 64.
 - `NEMO_SPEC=0` or `1`, with `--mtp`: how many guesses a step checks follows what they are worth, from the times measured as it writes, and the head rests where it doesn't pay. On with `NEMO_STEP`; otherwise a step checks two guesses above a fixed chance. The answers don't change. `NEMO_COPIES=0` turns off the guesses copied from the text so far, which cost no step of the head: with `NEMO_STEP` they are there without `--mtp` too.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3, 2 by default.
@@ -150,6 +153,5 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_MTP_VOCAB`: the first tokens of the vocabulary a guess is chosen among, 32768 by default. The trunk always scores them all.
 - `NEMO_HEAD_GRAPH=0`, with `NEMO_STEP`: the MTP head's guess a kernel at a time, as without the graphs. By default it is one graph.
 - `NEMO_PROMPT_SPLIT=0` or `1`: an expert only one or two of a prompt's tokens picked is computed by the CPU, or copied to the GPU too where the CPU would end last. On with `NEMO_STEP`; it matters for short messages.
-- `NEMO_ASIDE=0`, with `NEMO_LINK`: a prompt's work on the GPU stops while an expert leaves its memory for the RAM. By default the two go on together.
 - `NEMO_KV_SLOTS=0`, with `NEMO_STEP`: no experts in the part of the attention caches a chat hasn't reached yet. By default they go there and leave as it grows.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, one every 128 generated tokens, 0 for none.

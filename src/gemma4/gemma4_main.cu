@@ -16,7 +16,6 @@
 // --dump DIR: DIR/logits.f32 ([T][n_vocab], every position, prompt and generated), DIR/blk.L.out.f32 ([T][n_embd]),
 // DIR/tokens.txt.  --serve: Mantissa's engine protocol (serve/server.py's StrataEngine): INFO / READY, then
 // "GEN <max_new> [key=value ...] <ids>" in, "PP ...", "T <id>" and "DONE ..." out.
-#include "strata/moe/cpu_lane.hpp"
 #include "strata/moe/expert_lane.hpp"
 #include "strata/moe/group_launch.cuh"
 #include "strata/kernels/pdl.hpp"
@@ -25,6 +24,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/blocks/attn_blocks.hpp"
 #include "strata/core/model_spec.hpp"
+#include "strata/platform/cpu_rest.hpp"
 #include "strata/platform/power.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -69,18 +69,8 @@
 #include <numeric>
 #include <random>
 #include <vector>
-#if defined(_M_X64) || defined(__x86_64__)
-#include <immintrin.h>
-#define G4_PAUSE() _mm_pause()
-#else
-#define G4_PAUSE() std::this_thread::yield()
-#endif
 
 namespace k = strata::kernels;
-namespace strata::moe_old::cpu {
-struct Q8;
-bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx, float* const* outs);
-}
 namespace g4cpu = strata::moe::cpu;
 
 #define CK(x)                                                                                              \
@@ -174,15 +164,6 @@ __global__ void k_add_rms(const float* __restrict__ base, const float* __restric
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = (base[i] + x[i] * r * w[i]) * s;
 }
 
-// k_rms at the end of another kernel: y = x / sqrt(mean(x^2) + eps) * w of the block's row, x this kernel's own output
-__device__ __forceinline__ void next_norm(const float* x, const float* __restrict__ w, float* __restrict__ y, int n, float eps) {
-    float ss = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += x[i] * x[i];   // (the values this thread wrote)
-    ss = block_sum(ss);
-    const float r = rsqrtf(ss / n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = x[i] * r * (w ? w[i] : 1.0f);
-}
-
 // Gemma 4's norms around a decode pass's feed-forward, fused (one launch each where there were four; each value the
 // same expression, the same block sums, so the same bits):
 // mid: a = base + rms(x) * w_pa (k_add_rms), then y = rms(a) * w_ffn, rt = rms(a) * w_rt * rt_scale, z = rms(a) * w_pre
@@ -212,8 +193,7 @@ __global__ void k_g4_mid(const float* __restrict__ base, const float* __restrict
 __global__ void k_g4_end(const float* __restrict__ mlp, const float* __restrict__ moe, const float* __restrict__ a,
                          const float* __restrict__ w1, const float* __restrict__ w2, const float* __restrict__ w3,
                          float* __restrict__ f, float* __restrict__ h, int n, float eps,
-                         const float* __restrict__ out_scale, const float* __restrict__ wn, float* __restrict__ xn) {
-    STRATA_PDL_ENTRY();
+                         const float* __restrict__ out_scale) { STRATA_PDL_ENTRY();
     const size_t o = (size_t) blockIdx.x * n;
     mlp += o; moe += o; a += o; f += o; h += o;
     float s1 = 0.0f, s2 = 0.0f;
@@ -232,24 +212,6 @@ __global__ void k_g4_end(const float* __restrict__ mlp, const float* __restrict_
     const float r3 = rsqrtf(s3 / n + eps);
     const float sc = out_scale ? out_scale[0] : 1.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) h[i] = (a[i] + f[i] * r3 * w3[i]) * sc;
-    if (wn) next_norm(h, wn, xn + o, n, eps);
-}
-// The same for the other models' plain sums.  mid: a = base + x, y = rms(a) * w; end: h = a + (moe + shared) (shared null:
-// a + moe).  Both ends, with wn, also leave the next layer's input after its norm: xn = rms(h) * wn
-__global__ void k_plain_mid(const float* __restrict__ base, const float* __restrict__ x, float* __restrict__ a,
-                            const float* __restrict__ w, float* __restrict__ y, int n, float eps) { STRATA_PDL_ENTRY();
-    const size_t o = (size_t) blockIdx.x * n;
-    base += o; x += o; a += o;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) a[i] = base[i] + x[i];
-    next_norm(a, w, y + o, n, eps);
-}
-__global__ void k_plain_end(const float* __restrict__ a, const float* __restrict__ moe, const float* __restrict__ shared,
-                            float* __restrict__ h, int n, float eps, const float* __restrict__ wn, float* __restrict__ xn) {
-    STRATA_PDL_ENTRY();
-    const size_t o = (size_t) blockIdx.x * n;
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-        h[o + i] = __fadd_rn(a[o + i], shared ? __fadd_rn(moe[o + i], shared[o + i]) : moe[o + i]);
-    if (wn) next_norm(h + o, wn, xn + o, n, eps);
 }
 
 __global__ void k_add(const float* a, const float* b, float* y, int n) { STRATA_PDL_ENTRY();
@@ -826,16 +788,23 @@ __device__ __forceinline__ float to_f(T v);
 template <> __device__ __forceinline__ float to_f<float>(float v) { return v; }
 template <> __device__ __forceinline__ float to_f<__half>(__half v) { return __half2float(v); }
 template <> __device__ __forceinline__ float to_f<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
-template <typename T>
+template <typename T, int N>
 __global__ void k_mv_plain(const T* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n_in,
-                           int n_out) {
+                           int n_out) { STRATA_PDL_ENTRY();
     const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= n_out) return;
     const T* wr = w + (size_t) row * n_in;
-    float s = 0.0f;
-    for (int i = lane; i < n_in; i += 32) s += to_f(wr[i]) * x[i];
-    s = warp_sum(s);
-    if (lane == 0) y[row] = s;
+    float s[N] = {};
+    for (int i = lane; i < n_in; i += 32) {
+        const float v = to_f(wr[i]);
+#pragma unroll
+        for (int c = 0; c < N; ++c) s[c] += v * x[(size_t) c * n_in + i];
+    }
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+        const float v = warp_sum(s[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
 }
 
 // x moved by a millionth, up or down (MANTISSA_G4_CHECK)
@@ -1249,104 +1218,6 @@ __device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uin
 // in place.
 __device__ __forceinline__ float route_sig(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-// The mover's side of a decode pass (Engine::move_serve): the GPU asks for experts here, in mapped host memory, and a
-// host thread copies them into slots of VRAM with the copy engine, which takes none of the GPU's cores.  split_*: the
-// layer being picked needs them and waits, those guessed and still on their way too; ahead_*: a guess for the next one.
-// A tag that changed is a request.
-constexpr int kMoveMax = 16, kMoveCounts = 6;
-struct Moves {
-    alignas(64) uint32_t split_tag, split_layer, split_n, ahead_tag, ahead_layer, ahead_n;
-    uint32_t picked;                              // the last layer picked + 1: guesses for it are late
-    alignas(64) int32_t split_e[kMoveMax];
-    int32_t split_at[kMoveMax];                   // (slots)
-    uint32_t split_want[kMoveMax];                // (the tag each is waited for with)
-    alignas(64) int32_t ahead_e[kMoveMax];
-    int32_t ahead_at[kMoveMax];
-    alignas(64) float cost[4];                    // us a layer and us a MB: the CPU's, then the copies' (LineFit)
-};
-// Slot i is at base + i slot; what was last asked for has landed in it once got[i], which the copy engine writes after
-// the expert, is want[i].  count: guesses asked for, landed and used, still on their way and waited for, the picked
-// layer's own, waits given up, and the waits' 1024s of clocks.
-struct Mover {
-    unsigned long long base = 0;
-    size_t slot = 0;
-    int n = 0;
-    uint32_t *want = nullptr, *got = nullptr, *tag = nullptr;   // (tag: the splits' last, the guesses')
-    unsigned long long* count = nullptr;
-    Moves* mail = nullptr;
-};
-// The next layer's likely experts, picked and asked for by the route's second block: al the guessed logits, tab that
-// layer's row of the table, atab the same with the experts asked for in it, at most n in the slots first ..
-struct Ahead {
-    int n = 0, first = 0, layer = 0;
-    const float *al = nullptr, *ebias = nullptr;
-    const unsigned long long* tab = nullptr;
-    unsigned long long* atab = nullptr;
-};
-// How many of a layer's r experts off the card come over PCIe while the CPU computes the others, `most` at most: as many
-// as end the two together (mb: an expert's MB; Moves::cost), or with f > 0 always r f - 0.3.
-struct Split {
-    int first = 0, most = 0;   // (its slots)
-    float f = 0.0f, mb = 0.0f;
-    int32_t *at = nullptr, *e = nullptr;   // the slots the layer waits for, and their experts
-    // k_stage_experts copies them, not the mover: the layer's us from its picks to the copy's start and the copy's us a
-    // MB, lately, and when the last picks, copy start and copy end were (ns)
-    float* gpu = nullptr;
-    unsigned long long* when = nullptr;
-};
-__device__ __forceinline__ unsigned long long gpu_ns() {
-    unsigned long long t;
-    asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
-    return t;
-}
-
-// Those of the next layer's likely experts that are not on the card, the best ranks first, asked of the mover.  Only
-// among each token's best K; a group-limited router's groups are not looked at.
-__device__ __forceinline__ void route_ahead(const Ahead& ah, int T, int NE, int K, int sigmoid, const Mover& mv) {
-    __shared__ short best[32 * 8];   // [rank][token]
-    const int lane = threadIdx.x & 31;
-    for (int t = threadIdx.x >> 5; t < T; t += blockDim.x >> 5) {
-        const float* r = ah.al + (size_t) t * NE;
-        uint32_t taken = 0;
-        for (int j = 0; j < K; ++j) {
-            float bv = -INFINITY;
-            int bi = 0x7fffffff;
-            for (int i = 0, e = lane; e < NE; ++i, e += 32) {
-                const float v = sigmoid ? route_sig(r[e]) + (ah.ebias ? ah.ebias[e] : 0.0f) : r[e];
-                if (!((taken >> i) & 1u) && (v > bv || (v == bv && e < bi))) { bv = v; bi = e; }
-            }
-            for (int o = 16; o > 0; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-            }
-            if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
-            if (lane == 0) best[j * T + t] = (short) (bi < NE ? bi : -1);
-        }
-    }
-    for (int e = threadIdx.x; e < NE; e += blockDim.x) ah.atab[e] = ah.tab[e];
-    __syncthreads();
-    if (threadIdx.x != 0) return;
-    const uint32_t tag = mv.tag[1] + 1;
-    int n = 0;
-    for (int i = 0; i < K * T && n < ah.n; ++i) {
-        const int e = best[i];
-        if (e < 0 || ah.atab[e] != 0) continue;
-        ah.atab[e] = mv.base + (ah.first + n) * mv.slot;
-        mv.want[ah.first + n] = tag;
-        mv.mail->ahead_e[n] = e;
-        mv.mail->ahead_at[n] = ah.first + n;
-        ++n;
-    }
-    if (!n) return;
-    mv.tag[1] = tag;
-    mv.count[0] += n;
-    mv.mail->ahead_layer = (uint32_t) ah.layer;
-    mv.mail->ahead_n = (uint32_t) n;
-    __threadfence_system();
-    vstore(&mv.mail->ahead_tag, tag);
-}
-
 __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl, int T, int NE, int K, int norm_topk,
                                                    int sigmoid, const float* __restrict__ ebias, int n_group,
                                                    int n_group_used,
@@ -1355,8 +1226,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
                                                    const uint8_t* hgu, size_t gub, const uint8_t* hdn, size_t dnb,
                                                    size_t dn_off, bool pcie,
                                                    int list2, uint8_t* stage, size_t stage_slot, int nstage,
-                                                   int32_t* __restrict__ sid, Mover mv, Split sp, Ahead ah,
-                                                   bool guessed,
+                                                   int32_t* __restrict__ sid,
                                                    const float* __restrict__ z, int E, int layer,
                                                    int32_t* __restrict__ pid, float* __restrict__ pw,
                                                    int32_t* __restrict__ pgpu, int32_t* __restrict__ toff,
@@ -1365,31 +1235,12 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
                                                    int32_t* __restrict__ ng, int32_t* __restrict__ etok,
                                                    int32_t* __restrict__ edst, int32_t* m_pid, float* m_pw, float* m_z,
                                                    Bell* bell, uint32_t* seq, int32_t* __restrict__ log) { STRATA_PDL_ENTRY();
-    if (blockIdx.x == 1) {
-        route_ahead(ah, T, NE, K, sigmoid, mv);
-        return;
-    }
     __shared__ int cnt[kRouteMaxE], coff[kRouteMaxE], start[kRouteMaxE];
     __shared__ unsigned char pc[kRouteMaxE];
-    __shared__ short on_way[kRouteMaxE];            // the slot an expert is on its way to, or asked for in (-1: none)
-    __shared__ unsigned long long tb[kRouteMaxE];   // the layer's row of the table, as it is now
     __shared__ int any_off;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-    for (int e = threadIdx.x; e < NE; e += blockDim.x) {
-        cnt[e] = 0; coff[e] = 0; pc[e] = 0;
-        unsigned long long te = tab[e];
-        on_way[e] = -1;
-        if (te >= mv.base && te < mv.base + mv.n * mv.slot) {
-            const int i = (int) ((te - mv.base) / mv.slot);
-            on_way[e] = (short) i;
-            if (vload(mv.got + i) != mv.want[i]) te = 0;
-        }
-        tb[e] = te;
-    }
-    if (threadIdx.x == 0) {
-        any_off = 0;
-        if (mv.n) vstore(&mv.mail->picked, (uint32_t) (layer + 1));
-    }
+    for (int e = threadIdx.x; e < NE; e += blockDim.x) { cnt[e] = 0; coff[e] = 0; pc[e] = 0; }
+    if (threadIdx.x == 0) any_off = 0;
     __syncthreads();
     const int gsz = sigmoid && n_group > 1 ? NE / n_group : 0;
     for (int t = warp; t < T; t += nw) {
@@ -1454,67 +1305,19 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
         if (lane < K) {
             const int e = pid[t * K + lane];
             pw[t * K + lane] = mine / sum * dscale[e] * wsc;
-            atomicAdd(tb[e] ? &cnt[e] : &coff[e], 1);
+            atomicAdd(tab[e] ? &cnt[e] : &coff[e], 1);
         }
     }
     __syncthreads();
     if (pcie)
         for (int e = threadIdx.x; e < NE; e += blockDim.x) pc[e] = coff[e] ? 1 : 0;
-    if ((sp.most || guessed) && threadIdx.x == 0) {
-        // the experts on their way first, then those with the most tokens, which cost the CPU most
-        int off[kRouteMaxE], n = 0, used = 0, fly = 0, ask = 0;
-        for (int e = 0; e < NE; ++e) {
-            if (coff[e]) off[n++] = e;
-            else if (cnt[e] && on_way[e] >= 0) ++used;
-        }
-        int take = min(sp.most, (int) floorf(n * sp.f + 0.2f));
-        if (sp.most && n && sp.f <= 0.0f) {
-            alignas(16) float c[4];
-            float least = INFINITY;
-            *(float4*) c = __ldcv((const float4*) mv.mail->cost);
-            if (sp.gpu) { c[2] = sp.gpu[0] + 30.0f; c[3] = sp.gpu[1]; }
-            for (int p = 0; p <= min(sp.most, n); ++p) {
-                const float us = fmaxf(p < n ? c[0] + (n - p) * sp.mb * c[1] : 0.0f, p ? c[2] + p * sp.mb * c[3] : 0.0f);
-                if (us < least) { least = us; take = p; }
-            }
-        }
-        for (int a = 0; a < take; ++a) {
-            int best = a;
-            const auto worth = [&](int e) { return coff[e] + (on_way[e] >= 0 ? 1000 : 0); };
-            for (int b = a + 1; b < n; ++b)
-                if (worth(off[b]) > worth(off[best])) best = b;
-            const int e = off[best];
-            off[best] = off[a];
-            off[a] = e;
-            pc[e] = 1;
-            if (sp.gpu) continue;
-            if (on_way[e] >= 0) {
-                ++fly;   // (asked for again: the mover drops a guess it gets to after this)
-            } else {
-                on_way[e] = (short) (sp.first + ask++);
-                mv.want[on_way[e]] = mv.tag[0] + 1;
-            }
-            mv.mail->split_e[a] = e;
-            mv.mail->split_at[a] = on_way[e];
-            mv.mail->split_want[a] = mv.want[on_way[e]];
-        }
-        if (take > 0 && !sp.gpu) {
-            const uint32_t tag = ++mv.tag[0];
-            mv.mail->split_layer = (uint32_t) layer;
-            mv.mail->split_n = (uint32_t) take;
-            __threadfence_system();
-            vstore(&mv.mail->split_tag, tag);
-        }
-        mv.count[1] += used;
-        mv.count[2] += fly;
-        mv.count[3] += ask;
-    }
     __syncthreads();
     // each expert's entries (start: their first, by an exclusive scan in expert order) and its group (gi: a scan of
     // the experts that have any) - in parallel, one thread an expert (a serial loop on one thread took ~27 us a layer)
+    __shared__ unsigned long long tb[kRouteMaxE];
     __shared__ int gi[kRouteMaxE];
     for (int e = threadIdx.x; e < kRouteMaxE; e += blockDim.x) {
-        const unsigned long long te = e < NE ? tb[e] : 0ull;
+        const unsigned long long te = e < NE ? tab[e] : 0ull;
         tb[e] = te;
         const int ne = e < NE ? (te ? cnt[e] : (pc[e] ? coff[e] : 0)) : 0;
         const int sh = list2 && !te ? 16 : 0;   // (the second list's counts in the high halves: one scan for both)
@@ -1539,13 +1342,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
         const int st = second ? n1 + (start[e] >> 16) - ne : (start[e] & 0xffff) - ne;
         const int q = (second ? gi[e] >> 16 : gi[e] & 0xffff) - 1, g = second ? list2 + q : q;
         if (ne) {
-            if (second && sp.most && !sp.gpu) {
-                const unsigned long long at = mv.base + on_way[e] * mv.slot;
-                gptr[g] = at;
-                gdptr[g] = at + dn_off;
-                sp.at[q] = on_way[e];
-                sp.e[q] = e;
-            } else if (second && q < nstage) {
+            if (second && q < nstage) {
                 const unsigned long long at = (unsigned long long) (stage + (size_t) q * stage_slot);
                 gptr[g] = at;
                 gdptr[g] = at + dn_off;
@@ -1587,7 +1384,6 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
         if (off) any_off = 1;
     }
     __syncthreads();
-    if (sp.gpu && threadIdx.x == 0) sp.when[0] = sp.when[1] = sp.when[2] = gpu_ns();
     if (!any_off) return;
     __shared__ uint32_t ticket;
     if (threadIdx.x == 0) {
@@ -1614,9 +1410,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
 // Qwen4 engine's fetch_blobs, src/kernels/cuda/verify_kernels.cu.)
 __global__ void __launch_bounds__(256) k_stage_experts(const int32_t* __restrict__ sid, const int32_t* __restrict__ ng,
                                                        const uint8_t* hgu, size_t gub, const uint8_t* hdn, size_t dnb,
-                                                       uint8_t* __restrict__ stage, size_t stage_slot, size_t dn_off,
-                                                       Split sp) {
-    if (sp.gpu && blockIdx.x == 0 && threadIdx.x == 0) sp.when[1] = gpu_ns();
+                                                       uint8_t* __restrict__ stage, size_t stage_slot, size_t dn_off) {
     const uint32_t wg = (uint32_t) (gub / 16), per = wg + (uint32_t) (dnb / 16), all = (uint32_t) ng[2] * per;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < all; i += gridDim.x * blockDim.x) {
         const uint32_t q = i / per, o = i - q * per;
@@ -1626,77 +1420,6 @@ __global__ void __launch_bounds__(256) k_stage_experts(const int32_t* __restrict
         uint8_t* slot = stage + (size_t) q * stage_slot;
         *(up ? (uint4*) slot + o : (uint4*) (slot + dn_off) + (o - wg)) = *src;
     }
-    if (sp.gpu && threadIdx.x == 0 && ng[2] > 0) atomicMax(sp.when + 2, gpu_ns());
-}
-
-// A layer's router on T tokens' inputs x (rl [T][NE], the sums k_mv_plain's, bit for bit), each row of W read once for
-// all of them; and the next layer's on the same inputs (al, G: k_guess_weights).  A warp a row.
-template <int T>
-__global__ void __launch_bounds__(256) k_routers(const float* __restrict__ W, const __half* __restrict__ G,
-                                                 const float* __restrict__ x, int E, int NE, float* __restrict__ rl,
-                                                 float* __restrict__ al) { STRATA_PDL_ENTRY();
-    const int lane = threadIdx.x & 31;
-    int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    float acc[T];
-#pragma unroll
-    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
-    const bool next = row >= NE;
-    if (next) {
-        row -= NE;
-        if (row >= NE || !G) return;
-        const __half* w = G + (size_t) row * E;
-        for (int i = lane; i < E; i += 32) {
-            const float v = __half2float(w[i]);
-#pragma unroll
-            for (int t = 0; t < T; ++t) acc[t] += v * x[(size_t) t * E + i];
-        }
-    } else {
-        const float* w = W + (size_t) row * E;
-        for (int i = lane; i < E; i += 32) {
-            const float v = w[i];
-#pragma unroll
-            for (int t = 0; t < T; ++t) acc[t] += v * x[(size_t) t * E + i];
-        }
-    }
-    float* to = next ? al : rl;
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        const float v = warp_sum(acc[t]);
-        if (lane == 0) to[(size_t) t * NE + row] = v;
-    }
-}
-// G = the next layer's router W for this layer's router input: that input is a norm of the residual after the attention
-// times w_this, the next one's would be the same norm times w_next.  (What the next layer's own input will be, less what
-// this layer's experts and the next attention add: the best K still hold 60 to 87% of the K it then picks.)
-__global__ void k_guess_weights(const float* __restrict__ W, const float* __restrict__ w_next,
-                                const float* __restrict__ w_this, int E, int NE, __half* __restrict__ G) {
-    const int e = blockIdx.x;
-    for (int i = threadIdx.x; i < E; i += blockDim.x) {
-        const float d = w_this[i];
-        G[(size_t) e * E + i] = __float2half(d != 0.0f ? W[(size_t) e * E + i] * w_next[i] / d : 0.0f);
-    }
-}
-
-// Waits for the picked layer's experts that come over PCIe (ng[1] of them, sp's; gptr / gdptr: their groups' pointers).
-// One that takes longer than any copy does is read in place from mapped host memory: slow, but the pass goes on.
-__global__ void k_wait_landed(const int32_t* __restrict__ ng, unsigned long long* __restrict__ gptr,
-                              unsigned long long* __restrict__ gdptr, const uint8_t* hgu, size_t gub, const uint8_t* hdn,
-                              size_t dnb, Mover mv, Split sp) {
-    if (threadIdx.x != 0) return;
-    const long long t0 = clock64();
-    bool late = false;
-    for (int q = 0; q < ng[1]; ++q)
-        while (vload(mv.got + sp.at[q]) != mv.want[sp.at[q]]) {
-            if (clock64() - t0 > 20000000ll) {   // (some 10 ms)
-                gptr[q] = (unsigned long long) (hgu + (size_t) sp.e[q] * gub);
-                gdptr[q] = (unsigned long long) (hdn + (size_t) sp.e[q] * dnb);
-                late = true;
-                break;
-            }
-            __nanosleep(200);
-        }
-    if (late) ++mv.count[4];
-    mv.count[5] += (unsigned long long) (clock64() - t0) >> 10;
 }
 
 // Block t: token t's experts, sum_j w * out of its pairs on the GPU, plus the host's rows (their sum, already
@@ -1706,14 +1429,8 @@ __global__ void k_wait_landed(const int32_t* __restrict__ ng, unsigned long long
 __global__ void __launch_bounds__(256) k_moe_mix(const int32_t* __restrict__ pgpu, const float* __restrict__ pw,
                                                  const float* __restrict__ eo,
                                                  const int32_t* __restrict__ toff, const float* m_moe, Bell* bell,
-                                                 const uint32_t* seq, float* __restrict__ moe, int K, int E, Split sp,
-                                                 const int32_t* __restrict__ ng) { STRATA_PDL_ENTRY();
+                                                 const uint32_t* seq, float* __restrict__ moe, int K, int E) { STRATA_PDL_ENTRY();
     const int t = blockIdx.x;
-    if (sp.gpu && t == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
-        sp.gpu[0] += 0.1f * ((float) (sp.when[1] - sp.when[0]) * 1e-3f - sp.gpu[0]);
-        if (ng[2] > 0 && sp.when[2] > sp.when[1])
-            sp.gpu[1] += 0.05f * ((float) (sp.when[2] - sp.when[1]) * 1e-3f / (ng[2] * sp.mb) - sp.gpu[1]);
-    }
     const bool off = toff[t] != 0;
     if (off) {
         if (threadIdx.x == 0) {
@@ -1750,13 +1467,6 @@ __global__ void k_zero(float* x, int n) {
 // A small host-to-device copy done by a kernel reading mapped host memory: a decode pass's few inputs (its embedding,
 // its position, the cache's table) do not queue on the copy engine behind the cache's admissions (tens of MB a token,
 // which held each token's first copy ~4 ms on an RTX 5070 Laptop).
-__global__ void k_copy(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, size_t n) {   // (n words, 16 bytes at a time when it can)
-    const size_t at = blockIdx.x * (size_t) blockDim.x + threadIdx.x, step = (size_t) gridDim.x * blockDim.x;
-    if (((n & 3) | ((uintptr_t) dst & 15) | ((uintptr_t) src & 15)) == 0)
-        for (size_t i = at; i < n / 4; i += step) ((uint4*) dst)[i] = ((const uint4*) src)[i];
-    else
-        for (size_t i = at; i < n; i += step) dst[i] = src[i];
-}
 __global__ void k_copy_mapped(uint32_t* __restrict__ dst, const uint32_t* src, size_t n) {
     for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
         dst[i] = __ldcv(src + i);
@@ -1892,7 +1602,7 @@ struct Engine {
     std::vector<char> slot_pending;
     float *h_z = nullptr, *h_moe = nullptr, *d_moe_cpu = nullptr;
     cudaEvent_t ev_now = nullptr, ev_next = nullptr;
-    int cpu_threads = -1;   // -1: half the hardware threads; 0: no CPU lane
+    int cpu_threads = -1;   // -1: g4cpu::lane_threads(); 0: no CPU lane
 
     // dumps
     // --profile: the GPU synchronized after each part of a layer, the wall time of each summed (slower, but says where
@@ -1902,8 +1612,6 @@ struct Engine {
     // q / k / v projections with their norms and rotary, attention's kernel (the KV store and the scores)
     double prof[8] = {};
     double bell_cpu_s = 0;   // the CPU lane's time in dev passes (the bell's thread)
-    long bell_rings = 0;     // the layers it computed something for
-    double dev_learn_s = 0, dev_host_s = 0;   // dev passes: dev_learn, and from there to the launch
     double prof_t = 0;
     void mark(int part) {
         if (!profile) return;
@@ -2390,11 +2098,6 @@ struct Engine {
     // Matrices that read the same x (q, k and v; a gate and its up), those of a type in one launch: the bits mv gives, and
     // the GPU not empty between them
     struct Out { const DW* w; float* y; };
-    bool join_on = true;
-    bool chain_on = true;   // (a trial's switch: a decode pass's small kernels fused - k_plain_mid, k_plain_end, MlaPass)
-    double2* mla_tab = nullptr;   // [cpu_max_t][head_rope / 2]: a decode pass's angles for the MLA layers like mla_at
-    const strata::core::AttnSpec* mla_at = nullptr;
-    bool pdl_on = true;   // (a trial's switch: a kernel launched while the one before ends, pdl.hpp)
     void mv_same(std::initializer_list<Out> to, const float* xin, int ncols) {
         const Out* o = to.begin();
         const int n = (int) to.size();
@@ -2411,7 +2114,7 @@ struct Engine {
                     part[ng++] = {o[j].w->p, o[j].y, o[j].w->n_out};
                     group |= 1u << j;
                 }
-            if (ng > 1 && join_on && ncols <= 8 && k::native_mmvq_joins(w.type, w.n_in)) {
+            if (ng > 1 && ncols <= 8 && k::native_mmvq_joins(w.type, w.n_in)) {
                 quant(xin, w.n_in, ncols, true);
                 if (k::native_mmvq_join(w.type, part, ng, q8, w.n_in, ncols, s)) { done |= group; continue; }
             }
@@ -2426,130 +2129,7 @@ struct Engine {
         q8_nin = n_in;
         q8_cols = cols;
     }
-    // MANTISSA_G4_JOIN=2 (a trial's check): every layer's joined products against each alone, bit for bit, and both times
-    void join_check() {
-        std::vector<std::vector<DW>> sets;
-        auto dw = [](const strata::blocks::Linear& l) { DW d; d.p = l.w; d.type = l.type; d.n_in = l.n_in; d.n_out = l.n_out; return d; };
-        for (const Layer& l : L) {
-            if (l.mla) sets.push_back({l.mw.q_a.w ? dw(l.mw.q_a) : dw(l.mw.q), dw(l.mw.kv_a)});
-            else if (l.has_v) sets.push_back({l.q, l.k, l.v});
-            else sets.push_back({l.q, l.k});
-            if (l.gate.p) sets.push_back({l.gate, l.up});
-            if (l.shg.p) sets.push_back({l.shg, l.shu});
-        }
-        size_t in = 0, out = 0;
-        for (const auto& v : sets) {
-            size_t o = 0;
-            for (const DW& w : v) in = std::max(in, (size_t) w.n_in), o += (size_t) w.n_out;
-            out = std::max(out, o);
-        }
-        std::vector<float> xs(in * 8), a(out * 8), b(out * 8);
-        std::mt19937 rng(1);
-        for (float& v : xs) v = (float) ((int) (rng() % 4001) - 2000) / 1000.0f;
-        float *x = nullptr, *y = nullptr;
-        CK(cudaMalloc(&x, xs.size() * 4));
-        CK(cudaMalloc(&y, a.size() * 4));
-        CK(cudaMemcpy(x, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice));
-        const bool was = join_on;
-        for (const int T : {1, 5}) {
-            double ms[2] = {0, 0};
-            long other = 0, joined = 0, n = 0;
-            for (const auto& v : sets) {
-                size_t total = 0;
-                Out o[3];
-                for (size_t i = 0; i < v.size(); ++i) { o[i] = {&v[i], y + total * T}; total += (size_t) v[i].n_out; }
-                auto run = [&](bool on, std::vector<float>& to) {
-                    join_on = on;
-                    auto one = [&] { v.size() == 3 ? mv_same({o[0], o[1], o[2]}, x, T) : mv_same({o[0], o[1]}, x, T); };
-                    one();
-                    CK(cudaStreamSynchronize(s));
-                    const double t0 = now_s();
-                    for (int i = 0; i < 20; ++i) one();
-                    CK(cudaStreamSynchronize(s));
-                    ms[on] += (now_s() - t0) / 20 * 1e3;
-                    CK(cudaMemcpy(to.data(), y, total * T * 4, cudaMemcpyDeviceToHost));
-                };
-                run(false, a);
-                run(true, b);
-                joined += v[0].type == v[1].type && k::native_mmvq_joins(v[0].type, v[0].n_in);
-                n += (long) (total * T);
-                for (size_t i = 0; i < total * T; ++i) other += std::memcmp(&a[i], &b[i], 4) != 0;
-            }
-            std::fprintf(stderr, "gemma4: join check: %d tokens, %zu groups of products, %ld joined: %ld of %ld values with other bits; %.3f ms each alone, %.3f joined\n",
-                         T, sets.size(), joined, other, n, ms[0], ms[1]);
-        }
-        join_on = was;
-        CK(cudaFree(x));
-        CK(cudaFree(y));
-    }
-    // MANTISSA_G4_JOIN=2: a decode pass's fused small kernels (chain_on) against the ones they stand for, on made-up rows:
-    // the first MLA layer's attention with a pass's angles and normed input, and both ends of the feed-forward
-    void chain_check() {
-        const int E = c.n_embd;
-        std::mt19937 rng(2);
-        std::vector<float> host((size_t) 5 * E * 5);
-        for (float& v : host) v = (float) ((int) (rng() % 4001) - 2000) / 500.0f;
-        float* d = nullptr;   // five rows in, then the outputs of the two ways
-        CK(cudaMalloc(&d, host.size() * 4 * 2));
-        CK(cudaMemcpy(d, host.data(), host.size() * 4, cudaMemcpyHostToDevice));
-        const size_t row = (size_t) 5 * E;
-        float *in = d, *in2 = d + row, *in3 = d + 2 * row, *out = d + 5 * row;
-        auto other = [&](const float* a, const float* b, size_t n) {
-            std::vector<float> x(n), y(n);
-            CK(cudaStreamSynchronize(s));
-            CK(cudaMemcpy(x.data(), a, n * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(y.data(), b, n * 4, cudaMemcpyDeviceToHost));
-            long k = 0;
-            for (size_t i = 0; i < n; ++i) k += std::memcmp(&x[i], &y[i], 4) != 0;
-            return k;
-        };
-        const auto add = [&](const float* a, const float* b, float* y, int T) {
-            strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, b, y, T * E);
-        };
-        for (const int T : {1, std::max(2, std::min(5, cpu_max_t))}) {
-            const size_t n = (size_t) T * E;
-            const float* w = L[0].attn_norm;
-            add(in, in2, out, T);
-            rms(out, w, out + row, E, T);
-            strata::kernels::pdl::launch(k_plain_mid, dim3(T), dim3(TB), 0, s, in, in2, out + 2 * row, w, out + 3 * row, E, c.eps);
-            long bad = other(out, out + 2 * row, n) + other(out + row, out + 3 * row, n);
-            add(in2, in3, out, T);
-            add(in, out, out, T);
-            rms(out, w, out + row, E, T);
-            strata::kernels::pdl::launch(k_plain_end, dim3(T), dim3(TB), 0, s, in, in2, in3, out + 2 * row, E, c.eps, w, out + 3 * row);
-            bad += other(out, out + 2 * row, n) + other(out + row, out + 3 * row, n);
-            size_t values = 4 * n;
-            double ms[2] = {0, 0};
-            if (mla_tab && T <= cpu_max_t) {
-                int li = 0;
-                while (!L[li].mla) ++li;
-                Layer& l = L[li];
-                rms(in, l.attn_norm, out + 2 * row, E, T);
-                for (const int on : {0, 1}) {
-                    strata::blocks::MlaPass ready;
-                    if (on) ready = {mla_tab, out + 2 * row};
-                    auto one = [&] {
-                        if (on) strata::blocks::mla_angles(*mla_at, mla_tab, T, 0, nullptr, s);
-                        if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, l.mc, in, out + on * row, T, 0, blk_scratch, s,
-                                                         nullptr, nullptr, {}, &ready))
-                            die("the chain check: the MLA block refused it");
-                    };
-                    one();
-                    CK(cudaStreamSynchronize(s));
-                    const double t0 = now_s();
-                    for (int i = 0; i < 40; ++i) one();
-                    CK(cudaStreamSynchronize(s));
-                    ms[on] = (now_s() - t0) / 40 * 1e3;
-                }
-                bad += other(out, out + row, n);
-                values += n;
-            }
-            std::fprintf(stderr, "gemma4: chain check: %d tokens: %ld of %zu values with other bits; an MLA attention %.3f ms, %.3f fused\n",
-                         T, bad, values, ms[0], ms[1]);
-        }
-        CK(cudaFree(d));
-    }
-    const float* q8_from = nullptr;   // what q8 holds: mv_vec's input, its width and columns
+    const float* q8_from = nullptr;   // what q8 holds: the last product's input, its width and columns
     int q8_nin = 0, q8_cols = 0;
     void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1,
                 bool same_x = false) {
@@ -2620,7 +2200,14 @@ struct Engine {
         check_cmp(y, chk_buf, n, "product", type, n_in, n_out, ncols);
     }
 
-    // Y = W X the decode's way: native_mmvq 8 columns at a time (F32 / F16 / BF16: a column at a time)
+    // (cols of 1 to 8: a row of W read once for all of them)
+    template <typename W, int N = 8> void mv_plain(const W* p, const float* xin, float* yout, int n_in, int n_out, int cols) {
+        if constexpr (N > 1)
+            if (cols < N) return mv_plain<W, N - 1>(p, xin, yout, n_in, n_out, cols);
+        strata::kernels::pdl::launch(k_mv_plain<W, N>, dim3((n_out + 7) / 8), dim3(256), 0, s, p, xin, yout, n_in, n_out);
+    }
+
+    // Y = W X the decode's way: native_mmvq 8 columns at a time (F32 / F16 / BF16 in k_mv_plain)
     void mv_vec(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols,
                 bool same_x = false) {
         for (int c0 = 0; c0 < ncols; c0 += 8) {
@@ -2631,21 +2218,12 @@ struct Engine {
             case 0:
             case 1:
             case 30:
-                for (int j = 0; j < nc; ++j) {
-                    const float* xj = xc + (size_t) j * n_in;
-                    float* yj = yc + (size_t) j * n_out;
-                    if (type == 0) k_mv_plain<float><<<(n_out + 7) / 8, 256, 0, s>>>((const float*) p, xj, yj, n_in, n_out);
-                    else if (type == 1) k_mv_plain<__half><<<(n_out + 7) / 8, 256, 0, s>>>((const __half*) p, xj, yj, n_in, n_out);
-                    else k_mv_plain<__nv_bfloat16><<<(n_out + 7) / 8, 256, 0, s>>>((const __nv_bfloat16*) p, xj, yj, n_in, n_out);
-                }
+                if (type == 0) mv_plain((const float*) p, xc, yc, n_in, n_out, nc);
+                else if (type == 1) mv_plain((const __half*) p, xc, yc, n_in, n_out, nc);
+                else mv_plain((const __nv_bfloat16*) p, xc, yc, n_in, n_out, nc);
                 break;
             default:
-                if (!(same_x && ncols <= 8 && q8_from == xc && q8_nin == n_in && q8_cols == nc)) {
-                    k::native_quantize_q8_1(xc, q8, n_in, nc, s);
-                    q8_from = xc;
-                    q8_nin = n_in;
-                    q8_cols = nc;
-                }
+                quant(xc, n_in, nc, same_x && ncols <= 8);
                 k::native_mmvq(type, p, q8, yc, n_in, n_out, nc, s);
             }
         }
@@ -2662,95 +2240,19 @@ struct Engine {
         if (w.type == 8) w.tiles = g4hd::lay<g4hd::Q8>(w.p, nsb, tiles, s);
         else if (w.type == 13) w.tiles = g4hd::lay<g4hd::Q5>(w.p, nsb, tiles, s);
         else if (w.type == 14) w.tiles = g4hd::lay<g4hd::Q6>(w.p, nsb, tiles, s);
-        else if (w.type == 2) w.tiles = g4hd::lay<g4hd::Q4>(w.p, nsb, tiles, s);
         if (!w.tiles || d_head_count) return;
         CK(cudaMalloc(&d_head_count, g4hd::COUNTS * 4));
         CK(cudaMemsetAsync(d_head_count, 0, g4hd::COUNTS * 4, s));
     }
-    // the model's own, its MTP block's and its MTP drafter's, at the end of the load
-    std::vector<uint8_t> head_file[3];   // MANTISSA_G4_HEAD2=2, a test: the file's bytes, so that a request may change way
+    // the model's own and its MTP block's, at the end of the load
     void head_start() {
         const char* v = std::getenv("MANTISSA_G4_HEAD2");
-        const int way = v ? std::atoi(v) : 1;
-        if (way == 0) return;
+        if (v && std::atoi(v) == 0) return;
         const bool one = nx_head.p == head.p;
-        DW* w[3] = {&head, one ? nullptr : &nx_head, nullptr};   // (the MTP drafter's reads one row at a time: 0.55 ms whole, 0.69 in two passes)
-        for (int i = 0; i < 3; ++i) {
-            if (!w[i] || !w[i]->p || w[i]->n_in % 256) continue;
-            if (way == 2) {
-                head_file[i].resize(k::native_mmvq_weight_bytes(w[i]->type, w[i]->n_in, w[i]->n_out));
-                CK(cudaMemcpy(head_file[i].data(), w[i]->p, head_file[i].size(), cudaMemcpyDeviceToHost));
-                head_check(*w[i], head_file[i]);
-            } else
-                head_lay(*w[i]);
-        }
+        head_lay(head);
         if (one) nx_head = head;
+        else if (nx_head.p) head_lay(nx_head);
         if (head.tiles) std::fprintf(stderr, "gemma4: the vocabulary's matrix (%s) read in two passes\n", strata::ggml_type_name(head.type));
-    }
-    void head_way(bool two) {
-        if (head_file[0].empty() || two == head.tiles) return;
-        CK(cudaStreamSynchronize(s));
-        const bool one = nx_head.p == head.p;
-        DW* w[3] = {&head, one ? nullptr : &nx_head, nullptr};   // (the MTP drafter's reads one row at a time: 0.55 ms whole, 0.69 in two passes)
-        for (int i = 0; i < 3; ++i) {
-            if (head_file[i].empty()) continue;
-            if (two) { head_lay(*w[i]); continue; }
-            CK(cudaMemcpy((void*) w[i]->p, head_file[i].data(), head_file[i].size(), cudaMemcpyHostToDevice));
-            w[i]->tiles = false;
-        }
-        if (one) nx_head = head;
-    }
-    // MANTISSA_G4_HEAD2=2: the two passes' scores of eight of the table's own rows against native_mmvq's, and both ways' times
-    void head_check(DW& w, const std::vector<uint8_t>& file) {
-        const int N = w.n_out, E = w.n_in, C = g4hd::COLS;
-        std::vector<float> in((size_t) C * E), a((size_t) C * N), b((size_t) C * N);
-        const size_t rb = file.size() / N;
-        for (int c = 0; c < C; ++c)
-            if (!dequant_row(w.type, file.data() + (size_t) (1000 + 7919 * c) * rb, E, in.data() + (size_t) c * E)) return;
-        float *x = nullptr, *y = nullptr;
-        CK(cudaMalloc(&x, in.size() * 4));
-        CK(cudaMalloc(&y, a.size() * 4));
-        CK(cudaMemcpy(x, in.data(), in.size() * 4, cudaMemcpyHostToDevice));
-        const auto time = [&](int rows) {
-            for (int i = 0; i < 3; ++i) head_mv(w, x, y, rows, false, false);
-            CK(cudaStreamSynchronize(s));
-            const double t0 = now_s();
-            for (int i = 0; i < 40; ++i) head_mv(w, x, y, rows, false, false);
-            CK(cudaStreamSynchronize(s));
-            return (now_s() - t0) / 40 * 1e3;
-        };
-        double ms[2][3];
-        const int rows[3] = {1, 3, 5};
-        for (int i = 0; i < 3; ++i) ms[0][i] = time(rows[i]);
-        mv_vec(w.p, w.type, E, N, x, y, C);
-        CK(cudaStreamSynchronize(s));
-        CK(cudaMemcpy(a.data(), y, a.size() * 4, cudaMemcpyDeviceToHost));
-        head_lay(w);
-        if (w.tiles) {
-            for (int i = 0; i < 3; ++i) ms[1][i] = time(rows[i]);
-            long other[2] = {0, 0}, kept = 0, lost = 0;
-            for (const bool all : {true, false}) {
-                head_mv(w, x, y, C, all, false);
-                CK(cudaStreamSynchronize(s));
-                CK(cudaMemcpy(b.data(), y, b.size() * 4, cudaMemcpyDeviceToHost));
-                for (int c = 0; c < C; ++c) {
-                    const float *p = a.data() + (size_t) c * N, *q = b.data() + (size_t) c * N;
-                    std::vector<float> best(p, p + N);
-                    std::nth_element(best.begin(), best.begin() + 63, best.end(), std::greater<float>());
-                    for (int r = 0; r < N; ++r) {
-                        const bool out = !all && q[r] == -INFINITY;
-                        lost += out && p[r] >= best[63];
-                        kept += !all && !out;
-                        other[all ? 0 : 1] += !out && std::memcmp(p + r, q + r, 4) != 0;
-                    }
-                }
-            }
-            std::fprintf(stderr, "gemma4: head check: %s %d x %d: %ld of %ld scores with other bits, %ld of the %ld kept a row; %ld of the best 64 lost; "
-                         "ms for 1, 3, 5 rows: %.3f %.3f %.3f whole, %.3f %.3f %.3f in two passes\n", strata::ggml_type_name(w.type), E, N, other[0],
-                         (long) C * N, other[1], kept / C, lost, ms[0][0], ms[0][1], ms[0][2], ms[1][0], ms[1][1], ms[1][2]);
-        }
-        cudaFree(x);
-        cudaFree(y);
     }
     // logits = head x, for rows rows: all of them exact, or the kHeadWant best and -inf (`keep`: their rough score) for the others
     void head_mv(const DW& w, const float* xin, float* y, int rows, bool all, bool keep) {
@@ -2762,7 +2264,6 @@ struct Engine {
             k::native_quantize_q8_1(xin + (size_t) c * w.n_in, q8, w.n_in, nc, s);
             if (w.type == 8) g4hd::logits<g4hd::Q8>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
             else if (w.type == 13) g4hd::logits<g4hd::Q5>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
-            else if (w.type == 2) g4hd::logits<g4hd::Q4>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
             else g4hd::logits<g4hd::Q6>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
         }
     }
@@ -3207,7 +2708,7 @@ struct Engine {
             CK(cudaEventCreateWithFlags(&ev_next, cudaEventDisableTiming));
         }
         // the CPU lane
-        if (cpu_threads < 0) cpu_threads = std::max(1, (int) std::thread::hardware_concurrency() / 2);
+        if (cpu_threads < 0) cpu_threads = g4cpu::lane_threads();
         // a layer whose experts' types the CPU lane does not compute (MXFP4; any without a kernel): its experts off
         // the card read in place over PCIe by the GPU, the others' on the CPU - before, one such layer turned the
         // lane off for the whole model
@@ -3238,8 +2739,8 @@ struct Engine {
             // a driver or another program had taken the core of)
             pool = std::make_unique<g4cpu::Pool>(cpu_threads);
             pool->set_spin_us(kLaneSpin);
-            if (const char* v = std::getenv("MANTISSA_G4_REST")) rest_mode = std::max(0, std::min(std::atoi(v), 2));
-            rest_set(rest_mode);
+            strata_cpu_rest_wanted() = true;   // (measured on this engine; MANTISSA_CPU_REST=0: they spin)
+            resting = strata_cpu_rests() && g4cpu::rest_waits(true);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
             if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX"); v && std::atoi(v) <= 0) lane_prompt = 0;
             lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, chunk) : cpu_max_t;
@@ -3252,9 +2753,6 @@ struct Engine {
         dev_init();
         if (!attn_blocks && c.rot_swa / 2 <= 256 && c.rot_full / 2 <= 256)
             CK(cudaMalloc(&rope_tab, (size_t) 2 * cpu_max_t * 256 * sizeof(double2)));
-        for (int li = 0; li < n_trunk && !mla_at; ++li)
-            if (L[li].mla) mla_at = &spec.layers[li].attn;
-        if (mla_at) CK(cudaMalloc(&mla_tab, (size_t) cpu_max_t * std::max(1, mla_at->head_rope / 2) * sizeof(double2)));
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
         int widest = std::max(c.head_full, c.head_swa);
         for (const Layer& l : L) if (l.mla) widest = std::max(widest, 512);   // (its latent rows: mla_split)
@@ -3657,12 +3155,12 @@ struct Engine {
     }
     // What the load left free of the VRAM, known only at its end (the cache's margin is taken before the drafter's weights and
     // the decode's buffers), as more slots, beside the KV cache's: an expert in VRAM is one less for the CPU, pass after pass.
-    // MANTISSA_G4_VRAM_KEEP_MB: what stays free (none: no such slots)
-    int rest_at = 0, rest_n = 0;   // (where they begin in kv_ptr)
+    // MANTISSA_G4_VRAM_KEEP_MB: what stays free (default 200, or the margin when one is asked for)
     void cache_rest() {
         const char* v = std::getenv("MANTISSA_G4_VRAM_KEEP_MB");
-        if (!v || !*v || n_slots == 0 || attn_blocks || cls_size.empty()) return;
-        const size_t keep = (size_t) std::max(0, std::atoi(v)) << 20, sz = cls_size.back();
+        if (!v || !*v) v = std::getenv("MANTISSA_G4_VRAM_MARGIN_MB");
+        if (n_slots == 0 || attn_blocks || cls_size.empty()) return;
+        const size_t keep = (size_t) (v && *v ? std::max(0, std::atoi(v)) : 200) << 20, sz = cls_size.back();
         CK(cudaStreamSynchronize(s));
         size_t free0 = 0, free1 = 0, total = 0;
         CK(cudaMemGetInfo(&free0, &total));
@@ -3672,8 +3170,6 @@ struct Engine {
         if (n > 0) {
             CK(cudaMemsetAsync(p, 0, (size_t) n * sz, s));
             CK(cudaStreamSynchronize(s));
-            rest_at = (int) kv_ptr.size();
-            rest_n = n;
             const int at = n_slots;
             for (int i = 0; i < n; ++i) { kv_ptr.push_back(p + (size_t) i * sz); kv_pos.push_back(INT_MAX / 2); }
             n_slots += n;
@@ -3691,9 +3187,6 @@ struct Engine {
         CK(cudaMemGetInfo(&free1, &total));
         std::fprintf(stderr, "gemma4: %d more slots in the VRAM the load left: %.0f MiB free, now %.0f of %.0f\n", n, free0 / 1048576.0,
                      free1 / 1048576.0, total / 1048576.0);
-    }
-    void rest_use(bool on) {   // (a test's switch: from the next pass on, kv_fit does it)
-        for (int i = 0; i < rest_n; ++i) kv_pos[(size_t) (rest_at + i)] = on ? INT_MAX / 2 : 0;
     }
     // before a pass whose last position is end - 1: the lent slots it may reach back to the KV cache, the ones far
     // past it lent again
@@ -4105,209 +3598,15 @@ struct Engine {
 
     // the CPU lane's part of a layer: jobs (expert, token, weight) from host memory; h_moe [T][E] gets their sum
     using CpuJob = g4cpu::ExpertLane::Job;
-    std::vector<g4cpu::Q8> ln_zq, ln_aq;
-    std::vector<char> ln_need;
-    std::vector<float> ln_gu, ln_act, ln_y;
-    std::vector<int> ln_grp_of, ln_grp_start, ln_ord;
-    static constexpr int kLaneGroups = 512;   // (a layer's distinct CPU experts in one pass: at most cpu_max_t K)
-    std::unique_ptr<std::atomic<int>[]> ln_left{new std::atomic<int>[kLaneGroups]};
-    std::atomic<uint64_t> ln_sink{0};
-    // (a trial, to come out: the lane's rows and activation as they were)
-    bool old_rows = false;
-    void lane_rows_of(int type, const uint8_t* W, size_t rb, int r0, int r1, const g4cpu::Q8* const* xs, int nx, float* const* os) {
-        if (old_rows) strata::moe_old::cpu::rows_multi(type, W, rb, r0, r1, (const strata::moe_old::cpu::Q8* const*) xs, nx, os);
-        else g4cpu::rows_multi(type, W, rb, r0, r1, xs, nx, os);
-    }
-    void lane_act(const float* g, const float* u, float* out, int n) {
-        if (!old_rows) { g4cpu::gate_up(g, u, out, n, c.silu); return; }
-        for (int i = 0; i < n; ++i) {
-            const float x = g[i];
-            out[i] = (c.silu ? x / (1.0f + std::exp(-x)) : 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))) * u[i];
-        }
-    }
     g4cpu::ExpertLane lane;
-    bool lane_one = true;   // (a trial's switch: the layer in one batch of long items, or as below)
     void cpu_experts_run(int li, const std::vector<CpuJob>& jobs, int T) {
-        Layer& l = L[li];
-        if (lane_one && !old_rows) {
-            const size_t gr = strata::ggml_row_bytes(l.gu_type, c.n_embd);
-            const int F = (int) (l.gu_bytes / gr / 2);
-            lane.run(*pool, {l.host_gu, l.host_dn, l.gu_bytes, l.dn_bytes, gr, strata::ggml_row_bytes(l.dn_type, F), l.gu_type, l.dn_type, c.n_embd, F, c.silu},
-                     jobs, T, h_z, h_moe);
-            cpu_experts += (long) jobs.size();
-            return;
-        }
-        const int E = c.n_embd;
-        const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
-        const size_t gu_rb = strata::ggml_row_bytes(l.gu_type, E), dn_rb = strata::ggml_row_bytes(l.dn_type, ffe);
-        double tp = lane_prof ? now_s() : 0;
-        auto ph = [&](int k) { if (lane_prof) { const double t = now_s(); lane_ph[k] += t - tp; tp = t; } };
-        // (the buffers kept from layer to layer: a layer's allocations cost the lane as much as a small expert)
-        if ((int) ln_zq.size() < T) ln_zq.resize(T);
-        std::vector<g4cpu::Q8>& zq = ln_zq;
-        std::vector<char>& need = ln_need;
-        need.assign(T, 0);
-        for (auto& j : jobs) need[j.t] = 1;
-        for (int t = 0; t < T; ++t)
-            if (need[t]) {
-                zq[t].blocks = old_rows || g4cpu::reads_blocks(l.gu_type);
-                g4cpu::quantize(h_z + (size_t) t * E, E, zq[t]);
-            }
-        ph(0);
-        const int nj = (int) jobs.size();
-        std::vector<float>&gu = ln_gu, &act = ln_act, &y = ln_y;
-        gu.resize((size_t) nj * 2 * ffe);
-        act.resize((size_t) nj * ffe);
-        y.resize((size_t) nj * E);
-        constexpr int RC = 64;   // rows a work item
-        const int c1 = (2 * ffe + RC - 1) / RC, c2 = (E + RC - 1) / RC;
-        // the jobs of one expert in one work item, one after another over the same rows: an expert two tokens of a
-        // pass picked (a verify pass of the MTP drafter's guesses) is read from host memory once, its rows still in
-        // the core's cache for the second (each job's own sums as before: the same numbers)
-        std::vector<int>&grp_of = ln_grp_of, &grp_start = ln_grp_start;
-        grp_start.clear();
-        {
-            std::vector<int>& ord = ln_ord;
-            ord.resize(nj);
-            for (int j = 0; j < nj; ++j) ord[j] = j;
-            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return jobs[a].e < jobs[b].e; });
-            grp_of = ord;
-            for (int i = 0; i < nj; ++i)
-                if (i == 0 || jobs[ord[i]].e != jobs[ord[i - 1]].e) grp_start.push_back(i);
-            grp_start.push_back(nj);
-        }
-        const int ng = (int) grp_start.size() - 1;
-        if ((int) ln_aq.size() < nj) ln_aq.resize(nj);
-        std::vector<g4cpu::Q8>& aq = ln_aq;
-        auto down_item = [&](int it) {
-            const int gi = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
-            const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
-            const g4cpu::Q8* xs[16];
-            float* os[16];
-            for (int k0 = 0; k0 < nq; k0 += 16) {
-                const int nk = std::min(16, nq - k0);
-                for (int k = 0; k < nk; ++k) {
-                    const int j = grp_of[q0 + k0 + k];
-                    xs[k] = &aq[j];
-                    os[k] = y.data() + (size_t) j * E + r0;
-                }
-                const uint8_t* W = l.host_dn + (size_t) jobs[grp_of[q0]].e * l.dn_bytes;
-                lane_rows_of(l.dn_type, W, dn_rb, r0, r1, xs, nk, os);
-            }
-        };
-        bool one = false;   // (the down rows in the same batch as the gate / up rows)
-        if (ffe % 256 != 0 && ffe % RC == 0) {
-            // one phase for gate, up, GELU and the quantizing: an item takes RC rows of the gate and the same of the
-            // up, so their activations and those 32-blocks' int8 are its own (the down's input has no 256-blocks to
-            // wait for: ffe is not a multiple of 256) - a wait of the pool less a layer, the same numbers
-            for (int j = 0; j < nj; ++j) {
-                g4cpu::Q8& q = aq[j];
-                q.n = ffe;
-                q.x = act.data() + (size_t) j * ffe;
-                q.q.resize((size_t) ffe);
-                q.d.resize(ffe / 32);
-                q.sum.resize(ffe / 32);
-                q.qsum.resize(ffe / 32);
-            }
-            const int ch = ffe / RC;
-            auto gu_item = [&](int it) {
-                const int gi = it / ch, r0 = (it % ch) * RC;
-                const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
-                const g4cpu::Q8* xs[16];
-                float* og[16];
-                float* ou[16];
-                for (int k0 = 0; k0 < nq; k0 += 16) {
-                    const int nk = std::min(16, nq - k0);
-                    for (int k = 0; k < nk; ++k) {
-                        const int j = grp_of[q0 + k0 + k];
-                        xs[k] = &zq[jobs[j].t];
-                        og[k] = gu.data() + (size_t) j * 2 * ffe + r0;
-                        ou[k] = gu.data() + (size_t) j * 2 * ffe + ffe + r0;
-                    }
-                    const uint8_t* W = l.host_gu + (size_t) jobs[grp_of[q0]].e * l.gu_bytes;
-                    lane_rows_of(l.gu_type, W, gu_rb, r0, r0 + RC, xs, nk, og);
-                    lane_rows_of(l.gu_type, W, gu_rb, ffe + r0, ffe + r0 + RC, xs, nk, ou);
-                }
-                for (int k = 0; k < nq; ++k) {
-                    const int j = grp_of[q0 + k];
-                    const float* g = gu.data() + (size_t) j * 2 * ffe;
-                    float* a = act.data() + (size_t) j * ffe;
-                    lane_act(g + r0, g + ffe + r0, a + r0, RC);
-                    g4cpu::quantize_blocks(a, r0 / 32, (r0 + RC) / 32, aq[j]);
-                }
-            };
-            if (ng <= kLaneGroups) {
-                // one batch for the layer (Basalt's, as the Qwen4 engine's pool): every gate / up item is taken
-                // before any down item, and a down item whose expert's activations are not all in yet reads its own
-                // rows into the cache while it waits - no wait for the slowest gate / up item with the bus idle, and
-                // no second wake of the workers
-                one = true;
-                for (int gi = 0; gi < ng; ++gi) ln_left[gi].store(ch, std::memory_order_relaxed);
-                const int ngu = ng * ch;
-                pool->run(ngu + ng * c2, [&](int it) {
-                    if (it < ngu) {
-                        gu_item(it);
-                        ln_left[it / ch].fetch_sub(1, std::memory_order_acq_rel);
-                        return;
-                    }
-                    const int k = it - ngu, gi = k / c2;
-                    if (ln_left[gi].load(std::memory_order_acquire) != 0) {
-                        const int r0 = (k % c2) * RC, r1 = std::min(E, r0 + RC);
-                        const uint8_t* W = l.host_dn + (size_t) jobs[grp_of[grp_start[gi]]].e * l.dn_bytes;
-                        uint64_t acc = 0;
-                        for (size_t o = (size_t) r0 * dn_rb; o < (size_t) r1 * dn_rb; o += 64) {
-                            acc += *(const volatile uint64_t*) (W + o);
-                            if ((o & 4095) == 4032 && ln_left[gi].load(std::memory_order_relaxed) == 0) break;
-                        }
-                        ln_sink.fetch_add(acc, std::memory_order_relaxed);
-                        while (ln_left[gi].load(std::memory_order_acquire) != 0) G4_PAUSE();
-                    }
-                    down_item(k);
-                });
-            } else {
-                pool->run(ng * ch, gu_item);
-            }
-            ph(1);
-        } else {
-            // (a group's jobs through rows_multi: the expert's rows unpacked once for all its tokens, the same sums)
-            pool->run(ng * c1, [&](int it) {
-                const int gi = it / c1, r0 = (it % c1) * RC, r1 = std::min(2 * ffe, r0 + RC);
-                const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
-                const g4cpu::Q8* xs[16];
-                float* os[16];
-                for (int k0 = 0; k0 < nq; k0 += 16) {
-                    const int nk = std::min(16, nq - k0);
-                    for (int k = 0; k < nk; ++k) {
-                        const int j = grp_of[q0 + k0 + k];
-                        xs[k] = &zq[jobs[j].t];
-                        os[k] = gu.data() + (size_t) j * 2 * ffe + r0;
-                    }
-                    const uint8_t* W = l.host_gu + (size_t) jobs[grp_of[q0]].e * l.gu_bytes;
-                    lane_rows_of(l.gu_type, W, gu_rb, r0, r1, xs, nk, os);
-                }
-            });
-            ph(1);
-            pool->run(nj, [&](int j) {   // (each job's GELU and quantizing, in parallel)
-                const float* g = gu.data() + (size_t) j * 2 * ffe;
-                float* a = act.data() + (size_t) j * ffe;
-                lane_act(g, g + ffe, a, ffe);
-                aq[j].blocks = old_rows || g4cpu::reads_blocks(l.dn_type);
-                g4cpu::quantize(a, ffe, aq[j]);
-            });
-        }
-        ph(2);
-        if (!one) pool->run(ng * c2, down_item);
-        ph(3);
-        std::memset(h_moe, 0, (size_t) T * E * 4);
-        for (int j = 0; j < nj; ++j) {
-            float* m = h_moe + (size_t) jobs[j].t * E;
-            g4cpu::add_scaled(m, y.data() + (size_t) j * E, jobs[j].w, E);
-        }
-        ph(4);
-        cpu_experts += nj;
+        const Layer& l = L[li];
+        const size_t gr = strata::ggml_row_bytes(l.gu_type, c.n_embd);
+        const int F = (int) (l.gu_bytes / gr / 2);
+        lane.run(*pool, {l.host_gu, l.host_dn, l.gu_bytes, l.dn_bytes, gr, strata::ggml_row_bytes(l.dn_type, F), l.gu_type, l.dn_type, c.n_embd, F, c.silu},
+                 jobs, T, h_z, h_moe);
+        cpu_experts += (long) jobs.size();
     }
-    bool lane_prof = false;
-    double lane_ph[5] = {};
     // MANTISSA_G4_LANE_BENCH=1: the CPU lane alone, at load - a layer's n random experts for one token, called back to
     // back and a GPU layer's ~0.5 ms apart, with the workers' spin before they sleep at 0 and its default; and host
     // memory's read speed with the lane's threads.  What a decode's CPU part costs, without the GPU.
@@ -4400,8 +3699,6 @@ struct Engine {
             for (int gap_us : {0, 500})
                 for (int ne : {3, 6}) {
                     pool->set_spin_us(spin);
-                    std::fill(lane_ph, lane_ph + 5, 0.0);
-                    lane_prof = true;
                     double tot = 0, bytes = 0;
                     const int iters = 150;
                     for (int it = 0; it < iters + 10; ++it) {
@@ -4417,19 +3714,15 @@ struct Engine {
                             const double t = now_s();
                             while (now_s() - t < gap_us * 1e-6) std::this_thread::yield();
                         }
-                        if (it == 10) { std::fill(lane_ph, lane_ph + 5, 0.0); tot = 0; bytes = 0; }
+                        if (it == 10) { tot = 0; bytes = 0; }
                         const double t0 = now_s();
                         cpu_experts_run(li, jobs, 1);
                         tot += now_s() - t0;
                         bytes += (double) ne * (L[li].gu_bytes + L[li].dn_bytes);
                     }
-                    lane_prof = false;
                     std::fprintf(stderr,
-                                 "lane bench: spin %d us, gap %d us, %d experts: %.3f ms a call, %.3f an expert, %.1f GB/s"
-                                 " (quantize %.3f, gate/up %.3f, gelu %.3f, down %.3f, sum %.3f ms)\n",
-                                 spin, gap_us, ne, tot / iters * 1e3, tot / iters / ne * 1e3, bytes / tot / 1e9,
-                                 lane_ph[0] / iters * 1e3, lane_ph[1] / iters * 1e3, lane_ph[2] / iters * 1e3,
-                                 lane_ph[3] / iters * 1e3, lane_ph[4] / iters * 1e3);
+                                 "lane bench: spin %d us, gap %d us, %d experts: %.3f ms a call, %.3f an expert, %.1f GB/s\n",
+                                 spin, gap_us, ne, tot / iters * 1e3, tot / iters / ne * 1e3, bytes / tot / 1e9);
                 }
         pool->set_spin_us(kLaneSpin);
     }
@@ -4452,274 +3745,8 @@ struct Engine {
     int32_t* d_sid = nullptr;
     cudaStream_t ss = nullptr;
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
-    // Experts off the card copied to it while a decode pass runs (Moves, move_serve).  MANTISSA_G4_SPLIT=1: part of a
-    // layer's come over PCIe while the CPU computes the others, at most MANTISSA_G4_SPLIT_MAX (Split); 2 .. 100: always
-    // that % of them.
-    // MANTISSA_G4_AHEAD=N: up to N of the next layer's likely ones are copied while this one runs.  Neither changes what
-    // is computed, only where.
-    int split_pct = 0, split_max = 0, ahead_max = 0, split_now = 0, ahead_now = 0, kern_now = 0;
-    float* d_spg = nullptr;                          // [n_layers][2] (Split::gpu)
-    unsigned long long* d_when = nullptr;
-    int32_t* d_ssid = nullptr;
-    uint8_t* mv_vram = nullptr;
-    Mover mover;                                     // (slots: the picked layer's, then the next one's, two sets)
-    Moves* moves = nullptr;
-    unsigned long long* d_atab = nullptr;            // [2][n_expert]
-    float* d_ahl = nullptr;
-    int32_t* d_spl = nullptr;
-    std::vector<__half*> guess_w;                    // (k_guess_weights; null: no guess after this layer)
-    bool ahead_after(int li) const { return ahead_now > 0 && li < (int) guess_w.size() && guess_w[li]; }
-    std::thread move_thr;
-    std::atomic<bool> move_nap{false}, move_on{false};
-    // us = at + per x over the last few thousand (x, us): how long the CPU, or a burst of copies, takes over x MB
-    struct LineFit {
-        double n = 0, x = 0, y = 0, xx = 0, xy = 0;
-        void put(double a, double us, double w = 1.0) {
-            constexpr double kKeep = 0.9995;
-            n = n * kKeep + w; x = x * kKeep + w * a; y = y * kKeep + w * us;
-            xx = xx * kKeep + w * a * a; xy = xy * kKeep + w * a * us;
-        }
-        void seed(double at, double per) { put(4.0, at + 4.0 * per, 50.0); put(40.0, at + 40.0 * per, 50.0); }
-        void line(double& at, double& per) const {
-            const double d = n * xx - x * x;
-            per = d > 1e-6 * n * xx ? (n * xy - x * y) / d : 0.0;
-            at = (y - per * x) / n;
-            if (per <= 0.0 || at < 0.0) { at = 0.0; per = y / x; }
-        }
-        void take(double a, double us) {   // (a thread the system stopped for a while says nothing)
-            double at, per;
-            line(at, per);
-            put(a, std::min(us, 3.0 * (at + per * a)));
-        }
-        void to(float* c) const {
-            double at, per;
-            line(at, per);
-            std::atomic_ref<float>(c[0]).store((float) at, std::memory_order_relaxed);
-            std::atomic_ref<float>(c[1]).store((float) per, std::memory_order_relaxed);
-        }
-    };
-    LineFit cpu_fit, copy_fit;   // (the bell's thread's, the mover's)
-    std::vector<uint8_t> cpu_seen;
-    std::atomic<long> mv_n{0}, mv_bursts{0}, mv_us{0}, mv_call_us{0}, mv_late{0};
-    // What the split takes off a layer with r experts off the card, us, as k_route_dev decides it; and whether a pass of
-    // T tokens gets it: not where that is less than its own launches (a layer's 3, some 5 us each)
-    std::array<float, 9> split_us;
-    double split_saves(int r, const Layer& l) const {
-        const float* k = moves->cost;
-        const double mb = (double) (l.gu_bytes + l.dn_bytes) * 1e-6, all = r ? k[0] + r * mb * k[1] : 0.0;
-        double least = all;
-        for (int p = 1; p <= std::min(r, split_max); ++p)
-            least = std::min(least, std::max(p < r ? k[0] + (r - p) * mb * k[1] : 0.0, k[2] + p * mb * k[3]));
-        return all - least;
-    }
-    bool split_on(int T) const { return split_now > 1 || (split_now == 1 && T < (int) split_us.size() && split_us[T] > 15.0f * n_trunk); }
-    void move_ways(int split, int ahead, int kern) {   // (for the passes from here on)
-        kern_now = split > 0 ? kern : 0;
-        split_now = mover.n && split_max ? split : 0;
-        ahead_now = mover.n ? std::min(ahead, ahead_max) : 0;
-        move_on.store((split_now > 0 && !kern_now) || ahead_now > 0);
-    }
-    bool move_takes(const Layer& l) const {
-        return !l.dense && l.pinned && l.cpu_ok && l.gu_bytes % 16 == 0 && l.dn_bytes % 16 == 0;
-    }
-    void move_init() {
-        if (const char* v = std::getenv("MANTISSA_G4_SPLIT")) split_pct = std::max(0, std::min(std::atoi(v), 100));
-        if (const char* v = std::getenv("MANTISSA_G4_AHEAD")) ahead_max = std::max(0, std::min(std::atoi(v), kMoveMax));
-        if (split_pct > 0) {
-            const char* v = std::getenv("MANTISSA_G4_SPLIT_MAX");
-            split_max = std::max(1, std::min(v ? std::atoi(v) : 6, kMoveMax));
-        }
-        const int n = split_max + 2 * ahead_max;
-        if (n == 0 || slot_bytes == 0 || cpu_threads == 0) return;
-        if (cudaMalloc(&mv_vram, (size_t) n * slot_bytes) != cudaSuccess) {
-            cudaGetLastError();
-            mv_vram = nullptr;
-            return;
-        }
-        const int NE = c.n_expert;
-        mover.base = (unsigned long long) mv_vram;
-        mover.slot = slot_bytes;
-        mover.n = n;
-        CK(cudaMalloc(&mover.want, (size_t) n * 4));
-        CK(cudaMalloc(&mover.got, (size_t) n * 4));
-        CK(cudaMalloc(&mover.tag, 8));
-        CK(cudaMalloc(&mover.count, kMoveCounts * 8));
-        CK(cudaMemset(mover.want, 0xff, (size_t) n * 4));
-        CK(cudaMemset(mover.got, 0, (size_t) n * 4));
-        CK(cudaMemset(mover.tag, 0, 8));
-        CK(cudaMemset(mover.count, 0, kMoveCounts * 8));
-        CK(cudaHostAlloc(&moves, sizeof(Moves), cudaHostAllocMapped));
-        std::memset(moves, 0, sizeof(Moves));
-        split_us.fill(1e4f);         // (tried first)
-        cpu_fit.seed(10.0, 20.0);    // (first guesses: 50 GB/s, 24 GB/s)
-        copy_fit.seed(80.0, 41.0);
-        cpu_fit.to(moves->cost);
-        copy_fit.to(moves->cost + 2);
-        CK(cudaHostGetDevicePointer((void**) &mover.mail, moves, 0));
-        CK(cudaMalloc(&d_atab, (size_t) 2 * NE * 8));
-        CK(cudaMalloc(&d_ahl, (size_t) cpu_max_t * NE * 4));
-        CK(cudaMalloc(&d_spl, (size_t) 2 * kMoveMax * 4));
-        guess_w.assign((size_t) c.n_layers, nullptr);
-        for (int li = 0; ahead_max > 0 && li + 1 < n_trunk; ++li) {
-            const Layer &l = L[li], &n = L[li + 1];
-            if (l.dense || !move_takes(n) || l.router.type != 0 || n.router.type != 0) continue;
-            CK(cudaMalloc(&guess_w[li], (size_t) NE * c.n_embd * 2));
-            k_guess_weights<<<NE, 256, 0, s>>>((const float*) n.router.p, c.gemma ? n.router_scale : n.ffn_norm,
-                                               c.gemma ? l.router_scale : l.ffn_norm, c.n_embd, NE, guess_w[li]);
-        }
-        CK(cudaStreamSynchronize(s));
-        CK(cudaMalloc(&d_ssid, (size_t) kMoveMax * 4));
-        CK(cudaMalloc(&d_when, 3 * 8));
-        CK(cudaMalloc(&d_spg, (size_t) c.n_layers * 2 * 4));
-        {
-            std::vector<float> g((size_t) c.n_layers * 2);
-            for (int i = 0; i < c.n_layers; ++i) { g[2 * i] = 300.0f; g[2 * i + 1] = 45.0f; }   // (first guesses)
-            CK(cudaMemcpy(d_spg, g.data(), g.size() * 4, cudaMemcpyHostToDevice));
-        }
-        if (!ss) {
-            int dev = 0;
-            CK(cudaGetDevice(&dev));
-            CK(cudaDeviceGetAttribute(&stage_blocks, cudaDevAttrMultiProcessorCount, dev));
-            stage_blocks = std::max(1, stage_blocks);
-            CK(cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking));
-            CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
-        }
-        if (const char* v = std::getenv("MANTISSA_G4_SPLIT_KERNEL")) kern_now = std::atoi(v);
-        move_ways(split_pct, ahead_max, kern_now);
-        std::fprintf(stderr, "gemma4: a decode pass's missing experts copied to the card too: %d%% of a layer's (%d at most), "
-                             "%d of the next one's ahead (%.0f MiB of slots)\n", split_pct, split_max, ahead_max,
-                     (double) n * slot_bytes / 1048576.0);
-    }
-    // The mover: the experts the GPU asks for (Moves) into their slots, each followed by its tag, on a stream of their
-    // own.  It spins while passes come, as the bell's thread does, then naps.
-    void move_serve(int dev) {
-        using clk = std::chrono::steady_clock;
-        CK(cudaSetDevice(dev));
-        cudaStream_t cp = nullptr;
-        cudaEvent_t ev = nullptr;
-        CK(cudaStreamCreateWithFlags(&cp, cudaStreamNonBlocking));
-        CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
-        constexpr uint32_t kTags = 4096;   // (far more than are ever on their way)
-        uint32_t *tags = nullptr, at = 0;
-        CK(cudaHostAlloc(&tags, kTags * 4, 0));
-        const auto word = [](uint32_t& x) { return std::atomic_ref<uint32_t>(x).load(std::memory_order_acquire); };
-        uint32_t did_split = 0, did_ahead = 0, seen = bell_wakes.load();
-        std::vector<uint32_t> sent((size_t) mover.n, 0);   // each slot's last
-        // Guesses go two at a time, the likeliest first, and only until their layer is picked: what is on its way cannot
-        // be taken back, and the experts a layer does need would wait behind it.
-        constexpr int kGuesses = 2, kEvents = 64;
-        struct { int layer, n, at; uint32_t tag; int32_t e[kMoveMax], to[kMoveMax]; } next{};
-        std::array<cudaEvent_t, kEvents> evs{};
-        for (auto& e : evs) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-        unsigned first = 0, last = 0;   // the events of the copies on their way: first .. last - 1
-        double alone = 0;               // the MB on their way, when they were asked for at once
-        auto busy = clk::now(), t0 = busy;
-        const auto begin = [&](clk::time_point t, double mb) {
-            alone = first == last ? mb : 0.0;
-            if (first == last) { t0 = t; ++mv_bursts; }
-        };
-        const auto send = [&](const Layer& l, int e, int sl, uint32_t tag) {
-            sent[sl] = tag;
-            uint8_t* to = mv_vram + (size_t) sl * slot_bytes;
-            CK(cudaMemcpyAsync(to, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cp));
-            CK(cudaMemcpyAsync(to + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cp));
-            tags[at] = tag;
-            CK(cudaMemcpyAsync(mover.got + sl, tags + at, 4, cudaMemcpyHostToDevice, cp));
-            at = (at + 1) % kTags;
-            ++mv_n;
-        };
-        const auto sent_off = [&](clk::time_point t) {
-            CK(cudaEventRecord(evs[last++ % kEvents], cp));
-            busy = clk::now();
-            mv_call_us += (long) std::chrono::duration_cast<std::chrono::microseconds>(busy - t).count();
-        };
-        const auto good = [&](int li, int e, int sl) {
-            return li >= 0 && li < c.n_layers && move_takes(L[li]) && e >= 0 && e < c.n_expert && sl >= 0 && sl < mover.n;
-        };
-        for (unsigned spins = 0;;) {
-            if (const uint32_t x = word(moves->split_tag); x != did_split) {
-                did_split = x;
-                const auto t = clk::now();
-                const int li = (int) moves->split_layer, n = std::min((int) moves->split_n, kMoveMax);
-                int m = 0;
-                for (int i = 0; i < n; ++i) m += good(li, moves->split_e[i], moves->split_at[i]) && sent[moves->split_at[i]] != moves->split_want[i];
-                busy = t;
-                if (!m) continue;
-                begin(t, m * (double) (L[li].gu_bytes + L[li].dn_bytes) * 1e-6);
-                for (int i = 0; i < n; ++i) {
-                    const int e = moves->split_e[i], sl = moves->split_at[i];
-                    if (good(li, e, sl) && sent[sl] != moves->split_want[i]) send(L[li], e, sl, moves->split_want[i]);
-                }
-                sent_off(t);
-                continue;
-            }
-            if (const uint32_t x = word(moves->ahead_tag); x != did_ahead) {
-                did_ahead = x;
-                mv_late += next.n - next.at;
-                next.layer = (int) moves->ahead_layer;
-                next.n = std::min((int) moves->ahead_n, kMoveMax);
-                next.at = 0;
-                next.tag = x;
-                std::copy(moves->ahead_e, moves->ahead_e + kMoveMax, next.e);
-                std::copy(moves->ahead_at, moves->ahead_at + kMoveMax, next.to);
-            }
-            if (next.at < next.n) {
-                if (word(moves->picked) >= (uint32_t) (next.layer + 1)) {
-                    mv_late += next.n - next.at;
-                    next.at = next.n;
-                } else if (last - first < (unsigned) kGuesses) {
-                    const auto t = clk::now();
-                    const int i = next.at++;
-                    if (good(next.layer, next.e[i], next.to[i])) {
-                        const Layer& l = L[next.layer];
-                        begin(t, (double) (l.gu_bytes + l.dn_bytes) * 1e-6);
-                        send(l, next.e[i], next.to[i], next.tag);
-                        sent_off(t);
-                    }
-                    continue;
-                }
-            }
-            const bool flying = first != last;
-            if (flying) {   // (asking also sends off what Windows still holds back)
-                const cudaError_t q = cudaEventQuery(evs[first % kEvents]);
-                if (q != cudaErrorNotReady) {
-                    CK(q);
-                    if (++first == last) {
-                        const double us = std::chrono::duration<double, std::micro>(clk::now() - t0).count();
-                        mv_us += (long) us;
-                        if (alone > 0.0) {
-                            copy_fit.take(alone, us + 30.0);   // (and the card's own work on them)
-                            copy_fit.to(moves->cost + 2);
-                        }
-                    }
-                    continue;
-                }
-            }
-            if (!flying) {   // (a layer's own request ends the rest at once; a guess's, some 10 us late, is in time still)
-                if (resting) g4cpu::wait_turn(&moves->split_tag, did_split);
-                else for (int i = 0; i < 4; ++i) G4_PAUSE();
-            }
-            if (bell_stop.load(std::memory_order_relaxed)) break;
-            if ((++spins & 63u) != 0) continue;
-            const auto now = clk::now();
-            if (const uint32_t wk = bell_wakes.load(); wk != seen) {
-                seen = wk;
-                if (move_on.load()) busy = now;
-            }
-            if (flying || now - busy < std::chrono::milliseconds(20)) continue;
-            std::unique_lock<std::mutex> lk(bell_mu);
-            move_nap.store(true);
-            bell_cv.wait_for(lk, std::chrono::milliseconds(5), [&] {
-                return bell_stop.load() || (move_on.load() && bell_wakes.load() != seen);
-            });
-            move_nap.store(false);
-        }
-        cudaStreamSynchronize(cp);
-    }
     // before the cache is sized: the staging slots' VRAM, when a layer needs them
     void stage_init() {
-        move_init();
         bool gpu_only = false;   // (a layer the CPU lane does not compute: all its missing experts come this way)
         for (const Layer& l : L) gpu_only |= !l.dense && l.pinned && !lane_types(l);
         const int n = gpu_only ? 2 * c.n_used : 0;
@@ -4735,11 +3762,9 @@ struct Engine {
         CK(cudaGetDevice(&dev));
         CK(cudaDeviceGetAttribute(&stage_blocks, cudaDevAttrMultiProcessorCount, dev));
         stage_blocks = std::max(1, stage_blocks);
-        if (!ss) {
-            CK(cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking));
-            CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
-        }
+        CK(cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
         std::fprintf(stderr, "gemma4: experts off the card copied over PCIe into %d staging slots (%.0f MiB), beside the cached ones\n", n,
                      (double) n * slot_bytes / 1048576.0);
     }
@@ -4758,7 +3783,7 @@ struct Engine {
     // the decode passes' CUDA graphs (forward), by tokens and logits; gmode while one is captured
     bool gmode = false;
     int *d_pos = nullptr, *h_pos = nullptr, *h_pos_d = nullptr;
-    std::unordered_map<long long, cudaGraphExec_t> gexec;
+    std::unordered_map<int, cudaGraphExec_t> gexec;
     // a decode pass's attention in up to kAttnSplits blocks a (head, token)
     static constexpr int kAttnSplits = 32;
     float* attn_part = nullptr;
@@ -4875,11 +3900,6 @@ struct Engine {
         CK(cudaHostAlloc(&h_pos, 4, cudaHostAllocMapped));
         CK(cudaHostGetDevicePointer((void**) &h_pos_d, h_pos, 0));
         bell_thr = std::thread([this] { bell_serve(); });
-        if (mover.n) {
-            int dev = 0;
-            CK(cudaGetDevice(&dev));
-            move_thr = std::thread([this, dev] { move_serve(dev); });
-        }
         dev_ok = true;
         std::fprintf(stderr, "gemma4: a decode pass's experts picked on the GPU, the ones not cached computed by the CPU "
                              "while it runs\n");
@@ -4893,26 +3913,11 @@ struct Engine {
             bell_cv.notify_all();
         }
         bell_thr.join();
-        if (move_thr.joinable()) move_thr.join();
     }
     ~Engine() { dev_stop(); }
-    // MANTISSA_G4_REST: what the CPU's threads do while they wait for the GPU or for each other.  0: spin; 1: rest (UMWAIT,
-    // where the CPU has it); 2: the lane's workers at the clock that saves power too.  A laptop's CPU and GPU share their
-    // power, and with less of it the GPU's memory runs slower.  Between passes only.
-    int rest_mode = 0, rest_now = 0;
-    std::atomic<bool> resting{false};
-    void threads_set(int n) {   // (a trial's switch, between two requests: the lane of n threads)
-        if (!pool || n <= 0 || n == pool->size()) return;
-        pool = std::make_unique<g4cpu::Pool>(n);
-        pool->set_spin_us(kLaneSpin);
-        if (rest_now > 1) pool->place(g4cpu::Place::Saving);
-    }
-    void rest_set(int mode) {
-        if (mode == rest_now || !pool) return;
-        rest_now = mode;
-        resting = g4cpu::rest_waits(mode > 0);
-        pool->place(mode > 1 ? g4cpu::Place::Saving : g4cpu::Place::Free);
-    }
+    // The CPU's threads rest while they wait for the GPU or for each other (UMWAIT, cpu_rest.hpp) instead of spinning: a
+    // laptop's CPU and GPU share their power, and with less of it the GPU's memory runs slower.
+    bool resting = false;
     cudaEvent_t ev_done = nullptr;
     // the compute stream's end, as cudaStreamSynchronize, which keeps a core at its highest clock
     void card_done() {
@@ -4928,9 +3933,9 @@ struct Engine {
     }
     void bell_wake() {
         bell_wakes.fetch_add(1);
-        if (bell_nap.load() || move_nap.load()) {
+        if (bell_nap.load()) {
             std::lock_guard<std::mutex> lk(bell_mu);
-            bell_cv.notify_all();
+            bell_cv.notify_one();
         }
     }
     // The host's side of the bell: a layer's pairs off the card on the CPU lane, their weighted sum into h_moe.  It
@@ -4953,16 +3958,7 @@ struct Engine {
                 if (lane_skip) std::memset(h_moe, 0, (size_t) T * c.n_embd * 4);   // (a timing test: wrong text)
                 else cpu_experts_run(li, jobs, T);
                 done.store(ticket, std::memory_order_release);
-                const double dt = now_s() - t0;
-                bell_cpu_s += dt;
-                ++bell_rings;
-                if (moves) {
-                    cpu_seen.assign((size_t) c.n_expert, 0);
-                    int n = 0;
-                    for (const CpuJob& j : jobs) n += !std::exchange(cpu_seen[(size_t) j.e], (uint8_t) 1);
-                    cpu_fit.take(n * (double) (L[li].gu_bytes + L[li].dn_bytes) * 1e-6, dt * 1e6);
-                    cpu_fit.to(moves->cost);
-                }
+                bell_cpu_s += now_s() - t0;
                 busy = clk::now();
                 continue;
             }
@@ -5014,7 +4010,6 @@ struct Engine {
         if (log_T > 0) {
             const int K = c.n_used, n = log_T * K;
             learn_cand.clear();
-            double saved = 0;
             for (int li = 0; li < n_trunk; ++li) {   // (a dev pass runs the model's layers, never the MTP block)
                 if (L[li].dense) continue;
                 ++epoch;
@@ -5028,7 +4023,6 @@ struct Engine {
                 }
                 std::sort(uniq, uniq + nu);
                 for (int j = 0; j < nu; ++j) count_use(li * c.n_expert + uniq[j]);
-                const long cpu0 = dev_cpu;
                 for (int j = 0; j < nu; ++j) {
                     const int key = li * c.n_expert + uniq[j];
                     const bool was = tab_now[key] != 0;
@@ -5037,9 +4031,7 @@ struct Engine {
                     if (where.count(key) != 0) { if (was) ++hits; continue; }
                     learn_cand.push_back(key);
                 }
-                if (split_now == 1 && move_takes(L[li])) saved += split_saves((int) (dev_cpu - cpu0), L[li]);
             }
-            if (split_now == 1 && log_T < (int) split_us.size()) split_us[log_T] += 0.1f * ((float) saved - split_us[log_T]);
             // the CPU's experts most used first over all layers: in the layers' order, dev_admit_max went to the
             // first few layers and the last ones never learned (tools/gemma4/cache_sim.py --lane: 37 -> 48% hits)
             std::stable_sort(learn_cand.begin(), learn_cand.end(), [&](int a, int b) { return score[a] > score[b]; });
@@ -5106,75 +4098,27 @@ struct Engine {
             tab_dev = tab_now;
         }
     }
-    // A layer's router in a dev pass, and the next one's guess
-    void dev_router(int li, int T, const float* in) {
-        const Layer& l = L[li];
-        if (l.router.type != 0 || T > 8) {
-            mv(l.router, in, rl, T);
-            return;
-        }
-        const __half* G = ahead_after(li) ? guess_w[li] : nullptr;
-        const int E = c.n_embd, NE = c.n_expert, blocks = ((G ? 2 : 1) * NE + 7) / 8;
-        const auto go = [&](auto t) {
-            strata::kernels::pdl::launch(k_routers<decltype(t)::value>, dim3(blocks), dim3(256), 0, s, (const float*) l.router.p, G, in, E, NE, rl, d_ahl);
-        };
-        switch (T) {
-        case 1: go(std::integral_constant<int, 1>{}); break;
-        case 2: go(std::integral_constant<int, 2>{}); break;
-        case 3: go(std::integral_constant<int, 3>{}); break;
-        case 4: go(std::integral_constant<int, 4>{}); break;
-        case 5: go(std::integral_constant<int, 5>{}); break;
-        case 6: go(std::integral_constant<int, 6>{}); break;
-        case 7: go(std::integral_constant<int, 7>{}); break;
-        default: go(std::integral_constant<int, 8>{}); break;
-        }
-    }
     // A layer's experts in a dev pass: from moe's input z (rt the router's logits in rl), the sum into moe.
     void dev_experts(int li, int T, float* moe_out, const std::function<void()>& while_cpu) {
         const Layer& l = L[li];
         const int E = c.n_embd, K = c.n_used, NE = c.n_expert;
-        const bool guessed = li > 0 && ahead_after(li - 1) && T <= 8;
-        Ahead ah;
-        if (ahead_after(li) && T <= 8) {
-            const int n = li + 1, par = n & 1;
-            ah = {ahead_now, split_max + par * ahead_max, n, d_ahl, d_ebias ? d_ebias + (size_t) n * NE : nullptr,
-                  d_tab + (size_t) n * NE, d_atab + (size_t) par * NE};
-        }
-        const unsigned long long* tb = guessed ? d_atab + (size_t) (li & 1) * NE : d_tab + (size_t) li * NE;
+        const unsigned long long* tb = d_tab + (size_t) li * NE;
         const bool pcie = l.pinned && !l.cpu_ok;
-        bool staged = stage && pcie && l.gu_bytes % 16 == 0 && l.dn_bytes % 16 == 0;
-        uint8_t* stage = this->stage;   // (the split's slots, when the copy's kernel fills them)
-        int n_stage = this->n_stage;
-        int32_t* d_sid = this->d_sid;
-        Split sp;
-        if (split_on(T) && move_takes(l)) {
-            sp = {0, split_max, split_now > 1 ? split_now * 0.01f : 0.0f, (float) (l.gu_bytes + l.dn_bytes) * 1e-6f, d_spl,
-                  d_spl + kMoveMax};
-            if (kern_now) {
-                sp.gpu = d_spg + 2 * li;
-                sp.when = d_when;
-                staged = true;
-                stage = mv_vram;
-                n_stage = split_max;
-                d_sid = d_ssid;
-            }
-        }
-        const int list2 = staged || sp.most ? dev_cap + 1 : 0;
-        strata::kernels::pdl::launch(k_route_dev, dim3(ah.n ? 2 : 1), dim3(256), 0, s, rl, T, NE, K, c.norm_topk ? 1 : 0, c.sigmoid ? 1 : 0,
+        const bool staged = stage && pcie && l.gu_bytes % 16 == 0 && l.dn_bytes % 16 == 0;
+        const int list2 = staged ? dev_cap + 1 : 0;
+        strata::kernels::pdl::launch(k_route_dev, dim3(1), dim3(256), 0, s, rl, T, NE, K, c.norm_topk ? 1 : 0, c.sigmoid ? 1 : 0,
                                       d_ebias ? d_ebias + (size_t) li * NE : nullptr, c.n_group, c.n_group_used,
                                       d_dscale + (size_t) li * NE, c.w_scale, tb,
                                       l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off,
-                                      pcie, list2, stage, slot_bytes, n_stage, d_sid,
-                                      guessed || sp.most || ah.n ? mover : Mover{}, sp, ah, guessed, z, E,
+                                      pcie, list2, stage, slot_bytes, n_stage, d_sid, z, E,
                                       li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
                                       m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
         mark(2);
         auto stage_on = [&](cudaStream_t st) {
             k_stage_experts<<<stage_blocks, 256, 0, st>>>(d_sid, d_ng, l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes,
-                                                          stage, slot_bytes, l.dn_off, sp);
+                                                          stage, slot_bytes, l.dn_off);
         };
-        const bool beside = staged && ss && kern_now != 1;
-        if (beside) {   // (the copy waits on the link, the kernels below on VRAM: side by side)
+        if (staged && ss) {   // (the copy waits on the link, the kernels below on VRAM: side by side)
             CK(cudaEventRecord(ev_fork, s));
             CK(cudaStreamWaitEvent(ss, ev_fork, 0));
             stage_on(ss);
@@ -5190,16 +4134,11 @@ struct Engine {
         };
         grouped(0, d_ng, T * K);
         if (staged) {
-            if (beside) CK(cudaStreamWaitEvent(s, ev_join, 0));
+            if (ss) CK(cudaStreamWaitEvent(s, ev_join, 0));
             else stage_on(s);
             grouped(list2, d_ng + 1, std::min(kRouteMaxE, T * K));
         }
-        if (sp.most && !sp.gpu) {
-            k_wait_landed<<<1, 32, 0, s>>>(d_ng, d_gptr + list2, d_gdptr + list2, l.host_gu, l.gu_bytes, l.host_dn,
-                                           l.dn_bytes, mover, sp);
-            grouped(list2, d_ng + 1, std::min(split_max, T * K));
-        }
-        strata::kernels::pdl::launch(k_moe_mix, dim3(T, 4), dim3(256), 0, s, d_pgpu, d_pw, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E, sp, d_ng);
+        strata::kernels::pdl::launch(k_moe_mix, dim3(T, 4), dim3(256), 0, s, d_pgpu, d_pw, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
     }
 
     void dump_vec(std::vector<float>& to, const float* dev, int n) {
@@ -5255,13 +4194,10 @@ struct Engine {
         // (a decode pass: its experts picked on the GPU, the ones not cached on the CPU while it runs - dev_learn)
         const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && nx_mode == 0;
         if (nx_mode == 1 && T != 1) die("an MTP guess of more than one token");
-        double t_host = now_s();
         if (dev_ok) dev_learn();
         if (dev_pass) {
-            dev_learn_s += now_s() - t_host;
             bell_wake();
             ++dev_passes;
-            t_host = now_s();
         }
         // A decode pass runs as a CUDA graph, captured once for its number of tokens and logits: its ~1,000 launches
         // become one, and its position is read on the device (d_pos).
@@ -5274,15 +4210,7 @@ struct Engine {
         std::vector<float> pick_w;
         // the layers l_from .. l_to - 1 over T rows of h at positions pos0 ..: the model's own (0 .. n_trunk - 1), or the
         // MTP block (n_trunk) - its catch-up after a pass, its guesses - which runs them with the host's routing
-        // a copy that is part of a pass.  In a graph by a kernel: a copy's node holds the copy engine's queue from the graph's
-        // launch until its turn comes, and the experts asked for while the graph runs (move_serve) would wait behind it
-        auto pass_copy = [&](void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
-            const size_t n = bytes / 4;
-            if (gmode) k_copy<<<(unsigned) std::min<size_t>((n + 255) / 256, 128), 256, 0, s>>>((uint32_t*) dst, (const uint32_t*) src, n);
-            else CK(cudaMemcpyAsync(dst, src, bytes, kind, s));
-        };
         auto layers = [&](int l_from, int l_to, int T, int pos0, bool dev_pass) {
-        const float* x_ready = nullptr;
         for (int li = l_from; li < l_to; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
@@ -5290,20 +4218,10 @@ struct Engine {
             chk_layer = li;
             // a dev pass's norms around the feed-forward in two kernels (k_g4_mid, k_g4_end)
             const bool fuse_norms = c.gemma && dev_pass && !l.dense && !l.mla && !attn_blocks;
-            const bool plain = chain_on && dev_pass && !c.gemma;   // (the other models': k_plain_mid, k_plain_end)
-            const float* x_in = x_ready;   // (h after this layer's norm, when the layer before left it)
-            x_ready = nullptr;
-            // the next layer's attention norm, for the kernel that ends this one (null: that layer runs it itself)
-            const float* wn = chain_on && dev_pass && li + 1 < l_to && !attn_blocks ? L[li + 1].attn_norm : nullptr;
             chk_what = "attention";
             // attention
             if (l.mla) {
                 strata::blocks::MlaCache& mc = l.mc;
-                const strata::core::AttnSpec& at = spec.layers[li].attn;
-                strata::blocks::MlaPass ready;
-                ready.normed = x_in;
-                if (chain_on && dev_pass && mla_tab && at.head_rope == mla_at->head_rope && at.rope.base == mla_at->rope.base)
-                    ready.angles = mla_tab;
                 if (T >= mm_min && !gmode && mla_prompt_ok(spec.layers[li].attn))
                     mla_prompt(li, T, pos0);
                 else if (!strata::blocks::mla_forward(
@@ -5311,7 +4229,7 @@ struct Engine {
                              nullptr, [&](const float* qlat, const float* qrope, float* olat, float scale) {
                                  return mla_split(spec.layers[li].attn, mc, qlat, qrope, olat, scale, T, pos0,
                                                   gmode ? max_ctx : pos0 + T, gmode ? d_pos : nullptr);
-                             }, &ready))
+                             }))
                     die("layer " + std::to_string(li) + ": the MLA block refused it");
                 if (check_on() && !gmode && T <= cpu_max_t) {   // (mla_split against the block's attention, the products alike)
                     if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, chk_buf, T, pos0, blk_scratch, s))
@@ -5331,10 +4249,10 @@ struct Engine {
                                      gmode ? d_pos : nullptr))
                     die("layer " + std::to_string(li) + ": the GQA block refused it");
             } else {
-                if (!x_in) rms(h, l.attn_norm, x, E, T);
+                rms(h, l.attn_norm, x, E, T);
                 if (l.has_v) mv_same({{&l.q, q}, {&l.k, kk}, {&l.v, vv}}, x, T);
                 else mv_same({{&l.q, q}, {&l.k, kk}}, x, T);
-                if (!l.has_v) pass_copy(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice);
+                if (!l.has_v) CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
                 const int n_rot = l.rot ? (l.swa ? c.rot_swa : c.rot_full) : 0;   // (0: a NoPE layer)
                 const double base = l.swa ? c.base_swa : c.base_full;
                 const float* fac = l.swa ? nullptr : rope_freqs;
@@ -5438,8 +4356,6 @@ struct Engine {
                                                1.0f / std::sqrt((float) E), rt, l.pre_ffw2, z, E, c.eps);
                 else
                     strata::kernels::pdl::launch(k_add_rms, dim3(T), dim3(TB), 0, s, h, o, l.post_attn, a, E, c.eps, nullptr);
-            } else if (plain) {   // (the feed-forward's normed input too: a dense layer's y, a routed one's z)
-                strata::kernels::pdl::launch(k_plain_mid, dim3(T), dim3(TB), 0, s, h, o, a, l.ffn_norm, l.dense ? y : z, E, c.eps);
             } else {
                 strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, h, o, a, T * E);
             }
@@ -5457,16 +4373,11 @@ struct Engine {
             if (c.gemma && !mlp_late) dense_mlp();
             mark(1);
             if (l.dense) {   // a dense SwiGLU layer: h = a + down(silu(gate y) * up y), y = rms(a) * ffn_norm
-                if (!plain) rms(a, l.ffn_norm, y, E, T);
+                rms(a, l.ffn_norm, y, E, T);
                 mv_same({{&l.gate, g1}, {&l.up, u1}}, y, T);
                 strata::kernels::pdl::launch(k_silu_mul, dim3(nblk(T * l.gate.n_out)), dim3(TB), 0, s, g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
-                if (plain) {
-                    strata::kernels::pdl::launch(k_plain_end, dim3(T), dim3(TB), 0, s, a, mlp, nullptr, h, E, c.eps, wn, x);
-                    if (wn) x_ready = x;
-                } else {
-                    strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, mlp, h, T * E);
-                }
+                strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, mlp, h, T * E);
                 mark(3);
                 if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
                 continue;
@@ -5475,11 +4386,10 @@ struct Engine {
             // reads rms(a) / sqrt(n_embd) * scale; a plain MoE's the FFN's normed input, which is the experts' too
             chk_what = "router";
             if (c.gemma && !fuse_norms) rms(a, l.router_scale, rt, E, T, 1.0f / std::sqrt((float) E));
-            else if (!fuse_norms && !plain) rms(a, l.ffn_norm, rt, E, T);
-            if (dev_pass) dev_router(li, T, plain ? z : rt);
-            else mv(l.router, rt, rl, T);
+            else if (!fuse_norms) rms(a, l.ffn_norm, rt, E, T);
+            mv(l.router, rt, rl, T);
             chk_what = "experts";
-            if (!c.gemma && !plain) pass_copy(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice);   // (the experts')
+            if (!c.gemma) CK(cudaMemcpyAsync(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, s));   // (the experts')
             if (c.gemma && !fuse_norms) rms(a, l.pre_ffw2, z, E, T);
             // the shared experts (a plain MoE's), on the experts' input: in a dev pass while the CPU computes its experts
             auto shared_experts = [&] {
@@ -5755,12 +4665,7 @@ struct Engine {
             }
             mark(3);
             if (c.gemma && fuse_norms) {
-                strata::kernels::pdl::launch(k_g4_end, dim3(T), dim3(TB), 0, s, mlp, moe, a, l.post_ffw1, l.post_ffw2, l.post_ffw, f, h, E, c.eps, l.out_scale, wn, x);
-                if (wn) x_ready = x;
-            } else if (plain) {
-                if (l.shg.p && !shared_early) shared_experts();
-                strata::kernels::pdl::launch(k_plain_end, dim3(T), dim3(TB), 0, s, a, moe, l.shg.p ? mlp : nullptr, h, E, c.eps, wn, x);
-                if (wn) x_ready = x;
+                strata::kernels::pdl::launch(k_g4_end, dim3(T), dim3(TB), 0, s, mlp, moe, a, l.post_ffw1, l.post_ffw2, l.post_ffw, f, h, E, c.eps, l.out_scale);
             } else if (c.gemma) {
                 rms(moe, l.post_ffw2, moe, E, T);
                 strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, mlp, moe, f, T * E);
@@ -5783,8 +4688,6 @@ struct Engine {
         h2d_small(h, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
         if (gmode) h2d_small(d_pos, h_pos, h_pos_d, 4);
         }
-        if (mla_tab && dev_pass && chain_on)
-            strata::blocks::mla_angles(*mla_at, mla_tab, T, gmode ? 0 : pos0, gmode ? d_pos : nullptr, s);
         if (rope_tab && dev_pass) {   // (the pass's rope angles, a table for each kind of layer: k_qkv_post's)
             const int* dp = gmode ? d_pos : nullptr;
             const int p0 = gmode ? 0 : pos0;
@@ -5796,7 +4699,7 @@ struct Engine {
         }
         layers(nx_mode == 1 ? n_trunk : 0, nx_mode == 1 ? n_trunk + 1 : n_trunk, T, pos0, dev_pass);
         if (dev_pass)   // (the choices, for dev_learn before the next pass)
-            pass_copy(h_log, d_log, (size_t) c.n_layers * dev_cap * 4, cudaMemcpyDeviceToHost);
+            CK(cudaMemcpyAsync(h_log, d_log, (size_t) c.n_layers * dev_cap * 4, cudaMemcpyDeviceToHost, s));
         mark(4);
         chk_what = "head";
         chk_layer = -1;
@@ -5809,27 +4712,26 @@ struct Engine {
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
             if (lite_now && lite == 1) {   // (greedy: each row's best on the GPU, its index the only copy back)
                 best_tokens(logits, rows, d_amax, nx_mode == 1 ? d_aprob : nullptr, 0.0f);
-                pass_copy(h_amax, d_amax, (size_t) rows * 4, cudaMemcpyDeviceToHost);
+                CK(cudaMemcpyAsync(h_amax, d_amax, (size_t) rows * 4, cudaMemcpyDeviceToHost, s));
                 if (nx_mode == 1)   // (a guess: its chance too, for --mtp-min-p)
                     CK(cudaMemcpyAsync(h_aprob, d_aprob, (size_t) rows * 4, cudaMemcpyDeviceToHost, s));
             } else if (lite_now) {   // (sampled: each row's best kTopK, unordered)
                 k_topk<<<rows, 1024, 0, s>>>(logits, c.n_vocab, kTopK, d_topv, d_topi);
-                pass_copy(h_topv, d_topv, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost);
-                pass_copy(h_topi, d_topi, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost);
+                CK(cudaMemcpyAsync(h_topv, d_topv, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(h_topi, d_topi, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost, s));
             } else {
-                pass_copy(h_logits, logits, (size_t) rows * c.n_vocab * 4, cudaMemcpyDeviceToHost);
+                CK(cudaMemcpyAsync(h_logits, logits, (size_t) rows * c.n_vocab * 4, cudaMemcpyDeviceToHost, s));
                 if (topk_check && rows <= logit_rows) {   // (MANTISSA_G4_TOPK_CHECK: k_topk beside, compared below)
                     k_topk<<<rows, 1024, 0, s>>>(logits, c.n_vocab, kTopK, d_topv, d_topi);
-                    pass_copy(h_topv, d_topv, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost);
-                    pass_copy(h_topi, d_topi, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost);
+                    CK(cudaMemcpyAsync(h_topv, d_topv, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost, s));
+                    CK(cudaMemcpyAsync(h_topi, d_topi, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost, s));
                 }
             }
         }
         };
         if (graph) {
             *h_pos = pos0;
-            const long long gkey = (chain_on ? 1ll << 32 : 0) + T * 16 + (lite_now ? 4 * lite : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0) +
-                             ((split_on(T) ? split_now : 0) + 101 * ahead_now + 1717 * kern_now) * 4096 + (head.tiles ? 1 << 28 : 0) + (join_on ? 1 << 27 : 0) + (pdl_on ? 1 << 26 : 0);   // (a request may change these two)
+            const int gkey = T * 16 + (lite_now ? 4 * lite : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0);
             auto it = gexec.find(gkey);
             if (it == gexec.end()) {
                 cudaGraph_t gr = nullptr;
@@ -5847,7 +4749,6 @@ struct Engine {
         } else {
             body();
         }
-        if (dev_pass) dev_host_s += now_s() - t_host;
         // the MTP block's own KV cache follows the model's: its rows for this pass's positions, from the tokens and the
         // final hidden states (before big_end: a big pass's rows live in the experts' lent slots)
         if (nx && nx_mode == 0) nx_catch_up(T, pos0, layers);
@@ -6140,37 +5041,6 @@ struct Engine {
 
     // n greedy guesses after `tok`, the token at position `pos` (the target's KV cache holds positions up to pos - 1,
     // bb the target's final hidden state at pos - 1).  bb is left as the last guess's next state (verify sets it again).
-    // MANTISSA_G4_STATS=1: what the decode passes did since the last answer, on a line of key=value
-    static constexpr int kStats = 27;
-    std::array<double, kStats> stats0{};
-    void stats_print(FILE* f, double ms) {
-        static const char* const names[kStats] = {"passes", "gpu", "cpu", "rings", "cpu_ms", "learn_ms", "host_ms", "drafted", "kept", "copied", "landed",
-                                                  "flying", "split", "gave_up", "wait_kc", "moves", "bursts", "move_us", "call_us",
-                                                  "late", "mb", "cpu_at", "cpu_per", "copy_at", "copy_per", "own_us", "kern_per"};
-        unsigned long long n[kMoveCounts] = {};
-        if (mover.count) CK(cudaMemcpy(n, mover.count, sizeof n, cudaMemcpyDeviceToHost));
-        double mb = 0;   // (an expert, on average)
-        int moe = 0;
-        double own = 0, per = 0;
-        if (d_spg) {
-            std::vector<float> g((size_t) c.n_layers * 2);
-            CK(cudaMemcpy(g.data(), d_spg, g.size() * 4, cudaMemcpyDeviceToHost));
-            for (int i = 0; i < c.n_layers; ++i) { own += g[2 * i] / c.n_layers; per += g[2 * i + 1] / c.n_layers; }
-        }
-        for (const Layer& l : L)
-            if (!l.dense) { mb += (double) (l.gu_bytes + l.dn_bytes) / 1e6; ++moe; }
-        const std::array<double, kStats> now = {(double) dev_passes, (double) dev_gpu, (double) dev_cpu, (double) bell_rings, bell_cpu_s * 1e3,
-                                                dev_learn_s * 1e3, dev_host_s * 1e3,
-                                                (double) m_drafted, (double) m_accepted, (double) n[0], (double) n[1], (double) n[2],
-                                                (double) n[3], (double) n[4], (double) n[5], (double) mv_n.load(),
-                                                (double) mv_bursts.load(), (double) mv_us.load(), (double) mv_call_us.load(),
-                                                (double) mv_late.load(), mb / std::max(1, moe), moves ? moves->cost[0] : 0.0,
-                                                moves ? moves->cost[1] : 0.0, moves ? moves->cost[2] : 0.0, moves ? moves->cost[3] : 0.0, own, per};
-        std::fprintf(f, "gemma4: stats ms=%.1f", ms);
-        for (int i = 0; i < kStats; ++i) std::fprintf(f, " %s=%.6g", names[i], i >= kStats - 7 ? now[i] : now[i] - stats0[i]);
-        std::fprintf(f, "\n");
-        stats0 = now;
-    }
     void mtp_prof_print(FILE* f) const {
         if (m_prof && m_prof_n)
             std::fprintf(f, "mtp guesses on the GPU: %.3f ms a guess, its head %.3f ms (%ld guesses)\n",
@@ -6237,7 +5107,7 @@ struct Engine {
             }
             if (prof) CK(cudaEventRecord(m_pev[3 * i + 1], s));
             rms(m_x, m_out_norm, m_y, mE);
-            head_mv(m_head, m_y, m_logits, 1, false, true);   // (the rough scores: for the best one's chance)
+            mv(m_head, m_y, m_logits);
             best_tokens(m_logits, 1, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
             if (prof) { CK(cudaEventRecord(m_pev[3 * i + 2], s)); ran = i + 1; }
             mv(m_post, m_y, bb);
@@ -6330,33 +5200,6 @@ struct Engine {
         for (int li = 0; li < c.n_layers; ++li) w("blk." + std::to_string(li) + ".out.f32", dump_out[li]);
         std::ofstream t(dump_dir + "/tokens.txt");
         for (size_t i = 0; i < toks.size(); ++i) t << toks[i] << (i + 1 < toks.size() ? " " : "\n");
-    }
-};
-
-// How a request's decode passes run the experts off the card, for tests that compare one way with another in one process
-// (tools/gemma4/ab_requests.py): split= and ahead= in the place of MANTISSA_G4_SPLIT and _AHEAD, up to what the engine
-// was started with.
-struct Ways {
-    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1, join = 1, threads = -1, pdl = 1, chain = 1;
-    bool take(const std::string& kv) {
-        const size_t eq = kv.find('=');
-        const std::string k = kv.substr(0, eq);
-        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : k == "join" ? &join : k == "threads" ? &threads : k == "pdl" ? &pdl : k == "chain" ? &chain : nullptr;
-        if (to && eq != std::string::npos) *to = std::atoi(kv.c_str() + eq + 1);
-        return to != nullptr;
-    }
-    void set(Engine& e) const {
-        e.move_ways(split < 0 ? e.split_pct : std::min(split, 100), ahead < 0 ? e.ahead_max : ahead, kern);
-        e.old_rows = old != 0;
-        e.lane_one = lane != 0;
-        e.threads_set(threads < 0 ? e.cpu_threads : threads);
-        e.join_on = join != 0;
-        e.chain_on = chain != 0;
-        strata::kernels::pdl::use(e.pdl_on = pdl != 0);
-        k::native_mmvq_join_off(join == 0);
-        e.rest_set(rest < 0 ? e.rest_mode : rest);
-        if (two >= 0) e.head_way(two != 0);
-        if (more >= 0) e.rest_use(more != 0);
     }
 };
 
@@ -6513,9 +5356,8 @@ int main(int argc, char** argv) {
     e.any_arch = any_arch;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
-    if (const char* v = std::getenv("MANTISSA_G4_JOIN"); v && std::atoi(v) == 2) e.join_check(), e.chain_check();
     e.head_start();
-    e.cache_rest();
+    if (cache_gb < 0) e.cache_rest();
     if (eos.empty()) {
         const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id");
         if (v && v->is_num()) eos.push_back((int) v->num());
@@ -6719,8 +5561,6 @@ int main(int argc, char** argv) {
                 suffix_k > 0 ? suffix_min : 0, e.arch_name.c_str(), e.arch_checked ? 1 : 0);
     if (vision) std::printf(" vision=on vision_lend=%llu", (unsigned long long) e.vision_lend_bytes(vis_need));
     std::printf("\n");
-    const char* const stats_env = std::getenv("MANTISSA_G4_STATS");
-    const bool stats_on = stats_env && std::atoi(stats_env) != 0;
     std::printf("READY %d stop\n", max_ctx);
     std::fflush(stdout);
     strata::spec::SuffixDrafter sfx(std::max(1, suffix_min), 64, (size_t) max_ctx + 4096);
@@ -6779,9 +5619,7 @@ int main(int argc, char** argv) {
         if (cmd == "PPL") {
             long skip = 0;
             std::string ids_s;
-            ss >> skip;
-            Ways ways;
-            while (ss >> ids_s && ids_s.find('=') != std::string::npos) ways.take(ids_s);
+            ss >> skip >> ids_s;
             const std::vector<int> ids = parse_ids(ids_s);
             if (ids.size() < 2 || (int) ids.size() > max_ctx || skip < 0 || skip >= (long) ids.size() - 1) {
                 std::printf("ERR PPL needs SKIP and at least SKIP + 2 ids, the engine holding %d\n", max_ctx);
@@ -6793,7 +5631,6 @@ int main(int argc, char** argv) {
             ctx_ids.clear();
             ctx_img.clear();
             e.lane_on = true;
-            ways.set(e);
             e.lite = 0;   // (every row's logits back to the host)
             const size_t N = ids.size(), pass = (size_t) e.pass_tokens(false), R = (size_t) std::max(1, e.logit_rows);
             size_t p = 0;
@@ -6801,13 +5638,11 @@ int main(int argc, char** argv) {
                 n = std::min((size_t) skip - p, pass);
                 e.forward(ids.data() + p, (int) n, (int) p, false);
             }
-            double nll = 0, secs = 0;
+            double nll = 0;
             long hits = 0, scored = 0;
             for (size_t n = 0; p + 1 < N; p += n) {
                 n = std::min(N - 1 - p, R);
-                const double t0 = now_s();
                 e.forward(ids.data() + p, (int) n, (int) p, true, true);
-                secs += now_s() - t0;
                 for (size_t r = 0; r < n; ++r) {
                     const float* lr = e.h_logits + r * (size_t) e.c.n_vocab;
                     const int want = ids[p + r + 1];
@@ -6819,7 +5654,6 @@ int main(int argc, char** argv) {
                     ++scored;
                 }
             }
-            if (stats_on) e.stats_print(stderr, secs * 1e3);
             std::printf("PPL %.6f %ld %ld\n", nll / (double) std::max(1L, scored), hits, scored);
             std::fflush(stdout);
             continue;
@@ -6841,7 +5675,6 @@ int main(int argc, char** argv) {
         // N tokens of thinking the next one is ID (Gemma 4's <channel|>), whatever the model would have written
         long think_budget = 0, think_end = -1;
         int req_lane = -1;
-        Ways ways;
         float req_min_p = -1.0f;
         int req_suffix = -1;   // suffix=0: no suffix drafter's guesses for this request
         int req_mtp = -1;      // mtp=0 (or spec=1): no guesses of the GGUF's MTP block for it
@@ -6849,7 +5682,6 @@ int main(int argc, char** argv) {
             const size_t eq = rest[i].find('=');
             if (eq == std::string::npos) continue;
             const std::string k = rest[i].substr(0, eq), v = rest[i].substr(eq + 1);
-            if (ways.take(rest[i])) continue;
             if (k == "temperature") temp = std::strtof(v.c_str(), nullptr);
             else if (k == "top_p") top_p = std::strtof(v.c_str(), nullptr);
             else if (k == "top_k") top_k = std::atoi(v.c_str());
@@ -6869,7 +5701,6 @@ int main(int argc, char** argv) {
             else if (k == "spec" && std::atoi(v.c_str()) <= 1) req_suffix = req_mtp = 0;   // (the Qwen4 engine's "no drafting")
         }
         e.lane_on = req_lane != 0;
-        ways.set(e);
         // (greedy with no penalties: only each row's best token comes back from the GPU)
         // (no penalties: greedy needs only each row's best token from the GPU, sampling its best 64)
         e.lite = pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f) ? 0 : temp <= 0.0f ? 1 : 2;
@@ -7149,7 +5980,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "gemma4: mtp %ld of %ld guesses kept\n", e.m_accepted - acc0, e.m_drafted - dr0);
             e.mtp_prof_print(stderr);
         }
-        if (stats_on) e.stats_print(stderr, (t2 - t1) * 1e3);
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
         std::fflush(stdout);
         e.cache_check("after the answer");

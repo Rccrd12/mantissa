@@ -2,7 +2,7 @@
 //
 // It is the largest matrix of a pass: 784 MB for Gemma 4 26B's, in Q8_0, of whose 262,144 scores the sampler looks at 64.
 // A first pass reads the two high bits of each weight and the scales, 80 bytes of 256 weights' 272 (Q6_K: 82 of 210;
-// Q5_K: 80 of 176; Q4_0, an MTP drafter's: 80 of 144), and scores every word roughly, the low bits taken as their mean.  The best `want` words of each token
+// Q5_K: 80 of 176), and scores every word roughly, the low bits taken as their mean.  The best `want` words of each token
 // then get their score from all of the bits, with native_mmvq's float operations in its order, so its bits.  As
 // src/kernels/cuda/head2.cu does for Qwen4's, here for a matrix of any width.
 //
@@ -58,18 +58,6 @@ struct Q6 {        // Q6_K: its bits are already apart
     static constexpr float HIGH = 16.0f, REST = -24.5f;     // 16 high + low - 32, low as 7.5
     static __host__ __device__ int scales(const uint8_t* b, int k) { return b[192 + k]; }
     static __host__ __device__ int low(const uint8_t* b, int k) { return b[k]; }
-};
-struct Q4 {        // Q4_0; a code is the weight + 8
-    static constexpr int TYPE = 2, BYTES = 144, LOW = 4, HALVES = 0;
-    static constexpr float HIGH = 4.0f, REST = -6.5f;
-    static __host__ __device__ int code(const uint8_t* b, int g, int i) { return (b[18 * g + 2 + (i & 15)] >> (4 * (i >> 4))) & 15; }
-    static constexpr int SHIFT = 2;
-    static __host__ __device__ int scales(const uint8_t* b, int k) { return b[18 * (k >> 1) + (k & 1)]; }   // (eight halves)
-    static __host__ __device__ int low(const uint8_t* b, int k) {   // two bits, as the high ones
-        int v = 0;
-        for (int j = 0; j < 4; ++j) v |= (code(b, 4 * (k >> 5) + j, k & 31) & 3) << (2 * j);
-        return v;
-    }
 };
 template <class F> __host__ __device__ constexpr size_t tile_bytes(int nsb) { return (size_t) ROWS * nsb * F::BYTES; }
 // byte k of the high bits' four words
@@ -190,7 +178,7 @@ k_rough(const uint4* __restrict__ w, const Q81* __restrict__ x, int nsb, int N, 
                         }
                     } else {
                         float f, rest;
-                        if constexpr (F::TYPE == 8 || F::TYPE == 2) { f = half_of(q[4], g); rest = F::REST * f; }
+                        if constexpr (F::TYPE == 8) { f = half_of(q[4], g); rest = F::REST * f; }
                         else {
                             int sc, mn;
                             scale_min(q[4], g, sc, mn);
@@ -309,33 +297,6 @@ template <> struct Exact<Q5> {     // lane l: weights 4 (l % 4) .. + 3 and 16 mo
     }
 };
 
-template <> struct Exact<Q4> {     // lane l: weights 8 (l % 2) .. + 7 and 16 more of group (l % 16) / 2, lanes 16 .. 31 the next block's
-    static constexpr int A_LANE = 2;
-    uint32_t v[2][2];
-    int g, k;
-    float d;
-    __device__ __forceinline__ void load(const Low& r, int b, int lane) {
-        g = lane >> 1;
-        k = lane & 1;
-        const int n = 2 * (g >> 2), sh = 2 * (g & 3);
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const uint2 hi = pair_of(r.high + (WORDS * b + n + h) * ROWS, k), lo = pair_of(r.low + Q4::LOW * b + n + h, k);
-            v[0][h] = ((hi.x >> sh) & 0x03030303u) << 2 | ((lo.x >> sh) & 0x03030303u);
-            v[1][h] = ((hi.y >> sh) & 0x03030303u) << 2 | ((lo.y >> sh) & 0x03030303u);
-        }
-        d = __half2float(reinterpret_cast<const __half*>(r.high + (WORDS * b + 4) * ROWS)[g]);
-    }
-    __device__ __forceinline__ float add(const uint32_t* q, const float* d8, float acc) const {   // (d8[.. + past]: the sums)
-        int sum = 0;
-#pragma unroll
-        for (int i = 0; i < 2; ++i)
-            sum = __dp4a((int) v[i][1], (int) q[8 * g + 2 * k + i + 4], __dp4a((int) v[i][0], (int) q[8 * g + 2 * k + i], sum));
-        return fmaf(d, fmaf((float) sum, d8[g], -(4.0f * d8[g + past])), acc);
-    }
-    int past = 0;   // (how far after its d a group's sum is)
-};
-
 __device__ __forceinline__ uint32_t sum_up(uint32_t v) {   // lane l: the sum of v over the lanes l .. 31
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -347,14 +308,13 @@ __device__ __forceinline__ uint32_t sum_up(uint32_t v) {   // lane l: the sum of
 
 // The second pass over the first one's y: of each column the words of the bins that `want` of them reach (all of them where
 // want is N), and what they share a row with, get their exact score; the others get -inf, or keep the rough one (`keep`)
-template <class F> __host__ __device__ constexpr bool sums() { return F::TYPE == 2; }   // (whether it reads the activations' sums)
-template <class F> constexpr size_t exact_shared(int nc, int nsb) { return (size_t) nc * nsb * (16 * 16 + (sums<F>() ? 16 : 8) * 4); }
+constexpr size_t exact_shared(int nc, int nsb) { return (size_t) nc * nsb * (16 * 16 + 8 * 4); }
 template <class F, int NC>
 __global__ void __launch_bounds__(256)
 k_exact(const uint4* __restrict__ w, const Q81* __restrict__ x, int nsb, int N, int want, bool keep, float* __restrict__ y, uint32_t* count) {
     STRATA_PDL_ENTRY();
     HEAD_SHARED(codes);                                               // [NC][nsb][8 groups][8 words]
-    float* d8 = reinterpret_cast<float*>(codes + NC * nsb * 16);      // [NC][nsb][8], and the sums the same
+    float* d8 = reinterpret_cast<float*>(codes + NC * nsb * 16);      // [NC][nsb][8]
     __shared__ int from[COLS];
     __shared__ int last;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -363,7 +323,6 @@ k_exact(const uint4* __restrict__ w, const Q81* __restrict__ x, int nsb, int N, 
         const int h = 4 * (i & 1);
         codes[i] = {b.q[h], b.q[h + 1], b.q[h + 2], b.q[h + 3]};
         if (h == 0) d8[i >> 1] = __half2float(b.ds.x);
-        if constexpr (sums<F>()) if (h == 0) d8[(i >> 1) + NC * nsb * 8] = __half2float(b.ds.y);
     }
     if (warp < NC) {   // the highest bin that `want` words reach
         const uint32_t* col = count + warp * BINS;
@@ -410,7 +369,6 @@ k_exact(const uint4* __restrict__ w, const Q81* __restrict__ x, int nsb, int N, 
                     const int b = b0 + k * Exact<F>::A_LANE + (Exact<F>::A_LANE == 2 ? lane >> 4 : 0);
                     if (b >= nsb) continue;
                     Exact<F> e;
-                    if constexpr (sums<F>()) e.past = NC * nsb * 8;
                     e.load(r, b, Exact<F>::A_LANE == 2 ? lane & 15 : lane);
 #pragma unroll
                     for (int c = 0; c < NC; ++c)
@@ -451,7 +409,7 @@ template <class K> bool shared_ok(K* kernel, size_t bytes) {   // whether a bloc
 }
 template <class F, int NC = COLS> bool shared_ok(int nsb) {    // ... and of the passes' kernels for up to NC columns
     if constexpr (NC == 0) return true;
-    else return shared_ok(k_rough<F, NC>, rough_shared(NC, nsb)) && shared_ok(k_exact<F, NC>, exact_shared<F>(NC, nsb)) && shared_ok<F, NC - 1>(nsb);
+    else return shared_ok(k_rough<F, NC>, rough_shared(NC, nsb)) && shared_ok(k_exact<F, NC>, exact_shared(NC, nsb)) && shared_ok<F, NC - 1>(nsb);
 }
 // The matrix laid out in place; false where the card has not the shared memory for it
 template <class F> bool lay(const void* w, int nsb, int tiles, cudaStream_t s) {
@@ -472,7 +430,7 @@ template <class F, int NC = COLS>
 void logits(const void* w, const void* x, int nsb, int N, int nc, int want, bool keep, float* y, uint32_t* count, cudaStream_t s) {
     if constexpr (NC > 1)
         if (nc < NC) return logits<F, NC - 1>(w, x, nsb, N, nc, want, keep, y, count, s);
-    const size_t a = rough_shared(NC, nsb), b = exact_shared<F>(NC, nsb);
+    const size_t a = rough_shared(NC, nsb), b = exact_shared(NC, nsb);
     strata::kernels::pdl::launch(k_rough<F, NC>, blocks(k_rough<F, NC>, a, N), dim3(256), a, s, (const uint4*) w, (const Q81*) x, nsb, N, y, count);
     strata::kernels::pdl::launch(k_exact<F, NC>, blocks(k_exact<F, NC>, b, N), dim3(256), b, s, (const uint4*) w, (const Q81*) x, nsb, N, want, keep, y,
                                  count);

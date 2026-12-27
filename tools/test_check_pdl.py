@@ -42,6 +42,18 @@ class PdlContract(unittest.TestCase):
         errs = self._check("void f(float* x, cudaStream_t s) { strata::kernels::pdl::launch(k, 1, 32, 0, s, x); }\n")
         self.assertEqual(len(errs), 1)
 
+    def test_order_tree(self):
+        self.assertEqual(check_pdl.check_order(check_pdl.nemo_sources()), [])
+
+    def test_order(self):
+        enter = "void pdl_enter() {\n    pdl_wait();\n    pdl_trigger();\n}\n"
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "k.cuh"
+            f.write_text(enter, encoding="utf-8")
+            self.assertEqual(check_pdl.check_order([f]), [])
+            f.write_text(enter + "__global__ void k(float* x) {\n    pdl_trigger();\n    pdl_wait();\n}\n", encoding="utf-8")
+            self.assertEqual(len(check_pdl.check_order([f])), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
