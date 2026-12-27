@@ -95,8 +95,8 @@ static void test_gdp() {
     launch((1 + R) * H, T, DK, [&] {
         nemo::k_gdp_prep<DK, R>(mixed.data(), alpha.data(), beta.data(), dt_b.data(), a.data(), -4.0f, H, C, na, nb);
     });
-    launch(H, 1, 4 * DV, [&] {
-        nemo::k_gdp_seq<DK, DV, R>(mixed.data(), alpha.data(), beta.data(), state.data(), got.data(), H, T, C, na, nb,
+    launch(4 * H, 1, DV, [&] {
+        nemo::k_gdp_seq<DK, DV, R, DV / 4>(mixed.data(), alpha.data(), beta.data(), state.data(), got.data(), H, T, C, na, nb,
                                    (size_t) H * DV);
     });
     CHECK(same_bits(got, want));

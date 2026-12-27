@@ -54,22 +54,49 @@ __global__ void __launch_bounds__(DK) k_gdp_prep(float* mixed, float* alpha, flo
     }
 }
 
-// k_gdp for T tokens in order, after k_gdp_prep: one block of 4 DV = 256 threads a head, each holding DK / 4 values of
-// one of the state's columns in registers from the first token to the last.  No barrier: a column's four threads
-// trade their parts of a sum by shuffles, and no column reads another's.  The same bits as k_gdp's
-template <int DK, int DV, int R>
-__global__ void __launch_bounds__(4 * DV) k_gdp_seq(const float* __restrict__ mixed, const float* __restrict__ decay,
+// k_gdp for T tokens in order, after k_gdp_prep: a block of 4 CB threads for every CB of a head's DV columns (block
+// c H + h: head h's c-th), a thread holding DK / 4 values of one of the state's columns in registers from the first token to
+// the last.  No barrier: a column's four threads trade their parts of a sum by shuffles, and no column reads another's.  The
+// same bits as k_gdp's
+//
+// A token's steps read its rows one after another, each waiting for the one before: seven trips to the L2 or past it for
+// every token.  So the threads read the rows of the token AHEAD after this one too, a sector each, and find them in the L1
+template <int DK, int DV, int R, int CB>
+__global__ void __launch_bounds__(4 * CB) k_gdp_seq(const float* __restrict__ mixed, const float* __restrict__ decay,
                                                     const float* __restrict__ beta, float* __restrict__ state,
                                                     float* __restrict__ out, int H, int T, size_t mst, size_t ast, size_t bst,
                                                     size_t ost) {
     constexpr int M = DK / 4;   // (a thread's part of a column)
-    const int h = blockIdx.x, tid = threadIdx.x, j = tid >> 2, part = tid & 3;
+    constexpr int AHEAD = 2, S8 = 8, KS = (1 + R) * DK / S8, SECTORS = KS + R * DV / S8 + 1 + R;   // (a sector: S8 floats)
+    constexpr int PER = (SECTORS + 4 * CB - 1) / (4 * CB);   // (those a thread reads)
+    const int h = blockIdx.x % H, tid = threadIdx.x, j = blockIdx.x / H * CB + (tid >> 2), part = tid & 3;
+    const float* next[PER];
+    size_t hop[PER];
+#pragma unroll
+    for (int p = 0; p < PER; ++p) {
+        const int i = tid + p * 4 * CB;
+        if (i < KS) next[p] = mixed + (size_t) (i / (DK / S8)) * H * DK + (size_t) h * DK + i % (DK / S8) * S8, hop[p] = mst;
+        else if (const int v = i - KS; v < R * DV / S8)
+            next[p] = mixed + (size_t) H * DK * (1 + R) + (size_t) (v / (DV / S8)) * H * DV + (size_t) h * DV + v % (DV / S8) * S8, hop[p] = mst;
+        else if (const int b = i - KS - R * DV / S8; b < R) next[p] = beta + (size_t) b * H + h, hop[p] = bst;
+        else next[p] = decay + h, hop[p] = ast;
+        next[p] += AHEAD * hop[p];
+    }
+    float came[PER], seen = 0.0f;   // (what the token before asked for: by now it is here)
+#pragma unroll
+    for (int p = 0; p < PER; ++p) came[p] = 0.0f;
     float* sg = state + (size_t) h * DK * DV + (size_t) part * DV + j;
     float S[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) S[m] = sg[(size_t) m * 4 * DV];
     const float root = rsqrtf((float) DK);
     for (int t = 0; t < T; ++t, mixed += mst, decay += ast, beta += bst, out += ost) {
+#pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            seen += came[p];
+            if (t + AHEAD < T) came[p] = *next[p];
+            next[p] += hop[p];
+        }
         const float dc = decay[h];
 #pragma unroll
         for (int m = 0; m < M; ++m) S[m] *= dc;
@@ -108,6 +135,7 @@ __global__ void __launch_bounds__(4 * DV) k_gdp_seq(const float* __restrict__ mi
     }
 #pragma unroll
     for (int m = 0; m < M; ++m) sg[(size_t) m * 4 * DV] = S[m];
+    if (H < 0) sg[0] = seen;   // (never: without a use the compiler drops the reads)
 }
 
 // ---- the routers ----
