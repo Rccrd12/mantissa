@@ -7,7 +7,8 @@
 // before the GPU has routed it). With PDL the next kernel is launched while the one before it finishes and waits in
 // `griddepcontrol.wait` for its results, so the launch and the block start overlap the tail of the kernel before.
 //
-// PDL needs compute capability 9.0 or newer, so among consumer cards only the RTX 50 series (12.0) has it, where it is on.
+// PDL needs compute capability 9.0 or newer, so among consumer cards only the RTX 50 series (12.0) has it, where it is on
+// for the engine that asks (wanted(): Qwen4's, measured; the others launch these kernels as before).
 // On an RTX 5070 Laptop (WDDM) Qwen4 35B A3B's rounds take 2-3% less with it; when the CPU's workers spun between two
 // layers the card had too little power left for it to show.  MANTISSA_PDL=1 turns it on on any 9.0+ card, =0 off; without
 // it every GPU runs the same launches as before (triple chevrons, no attribute).
@@ -39,7 +40,10 @@
 
 namespace strata::kernels::pdl {
 
-/// Whether the current device launches with PDL (decided once per device: compute capability, runtime and driver
+/// The engine wants it on the cards it was measured on; called by its main, before the first launch.
+void wanted();
+
+/// Whether the current device launches with PDL (decided once per device: wanted(), compute capability, runtime and driver
 /// 12.3 or newer for PDL inside graph capture, MANTISSA_PDL).
 bool enabled();
 

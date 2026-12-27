@@ -15,6 +15,7 @@ namespace {
 constexpr int kMaxDevices = 64;
 std::atomic<signed char> g_state[kMaxDevices];   // 0 unknown, 1 on, 2 off (zero-initialized: static storage)
 std::atomic<long long> g_launches{0};
+std::atomic<bool> g_wanted{false};
 
 bool decide(int dev) {
     cudaDeviceProp p{};
@@ -32,7 +33,7 @@ bool decide(int dev) {
     if (env != nullptr && *env != '\0')
         on = strata::platform::env_switch_value(env) && p.major >= 9;   // =1: every card that has PDL; =0: none
     else
-        on = p.major >= 12;   // (the RTX 50, where it was measured)
+        on = g_wanted.load() && p.major >= 12;   // (the RTX 50, where it was measured)
     on = on && cuda_ok;
     if (on || (env != nullptr && *env != '\0'))
         std::fprintf(stderr, "mantissa: programmatic dependent launch %s on GPU %d (%s, sm_%d%d)%s\n", on ? "on" : "off",
@@ -42,6 +43,8 @@ bool decide(int dev) {
 }
 
 }  // namespace
+
+void wanted() { g_wanted.store(true); }
 
 bool enabled() {
     int dev = 0;

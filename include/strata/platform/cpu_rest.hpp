@@ -3,7 +3,8 @@
 //
 // A laptop's CPU and GPU share their power: eight workers that spin between two layers left the GPU 50 W of the 60-70 it
 // draws when they rest.  Qwen4 35B A3B's rounds took 6% less, prose and code alike (Gyro-M-fast with the MTP, Core Ultra 9
-// 285H and RTX 5070 Laptop).  A core wakes within a microsecond of the write.  MANTISSA_CPU_REST=0: they spin.
+// 285H and RTX 5070 Laptop).  A core wakes within a microsecond of the write.  An engine it was measured on asks for it
+// (strata_cpu_rest_wanted); MANTISSA_CPU_REST=0: they spin, =1: they rest in any engine.
 #pragma once
 
 #include "strata/platform/cpu_relax.hpp"
@@ -24,10 +25,16 @@
 #define STRATA_WAITPKG
 #endif
 
+/// Set by the engine's main, before its workers start.
+inline bool& strata_cpu_rest_wanted() {
+    static bool wanted = false;
+    return wanted;
+}
+
 inline bool strata_cpu_rests() {
     static const bool on = [] {
         const char* v = std::getenv("MANTISSA_CPU_REST");
-        if (v != nullptr && *v == '0') return false;
+        if (v != nullptr && *v != '\0' ? *v == '0' : !strata_cpu_rest_wanted()) return false;
         unsigned c = 0;
 #if defined(STRATA_X86) && defined(_MSC_VER)
         int r[4];
