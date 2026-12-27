@@ -1128,11 +1128,8 @@ struct Layer {
     size_t slot_need = 0;   // a cache slot's bytes for one of its experts (MMQ's padding included)
     size_t dn_off = 0;            // where down starts in a cache slot: past gate/up and its MMQ padding
     size_t grp_stride = 0;        // from an expert to the next in a group's launch, whole blocks of both types; 0: no groups
-    uint8_t *host_gu = nullptr, *host_dn = nullptr;   // expert e's at e strides
-    size_t gu_stride = 0, dn_stride = 0;
-    bool joined = false;          // in host memory as in a cache slot, the padding too: one copy an expert
-    const uint8_t* gu_at(int e) const { return host_gu + (size_t) e * gu_stride; }
-    const uint8_t* dn_at(int e) const { return host_dn + (size_t) e * dn_stride; }
+    uint8_t* host_gu = nullptr;   // n_expert * gu_bytes
+    uint8_t* host_dn = nullptr;
     bool pinned = false;
     bool cpu_ok = true;   // the CPU lane computes this layer's experts (its types have a CPU kernel); else the GPU
                           // reads the ones off the card in place over PCIe
@@ -1499,14 +1496,14 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
 // get ~8.  On the GPU, as the experts are picked there and no copy can be queued from the host for them.  (As the
 // Qwen4 engine's fetch_blobs, src/kernels/cuda/verify_kernels.cu.)
 __global__ void __launch_bounds__(256) k_stage_experts(const int32_t* __restrict__ sid, const int32_t* __restrict__ ng,
-                                                       const uint8_t* hgu, size_t gub, size_t gus, const uint8_t* hdn, size_t dnb, size_t dns,
+                                                       const uint8_t* hgu, size_t gub, const uint8_t* hdn, size_t dnb,
                                                        uint8_t* __restrict__ stage, size_t stage_slot, size_t dn_off) {
     const uint32_t wg = (uint32_t) (gub / 16), per = wg + (uint32_t) (dnb / 16), all = (uint32_t) ng[2] * per;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < all; i += gridDim.x * blockDim.x) {
         const uint32_t q = i / per, o = i - q * per;
         const size_t e = (size_t) sid[q];
         const bool up = o < wg;
-        const uint4* src = up ? (const uint4*) (hgu + e * gus) + o : (const uint4*) (hdn + e * dns) + (o - wg);
+        const uint4* src = up ? (const uint4*) (hgu + e * gub) + o : (const uint4*) (hdn + e * dnb) + (o - wg);
         uint8_t* slot = stage + (size_t) q * stage_slot;
         *(up ? (uint4*) slot + o : (uint4*) (slot + dn_off) + (o - wg)) = *src;
     }
@@ -1718,6 +1715,10 @@ struct Engine {
     // link.  A pass longer than lane_pass keeps the GPU busy while its copies come, and the lane only adds to it: on the RTX
     // 5070 Laptop, ms with it and without: Gemma 4 800 tokens 378 and 681, 1,600 589 and 727, 4,000 1,272 and 1,252;
     // GLM-4.7-Flash 523 and 660, 767 and 701, 1,641 and 1,531.
+    // The lane ends some time before the next copies are queued (the next layer's attention and router come between), and
+    // with as much work on both sides the link stood idle for it, layer after layer: lane_gap_s, that time, goes to the
+    // copies.  It follows how long the link has been idle, or how much it still had to do, when a layer's copies are
+    // queued.  Where the GPU is the slower one, it grows until the lane has nothing left to do.
     // An expert with up to lane_prompt of the pass's tokens may go to the lane.  The split follows measured times, so
     // MANTISSA_G4_ADMIT_MAX=0, for a run that repeats, turns it off: every missing expert copied.  MANTISSA_G4_LANE_ROWS:
     // the longest pass with a lane.
@@ -1727,14 +1728,15 @@ struct Engine {
     int *h_ltok = nullptr, *h_ltok_d = nullptr;   // (mapped: the tokens of the lane's rows)
     double lane_tok_s = 1.0 / 150e9;
     double lane_job_s = 0;   // (the lane's measured seconds a job, for --profile)
+    double lane_gap_s = 0;
+    const bool lane_gap = [] { const char* v = std::getenv("MANTISSA_G4_LANE_GAP"); return !v || v[0] != '0'; }();
     double pcie_gbs = 0;     // (the link's speed host to GPU, measured at load; 0: not measured)
     long lane_prompt_jobs = 0;
     // --overlap 1 (the default): a layer's missing experts are copied on the copy stream, all queued at once, while the
     // compute stream does the cached ones first (0: each copied on the compute stream just before it is used)
     bool overlap = true;
     cudaStream_t cs = nullptr;                 // the cache's admissions
-    std::vector<cudaEvent_t> slot_ev;          // a slot's admission copy, done
-    std::vector<char> slot_pending;
+    std::vector<char> slot_pending;            // a slot's admission copy is on its way: in the batch slot_batch
     float *h_z = nullptr, *h_moe = nullptr;
     cudaEvent_t ev_now = nullptr, ev_next = nullptr, ev_lane = nullptr;   // (ev_lane: the lane's rows are in host memory)
     int cpu_threads = -1;   // -1: g4cpu::lane_threads(); 0: no CPU lane
@@ -2876,13 +2878,7 @@ struct Engine {
                 const size_t half = gu ? 0 : part(ge, l.gu_type);   // gate or up
                 l.gu_bytes = gu ? part(gu, l.gu_type) : 2 * half;
                 l.dn_bytes = part(dn, l.dn_type);
-                l.gu_stride = l.gu_bytes;
-                l.dn_stride = l.dn_bytes;
-                // (a slot: gate/up, zeros, down, zeros - MMQ reads a row 256 values at a time, so past a matrix whose
-                // rows are not whole 256s: the zeros make that read count nothing, as llama.cpp's padding does)
-                l.dn_off = (l.gu_bytes + mm_pad(l.gu_type) + 255) / 256 * 256;
-                l.slot_need = (l.dn_off + l.dn_bytes + mm_pad(l.dn_type) + 255) / 256 * 256;
-                const size_t all = l.slot_need * c.n_expert;
+                const size_t all = (l.gu_bytes + l.dn_bytes) * c.n_expert;
                 // expert e's piece of a tensor of the file
                 auto put = [&](uint8_t* dst, const strata::TensorInfo* t, int e, size_t bytes) {
                     const uint8_t* from = g->tensor_data(*t) + (size_t) e * part(t, (int) t->type);
@@ -2908,13 +2904,13 @@ struct Engine {
                 };
                 auto fill_gu = [&](uint8_t* dst) {
                     each_expert([&](int e) {
-                        uint8_t* to = dst + (size_t) e * l.gu_stride;
+                        uint8_t* to = dst + (size_t) e * l.gu_bytes;
                         if (gu) return put(to, gu, e, l.gu_bytes);
                         put(to, ge, e, half);
                         put(to + half, ue, e, half);
                     });
                 };
-                auto fill_dn = [&](uint8_t* dst) { each_expert([&](int e) { put(dst + (size_t) e * l.dn_stride, dn, e, l.dn_bytes); }); };
+                auto fill_dn = [&](uint8_t* dst) { each_expert([&](int e) { put(dst + (size_t) e * l.dn_bytes, dn, e, l.dn_bytes); }); };
                 void* hp = nullptr;
                 size_t vfree0 = 0, vfree1 = 0, vtot = 0;
                 if (pinned_bytes + all + (nx && i < n_trunk ? all : 0) <= pin_cap) {   // (the MTP block, read more often, keeps its place)
@@ -2933,14 +2929,9 @@ struct Engine {
                 }
                 if (hp) {
                     pinned_bytes += all;
-                    l.pinned = l.joined = true;
-                    l.gu_stride = l.dn_stride = l.slot_need;
+                    l.pinned = true;
                     l.host_gu = (uint8_t*) hp;
-                    l.host_dn = l.host_gu + l.dn_off;
-                    for (int e = 0; e < c.n_expert; ++e) {
-                        std::memset(l.host_gu + (size_t) e * l.slot_need + l.gu_bytes, 0, l.dn_off - l.gu_bytes);
-                        std::memset(l.host_dn + (size_t) e * l.slot_need + l.dn_bytes, 0, l.slot_need - l.dn_off - l.dn_bytes);
-                    }
+                    l.host_dn = l.host_gu + l.gu_bytes * c.n_expert;
                     fill_gu(l.host_gu);
                     fill_dn(l.host_dn);
                     for (const strata::TensorInfo* t : {gu, ge, ue, dn})
@@ -2965,6 +2956,10 @@ struct Engine {
                     l.host_dn = const_cast<uint8_t*>(g->tensor_data(*dn));
                 }
                 host_bytes += all;
+                // (a slot: gate/up, zeros, down, zeros - MMQ reads a row 256 values at a time, so past a matrix whose
+                // rows are not whole 256s: the zeros make that read count nothing, as llama.cpp's padding does)
+                l.dn_off = (l.gu_bytes + mm_pad(l.gu_type) + 255) / 256 * 256;
+                l.slot_need = (l.dn_off + l.dn_bytes + mm_pad(l.dn_type) + 255) / 256 * 256;
                 slot_bytes = std::max(slot_bytes, l.slot_need);
                 if (mmq_type(l.gu_type) && mmq_type(l.dn_type)) {
                     const size_t unit = std::lcm(std::lcm((size_t) 16, (size_t) strata::ggml_row_bytes(l.gu_type, 256)),
@@ -3077,9 +3072,9 @@ struct Engine {
             CK(cudaMalloc(&cache, cache_bytes));
             slot_key.assign(n_slots, -1);
             for (int sl = n_slots - 1; sl >= 0; --sl) free_slots.push_back(sl);
-            slot_ev.resize(n_slots);
-            for (auto& ev : slot_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             slot_pending.assign(n_slots, 0);
+            slot_batch.assign(n_slots, 0);
+            for (auto& ev : batch_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             // the copy stream (--overlap's copies, the CPU lane's admissions)
             CK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&ev_now, cudaEventDisableTiming));
@@ -3566,8 +3561,7 @@ struct Engine {
         slot_cls.resize(n_slots, kc);
         slot_off.resize(n_slots, 0);
         slot_pending.resize(n_slots, 0);
-        slot_ev.resize(n_slots);
-        for (int sl = n_main; sl < n_slots; ++sl) CK(cudaEventCreateWithFlags(&slot_ev[sl], cudaEventDisableTiming));
+        slot_batch.resize(n_slots, 0);
         kv_live.assign(n, 1);
         // (taken after the cache's own: free_for takes from the back)
         std::vector<int> fr;
@@ -3611,8 +3605,7 @@ struct Engine {
         slot_cls.resize(n_slots, (int) cls_size.size() - 1);
         slot_off.resize(n_slots, 0);
         slot_pending.resize(n_slots, 0);
-        slot_ev.resize(n_slots);
-        for (int sl = at; sl < n_slots; ++sl) CK(cudaEventCreateWithFlags(&slot_ev[sl], cudaEventDisableTiming));
+        slot_batch.resize(n_slots, 0);
         kv_live.resize(kv_ptr.size(), 1);
         std::vector<int> fr;
         for (int sl = n_slots - 1; sl >= at; --sl) fr.push_back(sl);
@@ -3699,10 +3692,7 @@ struct Engine {
         for (int i = 0; i < (int) kv_ptr.size(); ++i) {
             const int sl = n_main + i;
             if (kv_live[i] && kv_pos[i] < end + kv_head) {
-                if (slot_pending[sl]) {   // (an admission into it: landed before the pass writes its positions)
-                    CK(cudaStreamWaitEvent(s, slot_ev[sl], 0));
-                    slot_pending[sl] = 0;
-                }
+                slot_ready(sl);   // (an admission into it: landed before the pass writes its positions)
                 if (const int key = slot_key[sl]; key >= 0) {
                     auto it = where.find(key);
                     if (it != where.end() && it->second.first == sl) {
@@ -3804,10 +3794,11 @@ struct Engine {
     }
     // the compute stream goes on once the slot's admission copy (if one is on its way) has landed
     void slot_ready(int slot) {
-        if (slot_pending[slot]) {
-            CK(cudaStreamWaitEvent(s, slot_ev[slot], 0));
-            slot_pending[slot] = 0;
-        }
+        if (!slot_pending[slot]) return;
+        slot_pending[slot] = 0;
+        if (slot_batch[slot] <= batch_s) return;   // (it has waited for this batch, or a later one)
+        batch_s = slot_batch[slot];
+        CK(cudaStreamWaitEvent(s, batch_ev[batch_s % kBatchEvents], 0));
     }
     bool cached(int li, int e) const { return n_slots > 0 && where.count(li * c.n_expert + e); }
 
@@ -3831,26 +3822,12 @@ struct Engine {
         CK(cudaMemsetAsync(dst + l.dn_off + l.dn_bytes, 0, mm_pad(l.dn_type), st));
     }
 
-    // expert e of layer l into a slot, on stream st
-    void to_slot(int slot, const Layer& l, int e, cudaStream_t st) {
-        uint8_t* dst = slot_ptr(slot);
-        if (l.joined) {   // (its zeros with it)
-            if ((int) slot_shape.size() < n_slots) slot_shape.resize((size_t) n_slots, kShapeAny);
-            slot_shape[slot] = {l.gu_bytes, l.dn_off, l.dn_bytes, mm_pad(l.dn_type)};
-            CK(cudaMemcpyAsync(dst, l.gu_at(e), l.dn_off + l.dn_bytes + mm_pad(l.dn_type), cudaMemcpyHostToDevice, st));
-            return;
-        }
-        CK(cudaMemcpyAsync(dst, l.gu_at(e), l.gu_bytes, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(dst + l.dn_off, l.dn_at(e), l.dn_bytes, cudaMemcpyHostToDevice, st));
-        slot_pads(slot, l, st);
-    }
-
     // the device pointer of expert e of layer li's weights, copied into the cache if it is not there
     void expert_ptrs(int li, int e, const uint8_t*& gu_p, const uint8_t*& dn_p) {
         Layer& l = L[li];
         if (n_slots == 0) {   // read in place over PCIe (mapped pinned memory: the same address on the device)
-            gu_p = l.gu_at(e);
-            dn_p = l.dn_at(e);
+            gu_p = l.host_gu + (size_t) e * l.gu_bytes;
+            dn_p = l.host_dn + (size_t) e * l.dn_bytes;
             return;
         }
         const int key = li * c.n_expert + e;
@@ -3862,38 +3839,81 @@ struct Engine {
             ++misses;
             slot = take_slot(key);
             slot_ready(slot);
-            to_slot(slot, l, e, s);   // (the kernels' stream: the slot's last reader has run before the copy lands)
+            uint8_t* dst = slot_ptr(slot);
+            // the same stream as the kernels: the slot's last reader has run before the copy lands
+            CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+            slot_pads(slot, l, s);
             copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
         }
         gu_p = slot_ptr(slot);
         dn_p = gu_p + l.dn_off;
     }
 
-    // the point of the compute stream the next admissions wait for: ev, recorded now
-    cudaEvent_t cs_after = nullptr;   // (what the admission stream waited for last)
+    // The admission stream's copies go to the driver in batches: queueing them one by one, with a wait and an event each,
+    // took the host 20 us an expert and the link 2-4% of its speed (an RTX 5070 Laptop).  A batch has one event, and
+    // the batches land in their order: what waits for one has the ones before it.
+    // An event serves again after kBatchEvents batches: a slot still marked then waits for the later batch, which is late
+    // but right.
+    static constexpr int kBatchEvents = 256;
+    std::array<cudaEvent_t, kBatchEvents> batch_ev{};
+    std::array<int, kBatchEvents> batch_n{};       // the experts in each
+    std::vector<long long> slot_batch;             // the batch a slot's bytes came with
+    long long batches = 0, batch_s = 0;            // the batches given to the driver; the last the compute stream waited for
+    std::vector<void*> bt_dst;                     // the batch being made (empty between two runs of admissions)
+    std::vector<const void*> bt_src;
+    std::vector<size_t> bt_bytes;
+    std::vector<int> bt_slots;
+    cudaEvent_t cs_after = nullptr;                // what the admission stream has waited for, until it is recorded again
+    // MANTISSA_G4_COPY_BATCH: the experts a batch takes in a prompt (half of it when writing); 1: a copy at a time
+    const int copy_batch = [] { const char* v = std::getenv("MANTISSA_G4_COPY_BATCH"); return v ? std::clamp(std::atoi(v), 1, 64) : 8; }();
+    bool batch_landed(long long b) const { return cudaEventQuery(batch_ev[b % kBatchEvents]) == cudaSuccess; }
+    void batch_go() {
+        if (bt_slots.empty()) return;
+        cudaError_t r = cudaErrorNotSupported;
+        if (copy_batch > 1) {
+            cudaMemcpyAttributes at{};
+            at.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+            size_t first = 0;
+            r = cudaMemcpyBatchAsync(bt_dst.data(), bt_src.data(), bt_bytes.data(), bt_dst.size(), &at, &first, 1, cs);
+        }
+        if (r == cudaErrorNotSupported)
+            for (size_t i = 0; i < bt_dst.size(); ++i) CK(cudaMemcpyAsync(bt_dst[i], bt_src[i], bt_bytes[i], cudaMemcpyHostToDevice, cs));
+        else CK(r);
+        CK(cudaEventRecord(batch_ev[++batches % kBatchEvents], cs));
+        batch_n[batches % kBatchEvents] = (int) bt_slots.size();
+        bt_dst.clear(); bt_src.clear(); bt_bytes.clear(); bt_slots.clear();
+    }
+    // the point of the compute stream that the next admissions wait for: ev, recorded now
     void admit_after(cudaEvent_t ev) {
         CK(cudaEventRecord(ev, s));
         if (cs_after == ev) cs_after = nullptr;
     }
-    // expert e of layer li into the cache on the admission stream, after everything the compute stream has been given
-    void admit(int li, int e, cudaEvent_t after, int force = -1) {
+    // Expert e of layer li into the cache on the admission stream, after `after` (admit_after's).  batch_go() after the
+    // last of a run of them.
+    void admit(int li, int e, cudaEvent_t after, int force = -1, int batch = 0) {
         Layer& l = L[li];
         const int slot = take_slot(li * c.n_expert + e, force);
-        if (cs_after != after) CK(cudaStreamWaitEvent(cs, after, 0));   // (once for the copies after the same record)
+        if (cs_after != after || std::find(bt_slots.begin(), bt_slots.end(), slot) != bt_slots.end()) batch_go();
+        if (cs_after != after) CK(cudaStreamWaitEvent(cs, after, 0));
         cs_after = after;
-        to_slot(slot, l, e, cs);
-        CK(cudaEventRecord(slot_ev[slot], cs));
+        uint8_t* dst = slot_ptr(slot);
+        slot_pads(slot, l, cs);   // (bytes that none of the batch's copies write)
+        const auto part = [&](uint8_t* to, const uint8_t* from, size_t n) { bt_dst.push_back(to); bt_src.push_back(from); bt_bytes.push_back(n); };
+        part(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes);
+        part(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+        bt_slots.push_back(slot);
         slot_pending[slot] = 1;
-        if (slot_nth.size() < slot_pending.size()) slot_nth.resize(slot_pending.size(), 0);
-        slot_nth[slot] = ++admits;
+        slot_batch[slot] = batches + 1;
+        // (pageable memory, which the driver copies through its own: one at a time)
+        if ((int) bt_slots.size() >= (l.pinned ? batch > 0 ? batch : copy_batch : 1)) batch_go();
         copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
         ++admitted;
     }
-    std::vector<long long> slot_nth;   // the admission a slot's bytes came with: the copies land in this order
-    long long admits = 0;
     // the copies queued so far off to the GPU now, with what they wait for on the compute stream (Windows' driver
     // otherwise keeps them for a later batch, and the layer that needs them finds them not even started)
     void copies_go() {
+        batch_go();
         cudaStreamQuery(s);
         cudaStreamQuery(cs);
     }
@@ -3939,7 +3959,10 @@ struct Engine {
             if (sl < 0) continue;
             const Layer& l = L[key / c.n_expert];
             const int e = key % c.n_expert;
-            to_slot(sl, l, e, cs);
+            uint8_t* dst = slot_ptr(sl);
+            CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cs));
+            CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cs));
+            slot_pads(sl, l, cs);
             lru.push_back(key);   // (the least counted the first to go)
             where[key] = {sl, std::prev(lru.end())};
             slot_key[sl] = key;
@@ -3991,8 +4014,8 @@ struct Engine {
             buf.resize(len);
             CK(cudaMemcpy(buf.data(), slot_ptr(sl), len, cudaMemcpyDeviceToHost));
             ++n;
-            if (std::memcmp(buf.data(), l.gu_at(e), l.gu_bytes) != 0 ||
-                std::memcmp(buf.data() + l.dn_off, l.dn_at(e), l.dn_bytes) != 0) {
+            if (std::memcmp(buf.data(), l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes) != 0 ||
+                std::memcmp(buf.data() + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes) != 0) {
                 if (bad < 4) std::fprintf(stderr, "gemma4: cache check: slot %d, layer %d expert %d differs from host\n", sl,
                                           key / c.n_expert, e);
                 ++bad;
@@ -4050,7 +4073,9 @@ struct Engine {
             if (key < 0 || !where.count(key) || where[key].first != sl) continue;
             const Layer& l = L[key / c.n_expert];
             const int ex = key % c.n_expert;
-            to_slot(sl, l, ex, s);
+            uint8_t* dst = slot_ptr(sl);
+            CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) ex * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) ex * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
         }
         CK(cudaStreamSynchronize(s));
         return true;
@@ -4098,17 +4123,6 @@ struct Engine {
         for (const strata::moe::Group& g : groups) {
             strata::moe::GroupSlots from{};
             int64_t at[strata::moe::GROUP_MAX];   // (from the first one's slot to each)
-            // (the copies land in order: once the last of the group's has, all have)
-            int last = -1;
-            for (int pass = 0; pass < 2; ++pass)
-                for (int k = 0; k < g.n; ++k) {
-                    const auto it = where.find(li * c.n_expert + es[g.i0 + k]);
-                    if (it == where.end() || !slot_pending[it->second.first]) continue;
-                    const int sl = it->second.first;
-                    if (pass) slot_pending[sl] = 0;
-                    else if (last < 0 || slot_nth[sl] > slot_nth[last]) last = sl;
-                }
-            if (last >= 0) CK(cudaStreamWaitEvent(s, slot_ev[last], 0));
             for (int k = 0; k < g.n; ++k) {
                 const uint8_t *gp, *dp;
                 expert_ptrs(li, es[g.i0 + k], gp, dp);
@@ -4138,7 +4152,7 @@ struct Engine {
         const Layer& l = L[li];
         const size_t gr = strata::ggml_row_bytes(l.gu_type, c.n_embd);
         const int F = (int) (l.gu_bytes / gr / 2);
-        lane.run(*pool, {l.host_gu, l.host_dn, l.gu_stride, l.dn_stride, gr, strata::ggml_row_bytes(l.dn_type, F), l.gu_type, l.dn_type, c.n_embd, F, c.silu},
+        lane.run(*pool, {l.host_gu, l.host_dn, l.gu_bytes, l.dn_bytes, gr, strata::ggml_row_bytes(l.dn_type, F), l.gu_type, l.dn_type, c.n_embd, F, c.silu},
                  jobs, T, h_z, h_moe);
         cpu_experts += (long) jobs.size();
     }
@@ -4201,9 +4215,9 @@ struct Engine {
                 for (int r = 0; r < reps + 2; ++r) {
                     const int e = hot ? 0 : (int) (rng() % c.n_expert);
                     const double t0 = now_s();
-                    g4cpu::rows_multi(l.gu_type, l.gu_at(e), gu_rb, 0, 2 * ffe, xz, 1, os);
+                    g4cpu::rows_multi(l.gu_type, l.host_gu + (size_t) e * l.gu_bytes, gu_rb, 0, 2 * ffe, xz, 1, os);
                     const double t1 = now_s();
-                    g4cpu::rows_multi(l.dn_type, l.dn_at(e), dn_rb, 0, E, xa, 1, os);
+                    g4cpu::rows_multi(l.dn_type, l.host_dn + (size_t) e * l.dn_bytes, dn_rb, 0, E, xa, 1, os);
                     const double t2 = now_s();
                     if (r >= 2) { tg += t1 - t0; td += t2 - t1; }
                 }
@@ -4222,7 +4236,7 @@ struct Engine {
                 pool->run(c.n_expert * c1, [&](int it) {
                     const int e = it / c1, r0 = (it % c1) * RC, r1 = std::min(2 * ffe, r0 + RC);
                     float* o1[1] = {big.data() + (size_t) e * 2 * ffe + r0};
-                    g4cpu::rows_multi(l.gu_type, l.gu_at(e), gu_rb, r0, r1, xz, 1, o1);
+                    g4cpu::rows_multi(l.gu_type, l.host_gu + (size_t) e * l.gu_bytes, gu_rb, r0, r1, xz, 1, o1);
                 });
                 const double dt = now_s() - t0;
                 if (rep == 2)
@@ -4538,6 +4552,7 @@ struct Engine {
             admit(li, key % c.n_expert, ev_now, v);
             ++settled;
         }
+        batch_go();
         cudaStreamQuery(cs);   // (Windows: off to the GPU now)
     }
     long settled = 0;
@@ -4604,21 +4619,22 @@ struct Engine {
                     if (one_size) ++nv;
                 }
                 if (rec) { admit_after(ev_now); rec = false; }
-                admit(li, key % c.n_expert, ev_now, v);
+                admit(li, key % c.n_expert, ev_now, v, std::max(1, copy_batch / 2));
                 ++learn_adm[li];
                 ++adm_all;
             }
+            batch_go();
             log_T = 0;
         }
         // the admissions that have landed: they land in their order, so a few queries tell, not one each
         learn_fly.clear();
         for (int sl = 0; sl < n_slots; ++sl)
-            if (slot_pending[sl]) learn_fly.push_back({slot_nth[sl], sl});
+            if (slot_pending[sl]) learn_fly.push_back({slot_batch[sl], sl});
         std::sort(learn_fly.begin(), learn_fly.end());
         size_t landed = 0;
         for (size_t end = learn_fly.size(); landed < end;) {
             const size_t mid = (landed + end) / 2;
-            const cudaError_t q = cudaEventQuery(slot_ev[learn_fly[mid].second]);
+            const cudaError_t q = cudaEventQuery(batch_ev[learn_fly[mid].first % kBatchEvents]);
             if (q == cudaErrorNotReady) { end = mid; continue; }
             CK(q);
             landed = mid + 1;
@@ -4644,13 +4660,13 @@ struct Engine {
         strata::kernels::pdl::launch(k_route_dev, dim3(1), dim3(256), 0, s, rl, T, NE, K, c.norm_topk ? 1 : 0, c.sigmoid ? 1 : 0,
                                       d_ebias ? d_ebias + (size_t) li * NE : nullptr, c.n_group, c.n_group_used,
                                       d_dscale + (size_t) li * NE, c.w_scale, tb,
-                                      l.host_gu, l.gu_stride, l.host_dn, l.dn_stride, l.dn_off,
+                                      l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off,
                                       pcie, list2, stage, slot_bytes, n_stage, d_sid, z, E,
                                       li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
                                       m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
         mark(2);
         auto stage_on = [&](cudaStream_t st) {
-            k_stage_experts<<<stage_blocks, 256, 0, st>>>(d_sid, d_ng, l.host_gu, l.gu_bytes, l.gu_stride, l.host_dn, l.dn_bytes, l.dn_stride,
+            k_stage_experts<<<stage_blocks, 256, 0, st>>>(d_sid, d_ng, l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes,
                                                           stage, slot_bytes, l.dn_off);
         };
         if (staged && ss) {   // (the copy waits on the link, the kernels below on VRAM: side by side)
@@ -4751,6 +4767,7 @@ struct Engine {
         const float* x_ready = nullptr;
         int ahead_n = 0, left_n = 0;   // (a layer's experts copied ahead during the one before it, and those left to the CPU)
         double left_s = 0;             // (the lane's time for one of these)
+        double link_end = 0;           // (when the copies queued so far should have landed; 0: none ahead yet)
         for (int li = l_from; li < l_to; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
@@ -5146,9 +5163,16 @@ struct Engine {
                         std::stable_sort(next.begin(), next.end(), [&](int a2, int b2) { return score[a2] > score[b2]; });
                     if (lane && L[li + 1].cpu_ok && !score.empty()) {   // (the least used to the CPU, which ends with the copies)
                         if (left_s <= 0) left_s = lane_s(std::max(1.0, 0.4 * T * c.n_used / c.n_expert));
-                        const double t_next = copy_s(L[li + 1]);
-                        left_n = (int) ((double) next.size() * t_next / (t_next + left_s));
+                        const double t_next = copy_s(L[li + 1]), all = (double) next.size() * t_next, now = now_s();
+                        if (lane_gap && link_end > 0) {
+                            int late = 0;   // (experts still on their way)
+                            for (long long b = batches; b > 0 && b > batches - 64 && !batch_landed(b); --b) late += batch_n[b % kBatchEvents];
+                            const double idle = late > 0 ? -late * t_next : std::max(0.0, now - link_end);
+                            if (idle < 0 || lane_gap_s < all) lane_gap_s = std::max(0.0, lane_gap_s + 0.5 * idle);
+                        }
+                        left_n = (int) (std::max(0.0, all - lane_gap_s) / (t_next + left_s));
                         next.resize(next.size() - (size_t) left_n);
+                        link_end = std::max(link_end, now) + (double) next.size() * t_next;
                     }
                     ahead_n = (int) next.size();
                     for (int key : next) {
@@ -5171,12 +5195,14 @@ struct Engine {
                                 return off[a2 + 1] - off[a2] > off[b2 + 1] - off[b2];
                             });
                         admit_after(ev_now);
+                        if (link_end > 0) link_end = std::max(link_end, now_s()) + (double) miss.size() * t_copy;
                         for (int e : miss) {
                             admit(li, e, ev_now);
                             --admitted;                   // (a miss, not the lane's admission)
                             ++misses;
                             --hits;                       // (expert_ptrs counts it as a hit below)
                         }
+                        batch_go();
                         if (T > cpu_max_t) copies_go();
                     }
                     order.insert(order.end(), miss.begin(), miss.end());
@@ -5202,7 +5228,7 @@ struct Engine {
                         const auto it = where.find(li * c.n_expert + e);
                         if (it == where.end()) { flying.push_back({LLONG_MAX, e}); continue; }
                         const int sl = it->second.first;
-                        if (slot_pending[sl] && cudaEventQuery(slot_ev[sl]) != cudaSuccess) flying.push_back({slot_nth[sl], e});
+                        if (slot_pending[sl] && !batch_landed(slot_batch[sl])) flying.push_back({slot_batch[sl], e});
                         else es.push_back(e);
                     }
                     const int n_here = (int) es.size();
@@ -5244,6 +5270,7 @@ struct Engine {
                     if (!to_admit.empty()) {
                         admit_after(ev_now);
                         for (int e : to_admit) admit(li, e, ev_now);
+                        batch_go();
                     }
                     // (h_moe is free: the router's readback above waited for everything before it, the last upload too)
                     CK(cudaEventSynchronize(ev_lane));
@@ -6191,8 +6218,8 @@ int main(int argc, char** argv) {
                         e.grouped_experts, e.settled);
         if (e.topk_n > 0) std::printf("topk check: %ld rows, %ld differ\n", e.topk_n, e.topk_bad);
         if (e.lane_prompt_jobs > 0)
-            std::printf("prompt passes: %ld expert-token jobs on the CPU lane, %.1f us a job\n", e.lane_prompt_jobs,
-                        e.lane_job_s * 1e6);
+            std::printf("prompt passes: %ld expert-token jobs on the CPU lane, %.1f us a job; %.1f ms a layer left to the copies\n",
+                        e.lane_prompt_jobs, e.lane_job_s * 1e6, e.lane_gap_s * 1e3);
         if (e.dev_gpu + e.dev_cpu > 0)
             std::printf("decode passes' experts: %ld from the cache, %ld on the CPU (%.1f%% from the cache)\n", e.dev_gpu,
                         e.dev_cpu, 100.0 * e.dev_gpu / (e.dev_gpu + e.dev_cpu));
