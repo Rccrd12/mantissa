@@ -1,24 +1,24 @@
 # How the README's GIF is recorded
 
-The take in `docs/media/mantissa-demo.gif` (2026-12-24, Mantissa 2.1.0 with the engine of `local-build` daccae3f, take 17)
-was recorded with `record-agent.js` on the laptop the README measures (RTX 5070 Laptop 8 GB, 32 GB of RAM), against the
-installed app on port 8080: Qwen4-35B-A3B AgentionAI Gyro-M-fast, the app's default settings, a 128K context, MTP
-drafting, Thinking Off, the chat's permissions Ask. Nothing else used the GPU; node and Edge at BelowNormal priority. It
-lasts 18 s in real time, neither sped up nor cut.
+The take in `docs/media/mantissa-demo.gif` (2026-12-27, Mantissa 2.2.0, take 20) was recorded with `record-agent.js` on the
+laptop the README measures (RTX 5070 Laptop 8 GB, 32 GB of RAM), against the installed app on port 8080: Qwen4-35B-A3B
+AgentionAI Gyro-M-fast, the app's default settings, a 128K context, MTP drafting, Thinking Off, the chat's permissions Ask.
+Nothing else used the GPU, and three long answers warmed the engine first; node and Edge at BelowNormal priority. It lasts
+18 s in real time, neither sped up nor cut.
 
-**Prompt.** `Make expenses.csv with five sample expenses, then write and run a short Python script that writes chart.html: a dark page with a full-height SVG bar chart (viewBox 0 0 500 700, 60px margin top and bottom), one wide bar per category rising from the bottom, 18px values on top and short names below, data as JSON. Keep the answer to one sentence.`
-It is already in the box and only Enter is pressed. The model wrote the two files, ran the script in the sandbox with no card
-(an offline command in Ask), got an exit code 1, fixed the script and ran it again, and the page opened by itself in the
-Preview. The page shows 909 tokens at 113 tok/s for the whole answer; its rounds ran at 64 to 144 tok/s, the script's 622
-tokens at 116; 673 of 821 drafts kept.
+**Prompt.** `Make expenses.csv with five sample expenses, then write chart.py, a short standard-library Python script that writes chart.html: a dark page with a full-height SVG bar chart (viewBox 0 0 500 700, 60px margins), one wide blue bar per category, amounts on top and short names below. Run it with just "python chart.py". Then tell me in about 250 words what the numbers say and how to spend less.`
+It is already in the box and only Enter is pressed. The model wrote the two files and ran the script in the sandbox with no
+card (an offline command in Ask), the page opened by itself in the Preview, and the analysis was written beside it for about
+5 s. The page shows 1,491 tokens at 142 tok/s for the whole answer: the files and their script 996 tokens at 154, the
+analysis 448 at 119; 1,036 of 1,485 drafts kept.
 
-**The other takes.** Ten takes that day (8 to 17), the prompt changed between them. The others had a chart cut at the sides,
-low bars, an empty page, bars hanging from the top, names over each other or a personal path in a command: the prompt gives
-the chart's size and margins for that reason. Look at every frame before a take goes in the README.
+**The other takes.** Five takes that day (18 to 22). The others had a failed command, a personal path in a command, or a page
+without bars: the prompt says how to run the script and gives the chart's size and margins for that reason. Look at every
+frame before a take goes in the README.
 
 **Capture** (`record-agent.js`). Edge headless, a CDP screencast in PNG at 1920x1200 that keeps one frame in four, so the
 capture leaves the CPU to the engine. The script answers `/api/sync` itself, so the PC's own chats never show in the sidebar
-and the take is not copied to the app. It clicks Allow on a command's card, if one shows, and holds the Preview for 4 s.
+and the take is not copied to the app. It clicks Allow on a command's card, if one shows, and holds the Preview for 3 s.
 
 **Assembly.** `python3 concat.py OUT`, then the ffmpeg line at the end of this file.
 
