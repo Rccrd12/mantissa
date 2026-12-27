@@ -86,6 +86,7 @@ void launch_type(int type, const A& a, int K, bool own) {
         case 21: launch<ExpertIq<21>>(a, K, own); break;
         case 22: launch<ExpertIq<22>>(a, K, own); break;
         case 29: launch<ExpertIq<29>>(a, K, own); break;
+        case 39: launch<ExpertMx>(a, K, own); break;
         case 144: launch<ExpertTq<144>>(a, K, own); break;
         case 145: launch<ExpertTq<145>>(a, K, own); break;
         case 146: launch<ExpertTq<146>>(a, K, own); break;
@@ -102,9 +103,8 @@ struct Q8 {
     int per;
     cudaStream_t st;
 };
-template <int TYPE>
+template <class F>
 void launch_q8(const Q8& a) {
-    using F = ExpertTq<TYPE>;
     constexpr int W = 8, PER = 4;
     const int blocks = (a.set.n * a.per + W - 1) / W, most = PER * multiprocessors();
     k_expert_q8<F, W><<<blocks < most ? blocks : most, W * 32, F::TAB * 4 + W * Q8_WORDS * 4, a.st>>>(a.set, a.y, a.stride, a.per);
@@ -118,7 +118,7 @@ bool expert_supported(int type, int n_in, int n_out) {
         case 16: case 17: case 18: case 19: case 21: case 22: case 29:
             if (!trunk_iq_tables()) return false;
             break;
-        case 144: case 145: case 146: case 150: case 151: break;
+        case 39: case 144: case 145: case 146: case 150: case 151: break;
         default: return false;
     }
     return (n_in == 768 || n_in == 4096) && n_out > 0 && n_out % 4 == 0;
@@ -145,7 +145,7 @@ void expert_cols(int type, const unsigned char* const* w, const int* rows, int n
     if (set.n) launch_type(type, Cols{set, (const int8_t*) q, (const float2*) s, pick, n_out, y, st}, n_in, true);
 }
 
-bool expert_q8_supported(int type) { return type == 144 || type == 145 || type == 146 || type == 150 || type == 151; }
+bool expert_q8_supported(int type) { return type == 39 || type == 144 || type == 145 || type == 146 || type == 150 || type == 151; }
 
 void expert_q8(int type, const unsigned char* const* w, int n, long weights, void* y, std::size_t stride, cudaStream_t st) {
     if (n < 1 || n > EXPERT_Q8 || weights % 512 != 0 || stride % 16 != 0 || (uintptr_t) y % 16 != 0)
@@ -155,11 +155,12 @@ void expert_q8(int type, const unsigned char* const* w, int n, long weights, voi
     for (int i = 0; i < n; ++i) set.w[i] = w[i];
     const Q8 a{set, (uint8_t*) y, stride, (int) (weights / 512), st};
     switch (type) {
-        case 144: launch_q8<144>(a); break;
-        case 145: launch_q8<145>(a); break;
-        case 146: launch_q8<146>(a); break;
-        case 150: launch_q8<150>(a); break;
-        case 151: launch_q8<151>(a); break;
+        case 39: launch_q8<ExpertMx>(a); break;
+        case 144: launch_q8<ExpertTq<144>>(a); break;
+        case 145: launch_q8<ExpertTq<145>>(a); break;
+        case 146: launch_q8<ExpertTq<146>>(a); break;
+        case 150: launch_q8<ExpertTq<150>>(a); break;
+        case 151: launch_q8<ExpertTq<151>>(a); break;
         default: throw std::invalid_argument("experts: no kernel for the type");
     }
 }

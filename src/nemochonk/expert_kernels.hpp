@@ -7,8 +7,8 @@ struct CUstream_st;
 
 namespace nemo {
 
-/// Whether expert_rows takes matrices of a type, n_in columns (768 or 4096) and n_out rows: IQ1_S to IQ3_S and Gyro's TQ2_T,
-/// TQK4 .. TQK7.  trunk_init comes before.
+/// Whether expert_rows takes matrices of a type, n_in columns (768 or 4096) and n_out rows: IQ1_S to IQ3_S, MXFP4 and
+/// Gyro's TQ2_T, TQK4 .. TQK7.  trunk_init comes before.
 bool expert_supported(int type, int n_in, int n_out);
 
 /// y [rows * used][n_out]: for each row the products with the matrices at at[row * used + e] + off (at: on the GPU, read as
@@ -24,7 +24,7 @@ constexpr int EXPERT_SET = 32, EXPERT_COLS = 8;
 void expert_cols(int type, const unsigned char* const* w, const int* rows, int n, const void* q, const float* s, const int* pick,
                  int n_in, int n_out, float* y, CUstream_st* stream);
 
-/// n matrices of `weights` weights each (a multiple of 512) in one of Gyro's types as Q8_0, the same int8 weights: the i-th
+/// n matrices of `weights` weights each (a multiple of 512) in MXFP4 or one of Gyro's types as Q8_0, the same int8 weights: the i-th
 /// from w[i] to y + i * stride, both multiples of 16.  Whether there is a kernel for the type: expert_q8_supported.
 constexpr int EXPERT_Q8 = 16;
 bool expert_q8_supported(int type);

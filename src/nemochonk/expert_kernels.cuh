@@ -117,6 +117,53 @@ template <int TYPE> struct ExpertTq {
     }
 };
 
+// MXFP4 (ggml's 39): 32 weights a power of two and 32 codes of 4 bits, 17 bytes, the low halves first.  Four of them are a
+// block here, 68 bytes: a lane has eight codes' bytes of one, wherever they start, so weights 0-7 and 16-23 or the others
+struct ExpertMx {
+    static constexpr int BLOCK = 128, BYTES = 68, TAB = 0, T0 = 0;
+    static constexpr bool TRELLIS = false;
+    struct Raw { uint32_t a, b, c, e; };
+    struct Dec { uint32_t w[4]; float s; };
+    struct Xv { int4 a; float d; };
+    struct Place { int o, last, sh, e; };   // where a lane's words are in a block (the last one twice where two hold it all)
+    static __device__ __forceinline__ Place place(int ib) {
+        const int e = 17 * (ib >> 1), at = e + 1 + 8 * (ib & 1), sh = (at & 3) * 8;
+        return {at & ~3, (at & ~3) + (sh ? 8 : 4), sh, e};
+    }
+    static __device__ __forceinline__ void load(const uint8_t* p, int, const Place& at, Raw& r) {
+        r.a = ldw4(p + at.o);
+        r.b = ldw4(p + at.o + 4);
+        r.c = ldw4(p + at.last);
+        r.e = ldw1(p + at.e);
+    }
+    // the values of four codes, twice what they stand for (their scale is half): 0 1 2 3 4 6 8 12 and those below 0
+    static __device__ __forceinline__ uint32_t four(uint32_t c) {
+        uint32_t i = c & 0x07070707u;
+        i = (i | i >> 4) & 0x00770077u;
+        i = (i | i >> 8) & 0x7777u;
+        const uint32_t v = __byte_perm(0x03020100u, 0x0C080604u, i), n = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, i);
+        const uint32_t below = (c >> 3 & 0x01010101u) * 255u;
+        return (n & below) | (v & ~below);
+    }
+    static __device__ __forceinline__ void decode(const Raw& r, int, const Place& at, const uint32_t*, Dec& d) {
+        const uint32_t lo = (uint32_t) (((uint64_t) r.b << 32 | r.a) >> at.sh), hi = (uint32_t) (((uint64_t) r.c << 32 | r.b) >> at.sh);
+        d.w[0] = four(lo);
+        d.w[1] = four(hi);
+        d.w[2] = four(lo >> 4);
+        d.w[3] = four(hi >> 4);
+        d.s = __uint_as_float(r.e < 2u ? 0x00200000u << r.e : (r.e - 1u) << 23);
+    }
+    static __device__ __forceinline__ void loadx(const int8_t* q, const float2* s, int b, int ib, Xv& v) {
+        const int2* c = reinterpret_cast<const int2*>(q + b * 128 + (ib >> 1) * 32) + (ib & 1);
+        const int2 lo = c[0], hi = c[2];
+        v.a = {lo.x, lo.y, hi.x, hi.y};
+        v.d = s[b * 4 + (ib >> 1)].x;
+    }
+    static __device__ __forceinline__ float dot(const Dec& d, const Xv& v, float acc) {
+        return fmaf(dot16({d.w[0], d.w[1], d.w[2], d.w[3]}, v.a), d.s * v.d, acc);
+    }
+};
+
 // the table of a format, words of it: the trellis' is in the program, the others' is iq_tables()'s
 template <class F> __device__ __forceinline__ uint4 expert_table(const uint32_t* iq, int i) {
     if constexpr (F::TRELLIS) return reinterpret_cast<const uint4*>(tq_lut_i8)[i];
@@ -274,15 +321,15 @@ __global__ void __launch_bounds__(W * 32) k_expert_cols(ExpertSet set, const int
     }
 }
 
-// Matrices of a trellis type written out as Q8_0, the same int8 weights: set.n of them of per * 512 weights, the i-th from
-// set.w[i] to y + i * stride.  A warp has 512 weights, four of the trellis' blocks and 16 of Q8_0's: a pair of those is 17
+// Matrices of a trellis type or MXFP4 written out as Q8_0, the same int8 weights: set.n of them of per * 512 weights, the i-th from
+// set.w[i] to y + i * stride.  A warp has 512 weights, four blocks and 16 of Q8_0's: a pair of those is 17
 // words, a half in the first one's low bytes and in the ninth's high ones.  The warp puts its 136 words together in shared
 // memory and stores them side by side
 constexpr int Q8_WORDS = 136;
 struct ExpertQ8 { const unsigned char* w[EXPERT_Q8]; int n; };
 template <class F, int W>
 __global__ void __launch_bounds__(W * 32) k_expert_q8(ExpertQ8 set, uint8_t* __restrict__ y, size_t stride, int per) {
-    static_assert(F::TRELLIS && F::BLOCK == 128);
+    static_assert(F::BLOCK == 128);
     TRUNK_SHARED(all);
     const int tid = threadIdx.x, lane = tid & 31, ib = lane & 7, k = lane & 3, hop = gridDim.x * W, units = set.n * per;
 #pragma unroll 1
@@ -306,7 +353,15 @@ __global__ void __launch_bounds__(W * 32) k_expert_q8(ExpertQ8 set, uint8_t* __r
         u = v - e * per;
         if (v < units) load();   // (the next ones, on their way meanwhile)
         const __half h = __float2half(d.s);
-        const uint32_t s = *reinterpret_cast<const unsigned short*>(&h), before = __shfl_up_sync(0xffffffffu, d.w[3], 1);
+        const uint32_t s = *reinterpret_cast<const unsigned short*>(&h);
+        uint32_t next = s;   // (the pair's second half)
+        if constexpr (!F::TRELLIS) {   // (a lane has a quarter of each half of 32 weights, and those a half of their own)
+            const uint32_t a = __shfl_xor_sync(0xffffffffu, lane & 1 ? d.w[0] : d.w[2], 1), b = __shfl_xor_sync(0xffffffffu, lane & 1 ? d.w[1] : d.w[3], 1);
+            d.w[lane & 1 ? 0 : 2] = a;
+            d.w[lane & 1 ? 1 : 3] = b;
+            next = __shfl_down_sync(0xffffffffu, s, 1);
+        }
+        const uint32_t before = __shfl_up_sync(0xffffffffu, d.w[3], 1);
         if (k >= 2) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) out[j] = d.w[j];
@@ -314,7 +369,7 @@ __global__ void __launch_bounds__(W * 32) k_expert_q8(ExpertQ8 set, uint8_t* __r
             out[0] = (k ? before >> 16 : s) | d.w[0] << 16;
 #pragma unroll
             for (int j = 1; j < 4; ++j) out[j] = d.w[j - 1] >> 16 | d.w[j] << 16;
-            if (k) out[4] = d.w[3] >> 16 | s << 16;
+            if (k) out[4] = d.w[3] >> 16 | next << 16;
         }
         __syncwarp();
         to[lane] = line[lane];

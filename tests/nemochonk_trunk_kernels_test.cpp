@@ -59,6 +59,10 @@ static Vec<uint8_t> matrix(const Format& f, int K, int N) {
         std::memcpy(p, &h, 2);
     };
     for (size_t b = 0; b < w.size(); b += f.bytes) {
+        if (f.type == 39) {   // (four blocks of 32: a power of two each)
+            for (int k = 0; k < 4; ++k) w[b + 17 * k] = (uint8_t) (116 + rng() % 10);
+            continue;
+        }
         if (f.type == 14) half(&w[b + 208]);
         else if (f.type == 29) {   // (its half in the high nibbles of its last four words)
             uint8_t h[2];
@@ -136,7 +140,7 @@ static void iq_block(int type, const uint8_t* b, float* y) {
         }
 }
 static bool dequant(const Format& f, const uint8_t* p, int K, float* row) {
-    if (f.type < 16 || f.type == 23 || f.type >= 144) return g4cpu::dequant_row(f.type, p, K, row);
+    if (f.type < 16 || f.type == 23 || f.type == 39 || f.type >= 144) return g4cpu::dequant_row(f.type, p, K, row);
     for (int b = 0; b < K / 256; ++b) iq_block(f.type, p + b * f.bytes, row + b * 256);
     return true;
 }
@@ -429,7 +433,8 @@ template <class F> static void test_q8(const Format& f) {
         CHECK(dequant(f, set.w[i], N, want.data()));
         for (int b = 0; b < N / 32; ++b) {
             const uint8_t* p = y.data() + (size_t) i * stride + (size_t) b * 34;
-            const float s = rd_half(set.w[i] + b / 4 * f.bytes) * TQ_LUT_I8_SCALE;
+            const uint8_t* at = set.w[i] + b / 4 * f.bytes;
+            const float s = f.type == 39 ? std::ldexp(1.0f, at[b % 4 * 17] - 128) : rd_half(at) * TQ_LUT_I8_SCALE;
             ok &= rd16(p) == __float2half(s).b;
             for (int j = 0; j < 32; ++j) ok &= std::fabs((float) (int8_t) p[2 + j] * s - want[(size_t) b * 32 + j]) <= 1e-3f * std::fabs(s);
         }
@@ -444,7 +449,7 @@ template <class F> static void test_expert_format(const Format& f) {
     test_experts<F, 4096, 1, F::TRELLIS ? 4 : 2, true>(f);
     test_cols<F, 768, 4, 3>(f);
     test_cols<F, 4096, 1, F::TRELLIS ? 4 : 2>(f);
-    if constexpr (F::TRELLIS) test_q8<F>(f);
+    if constexpr (F::BLOCK == 128) test_q8<F>(f);
 }
 static void test_hidden() {
     const int F = 512, n = 3;
@@ -495,6 +500,7 @@ int main(int argc, char** argv) {
         test_expert_format<ExpertTq<146>>(TQ_FORMATS[2]);
         test_expert_format<ExpertTq<150>>(TQ_FORMATS[3]);
         test_expert_format<ExpertTq<151>>(TQ_FORMATS[4]);
+        test_expert_format<ExpertMx>({39, 128, 68, "MXFP4"});
         test_expert_format<ExpertIq<16>>(IQ_FORMATS[0]);
         test_expert_format<ExpertIq<17>>(IQ_FORMATS[1]);
         test_expert_format<ExpertIq<18>>(IQ_FORMATS[2]);

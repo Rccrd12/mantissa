@@ -830,7 +830,7 @@ struct RowBufs {
     float *g_t3 = nullptr, *g_t4 = nullptr, *g_w = nullptr;
     int *g_tok = nullptr, *g_grp = nullptr;   // (g_grp: each group's bounds, tokens, first rows and rows)
     uint8_t *mq_x = nullptr, *mq_h = nullptr;   // an expert's tokens, then its hidden rows, as MMQ's q8_1 blocks
-    uint8_t* tq_q8 = nullptr;                   // (Gyro's: tq_n experts' matrices written out as Q8_0 for them)
+    uint8_t* tq_q8 = nullptr;                   // (as_q8's types: tq_n experts' matrices written out for them)
     int tq_n = 1;
 };
 
@@ -1089,7 +1089,7 @@ struct Engine : RowBufs {
     // NEMO_MMQ_MIN sets the threshold, 0 turns it off
     int mmq_min = 0;
     // fewer than few_rows: up to FEW_CACHED such experts a launch where the cache has them, group_n in the ring, on the
-    // written token's kernels (nemo::expert_cols), Gyro's types alone
+    // written token's kernels (nemo::expert_cols), where MMQ has none for the type
     static constexpr int FEW_CACHED = 16;
     static constexpr int few_rows = 16;
     // a pass of at most so many tokens has its experts brought from the pinned RAM by a kernel, faster than the copy engine; in
@@ -1100,8 +1100,11 @@ struct Engine : RowBufs {
     static constexpr int RENEW = 640;   // (the experts it moves at most, some 0.12 ms each)
     bool held = false;
     bool hold_cache() const { return lane && store.on; }
+    // the types MMQ has no kernels for (Gyro's, MXFP4): a prompt's experts written out as Q8_0, the same int8 weights
+    static bool as_q8(int t) { return k::tq_supported(t) || nemo::expert_q8_supported(t); }
+    static bool wide_experts(const Layer& l) { return as_q8(l.up_type) && as_q8(l.dn_type); }
     bool can_few(const Layer& l) const {
-        return trellis(l) && trunk && nemo::expert_supported(l.up_type, latent, l.n_ff_exp) &&
+        return wide_experts(l) && trunk && nemo::expert_supported(l.up_type, latent, l.n_ff_exp) &&
                nemo::expert_supported(l.dn_type, l.n_ff_exp, latent);
     }
 #if defined(NEMO_MMQ)
@@ -2153,7 +2156,7 @@ struct Engine : RowBufs {
             take(b.mq_h, mq::q8_bytes(R, ffmax));
             if (prompt)
                 for (const Layer& l : L)
-                    if (k::tq_supported(l.up_type) || k::tq_supported(l.dn_type)) {
+                    if (!l.no_cache && l.up_type >= 0 && (as_q8(l.up_type) || as_q8(l.dn_type))) {   // (the MTP head's are the CPU's)
                         b.tq_n = P >= 64 ? std::min(group_n, 16) : 1;   // (few of a shorter prompt's experts are worth it)
                         take(b.tq_q8, mq::matrix_bytes(8, ffmax, latent) * b.tq_n);
                         break;
@@ -3210,12 +3213,11 @@ struct Engine : RowBufs {
 
     // whether a prompt runs layer l's experts group_n a launch
     // Gyro's types: they have no MMQ kernels, so a group's matrices are written out as Q8_0, the same int8 weights
-    static bool trellis(const Layer& l) { return k::tq_supported(l.up_type) && k::tq_supported(l.dn_type); }
     bool can_group(const Layer& l) const {
 #if defined(NEMO_MMQ)
         namespace mq = strata::prefill::mmq;
         return group_n > 1 && mmq_ctx && mmq_min > 0 && l.grp_bytes > 0 &&
-               (trellis(l) || (mq::supported(l.up_type) && mq::supported(l.dn_type)));
+               (wide_experts(l) || (mq::supported(l.up_type) && mq::supported(l.dn_type)));
 #else
         (void) l;
         return false;
@@ -3328,7 +3330,7 @@ struct Engine : RowBufs {
         // (alike in rows: tile_groups.hpp)
         using strata::moe::Group;
         std::vector<Group> groups;   // (place: in the ring)
-        const bool grouped = can_group(l), wide = grouped && trellis(l), few = grouped && can_few(l);
+        const bool grouped = can_group(l), wide = grouped && wide_experts(l), few = grouped && can_few(l);
         const auto is_few = [&](const Group& g) { return few && g.most < few_rows; };
         const auto in_slots = [&](const Group& g) { return (wide || is_few(g)) && g.i0 < (int) cached.size(); };   // (read there)
         const int n_items = (int) (cached.size() + copied.size());
@@ -3391,8 +3393,7 @@ struct Engine : RowBufs {
             const float* wt = g_w + at[e] + q0;
 #if defined(NEMO_MMQ)
             namespace mq = strata::prefill::mmq;
-            // (Gyro's types have no MMQ kernels: each matrix written out as Q8_0, the same int8 weights, and multiplied)
-            auto mq_type = [&](int t) { return k::tq_supported(t) && tq_q8 ? 8 : t; };
+            auto mq_type = [&](int t) { return as_q8(t) && tq_q8 ? 8 : t; };
             auto mq_weights = [&](int t, const uint8_t* w) {
                 if (mq_type(t) == t) return w;
                 if (nemo::expert_q8_supported(t)) nemo::expert_q8(t, &w, 1, (long) F * latent, tq_q8, 0, s);
