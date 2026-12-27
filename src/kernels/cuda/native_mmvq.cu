@@ -1107,7 +1107,12 @@ template<typename F, int NCOLS, int NW, int ROWS>
 __launch_bounds__(NW * WARP, 1)
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_WEIGHTS_FIRST();
+    if (ROWS == 1) {
+        const std::size_t row = std::size_t(n_in / F::DIV) * sizeof(typename F::Block);
+        strata::kernels::pdl::ahead((const uint8_t*) w + row * blockIdx.x, row, WARP * int(threadIdx.y) + int(threadIdx.x), NW * WARP);
+    }
+    STRATA_PDL_ENTRY();
     mmvq_multi_block<F, NCOLS, NW, ROWS>(w, x, y, n_in, n_out, int(blockIdx.x));
 }
 

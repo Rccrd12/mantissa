@@ -24,19 +24,29 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <utility>
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define STRATA_PDL_ENTRY()                                                                                            \
     do {                                                                                                              \
-        asm volatile("griddepcontrol.wait;" ::: "memory");                                                           \
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory");                                              \
+        asm volatile("griddepcontrol.wait;" ::: "memory");                                                           \
     } while (0)
 #else
 #define STRATA_PDL_ENTRY() \
     do {                   \
     } while (0)
 #endif
+
+// A kernel whose first reads are weights, which nothing writes, starts with STRATA_PDL_WEIGHTS_FIRST() instead: it starts
+// their loads and only then comes STRATA_PDL_ENTRY(), so they cross from the VRAM while the kernels before it still
+// run.  STRATA_PDL_ENTRY() lets the next kernel in before its own wait: that one waits for this whole grid, so for
+// everything this grid waits for, and a kernel some places ahead starts its loads that much earlier.
+#define STRATA_PDL_WEIGHTS_FIRST() \
+    do {                           \
+    } while (0)
 
 namespace strata::kernels::pdl {
 
@@ -55,6 +65,18 @@ long long launches();
 void count_launch();
 
 #if defined(__CUDACC__)
+/// Before STRATA_PDL_ENTRY(): `bytes` of weights from p on into the L2, a word of each 32-byte sector, over a block of
+/// `threads` threads.  Without PDL compiled in it does nothing.
+__device__ __forceinline__ void ahead(const void* p, size_t bytes, int thread, int threads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    const uintptr_t end = (uintptr_t) p + bytes;
+    for (uintptr_t a = ((uintptr_t) p & ~(uintptr_t) 31) + (uintptr_t) thread * 32; a < end; a += (uintptr_t) threads * 32)
+        (void) *(const volatile uint32_t*) a;
+#else
+    (void) p; (void) bytes; (void) thread; (void) threads;
+#endif
+}
+
 /// kernel<<<grid, block, smem, stream>>>(args...), with the PDL attribute where enabled() and the kernel has the wait.
 template <class... P, class... A>
 inline void launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, A&&... args) {

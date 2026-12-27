@@ -571,7 +571,7 @@ constexpr size_t qs_smem() { return ((size_t) R * TT * QS_NQ<N> * 32 + (SC ? (si
 // memory; then a warp a (row, token) adds them up in the same order and runs the same xor tree.  Rows LR .. LR + 3
 // are the inject's.  The same bits as gr_down_db_kernel.
 template <int N, int LR, class P, int TT, int R>
-__global__ void __launch_bounds__(THREADS) gr_down_qs_kernel(GrMulti m) { STRATA_PDL_ENTRY();
+__global__ void __launch_bounds__(THREADS) gr_down_qs_kernel(GrMulti m) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int D = D_OF<N>;
     constexpr int NQ = QS_NQ<N>;
     constexpr int QW = NQ / WARPS;
@@ -592,6 +592,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_qs_kernel(GrMulti m) { STRATA
 #pragma unroll
         for (int qi = 0; qi < QW; ++qi) wv[r][qi] = row < rows ? P::load(wrow, lane + 32 * (warp * QW + qi)) : P::zero();
     }
+    STRATA_PDL_ENTRY();
 #pragma unroll
     for (int qi = 0; qi < QW; ++qi) {
         const int q = warp * QW + qi, j = lane + 32 * q;
@@ -637,7 +638,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_qs_kernel(GrMulti m) { STRATA
 // are staged in shared memory with the activations, and the weight chunks of PF rows are loaded together before
 // their sums.  The same dots, the same tree, the same epilogue, so the same bits.
 template <int N, int LR, class P, int TT, int PF>
-__global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_pf_kernel(GrMulti m) { STRATA_PDL_ENTRY();
+__global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_pf_kernel(GrMulti m) { STRATA_PDL_WEIGHTS_FIRST();
     constexpr int ROWS = HC * UPM_COLS;                 // the block's rows: 4 streams x 16 columns
     constexpr int RPW = ROWS / UPR_WARPS;               // 16 a warp
     static_assert(RPW % PF == 0, "gr_up_pf_kernel: whole batches of rows");
@@ -646,6 +647,10 @@ __global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_pf_kernel(GrMulti m) { S
     __shared__ float e_r[TT][ROWS], e_wn[ROWS], e_bo[TT][UPM_COLS], e_rs[TT][HC], e_ip[TT][HC];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UPM_COLS;
+#pragma unroll
+    for (int c = 0; c < HC; ++c)
+        strata::kernels::pdl::ahead(m.a[0].w_up + (size_t) (c * N + d0) * P::row_u16(LR), (size_t) UPM_COLS * P::row_u16(LR) * 2, t, UPR_THREADS);
+    STRATA_PDL_ENTRY();
     for (int i = t; i < TT * LR; i += UPR_THREADS) {
         const int k = i / LR, e = i % LR;
         lo[k][((e >> 2) & 1) * (LR / 2) + (e >> 3) * 4 + (e & 3)] = m.a[k].lo[e];
