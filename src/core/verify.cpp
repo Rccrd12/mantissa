@@ -555,10 +555,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
     // expert's and the next layer's first read, 2 in the layer's recurrence or attention what follows it, 4 while the layer's
     // tail waits the next layer's first projection as well
     static const int prefetch = [] { const char* e = std::getenv("MANTISSA_PREFETCH"); return e != nullptr ? std::atoi(e) : 0; }();
-    auto ahead_l2 = [&](int which, int64_t l, std::initializer_list<const char*> names, cudaStream_t st) {
+    auto ahead_l2 = [&](int which, int64_t l, std::initializer_list<const char*> names, cudaStream_t st, const float* first = nullptr,
+                        size_t floats = 0) {
         if ((prefetch & which) == 0 || l >= g.n_layers) return;
         const LayerView v(wt, l);
         Prefetch a;
+        a.add(first, floats * 4);
         for (const char* name : names) {
             const WeightRef* w = v.get(name);
             if (w == nullptr) continue;
@@ -676,7 +678,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 native_quantize_q8_1(xm, xq_, (int) N, n, cs);
                 dense_mm(1, wqkv->native_type, wqkv->native_data, xq_, qkv, (int) N, (int) C, n, cs);
                 stamp(l, 2);
-                ahead_l2(2, l, {"attn_gate.weight"}, cs);
+                ahead_l2(2, l, {"attn_gate.weight"}, cs, state, (size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size);
                 if (forks) after(cs, br, 1);
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, forks ? br : cs);
                 stamp(l, 3);
