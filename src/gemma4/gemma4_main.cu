@@ -1715,10 +1715,6 @@ struct Engine {
     // link.  A pass longer than lane_pass keeps the GPU busy while its copies come, and the lane only adds to it: on the RTX
     // 5070 Laptop, ms with it and without: Gemma 4 800 tokens 378 and 681, 1,600 589 and 727, 4,000 1,272 and 1,252;
     // GLM-4.7-Flash 523 and 660, 767 and 701, 1,641 and 1,531.
-    // The lane ends some time before the next copies are queued (the next layer's attention and router come between), and
-    // with as much work on both sides the link stood idle for it, layer after layer: lane_gap_s, that time, goes to the
-    // copies.  It follows how long the link has been idle, or how much it still had to do, when a layer's copies are
-    // queued.  Where the GPU is the slower one, it grows until the lane has nothing left to do.
     // An expert with up to lane_prompt of the pass's tokens may go to the lane.  The split follows measured times, so
     // MANTISSA_G4_ADMIT_MAX=0, for a run that repeats, turns it off: every missing expert copied.  MANTISSA_G4_LANE_ROWS:
     // the longest pass with a lane.
@@ -1728,8 +1724,6 @@ struct Engine {
     int *h_ltok = nullptr, *h_ltok_d = nullptr;   // (mapped: the tokens of the lane's rows)
     double lane_tok_s = 1.0 / 150e9;
     double lane_job_s = 0;   // (the lane's measured seconds a job, for --profile)
-    double lane_gap_s = 0;
-    const bool lane_gap = [] { const char* v = std::getenv("MANTISSA_G4_LANE_GAP"); return !v || v[0] != '0'; }();
     double pcie_gbs = 0;     // (the link's speed host to GPU, measured at load; 0: not measured)
     long lane_prompt_jobs = 0;
     // --overlap 1 (the default): a layer's missing experts are copied on the copy stream, all queued at once, while the
@@ -3857,7 +3851,6 @@ struct Engine {
     // but right.
     static constexpr int kBatchEvents = 256;
     std::array<cudaEvent_t, kBatchEvents> batch_ev{};
-    std::array<int, kBatchEvents> batch_n{};       // the experts in each
     std::vector<long long> slot_batch;             // the batch a slot's bytes came with
     long long batches = 0, batch_s = 0;            // the batches given to the driver; the last the compute stream waited for
     std::vector<void*> bt_dst;                     // the batch being made (empty between two runs of admissions)
@@ -3881,7 +3874,6 @@ struct Engine {
             for (size_t i = 0; i < bt_dst.size(); ++i) CK(cudaMemcpyAsync(bt_dst[i], bt_src[i], bt_bytes[i], cudaMemcpyHostToDevice, cs));
         else CK(r);
         CK(cudaEventRecord(batch_ev[++batches % kBatchEvents], cs));
-        batch_n[batches % kBatchEvents] = (int) bt_slots.size();
         bt_dst.clear(); bt_src.clear(); bt_bytes.clear(); bt_slots.clear();
     }
     // the point of the compute stream that the next admissions wait for: ev, recorded now
@@ -4767,7 +4759,6 @@ struct Engine {
         const float* x_ready = nullptr;
         int ahead_n = 0, left_n = 0;   // (a layer's experts copied ahead during the one before it, and those left to the CPU)
         double left_s = 0;             // (the lane's time for one of these)
-        double link_end = 0;           // (when the copies queued so far should have landed; 0: none ahead yet)
         for (int li = l_from; li < l_to; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
@@ -5163,16 +5154,9 @@ struct Engine {
                         std::stable_sort(next.begin(), next.end(), [&](int a2, int b2) { return score[a2] > score[b2]; });
                     if (lane && L[li + 1].cpu_ok && !score.empty()) {   // (the least used to the CPU, which ends with the copies)
                         if (left_s <= 0) left_s = lane_s(std::max(1.0, 0.4 * T * c.n_used / c.n_expert));
-                        const double t_next = copy_s(L[li + 1]), all = (double) next.size() * t_next, now = now_s();
-                        if (lane_gap && link_end > 0) {
-                            int late = 0;   // (experts still on their way)
-                            for (long long b = batches; b > 0 && b > batches - 64 && !batch_landed(b); --b) late += batch_n[b % kBatchEvents];
-                            const double idle = late > 0 ? -late * t_next : std::max(0.0, now - link_end);
-                            if (idle < 0 || lane_gap_s < all) lane_gap_s = std::max(0.0, lane_gap_s + 0.5 * idle);
-                        }
-                        left_n = (int) (std::max(0.0, all - lane_gap_s) / (t_next + left_s));
+                        const double t_next = copy_s(L[li + 1]);
+                        left_n = (int) ((double) next.size() * t_next / (t_next + left_s));
                         next.resize(next.size() - (size_t) left_n);
-                        link_end = std::max(link_end, now) + (double) next.size() * t_next;
                     }
                     ahead_n = (int) next.size();
                     for (int key : next) {
@@ -5195,7 +5179,6 @@ struct Engine {
                                 return off[a2 + 1] - off[a2] > off[b2 + 1] - off[b2];
                             });
                         admit_after(ev_now);
-                        if (link_end > 0) link_end = std::max(link_end, now_s()) + (double) miss.size() * t_copy;
                         for (int e : miss) {
                             admit(li, e, ev_now);
                             --admitted;                   // (a miss, not the lane's admission)
@@ -6218,8 +6201,8 @@ int main(int argc, char** argv) {
                         e.grouped_experts, e.settled);
         if (e.topk_n > 0) std::printf("topk check: %ld rows, %ld differ\n", e.topk_n, e.topk_bad);
         if (e.lane_prompt_jobs > 0)
-            std::printf("prompt passes: %ld expert-token jobs on the CPU lane, %.1f us a job; %.1f ms a layer left to the copies\n",
-                        e.lane_prompt_jobs, e.lane_job_s * 1e6, e.lane_gap_s * 1e3);
+            std::printf("prompt passes: %ld expert-token jobs on the CPU lane, %.1f us a job\n", e.lane_prompt_jobs,
+                        e.lane_job_s * 1e6);
         if (e.dev_gpu + e.dev_cpu > 0)
             std::printf("decode passes' experts: %ld from the cache, %ld on the CPU (%.1f%% from the cache)\n", e.dev_gpu,
                         e.dev_cpu, 100.0 * e.dev_gpu / (e.dev_gpu + e.dev_cpu));
