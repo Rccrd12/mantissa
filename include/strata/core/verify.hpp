@@ -334,6 +334,7 @@ private:
     uint8_t* nat_xq_ = nullptr;   // plan v0.3 P6: q8_1 activations for a native pack's grouped experts
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
+    float *head_gated_ = nullptr;         ///< the final mixer's gates, T rows
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     bool lf_on_ = false;      ///< MANTISSA_LANGFIX: the head's logits get the language correction (kernels/langfix.hpp)
     float* lf_p_ = nullptr;   ///< its per-row probe scratch, in the arena (null when off)

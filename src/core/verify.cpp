@@ -334,7 +334,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
-        lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
+        lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N); head_gated_ = b.take<float>(T * HC * N);
         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T));
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
@@ -1024,7 +1024,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
-        for (int t = 0; t < T; ++t) {
+        static const bool rows = [] { const char* e = std::getenv("MANTISSA_HEAD_ROWS"); return e == nullptr || *e != '0'; }();
+        const bool mixed = rows && head_ != nullptr && head_->loaded() && hn->kind == WeightKind::F32 && hd->kind == WeightKind::Bf16InF32 &&
+                           hu->kind == WeightKind::Bf16InF32 &&
+                           gr_read_rows(R_, T, (const float*) hn->data, (const uint16_t*) hd->data, (const uint16_t*) hu->data, EPS,
+                                        GrShapes{g.n_embd, g.hc, g.hc_lr}, xn_, lo_, head_gated_, head_mixed_, cs);
+        for (int t = 0; t < T && !mixed; ++t) {
             BlockBuffers bb = ss.block;
             bb.R = Rt(t);
             bb.mixed = head_mixed_ + t * N;

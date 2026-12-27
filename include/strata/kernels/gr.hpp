@@ -111,6 +111,12 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
              const uint16_t* w_inject, float eps, const GrShapes& s, const GrWorkspace& ws, float* mixed,
              float* inject, void* stream);
 
+/// gr_read without an injection (the final mixer) for the T rows of R, one after the other: the two matrices are read once
+/// for all of them, the bits of a call each.  xn and gated hold T x hc x n_embd floats, lo T x hc_lr.  False, and nothing
+/// launched, where gr_read doesn't run the native MMVF products or T is not 2 .. 8.
+bool gr_read_rows(const float* R, int T, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up, float eps,
+                  const GrShapes& s, float* xn, float* lo, float* gated, float* mixed, void* stream);
+
 /// `build_hc_combine`.  `R_out[i] = R[i] + block_out[d] * w[c]` with `w[c] = 2*sigmoid(inject[c]/hc)`.
 ///
 /// The `2*sigmoid` is what CENTRES the gate on 1, so a zero injection is a plain residual add - the source
