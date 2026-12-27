@@ -17,6 +17,7 @@ import {confirmPort, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo
         reloadWhenBack, speculationText,
         budgetError, loadEngines, loadThinkBudget, newerLlama, saveThinkBudget, loadTime, loadUpdate, updateLlama, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
 import {chatInstructions, clearBrowser, pasteAsFile, setPasteAsFile, updateCtxMeter} from "./chats.js";
+import {guardOn} from "./guard.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {RunningContext, openModelSheet} from "./models.js";
 import {pull as pullChats} from "./sync.js";
@@ -462,7 +463,10 @@ function Tools() {
     <${Group} cap=${S.health.web_search ? "MCP" : undefined}>
     <${Row} icon="tool" label="Let the model use MCP tools" sub=${`They run on ${here("this machine", "your PC")} with your rights, when the model calls them.`}>
       <${Switch} label="Let the model use MCP tools" on=${P.mcp !== false} onChange=${(v) => savePrefs({mcp: v})}/><//><//>
-    <${McpServers} servers=${servers}/>`;
+    <${McpServers} servers=${servers}/>
+    <${Group} cap="Safety" note="When it finds some, the internet and MCP tools wait for your click, in Run too.">
+    <${Row} icon="shield" label="Look for suspicious text" sub="Finds orders to the model in pages, files and pasted text.">
+      <${Switch} label="Look for suspicious text" on=${guardOn()} onChange=${(v) => { savePrefs({guard: v}); updateCtxMeter(); }}/><//><//>`;
 }
 
 // arguments as one line: split at spaces, "quoted parts" kept whole (a Windows path with spaces)

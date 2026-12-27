@@ -51,6 +51,7 @@ import traceback
 import urllib.request
 import uuid
 import socketserver
+import statistics
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
@@ -81,6 +82,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             Gemma4Rewriter, MS_EOS, MS_THINK, MS_THINK_END, ToolCall)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
+from serve import injection  # noqa: E402  (orders to the model in what comes from outside: found, told, and asked about)
 from serve import zim  # noqa: E402  (the web app's offline library: ZIM files, an extra off until files are added)
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -3858,6 +3860,7 @@ class Service:
                    {"folders": [], "items": [], "bytes": 0},
                    quants=self._quants_here(),                       # (Qwen4's other quants, downloaded here)
                    tuned=self._tuned(),                              # (the running model's tuning for this PC)
+                   tune_s=self.tune_estimate(),                      # (how long one takes here; None: not known)
                    tuning=self.tune_snapshot())                      # (live in-process tuning progress, if any)
         return out
 
@@ -3904,6 +3907,27 @@ class Service:
                 found = None
             self._tuned_hit = ((str(p), stamp), found)
         return {**found, **base} if found else None
+
+    def tune_estimate(self) -> int | None:
+        """The seconds Tune for this PC takes with the running model, from how fast it wrote its last answers here and how
+        long it loads (tools/calibrate.py's estimate_s); None before its first answers, or on llama.cpp."""
+        try:
+            import calibrate as CAL
+            cfg = models.read(Path(self.config_path)) if self.config_path else None
+            with self.status_lock:
+                rows = list(self.history)
+            speeds = [r["decode_tok_s"] for r in rows if r.get("decode_tok_s") and (r.get("output_tokens") or 0) >= 32][-10:]
+            tok_s = statistics.median(speeds) if speeds else self._tuned_tok_s(cfg)
+            if not cfg or not tok_s:
+                return None
+            return CAL.estimate_s(models.family(cfg), tok_s, self.expected_load_s(),
+                                  drafter=CAL.drafter_alternative(cfg) is not None)
+        except Exception:  # noqa: BLE001 - an estimate: never stops the page
+            return None
+
+    @staticmethod
+    def _tuned_tok_s(cfg: dict | None) -> float | None:
+        return (((cfg or {}).get("installer") or {}).get("tuned") or {}).get("tok_s")
 
     def reset_tuning(self, name, undo: bool = False) -> dict:
         """The Models page's Reset to defaults: the settings a tuning sets (tools/calibrate.py: the PCIe share, the
@@ -4307,6 +4331,12 @@ class Service:
         picked = self._picked(settings)
         new = models.applied(p, new, picked) if picked else new
         self._restart_busy()
+        if (new.get("installer") or {}).get("qwen_quant") != (cfg.get("installer") or {}).get("qwen_quant"):
+            try:                                         # (Tune for this PC's values are the old quant's: its own instead)
+                import setup as SU
+                new = SU.tuning_for_quant(cfg, new)
+            except Exception as e:  # noqa: BLE001 - the switch goes on with the settings as they are
+                print(f"[mantissa] the tuning of the quant before was not taken out: {e}", flush=True)
         running = self._is_running(p)
         models._commit(p, cfg, new)
         print(f"[mantissa] {p.name} now runs {new['installer']['quant']} (the config before: {p.name}.prev)", flush=True)
@@ -5245,6 +5275,8 @@ class Service:
             tools = tools + [agent.plan_tool()]
             if agent.MODE_NOTES.get(mode):
                 messages = workspace.with_note(messages, agent.MODE_NOTES[mode])
+        if tools and injection.watch(req) is not None:
+            messages = workspace.with_note(messages, injection.NOTE)
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
             kw = {**kw, **effort_kwargs(self.default_effort)}
         return messages, tools, kw
@@ -6976,6 +7008,12 @@ class LlamaService(Service):
         return timings
 
 
+def with_first(event: dict, run):
+    """`run`'s events after one of the page's own ("mcp", event)."""
+    yield "mcp", event
+    yield from run
+
+
 # ------------------------------------------------------------------------------------------------ MCP tool loop
 def web_asked(req: dict) -> bool:
     """The web app's web search (`strata_web`: true, or {"lang": the page's language})."""
@@ -7015,6 +7053,10 @@ class ToolHub:
         if name in websearch.NAMES or name in zim.NAMES:
             return True
         return self.mcp is not None and self.mcp.read_only(name)
+
+    def stays_here(self, name) -> bool:
+        """A tool that reaches nothing outside this PC: the offline library, an MCP tool that says so."""
+        return name in zim.NAMES or (self.mcp is not None and self.mcp.stays_here(name))
 
     def routes(self):
         return self.mcp.routes() if self.mcp is not None else {}
@@ -7062,18 +7104,19 @@ class Mailbox:
     def __init__(self, key: str):
         self.key, self.lock, self.pending, self.open = key, threading.Lock(), [], True
 
-    def add(self, qid: str, text: str) -> bool:
+    def add(self, qid: str, text: str, typed: str | None = None) -> bool:
+        """typed: of a message with pasted text, the words the user typed (serve/injection.py)."""
         with self.lock:
-            if not self.open or len(self.pending) >= MAIL_MAX or any(q == qid for q, _ in self.pending):
+            if not self.open or len(self.pending) >= MAIL_MAX or any(p[0] == qid for p in self.pending):
                 return False
-            self.pending.append((qid, text))
+            self.pending.append((qid, text, typed))
             return True
 
     def take(self, qid: str) -> bool:
         """Taken back (the page's Edit or Cancel) if it has not gone to the model yet."""
         with self.lock:
-            for i, (q, _) in enumerate(self.pending):
-                if q == qid:
+            for i, p in enumerate(self.pending):
+                if p[0] == qid:
                     del self.pending[i]
                     return True
             return False
@@ -7132,6 +7175,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel, mcp_names, mail):
     max_rounds = int(hub.settings.get("max_rounds") or 0)   # 0: no limit (mcp.max_rounds in the config sets one)
     agent = getattr(hub, "agent", None)                  # the chat's plan and guards (serve/agent.py), web app only
+    watch = getattr(hub, "watch", None)                  # what looks for orders in outside text (serve/injection.py)
     total, rounds, done = 0, 0, None
     hush = False                                         # a round the user doesn't see (the plan put right after it)
     thought, clock = None, None                          # every round's reasoning tokens and timings, summed
@@ -7238,6 +7282,7 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
             results.append(r["text"])
             yield "mcp", {"event": "result", "id": c.id, **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")},
                           **({"files": r["files"]} if r.get("files") else {}),   # the copies it touched (serve/workspace.py)
+                          **({"suspect": r["suspect"]} if r.get("suspect") else {}),   # orders found in it (serve/injection.py)
                           **({"exit": r["exit"]} if r.get("exit") is not None else {}),   # a command's exit code
                           **({"plan": r["plan"]} if r.get("plan") else {})}      # update_plan's steps (serve/agent.py)
             if agent is not None and agent.repeat(c.name, c.arguments, r["text"]):
@@ -7255,8 +7300,12 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                     yield "mcp", {"event": "plan", "plan": agent.plan}
         sent = mail.drain() if mail is not None else []
         if sent:                                         # the user's messages, read with the last result
-            results[-1] = f"{results[-1]}\n\n{mail_block([t for _, t in sent])}"
-            yield "mcp", {"event": "mail", "after": calls[-1].id, "items": [{"id": q, "text": t} for q, t in sent]}
+            results[-1] = f"{results[-1]}\n\n{mail_block([t for _, t, _ in sent])}"
+            found = [f for _, t, typed in sent for f in watch.message(t, typed)] if watch is not None else []
+            if found:
+                results[-1] = f"{results[-1]}\n\n{injection.MESSAGE_NOTE}"
+            yield "mcp", {"event": "mail", "after": calls[-1].id, "items": [{"id": q, "text": t} for q, t, _ in sent],
+                          **({"suspect": {"items": found, "note": injection.MESSAGE_NOTE}} if found else {})}
         messages.append({"role": "assistant", "content": "".join(text).strip(),
                          **({"reasoning_content": "".join(reasoning).strip()}
                             if reasoning else {}),
@@ -8563,6 +8612,12 @@ def make_handler(svc: Service):
                     out = {"undone": svc.workspaces.rewind(chat, turns, orphans, keep=req.get("keep") is True)}
                     if isinstance(req.get("back"), list):
                         out["restored"] = svc.workspaces.restore(chat, req["back"])
+                elif path == "/api/files/safe":                  # findings the user calls safe (serve/injection.py)
+                    ids = req.get("ids")
+                    if not isinstance(ids, list) or not all(isinstance(x, str) for x in ids):
+                        raise ValueError('send {"chat": ..., "ids": [the findings\' ids]}')
+                    injection.SAFE.add(chat, ids)
+                    out = {"ok": True}
                 elif path == "/api/files/list":                  # the Preview's list: pages, pictures, scripts
                     out = {"files": preview.previewable(svc.workspaces.of(chat))}
                 elif path == "/api/files/run_stop":              # the Preview's Stop
@@ -8615,7 +8670,9 @@ def make_handler(svc: Service):
                         svc.workspaces.of(chat).launch(req["path"])
                         self._json(200, {"ok": True})
                         return
-                    if not (self.who is None or self.who.cls == "loopback" or svc.files_from_afar()):
+                    # (a tool's or a web page's card is not about this PC's files: whoever chats answers it)
+                    card = path == "/api/files/answer" and not workspace.ASKS.is_command(chat, req["path"])
+                    if not (card or self.who is None or self.who.cls == "loopback" or svc.files_from_afar()):
                         self._json(403, {"error": {"type": "permission_error",
                                                    "message": "this device can't reach the PC's files"}})
                         return
@@ -9161,7 +9218,7 @@ def make_handler(svc: Service):
                             "/api/access/files"):
                     self._access_post(path)
                     return
-                if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal", "/api/files/answer",
+                if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal", "/api/files/answer", "/api/files/safe",
                             "/api/files/launch", "/api/files/rewind", "/api/files/fork", "/api/files/preview",
                             "/api/files/stamp", "/api/files/list", "/api/files/run", "/api/files/run_stop",
                             "/api/files/run_read", "/api/files/run_type"):
@@ -9695,6 +9752,10 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
             messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False))
+            # the web app's: orders to the model in what comes from outside, the message's pasted text first
+            watch, suspect = injection.watch(req), None      # (serve/injection.py)
+            if watch is not None:
+                messages, suspect = watch.request(messages)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             use_web = web_asked(req)                                             # its web search (serve/websearch.py)
@@ -9749,6 +9810,8 @@ def make_handler(svc: Service):
                         and isinstance(messages[-1].get("content"), str):
                     messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + agent.turn_note(plan)}]
                 helper = agent.Agent(mode, query, plan, [t["name"] for t in extra])
+            if watch is not None and extra:
+                messages = workspace.with_note(messages, injection.NOTE)
             use_mcp = bool(extra)
             tools = (tools or []) + extra or None
             turn_mark("prepare_start")
@@ -9770,9 +9833,13 @@ def make_handler(svc: Service):
             box = workspace.ChatTools(hub, svc.workspaces if use_files else None, chat, may_copy,
                                       commands=use_files and commands, mode=mode, agent=helper,
                                       asks_tools="strata_permissions" in req,
-                                      turn=req.get("strata_turn") if isinstance(req.get("strata_turn"), str) else None)
+                                      turn=req.get("strata_turn") if isinstance(req.get("strata_turn"), str) else None,
+                                      watch=watch)
             run = run_with_mcp(svc, box, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}, mailbox_for(req)) if use_mcp else None
+            if suspect:
+                run = with_first({"event": "suspect", **suspect},
+                                 run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel))
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
@@ -9866,8 +9933,9 @@ def make_handler(svc: Service):
             self._json(200, {"cancelled": job is not None})
 
         def _mail(self):
-            """A message typed while an answer runs, for its next step ({mail, id, text}), or taken back ({mail, id,
-            take: true}).  404: that answer has no step left to take it (it ended, or runs no tools)."""
+            """A message typed while an answer runs, for its next step ({mail, id, text}, and typed when some of it was
+            pasted: Mailbox.add), or taken back ({mail, id, take: true}).  404: that answer has no step left to take it
+            (it ended, or runs no tools)."""
             body = self._body()
             if not self._own_page("messages can be queued"):
                 return
@@ -9891,7 +9959,7 @@ def make_handler(svc: Service):
             if not isinstance(text, str) or not text.strip() or len(text) > MAIL_CHARS:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": "send the message as text"}})
                 return
-            if not box.add(qid, text.strip()):
+            if not box.add(qid, text.strip(), req["typed"] if isinstance(req.get("typed"), str) else None):
                 self._json(404, {"error": {"message": "that answer takes no more messages"}})
                 return
             self._json(200, {"queued": True})

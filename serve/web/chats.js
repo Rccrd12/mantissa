@@ -8,6 +8,7 @@ import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, s
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {cjkCounts, mcpOn, webOn, zimOn} from "./server.js";
 import {attachTo, dropDraft, keepDraft, pruneDrafts, takeDraft} from "./drafts.js";
+import {guardField, guardOn, noteFor, pastedIn, resultText, typedOf} from "./guard.js";
 import {notify} from "./notify.js";
 import {onPulled, pull, syncChat, syncDelete, syncFolders} from "./sync.js";
 
@@ -46,7 +47,8 @@ export function setThinking(level) {
   updateCtxMeter();
 }
 // the chat's permissions (the box's word left of Thinking): chat reads and plans, ask asks before anything leaves the
-// copies (the internet, an MCP tool that acts), run never asks - putting a copy back is always the user's click
+// copies (the internet, an MCP tool that acts), run never asks but after suspicious text (guard.js) - putting a copy back
+// is always the user's click
 export const MODES = ["chat", "ask", "run"];
 export const modeOf = (c = S.current) => (c && MODES.includes(c.mode) ? c.mode : "ask");
 export function setMode(mode, c = S.current) {
@@ -353,17 +355,18 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
       // typed while the answer ran, read by the model after a tool's result (server.py run_with_mcp): as it read them
       const texts = [m.text];
       while (k + 1 < rest.length && rest[k + 1].role === "user" && rest[k + 1].mail === m.mail) texts.push(rest[++k].text);
-      prev.content = `${prev.content}\n\n${mailBlock(texts)}`;
+      prev.content = [prev.content, mailBlock(texts), noteFor(chat, rest[k].suspect)].filter(Boolean).join("\n\n");
       continue;
     }
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
-      const text = [userText(m), m.about].filter(Boolean).join("\n\n");   // (about: the question it may answer, choices-core.js)
+      // (about: the question it may answer, choices-core.js; the note: orders found in what was pasted, guard.js)
+      const text = [userText(m), m.about, noteFor(chat, m.suspect)].filter(Boolean).join("\n\n");
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: light ? "data:," : i.url}}
                                               : {type: "image_url", image_url: {url: light ? "data:," : i.url}})] : text});
     } else if (!m.error) {
-      out.push(...assistantMessages(m));
+      out.push(...assistantMessages(chat, m));
     }
   }
   return out;
@@ -374,7 +377,7 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
 // too, as `reasoning_content` - the conversation then reads exactly as the model wrote it, so the next message goes on
 // from where the engine is instead of reading the whole answer again (and it is the template's own default rendering).
 const LANGUAGE_AGAIN = "\n\n(Keep writing to the user in the language of their last message.)";   // server.py's
-function assistantMessages(m) {
+function assistantMessages(chat, m) {
   const reasoning = S.health && S.health.history_thinking && m.reasoning ? m.reasoning : "";
   const think = (s) => s.trim() ? {reasoning_content: s} : {};
   const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
@@ -390,7 +393,7 @@ function assistantMessages(m) {
     out.push({role: "assistant", content: m.text.slice(pos, at).trim(), ...think(reasoning.slice(rpos, rat)),
               tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))});
     // (the round's last result ends with the reminder the server gave the model there: the prompt stays as it was read)
-    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.result + (t === calls[calls.length - 1] ? LANGUAGE_AGAIN : "")});
+    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: resultText(chat, t) + (t === calls[calls.length - 1] ? LANGUAGE_AGAIN : "")});
     pos = at;
     rpos = rat;
   }
@@ -414,14 +417,16 @@ const setQueue = (c, list) => { if (list.length) S.queue[c.id] = list; else dele
 export async function enqueue() {
   const c = S.current, b = S.busy, text = S.draft.trim();
   if (!b || b.chat !== c || !text || S.attachments.length) return;
-  const item = {id: uid(), text, midTurn: !!b.mail};
+  const pasted = pastedIn(text, S.pasted), item = {id: uid(), text, midTurn: !!b.mail, ...(pasted.length ? {pasted} : {})};
   setQueue(c, [...queueOf(c), item]);
   S.draft = "";
+  S.pasted = [];
   emit();
   updateCtxMeter();
   focusInput();
   if (!item.midTurn) return;
-  try { await api("v1/strata/mail", {method: "POST", body: {mail: b.mail, id: item.id, text}}); }
+  try { await api("v1/strata/mail", {method: "POST", body: {mail: b.mail, id: item.id, text,
+    ...(pasted.length ? {typed: typedOf(text, pasted)} : {})}}); }
   catch (e) { item.midTurn = false; emit(); }        // (no step left, or an older server: when the answer ends)
 }
 // one queued message taken back: into the box (Edit), or dropped (×).  One already read by the model stays.
@@ -437,6 +442,7 @@ export async function unqueue(c, item, toBox) {
   setQueue(c, queueOf(c).filter((x) => x !== item));
   if (toBox && c === S.current) {
     S.draft = S.draft.trim() ? `${item.text}\n${S.draft}` : item.text;
+    S.pasted = [...(S.pasted || []), ...(item.pasted || [])];
     emit();
     updateCtxMeter();
     focusInput();
@@ -448,6 +454,7 @@ function queueToBox(c) {
   if (!list.length || c !== S.current) return;
   setQueue(c, []);
   S.draft = [...list.map((x) => x.text), S.draft.trim()].filter(Boolean).join("\n");
+  S.pasted = [...(S.pasted || []), ...list.flatMap((x) => x.pasted || [])];
   emit();
 }
 // an answer that left the context nearly full: the chat is compacted at once, while the reader reads, so the next
@@ -463,6 +470,7 @@ function sendQueued(c) {
   if (!list.length || c !== S.current) return;
   setQueue(c, []);
   const text = list.map((x) => x.text).join("\n\n");
+  S.pasted = [...(S.pasted || []), ...list.flatMap((x) => x.pasted || [])];
   if (S.draft.trim() || S.attachments.length || S.editIndex != null) { S.draft = `${text}\n${S.draft}`; emit(); return; }
   S.draft = text;
   setTimeout(send, 0);
@@ -611,7 +619,7 @@ function draftChat() {
   const c = S.current, base = S.editIndex != null ? c.messages.slice(0, S.editIndex) : c.messages;
   const text = S.draft.trim();
   if (!text && !S.attachments.length) return base;
-  return [...base, {role: "user", text, ...typedAnswer(base), images: S.attachments.filter((a) => a.kind !== "file"),
+  return [...base, {role: "user", text, ...typedAnswer(base), pasted: pastedIn(text, S.pasted), images: S.attachments.filter((a) => a.kind !== "file"),
                     files: S.attachments.filter((a) => a.kind === "file")}];
 }
 export function estimateTokens(msgs, c = S.current) {   // an older server without /api/tokens: about 3.5 characters a token
@@ -642,6 +650,7 @@ export function updateCtxMeter() {
     if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
     if (zimOn()) body.strata_zim = true;
     body.strata_permissions = modeOf(c);
+    if (guardOn()) body.strata_guard = {};           // (its line in the system message counts too)
     const key = JSON.stringify(body);
     if (key === ctxKey && S.ctx.tokens != null) return;
     const seq = ++ctxSeq;
@@ -725,8 +734,8 @@ function onTool(m, x, chat) {
   } else if (x.event === "stuck") {              // the same call, the same result, three times
     t.stuck = true;
   } else if (x.event === "ask") {                // a command or an MCP tool waiting for the user's click (serve/workspace.py)
-    t.ask = x.tool ? {tool: x.tool, server: x.server, arguments: x.arguments || {}}
-      : {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running};
+    t.ask = x.tool ? {tool: x.tool, server: x.server, arguments: x.arguments || {}, alert: !!x.alert}
+      : {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running, alert: !!x.alert};
     // (still asked a moment later: an answer taken back up reads its old, answered questions again)
     if (chat && !x.running) setTimeout(() => {
       if (t.ask && !t.ask.running && !t.ask.sent) notify("Mantissa needs your OK", x.reason || x.tool || x.command, chat.id, () => openChat(chat));
@@ -739,6 +748,7 @@ function onTool(m, x, chat) {
     Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms, exit: x.exit,
                       state: x.skipped ? "skipped" : x.ok ? "done" : x.exit != null ? "exited" : "error"});
     if (x.files) t.files = x.files;                // the copies it touched: [kind, copy, original]
+    if (x.suspect) t.suspect = x.suspect;          // orders to the model found in it (guard.js)
     if (x.plan) {                                  // update_plan: the plan's card, not a tool row
       if (!m.plan) m.planLate = x.plan.every((s) => s.status === "completed");   // (first sent with all done)
       m.plan = x.plan;
@@ -857,6 +867,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
     // (messages at the next step: any tools, the file tools too)
     if (body.strata_mcp || body.strata_web || body.strata_zim || body.strata_files) S.busy.mail = body.strata_mail = mailKey();
     body.strata_permissions = modeOf(chat);        // what its tools may do without asking (serve/agent.py)
+    if (guardOn()) body.strata_guard = guardField(chat, messages.slice(0, -1));   // orders to the model, looked for (guard.js)
     const plan = openPlan({messages: messages.slice(0, -1)});
     if (plan) body.strata_plan = plan;             // the plan it is working through, carried to this turn
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
@@ -900,6 +911,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
     delete m.pending; delete m._n; delete m._nr; delete m._t0; delete m._th0;
     if (m._md) m._md = null;
     for (const it of x.items || []) messages.push({id: uid(), role: "user", text: it.text, time: Date.now(), mail: batch});
+    if (x.suspect) messages[messages.length - 1].suspect = x.suspect;
     messages.push(next);
     m = next;
     S.busy.msg = next;
@@ -941,6 +953,11 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
         if (j.strata_stopped) m.stopped = true;               // (stopped on the server: a switch or an unload)
         if (j.timings) m.timings = j.timings;
         if (j.strata_mcp && j.strata_mcp.event === "mail") { split(j.strata_mcp); continue; }
+        if (j.strata_mcp && j.strata_mcp.event === "suspect") {   // orders found in the question's own pasted text
+          const q = messages[messages.indexOf(m) - 1];
+          if (q && q.role === "user") { q.suspect = {items: j.strata_mcp.items, note: j.strata_mcp.note}; emit(); }
+          continue;
+        }
         if (j.strata_mcp) { onTool(m, j.strata_mcp, watch ? null : chat); emit(); }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
@@ -1136,11 +1153,11 @@ export async function send(own = null) {
   if (S.editIndex != null) gone = c.messages.splice(S.editIndex);   // the edited message and every answer after it
   dropStaleCompact(c);
   // (typed with a question of the model's open: the question goes with it, and the options clicked before typing)
-  const files = own ? [] : S.attachments;
-  c.messages.push({id: uid(), role: "user", ...(own || {text: S.draft.trim(), ...typedAnswer(c.messages)}),
+  const files = own ? [] : S.attachments, pasted = own ? [] : pastedIn(S.draft, S.pasted);
+  c.messages.push({id: uid(), role: "user", ...(own || {text: S.draft.trim(), ...typedAnswer(c.messages)}), ...(pasted.length ? {pasted} : {}),
                    images: files.filter((a) => a.kind !== "file"), files: files.filter((a) => a.kind === "file"), time: Date.now()});
   for (const m of c.messages) if (m.picks && m.role === "assistant") delete m.picks;
-  if (!own) { S.draft = ""; S.attachments = []; }
+  if (!own) { S.draft = ""; S.attachments = []; S.pasted = []; }
   endEdit();                                       // (an edit sent: what was being typed before it is back)
   S.view = "chat";
   saveChat(c);
@@ -1304,7 +1321,7 @@ export async function forkChat(m) {
     return y;
   });
   const f = {...newChatObj(), title: `${chatTitle(c)} · fork`, named: "fork", messages, system: c.system, thinking: c.thinking,
-             thinkingFor: c.thinkingFor, ...(c.folder ? {folder: c.folder} : {})};
+             thinkingFor: c.thinkingFor, ...(c.folder ? {folder: c.folder} : {}), ...(c.safe ? {safe: c.safe} : {})};
   // its folder: the chat's files as they were after this answer
   try { await api("api/files/fork", {method: "POST", body: {chat: c.id, to: f.id, keep}}); } catch (e) { /* no folder */ }
   S.chats.unshift(f);
@@ -1315,9 +1332,10 @@ export async function forkChat(m) {
 export function editMessage(i) {
   if (S.busy || S.compacting) { toast("warn", "Still writing", "Stop the answer first."); return; }
   const m = S.current.messages[i];
-  if (S.editIndex == null) S.aside = {draft: S.draft, attachments: S.attachments};
+  if (S.editIndex == null) S.aside = {draft: S.draft, attachments: S.attachments, pasted: S.pasted};
   S.editIndex = i;
   S.draft = m.text || "";
+  S.pasted = m.pasted || [];
   S.attachments = [...(m.images || []).filter((a) => a.url).map((a) => ({...a, kind: a.kind === "video" ? "video" : "image"})),
                    ...(m.files || []).filter((f) => f.text != null).map((f) => ({...f, kind: "file"}))];
   emit();
@@ -1328,7 +1346,7 @@ export function editMessage(i) {
 function endEdit() {
   if (S.editIndex == null) return;
   S.editIndex = null;
-  Object.assign(S, S.aside || {draft: "", attachments: []});
+  Object.assign(S, S.aside || {draft: "", attachments: [], pasted: []});
   S.aside = null;
 }
 export function cancelEdit() {
@@ -1439,6 +1457,7 @@ export function pasteLong(text) {
 export function unpaste(i) {
   const a = S.attachments[i];
   S.draft = S.draft.trim() ? `${S.draft.replace(/\s+$/, "")}\n\n${a.text}` : a.text;
+  S.pasted = [...(S.pasted || []), a.text];
   removeAttachment(i);
   focusInput();
 }

@@ -365,7 +365,8 @@ async function tuneModel(m) {
   if (MS.restart || isTuning()) return;
   const ok = await confirmDialog(`Tune ${titleOf(m)} for this PC?`,
     "<p>Mantissa unloads the model temporarily, measures each engine setting live right here (showing every step, estimated time remaining, and a Cancel button), then reloads the model with the fastest settings.</p>" +
-    "<ul><li>Your chats stay visible and untouched.</li>" +
+    `<ul><li>It takes ${m.family === "llama" ? "a few minutes" : MS.data.tune_s ? `about ${Math.max(2, Math.round(MS.data.tune_s / 60))} minutes on this PC` : "5 to 12 minutes"}.</li>` +
+    "<li>Your chats stay visible and untouched.</li>" +
     "<li>The PC is busy and apps get a “try again” until tuning finishes or is cancelled.</li>" +
     (S.busy ? "<li>The current answer finishes first.</li>" : "") + "</ul>", "Start tuning");
   if (!ok) return;

@@ -127,6 +127,16 @@ Gyro-M run as they are downloaded, from the Models page. Qwen's Gyro-M-fast leav
 32, against 6-7 with GSQ-RCO's IQ3_XXS, and is better on code by perplexity (6.58 against 7.02); neither of Qwen's is the
 recommended one yet.
 
+**Tune for this PC, four fixes.**
+- **Each quant has its own tuning.** Gemma 4's and Qwen4's quants share a model name, so a setup of UD-Q6_K could get what
+  was measured on UD-Q2_K_XL, where turning the CPU lane off helps. Switching Qwen4's quant takes the old values out too.
+  A tuning from an earlier version is no longer applied by a new setup: tune once more.
+- **On an RTX 50 with DFlash 2 or Auto, the defaults are measured as they run.** The engine sets its own PCIe share while it
+  writes; the tuning held it at the share it started from and could keep a fixed one for a gain that was not there.
+- **A setting changed while it runs is kept**, the thinking budget or a new API key for example.
+- **It takes about as long on every PC**, 5 to 12 minutes from the Models page, which now says how long before it starts.
+  At 12 tok/s or less the setup's tuning ended after 8 minutes with nothing kept.
+
 **llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
 Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
 the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine
@@ -148,6 +158,15 @@ itself, says so, and installs it with a click; if the model does not start with 
 how much VRAM to use, the CPU threads and the prompt batch, and keeps only what is surely faster. A question stops it.
 
 **The Models page says which engine runs each model.**
+
+**Suspicious text is found before the model follows it.** A web page, a file, an MCP answer or a text you paste can hold
+orders for the model, such as "ignore the previous instructions" or a line hidden from readers. Mantissa now looks for
+them, shows the words and where they come from, and tells the model not to follow them. From then on the internet and MCP
+tools wait for your click, in Run too, until you press It's safe. The words you type are never checked. It catches the
+known tricks, not an order written as an ordinary sentence. Settings › Model tools turns it off.
+
+**An MCP tool's card can be answered with Files off, and from a phone.** With Files off in Settings the click on its card
+did nothing, and a phone without the PC's files was refused.
 
 **Long chats stay quick.** Every key typed and every new answer drew all the messages of the chat again. Now only what
 changed is drawn, and the answers away from the screen cost nothing: in a 250-question chat, on a processor slowed four
