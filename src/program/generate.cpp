@@ -4887,7 +4887,7 @@ int main(int argc, char** argv) {
                 }
                 strata::kernels::cvec_set_enabled(want);
             }
-            if (!kv_reserve(n + S + 8 + std::min<int64_t>(max_new, kKvAhead), err)) {
+            if (!kv_reserve(n + S + kKvAhead, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
@@ -5247,7 +5247,7 @@ int main(int argc, char** argv) {
             std::vector<std::pair<int32_t, int32_t>> lent_now;
             int64_t lent_chunk = 0;   // the chunk the lent slots hold the prompt path's buffers for
             // (a much longer conversation left: the slots its K/V had are filled before the prompt is read)
-            kv_shrink(n + S + 8 + std::min<int64_t>(max_new, kKvAhead), lent_now);
+            kv_shrink(n + S + kKvAhead, lent_now);
             auto refill = [&](std::string& e) -> bool {
                 tier.refill(sp.picks(), lent_now, host_res, *srcp);
                 if (lent_now.empty()) return true;

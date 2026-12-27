@@ -474,6 +474,8 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
 }
 bool g_kv_vram_grow = false;
 bool kv_vram_grows(const KvPlan& p, int64_t ring_cells) { return g_kv_vram_grow && p.mode == 0 && ring_cells >= 0; }
+/// The native kernels work the rotation out themselves; only the scalar paths (native off) read a table of it.
+bool rope_table_read() { return !strata::kernels::native_rope_enabled() || !strata::kernels::native_qsa_indexer_enabled(); }
 uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8) {
     if (hybrid) {   // K8V4: the INT8 K half (codes + scales) plus the Q4_0 V half (kv_q4.hpp's rotation)
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;
@@ -503,9 +505,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
+    if (!kv_vram_grows(p, ring_cells)) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;   // pooled
     n += 16;                                                                   // block_pos
-    if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
+    if (with_rope && rope_table_read()) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
     n += strata::kernels::qsa_step_bytes();                                    // step
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
@@ -656,8 +658,8 @@ bool grow_to(HostGrow& g, int64_t cells, std::string& err) {
 
 // ================================ K/V IN VRAM THAT GROWS WITH THE SEQUENCE ================================
 //
-// With every cell in VRAM the K/V of a 128K context takes ~830 MiB of Qwen4 35B-A3B (11 layers, 4 bits) from the first
-// token of a chat that will rarely reach them: on an 8 GB card, one expert in five of those the cache could hold.  Here
+// With every cell in VRAM a 128K context takes ~1 GiB of Qwen4 35B-A3B (11 layers, the K/V at 4 bits and the indexer's
+// keys) from the first token of a chat that will rarely reach them: on an 8 GB card, one expert in four.  Here
 // each pool is a reserved range of addresses backed from its start as far as the sequence reaches, a granule (2 MiB,
 // ~7,300 cells) at a time, and what is not backed is the expert cache's (generate.cpp gives it back as the sequence
 // grows: ExpertCache::give_head).  The addresses never change, so the captured graphs see the same pools.
@@ -665,19 +667,20 @@ namespace {
 struct VramGrow {
     CUdeviceptr base = 0;
     uint64_t total = 0;               // the range
-    int n = 0;                        // pools: K, V (and their scales under INT8)
-    uint64_t off[4] = {}, per_block[4] = {}, cap[4] = {}, mapped[4] = {};
+    int n = 0;                        // pools: K, V (and their scales under INT8), then the indexer's keys
+    uint64_t off[5] = {}, per_block[5] = {}, cap[5] = {}, mapped[5] = {};
+    int64_t more[5] = {};             // blocks past the last cell's (the indexer writes its spare key after the last block)
     int64_t pages = 0, page_size = 0;
     size_t gran = 0;
     CUmemAllocationProp prop{};
     CUmemAccessDesc acc{};
     uint64_t want(int i, int64_t cells) const {
         const int64_t blocks = std::min<int64_t>(pages, (std::max<int64_t>(cells, 0) + page_size - 1) / page_size);
-        return std::min(round_up((uint64_t) blocks * per_block[i], gran), cap[i]);
+        return std::min(round_up((uint64_t) (blocks + more[i]) * per_block[i], gran), cap[i]);
     }
     int64_t cells() const {
         int64_t b = pages;
-        for (int i = 0; i < n; ++i) b = std::min(b, (int64_t) (mapped[i] / per_block[i]));
+        for (int i = 0; i < n; ++i) b = std::min(b, (int64_t) (mapped[i] / per_block[i]) - more[i]);
         return b * page_size;
     }
 };
@@ -814,9 +817,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             v->total = 0;
             for (const uint64_t r : row) {
                 v->per_block[v->n] = r * block;
-                v->cap[v->n] = round_up((uint64_t) pages * r * block, v->gran);
-                v->off[v->n++] = v->total;
-                v->total += v->cap[v->n - 1];
+                v->more[v->n++] = 0;
+            }
+            v->per_block[v->n] = (uint64_t) s.idx_dim * 4 * s.page_size / s.idx_block;
+            v->more[v->n++] = (p.pooled_rows * s.idx_block + s.page_size - 1) / s.page_size - pages;
+            for (int i = 0; i < v->n; ++i) {
+                v->cap[i] = round_up((uint64_t) (pages + v->more[i]) * v->per_block[i], v->gran);
+                v->off[i] = v->total;
+                v->total += v->cap[i];
             }
         };
         const char* why = vram_grow_open(*v, dev);
@@ -877,12 +885,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    if (const VramGrow* v = static_cast<const VramGrow*>(st.vram_grow); v != nullptr)
+        st.idx_pooled = (float*) (uintptr_t) (v->base + v->off[v->n - 1]);
+    else
+        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
     st.idx_block_pos = c.take<int32_t>(1);
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
-    } else {
+    } else if (rope_table_read()) {
         st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
         st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
     }
@@ -998,7 +1009,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
-    if (share_rope == nullptr) {
+    if (share_rope == nullptr && rope_table_read()) {
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
         strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::qsa_freq_base(), (int) max_cells,
                                           hc.data(), hs.data());
@@ -1047,7 +1058,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    size_t keys = (size_t) st.idx_pooled_rows * s.idx_dim * 4;
+    if (const VramGrow* v = static_cast<const VramGrow*>(st.vram_grow); v != nullptr) keys = std::min<size_t>(keys, (size_t) v->mapped[v->n - 1]);
+    cudaMemsetAsync(st.idx_pooled, 0, keys, cs);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
