@@ -2017,6 +2017,7 @@ struct Engine {
     bool mla_split(const strata::core::AttnSpec& at, const strata::blocks::MlaCache& mc, const float* qlat, const float* qrope,
                    float* olat, float scale, int T, int pos0, int keys, const int* dpos) {
         if (at.kv_lora_rank != 512 || T > cpu_max_t) return false;
+        if (dpos) pos0 = 0;   // (a graph's pass: its position is *dpos alone, and pos0 the one it was captured at)
         const int H = at.n_head;
         const g4pa::RowsIn q{qlat, (size_t) H * 512, 512}, q2{qrope, (size_t) H * at.head_k, (size_t) at.head_k};
         if (at.head_rope == 64)
