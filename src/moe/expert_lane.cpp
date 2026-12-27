@@ -33,11 +33,13 @@ void ExpertLane::run(Pool& pool, const Layer& l, const std::vector<Job>& jobs, i
     if ((int) zq_.size() < T) zq_.resize(T);
     need_.assign(T, 0);
     for (const Job& j : jobs) need_[j.t] = 1;
-    for (int t = 0; t < T; ++t)
-        if (need_[t]) {
-            zq_[t].blocks = reads_blocks(l.gu_type);
-            quantize(z + (size_t) t * E, E, zq_[t]);
-        }
+    auto token = [&](int t) {
+        if (!need_[t]) return;
+        zq_[t].blocks = reads_blocks(l.gu_type);
+        quantize(z + (size_t) t * E, E, zq_[t]);
+    };
+    if (T > 32) pool.run(T, token);   // (a prompt's: 512 on one thread took a tenth of a layer)
+    else for (int t = 0; t < T; ++t) token(t);
     // an expert's jobs together: its rows are read once, for all its tokens
     ord_.resize(nj);
     for (int j = 0; j < nj; ++j) ord_[j] = j;

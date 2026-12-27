@@ -219,7 +219,7 @@ int main() {
         std::printf("%s pool of %d%s: 20000 batches, every item exactly once\n", ok ? "ok  " : "FAIL", threads, rests ? ", resting" : "");
     }
     // a layer's experts: the bits of each job's rows computed alone, one after another, and its tokens' sums in order.
-    // Gemma 4's, GLM-4.7-Flash's and Qwen3 MoE's shapes, and one of no round size; 1 to 40 jobs, 1 to 6 tokens
+    // Gemma 4's, GLM-4.7-Flash's and Qwen3 MoE's shapes, and one of no round size; 1 to 40 jobs, 1 to 6 tokens and 40
     {
         struct S { int E, F, gu, dn; bool silu; };
         const S shapes[] = {{2816, 704, 12, 8, false}, {2048, 1536, 12, 12, true}, {2048, 768, 23, 14, true}, {1056, 352, 2, 6, true}};
@@ -247,7 +247,7 @@ int main() {
                 g4cpu::Pool pool(threads);
                 g4cpu::ExpertLane lane;
                 for (int round = 0; round < 12; ++round) {
-                    const int T = 1 + round % 6, nj = 1 + (round * 7) % 40;
+                    const int T = round == 11 ? 40 : 1 + round % 6, nj = 1 + (round * 7) % 40;
                     std::vector<float> z((size_t) T * s.E), out(z.size(), 7.0f), want(z.size(), 0.0f);
                     for (auto& v : z) v = nd(rng);
                     std::vector<g4cpu::ExpertLane::Job> jobs(nj);
