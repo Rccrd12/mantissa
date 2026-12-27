@@ -131,6 +131,8 @@ It reads with three in four of the cores, 4 to 16, unless `"vision"` has its own
 
 Numbers between 12 and 16, and other processors, were not measured.
 
+In Mantissa's own chat a picture is read as soon as it is attached, while nothing else runs, and the request finds it read. A request that doesn't bring it goes first: the encoder ends and starts again at the next quiet moment. Taken out of the box, the picture is no longer read and the encoder ends. The last 64 pictures stay read until Mantissa closes or another model loads, without the encoder running, so a message edited with the same picture doesn't read it again. An app that uses the API has its pictures read when it sends them.
+
 On the CPU, `mantissa-vision` keeps the inputs of the encoder's F16 weights within FP16's range, 65504. Its last layer works near that limit and passed it on some pictures: one row of the picture became NaN, and the answer made no sense. On `assets/social-preview.png` that row now matches a float32 run at cosine 0.999997, and the other 1,010 are the same bytes as before. On a GPU this isn't done; there too, a picture with such a row is refused.
 
 ## MTP

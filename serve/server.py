@@ -89,6 +89,7 @@ from serve.mcp import McpHub, settings_from  # noqa: E402  (Settings > Tools: se
 from serve import mcp_script  # noqa: E402  (a server picked as a file: how to start it, the Open dialog)
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
+from serve.read_ahead import ReadAhead  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
 import engine_choice  # noqa: E402  (tools/) a model on its own engine, or on llama.cpp picked in its place
 import llamacpp as llama_release  # noqa: E402  (tools/) llama.cpp's release: what is installed, newer ones
@@ -2016,6 +2017,7 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, stay: bool = True):
         self.args, self.log, self.env = self.command_line(cfg), log, env
         self.stay = stay
+        self.on_cpu = not cfg.get("gpu")  # (its pictures are read ahead, and can be stopped: serve/read_ahead.py)
         # (on demand: a picture the model cannot lend the GPU's memory for this time is read on the CPU instead)
         self.cpu_args = self.command_line(cpu_vision(dict(cfg, max_tokens=cfg.get("cpu_max_tokens"))))
         self.dir = picture_dir("mantissa-vision-")
@@ -2063,6 +2065,18 @@ class Vision:
             self._stop()
             raise
 
+    def abort(self):
+        """Ends the encoder at once, from another thread than the one an encode waits in: that encode raises."""
+        p = self.proc
+        if p is not None:
+            with contextlib.suppress(OSError):
+                p.kill()
+
+    def settle_aborted(self):
+        """After abort(), in the encode's thread: the ended process is let go, and the next picture starts a new one."""
+        with self.lock:
+            self._stop()
+
     def _stop(self):
         if self.proc is not None:
             try:
@@ -2072,6 +2086,9 @@ class Vision:
             except Exception:
                 self.proc.kill()
                 self.proc.wait()
+            for f in (self.proc.stdin, self.proc.stdout):
+                with contextlib.suppress(Exception):   # (its QUIT, never read, when it had ended by itself)
+                    f.close()
             self.proc = None
         if self.reclaim is not None:
             self.owed = True
@@ -2148,7 +2165,14 @@ class Vision:
     def encode(self, source: str) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens)."""
         data = self.normalize(self.load(source))
-        key = hashlib.sha256(data).hexdigest()[:32]
+        return self.encode_data(data, self.key_of(data))
+
+    @staticmethod
+    def key_of(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()[:32]
+
+    def encode_data(self, data: bytes, key: str) -> tuple[Path, int]:
+        """encode() of a picture already loaded and normalized, `key` its key_of."""
         with self.lock:
             if key in self.cache:
                 return self.cache[key]
@@ -2815,6 +2839,7 @@ class Service:
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.start_path = None                        # the app's chats' start, for the warm-up (remember_start)
         self.fifo = FairLock()
+        self.read_ahead = ReadAhead(self)                 # (a picture in the chat's box, read before it is sent)
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -3229,7 +3254,7 @@ class Service:
         if tc is not None:
             tc.set()
         app_note(state="restarting")                    # (Mantissa.exe's window keeps the page: it starts again)
-        for part in (self.response_jobs, self.engine, self.vision, self.mcp):
+        for part in (self.response_jobs, self.read_ahead, self.engine, self.vision, self.mcp):
             try:
                 if part is not None and hasattr(part, "close"):
                     part.close()
@@ -5093,18 +5118,26 @@ class Service:
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
-            with self._turn([False, False], cancel, units=None):
-                if cancel is not None and cancel.is_set():
+            # (a picture being read ahead goes on while this waits, and is in the cache by then: serve/read_ahead.py)
+            stopped = cancel.is_set if cancel is not None else lambda: False
+            with self.read_ahead.request([src for kind, src in media if kind == "image"]), \
+                    self._turn([False, False], cancel, units=None):
+                if stopped():
                     raise ValueError("image preparation was cancelled")
                 self.ensure_engine()                     # (the encoder borrows the engine's memory: it must run)
-                with self.vision.active():
-                    enc = []
-                    for kind, src in media:
-                        if cancel is not None and cancel.is_set():
-                            raise ValueError("image preparation was cancelled")
-                        enc.append((kind, self.vision.encode(src) if kind == "image"
-                                    else self.vision.encode_video(src)))
-                if cancel is not None and cancel.is_set():
+                try:
+                    with self.vision.active(), self.read_ahead.stoppable(stopped):
+                        enc = []
+                        for kind, src in media:
+                            if stopped():
+                                raise ValueError("image preparation was cancelled")
+                            enc.append((kind, self.vision.encode(src) if kind == "image"
+                                        else self.vision.encode_video(src)))
+                except (ValueError, RuntimeError, OSError):
+                    if stopped():                        # (the encoder ended in the middle of a picture)
+                        raise ValueError("image preparation was cancelled") from None
+                    raise
+                if stopped():
                     raise ValueError("image preparation was cancelled")
             literal = self.tok.encode(image_pad, parse_special=False)
             encoded = [e for kind, e in enc if kind == "image"]
@@ -8938,6 +8971,7 @@ def make_handler(svc: Service):
                                  "max_text_file": text_file_limit(svc.engine.max_context),
                                  "model_label": svc.model_label,
                                  "images": svc.images_on(),
+                                 "read_ahead": svc.read_ahead.on(),   # (the page says which pictures its box holds)
                                  "api_key": bool(svc.api_key), "defaults": rec,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities)
                                  "videos": isinstance(svc.vision, Vision),
@@ -9220,6 +9254,26 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/turbo":
                     self._turbo()
+                    return
+                if path == "/api/pictures":
+                    # the pictures in the page's box, read while the question is written (serve/read_ahead.py):
+                    # {"id": the page's name for it, "url": its data: URL}, or {"drop": [ids]} when they left the box
+                    body = self._body()
+                    if not self._own_page("pictures are read ahead"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        if not isinstance(req, dict):
+                            raise ValueError("the request body must be a JSON object")
+                        if isinstance(req.get("drop"), list):
+                            svc.read_ahead.drop([str(x) for x in req["drop"]])
+                            self._json(200, {"state": "dropped"})
+                        elif req.get("id") and isinstance(req.get("url"), str):
+                            self._json(200, {"state": svc.read_ahead.want(str(req["id"]), req["url"])})
+                        else:
+                            raise ValueError("send {\"id\", \"url\"} or {\"drop\": [ids]}")
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
                             "/api/models/tune", "/api/models/tune/cancel", "/api/models/tune-reset", "/api/models/tune-undo",
