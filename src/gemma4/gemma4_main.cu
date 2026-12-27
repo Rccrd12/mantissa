@@ -1571,10 +1571,15 @@ __global__ void k_copy_mapped(uint32_t* __restrict__ dst, const uint32_t* src, s
 __global__ void k_copy_back(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, size_t n) {
     for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) dst[i] = src[i];
 }
-// y = a + b, b in mapped host memory (the CPU lane's part of a prompt's layer, which waited for those copies too)
-__global__ void k_add_mapped(const float* a, const float* b, float* y, size_t n) {
-    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
-        y[i] = a[i] + __ldcv(b + i);
+// The CPU lane's rows of a prompt's layer, which waited for those copies too: the tokens it computes experts for, tok (a
+// block a row of n), their experts' inputs from src to mapped host memory, and what it made of them into the sums
+__global__ void k_lane_rows(const float* __restrict__ src, const int* tok, float* __restrict__ dst, int n) {
+    const size_t t = (size_t) __ldcv(tok + blockIdx.x);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[(size_t) blockIdx.x * n + i] = src[t * n + i];
+}
+__global__ void k_lane_add(const float* part, const int* tok, float* __restrict__ sum, int n) {
+    const size_t t = (size_t) __ldcv(tok + blockIdx.x);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) sum[t * n + i] += __ldcv(part + (size_t) blockIdx.x * n + i);
 }
 
 struct Engine {
@@ -1701,17 +1706,20 @@ struct Engine {
     bool lane_on = true;    // a request's cpu_lane=0 (tools/calibrate.py): this request's misses copied, not computed
     int cpu_max_t = 4;
     static constexpr int admit_per_layer = 2;
-    // A prompt's pass of up to lane_rows tokens: the experts missing from the cache that few of its tokens picked go to the
-    // CPU lane too, while the others are copied - the fewest tokens first, as long as the lane's estimated time stays under
-    // the copies' (a copy: an expert's bytes at the link's measured speed; the lane: its bytes read once, then lane_tok_s a
-    // byte for each of its tokens, measured).  A pass bigger than `chunk`, whose next layer is copied ahead, leaves that
-    // layer's least used experts out of the copies, as many as the lane does while the others arrive.  Copying them all, a
-    // message of a hundred tokens waited for nine tenths of the model over the link.
+    // In a prompt's pass the experts missing from the cache that few of its tokens picked go to the CPU lane too, while the
+    // others are copied - the fewest tokens first, as long as the lane's estimated time stays under the copies' (a copy: an
+    // expert's bytes at the link's measured speed; the lane: its bytes read once, then lane_tok_s a byte for each of its
+    // tokens, measured).  Only those tokens' rows cross the link, lane_rows a layer at most.  A pass bigger than `chunk`,
+    // whose next layer is copied ahead, leaves that layer's least used experts out of the copies, as many as the lane does
+    // while the others arrive.  Copying them all, a message of a hundred tokens waited for nine tenths of the model over the
+    // link; and with 1,500 tokens a fifth to a third of a layer's experts still have 16 or fewer.
     // An expert with up to lane_prompt of the pass's tokens may go to the lane.  The split follows measured times, so
-    // MANTISSA_G4_ADMIT_MAX=0, for a run that repeats, turns it off: every missing expert copied.
-    static constexpr int kLaneRows = 512;   // (past it nearly every expert has more tokens than the lane is quick for)
+    // MANTISSA_G4_ADMIT_MAX=0, for a run that repeats, turns it off: every missing expert copied.  MANTISSA_G4_LANE_ROWS:
+    // the longest pass with a lane.
+    static constexpr int kLaneRows = 512;
     static constexpr double kLaneRead = 1.0 / 60e9;   // (s a byte: the lane reading host memory)
-    int lane_prompt = 16, lane_rows = 0;
+    int lane_prompt = 16, lane_rows = 0, lane_pass = INT_MAX;
+    int *h_ltok = nullptr, *h_ltok_d = nullptr;   // (mapped: the tokens of the lane's rows)
     double lane_tok_s = 1.0 / 150e9;
     double lane_job_s = 0;   // (the lane's measured seconds a job, for --profile)
     double pcie_gbs = 0;     // (the link's speed host to GPU, measured at load; 0: not measured)
@@ -1723,7 +1731,7 @@ struct Engine {
     std::vector<cudaEvent_t> slot_ev;          // a slot's admission copy, done
     std::vector<char> slot_pending;
     float *h_z = nullptr, *h_moe = nullptr;
-    cudaEvent_t ev_now = nullptr, ev_next = nullptr;
+    cudaEvent_t ev_now = nullptr, ev_next = nullptr, ev_lane = nullptr;   // (ev_lane: the lane's rows are in host memory)
     int cpu_threads = -1;   // -1: g4cpu::lane_threads(); 0: no CPU lane
 
     // dumps
@@ -3050,6 +3058,7 @@ struct Engine {
             CK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&ev_now, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&ev_next, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&ev_lane, cudaEventDisableTiming));
         }
         // the CPU lane
         if (cpu_threads < 0) cpu_threads = g4cpu::lane_threads();
@@ -3087,12 +3096,14 @@ struct Engine {
             resting = strata_cpu_rests() && g4cpu::rest_waits(true);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
             if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX"); v && std::atoi(v) <= 0) lane_prompt = 0;
-            lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, chunk) : cpu_max_t;
-            if (const char* v = std::getenv("MANTISSA_G4_LANE_ROWS"); lane_prompt > 0) lane_rows = std::max(lane_rows, v ? std::atoi(v) : kLaneRows);
+            lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, kLaneRows) : cpu_max_t;
+            if (const char* v = std::getenv("MANTISSA_G4_LANE_ROWS")) lane_pass = std::max(cpu_max_t, std::atoi(v));
             CK(cudaHostAlloc(&h_z, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
             CK(cudaHostAlloc(&h_moe, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
             CK(cudaHostGetDevicePointer((void**) &h_z_d, h_z, 0));
             CK(cudaHostGetDevicePointer((void**) &h_moe_d, h_moe, 0));
+            CK(cudaHostAlloc(&h_ltok, (size_t) lane_rows * 4, cudaHostAllocMapped));
+            CK(cudaHostGetDevicePointer((void**) &h_ltok_d, h_ltok, 0));
         }
         big_plan(hrows);
         kv_lend_setup();
@@ -4904,7 +4915,7 @@ struct Engine {
                                                        : std::function<void()>());
             } else {
                 const bool lane = pool && lane_on && n_slots > 0 && l.cpu_ok &&
-                                  (T <= cpu_max_t || (lane_prompt > 0 && T <= lane_rows));
+                                  (T <= cpu_max_t || (lane_prompt > 0 && T <= lane_pass));
                 const int ahead = std::exchange(ahead_n, 0), left = std::exchange(left_n, 0);
                 const double x_bytes = (double) (l.gu_bytes + l.dn_bytes);
                 const auto copy_s = [&](const Layer& of) {   // (an expert's copy; from pageable memory the driver goes through its own)
@@ -4914,7 +4925,6 @@ struct Engine {
                 const double t_copy = copy_s(l);
                 const auto lane_s = [&](double n) { return x_bytes * (kLaneRead + lane_tok_s * n); };   // (an expert of n tokens)
                 d2h_kernel(h_rl_d, rl, (size_t) T * c.n_expert);
-                if (lane) d2h_kernel(h_z_d, z, (size_t) T * E);
                 CK(cudaStreamSynchronize(s));
                 if (trace && li == 0) trace_buf.assign((size_t) c.n_layers * T * c.n_used, 0);
                 pick_e.resize((size_t) T * c.n_used);
@@ -5023,12 +5033,27 @@ struct Engine {
                 // which missing experts the lane computes: all of them in a short pass, in a prompt's the ones with
                 // the fewest tokens while the lane's time stays under the copies' (the rest copied, as without it)
                 std::vector<char> on_cpu(lane ? c.n_expert : 0, 0);
+                std::vector<int> lane_at(lane ? T : 0, -1);   // (a token's row in the lane's)
+                int lane_n = 0;
+                const auto to_lane = [&](int e) {   // (false: its tokens' rows are too many)
+                    int more = 0;
+                    for (int i = off[e]; i < off[e + 1]; ++i) more += lane_at[(size_t) h_rows[i]] < 0;
+                    if (lane_n + more > lane_rows) return false;
+                    for (int i = off[e]; i < off[e + 1]; ++i) {
+                        int& at = lane_at[(size_t) h_rows[i]];
+                        if (at >= 0) continue;
+                        at = lane_n++;
+                        h_ltok[at] = h_rows[i];
+                    }
+                    on_cpu[e] = 1;
+                    return true;
+                };
                 if (lane) {
                     std::vector<int> ms;
                     for (int e = 0; e < c.n_expert; ++e)
                         if (off[e + 1] > off[e] && !cached(li, e)) ms.push_back(e);
                     if (T <= cpu_max_t) {
-                        for (int e : ms) on_cpu[e] = 1;
+                        for (int e : ms) to_lane(e);
                     } else {
                         std::stable_sort(ms.begin(), ms.end(), [&](int a2, int b2) {
                             return off[a2 + 1] - off[a2] < off[b2 + 1] - off[b2];
@@ -5037,11 +5062,15 @@ struct Engine {
                         double cpu_t = 0, copy_left = t_copy * (double) (ahead ? ahead : (int) ms.size() - 1);
                         for (int e : ms) {
                             const int n = off[e + 1] - off[e];
-                            if (n > lane_prompt || cpu_t + lane_s(n) > copy_left) break;
+                            if (n > lane_prompt || cpu_t + lane_s(n) > copy_left || !to_lane(e)) break;
                             cpu_t += lane_s(n);
                             if (!ahead) copy_left -= t_copy;
-                            on_cpu[e] = 1;
                         }
+                    }
+                    if (lane_n > 0) {
+                        k_lane_rows<<<lane_n, 256, 0, s>>>(z, h_ltok_d, h_z_d, E);
+                        CK(cudaEventRecord(ev_lane, s));
+                        cudaEventQuery(ev_lane);   // (Windows: off to the GPU now)
                     }
                 }
                 // the order the GPU takes them in: with overlap, the cached ones first (touched now, so no copy below
@@ -5141,7 +5170,7 @@ struct Engine {
                     const int n = off[e + 1] - off[e];
                     if (n == 0) continue;
                     if (on_cpu.size() && on_cpu[e]) {   // the CPU's
-                        for (int i = off[e]; i < off[e + 1]; ++i) cpu_jobs.push_back({e, h_rows[i], h_wts[i]});
+                        for (int i = off[e]; i < off[e + 1]; ++i) cpu_jobs.push_back({e, lane_at[(size_t) h_rows[i]], h_wts[i]});
                         ++n_cpu;
                         if (T <= cpu_max_t && (int) to_admit.size() < admit_per_layer) to_admit.push_back(e);   // (a prompt's: settle)
                         continue;
@@ -5171,8 +5200,9 @@ struct Engine {
                         for (int e : to_admit) admit(li, e, ev_now);
                     }
                     // (h_moe is free: the router's readback above waited for everything before it, the last upload too)
+                    CK(cudaEventSynchronize(ev_lane));
                     const double t_lane = now_s();
-                    cpu_experts_run(li, cpu_jobs, T);
+                    cpu_experts_run(li, cpu_jobs, lane_n);
                     if (T > cpu_max_t) {   // (a prompt's: the lane's time, for the next splits)
                         const double t = now_s() - t_lane, nj = (double) cpu_jobs.size();
                         const double tok = std::clamp((t / x_bytes - n_cpu * kLaneRead) / nj, 1e-12, 1e-10);
@@ -5181,7 +5211,7 @@ struct Engine {
                         lane_prompt_jobs += (long) cpu_jobs.size();
                         if (left > 0) left_s = 0.5 * (left_s + t / left);
                     }
-                    k_add_mapped<<<copy_blocks((size_t) T * E), 256, 0, s>>>(moe, h_moe_d, moe, (size_t) T * E);
+                    k_lane_add<<<lane_n, 256, 0, s>>>(h_moe_d, h_ltok_d, moe, E);
                 }
             }
             mark(3);
