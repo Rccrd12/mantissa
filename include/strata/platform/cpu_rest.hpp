@@ -40,7 +40,7 @@ inline bool strata_cpu_rests() {
         int r[4];
         __cpuidex(r, 0, 0);
         if (r[0] >= 7) { __cpuidex(r, 7, 0); c = (unsigned) r[2]; }
-#elif defined(STRATA_X86)
+#elif defined(STRATA_X86) && !defined(_MSC_VER)
         unsigned a = 0, b = 0, d = 0;
         if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) c = 0;
 #endif
