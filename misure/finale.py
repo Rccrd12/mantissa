@@ -266,7 +266,13 @@ def banco(a):
     print(text.stderr[-300:], "| Versione | stessi bit | " + " | ".join(f"{p} {n}" for p, n in cases) + " | somma us |\n" + "|---" * (len(cases) + 3) + "|", sep="\n")
     for v in dict.fromkeys(r["variante"] for r in rows if r["tipo"] == 144):
         mine = {(r["parte"], r["esperti"]): r for r in rows if r["tipo"] == 144 and r["variante"] == v}
-        print(f"| {v} | {all(r['stessi_bit'] for r in mine.values())} | " + " | ".join(f"{mine[c]['us']:.1f}" for c in cases) + f" | {sum(r['us'] for r in mine.values()):.1f} |")
+        print(f"| {v} | {all(r['stessi_bit'] for r in mine.values())} | " + " | ".join(f"{mine[c]['us']:.1f} ({mine[c]['GBs']:.0f} GB/s)" if c in mine else "" for c in cases) + f" | {sum(r['us'] for r in mine.values()):.1f} |")
+
+
+def pdl(a):
+    """pdl_banco: whether a kernel may let the next one in before its own wait."""
+    r = subprocess.run([str(BIN / "prova" / "pdl_banco.exe")], cwd=HERE, capture_output=True, text=True, errors="replace")
+    print(r.stdout, r.stderr[-300:])
 
 
 def cache(a):
@@ -550,7 +556,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "processore", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -564,7 +570,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "processore": processore, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":
