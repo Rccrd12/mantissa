@@ -38,7 +38,7 @@ HERE = Path.cwd()
 sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
-CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity", "dense_tc_parity", "fused_gr_q8_parity", "expert_cache_lend_test")}
+CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity", "dense_tc_parity", "fused_gr_q8_parity", "expert_cache_lend_test", "qsa_scores_multi_parity")}
 EXTRA = {"prova": ("tq_banco", "cache_banco", "cpu_banco", "pdl_banco", "cache_sim")}
 T0 = time.time()
 
