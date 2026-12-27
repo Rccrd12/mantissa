@@ -70,10 +70,15 @@ long long launches();
 void count_launch();
 
 #if defined(__CUDACC__)
-/// A load that stays before STRATA_PDL_ENTRY() when it is written there; for weights only.
+/// A load that stays before STRATA_PDL_ENTRY() when it is written there; for what no kernel just before this one writes.
 __device__ __forceinline__ uint16_t early(const uint16_t* p) {
     uint16_t v;
     asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ float early(const float* p) {
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(p));
     return v;
 }
 __device__ __forceinline__ uint4 early(const uint4* p) {
