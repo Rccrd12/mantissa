@@ -696,9 +696,20 @@ def cresce(a):
         time.sleep(3)
 
 
-ENGLISH = set("the and of with was were only that this from which but not have had his her she they what when where who would could "
-              "there their then than because about into over under after before again never always just like still while been being "
-              "said learned remember knew thought looked it's didn't my your our its them him you we he is are for to by an as at be if".split())
+ENGLISH = set("""about above across actually after again against almost along already although always among and another any anything around ask
+asked away back bad be became because become been before behind being below beside between beyond big both bring brought but
+called came can't cannot child children closed could couldn't day days didn't don't during each every everyone everything eye
+eyes face fact feel felt few finally find first for found from gave give given goes gone good got great had hand hands has have
+having he's hear heard held her here hers high him his house how however i'd i'll i'm i've into is isn't it's just keep kept
+kind knew know known later learn learned leave left letter letters like little lived long look looked loved low made make makes
+man many maybe might most much must my near need needed never next night nobody not nothing now of off old once only onto other
+our ours out over own people perhaps quickly quite rather reading really remember remembered right said same saw say says sea
+seem seemed seen shall she she's short should shown simply since sky slowly small some someone something soon started still
+stopped such suddenly take taken tell than that that's the their theirs them then there there's these they thing things think
+this those though thought through times to today told tomorrow took toward towards tried turn turned twice under until use used
+uses using very voice wait waited waiting want wanted was wasn't water way ways we went were what when where which which's while
+who whom whose why will with within without woman women word words worked works world would written wrote year years yesterday
+yet you young your yours""".split())   # (English words that Italian and its technical texts don't use)
 STORIES = ("Scrivi un racconto breve ambientato in un piccolo porto della Liguria, con una pescatrice anziana, una lettera mai spedita e un finale aperto.",
            "Racconta la giornata di un orologiaio di Torino che ripara un orologio che va all'indietro.",
            "Spiega a uno studente come funziona la memoria cache di un processore, con un paragone della vita di tutti i giorni.",
