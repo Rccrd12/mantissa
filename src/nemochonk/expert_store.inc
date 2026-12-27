@@ -279,7 +279,7 @@
         if (li < 0 || (entry < 0 && store_entry(L[li], e) >= 0)) entry = store_place(L[slot_key[sl] >> 16].cls, store_picks(x));
         if (entry < 0 || entry >= store.cap) return;
         store_give(entry, x);
-        if (later && store_bytes(x) % 16 == 0) {
+        if (later) {
             // (an entry given twice: the first one's expert is out of it already)
             const size_t i = (size_t) (std::find(later->to.begin(), later->to.end(), store.gpu_at[entry]) - later->to.begin());
             if (i == later->to.size()) {
@@ -288,7 +288,7 @@
                 later->bytes.push_back(0);
             }
             later->from[i] = slot_ptr(sl);
-            later->bytes[i] = store_bytes(x);
+            later->bytes[i] = sizes.bytes[store.cls[entry]];   // (the place's and the slot's: whole 256s)
         } else {
             CK(cudaMemcpyAsync(store.at[entry], slot_ptr(sl), store_bytes(x), cudaMemcpyDeviceToHost, on ? on : s));
         }

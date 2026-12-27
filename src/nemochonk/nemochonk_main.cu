@@ -827,7 +827,6 @@ struct RowBufs {
     // a prompt's experts (moe_grouped): n_ring of them on the GPU at a time, copied in or waiting to run
     int n_ring = 0;
     uint8_t *ring = nullptr, *g_qall = nullptr, *g_qg = nullptr, *g_q3 = nullptr;
-    uint8_t* stage = nullptr;                   // (group_n places, where a launch of ring_ahead's experts has them side by side)
     float *g_t3 = nullptr, *g_t4 = nullptr, *g_w = nullptr;
     int *g_tok = nullptr, *g_grp = nullptr;   // (g_grp: each group's bounds, tokens, first rows and rows)
     uint8_t *mq_x = nullptr, *mq_h = nullptr;   // an expert's tokens, then its hidden rows, as MMQ's q8_1 blocks
@@ -1105,11 +1104,6 @@ struct Engine : RowBufs {
     const int renew_most = env_int("NEMO_RENEW", 640, 0, 1 << 14);   // (the experts it moves, some 0.12 ms each)
     bool held = false;
     bool hold_cache(int T) const { return hold_from > 0 && T >= hold_from && lane && store.on; }
-    // And as such a pass picks nearly all of a layer's experts, those of the pinned RAM go into the ring while the GPU runs the
-    // layer before and this one's mixer (NEMO_RING_AHEAD=0: once they are picked), each to the place of its number
-    bool ahead_on = true;
-    std::vector<int> came;   // expert: the event of ring_ahead's copy that brings it for layer came_li, -1: none
-    int came_li = -1;
     bool can_few(const Layer& l) const {
         return few_on > (trellis(l) ? 0 : 1) && trunk && nemo::expert_supported(l.up_type, latent, l.n_ff_exp) &&
                nemo::expert_supported(l.dn_type, l.n_ff_exp, latent);
@@ -1765,7 +1759,6 @@ struct Engine : RowBufs {
             tq8_on = env_on("NEMO_TQ8", true);
             fetch_most = env_int("NEMO_FETCH", 1024, 0, 1 << 20);
             hold_from = env_int("NEMO_HOLD", GROUP_FROM + 1, 0, 1 << 20);
-            ahead_on = env_on("NEMO_RING_AHEAD", true);
             few_rows = env_int("NEMO_FEW_ROWS", mmq_min, 1, 128);
             {
                 namespace mq = strata::prefill::mmq;
@@ -2158,7 +2151,6 @@ struct Engine : RowBufs {
         if (!prompt) return at;
         b.n_ring = ring_for(P);
         take(b.ring, (size_t) b.n_ring * ring_slot);
-        if (b.n_ring >= n_expert) take(b.stage, (size_t) group_n * ring_slot);
         // (or as nemo::expert_cols reads them: the codes, then two floats for each 32)
         take(b.g_qall, std::max(k::native_q8_1_bytes(latent, 1), (size_t) latent / 32 * 40) * P);
         take(b.g_qg, k::native_q8_1_bytes(latent, 1) * R);
@@ -2386,7 +2378,6 @@ struct Engine : RowBufs {
         struct Swap { uint32_t gain; int key, slot; };
         std::vector<Swap> swaps;
         for (size_t c = 0; c < sizes.bytes.size(); ++c) {
-            if (sizes.bytes[c] % 16 != 0) continue;
             std::vector<std::pair<uint32_t, int>> in, out;   // (picks, key), (picks, slot)
             for (int li = 0; li < n_layer; ++li) {
                 const Layer& l = L[li];
@@ -3235,39 +3226,6 @@ struct Engine : RowBufs {
         return false;
 #endif
     }
-    bool ring_whole(const Layer& l, int T) const { return ahead_on && hold_cache(T) && n_ring >= n_expert && can_group(l) && !l.no_cache; }
-    // the experts a pass of T tokens is likely to pick in layer li, into the ring: the last of the layers before has queued
-    // what reads it
-    void ring_ahead(int li, int T) {
-        came_li = -1;
-        while (li < n_layer && L[li].ffn != Ffn::Moe) ++li;
-        if (li >= n_layer || !ring_whole(L[li], T) || tok.nth[li] < 0) return;
-        const Layer& l = L[li];
-        came_li = li;
-        came.assign(n_expert, -1);
-        // (an expert's share of the layer's picks so far, and its chance to be among T tokens')
-        const uint32_t* n = store.n.data() + (size_t) tok.nth[li] * n_expert;
-        double all = n_expert;
-        for (int e = 0; e < n_expert; ++e) all += n[e];
-        std::vector<std::pair<uint32_t, int>> go;
-        for (int e = 0; e < n_expert; ++e) {
-            const int entry = store_settled(l, e);
-            if (entry < 0 || entry >= store.cap || slot_of.count(li << 16 | e)) continue;
-            if (std::exp(-(double) T * n_used * (n[e] + 1) / all) < 0.5) go.emplace_back(n[e], e);
-        }
-        std::sort(go.begin(), go.end(), std::greater<>());
-        for (size_t i = 0; i < go.size(); i += 8) {
-            const size_t end = std::min(i + 8, go.size());
-            for (size_t j = i; j < end; ++j) {
-                const int e = go[j].second;
-                CK(cudaStreamWaitEvent(s_in, ring_ev[e], 0));
-                CK(cudaMemcpyAsync(ring + (size_t) e * ring_slot, store_has(l, e), l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s_in));
-                came[e] = go[i].second;
-            }
-            CK(cudaEventRecord(in_ev[go[i].second], s_in));
-            send(s_in);
-        }
-    }
     // (B) for a long batch: the picks grouped by expert; each expert the GPU runs (cached, or copied into a ring
     // slot) takes all its tokens in one pass over its weights, 8 columns at a time; the experts picked by fewer than
     // ring_min tokens and not cached go to the CPU lane, at the same time.  The sums' order is the experts', so the
@@ -3324,7 +3282,6 @@ struct Engine : RowBufs {
             const int sl = l.no_cache ? -1 : find_slot(li, e);
             if (sl >= 0) { cached.emplace_back(e, sl); hits += (long) by[e].size(); }
             else if (l.no_cache) cpu.push_back({e, by[e]});
-            else if (balance && came_li == li && came[e] >= 0) copied.emplace_back(e, -1);
             else missing.push_back({e, (int) by[e].size(), store_has(l, e) != nullptr});
         }
         if (balance) {   // (by what each side takes; the CPU's in the experts' order again)
@@ -3380,7 +3337,6 @@ struct Engine : RowBufs {
         const bool grouped = can_group(l), wide = grouped && trellis(l), few = grouped && can_few(l);
         const auto is_few = [&](const Group& g) { return few && g.most < few_rows; };
         const auto in_slots = [&](const Group& g) { return (wide || is_few(g)) && g.i0 < (int) cached.size(); };   // (read there)
-        const bool whole = ring_whole(l, T);   // (a copied expert's place in the ring is its number's)
         const int n_items = (int) (cached.size() + copied.size());
         const auto item = [&](int i) -> const std::pair<int, int>& {
             return i < (int) cached.size() ? cached[i] : copied[i - cached.size()];
@@ -3399,7 +3355,7 @@ struct Engine : RowBufs {
             }
             int r = 0;
             for (Group& g : groups) {
-                if (in_slots(g) || whole) continue;
+                if (in_slots(g)) continue;
                 if (r + g.n > n_ring) r = 0;
                 g.place = r;
                 r += g.n;
@@ -3497,10 +3453,7 @@ struct Engine : RowBufs {
             gl.stride = q8;
         }
         const auto run_group = [&](const Group& g) {
-            const auto from = [&](int k) -> const uint8_t* {
-                if (whole && g.i0 + k >= (int) cached.size()) return ring + (size_t) item(g.i0 + k).first * ring_slot;
-                return whole || in_slots(g) ? slot_ptr(cached[g.i0 + k].second) : in_ring(g, k);
-            };
+            const auto from = [&](int k) { return in_slots(g) ? (const uint8_t*) slot_ptr(cached[g.i0 + k].second) : in_ring(g, k); };
             if (is_few(g)) {
                 const unsigned char* w[nemo::EXPERT_SET];
                 int rows[nemo::EXPERT_SET];
@@ -3537,13 +3490,7 @@ struct Engine : RowBufs {
                 mmq_experts += g.n;
                 return;
             }
-            if (whole) {
-                strata::moe::GroupSlots w{};
-                for (int k = 0; k < g.n; ++k) w.p[k] = (const uint4*) from(k);
-                const size_t used16 = (l.up_bytes + l.dn_bytes + 15) / 16;
-                strata::moe::k_group_weights<<<dim3(nblk((long) used16) / 4 + 1, g.n), TB, 0, s>>>(w, (uint4*) stage, l.grp_bytes / 16, used16);
-            }
-            strata::moe::run_group(*mmq_ctx, gl, g, whole ? stage : in_ring(g, 0), [&](int n) { squash(l, g_t3, n, s); }, s);
+            strata::moe::run_group(*mmq_ctx, gl, g, in_ring(g, 0), [&](int n) { squash(l, g_t3, n, s); }, s);
             mmq_experts += g.n;
 #endif
         };
@@ -3638,37 +3585,6 @@ struct Engine : RowBufs {
             if (s_out) CK(cudaStreamWaitEvent(s_in, ring_out[k], 0));
         };
         for (const Group& g : groups) {
-            if (!whole) break;
-            int own = -1;            // (the last one brought now: s_in has them in order, so the others have come before it)
-            std::vector<int> wait;   // (the events of those on their way since the layer before)
-            for (int k = 0; k < g.n; ++k) {
-                const int c = g.i0 + k - (int) cached.size();
-                if (c < 0) continue;
-                const int e = copied[c].first;
-                if (came_li == li && came[e] >= 0) {
-                    if (std::find(wait.begin(), wait.end(), came[e]) == wait.end()) wait.push_back(came[e]);
-                    continue;
-                }
-                ring_free(e);
-                copy_expert(c, ring + (size_t) e * ring_slot);
-                own = e;
-            }
-            if (own >= 0) {
-                CK(cudaEventRecord(in_ev[own], s_in));
-                send(s_in);
-                wait.assign(1, own);
-            }
-            for (int e : wait) CK(cudaStreamWaitEvent(s, in_ev[e], 0));
-            run_group(g);
-            for (int k = 0; k < g.n; ++k)
-                if (const int c = g.i0 + k - (int) cached.size(); c >= 0) {
-                    CK(cudaEventRecord(ring_ev[copied[c].first], s));
-                    staged_experts += (long) by[copied[c].first].size();
-                }
-            send(s);
-        }
-        for (const Group& g : groups) {
-            if (whole) break;
             const int c0 = std::max(0, (int) cached.size() - g.i0);   // (its first copied expert)
             if (c0 > 0 && !in_slots(g)) {
                 const int n = std::min(c0, g.n);
@@ -4069,7 +3985,6 @@ struct Engine : RowBufs {
         }
         if (T >= 1024) prefetch_ahead(-1, n_expert);   // (so many tokens pick nearly every expert)
         held |= hold_cache(T);
-        ring_ahead(0, T);
         for (const Part& a : parts) put_streams(toks + a.c, a.n, p + a.c, a.c);
         size_t at = 0;   // (where a layer's states go in a checkpoint)
         for (int li = 0; li < n_layer; ++li) {
@@ -4093,7 +4008,6 @@ struct Engine : RowBufs {
                 else CK(cudaStreamSynchronize(s));
                 if (prof) t_wait += now_s() - tw;
                 moe_grouped(l, li, T);
-                ring_ahead(li + 1, T);
             }
             for (const Part& a : parts) {
                 layer_ffn(li, a.n, a.c);
