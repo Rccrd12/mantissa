@@ -2391,6 +2391,7 @@ struct Engine {
     // the GPU not empty between them
     struct Out { const DW* w; float* y; };
     bool join_on = true;
+    bool later_on = true;   // (a trial's switch: a pass's admissions queued after its launch)
     bool chain_on = true;   // (a trial's switch: a decode pass's small kernels fused - k_plain_mid, k_plain_end, MlaPass)
     double2* mla_tab = nullptr;   // [cpu_max_t][head_rope / 2]: a decode pass's angles for the MLA layers like mla_at
     const strata::core::AttnSpec* mla_at = nullptr;
@@ -3877,17 +3878,32 @@ struct Engine {
     void admit(int li, int e, cudaEvent_t after, int force = -1) {
         Layer& l = L[li];
         const int slot = take_slot(li * c.n_expert + e, force);
+        slot_pending[slot] = 1;
+        if (slot_nth.size() < slot_pending.size()) slot_nth.resize(slot_pending.size(), 0);
+        slot_nth[slot] = ++admits;
+        copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
+        ++admitted;
+        if (admit_later) admit_todo.push_back({li, e, slot});
+        else admit_copy(li, e, slot, after);
+    }
+    // a decode pass's admissions: their slots are taken before it is launched, their copies queued right after (some five
+    // calls each, 16 a pass: the GPU waited for them)
+    bool admit_later = false;
+    struct Admission { int li, e, slot; };
+    std::vector<Admission> admit_todo;
+    void admit_queue() {
+        for (const Admission& a : admit_todo) admit_copy(a.li, a.e, a.slot, ev_now);
+        if (!admit_todo.empty()) cudaStreamQuery(cs);   // (Windows: off to the GPU now)
+        admit_todo.clear();
+    }
+    void admit_copy(int li, int e, int slot, cudaEvent_t after) {
+        Layer& l = L[li];
         CK(cudaStreamWaitEvent(cs, after, 0));
         uint8_t* dst = slot_ptr(slot);
         CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cs));
         CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cs));
         slot_pads(slot, l, cs);
         CK(cudaEventRecord(slot_ev[slot], cs));
-        slot_pending[slot] = 1;
-        if (slot_nth.size() < slot_pending.size()) slot_nth.resize(slot_pending.size(), 0);
-        slot_nth[slot] = ++admits;
-        copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
-        ++admitted;
     }
     std::vector<long long> slot_nth;   // the admission a slot's bytes came with: the copies land in this order
     long long admits = 0;
@@ -5102,7 +5118,7 @@ struct Engine {
             if (slot_pending[sl]) learn_fly.push_back({slot_nth[sl], sl});
         std::sort(learn_fly.begin(), learn_fly.end());
         size_t landed = 0;
-        for (size_t end = learn_fly.size(); landed < end;) {
+        for (size_t end = learn_fly.size() - admit_todo.size(); landed < end;) {   // (admit_queue's come last)
             const size_t mid = (landed + end) / 2;
             const cudaError_t q = cudaEventQuery(slot_ev[learn_fly[mid].second]);
             if (q == cudaErrorNotReady) { end = mid; continue; }
@@ -5269,7 +5285,9 @@ struct Engine {
         const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && nx_mode == 0;
         if (nx_mode == 1 && T != 1) die("an MTP guess of more than one token");
         double t_host = now_s();
+        admit_later = dev_pass && later_on;
         if (dev_ok) dev_learn();
+        admit_later = false;
         if (dev_pass) {
             dev_learn_s += now_s() - t_host;
             bell_wake();
@@ -5857,7 +5875,9 @@ struct Engine {
                 it = gexec.emplace(gkey, ex).first;
             }
             CK(cudaGraphLaunch(it->second, s));
+            admit_queue();
         } else {
+            admit_queue();
             body();
         }
         if (dev_pass) dev_host_s += now_s() - t_host;
@@ -6350,11 +6370,11 @@ struct Engine {
 // (tools/gemma4/ab_requests.py): split= and ahead= in the place of MANTISSA_G4_SPLIT and _AHEAD, up to what the engine
 // was started with.
 struct Ways {
-    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1, join = 1, threads = -1, pdl = 1, chain = 1, lend = 1;
+    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1, join = 1, threads = -1, pdl = 1, chain = 1, lend = 1, later = 1, admit = 16;
     bool take(const std::string& kv) {
         const size_t eq = kv.find('=');
         const std::string k = kv.substr(0, eq);
-        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : k == "join" ? &join : k == "threads" ? &threads : k == "pdl" ? &pdl : k == "chain" ? &chain : k == "lend" ? &lend : nullptr;
+        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : k == "join" ? &join : k == "threads" ? &threads : k == "pdl" ? &pdl : k == "chain" ? &chain : k == "lend" ? &lend : k == "later" ? &later : k == "admit" ? &admit : nullptr;
         if (to && eq != std::string::npos) *to = std::atoi(kv.c_str() + eq + 1);
         return to != nullptr;
     }
@@ -6366,6 +6386,8 @@ struct Ways {
         e.join_on = join != 0;
         e.chain_on = chain != 0;
         e.lend_use(lend != 0);
+        e.later_on = later != 0;
+        e.dev_admit_max = admit;
         strata::kernels::pdl::use(e.pdl_on = pdl != 0);
         k::native_mmvq_join_off(join == 0);
         e.rest_set(rest < 0 ? e.rest_mode : rest);

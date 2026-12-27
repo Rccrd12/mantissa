@@ -26,13 +26,13 @@ def keys_of(arm):
     """An arm's request keys: everything the engine's switches turned on, but what the arm names."""
     if arm == "plain":   # (no keys: an engine as it ships)
         return {}
-    k = {"split": 0, "ahead": 0, "kernel": 0, "rest": 0, "head2": 0, "more": 0, "lane1": 0, "join": 0, "pdl": 0, "chain": 0, "lend": 0}
+    k = {"split": 0, "ahead": 0, "kernel": 0, "rest": 0, "head2": 0, "more": 0, "lane1": 0, "join": 0, "pdl": 0, "chain": 0, "lend": 0, "later": 0}
     for part in arm.split("+"):
         if part in ("base", ""):
             continue
         if part == "nomtp":
             k["mtp"] = 0
-        elif part in ("head2", "more", "lane1", "join", "pdl", "chain", "lend"):
+        elif part in ("head2", "more", "lane1", "join", "pdl", "chain", "lend", "later"):
             k[part] = 1
         elif part == "oldrows":
             k["oldrows"] = 1
@@ -40,7 +40,7 @@ def keys_of(arm):
             k.update(lane1=1, join=1, head2=1, more=1, pdl=1, rest=1, lend=1)
         elif part in ("nopdl", "nolend"):
             k[part[2:]] = 0
-        elif m := re.fullmatch(r"(split|ahead|kernel|rest|threads)(\d+)", part):
+        elif m := re.fullmatch(r"(split|ahead|kernel|rest|threads|admit)(\d+)", part):
             k[m[1]] = int(m[2])
         else:
             sys.exit(f"unknown arm part {part!r} in {arm!r}")
