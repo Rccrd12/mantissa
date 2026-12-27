@@ -2562,24 +2562,25 @@ struct Engine {
         if (w.type == 8) w.tiles = g4hd::lay<g4hd::Q8>(w.p, nsb, tiles, s);
         else if (w.type == 13) w.tiles = g4hd::lay<g4hd::Q5>(w.p, nsb, tiles, s);
         else if (w.type == 14) w.tiles = g4hd::lay<g4hd::Q6>(w.p, nsb, tiles, s);
+        else if (w.type == 2) w.tiles = g4hd::lay<g4hd::Q4>(w.p, nsb, tiles, s);
         if (!w.tiles || d_head_count) return;
         CK(cudaMalloc(&d_head_count, g4hd::COUNTS * 4));
         CK(cudaMemsetAsync(d_head_count, 0, g4hd::COUNTS * 4, s));
     }
-    // the model's own and its MTP block's, at the end of the load
-    std::vector<uint8_t> head_file[2];   // MANTISSA_G4_HEAD2=2, a test: the file's bytes, so that a request may change way
+    // the model's own, its MTP block's and its MTP drafter's, at the end of the load
+    std::vector<uint8_t> head_file[3];   // MANTISSA_G4_HEAD2=2, a test: the file's bytes, so that a request may change way
     void head_start() {
         const char* v = std::getenv("MANTISSA_G4_HEAD2");
         const int way = v ? std::atoi(v) : 1;
         if (way == 0) return;
         const bool one = nx_head.p == head.p;
-        DW* w[2] = {&head, one ? nullptr : &nx_head};
-        for (int i = 0; i < 2; ++i) {
+        DW* w[3] = {&head, one ? nullptr : &nx_head, &m_head};
+        for (int i = 0; i < 3; ++i) {
             if (!w[i] || !w[i]->p || w[i]->n_in % 256) continue;
             if (way == 2) {
                 head_file[i].resize(k::native_mmvq_weight_bytes(w[i]->type, w[i]->n_in, w[i]->n_out));
                 CK(cudaMemcpy(head_file[i].data(), w[i]->p, head_file[i].size(), cudaMemcpyDeviceToHost));
-                head_check(*w[i]);
+                head_check(*w[i], head_file[i]);
             } else
                 head_lay(*w[i]);
         }
@@ -2590,8 +2591,8 @@ struct Engine {
         if (head_file[0].empty() || two == head.tiles) return;
         CK(cudaStreamSynchronize(s));
         const bool one = nx_head.p == head.p;
-        DW* w[2] = {&head, one ? nullptr : &nx_head};
-        for (int i = 0; i < 2; ++i) {
+        DW* w[3] = {&head, one ? nullptr : &nx_head, &m_head};
+        for (int i = 0; i < 3; ++i) {
             if (head_file[i].empty()) continue;
             if (two) { head_lay(*w[i]); continue; }
             CK(cudaMemcpy((void*) w[i]->p, head_file[i].data(), head_file[i].size(), cudaMemcpyHostToDevice));
@@ -2600,13 +2601,12 @@ struct Engine {
         if (one) nx_head = head;
     }
     // MANTISSA_G4_HEAD2=2: the two passes' scores of eight of the table's own rows against native_mmvq's, and both ways' times
-    void head_check(DW& w) {
+    void head_check(DW& w, const std::vector<uint8_t>& file) {
         const int N = w.n_out, E = w.n_in, C = g4hd::COLS;
         std::vector<float> in((size_t) C * E), a((size_t) C * N), b((size_t) C * N);
-        const strata::TensorInfo& t = *embd;
-        const size_t rb = strata::ggml_row_bytes(t.type, t.shape[0]);
+        const size_t rb = file.size() / N;
         for (int c = 0; c < C; ++c)
-            if ((int) t.shape[0] != E || !dequant_row((int) t.type, g->tensor_data(t) + (size_t) (1000 + 7919 * c) * rb, E, in.data() + (size_t) c * E)) return;
+            if (!dequant_row(w.type, file.data() + (size_t) (1000 + 7919 * c) * rb, E, in.data() + (size_t) c * E)) return;
         float *x = nullptr, *y = nullptr;
         CK(cudaMalloc(&x, in.size() * 4));
         CK(cudaMalloc(&y, a.size() * 4));
@@ -2662,6 +2662,7 @@ struct Engine {
             k::native_quantize_q8_1(xin + (size_t) c * w.n_in, q8, w.n_in, nc, s);
             if (w.type == 8) g4hd::logits<g4hd::Q8>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
             else if (w.type == 13) g4hd::logits<g4hd::Q5>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
+            else if (w.type == 2) g4hd::logits<g4hd::Q4>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
             else g4hd::logits<g4hd::Q6>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
         }
     }
@@ -6102,7 +6103,7 @@ struct Engine {
             }
             if (prof) CK(cudaEventRecord(m_pev[3 * i + 1], s));
             rms(m_x, m_out_norm, m_y, mE);
-            mv(m_head, m_y, m_logits);
+            head_mv(m_head, m_y, m_logits, 1, false, true);   // (the rough scores: for the best one's chance)
             best_tokens(m_logits, 1, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
             if (prof) { CK(cudaEventRecord(m_pev[3 * i + 2], s)); ran = i + 1; }
             mv(m_post, m_y, bb);
