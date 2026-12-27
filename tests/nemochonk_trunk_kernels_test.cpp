@@ -323,10 +323,47 @@ template <class F, int K, int R, int P, bool OWN> static void test_experts(const
     }
     if (g_bad) { std::printf("FAIL %s, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
 }
+// k_expert_cols against k_expert_rows: the same bits, the experts anywhere, 1 to 8 rows each, x's rows picked or in order
+template <class F, int K, int R, int P> static void test_cols(const Format& f) {
+    constexpr int N = 24, HOLD = 3, X = 5, W = 3;
+    const size_t slot = row_bytes(f, K) * N;
+    Vec<uint8_t> all(slot * HOLD);
+    for (int i = 0; i < HOLD; ++i) {
+        const auto w = matrix(f, K, N);
+        std::copy(w.begin(), w.end(), all.begin() + (long) (i * slot));
+    }
+    ExpertSet set{};
+    const int which[] = {1, 0, 2, 0}, rows[] = {1, 8, 3, 2};
+    for (int i = 0; i < 4; ++i) {
+        set.w[i] = all.data() + which[i] * slot;
+        set.first[i + 1] = set.first[i] + rows[i];
+        ++set.n;
+    }
+    const int M = set.first[set.n];
+    std::vector<int> pick(M);
+    for (int& p : pick) p = (int) (rng() % X);
+    for (const bool picked : {true, false}) {
+        const auto x = rounded(rnd((size_t) (picked ? X : M) * K));
+        Vec<float> y((size_t) M * N, 1e30f), one((size_t) M * N, 1e30f);
+        g_lo = all.data();
+        g_hi = all.data() + all.size();
+        launch(2, 1, W * 32, [&] { k_expert_cols<F, K, R, P, W>(set, x.q.data(), x.s.data(), picked ? pick.data() : nullptr, g_tables.data(), N, y.data()); });
+        for (int i = 0; i < set.n; ++i)
+            for (int r = set.first[i]; r < set.first[i + 1]; ++r) {
+                const unsigned char* at = set.w[i];
+                const int xr = picked ? pick[r] : r;
+                launch(1, 1, W * 32, [&] { k_expert_rows<F, K, R, P, W, true>(&at, 0, 1, x.q.data() + (size_t) xr * K, x.s.data() + (size_t) xr * (K / 32), g_tables.data(), N, one.data() + (size_t) r * N); });
+            }
+        CHECK(same(y, one, (size_t) M * N));
+    }
+    if (g_bad) { std::printf("FAIL %s, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
+}
 template <class F> static void test_expert_format(const Format& f) {
     CHECK(F::BYTES == f.bytes && F::BLOCK == f.per);
     test_experts<F, 768, 4, 3, false>(f);
     test_experts<F, 4096, 1, F::TRELLIS ? 4 : 2, true>(f);
+    test_cols<F, 768, 4, 3>(f);
+    test_cols<F, 4096, 1, F::TRELLIS ? 4 : 2>(f);
 }
 static void test_hidden() {
     const int F = 512, n = 3;

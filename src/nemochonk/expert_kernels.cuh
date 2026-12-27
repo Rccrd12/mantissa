@@ -1,5 +1,5 @@
-// expert_kernels.cuh - a written token's experts on the GPU: the products with their two matrices, and the activation
-// between them (launched by expert_kernels.cu, declared in expert_kernels.hpp).
+// expert_kernels.cuh - a written token's experts on the GPU, and those few of a prompt's tokens picked: the products with
+// their two matrices, and the activation between them (launched by expert_kernels.cu, declared in expert_kernels.hpp).
 //
 // mmvq_experts_at_kernel (src/kernels/cuda/iq_kernels.cu) has a block for every four rows of every expert, the absent ones
 // too, and looks the codes up through the L1 cache.  Here the blocks are a few a multiprocessor, each with its format's
@@ -12,6 +12,7 @@
 // tests/nemochonk_trunk_kernels_test.cpp runs every kernel here on the CPU.
 #pragma once
 
+#include "expert_kernels.hpp"
 #include "trunk_iq.cuh"
 #include "../../include/strata/kernels/tq_types.hpp"
 #include "../../third_party/strata_fused/src/kernels/cuda/tq_lut_i8.cuh"
@@ -203,14 +204,84 @@ __global__ void __launch_bounds__(W * 32) k_expert_rows(const unsigned char* con
     }
 }
 
+// A few rows of a prompt with each of several experts: y [set.first[n]][N], expert i's rows set.first[i] .. set.first[i + 1] - 1
+// (1 to EXPERT_COLS of them), row r being x w^T of x's row pick[r] (of row r for nullptr) and the matrix at set.w[i].  An
+// expert's weights are read and decoded once for all its rows.  F, K, R, P, W: k_expert_rows', and so are a row's bits
+struct ExpertSet { const unsigned char* w[EXPERT_SET]; int first[EXPERT_SET + 1], n; };
+template <class F, int K, int R, int P, int W>
+__global__ void __launch_bounds__(W * 32) k_expert_cols(ExpertSet set, const int8_t* __restrict__ q, const float2* __restrict__ s,
+                                                        const int* __restrict__ pick, const uint32_t* __restrict__ iq, int N,
+                                                        float* __restrict__ y) {
+    static_assert(R == 4 || R == 1);
+    constexpr int PER = R == 4 ? 1 : 4, STEPS = K / (F::BLOCK * PER);
+    static_assert(STEPS % P == 0);
+    constexpr size_t RB = (size_t) (K / F::BLOCK) * F::BYTES;
+    TRUNK_SHARED(all);
+    const int tid = threadIdx.x, lane = tid & 31, ib = lane & 7, r = R == 4 ? lane >> 3 : 0, b0 = R == 4 ? 0 : lane >> 3;
+#pragma unroll 1
+    for (int i = tid; i < F::TAB / 4; i += W * 32) all[i] = expert_table<F>(iq, i);
+    __syncthreads();
+    const uint32_t* tb = reinterpret_cast<const uint32_t*>(all);
+    const int per = N / R, units = set.n * per, hop = gridDim.x * W;
+    int v = blockIdx.x * W + (tid >> 5);
+    const typename F::Place pl = F::place(ib);
+    const auto row = [&](int u) { return set.w[u / per] + (size_t) (uint32_t) (u % per * R + r) * RB + b0 * F::BYTES; };
+    typename F::Raw raw[P];
+    const uint8_t* p = nullptr;
+    if (v < units) {
+        p = row(v);
+#pragma unroll
+        for (int u = 0; u < P; ++u) F::load(p + u * PER * F::BYTES, ib, pl, raw[u]);
+    }
+#pragma unroll 1
+    while (v < units) {
+        const int e = v / per, r0 = set.first[e], nr = set.first[e + 1] - r0;
+        const uint8_t* np = v + hop < units ? row(v + hop) : nullptr;
+        int x32[EXPERT_COLS];   // (each row's place in s: 32 of them are its place in q)
+        float acc[EXPERT_COLS];
+#pragma unroll
+        for (int j = 0; j < EXPERT_COLS; ++j) {
+            x32[j] = j < nr ? (pick ? pick[r0 + j] : r0 + j) * (K / 32) : 0;
+            acc[j] = 0.0f;
+        }
+#pragma unroll 1
+        for (int c0 = 0; c0 < STEPS; c0 += P) {
+            const uint8_t* more = c0 + P < STEPS ? p + (size_t) ((c0 + P) * PER * F::BYTES) : np;
+#pragma unroll
+            for (int u = 0; u < P; ++u) {
+                typename F::Dec d;
+                F::decode(raw[u], ib, pl, tb, d);
+                if (more) F::load(more + u * PER * F::BYTES, ib, pl, raw[u]);
+#pragma unroll
+                for (int j = 0; j < EXPERT_COLS; ++j) {
+                    if (j >= nr) break;
+                    typename F::Xv x;
+                    F::loadx(q + (size_t) x32[j] * 32, s + x32[j], (c0 + u) * PER + b0, ib, x);
+                    acc[j] = F::dot(d, x, acc[j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < EXPERT_COLS; ++j) {
+            if (j >= nr) break;
+            float a = acc[j];
+#pragma unroll
+            for (int o = R == 4 ? 4 : 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if ((R == 4 ? ib : lane) == 0) y[(size_t) (r0 + j) * N + v % per * R + r] = a;
+        }
+        v += hop;
+        p = np;
+    }
+}
+
 // The first product's rows x [rows][F] through (16 tanh(max(x, 0) / 16))^2, rotated where the next matrix is stored so
 // (signs: src/kernels/cuda/tq_lane.cuh), and rounded as k_trunk_quant does (the pairs' sums aren't made: 0).  Rows whose
-// expert isn't there are left alone.  A warp has 128 values
+// expert isn't there are left alone (at: nullptr, they all are there).  A warp has 128 values
 __global__ void __launch_bounds__(256) k_expert_hidden(const unsigned char* const* __restrict__ at, const float* __restrict__ x,
                                                        const float* __restrict__ signs, int8_t* __restrict__ q,
                                                        float2* __restrict__ s, int F, int rows) {
     const int lane = threadIdx.x & 31, i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), per = F >> 7, r = i / per;
-    if (r >= rows || at[r] == nullptr) return;
+    if (r >= rows || (at && at[r] == nullptr)) return;
     const int c = i % per * 128;
     float v[4];
 #pragma unroll

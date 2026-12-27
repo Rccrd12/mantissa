@@ -54,6 +54,47 @@ void launch(const Args& a, int K, bool own) {
     else throw std::invalid_argument("experts: no kernel for the size");
 }
 
+struct Cols {
+    const ExpertSet& set;
+    const int8_t* q;
+    const float2* s;
+    const int* pick;
+    int N;
+    float* y;
+    cudaStream_t st;
+};
+template <class F, int K, int R, int P>
+void launch_cols(const Cols& a) {
+    constexpr int W = 8, PER = 3;
+    k_expert_cols<F, K, R, P, W><<<PER * (multiprocessors() - trunk_spared()), W * 32, F::TAB * 4, a.st>>>(a.set, a.q, a.s, a.pick,
+                                                                                                     trunk_iq_tables(), a.N, a.y);
+    check(cudaGetLastError());
+}
+template <class F>
+void launch(const Cols& a, int K, bool) {
+    if (K == 768) launch_cols<F, 768, 4, 3>(a);
+    else if (K == 4096) launch_cols<F, 4096, 1, F::TRELLIS ? 4 : 2>(a);
+    else throw std::invalid_argument("experts: no kernel for the size");
+}
+template <class A>
+void launch_type(int type, const A& a, int K, bool own) {
+    switch (type) {
+        case 16: launch<ExpertIq<16>>(a, K, own); break;
+        case 17: launch<ExpertIq<17>>(a, K, own); break;
+        case 18: launch<ExpertIq<18>>(a, K, own); break;
+        case 19: launch<ExpertIq<19>>(a, K, own); break;
+        case 21: launch<ExpertIq<21>>(a, K, own); break;
+        case 22: launch<ExpertIq<22>>(a, K, own); break;
+        case 29: launch<ExpertIq<29>>(a, K, own); break;
+        case 144: launch<ExpertTq<144>>(a, K, own); break;
+        case 145: launch<ExpertTq<145>>(a, K, own); break;
+        case 146: launch<ExpertTq<146>>(a, K, own); break;
+        case 150: launch<ExpertTq<150>>(a, K, own); break;
+        case 151: launch<ExpertTq<151>>(a, K, own); break;
+        default: throw std::invalid_argument("experts: no kernel for the type");
+    }
+}
+
 }  // namespace
 
 bool expert_supported(int type, int n_in, int n_out) {
@@ -71,21 +112,21 @@ void expert_rows(int type, const unsigned char* const* at, size_t off, int used,
                  int n_in, int n_out, float* y, cudaStream_t st) {
     const Args a{at, off, used, rows, (const int8_t*) q, (const float2*) s, n_out, y, st};
     if (used < 1 || used > EXPERT_PICKS) throw std::invalid_argument("experts: 1 to 16 a row");
-    switch (type) {
-        case 16: launch<ExpertIq<16>>(a, n_in, own); break;
-        case 17: launch<ExpertIq<17>>(a, n_in, own); break;
-        case 18: launch<ExpertIq<18>>(a, n_in, own); break;
-        case 19: launch<ExpertIq<19>>(a, n_in, own); break;
-        case 21: launch<ExpertIq<21>>(a, n_in, own); break;
-        case 22: launch<ExpertIq<22>>(a, n_in, own); break;
-        case 29: launch<ExpertIq<29>>(a, n_in, own); break;
-        case 144: launch<ExpertTq<144>>(a, n_in, own); break;
-        case 145: launch<ExpertTq<145>>(a, n_in, own); break;
-        case 146: launch<ExpertTq<146>>(a, n_in, own); break;
-        case 150: launch<ExpertTq<150>>(a, n_in, own); break;
-        case 151: launch<ExpertTq<151>>(a, n_in, own); break;
-        default: throw std::invalid_argument("experts: no kernel for the type");
-    }
+    launch_type(type, a, n_in, own);
+}
+
+void expert_cols(int type, const unsigned char* const* w, const int* rows, int n, const void* q, const float* s, const int* pick,
+                 int n_in, int n_out, float* y, cudaStream_t st) {
+    ExpertSet set{};
+    int at = 0;
+    for (int i = 0; i < n; ++i)
+        for (int r = 0; r < rows[i]; r += EXPERT_COLS) {
+            if (set.n == EXPERT_SET) throw std::invalid_argument("experts: too many for a launch");
+            set.w[set.n] = w[i];
+            at += rows[i] - r < EXPERT_COLS ? rows[i] - r : EXPERT_COLS;
+            set.first[++set.n] = at;
+        }
+    if (set.n) launch_type(type, Cols{set, (const int8_t*) q, (const float2*) s, pick, n_out, y, st}, n_in, true);
 }
 
 void expert_hidden(const unsigned char* const* at, const float* x, const float* signs, void* q, float* s, int F, int n,

@@ -1088,6 +1088,14 @@ struct Engine : RowBufs {
     // (int8 tensor cores, the expert read once for all its tokens) rather than native_mmvq 8 tokens at a time.
     // NEMO_MMQ_MIN sets the threshold, 0 turns it off
     int mmq_min = 0;
+    // fewer than few_rows: up to FEW_CACHED such experts a launch where the cache has them, group_n in the ring, on the
+    // written token's kernels (nemo::expert_cols).  NEMO_FEW: 0 as before them, 1 Gyro's types, 2 every type they take
+    static constexpr int FEW_CACHED = 16;
+    int few_on = 1, few_rows = 16;
+    bool can_few(const Layer& l) const {
+        return few_on > (trellis(l) ? 0 : 1) && trunk && nemo::expert_supported(l.up_type, latent, l.n_ff_exp) &&
+               nemo::expert_supported(l.dn_type, l.n_ff_exp, latent);
+    }
 #if defined(NEMO_MMQ)
     std::unique_ptr<strata::prefill::mmq::Context> mmq_ctx;
     int32_t *mq_ids = nullptr, *mq_bnd = nullptr;   // the identity row map (+ IDS_PAD); pairs {0, r} at 2r
@@ -1120,7 +1128,7 @@ struct Engine : RowBufs {
     bool prof = false;
     double t_wait = 0, t_lane = 0, t_copy = 0, t_route = 0;
     long prof_tokens = 0;
-    long mmq_experts = 0;
+    long mmq_experts = 0, few_experts = 0;
     // (a prompt's long batches: the fill threads' copies out of the map and their waits for the GPU, summed over the
     // threads; the ring loop's waits for a fill; the GPU's time on the grouped experts, from events)
     std::atomic<long long> fill_ns{0}, fillwait_ns{0};
@@ -1734,6 +1742,8 @@ struct Engine : RowBufs {
             CK(cudaMallocHost(&h_grp, group_ints(PMAX) * 4));
 #if defined(NEMO_MMQ)
             mmq_min = env_int("NEMO_MMQ_MIN", 16, 0, 1 << 20);
+            few_on = env_int("NEMO_FEW", 1, 0, 2);
+            few_rows = env_int("NEMO_FEW_ROWS", mmq_min, 1, 128);
             {
                 namespace mq = strata::prefill::mmq;
                 mq::set_whole_tiles(true);   // (an expert's bits independent of the launch's other work)
@@ -2028,8 +2038,8 @@ struct Engine : RowBufs {
     }
     // the counters, and with NEMO_PROFILE=1 where a token's time went
     void report() {
-        std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU, %ld staged, %ld products on MMQ\n", hits,
-                     misses, cpu_experts, staged_experts, mmq_experts);
+        std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU, %ld staged, %ld products on MMQ, %ld of "
+                     "few rows together\n", hits, misses, cpu_experts, staged_experts, mmq_experts, few_experts);
         if (prof && prof_tokens > 0)
             std::fprintf(stderr, "nemochonk: per token: GPU waits %.1f ms, routing %.2f ms, CPU lane %.1f ms, copies %.1f ms\n",
                          1e3 * t_wait / prof_tokens, 1e3 * t_route / prof_tokens, 1e3 * t_lane / prof_tokens,
@@ -2125,9 +2135,10 @@ struct Engine : RowBufs {
         if (!prompt) return at;
         b.n_ring = ring_for(P);
         take(b.ring, (size_t) b.n_ring * ring_slot);
-        take(b.g_qall, k::native_q8_1_bytes(latent, 1) * P);
+        // (or as nemo::expert_cols reads them: the codes, then two floats for each 32)
+        take(b.g_qall, std::max(k::native_q8_1_bytes(latent, 1), (size_t) latent / 32 * 40) * P);
         take(b.g_qg, k::native_q8_1_bytes(latent, 1) * R);
-        take(b.g_q3, k::native_q8_1_bytes(ffmax, 1) * R);
+        take(b.g_q3, std::max(k::native_q8_1_bytes(ffmax, 1), (size_t) ffmax / 32 * 40) * R);
         take(b.g_t3, (size_t) R * ffmax * 4);
         take(b.g_t4, R * lt);
         take(b.g_tok, (size_t) P * n_used * 4);
@@ -3186,7 +3197,9 @@ struct Engine : RowBufs {
         // (alike in rows: tile_groups.hpp)
         using strata::moe::Group;
         std::vector<Group> groups;   // (place: in the ring)
-        const bool grouped = can_group(l), wide = grouped && trellis(l);
+        const bool grouped = can_group(l), wide = grouped && trellis(l), few = grouped && can_few(l);
+        const auto is_few = [&](const Group& g) { return few && g.most < few_rows; };
+        const auto in_slots = [&](const Group& g) { return (wide || is_few(g)) && g.i0 < (int) cached.size(); };   // (read there)
         const int n_items = (int) (cached.size() + copied.size());
         const auto item = [&](int i) -> const std::pair<int, int>& {
             return i < (int) cached.size() ? cached[i] : copied[i - cached.size()];
@@ -3195,14 +3208,17 @@ struct Engine : RowBufs {
             const int n_cached = (int) cached.size(), most = std::min(group_n, n_ring);
             std::vector<int> rows;
             for (int i = 0; i < n_items; ++i) rows.push_back((int) by[item(i).first].size());
-            // (wide: those of few rows alone, on their own weights)
+            // (those of few rows after them, on the weights as they are: several a launch, or alone)
+            const int least = few ? few_rows : wide ? mmq_min : 0;
             for (const auto& [i0, i1] : {std::pair(0, n_cached), std::pair(n_cached, n_items)}) {
-                const int big = !wide ? i1 : (int) (std::partition_point(rows.begin() + i0, rows.begin() + i1, [&](int r) { return r >= mmq_min; }) - rows.begin());
+                const int big = (int) (std::partition_point(rows.begin() + i0, rows.begin() + i1, [&](int r) { return r >= least; }) - rows.begin());
                 strata::moe::add_groups(groups, rows, i0, big, wide ? std::min(most, tq_n) : most, RMAX);
-                strata::moe::add_groups(groups, rows, big, i1, 1, RMAX);
+                if (few) strata::moe::add_few_groups(groups, rows, big, i1, i0 < n_cached ? FEW_CACHED : most, RMAX, nemo::EXPERT_SET, nemo::EXPERT_COLS);
+                else strata::moe::add_groups(groups, rows, big, i1, 1, RMAX);
             }
             int r = 0;
             for (Group& g : groups) {
+                if (in_slots(g)) continue;
                 if (r + g.n > n_ring) r = 0;
                 g.place = r;
                 r += g.n;
@@ -3233,7 +3249,9 @@ struct Engine : RowBufs {
         }
         CK(cudaMemsetAsync(acc_b, 0, (size_t) T * latent * 4, s));
         const size_t cb = k::native_q8_1_bytes(latent, 1), cb3 = k::native_q8_1_bytes(l.n_ff_exp, 1);
-        if (!grouped || std::any_of(groups.begin(), groups.end(), [&](const Group& g) { return wide && g.most < mmq_min; }))
+        float* few_s = (float*) (g_qall + (size_t) T * latent);   // (the latents' scales, after their codes)
+        if (std::any_of(groups.begin(), groups.end(), is_few)) nemo::trunk_quant(lat_b, false, g_qall, few_s, latent, T, s);
+        else if (!grouped || std::any_of(groups.begin(), groups.end(), [&](const Group& g) { return wide && g.most < mmq_min; }))
             k::quantize_q8_1_rows(lat_b, T, latent, g_qall, s);
         auto run = [&](int e, const uint8_t* d) {
           for (int q0 = 0; q0 < (int) by[e].size(); q0 += RMAX) {
@@ -3297,8 +3315,25 @@ struct Engine : RowBufs {
             gl.stride = q8;
         }
         const auto run_group = [&](const Group& g) {
-            // (wide: read where they are, in the cache or in the ring)
-            const auto from = [&](int k) { return wide && g.i0 + k < (int) cached.size() ? (const uint8_t*) slot_ptr(cached[g.i0 + k].second) : in_ring(g, k); };
+            const auto from = [&](int k) { return in_slots(g) ? (const uint8_t*) slot_ptr(cached[g.i0 + k].second) : in_ring(g, k); };
+            if (is_few(g)) {
+                const unsigned char* w[nemo::EXPERT_SET];
+                int rows[nemo::EXPERT_SET];
+                for (int k = 0; k < g.n; ++k) { w[k] = from(k); rows[k] = (int) by[item(g.i0 + k).first].size(); }
+                const int F = l.n_ff_exp;
+                float* hs = (float*) (g_q3 + (size_t) g.rows * F);
+                nemo::expert_cols(l.up_type, w, rows, g.n, g_qall, few_s, g_tok + g.at, latent, F, g_t3, s);
+                nemo::expert_hidden(nullptr, g_t3, l.dn_signs, g_q3, hs, F, g.rows, s);
+                for (int k = 0; k < g.n; ++k) w[k] += l.up_bytes;
+                nemo::expert_cols(l.dn_type, w, rows, g.n, g_q3, hs, nullptr, F, latent, g_t4, s);
+                if (g.n == 1)
+                    k_scatter_axpy<<<nblk((long) g.rows * latent), TB, 0, s>>>(acc_b, g_t4, g_tok + g.at, g_w + g.at, g.rows, latent);
+                else
+                    strata::moe::k_group_add<<<g.n_tok, strata::moe::GROUP_BLOCK, 0, s>>>(
+                        g_t4, g_grp + np + g.tok, g_grp + np + g.tok + g.n_tok, g_grp + g.at, g_w + g.at, acc_b, latent);
+                few_experts += g.n;
+                return;
+            }
             if (g.n == 1) return run(item(g.i0).first, from(0));
 #if defined(NEMO_MMQ)
             if (wide) {
@@ -3405,7 +3440,7 @@ struct Engine : RowBufs {
         };
         for (const Group& g : groups) {
             const int c0 = std::max(0, (int) cached.size() - g.i0);   // (its first copied expert)
-            if (c0 > 0 && !wide) {
+            if (c0 > 0 && !in_slots(g)) {
                 const int n = std::min(c0, g.n);
                 strata::moe::GroupSlots from{};
                 for (int k = 0; k < n; ++k) from.p[k] = (const uint4*) slot_ptr(cached[g.i0 + k].second);
@@ -3423,7 +3458,7 @@ struct Engine : RowBufs {
             run_group(g);
             for (int k = c0; k < g.n; ++k)
                 admit_from(copied[g.i0 + k - (int) cached.size()].first, in_ring(g, k), g.place + k, in_ev[g.place]);
-            for (int k = 0; k < g.n; ++k) CK(cudaEventRecord(ring_ev[g.place + k], s));
+            for (int k = 0; k < g.n && !in_slots(g); ++k) CK(cudaEventRecord(ring_ev[g.place + k], s));
             send(s);
         }
         for (int i = 0; i < nc && !grouped; ++i) {
