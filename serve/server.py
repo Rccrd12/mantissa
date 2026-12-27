@@ -2008,10 +2008,14 @@ class Vision:
     needs encoding; the engine first empties the tail of its expert cache on the first GPU and frees it, the encoder
     starts in that memory, and once the request's pictures are encoded (`active()`) it ends and the engine takes the
     memory back.  The decode keeps the whole cache between pictures (~18% faster on Mercury than with the encoder
-    resident), for a second or two of start-up per request with new pictures."""
+    resident), for a second or two of start-up per request with new pictures.
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
+    stay=False: the same on the CPU, for a model that keeps its experts in the RAM an encoder would hold: no process
+    until a picture needs encoding, and it ends with the request."""
+
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, stay: bool = True):
         self.args, self.log, self.env = self.command_line(cfg), log, env
+        self.stay = stay
         # (on demand: a picture the model cannot lend the GPU's memory for this time is read on the CPU instead)
         self.cpu_args = self.command_line(cpu_vision(dict(cfg, max_tokens=cfg.get("cpu_max_tokens"))))
         self.dir = picture_dir("mantissa-vision-")
@@ -2020,7 +2024,7 @@ class Vision:
         self.owed = False                 # the engine's memory is not back yet (a reclaim that kept failing)
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
-        if start:
+        if start and stay:
             self._start()
 
     @staticmethod
@@ -2097,7 +2101,7 @@ class Vision:
             try:
                 yield self
             finally:
-                if self.lend is not None and self.proc is not None:
+                if (self.lend is not None or not self.stay) and self.proc is not None:
                     self._stop()
 
     @staticmethod
@@ -10698,6 +10702,15 @@ def main() -> int:
         # measured on this GPU ("resident": true keeps the encoder running beside the model, holding its VRAM)
         on_demand = bool(vcfg) and vcfg.get("gpu") and not vcfg.get("resident")
 
+        def cpu_encoder() -> Vision:
+            """The encoder on the CPU.  Mistral 5 Nano's holds 4.3 GB, which its engine keeps 3,300 experts in: it starts
+            when a picture arrives, unless the config says "resident"."""
+            stay = bool(vcfg.get("resident")) or not is_nemochonk_engine(cfg)
+            cap = vcfg.get("max_tokens") or "the projector's"
+            print("loading the vision encoder ..." if stay else "[mantissa] images: the vision encoder starts when a picture arrives",
+                  f"(on the CPU, up to {cap} image tokens a picture)", flush=True)
+            return Vision(vcfg, log=vlog, env=venv, stay=stay)
+
         def vision_before() -> dict:
             """The image encoder before the engine starts - measured on the GPU (on demand), or started (resident, or on
             the CPU) - and the engine's environment."""
@@ -10716,12 +10729,12 @@ def main() -> int:
                     print(f"[mantissa] images: the vision encoder needs {fp[1] / 2**30:.2f} GB on this GPU at up to "
                           f"{fp[0]} image tokens", flush=True)
             if vcfg and not on_demand and vision is None:
-                if not vcfg.get("gpu"):
+                if vcfg.get("gpu"):
+                    print("loading the vision encoder ...", flush=True)
+                    vision = Vision(vcfg, log=vlog, env=venv)
+                else:
                     vcfg = cpu_vision(vcfg)
-                print("loading the vision encoder ..." + (f" (on the CPU, up to {vcfg['max_tokens']} image tokens a "
-                                                          "picture)" if not vcfg.get("gpu") and vcfg.get("max_tokens")
-                                                         else ""), flush=True)
-                vision = Vision(vcfg, log=vlog, env=venv)
+                    vision = cpu_encoder()
             if len(gpu_list(cfg)) > 1:
                 print(f"[mantissa] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})",
                       flush=True)
@@ -10745,11 +10758,9 @@ def main() -> int:
             else:   # the model's GPU memory is too small to lend that much (or an engine without lending)
                 # (the cap measured for the GPU is not the CPU's: the config's own, else CPU_VISION_MAX_TOKENS)
                 vcfg = cpu_vision(dict(vcfg, max_tokens=vcap))
-                cap = vcfg.get("max_tokens") or "the projector's"
-                print("[mantissa] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
-                      f"runs on the CPU (up to {cap} image tokens a picture; \"resident\": true in the config's "
-                      "\"vision\" keeps it on the GPU beside the model)", flush=True)
-                vision = Vision(vcfg, log=vlog, env=venv)
+                print("[mantissa] images: the model cannot lend the vision encoder its GPU memory here (\"resident\": true in "
+                      "the config's \"vision\" keeps it on the GPU beside the model)", flush=True)
+                vision = cpu_encoder()
 
         if a.start_unloaded:
             # Mantissa for Windows (the app): the page opens at once, and the model loads when it is chosen - the Models

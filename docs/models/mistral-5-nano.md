@@ -117,7 +117,7 @@ unsloth's repository has the model's image encoder, a Pixtral of 1.7B parameters
 2. Write the vocabulary file the encoder opens: `python tools/nemochonk_vision_vocab.py models/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf models/mistral5-nano-vocab.gguf`. The llama.cpp `mantissa-vision` is built on doesn't know the `nemochonk` architecture, so it can't open the model's own file.
 3. Use [mantissa-mistral5-nano-unsloth.json](../mistral5-nano/mantissa-mistral5-nano-unsloth.json), or add its `"vision"` to your config.
 
-The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine doesn't lend it GPU memory yet. On a GPU with room for it beside the model, `"gpu": true, "resident": true` in `"vision"` keeps it there. Pictures only, no videos.
+The encoder runs on the CPU, at up to 1,024 image tokens a picture: the engine doesn't lend it GPU memory yet. It starts when a picture arrives and ends once it has read it, as the 4.3 GB of RAM it takes hold 3,300 experts the rest of the time; `"resident": true` in `"vision"` keeps it running. On a GPU with room for it beside the model, `"gpu": true, "resident": true` in `"vision"` keeps it there. Pictures only, no videos.
 
 On the CPU, `mantissa-vision` keeps the inputs of the encoder's F16 weights within FP16's range, 65504. Its last layer works near that limit and passed it on some pictures: one row of the picture became NaN, and the answer made no sense. On `assets/social-preview.png` that row now matches a float32 run at cosine 0.999997, and the other 1,010 are the same bytes as before. On a GPU this isn't done; there too, a picture with such a row is refused.
 
