@@ -1,7 +1,8 @@
 // node record-agent.js URL OUTDIR [--prompt-file F] [--allow-wait-s 1.2] [--open-s 1.2] [--end-s 60] [--preview-s 4] [--monitor-s 0]
 // (npm i playwright-core; uses the installed Edge.)  Encode: python3 concat.py OUTDIR, then ffmpeg as in README.md.
-// The scene, 20-30 s: the prompt is already in the box and Enter sends it; the model's plan if it makes one, its files, the command it runs
-// (a card, if one shows, is answered with Allow), then the page it made in the Preview.  PNG frames of a CDP screencast at
+// The scene, 20-30 s: the prompt is already in the box and Enter sends it; the tools write the files and run the script (a
+// card, if one shows, is answered with Allow), the page it made opens in the Preview, and the answer's text is written
+// beside it with its speed.  PNG frames of a CDP screencast at
 // 1920x1200 with their timestamps (frames.json); marks.json has when each step happened.  The screencast keeps one frame
 // in four, so the capture leaves the CPU to the engine (see README.md).
 let pw; try { pw = require('playwright'); } catch (e) { pw = require('playwright-core'); }
@@ -12,7 +13,7 @@ const num = (k, d) => Number(opt(k, d));
 const SCALE = num('--scale', 1.5), ALLOW_WAIT = num('--allow-wait-s', 1.2), OPEN_S = num('--open-s', 1.2), END_S = num('--end-s', 60);
 const PREVIEW_S = num('--preview-s', 4), MON_S = num('--monitor-s', 0), CHANNEL = opt('--channel', 'msedge');
 const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf8').trim()
-  : 'Make expenses.csv with five sample expenses, then write and run a short Python script that writes chart.html: a dark page with a full-height SVG bar chart (viewBox 0 0 500 700, 60px margin top and bottom), one wide bar per category rising from the bottom, 18px values on top and short names below, data as JSON. Keep the answer to one sentence.';
+  : 'Make expenses.csv with five sample expenses, then write and run a short Python script that turns it into chart.html: a dark page in plain HTML and CSS with one wide blue bar per category, rising from the bottom and filling the window, amounts on top and names below. Then tell me in about 250 words what the numbers say and how to spend less.';
 
 (async () => {
   fs.mkdirSync(out, { recursive: true });
