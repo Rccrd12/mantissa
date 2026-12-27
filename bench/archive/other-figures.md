@@ -55,6 +55,32 @@ It guesses up to two tokens a step, only while the head gives its guess a probab
 - `NEMO_DENSE_Q=5`: the dense layers on the GPU in Q5_0 instead of Q8_0, which leaves room for twice the experts: 19.6 tok/s against 16.8 on the laptop, perplexity 1.2-1.6% higher on code and technical prose. The config sets it; `4` loses about 9%.
 - `NEMO_ATTN_IDX=0`: attention over every past position instead of only the 2,048 the indexer keeps; slower past 16K, 201 tok/s reading a 64K prompt against 324.
 
+With the engine of 24 December 2026, which cards before the RTX 50 still run:
+
+On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
+
+**unsloth's `UD-IQ2_XXS` against llama.cpp's own expert cache**, 2026-12-24: b13654 with `--moe-cache-fit`, the CPU share it does best with and no MTP, which slowed it by 26%; Mantissa as the setup runs it. Greedy answers, medians of 2 runs taking turns, in tok/s:
+
+| | Mantissa | llama.cpp b13654, tuned |
+|---|---:|---:|
+| Writing: code / prose / thinking | **33** / **34** / **38** | 27 / 29 / 28 |
+| Writing after an 8,000-token prompt | **35** | 28 |
+| Reading that prompt | **1,123** | 407 |
+
+Both fill the 32 GB of RAM to the last few hundred MB, so with other programs open either can be slower.
+
+`Gyro-S` writes at 32–37 tok/s. The other files aren't measured with the current engine yet. The experts that don't fit in RAM are read from the SSD, so an answer's speed depends on how many Windows' file cache holds.
+
+Speeds on the same laptop on 2026-12-24, with a 64K context, MTP, images on and the app's sampling: 300 tokens an answer, medians of 3 rounds, `NEMO_CPU_THREADS=8` and `NEMO_BATCH=8192` as the setup writes them.
+
+| `Gyro-S` | |
+|---|---:|
+| Writing: code / Italian prose / reasoning | **32** / **34** / **37** tok/s |
+| Writing after a 5,000-token prompt | **33** tok/s |
+| First token after that prompt | **5.5 s** |
+
+The Italian and code texts are short, so the 3-4% on code is small. `Gyro-M` was not measured.
+
 ## docs/models/other-models.md
 
 | Model | Engine | Status |
