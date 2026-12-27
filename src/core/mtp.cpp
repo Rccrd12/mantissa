@@ -360,7 +360,7 @@ bool tensor_cores() {
 }
 
 void project(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* cs) {
-    if (tensor_cores() && strata::kernels::dense_tc_supported(type, n_in, n_out, w))
+    if (tensor_cores() && n_out >= 2048 && strata::kernels::dense_tc_supported(type, n_in, n_out, w))   // (as the model's: the big ones)
         strata::kernels::dense_tc(type, w, xq, y, n_in, n_out, n, cs);
     else
         strata::kernels::native_mmvq(type, w, xq, y, n_in, n_out, n, cs);
