@@ -2404,7 +2404,11 @@ struct Engine : RowBufs {
     }
     // with experts in pinned RAM only those push another out of the cache, which takes their place there: it would be on the
     // disk alone (the MTP head's are never there)
-    bool may_admit(int li, int e) const { return !store.on || tok.nth[li] < 0 || store_has(L[li], e); }
+    bool may_admit(int li, int e) const {
+        if (!store.on || tok.nth[li] < 0) return true;
+        const int entry = store_settled(L[li], e);
+        return entry >= 0 && entry < store.cap;
+    }
     void copy_in_host(int sl, int li, int e) {
         if (slot_key[sl] >= 0 && !may_admit(li, e)) return;
         if (!adm_async) { copy_in(sl, li, e); return; }

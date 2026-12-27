@@ -72,6 +72,7 @@
         struct { double start = 0, launch = 0, flag = 0, cpu = 0, next = 0, end = 0; long steps = 0, absent = 0, seen = 0; } t[5];
         // the lane's layers: [0] every expert in RAM of ours, [1] one or more read from the file
         struct { long n = 0, late = 0; double t = 0, most = 0; } lane[2];
+        long on_way = 0;                                            // (experts read in the buffer they left the VRAM through)
         long from_file = 0, met = 0, guessed = 0;                  // (experts: read from the file; of them already there or on their way; guessed)
     } tok;
     static constexpr double LANE_LATE = 300e-6;   // (a layer's lane, in tok.lane's late: past it the GPU has nothing left to do)
@@ -670,6 +671,9 @@
                         } else if ((n.up = in_ram(l, e))) {   // (ordinary RAM)
                             n.dn = n.up + l.up_bytes;
                             ++store.more_n;
+                        } else if (store.on && (n.up = store_on_way(m * n_expert + e))) {
+                            n.dn = n.up + l.up_bytes;
+                            ++tok.on_way;
                         } else if (!store.on) {   // (nothing pinned: the RAM is the mapping's, and what it holds has no faults)
                             n.up = l.host_up + (size_t) e * l.up_bytes;
                             n.dn = l.host_dn + (size_t) e * l.dn_bytes;
@@ -779,7 +783,8 @@
                              f ? "experts read from the file" : "every expert in RAM", (double) a.n / tok.steps, a.t / a.n * 1e6, a.most * 1e6,
                              100.0 * a.late / a.n, LANE_LATE * 1e6);
         if (tok.from_file > 0)
-            std::fprintf(stderr, "nemochonk: experts read from the file: %.2f a step, %.2f of them there or on their way, %.2f guessed\n",
-                         (double) tok.from_file / tok.steps, (double) tok.met / tok.steps, (double) tok.guessed / tok.steps);
+            std::fprintf(stderr, "nemochonk: experts read from the file: %.2f a step, %.2f of them there or on their way, %.2f guessed; "
+                         "%.2f a step read as they left the VRAM\n", (double) tok.from_file / tok.steps, (double) tok.met / tok.steps,
+                         (double) tok.guessed / tok.steps, (double) tok.on_way / tok.steps);
         store_report();
     }
