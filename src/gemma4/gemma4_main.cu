@@ -4798,6 +4798,12 @@ struct Engine {
     // power, and with less of it the GPU's memory runs slower.  Between passes only.
     int rest_mode = 0, rest_now = 0;
     std::atomic<bool> resting{false};
+    void threads_set(int n) {   // (a trial's switch, between two requests: the lane of n threads)
+        if (!pool || n <= 0 || n == pool->size()) return;
+        pool = std::make_unique<g4cpu::Pool>(n);
+        pool->set_spin_us(kLaneSpin);
+        if (rest_now > 1) pool->place(g4cpu::Place::Saving);
+    }
     void rest_set(int mode) {
         if (mode == rest_now || !pool) return;
         rest_now = mode;
@@ -6203,11 +6209,11 @@ struct Engine {
 // (tools/gemma4/ab_requests.py): split= and ahead= in the place of MANTISSA_G4_SPLIT and _AHEAD, up to what the engine
 // was started with.
 struct Ways {
-    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1, join = 1;
+    int split = -1, ahead = -1, kern = 0, old = 0, rest = -1, two = -1, more = -1, lane = 1, join = 1, threads = -1;
     bool take(const std::string& kv) {
         const size_t eq = kv.find('=');
         const std::string k = kv.substr(0, eq);
-        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : k == "join" ? &join : nullptr;
+        int* to = k == "split" ? &split : k == "ahead" ? &ahead : k == "kernel" ? &kern : k == "oldrows" ? &old : k == "rest" ? &rest : k == "head2" ? &two : k == "more" ? &more : k == "lane1" ? &lane : k == "join" ? &join : k == "threads" ? &threads : nullptr;
         if (to && eq != std::string::npos) *to = std::atoi(kv.c_str() + eq + 1);
         return to != nullptr;
     }
@@ -6215,6 +6221,7 @@ struct Ways {
         e.move_ways(split < 0 ? e.split_pct : std::min(split, 100), ahead < 0 ? e.ahead_max : ahead, kern);
         e.old_rows = old != 0;
         e.lane_one = lane != 0;
+        e.threads_set(threads < 0 ? e.cpu_threads : threads);
         e.join_on = join != 0;
         k::native_mmvq_join_off(join == 0);
         e.rest_set(rest < 0 ? e.rest_mode : rest);

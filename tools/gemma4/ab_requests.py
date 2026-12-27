@@ -34,7 +34,9 @@ def keys_of(arm):
             k[part] = 1
         elif part == "oldrows":
             k["oldrows"] = 1
-        elif m := re.fullmatch(r"(split|ahead|kernel|rest)(\d+)", part):
+        elif part == "speed":   # (what costs no speed anywhere, together)
+            k.update(lane1=1, join=1, head2=1, more=1)
+        elif m := re.fullmatch(r"(split|ahead|kernel|rest|threads)(\d+)", part):
             k[m[1]] = int(m[2])
         else:
             sys.exit(f"unknown arm part {part!r} in {arm!r}")
