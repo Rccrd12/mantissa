@@ -6,6 +6,7 @@
     python -B finale.py traccia [--quant gyro] [--bracci prova:COPY=0,prova]    rounds by size while the answer copies a file
     python -B finale.py prove [--quant gyro]             the trials in bin/prova all at once: 16 runs, each trial on in 8 of them
     python -B finale.py banco                            Gyro's experts alone: other kernels against the engine's (bin/prova)
+    python -B finale.py cache                            the engine's kernels with their weights in VRAM and in the card's L2 (bin/prova)
     python -B finale.py nsight [--quant gyro] [--bracci nuovo,prova]    a prose round kernel by kernel, and where the card stands still
     python -B finale.py attese [--quant gyro] [--bracci nuovo,prova]    those recordings again, no card: what the engine does while the
                                                          card stands still between two graphs
@@ -36,7 +37,7 @@ sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
 CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity")}
-EXTRA = {"prova": ("tq_banco",)}
+EXTRA = {"prova": ("tq_banco", "cache_banco")}
 T0 = time.time()
 
 
@@ -157,8 +158,8 @@ def leggi(a):
 
 
 # 2^(8-4): every trial on in 8 runs and off in 8, none's effect mixed with another's or with a pair's; the blank one shows the noise
-TRIALS = ("piano della scheda", "in parallelo: esperto condiviso", "in parallelo: GDN", "in parallelo: attenzione", "in parallelo: commit",
-          "MTP veloce", "meno lanci a strato", "vuota")
+TRIALS = ("lettura in anticipo, attesa del processore", "lettura in anticipo, attesa del piano", "in parallelo: esperto condiviso", "in parallelo: commit",
+          "MTP veloce", "MTP: una riga sola", "copie: una bozza sola", "vuota")
 
 
 def design():
@@ -166,7 +167,7 @@ def design():
     for n in range(16):
         a, b, c, d = (n >> i & 1 for i in range(4))
         on = (a, b, c, d, (b + c + d) % 2, (a + c + d) % 2, (a + b + c) % 2, (a + b + d) % 2)
-        env = {"OWN_PLAN": on[0], "FORK": on[1] + 2 * on[2] + 4 * on[3] + 8 * on[4], "MTP_TC": on[5], "SHORT": 3 * on[6], "MTP_ONCE": on[6]}
+        env = {"AHEAD": on[0] + 2 * on[1], "FORK": on[2] + 8 * on[3], "MTP_TC": on[4], "MTP_ONCE": on[5], "COPY": on[6]}
         runs.append(("".join(map(str, on)), {f"MANTISSA_{k}": str(v) for k, v in env.items()}, on))
     random.Random(27).shuffle(runs)
     return runs
@@ -207,8 +208,8 @@ def prove(a):
             if (time.time() - T0) / 60 > a.minuti:
                 print("time is up", flush=True)
                 break
-            m.campaign(copy.copy(a), [(f"{q}-{name}", s, BIN / "prova" / f"mantissa{m.EXT}", True, env, f"{s.name}-mtp")], f"prove-{q}", list(texts), 1, a.gen)
-        rows = [r for r in map(json.loads, (OUT / f"prove-{q}.jsonl").read_text(encoding="utf-8").splitlines()) if r["round"] > 0]
+            m.campaign(copy.copy(a), [(f"{q}-{name}", s, BIN / "prova" / f"mantissa{m.EXT}", True, env, f"{s.name}-mtp")], f"prove2-{q}", list(texts), 1, a.gen)
+        rows = [r for r in map(json.loads, (OUT / f"prove2-{q}.jsonl").read_text(encoding="utf-8").splitlines()) if r["round"] > 0]
         cells = {}
         for text in texts:
             got = [r for r in rows if r["prompt"] == text and r.get("ms_round") and r.get("avg_t")]
@@ -239,6 +240,19 @@ def banco(a):
     for v in dict.fromkeys(r["variante"] for r in rows if r["tipo"] == 144):
         mine = {(r["parte"], r["esperti"]): r for r in rows if r["tipo"] == 144 and r["variante"] == v}
         print(f"| {v} | {all(r['stessi_bit'] for r in mine.values())} | " + " | ".join(f"{mine[c]['us']:.1f}" for c in cases) + f" | {sum(r['us'] for r in mine.values()):.1f} |")
+
+
+def cache(a):
+    text = subprocess.run([str(BIN / "prova" / "cache_banco.exe")], cwd=HERE, capture_output=True, text=True, errors="replace")
+    (OUT / "cache_banco.jsonl").write_text(text.stdout, encoding="utf-8")
+    rows = [json.loads(x) for x in text.stdout.splitlines() if x.startswith("{")]
+    for r in rows:
+        if "vram_us" not in r:
+            print(", ".join(f"{k} {v}" for k, v in r.items()))
+    keys = ("vram_us", "l2_dopo_0MB_us", "l2_dopo_8MB_us", "l2_dopo_16MB_us", "l2_dopo_24MB_us")
+    print(text.stderr[-300:], "| Kernel | parole | MB | dalla VRAM, us | dalla L2, us | dopo altri 8 MB | 16 MB | 24 MB | guadagno |\n" + "|---" * 9 + "|", sep="\n")
+    for r in (r for r in rows if "vram_us" in r):
+        print(f"| {r['kernel']} | {r['parole']} | {r['MB']} | " + " | ".join(f"{r[k]:.1f}" for k in keys) + f" | {r['vram_us'] / r['l2_dopo_0MB_us']:.1f}x |")
 
 
 def nsight(a):
@@ -502,7 +516,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -516,7 +530,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":

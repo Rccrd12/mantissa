@@ -576,7 +576,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         const SForm none{};
         static const bool shorter = [] {
             const char* e = std::getenv("MANTISSA_SHORT");
-            return e == nullptr || (std::atoi(e) & 1) != 0;
+            return e != nullptr && (std::atoi(e) & 1) != 0;
         }();
         for (int t = 0; t < T; ++t) {
             float* sh_up = sh_scratch_ + ((g.n_ff + 3) & ~3ll);
@@ -668,10 +668,10 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
     // (`capture_step`) so the host can stop it when a draft is unlikely
     const int ra = 2 * max_t_ - 1;
     ok = record_forward(T, -1, cs_, err);
-    // (row a's first half is the catch-up's: MANTISSA_MTP_ONCE=0 computes it a second time, as before)
+    // (row a's first half is the catch-up's: MANTISSA_MTP_ONCE=1 doesn't compute it a second time)
     static const bool once = [] {
         const char* e = std::getenv("MANTISSA_MTP_ONCE");
-        return e == nullptr || *e != '0';
+        return e != nullptr && *e != '0';
     }();
     if (ok && once) row_to_front(R_, HCN, mixed_, g_->n_embd, inj_, g_->hc, row_, cs_);
     else if (ok) mtp_select(Rin_, HCN, tok_, row_, Rin_, tok_, nullptr, 0, cs_);
