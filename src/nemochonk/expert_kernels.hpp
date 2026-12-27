@@ -24,6 +24,17 @@ constexpr int EXPERT_SET = 32, EXPERT_COLS = 8;
 void expert_cols(int type, const unsigned char* const* w, const int* rows, int n, const void* q, const float* s, const int* pick,
                  int n_in, int n_out, float* y, CUstream_st* stream);
 
+/// n matrices of `weights` weights each (a multiple of 512) in one of Gyro's types as Q8_0, the same int8 weights: the i-th
+/// from w[i] to y + i * stride, both multiples of 16.  Whether there is a kernel for the type: expert_q8_supported.
+constexpr int EXPERT_Q8 = 16;
+bool expert_q8_supported(int type);
+void expert_q8(int type, const unsigned char* const* w, int n, long weights, void* y, std::size_t stride, CUstream_st* stream);
+
+/// n pieces of `bytes` each (a multiple of 16) from pinned RAM, from[i] as the GPU addresses it, to to[i] in the VRAM: a kernel
+/// of `blocks` blocks reads them, `deep` (2, 4 or 8) reads at a time, where the copy engine would be slower.
+constexpr int FETCH_SET = 16;
+void fetch(const void* const* from, void* const* to, int n, std::size_t bytes, int blocks, int deep, CUstream_st* stream);
+
 /// x [n][F] through the experts' activation, rotated by signs unless they are nullptr, and rounded into q [n][F] and s
 /// [n][F / 32] pairs of floats.  Rows with at[row] == nullptr are left alone (at itself nullptr: none).
 void expert_hidden(const unsigned char* const* at, const float* x, const float* signs, void* q, float* s, int F, int n,

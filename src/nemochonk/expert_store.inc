@@ -37,6 +37,7 @@
         int blocks = 3, deep = 2;                    // k_tok_fetch's, and its N
         int cap = 0, more = 0;                       // the experts it can hold: pinned, and after them in ordinary RAM
         std::vector<uint8_t*> at;                    // [cap + more] where each one goes
+        std::vector<const uint8_t*> gpu_at;          // [cap] the same as the GPU addresses it
         std::vector<uint8_t> cls, was;               // [cap + more] and its size, as the VRAM's slots have (slot_plan.hpp);
                                                      // before its piece was closed
         const unsigned char** d_at = nullptr;        // on the GPU: at, as it addresses it
@@ -106,6 +107,11 @@
     const uint8_t* store_has(const Layer& l, int e) const {
         const int entry = store_entry(l, e);
         return entry < 0 || entry >= store.cap ? nullptr : store.at[entry];
+    }
+    // the same place as the GPU addresses it
+    const uint8_t* store_gpu(const Layer& l, int e) const {
+        const int entry = store_entry(l, e);
+        return entry < 0 || entry >= store.cap ? nullptr : store.gpu_at[entry];
     }
     // or in the ordinary one, for the CPU to read
     const uint8_t* in_ram(const Layer& l, int e) const {
@@ -367,7 +373,7 @@
         }
         const size_t chunk = (size_t) 1 << 30, all = tok.moe.size() * n_expert;
         const double t0 = now_s();
-        std::vector<const uint8_t*> as_gpu;
+        std::vector<const uint8_t*>& as_gpu = store.gpu_at;
         int chunks = 0;
         for (; chunks + 1 <= std::min(gb, left) && store.at.size() < all; ++chunks) {
             void* q = nullptr;
@@ -870,6 +876,7 @@
             const size_t at = (size_t) (store.at[i] - (uint8_t*) c.p);
             store.at[i] = p + at;
             as_gpu.push_back((const uint8_t*) q + at);
+            if (c.pinned) store.gpu_at[i] = as_gpu.back();
             store.cls[i] = store.was[i];
             store.key[i] = -1;
             (c.pinned ? store.open : store.spare)[store.cls[i]].push_back(i);

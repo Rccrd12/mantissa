@@ -94,6 +94,7 @@ template <class T> static T __shfl_up_sync(unsigned, T v, int o) { return warp_g
     for (int i = 0; i < 32; ++i) r |= (uint32_t) (warp_get<uint32_t>(b, i) & 1u) << i;
     return r & mask;
 }
+[[maybe_unused]] static void __syncwarp() { t_warp->sync.arrive_and_wait(); }
 static void __syncthreads() { t_block->arrive_and_wait(); }
 template <class T> static T __ldcv(const T* p) {
     std::atomic_thread_fence(std::memory_order_seq_cst);

@@ -358,12 +358,45 @@ template <class F, int K, int R, int P> static void test_cols(const Format& f) {
     }
     if (g_bad) { std::printf("FAIL %s, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
 }
+// matrices as Q8_0: every weight and scale, nothing written past them
+template <class F> static void test_q8(const Format& f) {
+    constexpr int N = 3 * 512, M = 3, W = 3;
+    const size_t row = (size_t) N / 32 * 34, stride = row + 32;
+    Vec<uint8_t> all(row_bytes(f, N) * M);
+    for (size_t b = 0; b < all.size();) {
+        const auto w = matrix(f, N, 1);
+        std::copy(w.begin(), w.end(), all.begin() + (long) b);
+        b += w.size();
+    }
+    ExpertQ8 set{};
+    set.n = M;
+    for (int i = 0; i < M; ++i) set.w[i] = all.data() + row_bytes(f, N) * (size_t) (M - 1 - i);
+    Vec<uint8_t> y(stride * M, 0xA5);
+    g_lo = all.data();
+    g_hi = all.data() + all.size();
+    launch(2, 1, W * 32, [&] { k_expert_q8<F, W>(set, y.data(), stride, N / 512); });
+    bool ok = true;
+    std::vector<float> want(N);
+    for (int i = 0; i < M; ++i) {
+        CHECK(dequant(f, set.w[i], N, want.data()));
+        for (int b = 0; b < N / 32; ++b) {
+            const uint8_t* p = y.data() + (size_t) i * stride + (size_t) b * 34;
+            const float s = rd_half(set.w[i] + b / 4 * f.bytes) * TQ_LUT_I8_SCALE;
+            ok &= rd16(p) == __float2half(s).b;
+            for (int j = 0; j < 32; ++j) ok &= std::fabs((float) (int8_t) p[2 + j] * s - want[(size_t) b * 32 + j]) <= 1e-3f * std::fabs(s);
+        }
+        for (size_t j = row; j < stride; ++j) ok &= y[(size_t) i * stride + j] == 0xA5;
+    }
+    if (!ok) { std::printf("FAIL %s as Q8_0\n", f.name); ++fails; }
+    if (g_bad) { std::printf("FAIL %s as Q8_0: %d loads out of the matrices or not aligned\n", f.name, g_bad.exchange(0)); ++fails; }
+}
 template <class F> static void test_expert_format(const Format& f) {
     CHECK(F::BYTES == f.bytes && F::BLOCK == f.per);
     test_experts<F, 768, 4, 3, false>(f);
     test_experts<F, 4096, 1, F::TRELLIS ? 4 : 2, true>(f);
     test_cols<F, 768, 4, 3>(f);
     test_cols<F, 4096, 1, F::TRELLIS ? 4 : 2>(f);
+    if constexpr (F::TRELLIS) test_q8<F>(f);
 }
 static void test_hidden() {
     const int F = 512, n = 3;

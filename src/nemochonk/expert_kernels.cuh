@@ -274,6 +274,78 @@ __global__ void __launch_bounds__(W * 32) k_expert_cols(ExpertSet set, const int
     }
 }
 
+// Matrices of a trellis type written out as Q8_0, the same int8 weights: set.n of them of per * 512 weights, the i-th from
+// set.w[i] to y + i * stride.  A warp has 512 weights, four of the trellis' blocks and 16 of Q8_0's: a pair of those is 17
+// words, a half in the first one's low bytes and in the ninth's high ones.  The warp puts its 136 words together in shared
+// memory and stores them side by side
+constexpr int Q8_WORDS = 136;
+struct ExpertQ8 { const unsigned char* w[EXPERT_Q8]; int n; };
+template <class F, int W>
+__global__ void __launch_bounds__(W * 32) k_expert_q8(ExpertQ8 set, uint8_t* __restrict__ y, size_t stride, int per) {
+    static_assert(F::TRELLIS && F::BLOCK == 128);
+    TRUNK_SHARED(all);
+    const int tid = threadIdx.x, lane = tid & 31, ib = lane & 7, k = lane & 3, hop = gridDim.x * W, units = set.n * per;
+#pragma unroll 1
+    for (int i = tid; i < F::TAB / 4; i += W * 32) all[i] = expert_table<F>(nullptr, i);
+    __syncthreads();
+    const uint32_t* tb = reinterpret_cast<const uint32_t*>(all);
+    const uint4* line = all + F::TAB / 4 + (tid >> 5) * (Q8_WORDS / 4);
+    uint32_t* out = reinterpret_cast<uint32_t*>(all + F::TAB / 4 + (tid >> 5) * (Q8_WORDS / 4)) + (lane >> 2) * 17 + k * 4 + (k >> 1);
+    const typename F::Place pl = F::place(ib);
+    typename F::Raw raw;
+    int v = blockIdx.x * W + (tid >> 5), e = v / per, u = v - e * per;
+    const auto load = [&] { F::load(set.w[e] + (size_t) (uint32_t) (4 * u + (lane >> 3)) * F::BYTES, ib, pl, raw); };
+    if (v < units) load();
+#pragma unroll 1
+    while (v < units) {
+        uint4* to = reinterpret_cast<uint4*>(y + (size_t) e * stride) + (size_t) (uint32_t) u * (Q8_WORDS / 4);
+        typename F::Dec d;
+        F::decode(raw, ib, pl, tb, d);
+        v += hop;
+        e = v / per;
+        u = v - e * per;
+        if (v < units) load();   // (the next ones, on their way meanwhile)
+        const __half h = __float2half(d.s);
+        const uint32_t s = *reinterpret_cast<const unsigned short*>(&h), before = __shfl_up_sync(0xffffffffu, d.w[3], 1);
+        if (k >= 2) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) out[j] = d.w[j];
+        } else {
+            out[0] = (k ? before >> 16 : s) | d.w[0] << 16;
+#pragma unroll
+            for (int j = 1; j < 4; ++j) out[j] = d.w[j - 1] >> 16 | d.w[j] << 16;
+            if (k) out[4] = d.w[3] >> 16 | s << 16;
+        }
+        __syncwarp();
+        to[lane] = line[lane];
+        if (lane < 2) to[32 + lane] = line[32 + lane];
+        __syncwarp();
+    }
+}
+
+// set.n pieces of `words` 16-byte words read from the pinned RAM (from: as the GPU addresses it) to the VRAM, a warp 512
+// bytes in a row, a thread's next N reads on their way together, as k_tok_fetch's (token_kernels.cuh)
+struct FetchSet { const uint4* from[FETCH_SET]; uint4* to[FETCH_SET]; int n; };
+template <int N>
+__global__ void __launch_bounds__(1024) k_fetch(FetchSet set, int words) {
+    const int i0 = blockIdx.x * blockDim.x + threadIdx.x, step = gridDim.x * blockDim.x;
+#pragma unroll 1
+    for (int j = 0; j < set.n; ++j) {
+        const uint4* f = set.from[j];
+        uint4* to = set.to[j];
+#pragma unroll 1
+        for (int i = i0; i < words; i += N * step) {
+            uint4 v[N];
+#pragma unroll
+            for (int k = 0; k < N; ++k)
+                if (i + k * step < words) v[k] = f[i + k * step];
+#pragma unroll
+            for (int k = 0; k < N; ++k)
+                if (i + k * step < words) to[i + k * step] = v[k];
+        }
+    }
+}
+
 // The first product's rows x [rows][F] through (16 tanh(max(x, 0) / 16))^2, rotated where the next matrix is stored so
 // (signs: src/kernels/cuda/tq_lane.cuh), and rounded as k_trunk_quant does (the pairs' sums aren't made: 0).  Rows whose
 // expert isn't there are left alone (at: nullptr, they all are there).  A warp has 128 values

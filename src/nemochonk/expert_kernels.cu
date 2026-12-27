@@ -95,6 +95,22 @@ void launch_type(int type, const A& a, int K, bool own) {
     }
 }
 
+struct Q8 {
+    const ExpertQ8& set;
+    uint8_t* y;
+    size_t stride;
+    int per;
+    cudaStream_t st;
+};
+template <int TYPE>
+void launch_q8(const Q8& a) {
+    using F = ExpertTq<TYPE>;
+    constexpr int W = 8, PER = 4;
+    const int blocks = (a.set.n * a.per + W - 1) / W, most = PER * multiprocessors();
+    k_expert_q8<F, W><<<blocks < most ? blocks : most, W * 32, F::TAB * 4 + W * Q8_WORDS * 4, a.st>>>(a.set, a.y, a.stride, a.per);
+    check(cudaGetLastError());
+}
+
 }  // namespace
 
 bool expert_supported(int type, int n_in, int n_out) {
@@ -127,6 +143,38 @@ void expert_cols(int type, const unsigned char* const* w, const int* rows, int n
             set.first[++set.n] = at;
         }
     if (set.n) launch_type(type, Cols{set, (const int8_t*) q, (const float2*) s, pick, n_out, y, st}, n_in, true);
+}
+
+bool expert_q8_supported(int type) { return type == 144 || type == 145 || type == 146 || type == 150 || type == 151; }
+
+void expert_q8(int type, const unsigned char* const* w, int n, long weights, void* y, std::size_t stride, cudaStream_t st) {
+    if (n < 1 || n > EXPERT_Q8 || weights % 512 != 0 || stride % 16 != 0 || (uintptr_t) y % 16 != 0)
+        throw std::invalid_argument("experts: matrices to write out");
+    ExpertQ8 set{};
+    set.n = n;
+    for (int i = 0; i < n; ++i) set.w[i] = w[i];
+    const Q8 a{set, (uint8_t*) y, stride, (int) (weights / 512), st};
+    switch (type) {
+        case 144: launch_q8<144>(a); break;
+        case 145: launch_q8<145>(a); break;
+        case 146: launch_q8<146>(a); break;
+        case 150: launch_q8<150>(a); break;
+        case 151: launch_q8<151>(a); break;
+        default: throw std::invalid_argument("experts: no kernel for the type");
+    }
+}
+
+void fetch(const void* const* from, void* const* to, int n, std::size_t bytes, int blocks, int deep, cudaStream_t st) {
+    if (n < 1 || n > FETCH_SET || bytes % 16 != 0) throw std::invalid_argument("experts: pieces to fetch");
+    FetchSet set{};
+    set.n = n;
+    for (int i = 0; i < n; ++i) {
+        set.from[i] = (const uint4*) from[i];
+        set.to[i] = (uint4*) to[i];
+    }
+    const auto kernel = deep == 2 ? k_fetch<2> : deep == 4 ? k_fetch<4> : k_fetch<8>;
+    kernel<<<blocks, 1024, 0, st>>>(set, (int) (bytes / 16));
+    check(cudaGetLastError());
 }
 
 void expert_hidden(const unsigned char* const* at, const float* x, const float* signs, void* q, float* s, int F, int n,
