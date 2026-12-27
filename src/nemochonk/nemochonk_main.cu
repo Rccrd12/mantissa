@@ -1435,28 +1435,48 @@ struct Engine : RowBufs {
         float* d = (float*) ((uint8_t*) mq_x + (size_t) T * K);   // (codes and scales take less than MMQ's blocks)
         nemo::expert_tiles_quant(xin, T, K, mq_x, d, s, relu2);
         nemo::dense_tiles(m[0].w->type, p, n, mq_x, d, K, T, s);
-        for (int i = 0; i < n && dense_probe.on; ++i) dense_check(m[i], xin, T, relu2);
+        for (int i = 0; i < n && tile_probe.on; ++i) dense_check(m[i], xin, T, relu2);
     }
-    // NEMO_DENSE_CHECK=1: two rows of every matrix's first pass there against the exact products, beside what rounding x
-    // alone (a scale every 128 columns, every 32) and the weights alone (every 128) would do
-    struct { bool on = env_on("NEMO_DENSE_CHECK", false); std::vector<const void*> seen; } dense_probe;
-    void dense_check(const Mv& m, const float* xin, int T, bool relu2) {
-        if (std::count(dense_probe.seen.begin(), dense_probe.seen.end(), m.w->p)) return;
-        dense_probe.seen.push_back(m.w->p);
-        constexpr int R = 2;
-        const int K = m.w->n_in, N = m.w->n_out, type = m.w->type;
-        const size_t rb = strata::ggml_row_bytes(type, K);
-        std::vector<float> x(R * K), y(R * N);
-        std::vector<uint8_t> w(rb * N);
+    // NEMO_TILE_CHECK=1: two rows of every dense matrix's first pass on the tensor cores, and of an expert's in each layer, against
+    // the exact products, beside what rounding alone would do: the input at a scale every 128 columns or every 32, the weights
+    // at one every 128
+    struct { bool on = env_on("NEMO_TILE_CHECK", false); std::vector<const void*> seen; } tile_probe;
+    static constexpr int PROBE = 2;
+    bool probe_new(const void* p) {
+        if (std::count(tile_probe.seen.begin(), tile_probe.seen.end(), p)) return false;
+        tile_probe.seen.push_back(p);
+        return true;
+    }
+    template <class T> std::vector<T> from_gpu(const T* p, size_t n) {
+        std::vector<T> v(n);
         CK(cudaStreamSynchronize(s));
-        for (int r = 0; r < R; ++r) {
-            const size_t t = r ? T - 1 : T / 3;
-            CK(cudaMemcpy(&x[(size_t) r * K], xin + t * K, (size_t) K * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(&y[(size_t) r * N], m.y + t * N, (size_t) N * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+        return v;
+    }
+    // a matrix's weights as floats
+    std::vector<float> weights_of(int type, const void* p, int K, int N) {
+        const size_t rb = k::iq_supported(type) ? k::iq_row_bytes(type, K) : strata::ggml_row_bytes(type, K);
+        std::vector<float> w((size_t) K * N);
+        if (k::iq_supported(type)) {
+            float* d = nullptr;
+            CK(cudaMalloc(&d, w.size() * 4));
+            k::iq_dequant_f32(type, p, (int64_t) w.size(), d, s);
+            w = from_gpu(d, w.size());
+            CK(cudaFree(d));
+            return w;
         }
-        CK(cudaMemcpy(w.data(), m.w->p, w.size(), cudaMemcpyDeviceToHost));
-        for (float& v : x)
-            if (relu2) { const float c = std::max(16.0f * std::tanh(v / 16.0f), 0.0f); v = c * c; }
+        const auto b = from_gpu((const uint8_t*) p, rb * N);
+        for (int n = 0; n < N; ++n)
+            if (!g4cpu::dequant_row(type, &b[rb * n], K, &w[(size_t) K * n])) die("NEMO_TILE_CHECK: type " + std::to_string(type));
+        return w;
+    }
+    static void activate(std::vector<float>& v, const float* signs, int n) {
+        for (float& x : v) { const float c = std::max(16.0f * std::tanh(x / 16.0f), 0.0f); x = c * c; }
+        for (size_t r = 0; signs && r < v.size(); r += n) strata::hadamard128(&v[r], signs, n);
+    }
+    // y [PROBE][N] against x [PROBE][K] times W (act: activated, and rotated by signs): the line, and the exact rows
+    std::vector<float> tile_off(const char* what, int type, const void* p, int K, int N, const std::vector<float>& x,
+                                const std::vector<float>& y, bool act = false, const float* signs = nullptr) {
         const auto rounded = [](std::vector<float> v, int each) {
             for (size_t b = 0; b < v.size(); b += each) {
                 float top = 0;
@@ -1466,33 +1486,57 @@ struct Engine : RowBufs {
             }
             return v;
         };
-        const std::vector<float> x128 = rounded(x, 128), x32 = rounded(x, 32);
-        double off[5] = {}, most = 0, all = 0;   // (squares: the products, then the tiles' and each rounding's distance)
-        for (float v : x) { most = std::max(most, (double) std::fabs(v)); all += (double) v * v; }
-        std::vector<float> row(K);
-        for (int n = 0; n < N; ++n) {
-            const uint8_t* p = &w[rb * n];
-            for (int k = 0, per = type == 8 ? 32 : 256; k < K; k += per, p += strata::ggml_row_bytes(type, per))
-                (type == 8 ? strata::dequantize_q8_0 : type == 12 ? strata::dequantize_q4_K : type == 13 ? strata::dequantize_q5_K : strata::dequantize_q6_K)(p, &row[k]);
-            const std::vector<float> less = rounded(row, 128);
-            for (int r = 0; r < R; ++r) {
-                double z[4] = {};
-                for (int k = 0; k < K; ++k) {
-                    const size_t i = (size_t) r * K + k;
-                    z[0] += (double) row[k] * x[i];
-                    z[1] += (double) row[k] * x128[i];
-                    z[2] += (double) row[k] * x32[i];
-                    z[3] += (double) less[k] * x[i];
+        const auto w = weights_of(type, p, K, N), less = rounded(w, 128), x128 = rounded(x, 128), x32 = rounded(x, 32);
+        const auto product = [&](const std::vector<float>& m, const std::vector<float>& v) {
+            std::vector<float> z((size_t) PROBE * N);
+            for (int r = 0; r < PROBE; ++r)
+                for (int n = 0; n < N; ++n) {
+                    double a = 0;
+                    for (int c = 0; c < K; ++c) a += (double) m[(size_t) n * K + c] * v[(size_t) r * K + c];
+                    z[(size_t) r * N + n] = (float) a;
                 }
-                const double e = y[(size_t) r * N + n] - z[0];
-                off[0] += z[0] * z[0];
-                off[1] += e * e;
-                for (int j = 1; j < 4; ++j) off[j + 1] += (z[j] - z[0]) * (z[j] - z[0]);
-            }
+            if (act) activate(z, signs, N);
+            return z;
+        };
+        const auto want = product(w, x);
+        const auto off = [&](const std::vector<float>& z) {
+            double e = 0, all = 0;
+            for (size_t i = 0; i < z.size(); ++i) { e += ((double) z[i] - want[i]) * ((double) z[i] - want[i]); all += (double) want[i] * want[i]; }
+            return 100.0 * std::sqrt(e / std::max(all, 1e-30));
+        };
+        double most = 0, all = 0;
+        for (float v : x) { most = std::max(most, (double) std::fabs(v)); all += (double) v * v; }
+        std::fprintf(stderr, "nemochonk: NEMO_TILE_CHECK %s, type %d, %d in, %d out: off by %.2f%%; x at 128 %.2f%%, x at 32 %.2f%%, weights at 128 %.2f%%, "
+                     "x's largest %.1f times its middle\n", what, type, K, N, off(y), off(product(w, x128)), off(product(w, x32)), off(product(less, x)),
+                     most / std::sqrt(std::max(all, 1e-30) / x.size()));
+        return want;
+    }
+    void dense_check(const Mv& m, const float* xin, int T, bool relu2) {
+        if (!probe_new(m.w->p)) return;
+        const int K = m.w->n_in, N = m.w->n_out;
+        std::vector<float> x, y;
+        for (const size_t t : {(size_t) T / 3, (size_t) T - 1}) {
+            const auto a = from_gpu(xin + t * K, K), b = from_gpu(m.y + t * N, N);
+            x.insert(x.end(), a.begin(), a.end());
+            y.insert(y.end(), b.begin(), b.end());
         }
-        const auto part = [&](int j) { return 100.0 * std::sqrt(off[j] / std::max(off[0], 1e-30)); };
-        std::fprintf(stderr, "nemochonk: NEMO_DENSE_CHECK %zu: type %d, %d in, %d out: off by %.2f%%; x at 128 %.2f%%, at 32 %.2f%%, weights at 128 %.2f%%; "
-                     "x's largest is %.1f times its middle\n", dense_probe.seen.size(), type, K, N, part(1), part(2), part(3), part(4), most / std::sqrt(all / x.size()));
+        if (relu2) activate(x, nullptr, K);
+        tile_off(relu2 ? "a dense matrix after the activation" : "a dense matrix", m.w->type, m.w->p, K, N, x, y);
+    }
+    // (the first rows of a group's first expert: its hidden rows q at the scales hs, its products y)
+    void expert_check(const Layer& l, const uint8_t* w, const int* tok, const uint8_t* q, const float* hs, const float* y) {
+        if (!probe_new(&l)) return;
+        const int F = l.n_ff_exp;
+        std::vector<float> x, h((size_t) PROBE * F);
+        for (int r = 0; r < PROBE; ++r) {
+            const auto a = from_gpu(lat_b + (size_t) tok[r] * latent, latent);
+            x.insert(x.end(), a.begin(), a.end());
+        }
+        const auto c = from_gpu((const int8_t*) q, h.size());
+        const auto d = from_gpu(hs, h.size() / 128);
+        for (size_t i = 0; i < h.size(); ++i) h[i] = c[i] * d[i / 128];
+        const auto hidden = tile_off("an expert's up", l.up_type, w, latent, F, x, h, true, l.dn_signs ? l.dn_signs_h : nullptr);
+        tile_off("an expert's down", l.dn_type, w + l.up_bytes, F, latent, hidden, from_gpu(y, (size_t) PROBE * latent));
     }
     bool on_mmq(const DW& w, int T) const {
         namespace mq = strata::prefill::mmq;
@@ -3703,6 +3747,7 @@ struct Engine : RowBufs {
                         float* hs = (float*) (g_q3 + (size_t) n * F);
                         nemo::expert_tiles(l.up_type, w, rows, g.n, g_qt, tile_s, g_tok + g.at + q0, latent, F, l.dn_signs, g_q3, hs, s);
                         nemo::expert_tiles(l.dn_type, dn, rows, g.n, g_q3, hs, nullptr, F, latent, nullptr, g_t4, nullptr, s);
+                        if (tile_probe.on && q0 == 0 && rows[0] >= PROBE) expert_check(l, w[0], h_gtok + g.at, g_q3, hs, g_t4);
                         if (g.n == 1) add_one(q0, n);
                     }
                     if (g.n > 1) add_group(g);
