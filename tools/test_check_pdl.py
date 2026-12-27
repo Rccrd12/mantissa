@@ -38,6 +38,14 @@ class PdlContract(unittest.TestCase):
         self.assertEqual(len(errs), 1)
         self.assertIn("does not start with STRATA_PDL_ENTRY", errs[0])
 
+    def test_weights_first(self):
+        launch = "void f(float* x, cudaStream_t s) { strata::kernels::pdl::launch(k<4>, 1, 256, 0, s, x); }\n"
+        kernel = "template <int N> __global__ void k(float* x) {\n    STRATA_PDL_WEIGHTS_FIRST();\n    %s\n    x[0] = 1;\n}\n"
+        self.assertEqual(self._check(kernel % "STRATA_PDL_ENTRY();" + launch), [])
+        self.assertEqual(self._check("template <int N>\n__device__ void body(float* x) {\n    STRATA_PDL_ENTRY();\n}\n" + kernel % "body<N>(x);" + launch), [])
+        for never in (kernel % "", "__device__ void body(float* x) {\n    x[1] = 1;\n}\n" + kernel % "body(x);"):
+            self.assertEqual(len(self._check(never + launch)), 1)
+
     def test_other_file(self):
         errs = self._check("void f(float* x, cudaStream_t s) { strata::kernels::pdl::launch(k, 1, 32, 0, s, x); }\n")
         self.assertEqual(len(errs), 1)
