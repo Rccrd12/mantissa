@@ -1593,33 +1593,26 @@ __global__ void __launch_bounds__(256) k_ahead_pick(const float* __restrict__ rl
     vstore(&mv.mail->ahead_tag, tag);
     __threadfence_system();
 }
-// Waits for the picked layer's experts that come over PCIe (ng[1] of them, sp's).  One that takes longer than any copy
-// does is read here, from mapped memory: slow, but the pass goes on.
-__global__ void __launch_bounds__(256) k_wait_landed(const int32_t* __restrict__ ng, const uint8_t* hgu, size_t gub,
-                                                     const uint8_t* hdn, size_t dnb, size_t dn_off, Mover mv, Split sp) {
-    __shared__ int late;
-    const int n = ng[1];
-    if (threadIdx.x == 0) {
-        late = 0;
-        const long long t0 = clock64();
-        for (int q = 0; q < n; ++q)
-            while (vload(mv.got + sp.at[q]) != mv.want[sp.at[q]]) {
-                if (clock64() - t0 > 20000000ll) { late |= 1 << q; break; }   // (some 10 ms)
-                __nanosleep(200);
+// Waits for the picked layer's experts that come over PCIe (ng[1] of them, sp's; gptr / gdptr: their groups' pointers).
+// One that takes longer than any copy does is read in place from mapped host memory: slow, but the pass goes on.
+__global__ void k_wait_landed(const int32_t* __restrict__ ng, unsigned long long* __restrict__ gptr,
+                              unsigned long long* __restrict__ gdptr, const uint8_t* hgu, size_t gub, const uint8_t* hdn,
+                              size_t dnb, Mover mv, Split sp) {
+    if (threadIdx.x != 0) return;
+    const long long t0 = clock64();
+    bool late = false;
+    for (int q = 0; q < ng[1]; ++q)
+        while (vload(mv.got + sp.at[q]) != mv.want[sp.at[q]]) {
+            if (clock64() - t0 > 20000000ll) {   // (some 10 ms)
+                gptr[q] = (unsigned long long) (hgu + (size_t) sp.e[q] * gub);
+                gdptr[q] = (unsigned long long) (hdn + (size_t) sp.e[q] * dnb);
+                late = true;
+                break;
             }
-        if (late) ++mv.count[4];
-        mv.count[5] += (unsigned long long) (clock64() - t0) >> 10;
-        __threadfence();
-    }
-    __syncthreads();
-    if (!late) return;
-    for (int q = 0; q < n; ++q) {
-        if (!((late >> q) & 1)) continue;
-        uint8_t* to = (uint8_t*) (mv.base + sp.at[q] * mv.slot);
-        const uint4 *g = (const uint4*) (hgu + (size_t) sp.e[q] * gub), *d = (const uint4*) (hdn + (size_t) sp.e[q] * dnb);
-        for (size_t i = threadIdx.x; i < gub / 16; i += blockDim.x) ((uint4*) to)[i] = g[i];
-        for (size_t i = threadIdx.x; i < dnb / 16; i += blockDim.x) ((uint4*) (to + dn_off))[i] = d[i];
-    }
+            __nanosleep(200);
+        }
+    if (late) ++mv.count[4];
+    mv.count[5] += (unsigned long long) (clock64() - t0) >> 10;
 }
 
 // Block t: token t's experts, sum_j w * out of its pairs on the GPU, plus the host's rows (their sum, already
@@ -4570,7 +4563,8 @@ struct Engine {
             grouped(list2, d_ng + 1, std::min(kRouteMaxE, T * K));
         }
         if (sp.most) {
-            k_wait_landed<<<1, 256, 0, s>>>(d_ng, l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off, mover, sp);
+            k_wait_landed<<<1, 32, 0, s>>>(d_ng, d_gptr + list2, d_gdptr + list2, l.host_gu, l.gu_bytes, l.host_dn,
+                                           l.dn_bytes, mover, sp);
             grouped(list2, d_ng + 1, std::min(split_max, T * K));
         }
         k_moe_mix<<<dim3(T, 4), 256, 0, s>>>(d_pgpu, d_pw, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
