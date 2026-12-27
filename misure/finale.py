@@ -15,6 +15,7 @@
                                                          chances of the next word are from the first's (oggi twice: its own spread)
     python -B finale.py rumore [--quant gyro] [--bracci oggi,oggi@prefill-until=0,oggi:DENSE_TC=0]    each engine reads the same words
                                                          twice: how far it is from itself, and from which word on
+    python -B finale.py cresce [--bracci prova:KV_GROW=0,prova]    the context's memory that grows, at the app's 128K
     python -B finale.py voci                             every number of the engine's, by arm and text
     python -B finale.py leggi                            the tables again: each arm against the first
 
@@ -79,7 +80,7 @@ def arms_of(text, ext):
     arms = []
     for w in text.split(","):
         which, _, env = w.partition(":")
-        env = {f"MANTISSA_{k}": v for k, v in (x.split("=", 1) for x in env.split("+") if x)}
+        env = {f"MANTISSA_{k}": v.replace("_", ",") for k, v in (x.split("=", 1) for x in env.split("+") if x)}   # (TIER=0.99_0.75_0.5)
         arms.append((w.replace(":", "-").replace("=", ""), BIN / {"oggi": "main"}.get(which, which) / f"mantissa{ext}", env))
     return arms
 
@@ -568,6 +569,50 @@ def rumore(a):
         (OUT / f"rumore-{q}-0a.bin").unlink(missing_ok=True)
 
 
+def cresce(a):
+    """The context's memory that grows, at the app's context: a short chat, a long prompt, an answer that crosses the first cells'
+    end, a short chat again.  Each arm's speed, the card's free memory and where its texts part from the first arm's."""
+    import misura_qwen as m
+    m.free_gpu()
+    m.q4.CTX = a.contesto or 131072
+    s = m.Setup((HERE / f"{a.quant.split(',')[0]}.json").resolve(), SRC)
+    docs = "\n\n".join(f.read_text(encoding="utf-8") for f in sorted((SRC / "docs").glob("*.md")))
+    ids = m.prompts_of(s, OUT)
+
+    def cut(n, ask):   # (a prompt of about n tokens)
+        lo, hi = 0, len(docs)
+        while hi - lo > 200:
+            mid = (lo + hi) // 2
+            lo, hi = (mid, hi) if len(s.encode(docs[:mid] + ask)) <= n else (lo, mid)
+        return s.encode(docs[:lo] + ask)
+
+    steps = [("prosa", ids["prosa"], a.gen), ("lungo 40K", cut(40000, "\n\nSummarize the text above in ten points."), a.gen),
+             ("a cavallo di 7K", cut(6100, "\n\nExplain every setting in the text above, one paragraph each."), 1600),
+             ("prosa dopo", ids["prosa"], a.gen), ("codice", ids["code"], a.gen)]
+    smi = lambda: subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout.strip()
+    print("| Braccio | testo | parole lette | lettura, token/s | token/s | ms a giro | esperti in VRAM % | CPU ms | attesa ms | MiB liberi | diverso dal primo braccio da | sembra rotto |\n" + "|---" * 12 + "|", flush=True)
+    first = {}
+    for n, (name, exe, env) in enumerate(arms_of(a.bracci, m.EXT)):
+        log = OUT / f"cresce-{n}.log"
+        eng = m.q4.Engine(*s.command(exe, True, {**env, "MANTISSA_TRACE": "1"} if a.registro else env, OUT, f"{s.name}-mtp"), log)
+        try:
+            eng.ask(ids["warmup"], 64)
+            for what, prompt, gen in steps:
+                r = eng.ask(prompt, gen)
+                r.update(text=s.decode(r["ids"]), prompt="code" if what == "codice" else what)
+                base = first.setdefault(what, r["ids"])
+                print(f"| {name} | {what} | {r['prompt_n']} | {(r['prompt_n'] - r['reused']) / max(r['prompt_ms'], 1) * 1e3:.0f} | {r['gen_tps']} | {r.get('ms_round')} | {r.get('vram_pct')} | {r.get('cpu_ms')} | {r.get('wait_ms')} | {smi()} | "
+                      f"{same(base, r['ids'])} di {len(base)} | {broken(r)} |", flush=True)
+                (OUT / f"cresce-{n}-{what.replace(' ', '-')}.txt").write_text(r["text"], encoding="utf-8")
+        except (RuntimeError, OSError) as e:
+            print(f"| {name} | FAILED: {e} |", flush=True)
+        finally:
+            eng.close()
+        said = log.read_text(encoding="utf-8", errors="replace").splitlines()
+        print("\n".join(x for x in said if re.search(r"K/V|expert cache auto|expert cache \d+ slots|loads after the cache|MiB free after|prompt chunk", x))[-6000:], flush=True)
+        time.sleep(3)
+
+
 def voci(a):
     """Every number the engine gives, its mean by arm and text."""
     for f in sorted(OUT.glob("finale*.jsonl")):
@@ -580,7 +625,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci", "cresce"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -591,6 +636,7 @@ def main():
     p.add_argument("--nome", default="finale")
     p.add_argument("--gen", type=int, default=500)
     p.add_argument("--chat", action="store_true")
+    p.add_argument("--registro", action="store_true")    # cresce: MANTISSA_TRACE=1, the free memory at each step of the start
     p.add_argument("--contesto", type=int, default=0)    # --max-context (the app's: 131072); 0: misura_qwen's own, 32768
     p.add_argument("--tq", default="4,8")    # prove: MANTISSA_TQ_GU, MANTISSA_TQ_DOWN (the best of banco's)
     a = p.parse_args()
@@ -599,7 +645,7 @@ def main():
     if a.contesto:
         import misura_qwen
         misura_qwen.q4.CTX = a.contesto
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi, "cresce": cresce}[a.che](a)
 
 
 if __name__ == "__main__":
