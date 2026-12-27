@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""llama.cpp, Mantissa's second engine: its official release, for the models Mantissa's own engines don't run.
+"""llama.cpp, Mantissa's second engine: its official release, for the models Mantissa's own engines don't run and for those
+switched to it on the Models page (tools/engine_choice.py).
 
 Mantissa's engines run the models they were written for, faster; every other GGUF - the dense ones above all - runs on
 llama.cpp's own llama-server, as its project (ggml-org/llama.cpp, MIT) publishes it.  This module says which release,
@@ -11,8 +12,10 @@ serve/llamacpp.py runs it.
     python tools/llamacpp.py --digests     the sha256 of the pinned release's files, as GitHub lists them
 
 llama.cpp publishes many builds a day ("b13368"), and now and then calls one stable ("v1.2.0": a release whose
-nightly-tag.txt names the build).  Mantissa installs the one below, and offers stable ones only."""
+nightly-tag.txt names the build).  Mantissa takes stable ones only: a new install gets the latest, and the one below, which
+it was tested with, when GitHub can't say which that is or the latest does not start on this PC."""
 import contextlib
+import functools
 import json
 import os
 import platform
@@ -37,7 +40,7 @@ LABEL = "llama.cpp"
 CUDA = "13.5"                                   # the CUDA build taken: driver 580 or newer, as Mantissa's own engines
 MIN_CC = 75                                     # ... which leaves out the GPUs before Turing (compute capability 7.5)
 
-# The release a new install gets: llama.cpp's stable v1.2.0.
+# The release Mantissa was tested with, llama.cpp's stable v1.2.0: the least a new install gets.
 VERSION, TAG = "1.2.0", "b13368"
 DIGESTS = {
     "cudart-llama-b13368-bin-ubuntu-cuda-13.5-arm64.tar.gz": "256a0f9dd41147b7d6cee13a6f949b3d6a3500123a3b187695cec4566cb3257d",
@@ -113,6 +116,27 @@ def runs(arch, home: Path | None = None) -> bool:
     return False
 
 
+@functools.lru_cache(maxsize=4)
+def _options(program: str, stamp: int) -> frozenset:
+    kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+    try:
+        said = subprocess.run([program, "--help"], capture_output=True, text=True, errors="replace", timeout=30,
+                              env=library_env(Path(program).parent), stdin=subprocess.DEVNULL, **kw).stdout
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    heads = (re.split(r"\s{2,}(?![\s-])", ln)[0] for ln in said.splitlines() if re.match(r"--?[A-Za-z]", ln))
+    return frozenset(o for h in heads for o in re.findall(r"(?<![\w-])--?[A-Za-z][\w-]*", h))
+
+
+def options(home: Path | None = None) -> frozenset:
+    """The options the llama-server here takes, by its --help; empty when it can't be asked."""
+    p = exe(home)
+    try:
+        return _options(str(p), p.stat().st_mtime_ns)
+    except OSError:
+        return frozenset()
+
+
 def number(tag) -> int:
     """A build's number, to tell which is newer: b13368 -> 13368."""
     m = BUILD_TAG.match(str(tag or ""))
@@ -172,6 +196,11 @@ def digests_of(tag: str) -> dict:
             if m:
                 out[str(a.get("name"))] = m.group(1)
     return out
+
+
+def checks() -> bool:
+    """Whether GitHub may be asked for newer versions (MANTISSA_UPDATE_CHECK=0: no)."""
+    return os.environ.get("MANTISSA_UPDATE_CHECK", "1") != "0"
 
 
 def latest() -> dict:
@@ -355,13 +384,33 @@ def prepare(tag: str = TAG, version: str | None = VERSION, home: Path | None = N
     return new
 
 
+def newest() -> dict:
+    """The release a new install gets: {"tag", "version"} of the latest stable one, or of the one pinned here when it is
+    no newer, GitHub does not say, or the update check is off."""
+    pinned = {"tag": TAG, "version": VERSION}
+    if not checks():
+        return pinned
+    try:
+        found = latest()
+    except (OSError, ValueError, Problem):
+        return pinned
+    return found if number(found["tag"]) > number(TAG) else pinned
+
+
 def install(home: Path | None = None, progress=None) -> dict:
-    """llama.cpp in its folder: what is there already, else the pinned release."""
+    """llama.cpp in its folder: what is there already, else the latest stable release (newest()); one that can't be
+    downloaded or does not start on this PC gives way to the pinned one."""
     home = home or HOME
     have = installed(home)
     if have:
         return have
-    new = prepare(home=home, progress=progress)
+    want = newest()
+    try:
+        new = prepare(want["tag"], want["version"], home, progress)
+    except Problem:
+        if want["tag"] == TAG:
+            raise
+        new = prepare(home=home, progress=progress)
     old = home.with_name(home.name + "-old")
     try:
         swap(new, home, old)
@@ -373,7 +422,8 @@ def install(home: Path | None = None, progress=None) -> dict:
 
 # ------------------------------------------------------------------------------------------------ newer versions
 class Updates:
-    """Settings > Engines: is a newer stable llama.cpp out, and the update to it."""
+    """Settings > Engines: is a newer stable llama.cpp out, and the update to it.  And the first install, from the Models
+    page's Engine."""
     CHECK_EVERY, RETRY_AFTER = 6 * 3600, 10 * 60
 
     def __init__(self, home: Path | None = None):
@@ -384,7 +434,7 @@ class Updates:
         self.state = None                               # {"state": "updating" | "done" | "failed", "to", "phase", ...}
 
     def enabled(self) -> bool:
-        return os.environ.get("MANTISSA_UPDATE_CHECK", "1") != "0"
+        return checks()
 
     def check(self, force: bool = False) -> dict:
         """What is installed and what is out: asked of GitHub at most every six hours, or now with force."""
@@ -416,23 +466,41 @@ class Updates:
 
     def start(self, install) -> dict:
         """The update on a thread: downloaded and tried out while the model keeps answering, then install(new, old) -
-        the server's: it swaps the folders with the engine stopped (Service.swap_llama)."""
+        the server's: it swaps the folders with the engine stopped (Service.swap_llama).  With no llama.cpp here, its first
+        install instead ("first")."""
         with self.lock:
             if self.busy():
-                raise ValueError("llama.cpp is already updating")
-            if not self.newer():
+                raise ValueError("llama.cpp is already downloading")
+            first = installed(self.home) is None
+            if first and unsupported():
+                raise ValueError(unsupported())
+            if not first and not self.newer():
                 raise ValueError("this is the latest version")
-            to = dict(self.latest)
-            self.state = {"state": "updating", "to": shown(to), "phase": "downloading", "started": time.time(), "error": None}
-        threading.Thread(target=self._run, args=(to, install), daemon=True, name="llama-update").start()
+            to = None if first else dict(self.latest)
+            self.state = {"state": "updating", "to": shown(to), "first": first, "phase": "downloading", "started": time.time(),
+                          "error": None}
+        threading.Thread(target=self._first if first else self._run, args=() if first else (to, install), daemon=True,
+                         name="llama-update").start()
         return dict(self.state)
 
+    def _progress(self, done, total, i, n):
+        self.state.update(file=i + 1, files=n, got=done, total=total)
+
+    def _first(self):
+        try:
+            print("[mantissa] downloading llama.cpp ...", flush=True)
+            b = install(self.home, self._progress)
+        except Exception as e:  # noqa: BLE001 - whatever stopped it, the page says it
+            print(f"[mantissa] llama.cpp was not installed: {e}", flush=True)
+            self.state.update(state="failed", error=str(e), ended=time.time())
+            return
+        print(f"[mantissa] llama.cpp {shown(b)} is here", flush=True)
+        self.state.update(state="done", to=shown(b), ended=time.time())
+
     def _run(self, to: dict, install):
-        def progress(done, total, i, n):
-            self.state.update(file=i + 1, files=n, got=done, total=total)
         try:
             print(f"[mantissa] updating llama.cpp to {shown(to)} ({to['tag']}) ...", flush=True)
-            new = prepare(to["tag"], to["version"], self.home, progress)
+            new = prepare(to["tag"], to["version"], self.home, self._progress)
             self.state.update(phase="installing")
             install(new, self.home.with_name(self.home.name + "-old"))
         except Exception as e:  # noqa: BLE001 - whatever stopped it, the page says it

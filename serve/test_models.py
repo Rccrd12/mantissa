@@ -1268,6 +1268,61 @@ class Quants(Served):
             self.assertEqual(M.quant_options(self.d, q)["parts"], {"model": 5})
 
 
+class OnLlamaCpp(Served):
+    """The picker's Engine: a model with an engine of its own switched to llama.cpp and back, each engine's settings kept."""
+
+    def setUp(self):
+        super().setUp()
+        from tools import test_engine_choice as TE
+        TE.llama_here(self, self.d, options={"--mlock"})
+        self.make = lambda name, **kw: TE.qwen(self.d / "models", name, **kw)
+        self.TQ = TE.TQ2_T
+        self.mine = self.config("mantissa-qwen4-mine.json", "Qwen4-Q4_K_S")
+
+    def config(self, file, name, **kw):
+        p = self.d / file
+        p.write_text(json.dumps(self.make(name, **kw)))
+        M.own_defaults(p)                                       # (its sampling, which a switch would write)
+        return p
+
+    def listed(self, p):
+        return next(m for m in self.req("GET", "/api/models")[1]["models"] if m["file"] == p.name)
+
+    def test_there_and_back(self):
+        was, plan = json.loads(self.mine.read_text()), M.delete_plan(self.d, self.mine)
+        m = self.listed(self.mine)
+        self.assertEqual((m["engine"], m["engines"]["llama"]["why"], m["settings"]["draft"]), ("mantissa", None, "mtp"))
+        s, b = self.req("POST", "/api/models/switch", {"file": self.mine.name, "settings": {"engine": "llama", "draft": "mtp",
+                                                                                            "images": False}})
+        self.assertEqual((s, b["to"]), (202, self.mine.name), b)
+        cfg = json.loads(self.mine.read_text())
+        self.assertEqual({k: v for k, v in cfg.items() if k != "llama"}, was)
+        self.assertEqual((cfg["llama"]["on"], cfg["llama"]["images"]), (True, False))
+        m = self.listed(self.mine)
+        self.assertEqual((m["family"], m["engine"], m["choices"]["experts"], m["choices"]["draft"]), ("qwen", "llama", True, ["mtp", "none"]))
+        self.assertEqual((m["settings"]["draft"], m["settings"]["images"], m["settings"]["context"]), ("mtp", False, 65536))
+        self.assertIn("draft-mtp", m["command"]["args"])
+        s, b = self.req("POST", "/api/models/settings", {"file": self.mine.name, "settings": {"kv": "q8_0", "more": "--mlock"}})
+        self.assertEqual(s, 202, b)
+        self.assertEqual(M.settings_of(json.loads(self.mine.read_text()))["more"], "--mlock")
+        for bad in ({"more": "--mlok"}, {"more": "--port 1"}, {"cache_gb": 3}):
+            self.assertEqual(self.req("POST", "/api/models/settings", {"file": self.mine.name, "settings": bad})[0], 400, bad)
+        self.assertEqual(M.delete_plan(self.d, self.mine), plan)
+        s, _ = self.req("POST", "/api/models/switch", {"file": self.mine.name, "settings": {"engine": "mantissa"}})
+        cfg = json.loads(self.mine.read_text())
+        self.assertEqual((s, {k: v for k, v in cfg.items() if k != "llama"}), (202, was))
+        m = self.listed(self.mine)
+        self.assertEqual((m["engine"], m["settings"]["kv"], m["engines"]["llama"]["now"]), ("mantissa", "int8", {"draft": "mtp", "images": False}))
+
+    def test_what_it_cannot_run_is_refused(self):
+        gyro = self.config("mantissa-qwen4-gyro.json", "Qwen4-Gyro-S", types=self.TQ)
+        was = gyro.read_text()
+        self.assertIn("Gyro", self.listed(gyro)["engines"]["llama"]["why"])
+        for engine in ("llama", "vllm"):
+            s, _ = self.req("POST", "/api/models/switch", {"file": gyro.name, "settings": {"engine": engine}})
+            self.assertEqual((s, gyro.read_text()), (400, was))
+
+
 class Picked(Served):
     """The model picker (serve/web/picker.js): what each part of a model weighs, a quant listed once however many configs
     run it, and a quant loaded with the drafter and images picked for it."""
