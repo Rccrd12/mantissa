@@ -110,6 +110,46 @@ int main() {
                    "a slot refilled after the whole cache was lent", err);
         }
     }
+    // the start given to a context that grows (give_head): the slots after it keep their bytes, the tail is lent and taken back
+    // beside it, and the start comes back
+    {
+        strata::core::ExpertCache h;
+        h.set_lendable(true, (uint64_t) 16 << 20);
+        expect(h.open_sized(sizes, 8, 32, err) && h.lendable() && h.first_slot() == 0, "a cache in small pieces", err);
+        for (int s = 0; s < n; ++s) {
+            const auto b = blob(s, sizes[(size_t) s], 3);
+            expect(h.fill_slot_blocking(s, b.data(), err, (int64_t) b.size()), "fill", err);
+        }
+        const auto kept = [&](int64_t from_slot, int64_t to_slot, const char* what) {
+            for (int64_t s = from_slot; s < to_slot; ++s) {
+                const auto b = blob((int) s, sizes[(size_t) s], 3);
+                expect(h.verify_slot((int32_t) s, b.data(), err, (int64_t) b.size()), what, err);
+            }
+        };
+        size_t ha = 0, hb = 0;
+        cudaMemGetInfo(&ha, &t);
+        const uint64_t gave = h.give_head((uint64_t) 40 << 20, n / 4);
+        cudaMemGetInfo(&hb, &t);
+        const int64_t first = h.first_slot();
+        expect(gave >= (uint64_t) 40 << 20 && gave < (uint64_t) 80 << 20 && hb + ((uint64_t) 4 << 20) >= ha + gave, "the start's memory is free");
+        expect(first > 0 && h.head_bytes() == gave && (uint64_t) (h.device_slot((int32_t) first) - h.device_slot(0)) >= gave, "the first slot left");
+        kept(first, n, "a slot after the start given");
+        uint64_t hf = 0, hg = 0;
+        expect(h.lend_tail((uint64_t) 1 << 40, 0, hf, hg, err) && hf == gave && hg == h.lendable_bytes(0), "all the rest lent", err);
+        expect(h.reclaim_tail(err) && h.first_slot() == first, "the tail back, not the start", err);
+        for (int64_t s = first; s < n; ++s) {
+            const auto b = blob((int) s, sizes[(size_t) s], 3);
+            expect(h.fill_slot_blocking((int32_t) s, b.data(), err, (int64_t) b.size()), "refill", err);
+        }
+        expect(h.give_head((uint64_t) 1 << 40, n / 4) > 0 && h.first_slot() <= n - n / 4, "never past the slots that stay");
+        expect(h.take_head(h.head_bytes()) >= gave && h.first_slot() == 0, "the start is back");
+        for (int64_t s = 0; s < n; ++s) {
+            const auto b = blob((int) s, sizes[(size_t) s], 3);
+            expect(h.fill_slot_blocking((int32_t) s, b.data(), err, (int64_t) b.size()), "refill", err);
+        }
+        kept(0, n, "a slot of the whole cache");
+        h.close();
+    }
     // a plain arena (the draft layer's experts): its tail goes back, the head keeps its bytes, the same address after
     {
         strata::core::LendableArena a;

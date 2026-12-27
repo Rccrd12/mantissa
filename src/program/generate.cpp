@@ -2318,6 +2318,15 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // A serve whose K/V is all in VRAM backs only the cells its conversation reaches; the rest is the expert cache's
+    // (layer.cpp's VramGrow; kv_reserve below).  MANTISSA_KV_GROW=0: every cell from the start, as before.
+    constexpr int64_t kKvGrowMin = 16384;   // contexts worth it
+    if (const char* e = std::getenv("MANTISSA_KV_GROW");
+        o.serve && !multi_gpu && o.kv_resident <= 0 && (o.expert_cache < 0 || (e != nullptr && *e == '1')) && !o.expert_profile.empty() &&
+        o.max_context > kKvGrowMin &&
+        (e == nullptr || *e != '0'))
+        if (const char* why = strata::core::qsa_kv_vram_grow(true); why != nullptr)
+            std::fprintf(stderr, "mantissa generate: every cell of the context gets its VRAM at once: %s\n", why);
     void* sbuf = nullptr;
     const uint64_t sbytes = strata::core::session_bytes(g, o.max_context, K);
     if (cudaMalloc(&sbuf, sbytes) != cudaSuccess) {
@@ -2690,6 +2699,29 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "mantissa generate: expert arena: no SSD spill (%s)\n", why.c_str());
         }
     }
+    // the context's K/V that grows: the main layers' and the drafter's
+    std::vector<const strata::core::QsaState*> kv_states;
+    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+        if (ss.qsa_states[i].vram_grow != nullptr) kv_states.push_back(&ss.qsa_states[i]);
+    if (!kv_states.empty() && !o.mtp.empty() && mtp.kv_state().vram_grow != nullptr) kv_states.push_back(&mtp.kv_state());
+    const auto kv_missing = [&](int64_t cells) { uint64_t b = 0; for (const auto* s : kv_states) b += strata::core::qsa_kv_vram_missing(*s, cells); return b; };
+    const auto kv_back = [&](int64_t cells, std::string& e) {
+        for (const auto* s : kv_states) if (!strata::core::qsa_kv_vram_reserve(*s, cells, e)) return false;
+        return true;
+    };
+    if (!kv_states.empty()) {
+        // (an expert the cache gives up must be in RAM: else the SSD would read it every time)
+        const bool grows = srcp == &arena_src;
+        if (!kv_back(grows ? std::min<int64_t>(4096, o.max_context) : o.max_context, err)) {
+            std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (grows)
+            std::fprintf(stderr, "mantissa generate: the context's K/V grows with the conversation: %lld of %lld cells have VRAM now, "
+                                 "%llu MiB more at a full context come from the expert cache\n", (long long) strata::core::qsa_kv_vram_cells(*kv_states[0]),
+                         (long long) o.max_context, (unsigned long long) (kv_missing(o.max_context) >> 20));
+        else kv_states.clear();
+    }
     if (const char* e = std::getenv("MANTISSA_POOL_WORKERS"); e != nullptr) o.pool_workers = std::atoi(e);   // (a trial)
     strata::kernels::cpu::ExpertPool pool(o.pool_workers);
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
@@ -3020,6 +3052,7 @@ int main(int argc, char** argv) {
         }
         o.expert_cache = (int) sized_slots.size();
     }
+    int64_t kv_slots = 0;   // the slots a full context would take
     if (o.expert_cache > 0) {
         // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left
         auto shrink_to = [&](int64_t keep_bytes) -> bool {
@@ -3054,15 +3087,25 @@ int main(int argc, char** argv) {
         // an on-demand vision encoder (serve --vision; the server sets MANTISSA_VISION_LEND_MB): the cache is mapped
         // in pieces, so its tail can be given back while a picture is read (only VRAM that is free is lent)
         if (o.serve && o.vision && vision_lend_need() > 0) xcache.set_lendable(true);
+        if (!kv_states.empty()) xcache.set_lendable(true, (uint64_t) 16 << 20);   // (its start, for the context: give_head)
         for (int attempt = 0;; ++attempt) {
             bool ok = false;
             if (fake_fails > 0) {
                 --fake_fails;
                 err = "ExpertCache: cudaMalloc failed: out of memory (MANTISSA_TEST_CACHE_FAIL)";
             } else {
+                // (the slots a growing context takes come first, with the coldest experts; then the profile's order)
+                const auto slot_bytes = [&](int64_t i) {
+                    return sized_slots.empty() ? (int64_t) strata::kernels::cpu::expert_layout().max_blob : (sized_slots[(size_t) i] + 255) / 256 * 256;
+                };
+                kv_slots = 0;
+                for (int64_t b = (int64_t) kv_missing(o.max_context); b > 0 && kv_slots < o.expert_cache / 2;)
+                    b -= slot_bytes(o.expert_cache - 1 - kv_slots++);
+                std::vector<int64_t> laid = sized_slots;
+                if (!laid.empty()) std::rotate(laid.begin(), laid.end() - (ptrdiff_t) kv_slots, laid.end());
                 ok = sized_slots.empty()
                     ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::expert_layout().max_blob, err)
-                    : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
+                    : xcache.open_sized(laid, g.n_layers, g.n_expert, err);
             }
             if (!ok) {
                 // Issue #60: on Windows a device allocation is also charged to the system commit (RAM + page file),
@@ -3089,6 +3132,17 @@ int main(int argc, char** argv) {
                                      "Performance > Advanced > Virtual memory), or lower --expert-cache\n");
 #endif
                 return 1;
+            }
+            if (!kv_states.empty() && !xcache.lendable()) {   // (one allocation, nothing to give back: every cell gets its VRAM now)
+                const int64_t rest = (int64_t) kv_missing(o.max_context);
+                xcache.close();
+                if (!kv_back(o.max_context, err)) {
+                    std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
+                    return 1;
+                }
+                kv_states.clear();
+                if (!shrink_to(cache_bytes() - rest)) break;
+                continue;
             }
             if (!auto_cache || attempt - failed >= 6) break;
             cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
@@ -3137,7 +3191,8 @@ int main(int argc, char** argv) {
     int64_t prefilled = 0;
     if (!profile.empty() && srcp != nullptr) {
         const int64_t want = std::min<int64_t>((int64_t) profile.size(), xcache.slots());
-        for (int64_t i = 0; i < want; ++i) {
+        for (int64_t k = 0; k < want; ++k) {
+            const int64_t i = k < kv_slots ? want - kv_slots + k : k - kv_slots;
             const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
             if (slot == strata::core::kNotResident) break;
             const uint8_t* b = srcp->blob(profile[(size_t) i].first, profile[(size_t) i].second);
@@ -4134,6 +4189,59 @@ int main(int argc, char** argv) {
             evicted_unsent = false;
             res_upload();
         };
+        constexpr int64_t kKvAhead = 1024;   // cells of the answer that get theirs with the prompt's
+        // ---- the context's K/V as it grows: `cells` get their VRAM before anything writes them.  What the pools have not freed
+        // themselves comes from the cache's first slots, whose experts the CPU computes from then on.
+        uint64_t kv_spare = 0;   // bytes neither the pools nor the cache hold
+        auto kv_reserve = [&](int64_t cells, std::string& e) -> bool {
+            cells = std::min<int64_t>(cells, o.max_context);
+            const uint64_t need = kv_missing(cells);
+            if (need == 0) return true;
+            const Clock::time_point t0 = Clock::now();
+            const int64_t was = xcache.first_slot();
+            if (need > kv_spare) {
+                apply_pending(true);   // (no swap may still be copying into the slots about to go)
+                kv_spare += xcache.give_head(need - kv_spare, xcache.slots() / 4);
+                const int64_t first = xcache.first_slot();
+                for (int32_t& s : host_res)
+                    if (s >= 0 && s < first) s = strata::core::kNotResident;
+                res_upload();
+            }
+            const bool ok = kv_back(cells, e);
+            kv_spare -= std::min(kv_spare, need - kv_missing(cells));
+            std::fprintf(stderr, "mantissa serve: the context's K/V has %lld cells now (%lld experts' VRAM, %.1f ms)\n",
+                         (long long) strata::core::qsa_kv_vram_cells(*kv_states[0]), (long long) (xcache.first_slot() - was),
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            return ok;
+        };
+        // ... and back to the cache when a much shorter conversation follows: the slots it gets, to fill with the prompt's (`lent`)
+        auto kv_shrink = [&](int64_t cells, std::vector<std::pair<int32_t, int32_t>>& lent) {
+            constexpr int64_t kLess = 16384;   // cells: less is not worth the copies
+            if (kv_states.empty() || strata::core::qsa_kv_vram_cells(*kv_states[0]) < cells + kLess) return;
+            apply_pending(true);
+            cudaDeviceSynchronize();
+            for (const auto* s : kv_states) kv_spare += strata::core::qsa_kv_vram_drop(*s, cells);
+            const int64_t was = xcache.first_slot();
+            kv_spare -= xcache.take_head(kv_spare);
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            // (each slot the profile's hottest expert that is out and fits it: the ones the prompt uses replace them, TierRule::refill)
+            const auto units = [](uint64_t b) { return (b + 255) / 256; };
+            std::vector<uint8_t> in(host_res.size(), 0);
+            for (size_t i = 0; i < in.size(); ++i) in[i] = host_res[i] >= 0;
+            for (int64_t slot = xcache.first_slot(); slot < was; ++slot) {
+                const uint64_t room = units(xcache.slot_offsets() != nullptr
+                    ? xcache.slot_offsets()[slot + 1] - xcache.slot_offsets()[slot] : (uint64_t) lay.max_blob);
+                for (const auto& [l, e] : profile) {
+                    const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                    if (in[i] || units((uint64_t) lay.blob_bytes(l)) != room) continue;
+                    in[i] = 1;
+                    lent.emplace_back((int32_t) i, (int32_t) slot);
+                    break;
+                }
+            }
+            std::fprintf(stderr, "mantissa serve: the context's K/V is back to %lld cells: %zu more experts in VRAM\n",
+                         (long long) strata::core::qsa_kv_vram_cells(*kv_states[0]), lent.size());
+        };
         // the VRAM tier follows the conversation (TierRule)
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
@@ -4779,6 +4887,11 @@ int main(int argc, char** argv) {
                 }
                 strata::kernels::cvec_set_enabled(want);
             }
+            if (!kv_reserve(n + S + 8 + std::min<int64_t>(max_new, kKvAhead), err)) {
+                std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
             // ---- conversations set aside (ParkedConv).  Before this request picks where it starts reading: when it
             // goes on from a parked conversation further than from what the session holds, that one comes back; and
             // when it would overwrite --park-min or more tokens of the conversation the session holds, that one is
@@ -5133,6 +5246,8 @@ int main(int argc, char** argv) {
             // reads - so the windows always see the whole expert cache - or once the prompt is read
             std::vector<std::pair<int32_t, int32_t>> lent_now;
             int64_t lent_chunk = 0;   // the chunk the lent slots hold the prompt path's buffers for
+            // (a much longer conversation left: the slots its K/V had are filled before the prompt is read)
+            kv_shrink(n + S + 8 + std::min<int64_t>(max_new, kKvAhead), lent_now);
             auto refill = [&](std::string& e) -> bool {
                 tier.refill(sp.picks(), lent_now, host_res, *srcp);
                 if (lent_now.empty()) return true;
@@ -5167,12 +5282,16 @@ int main(int argc, char** argv) {
                     if (!refill(e)) return false;
                 }
                 apply_pending(true);   // (no swap of a window's may still be copying into the slots about to go)
+                // (a long context has taken the cache's first slots: a smaller chunk may be all the rest can lend)
+                const int64_t lowest = std::max<int64_t>(lend_first, xcache.first_slot() > 0 ? xcache.first_slot() + lend_keep() : 0);
                 int64_t slots = lend_slots(want);
-                if (slots <= 0 || slots > xcache.slots() - lend_first) {
+                while (slots > xcache.slots() - lowest && lowest > lend_first && want > kMinPromptChunk)
+                    slots = lend_slots(want = std::max<int64_t>(kMinPromptChunk, want - 256));
+                if (slots <= 0 || slots > xcache.slots() - lowest) {
                     e = "prefill: request-sized buffers exceed the configured lend region";
                     return false;
                 }
-                int32_t first = std::max<int32_t>(lend_first, (int32_t) (xcache.slots() - slots));
+                int32_t first = std::max<int32_t>((int32_t) lowest, (int32_t) (xcache.slots() - slots));
                 // The layout of the chunk: a chunk whose buffers do not fit the lent slots is read again with a
                 // smaller one (nothing has been computed yet, so this is safe).
                 for (;;) {
@@ -5190,11 +5309,11 @@ int main(int argc, char** argv) {
                     want = std::max<int64_t>(kMinPromptChunk, want / 2);
                     chunk_cap = std::min(chunk_cap, want);
                     slots = lend_slots(want);
-                    if (slots <= 0 || slots > xcache.slots() - lend_first) {
+                    if (slots <= 0 || slots > xcache.slots() - lowest) {
                         e = "prefill: request-sized buffers exceed the configured lend region";
                         return false;
                     }
-                    first = std::max<int32_t>(lend_first, (int32_t) (xcache.slots() - slots));
+                    first = std::max<int32_t>((int32_t) lowest, (int32_t) (xcache.slots() - slots));
                     std::fprintf(stderr, "mantissa serve: the prompt path's buffers do not fit (%s): the chunk is %lld "
                                          "tokens now\n", rerr.c_str(), (long long) want);
                 }
@@ -5489,6 +5608,7 @@ int main(int argc, char** argv) {
             int64_t think_left = req_think_budget > 0 && req_think_end >= 0 ? req_think_budget : 0;
             bool force_end = false;
             bool window_failed = false;   // a window failed: the request ends here, the engine lives
+            int64_t kv_cells = kv_states.empty() ? -1 : strata::core::qsa_kv_vram_cells(*kv_states[0]);   // (-1: all of them)
             // the next checkpoint inside the answer (--decode-cache-every): at that many consumed tokens
             int64_t dc_next = o.prompt_cache > 0 && o.decode_cache_every > 0
                                   ? (int64_t) consumed.size() + o.decode_cache_every : INT64_MAX;
@@ -5539,6 +5659,16 @@ int main(int argc, char** argv) {
                 const Clock::time_point round0 = Clock::now();
                 const long long caps0 = ver.captures();   // (a round that captures its graph: not a cost)
                 if (p + T > o.max_context) break;
+                // (the next cells before the pools end: the drafter writes ahead of the window)
+                if (kv_cells >= 0 && p + 2 * S + 64 > kv_cells) {
+                    if (!kv_reserve(p + 2 * S + 64 + kKvAhead, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        window_failed = cancelled = true;
+                        break;
+                    }
+                    kv_cells = strata::core::qsa_kv_vram_cells(*kv_states[0]);
+                }
                 window[0] = x;
                 for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf[(size_t) i - 1] : drafts[(size_t) i - 1];
                 drive.d.layers = 0;
@@ -5704,19 +5834,20 @@ int main(int argc, char** argv) {
                     const int64_t h = drive.d.cache_hits - decode_hits0;
                     const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused - decode_look0;
                     const int64_t staged = (from_gguf ? gguf_src.staged() + gguf_src.installed() : arena_src.file_reads()) - staged0;
+                    const int64_t vram_slots = xcache.slots() - xcache.first_slot();   // (the ones a long context took are not the cache's)
+                    const double vram_gb = (double) (xcache.bytes() - (int64_t) xcache.head_bytes()) / 1073741824.0;
                     char sl[512];
                     std::snprintf(sl, sizeof sl, "STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=0 "
                                 "vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f "
                                 "disk_gb=%.1f draft_acc=%lld draft_off=%lld\n",
                                 nt / std::max(1e-9, el), 1000.0 * el / nt, (double) h / (double) std::max<int64_t>(1, look),
                                 (double) std::max<int64_t>(0, look - h - staged) / nt, (double) staged / nt,
-                                (long long) xcache.resident(), (long long) xcache.slots(),
+                                (long long) std::min(xcache.resident(), vram_slots), (long long) vram_slots,
                                 (long long) (from_gguf ? gguf_src.resident_blobs()
-                                                       : (int64_t) g.n_layers * g.n_expert - xcache.resident()),
+                                                       : (int64_t) g.n_layers * g.n_expert - std::min(xcache.resident(), vram_slots)),
                                 (double) (from_gguf ? gguf_src.resident_bytes() : strata::kernels::cpu::expert_layout().total) /
                                     1073741824.0,
-                                (double) xcache.bytes() / 1073741824.0,
-                                std::max(0.0, qwen_all_gb - (double) xcache.bytes() / 1073741824.0 - qwen_ram_gb),
+                                vram_gb, std::max(0.0, qwen_all_gb - vram_gb - qwen_ram_gb),
                                 (long long) draft_accepted, (long long) draft_offered);
                     out_lines += sl;
                 }
