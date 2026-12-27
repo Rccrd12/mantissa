@@ -570,6 +570,56 @@ def rumore(a):
         (OUT / f"rumore-{q}-0a.bin").unlink(missing_ok=True)
 
 
+def lati(a):
+    """Which side is off, the card or the processor: the standard texts of tools/kld_vs_llama.py read with every expert on the
+    card (the prompt's path), nearly all on the processor (one word at a time, a small cache) and as they divide them today.
+    The perplexity judges: a side that computes worse reads worse.  --gen: the words of each text."""
+    sys.path.insert(0, str(SRC / "tools"))
+    import kld_vs_llama as k
+    import misura_qwen as m
+    import numpy as np
+    m.free_gpu()
+    k.MANTISSA_KV = "config"
+    n, every, first = a.gen if a.gen != 500 else 2048, 2, 512
+    texts = k.make_texts(OUT / "kld")
+    names = [x for x in a.testi.split(",") if x in texts] or ["wiki", "code"]
+    ways = [("scheda", n, []), ("divisi", first, []), ("divisi, meta' cache", first, [("expert-cache", "1500")]),
+            ("processore", first, [("expert-cache", "256")])]
+    fixed = [("adapt-swaps", "0")]
+    for q in a.quant.split(","):
+        s = m.Setup((HERE / f"{q}.json").resolve(), SRC)
+        for text in names:
+            ids = s.encode(texts[text].read_text(encoding="utf-8")[:n * 8])[:n]
+            words = OUT / f"lati-{q}-{text}.txt"
+            words.write_text(",".join(map(str, ids)), encoding="utf-8")
+            at = k.kept_positions(len(ids), every)
+            mask = np.asarray(at) >= first
+            print(f"\n## {q}, {text}: {len(ids)} words, scores from word {first}\n| Braccio | esperti | perplessita' | distanza dalla scheda (KL) | mediana | p99 | "
+                  "stessa prima scelta % | distanza da divisi | s |\n" + "|---" * 9 + "|", flush=True)
+            for name, exe, env in arms_of(a.bracci, m.EXT):
+                got = {}
+                for i, (way, until, options) in enumerate(ways):
+                    dump, log = OUT / f"lati-{q}-{text}-{i}.bin", OUT / f"lati-{q}-{text}-{name.replace(':', '_')}-{i}.log"
+                    cmd = k.mantissa_cmd({"exe": str(exe), "args": s.args}, words, dump, len(ids), every, until)
+                    for o, v in fixed + options:
+                        cmd = m.q4.put(cmd, "--" + o, v)
+                    _, e, cwd = s.command(exe, False, {**env, "MANTISSA_PREFILL_CPU": "0"}, OUT, f"{s.name}-mtp")
+                    t0 = time.time()
+                    with open(log, "w", encoding="utf-8") as f:
+                        r = subprocess.run(cmd, env=e, cwd=cwd, stdout=f, stderr=f, timeout=420)
+                    if r.returncode:
+                        print(f"| {name} | {way} | exit {r.returncode}: " + " / ".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-3:]) + " |", flush=True)
+                        continue
+                    got[i] = k.read_dump(dump)[1]
+                    took = time.time() - t0
+                    x = k.summarize(k.score_pair(got.get(0, got[i]), got[i], at, ids), mask)
+                    y = f"{k.summarize(k.score_pair(got[1], got[i], at, ids), mask)['kld_mean']:.4f}" if i > 1 and 1 in got else ""
+                    print(f"| {name} | {way} | {x['ppl_b']:.3f} | {x['kld_mean']:.4f} | {x['kld_median']:.5f} | {x['kld_p99']:.3f} | {100 * x['top1_same']:.1f} | {y} | {took:.0f} |", flush=True)
+                got.clear()
+                for i in range(len(ways)):
+                    (OUT / f"lati-{q}-{text}-{i}.bin").unlink(missing_ok=True)
+
+
 def cresce(a):
     """The context's memory that grows, at the app's context: a short chat, a long prompt, an answer that crosses the first cells'
     end, a short chat again.  Each arm's speed, the card's free memory and where its texts part from the first arm's."""
@@ -626,7 +676,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci", "cresce"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci", "cresce", "lati"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -646,7 +696,7 @@ def main():
     if a.contesto:
         import misura_qwen
         misura_qwen.q4.CTX = a.contesto
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi, "cresce": cresce}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi, "cresce": cresce, "lati": lati}[a.che](a)
 
 
 if __name__ == "__main__":
