@@ -33,17 +33,17 @@ prompt is read in passes of up to 8,192 tokens (`NEMO_BATCH`), each expert cross
 buffers are lent by the expert cache. On unsloth's `UD-IQ2_XXS` it writes 35 tok/s against 28 of llama.cpp tuned, and the
 setup now gives the CPU part 8 threads instead of 12.
 
-**Qwen4 35B A3B writes faster on laptops with an RTX 50.** The processor rests while it waits for the GPU instead of
-spinning, which leaves the GPU the power it lacked; the list of possible words is read in two passes, the second only for
-the likely ones; Gyro-M-fast's experts have faster kernels; and on code part of the experts outside the VRAM cross to the
-GPU when that ends sooner.
-
 **Qwen4 35B A3B reads a prompt of about 1,000 tokens 27% faster.** The CPU computes the experts with the fewest tokens
 while the GPU computes the others, as it already did while writing. `MANTISSA_PREFILL_CPU=0` turns it off.
 
 **Qwen4 35B A3B writes about 7% faster with DFlash 2 and 5% with the MTP**, with the same tokens: an answer starts with the
 experts its prompt used already in the GPU's cache, and the cache follows the text more closely while it is written. Code
 gained most, 106 to 120 tok/s; Italian prose gained nothing.
+
+**Qwen4 35B A3B writes faster on laptops with an RTX 50.** The processor rests while it waits for the GPU instead of
+spinning, which leaves the GPU the power it lacked; the list of possible words is read in two passes, the second only for
+the likely ones; Gyro-M-fast's experts have faster kernels; and on code part of the experts outside the VRAM cross to the
+GPU when that ends sooner.
 
 **Qwen4 35B A3B's MTP drafter guesses up to 7 tokens a round instead of 2**, as many as pay on the text. Eight prompts
 write 92.8 tok/s on average with it, 89.9 with DFlash 2: it is ahead on prose, stories and chat, DFlash 2 on maths and long
