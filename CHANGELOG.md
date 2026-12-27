@@ -9,13 +9,6 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
-**Gemma 4, GLM-4.7-Flash and the MoE engine's other models write faster when their experts don't all fit the GPU.** On
-an RTX 5070 Laptop 8 GB, on 27 December: GLM-4.7-Flash from 54 to 67 tok/s on code and to 68 on prose, Gemma 4 with its
-MTP from 86 to 108 on code and from 84 to 96 on prose. The CPU has faster kernels for the experts, uses 10 threads
-instead of 8 on a Core Ultra 9 285H and rests while it waits; the GPU reads the list of possible words in two passes,
-as Qwen4's; and the VRAM left after loading, with the part of the conversation's memory not reached yet, holds more
-experts. `MANTISSA_G4_HEAD2=0` and `MANTISSA_CPU_REST=0` turn off the two passes and the rest.
-
 **GLM-4.7-Flash, DeepSeek V3 and other files with an MTP block of their own draft with it again.** GLM writes 13 to 20%
 faster with it on the same laptop: 2.2.0 turned it off for a loss that was an error of its attention, fixed since. The
 Models page has Drafting for them.
@@ -35,11 +28,35 @@ experts go to the GPU 16 at a time while the next layer's are copied. GLM-4.7-Fl
 46 tok/s where it fell to 9. The drafter guesses up to 4 tokens a round and stops at an unlikely one, and the guesses
 taken from the conversation are as many as pay for themselves.
 
+**The MoE engine's models write faster when their experts don't all fit the GPU.** On 27 December, GLM-4.7-Flash writes
+75 tok/s instead of 53 on code and 75 instead of 55 on prose, Gemma 4 with its MTP 107 instead of 86 and 93 instead of
+84. A message of 400 tokens gets its first word in 0.57 s instead of 0.89 with GLM-4.7-Flash, and in 0.40 instead of 0.84
+with Gemma 4. The CPU has faster kernels for the experts, uses 10 threads instead of 8 on a Core Ultra 9 285H, rests while
+it waits and helps read messages of up to 512 tokens; the GPU reads the list of possible words in two passes, as Qwen4's;
+and the VRAM left after loading, with the part of the conversation's memory not reached yet, holds more experts.
+`MANTISSA_G4_HEAD2=0` and `MANTISSA_CPU_REST=0` turn off the two passes and the rest.
+
 **Mantissa for Windows runs Gemma 4 26B-A4B, GLM-4.7-Flash and the MoE engine's other models.** The setup left their
 engine out until now: Gemma 4 is on the Models page, and Add a model takes the others.
 
-**GLM-4.7-Flash and other files with an MTP block of their own no longer draft with it by default**: on 8 GB GLM writes 40
-tok/s with it and 51 without. `--mtp-nextn 1` turns it on.
+**GLM-4.7-Flash and other files with an MTP block of their own no longer draft with it by default.** `--mtp-nextn 1` turns
+it on.
+
+**Mistral 5 Nano leaves more RAM free in the app.** Its image encoder, 4.3 GB, runs only while it reads a picture, whose
+answer then starts a few seconds later; `"resident": true` under `vision` in the model's config keeps it loaded. Experts
+given back to other programs return once 3.5 GB are free, and a long prompt leaves less of the file in RAM.
+
+**Pictures are read faster on the CPU.** The image encoder takes three in four of the cores, 4 to 16, instead of always
+4: on a Core Ultra 9 285H Mistral 5 Nano's reads a photo in 26.6 s instead of 56.0, a small picture in 5.1 instead of
+11.4, with the same result. `"threads"` under `vision` in the model's config sets another number.
+
+**A photo is read while you write about it.** With an image encoder on the CPU, as Mistral 5 Nano's, the chat reads a
+picture as soon as you attach it. Sent once it is read, a photo gets its first word in 1.6 s instead of 36. Take it out
+of the message and the reading stops and its RAM is free again; edit a message and its picture isn't read twice. Stop
+ends the reading of a picture at once.
+
+**Add a model counts only what it downloads.** A file already on this PC is no longer in the total, and the Models page
+shows its quant instead of its path.
 
 **Inkling 2 Mini writes about 10% faster**, with the same tokens: the CPU computes the NVFP4 experts with 16-bit
 integers.
@@ -50,7 +67,8 @@ buffers are lent by the expert cache. On unsloth's `UD-IQ2_XXS` it writes 35 tok
 setup now gives the CPU part 8 threads instead of 12.
 
 **Mistral 5 Nano writes twice as fast on an RTX 50, and its answers start sooner.** On 27 December, with MTP: 76 tok/s
-instead of 32 with `Gyro-S`, 75 instead of 37 with unsloth's `UD-IQ2_XXS`. With `Gyro-S` the first word of a short question
+instead of 32 with `Gyro-S`, 75 instead of 37 with unsloth's `UD-IQ2_XXS`. That is the engine alone: in the app, with
+pictures on, `Gyro-S` writes 71 tok/s with 21 GB of RAM free at the start and 65 with 17. The first word of a short question
 comes in 0.2 s instead of 0.5, after a 6,000-token prompt in 4.2 s instead of 6.3, after 60,000 in 45 s instead of 61. A
 token's work goes to the GPU as one list, the experts the card can't hold wait in RAM where the GPU reads part of them
 by itself, and a laptop's CPU leaves the GPU more of the power they share. Mistral now keeps those experts in RAM of its
@@ -123,6 +141,16 @@ Gyro-M run as they are downloaded, from the Models page. Qwen's Gyro-M-fast leav
 32, against 6-7 with GSQ-RCO's IQ3_XXS, and is better on code by perplexity (6.58 against 7.02); neither of Qwen's is the
 recommended one yet.
 
+**Tune for this PC, four fixes.**
+- **Each quant has its own tuning.** Gemma 4's and Qwen4's quants share a model name, so a setup of UD-Q6_K could get what
+  was measured on UD-Q2_K_XL, where turning the CPU lane off helps. Switching Qwen4's quant takes the old values out too.
+  A tuning from an earlier version is no longer applied by a new setup: tune once more.
+- **On an RTX 50 with DFlash 2 or Auto, the defaults are measured as they run.** The engine sets its own PCIe share while it
+  writes; the tuning held it at the share it started from and could keep a fixed one for a gain that was not there.
+- **A setting changed while it runs is kept**, the thinking budget or a new API key for example.
+- **It takes about as long on every PC**, 5 to 12 minutes from the Models page, which now says how long before it starts.
+  At 12 tok/s or less the setup's tuning ended after 8 minutes with nothing kept.
+
 **llama.cpp is Mantissa's second engine.** Models Mantissa has no engine for, dense ones too, can be added from the
 Models page and run on llama.cpp's official release, downloaded once when the first one needs it. Chats, the API and
 the tools work as with any model, the loop guard included, and pictures when the model reads them. Models with an engine
@@ -144,6 +172,15 @@ itself, says so, and installs it with a click; if the model does not start with 
 how much VRAM to use, the CPU threads and the prompt batch, and keeps only what is surely faster. A question stops it.
 
 **The Models page says which engine runs each model.**
+
+**Suspicious text is found before the model follows it.** A web page, a file, an MCP answer or a text you paste can hold
+orders for the model, such as "ignore the previous instructions" or a line hidden from readers. Mantissa now looks for
+them, shows the words and where they come from, and tells the model not to follow them. From then on the internet and MCP
+tools wait for your click, in Run too, until you press It's safe. The words you type are never checked. It catches the
+known tricks, not an order written as an ordinary sentence. Settings › Model tools turns it off.
+
+**An MCP tool's card can be answered with Files off, and from a phone.** With Files off in Settings the click on its card
+did nothing, and a phone without the PC's files was refused.
 
 **Long chats stay quick.** Every key typed and every new answer drew all the messages of the chat again. Now only what
 changed is drawn, and the answers away from the screen cost nothing: in a 250-question chat, on a processor slowed four

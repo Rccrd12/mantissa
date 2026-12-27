@@ -34,7 +34,8 @@ export const S = {
   // the chats (chats.js)
   chats: [], current: null, folders: store.get("folders", []), folderOpen: store.get("folders-open", {}),
   busy: null, editIndex: null, attachments: [], draft: "", hint: "",
-  aside: null,              // {draft, attachments}: the box's own words while a message is edited in it
+  pasted: [],               // the pieces of the draft that were pasted (guard.js)
+  aside: null,              // {draft, attachments, pasted}: the box's own words while a message is edited in it
   queue: {},                // chat id -> messages typed while it answered, waiting over the box (chats.js enqueue)
   compacting: null,         // {chat, auto, controller}: a chat being summed up (chats.js compactChat)
   ctx: {tokens: null, approx: false, why: ""},

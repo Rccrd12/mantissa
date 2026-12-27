@@ -365,7 +365,8 @@ async function tuneModel(m) {
   if (MS.restart || isTuning()) return;
   const ok = await confirmDialog(`Tune ${titleOf(m)} for this PC?`,
     "<p>Mantissa unloads the model temporarily, measures each engine setting live right here (showing every step, estimated time remaining, and a Cancel button), then reloads the model with the fastest settings.</p>" +
-    "<ul><li>Your chats stay visible and untouched.</li>" +
+    `<ul><li>It takes ${m.family === "llama" ? "a few minutes" : MS.data.tune_s ? `about ${Math.max(2, Math.round(MS.data.tune_s / 60))} minutes on this PC` : "5 to 12 minutes"}.</li>` +
+    "<li>Your chats stay visible and untouched.</li>" +
     "<li>The PC is busy and apps get a “try again” until tuning finishes or is cancelled.</li>" +
     (S.busy ? "<li>The current answer finishes first.</li>" : "") + "</ul>", "Start tuning");
   if (!ok) return;
@@ -1423,7 +1424,7 @@ function ModelGroup({g, open}) {
   const loading = r && r.why === "switch" && g.cfgs.some((x) => x.file === r.file);
   // (its line says how it is set, not what is being picked in its body)
   const it = pickOf(g).base, own = {...it, draft: m.choices.draft, parts: m.parts}, gpu = gpuCell(s);
-  const cells = {Quant: [it.name, it.by ? `by ${it.by}` : undefined], Draft: [m.choices.draft.length ? draftName(s.draft) : "–", m.choices.draft.length ? undefined : "This model has no drafter"],
+  const cells = {Quant: [it.name, it.by ? `by ${it.by}` : m.source || undefined], Draft: [m.choices.draft.length ? draftName(s.draft) : "–", m.choices.draft.length ? undefined : "This model has no drafter"],
                  Images: [m.choices.images ? (s.images ? "On" : "Off") : "–", m.choices.images ? undefined : "This model reads text only"], Context: [ctxfmt(s.context)],
                  Size: [html`<${Mn} v=${weigh(own, s.draft, s.images).total || null} d=${1} unit="GB"/>`, "The model with its drafter and images as set"], GPU: [gpu.shown, gpu.title]};
   const pill = (tone, word, pulse) => html`<span class=${`pill pill--${tone}`} role="status"><i class=${`status__dot${pulse ? " is-pulse" : ""}`}></i>${word}</span>`;
