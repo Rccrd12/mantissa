@@ -11,16 +11,17 @@ Most settings are a click away, and each one says what it does on screen:
 | --- | --- |
 | **Models** page, an open model, or the model menu over a chat | the **Quant**, **Drafting** and **Images**, each with the GB it adds, and the **Engine** (Mantissa's, or [llama.cpp in its place](MODELS.md#llamacpp-in-place-of-mantissas-engine)), loaded together with one button; a quant not on the PC is downloaded from the same list, with only the parts picked. The menu's **Context size** changes the running model's |
 | **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded; a model on llama.cpp has [its own](#a-model-on-llamacpp) |
-| **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
+| **Models** page, **Tune for this PC** | 5 to 12 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
 | **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question), and **Free the memory when idle** (Never): the model unloads after 5 minutes to an hour without a request, and the next message loads it again; **Keep the PC awake while it answers** (on, Windows): the PC doesn't go to sleep during an answer or in the two minutes after it, and the screen still turns off |
 | **Settings** › Engines | Mantissa Engine's and llama.cpp's versions, and its update when a newer stable one is out ([more](MODELS.md#models-on-llamacpp)) |
 | **Settings** › Appearance | the theme, the chats' **Text size** and **Chat width** (Normal), **Turn long pasted text into a file** (on: from 4,000 characters; Ctrl Shift V pastes it as text), and **Tell me when an answer is ready** (off): a notification while you are in another window |
 | **Settings** › Global instructions › **Questions** | on: when something only you can decide changes the work, the model may end its answer with up to three questions, each with options lettered A, B, C. A click answers; if you answer in words, the model says which option that was and its box lights. Off: the model isn't told how |
 | **Settings** › Help | nothing to change: what looks wrong on this PC now, and for each usual problem the button that fixes it ([the long version](TROUBLESHOOTING.md)) |
-| A chat's **+** › Permissions, or the word left of Thinking | what the model's tools may do in that chat: **Chat** reads and makes a plan, changes nothing; **Ask** (the default) works freely on the copies and asks before a command uses the internet or an MCP tool acts; **Run** never asks. A copy goes back over your file only on your click, in every mode. An app that sends no `strata_permissions` keeps MCP tools as before, with no card |
+| A chat's **+** › Permissions, or the word left of Thinking | what the model's tools may do in that chat: **Chat** reads and makes a plan, changes nothing; **Ask** (the default) works freely on the copies and asks before a command uses the internet or an MCP tool acts; **Run** asks only after suspicious text (the switch below), and never with that switch off. A copy goes back over your file only on your click, in every mode. An app that sends no `strata_permissions` keeps MCP tools as before, with no card |
 | **Settings** › Use on other devices | other devices on your Wi-Fi or Tailscale, their PIN, password or API key, and **Files on this PC**: whether a chat on another device may copy this PC's files into its folder (on, but only with a PIN, a password or the API key) |
 | **Settings** › Model tools, or the **+** menu | **Let the model search the web** (off): the web app's model gets `web_search` and `web_fetch`. The question goes to Bing (with Bing News; Wikipedia when neither answers), the top pages are read from the PC running Mantissa, only public addresses, and the model gets their best passages with their links. Other apps never get these tools |
 | **Settings** › Model tools › under **Let the model search the web** | **Free**, **Tavily**, **Brave Search** or **Exa** (Free): with a service and its API key saved, searches go there first and the free search is the last resort. The key is kept by the server in `web-search.json` beside the run config and never sent back to a page |
+| **Settings** › Model tools › **Look for suspicious text** | on: Mantissa looks for orders to the model (prompt injection) in what comes from outside: web pages, files, MCP answers, commands' output, and the text you paste or attach. The words you type are never looked at. A finding shows in the chat with its words and where they come from, and the model is told not to follow it. From then on the web, a command's internet and the MCP tools that may reach outside wait for your click, in every permission, until you press **It's safe**. It knows the usual tricks, not every one: an order written as an ordinary sentence gets through. An app that sends no `strata_guard` is left alone |
 | **Settings** › Model tools › **Offline library** | **Install** first downloads the ZIM reader, libzim (GPL-3.0, so not in Mantissa's builds), from PyPI. Then .zim files already on the PC (Kiwix: Wikipedia, Stack Overflow, documentation), added by their path or from those found in Downloads, Documents and Kiwix's folder, only on the PC itself. Read in place through libzim, in `zim.json` beside the run config. **Let the model search ZIM files** (on, also in the **+** menu): with the web search off the model gets `offline_search` and `offline_read`, the sources named as "Wikipedia (ZIM)" with a link to the article on Mantissa's page; with the web search on, the library answers when the web can't be reached |
 | The message box while an answer is written | **Enter** puts the message "At the next step": the model reads it after the tool round running, or it goes as soon as the answer ends when no step comes. Edit or × on its row takes it back; Stop puts it back in the box |
 | A chat's **⋯** menu, or the model menu over it | **Compact the chat**: the model continues from a summary of the messages so far, which stay on screen |
@@ -111,8 +112,11 @@ GPU) measures the decode speed with a few values of the settings that depend on 
 - **A model on llama.cpp:** by itself, see [below](#a-model-on-llamacpp).
 
 Each value is measured beside the default, prompt by prompt, the two taking turns at going first. A value is kept only when it beats the default in every
-check, by more than 3%, and the gain is not noise. It takes about 5 minutes and stops at 8. The setup writes what it
-keeps into the config, and applies it again when the setup runs again on the same PC and model.
+check, by more than 3%, and the gain is not noise. The defaults' side runs as the engine runs for you, its own PCIe share
+included. A PC that writes under 32 tok/s gets shorter answers, so a tuning takes about 5 minutes at 60 tok/s and 12 at 8.
+The setup's stops at about 8: it leaves values out, but still confirms the best of those it tried. The setup writes what it
+keeps into the config, and applies it again when the setup runs again on the same PC, model and quant. Switching to another
+quant takes out what was measured on the one before and brings back that quant's own tuning, if it had one.
 
 When a tuning from the Models page ends, the page shows its result once: the speed with what was kept against the
 defaults' (both measured side by side in the same engine, since two starts of the engine can differ by 10% on a laptop),
@@ -301,9 +305,10 @@ Two things now happen at load:
   idle unload or a context change) the server has the engine answer "Say hello in five languages." (48 tokens, thinking
   off, the run's sampling) and throws the answer away: it counts nowhere. `MANTISSA_WARMUP=0`: off.
 - **The experts the last runs used.** Beside the run's config, `<config>.experts-learned.bin` keeps what the expert
-  cache learned (Qwen4: `--expert-profile-learned`; Inkling: `IK2_WARM` and `IK2_WARM_SAVE`), written after requests
-  and when the engine ends; the next start fills the VRAM with them. Delete the file to start again from the pack's
-  profile (Qwen4) or an empty cache (Inkling). `MANTISSA_LEARNED_EXPERTS=0`: off.
+  cache learned (Qwen4: `--expert-profile-learned`; Inkling: `IK2_WARM` and `IK2_WARM_SAVE`; Mistral 5 Nano:
+  `NEMO_PICKS`), written after requests and when the engine ends; the next start fills the VRAM with them. Delete the
+  file to start again from the pack's profile (Qwen4), an empty cache (Inkling) or the experts our test texts used
+  (Mistral 5 Nano, `serve/mistral5-experts.bin`). `MANTISSA_LEARNED_EXPERTS=0`: off.
 
 ## The Responses API
 
@@ -402,7 +407,7 @@ puts a newline after its opening bracket, then writes the same items). On the la
 default on compute capability 12.x (the RTX 50, where it was measured); `MANTISSA_DENSE_TC=1` takes it on 9.0 and
 newer, `=0` turns it off.
 
-**Writing: the CPU rests while it waits (Qwen4, on by default on Intel CPUs since Alder Lake).** The threads that compute
+**Writing: the CPU rests while it waits (Qwen4 and the MoE engine, on by default on Intel CPUs since Alder Lake).** The threads that compute
 the experts outside the VRAM waited for the next layer, and the engine for the GPU, by spinning. A laptop's CPU and GPU
 share their power, so on an RTX 5070 Laptop the spinning left the GPU 47-50 W; now the threads sleep on the address the
 next layer is written to (UMWAIT, a wake of about a microsecond) and the GPU takes about 60 W. `MANTISSA_CPU_REST=0`
@@ -419,8 +424,9 @@ expert outside the VRAM. Each window now sends some of them to the GPU, as many 
 by what each was measured to take, and none where that would save less than sending costs, as in most prose. It needs an
 RTX 50 and every expert in RAM; `--pcie-frac` sets a fixed share instead, and `MANTISSA_LINK=0` leaves them all to the CPU.
 
-**RTX 50: programmatic dependent launch (Qwen4, on by default on an RTX 50).** A window is about a thousand short kernels
-in a row, and each now starts its launch while the one before ends, then waits for its results: the same bits.
+**RTX 50: programmatic dependent launch (Qwen4 and the MoE engine, on by default on an RTX 50).** A window is about a
+thousand short kernels in a row, and each now starts its launch while the one before ends, then waits for its results: the
+same bits.
 `MANTISSA_PDL=0` launches them one after the other; `=1` turns it on in the other engines and on every card that has it.
 
 **The hyper-connection weights** (`hc_*`, 240 small matrices) are read straight from the GGUF's Q8_0 blocks instead
@@ -518,7 +524,9 @@ Its settings for generating:
 | `MANTISSA_G4_ADMIT_MAX` | 16 | the CPU's most used experts copied into the cache after a pass, ranked over all layers. `0`, to compare two builds: the cache stops learning and the CPU lane takes no part of a prompt, since both follow measured times. With the MTP drafter a greedy run can still differ from the last one |
 | `MANTISSA_PIN_LIMIT_GB` | half the RAM less 0.5 GB under Windows, no cap elsewhere | the experts kept in pinned memory, layer by layer up to this many GB, and none past a layer whose pinning took VRAM away; the rest stay in pageable memory and the CPU lane computes them. Under Windows pinned memory comes out of the GPU's shared memory, half the RAM: Flint 1.1's 20 GB of experts on a 31 GB laptop, all pinned, failed to load with CUDA out of memory. Pinned layers are faster: with none pinned GLM-4.7-Flash read prompts 2-3x slower. `0`: none pinned. A layer of a type the lane does not compute, in pageable memory, keeps the lane off |
 | `MANTISSA_G4_WARM` | the server sets it to `<config>.experts-learned.bin` | how much each expert has been used, written after requests and at the end: the next start's cache begins with the experts this PC uses most instead of empty. `MANTISSA_LEARNED_EXPERTS=0`: off |
-| `MANTISSA_G4_VRAM_MARGIN_MB` | 450 | the VRAM the cache leaves free |
+| `MANTISSA_G4_VRAM_MARGIN_MB` | 450 | the VRAM the cache leaves free when it is sized, before the drafter and the decode's buffers are loaded |
+| `MANTISSA_G4_VRAM_KEEP_MB` | 200, or the margin above when it is set | the VRAM left free once everything is loaded: what is free past it becomes more room for the experts. With `--cache-gb` the cache keeps the size asked for |
+| `MANTISSA_G4_HEAD2` | on | the vocabulary's matrix (Q8_0, Q6_K, Q5_K) read in two passes: the first reads the two high bits of each weight and scores every word roughly, the second gives the 8,192 best their exact score. `0`: read whole |
 | `--attn-blocks 1` | off | every layer's attention through the shared GQA block (src/blocks). Without it the engine's own kernels run every model whose layers they take: Q / K norms or none, NEOX or NORM rope or none, V as wide as K, a learned sink a head or none (Flint, gpt-oss); another model takes the block by itself and says why at start |
 | `--suffix N`, `--suffix-k K` | 3 with `--serve`, 3 | the suffix drafter, without `--mtp`: when the conversation's last N tokens or more appeared earlier, the K tokens that followed them are guessed and checked in one pass with the next token. It costs nothing when there is no match, and how many of the K are checked follows how often guesses after such a match held and what a round of that many tokens takes. `--suffix 0`: off; a request's `suffix=0` or `spec=1`: off for it. A `--tokens` run drafts only with `--suffix N` |
 | `--mtp-nextn 0\|1\|FILE` | 0 | `1`: a model whose GGUF carries its own MTP block (`nextn_predict_layers`: GLM-4.7-Flash, DeepSeek V3, Ling 2) drafts with it: the block runs as one more layer, its experts in the same cache, its KV cache kept up after every pass, and its guesses are checked as the suffix drafter's are. It drafts when the suffix drafter has no match. Off since 2026-12-24: on the 8 GB laptop GLM-4.7-Flash writes 40 tok/s with it and 51 without. A request's `mtp=0` or `spec=1`: off for it. A GGUF quantized without its block, as unsloth's GLM-4.7-Flash, takes it from an MTP-only GGUF: `--mtp-nextn GLM-4.7-Flash-MTP-only-Q8_0.gguf`. |

@@ -38,7 +38,7 @@ Mantissa is built for that card:
 * **Long contexts on a small card.** The KV cache is 4-bit and all in VRAM up to 128K on 8 GB, and streams from RAM beyond, up to 1M.
 * **16 GB of RAM works.** The RAM keeps a cache of the experts and reads the others from the SSD.
 * **Any GGUF of the model.** Unsloth's, ISTA-DASLab's or a fine-tune, its header checked before the download.
-* **Tuned for your PC.** Tune for this PC measures a few engine settings in about 5 minutes and keeps only what is surely faster.
+* **Tuned for your PC.** Tune for this PC measures a few engine settings in 5 to 12 minutes and keeps only what is surely faster.
 
 ## Benchmarks
 
@@ -181,7 +181,7 @@ On a 24 GB PC take GSQ-RCO IQ3_XXS, as the setup does on a card under 10 GB: UD-
 2. Start **Mantissa** from the Start menu. It checks the PC, asks how long your conversations may be and sets up Qwen4-35B-A3B in its window: GSQ-RCO IQ3_XXS on 8 GB, 27.1 GB, downloaded after it shows you the size.
 3. Chat on its page, or point other apps at `http://127.0.0.1:8080/v1`.
 
-Nothing is compiled: besides the download, the first setup takes a few minutes to index the files and build the drafter. Two measurements on this PC can follow, both on the setup's card: the Speed test, 1–2 minutes, 54 s on the laptop, which picks the drafter and is ticked unless you untick it, and Tune Mantissa for this PC, about 5 minutes, off unless you tick it.
+Nothing is compiled: besides the download, the first setup takes a few minutes to index the files and build the drafter. Two measurements on this PC can follow, both on the setup's card: the Speed test, 1–2 minutes, 54 s on the laptop, which picks the drafter and is ticked unless you untick it, and Tune Mantissa for this PC, 5 to 8 minutes, off unless you tick it.
 
 You need:
 - an NVIDIA GPU with 6 GB of VRAM or more, 8 GB recommended. On 6 GB the setup picks a 32K context, and decode is slower than on 8 GB: UD-IQ4_XS on the cloud GPU decoded 110 tok/s on 6 GB against 161 on 8 GB ([6 GB of VRAM](#on-other-card-sizes)). Under 6 GB Qwen4-35B-A3B doesn't start, because its fixed weights alone fill a 4 GB card; the setup stops there and points to Inkling 2 Mini, which runs on 4 GB;
@@ -205,7 +205,7 @@ Only this way compiles anything: the first run takes 20–40 minutes, most of it
 5. It offers the picture encoder.
 6. It offers the DFlash 2 drafter (0.8 GB, sha256-checked). The MTP drafter drafts by default, and the Models page can switch to DFlash 2 or Auto; `--no-dflash2` skips the download.
 7. It offers to measure whether the drafter makes answers faster on this PC, 1–2 minutes with the model loaded twice (`--drafting on` drafts without measuring).
-8. It offers to tune Mantissa for this PC, about 5 minutes with the PC busy, no by default (`--tune-pc` measures without asking).
+8. It offers to tune Mantissa for this PC, 5 to 8 minutes with the PC busy, no by default (`--tune-pc` measures without asking).
 9. It starts the dashboard on http://127.0.0.1:8080.
 
 Later runs just start it. Every step and option is in [SETUP.md](../SETUP.md).

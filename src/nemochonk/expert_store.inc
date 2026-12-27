@@ -76,12 +76,14 @@
         std::vector<std::pair<uint8_t*, void*>> ahead;   // pieces pinned while the weights load (store_ahead), as store_pinned gives them
         std::thread aheads;
         double least = 1.5, leave = 3.0;             // NEMO_LINK_FREE; what is left to the other programs at first (GB)
+        nemo::RamWatch watch;                        // what is free, and how fast it goes
         int calm = 0;                                // the seconds in a row a piece given back would fit again
+        double calm_at = 0;                          // the last one counted
         std::deque<Job> q;
         std::mutex m;
         std::condition_variable cv;
         strata::moe::FileReads rd;
-        std::vector<uint32_t> n;                     // by expert, how often it was picked: slower to forget than the cache's (freq)
+        std::vector<uint32_t> n;                     // by expert, how often it was picked (PICK for each): slower to forget than the cache's (freq)
         uint64_t n_sum = 0;
         long swapped = 0, kept = 0, more_n = 0;
         long brought_n = 0, asked_n = 0, idle_n = 0, late_n = 0, taken_in = 0;   // (the report's)
@@ -131,10 +133,10 @@
     }
     uint32_t store_picks(int x) const { return store.n[x]; }
     size_t store_bytes(int x) const { return L[tok.moe[x / n_expert]].up_bytes + L[tok.moe[x / n_expert]].dn_bytes; }
-    void store_picked(int li, int e) {
+    void store_picked(int li, int e, uint32_t w) {
         if (!store.on || tok.nth[li] < 0) return;
-        ++store.n[(size_t) tok.nth[li] * n_expert + e];
-        ++store.n_sum;
+        store.n[(size_t) tok.nth[li] * n_expert + e] += w;
+        store.n_sum += w;
     }
     // (as of the last step, but for those a prompt took out since)
     bool store_cached(int x) const {
@@ -170,7 +172,7 @@
             ++looked;
             const int old = store.key[c];
             if (old < 0 || store.of[old] != c || store.state[old] == 1) continue;   // (free, or its expert on its way)
-            const uint32_t picks = store_cached(old) ? 0 : store_picks(old) + 1;
+            const uint32_t picks = store_cached(old) ? 0 : store_picks(old) + PICK;
             if (picks >= least) continue;
             if (std::any_of(adm_jobs.begin(), adm_jobs.end(), [&](const auto& j) { return j->from == store.at[c]; })) continue;
             least = picks;
@@ -531,9 +533,9 @@
         if (!store.on) return 0;
         if (!seen.empty())   // (what NEMO_PICKS knows, worth 1024 tokens)
             for (size_t m = 0; m < tok.moe.size(); ++m) {
-                const uint32_t* a = seen.data() + (size_t) tok.moe[m] * n_expert;
-                const uint64_t sum = std::accumulate(a, a + n_expert, (uint64_t) 0);
-                for (int e = 0; sum > 0 && e < n_expert; ++e) store.n_sum += store.n[m * n_expert + e] = (uint32_t) (a[e] * 1024ull * n_used / sum);
+                uint32_t* n = store.n.data() + m * n_expert;
+                nemo::known_picks(seen.data() + (size_t) tok.moe[m] * n_expert, n_expert, 1024 * n_used, PICK, n);
+                store.n_sum += std::accumulate(n, n + n_expert, (uint64_t) 0);
             }
         std::vector<int> want, rest;
         for (int e = 0; e < n_expert; ++e)
@@ -707,9 +709,9 @@
         store_filled();
         store_arrived();
         if (probe.on) store_check();
-        if (tok.seq % 32 == 0) store_shrink();
+        if (tok.seq % 8 == 0) store_shrink();
         store.asks += 0.2 * ((double) (tok.from_file - std::exchange(tok.from_file_then, tok.from_file)) - store.asks);
-        if (store.n_sum > 4096ull * n_used * tok.moe.size()) {   // (the older half as much every 4096 tokens or fewer)
+        if (store.n_sum > 4096ull * PICK * n_used * tok.moe.size()) {   // (the older half as much every 4096 tokens or fewer)
             for (uint32_t& n : store.n) n /= 2;
             store.n_sum /= 2;
         }
@@ -803,7 +805,14 @@
             if (busy) closing = true;
             else store_release(c);
         }
-        if (!closing) store_close(store_free_gb());
+        const double free_gb = store_free_gb(), soon = store_soon(free_gb);
+        if (!closing) store_close(free_gb, soon);
+    }
+    // the GB to act on, of those free now: fewer while another program takes them
+    double store_soon(double free_gb) {
+        if (store.filling == 0) return store.watch.soon(now_s(), free_gb);
+        store.watch.reset();   // (it is the engine that takes them)
+        return free_gb;
     }
     void store_release(ExpertStore::Piece& c) {
         if (c.pinned) CK(cudaHostUnregister(c.p));
@@ -811,11 +820,11 @@
         c.gone = true;
     }
     // no expert in the last pieces any more, as many as bring what is free back to NEMO_LINK_FREE
-    void store_close(double free_gb) {
-        if (store.least <= 0 || free_gb >= store.least) return;
+    void store_close(double free_gb, double soon) {
+        if (store.least <= 0 || soon >= store.least) return;
         int pinned = 0, had = 0, closed = 0;
         for (const auto& c : store.pieces) pinned += c.pinned && !c.gone && c.closed == 0;
-        double room = free_gb;
+        double room = soon;
         for (size_t k = store.pieces.size(); k-- > 0 && room < store.least;) {
             auto& c = store.pieces[k];
             if (c.gone || c.closed != 0) continue;
@@ -844,25 +853,26 @@
         store.n_open = 0;
         for (const auto& v : store.open) store.n_open += v.size();
     }
-    // no request, once a second: RAM back to the other programs at once, or a piece of it again where they have left enough
-    // alone for STORE_CALM seconds
+    // no request, a few times a second: RAM back to the other programs at once, or a piece of it again, one a second, where
+    // they have left enough alone for STORE_CALM seconds
     void store_idle() {
         if (!store.on) return;
         store.writing = false;
         store_filled();
         if (store.filling > 0 || store.least <= 0) return;
-        const double free_gb = store_free_gb();
+        const double free_gb = store_free_gb(), soon = store_soon(free_gb), now = now_s();
         ExpertStore::Piece* back = nullptr;
         bool closing = false;
         for (auto& c : store.pieces) {
             if (!back && c.gone) back = &c;
             closing |= !c.gone && c.closed != 0;
         }
-        // (what was left free at the start is seldom there again with the programs open that wanted the RAM: 1 GB over the least)
-        const bool fits = back && free_gb >= std::min(store.leave, store.least + 1.0) + back->bytes / 1073741824.0;
-        store.calm = fits ? store.calm + 1 : 0;
-        const bool take = store.calm >= STORE_CALM;
-        if (free_gb >= store.least && !closing && !take) return;
+        const bool fits = back && nemo::RamWatch::again(free_gb, store.least, store.leave, back->bytes / 1073741824.0);
+        const bool second = now - store.calm_at >= 1.0;
+        if (second) store.calm_at = now;
+        store.calm = fits ? store.calm + second : 0;
+        const bool take = second && store.calm >= STORE_CALM;
+        if (soon >= store.least && !closing && !take) return;
         // (nothing reads or writes an expert here from now on: not the GPU, not the threads)
         CK(cudaStreamSynchronize(s));
         while (!adm_jobs.empty()) {
@@ -875,10 +885,12 @@
             if (store.coming == 0) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        store_close(free_gb);
+        store_close(free_gb, soon);
         for (auto& c : store.pieces)
             if (!c.gone && c.closed != 0) store_release(c);
-        if (take) store_reopen(*back);
+        if (!take) return;
+        store_reopen(*back);
+        store.watch.reset();
     }
     // a piece given back, taken again: its entries are free
     void store_reopen(ExpertStore::Piece& c) {

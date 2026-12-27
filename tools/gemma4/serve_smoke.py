@@ -1,11 +1,12 @@
 """tools/gemma4/serve_smoke.py - mantissa-gemma4 --serve, spoken to as serve/server.py does: a greedy request, the
 same conversation continued (its prompt starts as the first one's tokens: the engine goes on from its context), a
-sampled request, a STOP in the middle of one, and a
-thinking budget (think_budget / think_end).
+sampled request, a STOP in the middle of one, a thinking budget (think_budget / think_end), and the greedy answer read
+again after a longer text: the model must know its own words.
 
     python tools/gemma4/serve_smoke.py ENGINE MODEL PROMPT_IDS_FILE
-Prints each request's PP / DONE lines and its first tokens; exits 1 if a request ends without DONE or the continued
-conversation's prompt was not taken from the context (its PP line's last field: the position it started from).
+Prints each request's PP / DONE lines and its first tokens; exits 1 if a request ends without DONE, the continued
+conversation's prompt was not taken from the context (its PP line's last field: the position it started from) or the
+answer read again is the model's first choice for fewer than 9 tokens in 10.
 """
 import subprocess
 import sys
@@ -74,6 +75,23 @@ def main():
     if len(d) < 4 or d[3] != 101 or d[:3] != a[:3]:
         ok = False
         print("  the budget did not close the thinking")
+    # A decode pass runs as a CUDA graph captured at the first text's position: read at an earlier one next, it must not
+    # see the rows past its own (an MLA model's did: 65 first choices of 199)
+    print("the greedy answer read again, after a longer text:")
+    for skip, text in ((len(more), more + b), (len(ids), ids + a)):
+        p.stdin.write(f"PPL {skip} {','.join(map(str, text))}\n")
+        p.stdin.flush()
+        line = p.stdout.readline()
+        while line and not line.startswith(("PPL ", "ERR")):
+            line = p.stdout.readline()
+        print("  " + line.strip())
+        if not line.startswith("PPL "):
+            ok = False
+            break
+        hits, scored = map(int, line.split()[2:4])
+        if hits < 0.9 * scored:
+            ok = False
+            print(f"  only {hits} of its {scored} tokens are the model's first choice")
     p.stdin.write("QUIT\n")
     p.stdin.flush()
     p.wait(timeout=60)

@@ -1047,13 +1047,10 @@ struct SmallTraits {
 // NW warps per block and ROWS rows per block: NW = 4, ROWS = 1 (or 4 for small K) is the ncols = 1 layout and keeps
 // every column bitwise equal to a single-column call.
 template<typename F, int NCOLS, int NW, int ROWS>
-__launch_bounds__(NW * WARP, 1)
-__global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
-                                         const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+__device__ __forceinline__ void multi_rows(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                           float* __restrict__ y, int n_in, int n_out, int row0) {
     constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
     float tmp[NCOLS][ROWS] = {};
@@ -1089,6 +1086,62 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
             tmp[j][i] = warp_sum(tmp[j][i]);
             if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
         }
+    }
+}
+
+template<typename F, int NCOLS, int NW, int ROWS>
+__launch_bounds__(NW * WARP, 1)
+__global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
+                                         const Q81Block* __restrict__ x,
+                                         float* __restrict__ y, int n_in, int n_out) { STRATA_PDL_ENTRY();
+    multi_rows<F, NCOLS, NW, ROWS>(w, x, y, n_in, n_out, ROWS * int(blockIdx.x));
+}
+// The same over the rows of up to three matrices, one after another: block i takes the i-th group of ROWS rows.
+struct JoinedRows {
+    const void* w[3];
+    float* y[3];
+    int n_out[3], end[3];   // (end: the blocks up to this matrix's last)
+};
+// v[i] by comparison: an index known only at run time would first copy the whole struct to every thread's local memory.
+template<typename T>
+__device__ __forceinline__ T pick(const T (&v)[3], int i) { return i == 0 ? v[0] : i == 1 ? v[1] : v[2]; }
+template<typename F, int NCOLS, int NW, int ROWS>
+__launch_bounds__(NW * WARP, 1)
+__global__ void native_mmvq_join_kernel(JoinedRows m, const Q81Block* __restrict__ x, int n_in) { STRATA_PDL_ENTRY();
+    const int b = int(blockIdx.x), i = b < m.end[0] ? 0 : b < m.end[1] ? 1 : 2;
+    multi_rows<F, NCOLS, NW, ROWS>(static_cast<const typename F::Block*>(pick(m.w, i)), x, pick(m.y, i), n_in, pick(m.n_out, i),
+                                   ROWS * (b - (i == 0 ? 0 : i == 1 ? m.end[0] : m.end[1])));
+}
+template<typename F, int NCOLS>
+void launch_join_n(const MmvqPart* parts, int n, const Q81Block* x, int n_in, cudaStream_t s) {
+    const bool tall = n_in / F::DIV < F::BPI;   // (as launch_multi_n: WARPS rows a block)
+    JoinedRows m{};
+    int end = 0;
+    for (int i = 0; i < 3; ++i) {
+        const MmvqPart& p = parts[std::min(i, n - 1)];
+        m.w[i] = p.w;
+        m.y[i] = p.y;
+        m.n_out[i] = p.n_out;
+        if (i < n) end += tall ? (p.n_out + WARPS - 1) / WARPS : p.n_out;
+        m.end[i] = end;
+    }
+    const dim3 threads(WARP, WARPS);
+    if (tall) strata::kernels::pdl::launch(native_mmvq_join_kernel<F, NCOLS, WARPS, WARPS>, unsigned(end), threads, 0, s, m, x, n_in);
+    else strata::kernels::pdl::launch(native_mmvq_join_kernel<F, NCOLS, WARPS, 1>, unsigned(end), threads, 0, s, m, x, n_in);
+}
+template<typename F>
+bool launch_join(const MmvqPart* parts, int n, const void* x_q8_1, int n_in, int ncols, cudaStream_t s) {
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    switch (ncols) {
+        case 1: launch_join_n<F, 1>(parts, n, x, n_in, s); return true;
+        case 2: launch_join_n<F, 2>(parts, n, x, n_in, s); return true;
+        case 3: launch_join_n<F, 3>(parts, n, x, n_in, s); return true;
+        case 4: launch_join_n<F, 4>(parts, n, x, n_in, s); return true;
+        case 5: launch_join_n<F, 5>(parts, n, x, n_in, s); return true;
+        case 6: launch_join_n<F, 6>(parts, n, x, n_in, s); return true;
+        case 7: launch_join_n<F, 7>(parts, n, x, n_in, s); return true;
+        case 8: launch_join_n<F, 8>(parts, n, x, n_in, s); return true;
+        default: return false;
     }
 }
 
@@ -1533,6 +1586,33 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
         throw std::length_error("native MMVQ weight byte count overflows size_t");
     }
     return row_bytes * std::size_t(n_out);
+}
+
+bool native_mmvq_joins(int ggml_type, int n_in) noexcept {
+    if (n_in <= 0 || n_in % 32) return false;
+    switch (ggml_type) {
+    case 2: case 8: return true;
+    case 11: case 12: case 13: case 14: case 23: return n_in % 256 == 0;
+    default: return false;
+    }
+}
+
+bool native_mmvq_join(int ggml_type, const MmvqPart* parts, int n, const void* x_q8_1, int n_in, int ncols, void* stream) {
+    if (n < 1 || n > 3 || ncols < 1 || ncols > MAX_NCOLS || !native_mmvq_joins(ggml_type, n_in)) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool ok = false;
+    switch (ggml_type) {
+    case 2: ok = launch_join<SmallTraits<Q40Block, 4>>(parts, n, x_q8_1, n_in, ncols, s); break;
+    case 8: ok = launch_join<SmallTraits<Q80Block, 8>>(parts, n, x_q8_1, n_in, ncols, s); break;
+    case 11: ok = launch_join<Q3KTraits>(parts, n, x_q8_1, n_in, ncols, s); break;
+    case 12: ok = launch_join<Q4KTraits>(parts, n, x_q8_1, n_in, ncols, s); break;
+    case 13: ok = launch_join<Q5KTraits>(parts, n, x_q8_1, n_in, ncols, s); break;
+    case 14: ok = launch_join<Q6KTraits>(parts, n, x_q8_1, n_in, ncols, s); break;
+    case 23: ok = launch_join<IQ4XSTraits>(parts, n, x_q8_1, n_in, ncols, s); break;
+    default: break;
+    }
+    if (ok) launch_check();
+    return ok;
 }
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

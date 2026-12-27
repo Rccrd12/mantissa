@@ -13,7 +13,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LAUNCH = re.compile(r"pdl::launch\(\s*([A-Za-z_]\w*)")
+LAUNCH = re.compile(r"pdl::launch\(\s*(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)")
+BESIDE = re.compile(r'^#include "([\w.]+\.cuh)"', re.M)   # kernels in a header next to the file
 GLOBAL = re.compile(r"__global__\b")
 
 
@@ -60,12 +61,15 @@ def check(files) -> list[str]:
         if "pdl::launch(" not in src:
             continue
         bodies = kernel_bodies(src)
+        for h in BESIDE.findall(src):
+            if (beside := Path(f).parent / h).is_file():
+                bodies = kernel_bodies(beside.read_text(encoding="utf-8", errors="replace")) | bodies
         for m in LAUNCH.finditer(src):
             name = m.group(1)
             line = src.count("\n", 0, m.start()) + 1
             first = bodies.get(name)
             if first is None:
-                errors.append(f"{f}:{line}: pdl::launch of {name}, which is not defined in this file")
+                errors.append(f"{f}:{line}: pdl::launch of {name}, which is not defined in this file or a header beside it")
             elif not first.startswith("STRATA_PDL_ENTRY()"):
                 errors.append(f"{f}:{line}: {name} is launched with PDL but does not start with STRATA_PDL_ENTRY()")
     return errors

@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 namespace strata::moe {
@@ -53,7 +54,7 @@ struct GroupLayer {
 };
 
 // Group g.  weights(down): its experts' up or down matrices, l.stride apart, asked for just before their product.
-// act(rows): l.hidden [rows][n_ff] from l.up [rows][n_up], on stream s
+// act(rows): l.hidden [rows][n_ff] from l.up [rows][n_up], on stream s; or, true, l.hq from it already
 template <class Weights, class Act>
 void run_group_of(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const Group& g, Weights&& weights, Act&& act, cudaStream_t s) {
     namespace mq = strata::prefill::mmq;
@@ -64,8 +65,10 @@ void run_group_of(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const
     pr.w = weights(false); pr.type = l.up_type; pr.w_rows = l.n_up; pr.w_cols = l.n_embd;
     pr.xq = l.xq; pr.dst = l.up; pr.ld_dst = l.n_up;
     ctx.run(pr, s);
-    act(g.rows);
-    mq::quantize(l.hidden, nullptr, l.hq, l.down_type, l.n_ff, l.n_ff, g.rows, s);
+    bool rounded = false;
+    if constexpr (std::is_same_v<decltype(act(g.rows)), bool>) rounded = act(g.rows);
+    else act(g.rows);
+    if (!rounded) mq::quantize(l.hidden, nullptr, l.hq, l.down_type, l.n_ff, l.n_ff, g.rows, s);
     pr.w = weights(true); pr.type = l.down_type; pr.w_rows = l.n_embd; pr.w_cols = l.n_ff;
     pr.xq = l.hq; pr.dst = l.down; pr.ld_dst = l.n_embd;
     ctx.run(pr, s);
