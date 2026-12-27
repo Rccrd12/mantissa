@@ -2903,15 +2903,29 @@ struct Engine : RowBufs {
         mvb(l.o, bo, mix_b, T);
     }
 
+    // T tokens' rows of the caches at positions p .. alone, from x_b: what later tokens read of them
+    void mqa_keys(Layer& l, int T, int p) {
+        const int most = T > GROUP_FROM && t_conv ? pch : T;   // (as many as the mixers' buffers take)
+        for (int c = 0; c < T; c += most) {
+            const int n = std::min(most, T - c);
+            mvb({{&l.k, bk}, {&l.v, bv}, {&l.ik, ba}}, x_b + (size_t) c * E, n);
+            mqa_rows(l, n, p + c);
+        }
+    }
+    // the caches' rows of T tokens at p .., from their projections in bk, bv and ba (bb: room)
+    void mqa_rows(Layer& l, int T, int p) {
+        k_to_f16<<<nblk((long) T * head), TB, 0, s>>>(bk, l.Kc + (size_t) p * head, T * head);
+        k_to_f16<<<nblk((long) T * head), TB, 0, s>>>(bv, l.Vc + (size_t) p * head, T * head);
+        k_layernorm<<<dim3(1, T), 128, 0, s>>>(ba, l.ik_norm, l.ik_norm_b, bb, idx_dim, ln_eps, idx_dim, idx_dim);
+        k_to_f16<<<nblk((long) T * idx_dim), TB, 0, s>>>(bb, l.IKc + (size_t) p * idx_dim, T * idx_dim);
+    }
+
     // mqa_batch for a prompt's batch: the caches' rows written in one launch each, then the attention of up to tc
     // tokens at once (each token a row of blocks; scores, indexer scores and keep side by side in p_attn).  Each token's
     // operations are the ones mqa_batch's token loop gives it
     void mqa_prompt(Layer& l, int T, int p, const float* xb, float* mixo) {
         const int nq = n_head * head;
-        k_to_f16<<<nblk((long) T * head), TB, 0, s>>>(bk, l.Kc + (size_t) p * head, T * head);
-        k_to_f16<<<nblk((long) T * head), TB, 0, s>>>(bv, l.Vc + (size_t) p * head, T * head);
-        k_layernorm<<<dim3(1, T), 128, 0, s>>>(ba, l.ik_norm, l.ik_norm_b, bb, idx_dim, ln_eps, idx_dim, idx_dim);
-        k_to_f16<<<nblk((long) T * idx_dim), TB, 0, s>>>(bb, l.IKc + (size_t) p * idx_dim, T * idx_dim);
+        mqa_rows(l, T, p);
         const float scale = 1.0f / std::sqrt((float) head), isc = 1.0f / std::sqrt((float) (idx_dim * idx_heads));
         const int last = p + T;   // (the batch's last token reads this many positions)
         // (attn_idx: a token's scores a row of its top k, not of every position - more tokens at once at long contexts)
@@ -3841,10 +3855,37 @@ struct Engine : RowBufs {
         if (pf_q.ready()) pf_q.drop_all();
         std::fill(pf_whole.begin(), pf_whole.end(), 0);
     }
-    // T tokens' input rows, at positions p .., into every one of their streams, from the pass's token c on
-    uint8_t* h_embs = nullptr;         // [PMAX] their rows of the table
+    uint8_t* h_embs = nullptr;         // [PMAX] a pass's rows of the table
     int embs_end = 0;                  // (after the last ones written)
     cudaEvent_t embs_ev = nullptr;     // (which are on the GPU)
+    // T tokens' rows of the table to out, in the stream's order, by way of the pinned rows from c on (y_b on the GPU).  False
+    // for a generated token's few, for an image's among them and for a type the GPU doesn't take: input_rows has those
+    // (the rows as the file has them, dequantized where they are read: as floats by way of the host the GPU waited a quarter
+    // of a second in a prompt of 6,000 tokens)
+    bool table_rows(const int* toks, int T, int p, int c, float* out) {
+        if (T <= GRAPH_T || !k::embed_supported(embd->type)) return false;
+        for (int t = 0; t < T; ++t)
+            if (row_at(p + t)) return false;
+        const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
+        const uint8_t* base = g->tensor_data(*embd);
+        // (pinned: a copy from memory of the host's own may still be reading it when the call returns)
+        if (!h_embs) {
+            CK(cudaMallocHost(&h_embs, (size_t) PMAX * rb));
+            CK(cudaEventCreateWithFlags(&embs_ev, cudaEventDisableTiming));
+        }
+        if (c < embs_end) CK(cudaEventSynchronize(embs_ev));
+        embs_end = c + T;
+        uint8_t* raw = h_embs + (size_t) c * rb;
+        // (from the mapped file, on the lane's threads: a row that isn't in the RAM yet is a wait for the disk)
+        const auto row = [&](int t) { std::memcpy(raw + (size_t) t * rb, base + (size_t) toks[t] * rb, rb); };
+        if (lane && pool) pool->run((T + 3) / 4, [&](int i) { for (int t = i * 4; t < std::min(T, i * 4 + 4); ++t) row(t); });
+        else for (int t = 0; t < T; ++t) row(t);
+        CK(cudaMemcpyAsync(y_b, raw, (size_t) T * rb, cudaMemcpyHostToDevice, s));
+        CK(cudaEventRecord(embs_ev, s));
+        k::iq_dequant_f32(embd->type, y_b, (int64_t) T * E, out, s);
+        return true;
+    }
+    // T tokens' input rows, at positions p .., into every one of their streams, from the pass's token c on
     void put_streams(const int* toks, int T, int p, int c = 0) {
         for (int t = 0; t < T; ++t)
             if (toks[t] < 0 || toks[t] >= n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
@@ -3853,31 +3894,7 @@ struct Engine : RowBufs {
             for (int st = 0; st < n_stream; ++st)
                 CK(cudaMemcpy2DAsync(streams_at(c) + (size_t) st * E, w * n_stream, x_b, w, w, T, cudaMemcpyDeviceToDevice, s));
         };
-        const auto given = [&] {
-            for (int t = 0; t < T; ++t)
-                if (row_at(p + t)) return true;
-            return false;
-        };
-        if (T > GRAPH_T && k::embed_supported(embd->type) && !given()) {
-            // (the table's rows as the file has them, dequantized where they are read: as floats by way of the host the GPU
-            // waited a quarter of a second in a prompt of 6,000 tokens)
-            const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
-            const uint8_t* base = g->tensor_data(*embd);
-            // (pinned: a copy from memory of the host's own may still be reading it when the call returns)
-            if (!h_embs) {
-                CK(cudaMallocHost(&h_embs, (size_t) PMAX * rb));
-                CK(cudaEventCreateWithFlags(&embs_ev, cudaEventDisableTiming));
-            }
-            if (c < embs_end) CK(cudaEventSynchronize(embs_ev));
-            embs_end = c + T;
-            uint8_t* raw = h_embs + (size_t) c * rb;
-            // (from the mapped file, on the lane's threads: a row that isn't in the RAM yet is a wait for the disk)
-            const auto row = [&](int t) { std::memcpy(raw + (size_t) t * rb, base + (size_t) toks[t] * rb, rb); };
-            if (lane && pool) pool->run((T + 3) / 4, [&](int i) { for (int t = i * 4; t < std::min(T, i * 4 + 4); ++t) row(t); });
-            else for (int t = 0; t < T; ++t) row(t);
-            CK(cudaMemcpyAsync(y_b, raw, (size_t) T * rb, cudaMemcpyHostToDevice, s));
-            CK(cudaEventRecord(embs_ev, s));
-            k::iq_dequant_f32(embd->type, y_b, (int64_t) T * E, x_b, s);
+        if (table_rows(toks, T, p, c, x_b)) {
             spread();
             return;
         }
@@ -4171,7 +4188,7 @@ struct Engine : RowBufs {
     // the same, a launch at a time
     void mtp_layers(const int* toks, const float* hin, int T, int q0, bool want_logits) {
         Layer& l = L[mtp_li];
-        {
+        if (!table_rows(toks, T, q0 + 1, embs_end + T <= PMAX ? embs_end : 0, m_e)) {
             std::vector<float> rows((size_t) T * E);
             input_rows(toks, T, q0 + 1, rows.data(), E);
             CK(cudaMemcpyAsync(m_e, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, s));
@@ -4181,13 +4198,13 @@ struct Engine : RowBufs {
         k_rms_rows<<<T, TB, 0, s>>>(hin, l.hnorm, m_cat + E, E, eps, (size_t) 2 * E);
         mvb(l.eh_proj, m_cat, m_h0, T);
         rms(m_h0, l.attn_norm, x_b, E, T);
+        // (only the last row's output is ever read - the next guess, or the guess after it - and nothing at all when
+        // the head only follows the trunk: the rows before it need only their keys and values. Their attention and their
+        // mixture of experts, each row its own 10 experts on the CPU, were most of the head's cost when it caught up on a
+        // prompt or after resting)
+        if (!want_logits) return mqa_keys(l, T, q0);
         rms(m_h0, l.pre_exp_norm, sc_b, E, T);
         mqa_batch(l, T, q0);
-        // (only the last row's output is ever read - the next guess, or the guess after it - and nothing at all when
-        // the head only follows the trunk: the rows before it need only their keys and values, which the attention
-        // wrote. Their mixture of experts, each row its own 10 experts on the CPU, was most of the head's cost when it
-        // caught up on a prompt or after resting)
-        if (!want_logits) return;
         const size_t last = (size_t) (T - 1) * E;
         CK(cudaMemcpyAsync(m_h1, m_h0 + last, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
         k_add<<<nblk((long) E), TB, 0, s>>>(m_h1, mix_b + last, E);
