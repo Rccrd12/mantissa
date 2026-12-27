@@ -4572,7 +4572,7 @@ struct Engine : RowBufs {
         k_add<<<nblk((long) E), TB, 0, s>>>(m_h1, f_b, E);
         rms(m_h1, l.head_norm, m_out + last, E, 1);
         const int nv = std::min(mtp_vocab, n_vocab);
-        head_lin(m_out + last, logits, 1, nv);   // (the first nv rows, one after another)
+        head_lin(m_out + last, logits, 1, nv, GUESS_WANT);   // (the first nv rows, one after another)
         h_dlog.resize(nv);
         CK(cudaMemcpyAsync(h_dlog.data(), logits, (size_t) nv * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
@@ -4684,6 +4684,42 @@ struct Engine : RowBufs {
 
 #include "guess_round.inc"
 
+    // what the app's own sampling keeps of a row of logits (temperature 0.7, top-p 0.95), the likeliest first
+    static std::vector<std::pair<int, double>> usual(const float* lg, int n) {
+        std::vector<int> ids;
+        g4cpu::largest(lg, n, 64, ids);
+        std::vector<std::pair<int, double>> r;
+        double all = 0, sum = 0;
+        for (int i : ids) r.emplace_back(i, std::exp(((double) lg[i] - lg[ids[0]]) / 0.7)), all += r.back().second;
+        size_t k = 0;
+        while (k < r.size() && sum < 0.95 * all) sum += r[k++].second;
+        r.resize(k);
+        for (auto& x : r) x.second /= sum;
+        return r;
+    }
+    // how often a draw from p is the one from q: their likeliest-first shares under the same random number, the same noise on
+    // every token (the largest of log p + noise), and the most that any rule gives
+    static void drawn_alike(const std::vector<std::pair<int, double>>& p, const std::vector<std::pair<int, double>>& q, double* sum) {
+        double a = 0;
+        for (const auto& [i, x] : p) {
+            double b = 0, most = 0;
+            for (const auto& [j, y] : q) {
+                if (i == j) {
+                    sum[0] += std::max(0.0, std::min(a + x, b + y) - std::max(a, b));
+                    sum[2] += std::min(x, y);
+                    for (const auto& [k, z] : p) {
+                        const auto it = std::find_if(q.begin(), q.end(), [&, k = k](const auto& o) { return o.first == k; });
+                        most += std::max(z / x, it == q.end() ? 0.0 : it->second / y);
+                    }
+                    for (const auto& [k, z] : q)
+                        if (std::none_of(p.begin(), p.end(), [&, k = k](const auto& o) { return o.first == k; })) most += z / y;
+                    sum[1] += 1 / most;
+                }
+                b += y;
+            }
+            a += x;
+        }
+    }
     // --check-guesses: the text's last n tokens a step at a time, and the three the head would guess before each.  How often
     // they are the text's own (each where the ones before it were), whatever their confidence, and the trunk's own choice
     void guess_check(const std::vector<int>& toks, int n) {
@@ -4693,7 +4729,7 @@ struct Engine : RowBufs {
         prefill(toks.data(), from, 0);
         const int nv = std::min(mtp_vocab, n_vocab);
         long tried[3] = {}, held[3] = {}, top = 0, reach = 0, bin_n[10] = {}, bin_ok[10] = {};
-        double chance = 0, ms = 0;
+        double chance = 0, ms = 0, hot = 0, alike[3] = {};
         for (int q = from; q + 3 < end; ++q) {
             int g[3];
             float conf[3];
@@ -4702,6 +4738,7 @@ struct Engine : RowBufs {
             mtp_step(pend_tok.data(), m_hin, pend_n, pend_pos, true);
             g[0] = guess_of(conf[0]);
             ms += (now_s() - t0) * 1e3;
+            const auto mine = usual(dlog, nv);
             for (int j = 1; j < 3; ++j) {
                 CK(cudaMemcpyAsync(m_hin, m_out + (size_t) m_out_row * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
                 mtp_step(g + j - 1, m_hin, 1, q - 1 + j, true);
@@ -4718,6 +4755,9 @@ struct Engine : RowBufs {
             double all = 0;
             for (int i = 0; i < n_vocab; ++i) all += std::exp((double) lg[i] - lg[best]);
             chance += std::exp((double) lg[g[0]] - lg[best]) / all;
+            const auto its = usual(lg, n_vocab);
+            for (const auto& [i, x] : its) hot += i == g[0] ? x : 0;
+            drawn_alike(its, mine, alike);
             top += g[0] == best;
             reach += toks[q + 1] < nv;
             ++bin_n[b];
@@ -4733,6 +4773,9 @@ struct Engine : RowBufs {
                     "%.1f%%, its chance there %.3f; %.1f%% of the text in the head's %d words; %d experts, %.2f ms a guess\n", held[0], tried[0],
                     100 * held[0] / all, 100.0 * held[1] / std::max(1L, tried[1]), 100.0 * held[2] / std::max(1L, tried[2]), 100 * top / all,
                     chance / all, 100 * reach / all, nv, mtp_used, ms / all);
+        std::printf("guesses at temperature 0.7 and top-p 0.95: the likeliest word is the one drawn %.1f%% of the times; a word drawn from the "
+                    "head's own chances %.1f%% with the trunk's random number, %.1f%% with the same noise on every word, %.1f%% at most\n",
+                    100 * hot / all, 100 * alike[0] / all, 100 * alike[1] / all, 100 * alike[2] / all);
         std::printf("guesses by confidence, how many held (of):");
         for (int b = 0; b < 10; ++b) std::printf(" %.1f %.0f%% (%ld)", b / 10.0, 100.0 * bin_ok[b] / std::max(1L, bin_n[b]), bin_n[b]);
         std::printf("\n");

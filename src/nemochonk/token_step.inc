@@ -251,7 +251,7 @@
     static constexpr int HEAD_WANT = 8192, GUESS_WANT = 2048;
     bool every_score = false;     // (a run that writes the scores out or compares them)
     uint32_t* head_counts = nullptr;
-    void head_lin(const float* xin, float* yout, int T, int n_out) {
+    void head_lin(const float* xin, float* yout, int T, int n_out, int want = HEAD_WANT) {
         const bool two = head_w.type == nemo::Q6_K_TILES || head_w.type == nemo::Q5_K_TILES;
         if (!two && !trunk_has(head_w)) {
             for (int c = 0; c < T; c += 8) {
@@ -266,7 +266,7 @@
             nemo::trunk_quant(xin + (size_t) c * head_w.n_in, false, trunk_q, trunk_s, head_w.n_in, nc, s);
             float* y = yout + (size_t) c * n_out;
             const nemo::TrunkMat w{head_w.p, head_w.type, head_w.n_in, n_out};
-            if (two) nemo::trunk_head(w, trunk_q, trunk_s, every_score ? n_out : n_out < n_vocab ? GUESS_WANT : HEAD_WANT, y, nc, head_counts, s);
+            if (two) nemo::trunk_head(w, trunk_q, trunk_s, every_score ? n_out : want, y, nc, head_counts, s);
             else nemo::trunk_lin(w, trunk_q, trunk_s, y, nc, s);
         }
     }
