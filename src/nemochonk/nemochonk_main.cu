@@ -84,6 +84,7 @@
 #include "expert_kernels.hpp"
 #include "trunk_kernels.hpp"
 #include "guess_policy.hpp"
+#include "ram_watch.hpp"
 #include "slot_plan.hpp"
 
 namespace k = strata::kernels;
@@ -4905,7 +4906,7 @@ int main(int argc, char** argv) {
         std::string line;
         {
             std::unique_lock<std::mutex> lk(qm);
-            while (!qcv.wait_for(lk, std::chrono::seconds(1), [&] { return eof || !lines.empty(); })) {
+            while (!qcv.wait_for(lk, std::chrono::milliseconds(250), [&] { return eof || !lines.empty(); })) {
                 lk.unlock();
                 e.store_idle();
                 lk.lock();
