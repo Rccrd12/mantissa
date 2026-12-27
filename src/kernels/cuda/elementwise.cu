@@ -207,9 +207,10 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 }
 
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
-// pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
+// pool leaves those alone, and +0.0 is written there or nothing): block = row, the plan's hit rows `dst[0, *count)`.
 __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
-                                             const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count) { STRATA_PDL_ENTRY();
+                                             const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
+                                             bool zero) { STRATA_PDL_ENTRY();
     const int row = blockIdx.x;
     __shared__ int hit;
     if (threadIdx.x == 0) {
@@ -221,6 +222,7 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     __syncthreads();
     float4* d = dst + (int64_t) row * row4;
     if (hit) {
+        if (!zero) return;   // (the row holds the GPU's own result already)
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
         const volatile float4* sr = src + (int64_t) row * row4;
@@ -228,14 +230,14 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     }
 }
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
-                           const int32_t* count, void* stream) {
+                           const int32_t* count, void* stream, bool zero) {
     if (rows <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
         std::fprintf(stderr, "copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
     strata::kernels::pdl::launch(copy_rows_from_mapped_kernel, (unsigned) rows, 128, 0, (cudaStream_t) stream,
-        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count);
+        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, zero);
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;

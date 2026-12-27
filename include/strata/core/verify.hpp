@@ -183,6 +183,8 @@ public:
 
 private:
     bool capture(int T, bool ar, std::string& err);
+    bool own_plan() const;     ///< the VRAM groups' plan is made on the device from own_res_, not waited for
+    bool send_residency(std::string& err);
     bool all_resident_now();   ///< set_residency's table has every expert of the window's layers in VRAM
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
@@ -233,6 +235,7 @@ private:
     cudaGraphExec_t exec_[2][9] = {};    ///< by no_pcie_, then by the window's rows
     cudaGraphExec_t exec_ar_[9] = {};    ///< the all-resident windows (set_residency)
     const int32_t* host_res_ = nullptr;  ///< set_residency
+    std::vector<int32_t> sent_res_;      ///< own_res_'s contents
     bool ar_said_ = false;               ///< the first all-resident window's line is printed
     bool ar_broken_ = false;             ///< a window found the device table behind the host's: doorbell from then on
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   ///< resident_plan's flag (mapped)
@@ -287,6 +290,8 @@ private:
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
+    int32_t* pool_plan_ = nullptr;                                // the pool's, where plan_ is the device's own
+    int32_t* own_res_ = nullptr;                                  // [n_layers * n_expert] slot or -1
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses
     static constexpr int64_t kStagingBlobs = 16;
     uint8_t* hit_xq_ = nullptr;

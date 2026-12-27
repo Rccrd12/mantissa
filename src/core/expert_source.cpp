@@ -654,7 +654,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const int64_t n = n_tok * k;
     int32_t kind[128];                     // per entry: -1 CPU, 0 VRAM, 1 PCIe
     auto cp = std::chrono::steady_clock::now();   // (the plan's publish starts here; set again below when there is one)
-    if (d.plan != nullptr && n <= 128 && n <= d.plan->cap) {
+    const bool told = d.plan != nullptr && n <= 128 && n <= d.plan->cap;   // the GPU knows which rows are its own
+    if (told) {
         int64_t distinct[128], first_of[128];
         int nd = 0, nmiss = 0;
         for (int64_t i = 0; i < n; ++i) {
@@ -793,7 +794,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             if (kind[i] >= 0) {             // a VRAM hit or a PCIe row: the GPU computes it
                 if (kind[i] == 0) ++d.cache_hits;
-                std::memset(row, 0, (size_t) H * sizeof(float));
+                if (!told) std::memset(row, 0, (size_t) H * sizeof(float));   // (else no one reads it)
                 continue;
             }
             ++d.cache_refused;

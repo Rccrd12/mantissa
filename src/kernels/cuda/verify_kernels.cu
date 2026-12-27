@@ -448,6 +448,7 @@ resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_
                      const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                      int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) { STRATA_PDL_ENTRY();
     constexpr int NT = kResidentPlanThreads, NW = NT / 32;
+    const bool holes = plan_err == nullptr;   // an entry whose expert is not resident is left out
     __shared__ int32_t s_ids[NT];
     __shared__ int s_excl[NT];
     __shared__ int s_wsum[NW];
@@ -460,7 +461,7 @@ resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_
         eid = ids[tid];
         s_ids[tid] = eid;
         slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if (slot < 0) atomicOr(&s_bad, 1);
+        if (slot < 0 && !holes) atomicOr(&s_bad, 1);
     }
     __syncthreads();
     if (s_bad) {   // (uniform across the block)
@@ -474,14 +475,15 @@ resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_
         return;
     }
     int first_j = tid, rank = 0, same = 0;
-    if (tid < n)
+    const bool in = tid < n && slot >= 0;
+    if (in)
         for (int j = 0; j < n; ++j)
             if (s_ids[j] == eid) {
                 if (j < first_j) first_j = j;
                 if (j < tid) ++rank;
                 ++same;
             }
-    const bool is_first = tid < n && first_j == tid;
+    const bool is_first = in && first_j == tid;
     const int pack = is_first ? ((same << 16) | 1) : 0;   // (entries << 16) | groups, both <= 128
     const int lane = tid & 31, warp = tid >> 5;
     int pref = pack;
@@ -510,18 +512,19 @@ resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_
         ptr[t & 0xffff] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[t & 0xffff] = t >> 16;
     }
-    if (tid < n) {
+    if (in) {
         const int at = (before(first_j) >> 16) + rank;
         dst[at] = tid;
         tok[at] = tid / k;
     }
     if (tid == 0) {
-        int groups = 0;
-        for (int w = 0; w < NW; ++w) groups += s_wsum[w] & 0xffff;
-        start[groups] = n;
-        start2[0] = n;
+        int all = 0;
+        for (int w = 0; w < NW; ++w) all += s_wsum[w];
+        const int groups = all & 0xffff, entries = all >> 16;
+        start[groups] = entries;
+        start2[0] = entries;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = entries;
         counts[2] = 0;
     }
 }

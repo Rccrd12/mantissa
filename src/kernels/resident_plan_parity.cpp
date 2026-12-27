@@ -42,6 +42,7 @@ void host_plan(const std::vector<int32_t>& ids, int k, const std::vector<int32_t
     for (int i = 0; i < n; ++i) {
         if (first[i] != i) continue;
         const int32_t slot = res[ids[i]];
+        if (slot < 0) continue;   // (the pool's)
         ptr[groups] = base + (off ? (*off)[slot] : (unsigned long long) slot * blob);
         start[groups] = entries;
         for (int m = i; m < n; ++m)
@@ -76,13 +77,14 @@ int main() {
     const auto* base = (const uint8_t*) (uintptr_t) 0x7f0000000000ull;   // never read: the plan only computes from it
     std::mt19937 rng(1234);
     int fails = 0, cases = 0;
+    for (const bool holes : {false, true})
     for (int k : {8, 10})
         for (int T = 1; T <= 8; ++T)
             for (int rep = 0; rep < 40; ++rep) {
                 const int n = T * k;
                 const int64_t capx = (rep & 1) ? (int64_t) 8 * k : (int64_t) T * k;   // the window's width or a wider one
                 std::vector<int32_t> res(NE);
-                for (int e = 0; e < NE; ++e) res[e] = (int32_t) ((e * 37 + rep) % NSLOT);
+                for (int e = 0; e < NE; ++e) res[e] = holes && (rep == 0 || rng() % 4 == 0) ? -1 : (int32_t) ((e * 37 + rep) % NSLOT);
                 std::vector<int32_t> ids(n);
                 const int hot = 1 + (int) (rng() % 12);   // a few hot experts: repeats across the tokens
                 for (int i = 0; i < n; ++i) ids[i] = (int32_t) ((rng() % 3) ? rng() % hot : rng() % NE);
@@ -93,7 +95,7 @@ int main() {
                 CK(cudaMemcpy(d_res, res.data(), NE * 4, cudaMemcpyHostToDevice));
                 CK(cudaMemcpy(d_pl, got.data(), got.size() * 4, cudaMemcpyHostToDevice));
                 strata::kernels::resident_plan(d_ids, n, k, d_res, NE, base, by_off ? d_off : nullptr, (long long) blob,
-                                               d_pl, capx, nullptr, m_err);
+                                               d_pl, capx, nullptr, holes ? nullptr : m_err);
                 CK(cudaDeviceSynchronize());
                 CK(cudaMemcpy(got.data(), d_pl, got.size() * 4, cudaMemcpyDeviceToHost));
                 ++cases;

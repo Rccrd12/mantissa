@@ -294,6 +294,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>((uint64_t) plan_i32_ + 16);
+        pool_plan_ = b.take<int32_t>((uint64_t) plan_i32_ + 16);
+        own_res_ = b.take<int32_t>((uint64_t) (g.n_layers * g.n_expert));
         for (const auto& [n, sg] : strata::kernels::cpu::expert_layout().signs) (void) strata::kernels::rotation_signs(sg.data(), n);
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
@@ -464,6 +466,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         }
     }
 
+    const bool own_plan = !ar && this->own_plan();
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l) -> bool {
         const int n = T;
@@ -729,6 +732,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         } else {
             doorbell_publish(xm, ids_, w_, (int64_t) n * N, (int64_t) n * K, m_x_,
                              m_ids_, m_w_, m_seq_, cs);
+            // the layer's own experts, from the table on the device: they start without the pool's answer
+            if (own_plan)
+                resident_plan(ids_, n * (int) K, (int) K, own_res_ + l * g.n_expert, (int) g.n_expert,
+                              hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                              plan_, (long long) max_t_ * K, cs, nullptr);
         }
         stamp(l, 17);
         {
@@ -769,7 +777,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         int32_t* pl = plan_;
         if (ar) {
             // (the plan is pre()'s, on the device)
-        } else {
+        } else if (!own_plan) {
             wait_flag_ge(m_flagA_, ring, cs);                  // the pool published this layer's GPU plan
             copy_i32_from_mapped(pl, m_plan_, plan_i32_, cs);
         }
@@ -780,21 +788,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         const int32_t* p_tok = p_dst + capx;
         const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
         const unsigned long long* p_ptr = (const unsigned long long*) (pl + ptr_off);
-        const unsigned long long* p_ptr2 = p_ptr + capx;
-        const int32_t* p_start2 = pl + ptr_off + 4 * capx;
-        float* hit_out = hit_out_;
+        // the PCIe share is the pool's to choose: its groups and every row of the GPU's come from its plan
+        const int32_t* p2 = own_plan && !ar && !no_pcie_ ? pool_plan_ : pl;
+        const int32_t* p2_counts = p2;
+        const int32_t* p2_dst = p2 + 4 + capx + 1;
+        const int32_t* p2_tok = p2_dst + capx;
+        const unsigned long long* p_ptr2 = (const unsigned long long*) (p2 + ptr_off) + capx;
+        const int32_t* p_start2 = p2 + ptr_off + 4 * capx;
+        // (with the device's own plan the groups write the parts themselves, as in the all-resident window)
+        float* hit_out = own_plan ? parts_ : hit_out_;
         const auto& lay = strata::kernels::cpu::expert_layout();
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging
-        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, float* out) -> bool {
+        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* g_dst,
+                           const int32_t* g_tok, float* out) -> bool {
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.u_type, f.d_type, f.n_embd, f.n_ff);
                 L.h_signs = rotation_signs(f.d_signs, f.n_ff);
-                return native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,   // false, no std::exit
+                return native_expert_grouped(L, gp, gs, gn, g_dst, g_tok, cap, cap,   // false, no std::exit
                                              nat_xq_, hit_scratch_, out, cs);
             } else {
-                moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_,
+                moe_grouped_s2(gp, gs, gn, g_dst, g_tok, cap, cap, hit_xq_,
                                hit_xs_, hit_scratch_, out, cs);
             }
             return true;   // launched
@@ -802,7 +817,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         if (ar) {
             // every row is a VRAM expert's: the grouped kernel writes the parts themselves - the doorbell window's
             // +0.0 rows plus the same results, without the flags, the mapped copies and the add
-            if (!grouped(p_ptr, p_start, p_counts, parts_)) {
+            if (!grouped(p_ptr, p_start, p_counts, p_dst, p_tok, parts_)) {
                 err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
                 return false;
             }
@@ -813,8 +828,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             // the VRAM groups do not read
             const bool side = !no_pcie_ && side_ != nullptr;
             auto stage_share = [&](cudaStream_t st, int blocks) {
-                fetch_blobs(p_ptr2, p_counts + 2, staging_, (int64_t) lay.blob_bytes(l), (int) kStagingBlobs, st, blocks);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, staging_, (int64_t) lay.blob_bytes(l), st);
+                if (own_plan) {
+                    wait_flag_ge(m_flagA_, ring, st);          // the pool published this layer's plan
+                    copy_i32_from_mapped(pool_plan_, m_plan_, plan_i32_, st);
+                }
+                fetch_blobs(p_ptr2, p2_counts + 2, staging_, (int64_t) lay.blob_bytes(l), (int) kStagingBlobs, st, blocks);
+                rebase_ptrs((unsigned long long*) p_ptr2, p2_counts + 2, staging_, (int64_t) lay.blob_bytes(l), st);
             };
             if (side) {
                 cudaEventRecord(ev_fork_, cs);
@@ -822,7 +841,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 stage_share(side_, side_blocks_);
                 cudaEventRecord(ev_join_, side_);
             }
-            if (!grouped(p_ptr, p_start, p_counts, hit_out)) {   // (the PCIe call below has the same types: it cannot fail then)
+            if (!grouped(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out)) {   // (the PCIe call below has the same types: it cannot fail then)
                 err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
                 return false;
             }
@@ -831,15 +850,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 if (side) cudaStreamWaitEvent(cs, ev_join_, 0);
                 else stage_share(cs, 0);
                 stamp(l, 21);
-                grouped(p_ptr2, p_start2, p_counts + 2, hit_out);
+                grouped(p_ptr2, p_start2, p2_counts + 2, p2_dst, p2_tok, hit_out);
             }
             stamp(l, 22);
             wait_flag_ge(m_flag_, ring, cs);                   // the CPU's share is in the mapped rows
             stamp(l, 23);
-            // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
-            copy_rows_from_mapped(parts_, m_ymiss_, (int64_t) n * K, N, p_dst,
-                                  p_counts + 1, cs);
-            moe_hit_add(parts_, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            // only the CPU rows cross PCIe (p2_dst[0, counts[1]) = the GPU's own rows)
+            copy_rows_from_mapped(parts_, m_ymiss_, (int64_t) n * K, N, p2_dst, p2_counts + 1, cs, !own_plan);
+            if (!own_plan) moe_hit_add(parts_, hit_out, p2_dst, p2_counts + 1, cap, N, cs);
         }
         if (n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
             try {
@@ -1106,6 +1124,30 @@ bool Verifier::capture_commit(std::string& err) {
     return true;
 }
 
+// MANTISSA_OWN_PLAN=0: a window's VRAM groups wait for the pool's plan of the layer, as they did.
+bool Verifier::own_plan() const {
+    static const bool on = [] {
+        const char* e = std::getenv("MANTISSA_OWN_PLAN");
+        return e == nullptr || *e != '0';
+    }();
+    return on && host_res_ != nullptr && hits_.cache_base != nullptr && g_ != nullptr && lb_ == 0 && le_ == g_->n_layers &&
+           next_ == nullptr && (hits_.slot_off == nullptr || slot_off_d_ != nullptr) && (int64_t) max_t_ * ss_->k <= 128;
+}
+
+// The verifier's own copy of the residency table, which nothing else writes: as the pool will read the host's in this
+// window, an eviction of a moment ago included.
+bool Verifier::send_residency(std::string& err) {
+    const size_t n = (size_t) (g_->n_layers * g_->n_expert);
+    if (sent_res_.size() == n && std::memcmp(sent_res_.data(), host_res_, n * sizeof(int32_t)) == 0) return true;
+    sent_res_.assign(host_res_, host_res_ + n);
+    if (cudaMemcpyAsync(own_res_, sent_res_.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        sent_res_.clear();
+        err = "verify: the residency table's upload failed";
+        return false;
+    }
+    return true;
+}
+
 bool Verifier::all_resident_now() {
     if (ar_broken_ || host_res_ == nullptr || g_ == nullptr || lb_ != 0 || le_ != g_->n_layers || next_ != nullptr)
         return false;
@@ -1131,6 +1173,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool ar = all_resident_now();
     tapc_last_ = false;
     if (!capture(T, ar, err) || !capture_commit(err)) return false;
+    if (!ar && own_plan() && !send_residency(err)) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
