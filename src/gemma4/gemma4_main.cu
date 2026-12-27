@@ -1744,9 +1744,8 @@ struct Engine {
         return w;
     }
 
-    // A weight as Q4_0, whatever the file's type (rows of whole 32s): each row's values in 32-value blocks, the scale
-    // the block's largest magnitude over -8, as ggml's quantize_row_q4_0.  For the MTP drafter's head, whose guesses
-    // the target checks anyway: half a Q8_0 head's bytes read a guess.
+    // A weight as Q4_0, whatever the file's type (rows of whole 32s).  For the MTP drafter's head, whose guesses the
+    // target checks anyway: half a Q8_0 head's bytes read a guess.
     DW upload_q4_0(const std::string& name) {
         const strata::TensorInfo* t = T(name, true);
         if (t->shape.size() != 2 || t->shape[0] % 32 != 0) return upload_w(name);
@@ -1760,20 +1759,7 @@ struct Engine {
         for (int r = 0; r < w.n_out; ++r) {
             if (!dequant_row((int) t->type, g->tensor_data(*t) + (size_t) r * rb_in, w.n_in, row.data()))
                 return upload_w(name);
-            uint8_t* o = q.data() + (size_t) r * rb;
-            for (int b0 = 0; b0 < w.n_in; b0 += 32, o += 18) {
-                float amax = 0, mx = 0;
-                for (int i = 0; i < 32; ++i)
-                    if (std::fabs(row[b0 + i]) > amax) { amax = std::fabs(row[b0 + i]); mx = row[b0 + i]; }
-                const float d = mx / -8.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-                const __half hd = __float2half(d);
-                std::memcpy(o, &hd, 2);
-                for (int i = 0; i < 16; ++i) {
-                    const int lo = std::min(15, (int) (row[b0 + i] * id + 8.5f));
-                    const int hi = std::min(15, (int) (row[b0 + 16 + i] * id + 8.5f));
-                    o[2 + i] = (uint8_t) (lo | (hi << 4));
-                }
-            }
+            quant_row_q4_0(row.data(), w.n_in, q.data() + (size_t) r * rb);
         }
         const size_t pad = mm_pad(w.type);
         void* d = nullptr;
@@ -5016,8 +5002,11 @@ struct Engine {
         std::swap(g, mg);                  // (upload_w / upload_f32 read `g`)
         const strata::TensorInfo* rf = g->find("rope_freqs.weight");
         if (rf) m_rope_freqs = upload_f32("rope_freqs.weight");
-        m_pre = upload_w("nextn.pre_projection.weight");
-        m_post = upload_w("nextn.post_projection.weight");
+        // (MANTISSA_G4_MTP_Q4=1: its layers and projections in Q4_0 too)
+        static const bool q4 = [] { const char* v = std::getenv("MANTISSA_G4_MTP_Q4"); return v && v[0] == '1'; }();
+        const auto up_w = [&](const std::string& name) { return q4 ? upload_q4_0(name) : upload_w(name); };
+        m_pre = up_w("nextn.pre_projection.weight");
+        m_post = up_w("nextn.post_projection.weight");
         // the drafter's head as Q4_0 (its guesses only; the answer is the same): on the RTX 5070 Laptop 0.65 ms a guess
         // instead of 1.03, the same 108 of 155 guesses kept
         m_head = upload_q4_0("token_embd.weight");
@@ -5040,11 +5029,11 @@ struct Engine {
             if (l.src < 0) die(path + ": the target has no layer of that kind");
             l.Hk = L[l.src].Hk;
             if (L[l.src].D != l.D) die(path + ": head size differs from the target layer it reads");
-            l.q = upload_w(p + "attn_q.weight");
-            l.o = upload_w(p + "attn_output.weight");
-            l.gate = upload_w(p + "ffn_gate.weight");
-            l.up = upload_w(p + "ffn_up.weight");
-            l.down = upload_w(p + "ffn_down.weight");
+            l.q = up_w(p + "attn_q.weight");
+            l.o = up_w(p + "attn_output.weight");
+            l.gate = up_w(p + "ffn_gate.weight");
+            l.up = up_w(p + "ffn_up.weight");
+            l.down = up_w(p + "ffn_down.weight");
             l.attn_norm = upload_f32(p + "attn_norm.weight", mE);
             l.q_norm = upload_f32(p + "attn_q_norm.weight", l.D);
             l.post_attn = upload_f32(p + "post_attention_norm.weight", mE);
