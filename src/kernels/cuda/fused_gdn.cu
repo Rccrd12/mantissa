@@ -1,4 +1,5 @@
 // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 
 #include <cuda_runtime.h>
@@ -19,7 +20,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
                                                                const float* __restrict__ beta,
                                                                const float* __restrict__ z,
                                                                const float* __restrict__ gamma, float eps,
-                                                               float* __restrict__ y, int h_k, int h_v) {
+                                                               float* __restrict__ y, int h_k, int h_v) { STRATA_PDL_ENTRY();
     __shared__ float sk[S], sq[S];
     __shared__ float red[RG][S];
     __shared__ float wsum[S * RG / 32];
@@ -72,7 +73,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
 
 __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist, const float* __restrict__ qkv,
                                                         const float* __restrict__ w, float* __restrict__ h,
-                                                        int qk_heads, float eps) {
+                                                        int qk_heads, float eps) { STRATA_PDL_ENTRY();
     __shared__ float part[S / 32];
     const int c = blockIdx.x * S + threadIdx.x;
     const float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2], x = qkv[c];
@@ -95,7 +96,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist
 __global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                      const uint16_t* __restrict__ wb, const float* __restrict__ dt,
                                                      const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                     float* __restrict__ beta, int n, int h_v) {
+                                                     float* __restrict__ beta, int n, int h_v) { STRATA_PDL_ENTRY();
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
@@ -130,7 +131,7 @@ void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, fl
         std::fprintf(stderr, "fused_gdn_conv_l2: invalid arguments\n");
         std::exit(1);
     }
-    gdn_conv_l2_kernel<<<(unsigned) (channels / S), S, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, qk_heads, eps);
+    strata::kernels::pdl::launch(gdn_conv_l2_kernel, (unsigned) (channels / S), S, 0, (cudaStream_t) stream, history, qkv, conv_w, h, qk_heads, eps);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "fused_gdn_conv_l2: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -141,7 +142,7 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "fused_gdn_ab: invalid arguments\n");
         std::exit(1);
     }
-    gdn_ab_kernel<<<(unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
+    strata::kernels::pdl::launch(gdn_ab_kernel, (unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream, x, w_alpha, w_beta, dt, ssm_a, gate,
                                                                                      beta, n_embd, h_v);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "fused_gdn_ab: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -154,7 +155,7 @@ void fused_gdn_step_norm(float* state, const float* q, const float* k, const flo
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }
-    gdn_step_norm_kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta, z,
+    strata::kernels::pdl::launch(gdn_step_norm_kernel, (unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream, state, q, k, v, gate, beta, z,
                                                                                    gamma, eps, y, h_k, h_v);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

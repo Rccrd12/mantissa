@@ -400,6 +400,10 @@ expert outside the VRAM. Each window now sends some of them to the GPU, as many 
 by what each was measured to take, and none where that would save less than sending costs, as in most prose. It needs an
 RTX 50 and every expert in RAM; `--pcie-frac` sets a fixed share instead, and `MANTISSA_LINK=0` leaves them all to the CPU.
 
+**RTX 50: programmatic dependent launch (on by default on an RTX 50).** A window is about a thousand short kernels in a
+row, and each now starts its launch while the one before ends, then waits for its results: the same bits.
+`MANTISSA_PDL=0` launches them one after the other.
+
 **The hyper-connection weights** (`hc_*`, 240 small matrices) are read straight from the GGUF's Q8_0 blocks instead
 of the pack's BF16 copy: about 320 MB of VRAM goes to the expert cache instead (on the 8 GB laptop 1354 slots instead
 of 1187, and +5-6 tok/s decode in the field tests). Answers can differ slightly from the BF16 copy, because they use
