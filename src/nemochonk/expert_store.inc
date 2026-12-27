@@ -858,7 +858,8 @@
             if (!back && c.gone) back = &c;
             closing |= !c.gone && c.closed != 0;
         }
-        const bool fits = back && free_gb >= store.leave + back->bytes / 1073741824.0;
+        // (what was left free at the start is seldom there again with the programs open that wanted the RAM: 1 GB over the least)
+        const bool fits = back && free_gb >= std::min(store.leave, store.least + 1.0) + back->bytes / 1073741824.0;
         store.calm = fits ? store.calm + 1 : 0;
         const bool take = store.calm >= STORE_CALM;
         if (free_gb >= store.least && !closing && !take) return;
