@@ -1405,14 +1405,20 @@ struct Engine : RowBufs {
         k::native_quantize_q8_1(xin, q8, n_in, 1, s);
         k::native_mmvq(type, p, q8, yout, n_in, n_out, 1, s);
     }
+#if defined(NEMO_MMQ)
+    bool on_mmq(const DW& w, int T) const {
+        namespace mq = strata::prefill::mmq;
+        return T > GROUP_FROM && mmq_ctx && w.n_in <= mq_cols && w.n_in % 256 == 0 && (mq::supported(w.type) || mq::supported_extra(w.type));
+    }
+#endif
     // T columns at once (xin [T][n_in] -> yout [T][n_out]), eight at a time: each column bitwise what mv gives it
     // (a prompt's batch, more than GROUP_FROM columns: on MMQ where it covers the type, unless mmq_ok is false)
-    void mvb(const DW& w, const float* xin, float* yout, int T, bool mmq_ok = true) {
+    // (rounded: mq_x holds xin's rows already, as this type wants them)
+    void mvb(const DW& w, const float* xin, float* yout, int T, bool mmq_ok = true, bool rounded = false) {
 #if defined(NEMO_MMQ)
         namespace mq = strata::prefill::mmq;
-        if (mmq_ok && T > GROUP_FROM && mmq_ctx && w.n_in <= mq_cols && w.n_in % 256 == 0 &&
-            (mq::supported(w.type) || mq::supported_extra(w.type))) {
-            mq::quantize(xin, nullptr, mq_x, w.type, w.n_in, w.n_in, T, s);
+        if (mmq_ok && on_mmq(w, T)) {
+            if (!rounded) mq::quantize(xin, nullptr, mq_x, w.type, w.n_in, w.n_in, T, s);
             mq::Product pr;
             pr.w = w.p; pr.type = w.type; pr.w_rows = w.n_out; pr.w_cols = w.n_in;
             pr.expert_bytes = mq::matrix_bytes(w.type, w.n_out, w.n_in);
@@ -1423,12 +1429,35 @@ struct Engine : RowBufs {
         }
 #else
         (void) mmq_ok;
+        (void) rounded;
 #endif
         for (int c = 0; c < T; c += 8) {
             const int nc = std::min(8, T - c);
             k::native_quantize_q8_1(xin + (size_t) c * w.n_in, q8, w.n_in, nc, s);
             k::native_mmvq(w.type, w.p, q8, yout + (size_t) c * w.n_out, w.n_in, w.n_out, nc, s);
         }
+    }
+    // several matrices with the same columns: these are rounded once for all the types that take them alike
+    struct Mv { const DW* w; float* y; };
+    void mvb(std::initializer_list<Mv> to, const float* xin, int T) {
+#if defined(NEMO_MMQ)
+        namespace mq = strata::prefill::mmq;
+        unsigned done = 0;
+        int i = 0;
+        for (const Mv *a = to.begin(); a != to.end(); ++a, ++i) {
+            if (done >> i & 1) continue;
+            mvb(*a->w, xin, a->y, T);
+            if (!on_mmq(*a->w, T)) continue;
+            int j = i + 1;
+            for (const Mv* b = a + 1; b != to.end(); ++b, ++j) {
+                if ((done >> j & 1) || !on_mmq(*b->w, T) || b->w->n_in != a->w->n_in || !mq::same_rows(a->w->type, b->w->type)) continue;
+                mvb(*b->w, xin, b->y, T, true, true);
+                done |= 1u << j;
+            }
+        }
+#else
+        for (const Mv& m : to) mvb(*m.w, xin, m.y, T);
+#endif
     }
     void rms(const float* xin, const float* w, float* yout, int n, int rows = 1) {
         k_rms_rows<<<rows, TB, 0, s>>>(xin, w, yout, n, eps);
@@ -2818,22 +2847,12 @@ struct Engine : RowBufs {
             for (int c = 0; c < T; c += pch) gdp_prompt(l, std::min(pch, T - c), x_b + (size_t) c * E, mix_b + (size_t) c * E);
             return;
         }
-        mvb(l.q, x_b, bq, T);
-        mvb(l.k, x_b, bk, T);
-        mvb(l.v, x_b, bv, T);
-        mvb(l.alpha, x_b, ba, T);
-        mvb(l.beta, x_b, bb, T);
-        mvb(l.gate, x_b, bg, T);
+        mvb({{&l.q, bq}, {&l.k, bk}, {&l.v, bv}, {&l.alpha, ba}, {&l.beta, bb}, {&l.gate, bg}}, x_b, T);
         gdp_tokens(l, T);   // (t1's layout: q | k | v, as gdp's)
     }
     void gdp_prompt(Layer& l, int T, const float* xb, float* mixo) {
         const int nq = l.q.n_out, nk = l.k.n_out, nv = l.v.n_out;
-        mvb(l.q, xb, bq, T);
-        mvb(l.k, xb, bk, T);
-        mvb(l.v, xb, bv, T);
-        mvb(l.alpha, xb, ba, T);
-        mvb(l.beta, xb, bb, T);
-        mvb(l.gate, xb, bg, T);
+        mvb({{&l.q, bq}, {&l.k, bk}, {&l.v, bv}, {&l.alpha, ba}, {&l.beta, bb}, {&l.gate, bg}}, xb, T);
         {
             // a prompt's batch: the convolution and the recurrence over conv_tok tokens in one launch each, the state
             // kept on chip between them, then the gate and the norm for all of them (the same operations, token by token)
@@ -2885,18 +2904,12 @@ struct Engine : RowBufs {
             for (int c = 0; c < T; c += pch) {
                 const int n = std::min(pch, T - c);
                 const float* xb = x_b + (size_t) c * E;
-                mvb(l.q, xb, bq, n);
-                mvb(l.k, xb, bk, n);
-                mvb(l.v, xb, bv, n);
-                mvb(l.ik, xb, ba, n);
+                mvb({{&l.q, bq}, {&l.k, bk}, {&l.v, bv}, {&l.ik, ba}}, xb, n);
                 mqa_prompt(l, n, p + c, xb, mix_b + (size_t) c * E);
             }
             return;
         }
-        mvb(l.q, x_b, bq, T);
-        mvb(l.k, x_b, bk, T);
-        mvb(l.v, x_b, bv, T);
-        mvb(l.ik, x_b, ba, T);
+        mvb({{&l.q, bq}, {&l.k, bk}, {&l.v, bv}, {&l.ik, ba}}, x_b, T);
         for (int t = 0; t < T; ++t) {
             k_to_f16<<<nblk(head), TB, 0, s>>>(bk + (size_t) t * head, l.Kc + (size_t) (p + t) * head, head);
             k_to_f16<<<nblk(head), TB, 0, s>>>(bv + (size_t) t * head, l.Vc + (size_t) (p + t) * head, head);
