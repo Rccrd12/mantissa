@@ -149,6 +149,15 @@ how much VRAM to use, the CPU threads and the prompt batch, and keeps only what 
 
 **The Models page says which engine runs each model.**
 
+**Suspicious text is found before the model follows it.** A web page, a file, an MCP answer or a text you paste can hold
+orders for the model, such as "ignore the previous instructions" or a line hidden from readers. Mantissa now looks for
+them, shows the words and where they come from, and tells the model not to follow them. From then on the internet and MCP
+tools wait for your click, in Run too, until you press It's safe. The words you type are never checked. It catches the
+known tricks, not an order written as an ordinary sentence. Settings › Model tools turns it off.
+
+**An MCP tool's card can be answered with Files off, and from a phone.** With Files off in Settings the click on its card
+did nothing, and a phone without the PC's files was refused.
+
 **Long chats stay quick.** Every key typed and every new answer drew all the messages of the chat again. Now only what
 changed is drawn, and the answers away from the screen cost nothing: in a 250-question chat, on a processor slowed four
 times as when the model runs on it, a letter shows in about 50 ms instead of 240, and an answer starts showing
