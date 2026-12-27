@@ -4983,7 +4983,7 @@ int main(int argc, char** argv) {
                 if (best >= 0) {
                     const Clock::time_point pt0 = Clock::now();
                     std::string perr;
-                    bool ok = true;
+                    bool ok = kv_reserve((int64_t) back.state.ids.size(), perr);   // (it can be longer than this prompt)
                     for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
                         ok = park_load_layer(ss.qsa_states[i], park_qs, keep_at, back.layers[(size_t) i], main_cs, perr);
                     if (ok && s_mtp) ok = park_load_layer(mtp.kv_state(), park_qs, keep_at, back.mtp, main_cs, perr);
