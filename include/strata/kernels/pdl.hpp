@@ -66,7 +66,7 @@ void count_launch();
 
 #if defined(__CUDACC__)
 /// Before STRATA_PDL_ENTRY(): `bytes` of weights from p on into the L2, a word of each 32-byte sector, over a block of
-/// `threads` threads.  Without PDL compiled in it does nothing.
+/// `threads` threads.  For what is about a sector a thread: each further one waits for the one before.  Without PDL compiled in it does nothing.
 __device__ __forceinline__ void ahead(const void* p, size_t bytes, int thread, int threads) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const uintptr_t end = (uintptr_t) p + bytes;
