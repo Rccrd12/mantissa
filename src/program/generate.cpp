@@ -5358,7 +5358,12 @@ int main(int argc, char** argv) {
             const bool s_both = s_mtp && s_df;
             const bool mtp_sized = s_mtp && !s_df && req_spec_min_p < 0.0;
             const float min_p = (float) (req_spec_min_p < 0.0 ? 0.5 : req_spec_min_p);
+            // the text goes on as an earlier stretch did and such copies have been holding: the lookup will fill the next
+            // window, so the MTP makes the one guess that agrees with it and no more (MANTISSA_COPY=0: it makes them all)
+            static const bool copies = [] { const char* e = std::getenv("MANTISSA_COPY"); return e == nullptr || *e != '0'; }();
+            bool copying = false;
             const strata::core::MtpDrafter::More more = [&](const float* q, int n) {
+                if (copying) return false;
                 return mtp_sized ? mtp_window.more(q, n) : q[n - 1] >= min_p;
             };
             // (draft_start=1: the server knows the answer is JSON from its first token - response_format, no thinking)
@@ -5649,6 +5654,11 @@ int main(int argc, char** argv) {
                     dt_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
                 }
                 if (mtp_sized && !from_sfx) mtp_window.guesses(dprob.data(), T - 1, a);
+                copying = false;
+                if (copies && mtp_next && o.suffix_draft > 0 && !eos) {
+                    const int k = sfx.propose(S - 1, sbuf.data());
+                    copying = policy.trust(2, k, sfx.last_match());
+                }
                 bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), more)
                                                  : !mtp_next || eos || produced_n >= max_new ||
                                                        mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), more);
