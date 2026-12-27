@@ -566,6 +566,70 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     d.experts += k;
 }
 
+void LinkSplit::learn(double mb, double us) {
+    constexpr double keep = 0.998;   // (some 500 layers with misses: a dozen windows)
+    double a, b;
+    fit(a, b);
+    if (w > 50.0) us = (std::min)(us, 6.0 * (a + b * mb));
+    w = keep * w + 1.0;
+    sx = keep * sx + mb;
+    sy = keep * sy + us;
+    sxx = keep * sxx + mb * mb;
+    sxy = keep * sxy + mb * us;
+}
+void LinkSplit::fit(double& a, double& b) const {
+    a = 30.0;
+    b = 50.0;   // (20 GB/s)
+    if (w < 20.0) return;
+    const double mx = sx / w, my = sy / w, var = sxx / w - mx * mx;
+    b = var > 1e-3 ? (sxy / w - mx * my) / var : my / mx;
+    b = (std::min)((std::max)(b, 10.0), my / mx);
+    a = (std::max)(0.0, my - b * mx);
+}
+int LinkSplit::split(int n, int rows, double mb, int cap) {
+    if (n <= 0) return 0;
+    double a, b;
+    fit(a, b);
+    // the card: its own experts, and beside them the copies; then the copied ones' products
+    const double own = 15.0 + 3.0 * rows, start = 10.0, after = 25.0;
+    const auto cpu = [&](int k) { return k > 0 ? a + b * mb * k : 0.0; };
+    const double none = (std::max)(own, cpu(n));
+    double best = none;
+    int m = 0;
+    for (int k = 1; k <= n && k <= cap; ++k) {
+        const double t = (std::max)(cpu(n - k), (std::max)(own, start + k * mb * 1000.0 / gbps) + after);
+        if (t < best - 2.0) { best = t; m = k; }
+    }
+    gain_us += none - best;
+    missed += n;
+    return m;
+}
+void LinkSplit::begin(int T) {
+    const int t = T < 16 ? T : 16;
+    double g = 0.0;
+    for (int q = t; q >= 1 && g == 0.0; --q)
+        if (seen[q] > 0) g = ema[q];
+    use = g > cost_us;
+    gain_us = 0.0;
+}
+void LinkSplit::end(int T) {
+    const int t = T < 16 ? T : 16;
+    ema[t] = seen[t] == 0 ? gain_us : ema[t] + (gain_us - ema[t]) * (std::max)(0.1, 1.0 / (seen[t] + 1));
+    ++seen[t];
+    ++windows;
+    used += use;
+    if (windows % 100 == 0) {
+        double a, b;
+        fit(a, b);
+        std::fprintf(stderr, "mantissa link: %lld windows, %lld with the path, %lld of %lld missed experts sent; the CPU %.0f us + %.1f us a "
+                             "MB; gain a window (us)", windows, used, sent, missed, a, b);
+        for (int q = 1; q <= 16; ++q)
+            if (seen[q] > 0) std::fprintf(stderr, " T%d %.0f", q, ema[q]);
+        std::fprintf(stderr, "\n");
+    }
+    use = false;
+}
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace strata::kernels::cpu;
@@ -618,7 +682,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const bool pcie_ok = d.pcie_num > 0 && d.src->device_aliases(d.layers);
         // as Basalt's batch windows: only a layer with kPcieMinMiss or more misses sends a share over PCIe (a
         // layer with fewer leaves the CPU little to save, and the card waits for the copies all the same)
-        const int m = pcie_ok && nmiss >= kPcieMinMiss ? (nmiss * d.pcie_num) >> 8 : 0;
+        int m = pcie_ok && nmiss >= kPcieMinMiss ? (nmiss * d.pcie_num) >> 8 : 0;
+        if (d.link.gbps > 0.0) {
+            int own = 0;
+            for (int64_t i = 0; i < n; ++i)
+                own += ids[i] >= 0 && ids[i] < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] >= 0;
+            const int to = d.link.split(nmiss, own, (double) lay.blob_bytes(d.layers) / 1e6, (int) (std::min)(d.plan->staging_cap, (int64_t) 64));
+            if (d.link.use) m = pcie_ok ? to : 0;
+        }
         // which misses cross: the m with the most rows in the window (after Basalt's bus_by_rows, MIT): their weights
         // cross once and the card computes all their rows, where the pool's time a missed expert hardly depends on its
         // rows
@@ -692,9 +763,23 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++entries;
                 }
             ++d.pcie_experts;
+            ++d.link.sent;
         }
         P.start2[fetches] = entries;
         P.counts[0] = groups;
+        if (static const bool say = std::getenv("MANTISSA_GROUPS") != nullptr; say) {
+            static long long calls = 0, tc[17] = {}, tg[17] = {}, te[17] = {}, td[17] = {};
+            const int tt = n_tok < 16 ? (int) n_tok : 16;
+            ++tc[tt]; tg[tt] += groups; te[tt] += entries; td[tt] += nd;
+            if (++calls % 4000 == 0) {
+                std::fprintf(stderr, "mantissa gruppi:");
+                for (int q = 1; q <= 16; ++q)
+                    if (tc[q] > 0)
+                        std::fprintf(stderr, " T%d strati %lld vram %.2f di %.2f distinti %.2f |", q, tc[q], (double) tg[q] / tc[q],
+                                     (double) te[q] / tc[q], (double) td[q] / tc[q]);
+                std::fprintf(stderr, "\n");
+            }
+        }
         P.counts[1] = entries;
         P.counts[2] = fetches;
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -774,6 +859,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
+    if (d.link.gbps > 0.0 && njobs > 0) d.link.learn((double) njobs * (double) lay.blob_bytes(d.layers) / 1e6, 1000.0 * ms(c1, c4));
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int64_t e = ids[i];
         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;

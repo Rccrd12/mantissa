@@ -7,6 +7,7 @@
 #include <cmath>
 #include <chrono>
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/cpu_rest.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,7 @@ namespace {
 /// Hybrid CPUs whose OS reports some cores outside every L3 (a Core Ultra's low-power E-cores on the SoC tile): how
 /// many cores ARE in an L3 - physical_cores() puts them first - else -1.  The pool's default leaves the others out.
 std::atomic<int> g_l3_cores{-1};
+uint64_t g_l3_mask = 0;   // the logical CPUs of those cores (one each), the first core, the host's, left out
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
@@ -93,6 +95,9 @@ std::vector<int> physical_cores(bool skip_first) {
                 return a.cpu < b.cpu;
             });
             for (const C& c : found) cores.push_back(c.cpu);
+            g_l3_mask = 0;
+            for (size_t i = 1; i < found.size(); ++i)
+                if (found[i].l3 && found[i].cpu < 64) g_l3_mask |= 1ull << found[i].cpu;
         }
     }
 #else
@@ -146,6 +151,27 @@ void pin_this_thread(int core) {
     CPU_ZERO(&set);
     CPU_SET(core, &set);
     pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+#endif
+}
+
+// Trial settings of where and how the workers run (Windows).  MANTISSA_POOL_PIN: 1 a core each (the default), 0 wherever the
+// system puts them, 3 any core with an L3 but the host's.  MANTISSA_POOL_QOS: eco the clock that saves power (EcoQoS), fast
+// never at it.  MANTISSA_POOL_PRIO: 1 above normal, 2 highest.
+void place_worker(int core) {
+    const auto env = [](const char* k) { const char* v = std::getenv(k); return std::string(v ? v : ""); };
+    const std::string pin = env("MANTISSA_POOL_PIN"), qos = env("MANTISSA_POOL_QOS"), prio = env("MANTISSA_POOL_PRIO");
+    if (pin.empty() || pin == "1") pin_this_thread(core);
+#if defined(_WIN32)
+    else if (pin == "3" && g_l3_mask != 0) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) g_l3_mask);
+    if (qos == "eco" || qos == "fast") {
+        THREAD_POWER_THROTTLING_STATE q{};
+        q.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+        q.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+        q.StateMask = qos == "eco" ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0;
+        SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &q, sizeof q);
+    }
+    if (prio == "1" || prio == "2")
+        SetThreadPriority(GetCurrentThread(), prio == "1" ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_HIGHEST);
 #endif
 }
 
@@ -276,7 +302,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) cores.size() ? cores[(size_t) i] : -1) : -1;
         threads_.emplace_back([this, i, core] {
-            pin_this_thread(core);
+            place_worker(core);
             worker(i);
         });
     }
@@ -327,8 +353,8 @@ void ExpertPool::worker(int id) {
         uint32_t spins = 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
-            strata_cpu_pause();
-            if ((++spins & 1023u) != 0) continue;
+            spins += strata_cpu_wait(&epoch_, seen, 1);
+            if ((spins & 1023u) != 0) continue;
             if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
             std::unique_lock<std::mutex> lk(sleep_mu_);
             wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
@@ -384,9 +410,9 @@ void ExpertPool::wait_parked(const char* what) {
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     uint32_t spins = 0;
     std::chrono::steady_clock::time_point t0{};
-    while (parked_.load(std::memory_order_acquire) != (uint32_t) n_) {
-        strata_cpu_pause();
-        if ((++spins & 1023u) != 0) continue;
+    for (uint32_t in; (in = parked_.load(std::memory_order_acquire)) != (uint32_t) n_;) {
+        spins += strata_cpu_wait(&parked_, in, 2);
+        if ((spins & 1023u) != 0) continue;
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u) t0 = now;
         else if (now - t0 > kStall) {
@@ -407,8 +433,8 @@ void ExpertPool::wait_done(int n) {
     for (;;) {
         const uint32_t d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
-        strata_cpu_pause();
-        if ((++spins & 1023u) != 0) continue;
+        spins += strata_cpu_wait(&done_, d, 2);
+        if ((spins & 1023u) != 0) continue;
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u || d != seen) { t0 = now; seen = d; }     // progress restarts the clock
         else if (now - t0 > kStall) {

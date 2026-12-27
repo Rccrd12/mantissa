@@ -1953,6 +1953,10 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
     return 2 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
 }
 
+namespace {
+#include "../../../misure/tq_righe.cuh"
+}  // namespace
+
 bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -1984,7 +1988,10 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // that started only to return)
     const int64_t gy = std::min<int64_t>(cap_groups, (int64_t) kHitGridRows);
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
-    if (L.u_type >= 0 && L.u_type != L.gu_type) {
+    static const int tqv = [] { const char* e = std::getenv("MANTISSA_TQ"); return e ? std::atoi(e) : 0; }();
+    const bool tqs = tqv != 0 && L.gu_type == 144 && L.d_type == 144 && (L.u_type < 0 || L.u_type == 144) && grp_dptr == nullptr;
+    if (tqs) launch_v<false>(tqv, L, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up, (int) gy, s);
+    else if (L.u_type >= 0 && L.u_type != L.gu_type) {
         // a mixed layer: the gate rows by their type, the up rows by theirs (two launches, the same products)
         const dim3 gh((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
         if (!has_kernel(L.u_type) || L.gu_type == 42 || L.u_type == 42 ||
@@ -2038,7 +2045,8 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     const int h16 = down_h16(L) ? 1 : 0;
     const dim3 gd((unsigned) (h16 ? (L.n_embd + 15) / 16 : (L.n_embd + 7) / 8), (unsigned) gy);
-    switch (L.d_type) {
+    if (tqs) launch_v<true>(tqv, L, grp_ptr, grp_start, n_groups, ent_dst, hq, out, nullptr, (int) gy, s);
+    else switch (L.d_type) {
         case 6: native_down_kernel<6><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,
                                                          h16); break;
         case 2: native_down_kernel<2><<<gd, 256, 0, s>>>(grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out,

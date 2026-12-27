@@ -51,6 +51,7 @@
 #include <cstring>
 #include <exception>
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/cpu_rest.hpp"
 
 namespace strata::core {
 namespace {
@@ -1184,9 +1185,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify window: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
-            strata_cpu_pause();
-            if ((++spins & 1023u) != 0) continue;
+        for (uint32_t at; (at = *seq) < want;) {
+            spins += strata_cpu_wait(seq, at, 4);
+            if ((spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;

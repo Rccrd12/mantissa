@@ -3984,6 +3984,12 @@ int main(int argc, char** argv) {
         }
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);   // (a layer split's stages keep the path)
+        if (const char* v = std::getenv("MANTISSA_LINK"); v != nullptr && std::atoi(v) != 0 && split_drive.n <= 1) {
+            const char *bw = std::getenv("MANTISSA_LINK_GBPS"), *cost = std::getenv("MANTISSA_LINK_COST_US");
+            drive.d.link.gbps = bw ? std::atof(bw) : 0.85 * probe_pcie_h2d_gbps();   // (a kernel reads the link a little slower)
+            if (cost) drive.d.link.cost_us = std::atof(cost);
+            std::fprintf(stderr, "mantissa generate: MANTISSA_LINK: missed experts shared with the link, %.1f GB/s\n", drive.d.link.gbps);
+        }
         ReadShare read_share;
         PcieAuto pcie_auto;   // (across the server's requests: the ones after a change start with it)
         pcie_auto.start(o.pcie_auto && split_drive.n <= 1, o.pcie_auto_frac, o.pcie_link_gbps, pool, pcie_on0);
@@ -5460,10 +5466,16 @@ int main(int argc, char** argv) {
                                cudaMemcpyHostToDevice);
                 }
                 tr("window", p, T);
+                if (drive.d.link.gbps > 0.0) {
+                    drive.d.link.begin(T);
+                    drive.d.pcie_num = drive.d.link.use ? 128 : 0;
+                    ver.set_no_pcie(!drive.d.link.use);
+                }
                 const Clock::time_point tw0 = Clock::now();
                 // A failure in the window (the graph's first use allocates, and the memory may be gone) ends this
                 // request, not the engine: the next request reads its prompt again and runs.
                 const bool win_ok = guarded([&] { return ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err); }, err);
+                if (drive.d.link.gbps > 0.0) drive.d.link.end(T);
                 if (!win_ok || drive.d.failed) {
                     const std::string why = drive.d.failed && drive.d.fail ? drive.d.fail : err;
                     std::printf("ERR %s\n", why.c_str());

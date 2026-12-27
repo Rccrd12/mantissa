@@ -131,6 +131,27 @@ struct GpuPlanSink {
     void* ctx = nullptr;
 };
 
+/// A layer's missed experts shared between the CPU and the link so that both end together (trial, MANTISSA_LINK=1; the
+/// fixed share of --pcie-frac stays what it was).  The CPU's time is learned as it writes, fixed part and MB; the link's
+/// comes from the start's probe.  A window's graph has the link's path only where the layers would gain more than the
+/// path costs (some 1 ms a window on the laptop, empty or not): what each layer would gain is counted either way.
+struct LinkSplit {
+    double gbps = 0.0;         ///< the link; 0: off
+    double cost_us = 1000.0;   ///< the path's, a window
+    bool use = false;          ///< this window has the path
+    double gain_us = 0.0;      ///< this window's so far
+    double ema[17] = {};       ///< a window's, by its rows
+    int seen[17] = {};
+    long long windows = 0, used = 0, sent = 0, missed = 0;
+    double w = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;   ///< the CPU's fit: us = a + b MB
+    void learn(double mb, double us);
+    void fit(double& a, double& b) const;
+    /// How many of a layer's `n` missed experts of `mb` MB cross, the card having `rows` rows of its own to compute.
+    int split(int n, int rows, double mb, int cap);
+    void begin(int T);   ///< before a window of T rows: sets `use`
+    void end(int T);
+};
+
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing (P2.T10).
 struct ExpertDispatch {
     strata::kernels::cpu::ExpertPool* pool = nullptr;
@@ -242,6 +263,7 @@ struct ExpertDispatch {
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;
+    LinkSplit link;                ///< MANTISSA_LINK: that share by what each side takes
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     double ms_begin = 0, ms_publish = 0, ms_blob = 0;   ///< inside plan: begin_layer, publish+fetch; inside jobs: blob()

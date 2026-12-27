@@ -328,10 +328,6 @@ void mixed_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* a
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
-    if (f.mixed() || tq_type(f.gu_type)) {   // (Gyro's types: the same rows for one type or two)
-        mixed_gu_rows(f, blob, act, nt, ff, r0, r1);
-        return;
-    }
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  MANTISSA_NO_IQ512 drops an AVX-512 CPU to the
@@ -339,6 +335,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // both set (and on a CPU without AVX-512, MANTISSA_NO_IQ512 changes nothing).
     static const bool avx512 = cpu_avx512_ok() && std::getenv("MANTISSA_NO_IQ512") == nullptr;
     static const bool avx2 = cpu_avx2_ok() && std::getenv("MANTISSA_NO_IQ256") == nullptr;   // pre-AVX2: ggml's vec_dot
+    // (Gyro's types: the same rows for one type or two.  With GFNI, the i-quants' gate and up rows one after the other)
+    if (f.mixed() || tq_type(f.gu_type) || (avx2 && !avx512 && iq256_gfni(f.gu_type))) {
+        mixed_gu_rows(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
     if (nt >= 2 && iq512_supported(f.gu_type)) {   // one token: ggml-cpu is as fast or faster
         if (avx512) {
             iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
