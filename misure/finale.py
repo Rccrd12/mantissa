@@ -184,9 +184,10 @@ def leggi(a):
         print("\n".join(["", *(f"BROKEN? {r['arm']}, {r['prompt']}, round {r['round']}: {w}" for r in rows if (w := broken(r)))]))
 
 
-# 2^(8-4): every trial on in 8 runs and off in 8, none's effect mixed with another's or with a pair's; the blank one shows the noise
+# 2^(8-4): every trial on in 8 runs and off in 8, none's effect mixed with another's or with a pair's (with IQ3 the first and the
+# fifth, Gyro's alone, show the noise)
 TRIALS = ("esperti Gyro decodificati una volta", "pesi chiesti prima: esperto condiviso e strato dopo", "pesi chiesti prima: dentro lo strato",
-          "pesi chiesti prima: in coda allo strato", "core piccoli senza gather", "mixer finale una volta sola", "senza attendere che i lavoratori si fermino", "vuota")
+          "pesi chiesti prima: in coda allo strato", "core piccoli senza gather", "mixer finale una volta sola", "senza attendere che i lavoratori si fermino", "10 lavoratori invece di 8")
 
 
 def design(gu, down):
@@ -194,7 +195,7 @@ def design(gu, down):
     for n in range(16):
         a, b, c, d = (n >> i & 1 for i in range(4))
         on = (a, b, c, d, (b + c + d) % 2, (a + c + d) % 2, (a + b + c) % 2, (a + b + d) % 2)
-        env = {"TQ_GU": on[0] * gu, "TQ_DOWN": on[0] * down, "PREFETCH": on[1] + 2 * on[2] + 4 * on[3], "TQ_LOADS": on[4], "HEAD_ROWS": on[5], "POOL_PARK_WAIT": 1 - on[6]}
+        env = {"TQ_GU": on[0] * gu, "TQ_DOWN": on[0] * down, "PREFETCH": on[1] + 2 * on[2] + 4 * on[3], "TQ_LOADS": on[4], "HEAD_ROWS": on[5], "POOL_PARK_WAIT": 1 - on[6], "POOL_WORKERS": 10 if on[7] else 0}
         runs.append(("".join(map(str, on)), {f"MANTISSA_{k}": str(v) for k, v in env.items()}, on))
     random.Random(27).shuffle(runs)
     return runs

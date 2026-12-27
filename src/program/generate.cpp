@@ -2690,6 +2690,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "mantissa generate: expert arena: no SSD spill (%s)\n", why.c_str());
         }
     }
+    if (const char* e = std::getenv("MANTISSA_POOL_WORKERS"); e != nullptr) o.pool_workers = std::atoi(e);   // (a trial)
     strata::kernels::cpu::ExpertPool pool(o.pool_workers);
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
