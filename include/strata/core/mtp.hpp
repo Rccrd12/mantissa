@@ -177,6 +177,7 @@ private:
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
+    void* dcounts_ = nullptr;    ///< not null: dhead_ is laid out for two passes (kernels/head2.hpp)
     bool dhead_owned_ = true;    // false: share_head()'s rows, not freed here
     const uint8_t* sh_head_ = nullptr;
     const int32_t* sh_ids_ = nullptr;

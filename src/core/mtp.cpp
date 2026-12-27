@@ -5,6 +5,8 @@
 #include "strata/core/native_head.hpp"
 #include "strata/platform/cpu_rest.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/dense_tc.hpp"
+#include "strata/kernels/head2.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -116,6 +118,7 @@ MtpDrafter::~MtpDrafter() {
     if (lists_) cudaFree(lists_);
     if (dhead_ && dhead_owned_) cudaFree(dhead_);
     if (dvocab_ && dhead_owned_) cudaFree(dvocab_);
+    if (dcounts_) cudaFree(dcounts_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
@@ -344,6 +347,26 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     return true;
 }
 
+namespace {
+constexpr int kDraftWant = 512;   // the words that get an exact score of the draft head's two passes
+
+// the draft layer's projections and head on tensor cores, where the model's own are (MANTISSA_MTP_TC=0: neither)
+bool tensor_cores() {
+    static const bool on = [] {
+        const char* e = std::getenv("MANTISSA_MTP_TC");
+        return (e == nullptr || *e != '0') && strata::kernels::dense_tc_mask() != 0;
+    }();
+    return on;
+}
+
+void project(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* cs) {
+    if (tensor_cores() && strata::kernels::dense_tc_supported(type, n_in, n_out, w))
+        strata::kernels::dense_tc(type, w, xq, y, n_in, n_out, n, cs);
+    else
+        strata::kernels::native_mmvq(type, w, xq, y, n_in, n_out, n, cs);
+}
+}  // namespace
+
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err) {
     const OnDevice on_device(device_);
     wt_ = &wt;
@@ -363,6 +386,22 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         std::vector<uint8_t> raw;
         if (read_file(rt_dir_ + "/draft_vocab.bin", raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
+            // the head in two passes as the model's (kernels/head2.hpp), which reads it in tiles of 32 words: a few more
+            // words fill the last one
+            const bool tiles = tensor_cores() && sh_head_ == nullptr && n_dvocab_ + 32 < n_vocab_ &&
+                               strata::kernels::head2_supported(head->type(), (int) g_->n_embd, 32, head->weights());
+            if (tiles) {
+                std::vector<int32_t> ids((size_t) n_dvocab_);
+                std::memcpy(ids.data(), raw.data(), raw.size());
+                std::vector<char> in((size_t) n_vocab_, 0);
+                for (const int32_t v : ids)
+                    if (v >= 0 && v < n_vocab_) in[(size_t) v] = 1;
+                for (int32_t v = 0; ids.size() % 32 != 0; ++v)
+                    if (!in[(size_t) v]) ids.push_back(v);
+                n_dvocab_ = (int64_t) ids.size();
+                raw.resize(ids.size() * 4);
+                std::memcpy(raw.data(), ids.data(), raw.size());
+            }
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             if (sh_head_ != nullptr && sh_ids_ != nullptr && sh_n_ == n_dvocab_) {   // (the same rows another holds)
                 dhead_ = const_cast<uint8_t*>(sh_head_);
@@ -380,9 +419,16 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
             strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
             cudaDeviceSynchronize();
+            if (tiles && cudaMalloc(&dcounts_, strata::kernels::head2_count_bytes()) == cudaSuccess) {
+                cudaMemset(dcounts_, 0, strata::kernels::head2_count_bytes());
+                strata::kernels::head2_layout(head->type(), dhead_, dhead_, (int) n_dvocab_, nullptr);
+            } else {
+                cudaGetLastError();
+                dcounts_ = nullptr;
+            }
             vram_ += (uint64_t) (n_dvocab_ * row_bytes) + raw.size();
-            std::fprintf(stderr, "mantissa mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
-                         (double) (n_dvocab_ * row_bytes) / 1048576.0);
+            std::fprintf(stderr, "mantissa mtp: draft head over %lld tokens (%.1f MiB)%s\n", (long long) n_dvocab_,
+                         (double) (n_dvocab_ * row_bytes) / 1048576.0, dcounts_ != nullptr ? ", read in two passes" : "");
         }
     }
     return true;
@@ -417,12 +463,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         }
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
-        native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
+        project(GGML_Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
         native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
-            native_mmvq(GGML_Q8_0, q8("fc_hidden.weight"), xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+            project(GGML_Q8_0, q8("fc_hidden.weight"), xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         // ---- the attention hyper-connection
@@ -447,8 +493,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
         };
         native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(GGML_Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        project(GGML_Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+        project(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         for (int t = 0; t < T; ++t) {
             norm_rope(kcur_ + t * NKV * HD, f32("self_attn.k_norm.weight"), (int) NKV, (int) HD, pos + t * NH);
             if (st_.kv_rotate) {   // Q4_0 KV (kv_q4.hpp): rotated K and V (NVFP4: kv_nvfp4.hpp, unrotated)
@@ -469,7 +515,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                                vcur_ + t * NKV * HD, s, cs, &st_.host);
         }
         if (!full) return true;
-        native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        project(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         for (int t = 0; t < T; ++t) {
             float* qc = qcur_ + t * NH * HD;
             if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4,
@@ -487,7 +533,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         for (int t = 0; t < T; ++t)
             native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
-        native_mmvq(GGML_Q8_0, q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        project(GGML_Q8_0, q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
         {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -543,7 +589,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
+        if (dcounts_ != nullptr)   // (the likeliest words' exact scores, -inf the others')
+            head2_logits(head_->type(), dhead_, xq_, head_logits_, (int) nv, T, nullptr, kDraftWant, dcounts_, cs);
+        else
+            native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
         SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;
