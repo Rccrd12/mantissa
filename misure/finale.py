@@ -755,6 +755,52 @@ def lingua(a):
     (OUT / f"lingua-{a.nome}.json").write_text(json.dumps(said, ensure_ascii=False), encoding="utf-8")
 
 
+def poesia(a):
+    """One short Italian request asked --giri times of each engine, the engines in turn: how many answers leave Italian.  An arm
+    with ~semi sends a seed, a new one each time and the same for every engine: the guesses are then not drawn."""
+    import misura_qwen as m
+    m.free_gpu()
+    m.q4.CTX = a.contesto or 131072
+    s = m.Setup((HERE / f"{a.quant.split(',')[0]}.json").resolve(), SRC)
+    from frontend import ChatTemplate   # (the folders are on the path now)
+    from strata_tokenizer import Tokenizer
+    cfg = json.loads((HERE / f"{a.quant.split(',')[0]}.json").read_text(encoding="utf-8"))
+    folder = Path(cfg.get("tokenizer") or Path(cfg["args"][cfg["args"].index("--pack") + 1]) / "tokenizer")
+    folder = folder if folder.is_absolute() else Path(cfg.get("cwd") or SRC) / folder
+    own = folder / "chat_template.jinja"
+    tok, template = Tokenizer.from_dir(folder), ChatTemplate(own if own.exists() else SRC / "serve" / "chat_template.jinja")
+    q = tok.encode(template.render([{"role": "user", "content": a.chiedi}], enable_thinking=a.pensa), parse_special=True)
+    how = "temperature=1 top_p=0.95 top_k=20" if a.pensa else "temperature=0.7 top_p=0.8 top_k=20 penalty_present=1.5 penalty_last_n=64"
+    how = a.come.replace("+", " ") or how
+    names = a.bracci.split(",")
+    exes = {w: arms_of(w.replace("~semi", ""), m.EXT)[0] for w in names}
+    said = {w: [] for w in names}
+    half = max(1, a.giri // 2)
+    for block in range(2):
+        for w in names if block == 0 else names[::-1]:
+            _, exe, env = exes[w]
+            eng = m.q4.Engine(*s.command(exe, True, env, OUT, f"{s.name}-mtp"), OUT / f"poesia-{re.sub(r'[^A-Za-z0-9]+', '-', w)}-{block}.log")
+            try:
+                eng.ask(m.prompts_of(s, OUT)["warmup"], 64)
+                for i in range(half):
+                    r = eng.ask(q, a.gen, how + (f" seed={1000 + block * half + i}" if w.endswith("~semi") else ""))
+                    said[w].append((tok.decode(r["ids"], errors="replace"), r["gen_tps"]))
+            finally:
+                eng.close()
+            time.sleep(3)
+    print(f"\n{a.chiedi} ({'thinking' if a.pensa else 'no thinking'}, {how})\n| Braccio | risposte | finite | parole | estranee | con almeno una | con 5 o piu' | token/s |\n" + "|---" * 8 + "|")
+    for w, rows in said.items():
+        words = odd = one = many = done = 0
+        for text, _ in rows:
+            answer = text.split("</think>")[-1] if a.pensa else text
+            done += "</think>" in text or not a.pensa
+            v = re.findall(r"(?:[^\W\d_]|\ufffd)+(?:'(?:[^\W\d_]|\ufffd)+)?", answer if "</think>" in text or not a.pensa else "")
+            n = sum(bool(ODD.search(x) or "\ufffd" in x or x.lower() in ENGLISH) for x in v)
+            words, odd, one, many = words + len(v), odd + n, one + (n > 0), many + (n >= 5)
+        print(f"| {w} | {len(rows)} | {done} | {words} | {odd} | {one} | {many} | {sum(t or 0 for _, t in rows) / max(1, len(rows)):.1f} |")
+    (OUT / f"poesia-{a.nome}.json").write_text(json.dumps(said, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
 def ppl(a):
     """The perplexity of plain texts and of `rumore`'s own words, part by part: is a high number the text's, the chat format's or the
     engine's?  The three plain texts are the ones of the quality test (--ids: its folder of token ids)."""
@@ -820,7 +866,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci", "cresce", "lati", "lingua", "ppl"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci", "cresce", "lati", "lingua", "ppl", "poesia"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -834,6 +880,9 @@ def main():
     p.add_argument("--registro", action="store_true")    # cresce: MANTISSA_TRACE=1, the free memory at each step of the start
     p.add_argument("--pieno", action="store_true")       # cresce: a prompt that fills the context, twice, with short chats around it
     p.add_argument("--ids", default="")                  # ppl: the quality test's folder of token ids
+    p.add_argument("--chiedi", default="Scrivi una poesia di otto versi sul mare.")   # poesia: the request
+    p.add_argument("--pensa", action="store_true")       # poesia: with Thinking
+    p.add_argument("--come", default="")                 # poesia: the sampling, temperature=0.6+top_p=0.9
     p.add_argument("--contesto", type=int, default=0)    # --max-context (the app's: 131072); 0: misura_qwen's own, 32768
     p.add_argument("--tq", default="4,8")    # prove: MANTISSA_TQ_GU, MANTISSA_TQ_DOWN (the best of banco's)
     a = p.parse_args()
@@ -842,7 +891,7 @@ def main():
     if a.contesto:
         import misura_qwen
         misura_qwen.q4.CTX = a.contesto
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi, "cresce": cresce, "lati": lati, "lingua": lingua, "ppl": ppl}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi, "cresce": cresce, "lati": lati, "lingua": lingua, "ppl": ppl, "poesia": poesia}[a.che](a)
 
 
 if __name__ == "__main__":
