@@ -5,6 +5,7 @@
                                   [--minuti 15] [--nome finale] [--chat]   (--chat: the app's temperature 1)
     python -B finale.py traccia [--quant gyro] [--bracci prova:COPY=0,prova]    rounds by size while the answer copies a file
     python -B finale.py prove [--quant gyro]             the trials in bin/prova all at once: 16 runs, each trial on in 8 of them
+    python -B finale.py banco                            Gyro's experts alone: other kernels against the engine's (bin/prova)
     python -B finale.py voci                             every number of the engine's, by arm and text
     python -B finale.py leggi                            the tables again: each arm against the first
 
@@ -25,6 +26,7 @@ sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
 CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity")}
+EXTRA = {"prova": ("tq_banco",)}
 T0 = time.time()
 
 
@@ -40,7 +42,7 @@ def costruisci(a):
     git("fetch", "-q", "origin", f"+{BRANCH}:refs/remotes/origin/{BRANCH}")
     git("checkout", "-q", "--force", "--detach", a.commit)
     mine = SRC / "costruisci-finale.bat"
-    mine.write_text(steps.replace("--target mantissa ", f"--target mantissa {' '.join(CHECKS[a.dove])} "), encoding="utf-8")
+    mine.write_text(steps.replace("--target mantissa ", f"--target mantissa {' '.join(CHECKS[a.dove] + EXTRA.get(a.dove, ()))} "), encoding="utf-8")
     try:
         if subprocess.run(["cmd", "/c", str(mine)], cwd=SRC).returncode:
             sys.exit("the build stopped")
@@ -48,7 +50,7 @@ def costruisci(a):
         mine.unlink(missing_ok=True)
     to = BIN / a.dove
     to.mkdir(parents=True, exist_ok=True)
-    for n in ("mantissa", *CHECKS[a.dove]):
+    for n in ("mantissa", *CHECKS[a.dove], *EXTRA.get(a.dove, ())):
         shutil.copy2(next(p for p in (SRC / "build").rglob(n + ".exe") if p.is_file()), to / (n + ".exe"))
     (to / "commit.txt").write_text(git("rev-parse", "HEAD") + "\n", encoding="utf-8")
     print(f"ready in {to}: {git('rev-parse', '--short', 'HEAD')}, {time.time() - T0:.0f} s", flush=True)
@@ -218,6 +220,17 @@ def prove(a):
                 "gen_tps", "ms_round", "avg_t", "cpu_ms", "wait_ms", "draft_ms", "watt")) + " |")
 
 
+def banco(a):
+    text = subprocess.run([str(BIN / "prova" / "tq_banco.exe")], cwd=HERE, capture_output=True, text=True, errors="replace")
+    (OUT / "tq_banco-tenute.jsonl").write_text(text.stdout, encoding="utf-8")
+    rows = [r for r in map(json.loads, (x for x in text.stdout.splitlines() if x.startswith("{"))) if "variante" in r]
+    cases = list(dict.fromkeys((r["parte"], r["esperti"]) for r in rows if r["tipo"] == 144))
+    print(text.stderr[-300:], "| Versione | stessi bit | " + " | ".join(f"{p} {n}" for p, n in cases) + " | somma us |\n" + "|---" * (len(cases) + 3) + "|", sep="\n")
+    for v in dict.fromkeys(r["variante"] for r in rows if r["tipo"] == 144):
+        mine = {(r["parte"], r["esperti"]): r for r in rows if r["tipo"] == 144 and r["variante"] == v}
+        print(f"| {v} | {all(r['stessi_bit'] for r in mine.values())} | " + " | ".join(f"{mine[c]['us']:.1f}" for c in cases) + f" | {sum(r['us'] for r in mine.values()):.1f} |")
+
+
 def voci(a):
     """Every number the engine gives, its mean by arm and text."""
     for f in sorted(OUT.glob("finale*.jsonl")):
@@ -230,7 +243,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -244,7 +257,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":
