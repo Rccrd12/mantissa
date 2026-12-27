@@ -22,6 +22,19 @@ On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Downlo
 
 ## What to expect
 
+**On an RTX 50, from 2.2.0.** RTX 5070 Laptop 8 GB, 32 GB of RAM, Core Ultra 9 285H, 2026-12-27: the config the setup writes with a 64K context and MTP, six questions of 34 to 60 tokens with answers of 256, means of the six (three greedy, three with the app's sampling). 2.1.0's path ran once, the new one four times on `Gyro-S` and once on `UD-IQ2_XXS`.
+
+| | Before | 2.2.0 |
+|---|---:|---:|
+| Writing, `Gyro-S` | 35.2 tok/s | **73-76** tok/s |
+| Writing, `UD-IQ2_XXS` | 37.5 tok/s | **74.8** tok/s |
+| Reading a short question, `Gyro-S` | 515 ms | **376-410** ms |
+| Reading a short question, `UD-IQ2_XXS` | about 500 ms | **277** ms |
+| Reading 5,979 tokens, `Gyro-S` | 6.1 s | 6.2 s |
+| From the start to ready, `Gyro-S` | 2.5-3.2 s | 7 s |
+
+The RAM it keeps for the experts fills behind the first question, in about 5 s. The numbers below are of the engine before, which other cards still run.
+
 On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
 
 | GGUF | Prompt, 4K / 16K / 32K / 64K tokens | Answer, code |
