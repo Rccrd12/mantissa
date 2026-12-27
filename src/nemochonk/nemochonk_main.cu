@@ -80,7 +80,7 @@
 #include <vector>
 
 #include "prompt_kernels.cuh"
-#include "attn_tiles.cuh"
+#include "prompt_tiles.cuh"
 #include "token_kernels.cuh"
 #include "expert_kernels.hpp"
 #include "trunk_kernels.hpp"
@@ -839,6 +839,7 @@ struct Engine : RowBufs {
     bool attn_idx = true;
     // a prompt's attention on the tensor cores (nemo::k_attn_tiles; NEMO_ATTN_TILES=0: k_attn_scores_16 and k_attn_out_16)
     bool attn_tiles = env_int("NEMO_ATTN_TILES", 1, 0, 1) != 0;
+    bool router_tiles = env_int("NEMO_ROUTER_TILES", 1, 0, 1) != 0;   // (and its routers: nemo::k_router_tiles)
     int* a_idx = nullptr;
     float *pv_z = nullptr, *pv_part = nullptr;   // (a generated token's indexed attention: k_pv_split)
     void* q8 = nullptr;
@@ -3113,7 +3114,9 @@ struct Engine : RowBufs {
         float* lat_c = lat_b + (size_t) c * latent;
         if (T > GROUP_FROM && E == 3072 && n_expert % 4 == 0) {
             const dim3 grid((n_expert + 63) / 64, (T + 63) / 64);
-            if (l.router.b) nemo::k_router_batch<3072><<<grid, 64, 0, s>>>(l.router.b, sc_b, bq, n_expert, T);
+            if (l.router.b && router_tiles && n_expert % 128 == 0 && nemo::tensor_cores())
+                nemo::k_router_tiles<3072><<<dim3(n_expert / 128, (T + 127) / 128), 256, 0, s>>>(l.router.b, sc_b, bq, n_expert, T);
+            else if (l.router.b) nemo::k_router_batch<3072><<<grid, 64, 0, s>>>(l.router.b, sc_b, bq, n_expert, T);
             else nemo::k_router_batch<3072><<<grid, 64, 0, s>>>(l.router.f, sc_b, bq, n_expert, T);
         } else {
             route(l.router, sc_b, bq, T);

@@ -3,7 +3,7 @@
 // plain loops.  No GPU needed.
 #include "cuda_on_cpu.hpp"
 #include "prompt_kernels.cuh"
-#include "attn_tiles.cuh"
+#include "prompt_tiles.cuh"
 
 static int fails = 0;
 #define CHECK(x)                                                              \
@@ -147,6 +147,9 @@ static void test_router() {
     std::fill(got.begin(), got.end(), 0.0f);
     launch(2, 2, 64, [&] { nemo::k_router_batch<128>(B.data(), x.data(), got.data(), n_out, T); });
     CHECK(off() < 5e-5);
+    std::fill(got.begin(), got.end(), 0.0f);
+    launch(1, 1, 256, [&] { nemo::k_router_tiles<128>(B.data(), x.data(), got.data(), n_out, T); });
+    CHECK(off() < 1e-3);   // (17 bits of a token's value)
 }
 
 static void test_attention() {

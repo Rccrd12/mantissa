@@ -1,13 +1,14 @@
-// attn_tiles.cuh - the attention of a prompt's tokens on the tensor cores: 16 heads' queries over the one key and value (256)
-// of each position a token reads.
+// prompt_tiles.cuh - a prompt's attention and routers on the tensor cores, in halves.
 //
-// k_attn_scores_16 and k_attn_out_16 (prompt_kernels.cuh) hand each other every score through the VRAM: 128 KB a token, written
+// The attention has 16 heads' queries over the one key and value (256) of each position a token reads.  k_attn_scores_16 and k_attn_out_16 (prompt_kernels.cuh) hand each other every score through the VRAM: 128 KB a token, written
 // twice and read three times.  Here a block is a token and keeps them: a warp takes 32 positions, their scores a product of
 // halves (the keys and values are stored as halves), and adds their values weighted as a second product.  The softmax's largest score
 // isn't known before the last position, so the sums are of exp(score - the largest so far) and shrink when it grows.  Only
 // the queries and the weights are rounded, to halves.
 //
-// tests/nemochonk_prompt_kernels_test.cpp runs the kernel on the CPU.
+// The routers' weights are BF16 as they came; a token's values go in as two BF16 each, the second what the first leaves out.
+//
+// tests/nemochonk_prompt_kernels_test.cpp runs the kernels on the CPU.
 #pragma once
 
 namespace nemo {
@@ -16,7 +17,12 @@ namespace nemo {
 // lane / 4 (words 0, 2) and 8 more (1, 3), columns lane % 4 * 2 and the next (0, 1) and 8 more (2, 3); b's column lane / 4, rows
 // as a's columns; c's rows as a's, columns lane % 4 * 2 and the next
 #if defined(NEMO_ON_CPU)
-__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) { cpu_mma_f16(c, a, b0, b1); }
+__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    cpu_mma_16(c, a, b0, b1, [](uint32_t u) { return __half2float({(uint16_t) u}); });
+}
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    cpu_mma_16(c, a, b0, b1, [](uint32_t u) { return __uint_as_float(u << 16); });
+}
 __device__ __forceinline__ int zero_again() { return 0; }
 __device__ __forceinline__ uint32_t two_halves(float x, float y) {
     return (uint32_t) __half_as_ushort(__float2half(x)) | (uint32_t) __half_as_ushort(__float2half(y)) << 16;
@@ -29,6 +35,15 @@ __device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], u
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
     (void) c; (void) a; (void) b0; (void) b1;   // (tensor_cores(): never launched there)
+#endif
+}
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void) c; (void) a; (void) b0; (void) b1;
 #endif
 }
 // 0, which the compiler doesn't know: what is read at it is read again each turn, not kept in registers from before the loop
@@ -221,6 +236,87 @@ __global__ void __launch_bounds__(256) k_attn_tiles(const float* __restrict__ q,
 #pragma unroll
     for (int l = 0; l < 4; ++l)
         *(float4*) (out + (g + (l >> 1) * 8) * D + (w >> 1) * 64 + (2 * t + (l & 1)) * 8 + (w & 1) * 4) = {sum[0][l], sum[1][l], sum[2][l], sum[3][l]};
+}
+
+// y [T][n_out] = x [T][N] W^T, W [n_out][N] in BF16: block (r, t) has 128 rows of W from 128 r on and 128 tokens from 128 t on,
+// side by side in its memory KC columns at a time, a warp the sums of 64 of the tokens with 32 of the rows.  The next columns
+// are on their way while it adds these
+template <int N>
+__global__ void __launch_bounds__(256) k_router_tiles(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                                                      float* __restrict__ y, int n_out, int T) {
+    constexpr int SIDE = 128, KC = 32;
+    static_assert(N % KC == 0);
+    __shared__ uint4 xs[2][SIDE][KC / 8], ws[SIDE][KC / 8];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int t0 = blockIdx.y * SIDE, r0 = blockIdx.x * SIDE, tw = (w >> 2) * 64, rw = (w & 3) * 32;
+    float4 px[4];
+    uint4 pw[2];
+    const auto load = [&](int c) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int at = tid + 256 * i, r = t0 + (at >> 3);
+            px[i] = r < T ? *(const float4*) (x + (size_t) r * N + c + (at & 7) * 4) : float4{0.0f, 0.0f, 0.0f, 0.0f};
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int at = tid + 256 * i, r = r0 + (at >> 2);
+            pw[i] = r < n_out ? *(const uint4*) (W + (size_t) r * N + c + (at & 3) * 8) : uint4{0u, 0u, 0u, 0u};
+        }
+    };
+    float acc[4][4][4];   // [16 tokens][8 rows]
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+#pragma unroll
+        for (int n = 0; n < 4; ++n)
+#pragma unroll
+            for (int l = 0; l < 4; ++l) acc[m][n][l] = 0.0f;
+    load(0);
+#pragma unroll 1
+    for (int c = 0; c < N; c += KC) {
+        __syncthreads();   // (the columns before are read)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int at = tid + 256 * i;
+            const float v[4] = {px[i].x, px[i].y, px[i].z, px[i].w};
+            uint32_t hi[4], lo[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                hi[k] = (__float_as_uint(v[k]) + 0x8000u) >> 16;
+                lo[k] = (__float_as_uint(v[k] - __uint_as_float(hi[k] << 16)) + 0x8000u) >> 16;
+            }
+            uint2 *a = (uint2*) xs[0][at >> 3], *b = (uint2*) xs[1][at >> 3];
+            a[at & 7] = {hi[0] | hi[1] << 16, hi[2] | hi[3] << 16};
+            b[at & 7] = {lo[0] | lo[1] << 16, lo[2] | lo[3] << 16};
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) ws[(tid + 256 * i) >> 2][tid & 3] = pw[i];
+        if (c + KC < N) load(c + KC);
+        __syncthreads();
+        // (a lane: eight of the 32 columns, four a product)
+        uint4 b[4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) b[n] = ws[rw + n * 8 + g][t];
+#pragma unroll
+        for (int part = 0; part < 2; ++part)
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const uint4 u = xs[part][tw + m * 16 + g][t], v = xs[part][tw + m * 16 + g + 8][t];
+                const uint32_t a0[4] = {u.x, v.x, u.y, v.y}, a1[4] = {u.z, v.z, u.w, v.w};
+#pragma unroll
+                for (int n = 0; n < 4; ++n) mma_bf16(acc[m][n], a0, b[n].x, b[n].y);
+#pragma unroll
+                for (int n = 0; n < 4; ++n) mma_bf16(acc[m][n], a1, b[n].z, b[n].w);
+            }
+    }
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+#pragma unroll
+        for (int n = 0; n < 4; ++n)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = t0 + tw + m * 16 + g + h * 8, col = r0 + rw + n * 8 + t * 2;
+                if (row < T && col < n_out) *(float2*) (y + (size_t) row * n_out + col) = {acc[m][n][h * 2], acc[m][n][h * 2 + 1]};
+            }
 }
 
 }   // namespace nemo
