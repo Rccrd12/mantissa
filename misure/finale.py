@@ -530,6 +530,9 @@ def rumore(a):
     for q in a.quant.split(","):
         s = m.Setup((HERE / f"{q}.json").resolve(), SRC)
         words = OUT / f"risposte-{q}.txt"               # (the words of `risposte`)
+        if not words.is_file():
+            text = lambda f, at, n: s.encode((SRC / f).read_text(encoding="utf-8")[at:at + 12000])[:n]
+            words.write_text(",".join(map(str, text("docs/SETTINGS.md", 0, 1500) + text("serve/server.py", 100000, 1500) + m.prompts_of(s, OUT)["prosa"])), encoding="utf-8")
         ids = [int(x) for x in words.read_text(encoding="utf-8").split(",")]
         at = k.kept_positions(len(ids), every)
         pos = np.asarray(at)
@@ -565,11 +568,15 @@ def rumore(a):
             (name, exe, env), = arms_of(w, m.EXT)
             options = [tuple(x.split("=", 1)) for x in options.split("+") if x]
             name += "".join(f"@{o}={v}" for o, v in options)
-            x, y = (read(f"{n}{c}", exe, env, options) for c in "ab")
+            x = read(f"{n}a", exe, env, options)
+            y = x if a.giri == 1 else read(f"{n}b", exe, env, options)   # (--giri 1: once, against the first arm alone)
             if x is not None and y is not None:
-                line(f"{name} con se stesso", x, y)
+                if a.giri != 1:
+                    line(f"{name} con se stesso", x, y)
                 if base is None:
                     base = x
+                    if a.giri == 1:
+                        line(f"{name}", x, x)
                 else:
                     line(f"{name} con il primo", base, x)
             x = y = None
