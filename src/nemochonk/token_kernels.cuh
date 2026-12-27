@@ -14,8 +14,6 @@
 // to the kernels or plain loops they replace.
 #pragma once
 
-#include "pdl_launch.cuh"
-
 namespace nemo {
 
 constexpr int TOK_USED = 16;     // (the most experts a token picks)
@@ -58,7 +56,6 @@ __device__ __forceinline__ float tok_sum256(float v, float* red) {
 __global__ void k_tok_begin(const TokIn* __restrict__ in, const float* __restrict__ rows, const int2* __restrict__ delta,
                             TokRow* __restrict__ row, int* __restrict__ tab, int* __restrict__ share,
                             float* __restrict__ streams, int T, int S, int E) {
-    pdl_enter();
     const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < (long) T * E) {
         const int t = (int) (i / E), j = (int) (i % E);
@@ -90,7 +87,6 @@ __device__ __forceinline__ float4 four_w(const uint16_t* w, int i) {
 template <class V>
 __global__ void __launch_bounds__(256) k_tok_router(const V* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
                                                     int n_in, int n_out) {
-    pdl_enter();
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, r = blockIdx.y;
     if (row >= n_out) return;
     const V* w = W + (size_t) row * n_in;
@@ -168,7 +164,6 @@ __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logi
                                                   float* __restrict__ wts, int n, int used, float scale, int norm, int on_logits,
                                                   const TokRow* __restrict__ row, const float* __restrict__ lat, int m,
                                                   float* __restrict__ h_lat, TokPub* __restrict__ pub) {
-    pdl_enter();
     __shared__ int s_id[TOK_USED], s_i[8], s_at[TOK_USED];
     __shared__ float s_p[TOK_USED], s_b[8], s_sum;
     const int r = blockIdx.x, tid = threadIdx.x;
@@ -244,16 +239,12 @@ __global__ void __launch_bounds__(1024) k_tok_fetch(const unsigned char* const* 
     }
     if (done && i0 == 0 && blockIdx.y == 0 && from[0] && __ldcv(done) == row[0].seq) *late = row[0].seq;
 }
-__global__ void k_tok_done(const TokRow* __restrict__ row, volatile unsigned* done) {
-    pdl_enter();
-    *done = row[0].seq;
-}
+__global__ void k_tok_done(const TokRow* __restrict__ row, volatile unsigned* done) { *done = row[0].seq; }
 
 // a block a row: its guess at the next layer's experts, for the host to read them ahead from the file
 __global__ void __launch_bounds__(256) k_tok_guess(const float* __restrict__ logits, const float* __restrict__ bias, int n,
                                                    int used, int on_logits, const TokRow* __restrict__ row,
                                                    TokPub* __restrict__ pub) {
-    pdl_enter();
     __shared__ int s_id[TOK_USED], s_i[8];
     __shared__ float s_p[TOK_USED], s_b[8];
     const int r = blockIdx.x;
@@ -281,7 +272,6 @@ __global__ void __launch_bounds__(256) k_tok_sum(const TokRow* __restrict__ row,
                                                  const float* __restrict__ y, const float* yh,
                                                  const float* __restrict__ wts, const float* __restrict__ norm,
                                                  float* __restrict__ out, int used, int m, float eps) {
-    pdl_enter();
     __shared__ float red[8];
     __shared__ int s_src[TOK_USED];
     const int r = blockIdx.x, tid = threadIdx.x;
@@ -325,7 +315,6 @@ __global__ void __launch_bounds__(256) k_tok_sum(const TokRow* __restrict__ row,
 // a multiple of 4
 __global__ void __launch_bounds__(1024) k_tok_read(const float* __restrict__ streams, int S, int n, const float* __restrict__ w,
                                                    const float* __restrict__ norm, float* __restrict__ y, float eps) {
-    pdl_enter();
     __shared__ float red[32];
     const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
     const bool on = tid * 4 < n;
@@ -356,7 +345,6 @@ __global__ void __launch_bounds__(1024) k_tok_read(const float* __restrict__ str
 __global__ void k_tok_write(float* __restrict__ streams, int S, int n, const float* __restrict__ mix,
                             const float* __restrict__ w, const float* __restrict__ a, const float* __restrict__ b, size_t sst,
                             size_t ust) {
-    pdl_enter();
     streams += blockIdx.y * sst;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -372,14 +360,12 @@ __global__ void k_tok_write(float* __restrict__ streams, int S, int n, const flo
 
 // n floats to the host's mapped memory, then the flag (a block alone writes it, after the others' last launch: `last`)
 __global__ void k_tok_to_host(const float* __restrict__ from, float* __restrict__ to, long n) {
-    pdl_enter();
     const long i = ((long) blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (i + 4 <= n) *(float4*) (to + i) = *(const float4*) (from + i);
     else
         for (long j = i; j < n; ++j) to[j] = from[j];
 }
 __global__ void k_tok_flag(const TokRow* __restrict__ row, volatile unsigned* flag) {
-    pdl_enter();
     __threadfence_system();
     *flag = row[0].seq;
 }
@@ -390,7 +376,6 @@ __global__ void k_tok_flag(const TokRow* __restrict__ row, volatile unsigned* fl
 __global__ void k_tok_conv(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v, int nq,
                            int nk, float* __restrict__ state, const float* __restrict__ w, float* __restrict__ out, int C,
                            int T, TokSnaps snap) {
-    pdl_enter();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int nv = C - nq - nk;
@@ -426,7 +411,6 @@ __global__ void __launch_bounds__(4 * DV) k_tok_gdp(const float* __restrict__ mi
                                                     const float* __restrict__ norm, float decay_min, float eps,
                                                     float* __restrict__ state, float* __restrict__ out, int H, int T,
                                                     size_t mst, TokSnaps snap) {
-    pdl_enter();
     static_assert(DK == 128 && DV == 64, "the sums, warp by warp");
     constexpr int M = DK / 4, NV = (1 + R) * DK;   // (a thread's part of a column; q and the k's)
     __shared__ float s_v[NV], s_red[(1 + R) * 4], s_scal[1 + R], s_o[DV], s_w[8];
@@ -512,7 +496,6 @@ __global__ void __launch_bounds__(256) k_tok_keys(const float* __restrict__ k, c
                                                   const float* __restrict__ b, float ln_eps, __half* __restrict__ K,
                                                   __half* __restrict__ V, __half* __restrict__ IK,
                                                   const TokRow* __restrict__ row) {
-    pdl_enter();
     __shared__ float red[8];
     const int r = blockIdx.x, tid = threadIdx.x;
     const size_t p = (size_t) row[r].pos;
@@ -531,7 +514,6 @@ __global__ void __launch_bounds__(256) k_tok_keys(const float* __restrict__ k, c
 __global__ void __launch_bounds__(256) k_tok_scores(const float* __restrict__ q, const __half* __restrict__ K,
                                                     const float* __restrict__ w, float scale, float* __restrict__ sc,
                                                     size_t sst, const TokRow* __restrict__ row, int blocks) {
-    pdl_enter();
     const int r = blockIdx.y, n = row[r].n, lane = threadIdx.x & 31, i = blockIdx.x * 8 + (threadIdx.x >> 5), W = blocks * 8;
     const int p0 = (int) ((long long) n * i / W), p1 = (int) ((long long) n * (i + 1) / W);
     if (p0 >= p1) return;
@@ -598,7 +580,6 @@ __device__ __forceinline__ void tok_bin(const unsigned* hist, unsigned* grp, uns
 // Without rows (a prompt's tokens, row nullptr) token r reads n0 + r positions
 __global__ void __launch_bounds__(256) k_tok_topk(const float* __restrict__ sc, size_t sst, int* __restrict__ idx, int k,
                                                   const TokRow* __restrict__ row, int n0 = 0) {
-    pdl_enter();
     const int r = blockIdx.x, n = row ? row[r].n : n0 + r, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     sc += (size_t) r * sst;
     idx += (size_t) r * k;
@@ -696,7 +677,6 @@ __global__ void __launch_bounds__(512) k_tok_attn(const float* __restrict__ q, c
                                                   const __half* __restrict__ V, const int* __restrict__ idx, int k,
                                                   float* __restrict__ po, float* __restrict__ pm,
                                                   const TokRow* __restrict__ row) {
-    pdl_enter();
     __shared__ uint4 s_k[8][32], s_v[8][32];
     const int sp = blockIdx.x, r = blockIdx.y, tid = threadIdx.x, h = tid >> 5, lane = tid & 31;
     const int n = idx ? min(k, row[r].n) : row[r].n;
@@ -745,7 +725,6 @@ __global__ void __launch_bounds__(512) k_tok_attn(const float* __restrict__ q, c
 // block (h, r), 256 threads: head h of row r, out [T][16][256]
 __global__ void __launch_bounds__(256) k_tok_merge(const float* __restrict__ po, const float* __restrict__ pm,
                                                    float* __restrict__ out) {
-    pdl_enter();
     const size_t part = ((size_t) blockIdx.y * 16 + blockIdx.x) * TOK_SPLITS;
     float top = -INFINITY, sum = 0.0f, a = 0.0f;
     for (int sp = 0; sp < TOK_SPLITS; ++sp) top = fmaxf(top, pm[(part + sp) * 2]);

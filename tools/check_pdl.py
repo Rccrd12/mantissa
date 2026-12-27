@@ -1,9 +1,8 @@
 """tools/check_pdl.py - the contract of strata::kernels::pdl::launch (include/strata/kernels/pdl.hpp): every kernel it
 launches starts with STRATA_PDL_ENTRY(), before anything else it does. A kernel launched with programmatic dependent
 launch but without the wait could read its inputs before the kernel before it has written them, so a launch that
-breaks the contract is an error here, not a slowdown on the card.  The same for mantissa-nemochonk's nemo::pdl_go
-(src/nemochonk/pdl_launch.cuh): its kernels start with pdl_enter(), or have one or a pdl_wait() further on,
-and none lets the next kernel in (pdl_trigger) before its own wait.
+breaks the contract is an error here, not a slowdown on the card.  mantissa-nemochonk's kernels (src/nemochonk) may read
+their weights before the wait, but none lets the next kernel in (pdl_trigger) before it: only pdl_enter() does, after it.
 
     python tools/check_pdl.py            # exit 1 and the offending launches, or "ok"
 """
@@ -16,7 +15,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCH = re.compile(r"pdl::launch\(\s*([A-Za-z_]\w*)")
 GLOBAL = re.compile(r"__global__\b")
-NEMO = re.compile(r"\bpdl_go\(\s*(?:nemo::)?(k_\w+)")
 
 
 def kernel_bodies(src: str) -> dict[str, str]:
@@ -73,19 +71,15 @@ def check(files) -> list[str]:
     return errors
 
 
-def check_nemo(files) -> list[str]:
-    """nemo::pdl_go's launches, whose kernels may be in another of the files."""
-    srcs = {f: Path(f).read_text(encoding="utf-8", errors="replace") for f in files}
-    waits = {}
-    for src in srcs.values():
-        for m in re.finditer(r"__global__ void (?:__launch_bounds__\([^)]*\)\s*)?(\w+)\(", src):
-            body = src[m.end():].split("\n}\n", 1)[0]
-            waits[m.group(1)] = "pdl_enter();" in body or "pdl_wait();" in body
-    line = lambda src, m: src.count("\n", 0, m.start()) + 1
-    errors = [f"{f}:{line(src, m)}: {m.group(1)} is launched with pdl_go but has no pdl_enter() or pdl_wait()"
-              for f, src in srcs.items() for m in NEMO.finditer(src) if not waits.get(m.group(1))]
-    return errors + [f"{f}:{line(src, m)}: pdl_trigger() outside pdl_enter()" for f, src in srcs.items()
-                     if Path(f).name != "pdl_launch.cuh" for m in re.finditer(r"\bpdl_trigger\(", src)]
+def check_order(files) -> list[str]:
+    """src/nemochonk's pdl_trigger() calls that aren't pdl_enter()'s, right after its pdl_wait()."""
+    errors = []
+    for f in files:
+        src = Path(f).read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r"\bpdl_trigger\(\);", src):
+            if not re.search(r"void pdl_enter\(\) \{\s*pdl_wait\(\);\s*$", src[:m.start()]):
+                errors.append(f"{f}:{src.count(chr(10), 0, m.start()) + 1}: pdl_trigger() outside pdl_enter()")
+    return errors
 
 
 def nemo_sources() -> list[Path]:
@@ -97,7 +91,7 @@ def sources() -> list[Path]:
 
 
 def main() -> int:
-    errors = check(sources()) + check_nemo(nemo_sources())
+    errors = check(sources()) + check_order(nemo_sources())
     for e in errors:
         print(e)
     print("ok" if not errors else f"{len(errors)} launch(es) break the PDL contract")

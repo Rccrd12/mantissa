@@ -142,9 +142,6 @@ __global__ void __launch_bounds__(W * 32) k_expert_rows(const unsigned char* con
     __shared__ ExpertList l;
     __shared__ int n;
     const int tid = threadIdx.x, lane = tid & 31, ib = lane & 7, r = R == 4 ? lane >> 3 : 0, b0 = R == 4 ? 0 : lane >> 3;
-#pragma unroll 1
-    for (int i = tid; i < F::TAB / 4; i += W * 32) all[i] = expert_table<F>(iq, i);
-    pdl_enter();   // (the tables are nobody else's)
     const int t = blockIdx.y;
     if (tid < 32) {
         const unsigned char* w = tid < used ? at[t * used + tid] : nullptr;
@@ -156,6 +153,8 @@ __global__ void __launch_bounds__(W * 32) k_expert_rows(const unsigned char* con
         }
         if (tid == 0) n = __popc(here);
     }
+#pragma unroll 1
+    for (int i = tid; i < F::TAB / 4; i += W * 32) all[i] = expert_table<F>(iq, i);
     __syncthreads();
     const uint32_t* tb = reinterpret_cast<const uint32_t*>(all);
     const int per = N / R, units = n * per, hop = gridDim.x * W;
@@ -353,7 +352,6 @@ __global__ void __launch_bounds__(1024) k_fetch(FetchSet set, int words) {
 __global__ void __launch_bounds__(256) k_expert_hidden(const unsigned char* const* __restrict__ at, const float* __restrict__ x,
                                                        const float* __restrict__ signs, int8_t* __restrict__ q,
                                                        float2* __restrict__ s, int F, int rows) {
-    pdl_enter();
     const int lane = threadIdx.x & 31, i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), per = F >> 7, r = i / per;
     if (r >= rows || (at && at[r] == nullptr)) return;
     const int c = i % per * 128;

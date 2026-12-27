@@ -42,23 +42,17 @@ class PdlContract(unittest.TestCase):
         errs = self._check("void f(float* x, cudaStream_t s) { strata::kernels::pdl::launch(k, 1, 32, 0, s, x); }\n")
         self.assertEqual(len(errs), 1)
 
-    def test_nemo_tree(self):
-        files = check_pdl.nemo_sources()
-        self.assertEqual(check_pdl.check_nemo(files), [])
-        self.assertGreater(sum(len(check_pdl.NEMO.findall(f.read_text(encoding="utf-8"))) for f in files), 25)
+    def test_order_tree(self):
+        self.assertEqual(check_pdl.check_order(check_pdl.nemo_sources()), [])
 
-    def test_nemo(self):
+    def test_order(self):
+        enter = "void pdl_enter() {\n    pdl_wait();\n    pdl_trigger();\n}\n"
         with tempfile.TemporaryDirectory() as d:
-            a, b = Path(d) / "a.cuh", Path(d) / "b.inc"
-            a.write_text("__global__ void k_one(float* x) {\n    pdl_enter();\n    x[0] = 1;\n}\n"
-                         "__global__ void __launch_bounds__(256) k_two(float* x) {\n    x[0] = 1;\n}\n", encoding="utf-8")
-            b.write_text("nemo::pdl_go(nemo::k_one, 1, 32, 0, s, x);\nnemo::pdl_go(k_two<4>, 1, 256, 0, s, x);\n", encoding="utf-8")
-            errs = check_pdl.check_nemo([a, b])
-            a.write_text("__global__ void k_one(float* x) {\n    pdl_trigger();\n    pdl_wait();\n}\n", encoding="utf-8")
-            early = check_pdl.check_nemo([a])
-        self.assertEqual(len(errs), 1)
-        self.assertIn("k_two", errs[0])
-        self.assertEqual(len(early), 1)
+            f = Path(d) / "k.cuh"
+            f.write_text(enter, encoding="utf-8")
+            self.assertEqual(check_pdl.check_order([f]), [])
+            f.write_text(enter + "__global__ void k(float* x) {\n    pdl_trigger();\n    pdl_wait();\n}\n", encoding="utf-8")
+            self.assertEqual(len(check_pdl.check_order([f])), 1)
 
 
 if __name__ == "__main__":

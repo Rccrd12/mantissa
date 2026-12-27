@@ -16,10 +16,30 @@
 // tests/nemochonk_trunk_kernels_test.cpp runs every kernel here on the CPU.
 #pragma once
 
-#include "pdl_launch.cuh"
 #include "trunk_kernels.hpp"
 
 namespace nemo {
+
+// ---- programmatic dependent launch: a kernel may start while the one before it ends, and waits for it before it reads or
+// writes anything that kernel, or one after it, may touch
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+// the kernel before is done: this one goes on, and the next may be placed on the GPU.  Always in this order: a kernel that lets
+// the next in before its own wait puts three in a row on the GPU, and NVIDIA's own checker of schedules refuses it (CuTe's
+// Programmatic Dependent Launch page); Qwen4's engine wrote broken text with it (tools/check_pdl.py looks for it)
+__device__ __forceinline__ void pdl_enter() {
+    pdl_wait();
+    pdl_trigger();
+}
 
 // ---- loads of weights (volatile: the compiler must not move one above the test that says whether the row exists)
 #if defined(NEMO_ON_CPU)

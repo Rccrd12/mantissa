@@ -54,7 +54,7 @@
     }
     // rms(the sum of n rows of E from x on, one after another) * norm
     void head_read(const float* x, int n, const float* norm, float* y, int T = 1) {
-        nemo::pdl_go(nemo::k_tok_read, T, 1024, 0, s, x, n, E, hd.ones, norm, y, eps);
+        nemo::k_tok_read<<<T, 1024, 0, s>>>(x, n, E, hd.ones, norm, y, eps);
     }
     // the kernels for T rows of m_hin and the guess after the last
     void head_slice(int T, bool sel) {
@@ -63,18 +63,17 @@
         float *h = hd.h + (size_t) (T - 1) * E, *last = x_b + (size_t) (T - 1) * E;   // (the last row's)
         const nemo::TokRow* row = hd.row + T - 1;
         nemo::trunk_spare(0);
-        nemo::pdl_go(nemo::k_tok_begin, nblk((long) T * E), TB, 0, s, hd.d_in, hd.d_rows, tok.d_delta, hd.row, hd.tab, hd.share, m_e, T,
-                     1, E);
-        nemo::pdl_go(k_rms_rows, T, TB, 0, s, m_e, l.enorm, m_cat, E, eps, (size_t) 2 * E);
-        nemo::pdl_go(k_rms_rows, T, TB, 0, s, m_hin, l.hnorm, m_cat + E, E, eps, (size_t) 2 * E);
+        nemo::k_tok_begin<<<nblk((long) T * E), TB, 0, s>>>(hd.d_in, hd.d_rows, tok.d_delta, hd.row, hd.tab, hd.share, m_e, T, 1, E);
+        k_rms_rows<<<T, TB, 0, s>>>(m_e, l.enorm, m_cat, E, eps, (size_t) 2 * E);
+        k_rms_rows<<<T, TB, 0, s>>>(m_hin, l.hnorm, m_cat + E, E, eps, (size_t) 2 * E);
         lin({{&l.eh_proj, hd.h}}, m_cat, T);
         if (used > 0) {
             head_read(h, 1, l.pre_exp_norm, sc_b);
             tok_route(l.router, 1);
             lin({{&l.lat_down, lat_b}}, sc_b, 1);
-            nemo::pdl_go(nemo::k_tok_pick, 1, 256, 0, s, bq, hd.bias, hd.tab, nullptr, nullptr, hd.share, nullptr, 0, nullptr, hd.at,
-                         nullptr, hd.wts, n_expert, used, w_scale, (int) w_norm, (int) bias_on_logits, row, lat_b, latent, tok.d_lat,
-                         hd.d_pub);
+            nemo::k_tok_pick<<<1, 256, 0, s>>>(bq, hd.bias, hd.tab, nullptr, nullptr, hd.share, nullptr, 0, nullptr, hd.at, nullptr,
+                                               hd.wts, n_expert, used, w_scale, (int) w_norm, (int) bias_on_logits, row, lat_b, latent,
+                                               tok.d_lat, hd.d_pub);
         }
         head_read(hd.h, 1, l.attn_norm, x_b, T);
         if (T == 1) {
@@ -83,32 +82,31 @@
             lin({{&l.k, bk}, {&l.v, bv}, {&l.ik, ba}}, x_b, T);
             lin({{&l.q, bq}}, last, 1);
         }
-        nemo::pdl_go(nemo::k_tok_keys, T, 256, 0, s, bk, bv, ba, l.ik_norm, l.ik_norm_b, ln_eps, l.Kc, l.Vc, l.IKc, hd.row);
+        nemo::k_tok_keys<<<T, 256, 0, s>>>(bk, bv, ba, l.ik_norm, l.ik_norm_b, ln_eps, l.Kc, l.Vc, l.IKc, hd.row);
         if (sel) {
             lin({{&l.iproj, bg}}, last, 1);
-            nemo::pdl_go(k_layernorm, dim3(1, 1), TB, 0, s, last, l.iq_norm, l.iq_norm_b, bk, E, ln_eps, E, E);
+            k_layernorm<<<dim3(1, 1), TB, 0, s>>>(last, l.iq_norm, l.iq_norm_b, bk, E, ln_eps, E, E);
             lin({{&l.iq_b, bv}}, bk, 1);
             constexpr int blocks = 72;
-            nemo::pdl_go(nemo::k_tok_scores, dim3(blocks, 1), 256, 0, s, bv, l.IKc, bg, 1.0f / std::sqrt((float) (idx_dim * idx_heads)),
-                         tok.sc, tok.sc_row, row, blocks);
-            nemo::pdl_go(nemo::k_tok_topk, 1, 256, 0, s, tok.sc, tok.sc_row, tok.idx, idx_top_k, row, 0);
+            nemo::k_tok_scores<<<dim3(blocks, 1), 256, 0, s>>>(bv, l.IKc, bg, 1.0f / std::sqrt((float) (idx_dim * idx_heads)), tok.sc,
+                                                               tok.sc_row, row, blocks);
+            nemo::k_tok_topk<<<1, 256, 0, s>>>(tok.sc, tok.sc_row, tok.idx, idx_top_k, row);
         }
-        nemo::pdl_go(nemo::k_tok_attn, dim3(nemo::TOK_SPLITS, 1), 512, 0, s, bq, l.Kc, l.Vc, sel ? tok.idx : nullptr, idx_top_k, tok.po,
-                     tok.pm, row);
-        nemo::pdl_go(nemo::k_tok_merge, dim3(16, 1), 256, 0, s, tok.po, tok.pm, bo);
+        nemo::k_tok_attn<<<dim3(nemo::TOK_SPLITS, 1), 512, 0, s>>>(bq, l.Kc, l.Vc, sel ? tok.idx : nullptr, idx_top_k, tok.po, tok.pm, row);
+        nemo::k_tok_merge<<<dim3(16, 1), 256, 0, s>>>(tok.po, tok.pm, bo);
         lin({{&l.o, h + E}}, bo, 1);
         head_read(h, 2, l.ffn_norm, y_b);
         lin({{&l.sh_up, bup}}, y_b, 1);
         lin({{&l.sh_down, h + 2 * E}}, bup, 1, true);
         if (used > 0) {
-            nemo::pdl_go(nemo::k_tok_sum, 1, 256, 0, s, row, hd.d_flags + HD_GO * FLAG, hd.d_flags + HD_HELD * FLAG, tok.d_src, tok.e_dn,
-                         tok.d_yh, hd.wts, l.routed_norm, acc_b, used, latent, eps);
+            nemo::k_tok_sum<<<1, 256, 0, s>>>(row, hd.d_flags + HD_GO * FLAG, hd.d_flags + HD_HELD * FLAG, tok.d_src, tok.e_dn, tok.d_yh, hd.wts,
+                                              l.routed_norm, acc_b, used, latent, eps);
             lin({{&l.lat_up, h + 3 * E}}, acc_b, 1);
         }
         head_read(h, used > 0 ? 4 : 3, l.head_norm, m_out);
         head_lin(m_out, logits, 1, nv);
-        nemo::pdl_go(nemo::k_tok_to_host, nblk((nv + 3) / 4), TB, 0, s, logits, hd.d_logits, nv);
-        nemo::pdl_go(nemo::k_tok_flag, 1, 1, 0, s, hd.row, hd.d_flags + HD_DONE * FLAG);
+        nemo::k_tok_to_host<<<nblk((nv + 3) / 4), TB, 0, s>>>(logits, hd.d_logits, nv);
+        nemo::k_tok_flag<<<1, 1, 0, s>>>(hd.row, hd.d_flags + HD_DONE * FLAG);
     }
     // mtp_step's guess, for the T (at most GRAPH_T) rows at the start of m_hin
     void head_step(const int* toks, int T, int q0) {
