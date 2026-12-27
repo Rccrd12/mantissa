@@ -152,9 +152,10 @@ struct TileX {
     __device__ __forceinline__ TileX(uint4* mem, int tid, const int* pick, int r0, int n)
         : x(mem), xs(reinterpret_cast<float*>(mem + 2 * ROWS * 8)), tid(tid), r0(r0), n(n), ns(0.0f) {
         const auto row = [&](int r) { return r >= n ? -1 : PICK && pick ? pick[r0 + r] : r0 + r; };
-        if constexpr (PICK)
+        if constexpr (PICK) {
 #pragma unroll
             for (int m = 0; m < ROWS / 32; ++m) at[m] = row((tid >> 3) + 32 * m);
+        }
         at_s = tid < ROWS ? row(tid) : -1;
     }
     __device__ __forceinline__ bool has(int m) const {

@@ -6,6 +6,9 @@
 // out once: a permutation puts them where the grid's nibbles say (trunk_iq.cuh's tables).  A weight moves by half a 127th of
 // the largest value the row's 128 could have, or less.
 //
+// Every loop under an `if constexpr` is in braces here: without them, where the condition is false, nvcc 13.5 drops the next
+// `#pragma unroll` loop too, with no warning (the largest scale stayed 0, and every IQ2 expert's rows came out as noise).
+//
 // tests/nemochonk_trunk_kernels_test.cpp runs every kernel here on the CPU.
 #pragma once
 
@@ -50,15 +53,17 @@ template <int T> struct TileIq {
     __device__ __forceinline__ void load(const uint8_t* row, int k) {
         const int h = k & 1;
         const uint8_t* p = row + (size_t) (k >> 1) * F::BYTES;
-        if (!h)
+        if (!h) {
 #pragma unroll
             for (int i = 0; i < (F::M1 ? 4 : 1); ++i) hd[i] = ldw2(p + (F::M1 ? 48 : 0) + 2 * i);
+        }
         tile_pieces(p + CODES + h * (F::WIDE ? 32 : 16), F::WIDE ? 32 : 16, nq);
         if constexpr (F::S2) tile_pieces(p + 34 + h * 16, 16, ns);
-        if constexpr (!F::XXS)
+        if constexpr (!F::XXS) {
 #pragma unroll
             for (int i = 0; i < (F::XS ? 2 : 4); ++i)
                 ne[i] = ldw2(p + (F::ONE ? CODES + 32 + h * 8 : 66 + h * 4 + (i >> 1) * 8) + (F::ONE ? i : i & 1) * 2);
+        }
     }
     __device__ __forceinline__ void put(int k, const uint8_t* row) const {
         const int h = k & 1;
@@ -72,9 +77,10 @@ template <int T> struct TileIq {
             tile_words(nq, p, w);   // (32 bytes further on are at the same place in 16)
             to[0] = uint4{w[0], w[1], w[2], w[3]};
             to[TILE_OUT] = uint4{w[4], w[5], w[6], w[7]};
-            if constexpr (F::XXS)
+            if constexpr (F::XXS) {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) s[i] = w[2 * i + 1] >> 28;
+            }
         } else {
             uint32_t w[4];
             tile_words(nq, p, w);
@@ -84,7 +90,7 @@ template <int T> struct TileIq {
                 to[TILE_OUT] = uint4{w[0], w[1], w[2], w[3]};
             }
         }
-        if constexpr (F::XS || F::S2)
+        if constexpr (F::XS || F::S2) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t e = ne[(F::S2 ? 2 : 0) + (i >> 1)] >> (8 * (i & 1));
@@ -92,7 +98,8 @@ template <int T> struct TileIq {
                 s[2 * i + 1] = (e >> 4) & 15u;
                 if constexpr (F::S2) up[2 * i] = ne[i >> 1] >> (8 * (i & 1));
             }
-        if constexpr (F::ONE)
+        }
+        if constexpr (F::ONE) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 if constexpr (F::M1) {
@@ -105,6 +112,7 @@ template <int T> struct TileIq {
                 up[2 * i] = ne[i];
                 up[2 * i + 1] = ne[i] >> 8;
             }
+        }
 #pragma unroll
         for (int i = 0; i < 4 * VALUES; ++i) top = max(top, s[i]);
 #pragma unroll
