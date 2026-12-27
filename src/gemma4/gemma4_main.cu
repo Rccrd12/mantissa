@@ -3170,6 +3170,13 @@ struct Engine {
     static constexpr double lfu_decay = 0.98;
     std::vector<double> score;          // [layer * n_expert + e]
     std::vector<long> touched;          // the layer pass that last touched a key
+    // The layer a prompt's pass is at (-1: not in one).  Such a pass uses nearly every expert of every layer, once each: an
+    // expert of a layer behind it is not needed again before the next pass, one of a layer ahead soon - so the least used of
+    // the layers behind goes first, whatever the counts of those ahead.  By the counts alone the pass's own experts, just
+    // counted, pushed out every one the cache had for the layers ahead: GLM-4.7-Flash's 1,013 slots saved under 2% of
+    // the copies of an 8,018-token prompt's second pass.
+    // MANTISSA_G4_SWEEP=0: by the counts alone.
+    int sweep = -1;
     double score_inc = 1.0;
     long epoch = 0;
     void count_use(int key) {
@@ -3707,11 +3714,12 @@ struct Engine {
         } else if ((slot = free_for(key, true)) >= 0) {
         } else if (!score.empty()) {
             int own = -1, up = -1;   // the least used of key's class, of the larger ones
+            const auto done = [&](int sl) { return slot_key[sl] / c.n_expert <= sweep; };
             for (int sl = 0; sl < n_slots; ++sl) {
                 const int k2 = slot_key[sl];
                 if (k2 < 0 || touched[k2] == epoch || slot_cls[sl] > kc) continue;   // (k2 < 0: borrowed by a prompt pass)
                 int& b = slot_cls[sl] == kc ? own : up;
-                if (b < 0 || score[k2] < score[slot_key[b]]) b = sl;
+                if (b < 0 || (done(sl) != done(b) ? done(sl) : score[k2] < score[slot_key[b]])) b = sl;
             }
             int best = own >= 0 ? own : up;
             if (best < 0)   // (every slot that fits this layer's: the oldest of them)
@@ -5029,6 +5037,8 @@ struct Engine {
                 // takes their slot), and the copies of the others queued at once on the copy stream behind them
                 std::vector<int> order;
                 ++epoch;
+                static const bool sweeps = [] { const char* v = std::getenv("MANTISSA_G4_SWEEP"); return !v || v[0] != '0'; }();
+                sweep = sweeps && T > cpu_max_t ? li : -1;
                 for (int e = 0; e < c.n_expert; ++e) {
                     const int n = off[e + 1] - off[e];
                     if (n == 0) continue;
@@ -5291,6 +5301,7 @@ struct Engine {
         mark(5);
         if (big_pass) big_end(T, want_logits);
         if (group_pass) group_end();
+        sweep = -1;
         if (T > cpu_max_t && want_logits && !all_logits) settle();
         CK(cudaGetLastError());
     }
