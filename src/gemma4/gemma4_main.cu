@@ -5419,11 +5419,8 @@ struct Engine {
         std::swap(g, mg);                  // (upload_w / upload_f32 read `g`)
         const strata::TensorInfo* rf = g->find("rope_freqs.weight");
         if (rf) m_rope_freqs = upload_f32("rope_freqs.weight");
-        // (MANTISSA_G4_MTP_Q4=1: its layers and projections in Q4_0 too)
-        static const bool q4 = [] { const char* v = std::getenv("MANTISSA_G4_MTP_Q4"); return v && v[0] == '1'; }();
-        const auto up_w = [&](const std::string& name) { return q4 ? upload_q4_0(name) : upload_w(name); };
-        m_pre = up_w("nextn.pre_projection.weight");
-        m_post = up_w("nextn.post_projection.weight");
+        m_pre = upload_w("nextn.pre_projection.weight");
+        m_post = upload_w("nextn.post_projection.weight");
         // the drafter's head as Q4_0 (its guesses only; the answer is the same): on the RTX 5070 Laptop 0.65 ms a guess
         // instead of 1.03, the same 108 of 155 guesses kept
         m_head = upload_q4_0("token_embd.weight");
@@ -5445,11 +5442,11 @@ struct Engine {
             if (l.src < 0) die(path + ": the target has no layer of that kind");
             l.Hk = L[l.src].Hk;
             if (L[l.src].D != l.D) die(path + ": head size differs from the target layer it reads");
-            l.q = up_w(p + "attn_q.weight");
-            l.o = up_w(p + "attn_output.weight");
-            l.gate = up_w(p + "ffn_gate.weight");
-            l.up = up_w(p + "ffn_up.weight");
-            l.down = up_w(p + "ffn_down.weight");
+            l.q = upload_w(p + "attn_q.weight");
+            l.o = upload_w(p + "attn_output.weight");
+            l.gate = upload_w(p + "ffn_gate.weight");
+            l.up = upload_w(p + "ffn_up.weight");
+            l.down = upload_w(p + "ffn_down.weight");
             l.attn_norm = upload_f32(p + "attn_norm.weight", mE);
             l.q_norm = upload_f32(p + "attn_q_norm.weight", l.D);
             l.post_attn = upload_f32(p + "post_attention_norm.weight", mE);
