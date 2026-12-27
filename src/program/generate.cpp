@@ -636,6 +636,37 @@ bool window_trace() {
     static const bool on = std::getenv("MANTISSA_WINDOW_TRACE") != nullptr;
     return on;
 }
+/// MANTISSA_EXPERT_TRACE=file (a trial): what each answer's windows picked, for misure/cache_sim.cpp to replay with other rules.
+/// int32 records: 1 an answer starts {n_layers, n_expert, k, then a byte an expert (in VRAM) and its float count},
+/// 2 a window {T, its tokens}, 3 a layer of it {layer, T, T k ids}, 4 the tokens it kept {n}.
+struct ExpertTrace {
+    std::FILE* f = nullptr;
+    ExpertTrace() {
+        if (const char* e = std::getenv("MANTISSA_EXPERT_TRACE"); e != nullptr && *e != 0) f = std::fopen(e, "wb");
+        if (f != nullptr) std::setvbuf(f, nullptr, _IOFBF, 1 << 22);
+    }
+    void put(std::initializer_list<int32_t> v) { for (const int32_t x : v) std::fwrite(&x, 4, 1, f); }
+    void answer(int64_t n_layers, int64_t n_expert, int64_t k, const std::vector<int32_t>& res, const std::vector<float>& count) {
+        if (f == nullptr || count.size() != res.size()) return;
+        put({1, (int32_t) n_layers, (int32_t) n_expert, (int32_t) k});
+        for (const int32_t r : res) std::fputc(r >= 0, f);
+        std::fwrite(count.data(), 4, count.size(), f);
+    }
+    void window(int T, const int32_t* tokens) {
+        if (f == nullptr) return;
+        put({2, T});
+        std::fwrite(tokens, 4, (size_t) T, f);
+    }
+    void layer(int64_t l, int64_t T, int64_t k, const int32_t* ids) {
+        if (f == nullptr) return;
+        put({3, (int32_t) l, (int32_t) T});
+        std::fwrite(ids, 4, (size_t) (T * k), f);
+    }
+    void kept(int n) { if (f != nullptr) { put({4, n}); if (++rounds_ % 256 == 0) std::fflush(f); } }
+    int64_t rounds_ = 0;
+};
+ExpertTrace& expert_trace() { static ExpertTrace t; return t; }
+
 bool fault_trace_on() {
     static const bool on = std::getenv("MANTISSA_FAULT_TRACE") != nullptr;
     return on;
@@ -714,6 +745,7 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
     const unsigned long long f0 = fault_trace_on() ? fault_count() : 0;
+    expert_trace().layer(layer, n_tok, k, ids);
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
     if (fault_trace_on()) t->pool_faults += fault_count() - f0;
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
@@ -5412,6 +5444,7 @@ int main(int argc, char** argv) {
                                from_gguf ? gguf_src.sync_reads() : 0};
             };
             const DecSnap ds0 = dec_snap();
+            expert_trace().answer(g.n_layers, g.n_expert, g.n_expert_used, host_res, drive.d.usage);
             double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_adapt = 0;
             // (MANTISSA_DECODE_TIMING: the commit/emit part, by step - the drafter's context, its next block, the
             // verifier's commit, the tokens out)
@@ -5499,6 +5532,7 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
+                expert_trace().window(T, window.data());
                 tr("window", p, T);
                 const bool link = drive.d.link.on && req_pcie_frac == o.pcie_frac;
                 if (link) {
@@ -5560,6 +5594,7 @@ int main(int argc, char** argv) {
                         }
                 }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
+                expert_trace().kept(a + 1);
                 tier.round(a + 1);
                 const Clock::time_point tw1 = Clock::now();
                 // The adaptive tier's host work (ranking, its copies' submission) runs while the GPU commits and drafts.

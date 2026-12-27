@@ -39,7 +39,7 @@ sys.path.insert(0, str(HERE))
 SRC, OUT, BIN = HERE / "sorgenti-mantissa", HERE / "misure", HERE / "bin"
 BRANCH = "claude/project-thread-qu6f41"
 CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity", "dense_tc_parity", "fused_gr_q8_parity")}
-EXTRA = {"prova": ("tq_banco", "cache_banco", "cpu_banco", "pdl_banco")}
+EXTRA = {"prova": ("tq_banco", "cache_banco", "cpu_banco", "pdl_banco", "cache_sim")}
 T0 = time.time()
 
 
@@ -293,6 +293,29 @@ def processore(a):
         text = subprocess.run([str(BIN / "prova" / "cpu_banco.exe"), how], cwd=HERE, capture_output=True, text=True, errors="replace")
         (OUT / f"cpu_banco-{how}.txt").write_text(text.stdout + text.stderr, encoding="utf-8")
         print(f"## {how}", text.stdout, text.stderr[-300:], sep="\n")
+
+
+def esperti(a):
+    """The experts each answer's rounds picked (bin/prova, MANTISSA_EXPERT_TRACE), then cache_sim: what other rules for the card's
+    experts would have missed.  The bytes of a trace: 1.4 KB a token."""
+    import copy
+    import misura_qwen as m
+    a.out, a.src, a.bin, a.pause, a.fermo = OUT, SRC, BIN, 3, 0
+    m.free_gpu()
+    for q in a.quant.split(","):
+        s = m.Setup((HERE / f"{q}.json").resolve(), SRC)
+        to = OUT / f"esperti-{q}.xtr"
+        print("texts:", ", ".join(m.prompts_of(s, OUT)))
+        rows = m.campaign(copy.copy(a), [(f"{q}-esperti", s, BIN / "prova" / f"mantissa{m.EXT}", True, {"MANTISSA_EXPERT_TRACE": str(to)}, f"{s.name}-mtp")],
+                          f"esperti-{q}", a.testi.split(","), 1, a.gen)
+        print("the engine's own count:", [(r["prompt"], round(r.get("vram_pct") or 0, 1), r.get("gen_tps")) for r in rows if r["round"] > 0], to.stat().st_size, "bytes")
+        simula(q)
+
+
+def simula(q, *more):
+    r = subprocess.run([str(BIN / "prova" / "cache_sim.exe"), str(OUT / f"esperti-{q}.xtr"), *more], cwd=HERE, capture_output=True, text=True, errors="replace")
+    (OUT / f"esperti-{q}.txt").write_text(r.stdout, encoding="utf-8")
+    print(r.stdout, r.stderr[-300:])
 
 
 def nsight(a):
@@ -556,7 +579,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -571,7 +594,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":

@@ -1475,4 +1475,6 @@ if(TARGET strata_kernels_cpu AND STRATA_ENABLE_CUDA AND EXISTS ${CMAKE_CURRENT_S
   add_executable(cpu_banco EXCLUDE_FROM_ALL misure/cpu_banco.cpp)
   target_include_directories(cpu_banco PRIVATE include)
   target_link_libraries(cpu_banco PRIVATE strata_kernels_cpu)
+  add_executable(cache_sim EXCLUDE_FROM_ALL misure/cache_sim.cpp)
+  target_link_libraries(cache_sim PRIVATE Threads::Threads)
 endif()
