@@ -60,7 +60,7 @@ bool load(const char* path, std::vector<Answer>& out) {
     std::fclose(f);
     for (Answer& a : out)   // (a window cut short)
         while (!a.w.empty() && a.w.back().ids.back() < 0) a.w.pop_back();
-    out.erase(std::remove_if(out.begin(), out.end(), [](const Answer& a) { return a.w.size() < 8; }), out.end());
+    out.erase(std::remove_if(out.begin(), out.end(), [](const Answer& a) { return a.w.size() < 64; }), out.end());   // (the warm-up too)
     return !out.empty();
 }
 
@@ -419,6 +419,30 @@ int main(int argc, char** argv) {
             for (const double v : model[h * all.size()].b) std::printf(" %.2f", v);
             std::printf("   (1, counts fading by 0.6 0.85 0.94 0.975 0.99 0.997, the prompt's, the other answers')\n");
         }
+    }
+
+    // the same rules with more or fewer experts on the card: the slots an answer starts with, the highest of its first counts added or the lowest taken away
+    std::printf("\nOther sizes of the cache (experts on the card at each answer's start:");
+    for (const Answer& a : all) { int n = 0; for (const uint8_t r : a.res) n += r; std::printf(" %d", n); }
+    std::printf(")\n");
+    Rule better;
+    better.fade = 0.99f; better.min_count = 0.75f; better.min_gain = 0.5f; better.most = most; better.first = 2 * most;
+    for (const int more : {-1000, -500, -250, 0, 100, 250, 500, 1000, 1500, 2000}) {
+        std::vector<Result> now(all.size()), next1(all.size()), best(all.size());
+        for (size_t k = 0; k < all.size(); ++k) {
+            Answer a = all[k];
+            std::vector<std::pair<float, int32_t>> by;
+            for (int i = 0; i < N; ++i) if ((a.res[(size_t) i] != 0) == (more < 0)) by.emplace_back(more < 0 ? a.seed[(size_t) i] : -a.seed[(size_t) i], i);
+            std::sort(by.begin(), by.end());
+            for (size_t i = 0; i < by.size() && i < (size_t) std::abs(more); ++i) a.res[(size_t) by[i].second] = more > 0;
+            now[k] = run(a, rules[0]);
+            next1[k] = run(a, better);
+            best[k] = belady(a, most);
+        }
+        char b[64];
+        std::snprintf(b, sizeof b, "%+d experts, today", more); line(b, now);
+        std::snprintf(b, sizeof b, "%+d experts, fade 0.990 gain 0.50", more); line(b, next1);
+        std::snprintf(b, sizeof b, "%+d experts, the best possible", more); line(b, best);
     }
 
     where(all, rules[0]);
