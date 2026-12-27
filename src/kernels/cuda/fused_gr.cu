@@ -56,8 +56,10 @@ __device__ __forceinline__ float dot8(const uint4 w, const float* x) {
 struct WBf16 {
     using C = uint4;
     __host__ __device__ static constexpr int row_u16(int n) { return n; }
+    template <bool EARLY = false>   // (before the kernel's wait: strata/kernels/pdl.hpp)
     __device__ __forceinline__ static C load(const uint16_t* row, int j) {
-        return __ldg(reinterpret_cast<const uint4*>(row) + j);
+        const uint4* p = reinterpret_cast<const uint4*>(row) + j;
+        return EARLY ? pdl::early(p) : __ldg(p);
     }
     __device__ __forceinline__ static float dot(const C& w, const float* x) { return dot8(w, x); }
     __device__ __forceinline__ static C zero() { return make_uint4(0, 0, 0, 0); }
@@ -76,13 +78,15 @@ struct WBf16 {
 struct WQ8 {
     struct C { float d; uint32_t a, b; };
     __host__ __device__ static constexpr int row_u16(int n) { return n / 32 * 17; }   // 34 bytes per 32 weights
+    template <bool EARLY = false>
     __device__ __forceinline__ static C load(const uint16_t* row, int j) {
+        const auto ld = [](const uint16_t* p) { return EARLY ? pdl::early(p) : __ldg(p); };
         const uint16_t* blk = row + (j >> 2) * 17;
         const uint16_t* q = blk + 1 + (j & 3) * 4;
         C c;
-        c.d = __half2float(__ushort_as_half(__ldg(blk)));
-        c.a = (uint32_t) __ldg(q) | ((uint32_t) __ldg(q + 1) << 16);
-        c.b = (uint32_t) __ldg(q + 2) | ((uint32_t) __ldg(q + 3) << 16);
+        c.d = __half2float(__ushort_as_half(ld(blk)));
+        c.a = (uint32_t) ld(q) | ((uint32_t) ld(q + 1) << 16);
+        c.b = (uint32_t) ld(q + 2) | ((uint32_t) ld(q + 3) << 16);
         return c;
     }
     // The 8 codes as floats, exactly: the code's byte with its sign bit flipped (0..255, the code + 128) goes in
@@ -590,7 +594,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_qs_kernel(GrMulti m) { STRATA
         const uint16_t* wrow = row < LR ? m.a[0].w_down + (size_t) row * P::row_u16(D)
                                         : w_inj + (size_t) (row < rows ? row - LR : 0) * P::row_u16(D);
 #pragma unroll
-        for (int qi = 0; qi < QW; ++qi) wv[r][qi] = row < rows ? P::load(wrow, lane + 32 * (warp * QW + qi)) : P::zero();
+        for (int qi = 0; qi < QW; ++qi) wv[r][qi] = row < rows ? P::template load<true>(wrow, lane + 32 * (warp * QW + qi)) : P::zero();
     }
     STRATA_PDL_ENTRY();
 #pragma unroll
@@ -649,16 +653,16 @@ __global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_pf_kernel(GrMulti m) { S
     const int d0 = blockIdx.x * UPM_COLS;
     const bool two = lane < LR / 8 - 32;
     typename P::C wa[PF], wb[PF];
-    const auto load = [&](int b) {   // the weights of the warp's rows b .. b + PF - 1
+    const auto load = [&]<bool EARLY>(int b) {   // the weights of the warp's rows b .. b + PF - 1
 #pragma unroll
         for (int ii = 0; ii < PF; ++ii) {
             const int r = warp + UPR_WARPS * (b + ii), c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
             const uint16_t* wr = m.a[0].w_up + (size_t) i * P::row_u16(LR);
-            wa[ii] = P::load(wr, lane);
-            wb[ii] = (LR / 8 > 32 && two) ? P::load(wr, 32 + lane) : P::zero();
+            wa[ii] = P::template load<EARLY>(wr, lane);
+            wb[ii] = (LR / 8 > 32 && two) ? P::template load<EARLY>(wr, 32 + lane) : P::zero();
         }
     };
-    load(0);
+    load.template operator()<true>(0);
     STRATA_PDL_ENTRY();
     for (int i = t; i < TT * LR; i += UPR_THREADS) {
         const int k = i / LR, e = i % LR;
@@ -690,7 +694,7 @@ __global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_pf_kernel(GrMulti m) { S
     float* R_out = lane < TT ? m.a[lane].R_out : nullptr;
 #pragma unroll 1
     for (int b = 0; b < RPW; b += PF) {
-        if (b > 0) load(b);
+        if (b > 0) load.template operator()<false>(b);
 #pragma unroll
         for (int ii = 0; ii < PF; ++ii) {
             const int r = warp + UPR_WARPS * (b + ii), c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;

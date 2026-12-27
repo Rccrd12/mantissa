@@ -42,7 +42,13 @@
 
 // A kernel whose first reads are weights, which nothing writes, starts with STRATA_PDL_WEIGHTS_FIRST() instead: it starts
 // their loads and only then comes STRATA_PDL_ENTRY(), so they cross from the VRAM while the kernel before it still runs.
-// The next kernel is let in only after the wait: let in before it (three grids in flight), the engine wrote broken text.
+//
+// The order of the two instructions matters to the compiler, not only to the card.  A load through __ldg or through a
+// `const __restrict__` pointer (LDG.CONSTANT) is one nothing writes, to ptxas, and it moves it across griddepcontrol.wait (ACQBULK)
+// both ways; launch_dependents (PREEXIT) is what no load crosses.  With launch_dependents first, a kernel read its number of
+// groups before the wait, still the one of the layer before, and the engine wrote broken text; and with the wait first, weights
+// loaded with __ldg above it were loaded after it all the same.  So: the wait, then launch_dependents, and the weights
+// before them with pdl::early() (tools/check_pdl_sass.py looks at the code ptxas wrote).
 #define STRATA_PDL_WEIGHTS_FIRST() \
     do {                           \
     } while (0)
@@ -64,6 +70,18 @@ long long launches();
 void count_launch();
 
 #if defined(__CUDACC__)
+/// A load that stays before STRATA_PDL_ENTRY() when it is written there; for weights only.
+__device__ __forceinline__ uint16_t early(const uint16_t* p) {
+    uint16_t v;
+    asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint4 early(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
 /// Before STRATA_PDL_ENTRY(): `bytes` of weights from p on into the L2, a word of each 32-byte sector, over a block of
 /// `threads` threads.  For what is about a sector a thread: each further one waits for the one before.  Without PDL compiled in it does nothing.
 __device__ __forceinline__ void ahead(const void* p, size_t bytes, int thread, int threads) {
