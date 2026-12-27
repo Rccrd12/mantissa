@@ -24,6 +24,9 @@ TqRowsFn tq_rows();
 /// hadamard128 (strata/artifact/hadamard.hpp), the same bits: 2048 values in some 0.3 us instead of 4.5.
 void tq_rotate(float* x, const float* signs, int n);
 
+/// Trial, MANTISSA_TQ_LOADS: TQ2_T's weights by plain loads instead of gathers, 1 on the E-cores (as it starts), 2 everywhere, 0 nowhere.
+int& tq_by_loads();
+
 /// (tq_native_avx2.cpp, only on a CPU with AVX2)
 void tq_quant_avx2(const float* x, void* dst, int n);
 void tq_rotate_avx2(float* x, const float* signs, int n);

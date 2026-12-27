@@ -5,6 +5,7 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/platform/cpu_rest.hpp"
+#include "../src/kernels/cpu/tq_native.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -48,6 +49,8 @@ int main(int argc, char** argv) {
         const long long was = cpu::pin_current_thread(core);
         const auto warm = Clock::now();
         while (us_since(warm) < 20000.0) cpu::native_gu_rows(f, arena.data(), a, 1, o, 0, 512);
+        for (const int loads : {2, 0}) {
+        cpu::tq_by_loads() = loads;
         double hot = 1e9;
         for (int i = 0; i < 30; ++i) {
             const auto t = Clock::now();
@@ -58,11 +61,14 @@ int main(int argc, char** argv) {
         int n = 0;
         for (; us_since(t) < 40000.0; ++n) cpu::native_gu_rows(f, &arena[(size_t) (rng() % NE) * f.bytes], a, 1, o, 0, 512);
         const double cold = us_since(t) / n;
+        std::printf("core %2d, by %s: %.2f ns a group of 32 weights in the cache, %.2f from the RAM; an expert alone %.0f us\n", core,
+                    loads ? "loads  " : "gathers", hot * 1000 / groups, cold * 1000 / groups, cold * 1.5);
+        }
         cpu::restore_thread_affinity(was);
-        std::printf("core %2d: %.2f ns a group of 32 weights in the cache, %.2f from the RAM; an expert alone %.0f us\n", core, hot * 1000 / groups,
-                    cold * 1000 / groups, cold * 1.5);
     }
-    for (const int workers : {0, 10, 12}) {
+    for (const int loads : {0, 1}) for (const int workers : {0, 10, 12}) {
+        cpu::tq_by_loads() = loads;
+        if (workers == 0) std::printf("%s\n", loads ? "E-cores by loads:" : "gathers everywhere:");
         cpu::ExpertPool pool(workers);
         for (const int n : {1, 2, 3}) {
             std::vector<double> us;

@@ -21,10 +21,12 @@
 Run in the folder that holds sorgenti-mantissa and misura_qwen.py, after prova_notte.py was there once.  bin/main/mantissa.exe is
 main as built on the evening of 26 December; nothing is installed."""
 import argparse
+import ast
 import json
 import math
 import os
 import random
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -134,13 +136,36 @@ def same(x, y):
     return next((i for i, (u, v) in enumerate(zip(x, y)) if u != v), min(len(x), len(y)))
 
 
+ODD = re.compile(r"[^\x00-\u024f\u2000-\u2bff\ufe0f\U0001f000-\U0001faff]+")
+
+
+def broken(r):
+    """Why an answer looks broken, or "": letters of other alphabets; code that stops being Python before its cut end.
+    Only an alarm: the bits are what `rumore` compares."""
+    odd = ODD.findall(r["text"])
+    if odd:
+        return f"letters: {odd[:3]}"
+    if r["prompt"] != "code":
+        return ""
+    lines = re.sub(r"^```python\n", "", r["text"]).split("\n```")[0].split("\n")
+    for n in range(len(lines), 0, -1):
+        for end in ("", "\n    pass", "\n        pass", "\n            pass", '\n"""', '\n    """', '\n        """'):
+            try:
+                ast.parse("\n".join(lines[:n]) + end)
+                return "" if len(lines) - n <= 3 else f"Python up to line {n} of {len(lines)}, then {lines[n:n + 2]}"
+            except (SyntaxError, ValueError):
+                pass
+    return "no Python"
+
+
 def leggi(a):
-    for f in sorted(OUT.glob("finale*.jsonl")):
+    for f in sorted(OUT.glob(f"{a.nome}*.jsonl")):
         rows = [r for r in map(json.loads, f.read_text(encoding="utf-8").splitlines()) if r["round"] > 0]
         print(f"\n## {f.stem}\n| Testo | Braccio | giri | token/s | ms a giro | giro per giro, ms % | % media | righe | parole a giro | bozza ms | attesa ms | esperti in VRAM % | CPU ms | W | MHz | lettura ms "
               "| prima parola uguale fino a |\n" + "|---" * 17 + "|")
         arms = list(dict.fromkeys(r["arm"] for r in sorted(rows, key=lambda r: r["round"])))
-        arms.sort(key=lambda x: (not x.endswith("-oggi"), not x.endswith("0"), x))
+        order = [n for n, _, _ in arms_of(a.bracci, "")]   # (the first of --bracci is the one the others are compared with)
+        arms.sort(key=lambda x: (next((i for i, n in enumerate(order) if x.endswith("-" + n)), 99), not x.endswith("-oggi"), not x.endswith("0"), x))
         for text in dict.fromkeys(r["prompt"] for r in rows):
             by = {x: {r["round"]: r for r in rows if r["prompt"] == text and r["arm"] == x} for x in arms}
             first = by[arms[0]]
@@ -156,6 +181,7 @@ def leggi(a):
                 print(f"| {text} | {x} | {len(both)} | {mean('gen_tps'):.1f} | {mean('ms_round'):.2f} | "
                       + " ".join(f"{v:+.1f}" for v in d) + f" | {sum(d) / len(d):+.1f} | {mean('avg_t'):.2f} | {mean('tokens_round'):.3f} | {mean('draft_ms'):.2f} | {mean('wait_ms'):.2f} | {mean('vram_pct'):.1f} | {mean('cpu_ms'):.2f} | {mean('watt'):.0f} | "
                       f"{mean('sm_mhz'):.0f} | {mean('prompt_ms'):.0f} | {eq} |")
+        print("\n".join(["", *(f"BROKEN? {r['arm']}, {r['prompt']}, round {r['round']}: {w}" for r in rows if (w := broken(r)))]))
 
 
 # 2^(8-4): every trial on in 8 runs and off in 8, none's effect mixed with another's or with a pair's; the blank one shows the noise
