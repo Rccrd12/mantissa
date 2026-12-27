@@ -1642,18 +1642,27 @@ struct Engine {
     }
     int *h_rows = nullptr, *h_rows_d = nullptr;   // (mapped, as h_grp: _d their device addresses)
     float *h_wts = nullptr, *h_wts_d = nullptr;
-    // A prompt pass's experts run group_n at a time (group_experts): gathered from their slots side by side into g_stage,
-    // one MMQ launch for their gate / up products and one for their down's, instead of 7 launches an expert, each too
-    // small to fill the GPU
+    // A prompt pass's experts run group_n at a time (group_experts): one MMQ launch for their gate / up products and one for
+    // their down's, instead of 7 launches an expert, each too small to fill the GPU.  The launch reads each expert in its
+    // slot (group_direct); MANTISSA_G4_GROUP_DIRECT=0, or a build without the patched MMQ: gathered side by side into
+    // g_stage first, whose room the cache lends
     int group_n = 16;
+#if defined(G4_MMQ)
+    bool group_direct = strata::prefill::mmq::own_addresses() &&
+                        [] { const char* v = std::getenv("MANTISSA_G4_GROUP_DIRECT"); return !v || v[0] != '0'; }();
+#else
+    bool group_direct = false;
+#endif
+    bool group_short = false;         // a pass of `chunk` tokens or fewer has groups
     size_t group_stride = 0;          // the widest layer's grp_stride
-    int grp_borrow = 0;               // the slots a pass of `chunk` tokens or fewer lends for it; 0: no groups in those
+    int grp_borrow = 0;               // the slots such a pass lends for g_stage and d_grp (0 with group_direct: d_grp is its own)
     bool grouping = false;            // this pass has g_stage and d_grp
     uint8_t* g_stage = nullptr;       // (in the cache's last slots, as a big pass's other buffers)
     int *d_grp = nullptr, *h_grp = nullptr, *h_grp_d = nullptr;   // the groups' rows, weights, bounds and tokens, 4 bytes each
     long grouped_experts = 0;
     // (a pick's token, row, weight, distinct token and first row; an expert's bound, and two ends a group)
     size_t group_ints(int T) const { return (size_t) 5 * T * c.n_used + 3 * (size_t) c.n_expert + 8; }
+    size_t stage_bytes() const { return group_direct ? 0 : ((size_t) group_n * group_stride + 255) / 256 * 256; }
 
     // the expert cache: slots in VRAM, least recently used out.  Slots come in classes by size (cls_size, largest
     // first, laid out in that order): a layer's experts go into slots of its class or a larger one, so a model whose
@@ -2916,6 +2925,7 @@ struct Engine {
                     const size_t unit = std::lcm(std::lcm((size_t) 16, (size_t) strata::ggml_row_bytes(l.gu_type, 256)),
                                                  (size_t) strata::ggml_row_bytes(l.dn_type, 256));
                     if (unit <= (size_t) 1 << 18) l.grp_stride = (l.slot_need + unit - 1) / unit * unit;
+                    else if (group_direct) l.grp_stride = l.slot_need;   // (not read: each expert's own address)
                 }
                 if (lsp.ffn.n_shared > 0) {   // (the shared experts: one SwiGLU, n_shared x n_ff_shexp wide)
                     l.shg = upload_w(p + "ffn_gate_shexp.weight");
@@ -2997,6 +3007,7 @@ struct Engine {
             for (const Layer& l : L) group_stride = std::max(group_stride, l.grp_stride);
             CK(cudaHostAlloc(&h_grp, group_ints(hrows) * 4, cudaHostAllocMapped));
             CK(cudaHostGetDevicePointer((void**) &h_grp_d, h_grp, 0));
+            if (group_direct && group_stride > 0) CK(cudaMalloc(&d_grp, group_ints(chunk) * 4));
 #if defined(G4_MMQ)
             strata::prefill::mmq::set_whole_tiles(true);   // (an expert's bits independent of the launch's others)
 #endif
@@ -3242,7 +3253,7 @@ struct Engine {
             if (base) mm_half = p;
         }
         if (group_n > 1 && group_stride > 0) {
-            p = take((size_t) group_n * group_stride);
+            p = take(stage_bytes());
             if (base) g_stage = (uint8_t*) p;
             p = take(group_ints(R) * 4);
             if (base) d_grp = (int*) p;
@@ -3337,8 +3348,11 @@ struct Engine {
                                         : n_last - nb + (above - c.n_expert) >= 2 * c.n_expert + 16;
         };
         if (group_n > 1 && group_stride > 0 && n_slots > 0 && overlap && last > 0) {
-            const int nb = (int) ((group_layout(nullptr) + 256 + last - 1) / last);
-            if (lendable(nb)) grp_borrow = nb;
+            const int nb = group_direct ? 0 : (int) ((group_layout(nullptr) + 256 + last - 1) / last);
+            if (lendable(nb)) {
+                grp_borrow = nb;
+                group_short = true;
+            }
         }
         if (can)
             for (int R : {want, 3072, 2048, 1536, 1024, 768, 512}) {
@@ -3412,7 +3426,7 @@ struct Engine {
     }
     // a pass of `chunk` tokens or fewer: its own buffers, but the groups' in lent slots
     size_t group_layout(uint8_t* base) {
-        const size_t st = ((size_t) group_n * group_stride + 255) / 256 * 256;
+        const size_t st = stage_bytes();
         if (base) {
             g_stage = base;
             d_grp = (int*) (base + st);
@@ -3420,11 +3434,11 @@ struct Engine {
         return st + group_ints(chunk) * 4;
     }
     void group_begin() {
-        group_layout(lend_slots(n_main - grp_borrow));
+        if (grp_borrow > 0) group_layout(lend_slots(n_main - grp_borrow));
         grouping = true;
     }
     void group_end() {
-        slots_back(n_main - grp_borrow);
+        if (grp_borrow > 0) slots_back(n_main - grp_borrow);
         grouping = false;
     }
     // (the buffers of a short pass are as long as the next power of two, not pchunk's: a message of a hundred tokens took
@@ -4011,19 +4025,26 @@ struct Engine {
         gl.x = z; gl.tok = d_grp; gl.row = d_grp + np; gl.wt = (const float*) (d_grp + 2 * (size_t) np);
         gl.ints = d_grp + 3 * (size_t) np; gl.ids = mq_ids; gl.xq = gl.hq = mq_x;
         gl.up = gu; gl.hidden = act; gl.down = eo; gl.sum = moe;
+        // (MANTISSA_G4_GROUP_GLU=0: the SwiGLU by a kernel of its own, the same values)
+        static const bool glu_on = [] { const char* v = std::getenv("MANTISSA_G4_GROUP_GLU"); return !v || v[0] != '0'; }();
+        gl.swiglu = glu_on && c.silu && strata::prefill::mmq::glu_supported(l.gu_type, ffe);
         for (const strata::moe::Group& g : groups) {
             strata::moe::GroupSlots from{};
+            int64_t at[strata::moe::GROUP_MAX];   // (from the first one's slot to each)
             for (int k = 0; k < g.n; ++k) {
                 const uint8_t *gp, *dp;
                 expert_ptrs(li, es[g.i0 + k], gp, dp);
                 from.p[k] = (const uint4*) gp;
+                at[k] = (int64_t) ((uintptr_t) gp - (uintptr_t) from.p[0]);
             }
-            const size_t used16 = l.slot_need / 16;
-            strata::moe::k_group_weights<<<dim3((unsigned) std::min<size_t>(64, (used16 + TB - 1) / TB), g.n), TB, 0, s>>>(
-                from, (uint4*) g_stage, l.grp_stride / 16, used16);
-            strata::moe::run_group(*mmq_ctx, gl, g, g_stage, [&](int n) {
+            if (!group_direct) {
+                const size_t used16 = l.slot_need / 16;
+                strata::moe::k_group_weights<<<dim3((unsigned) std::min<size_t>(64, (used16 + TB - 1) / TB), g.n), TB, 0, s>>>(
+                    from, (uint4*) g_stage, l.grp_stride / 16, used16);
+            }
+            strata::moe::run_group(*mmq_ctx, gl, g, group_direct ? (const uint8_t*) from.p[0] : g_stage, [&](int n) {
                 k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
-            }, s);
+            }, s, group_direct ? at : nullptr);
             cudaStreamQuery(s);   // (Windows: off to the GPU now, not with the driver's next batch)
             grouped_experts += g.n;
         }
@@ -4596,7 +4617,7 @@ struct Engine {
         if (all_logits && T > logit_rows) die("all logits of more than logit_rows tokens");
         if (T > cpu_max_t && nx_mode == 0) past_check(pos0 + T);
         else kv_fit(pos0 + T);
-        const bool group_pass = !big_pass && grp_borrow > 0 && T > cpu_max_t && T >= mm_min;
+        const bool group_pass = !big_pass && group_short && T > cpu_max_t && T >= mm_min;
         if (big_pass) big_begin(T, pos0);
         if (group_pass) group_begin();
         const int E = c.n_embd;

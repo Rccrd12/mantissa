@@ -1,6 +1,6 @@
-// include/strata/moe/group_launch.cuh - a group of a prompt pass's experts (prompt_groups.hpp) on the GPU: their weights side
-// by side, both products in one launch each, the rows added into their tokens' sums.  The formula between the products is
-// the engine's.
+// include/strata/moe/group_launch.cuh - a group of a prompt pass's experts (prompt_groups.hpp) on the GPU: their weights where
+// they are or side by side, both products in one launch each, the rows added into their tokens' sums.  The formula between
+// the products is the engine's.
 #pragma once
 
 #include "strata/moe/prompt_groups.hpp"
@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
 namespace strata::moe {
@@ -49,22 +50,31 @@ struct GroupLayer {
     const int32_t* ids = nullptr;                // 0, 1, 2, ..: MMQ's rows
     void *xq = nullptr, *hq = nullptr;           // the products' quantized inputs (may be the same memory)
     float *up = nullptr, *hidden = nullptr, *down = nullptr;   // up's rows, what `act` makes of them, down's
+    bool swiglu = false;                         // `act` is silu(gate) * up, its rows gate then up, and glu_supported(up_type, n_ff):
+                                                 // up's product writes hidden at once, neither `up` nor `act` used
     float* sum = nullptr;                        // [T][n_embd]: added to
 };
 
-// Group g.  weights(down): its experts' up or down matrices, l.stride apart, asked for just before their product.
-// act(rows): l.hidden [rows][n_ff] from l.up [rows][n_up], on stream s
+// Group g.  weights(down): its experts' up or down matrices, l.stride apart - or, with at, each at[i] bytes after it (where
+// own_addresses()) - asked for just before their product.  act(rows): l.hidden [rows][n_ff] from l.up [rows][n_up], on stream s
 template <class Weights, class Act>
-void run_group_of(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const Group& g, Weights&& weights, Act&& act, cudaStream_t s) {
+void run_group_of(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const Group& g, Weights&& weights, Act&& act, cudaStream_t s,
+                  const int64_t* at = nullptr) {
     namespace mq = strata::prefill::mmq;
     mq::Product pr;
     pr.n = g.n; pr.bounds = l.ints + g.bnd; pr.ids = l.ids; pr.total_rows = g.rows; pr.max_rows = g.most;
-    pr.expert_bytes = l.stride; pr.tile_rows = g.tile;
+    pr.expert_bytes = l.stride; pr.tile_rows = g.tile; pr.at = at;
     mq::quantize(l.x, l.tok + g.at, l.xq, l.up_type, l.n_embd, l.n_embd, g.rows, s);
     pr.w = weights(false); pr.type = l.up_type; pr.w_rows = l.n_up; pr.w_cols = l.n_embd;
-    pr.xq = l.xq; pr.dst = l.up; pr.ld_dst = l.n_up;
-    ctx.run(pr, s);
-    act(g.rows);
+    pr.xq = l.xq;
+    if (l.swiglu) {
+        pr.dst = l.hidden; pr.ld_dst = l.n_ff;
+        ctx.run_glu(pr, std::numeric_limits<float>::infinity(), s);
+    } else {
+        pr.dst = l.up; pr.ld_dst = l.n_up;
+        ctx.run(pr, s);
+        act(g.rows);
+    }
     mq::quantize(l.hidden, nullptr, l.hq, l.down_type, l.n_ff, l.n_ff, g.rows, s);
     pr.w = weights(true); pr.type = l.down_type; pr.w_rows = l.n_embd; pr.w_cols = l.n_ff;
     pr.xq = l.hq; pr.dst = l.down; pr.ld_dst = l.n_embd;
@@ -74,8 +84,9 @@ void run_group_of(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const
 }
 // Group g, its experts' weights from w on
 template <class Act>
-void run_group(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const Group& g, const uint8_t* w, Act&& act, cudaStream_t s) {
-    run_group_of(ctx, l, g, [&](bool down) { return w + (down ? l.down_at : 0); }, std::forward<Act>(act), s);
+void run_group(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const Group& g, const uint8_t* w, Act&& act, cudaStream_t s,
+               const int64_t* at = nullptr) {
+    run_group_of(ctx, l, g, [&](bool down) { return w + (down ? l.down_at : 0); }, std::forward<Act>(act), s, at);
 }
 
 }  // namespace strata::moe
