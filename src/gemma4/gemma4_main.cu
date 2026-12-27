@@ -68,6 +68,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -164,6 +165,15 @@ __global__ void k_add_rms(const float* __restrict__ base, const float* __restric
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = (base[i] + x[i] * r * w[i]) * s;
 }
 
+// k_rms at the end of another kernel: y = x / sqrt(mean(x^2) + eps) * w of the block's row, x this kernel's own output
+__device__ __forceinline__ void next_norm(const float* x, const float* __restrict__ w, float* __restrict__ y, int n, float eps) {
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += x[i] * x[i];   // (the values this thread wrote)
+    ss = block_sum(ss);
+    const float r = rsqrtf(ss / n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = x[i] * r * (w ? w[i] : 1.0f);
+}
+
 // Gemma 4's norms around a decode pass's feed-forward, fused (one launch each where there were four; each value the
 // same expression, the same block sums, so the same bits):
 // mid: a = base + rms(x) * w_pa (k_add_rms), then y = rms(a) * w_ffn, rt = rms(a) * w_rt * rt_scale, z = rms(a) * w_pre
@@ -193,7 +203,8 @@ __global__ void k_g4_mid(const float* __restrict__ base, const float* __restrict
 __global__ void k_g4_end(const float* __restrict__ mlp, const float* __restrict__ moe, const float* __restrict__ a,
                          const float* __restrict__ w1, const float* __restrict__ w2, const float* __restrict__ w3,
                          float* __restrict__ f, float* __restrict__ h, int n, float eps,
-                         const float* __restrict__ out_scale) { STRATA_PDL_ENTRY();
+                         const float* __restrict__ out_scale, const float* __restrict__ wn, float* __restrict__ xn) {
+    STRATA_PDL_ENTRY();
     const size_t o = (size_t) blockIdx.x * n;
     mlp += o; moe += o; a += o; f += o; h += o;
     float s1 = 0.0f, s2 = 0.0f;
@@ -212,6 +223,24 @@ __global__ void k_g4_end(const float* __restrict__ mlp, const float* __restrict_
     const float r3 = rsqrtf(s3 / n + eps);
     const float sc = out_scale ? out_scale[0] : 1.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) h[i] = (a[i] + f[i] * r3 * w3[i]) * sc;
+    if (wn) next_norm(h, wn, xn + o, n, eps);
+}
+// The same for the other models' plain sums.  mid: a = base + x, y = rms(a) * w; end: h = a + (moe + shared) (shared null:
+// a + moe).  Both ends, with wn, also leave the next layer's input after its norm: xn = rms(h) * wn
+__global__ void k_plain_mid(const float* __restrict__ base, const float* __restrict__ x, float* __restrict__ a,
+                            const float* __restrict__ w, float* __restrict__ y, int n, float eps) { STRATA_PDL_ENTRY();
+    const size_t o = (size_t) blockIdx.x * n;
+    base += o; x += o; a += o;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) a[i] = base[i] + x[i];
+    next_norm(a, w, y + o, n, eps);
+}
+__global__ void k_plain_end(const float* __restrict__ a, const float* __restrict__ moe, const float* __restrict__ shared,
+                            float* __restrict__ h, int n, float eps, const float* __restrict__ wn, float* __restrict__ xn) {
+    STRATA_PDL_ENTRY();
+    const size_t o = (size_t) blockIdx.x * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        h[o + i] = __fadd_rn(a[o + i], shared ? __fadd_rn(moe[o + i], shared[o + i]) : moe[o + i]);
+    if (wn) next_norm(h + o, wn, xn + o, n, eps);
 }
 
 __global__ void k_add(const float* a, const float* b, float* y, int n) { STRATA_PDL_ENTRY();
@@ -1136,6 +1165,19 @@ static double meta_f(const Gguf& g, const std::string& key, double dflt = NAN) {
     return v->num();
 }
 
+// a row in Q4_0, as ggml writes it: 32 values as a FP16 scale and 4-bit codes, the largest of them exactly -8 scales
+static void quant_row_q4_0(const float* x, int n, uint8_t* out) {
+    for (int b = 0; b < n / 32; ++b, x += 32, out += 18) {
+        float top = 0.0f;
+        for (int i = 0; i < 32; ++i)
+            if (std::fabs(x[i]) > std::fabs(top)) top = x[i];
+        const float d = top / -8.0f, inv = d != 0.0f ? 1.0f / d : 0.0f;
+        const __half h = __float2half(d);
+        std::memcpy(out, &h, 2);
+        const auto code = [&](int i) { return (uint8_t) std::min(15, (int) (x[i] * inv + 8.5f)); };
+        for (int i = 0; i < 16; ++i) out[2 + i] = (uint8_t) (code(i) | code(16 + i) << 4);
+    }
+}
 // a row of a tensor, dequantized on the host (the embedding of a token)
 static bool dequant_row(int type, const uint8_t* p, int n, float* out) {
     using namespace strata;
@@ -1867,6 +1909,14 @@ struct Engine {
         __half* qn;
         size_t bytes;
     };
+    // a layer's W_kb and W_vb as FP16, cuBLAS's, when it has them in Q8_0: one layer's at a time
+    void* mla_half[2] = {nullptr, nullptr};
+    size_t mla_half_n[2] = {0, 0};   // (the widest layer's)
+    const void* mla_f16(int which, const void* w, int type, size_t n) {
+        if (type != 8) return w;
+        strata::blocks::head_q8_f16(w, n, mla_half[which], s);
+        return mla_half[which];
+    }
     static MlaRows mla_rows(const strata::core::AttnSpec& at, int E, int n, void* base) {
         const size_t N = (size_t) n, H = (size_t) at.n_head, R = (size_t) at.kv_lora_rank, Dv = (size_t) at.head_v;
         size_t off = 0;
@@ -1918,6 +1968,8 @@ struct Engine {
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             if (st != CUBLAS_STATUS_SUCCESS) die("cuBLAS: MLA's heads failed (" + std::to_string((int) st) + ")");
         };
+        const void* k_b = mla_f16(0, w.k_b, w.kb_type, (size_t) H * R * nope);
+        const void* v_b = mla_f16(1, w.v_b, w.vb_type, (size_t) H * R * Dv);
         for (int t0 = 0; t0 < T; t0 += chunk) {
             const int n = std::min(chunk, T - t0), p0 = pos0 + t0;
             const MlaRows r = mla_rows(at, E, n, blk_scratch);
@@ -1943,12 +1995,12 @@ struct Engine {
             k_mla_kv<<<n, TB, 0, s>>>(r.kva, w.kv_a_norm, c.eps, (__half*) l.mc.latent, (__half*) l.mc.k_rope, R, rope, p0,
                                       l.mc.slots, inv, at.rope.neox);
             k_mla_q<<<n, TB, 0, s>>>(r.q, r.qn, r.q2, n, H, nope, rope, p0, scale, inv, at.rope.neox);
-            by_head(w.k_b, R, nope, r.qn, r.qlat, n, &scale);
+            by_head(k_b, R, nope, r.qn, r.qlat, n, &scale);
             if (rope == 64) mla_attn<64>(r, l.mc, H, n, p0);
             else mla_attn<32>(r, l.mc, H, n, p0);
             const size_t nl = (size_t) n * H * R;
             k_to_f16<<<(unsigned) ((nl + TB - 1) / TB), TB, 0, s>>>(r.olat, (__half*) r.q, nl);
-            by_head(w.v_b, Dv, R, (const __half*) r.q, r.qlat, n, &one);
+            by_head(v_b, Dv, R, (const __half*) r.q, r.qlat, n, &one);
             k_heads_back<<<n, TB, 0, s>>>(r.qlat, r.q, n, H, Dv);
             if (checked) CK(cudaMemcpyAsync(cv, r.q, nv * 4, cudaMemcpyDeviceToDevice, s));
             product(w.o, r.q, out, n);
@@ -2447,11 +2499,30 @@ struct Engine {
                 l.mw.kv_a_norm = upload_f32(p + "attn_kv_a_norm.weight", at.kv_lora_rank);
                 l.mw.o = lin(upload_w(p + "attn_output.weight"));
                 l.mw.attn_norm = l.attn_norm;
-                // W_kb [n_head][kv_lora_rank][nope] and W_vb [n_head][head_v][kv_lora_rank], as F16 whatever the file has
-                auto f16_of = [&](const std::string& name, size_t expect) -> const void* {
+                // W_kb [n_head][kv_lora_rank][nope] and W_vb [n_head][head_v][kv_lora_rank]: the file's Q8_0 as it is, another
+                // type as F16
+                static const bool q8 = [] { const char* v = std::getenv("MANTISSA_G4_HEADQ8"); return !v || v[0] != '0'; }();
+                auto heads_of = [&](const std::string& name, size_t expect, const void*& to, int& type, int half) {
                     const strata::TensorInfo* t = T(name);
                     const size_t n = t->elements(), row = t->shape[0], rows = n / row;
                     if (n != expect) die(name + ": " + std::to_string(n) + " values, " + std::to_string(expect) + " expected");
+                    if (q8 && (int) t->type == 8 && strata::blocks::head_q8_ok((int) row) && at.head_k % 4 == 0) {
+                        std::vector<uint8_t> packed(strata::blocks::head_q8_bytes(n));
+                        strata::blocks::head_q8_pack(g->tensor_data(*t), n, packed.data());
+                        void* d = nullptr;
+                        CK(cudaMalloc(&d, packed.size()));
+                        CK(cudaMemcpy(d, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+                        vram_weights += packed.size();
+                        to = d;
+                        type = 8;
+                        if (n > mla_half_n[half]) {   // (now: later the experts' cache has taken what VRAM is left)
+                            if (mla_half[half]) CK(cudaFree(mla_half[half]));
+                            CK(cudaMalloc(&mla_half[half], n * 2));
+                            vram_weights += (n - mla_half_n[half]) * 2;
+                            mla_half_n[half] = n;
+                        }
+                        return;
+                    }
                     const size_t rb = strata::ggml_row_bytes(t->type, row);
                     std::vector<float> f(row);
                     std::vector<__half> hv(n);
@@ -2464,12 +2535,12 @@ struct Engine {
                     CK(cudaMalloc(&d, n * 2));
                     CK(cudaMemcpy(d, hv.data(), n * 2, cudaMemcpyHostToDevice));
                     vram_weights += n * 2;
-                    return d;
+                    to = d;
+                    type = 1;
                 };
                 const size_t H = (size_t) at.n_head, R = (size_t) at.kv_lora_rank;
-                l.mw.k_b = f16_of(p + "attn_k_b.weight", H * R * (size_t) (at.head_k - at.head_rope));
-                l.mw.v_b = f16_of(p + "attn_v_b.weight", H * R * (size_t) at.head_v);
-                l.mw.kb_type = l.mw.vb_type = 1;
+                heads_of(p + "attn_k_b.weight", H * R * (size_t) (at.head_k - at.head_rope), l.mw.k_b, l.mw.kb_type, 0);
+                heads_of(p + "attn_v_b.weight", H * R * (size_t) at.head_v, l.mw.v_b, l.mw.vb_type, 1);
                 l.mc.slots = max_ctx;
                 CK(cudaMalloc(&l.mc.latent, (size_t) max_ctx * R * 2));
                 CK(cudaMalloc(&l.mc.k_rope, (size_t) max_ctx * at.head_rope * 2));
@@ -2538,17 +2609,54 @@ struct Engine {
                 for (int ty : {l.gu_type, l.dn_type})
                     if (!(ty == 0 || ty == 1 || ty == 30 || k::native_mmvq_supported(ty)))
                         die(p + "experts in " + strata::ggml_type_name(ty) + ": no GPU kernel for it yet");
-                const size_t half = gu ? 0 : strata::ggml_row_bytes(ge->type, ge->shape[0]) * ge->shape[1];   // gate or up
-                l.gu_bytes = gu ? strata::ggml_row_bytes(gu->type, gu->shape[0]) * gu->shape[1] : 2 * half;
-                l.dn_bytes = strata::ggml_row_bytes(dn->type, dn->shape[0]) * dn->shape[1];
+                auto part = [&](const strata::TensorInfo* t, int type) { return strata::ggml_row_bytes((uint32_t) type, t->shape[0]) * t->shape[1]; };
+                // The MTP block's experts from a file that keeps them wider than any of the model's: read as Q4_0, so that
+                // the block takes one more layer's share of the cache (in Q8_0 beside a trunk in Q4_K, 80 slots twice as
+                // large for one layer) and the CPU reads half as much for a guess
+                static const bool nx_narrow = [] { const char* v = std::getenv("MANTISSA_G4_NEXTN_Q4"); return !v || v[0] != '0'; }();
+                const bool narrow = nx_narrow && i >= n_trunk && l.gu_type != 2 && ffe % 32 == 0 && c.n_embd % 32 == 0 &&
+                                    (gu ? 1 : 2) * part(g0, l.gu_type) + part(dn, l.dn_type) > slot_bytes &&
+                                    (gu ? 1 : 2) * part(g0, 2) + part(dn, 2) < (gu ? 1 : 2) * part(g0, l.gu_type) + part(dn, l.dn_type);
+                if (narrow) {
+                    std::fprintf(stderr, "gemma4: the MTP block's experts read as Q4_0 (%s in the file)\n", strata::ggml_type_name(l.gu_type));
+                    l.gu_type = l.dn_type = 2;
+                }
+                const size_t half = gu ? 0 : part(ge, l.gu_type);   // gate or up
+                l.gu_bytes = gu ? part(gu, l.gu_type) : 2 * half;
+                l.dn_bytes = part(dn, l.dn_type);
                 const size_t all = (l.gu_bytes + l.dn_bytes) * c.n_expert;
-                auto fill_gu = [&](uint8_t* dst) {
-                    if (gu) { std::memcpy(dst, g->tensor_data(*gu), l.gu_bytes * c.n_expert); return; }
-                    for (int e = 0; e < c.n_expert; ++e) {
-                        std::memcpy(dst + (size_t) e * l.gu_bytes, g->tensor_data(*ge) + (size_t) e * half, half);
-                        std::memcpy(dst + (size_t) e * l.gu_bytes + half, g->tensor_data(*ue) + (size_t) e * half, half);
+                // expert e's piece of a tensor of the file
+                auto put = [&](uint8_t* dst, const strata::TensorInfo* t, int e, size_t bytes) {
+                    const uint8_t* from = g->tensor_data(*t) + (size_t) e * part(t, (int) t->type);
+                    if (!narrow) { std::memcpy(dst, from, bytes); return; }
+                    const int n = (int) t->shape[0];
+                    std::vector<float> row(n);
+                    for (size_t r = 0; r < t->shape[1]; ++r) {
+                        if (!dequant_row((int) t->type, from + r * strata::ggml_row_bytes(t->type, n), n, row.data()))
+                            die(t->name + ": no dequantizer for " + t->type_name());
+                        quant_row_q4_0(row.data(), n, dst + r * (bytes / t->shape[1]));
                     }
                 };
+                auto each_expert = [&](const std::function<void(int)>& f) {
+                    if (!narrow) {
+                        for (int e = 0; e < c.n_expert; ++e) f(e);
+                        return;
+                    }
+                    std::vector<std::thread> th;
+                    std::atomic<int> next{0};
+                    for (unsigned w = 0; w < std::clamp(std::thread::hardware_concurrency(), 1u, 16u); ++w)
+                        th.emplace_back([&] { for (int e; (e = next.fetch_add(1)) < c.n_expert;) f(e); });
+                    for (auto& t : th) t.join();
+                };
+                auto fill_gu = [&](uint8_t* dst) {
+                    each_expert([&](int e) {
+                        uint8_t* to = dst + (size_t) e * l.gu_bytes;
+                        if (gu) return put(to, gu, e, l.gu_bytes);
+                        put(to, ge, e, half);
+                        put(to + half, ue, e, half);
+                    });
+                };
+                auto fill_dn = [&](uint8_t* dst) { each_expert([&](int e) { put(dst + (size_t) e * l.dn_bytes, dn, e, l.dn_bytes); }); };
                 void* hp = nullptr;
                 size_t vfree0 = 0, vfree1 = 0, vtot = 0;
                 if (pinned_bytes + all <= pin_cap) {
@@ -2571,9 +2679,16 @@ struct Engine {
                     l.host_gu = (uint8_t*) hp;
                     l.host_dn = l.host_gu + l.gu_bytes * c.n_expert;
                     fill_gu(l.host_gu);
-                    std::memcpy(l.host_dn, g->tensor_data(*dn), l.dn_bytes * c.n_expert);
+                    fill_dn(l.host_dn);
                     for (const strata::TensorInfo* t : {gu, ge, ue, dn})
                         if (t) g4cpu::drop_mapped(g->tensor_data(*t), strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1] * t->shape[2]);
+                } else if (narrow) {
+                    cudaGetLastError();
+                    l.host_own.resize(all);
+                    l.host_gu = l.host_own.data();
+                    l.host_dn = l.host_gu + l.gu_bytes * c.n_expert;
+                    fill_gu(l.host_gu);
+                    fill_dn(l.host_dn);
                 } else if (gu) {
                     cudaGetLastError();
                     l.host_gu = const_cast<uint8_t*>(g->tensor_data(*gu));   // (the file's mapping: slower copies)
@@ -2754,6 +2869,9 @@ struct Engine {
         dev_init();
         if (!attn_blocks && c.rot_swa / 2 <= 256 && c.rot_full / 2 <= 256)
             CK(cudaMalloc(&rope_tab, (size_t) 2 * cpu_max_t * 256 * sizeof(double2)));
+        for (int li = 0; li < n_trunk && !mla_at; ++li)
+            if (L[li].mla) mla_at = &spec.layers[li].attn;
+        if (mla_at) CK(cudaMalloc(&mla_tab, (size_t) cpu_max_t * std::max(1, mla_at->head_rope / 2) * sizeof(double2)));
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
         int widest = std::max(c.head_full, c.head_swa);
         for (const Layer& l : L) if (l.mla) widest = std::max(widest, 512);   // (its latent rows: mla_split)
@@ -3788,7 +3906,7 @@ struct Engine {
     int32_t *d_pgpu = nullptr, *d_pid = nullptr, *d_toff = nullptr, *d_gst = nullptr, *d_ng = nullptr, *d_etok = nullptr, *d_edst = nullptr,
             *d_log = nullptr, *h_log = nullptr, *m_pid = nullptr, *m_pid_d = nullptr;
     void *d_xscr = nullptr, *d_zq = nullptr;
-    int dev_cap = 0, log_T = 0;
+    int dev_cap = 0, log_T = 0, log_lo = 0, log_hi = 0;   // (log_T: the last pass's tokens, 0 once learned; its layers)
     // the decode passes' CUDA graphs (forward), by tokens and logits; gmode while one is captured
     bool gmode = false;
     int *d_pos = nullptr, *h_pos = nullptr, *h_pos_d = nullptr;
@@ -3806,6 +3924,8 @@ struct Engine {
         }
         return p;
     }
+    double2* mla_tab = nullptr;   // [cpu_max_t][head_rope / 2]: a decode pass's angles for the MLA layers like mla_at
+    const strata::core::AttnSpec* mla_at = nullptr;
     double2* rope_tab = nullptr;   // [2][cpu_max_t][256]: a dev pass's rope angles, sliding then full layers
     // MANTISSA_G4_LANE_SKIP=1, for timing only: the CPU lane's experts skipped (their sum zero, the text wrong) - what
     // a token costs the GPU alone
@@ -3992,7 +4112,7 @@ struct Engine {
     void settle() {
         if (score.empty() || n_slots == 0 || !cs) return;
         std::vector<int> keys;
-        for (int li = 0; li < n_trunk; ++li)
+        for (int li = 0; li < c.n_layers; ++li)
             for (int e = 0; e < c.n_expert && !L[li].dense; ++e)
                 if (const int key = li * c.n_expert + e; score[key] > 0 && !where.count(key)) keys.push_back(key);
         std::stable_sort(keys.begin(), keys.end(), [&](int a, int b) { return score[a] > score[b]; });
@@ -4019,7 +4139,7 @@ struct Engine {
         if (log_T > 0) {
             const int K = c.n_used, n = log_T * K;
             learn_cand.clear();
-            for (int li = 0; li < n_trunk; ++li) {   // (a dev pass runs the model's layers, never the MTP block)
+            for (int li = log_lo; li < log_hi; ++li) {   // (the model's layers, or its MTP block)
                 if (L[li].dense) continue;
                 ++epoch;
                 const int32_t* ids = h_log + (size_t) li * dev_cap;
@@ -4160,6 +4280,7 @@ struct Engine {
     // T tokens (at most `chunk`) at positions pos0 .. pos0 + T - 1, layer by layer.  The logits (softcapped) of the last
     // token - of every token when all_logits (T at most logit_rows) - left in h_logits.
     void forward(const int* toks, int T, int pos0, bool want_logits, bool all_logits = false) {
+        if (nx && nx_mode == 0) nx_flush(toks[0], pos0);
         if (nx_mode == 0) next_pass(T > cpu_max_t ? T : 1);   // (an MTP guess is not a pass of the model's)
         const bool big_pass = T > chunk;
         if (T < 1 || T > (pchunk > 0 && !all_logits ? std::max(chunk, pchunk) : chunk))
@@ -4201,13 +4322,13 @@ struct Engine {
                 rows(0, T);
         }
         // (a decode pass: its experts picked on the GPU, the ones not cached on the CPU while it runs - dev_learn)
-        const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && nx_mode == 0;
-        if (nx_mode == 1 && T != 1) die("an MTP guess of more than one token");
+        const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace;
         if (dev_ok) dev_learn();
         if (dev_pass) {
             bell_wake();
-            ++dev_passes;
+            if (nx_mode == 0) ++dev_passes;
         }
+        const int l_from = nx_mode == 1 ? n_trunk : 0, l_to = nx_mode == 1 ? n_trunk + 1 : n_trunk;   // (this pass's layers)
         // A decode pass runs as a CUDA graph, captured once for its number of tokens and logits: its ~1,000 launches
         // become one, and its position is read on the device (d_pos).
         // (the blocks' attention, the models other than Gemma 4, reads it there too: gqa_forward / mla_forward's d_pos)
@@ -4218,8 +4339,9 @@ struct Engine {
         std::vector<int32_t> pick_e;   // each token's n_used experts and their weights (the host's routing)
         std::vector<float> pick_w;
         // the layers l_from .. l_to - 1 over T rows of h at positions pos0 ..: the model's own (0 .. n_trunk - 1), or the
-        // MTP block (n_trunk) - its catch-up after a pass, its guesses - which runs them with the host's routing
+        // MTP block (n_trunk) - its guesses, and a prompt's rows after its pass
         auto layers = [&](int l_from, int l_to, int T, int pos0, bool dev_pass) {
+        const float* x_ready = nullptr;
         for (int li = l_from; li < l_to; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
@@ -4227,10 +4349,20 @@ struct Engine {
             chk_layer = li;
             // a dev pass's norms around the feed-forward in two kernels (k_g4_mid, k_g4_end)
             const bool fuse_norms = c.gemma && dev_pass && !l.dense && !l.mla && !attn_blocks;
+            const bool plain = dev_pass && !c.gemma;   // (the other models': k_plain_mid, k_plain_end)
+            const float* x_in = x_ready;   // (h after this layer's norm, when the layer before left it)
+            x_ready = nullptr;
+            // the next layer's attention norm, for the kernel that ends this one (null: that layer runs it itself)
+            const float* wn = dev_pass && li + 1 < l_to && !attn_blocks ? L[li + 1].attn_norm : nullptr;
             chk_what = "attention";
             // attention
             if (l.mla) {
                 strata::blocks::MlaCache& mc = l.mc;
+                const strata::core::AttnSpec& at = spec.layers[li].attn;
+                strata::blocks::MlaPass ready;
+                ready.normed = x_in;
+                if (dev_pass && mla_tab && at.head_rope == mla_at->head_rope && at.rope.base == mla_at->rope.base)
+                    ready.angles = mla_tab;
                 if (T >= mm_min && !gmode && mla_prompt_ok(spec.layers[li].attn))
                     mla_prompt(li, T, pos0);
                 else if (!strata::blocks::mla_forward(
@@ -4238,7 +4370,7 @@ struct Engine {
                              nullptr, [&](const float* qlat, const float* qrope, float* olat, float scale) {
                                  return mla_split(spec.layers[li].attn, mc, qlat, qrope, olat, scale, T, pos0,
                                                   gmode ? max_ctx : pos0 + T, gmode ? d_pos : nullptr);
-                             }))
+                             }, &ready))
                     die("layer " + std::to_string(li) + ": the MLA block refused it");
                 if (check_on() && !gmode && T <= cpu_max_t) {   // (mla_split against the block's attention, the products alike)
                     if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, chk_buf, T, pos0, blk_scratch, s))
@@ -4258,7 +4390,7 @@ struct Engine {
                                      gmode ? d_pos : nullptr))
                     die("layer " + std::to_string(li) + ": the GQA block refused it");
             } else {
-                rms(h, l.attn_norm, x, E, T);
+                if (!x_in) rms(h, l.attn_norm, x, E, T);
                 if (l.has_v) mv_same({{&l.q, q}, {&l.k, kk}, {&l.v, vv}}, x, T);
                 else mv_same({{&l.q, q}, {&l.k, kk}}, x, T);
                 if (!l.has_v) CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
@@ -4365,6 +4497,8 @@ struct Engine {
                                                1.0f / std::sqrt((float) E), rt, l.pre_ffw2, z, E, c.eps);
                 else
                     strata::kernels::pdl::launch(k_add_rms, dim3(T), dim3(TB), 0, s, h, o, l.post_attn, a, E, c.eps, nullptr);
+            } else if (plain) {   // (the feed-forward's normed input too: a dense layer's y, a routed one's z)
+                strata::kernels::pdl::launch(k_plain_mid, dim3(T), dim3(TB), 0, s, h, o, a, l.ffn_norm, l.dense ? y : z, E, c.eps);
             } else {
                 strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, h, o, a, T * E);
             }
@@ -4382,11 +4516,16 @@ struct Engine {
             if (c.gemma && !mlp_late) dense_mlp();
             mark(1);
             if (l.dense) {   // a dense SwiGLU layer: h = a + down(silu(gate y) * up y), y = rms(a) * ffn_norm
-                rms(a, l.ffn_norm, y, E, T);
+                if (!plain) rms(a, l.ffn_norm, y, E, T);
                 mv_same({{&l.gate, g1}, {&l.up, u1}}, y, T);
                 strata::kernels::pdl::launch(k_silu_mul, dim3(nblk(T * l.gate.n_out)), dim3(TB), 0, s, g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
-                strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, mlp, h, T * E);
+                if (plain) {
+                    strata::kernels::pdl::launch(k_plain_end, dim3(T), dim3(TB), 0, s, a, mlp, nullptr, h, E, c.eps, wn, x);
+                    if (wn) x_ready = x;
+                } else {
+                    strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, a, mlp, h, T * E);
+                }
                 mark(3);
                 if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
                 continue;
@@ -4395,10 +4534,10 @@ struct Engine {
             // reads rms(a) / sqrt(n_embd) * scale; a plain MoE's the FFN's normed input, which is the experts' too
             chk_what = "router";
             if (c.gemma && !fuse_norms) rms(a, l.router_scale, rt, E, T, 1.0f / std::sqrt((float) E));
-            else if (!fuse_norms) rms(a, l.ffn_norm, rt, E, T);
-            mv(l.router, rt, rl, T);
+            else if (!fuse_norms && !plain) rms(a, l.ffn_norm, rt, E, T);
+            mv(l.router, plain ? z : rt, rl, T);
             chk_what = "experts";
-            if (!c.gemma) CK(cudaMemcpyAsync(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, s));   // (the experts')
+            if (!c.gemma && !plain) CK(cudaMemcpyAsync(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, s));   // (the experts')
             if (c.gemma && !fuse_norms) rms(a, l.pre_ffw2, z, E, T);
             // the shared experts (a plain MoE's), on the experts' input: in a dev pass while the CPU computes its experts
             auto shared_experts = [&] {
@@ -4674,7 +4813,12 @@ struct Engine {
             }
             mark(3);
             if (c.gemma && fuse_norms) {
-                strata::kernels::pdl::launch(k_g4_end, dim3(T), dim3(TB), 0, s, mlp, moe, a, l.post_ffw1, l.post_ffw2, l.post_ffw, f, h, E, c.eps, l.out_scale);
+                strata::kernels::pdl::launch(k_g4_end, dim3(T), dim3(TB), 0, s, mlp, moe, a, l.post_ffw1, l.post_ffw2, l.post_ffw, f, h, E, c.eps, l.out_scale, wn, x);
+                if (wn) x_ready = x;
+            } else if (plain) {
+                if (l.shg.p && !shared_early) shared_experts();
+                strata::kernels::pdl::launch(k_plain_end, dim3(T), dim3(TB), 0, s, a, moe, l.shg.p ? mlp : nullptr, h, E, c.eps, wn, x);
+                if (wn) x_ready = x;
             } else if (c.gemma) {
                 rms(moe, l.post_ffw2, moe, E, T);
                 strata::kernels::pdl::launch(k_add, dim3(nblk(T * E)), dim3(TB), 0, s, mlp, moe, f, T * E);
@@ -4690,13 +4834,15 @@ struct Engine {
         }
         };
         auto body = [&]() {
-        if (nx_mode == 1) {   // (an MTP guess: its input from the token's embedding and bb)
+        if (nx_mode == 1) {   // (the MTP block: its input from the tokens' embeddings and the states in bb)
             h2d_small(a, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
             nx_input(a, bb, T);
         } else {
-        h2d_small(h, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
-        if (gmode) h2d_small(d_pos, h_pos, h_pos_d, 4);
+            h2d_small(h, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
         }
+        if (gmode) h2d_small(d_pos, h_pos, h_pos_d, 4);
+        if (mla_tab && dev_pass)
+            strata::blocks::mla_angles(*mla_at, mla_tab, T, gmode ? 0 : pos0, gmode ? d_pos : nullptr, s);
         if (rope_tab && dev_pass) {   // (the pass's rope angles, a table for each kind of layer: k_qkv_post's)
             const int* dp = gmode ? d_pos : nullptr;
             const int p0 = gmode ? 0 : pos0;
@@ -4706,9 +4852,11 @@ struct Engine {
                 k_rope_table<<<T, 128, 0, s>>>(rope_tab + (size_t) cpu_max_t * 256, T, c.rot_full, p0, c.base_full,
                                                rope_freqs, dp);
         }
-        layers(nx_mode == 1 ? n_trunk : 0, nx_mode == 1 ? n_trunk + 1 : n_trunk, T, pos0, dev_pass);
+        layers(l_from, l_to, T, pos0, dev_pass);
         if (dev_pass)   // (the choices, for dev_learn before the next pass)
-            CK(cudaMemcpyAsync(h_log, d_log, (size_t) c.n_layers * dev_cap * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(h_log + (size_t) l_from * dev_cap, d_log + (size_t) l_from * dev_cap,
+                               (size_t) (l_to - l_from) * dev_cap * 4, cudaMemcpyDeviceToHost, s));
+        if (nx && nx_mode == 0 && T <= nx_keep_cap) rms(h, out_norm, nx_keep, E, T);   // (the states the MTP block reads)
         mark(4);
         chk_what = "head";
         chk_layer = -1;
@@ -4740,7 +4888,7 @@ struct Engine {
         };
         if (graph) {
             *h_pos = pos0;
-            const int gkey = T * 16 + (lite_now ? 4 * lite : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0);
+            const int gkey = (T * 16 + (lite_now ? 4 * lite : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0)) * 2 + nx_mode;
             auto it = gexec.find(gkey);
             if (it == gexec.end()) {
                 cudaGraph_t gr = nullptr;
@@ -4760,8 +4908,12 @@ struct Engine {
         }
         // the MTP block's own KV cache follows the model's: its rows for this pass's positions, from the tokens and the
         // final hidden states (before big_end: a big pass's rows live in the experts' lent slots)
-        if (nx && nx_mode == 0) nx_catch_up(T, pos0, layers);
-        if (dev_pass) log_T = T;
+        if (nx && nx_mode == 0) nx_catch_up(toks, T, pos0, layers);
+        if (dev_pass) {
+            log_T = T;
+            log_lo = l_from;
+            log_hi = l_to;
+        }
         if (want_logits) {
             last_lite = lite_now ? lite : 0;
             card_done();
@@ -4920,18 +5072,19 @@ struct Engine {
     }
 
     // ---- the MTP drafter from the GGUF's own block (--mtp-nextn 1: DeepSeek V3's form, as llama.cpp's graph_mtp) ----
-    // A guess at position p reads the token at p + 1 and the model's final hidden state at p (after its final norm):
+    // Its row at position p reads the token at p + 1 and the model's final hidden state at p (after its final norm):
     // [enorm(its embedding), hnorm(that state)] through eh_proj, then the block - a layer of the model's kinds, its
     // attention over its own KV cache - then shared_head_norm (else the model's output_norm) and shared_head_head (else
-    // the model's head).  The next guess starts from that normed state.  Its KV cache is kept by a catch-up after every
-    // pass of the model (nx_catch_up): the pass's positions, from its tokens and final states, so a guess sees the whole
-    // conversation as the block was trained to.
+    // the model's head).  The next guess starts from that normed state.  Its KV cache gets a row for every position of the
+    // conversation, so a guess sees all of it as the block was trained to: a prompt's right after its pass
+    // (nx_catch_up), a decode pass's with the next first guess (nx_draft), once the tokens kept are known.
     DW nx_eh_e, nx_eh_h, nx_head;
     const float *nx_enorm = nullptr, *nx_hnorm = nullptr, *nx_onorm = nullptr;
-    int nx_mode = 0;                     // forward's: 1 = an MTP guess (one token, the block only)
+    int nx_mode = 0;                     // forward's: 1 = the MTP block only, from the states in bb
     float* nx_keep = nullptr;            // the last pass's final hidden states (after the final norm), its last rows
     int nx_keep_cap = 0, nx_keep_p0 = 0, nx_keep_n = 0;
-    long nx_caught = 0;                  // (rows the catch-up ran)
+    std::vector<int> nx_toks;            // (those rows' tokens)
+    int nx_end = 0;                      // the positions whose rows the block's KV cache has
     bool mtp_on() const { return mg != nullptr || nx; }
 
     // eh_proj [2E -> E] as two halves, each E -> E in F16: the embedding's and the hidden state's
@@ -4964,14 +5117,37 @@ struct Engine {
         nx_enorm = upload_f32(p + "enorm.weight", E);
         nx_hnorm = upload_f32(p + "hnorm.weight", E);
         nx_onorm = T(p + "shared_head_norm.weight", false) ? upload_f32(p + "shared_head_norm.weight", E) : out_norm;
-        nx_head = T(p + "shared_head_head.weight", false) ? upload_w(p + "shared_head_head.weight") : head;
+        const strata::TensorInfo* sh = T(p + "shared_head_head.weight", false);
+        const strata::TensorInfo* own = T(head_tied ? "token_embd.weight" : "output.weight");
+        const bool same = sh && same_matrix(*sh, *own);   // (the block was trained on the model's: one of the two in VRAM)
+        nx_head = sh && !same ? upload_w(p + "shared_head_head.weight") : head;
         if (nx_head.n_in != E || nx_head.n_out != c.n_vocab) die(p + "shared_head_head: not [n_embd, n_vocab]");
         nx_keep_cap = std::max(logit_rows, 1);
         CK(cudaMalloc(&nx_keep, (size_t) nx_keep_cap * E * 4));
-        CK(cudaMalloc(&bb, (size_t) E * 4));
-        vram_weights += (size_t) (nx_keep_cap + 1) * E * 4;
-        if (nextn_file.empty()) std::fprintf(stderr, "gemma4: MTP from the GGUF's own block (layer %d)\n", n_trunk);
-        else std::fprintf(stderr, "gemma4: MTP from %s (layer %d)\n", nextn_file.c_str(), n_trunk);
+        CK(cudaMalloc(&bb, (size_t) nx_keep_cap * E * 4));
+        vram_weights += (size_t) nx_keep_cap * 2 * E * 4;
+        std::fprintf(stderr, "gemma4: MTP from %s (layer %d)%s\n", nextn_file.empty() ? "the GGUF's own block" : nextn_file.c_str(),
+                     n_trunk, same ? ", its head the model's" : "");
+    }
+    // whether two tensors hold the same matrix, whatever their quantizations: 64 of their rows within 10% of each other
+    bool same_matrix(const strata::TensorInfo& ta, const strata::TensorInfo& tb) const {
+        if (ta.shape != tb.shape || ta.shape.size() != 2) return false;
+        const int n = (int) ta.shape[0];
+        const size_t rows = (size_t) ta.shape[1], ra = strata::ggml_row_bytes(ta.type, n), rb = strata::ggml_row_bytes(tb.type, n);
+        std::vector<float> va(n), vb(n);
+        for (int i = 0; i < 64; ++i) {
+            const size_t r = rows * i / 64;
+            if (!dequant_row((int) ta.type, g->tensor_data(ta) + r * ra, n, va.data()) ||
+                !dequant_row((int) tb.type, g->tensor_data(tb) + r * rb, n, vb.data()))
+                return false;
+            double off = 0, size = 0;
+            for (int k2 = 0; k2 < n; ++k2) {
+                off += ((double) va[k2] - vb[k2]) * ((double) va[k2] - vb[k2]);
+                size += (double) vb[k2] * vb[k2];
+            }
+            if (off > 0.01 * size) return false;
+        }
+        return true;
     }
 
     // the block's input for T rows: eh_proj([enorm(emb), hnorm(hrows)]) into h (x, o and emb's buffer are used)
@@ -4984,53 +5160,73 @@ struct Engine {
         strata::kernels::pdl::launch(k_add, dim3(nblk(Tn * E)), dim3(TB), 0, s, h, emb, h, Tn * E);
     }
 
-    // after a pass of the model over T tokens at pos0 (h its final rows, h_embd their embeddings): the block's rows at
-    // positions pos0 - 1 .. pos0 + T - 2 - each the token after it and the state at it.  The state at pos0 - 1 is the
-    // last pass's (nx_keep, the row of the token this pass follows: the guess the model kept); without it (the first
-    // pass, a prompt that starts again elsewhere) the rows begin at pos0.
+    // after a pass of the model over T tokens at pos0 (h its final rows, h_embd their embeddings): the last rows' states
+    // and tokens kept, and a prompt's rows of the block run at once, pos0 .. pos0 + T - 2 (the last one's next token is
+    // not known yet).  A short pass's wait: nx_draft runs the ones whose tokens were kept with its first guess
     template <class Layers>
-    void nx_catch_up(int T, int pos0, Layers& layers) {
-        const int E = c.n_embd;
+    void nx_catch_up(const int* toks, int T, int pos0, Layers& layers) {
+        const int E = c.n_embd, kn = std::min(T, nx_keep_cap);
         const size_t rb = (size_t) E * 4;
-        rms(h, out_norm, x, E, T);   // (the final states, as the head reads them)
-        const int r0 = pos0 - 1 - nx_keep_p0;
-        const bool carry = pos0 > 0 && nx_keep_n > 0 && r0 >= 0 && r0 < nx_keep_n;
-        if (carry) {
-            CK(cudaMemcpyAsync(y, nx_keep + (size_t) r0 * E, rb, cudaMemcpyDeviceToDevice, s));
-            if (T > 1) CK(cudaMemcpyAsync(y + E, x, (size_t) (T - 1) * rb, cudaMemcpyDeviceToDevice, s));
-        } else if (T > 1) {
-            CK(cudaMemcpyAsync(y, x, (size_t) (T - 1) * rb, cudaMemcpyDeviceToDevice, s));
+        if (T > nx_keep_cap) {   // (a shorter pass's are there: forward)
+            rms(h, out_norm, x, E, T);
+            CK(cudaMemcpyAsync(nx_keep, x + (size_t) (T - kn) * E, (size_t) kn * rb, cudaMemcpyDeviceToDevice, s));
         }
-        const int kn = std::min(T, nx_keep_cap);
-        CK(cudaMemcpyAsync(nx_keep, x + (size_t) (T - kn) * E, (size_t) kn * rb, cudaMemcpyDeviceToDevice, s));
         nx_keep_p0 = pos0 + T - kn;
         nx_keep_n = kn;
-        const int Tc = carry ? T : T - 1, pc = carry ? pos0 - 1 : pos0;
-        if (Tc <= 0) return;
-        CK(cudaMemcpyAsync(a, h_embd + (carry ? 0 : E), (size_t) Tc * rb, cudaMemcpyHostToDevice, s));
-        nx_input(a, y, Tc);
-        layers(n_trunk, n_trunk + 1, Tc, pc, false);
-        nx_caught += Tc;
+        nx_toks.assign(toks + T - kn, toks + T);
+        nx_end = pos0;
+        if ((T <= nx_keep_cap && T <= cpu_max_t && row_over.empty()) || T < 2) return;
+        CK(cudaMemcpyAsync(y, T > nx_keep_cap ? x : nx_keep, (size_t) (T - 1) * rb, cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemcpyAsync(a, h_embd + E, (size_t) (T - 1) * rb, cudaMemcpyHostToDevice, s));
+        nx_input(a, y, T - 1);
+        layers(n_trunk, n_trunk + 1, T - 1, pos0, false);
+        nx_end = pos0 + T - 1;
+    }
+
+    // the block's rows from nx_end on to the one at pos - 1, whose next token is tok; guess: that row's logits too.  False
+    // where the last pass did not leave the state at pos - 1
+    bool nx_rows(int tok, int pos, bool guess) {
+        const int p0 = std::max(std::min(nx_end, pos - 1), nx_keep_p0), n = pos - p0;
+        if (nx_keep_n <= 0 || n < 1 || pos > nx_keep_p0 + nx_keep_n) return false;
+        std::vector<int> next(nx_toks.begin() + (p0 - nx_keep_p0) + 1, nx_toks.begin() + (pos - nx_keep_p0));
+        next.push_back(tok);
+        CK(cudaMemcpyAsync(bb, nx_keep + (size_t) (p0 - nx_keep_p0) * c.n_embd, (size_t) n * c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
+        nx_mode = 1;
+        forward(next.data(), n, p0, guess);
+        nx_mode = 0;
+        nx_end = pos;
+        return true;
+    }
+    // before a pass of the model at pos0: the rows no guess has run since the last one (guesses off, or another drafter's)
+    void nx_flush(int tok, int pos0) {
+        if (nx_end >= pos0) return;
+        const auto rows = std::exchange(row_over, {});   // (the pass's own, not the block's)
+        const int lo = std::exchange(span_lo, -1), hi = std::exchange(span_hi, -1);
+        nx_rows(tok, pos0, false);
+        row_over = rows;
+        span_lo = lo;
+        span_hi = hi;
     }
 
     // n greedy guesses after `tok`, the token at `pos`: the block at pos - 1, pos, ... from the state the last pass kept
     std::vector<int> nx_draft(int tok, int pos, int n) {
         const double t0 = now_s();
         std::vector<int> out;
-        const int r = pos - 1 - nx_keep_p0;
-        if (nx_keep_n <= 0 || r < 0 || r >= nx_keep_n || n < 1) return out;
-        CK(cudaMemcpyAsync(bb, nx_keep + (size_t) r * c.n_embd, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
         const int lite0 = lite;
         lite = 1;   // (greedy guesses: each one's best token found on the GPU)
-        nx_mode = 1;
         for (int i = 0; i < n; ++i) {
-            forward(&tok, 1, pos - 1 + i, true);
+            if (i == 0) {
+                if (!nx_rows(tok, pos, true)) break;
+            } else {
+                nx_mode = 1;
+                forward(&tok, 1, pos - 1 + i, true);
+                nx_mode = 0;
+            }
             const float p = last_lite == 1 && h_aprob ? h_aprob[last_row] : 1.0f;
             if (guess_ends(i, p)) break;
             tok = argmax();
             out.push_back(tok);
         }
-        nx_mode = 0;
         lite = lite0;
         m_time += now_s() - t0;
         m_drafted += (long) out.size();
