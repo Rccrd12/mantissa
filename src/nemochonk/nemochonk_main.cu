@@ -4684,6 +4684,60 @@ struct Engine : RowBufs {
 
 #include "guess_round.inc"
 
+    // --check-guesses: the text's last n tokens a step at a time, and the three the head would guess before each.  How often
+    // they are the text's own (each where the ones before it were), whatever their confidence, and the trunk's own choice
+    void guess_check(const std::vector<int>& toks, int n) {
+        const int end = (int) toks.size(), from = std::max(1, end - 3 - n);
+        if (!mtp || end - 3 <= from || end > max_ctx) die("--check-guesses needs --mtp, a text of more tokens than it has, and room for it");
+        reset();
+        prefill(toks.data(), from, 0);
+        const int nv = std::min(mtp_vocab, n_vocab);
+        long tried[3] = {}, held[3] = {}, top = 0, reach = 0, bin_n[10] = {}, bin_ok[10] = {};
+        double chance = 0, ms = 0;
+        for (int q = from; q + 3 < end; ++q) {
+            int g[3];
+            float conf[3];
+            const double t0 = now_s();
+            pend_tok.push_back(toks[q]);
+            mtp_step(pend_tok.data(), m_hin, pend_n, pend_pos, true);
+            g[0] = guess_of(conf[0]);
+            ms += (now_s() - t0) * 1e3;
+            for (int j = 1; j < 3; ++j) {
+                CK(cudaMemcpyAsync(m_hin, m_out + (size_t) m_out_row * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+                mtp_step(g + j - 1, m_hin, 1, q - 1 + j, true);
+                g[j] = guess_of(conf[j]);
+            }
+            step_batch(&toks[q], 1, q, true);
+            CK(cudaMemcpyAsync(m_hin, hid_b, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+            pend_pos = q;
+            pend_n = 1;
+            pend_tok.clear();
+            pos = q + 1;
+            const float* lg = h_logits.data();
+            const int best = (int) (std::max_element(lg, lg + n_vocab) - lg), b = std::min(9, (int) (conf[0] * 10));
+            double all = 0;
+            for (int i = 0; i < n_vocab; ++i) all += std::exp((double) lg[i] - lg[best]);
+            chance += std::exp((double) lg[g[0]] - lg[best]) / all;
+            top += g[0] == best;
+            reach += toks[q + 1] < nv;
+            ++bin_n[b];
+            bin_ok[b] += g[0] == toks[q + 1];
+            for (int j = 0; j < 3; ++j) {
+                ++tried[j];
+                if (g[j] != toks[q + 1 + j]) break;
+                ++held[j];
+            }
+        }
+        const double all = (double) tried[0];
+        std::printf("guesses: %ld of %ld held (%.1f%%), the second %.1f%% of the times the first did, the third %.1f%%; the trunk's own choice "
+                    "%.1f%%, its chance there %.3f; %.1f%% of the text in the head's %d words; %d experts, %.2f ms a guess\n", held[0], tried[0],
+                    100 * held[0] / all, 100.0 * held[1] / std::max(1L, tried[1]), 100.0 * held[2] / std::max(1L, tried[2]), 100 * top / all,
+                    chance / all, 100 * reach / all, nv, mtp_used, ms / all);
+        std::printf("guesses by confidence, how many held (of):");
+        for (int b = 0; b < 10; ++b) std::printf(" %.1f %.0f%% (%ld)", b / 10.0, 100.0 * bin_ok[b] / std::max(1L, bin_n[b]), bin_n[b]);
+        std::printf("\n");
+    }
+
     // back to the recurrence after token k of the last check (k < its length - 1)
     void mtp_rewind(int k) {
         for (int i = 0; i < n_layer; ++i) {
@@ -4909,7 +4963,7 @@ int main(int argc, char** argv) {
     double cache_gb = -1;
     int max_ctx = 8192;
     bool serve = false, check_batch = false, check_attn = false, check_step = false, vision = false;
-    int score_from = -1, score_tail = 64, check_ckpt = 0;
+    int score_from = -1, score_tail = 64, check_ckpt = 0, check_guesses = 0;
     std::string mtp_file;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
@@ -4935,6 +4989,7 @@ int main(int argc, char** argv) {
         else if (a == "--tail") score_tail = std::max(0, std::atoi(next().c_str()));
         else if (a == "--check-attn") check_attn = true;
         else if (a == "--check-step") check_step = true;
+        else if (a == "--check-guesses") check_guesses = std::max(1, std::atoi(next().c_str()));
         else if (a == "--check-ckpt") check_ckpt = std::max(1, std::atoi(next().c_str()));
         else {
             std::fprintf(stderr,
@@ -4942,7 +4997,7 @@ int main(int argc, char** argv) {
                          "usage: mantissa-nemochonk --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                          "                          [--cache-gb G] [--max-context N] [--eos ID,..]\n"
                          "                          [--score-from K [--tail N] [--check-attn | --check-step]]\n"
-                         "                          [--check-ckpt D]\n"
+                         "                          [--check-ckpt D] [--check-guesses N, with --mtp]\n"
                          "                          [--mtp HEAD.gguf] [--vision (--serve takes pictures: GENI requests, "
                          "embeddings from mantissa-vision)]\n",
                          a.c_str());
@@ -4980,6 +5035,10 @@ int main(int argc, char** argv) {
         std::vector<float> all;
         const bool keep_all = !dump.empty();
         const double t0 = now_s();
+        if (check_guesses > 0) {
+            e.guess_check(toks, check_guesses);
+            return 0;
+        }
         if (score_from >= 0 || check_ckpt > 0) {
             if (e.mtp && !check_step) die("--score-from and --check-ckpt without --mtp");
             const int n = (int) toks.size();
