@@ -7,6 +7,8 @@
     python -B finale.py prove [--quant gyro]             the trials in bin/prova all at once: 16 runs, each trial on in 8 of them
     python -B finale.py banco                            Gyro's experts alone: other kernels against the engine's (bin/prova)
     python -B finale.py nsight [--quant gyro] [--bracci nuovo,prova]    a prose round kernel by kernel, and where the card stands still
+    python -B finale.py attese [--quant gyro] [--bracci nuovo,prova]    those recordings again, no card: what the engine does while the
+                                                         card stands still between two graphs
     python -B finale.py risposte [--quant gyro] [--bracci oggi,oggi,nuovo]    the same text read word by word by each engine: how far the
                                                          chances of the next word are from the first's (oggi twice: its own spread)
     python -B finale.py rumore [--quant gyro] [--bracci oggi,oggi@prefill-until=0,oggi:DENSE_TC=0]    each engine reads the same words
@@ -254,6 +256,7 @@ def nsight(a):
                 try:
                     eng = m.Bridged(look, cmd, e, cwd, Path(f"{tag}.log"))
                     eng.ask(ids["warmup"], 64)
+                    time.sleep(2)   # (its last lines come through the bridge late, and were taken for the answer's)
                     said.write_text(json.dumps(m.answer(eng, ids["prosa"], 300)), encoding="utf-8")
                 finally:
                     if eng is not None:
@@ -292,6 +295,53 @@ def buchi(db, r, last=2.5):
     for (a, b), v in sorted(by.items(), key=lambda g: -sum(g[1]))[:15]:
         out.append(f"| {a} | {b} | {len(v) / rounds:.1f} | {sorted(v)[len(v) // 2]:.0f} | {sum(v) / 1e3 / rounds:.2f} |")
     return out
+
+
+def attese(a, last=2.5):
+    """In a recording of `nsight`: every gap of 60 us or more between kernels, with the calls the engine made in it."""
+    for q in a.quant.split(","):
+        for name, _, _ in arms_of(a.bracci, ""):
+            db = OUT / f"nsight-{q}-{name}.sqlite"
+            if not db.is_file():
+                continue
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            names = dict(con.execute("SELECT id, value FROM StringIds"))
+            end = con.execute("SELECT MAX(end) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()[0]
+            since = end - int(last * 1e9)
+            k = con.execute("SELECT start, end, shortName FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE start >= ? ORDER BY start", (since,)).fetchall()
+            calls = con.execute("SELECT start, end, nameId, globalTid FROM CUPTI_ACTIVITY_KIND_RUNTIME WHERE end >= ? ORDER BY start", (since,)).fetchall()
+            con.close()
+            launches = [c for c in calls if "GraphLaunch" in names.get(c[2], "")]
+            main = max(set(c[3] for c in launches), key=[c[3] for c in launches].count)
+            calls = [c for c in calls if c[3] == main]
+            gaps, at, who = [], k[0][1], k[0][2]
+            for x, y, n in k[1:]:
+                if x - at >= 60000:
+                    gaps.append((at, x, names.get(who, "?"), names.get(n, "?")))
+                if y > at:
+                    at, who = y, n
+            print(f"\n## {q}, {name}: {len(gaps)} gaps of 60 us or more in {last} s\n| Dopo | prima di | vuoti | us | la chiamata che aspetta torna dopo us | poi il motore pensa us "
+                  "| il lancio dura us | dal lancio al primo kernel us | altre chiamate nel vuoto |\n" + "|---" * 9 + "|")
+            by, i = {}, 0
+            for lo, hi, a0, b0 in gaps:
+                while i < len(calls) and calls[i][1] < lo:
+                    i += 1
+                inside = []
+                for c in calls[i:]:
+                    if c[0] > hi:
+                        break
+                    inside.append(c)
+                go = next((c for c in inside if "GraphLaunch" in names.get(c[2], "") and c[0] >= lo - 5e6), None)
+                before = [c for c in inside if go and c[1] <= go[0]]
+                seen = max((c[1] for c in before if "Synchronize" in names.get(c[2], "")), default=None)   # (the wait that saw the end)
+                by.setdefault((a0, b0, bool(go and go[0] >= lo)), []).append((
+                    (hi - lo) / 1e3, (seen - lo) / 1e3 if seen else None, (go[0] - seen) / 1e3 if go and seen else None,
+                    (go[1] - go[0]) / 1e3 if go else None, (hi - go[0]) / 1e3 if go else None,
+                    [f"{names.get(c[2], '?').split('_v')[0]} {(c[1] - c[0]) / 1e3:.0f}" for c in inside if c is not go and "Query" not in names.get(c[2], "")]))
+            mid = lambda v: f"{sorted(v)[len(v) // 2]:.0f}" if (v := [x for x in v if x is not None]) else "-"
+            for (a0, b0, late), v in sorted(by.items(), key=lambda g: -sum(x[0] for x in g[1]))[:14]:
+                most = max(v, key=lambda x: sum(1 for y in v if [c.split()[0] for c in y[5]] == [c.split()[0] for c in x[5]]))
+                print(f"| {a0} | {b0}{'' if late else ' (lanciato prima)'} | {len(v)} | " + " | ".join(mid([x[j] for x in v]) for j in range(5)) + f" | {', '.join(most[5][:12])} |")
 
 
 def risposte(a):
@@ -414,7 +464,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "nsight", "risposte", "rumore", "leggi", "voci"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "nsight", "attese", "risposte", "rumore", "leggi", "voci"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -428,7 +478,7 @@ def main():
     a = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "nsight": nsight, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "nsight": nsight, "attese": attese, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi}[a.che](a)
 
 
 if __name__ == "__main__":
