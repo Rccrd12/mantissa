@@ -131,9 +131,8 @@ forgets the tuning for this PC (the setup no longer applies it again); the runni
 which side of the CPU lane is faster depends on the quant and the PC. It comes after five answers, the first time the model
 has been idle for two minutes, on this PC's page only, and says about how long it takes. It does not come while another
 program uses the GPU, on a laptop's battery, when every expert is in VRAM, or when the model was tuned or its settings
-changed by hand. **Tune now** runs it behind the chat: a question, from the app or from another app, stops it and is
-answered, and it starts over when the model has been idle again, 15 minutes later at the earliest. **Later** offers it
-once more after a week; **Cancel** ends it, and it is not offered again for that model. Tune for this PC on the Models
+changed by hand. **Tune now** opens Tune for this PC on the Models page, the same as its button there. **Later** offers it
+once more after a week, and a tuning cancelled while it runs is not offered again for that model. The button on the Models
 page is always there. `MANTISSA_AUTO_TUNE=0` turns the offer off.
 
 #### A model on llama.cpp

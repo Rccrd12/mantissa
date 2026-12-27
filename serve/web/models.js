@@ -361,30 +361,6 @@ const fmtEst = (s) => {
   return `~${Math.max(1, sec)}s`;
 };
 
-function followTune(out) {
-  if (!out || !out.live || !out.tuning) return false;
-  MS.tune = out.tuning;
-  MS.tuneAt = Date.now();
-  MS.tuneCancelling = false;
-  emit();
-  startTunePoll();
-  return true;
-}
-// the tuning card in the corner (tune-card.js): Tune now, and its result - read without this page's dialog coming by itself
-export async function tuneFromCard(file) {
-  const out = await api("api/models/tune", {method: "POST", body: {file, give_way: true}});
-  if (S.view === "models") followTune(out);
-}
-export async function lastTuning() {
-  try { MS.data = await api("api/models"); } catch (e) { return null; }
-  const t = MS.data.tuned;
-  if (t && t.time) seenTuning(t);
-  return t;
-}
-export function showLastTuning() {
-  const m = MS.data && MS.data.models.find((x) => x.running);
-  if (m) showTuneResult(m);
-}
 // whether Tune for this PC has settings to measure for this model (serve/server.py's TUNED_FAMILIES)
 export const canTune = (m) => !!m && (onLlama(m) || ["qwen", "gemma4", "moe", "ik2"].includes(m.family));
 
@@ -400,13 +376,21 @@ async function tuneModel(m) {
   try {
     const out = await api("api/models/tune", {method: "POST", body: {file: m.file}});
     closeSheet();
-    if (followTune(out)) return;
+    if (out && out.live && out.tuning) {
+      MS.tune = out.tuning;
+      MS.tuneAt = Date.now();
+      MS.tuneCancelling = false;
+      emit();
+      startTunePoll();
+      return;
+    }
     watchRestart({why: "tune", file: m.file, name: titleOf(m)});
   } catch (e) {
     toast("error", "Not tuned", e.message, 8000);
   }
 }
-// Settings' Help: Tune for this PC on the running model, from the Models page (its sheet where Mantissa can't restart it)
+// Settings' Help and the card that offers it (tune-card.js): Tune for this PC on the running model, from the Models page
+// (its sheet where Mantissa can't restart it)
 export async function tuneRunning() {
   showView("models");
   if (!MS.data) await loadModels();
@@ -491,11 +475,8 @@ function newTuneResult() {
   let seen = 0;
   try { seen = Number(localStorage.getItem("mantissa.tuneSeen") || 0); } catch (e) { /* ignore */ }
   if (t.time <= seen) return;
-  seenTuning(t);
-  showTuneResult(m);
-}
-function seenTuning(t) {
   try { localStorage.setItem("mantissa.tuneSeen", String(t.time)); } catch (e) { /* ignore */ }
+  showTuneResult(m);
 }
 
 // Reset to defaults (POST /api/models/tune-reset): what a tuning sets back to the defaults, the tuning forgotten; or Undo

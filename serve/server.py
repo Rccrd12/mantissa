@@ -2849,8 +2849,6 @@ def can_undo_tuning(cfg: dict) -> bool:
         return False
 
 class Service:
-    AUTO_BUDGET_S = None                                 # what a tuning that stops for a request may take (None: every step)
-
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen4-35b-a3b",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
@@ -2910,9 +2908,8 @@ class Service:
         self.tune_lock = threading.Lock()                # in-process live tuning state (Models > Tune for this PC)
         self.tune_state = None
         self.tune_cancel = None
-        self.tune_auto = False                           # it stops for a request that comes (it started by itself, or from the card)
-        self.gave_way, self.tune_after = False, 0.0      # (it stopped for one; no tuning starts by itself before this time)
-        self.tune_wanted = False                         # Tune now on the card: it runs again after it stopped for a request
+        self.tune_auto = False                           # it started by itself: a request that comes stops it
+        self.gave_way, self.tune_after = False, 0.0      # (it stopped for one; none starts, or is offered, before this time)
         self.tune_offer = None                           # what the card offers (offer_tuning), or None
         # "idle_unload_s" / --idle-unload (as Strata's): after this long without a request the engine ends, giving back
         # its GPU memory and its pinned RAM tier, and the next request starts it again (0: never).
@@ -4016,8 +4013,8 @@ class Service:
         return {**out, "running": running, "restarts": restarts}
 
     def give_way(self) -> bool:
-        """A request came while the model is being tuned: whether the tuning stops for it (one that started by itself, or
-        from the card); the request then waits for the model to load again, as after an unload."""
+        """A request came while the model is being tuned: whether the tuning stops for it (one that started by itself);
+        the request then waits for the model to load again, as after an unload."""
         with self.tune_lock:
             if not self.tune_auto or not self.tune_state:
                 return False
@@ -4029,14 +4026,8 @@ class Service:
         return True
 
     def auto_tune(self, idle_for: float = 0) -> bool:
-        """Run again a tuning accepted on the card that stopped for a request, once the model has been idle for a while.
-        True when it started.  (Mantissa's own engines are tuned when asked; LlamaService: by itself.)"""
-        if not self.tune_wanted or not self._can_tune(max(idle_for, AUTO_TUNE_IDLE_S)):
-            return False
-        if self._tuned() is not None:                       # (it had finished when the request came)
-            self.tune_wanted = False
-            return False
-        return self._start_tuning()
+        """(LlamaService: a model tuned by itself.  Mantissa's own engines are tuned when asked.)"""
+        return False
 
     def _can_tune(self, idle_for: float) -> bool:
         """The model loaded, nothing running or waiting, idle for that long, and the PC free to be measured."""
@@ -4050,15 +4041,6 @@ class Service:
                 return False
         if self._pc_busy(gpu=idle_for > 0):            # (just loaded: the load is what the GPU shows)
             self.tune_after = now + 300
-            return False
-        return True
-
-    def _start_tuning(self) -> bool:
-        try:
-            self.tune_model(Path(self.config_path).name, auto=True)
-        except Exception as e:  # noqa: BLE001 - a download, an update: tried again later
-            print(f"[mantissa] not tuned for this PC yet: {e}", flush=True)
-            self.tune_after = time.time() + 300
             return False
         return True
 
@@ -4088,14 +4070,14 @@ class Service:
             self.tune_offer = None
 
     def _may_offer(self) -> bool:
-        if not self.config_path or self.tuning() or self.tune_wanted or not auto_tune_on() or \
+        if not self.config_path or self.tuning() or not auto_tune_on() or \
                 not os.environ.get("MANTISSA_RESTART_ON_UPDATE"):
             return False
         if (self.usage.answers() if self.usage is not None else len(self.history)) < TUNE_OFFER_ANSWERS:
             return False
         p = Path(self.config_path)
         cfg = models.read(p)
-        if not cfg or models.engine(cfg) != "gemma4" or (cfg.get("installer") or {}).get("no_auto_tune"):
+        if not offers_tuning(cfg) or (cfg.get("installer") or {}).get("no_auto_tune"):
             return False
         if not int((getattr(self.engine, "info", None) or {}).get("cpu_lane") or 0):   # (every expert in VRAM)
             return False
@@ -4110,33 +4092,13 @@ class Service:
         v = self.app_options().get("tune_later")
         return v if isinstance(v, dict) else {}
 
-    def accept_tuning(self, name) -> dict:
-        """Tune now on the card: a tuning that stops for a request and runs again when the model is idle."""
-        self.tune_wanted = True
-        try:
-            out = self.tune_model(name, auto=True)
-        except BaseException:
-            self.tune_wanted = False
-            raise
-        self.tune_offer = None
-        return out
-
     def tune_later(self) -> dict:
-        """Later on the card (offered again in a week, TUNE_OFFERS times in all), or Cancel while it waits to run again."""
+        """Later on the card: offered again in a week, TUNE_OFFERS times in all."""
         name, said = Path(self.config_path or "").name, self._offers_put_off()
         times = (said.get(name) or {}).get("times", 0) + 1
-        self.tune_wanted, self.tune_offer = False, None
+        self.tune_offer = None
         self._save_app_options({**self.app_options(), "tune_later": {**said, name: {"times": times, "at": round(time.time())}}})
         return {"times": times}
-
-    def tune_card(self) -> dict | None:
-        """GET /metrics' "tune", for the card: the offer, how far the tuning it started is, or that it waits."""
-        offer, s = self.tune_offer, self.tune_snapshot() if self.tune_wanted else None
-        if s and s.get("phase") in ("running", "saving", "cancelling"):
-            return {"phase": s["phase"], "file": s.get("file"), "frac": s.get("frac"), "eta_s": s.get("eta_s")}
-        if self.tune_wanted:
-            return {"phase": "waiting", "file": Path(self.config_path).name}
-        return {"phase": "offer", **offer} if offer else None
 
     def start_tune_watch(self) -> None:
         def loop():
@@ -4147,7 +4109,7 @@ class Service:
         threading.Thread(target=loop, daemon=True).start()
 
     def _no_auto_tune(self) -> None:
-        """The tuning that started by itself was cancelled: this model is not tuned again unless asked."""
+        """A tuning was cancelled: this model is not tuned by itself, nor offered one, again."""
         p = Path(self.config_path)
         cfg = models.read(p)
         if cfg:
@@ -4173,8 +4135,8 @@ class Service:
 
     def cancel_tuning(self) -> dict:
         """Request a clean cancellation of the active in-process tuning; previous settings stay untouched."""
-        if self.tune_auto and self.tuning():
-            self._no_auto_tune()
+        if self.tuning() and (self.tune_auto or offers_tuning(models.read(Path(self.config_path)))):
+            self._no_auto_tune()                            # (nor offered on the card)
         with self.tune_lock:
             if not self.tune_state or self.tune_state.get("phase") not in ("running", "saving", "cancelling"):
                 return {"cancelling": False, "tuning": None}
@@ -4193,7 +4155,7 @@ class Service:
         """The Models page's Tune for this PC: runs calibration in-process so the Models page and chats stay visible
         behind the live overlay.  Unloads the active engine to free GPU/RAM, measures every step cleanly without a
         timeout cutoff (or stops safely on cancel), saves the fastest settings, and reloads the model if it was loaded.
-        auto: it stops for the first request that comes (it started by itself, or from the card)."""
+        auto: started by itself (LlamaService.auto_tune), it stops for the first request that comes."""
         p = self._model_path(name)
         if not self._is_running(p):
             raise ValueError(f"{p.name} is not the model running now: switch to it, then tune it")
@@ -4210,6 +4172,7 @@ class Service:
         cancel_ev = threading.Event()
         with self.tune_lock:
             self.tune_cancel, self.tune_auto = cancel_ev, auto
+            self.tune_offer = None
             self.tune_state = {
                 "phase": "running",
                 "auto": auto,
@@ -4230,18 +4193,9 @@ class Service:
                 "steps": steps,
                 "_t0": time.monotonic(),
             }
-        threading.Thread(target=self._tune_thread, args=(p, cancel_ev), daemon=True).start()
+        threading.Thread(target=self._run_live_tune, args=(p, cancel_ev), daemon=True).start()
         print(f"[mantissa] {p.name}: live tuning started for this PC", flush=True)
         return {"to": p.name, "live": True, "restarts": False, "tuning": self.tune_snapshot()}
-
-    def _tune_thread(self, p: Path, cancel_ev: threading.Event):
-        self._run_live_tune(p, cancel_ev)
-        if self.gave_way:
-            self.gave_way, self.tune_after = False, time.time() + AUTO_TUNE_AGAIN_S
-            with self.tune_lock:
-                self.tune_state = None                      # (nobody cancelled it: nothing to say)
-        else:
-            self.tune_wanted = False
 
     def _run_live_tune(self, p: Path, cancel_ev: threading.Event):
         import setup as SU
@@ -4282,7 +4236,7 @@ class Service:
                     self.tune_state["detail"] = "Loading the model…"
             try:
                 ok = bool(SU.calibrate_config(p, on_progress=_on_progress, cancel=cancel_ev,
-                                              budget_s=self.AUTO_BUDGET_S if self.tune_auto else None, drafters=True))
+                                              budget_s=AUTO_TUNE_S if self.tune_auto else None, drafters=True))
             except Exception as e:  # noqa: BLE001
                 err = str(e)
             self._tuned_hit = None
@@ -5516,17 +5470,12 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
-    def _stop_tuning_for_a_request(self) -> None:
-        if self.tuning():
-            self.give_way()                             # (one started with Tune for this PC goes on: the request waits)
-
     @contextlib.contextmanager
     def _turn(self, hold, cancel=None, units=1):
         """The engine's turn for one request: the FIFO, given back at the end unless a fair slice already did.  The
         place is taken (and given up) inside the try: an exception while waiting - a FIFO that throws instead of
         waiting - left it in the line for ever, and every request behind it waited for a turn nothing would take."""
         place = None
-        self._stop_tuning_for_a_request()
         try:
             if hold[0]:
                 pass                                    # (the turn taken already: _queue_wait's, with keep-alives)
@@ -5556,7 +5505,6 @@ class Service:
         if cancel is None:                              # (no way to leave the line: _turn waits as before)
             return
         every = queue_ping_seconds()
-        self._stop_tuning_for_a_request()
         place = self.fifo.enqueue(units=units)
         try:
             last = time.monotonic()
@@ -6656,13 +6604,18 @@ def auto_tune_on() -> bool:
     return os.environ.get("MANTISSA_AUTO_TUNE", "1").strip().lower() not in ("0", "off", "no", "false")
 
 
+def offers_tuning(cfg: dict | None) -> bool:
+    """Whether the card offers this model's tuning: where missing experts are computed (the CPU lane or the GPU) is much
+    faster or slower with the quant and the PC."""
+    return bool(cfg) and models.engine(cfg) == "gemma4"
+
+
 class LlamaService(Service):
     """Service for a model that runs on llama.cpp (serve/llamacpp.py).  Every endpoint, the queue, the Monitor and the
     app's tools are Service's; what differs is a request's middle: llama.cpp renders the chat, writes the answer and
     reads its reasoning and tool calls, so prepare() makes a LlamaPrompt and _run() turns its stream into Events.
     What works on token ids is not there with it: block_cjk, the saved chat start.  The loop guard reads the answer's
     pieces instead (_guarded), and goes on by sending llama.cpp the answer so far to continue."""
-    AUTO_BUDGET_S = AUTO_TUNE_S
 
     def __init__(self, engine, *args, **kw):
         super().__init__(engine, llamacpp.LlamaTok(engine), llamacpp.LlamaTemplate(engine), *args, **kw)
@@ -6695,11 +6648,19 @@ class LlamaService(Service):
             if not self.needs_tuning():
                 self.tune_after = float("inf")              # (nothing to do: a changed setting starts Mantissa again)
                 return False
-        except Exception as e:  # noqa: BLE001 - tried again later
+            self.tune_model(Path(self.config_path).name, auto=True)
+        except Exception as e:  # noqa: BLE001 - a download, an update: tried again later
             print(f"[mantissa] not tuned for this PC yet: {e}", flush=True)
             self.tune_after = time.time() + 300
             return False
-        return self._start_tuning()
+        return True
+
+    def _run_live_tune(self, p, cancel_ev):
+        super()._run_live_tune(p, cancel_ev)
+        if self.gave_way:
+            self.gave_way, self.tune_after = False, time.time() + AUTO_TUNE_AGAIN_S
+            with self.tune_lock:
+                self.tune_state = None                      # (nobody cancelled it: nothing to say)
 
     def offer_tuning(self) -> None:
         pass                                                # (nothing to offer: it starts by itself)
@@ -9112,7 +9073,7 @@ def make_handler(svc: Service):
                     if self.who is None or self.who.cls == "loopback" or self.session or self._key_ok():
                         out["chats_rev"] = svc.chats.rev()   # (Same chats everywhere: a change, and the page pulls)
                     if self.who is None or self.who.cls == "loopback":   # (who is at this PC decides about its time)
-                        out["tune"] = svc.tune_card()
+                        out["tune"] = svc.tune_offer
                     self._json(200, out)
                 return
             if path == "/metrics/prometheus":
@@ -9680,7 +9641,7 @@ def make_handler(svc: Service):
                 elif what == "leftovers":
                     out = svc.delete_leftover(req.get("path"))
                 elif what == "tune":
-                    out = svc.accept_tuning(req.get("file")) if req.get("give_way") is True else svc.tune_model(req.get("file"))
+                    out = svc.tune_model(req.get("file"))
                 elif what == "tune-later":
                     out = svc.tune_later()
                 elif what == "tune-cancel":
