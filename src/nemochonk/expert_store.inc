@@ -338,7 +338,7 @@
     // in the VRAM, and 2 GB less than the other limits allow, as the checkpoints aren't counted yet
     void store_ahead() {
         const char* v = std::getenv("NEMO_LINK");
-        if (!step_on || (v && std::strcmp(v, "0") == 0) || std::getenv("NEMO_LINK_GB") || !env_on("NEMO_LINK_AHEAD", true)) return;
+        if (!step_on || (v && std::strcmp(v, "0") == 0) || std::getenv("NEMO_LINK_GB")) return;
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
         double bytes = -(double) fr;
@@ -576,7 +576,7 @@
             const double t0 = now_s();
             store_read(spans.size(), STORE_FILL, true, [&](strata::moe::FileReads& rd, int t, size_t i, uint8_t*) {
                 store_span(rd, t, spans[i]);
-            }, [this](int t) { return store.hold.load(std::memory_order_relaxed) || (t >= soft_threads && store.writing.load(std::memory_order_relaxed)); });
+            }, [this](int t) { return store.hold.load(std::memory_order_relaxed) || (t > 0 && store.writing.load(std::memory_order_relaxed)); });
             std::fprintf(stderr, "nemochonk: %d experts read into the RAM kept for them, %.1f s\n", n, now_s() - t0);
         };
         // the experts that are nowhere here, read once: the system keeps them in the RAM nobody uses, where the lane finds them
@@ -624,8 +624,7 @@
         return out;
     }
     // (while an answer is written one thread reads a little at a time: what its lane asks for waits behind it)
-    const int soft_threads = env_int("NEMO_FILL_THREADS", 1, 0, STORE_FILL);
-    const size_t soft_bytes = (size_t) env_int("NEMO_FILL_MB", 2, 1, 16) << 20;
+    static constexpr size_t SOFT = (size_t) 2 << 20;
     void store_span(strata::moe::FileReads& rd, int t, const std::vector<ExpertStore::Job>& all) {
         thread_local std::vector<uint8_t> b;
         std::vector<ExpertStore::Job> v;
@@ -638,7 +637,7 @@
         for (const auto& [from, bytes, to] : {std::tuple(l.up_foff, l.up_bytes, (size_t) 0), std::tuple(l.dn_foff, l.dn_bytes, l.up_bytes)}) {
             if (b.size() < n * bytes) b.resize(n * bytes);
             for (size_t at = 0, k; ok && at < n * bytes; at += k) {
-                k = std::min(n * bytes - at, store.writing.load(std::memory_order_relaxed) ? soft_bytes : SPAN);
+                k = std::min(n * bytes - at, store.writing.load(std::memory_order_relaxed) ? SOFT : SPAN);
                 ok = rd.read(t, l.exp_file, from + (uint64_t) first * bytes + at, b.data() + at, k);
             }
             for (const auto& j : v)

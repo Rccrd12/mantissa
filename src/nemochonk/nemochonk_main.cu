@@ -1089,23 +1089,19 @@ struct Engine : RowBufs {
     // NEMO_MMQ_MIN sets the threshold, 0 turns it off
     int mmq_min = 0;
     // fewer than few_rows: up to FEW_CACHED such experts a launch where the cache has them, group_n in the ring, on the
-    // written token's kernels (nemo::expert_cols).  NEMO_FEW: 0 as before them, 1 Gyro's types, 2 every type they take
+    // written token's kernels (nemo::expert_cols), Gyro's types alone
     static constexpr int FEW_CACHED = 16;
-    const bool idx_square = env_on("NEMO_IDX64", true);   // (the indexer's scores by k_idx_scores_64)
-    int few_on = 1, few_rows = 16;
-    bool tq8_on = true;
+    static constexpr int few_rows = 16;
     // a pass of at most so many tokens has its experts brought from the pinned RAM by a kernel, faster than the copy engine; in
     // a longer one the GPU has the experts before them to compute meanwhile
-    int fetch_most = 1024;
-    bool by_kernel() const { return fetch_most > 0; }
-    // A pass of hold_from tokens or more (NEMO_HOLD, 0: none) leaves the cache as it is: every layer's experts pushed the others'
+    static constexpr int FETCH_MOST = 1024;
+    // A prompt's pass leaves the cache as it is where the RAM has the other experts: every layer's experts pushed the others'
     // out, some 5 GB back to the RAM in a pass, and none was there when its layer came.  cache_renew follows at the end
-    int hold_from = GROUP_FROM + 1;
-    const int renew_most = env_int("NEMO_RENEW", 640, 0, 1 << 14);   // (the experts it moves, some 0.12 ms each)
+    static constexpr int RENEW = 640;   // (the experts it moves at most, some 0.12 ms each)
     bool held = false;
-    bool hold_cache(int T) const { return hold_from > 0 && T >= hold_from && lane && store.on; }
+    bool hold_cache() const { return lane && store.on; }
     bool can_few(const Layer& l) const {
-        return few_on > (trellis(l) ? 0 : 1) && trunk && nemo::expert_supported(l.up_type, latent, l.n_ff_exp) &&
+        return trellis(l) && trunk && nemo::expert_supported(l.up_type, latent, l.n_ff_exp) &&
                nemo::expert_supported(l.dn_type, l.n_ff_exp, latent);
     }
 #if defined(NEMO_MMQ)
@@ -1755,11 +1751,6 @@ struct Engine : RowBufs {
             CK(cudaMallocHost(&h_grp, group_ints(PMAX) * 4));
 #if defined(NEMO_MMQ)
             mmq_min = env_int("NEMO_MMQ_MIN", 16, 0, 1 << 20);
-            few_on = env_int("NEMO_FEW", 1, 0, 2);
-            tq8_on = env_on("NEMO_TQ8", true);
-            fetch_most = env_int("NEMO_FETCH", 1024, 0, 1 << 20);
-            hold_from = env_int("NEMO_HOLD", GROUP_FROM + 1, 0, 1 << 20);
-            few_rows = env_int("NEMO_FEW_ROWS", mmq_min, 1, 128);
             {
                 namespace mq = strata::prefill::mmq;
                 mq::set_whole_tiles(true);   // (an expert's bits independent of the launch's other work)
@@ -2225,16 +2216,15 @@ struct Engine : RowBufs {
             for (auto& v : stay) std::sort(v.begin(), v.end(), [&](int a, int b) { return rank(a) < rank(b); });
             std::sort(go.begin(), go.end(), [&](int a, int b) { return rank(b) < rank(a); });
             Later out;   // (to the pinned RAM, before a slot is written over)
-            Later* const later = by_kernel() ? &out : nullptr;
             std::vector<std::pair<int, int>> moved;
             for (const int from : go) {
                 const int c = slot_cls[from], to = next[c] < stay[c].size() ? stay[c][next[c]++] : -1;
                 const int key = slot_key[from];
                 slot_of.erase(key);
                 if (to < 0 || !(rank(to) < rank(from))) {
-                    store_keep(from, -1, -1, nullptr, later);
+                    store_keep(from, -1, -1, nullptr, &out);
                 } else {
-                    store_keep(to, -1, -1, nullptr, later);
+                    store_keep(to, -1, -1, nullptr, &out);
                     if (slot_key[to] >= 0) slot_of.erase(slot_key[to]);
                     moved.emplace_back(from, to);
                     slot_key[to] = key;
@@ -2298,7 +2288,7 @@ struct Engine : RowBufs {
             return slot_ptr(sl);
         };
         // those in the pinned RAM the GPU reads there, a few of a size a launch
-        if (by_kernel()) {
+        {
             const void* from[nemo::FETCH_SET];
             void* to[nemo::FETCH_SET];
             size_t bytes = 0;
@@ -2370,10 +2360,10 @@ struct Engine : RowBufs {
         std::fprintf(stderr, "nemochonk: NEMO_LINK_CHECK: %ld experts of the VRAM and the pinned RAM held against the file, %ld wrong\n", looked, wrong);
     }
     size_t slot_bytes_of(int key) const { return L[key >> 16].up_bytes + L[key >> 16].dn_bytes; }
-    // The cache as a long prompt leaves it: nothing went in while it was read (hold_cache), so now the experts of the pinned
+    // The cache as a prompt leaves it: nothing went in while it was read (hold_cache), so now the experts of the pinned
     // RAM it picked most change places with those of the VRAM it picked least, by way of the room k_tok_fetch has.  How many
     int cache_renew() {
-        if (!store.on || !by_kernel()) return 0;
+        if (!store.on) return 0;
         constexpr int SET = std::min(nemo::FETCH_SET, GRAPH_T * nemo::TOK_OWN);
         struct Swap { uint32_t gain; int key, slot; };
         std::vector<Swap> swaps;
@@ -2394,7 +2384,7 @@ struct Engine : RowBufs {
                 swaps.push_back({in[i].first - out[i].first, in[i].second, out[i].second});
         }
         std::stable_sort(swaps.begin(), swaps.end(), [&](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-        if (swaps.size() > (size_t) renew_most) swaps.resize(renew_most);
+        if (swaps.size() > (size_t) RENEW) swaps.resize(RENEW);
         std::stable_sort(swaps.begin(), swaps.end(), [&](const Swap& a, const Swap& b) { return slot_cls[a.slot] < slot_cls[b.slot]; });
         for (size_t i = 0; i < swaps.size();) {
             const size_t bytes = sizes.bytes[slot_cls[swaps[i].slot]];
@@ -2952,7 +2942,7 @@ struct Engine : RowBufs {
                 const size_t row = (size_t) (nmax + 3) / 4 * 4;   // (an indexer's scores, whole float4s)
                 int* ix = (int*) (isc_b + n * row);
                 uint8_t* kp = (uint8_t*) (ix + (size_t) n * ks);
-                const bool idx = nmax > k, square = idx_square && tiles && idx_heads == 4 && idx_dim == 128;
+                const bool idx = nmax > k, square = tiles && idx_heads == 4 && idx_dim == 128;
                 if (idx) {
                     const float* xin = xb + (size_t) t0 * E;
                     k_layernorm<<<dim3(1, n), TB, 0, s>>>(xin, l.iq_norm, l.iq_norm_b, bk, E, ln_eps, E, E);
@@ -3401,7 +3391,7 @@ struct Engine : RowBufs {
             auto mq_type = [&](int t) { return k::tq_supported(t) && tq_q8 ? 8 : t; };
             auto mq_weights = [&](int t, const uint8_t* w) {
                 if (mq_type(t) == t) return w;
-                if (tq8_on && nemo::expert_q8_supported(t)) nemo::expert_q8(t, &w, 1, (long) F * latent, tq_q8, 0, s);
+                if (nemo::expert_q8_supported(t)) nemo::expert_q8(t, &w, 1, (long) F * latent, tq_q8, 0, s);
                 else k::tq_to_q8_0(t, w, tq_q8, (int64_t) F * latent, s);
                 return (const uint8_t*) tq_q8;
             };
@@ -3478,7 +3468,7 @@ struct Engine : RowBufs {
                 const void* w[16];
                 for (int k = 0; k < g.n; ++k) w[k] = from(k);
                 strata::moe::run_group_of(*mmq_ctx, gl, g, [&](bool down) {
-                    if (const int t = down ? l.dn_type : l.up_type; tq8_on && nemo::expert_q8_supported(t)) {
+                    if (const int t = down ? l.dn_type : l.up_type; nemo::expert_q8_supported(t)) {
                         const unsigned char* at[16];
                         for (int k = 0; k < g.n; ++k) at[k] = (const uint8_t*) w[k] + (down ? l.up_bytes : 0);
                         nemo::expert_q8(t, at, g.n, (long) l.n_ff_exp * latent, tq_q8, q8, s);
@@ -3535,7 +3525,7 @@ struct Engine : RowBufs {
                     }
                 }
             });
-        const bool fetched = T <= fetch_most && (l.up_bytes + l.dn_bytes) % 16 == 0;
+        const bool fetched = T <= FETCH_MOST && (l.up_bytes + l.dn_bytes) % 16 == 0;
         // copied expert i to d, in the ring; the caller has the place's last products done (ring_ev), and waits for the
         // copy on s
         const auto copy_expert = [&](int c, uint8_t* d) {
@@ -3555,7 +3545,7 @@ struct Engine : RowBufs {
         // (into the cache from the ring: no second read of the file.  k: its ring slot; arrived: the copy into it)
         const auto admit_from = [&](int e, const uint8_t* d, int k, cudaEvent_t arrived) {
             staged_experts += (long) by[e].size();
-            if (hold_cache(T)) return;
+            if (hold_cache()) return;
             const int sl = admit_slot(li, e);
             if (sl < 0) return;
             if (slot_key[sl] >= 0 && !may_admit(li, e)) return;
@@ -3651,7 +3641,7 @@ struct Engine : RowBufs {
                 k_add<<<nblk((long) n), TB, 0, s>>>(acc_b + (size_t) t * latent, dcpu_b, n);
             }
             for (const auto& c : cpu) {
-                if (l.no_cache || hold_cache(T)) break;
+                if (l.no_cache || hold_cache()) break;
                 const int sl = admit_slot(li, c.first);
                 if (sl < 0) continue;
                 ++misses;
@@ -3954,7 +3944,6 @@ struct Engine : RowBufs {
     // and the rest of the layer follows TMAX at a time.  The logits of the last token in h_logits when want_logits, the MTP
     // head's cache brought up to it, and a checkpoint at each of the marks (positions within the pass, in order).
     // False when `stop` was set on the way: the states are then no conversation's, reset() comes next
-    const bool store_hold = env_on("NEMO_FILL_HOLD", true);
     std::atomic<bool>* stop = nullptr;
     std::function<void(int)> on_pass;   // (called after each layer with the prompt's position it amounts to)
     bool pass(const int* toks, int T, int p, bool want_logits, const std::vector<Mark>& marks = {}) {
@@ -3984,7 +3973,7 @@ struct Engine : RowBufs {
             c += n;
         }
         if (T >= 1024) prefetch_ahead(-1, n_expert);   // (so many tokens pick nearly every expert)
-        held |= hold_cache(T);
+        held |= hold_cache();
         for (const Part& a : parts) put_streams(toks + a.c, a.n, p + a.c, a.c);
         size_t at = 0;   // (where a layer's states go in a checkpoint)
         for (int li = 0; li < n_layer; ++li) {
@@ -4056,7 +4045,7 @@ struct Engine : RowBufs {
     bool read(const int* toks, int T, int p, bool want_logits, const std::vector<Mark>& marks = {}) {
         if (prompt_chunked && T > GROUP_FROM && n_moe > 0) {
             store.writing = false;
-            store.hold = store_hold && T < 1024;   // (a longer one wants nearly every expert, as the fill does)
+            store.hold = T < 1024;   // (a longer one wants nearly every expert, as the fill does)
             const bool whole = pass(toks, T, p, want_logits, marks);
             store.hold = false;
             out_done();
