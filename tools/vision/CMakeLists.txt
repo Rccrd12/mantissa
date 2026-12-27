@@ -60,6 +60,9 @@ if(TARGET ggml-cuda)
   target_compile_definitions(ggml-cuda PRIVATE MANTISSA_VISION_F32_SUMS)
 endif()
 
+# the F16 weights' inputs kept within FP16's range on the CPU (mtmd_patch.py, f16_range): on mantissa-vision's own ggml too
+target_compile_definitions(ggml-cpu PRIVATE MANTISSA_VISION_F16_RANGE)
+
 add_executable(mantissa-vision strata_vision.cpp)
 if(MSVC)
   target_compile_options(mantissa-vision PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)

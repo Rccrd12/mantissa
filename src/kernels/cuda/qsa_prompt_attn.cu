@@ -59,8 +59,8 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
     return *reinterpret_cast<uint32_t*>(&h);
 }
 
-// KV_MODE 1: int8 codes + fp16 scale per 64 values. KV_MODE 0: fp16 values (scales 1).
-// KV_MODE 3 (hybrid K8V4): K as mode 1, V as mode 0 - the row's q4_0 blocks are dequantized to fp16 at
+// KV_MODE 0: fp16 values (scales 1).
+// KV_MODE 3 (hybrid K8V4): K as int8 codes + fp16 scale per 64 values, V as mode 0 - the row's q4_0 blocks are dequantized to fp16 at
 // gather, so everything downstream of the load is the mode-0 V path; the caller un-rotates the output.
 // KV_MODE 4 (Q4_0 K and V) and 5 (NVFP4 K and V, kv_nvfp4.hpp): both rows dequantized to fp16 at gather, then the
 // mode-0 path (NVFP4 exactly: every NVFP4 value is an FP16 value; q4_0's code x scale rounded to FP16, ~2^-11 of it,
@@ -69,13 +69,12 @@ template <int KV_MODE>
 struct Smem {
     static constexpr bool KF16 = KV_MODE == 0 || KV_MODE == 4 || KV_MODE == 5;
     using KElem = typename std::conditional<KF16, __half, int8_t>::type;
-    using VElem = typename std::conditional<KV_MODE == 1, int8_t, __half>::type;
     static constexpr int KROW = KF16 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
-    static constexpr int VROW = KV_MODE == 1 ? HD + 16 : HD + 8;
+    static constexpr int VROW = HD + 8;
     __half qh[16][QS];
     __half ql[16][QS];
     KElem k[CH][KROW];
-    VElem v[CH][VROW];
+    __half v[CH][VROW];
     float ks[CH][4];
     float vs[CH][4];
     float s[16][CH + 1];
@@ -208,7 +207,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 if (r >= 0) {
                     if constexpr (KV_MODE == 0)
                         kx = __ldg(reinterpret_cast<const uint4*>(p.k_pool + r * HD) + pc);
-                    else   // modes 1 and 3: the K side is INT8
+                    else   // mode 3: the K side is INT8
                         kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + r * HD) + pc);
                 }
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.k[c][0]) + pc * 16) = kx;
@@ -235,17 +234,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     }
                 }
             } else {
-                constexpr int VPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::VElem) / 16;   // per V row
+                constexpr int VPIECES = HD * (int) sizeof(__half) / 16;   // per V row
                 for (int i = t; i < CH * VPIECES; i += THREADS) {
                     const int c = i / VPIECES, pc = i % VPIECES;
                     const long long r = S.row[c];
                     uint4 vx = make_uint4(0, 0, 0, 0);
-                    if (r >= 0) {
-                        if constexpr (KV_MODE == 1)
-                            vx = __ldg(reinterpret_cast<const uint4*>(p.v_q + r * HD) + pc);
-                        else
-                            vx = __ldg(reinterpret_cast<const uint4*>(p.v_pool + r * HD) + pc);
-                    }
+                    if (r >= 0) vx = __ldg(reinterpret_cast<const uint4*>(p.v_pool + r * HD) + pc);
                     *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.v[c][0]) + pc * 16) = vx;
                 }
             }
@@ -254,10 +248,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const long long r = S.row[c];
                 float a = 0.0f, b = 0.0f;
                 if (r >= 0) {
-                    if constexpr (KV_MODE == 1) {
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
-                        b = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g]));
-                    } else if constexpr (KV_MODE == 3) {   // K as int8, V dequantized to fp16 (scale 1)
+                    if constexpr (KV_MODE == 3) {   // K as int8, V dequantized to fp16 (scale 1)
                         a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
                         b = 1.0f;
                     } else {
@@ -289,7 +280,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
-                    if constexpr (!Smem<KV_MODE>::KF16) {   // modes 1 and 3: the K side is INT8 codes
+                    if constexpr (!Smem<KV_MODE>::KF16) {   // mode 3: the K side is INT8 codes
                         b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig]));
                         b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig + 8]));
                     } else {
@@ -382,17 +373,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 for (int j = 0; j < 8; ++j) {
                     const int d = warp * 64 + j * 8 + gid;
                     uint32_t b[2];
-                    if constexpr (KV_MODE == 1) {
-                        const uint32_t x0 = (uint8_t) S.v[cA][d] | ((uint32_t) (uint8_t) S.v[cA + 1][d] << 8);
-                        const uint32_t x1 = (uint8_t) S.v[cB][d] | ((uint32_t) (uint8_t) S.v[cB + 1][d] << 8);
-                        b[0] = i8x2_to_h2(x0);
-                        b[1] = i8x2_to_h2(x1);
-                    } else {
-                        const __half2 h0 = __halves2half2(S.v[cA][d], S.v[cA + 1][d]);
-                        const __half2 h1 = __halves2half2(S.v[cB][d], S.v[cB + 1][d]);
-                        b[0] = *reinterpret_cast<const uint32_t*>(&h0);
-                        b[1] = *reinterpret_cast<const uint32_t*>(&h1);
-                    }
+                    const __half2 h0 = __halves2half2(S.v[cA][d], S.v[cA + 1][d]);
+                    const __half2 h1 = __halves2half2(S.v[cB][d], S.v[cB + 1][d]);
+                    b[0] = *reinterpret_cast<const uint32_t*>(&h0);
+                    b[1] = *reinterpret_cast<const uint32_t*>(&h1);
                     mma16816(tmp[j], ah, b);
 #ifndef D1_NO_PLO
                     mma16816(tmp[j], al, b);
@@ -1109,7 +1093,7 @@ __device__ __forceinline__ uint32_t hmul2u(uint32_t a, __half2 s) {
     return *reinterpret_cast<const uint32_t*>(&x);
 }
 
-template <int G, bool LO>
+template <int G>
 __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                   const int32_t* __restrict__ ids,
                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
@@ -1153,10 +1137,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_kernel(const float* _
             const __half2 hi = __floats2half2_rn(x.x, x.y);
             const float2 hf = __half22float2(hi);
             qh[kk][r] = *reinterpret_cast<const uint32_t*>(&hi);
-            if constexpr (LO) {
-                const __half2 lo = __floats2half2_rn(x.x - hf.x, x.y - hf.y);
-                ql[kk][r] = *reinterpret_cast<const uint32_t*>(&lo);
-            }
+            const __half2 lo = __floats2half2_rn(x.x - hf.x, x.y - hf.y);
+            ql[kk][r] = *reinterpret_cast<const uint32_t*>(&lo);
         }
     }
 
@@ -1218,7 +1200,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_kernel(const float* _
                 b[0] = hmul2u(e2m1x2_h2((wd[2 * kk] >> (8 * tig)) & 0xffu), sc);
                 b[1] = hmul2u(e2m1x2_h2((wd[2 * kk + 1] >> (8 * tig)) & 0xffu), sc);
                 mma16816(tg, qh[kk], b);
-                if constexpr (LO) mma16816(tg, ql[kk], b);
+                mma16816(tg, ql[kk], b);
             }
             const int c = nt * 8 + 2 * tig;
             S.part[warp][gid][c] = tg[0];
@@ -1277,14 +1259,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_kernel(const float* _
                 ah[1] = pack_h2(p10, p11);
                 ah[2] = pack_h2(p02, p03);
                 ah[3] = pack_h2(p12, p13);
-                if constexpr (LO) {
-                    const __half2* h = reinterpret_cast<const __half2*>(ah);
-                    float2 f;
-                    f = __half22float2(h[0]); al[0] = pack_h2(p00 - f.x, p01 - f.y);
-                    f = __half22float2(h[1]); al[1] = pack_h2(p10 - f.x, p11 - f.y);
-                    f = __half22float2(h[2]); al[2] = pack_h2(p02 - f.x, p03 - f.y);
-                    f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
-                }
+                const __half2* h = reinterpret_cast<const __half2*>(ah);
+                float2 f;
+                f = __half22float2(h[0]); al[0] = pack_h2(p00 - f.x, p01 - f.y);
+                f = __half22float2(h[1]); al[1] = pack_h2(p10 - f.x, p11 - f.y);
+                f = __half22float2(h[2]); al[2] = pack_h2(p02 - f.x, p03 - f.y);
+                f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
                 // the four cells' scales of the warp's 4 blocks, as (cA, cA + 1) and (cB, cB + 1) pairs
                 const uint32_t sA0 = *reinterpret_cast<const uint32_t*>(&S.sf[st][warp][1][cA][0]);
                 const uint32_t sA1 = *reinterpret_cast<const uint32_t*>(&S.sf[st][warp][1][cA + 1][0]);
@@ -1303,7 +1283,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_kernel(const float* _
                     b[0] = hmul2u(xa, sa);
                     b[1] = hmul2u(xb, sb);
                     mma16816(tmp[j], ah, b);
-                    if constexpr (LO) mma16816(tmp[j], al, b);
+                    mma16816(tmp[j], al, b);
                 }
             }
             const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
@@ -1329,7 +1309,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_kernel(const float* _
     }
 }
 
-template <int G, bool LO>
+template <int G>
 bool launch_fp4_t(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     static bool attr[64] = {};
@@ -1338,7 +1318,7 @@ bool launch_fp4_t(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     const int bytes = (int) sizeof(Smem4);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_fp4_kernel<G, LO>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_fp4_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1348,7 +1328,7 @@ bool launch_fp4_t(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_fp4_kernel<G, LO><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_fp4_kernel<G><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
@@ -1368,7 +1348,6 @@ bool launch_fp4_t(const float* q, const QsaAttnPools& pools, const int32_t* ids,
 // exactly its own cells; only the order in which they are summed changes (FP32-level, not bitwise).
 // The union is built a chunk at a time by each warp (both lists are ascending): the 32 smallest values not yet taken
 // are among the next 32 of each list, ranked with shuffle binary searches; a value in both lists carries both bits.
-// MANTISSA_PROMPT_ATTN_PAIR=0: one query a block, as above.
 struct Smem4P {
     uint8_t code[2][4][2][CH2][32];
     uint8_t sf[2][4][2][CH2][4];
@@ -1429,7 +1408,6 @@ __device__ __forceinline__ void pair_merge(int a, int b, int& ca, int& cb, int l
     __syncwarp();
 }
 
-template <bool LO>
 __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_pair_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                        const int32_t* __restrict__ ids,
                                                                        const int32_t* __restrict__ steps, int n_kv_heads,
@@ -1482,11 +1460,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_pair_kernel(const flo
             x.y *= qup;
             const __half2 hi = __floats2half2_rn(x.x, x.y);
             qh[kk][r] = *reinterpret_cast<const uint32_t*>(&hi);
-            if constexpr (LO) {
-                const float2 hf = __half22float2(hi);
-                const __half2 lo = __floats2half2_rn(x.x - hf.x, x.y - hf.y);
-                ql[kk][r] = *reinterpret_cast<const uint32_t*>(&lo);
-            }
+            const float2 hf = __half22float2(hi);
+            const __half2 lo = __floats2half2_rn(x.x - hf.x, x.y - hf.y);
+            ql[kk][r] = *reinterpret_cast<const uint32_t*>(&lo);
         }
     }
 
@@ -1560,7 +1536,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_pair_kernel(const flo
                 b[0] = hmul2u(e2m1x2_h2((wd[2 * kk] >> (8 * tig)) & 0xffu), sc);
                 b[1] = hmul2u(e2m1x2_h2((wd[2 * kk + 1] >> (8 * tig)) & 0xffu), sc);
                 mma16816(tg, qh[kk], b);
-                if constexpr (LO) mma16816(tg, ql[kk], b);
+                mma16816(tg, ql[kk], b);
             }
             const int c = nt * 8 + 2 * tig;
             S.part[warp][gid][c] = tg[0];
@@ -1628,14 +1604,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_pair_kernel(const flo
                 ah[1] = pack_h2(p10, p11);
                 ah[2] = pack_h2(p02, p03);
                 ah[3] = pack_h2(p12, p13);
-                if constexpr (LO) {
-                    const __half2* h = reinterpret_cast<const __half2*>(ah);
-                    float2 f;
-                    f = __half22float2(h[0]); al[0] = pack_h2(p00 - f.x, p01 - f.y);
-                    f = __half22float2(h[1]); al[1] = pack_h2(p10 - f.x, p11 - f.y);
-                    f = __half22float2(h[2]); al[2] = pack_h2(p02 - f.x, p03 - f.y);
-                    f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
-                }
+                const __half2* h = reinterpret_cast<const __half2*>(ah);
+                float2 f;
+                f = __half22float2(h[0]); al[0] = pack_h2(p00 - f.x, p01 - f.y);
+                f = __half22float2(h[1]); al[1] = pack_h2(p10 - f.x, p11 - f.y);
+                f = __half22float2(h[2]); al[2] = pack_h2(p02 - f.x, p03 - f.y);
+                f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
                 const uint32_t sA0 = *reinterpret_cast<const uint32_t*>(&S.sf[st][warp][1][cA][0]);
                 const uint32_t sA1 = *reinterpret_cast<const uint32_t*>(&S.sf[st][warp][1][cA + 1][0]);
                 const uint32_t sB0 = *reinterpret_cast<const uint32_t*>(&S.sf[st][warp][1][cB][0]);
@@ -1653,7 +1627,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_pair_kernel(const flo
                     b[0] = hmul2u(xa, sa);
                     b[1] = hmul2u(xb, sb);
                     mma16816(tmp[j], ah, b);
-                    if constexpr (LO) mma16816(tmp[j], al, b);
+                    mma16816(tmp[j], al, b);
                 }
             }
             const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
@@ -1679,7 +1653,6 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_fp4_pair_kernel(const flo
     }
 }
 
-template <bool LO>
 bool launch_fp4_pair(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                      const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     static bool attr[64] = {};
@@ -1688,7 +1661,7 @@ bool launch_fp4_pair(const float* q, const QsaAttnPools& pools, const int32_t* i
     const int bytes = (int) sizeof(Smem4P);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_fp4_pair_kernel<LO>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_fp4_pair_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1698,7 +1671,7 @@ bool launch_fp4_pair(const float* q, const QsaAttnPools& pools, const int32_t* i
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 2 * 65535) {
         const int64_t nq = n_q - q0 < 2 * 65535 ? n_q - q0 : 2 * 65535;
-        prompt_attn_fp4_pair_kernel<LO><<<dim3((unsigned) ((nq + 1) / 2), (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_fp4_pair_kernel<<<dim3((unsigned) ((nq + 1) / 2), (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap, (int) nq);
     }
@@ -1710,24 +1683,11 @@ bool launch_fp4_pair(const float* q, const QsaAttnPools& pools, const int32_t* i
     return true;
 }
 
-// MANTISSA_PROMPT_ATTN_HILO=0: q and p as plain FP16 (one MMA each, as flash attention does) instead of the hi + lo
-// split (two MMAs each, ~22 bits): half the tensor-core work, an FP16-level rounding of the scores and weights
 template <int G>
 bool launch_fp4(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
-    static const bool hilo = [] {
-        const char* v = std::getenv("MANTISSA_PROMPT_ATTN_HILO");
-        return v == nullptr || v[0] != '0';
-    }();
-    static const bool pair = [] {
-        const char* v = std::getenv("MANTISSA_PROMPT_ATTN_PAIR");
-        return v == nullptr || v[0] != '0';
-    }();
-    if constexpr (G == 8)
-        if (pair) return hilo ? launch_fp4_pair<true>(q, pools, ids, steps, cap, s, attn, n_q, st)
-                              : launch_fp4_pair<false>(q, pools, ids, steps, cap, s, attn, n_q, st);
-    return hilo ? launch_fp4_t<G, true>(q, pools, ids, steps, cap, s, attn, n_q, st)
-                : launch_fp4_t<G, false>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    if constexpr (G == 8) return launch_fp4_pair(q, pools, ids, steps, cap, s, attn, n_q, st);
+    else return launch_fp4_t<G>(q, pools, ids, steps, cap, s, attn, n_q, st);
 }
 
 template <int G, int KV_MODE>
@@ -1784,10 +1744,6 @@ bool dispatch(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
-        // MANTISSA_PROMPT_ATTN_V1=1 (debug): the first version, same accuracy, another summation order - the control
-        // for how far the model amplifies an FP32-level change
-        static const bool v1 = std::getenv("MANTISSA_PROMPT_ATTN_V1") != nullptr;
-        if (v1) return launch<G, 1>(q, pools, ids, steps, cap, s, attn, n_q, st);
         // v3 (Strata's): both products on INT8 tensor cores, three blocks an SM; another summation order (FP32-level).
         // MANTISSA_PROMPT_ATTN_IMMA=0: v2
         static const bool imma = [] {

@@ -575,9 +575,9 @@ IQ256_VNNI_ATTR void row_dot_vnni(const uint8_t* row, int nblocks, const block_q
     }
     for (int t = 0; t < NT; ++t) res[t] = Fmt32<TY>::K * hsum_ggml(accf[t]);
 }
-// IQ2_XS's rows (row_dot_iq2xs) on AVX-VNNI: each token's madd + add one vpdpwssd, and with G each half's four grid
+// IQ2_XS's rows (row_dot_iq2xs) on AVX-VNNI: each token's madd + add one vpdpwssd, and each half's four grid
 // rows by one vpgatherqq instead of four broadcast loads and blends.  The same int32 lanes, so the same bits.
-template <int NT, bool G>
+template <int NT>
 IQ256_VNNI_ATTR void row_dot_iq2xs_vnni(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const __m256i bsel = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
     const __m256i shev = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2,
@@ -604,13 +604,8 @@ IQ256_VNNI_ATTR void row_dot_iq2xs_vnni(const uint8_t* row, int nblocks, const b
             for (int h = 0; h < 4; ++h) {
                 const int H = 4 * jj + h;
                 const uint8_t* gi = blk + 2 + 32 * jj + 8 * h;
-                __m256i g;
-                if constexpr (G) {
-                    const __m128i ix = _mm_and_si128(_mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i*) gi)), m511);
-                    g = _mm256_i32gather_epi64((const long long*) iq2xs_grid, ix, 8);
-                } else {
-                    g = tab4(iq2xs_grid, u16(gi) & 511u, u16(gi + 2) & 511u, u16(gi + 4) & 511u, u16(gi + 6) & 511u);
-                }
+                const __m128i ix = _mm_and_si128(_mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i*) gi)), m511);
+                const __m256i g = _mm256_i32gather_epi64((const long long*) iq2xs_grid, ix, 8);
                 const __m256i sb = _mm256_shuffle_epi8(h < 2 ? s01 : s23, (h & 1) ? shod : shev);
                 const __m256i sgn = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sb, bsel), bsel), one8);
                 const __m256i sc = sc16_4[blk[66 + H]];
@@ -629,6 +624,134 @@ IQ256_VNNI_ATTR void row_dot_iq2xs_vnni(const uint8_t* row, int nblocks, const b
     }
     for (int t = 0; t < NT; ++t) res[t] = 0.125f * hsum_ggml(accf[t]);
 }
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S with GFNI too (Intel since Tiger Lake and Alder Lake, AMD since Zen 4): eight
+// signs, as a 7-bit index or as eight bits, become eight bytes of -1 / +1 in one GF2P8AFFINEQB.  Its matrix has the
+// index in every row but the last, so that byte j of the other operand, a mask, picks bit j into all of a byte's bits
+// but the lowest, which is set; the eighth sign of an index is its parity, the mask of all seven.  Signs, scales and
+// the numbers of the grid's rows are made a block at a time, not a half.  The same int32 lanes and float steps as
+// row_dot_vnni: ggml's bits.  A matrix of 3.1M weights of IQ2_XXS on a Core Ultra 9 285H: 142 -> 111 us a P-core and
+// 754 -> 452 a low-power E-core; for two tokens 279 -> 178 and 1514 -> 625 (tools/experts_iq_bench.cpp).
+#if defined(__GNUC__) || defined(__clang__)
+#define IQ256_GFNI_ATTR __attribute__((target("avx2,fma,f16c,avxvnni,gfni"), noinline))
+#else
+#define IQ256_GFNI_ATTR __declspec(noinline)
+#endif
+// a half's four sign bytes, of the 16 of its lane, each over a matrix's first seven rows
+alignas(32) constexpr int8_t GF_ROWS[4][32] = {
+    {0, 0, 0, 0, 0, 0, 0, -1, 1, 1, 1, 1, 1, 1, 1, -1, 2, 2, 2, 2, 2, 2, 2, -1, 3, 3, 3, 3, 3, 3, 3, -1},
+    {4, 4, 4, 4, 4, 4, 4, -1, 5, 5, 5, 5, 5, 5, 5, -1, 6, 6, 6, 6, 6, 6, 6, -1, 7, 7, 7, 7, 7, 7, 7, -1},
+    {8, 8, 8, 8, 8, 8, 8, -1, 9, 9, 9, 9, 9, 9, 9, -1, 10, 10, 10, 10, 10, 10, 10, -1, 11, 11, 11, 11, 11, 11, 11, -1},
+    {12, 12, 12, 12, 12, 12, 12, -1, 13, 13, 13, 13, 13, 13, 13, -1, 14, 14, 14, 14, 14, 14, 14, -1, 15, 15, 15, 15, 15, 15, 15, -1}};
+// (a half's four grid rows by two pairs of loads and an insert: broadcasts and blends, or a gather, are as fast on a
+// Core Ultra's P-cores and a fifth to a half slower on its E-cores)
+template <int TY, int NT>
+IQ256_GFNI_ATTR void rows_gfni(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
+                               int r1) {
+    constexpr bool eight = TY == 22 || TY == 21;   // (all eight bits stored)
+    const __m256i pick = _mm256_set1_epi64x(eight ? (long long) 0x8040201008040201ull : 0x7f40201008040201ll);
+    const __m256i idx = _mm256_set1_epi32(0x0fffffff), one = _mm256_set1_epi32(1);
+    const block_q8_K* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
+    const int nb = n / QK_K;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* b = w + (size_t) r * row_bytes;
+        // (a token's sums in variables of their own: MSVC keeps an array of vectors in memory)
+        __m256 f0 = _mm256_setzero_ps(), f1 = f0, f2 = f0, f3 = f0;
+        for (int i = 0; i < nb; ++i, b += Fmt32<TY>::bytes) {
+            _mm_prefetch((const char*) b + 2048, _MM_HINT_T0);
+            __m256i s;                       // the halves' sign bytes, four each
+            alignas(32) uint16_t ix[32];     // the grid rows' numbers (IQ2_XS, IQ2_S)
+            alignas(32) uint32_t sc[8];      // the halves' scales, twice in 16 bits (the others; IQ3_S: from its table)
+            if constexpr (TY == 16 || TY == 18) {
+                const __m256i q0 = _mm256_loadu_si256((const __m256i*) (b + (TY == 16 ? 2 : 66)));
+                __m256i v = q0;
+                if constexpr (TY == 16)      // (every other word)
+                    v = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(q0),
+                            _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i*) (b + 34))), 0xDD)), 0xD8);
+                const __m256i k = _mm256_or_si256(_mm256_srli_epi32(_mm256_andnot_si256(idx, v), 27), one);
+                _mm256_store_si256((__m256i*) sc, _mm256_or_si256(k, _mm256_slli_epi32(k, 16)));
+                v = _mm256_or_si256(_mm256_and_si256(v, _mm256_set1_epi32(0x3fff)),
+                                    _mm256_and_si256(_mm256_slli_epi32(v, 2), _mm256_set1_epi32(0x3fff0000)));
+                s = _mm256_or_si256(_mm256_and_si256(v, _mm256_set1_epi32(0x007f007f)),
+                                    _mm256_and_si256(_mm256_slli_epi32(v, 1), _mm256_set1_epi32(0x7f007f00)));
+            } else if constexpr (TY == 17) {
+                const __m256i q0 = _mm256_loadu_si256((const __m256i*) (b + 2)), q1 = _mm256_loadu_si256((const __m256i*) (b + 34));
+                const __m256i m = _mm256_set1_epi16(511);
+                _mm256_store_si256((__m256i*) ix, _mm256_and_si256(q0, m));
+                _mm256_store_si256((__m256i*) (ix + 16), _mm256_and_si256(q1, m));
+                s = _mm256_permute4x64_epi64(_mm256_packus_epi16(_mm256_srli_epi16(q0, 9), _mm256_srli_epi16(q1, 9)), 0xD8);
+            } else if constexpr (TY == 22) {
+                s = _mm256_loadu_si256((const __m256i*) (b + 34));
+                // (a half's byte of high bits, two each)
+                const __m256i h = _mm256_broadcastsi128_si256(_mm_loadl_epi64((const __m128i*) (b + 66)));
+                const __m256i up = _mm256_set1_epi64x(0x0004001000400100ll), m = _mm256_set1_epi16(0x300);
+                const __m256i h0 = _mm256_shuffle_epi8(h, _mm256_setr_epi8(0, -1, 0, -1, 0, -1, 0, -1, 1, -1, 1, -1, 1, -1, 1, -1,
+                                                                          2, -1, 2, -1, 2, -1, 2, -1, 3, -1, 3, -1, 3, -1, 3, -1));
+                const __m256i h1 = _mm256_shuffle_epi8(h, _mm256_setr_epi8(4, -1, 4, -1, 4, -1, 4, -1, 5, -1, 5, -1, 5, -1, 5, -1,
+                                                                          6, -1, 6, -1, 6, -1, 6, -1, 7, -1, 7, -1, 7, -1, 7, -1));
+                _mm256_store_si256((__m256i*) ix, _mm256_or_si256(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) (b + 2))),
+                                                                  _mm256_and_si256(_mm256_mullo_epi16(h0, up), m)));
+                _mm256_store_si256((__m256i*) (ix + 16), _mm256_or_si256(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) (b + 18))),
+                                                                         _mm256_and_si256(_mm256_mullo_epi16(h1, up), m)));
+            } else {
+                s = _mm256_loadu_si256((const __m256i*) (b + 74));
+            }
+            const __m256i lo = _mm256_permute2x128_si256(s, s, 0x00), hi = _mm256_permute2x128_si256(s, s, 0x11);
+            __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0, c0 = a0, c1 = a0, c2 = a0, c3 = a0;
+#define IQ256_GF_TOKEN(T, H, ACC) \
+            if constexpr (T < NT) \
+                ACC = _mm256_dpwssd_avx_epi32(ACC, _mm256_maddubs_epi16(g, \
+                    _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[T][i].qs + 32 * H)), sgn)), k);
+// half H of the block (a literal: MSVC unrolls no loop over them)
+#define IQ256_GF_HALF(H, S, A) { \
+            __m256i g, k; \
+            if constexpr (TY == 18 || TY == 21) { \
+                __m256i x = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (b + 2 + 8 * H))); \
+                if constexpr (TY == 21) \
+                    x = _mm256_or_si256(x, _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) b[66 + H]), \
+                        _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)), _mm256_set1_epi32(256))); \
+                g = _mm256_i32gather_epi32((const int*) (TY == 18 ? iq3xxs_grid : iq3s_grid), x, 4); \
+            } else { \
+                const uint64_t* grid = TY == 16 ? iq2xxs_grid : TY == 17 ? iq2xs_grid : iq2s_grid; \
+                unsigned e0, e1, e2, e3; \
+                if constexpr (TY == 16) { e0 = b[2 + 8 * H]; e1 = b[3 + 8 * H]; e2 = b[4 + 8 * H]; e3 = b[5 + 8 * H]; } \
+                else { e0 = ix[4 * H]; e1 = ix[4 * H + 1]; e2 = ix[4 * H + 2]; e3 = ix[4 * H + 3]; } \
+                g = _mm256_castpd_si256(_mm256_insertf128_pd(_mm256_castpd128_pd256( \
+                    _mm_loadh_pd(_mm_load_sd((const double*) (grid + e0)), (const double*) (grid + e1))), \
+                    _mm_loadh_pd(_mm_load_sd((const double*) (grid + e2)), (const double*) (grid + e3)), 1)); \
+            } \
+            if constexpr (TY == 16 || TY == 18) k = _mm256_castps_si256(_mm256_broadcast_ss((const float*) &sc[H])); \
+            else if constexpr (TY == 21) k = sc32((H & 1) ? 2 * (b[106 + H / 2] >> 4) + 1 : 2 * (b[106 + H / 2] & 15) + 1); \
+            else k = sc16_4[b[(TY == 17 ? 66 : 74) + H]]; \
+            const __m256i sgn = _mm256_gf2p8affine_epi64_epi8(pick, \
+                _mm256_shuffle_epi8(S, _mm256_load_si256((const __m256i*) GF_ROWS[H & 3])), 1); \
+            IQ256_GF_TOKEN(0, H, A##0) IQ256_GF_TOKEN(1, H, A##1) IQ256_GF_TOKEN(2, H, A##2) IQ256_GF_TOKEN(3, H, A##3) }
+            IQ256_GF_HALF(0, lo, a) IQ256_GF_HALF(1, lo, c) IQ256_GF_HALF(2, lo, a) IQ256_GF_HALF(3, lo, c)
+            IQ256_GF_HALF(4, hi, a) IQ256_GF_HALF(5, hi, c) IQ256_GF_HALF(6, hi, a) IQ256_GF_HALF(7, hi, c)
+#undef IQ256_GF_HALF
+#undef IQ256_GF_TOKEN
+            const float dx = h2f(u16(b));
+#define IQ256_GF_SUM(T) \
+            if constexpr (T < NT) \
+                f##T = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[T][i].d), _mm256_cvtepi32_ps(_mm256_add_epi32(a##T, c##T)), f##T);
+            IQ256_GF_SUM(0) IQ256_GF_SUM(1) IQ256_GF_SUM(2) IQ256_GF_SUM(3)
+#undef IQ256_GF_SUM
+        }
+        out[0][r] = Fmt32<TY>::K * hsum_ggml(f0);
+        if constexpr (NT > 1) out[1][r] = Fmt32<TY>::K * hsum_ggml(f1);
+        if constexpr (NT > 2) out[2][r] = Fmt32<TY>::K * hsum_ggml(f2);
+        if constexpr (NT > 3) out[3][r] = Fmt32<TY>::K * hsum_ggml(f3);
+    }
+}
+template <int TY>
+void rows_gfni_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+    for (int t = 0; t < nt; t += 4) switch (nt - t) {
+        case 1: rows_gfni<TY, 1>(w, row_bytes, n, act + t, out + t, r0, r1); break;
+        case 2: rows_gfni<TY, 2>(w, row_bytes, n, act + t, out + t, r0, r1); break;
+        case 3: rows_gfni<TY, 3>(w, row_bytes, n, act + t, out + t, r0, r1); break;
+        default: rows_gfni<TY, 4>(w, row_bytes, n, act + t, out + t, r0, r1); break;
+    }
+}
 // Q6_K's rows the same way on AVX-VNNI: each token's madd + add one vpdpwssd (the same int32 lanes, the same bits).
 #define Q6K_MADD_ADD_VNNI(acc, p, s) _mm256_dpwssd_avx_epi32(acc, p, s)
 template <int NT>
@@ -642,16 +765,18 @@ inline bool k_vnni() {
     static const bool on = k_vnni_probe();
     return on;
 }
-// MANTISSA_IQ2XS_GATHER=0: IQ2_XS's grid by broadcast loads and blends on AVX-VNNI too (an A/B arm).
-inline bool iq2xs_gather() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_IQ2XS_GATHER"); return v == nullptr || std::atoi(v) != 0; }();
-    return on;
-}
 inline bool iq_vnni() {
     static const bool on = [] {
         const char* v = std::getenv("MANTISSA_NO_AVXVNNI_IQ");
         return k_vnni() && !(v != nullptr && std::atoi(v) != 0);
     }();
+    return on;
+}
+
+// GFNI (CPUID.(EAX=7,ECX=0):ECX bit 8) beside AVX-VNNI, for rows_gfni; MANTISSA_GFNI=0 turns it off
+bool gfni_probe();
+inline std::atomic<bool>& gfni() {
+    static std::atomic<bool> on{gfni_probe()};
     return on;
 }
 
@@ -698,10 +823,20 @@ bool k_vnni_probe() {
     return false;
 #endif
 }
+bool gfni_probe() {
+#if defined(IQ256_K_VNNI)
+    if (!iq_vnni()) return false;
+    unsigned r[4];
+    cpuid_sub(7, 0, r);
+    const char* v = std::getenv("MANTISSA_GFNI");
+    return ((r[2] >> 8) & 1) != 0 && !(v != nullptr && std::atoi(v) == 0);
+#else
+    return false;
+#endif
+}
 
 // BMI2's pdep where it is fast: Intel since Haswell, AMD since Zen 3 (Zen 1/2 and Hygon run it in microcode).
-// MANTISSA_IQ1M_PDEP=0/1 picks the form on a BMI2 CPU (both exact; the start check tests the one in use).  Probed on
-// first use (a function-local static), only ever reached behind cpu_avx2_ok(): no code of this TU runs before main.
+// Both forms are exact, and the start check tests the one in use.  Probed on first use (a function-local static), only ever reached behind cpu_avx2_ok(): no code of this TU runs before main.
 bool iq1m_pdep() {
     static const bool pd = [] {
         unsigned r[4];
@@ -712,7 +847,6 @@ bool iq1m_pdep() {
         const unsigned family = ((r[0] >> 8) & 15) + ((r[0] >> 20) & 255);
         cpuid0(7, r);
         if (((r[1] >> 8) & 1) == 0) return false;
-        if (const char* v = std::getenv("MANTISSA_IQ1M_PDEP")) return std::atoi(v) != 0;
         return !amd || family >= 0x19;
     }();
     return pd;
@@ -807,8 +941,7 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
     else if constexpr (TY == 17) {
 #if defined(IQ256_K_VNNI)
         if (iq_vnni()) {
-            if (iq2xs_gather()) row_dot_iq2xs_vnni<NT, true>(row, nblocks, y, res);
-            else row_dot_iq2xs_vnni<NT, false>(row, nblocks, y, res);
+            row_dot_iq2xs_vnni<NT>(row, nblocks, y, res);
             return;
         }
 #endif
@@ -987,10 +1120,9 @@ inline float dot1_iq3_xxs(const uint8_t* row, int nb, const block_q8_K* y) {
 
 #if defined(IQ256_K_VNNI)
 // The same dot on AVX-VNNI: each half's madd + add as one vpdpwssd, and the eight grid rows of a half by one
-// vpgatherdd (G) instead of eight scalar loads and inserts.  The same int32 lanes and float steps: ggml's bits.  An
+// vpgatherdd instead of eight scalar loads and inserts.  The same int32 lanes and float steps: ggml's bits.  An
 // expert routed by one token of the window takes this (on JSON 85% of the CPU's), the rows of several tokens
-// row_dot_vnni.  MANTISSA_IQ3_GATHER=0: the grid by scalar loads (an A/B arm).
-template <bool G>
+// row_dot_vnni.
 IQ256_VNNI_ATTR float dot1_iq3_xxs_vnni(const uint8_t* row, int nb, const block_q8_K* y) {
     const __m256i shifts = _mm256_setr_epi32(0, 0, 7, 7, 14, 14, 21, 21);
     const __m256i spread = _mm256_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
@@ -1006,12 +1138,7 @@ IQ256_VNNI_ATTR float dot1_iq3_xxs_vnni(const uint8_t* row, int nb, const block_
         return _mm256_cmpeq_epi8(_mm256_and_si256(s, bits), bits);
     };
     const auto grid8 = [](const uint8_t* q) {
-        if constexpr (G)
-            return _mm256_i32gather_epi32((const int*) iq3xxs_grid, _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) q)), 4);
-        else
-            return _mm256_set_epi32((int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]],
-                                    (int) iq3xxs_grid[q[4]], (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]],
-                                    (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
+        return _mm256_i32gather_epi32((const int*) iq3xxs_grid, _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) q)), 4);
     };
     const block_iq3_xxs* x = (const block_iq3_xxs*) row;
     __m256 accumf = _mm256_setzero_ps();
@@ -1144,8 +1271,7 @@ inline float dot1_iq3_s(const uint8_t* row, int nb, const block_q8_K* y) {
 
 #if defined(IQ256_K_VNNI)
 // dot1_iq3_s on AVX-VNNI, as dot1_iq3_xxs_vnni: vpdpwssd, and each half's 9-bit grid indices built in a vector and
-// gathered (G).  ggml's bits.
-template <bool G>
+// gathered.  ggml's bits.
 IQ256_VNNI_ATTR float dot1_iq3_s_vnni(const uint8_t* row, int nb, const block_q8_K* y) {
     const __m256i mask1 = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
                                            2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
@@ -1167,21 +1293,12 @@ IQ256_VNNI_ATTR float dot1_iq3_s_vnni(const uint8_t* row, int nb, const block_q8
             const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
             const uint32_t h0 = qh[ib32], h1 = qh[ib32 + 1];
-            __m256i q2_1, q2_2;
-            if constexpr (G) {
-                const __m256i i0 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) qs)),
-                                                   _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h0), shl), bit8));
-                const __m256i i1 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (qs + 8))),
-                                                   _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h1), shl), bit8));
-                q2_1 = _mm256_i32gather_epi32((const int*) iq3s_grid, i0, 4);
-                q2_2 = _mm256_i32gather_epi32((const int*) iq3s_grid, i1, 4);
-            } else {
-#define G3(k, h) (int) iq3s_grid[qs[k] | ((h << (8 - (k & 7))) & 256)]
-                q2_1 = _mm256_set_epi32(G3(7, h0), G3(6, h0), G3(5, h0), G3(4, h0), G3(3, h0), G3(2, h0), G3(1, h0), G3(0, h0));
-                q2_2 = _mm256_set_epi32(G3(15, h1), G3(14, h1), G3(13, h1), G3(12, h1), G3(11, h1), G3(10, h1), G3(9, h1),
-                                        G3(8, h1));
-#undef G3
-            }
+            const __m256i i0 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) qs)),
+                                               _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h0), shl), bit8));
+            const __m256i i1 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (qs + 8))),
+                                               _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h1), shl), bit8));
+            const __m256i q2_1 = _mm256_i32gather_epi32((const int*) iq3s_grid, i0, 4);
+            const __m256i q2_2 = _mm256_i32gather_epi32((const int*) iq3s_grid, i1, 4);
             qs += 16;
             __m256i aux = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) u32(signs)), mask1), mask2);
             const __m256i s2_1 = _mm256_cmpeq_epi8(aux, mask2);
@@ -1217,7 +1334,6 @@ void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, in
     }
 #if defined(IQ256_K_VNNI)
     if ((TY == 18 || TY == 21) && iq_vnni()) {
-        static const bool gather = [] { const char* v = std::getenv("MANTISSA_IQ3_GATHER"); return v == nullptr || std::atoi(v) != 0; }();
         const int pf = prefetch_rows(row_bytes);
         for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) prefetch_row(w + (size_t) r * row_bytes, row_bytes);
         for (int r = r0; r < r1; ++r) {
@@ -1226,9 +1342,9 @@ void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, in
             for (int t = 0; t < nt; ++t) {
                 const block_q8_K* y = (const block_q8_K*) act[t];
                 if constexpr (TY == 18)
-                    out[t][r] = gather ? dot1_iq3_xxs_vnni<true>(row, nb, y) : dot1_iq3_xxs_vnni<false>(row, nb, y);
+                    out[t][r] = dot1_iq3_xxs_vnni(row, nb, y);
                 else
-                    out[t][r] = gather ? dot1_iq3_s_vnni<true>(row, nb, y) : dot1_iq3_s_vnni<false>(row, nb, y);
+                    out[t][r] = dot1_iq3_s_vnni(row, nb, y);
             }
         }
         return;
@@ -1265,6 +1381,10 @@ bool iq256_supported(int type) noexcept {
 
 void iq256_set_row_prefetch(bool on) noexcept { g_row_prefetch = on; }
 void iq256_set_q5k_fused(bool fused) noexcept { q5k_fused.store(fused); }
+bool iq256_set_gfni(bool on) noexcept {
+    static const bool has = gfni().load();
+    return gfni().exchange(on && has);
+}
 
 bool iq256_k_vnni() noexcept { return k_vnni(); }   // (cpuid alone: AVX-VNNI implies AVX2)
 
@@ -1283,6 +1403,14 @@ void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
 #if defined(IQ256_K_VNNI)
+    if (gfni().load(std::memory_order_relaxed)) {
+#define CASE(T) case T: rows_gfni_nt<T>(nt, w, row_bytes, n, act, out, r0, r1); return;
+        switch (type) {
+            CASE(16) CASE(17) CASE(18) CASE(21) CASE(22)
+            default: break;
+        }
+#undef CASE
+    }
     // IQ3_S, IQ3_XXS and IQ2_XXS at one or two tokens: ggml's dots, a row at a time, with a cheaper decode (gathered
     // grid rows for the IQ3s) beat the shared-decode rows: on one Sapphire Rapids core a 4096 x 768 expert at one token
     // IQ3_S 0.22 vs 0.72 ms, IQ3_XXS 0.24 vs 0.56, IQ2_XXS 0.19 vs 0.45, and still ahead at two; the same bits

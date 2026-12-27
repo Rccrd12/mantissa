@@ -95,6 +95,10 @@ public:
         hist_len_ = history_len;
         if (next_) next_->set_history(history, history_len);
     }
+    /// The next window's first `rows` drafts were drawn, draft t from the list q[t] (MtpDrafter::set_draw): a sampled request
+    /// then keeps each with the chance min(1, p / q) and draws the token from what is left where it doesn't
+    /// (sample_verify), so its tokens are spread as without drafts and more drafts hold.  One window only; one stage.
+    void set_drawn(const strata::kernels::SpecList* q, int rows) { drawn_ = q; drawn_n_ = q != nullptr ? rows : 0; }
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
@@ -121,8 +125,7 @@ public:
         df_taps_ = taps; df_ld_ = ld; df_targets_ = targets; df_output_ = output;
         if (next_) next_->set_dflash2_taps(taps, ld, targets, output);
     }
-    /// The drafter's commit of every window row inside the window's graph (on by default, MANTISSA_DFLASH2_EARLY=0 off; after
-    /// Basalt's early commit): on a stream forked once the last tap is copied, so it runs beside the last layers (their waits for the
+    /// The drafter's commit of every window row inside the window's graph (after Basalt's early commit): on a stream forked once the last tap is copied, so it runs beside the last layers (their waits for the
     /// CPU's experts) and the head, and joined before the window ends.  After such a window `taps_committed()` is true
     /// and the engine books the rows it keeps (Dflash2Drafter::book) instead of committing them.  One stage, one token
     /// group; set after set_dflash2_taps, before the first `run`.
@@ -135,11 +138,8 @@ public:
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err, bool defer = false);
     /// `defer`: the commit graph is launched but not waited for (one host sync less a round).  The next `run`
-    /// waits for it; so does `finish_commit`.  `commit_event` is recorded after it, for a stream that must follow
-    /// it (the MTP drafter's round).  MANTISSA_COMMIT_DEFER=0 turns deferring off (an A/B arm).
+    /// waits for it; so does `finish_commit`.  The MTP drafter's round reads nothing it writes: they run side by side.
     bool finish_commit(std::string& err);
-    cudaEvent_t commit_event() const { return commit_pending_ ? commit_ev_ : nullptr; }
-    static bool defer_enabled();
 
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
@@ -150,13 +150,12 @@ public:
     /// The last window's head logits, rows [0, rows) (n_vocab floats each, raw: before any sampling), copied to
     /// `host`; valid until the next `run` (--dump-logits, issue #658).
     bool read_head_logits(int rows, float* host, std::string& err);
+    /// Whether the head's logits get the language correction (MANTISSA_LANGFIX).
+    bool langfix() const { return lf_on_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
-    /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
-    /// of the other (default on).  Set before the first `run`.
-    void set_split(bool on) { split_ = on; }
     /// the pool never plans a PCIe share (--pcie-frac 0, the DFlash 2 default): the window leaves out that path - the
     /// copy kernel and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. The windows are
     /// captured once with the path and once without, each at its first use, so it can change from a window to the next.
@@ -166,14 +165,14 @@ public:
     /// doorbell, no host work between the layers (Strata's and Basalt's zero-doorbell window).  The same experts on
     /// the GPU as the doorbell window, so the same tokens.  A table with a hole (a smaller card, slots lent to the
     /// prompt or the picture encoder, a swap in flight) keeps the doorbell window.  One GPU, the whole model only
-    /// (a layer split keeps the doorbell window).  MANTISSA_VERIFY_ALL_RESIDENT=0: never.  Null (the default): never.
+    /// (a layer split keeps the doorbell window).  Null (the default): never.
     void set_residency(const int32_t* host_res) { host_res_ = host_res; }
     /// Windows run by the all-resident graph so far (the rest of `windows` rang the host).
     int64_t windows_ar = 0;
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
-    /// The host's wait for the n-gram table's rows after the launch (MANTISSA_PLE_OVERLAP, on by default: the window
-    /// starts while they are read, and layer 1 waits for them); before it, their wait was part of `ms_host`.
+    /// The host's wait for the n-gram table's rows after the launch (the window starts while they are read, and layer 1
+    /// waits for them).
     double ms_ple = 0;
     int64_t windows = 0;
     /// MANTISSA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
@@ -191,6 +190,9 @@ private:
     }();   ///< greedy by default; per-request via set_sampling
     const int32_t* hist_d_ = nullptr;   ///< penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
+    const strata::kernels::SpecList* drawn_ = nullptr;   ///< set_drawn
+    int drawn_n_ = 0;
+    int32_t* h_draft_ = nullptr; int32_t* m_draft_ = nullptr;   ///< the window's drafts for it (mapped)
     bool head_sampling_ = true;          ///< set_head_sampling
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     bool no_pcie_ = false;                ///< set_no_pcie: the windows are captured without the PCIe share's path
@@ -234,11 +236,13 @@ private:
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   ///< resident_plan's flag (mapped)
     cudaGraphExec_t commit_exec_ = nullptr;
     cudaEvent_t commit_ev_ = nullptr;   ///< recorded after a deferred commit
-    /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (MANTISSA_PCIE_SIDE=0: after
-    /// them on the window's stream); fork / join per group, and the copy's block count (1 a multiprocessor).
+    /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (after them on
+    /// the window's stream when it cannot be had); fork / join per group, and the copy's block count (1 a multiprocessor).
     cudaStream_t side_ = nullptr;
-    cudaEvent_t ev_fork_[2] = {}, ev_join_[2] = {};
+    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     int side_blocks_ = 0;
+    cudaStream_t shared_cs_ = nullptr;    ///< the shared expert's, beside the layer's experts (null: after them)
+    cudaEvent_t ev_shared_[2] = {};
     bool commit_pending_ = false;
 
     // mapped staging (host pointer, device alias)
@@ -247,7 +251,7 @@ private:
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
-    uint32_t* h_pleflag_ = nullptr; uint32_t* m_pleflag_ = nullptr;   // 1: the rows are in h_ple_ (MANTISSA_PLE_OVERLAP)
+    uint32_t* h_pleflag_ = nullptr; uint32_t* m_pleflag_ = nullptr;   // 1: the rows are in h_ple_
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
@@ -266,9 +270,6 @@ private:
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
-    void set_plan_slot(int grp);
-    bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
-    int groups_[9] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
 
     // device
@@ -292,6 +293,7 @@ private:
     uint8_t* nat_xq_ = nullptr;   // plan v0.3 P6: q8_1 activations for a native pack's grouped experts
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
+    float *head_gated_ = nullptr;         ///< the final mixer's gates, T rows
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     bool lf_on_ = false;      ///< MANTISSA_LANGFIX: the head's logits get the language correction (kernels/langfix.hpp)
     float* lf_p_ = nullptr;   ///< its per-row probe scratch, in the arena (null when off)

@@ -38,7 +38,7 @@ Mantissa is built for that card:
 * **Long contexts on a small card.** The KV cache is 4-bit and all in VRAM up to 128K on 8 GB, and streams from RAM beyond, up to 1M.
 * **16 GB of RAM works.** The RAM keeps a cache of the experts and reads the others from the SSD.
 * **Any GGUF of the model.** Unsloth's, ISTA-DASLab's or a fine-tune, its header checked before the download.
-* **Tuned for your PC.** Tune for this PC measures a few engine settings in about 5 minutes and keeps only what is surely faster.
+* **Tuned for your PC.** Tune for this PC measures a few engine settings in 5 to 12 minutes and keeps only what is surely faster.
 
 ## Benchmarks
 
@@ -122,7 +122,7 @@ GSQ-RCO IQ3_XXS's experts take 11.3 GiB, so a 16 GB PC holds part of them. The p
 | 8 GiB | 73 | 152 | 0.2 MiB a token | 17.4 GiB |
 | all (11.3 GiB, 32 GB PC) | 81 | 145 | none | 20.4 GiB |
 
-The conversation's speed moves about 15% from run to run, as the drafts it accepts change with the text. The structured output writes the same 600 tokens at 4, 6 and 8 GiB; with every expert in RAM the CPU computes the missing ones, which rounds differently, so its text differs. The engine's memory is what it commits, its RAM and page file together. A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts: about 50–58 tok/s in a conversation. The engine chooses how much on its own (the RAM available when it starts, less what Windows keeps free); `MANTISSA_RAM_LRU=0` keeps the old fixed set and `MANTISSA_PCIE_START_ON=0` starts without the PCIe share. Mantissa 2.0.2 (`af8a3afa`) is at least as fast: on 2026-12-13, run in turns with `86d3670` in the same session, it wrote the structured output 3% faster at 4 and 6 GiB. That evening the laptop's CPU ran slow and both engines measured 6–10% below the table, so the table keeps 2026-12-12's runs.
+The conversation's speed moves about 15% from run to run, as the drafts it accepts change with the text. The structured output writes the same 600 tokens at 4, 6 and 8 GiB; with every expert in RAM the CPU computes the missing ones, which rounds differently, so its text differs. The engine's memory is what it commits, its RAM and page file together. A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts: about 50–58 tok/s in a conversation. The engine chooses how much on its own (the RAM available when it starts, less what Windows keeps free). Mantissa 2.0.2 (`af8a3afa`) is at least as fast: on 2026-12-13, run in turns with `86d3670` in the same session, it wrote the structured output 3% faster at 4 and 6 GiB. That evening the laptop's CPU ran slow and both engines measured 6–10% below the table, so the table keeps 2026-12-12's runs.
 
 Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer in VRAM, the rest of the KV in RAM, here in NVFP4; real prompts made of source files and documents, 200 tokens answered, each answer checked against the files). The prompt reading is Mantissa 2.0.2's, up to 512K on 2026-12-13 with `af8a3afa` and at 1M on 2026-12-15 with the release build; the decode is 2026-12-12's, for the same reason as above. The KV's RAM grows with the context, so the experts got less of it at 512K and 1M:
 
@@ -159,7 +159,7 @@ llama.cpp's best decode is its MTP arm on every card (without drafting: 92, 108,
 
 * **Where the model does not fit (8–16 GB)**, Mantissa is ahead of llama.cpp, as on the laptop. The margin is smaller here (1.6× at 8 GB, against 2× on the laptop) because this machine's CPU and PCIe x16 link make llama.cpp's experts in RAM cheap too: it decodes 103 tok/s on 8 GB here against 29–30 on the laptop. A desktop with a 12–16 GB card and an ordinary CPU should land between the two.
 * **Where it fits (24 GB and up)**, llama.cpp is faster on mixed prompts and reads prompts about twice as fast. Mantissa's speed stops growing at 12 GB: it decodes about 190 tok/s from 12 GB to 96 GB, with every expert in VRAM from 24 GB (21 GB of VRAM in use).
-* **What is missing.** The Qwen engine is built around the expert cache: the adaptive tier moving experts, the misses computed on the CPU, the host deciding where each expert is. When every expert is on the card none of that is needed, but the engine runs the same way: a DFlash 2 round (about 3.5 tokens) takes about 18 ms here, where llama.cpp writes one token in 5.4 ms without drafting. Where those 18 ms go hasn't been profiled yet. The Inkling engine has the path this calls for (every expert in VRAM, a token's launches with nothing from the host in between: `IK2_FAST`); the Qwen engine does not have one yet. Until it does, on a GPU that holds the whole model llama.cpp is the faster choice for prose, and Mantissa for code.
+* **What is missing.** The Qwen engine is built around the expert cache: the adaptive tier moving experts, the misses computed on the CPU, the host deciding where each expert is. When every expert is on the card none of that is needed, but the engine runs the same way: a DFlash 2 round (about 3.5 tokens) takes about 18 ms here, where llama.cpp writes one token in 5.4 ms without drafting. Where those 18 ms go hasn't been profiled yet. The Inkling engine has the path this calls for (every expert in VRAM, a token's launches with nothing from the host in between); the Qwen engine does not have one yet. Until it does, on a GPU that holds the whole model llama.cpp is the faster choice for prose, and Mantissa for code.
 * **Prompt reading from 16 GB.** The setup gave cards from 16 GB 2,048-token prompt chunks. With `--prefill auto` in the config's `"args"` the same engine read prompts 15–20% faster on every card from 16 GB, and decode stayed the same (16 GB: 5,639 / 6,787 tok/s on the 2.1K / 5.3K prompts against 4,760 / 5,746; 24 GB: 5,623 / 6,845 against 4,890 / 5,852; 96 GB: 6,148 / 8,121 against 5,384 / 6,755). `--prefill 8192` measured the same as `auto`. Since 2.0.2 the setup chooses `auto` on every card; the table above is from the setup's 2,048-token chunks.
 * **The MTP drafter of before 2.0.1**, from the model's own layer and 1 draft a round, decoded UD-IQ4_XS faster than DFlash 2 on the shortest prompt (171–176 tok/s against 143–159) and slower on code (204–210 against 280–315) and on the 2.1K prompt (190–194 against 223–243). 2.0.1 drafts with Auto instead, which takes turns between DFlash 2 and the MTP drafter from Qwen's updated layer.
 
@@ -181,7 +181,7 @@ On a 24 GB PC take GSQ-RCO IQ3_XXS, as the setup does on a card under 10 GB: UD-
 2. Start **Mantissa** from the Start menu. It checks the PC, asks how long your conversations may be and sets up Qwen4-35B-A3B in its window: GSQ-RCO IQ3_XXS on 8 GB, 27.1 GB, downloaded after it shows you the size.
 3. Chat on its page, or point other apps at `http://127.0.0.1:8080/v1`.
 
-Nothing is compiled: besides the download, the first setup takes a few minutes to index the files and build the drafter. Two measurements on this PC can follow, both on the setup's card: the Speed test, 1–2 minutes, 54 s on the laptop, which picks the drafter and is ticked unless you untick it, and Tune Mantissa for this PC, about 5 minutes, off unless you tick it.
+Nothing is compiled: besides the download, the first setup takes a few minutes to index the files and build the drafter. Two measurements on this PC can follow, both on the setup's card: the Speed test, 1–2 minutes, 54 s on the laptop, which picks the drafter and is ticked unless you untick it, and Tune Mantissa for this PC, 5 to 8 minutes, off unless you tick it.
 
 You need:
 - an NVIDIA GPU with 6 GB of VRAM or more, 8 GB recommended. On 6 GB the setup picks a 32K context, and decode is slower than on 8 GB: UD-IQ4_XS on the cloud GPU decoded 110 tok/s on 6 GB against 161 on 8 GB ([6 GB of VRAM](#on-other-card-sizes)). Under 6 GB Qwen4-35B-A3B doesn't start, because its fixed weights alone fill a 4 GB card; the setup stops there and points to Inkling 2 Mini, which runs on 4 GB;
@@ -205,7 +205,7 @@ Only this way compiles anything: the first run takes 20–40 minutes, most of it
 5. It offers the picture encoder.
 6. It offers the DFlash 2 drafter (0.8 GB, sha256-checked). The MTP drafter drafts by default, and the Models page can switch to DFlash 2 or Auto; `--no-dflash2` skips the download.
 7. It offers to measure whether the drafter makes answers faster on this PC, 1–2 minutes with the model loaded twice (`--drafting on` drafts without measuring).
-8. It offers to tune Mantissa for this PC, about 5 minutes with the PC busy, no by default (`--tune-pc` measures without asking).
+8. It offers to tune Mantissa for this PC, 5 to 8 minutes with the PC busy, no by default (`--tune-pc` measures without asking).
 9. It starts the dashboard on http://127.0.0.1:8080.
 
 Later runs just start it. Every step and option is in [SETUP.md](../SETUP.md).

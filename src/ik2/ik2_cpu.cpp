@@ -85,53 +85,21 @@ Pool::Pool(int n) {
         th_.emplace_back([this]() {
             uint32_t seen = 0;   // the last batch this worker took part in
             for (;;) {
-                std::function<void()> f;
-                bool batch = false;
-                // spin a while before sleeping: an expert's chunks come ~1 ms apart, a wake-up costs tens of us.  The
-                // spin reads the counters only; the mutex is taken when there is a task to take (or to sleep)
-                for (int spin = 0;; ++spin) {
-                    if (gen_.load(std::memory_order_acquire) != seen) {
-                        batch = true;
-                        break;
-                    }
-                    if (queued_.load(std::memory_order_acquire) > 0 || stop_.load(std::memory_order_acquire)) {
-                        std::lock_guard<std::mutex> lk(m_);
-                        if (!q_.empty()) {
-                            f = std::move(q_.front());
-                            q_.pop_front();
-                            queued_.fetch_sub(1, std::memory_order_relaxed);
-                            break;
-                        }
-                        if (stop_) return;
-                        continue;   // (another worker took it)
-                    }
+                // spin a while before sleeping: a token's batches come ~1 ms apart, a wake-up costs tens of us.  The
+                // spin reads the counters only; the mutex is taken to sleep
+                for (int spin = 0; gen_.load(std::memory_order_acquire) == seen; ++spin) {
+                    if (stop_.load(std::memory_order_acquire)) return;
                     if (spin > 20000) {
                         std::unique_lock<std::mutex> lk(m_);
                         sleepers_.fetch_add(1);
-                        cv_.wait(lk, [this, seen]() { return stop_ || !q_.empty() || gen_.load() != seen; });
+                        cv_.wait(lk, [this, seen]() { return stop_ || gen_.load() != seen; });
                         sleepers_.fetch_sub(1);
-                        if (gen_.load() != seen) {
-                            batch = true;
-                            break;
-                        }
-                        if (q_.empty()) return;   // (stopping)
-                        f = std::move(q_.front());
-                        q_.pop_front();
-                        queued_.fetch_sub(1, std::memory_order_relaxed);
-                        break;
+                        continue;
                     }
                     _mm_pause();
                 }
-                if (batch) {
-                    seen = gen_.load(std::memory_order_acquire);
-                    batch_work(seen);
-                    continue;
-                }
-                f();
-                if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    std::lock_guard<std::mutex> lk(m_);   // (under the mutex: a waiter between its check and its sleep)
-                    done_.notify_all();
-                }
+                seen = gen_.load(std::memory_order_acquire);
+                batch_work(seen);
             }
         });
 }
@@ -143,28 +111,13 @@ Pool::~Pool() {
     cv_.notify_all();
     for (auto& t : th_) t.join();
 }
-void Pool::post(std::function<void()> f) {
-    pending_.fetch_add(1, std::memory_order_acq_rel);   // (before the task is visible: wait() never sees 0 too early)
-    {
-        std::lock_guard<std::mutex> lk(m_);
-        q_.push_back(std::move(f));
-        queued_.fetch_add(1, std::memory_order_release);
-    }
-    cv_.notify_one();
-}
 void Pool::wait() {
-    // a batch: the caller takes chunks too, then waits for the ones still being run
+    // the caller takes chunks too, then waits for the ones still being run
     if (const uint32_t g = gen_.load(std::memory_order_acquire); g && b_total_) {
         batch_work(g);
         for (uint32_t spin = 0; done_chunks_.load(std::memory_order_acquire) < b_total_;) relax(spin);
         b_total_ = 0;
     }
-    for (int spin = 0; spin < 200000; ++spin) {   // (the caller spins too: the work is short)
-        if (pending_.load(std::memory_order_acquire) == 0) return;
-        _mm_pause();
-    }
-    std::unique_lock<std::mutex> lk(m_);
-    done_.wait(lk, [this]() { return pending_.load(std::memory_order_acquire) == 0; });
 }
 
 namespace {
@@ -349,36 +302,6 @@ const char* isa_name() {
 
 void force_scalar_for_test(const uint8_t* W, int K, int r0, int r1, const float* x, float* out, bool q8) {
     (q8 ? q8_0_rows_scalar : nvfp4_rows_scalar)(W, K, r0, r1, x, out);
-}
-
-void post_expert(Pool& pool, ExpertJob* job, int C, int F, float gcap, float ucap) {
-    job->gu.resize((size_t) 2 * F);
-    job->h.resize(F);
-    const int n = std::max(1, pool.size());
-    auto down = [&pool, job, C, F, n]() {
-        for (int c = 0; c < n; ++c) {
-            const int r0 = (int) ((long) C * c / n), r1 = (int) ((long) C * (c + 1) / n);
-            pool.post([job, F, r0, r1]() {
-                (job->q8 ? q8_0_rows : nvfp4_rows)(job->down, F, r0, r1, job->h.data(), job->y + r0);
-            });
-        }
-    };
-    job->left = n;   // the chunks of gate and up rows, each with its rows' activation
-    for (int c = 0; c < n; ++c) {
-        const int r0 = (int) ((long) F * c / n), r1 = (int) ((long) F * (c + 1) / n);
-        pool.post([job, C, F, gcap, ucap, r0, r1, down]() {
-            auto rows = job->q8 ? q8_0_rows : nvfp4_rows;
-            float* g = job->gu.data();
-            float* u = job->gu.data() + F;
-            rows(job->gate, C, r0, r1, job->x, g + r0);
-            rows(job->up, C, r0, r1, job->x, u + r0);
-            for (int i = r0; i < r1; ++i) {
-                const float gs = g[i] * job->sg, us = u[i] * job->su;
-                job->h[i] = gcap * std::tanh(gs / gcap) * (1.0f / (1.0f + std::exp(-gs))) * ucap * std::tanh(us / ucap);
-            }
-            if (--job->left == 0) down();   // the last chunk: down's rows, which need all of h
-        });
-    }
 }
 
 namespace {

@@ -32,6 +32,9 @@ on:
       release_tag:
         description: "A tag (e.g. v1.2.0): also make a DRAFT release with that tag at this commit; empty: the artifacts only"
         default: ""
+      draft_label:
+        description: "Words after the draft's title, to tell two drafts of one tag apart; remove them before Publish"
+        default: ""
 
 permissions:
   contents: read
@@ -39,9 +42,9 @@ permissions:
 env:
   CUDA_VERSION: ${{ github.event.inputs.cuda || '13.5.0' }}
   # Gemma 4 26B-A4B in Mantissa for Windows: "true" puts mantissa-gemma4.exe in the folder, and with it the setup and the
-  # Models page offer Gemma 4 (mantissa.py, serve/model_pull.py: only where its engine is).  Off for 2.0.1: Gemma 4 is
-  # not ready to be offered yet.  Its engine is still built, so the build stays checked.
-  SHIP_GEMMA4: "false"
+  # Models page offer Gemma 4 (mantissa.py, serve/model_pull.py: only where its engine is), and Add a model takes the
+  # other models of the MoE engine (GLM-4.7-Flash ...).  Off from 2.0.1 to 2.1.0; "false" leaves the engine out again.
+  SHIP_GEMMA4: "true"
   # the release's tag: a pushed tag v*, or "Run workflow" with release_tag (the tag is made when the draft is published)
   RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.release_tag || '' }}
   CUDA_ARCHS: "80-real;86-real;89-real;120"
@@ -532,6 +535,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: packaging/windows/highlights.md
+          sparse-checkout-cone-mode: false
       # (the release holds Mantissa-Setup.exe alone; the portable zip and Inkling's files stay this run's artifacts)
       - uses: actions/download-artifact@v4
         with:
@@ -541,6 +548,7 @@ jobs:
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          DRAFT_LABEL: ${{ github.event.inputs.draft_label }}
         run: |
           ls -la dist
           cat > notes.md <<EOF
@@ -554,5 +562,7 @@ jobs:
 
           Built with CUDA ${CUDA_VERSION} for sm_75, 80, 86, 89 and 120 by the [windows-release workflow](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
           EOF
+          # (the release's main changes: serve/update.py shows them in the app's update card)
+          { echo; cat packaging/windows/highlights.md; echo; echo "Everything is in the [CHANGELOG](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/CHANGELOG.md)."; } >> notes.md
           gh release create "$RELEASE_TAG" dist/Mantissa-Setup.exe dist/Mantissa-Setup.exe.sha256 --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --draft --title "Mantissa $RELEASE_TAG for Windows" --notes-file notes.md
+            --target "$GITHUB_SHA" --draft --title "Mantissa $RELEASE_TAG for Windows${DRAFT_LABEL:+ ($DRAFT_LABEL)}" --notes-file notes.md

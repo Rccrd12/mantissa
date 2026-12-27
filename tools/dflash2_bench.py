@@ -195,7 +195,7 @@ def main():
                          "where a round's fixed cost goes; the stamps cost a little, so compare speeds without it")
     ap.add_argument("--ab", metavar="NAME=VALUE[,NAME=VALUE...]",
                     help="every arm twice in turn, the second with NAME=VALUE in its environment (name-b), in ABBA "
-                         "order, with the generated ids compared (e.g. MANTISSA_POOL_FUSED=0)")
+                         "order, with the generated ids compared (e.g. MANTISSA_PREFILL_CPU=0)")
     ap.add_argument("--seed", type=int, default=1, help="the sampling seed of bconv and bprose (each run the same)")
     ap.add_argument("--extra", default="", help="more CLI args for every run, split on spaces (e.g. '--pcie-frac 0.7')")
     a = ap.parse_args()

@@ -316,20 +316,17 @@ void test_attn_probs() {
         cudaFree(dl), cudaFree(dr), cudaFree(dp), cudaFree(dsk);
     }
 
-    // Batched attn_probs_f16: [H][Tq][nk] F32 logits + [Tq][H][d_rel] r + [Tq][H] sink -> [H][Tq][nk] FP16
+    // Batched attn_probs_bias_f16: [H][Tq][nk] F32 logits + the bias as a table [Tq * H][extent] + [Tq][H] sink ->
+    // [H][Tq][nk] FP16
     for (const Case& c : cases) {
         auto lg = fvec((size_t) H * c.Tq * c.nk, 40.0f);
         auto r = fvec((size_t) c.Tq * H * d_rel, 2.0f);
         auto proj = fvec((size_t) c.extent * d_rel, 1.0f);
         auto sink = fvec((size_t) c.Tq * H, 3.0f);
         const float scale = 1.0f / std::sqrt(128.0f);
-        float *dl = dev(lg), *dr = dev(r), *dp = dev(proj), *dsk = dev(sink);
+        float *dl = dev(lg), *dsk = dev(sink);
         uint16_t* dout = dev_n<uint16_t>((size_t) H * c.Tq * c.nk);
-        k::attn_probs_f16(dl, dout, H, c.Tq, c.nk, c.qpos0, c.kpos0, scale, dr, d_rel, dp, c.extent, c.window, dsk, 0);
-        const auto raw = host(dout, (size_t) H * c.Tq * c.nk);
-        std::vector<float> got(raw.size());
-        for (size_t i = 0; i < raw.size(); ++i) got[i] = h2f_host(raw[i]);
-        std::vector<double> want(raw.size(), 0.0);
+        std::vector<double> want((size_t) H * c.Tq * c.nk, 0.0);
         for (int h = 0; h < H; ++h) {
             for (int i = 0; i < c.Tq; ++i) {
                 std::vector<double> l(c.nk + 1);
@@ -354,10 +351,6 @@ void test_attn_probs() {
                 for (int j = 0; j < c.nk; ++j) want[((size_t) h * c.Tq + i) * c.nk + j] = std::exp(l[j] - m) / sum;
             }
         }
-        char nm[64];
-        std::snprintf(nm, sizeof nm, "%s (f16)", c.name);
-        expect(nm, got, want, 2e-3, 1e-4);
-        // the same with the bias as a table [Tq * H][extent] (the prefill's path)
         std::vector<float> bt((size_t) c.Tq * H * c.extent);
         for (int i = 0; i < c.Tq; ++i)
             for (int h = 0; h < H; ++h)
@@ -369,11 +362,13 @@ void test_attn_probs() {
                 }
         float* dbt = dev(bt);
         k::attn_probs_bias_f16(dl, dout, H, c.Tq, c.nk, c.qpos0, c.kpos0, scale, dbt, c.extent, c.window, dsk, 0);
-        const auto raw2 = host(dout, (size_t) H * c.Tq * c.nk);
-        for (size_t i = 0; i < raw2.size(); ++i) got[i] = h2f_host(raw2[i]);
+        const auto raw = host(dout, (size_t) H * c.Tq * c.nk);
+        std::vector<float> got(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) got[i] = h2f_host(raw[i]);
+        char nm[64];
         std::snprintf(nm, sizeof nm, "%s (f16, bias table)", c.name);
         expect(nm, got, want, 2e-3, 1e-4);
-        cudaFree(dl), cudaFree(dr), cudaFree(dp), cudaFree(dsk), cudaFree(dout), cudaFree(dbt);
+        cudaFree(dl), cudaFree(dsk), cudaFree(dout), cudaFree(dbt);
     }
 }
 

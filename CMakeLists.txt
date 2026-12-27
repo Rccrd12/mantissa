@@ -292,10 +292,11 @@ if(STRATA_CPU_X86 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ik2_cpu_test.cpp
   set_tests_properties(ik2_cpu_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-# ---- moe_read_ahead_test, moe_prompt_groups_test -----------------------------
+# ---- moe_read_ahead_test, moe_prompt_groups_test, moe_prompt_split_test, moe_incoming_test, moe_answer_slot_test ------
 # The engines' shared parts (include/strata/moe/): what a prompt asks of the file ahead of use, and how the cache forgets
-# a prompt; a prompt's experts cut into launches.  Host code only.
-foreach(_t read_ahead prompt_groups)
+# a prompt; a prompt's experts cut into launches; which of them the CPU computes; a written token's experts read from the
+# file; the checkpoints an answer leaves.  Host code only.
+foreach(_t read_ahead prompt_groups prompt_split incoming answer_slot)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/moe/${_t}_test.cpp")
     add_executable(moe_${_t}_test EXCLUDE_FROM_ALL tests/moe/${_t}_test.cpp)
     target_include_directories(moe_${_t}_test PRIVATE include)
@@ -308,18 +309,24 @@ foreach(_t read_ahead prompt_groups)
   endif()
 endforeach()
 
-# ---- nemochonk_prompt_kernels_test -------------------------------------------
-# mantissa-nemochonk's kernels for a prompt (src/nemochonk/prompt_kernels.cuh), a block's threads emulated on the CPU.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_prompt_kernels_test.cpp")
-  find_package(Threads)
-  if(Threads_FOUND)
-    add_executable(nemochonk_prompt_kernels_test EXCLUDE_FROM_ALL tests/nemochonk_prompt_kernels_test.cpp)
-    target_include_directories(nemochonk_prompt_kernels_test PRIVATE src/nemochonk)
-    target_compile_features(nemochonk_prompt_kernels_test PRIVATE cxx_std_20)
-    target_link_libraries(nemochonk_prompt_kernels_test PRIVATE Threads::Threads)
-    add_test(NAME nemochonk_prompt_kernels_test COMMAND nemochonk_prompt_kernels_test)
+# ---- nemochonk_prompt_kernels_test, nemochonk_token_kernels_test, nemochonk_guess_policy_test, nemochonk_slot_plan_test,
+# nemochonk_ram_watch_test, nemochonk_pick_counts_test
+# mantissa-nemochonk's kernels for a prompt and for a written token (src/nemochonk/prompt_kernels.cuh, token_kernels.cuh),
+# a block's threads emulated on the CPU (tests/cuda_on_cpu.hpp); how many guesses
+# a step checks (guess_policy.hpp); the expert cache's places (slot_plan.hpp); the RAM left free (ram_watch.hpp);
+# and what a pick counts for (pick_counts.hpp).
+foreach(_t nemochonk_prompt_kernels nemochonk_token_kernels nemochonk_guess_policy nemochonk_slot_plan nemochonk_ram_watch nemochonk_pick_counts)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_t}_test.cpp")
+    find_package(Threads)
+    if(Threads_FOUND)
+      add_executable(${_t}_test EXCLUDE_FROM_ALL tests/${_t}_test.cpp)
+      target_include_directories(${_t}_test PRIVATE src/nemochonk)
+      target_compile_features(${_t}_test PRIVATE cxx_std_20)
+      target_link_libraries(${_t}_test PRIVATE Threads::Threads)
+      add_test(NAME ${_t}_test COMMAND ${_t}_test)
+    endif()
   endif()
-endif()
+endforeach()
 
 # ---- strata_plan ----------------------------------------------------------
 # Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
@@ -383,6 +390,8 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/s2_gemv_q8.cu
     src/kernels/cuda/s2_expert_grouped.cu
                           src/kernels/cuda/shared_expert.cu
+                          src/kernels/cuda/head2.cu
+                          src/kernels/cuda/pdl.cu
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/gdn.cu
                           src/kernels/cuda/qsa.cu
@@ -400,7 +409,6 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/native_qsa.cu
                           src/kernels/cuda/native_rope.cu
                           src/kernels/cuda/native_ple_postops.cu
-                          src/kernels/cuda/native_flash_attn.cu
                           src/kernels/cuda/native_qsa_indexer.cu
                           src/kernels/cuda/native_qsa_score.cu
                           src/kernels/cuda/ple.cu
@@ -488,6 +496,11 @@ if(STRATA_ENABLE_CUDA)
     target_link_libraries(dflash2_attn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME dflash2_attn_parity COMMAND dflash2_attn_parity)
     set_tests_properties(dflash2_attn_parity PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    add_executable(head2_parity src/kernels/head2_parity.cpp)
+    target_include_directories(head2_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(head2_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME head2_parity COMMAND head2_parity)
+    set_tests_properties(head2_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     add_executable(dense_tc_parity src/kernels/dense_tc_parity.cpp)
     target_include_directories(dense_tc_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(dense_tc_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -508,7 +521,6 @@ if(STRATA_ENABLE_CUDA)
       src/kernels/cuda/native_qsa.cu
       src/kernels/cuda/native_rope.cu
       src/kernels/cuda/native_ple_postops.cu
-      src/kernels/cuda/native_flash_attn.cu
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
       PROPERTIES COMPILE_OPTIONS "--use_fast_math")
@@ -517,7 +529,7 @@ if(STRATA_ENABLE_CUDA)
   set(STRATA_ORACLE_SOURCE_DIR "" CACHE PATH "Pinned llama.cpp source for independent CUDA parity tests")
   set(STRATA_ORACLE_BUILD_DIR "" CACHE PATH "Matching existing shared llama.cpp build")
   if(STRATA_ENABLE_CUDA AND STRATA_ORACLE_SOURCE_DIR AND STRATA_ORACLE_BUILD_DIR)
-    foreach(parity IN ITEMS native_mmvq native_bf16 native_shared native_gr_norm native_moe native_gdn native_gr_postops native_router native_gdn_preprocess native_gdn_pipeline native_qsa native_rope native_ple_postops native_flash_attn native_qsa_indexer native_qsa_score)
+    foreach(parity IN ITEMS native_mmvq native_bf16 native_shared native_gr_norm native_moe native_gdn native_gr_postops native_router native_gdn_preprocess native_gdn_pipeline native_qsa native_rope native_ple_postops native_qsa_indexer native_qsa_score)
     add_executable(${parity}_parity bench/micro/${parity}_parity.cpp)
     target_include_directories(${parity}_parity PRIVATE
       "${STRATA_ORACLE_SOURCE_DIR}/ggml/include" ${_strata_gpu_include_directories})
@@ -543,7 +555,7 @@ if(STRATA_ENABLE_CUDA)
   # already links `strata_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
-  add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+  add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -673,7 +685,7 @@ if(STRATA_ENABLE_CUDA)
   # mantissa-gemma4: Gemma 4's mixture-of-experts models (src/gemma4/gemma4_main.cu), on native_mmvq's kernels
   if(STRATA_ENABLE_CUDA)
     # (the CPU lane's kernels, src/moe/cpu_lane.cpp, with AVX2 on that file only: main checks the CPU before using them)
-    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/moe/cpu_lane.cpp src/core/model_spec.cpp
+    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/moe/cpu_lane.cpp src/moe/expert_lane.cpp src/core/model_spec.cpp
                    src/spec/suffix_drafter.cpp src/spec/draft_policy.cpp)
     target_include_directories(mantissa-gemma4 PRIVATE include src/gemma4 ${_strata_gpu_include_directories})
     target_link_libraries(mantissa-gemma4 PRIVATE strata_blocks strata_kernels ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target} Threads::Threads)
@@ -702,7 +714,7 @@ if(STRATA_ENABLE_CUDA)
       set_property(SOURCE src/moe/cpu_lane.cpp APPEND PROPERTY COMPILE_DEFINITIONS G4_IQ256=1)
     endif()
     if(STRATA_BUILD_TESTS)
-      add_executable(moe_cpu_lane_test tests/moe/cpu_lane_test.cpp src/moe/cpu_lane.cpp)
+      add_executable(moe_cpu_lane_test tests/moe/cpu_lane_test.cpp src/moe/cpu_lane.cpp src/moe/expert_lane.cpp)
       if(TARGET gemma4_row4)
         target_sources(moe_cpu_lane_test PRIVATE $<TARGET_OBJECTS:gemma4_row4> $<TARGET_OBJECTS:gemma4_iq256>)
       endif()
@@ -711,6 +723,19 @@ if(STRATA_ENABLE_CUDA)
       set_property(TARGET moe_cpu_lane_test APPEND PROPERTY COMPILE_OPTIONS $<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>)
       add_test(NAME moe_cpu_lane_test COMMAND moe_cpu_lane_test)
       set_tests_properties(moe_cpu_lane_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+      # mantissa-nemochonk's products with the matrices on the GPU (src/nemochonk/trunk_kernels.cuh, expert_kernels.cuh),
+      # emulated on the CPU, against cpu_lane.cpp's dequantizers
+      add_executable(nemochonk_trunk_kernels_test tests/nemochonk_trunk_kernels_test.cpp src/moe/cpu_lane.cpp
+                     src/nemochonk/iq_tables.cpp)
+      if(TARGET gemma4_row4)
+        target_sources(nemochonk_trunk_kernels_test PRIVATE $<TARGET_OBJECTS:gemma4_row4> $<TARGET_OBJECTS:gemma4_iq256>)
+      endif()
+      target_include_directories(nemochonk_trunk_kernels_test PRIVATE include src/nemochonk third_party/ggml)
+      target_compile_features(nemochonk_trunk_kernels_test PRIVATE cxx_std_20)
+      target_link_libraries(nemochonk_trunk_kernels_test PRIVATE Threads::Threads)
+      set_property(TARGET nemochonk_trunk_kernels_test APPEND PROPERTY COMPILE_OPTIONS $<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>)
+      add_test(NAME nemochonk_trunk_kernels_test COMMAND nemochonk_trunk_kernels_test)
+      set_tests_properties(nemochonk_trunk_kernels_test PROPERTIES TIMEOUT 120)
       # Gyro's trellis blocks, their row products and the rotation, against the format's specification
       add_executable(gyro_test tests/gyro_test.cpp src/moe/cpu_lane.cpp)
       if(TARGET gemma4_row4)
@@ -738,7 +763,9 @@ if(STRATA_ENABLE_CUDA)
   # kernels; ref/nemochonk.py is its specification
   if(STRATA_ENABLE_CUDA)
     # (its CPU lane: cpu_lane.cpp's kernels, with the AVX2 options and objects mantissa-gemma4's lines give that file)
-    add_executable(mantissa-nemochonk src/nemochonk/nemochonk_main.cu src/moe/cpu_lane.cpp)
+    add_executable(mantissa-nemochonk src/nemochonk/nemochonk_main.cu src/nemochonk/trunk_kernels.cu src/nemochonk/expert_kernels.cu
+                   src/nemochonk/iq_tables.cpp src/moe/cpu_lane.cpp src/spec/suffix_drafter.cpp)
+    set_source_files_properties(src/nemochonk/iq_tables.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
     if(TARGET gemma4_row4)
       target_sources(mantissa-nemochonk PRIVATE $<TARGET_OBJECTS:gemma4_row4> $<TARGET_OBJECTS:gemma4_iq256>)
     endif()
@@ -807,7 +834,7 @@ if(STRATA_ENABLE_CUDA)
   target_include_directories(gr_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gr_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gr_parity COMMAND gr_parity --selftest)
-  # MANTISSA_HC_NATIVE: the fused hyper-connection read on the GGUF's Q8_0 blocks (needs a GPU: 77 = SKIPPED)
+  # the fused hyper-connection read on the GGUF's Q8_0 blocks (needs a GPU: 77 = SKIPPED)
   add_executable(fused_gr_q8_parity src/kernels/fused_gr_q8_parity.cpp)
   target_include_directories(fused_gr_q8_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(fused_gr_q8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1064,6 +1091,19 @@ if(STRATA_BUILD_TESTS)
     target_compile_options(gemma4_prompt_attn_test PRIVATE -Wno-unknown-pragmas)
     add_test(NAME gemma4_prompt_attn_test COMMAND gemma4_prompt_attn_test)
   endif()
+  find_package(Threads REQUIRED)
+  add_executable(gemma4_head_passes_test src/gemma4/head_passes_test.cpp)
+  target_include_directories(gemma4_head_passes_test PRIVATE src/gemma4 tests)
+  target_link_libraries(gemma4_head_passes_test PRIVATE Threads::Threads)
+  target_compile_features(gemma4_head_passes_test PRIVATE cxx_std_20)
+  target_compile_options(gemma4_head_passes_test PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:precise,-Wno-unknown-pragmas;-ffp-contract=off>)
+  add_test(NAME gemma4_head_passes_test COMMAND gemma4_head_passes_test)
+  add_executable(head_products_test src/blocks/head_products_test.cpp)
+  target_include_directories(head_products_test PRIVATE src/blocks tests)
+  target_link_libraries(head_products_test PRIVATE Threads::Threads)
+  target_compile_features(head_products_test PRIVATE cxx_std_20)
+  target_compile_options(head_products_test PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:precise,-Wno-unknown-pragmas;-ffp-contract=off>)
+  add_test(NAME head_products_test COMMAND head_products_test)
 endif()
 
 set(_strata_cpu_sources src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp)
@@ -1212,13 +1252,11 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(native_split_test src/kernels/cpu/native_split_test.cpp)
     target_link_libraries(native_split_test PRIVATE strata_kernels_cpu)
     add_test(NAME native_split_test COMMAND native_split_test)
-    # a native layer's CPU experts through the pool: the one batch a layer, and the three phases, bit for bit
+    # a native layer's CPU experts through the pool: one batch a layer, bit for bit
     add_executable(pool_native_test src/kernels/cpu/pool_native_test.cpp)
     target_link_libraries(pool_native_test PRIVATE strata_kernels_cpu)
     add_test(NAME pool_native_test COMMAND pool_native_test 2000)
-    add_test(NAME pool_native_test_phases COMMAND pool_native_test 500)
     set_tests_properties(pool_native_test PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MANTISSA_POOL_SPIN_US=50")
-    set_tests_properties(pool_native_test_phases PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MANTISSA_POOL_FUSED=0")
     # a native layer whose gate and up are of two types (as some mixed quants keep): layout, rows vs ggml-cpu, pack index
     add_executable(native_mixed_test src/kernels/cpu/native_mixed_test.cpp)
     target_link_libraries(native_mixed_test PRIVATE strata_kernels_cpu)
@@ -1370,11 +1408,6 @@ if(STRATA_NATIVE_EXPERTS)
     target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_expert_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
   endif()
-endif()
-
-if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/hit_cpu_order_parity.cu")
-  add_executable(hit_cpu_order_parity bench/micro/hit_cpu_order_parity.cu)
-  target_link_libraries(hit_cpu_order_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
 endif()
 
 if(STRATA_BUILD_TESTS)

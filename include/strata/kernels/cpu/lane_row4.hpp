@@ -20,8 +20,7 @@
 // its architecture: on x86-64 the kernels, lane_row4_avx2.cpp, run only after its CPUID check for AVX2 + FMA +
 // F16C).  The kernels are x86-64 only (the CMake option STRATA_LANE_ROW4_KERNELS, ON by default).  Without them -
 // aarch64 (DGX Spark / Grace), ppc64le (IBM AC922), or the option OFF - row4_supported() is false for every type,
-// row4_iq1s_form() is -1, lane_row4_on() is false whatever MANTISSA_LANE_ROW4 says, lane_row4_types() is 0 and both
-// hooks return false (row4_dot / row4_rows, which require row4_supported(), abort).
+// row4_iq1s_form() is -1 and both hooks return false (row4_dot / row4_rows, which require row4_supported(), abort).
 #pragma once
 
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -47,25 +46,11 @@ void row4_dot(int ggml_type, int n, const uint8_t* const w[4], const void* q8, f
 /// (r1 - r0) % 4 rows left over through ggml-cpu's vec_dot.  Requires row4_supported(type).
 void row4_rows(int ggml_type, int n, const uint8_t* w, size_t row_bytes, const void* q8, float* out, int r0, int r1);
 
-/// MANTISSA_LANE_ROW4=0 turns the lane hooks off (default on).  lane_row4_override(-1) = follow the env,
-/// 0 = off, 1 = on (tests and the bench compare both in one process); it leaves lane_row4_set's type mask as it is.
-bool lane_row4_on();
-void lane_row4_override(int mode) noexcept;
+/// Whether the lane hooks run (on; the test and the bench turn them off to compare with ggml-cpu's rows).
+void lane_row4_enable(bool on) noexcept;
 
-/// lane_row4_set's type mask: bit t lets the hooks take ggml type t (every row4 type is below 32).
-inline constexpr uint32_t kRow4AllTypes = 0xFFFFFFFFu;
-inline constexpr uint32_t row4_type_bit(int ggml_type) { return 1u << ggml_type; }
-
-/// Run-time switch for the engine's per-request knobs (an A/B without a restart; set it between requests: relaxed
-/// atomics, and every setting is bit-identical anyway): mode -1 = back to MANTISSA_LANE_ROW4, 0 = off, 1 = on, and
-/// `types` = the ggml types the hooks may take (row4_type_bit; a type without a kernel stays on ggml's loop).
-/// lane_row4_set(-1) restores the start state; lane_row4_set(1, kRow4AllTypes & ~(row4_type_bit(19) |
-/// row4_type_bit(23))) is row4 without the IQ1_S / IQ4_XS kernels.  lane_row4_types() reads the mask back.
-void lane_row4_set(int mode, uint32_t types = kRow4AllTypes) noexcept;
-uint32_t lane_row4_types() noexcept;
-
-/// Hooks for native_gu_rows_split / native_down_rows_split at nt = 1: when the switch is on, the type is in the
-/// mask and both the type and the CPU are supported they compute rows [r0, r1) exactly as the ggml path would and
+/// Hooks for native_gu_rows_split / native_down_rows_split at nt = 1: when the hooks are on and both the
+/// type and the CPU are supported they compute rows [r0, r1) exactly as the ggml path would and
 /// return true; otherwise they return false and the caller runs its own loop.
 bool lane_row4_gu(const NativeFmt& f, const uint8_t* gate_base, const uint8_t* up_base, const void* act, float* ff,
                   int r0, int r1, float swiglu_limit);

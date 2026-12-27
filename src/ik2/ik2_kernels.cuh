@@ -77,14 +77,10 @@ void attn_res_rms_f16(const ResStates& states, int n, const float* q, int nq, in
 /// sink: row i at sink + i * sink_ld.
 void attn_probs(float* lg, int Tq, int nk, int qpos0, int kpos0, float qk_scale, const float* r, int r_ld, int d_rel,
                 const float* proj, int extent, int window, const float* sink, int sink_ld, cudaStream_t s);
-/// Batched FP16-output variant across all H heads: lg [H][Tq][nk] F32 (read-only), r [Tq][H][d_rel], sink [Tq][H],
-/// out16 [H][Tq][nk] FP16 in one launch.
-/// attn_probs_f16 with the relative bias precomputed: bias [Tq * H][extent], row i * H + h, column the distance.
+/// The same across all H heads in one launch: lg [H][Tq][nk] F32 (read-only), sink [Tq][H], out16 [H][Tq][nk] FP16, the
+/// relative bias precomputed: bias [Tq * H][extent], row i * H + h, column the distance.
 void attn_probs_bias_f16(const float* lg, uint16_t* out16, int H, int Tq, int nk, int qpos0, int kpos0,
                          float qk_scale, const float* bias, int extent, int window, const float* sink, cudaStream_t s);
-void attn_probs_f16(const float* lg, uint16_t* out16, int H, int Tq, int nk, int qpos0, int kpos0, float qk_scale,
-                    const float* r, int d_rel, const float* proj, int extent, int window, const float* sink,
-                    cudaStream_t s);
 /// Prefill attention fused (FP16 KV, D = 128): q16 [Tq] rows of q_ld (head h at h * D) at positions qpos0 ..;
 /// kc / vc the cache [pos or pos % kv_cap][KV * D]; keys [max(0, qp - window + 1), qp] of each query; the relative
 /// bias from the table bias [Tq * H][extent] (as attn_probs_bias_f16), sink [Tq][H] -> out [Tq] rows of o_ld (F32).

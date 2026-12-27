@@ -18,6 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -40,7 +41,7 @@ __device__ float warp_sum(float x) {
     return x;
 }
 template <int N>
-__global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
+__global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) { STRATA_PDL_ENTRY();
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
     // its eight partial lanes and materialized MUL rounding (never a dot FMA).
     float sums[8] = {};
@@ -68,7 +69,7 @@ __global__ void gate_kernel(const float* key, const float* query, float* gate, f
     }
 }
 template <int N>
-__global__ void broadcast_kernel(const float* value, const float* gate, float* gated) {
+__global__ void broadcast_kernel(const float* value, const float* gate, float* gated) { STRATA_PDL_ENTRY();
     constexpr int D = N * H;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) gated[i] = __fmul_rn(value[i % N], gate[i / N]);
@@ -76,7 +77,7 @@ __global__ void broadcast_kernel(const float* value, const float* gate, float* g
 template <int N>
 __global__ void conv_residual_kernel(const float* history, const float* normalized,
                                     const uint16_t* weights, const float* hidden,
-                                    const float* gated, float* conv, float* result) {
+                                    const float* gated, float* conv, float* result) { STRATA_PDL_ENTRY();
     constexpr int D = N * H;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
@@ -102,7 +103,7 @@ __device__ float norm_warp_sum(float value) {
 }
 template <int N>
 __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
-                               float* __restrict__ output) {
+                               float* __restrict__ output) { STRATA_PDL_ENTRY();
     constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for 2560 columns
     const int tid = threadIdx.x;
     const size_t row_offset = size_t(blockIdx.x) * N;
@@ -127,7 +128,7 @@ __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __r
     for (int col = tid; col < N; col += BlockSize) output[col] = scale * input[col] * gamma[col];
 }
 template <int N>
-__global__ void broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T) {
+__global__ void broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T) { STRATA_PDL_ENTRY();
     constexpr int D = N * H;
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
@@ -137,7 +138,7 @@ __global__ void broadcast_batch_kernel(const float* value, const float* gate, fl
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
 template <int N>
 __global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
-                                           float* hidden, const float* gated, int T) {
+                                           float* hidden, const float* gated, int T) { STRATA_PDL_ENTRY();
     constexpr int D = N * H;
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
@@ -156,7 +157,7 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
 }
 // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
 template <int N>
-__global__ void history_batch_kernel(float* history, const float* normalized, int T) {
+__global__ void history_batch_kernel(float* history, const float* normalized, int T) { STRATA_PDL_ENTRY();
     constexpr int D = N * H;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
@@ -209,11 +210,11 @@ void postops(const float* projected_key, const float* hidden, const float* value
     native_gr_rms_norm_weighted(projected_key,w.norm_key,b.key,N,H,NG_RMS_EPS,stream);
     native_gr_rms_norm_weighted(hidden,w.norm_query,b.query,N,H,NG_RMS_EPS,stream);
     auto st = static_cast<cudaStream_t>(stream);
-    gate_kernel<N><<<H,512,0,st>>>(b.key,b.query,b.gate,1.0f / std::sqrt(float(N)));
-    broadcast_kernel<N><<<D/256,256,0,st>>>(value,b.gate,b.gated);
+    strata::kernels::pdl::launch(gate_kernel<N>, H, 512, 0, st, b.key,b.query,b.gate,1.0f / std::sqrt(float(N)));
+    strata::kernels::pdl::launch(broadcast_kernel<N>, D/256, 256, 0, st, value,b.gate,b.gated);
     launch_check();
     native_gr_rms_norm_weighted(b.gated,w.norm_conv,b.normalized,N,H,NG_RMS_EPS,stream);
-    conv_residual_kernel<N><<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result);
+    strata::kernels::pdl::launch(conv_residual_kernel<N>, D/256, 256, 0, st, history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result);
     launch_check();
 }
 
@@ -224,13 +225,13 @@ void postops_batch(float* key, float* hidden, const float* value, float* history
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
-    rms_rep_kernel<N><<<rows, 1024, 0, st>>>(key, w.norm_key, key);
-    rms_rep_kernel<N><<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
-    gate_kernel<N><<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
-    broadcast_batch_kernel<N><<<blocks, 256, 0, st>>>(value, gate, gated, T);
-    rms_rep_kernel<N><<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
-    conv_residual_batch_kernel<N><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
-    history_batch_kernel<N><<<D / 256, 256, 0, st>>>(history, query_norm, T);
+    strata::kernels::pdl::launch(rms_rep_kernel<N>, rows, 1024, 0, st, key, w.norm_key, key);
+    strata::kernels::pdl::launch(rms_rep_kernel<N>, rows, 1024, 0, st, hidden, w.norm_query, query_norm);
+    strata::kernels::pdl::launch(gate_kernel<N>, rows, 512, 0, st, key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    strata::kernels::pdl::launch(broadcast_batch_kernel<N>, blocks, 256, 0, st, value, gate, gated, T);
+    strata::kernels::pdl::launch(rms_rep_kernel<N>, rows, 1024, 0, st, gated, w.norm_conv, query_norm);
+    strata::kernels::pdl::launch(conv_residual_batch_kernel<N>, blocks, 256, 0, st, history, query_norm, w.conv1d_f16, hidden, gated, T);
+    strata::kernels::pdl::launch(history_batch_kernel<N>, D / 256, 256, 0, st, history, query_norm, T);
     launch_check();
 }
 } // namespace

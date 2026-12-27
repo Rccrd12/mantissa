@@ -14,8 +14,8 @@ namespace strata::kernels {
 // Shapes use GGUF order: n_in is the contiguous reduction dimension, n_out is
 // the weight row count, and ncols is the activation column/token count, 1..8
 // (plan v0.3 P3). Columns are contiguous: activation column j is x + j * n_in
-// (its Q8_1 blocks at j * n_in / 32) and output column j is y + j * n_out. See
-// native_mmvq_set_multi_exact for how ncols > 1 relates to ncols == 1.
+// (its Q8_1 blocks at j * n_in / 32) and output column j is y + j * n_out. Every column of
+// a call with ncols > 1 is bitwise equal to a single-column call.
 // n_in must be a positive multiple of 32 for quantization/Q4_0/Q5_0/Q8_0/IQ4_NL,
 // 64 for Q2_0, or 256 for the other formats. n_out must be positive. Weights remain
 // unmodified row-major GGUF blocks: Q3_K=110, Q4_K=144, Q5_K=176, Q6_K=210 and
@@ -24,13 +24,6 @@ namespace strata::kernels {
 // Q8_1 scratch has 36 bytes per 32 elements, with no extra row padding here.
 // Input floats must be finite, and their block scales/sums representable in FP16.
 std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
-
-// Layout for ncols > 1. false: llama.cpp's generic multi-column table (upstream), equal to ncols == 1 to
-// float rounding, speed not yet measured. true (default): the ncols == 1 layout, every column bitwise equal to a
-// single-column call. Set before
-// graph capture; captured graphs keep the kernels they captured.
-void native_mmvq_set_multi_exact(bool exact);
-bool native_mmvq_multi_exact();
 
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does
@@ -117,5 +110,11 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
+// Up to three matrices of one type and n_in times the same x, in one launch: each part's y as native_mmvq fills it, to
+// the bit, and the GPU doesn't run empty between one matrix and the next.  False, and nothing launched, for a type or
+// a shape it does not take (native_mmvq_joins).
+struct MmvqPart { const void* w; float* y; int n_out; };
+bool native_mmvq_joins(int ggml_type, int n_in) noexcept;
+bool native_mmvq_join(int ggml_type, const MmvqPart* parts, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
 
 } // namespace strata::kernels

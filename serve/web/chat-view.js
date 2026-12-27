@@ -16,6 +16,7 @@ import {ChatMenuItems, openSettings, plainText, showView, status} from "./sideba
 import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
 import {MS, RunningContext, loadCatalog, loadModels} from "./models.js";
 import {PickList} from "./picker.js";
+import {callSafe, guardOn, noteInput, suspectHtml, suspectSig} from "./guard.js";
 import {CODING_IDEAS} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
 import {PictureGrid, Viewer, docOf, groups, openViewer} from "./attachments.js";
@@ -128,7 +129,7 @@ function Header({empty}) {
         ${c ? html`<span class="head-cap__rule" aria-hidden="true"></span><${Meter} c=${c}/>` : null}
         <${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>
       </span>
-      <button type="button" class="chat-head__title" title="Rename this chat" onClick=${() => renameChat(S.current)}>${chatTitle(S.current)}</button>`}
+      <span class="chat-head__name"><button type="button" class="chat-head__title" title="Rename this chat" onClick=${() => renameChat(S.current)}>${chatTitle(S.current)}</button></span>`}
     </div>
     <div class="chat-head__right">
       ${empty ? null : html`<button type="button" class="icon-btn" aria-label="Preview" title="Preview" aria-pressed=${String(previewOpen())}
@@ -167,21 +168,30 @@ const questionHtml = (m) => {
   Object.defineProperty(m, "_qh", {value: {text: m.text, html}, enumerable: false, writable: true, configurable: true});
   return html;
 };
+// "It's safe" on a message's or an answer's suspicious text (guard.js): the chat no longer asks because of it
+function markSafe(m) {
+  callSafe(S.current, m);
+  emit();
+  saveChat(S.current);
+  updateCtxMeter();
+}
 // (drawn again only when it changed: the page repaints at every key typed and every poll, and a long chat's hundreds of
 //  messages were each built again every time)
 class UserMsg extends Component {
   shouldComponentUpdate(np) {
     const p = this.props;
-    return np.m !== p.m || np.i !== p.i || np.text !== p.text || np.files !== p.files || np.images !== p.images || np.busy !== p.busy;
+    return np.m !== p.m || np.i !== p.i || np.text !== p.text || np.files !== p.files || np.images !== p.images || np.busy !== p.busy || np.suspect !== p.suspect;
   }
-  render({m, i, busy}) { return html`<${UserBubble} m=${m} i=${i} busy=${busy}/>`; }
+  render({m, i, busy, suspect}) { return html`<${UserBubble} m=${m} i=${i} busy=${busy} suspect=${suspect}/>`; }
 }
-function UserBubble({m, i, busy}) {
+function UserBubble({m, i, busy, suspect}) {
   const [copied, setCopied] = useState(false);
   const copy = () => { copyText(m.text, true); setCopied(true); setTimeout(() => setCopied(false), 1500); };
   return html`<div class="you" data-id=${m.id}>
     ${(m.files || []).length || (m.images || []).length ? html`<${SentFiles} m=${m}/>` : null}
     ${m.text ? html`<div class="you__bubble prose you__md" dangerouslySetInnerHTML=${{__html: questionHtml(m)}}></div>` : null}
+    ${suspect ? html`<div class="you__suspect" onClick=${(e) => { if (e.target.closest("[data-a=suspect-safe]")) markSafe(m); }}
+      dangerouslySetInnerHTML=${{__html: suspectHtml(S.current, m)}}></div>` : null}
     <div class="you__actions"><span class="you__time">${m.time ? timeStr(m.time) : ""}</span>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit and send again" title="Edit" onClick=${() => editMessage(i)}><${Icon} name="edit" sm/></button>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy" title="Copy" onClick=${copy}><${Icon} name=${copied ? "check" : "copy"} sm/></button>
@@ -208,7 +218,8 @@ function answerHtml(m, streaming) {
   const left = streaming ? [] : copiesLeft(m);
   const review = left.length > 1 ? `<div class="review-bar"><span>${left.length} copies changed. Your files stay as they are until you put them back.</span>` +
     `<button type="button" class="btn btn--sm btn--secondary" data-a="review">Review and put back…</button></div>` : "";
-  return planHtml(m, start) + answerText(m, streaming) + (copies ? `<div class="copies">${review}${copies}</div>` : "") + asks +
+  return planHtml(m, start) + answerText(m, streaming) + (copies ? `<div class="copies">${review}${copies}</div>` : "") +
+    suspectHtml(c, m) + asks +
     stuckHtml(m, streaming) + limit;
 }
 function answerText(m, streaming) {
@@ -354,6 +365,7 @@ class Answer extends Component {
       if (b.dataset.a === "made-open") { openMade(m, b.dataset.made); return; }
       if (b.dataset.a === "made-reveal") { revealMade(m, b.dataset.made); return; }
       if (b.dataset.a.startsWith("ask-")) { this.onAsk(b); return; }
+      if (b.dataset.a === "suspect-safe") { markSafe(m); this.paint(); return; }
       if (b.dataset.a === "plan-ask" || b.dataset.a === "plan-run") {   // the plan written in Chat, started
         setMode(b.dataset.a.slice(5));
         sendNow("Go ahead with the plan.");
@@ -481,7 +493,7 @@ class Answer extends Component {
     const reading = streaming && live.state === "reading" && !(m._tokAt > S.metricsAt);
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
                  m.error, m.meta, m.stopped, streaming, last, last && !!S.busy, P.show, previewOpen() ? S.preview.path : "",
-                 m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, last && modeOf(), m.nth, (m.others || []).length,
+                 m.plan ? JSON.stringify(m.plan) : "", (m.notes || []).length, m.stuckSeen, m.limit, last && modeOf(), suspectSig(S.current, m), m.nth, (m.others || []).length,
                  (m.tools || []).map((t) => `${t.ask ? (t.ask.sent || "a") : ""}${t.stuck ? "s" : ""}${Object.keys(t.put || {}).length}`).join(),
                  choicesSig(m),
                  streaming ? `${Math.floor(performance.now() / 250)}${live.prompt_read}${reading ? "r" : ""}` : ""].join("|");
@@ -508,7 +520,7 @@ class Answer extends Component {
     // (while it thinks, its plan already shows: the steps it does there tick off as they go)
     // (and a command or tool waiting for a click: asked while it thinks, its card must show then too, or the call
     //  waits on a card nobody sees)
-    let html = !m.text && streaming && thinking ? planHtml(m, false) + (m.tools || []).map((t, k) => askHtml(t, k)).join("")
+    let html = !m.text && streaming && thinking ? planHtml(m, false) + suspectHtml(S.current, m) + (m.tools || []).map((t, k) => askHtml(t, k)).join("")
       : answerHtml(m, streaming);
     // an answer stopped, or cut off, before its text says so - and an error goes under what was written, not over it
     if (m.stopped && !m.text && !m.error) {
@@ -697,7 +709,7 @@ function Thread() {
   return html`<div class="thread" onClick=${click}>
     ${ms.map((m, i) => [days.has(m.id) ? html`<div key=${`day-${m.id}`} class="day-mark"><span title=${new Date(m.time).toLocaleString()}>${dayLabel(m.time)}</span></div>` : null,
                         isQuiet(ms, i) ? null   // (an option clicked: its card shows it)
-                                           : m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i} text=${m.text} files=${m.files} images=${m.images} busy=${busy}/>`
+                                           : m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i} text=${m.text} files=${m.files} images=${m.images} busy=${busy} suspect=${suspectSig(S.current, m)}/>`
                                            : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`,
                         cp && cp.upto === i + 1 ? html`<${CompactMark} key=${`compact-${m.id}`} cp=${cp}/>` : null])}
     ${run ? html`<div class="compact-run" role="status"><span class="spin" aria-hidden="true"></span>${run.auto != null
@@ -778,7 +790,8 @@ function ThinkPanel({open, close, anchor, box}) {
 const MODE_INFO = {
   chat: {name: "Chat", title: "Reads and plans", hint: "It reads your files and makes a plan, never edits or runs."},
   ask: {name: "Ask", title: "Asks before leaving the copies", hint: "The internet and MCP tools that act wait for your click."},
-  run: {name: "Run", title: "Never asks", hint: "It may send what it read to a website."},
+  run: {name: "Run", get title() { return guardOn() ? "Asks only after suspicious text" : "Never asks"; },
+        hint: "It may send what it read to a website."},
 };
 function ModeItems({after}) {
   const now = modeOf();
@@ -996,7 +1009,7 @@ function Composer({strip}) {
       </span>
       <input type="file" ref=${file} multiple hidden onChange=${(e) => { addFiles(e.target.files); e.target.value = ""; focusInput(); }}/>
       <textarea id="composer-input" ref=${ta} class="composer__input" rows="1" placeholder="Ask anything" aria-label="Ask anything"
-        value=${text} onInput=${(e) => { S.draft = e.target.value; emit(); updateCtxMeter(); }} onKeyDown=${keydown} onPaste=${paste}></textarea>
+        value=${text} onInput=${(e) => { noteInput(S.draft, e.target.value); S.draft = e.target.value; emit(); updateCtxMeter(); }} onKeyDown=${keydown} onPaste=${paste}></textarea>
       <div class="composer__tools">
         <span class=${`anchor mode-anchor${hideWord ? " is-hidden" : ""}`}>
           <button type="button" ref=${modeBtn} class=${`mode-word mode-word--${modeOf()}`} aria-haspopup="menu" aria-expanded=${String(modes)}
@@ -1022,10 +1035,12 @@ function note() {
   if (S.hint) return S.hint;
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
   if (S.current.incognito) return "Incognito chat. It's deleted when you leave it.";
-  const mcp = S.health.mcp_tools && mcpOn();
-  if (webOn()) return remote ? "Runs on your PC. The model can search the web." : "Runs on this machine. The model can search the web.";
-  if (remote) return mcp ? "Runs on your PC. MCP tools can reach the web." : "Runs on your PC.";
-  return mcp ? "Runs on this machine. Only MCP tools can reach the web." : "Runs on this machine. Nothing leaves it.";
+  const where = here("Runs on this machine.", "Runs on your PC."), mode = modeOf();
+  if (webOn()) return `${where} The model can search the web.`;
+  if (S.health.mcp_tools && mcpOn()) return `${where} MCP tools can reach the web.`;
+  if (P.files !== false && mode !== "chat")          // (its commands: serve/sandbox.py)
+    return `${where} ${mode === "run" ? "It won't ask before using the internet." : "It asks before using the internet."}`;
+  return remote ? where : `${where} Nothing leaves it.`;
 }
 
 // ------------------------------------------------------------------ a new chat: the model and the box, ideas

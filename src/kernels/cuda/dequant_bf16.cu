@@ -182,7 +182,7 @@ __global__ void dequant_q8_0_f16_kernel(const uint8_t* __restrict__ blocks, int6
     out[i] = make_uint4(h[0], h[1], h[2], h[3]);
 }
 
-// The same for BF16 (the prompt path's hyper-connection weights under MANTISSA_HC_NATIVE: 240 matrices dequantized
+// The same for BF16 (the prompt path's hyper-connection weights served in Q8_0: 240 matrices dequantized
 // per sub-batch, where the generic kernel halved the prompt speed on the field test).  f2bf is group32's rounding,
 // so the values are bitwise the generic kernel's.
 __global__ void dequant_q8_0_bf16_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,

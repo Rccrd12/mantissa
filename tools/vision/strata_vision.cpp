@@ -19,6 +19,7 @@
 // The output file is  int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then float32 [n_tokens][n_embd],
 // row i at grid position (x = i % nx, y = i / nx).  The text model is opened vocab-only (no weights).
 // VID writes one such record per frame of the video (the frame token counts are in the record headers).
+// A picture with a row that is not a number (NaN, infinite) is an ERR: the model would answer about nothing.
 #include "ggml-backend.h"
 #include "gguf.h"
 #include "llama.h"
@@ -26,6 +27,7 @@
 #include "mtmd-helper.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +56,13 @@ bool parse_cmd(const std::string& line, std::string& cmd, std::string& img, std:
     img = rest.substr(0, sp);
     out = rest.substr(sp + 1);
     return !img.empty() && !out.empty();
+}
+
+// the first of the n values that is not a finite number, or n
+size_t first_not_finite(const float* v, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (!std::isfinite(v[i])) return i;
+    return n;
 }
 
 }  // namespace
@@ -226,6 +235,13 @@ int main(int argc, char** argv) {
             ny = grid ? (int) last.y + 1 : 1;
             if (nx * ny != n) { err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)"; break; }
             const float* embd = mtmd_get_output_embd(ctx);
+            const size_t n_val = (size_t) n * (size_t) n_embd, at = first_not_finite(embd, n_val);
+            if (at < n_val) {
+                std::fprintf(stderr, "mantissa-vision: row %zu of %d is not a number\n", at / (size_t) n_embd, n);
+                err = vid ? "the encoder failed on one of its frames, try another size"
+                          : "the encoder failed on it, try it cropped or at another size";
+                break;
+            }
             const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
             if (std::fwrite(hdr, sizeof hdr, 1, f) != 1 ||
                 std::fwrite(embd, sizeof(float) * (size_t) n_embd, (size_t) n, f) != (size_t) n)

@@ -94,7 +94,7 @@ def sim_lfu(passes, slots, decode, decay=0.98):
 
 def sim_lane(passes, slots, decode, decay=0.98, gain=1.5, cap=8, per_layer_cap=2, floor=0.0, layers=30,
              recent=False, best=True):
-    """The engine's decode path (MANTISSA_G4_DEV_ROUTE): a decode pass computes its cached experts on the GPU and
+    """The engine's decode path: a decode pass computes its cached experts on the GPU and
     the rest on the CPU, and admits none of them during the pass; between passes up to per_layer_cap a layer and cap
     in all of the CPU's are copied in (landed by the next pass), each only when its decayed use is gain times the
     victim's (always into a free slot).  floor: each layer keeps at least floor * slots / layers slots - the victim is

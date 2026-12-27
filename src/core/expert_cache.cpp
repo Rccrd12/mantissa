@@ -257,7 +257,7 @@ bool LendableArena::map_piece(Piece& p, std::string& err) {
     return true;
 }
 
-bool LendableArena::open(uint64_t bytes, std::string& err) {
+bool LendableArena::open(uint64_t bytes, std::string& err, uint64_t at_a_time) {
     close();
     const Vmm& v = vmm();
     if (!v.ok) { err = "the driver has no virtual memory API"; return false; }
@@ -279,7 +279,7 @@ bool LendableArena::open(uint64_t bytes, std::string& err) {
         return false;
     }
     // pieces of 64 MiB (whole granules): what a lend gives back is at most one piece more than it needs
-    const uint64_t g = (uint64_t) gran, piece = (((uint64_t) 64 << 20) + g - 1) / g * g;
+    const uint64_t g = (uint64_t) gran, piece = (std::max<uint64_t>(at_a_time, 1) + g - 1) / g * g;
     const uint64_t total = (bytes + g - 1) / g * g;
     CUdeviceptr va = 0;
     if (v.reserve(&va, (size_t) total, 0, 0, 0) != CUDA_SUCCESS) {
@@ -296,6 +296,7 @@ bool LendableArena::open(uint64_t bytes, std::string& err) {
         }
     }
     lent_from_ = UINT64_MAX;
+    head_ = 0;
     return true;
 }
 
@@ -311,6 +312,7 @@ void LendableArena::close() {
     pieces_.clear();
     va_bytes_ = 0;
     lent_from_ = UINT64_MAX;
+    head_ = 0;
 }
 
 bool LendableArena::lend_tail(uint64_t bytes, uint64_t keep_bytes, uint64_t& from, uint64_t& given,
@@ -322,7 +324,7 @@ bool LendableArena::lend_tail(uint64_t bytes, uint64_t keep_bytes, uint64_t& fro
     const Vmm& v = vmm();
     for (size_t i = pieces_.size(); i-- > 0 && given < bytes;) {
         Piece& p = pieces_[i];
-        if (p.off < keep_bytes) break;
+        if (p.off < keep_bytes || p.off < head_) break;
         if (!p.mapped) { given += p.size; continue; }   // (lent already)
         if (v.unmap((CUdeviceptr) (uintptr_t) base_ + (CUdeviceptr) p.off, (size_t) p.size) != CUDA_SUCCESS) {
             err = "cuMemUnmap failed";
@@ -343,7 +345,7 @@ bool LendableArena::lend_tail(uint64_t bytes, uint64_t keep_bytes, uint64_t& fro
 bool LendableArena::reclaim_tail(std::string& err) {
     if (lent_from_ == UINT64_MAX) return true;
     for (Piece& p : pieces_)
-        if (!p.mapped && !map_piece(p, err)) return false;
+        if (!p.mapped && p.off >= head_ && !map_piece(p, err)) return false;
     lent_from_ = UINT64_MAX;
     return true;
 }
@@ -351,8 +353,48 @@ bool LendableArena::reclaim_tail(std::string& err) {
 uint64_t LendableArena::lendable_bytes(uint64_t keep_bytes) const {
     uint64_t b = 0;
     for (const Piece& p : pieces_)
-        if (p.off >= keep_bytes) b += p.size;
+        if (p.off >= keep_bytes && p.off >= head_) b += p.size;
     return b;
+}
+
+uint64_t LendableArena::give_head(uint64_t bytes, uint64_t most) {
+    uint64_t given = 0;
+    if (pieces_.empty() || cudaDeviceSynchronize() != cudaSuccess) return 0;
+    for (Piece& p : pieces_) {
+        if (given >= bytes || p.off + p.size > most) break;
+        if (p.off < head_) continue;   // (given already)
+        if (!p.mapped || vmm().unmap((CUdeviceptr) (uintptr_t) base_ + (CUdeviceptr) p.off, (size_t) p.size) != CUDA_SUCCESS) break;
+        p.mapped = false;
+        head_ = p.off + p.size;
+        given += p.size;
+    }
+    return given;
+}
+
+uint64_t LendableArena::take_head(uint64_t bytes) {
+    uint64_t taken = 0;
+    std::string err;
+    for (size_t i = pieces_.size(); i-- > 0;) {
+        Piece& p = pieces_[i];
+        if (p.off + p.size != head_) continue;
+        if (taken + p.size > bytes || !map_piece(p, err)) break;
+        head_ = p.off;
+        taken += p.size;
+    }
+    return taken;
+}
+
+uint64_t ExpertCache::give_head(uint64_t bytes, int64_t stay) {
+    if (!arena_.ok() || stay >= slots_) return 0;
+    const int64_t last = slots_ - std::max<int64_t>(stay, 1);   // the first slot that stays
+    return arena_.give_head(bytes, off_.empty() ? (uint64_t) (last * blob_) : off_[(size_t) last]);
+}
+
+int64_t ExpertCache::first_slot() const {
+    const uint64_t h = arena_.head();
+    if (h == 0) return 0;
+    if (off_.empty()) return (int64_t) ((h + (uint64_t) blob_ - 1) / (uint64_t) blob_);
+    return std::lower_bound(off_.begin(), off_.end(), h) - off_.begin();
 }
 
 bool ExpertCache::lend_tail(uint64_t bytes, uint64_t keep_bytes, uint64_t& from, uint64_t& given, std::string& err) {
@@ -399,7 +441,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 
     // lendable (the on-demand vision encoder): mapped in pieces, else (no virtual memory API) the one cudaMalloc
     if (want_lend_) {
-        if (arena_.open(want, vmm_err_)) base_ = arena_.data();
+        if (arena_.open(want, vmm_err_, piece_)) base_ = arena_.data();
         else std::fprintf(stderr, "mantissa: the expert cache cannot be mapped in pieces on this GPU (%s) - only VRAM "
                                   "that is free can go to the vision encoder\n", vmm_err_.c_str());
     }
@@ -426,15 +468,6 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     blob_ = blob_bytes;
     next_free_ = 0;
     fills_ = 0;
-    admitted_ = 0;
-    // R4.2g: each layer starts at the bottom of its own range.  Built here rather than lazily so `admit`
-    // stays allocation-free on the token path.
-    layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
-    for (int64_t l = 0; l < n_layers; ++l) {
-        int64_t lo = 0, hi = 0;
-        layer_slot_range(l, lo, hi);
-        layer_next_[(size_t) l] = (int32_t) lo;
-    }
     return true;
 }
 
@@ -453,7 +486,6 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     slots_ = (int64_t) slot_bytes.size();
     blob_ = mx;
     off_ = std::move(off);
-    layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
     return true;
 }
 
@@ -473,19 +505,6 @@ void ExpertCache::close() {
     blob_ = 0;
     next_free_ = 0;
     fills_ = 0;
-    admitted_ = 0;
-    layer_next_.clear();
-}
-
-/// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
-/// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
-void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
-    lo = 0;
-    hi = 0;
-    if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
-    const int64_t q = slots_ / n_layers_;
-    lo = layer * q;
-    hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
@@ -497,17 +516,6 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
     if (residency_[at] != kNotResident) return residency_[at];
-    // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
-    // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
-    if (per_layer_) {
-        if (layer_next_.empty()) return kNotResident;
-        int64_t lo = 0, hi = 0;
-        layer_slot_range(layer, lo, hi);
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
-        residency_[at] = layer_next_[(size_t) layer]++;
-        ++admitted_;
-        return residency_[at];
-    }
     if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;

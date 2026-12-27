@@ -99,7 +99,8 @@ class Names(unittest.TestCase):
 
     def test_shown(self):
         self.assertEqual(Q.shown("gemma4", f"{ABL}:Q4_K_M"), "Gemma-4-26B-A4B · someone abliterated Q4_K_M")
-        self.assertEqual(Q.shown("gemma4", "/m/mine.gguf"), "Gemma-4-26B-A4B · local mine.gguf")
+        self.assertEqual(Q.shown("gemma4", "/m/mine.gguf"), "Gemma-4-26B-A4B · mine")
+        self.assertEqual(Q.shown("gemma4", r"C:\m\gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf"), "Gemma-4-26B-A4B · UD-Q4_K_XL")
         self.assertEqual(Q.shown("gemma4", "UD-Q4_K_XL"), "Gemma-4-26B-A4B · unsloth UD-Q4_K_XL")   # (as before)
         self.assertEqual(Q.repo_model(INK), "Uncensored")
         self.assertEqual(Q.config_label({"model_name": "inkling-2-mini", "installer": {"family": "ik2",

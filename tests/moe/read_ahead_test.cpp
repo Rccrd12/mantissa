@@ -127,6 +127,12 @@ int main() {
             CHECK(!r.read(0, 0, data.size() - 10, got.data(), 11));
             CHECK(!r.read(0, 1, 0, got.data(), 1) && !r.read(0, -1, 0, got.data(), 1) && !r.read(2, 0, 0, got.data(), 1));
             CHECK(!r.open({name + ".none"}, 1) && !r.ready());
+            CHECK(r.open({name}, 1, true));   // (past the file cache: whole pages, the last one short)
+            for (const size_t at : {(size_t) 0, (size_t) 4096, (size_t) 12345, data.size() - got.size()}) {
+                CHECK(r.read(0, 0, at, got.data(), got.size()));
+                CHECK(std::equal(got.begin(), got.end(), data.begin() + (long) at));
+            }
+            CHECK(!r.read(0, 0, data.size() - 10, got.data(), 11));
         }
         std::remove(name.c_str());
     }

@@ -95,7 +95,7 @@ struct WeightRef {
     bool resident = true;
 };
 
-/// MANTISSA_HC_NATIVE=1 (native_dense.cpp): a hyper-connection weight (hc_{attn,ffn}_{down,up,inject}) may be
+/// native_dense.cpp: a hyper-connection weight (hc_{attn,ffn}_{down,up,inject}) may be
 /// served from the GGUF's own Q8_0 blocks instead of the pack's BF16 copy.  These two say which and where; every
 /// reader of those weights goes through them, so the two forms cannot be mixed up.
 inline bool hc_q8(const WeightRef* w) { return w->native_data != nullptr && w->native_type == 8; }

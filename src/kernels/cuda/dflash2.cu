@@ -430,20 +430,12 @@ int64_t window_attn_scratch_floats(int T, int nh, int64_t window) {
     return (int64_t) T * nh * S * kPart;
 }
 
-namespace {
-// The drafter's attention a block per run of 64 keys for every row and head sharing it; MANTISSA_DFLASH2_ATTN=0: a
-// block per row and query head, as before (an A/B arm)
-bool gqa_attn_on() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_DFLASH2_ATTN"); return v == nullptr || std::atoi(v) != 0; }();
-    return on;
-}
-}  // namespace
-
 void window_attn(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos0, int T, int nh, int nkv,
                  int64_t window, int64_t cap, bool causal, float* out, float* scratch, void* stream,
                  const int32_t* pos_dev) {
     if (T <= 0) return;
-    if (gqa_attn_on() && nkv > 0 && nh % nkv == 0 && T * (nh / nkv) <= kGqaMaxQ) {
+    // a block per run of 64 keys for every row and head sharing it; one per row and query head past its shared memory
+    if (nkv > 0 && nh % nkv == 0 && T * (nh / nkv) <= kGqaMaxQ) {
         const int S = (int) ((window + T + kSplitG - 1) / kSplitG);
         window_attn_gqa_kernel<<<dim3((unsigned) S, (unsigned) nkv), kGqaThreads, 0, (cudaStream_t) stream>>>(
             q, (const __half*) kc, (const __half*) vc, pos0, T, nh, nkv, window, cap, causal, scratch, pos_dev);

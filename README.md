@@ -77,7 +77,7 @@ The speed doesn't cost accuracy. On the same GSQ-RCO IQ3_XXS file, both with a 4
 
 * **The setup picks for you.** It checks the GPU and the RAM, then picks the quant, the context and the KV cache that fit: INT8, 4-bit, or partly in RAM for long contexts.
 * **Drafting** uses Qwen's MTP drafter by default. The Models page also offers DFlash 2, faster on math and long JSON, and Auto, which switches between the two as the text changes. The setup's Speed test, 1–2 minutes, checks which drafter makes answers faster on your PC.
-* **Tune for this PC**, in the setup or on the Models page, measures the engine's settings on your hardware for about 5 minutes and keeps only what is surely faster.
+* **Tune for this PC**, in the setup or on the Models page, measures the engine's settings on your hardware for a few minutes and keeps only what is surely faster.
 * **Low memory**, a switch on the Models page, for a PC you use while the model is loaded: when the free RAM runs short, experts give their memory back, and return when it is free again.
 
 ## Quick start
@@ -111,7 +111,7 @@ The first run checks the PC, builds the engines, asks before every download and 
 
 ### Other models
 
-Models Mantissa has no engine for, dense ones too, run on [llama.cpp](https://github.com/ggml-org/llama.cpp), downloaded the first time one needs it: with pictures when the model reads them, at llama.cpp's own speed. The Models page says which engine runs each model.
+Models Mantissa has no engine for, dense ones too, run on [llama.cpp](https://github.com/ggml-org/llama.cpp), downloaded the first time one needs it: with pictures when the model reads them, at llama.cpp's own speed. The Models page says which engine runs each model, and can switch those Mantissa has an engine for to llama.cpp and back.
 
 Gemma 4 26B-A4B, Qwen3-30B-A3B, GLM-4.7-Flash, Flint 1.1 and other MoE GGUFs whose parts Mantissa knows come in from the Models page by their Hugging Face address or from your disk; the header is checked before any download. Qwen3.8-Flash-Next, 68 GB, runs on the 8 GB laptop with 31 GB of RAM by reading part of its experts from the SSD. **[How it works, what runs and what doesn't →](docs/models/other-models.md)**
 
@@ -139,6 +139,8 @@ Mantissa is made by Riccardo Gentili ([@Rccrd12](https://github.com/Rccrd12)), b
 The Inkling engine is based on [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built the Inkling engine for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered back to Project Maya in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
 
 The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/`, and its GDN recurrence and fused hyper-connection read are ported from Strata's kernels in `src/prefill/kernels.cu` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT). Giving the CPU part of a short prompt's experts is Strata's idea too, written anew here.
+
+Mistral 5 Nano's written token as a fixed list of CUDA graphs, where the GPU picks its own experts, and its wide-load products with the matrices that stay on the GPU come from the C2-Lite fork of Strata ([Makdok/strata-c2-lite](https://github.com/Makdok/strata-c2-lite), MIT).
 
 Models without an engine of Mantissa's run on [llama.cpp](https://github.com/ggml-org/llama.cpp) by the ggml authors (MIT), its official release unchanged.
 

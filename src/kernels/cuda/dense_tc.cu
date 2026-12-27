@@ -38,6 +38,7 @@
 // Persistent: block b takes tiles b, b + G, ...; their chunks stream through one ring of S slots (16-byte cp.async
 // per thread, issued S - 1 chunks ahead across tile boundaries, the first ones before the grid dependency wait:
 // weights are constant).  The q8_1 columns are read through L1.
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/dense_tc.hpp"
 
 #include <cuda_fp16.h>
@@ -440,6 +441,7 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
         if (q < nunits) issue(q);
         commit();
     }
+    STRATA_PDL_ENTRY();   // (the first units are on their way)
     const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
@@ -504,7 +506,7 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
 template<int TYPE, int S, int MT, int KS>
 __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* __restrict__ w,
                                                                  const uint8_t* __restrict__ x, float* __restrict__ y,
-                                                                 int n_in, int n_out, int ncols) {
+                                                                 int n_in, int n_out, int ncols) { STRATA_PDL_WEIGHTS_FIRST();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_block<TYPE, S, MT, KS>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols);
@@ -582,6 +584,7 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
         __syncwarp();
             for (int i = 0; i < 2 && i < mine; ++i) issue(i);
     }
+    STRATA_PDL_ENTRY();   // (the first two tiles are on their way)
     __syncthreads();
     const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
@@ -653,7 +656,7 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
 template<int TYPE>
 __global__ void __launch_bounds__(256) dense_tc_tile_kernel(const uint8_t* __restrict__ w,
                                                            const uint8_t* __restrict__ x, float* __restrict__ y,
-                                                           int n_in, int n_out, int ncols, int rs) {
+                                                           int n_in, int n_out, int ncols, int rs) { STRATA_PDL_WEIGHTS_FIRST();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_tile_block<TYPE>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols, rs);
@@ -772,7 +775,7 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* 
 template<int TYPE, int NW>
 __global__ void __launch_bounds__(NW * 32) dense_tc_one_kernel(const uint8_t* __restrict__ w,
                                                               const uint8_t* __restrict__ x, float* __restrict__ y,
-                                                              int n_in, int n_out, int ncols, int split) {
+                                                              int n_in, int n_out, int ncols, int split) { STRATA_PDL_ENTRY();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_one_block<TYPE, NW>((int) blockIdx.x, split, smem, w, x, y, n_in, n_out, ncols);
@@ -836,7 +839,7 @@ void launch_s(const void* w, const void* x, float* y, int n_in, int n_out, int n
     if (occ < 1) occ = 1;
     const int ntiles = (n_out + 16 * MT - 1) / (16 * MT);
     const int grid = ntiles < occ * sm_count() ? ntiles : occ * sm_count();
-    dense_tc_kernel<TYPE, S, MT, KS><<<dim3((unsigned) grid), dim3(MT * KS * 128), smem, s>>>(
+    strata::kernels::pdl::launch(dense_tc_kernel<TYPE, S, MT, KS>, dim3((unsigned) grid), dim3(MT * KS * 128), smem, s,
         (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols);
 }
 
@@ -856,7 +859,7 @@ void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, in
     if (occ < 1) occ = 1;
     const int ntiles = (n_out + 15) / 16;
     const int grid = ntiles < occ * sm_count() ? ntiles : occ * sm_count();
-    dense_tc_tile_kernel<TYPE><<<dim3((unsigned) grid), dim3(256), (size_t) smem, s>>>(
+    strata::kernels::pdl::launch(dense_tc_tile_kernel<TYPE>, dim3((unsigned) grid), dim3(256), (size_t) smem, s,
         (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols, rs);
 }
 
@@ -887,7 +890,7 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
     // (a one-column window keeps a block a tile: the split's extra blocks only cost it)
     if (ncols > 1)
         while (split < 8 && ntiles * split * 2 <= occ * sm_count()) split *= 2;
-    dense_tc_one_kernel<TYPE, NW><<<dim3((unsigned) (ntiles * split)), dim3(NW * 32), (size_t) smem, s>>>(
+    strata::kernels::pdl::launch(dense_tc_one_kernel<TYPE, NW>, dim3((unsigned) (ntiles * split)), dim3(NW * 32), (size_t) smem, s,
         (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out, ncols, split);
 }
 

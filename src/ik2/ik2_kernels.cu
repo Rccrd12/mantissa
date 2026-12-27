@@ -806,60 +806,8 @@ __global__ void attn_probs_kernel(float* lg, int nk, int qpos0, int kpos0, float
     for (int j = threadIdx.x; j < nk; j += kBlk) row[j] *= inv;
 }
 
-__global__ void attn_probs_f16_kernel(const float* lg, uint16_t* out16, int H, int Tq, int nk, int qpos0, int kpos0,
-                                      float qk_scale, const float* r, int d_rel, const float* proj, int extent,
-                                      int window, const float* sink) {
-    __shared__ float sh[kBlk];
-    __shared__ float rs[64];
-    const int i = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
-    const float* row = lg + ((size_t) h * Tq + i) * nk;
-    uint16_t* row_out = out16 + ((size_t) h * Tq + i) * nk;
-    const float* ri_g = r + ((size_t) i * H + h) * d_rel;
-    if (d_rel <= 64) {
-        for (int e = tid; e < d_rel; e += kBlk) rs[e] = ri_g[e];
-        __syncthreads();
-    }
-    const int qp = qpos0 + i;
-    const int j_lo = min(nk, max(0, qp - kpos0 - window + 1));
-    const int j_hi = max(j_lo, min(nk, qp - kpos0 + 1));
-    float mx = -INFINITY, sum = 0.0f;
-    for (int j = j_lo + tid; j < j_hi; j += kBlk) {
-        const int dist = qp - (kpos0 + j);
-        float l = __ldg(row + j) * qk_scale;
-        if (dist < extent) {
-            const float* p = proj + (size_t) dist * d_rel;
-            float b = 0.0f;
-            for (int e = 0; e < d_rel; ++e) b += (e < 64 ? rs[e] : ri_g[e]) * __ldg(p + e);
-            l += b;
-        }
-        if (l > mx) {
-            sum = (mx == -INFINITY ? 0.0f : sum * expf(mx - l)) + 1.0f;
-            mx = l;
-        } else {
-            sum += expf(l - mx);
-        }
-    }
-    const float sk = sink[(size_t) i * H + h];
-    const float m = fmaxf(bmax(mx, sh), sk);
-    const float s_scaled = (mx == -INFINITY) ? 0.0f : sum * expf(mx - m);
-    const float inv = 1.0f / (bsum(s_scaled, sh) + expf(sk - m));
-    for (int j = tid; j < j_lo; j += kBlk) row_out[j] = 0;
-    for (int j = j_lo + tid; j < j_hi; j += kBlk) {
-        const int dist = qp - (kpos0 + j);
-        float l = __ldg(row + j) * qk_scale;
-        if (dist < extent) {
-            const float* p = proj + (size_t) dist * d_rel;
-            float b = 0.0f;
-            for (int e = 0; e < d_rel; ++e) b += (e < 64 ? rs[e] : ri_g[e]) * __ldg(p + e);
-            l += b;
-        }
-        row_out[j] = f2h(expf(l - m) * inv);
-    }
-    for (int j = j_hi + tid; j < nk; j += kBlk) row_out[j] = 0;
-}
-
-// attn_probs_f16 with the relative bias already in a table: bias [Tq * H rows][extent] (row i * H + h, column the
-// distance), so an element costs a load instead of a d_rel-long dot product (done twice) - the prefill's hot kernel.
+// attn_probs of every head at once, FP16 out, with the relative bias already in a table: bias [Tq * H rows][extent]
+// (row i * H + h, column the distance), so an element costs a load instead of a d_rel-long dot product (done twice).
 __global__ void attn_probs_bias_f16_kernel(const float* lg, uint16_t* out16, int H, int Tq, int nk, int qpos0,
                                            int kpos0, float qk_scale, const float* bias, int extent, int window,
                                            const float* sink) {
@@ -5596,10 +5544,9 @@ void attn_probs_bias_f16(const float* lg, uint16_t* out16, int H, int Tq, int nk
                                                                                    qk_scale, bias, extent, window, sink);
     check("attn_probs_bias_f16");
 }
-// the Hopper kernel (wgmma) on a 9.x GPU of a build with sm_90a; IK2_WGMMA=0: the mma.sync one everywhere
+// the Hopper kernel (wgmma) on a 9.x GPU of a build with sm_90a
 bool fa_wgmma() {
     static const int on = [] {
-        if (getenv("IK2_WGMMA") && !std::atoi(getenv("IK2_WGMMA"))) return 0;
         int dev = 0, major = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
@@ -5673,16 +5620,6 @@ int attn_flash_splits(int Tq, int H, int nk, int n_sm) {
     const int most = std::max(1, (nk + 16 * kFaBN - 1) / (16 * kFaBN));   // (>= 1024 keys a split)
     return std::max(1, std::min({want, most, 16}));
 }
-void attn_probs_f16(const float* lg, uint16_t* out16, int H, int Tq, int nk, int qpos0, int kpos0, float qk_scale,
-                    const float* r, int d_rel, const float* proj, int extent, int window, const float* sink,
-                    cudaStream_t s) {
-    if (H <= 0 || Tq <= 0 || nk <= 0) return;
-    attn_probs_f16_kernel<<<dim3((unsigned) Tq, (unsigned) H), kBlk, 0, s>>>(lg, out16, H, Tq, nk, qpos0, kpos0,
-                                                                              qk_scale, r, d_rel, proj, extent, window,
-                                                                              sink);
-    check("attn_probs_f16");
-}
-
 void gate_mul(float* o, const float* g, size_t n, cudaStream_t s) {
     if (!n) return;
     const bool vec4 = (((uintptr_t) o & 15) == 0) && (((uintptr_t) g & 15) == 0);

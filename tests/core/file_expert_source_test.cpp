@@ -184,28 +184,6 @@ void test_native_variable_layout() {
 }
 #endif
 
-void test_complement_plan() {
-    using namespace strata::core::detail;
-    std::vector<uint64_t> offsets;
-    uint64_t bytes = 0;
-    std::string error;
-    require(make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}, {1, 2}}, {}, offsets, bytes, error), error);
-    require(bytes == 16 && offsets == std::vector<uint64_t>{0, kNoCacheComplement, 3, 6, 11, kNoCacheComplement},
-            "wrong compact offsets for variable native layer sizes");
-    const uint8_t resident[16] = {}, mapped[5] = {};
-    require(cache_complement_blob_or_fallback(1, offsets, resident, mapped) == mapped,
-            "GPU-resident expert lost mmap fallback");
-    require(cache_complement_blob_or_fallback(4, offsets, resident, mapped) == resident + 11,
-            "CPU miss did not use resident complement");
-    require(!make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}, {0, 1}}, {}, offsets, bytes, error)
-            && offsets.empty() && bytes == 0, "duplicate pair accepted");
-    require(!make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}}, {{0, 1}}, offsets, bytes, error),
-            "overlapping tiers accepted");
-    require(!make_cache_complement_plan(2, 3, {3, 5}, {{2, 0}}, {}, offsets, bytes, error),
-            "out-of-range pair accepted");
-    require(!make_cache_complement_plan(2, 3, {0, 5}, {}, {}, offsets, bytes, error), "zero-size layer accepted");
-}
-
 void test_cgroup_memory_budget() {
     using namespace strata::core::detail;
     constexpr uint64_t GiB = 1ull << 30;
@@ -305,15 +283,52 @@ void test_begin_layer_prefetch() {
     require(source.prefetched() == 0, "close() did not reset the prefetch counter");
 }
 
+/// LinkSplit: it learns what the CPU takes, sends what lets both sides end together, and only where a window gains more
+/// than the path costs.
+void test_link_split() {
+    strata::core::LinkSplit s;
+    s.on = true;
+    s.gbps = 20.0;
+    const double mb = 1.0;
+    require(s.split(0, 4, mb, 64) == 0, "a layer with no miss sent some");
+    for (int i = 0; i < 2000; ++i) {
+        const double m = 1 + i % 8;
+        s.learn(m, 40.0 + 100.0 * m);   // 40 us and 100 a MB
+    }
+    double a = 0, b = 0;
+    s.fit(a, b);
+    require(a > 35.0 && a < 45.0 && b > 98.0 && b < 102.0, "the CPU's fit is off");
+    require(s.split(1, 4, mb, 64) <= 1, "more crossed than were missing");
+    const int k = s.split(8, 4, mb, 64);   // the CPU 40 + 100 (8 - k), the link 35 + 50 k: together near 5
+    require(k >= 4 && k <= 6, "eight misses: " + std::to_string(k) + " crossed");
+    require(s.split(8, 4, mb, 2) <= 2, "more crossed than the staging holds");
+    const double slow = s.gbps;
+    s.gbps = 0.5;
+    require(s.split(8, 4, mb, 64) == 0, "a slow link was used");
+    s.gbps = slow;
+    s.begin(4);
+    require(!s.use, "the path before any window was counted");
+    s.split(8, 4, mb, 64);
+    s.end(4);
+    s.begin(4);
+    require(!s.use, "the path for a window that gains less than it costs");
+    for (int layer = 0; layer < 40; ++layer) s.split(8, 4, mb, 64);
+    s.end(4);
+    s.begin(4);
+    require(s.use, "no path for a window that gains more than it costs");
+    s.end(4);
+    require(!s.use, "the path outlived its window");
+}
+
 }  // namespace
 
 int main() {
     try {
-        test_complement_plan();
         test_cgroup_memory_budget();
         test_drive_reads_at_once();
         test_canonical_layout();
         test_begin_layer_prefetch();
+        test_link_split();
 #if defined(STRATA_NATIVE_EXPERTS)
         test_native_variable_layout();
 #endif

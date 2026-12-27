@@ -19,7 +19,6 @@
 #if defined(STRATA_LANE_ROW4_KERNELS) && (defined(__x86_64__) || defined(_M_X64))
 
 #include "lane_row4_x86.hpp"
-#include "strata/core/env_switch.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include "ggml.h"
@@ -125,12 +124,7 @@ int iq1s_form() {
 // the kernel to run once row4_supported(type) has held (so cpu_ok() has, and IQ1_S's probe has run)
 Kernel kernel_for(int type) { return row4x86::kernel(type, type != 19 || iq1s_form() != 1); }
 
-std::atomic<int> g_override{-1};
-std::atomic<uint32_t> g_types{kRow4AllTypes};
-
-bool type_on(int type) {
-    return type >= 0 && type < 32 && ((g_types.load(std::memory_order_relaxed) >> type) & 1u) != 0;
-}
+std::atomic<bool> g_on{true};
 
 }  // namespace
 
@@ -161,27 +155,11 @@ void row4_rows(int type, int n, const uint8_t* w, size_t row_bytes, const void* 
     }
 }
 
-bool lane_row4_on() {
-    const int o = g_override.load(std::memory_order_relaxed);
-    if (o >= 0) return o != 0;
-    static const bool env = [] {
-        return strata::envsw::env_flag("MANTISSA_LANE_ROW4", true);   // (default on: bit-identical, faster)
-    }();
-    return env;
-}
-
-void lane_row4_override(int mode) noexcept { g_override.store(mode < 0 ? -1 : (mode ? 1 : 0)); }
-
-void lane_row4_set(int mode, uint32_t types) noexcept {
-    g_types.store(types, std::memory_order_relaxed);
-    lane_row4_override(mode);
-}
-
-uint32_t lane_row4_types() noexcept { return g_types.load(std::memory_order_relaxed); }
+void lane_row4_enable(bool on) noexcept { g_on.store(on, std::memory_order_relaxed); }
 
 bool lane_row4_gu(const NativeFmt& f, const uint8_t* gate_base, const uint8_t* up_base, const void* act, float* ff,
                   int r0, int r1, float swiglu_limit) {
-    if (!lane_row4_on() || !type_on(f.gu_type) || !row4_supported(f.gu_type)) return false;
+    if (!g_on.load(std::memory_order_relaxed) || !row4_supported(f.gu_type)) return false;
     const Kernel k = kernel_for(f.gu_type);
     const ggml_vec_dot_t dot = ggml_get_type_traits_cpu((ggml_type) f.gu_type)->vec_dot;
     const int n = (int) f.n_embd, nb = n / kQK;
@@ -215,7 +193,7 @@ bool lane_row4_gu(const NativeFmt& f, const uint8_t* gate_base, const uint8_t* u
 }
 
 bool lane_row4_down(const NativeFmt& f, const uint8_t* down_base, const void* hq, float* out, int r0, int r1) {
-    if (!lane_row4_on() || !type_on(f.d_type) || !row4_supported(f.d_type)) return false;
+    if (!g_on.load(std::memory_order_relaxed) || !row4_supported(f.d_type)) return false;
     row4_rows(f.d_type, (int) f.n_ff, down_base, f.d_row, hq, out, r0, r1);
     return true;
 }
@@ -236,13 +214,7 @@ int row4_iq1s_form() { return -1; }
 void row4_dot(int, int, const uint8_t* const[4], const void*, float[4]) { std::abort(); }
 void row4_rows(int, int, const uint8_t*, size_t, const void*, float*, int, int) { std::abort(); }
 
-bool lane_row4_on() { return false; }
-
-void lane_row4_override(int) noexcept {}
-
-void lane_row4_set(int, uint32_t) noexcept {}
-
-uint32_t lane_row4_types() noexcept { return 0; }
+void lane_row4_enable(bool) noexcept {}
 
 bool lane_row4_gu(const NativeFmt&, const uint8_t*, const uint8_t*, const void*, float*, int, int, float) {
     return false;

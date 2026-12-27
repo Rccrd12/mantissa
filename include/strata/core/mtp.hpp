@@ -22,6 +22,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
 
@@ -44,8 +45,7 @@ public:
 
     /// Loads `rt_dir` (from tools/mtp_from_gguf.py) and allocates the layer's K/V and buffers for up to `max_t` rows.
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB.
-    bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
-              int64_t window = 32768);
+    bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
@@ -74,6 +74,8 @@ public:
     void share_head(const uint8_t* rows, const int32_t* ids, int64_t n) { sh_head_ = rows; sh_ids_ = ids; sh_n_ = n; }
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
+    /// Whether it scores with rows of its own, not the main head's.
+    bool own_head() const { return dhead_ != nullptr; }
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
     /// the token at position cell+1).  Runs in batches of up to max_t rows.
@@ -87,15 +89,20 @@ public:
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, const More& more = {});
 
-    /// `draft` in two halves: the round graph queued (after `after`, an event of another stream, when given),
-    /// then its outputs collected (the host waits here, and runs any chain steps).  The host can do its own work
-    /// in between while the GPU drafts.
-    bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err, cudaEvent_t after = nullptr);
+    /// `draft` in two halves: the round graph queued, then its outputs collected (the host waits here, and runs any
+    /// chain steps).  The host can do its own work in between while the GPU drafts.
+    bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err);
     bool draft_collect(int32_t* drafts, std::string& err, float* probs = nullptr, const More& more = {});
 
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, const More& more = {});
+
+    /// A sampled request's drafts: from here each is drawn from the draft layer's own chances through `sp`'s chain (null:
+    /// the likeliest word), and drawn()[j] holds the list draft j came from, for the verifier (Verifier::set_drawn).  The
+    /// chance in `probs` stays the likeliest word's: what is checked must not depend on the draw.
+    bool set_draw(const strata::kernels::SamplerParams* sp, std::string& err);
+    const strata::kernels::SpecList* drawn() const { return draw_ ? lists_ : nullptr; }
 
     double ms_draft = 0, ms_prefill = 0;
     int64_t rounds = 0;
@@ -115,10 +122,10 @@ public:
 
 private:
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
-    bool capture_prefill(int T, std::string& err);
-    bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
+    bool capture_prefill_dev(int T, std::string& err);   ///< without the mapped staging (inputs copied on device)
     bool capture_round(int T, std::string& err);
     bool capture_step(int j, std::string& err);
+    void draw(int j, int64_t pos);   ///< draft j (the word after position pos) drawn in place of the graph's
     cudaGraphExec_t step_exec_[9] = {};
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
@@ -132,10 +139,12 @@ private:
     int max_t_ = 0;
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
+    bool draw_ = false;
+    strata::kernels::SamplerParams draw_sp_;
+    strata::kernels::SpecList* lists_ = nullptr;
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;
-    cudaGraphExec_t prefill_exec_[9] = {};
     cudaGraphExec_t prefill_dev_exec_[9] = {};
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
@@ -167,12 +176,14 @@ private:
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
+    void* dcounts_ = nullptr;    ///< not null: dhead_ is laid out for two passes (kernels/head2.hpp)
     bool dhead_owned_ = true;    // false: share_head()'s rows, not freed here
     const uint8_t* sh_head_ = nullptr;
     const int32_t* sh_ids_ = nullptr;
     int64_t sh_n_ = 0;
     std::string rt_dir_;
-    int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
+    static constexpr int64_t kWindow = 32768;   // the cells the draft layer's attention reaches back over
+    int64_t window_ = 0;        // kWindow on a longer context, 0 = every cell
     int64_t prompt_len_ = 0;
     float* probs_ = nullptr;
     // device

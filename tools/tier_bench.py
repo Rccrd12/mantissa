@@ -8,7 +8,7 @@ other cards.  With --ram-gib the RAM is limited too (tools/ram_hog.py holds the 
     python tools/tier_bench.py --cards 6 --ram-gib 16   # a 6 GB card in a 16 GB PC
     python tools/tier_bench.py --cards 8 --avail-gib 9  # an 8 GB card with 9 GiB of RAM available at the start
     python tools/tier_bench.py --list                   # only print the settings each row would run with
-    python tools/tier_bench.py --env MANTISSA_HC_NATIVE=1 --tag hc  # an arm: each row with that setting too
+    python tools/tier_bench.py --env MANTISSA_PREFILL_CPU=0 --tag gpu  # an arm: each row with that setting too
     python tools/tier_bench.py --prefill auto --tag auto            # an arm: each row with that prompt chunk
 
 The installed config is not changed: each row's config is written to tier-bench/ (not among the installed models), its
