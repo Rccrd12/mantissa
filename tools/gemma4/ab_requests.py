@@ -2,12 +2,13 @@
 """Compare ways of running a decode pass's experts in one mantissa-gemma4 process, a request at a time.
 
     python tools/gemma4/ab_requests.py --exe build/mantissa-gemma4.exe --gguf MODEL.gguf --prompts prompts.json --out DIR
-                                       [--mtp MTP.gguf] [--arms base,lane,guess8] [--rounds 3] [--gen 200] [--threads N]
+                                       [--mtp MTP.gguf] [--arms base,split33,split33+ahead2] [--rounds 3] [--gen 200]
 
-An arm is request keys joined by +: base (the engine as it ships), lane, guessN, aheadN, early, rest, nomtp
-("guess8+ahead4+rest").  The arms take turns on every prompt in one process, so they share its cache, clocks and
-temperature, and a round's order is the last one's rotated.  prompts.json: {"warmup": [ids], name: [ids], ...}.  DIR/results.jsonl keeps every answer with what
-the engine counted (MANTISSA_G4_STATS); a summary is printed at the end, and at any time from the file with --summary.
+An arm is request keys joined by +: base (every expert off the card on the CPU), splitP (MANTISSA_G4_SPLIT), aheadN
+(MANTISSA_G4_AHEAD), nomtp.  The arms take turns on every prompt in one process, so they share its cache, clocks and
+temperature, and a round's order is the last one's rotated.  prompts.json: {"warmup": [ids], name: [ids], ...}.
+DIR/results.jsonl keeps every answer with what the engine counted (MANTISSA_G4_STATS); a summary is printed at the end,
+and at any time from the file with --summary.
 """
 import argparse
 import json
@@ -20,25 +21,16 @@ import threading
 import time
 from pathlib import Path
 
-GUESS_MAX = 32
-
 
 def keys_of(arm):
     """An arm's request keys: everything the engine's switches turned on, but what the arm names."""
-    k = {"lane_layer": 0, "guess": 0, "rest": 0, "ahead": 0, "early": 0}
+    k = {"split": 0, "ahead": 0}
     for part in arm.split("+"):
         if part in ("base", ""):
             continue
         if part == "nomtp":
             k["mtp"] = 0
-        elif part == "lane":
-            k["lane_layer"] = 1
-        elif part == "rest":
-            k["rest"] = 1
-        elif part == "early":   # (the guesses for the CPU a layer before too: with guessN and aheadN)
-            k["early"] = 1
-        elif m := re.fullmatch(r"(guess|ahead)(\d+)", part):
-            k["lane_layer"] = 1 if m[1] == "guess" else k["lane_layer"]
+        elif m := re.fullmatch(r"(split|ahead)(\d+)", part):
             k[m[1]] = int(m[2])
         else:
             sys.exit(f"unknown arm part {part!r} in {arm!r}")
@@ -129,7 +121,8 @@ def summary(rows):
             ratio += [v[k] / b[k] for k in v if k in b]
             cells.append(f"{p} {med(list(v.values())):.1f} ({min(v.values()):.1f}-{max(v.values()):.1f})")
         print(f"  {arm:22s} {100 * (med(ratio) - 1):+5.1f}%  " + "  ".join(cells))
-    print("\na pass: ms, tokens; of its experts in VRAM; the CPU's ms, MB and GB/s; read ahead: ms, MB, of the CPU's experts")
+    print("\na pass: ms, tokens; of its experts in VRAM; the CPU's layers and ms; copied while it ran: guesses asked for, landed in "
+          "time, waited for, the layer's own, the wait's millions of clocks; a burst of copies: experts, ms, GB/s")
     for arm in arms:
         s, ms, n = {}, 0.0, 0
         for r in rows:
@@ -140,12 +133,13 @@ def summary(rows):
                     s[k] = s.get(k, 0) + v
         if not s.get("passes"):
             continue
-        q = s["passes"]
+        q, mb = s["passes"], next(r["stats"]["mb"] for r in rows if r["stats"])
         print(f"  {arm:22s} {ms / q:6.2f} ms, {n / q:.2f} tokens; {100 * s['gpu'] / max(1, s['gpu'] + s['cpu']):4.1f}% in VRAM; "
-              f"CPU {s['cpu_ms'] / q:5.2f} ms, {s['cpu'] / q:.1f} experts, {s['run_mb'] / q:.0f} MB, "
-              f"{s['run_mb'] / max(1e-9, s['run_ms']):.0f} GB/s; ahead {s['guess_ms'] / q:.2f} ms, "
-              f"{s['guess_mb'] / q:.0f} MB, {100 * s['right'] / max(1, s['computed']):.0f}%"
-              + (f"; copied {s['copied'] / q:.1f}, used {(s['cpu'] - s['computed']) / q:.1f}" if s.get("copied") else ""))
+              f"{s['cpu'] / q:.0f} not; CPU {s['rings'] / q:.1f} layers, {s['cpu_ms'] / q:5.2f} ms"
+              + (f"; copied {s['copied'] / q:.1f} / {s['landed'] / q:.1f} / {s['flying'] / q:.1f} / {s['split'] / q:.1f} / "
+                 f"{s['wait_kc'] / q / 1e3:.1f} (dropped {s['late'] / q:.1f}, given up {s['gave_up']:.0f}); a burst "
+                 f"{s['moves'] / s['bursts']:.1f}, {s['move_us'] / s['bursts'] / 1e3:.3f} (calls {s['call_us'] / s['bursts'] / 1e3:.3f}), "
+                 f"{s['moves'] * mb / s['move_us'] * 1e3:.1f}" if s.get("bursts") else ""))
     if any("nll" in r for r in rows):
         print("\nthe text's mean -log p, and how many tokens were the model's first choice: median")
         for arm in arms:
@@ -171,7 +165,7 @@ def main():
     ap.add_argument("--mtp", type=Path)
     ap.add_argument("--prompts", type=Path)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--arms", default="base,lane,guess8,lane+rest,guess8+rest")
+    ap.add_argument("--arms", default="base,split33,ahead2,split33+ahead2")
     ap.add_argument("--only", help="these prompts, by name")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--gen", type=int, default=200)
@@ -194,11 +188,8 @@ def main():
         prompts = {p: prompts[p] for p in a.only.split(",")}
     arms = a.arms.split(",")
     keys = {arm: keys_of(arm) for arm in arms}
-    env = {"MANTISSA_G4_LANE": "1", "MANTISSA_G4_STATS": "1", **dict(x.split("=", 1) for x in a.env)}
-    if g := max(k["guess"] for k in keys.values()):
-        env["MANTISSA_G4_GUESS"] = str(min(g, GUESS_MAX))
-    if g := max(k["ahead"] for k in keys.values()):
-        env["MANTISSA_G4_AHEAD"] = str(min(g, GUESS_MAX))
+    env = {"MANTISSA_G4_STATS": "1", "MANTISSA_G4_SPLIT": str(max(k["split"] for k in keys.values())),
+           "MANTISSA_G4_AHEAD": str(max(k["ahead"] for k in keys.values())), **dict(x.split("=", 1) for x in a.env)}
     env["PATH"] = os.pathsep.join([*a.lib, os.environ.get("PATH", "")])
     args = ["--model", str(a.gguf.resolve()), "--max-context", str(a.context), *a.arg]
     if a.mtp:

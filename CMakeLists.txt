@@ -671,14 +671,14 @@ if(STRATA_ENABLE_CUDA)
   # mantissa-gemma4: Gemma 4's mixture-of-experts models (src/gemma4/gemma4_main.cu), on native_mmvq's kernels
   if(STRATA_ENABLE_CUDA)
     # (the CPU lane's kernels, src/moe/cpu_lane.cpp, with AVX2 on that file only: main checks the CPU before using them)
-    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/moe/cpu_lane.cpp src/moe/lane_layer.cpp src/core/model_spec.cpp
+    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/moe/cpu_lane.cpp src/core/model_spec.cpp
                    src/spec/suffix_drafter.cpp src/spec/draft_policy.cpp)
     target_include_directories(mantissa-gemma4 PRIVATE include src/gemma4 ${_strata_gpu_include_directories})
     target_link_libraries(mantissa-gemma4 PRIVATE strata_blocks strata_kernels ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target} Threads::Threads)
     if(MSVC)
-      set_source_files_properties(src/moe/cpu_lane.cpp src/moe/lane_layer.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      set_source_files_properties(src/moe/cpu_lane.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     else()
-      set_source_files_properties(src/moe/cpu_lane.cpp src/moe/lane_layer.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+      set_source_files_properties(src/moe/cpu_lane.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     endif()
     # the CPU expert lane's 4-row kernels (Q2_K, Q3_K, the i-quants: src/kernels/cpu/lane_row4_avx2.cpp) in the lane
     # too, on x86-64 (the option is declared again further down, for the Qwen4 lane; the second declaration is a no-op)
@@ -709,19 +709,6 @@ if(STRATA_ENABLE_CUDA)
       set_property(TARGET moe_cpu_lane_test APPEND PROPERTY COMPILE_OPTIONS $<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>)
       add_test(NAME moe_cpu_lane_test COMMAND moe_cpu_lane_test)
       set_tests_properties(moe_cpu_lane_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-      # a layer's experts on the lane, some of them read ahead on a guess (src/moe/lane_layer.cpp), and what that saves
-      foreach(_t moe_lane_layer_test experts_guess_bench)
-        add_executable(${_t} $<IF:$<STREQUAL:${_t},moe_lane_layer_test>,tests/moe/lane_layer_test.cpp,tools/experts_guess_bench.cpp>
-                       src/moe/lane_layer.cpp src/moe/cpu_lane.cpp)
-        if(TARGET gemma4_row4)
-          target_sources(${_t} PRIVATE $<TARGET_OBJECTS:gemma4_row4> $<TARGET_OBJECTS:gemma4_iq256>)
-        endif()
-        target_include_directories(${_t} PRIVATE include)
-        target_link_libraries(${_t} PRIVATE Threads::Threads)
-        set_property(TARGET ${_t} APPEND PROPERTY COMPILE_OPTIONS $<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>)
-      endforeach()
-      add_test(NAME moe_lane_layer_test COMMAND moe_lane_layer_test)
-      set_tests_properties(moe_lane_layer_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
       # Gyro's trellis blocks, their row products and the rotation, against the format's specification
       add_executable(gyro_test tests/gyro_test.cpp src/moe/cpu_lane.cpp)
       if(TARGET gemma4_row4)
