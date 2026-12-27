@@ -609,9 +609,18 @@ class McpHub:
         server, tool = self.routes().get(name, (None, None))
         if server is None:
             return False
+        return self._annotations(server, tool).get("readOnlyHint") is True
+
+    def stays_here(self, name: str) -> bool:
+        """Whether a read-only tool also says it reaches nothing outside (`openWorldHint` false; MCP's default is true):
+        what a chat on alert still runs without a card (serve/injection.py)."""
+        server, tool = self.routes().get(name, (None, None))
+        return self.read_only(name) and self._annotations(server, tool).get("openWorldHint") is False
+
+    @staticmethod
+    def _annotations(server, tool: str) -> dict:
         t = next((x for x in server.tools if x.get("name") == tool), None) or {}
-        notes = t.get("annotations") if isinstance(t.get("annotations"), dict) else {}
-        return notes.get("readOnlyHint") is True
+        return t.get("annotations") if isinstance(t.get("annotations"), dict) else {}
 
     def openai_tools(self) -> list[dict]:
         return [{"type": "function", "function": t} for t in self.template_tools()]

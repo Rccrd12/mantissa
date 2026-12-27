@@ -23,6 +23,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_tc.hpp"
+#include "strata/kernels/head2.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -51,6 +52,7 @@
 #include <cstring>
 #include <exception>
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/cpu_rest.hpp"
 
 namespace strata::core {
 namespace {
@@ -161,11 +163,14 @@ Verifier::~Verifier() {
     if (ev_tap_join_) cudaEventDestroy(ev_tap_join_);
     if (cs_) cudaStreamDestroy(cs_);
     if (side_) { cudaStreamSynchronize(side_); cudaStreamDestroy(side_); }
+    if (shared_cs_) { cudaStreamSynchronize(shared_cs_); cudaStreamDestroy(shared_cs_); }
+    for (cudaEvent_t ev : ev_shared_)
+        if (ev) cudaEventDestroy(ev);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_plan_err_, h_pleflag_};
+                     h_flagA_, h_plan_, h_plan_err_, h_pleflag_, h_draft_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -244,7 +249,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
-              mapped(64, (void**) &h_pleflag_, (void**) &m_pleflag_);
+              mapped(64, (void**) &h_pleflag_, (void**) &m_pleflag_) &&
+              mapped(T * 4 + 16, (void**) &h_draft_, (void**) &m_draft_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
@@ -275,7 +281,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
-        lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
+        lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N); head_gated_ = b.take<float>(T * HC * N);
         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T));
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
@@ -349,6 +355,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             side_ = nullptr;
         }
         side_blocks_ = sms;
+    }
+    // the shared expert's own stream inside the window's graph
+    bool shared_ok = cudaStreamCreateWithFlags(&shared_cs_, cudaStreamNonBlocking) == cudaSuccess;
+    for (cudaEvent_t& ev : ev_shared_) shared_ok = shared_ok && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+    if (!shared_ok) {   // (one after the other, then)
+        cudaGetLastError();
+        if (shared_cs_) cudaStreamDestroy(shared_cs_);
+        shared_cs_ = nullptr;
     }
     // the slot offsets on the device, for the plan the all-resident window builds there; without them no such window
     if (hits.slot_off != nullptr && hits.n_slots > 0) {
@@ -740,10 +754,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
             nsw.q8_1 = xq_;
-            f32_to_bf16_bulk(mixed_, sh_bf16_, (int64_t) n * N, cs);   // contiguous rows
+            const cudaStream_t sh = shared_cs_ != nullptr ? shared_cs_ : cs;   // beside the layer's experts: post() joins it
+            if (sh != cs) {
+                cudaEventRecord(ev_shared_[0], cs);
+                cudaStreamWaitEvent(sh, ev_shared_[0], 0);
+            }
+            f32_to_bf16_bulk(mixed_, sh_bf16_, (int64_t) n * N, sh);   // contiguous rows
             try {
                 shared_expert_multi(n, xm, sh_bf16_, nsw, (const uint16_t*) wgi->data, sh_gate_,
-                                    sh_up_, sh_g_, shared_, N, g.n_ff, cs);
+                                    sh_up_, sh_g_, shared_, N, g.n_ff, sh);
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;
@@ -838,6 +857,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                                   p_counts + 1, cs);
             moe_hit_add(parts_, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
+        if (shared_cs_ != nullptr) {
+            cudaEventRecord(ev_shared_[1], shared_cs_);
+            cudaStreamWaitEvent(cs, ev_shared_[1], 0);
+        }
         if (n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
             try {
                 native_moe_combine_multi(parts_, w_, shared_, bo_, N, K, n, cs);
@@ -878,7 +901,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
-        for (int t = 0; t < T; ++t) {
+        // the window's rows together, the two matrices read once
+        const bool mixed = head_ != nullptr && head_->loaded() && hn->kind == WeightKind::F32 && hd->kind == WeightKind::Bf16InF32 &&
+                           hu->kind == WeightKind::Bf16InF32 &&
+                           gr_read_rows(R_, T, (const float*) hn->data, (const uint16_t*) hd->data, (const uint16_t*) hu->data, EPS,
+                                        GrShapes{g.n_embd, g.hc, g.hc_lr}, xn_, lo_, head_gated_, head_mixed_, cs);
+        for (int t = 0; t < T && !mixed; ++t) {
             BlockBuffers bb = ss.block;
             bb.R = Rt(t);
             bb.mixed = head_mixed_ + t * N;
@@ -891,7 +919,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         if (head_ != nullptr && head_->loaded()) {
             try {
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
-                dense_mm(64, head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                if (head_->tiles() == nullptr)
+                    dense_mm(64, head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                else   // (the words that cannot be among the best get -inf)
+                    for (int t = 0; t < T; t += kHead2MaxCols)
+                        head2_logits(head_->type(), head_->tiles(), xq_ + (size_t) t * (size_t) (N / 32) * 36,
+                                     head_logits_ + (size_t) t * n_vocab_, (int) n_vocab_, std::min(T - t, kHead2MaxCols),
+                                     bias_, kHead2Want, head_->counts(), cs);
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;
@@ -1184,9 +1218,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify window: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
-            strata_cpu_pause();
-            if ((++spins & 1023u) != 0) continue;
+        for (uint32_t at; (at = *seq) < want;) {
+            spins += strata_cpu_wait(seq, at);
+            if ((spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
@@ -1223,7 +1257,26 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_pool += ms_since(b);
     }
     release_ple();
+    // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
+    // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
+    // the POSITION it samples, not to how the text was cut into windows, so a seed replays the same text whatever
+    // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
+    // Launched here, every flag being raised: the GPU goes from the head to it without a stop at the host.
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    if (le_ == g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr)) {
+        SamplerParams sp = sampling_;
+        sp.counter = (uint64_t) pos0;
+        if (sampled && drawn_n_ > 0) {
+            for (int t = 0; t < T; ++t) h_draft_[t] = t < drawn_n_ && t + 1 < T ? tokens[t + 1] : -1;   // (-1: the plain draw)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            sample_verify(head_logits_, T, (int) n_vocab_, sp, drawn_, m_draft_, m_out_, cs_, hist_d_, hist_len_);
+        } else {
+            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        }
+    }
+    drawn_n_ = 0;
     progress_at("verify window: waiting for the GPU to finish the window (flags A/M raised)", (int64_t) T);
+    strata_rest_until([&] { return cudaStreamQuery(cs_) != cudaErrorNotReady; });
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (!ple_ok) { err = "verify: the n-gram rows: " + ple_err; return false; }
@@ -1263,23 +1316,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         prof_sum_[0][26] += (double) (at(L, 1) - at(L, 0));
         ++prof_windows_;
     }
-    // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
-    // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
-    // the POSITION it samples, not to how the text was cut into windows, so a seed replays the same text whatever
-    // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
         ++windows;
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
-    }
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr)) {
-        SamplerParams sp = sampling_;
-        sp.counter = (uint64_t) pos0;
-        sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
-            err = "verify: the head sampling failed";
-            return false;
-        }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (static const bool dbg = std::getenv("MANTISSA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head

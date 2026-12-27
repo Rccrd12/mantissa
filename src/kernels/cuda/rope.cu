@@ -20,6 +20,7 @@
 // Building the table once on the host and passing it in makes the TABLE exactly the reference's values and
 // leaves the kernel a pure rotation, so each half can be checked tightly instead of both halves sharing one
 // loose tolerance.  The engine wants a cached table anyway: it is per (n_rot, theta, position), not per token.
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/mrope.hpp"
 
@@ -56,7 +57,7 @@ namespace {
 __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict__ out, long long rows,
                                  int head_dim, int n_rot, const float* __restrict__ cos_tab,
                                  const float* __restrict__ sin_tab, const int* __restrict__ pos,
-                                 const int32_t* __restrict__ mtab) {
+                                 const int32_t* __restrict__ mtab) { STRATA_PDL_ENTRY();
     const long long r = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     const int half = n_rot / 2;
@@ -82,7 +83,7 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
     }
     const int threads = 128;
     const unsigned grid = (unsigned) ((rows + threads - 1) / threads);
-    rope_neox_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, out, rows, head_dim, n_rot, cos_tab,
+    strata::kernels::pdl::launch(rope_neox_kernel, grid, threads, 0, (cudaStream_t) stream, x, out, rows, head_dim, n_rot, cos_tab,
                                                                  sin_tab, pos, mrope_table());
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

@@ -63,11 +63,18 @@ struct MlaWeights {
     const float* q_a_norm = nullptr;      ///< [q_lora_rank]
     const float* kv_a_norm = nullptr;     ///< [kv_lora_rank]
     /// W_kb [n_head][kv_lora_rank][head_nope] and W_vb [n_head][head_v][kv_lora_rank] (GGUF's attn_k_b / attn_v_b), F32
-    /// or F16 (kb_type / vb_type 0 / 1)
+    /// or F16 (kb_type / vb_type 0 / 1), or a GGUF's Q8_0 as head_q8_pack leaves it (8)
     const void* k_b = nullptr;
     const void* v_b = nullptr;
     int kb_type = 0, vb_type = 0;
 };
+
+/// W_kb and W_vb kept on their Q8_0 codes (kb_type / vb_type 8): whether rows of `cols` values can be, `head_q8_bytes(n)` for
+/// n of them, packed from the file's blocks.  head_q8_f16: the same n values as FP16, on the device.
+bool head_q8_ok(int cols);
+std::size_t head_q8_bytes(std::size_t n);
+void head_q8_pack(const std::uint8_t* q8_0, std::size_t n, std::uint8_t* out);
+void head_q8_f16(const void* packed, std::size_t n, void* f16, Stream s);
 
 /// The MLA cache: [slots][kv_lora_rank] latent rows and [slots][head_rope] rope keys, FP16.
 struct MlaCache {
@@ -89,6 +96,15 @@ struct MlaGiven {
 /// [T][n_head][kv_lora_rank]; false: the block's.
 using MlaAttention = std::function<bool(const float* qlat, const float* qrope, float* olat, float scale)>;
 
+/// What a pass has ready for its MLA layers (each null: the layer computes it).  angles: mla_angles' table for the pass's
+/// tokens, [T][head_rope / 2] pairs of doubles, for layers of one head_rope and base; with it the layer's small kernels run
+/// in two launches instead of seven, with the same bits.  normed: x after the attention's norm.
+struct MlaPass {
+    const void* angles = nullptr;
+    const float* normed = nullptr;
+};
+void mla_angles(const core::AttnSpec& a, void* angles, int T, int pos0, const int* d_pos, Stream s);
+
 /// Bytes of scratch a forward of up to `max_t` tokens needs (one buffer, reused by both kinds).
 std::size_t gqa_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t);
 std::size_t mla_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t);
@@ -101,7 +117,7 @@ bool gqa_forward(const core::AttnSpec& a, int n_embd, float eps, float attn_soft
                  const float* x, float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos = nullptr);
 bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeights& w, MlaCache& c, const float* x,
                  float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos = nullptr,
-                 const MlaGiven* given = nullptr, const MlaAttention& attn = {});
+                 const MlaGiven* given = nullptr, const MlaAttention& attn = {}, const MlaPass* pass = nullptr);
 
 /// y [T][n_out] = W x [T][n_in] (the blocks' own projection; exposed for engines and tests).  `q8` scratch: at least
 /// native_q8_1_bytes(n_in, T) for a quantized W.

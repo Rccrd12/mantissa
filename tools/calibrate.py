@@ -26,9 +26,15 @@ Single measurements are noisy by 10-15% on a laptop (measured on an RTX 5070 Lap
 its clock by hundreds of MHz, the adaptive expert tier keeps learning, greedy decoding does not always give the same
 text, so the drafts accepted change), and a code prompt decodes much faster than prose.  So every value is measured
 right beside the default, prompt by prompt (the two alternate which goes first from one prompt to the next, so a
-GPU clock that drifts or an expert cache that warms up favours neither), and the best one is kept only when it beats the default in each of
-CONFIRM_ROUNDS more pairs and by more than MIN_GAIN overall, for sure.  The whole run stops at MAX_SECONDS: what it had
-not confirmed by then stays default.
+GPU clock that drifts or an expert cache that warms up favours neither), and the best one is kept only when it beats
+the default in each of CONFIRM_ROUNDS more pairs and by more than MIN_GAIN overall, for sure.
+
+The defaults' side of a pair names no setting, so the engine runs it as it runs for the user: with DFlash 2 on an RTX 50
+it sets its own PCIe share while it writes (generate.cpp's PcieAuto), and naming the share it started from held it there.
+
+A slow PC's answers are shorter (ANSWER_S each), so a run takes about the same time everywhere.  With a budget
+(MAX_SECONDS in the setup) what is left is planned as it goes: fewer values are tried, and the best of those tried is
+still confirmed; what was not confirmed stays default.
 
     python tools/calibrate.py <config>.json           # measure and print
 """
@@ -54,8 +60,9 @@ PCIE_FRACS = (0.0, 0.35, 0.55, 0.75)             # Qwen4
 GEMMA_MTP_MIN_PS = (0.4, 0.6, 0.8)                # Gemma 4's MTP drafter
 SWEEP_PAIRS = 2                    # each value against the default, twice (once each going first)
 CONFIRM_ROUNDS = 3                 # the best value against the default again: it must win every round
-MAX_SECONDS = 480                  # past this the measuring stops and the defaults stay (about 4-5 minutes on a laptop)
-MAX_NEW = 128
+MAX_SECONDS = 480                  # the setup's budget: what does not fit in it is not tried (4-5 minutes on a laptop)
+ANSWER_S = 4.0                     # what one answer may take, within MIN_NEW and MAX_NEW tokens (32 tok/s: MAX_NEW)
+MIN_NEW, MAX_NEW = 32, 128
 PROMPTS = (
     "Write a Python function that merges two sorted lists into one sorted list, with a docstring and two tests.",
     "Explain in two paragraphs how a refrigerator moves heat from inside to outside.",
@@ -101,10 +108,11 @@ class Session:
     time, so two settings are compared prompt by prompt: a code prompt decodes much faster than prose, because more of
     its drafted tokens are accepted, and a median over mixed prompts moves with that alone)."""
 
-    def __init__(self, engine, ids_list, cancel: threading.Event | None = None):
+    def __init__(self, engine, ids_list, cancel: threading.Event | None = None, max_new: int = MAX_NEW):
         self.engine = engine
         self.ids_list = ids_list
         self.cancel = cancel
+        self.max_new = max_new
 
     def one(self, ids, tune: dict | None = None) -> float:
         """Decode tok/s for one prompt (0.0 when it gave too few tokens to say)."""
@@ -114,7 +122,7 @@ class Session:
         sampling = {"temperature": 0}
         if tune:
             sampling["strata_tune"] = tune
-        n = sum(1 for t in self.engine.generate(ids, MAX_NEW, sampling, ev) if t is not None)
+        n = sum(1 for t in self.engine.generate(ids, self.max_new, sampling, ev) if t is not None)
         if ev.is_set():
             raise Cancelled()
         ms = (self.engine.last or {}).get("decode_ms") or 0.0
@@ -148,17 +156,30 @@ class Session:
         return last
 
 
+def answer_tokens(tok_s: float | None) -> int:
+    """How many tokens an answer of the measurements has on a PC that writes at tok_s."""
+    return int(min(MAX_NEW, max(MIN_NEW, tok_s * ANSWER_S))) if tok_s else MAX_NEW
+
+
+def estimate_s(family: str, tok_s: float | None, load_s: float | None, drafter: bool = False) -> int | None:
+    """About how long a tuning with no budget takes on a PC that writes at tok_s and loads the model in load_s; None
+    when it can't say (llama.cpp's depends on what is on the GPU)."""
+    if not tok_s or not load_s or family not in ("qwen", "gemma4", "ik2"):
+        return None
+    threads, starts = 4 * 3, 1 + 4 + 1                  # (three thread counts and the default again; the model back)
+    rounds = threads
+    if family != "ik2":
+        values = len(PCIE_FRACS) - 1 if family == "qwen" else 1 + len(GEMMA_MTP_MIN_PS) - 1
+        rounds += 2 + values * SWEEP_PAIRS * 2 + CONFIRM_ROUNDS * 2
+    if drafter:
+        rounds, starts = rounds + 5, starts + 2
+    tokens = len(PROMPTS) * (MAX_NEW + (rounds - 1) * answer_tokens(tok_s))
+    return round(tokens / tok_s + 0.3 * len(PROMPTS) * rounds + starts * load_s)
+
+
 def ratios(a: list[float], b: list[float]) -> list[float]:
     """b over a, prompt by prompt (a prompt that failed on either side is left out)."""
     return [y / x for x, y in zip(a, b) if x > 0 and y > 0]
-
-
-def paired(s: Session, dflt: dict, cand: dict, flip: bool = False) -> tuple[list[float], list[float], list[float]]:
-    """The default and the candidate measured back to back (in that order, or the other one with flip): the expert
-    cache and the GPU's clock are as close as they get between the two.  Returns (default rates, candidate rates,
-    candidate/default per prompt)."""
-    d, c = s.rates_pair(dflt, cand, flip)
-    return d, c, ratios(d, c)
 
 
 def gain(r: list[float]) -> float:
@@ -357,10 +378,11 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
             cancel: threading.Event | None = None, drafter: dict | None = None) -> dict:
     """Every value is measured against the default right beside it, prompt by prompt; the best is confirmed in
     CONFIRM_ROUNDS more pairs (alternating which goes first) and kept only when it wins every one of them and its
-    gain is sure (sure_gain).  Past `budget_s` (when not None) the measuring stops and what was not confirmed stays
-    default.  When `cancel` is set, stops cleanly and raises Cancelled.  `drafter` (drafter_alternative's): the other
-    drafter measured first, by restart, between two runs of the current one; the knobs are then measured with the
-    drafter kept.  The result's "draft" names the other drafter when it is kept, else None."""
+    gain is sure (sure_gain).  With a `budget_s`, values that would not leave the time to confirm are not tried, and what
+    was not confirmed stays default.  When `cancel` is set, stops cleanly and raises Cancelled.  `drafter`
+    (drafter_alternative's): the other drafter measured first, by restart, between two runs of the current one; the
+    knobs are then measured with the drafter kept.  The result's "draft" names the other drafter when it is kept, else
+    None."""
     t0 = clock()
     report: dict = {"family": family}
     settings: dict = {}
@@ -375,6 +397,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
     # Pre-populate the expected steps from second 0 so the UI never jumps from 1 row to 7 after loading.
     steps: list[dict] = initial_steps(family, drafter=bool(drafter))
     rate_samples: list[float] = []                     # wall seconds per single Session.rates() call
+    answer_len: list = [None]                          # the tokens of each answer (answer_tokens), once known
     load_s_est = [0.0]
     work = {"done_units": 0, "total_units": 1, "done_restarts": 0, "total_restarts": 0,
             "baseline_tok_s": None, "best_tok_s": None, "best_gain": 1.0, "best_label": None, "current_tok_s": None}
@@ -388,6 +411,10 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
 
     def _avg_rate_s() -> float | None:
         return sum(rate_samples) / len(rate_samples) if rate_samples else None
+
+    def room(units: int, starts: int = 0) -> bool:
+        """Whether that many more rates() and engine starts fit in the budget, as long as those so far took."""
+        return budget_s is None or clock() - t0 + units * (_avg_rate_s() or 0.0) + starts * load_s_est[0] <= budget_s
 
     def _eta_s() -> float | None:
         avg = _avg_rate_s()
@@ -445,10 +472,15 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
         })
 
     def timed_rates(sess: Session, tune: dict | None = None) -> list[float]:
-        t_a = clock() if on_progress is not None else 0.0
+        first = answer_len[0] is None                  # (the first round of all says how long the answers are)
+        sess.max_new = answer_len[0] or MAX_NEW
+        t_a = clock()
         vals = sess.rates(tune)
-        if on_progress is not None:
-            rate_samples.append(max(0.0, clock() - t_a))
+        took = max(0.0, clock() - t_a)
+        if first:
+            answer_len[0] = answer_tokens(_med(vals))
+            took *= answer_len[0] / MAX_NEW
+        rate_samples.append(took)
         work["done_units"] += 1
         cur_st = next((x for x in steps if x["state"] == "run"), None)
         if cur_st is not None:
@@ -459,11 +491,12 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
         return vals
 
     def timed_paired(sess: Session, df: dict, ca: dict, flip: bool = False):
-        t_a = clock() if on_progress is not None else 0.0
-        d, c = sess.rates_pair(df, ca, flip)          # (prompt by prompt, alternating which goes first)
-        if on_progress is not None:
-            half = max(0.0, clock() - t_a) / 2.0
-            rate_samples.extend((half, half))
+        sess.max_new = answer_len[0] or MAX_NEW
+        own = lambda t: {k: v for k, v in t.items() if v != dflt.get(k)} or None   # noqa: E731 - (the defaults: unnamed)
+        t_a = clock()
+        d, c = sess.rates_pair(own(df), own(ca), flip)   # (prompt by prompt, alternating which goes first)
+        half = max(0.0, clock() - t_a) / 2.0
+        rate_samples.extend((half, half))
         work["done_units"] += 2
         cur_st = next((x for x in steps if x["state"] == "run"), None)
         if cur_st is not None:
@@ -479,10 +512,10 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
     if family != "qwen" or not drafter or not drafter.get("args"):
         drafter = None
     alt_args = apply(drafter["args"], {}, family) if drafter else None
-    t_load0 = clock() if on_progress is not None else t0
+    t_load0 = clock()
     eng = start_engine(base_args)
     live = [eng]                                       # the engine running now (the drafter step restarts it)
-    load_s_est[0] = max(1.0, (clock() - t_load0) if on_progress is not None else 1.0)
+    load_s_est[0] = max(1.0, clock() - t_load0)
     base_rate = None
     plan = plan_for(family, dict(getattr(eng, "info", {}) or {}))
     dflt = {k.key: k.default for k in plan.knobs}
@@ -587,12 +620,11 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                     emit("running")
                     close(live[0])
                     say(f"  Measuring the {oth_n} drafter (restarts the engine) ...")
-                    t_r0 = clock() if on_progress is not None else 0.0
+                    t_r0 = clock()
                     b1, b2, d_err = [], [], None
                     try:
                         live[0] = start_engine(alt_args)
-                        if on_progress is not None:
-                            load_s_est[0] = 0.5 * load_s_est[0] + 0.5 * max(1.0, clock() - t_r0)
+                        load_s_est[0] = 0.5 * load_s_est[0] + 0.5 * max(1.0, clock() - t_r0)
                         sd = Session(live[0], ids_list, cancel=cancel)
                         st_d.update(detail=f"Measuring the {oth_n} drafter…", sub_frac=0.2)
                         emit("running")
@@ -610,10 +642,9 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                     check()
                     st_d.update(detail=f"Measuring the {cur_n} drafter again…", sub_frac=0.6)
                     emit("running")
-                    t_r0 = clock() if on_progress is not None else 0.0
+                    t_r0 = clock()
                     live[0] = start_engine(base_args)
-                    if on_progress is not None:
-                        load_s_est[0] = 0.5 * load_s_est[0] + 0.5 * max(1.0, clock() - t_r0)
+                    load_s_est[0] = 0.5 * load_s_est[0] + 0.5 * max(1.0, clock() - t_r0)
                     work["done_restarts"] += 1
                     st_d["_done_restarts"] = 2
                     s = Session(live[0], ids_list, cancel=cancel)
@@ -672,13 +703,16 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                     st_k.update(state="run", detail="Starting…", sub_frac=0.0)
                     emit("running")
                     mine = []
-                    for v in knob.values:
-                        check()
+                    for i_v, v in enumerate(knob.values):
+                        check(budget=False)
+                        if not room(SWEEP_PAIRS * 2 + CONFIRM_ROUNDS * 2):   # (the time to confirm the best so far stays)
+                            report["out_of_time"] = "sweep"
+                            work["done_units"] += (len(knob.values) - i_v) * SWEEP_PAIRS * 2
+                            break
                         cand = dict(best, **{knob.key: v})
                         v_txt = "off" if knob.key == "cpu_lane" and not v else f"{v:g}"
                         r = []
                         for i in range(SWEEP_PAIRS):
-                            check()
                             st_k.update(detail=f"Testing {v_txt} — pass {i + 1} of {SWEEP_PAIRS}…",
                                         sub_frac=done_p / total_p)
                             emit("running")
@@ -709,6 +743,8 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                         st_k.update(state="done", detail=None, sub_frac=None,
                                     elapsed_s=round(clock() - t_k0) if on_progress is not None else None,
                                     result=f"Best: {top_txt} ({100 * (top[1] - 1):+.1f}%)", positive=True)
+                    elif not top:
+                        st_k.update(state="skip", detail=None, sub_frac=None, result="Skipped (no time left)")
                     else:
                         st_k.update(state="done", detail=None, sub_frac=None,
                                     elapsed_s=round(clock() - t_k0) if on_progress is not None else None,
@@ -722,7 +758,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                     t_c0 = clock() if on_progress is not None else 0.0
                     rounds, all_r, rate_d, rate_c = [], [], [], []
                     for i in range(CONFIRM_ROUNDS):
-                        check()
+                        check(budget=False)
                         st_c.update(state="run", detail=f"Round {i + 1} of {CONFIRM_ROUNDS} ({said(cand)})…",
                                     sub_frac=i / CONFIRM_ROUNDS)
                         emit("running")
@@ -771,24 +807,36 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
     # count is kept only when it beats both by more than MIN_GAIN, for sure (a restart's cache and clocks are never the
     # same)
     st_t = _step("threads")
-    if has_threads and "out_of_time" not in report and plan.restart_if(chosen):
+    w_seq = w_cands + [d_w]
+    if has_threads and plan.restart_if(chosen):
+        while len(w_seq) > 2 and not room(3 * len(w_seq), len(w_seq)):   # (fewer counts; one alone says nothing)
+            del w_seq[-2]
+            work["total_units"] -= 3
+            work["total_restarts"] -= 1
+            report["out_of_time"] = report.get("out_of_time") or "threads"
+    if has_threads and len(w_seq) > 2 and plan.restart_if(chosen):
         t_t0 = clock() if on_progress is not None else 0.0
         tuned = list(base_args)
         for f, v in settings.items():
             tuned = with_arg(tuned, f, v)
         by_workers: dict = {}
-        w_seq = w_cands + [d_w]
+        st_t.update(label=f"Test {plan.restart_label} ({' / '.join(str(w) for w in w_seq[:-1])})",
+                    _units=3 * len(w_seq), _restarts=len(w_seq))
         try:
             for idx, w in enumerate(w_seq):
-                check()
+                check(budget=False)
+                if 0 < idx < len(w_seq) - 1 and not room(6, 2):   # (its run and the default's second)
+                    report["out_of_time"] = report.get("out_of_time") or "threads"
+                    continue
+                if idx == len(w_seq) - 1 and len(by_workers) < 2:   # (no other count measured: nothing to compare)
+                    break
                 st_t.update(state="run", detail=f"Testing {w} {plan.restart_label} ({idx + 1} of {len(w_seq)})…",
                             sub_frac=idx / len(w_seq))
                 emit("running")
                 say(f"  Measuring with {w} {plan.restart_label} (restarts the engine) ...")
-                t_r0 = clock() if on_progress is not None else 0.0
+                t_r0 = clock()
                 e = start_engine(with_arg(tuned, plan.restart_flag, None if w == d_w else str(w)))
-                if on_progress is not None:
-                    load_s_est[0] = 0.5 * load_s_est[0] + 0.5 * max(1.0, clock() - t_r0)
+                load_s_est[0] = 0.5 * load_s_est[0] + 0.5 * max(1.0, clock() - t_r0)
                 work["done_restarts"] += 1
                 st_t["_done_restarts"] = st_t.get("_done_restarts", 0) + 1
                 try:

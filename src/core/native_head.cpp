@@ -1,5 +1,6 @@
 #include "strata/core/native_head.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/head2.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -12,7 +13,27 @@ namespace strata::core {
 
 NativeHead::~NativeHead() {
     if (scratch_) cudaFree(scratch_);
+    if (counts_) cudaFree(counts_);
     if (weights_) cudaFree(weights_);
+}
+
+bool NativeHead::two_pass(std::string& err) {
+    using namespace strata::kernels;
+    if (!loaded() || tiled_ || !head2_supported(type_, n_in_, n_out_, weights_)) {
+        err = "it is not a Q6_K or Q5_K matrix 2048 wide";
+        return false;
+    }
+    void* counts = nullptr;
+    if (cudaMalloc(&counts, head2_count_bytes()) != cudaSuccess ||
+        cudaMemset(counts, 0, head2_count_bytes()) != cudaSuccess) {
+        err = cudaGetErrorString(cudaGetLastError());
+        if (counts != nullptr) cudaFree(counts);
+        return false;
+    }
+    counts_ = counts;
+    head2_layout(type_, weights_, weights_, n_out_, nullptr);
+    tiled_ = true;
+    return true;
 }
 
 bool NativeHead::load(const std::string& path, int64_t n_in, int64_t n_out, std::string& err) {
@@ -79,7 +100,10 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         return false;
     }
     try {
-        if (type_ == 13) {
+        if (tiled_) {   // (every word gets its exact score)
+            strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
+            strata::kernels::head2_logits(type_, weights_, scratch_, logits, n_out_, 1, nullptr, n_out_, counts_, stream);
+        } else if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);

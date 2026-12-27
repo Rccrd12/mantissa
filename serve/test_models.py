@@ -457,6 +457,15 @@ class Page(Served):
                 time.sleep(0.05)
             self.assertEqual((st["phase"], st["frac"]), ("done", 1.0))
 
+    def test_how_long_a_tuning_takes_here(self):
+        self.assertIsNone(self.svc.tune_estimate())                           # (no answer yet)
+        for v in (9.0, 40.0, 41.0, 39.0):
+            self.svc.history.append({"decode_tok_s": v, "output_tokens": 200})
+        self.svc.history.append({"decode_tok_s": 500.0, "output_tokens": 3})  # (too short to say)
+        with mock.patch.object(self.svc, "expected_load_s", return_value=20.0):
+            s, b = self.req("GET", "/api/models")
+        self.assertTrue(5 * 60 < b["tune_s"] < 9 * 60, b["tune_s"])
+
     def test_the_last_tuning_is_listed(self):
         import threading
         import setup as SU
@@ -1064,6 +1073,27 @@ class Quants(Served):
         self.assertEqual(s, 400)
         self.assertIn("pack", b["error"]["message"])
 
+    def test_switch_takes_the_old_quants_tuning_out(self):
+        import setup as SU
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] = M.set_flag(M.set_flag(M.drop_flag(cfg["args"], "--pcie-frac"), "--pool-workers", "4"),
+                                 "--pcie-frac", "0.35")
+        cfg["installer"]["tuned"] = {"date": "x", "time": 1, "settings": {"--pcie-frac": "0.35"}, "changed": []}
+        self.cfg.write_text(json.dumps(cfg))
+        with mock.patch.object(SU, "saved_calibration", return_value=None):
+            s, _ = self.req("POST", "/api/models/switch", {"quant": "qwen4-35b-iq4_xs"})
+        self.assertEqual(s, 202)
+        now = json.loads(self.cfg.read_text())
+        self.assertEqual((M.flag(now["args"], "--pcie-frac"), M.flag(now["args"], "--pool-workers")), (None, "4"))
+        self.assertNotIn("tuned", now["installer"])
+        # one tuned here before: its own values come back, and those set by hand stay
+        self.cfg.write_text(json.dumps(cfg))
+        with mock.patch.object(SU, "saved_calibration",
+                               return_value={"settings": {"--pcie-frac": "0.55", "--pool-workers": "6"}}):
+            self.req("POST", "/api/models/switch", {"quant": "qwen4-35b-iq4_xs"})
+        now = json.loads(self.cfg.read_text())
+        self.assertEqual((M.flag(now["args"], "--pcie-frac"), M.flag(now["args"], "--pool-workers")), ("0.55", "4"))
+
     def test_switch_points_the_config_at_it_and_keeps_every_setting(self):
         before = json.loads(self.cfg.read_text())
         s, b = self.req("POST", "/api/models/switch", {"quant": "qwen4-35b-iq4_xs"})
@@ -1207,6 +1237,16 @@ class Quants(Served):
         with self.assertRaisesRegex(ValueError, "DFlash 2"):
             M.apply(cfg, {"draft": "auto"})
 
+    def test_a_file_on_this_pc_shows_its_quant_not_its_path(self):
+        for fam, exe, f, want in (("gemma4", "mantissa-gemma4.exe", "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf", "UD-Q4_K_XL"),
+                                  ("moe", "mantissa-gemma4.exe", "GLM-4.7-Flash-UD-Q4_K_XL.gguf", "UD-Q4_K_XL"),
+                                  ("llama", "llama-server.exe", "Qwen3.5-9B-Q4_K_M.gguf", "Q4_K_M"),
+                                  ("ik2", "mantissa-ik2.exe", "MyMix.gguf", "MyMix")):
+            key = "C:\\Users\\someone\\models\\" + f
+            cfg = {"exe": exe, "args": ["--model", key], "installer": {"family": fam, "quant": key}}
+            self.assertEqual(M.quant_label(cfg, Path(f"mantissa-{fam}.json")), want)
+            self.assertNotIn("someone", M.mantissa_quants.config_label(cfg))
+
     def test_quant_label_reads_manifest_written_after_start(self):
         """A Qwen model added by the setup subprocess writes its manifest into tools/qwen after the server started:
         listing() and quant_label() register it immediately instead of showing the raw qwen4-35b-hf-... key."""
@@ -1266,6 +1306,61 @@ class Quants(Served):
         with mock.patch.object(M, "qwen_manifest", return_value={}):   # (its manifest not readable: no choices, no error)
             q = {"id": "qwen4-35b-iq4_xs", "model": "qwen4-35b-a3b", "bytes": 5, "can_switch": True}
             self.assertEqual(M.quant_options(self.d, q)["parts"], {"model": 5})
+
+
+class OnLlamaCpp(Served):
+    """The picker's Engine: a model with an engine of its own switched to llama.cpp and back, each engine's settings kept."""
+
+    def setUp(self):
+        super().setUp()
+        from tools import test_engine_choice as TE
+        TE.llama_here(self, self.d, options={"--mlock"})
+        self.make = lambda name, **kw: TE.qwen(self.d / "models", name, **kw)
+        self.TQ = TE.TQ2_T
+        self.mine = self.config("mantissa-qwen4-mine.json", "Qwen4-Q4_K_S")
+
+    def config(self, file, name, **kw):
+        p = self.d / file
+        p.write_text(json.dumps(self.make(name, **kw)))
+        M.own_defaults(p)                                       # (its sampling, which a switch would write)
+        return p
+
+    def listed(self, p):
+        return next(m for m in self.req("GET", "/api/models")[1]["models"] if m["file"] == p.name)
+
+    def test_there_and_back(self):
+        was, plan = json.loads(self.mine.read_text()), M.delete_plan(self.d, self.mine)
+        m = self.listed(self.mine)
+        self.assertEqual((m["engine"], m["engines"]["llama"]["why"], m["settings"]["draft"]), ("mantissa", None, "mtp"))
+        s, b = self.req("POST", "/api/models/switch", {"file": self.mine.name, "settings": {"engine": "llama", "draft": "mtp",
+                                                                                            "images": False}})
+        self.assertEqual((s, b["to"]), (202, self.mine.name), b)
+        cfg = json.loads(self.mine.read_text())
+        self.assertEqual({k: v for k, v in cfg.items() if k != "llama"}, was)
+        self.assertEqual((cfg["llama"]["on"], cfg["llama"]["images"]), (True, False))
+        m = self.listed(self.mine)
+        self.assertEqual((m["family"], m["engine"], m["choices"]["experts"], m["choices"]["draft"]), ("qwen", "llama", True, ["mtp", "none"]))
+        self.assertEqual((m["settings"]["draft"], m["settings"]["images"], m["settings"]["context"]), ("mtp", False, 65536))
+        self.assertIn("draft-mtp", m["command"]["args"])
+        s, b = self.req("POST", "/api/models/settings", {"file": self.mine.name, "settings": {"kv": "q8_0", "more": "--mlock"}})
+        self.assertEqual(s, 202, b)
+        self.assertEqual(M.settings_of(json.loads(self.mine.read_text()))["more"], "--mlock")
+        for bad in ({"more": "--mlok"}, {"more": "--port 1"}, {"cache_gb": 3}):
+            self.assertEqual(self.req("POST", "/api/models/settings", {"file": self.mine.name, "settings": bad})[0], 400, bad)
+        self.assertEqual(M.delete_plan(self.d, self.mine), plan)
+        s, _ = self.req("POST", "/api/models/switch", {"file": self.mine.name, "settings": {"engine": "mantissa"}})
+        cfg = json.loads(self.mine.read_text())
+        self.assertEqual((s, {k: v for k, v in cfg.items() if k != "llama"}), (202, was))
+        m = self.listed(self.mine)
+        self.assertEqual((m["engine"], m["settings"]["kv"], m["engines"]["llama"]["now"]), ("mantissa", "int8", {"draft": "mtp", "images": False}))
+
+    def test_what_it_cannot_run_is_refused(self):
+        gyro = self.config("mantissa-qwen4-gyro.json", "Qwen4-Gyro-S", types=self.TQ)
+        was = gyro.read_text()
+        self.assertIn("Gyro", self.listed(gyro)["engines"]["llama"]["why"])
+        for engine in ("llama", "vllm"):
+            s, _ = self.req("POST", "/api/models/switch", {"file": gyro.name, "settings": {"engine": engine}})
+            self.assertEqual((s, gyro.read_text()), (400, was))
 
 
 class Picked(Served):

@@ -30,7 +30,7 @@ What to expect: on an 8 GB RTX 5070 Laptop with 32 GB of RAM, Qwen4-35B-A3B GSQ-
 | **The defaults are not the best for this PC.** | Measure them (below). |
 
 **Tuning for this PC.** On the Models page, press **Tune for this PC** on the running model, next to Engine
-settings (or Tune now inside them): Mantissa closes the model, measures for about 5 minutes and starts again
+settings (or Tune now inside them): Mantissa closes the model, measures for 5 to 12 minutes and starts again
 with what it kept. It measures the settings that depend on the PC (Qwen4: the PCIe share, the drafter's floor and the
 CPU threads; Gemma 4: the CPU lane; Inkling: its threads) and keeps a value only when it beats the default every time.
 When it is back, the page shows what was tried, what changed and the speed against the defaults; **Undo this tuning** puts back
