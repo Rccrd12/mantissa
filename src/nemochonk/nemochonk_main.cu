@@ -5087,9 +5087,15 @@ int main(int argc, char** argv) {
             progress(p);
         }
         e.pos_row.clear();   // (img_rows ends with the request; generated positions are text)
-        e.prompt_done((int) (ctx_ids.size() - from));
-        const double t1 = now_s();
+        // the cache put in order for the answer (some 0.1 s, the prompt's time): its first token goes out before
+        double t1 = 0;
+        const auto settle = [&] {
+            if (t1 > 0) return;
+            e.prompt_done((int) (ctx_ids.size() - from));
+            t1 = now_s();
+        };
         if (cancelled) {
+            settle();
             ctx_ids.clear();
             e.reset();
             std::printf("DONE 0 %zu %.1f 0 cancel 0 0 0\n", ids.size(), (t1 - t0) * 1e3);
@@ -5171,6 +5177,7 @@ int main(int argc, char** argv) {
             // (each step emits the guesses the sampler agrees with and one token more)
             int a = sample(e.h_logits.data());
             emit(a);
+            settle();
             e.guess_start(ctx_ids.data(), ctx_ids.size(), eos);
             bool fed_extra = false;   // (the trunk ran tokens not emitted: the conversation can't go on from it)
             while (true) {
@@ -5201,6 +5208,7 @@ int main(int argc, char** argv) {
                 if (stop_flag) { reason = "cancel"; break; }
                 const int t = sample(e.h_logits.data());
                 emit(t);
+                settle();
                 if (is_eos(t)) { reason = "stop"; break; }
                 if (n_out < max_new) {
                     if ((int) ctx_ids.size() >= e.max_ctx) { reason = "length"; break; }
@@ -5210,6 +5218,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        settle();
         const double t2 = now_s();
         e.report();
         e.picks_save();
