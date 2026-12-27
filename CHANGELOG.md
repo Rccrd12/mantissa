@@ -44,7 +44,8 @@ buffers are lent by the expert cache. On unsloth's `UD-IQ2_XXS` it writes 35 tok
 setup now gives the CPU part 8 threads instead of 12.
 
 **Mistral 5 Nano writes twice as fast on an RTX 50, and its answers start sooner.** On 27 December, with MTP: 76 tok/s
-instead of 32 with `Gyro-S`, 75 instead of 37 with unsloth's `UD-IQ2_XXS`. With `Gyro-S` the first word of a short question
+instead of 32 with `Gyro-S`, 75 instead of 37 with unsloth's `UD-IQ2_XXS`. That is the engine alone: in the app, with
+pictures on, `Gyro-S` writes 71 tok/s with 21 GB of RAM free at the start and 65 with 17. The first word of a short question
 comes in 0.2 s instead of 0.5, after a 6,000-token prompt in 4.2 s instead of 6.3, after 60,000 in 45 s instead of 61. A
 token's work goes to the GPU as one list, the experts the card can't hold wait in RAM where the GPU reads part of them
 by itself, and a laptop's CPU leaves the GPU more of the power they share. Mistral now keeps those experts in RAM of its
