@@ -273,6 +273,29 @@
     // the RAM other programs could take now, and be promised
     static double store_free_gb() { return std::min(g4cpu::free_ram_bytes(), g4cpu::free_commit_bytes()) / 1073741824.0; }
 
+    // `bytes` of RAM the GPU reads itself, nullptr: none; q: as the GPU addresses them.  Its pages touched by a few threads and
+    // then handed to the driver: 14 GB in 0.5 s on the laptop where cudaHostAlloc, which does it all on one, takes 2.3 and
+    // keeps every other CUDA call waiting
+    static uint8_t* store_pinned(size_t bytes, void*& q) {
+        auto* p = (uint8_t*) ::operator new(bytes, std::align_val_t(4096), std::nothrow);
+        if (!p) return nullptr;
+        constexpr int nt = 8;
+        std::vector<std::thread> th;
+        for (int t = 0; t < nt; ++t)
+            th.emplace_back([&, t] {
+                for (size_t o = bytes / 4096 * t / nt * 4096, end = bytes / 4096 * (t + 1) / nt * 4096; o < end; o += 4096)
+                    *(volatile uint8_t*) (p + o) = 0;
+            });
+        for (auto& t : th) t.join();
+        if (cudaHostRegister(p, bytes, cudaHostRegisterMapped) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ::operator delete(p, std::align_val_t(4096));
+            return nullptr;
+        }
+        CK(cudaHostGetDevicePointer(&q, p, 0));
+        return p;
+    }
+
     void store_init() {
         const char* v = std::getenv("NEMO_LINK");
         if (!v || !*v) v = "auto";
@@ -306,13 +329,13 @@
         std::vector<const uint8_t*> as_gpu;
         int chunks = 0;
         for (; chunks + 1 <= std::min(gb, left) && store.at.size() < all; ++chunks) {
-            void *p = nullptr, *q = nullptr;
-            if (cudaHostAlloc(&p, chunk, cudaHostAllocMapped) != cudaSuccess) { (void) cudaGetLastError(); break; }
-            CK(cudaHostGetDevicePointer(&q, p, 0));
+            void* q = nullptr;
+            uint8_t* p = store_pinned(chunk, q);
+            if (!p) break;
             const nemo::Places in = nemo::deal_places(sizes, chunk, all - store.at.size());
             store.pieces.push_back({p, (int) store.at.size(), in.n(), true, chunk});
             for (int i = 0; i < in.n(); ++i) {
-                store.at.push_back((uint8_t*) p + in.at[i]);
+                store.at.push_back(p + in.at[i]);
                 as_gpu.push_back((const uint8_t*) q + in.at[i]);
                 store.cls.push_back(in.cls[i]);
             }
@@ -681,8 +704,8 @@
         if (!closing) store_close(store_free_gb());
     }
     void store_release(ExpertStore::Piece& c) {
-        if (c.pinned) CK(cudaFreeHost(c.p));
-        else ::operator delete(c.p, std::align_val_t(4096));
+        if (c.pinned) CK(cudaHostUnregister(c.p));
+        ::operator delete(c.p, std::align_val_t(4096));
         c.gone = true;
     }
     // no expert in the last pieces any more, as many as bring what is free back to NEMO_LINK_FREE
@@ -755,22 +778,16 @@
     }
     // a piece given back, taken again: its entries are free
     void store_reopen(ExpertStore::Piece& c) {
-        void *p = nullptr, *q = nullptr;
-        if (!c.pinned) {
-            p = store_plain();
-        } else if (cudaHostAlloc(&p, c.bytes, cudaHostAllocMapped) != cudaSuccess) {
-            (void) cudaGetLastError();
-            p = nullptr;
-        }
+        void* q = nullptr;
+        uint8_t* p = c.pinned ? store_pinned(c.bytes, q) : store_plain();
         if (!p) {
             store.calm = -60;   // (not before a minute)
             return;
         }
-        if (c.pinned) CK(cudaHostGetDevicePointer(&q, p, 0));
         std::vector<const uint8_t*> as_gpu;
         for (int i = c.first; i < c.first + c.n; ++i) {
             const size_t at = (size_t) (store.at[i] - (uint8_t*) c.p);
-            store.at[i] = (uint8_t*) p + at;
+            store.at[i] = p + at;
             as_gpu.push_back((const uint8_t*) q + at);
             store.cls[i] = store.was[i];
             store.key[i] = -1;
