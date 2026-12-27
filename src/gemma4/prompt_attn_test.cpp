@@ -2,7 +2,8 @@
 // block's threads are fibers that meet at the barriers, a tensor core's product is computed from what the 32 lanes
 // hold, and an asynchronous copy lands only when it is waited for (its place holds NaNs until then, as all of shared
 // memory at a block's start).  Against the attention written plainly in FP64: heads of 64 to 512, grouped heads,
-// a sliding window over a ring, a sink, MLA's latent rows with their rope keys, prompts that do not fill their last block.
+// a sliding window over a ring, a sink, MLA's latent rows with their rope keys, prompts that do not fill their last block,
+// and the values written in the queries' place.
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -112,6 +113,12 @@ static void mma(float* c, const uint32_t* a, const uint32_t* b) {
     }
     emu::warp_barrier();
 }
+static void mma16(uint32_t* c, const uint32_t* a, const uint32_t* b) {   // (c + the products, rounded once)
+    float f[4] = {half_f((uint16_t) c[0]), half_f((uint16_t) (c[0] >> 16)), half_f((uint16_t) c[1]), half_f((uint16_t) (c[1] >> 16))};
+    mma(f, a, b);
+    c[0] = h2_bits(f[0], f[1]);
+    c[1] = h2_bits(f[2], f[3]);
+}
 static void copy16(void* to, const void* from, bool valid) {
     emu::Copy c;
     c.to = to;
@@ -211,7 +218,7 @@ static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, b
                 run_block(D / 2, [&] {
                     g4pa::Dec dec;
                     dec.part = part.data(), dec.pos = &dpos, dec.n = split, dec.last = pos0 + last, dec.scale = scale;
-                    g4pa::k_prompt_attn<D, DR, true, true>({q.data(), tok, head}, K.data(), DR ? nullptr : V.data(),
+                    g4pa::k_prompt_attn<D, DR, false, true>({q.data(), tok, head}, K.data(), DR ? nullptr : V.data(),
                                                            {nullptr, 0, 0}, T, Hq, Hk, hb, pos0 - dpos, window, ring, nullptr,
                                                            {q2.data(), (size_t) DR, (size_t) T * DR}, K2.data(), dec);
                 });
@@ -233,16 +240,24 @@ static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, b
                 out[(size_t) t * tok + (size_t) h * head + d] = o / l;
             }
         }
-    for (int y = 0; split == 0 && y < Hq / hb; ++y)
-        for (int x = 0; x < (T + tb - 1) / tb; ++x) {
-            emu::block_idx = {x, y, 0};
-            run_block(D / 2, [&] {
-                g4pa::k_prompt_attn<D, DR>({q.data(), tok, head}, K.data(), DR ? nullptr : V.data(),
-                                           {out.data(), tok, head}, T, Hq, Hk, hb, pos0, window, ring,
-                                           with_sinks ? sinks.data() : nullptr,
-                                           {q2.data(), (size_t) DR, (size_t) T * DR}, K2.data());
-            });
-        }
+    const auto prompt = [&](const float* from, float* to) {
+        for (int y = 0; y < Hq / hb; ++y)
+            for (int x = 0; x < (T + tb - 1) / tb; ++x) {
+                emu::block_idx = {x, y, 0};
+                run_block(D / 2, [&] {
+                    g4pa::k_prompt_attn<D, DR>({from, tok, head}, K.data(), DR ? nullptr : V.data(), {to, tok, head}, T, Hq,
+                                               Hk, hb, pos0, window, ring, with_sinks ? sinks.data() : nullptr,
+                                               {q2.data(), (size_t) DR, (size_t) T * DR}, K2.data());
+                });
+            }
+    };
+    bool same = true;   // (the values in the queries' place: the same bits)
+    if (split == 0) {
+        prompt(q.data(), out.data());
+        std::vector<float> in_place = q;
+        prompt(in_place.data(), in_place.data());
+        same = std::memcmp(in_place.data(), out.data(), out.size() * 4) == 0;
+    }
     double worst = 0, largest = 0;
     bool nan = false;
     for (int t = 0; t < T; ++t)
@@ -273,10 +288,10 @@ static bool one(int T, int Hq, int Hk, int hb, int pos0, int window, int ring, b
                 largest = std::max(largest, std::fabs(o));
             }
         }
-    const bool ok = !nan && worst < 2e-3 * largest;
-    std::printf("%s D %3d + %2d, T %3d at %4d, heads %2d / %d (%d a block), window %3d, ring %4d, splits %2d%s: off by %.1e of %.2f%s\n",
+    const bool ok = !nan && worst < 2e-3 * largest && same;
+    std::printf("%s D %3d + %2d, T %3d at %4d, heads %2d / %d (%d a block), window %3d, ring %4d, splits %2d%s: off by %.1e of %.2f%s%s\n",
                 ok ? "ok  " : "BAD ", D, DR, T, pos0, Hq, Hk, hb, window, ring, split, with_sinks ? ", a sink" : "", worst, largest,
-                nan ? ", NaNs" : "");
+                nan ? ", NaNs" : "", same ? "" : ", not the same in place");
     return ok;
 }
 
