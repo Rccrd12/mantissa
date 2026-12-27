@@ -43,9 +43,11 @@ __device__ __forceinline__ float mmvf_warp_sum(float value) {
 
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
-                                    float* __restrict__ y, int n_in) { STRATA_PDL_ENTRY();
+                                    float* __restrict__ y, int n_in) { STRATA_PDL_WEIGHTS_FIRST();
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
+    strata::kernels::pdl::ahead(row, (size_t) n_in * 2, t, BLOCK_SIZE);
+    STRATA_PDL_ENTRY();
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     const float2* inputs2 = reinterpret_cast<const float2*>(x);
     __shared__ float partials[32];
@@ -76,9 +78,11 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
 template <int BLOCK_SIZE, int NT>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
-                                          float* __restrict__ y, int64_t ldy, int n_in, int n_tok) { STRATA_PDL_ENTRY();
+                                          float* __restrict__ y, int64_t ldy, int n_in, int n_tok) { STRATA_PDL_WEIGHTS_FIRST();
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
+    strata::kernels::pdl::ahead(row, (size_t) n_in * 2, t, BLOCK_SIZE);
+    STRATA_PDL_ENTRY();
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     __shared__ float partials[NT][32];
     if constexpr (BLOCK_SIZE > 32) {

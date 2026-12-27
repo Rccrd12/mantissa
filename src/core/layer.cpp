@@ -472,6 +472,10 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     }
     return p;
 }
+bool g_kv_vram_grow = false;
+bool kv_vram_grows(const KvPlan& p, int64_t ring_cells) { return g_kv_vram_grow && p.mode == 0 && ring_cells >= 0; }
+/// The native kernels work the rotation out themselves; only the scalar paths (native off) read a table of it.
+bool rope_table_read() { return !strata::kernels::native_rope_enabled() || !strata::kernels::native_qsa_indexer_enabled(); }
 uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8) {
     if (hybrid) {   // K8V4: the INT8 K half (codes + scales) plus the Q4_0 V half (kv_q4.hpp's rotation)
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;
@@ -494,15 +498,16 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
-    n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
-                       g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
+    if (!kv_vram_grows(p, ring_cells))   // (else they have memory of their own: VramGrow)
+        n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
+                           g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
+    if (!kv_vram_grows(p, ring_cells)) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;   // pooled
     n += 16;                                                                   // block_pos
-    if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
+    if (with_rope && rope_table_read()) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
     n += strata::kernels::qsa_step_bytes();                                    // step
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
@@ -651,6 +656,115 @@ bool grow_to(HostGrow& g, int64_t cells, std::string& err) {
 }  // namespace
 
 
+// ================================ K/V IN VRAM THAT GROWS WITH THE SEQUENCE ================================
+//
+// With every cell in VRAM a 128K context takes ~1 GiB of Qwen4 35B-A3B (11 layers, the K/V at 4 bits and the indexer's
+// keys) from the first token of a chat that will rarely reach them: on an 8 GB card, one expert in four.  Here
+// each pool is a reserved range of addresses backed from its start as far as the sequence reaches, a granule (2 MiB,
+// ~7,300 cells) at a time, and what is not backed is the expert cache's (generate.cpp gives it back as the sequence
+// grows: ExpertCache::give_head).  The addresses never change, so the captured graphs see the same pools.
+namespace {
+struct VramGrow {
+    CUdeviceptr base = 0;
+    uint64_t total = 0;               // the range
+    int n = 0;                        // pools: K, V (and their scales under INT8), then the indexer's keys
+    uint64_t off[5] = {}, per_block[5] = {}, cap[5] = {}, mapped[5] = {};
+    int64_t more[5] = {};             // blocks past the last cell's (the indexer writes its spare key after the last block)
+    int64_t pages = 0, page_size = 0;
+    size_t gran = 0;
+    CUmemAllocationProp prop{};
+    CUmemAccessDesc acc{};
+    uint64_t want(int i, int64_t cells) const {
+        const int64_t blocks = std::min<int64_t>(pages, (std::max<int64_t>(cells, 0) + page_size - 1) / page_size);
+        return std::min(round_up((uint64_t) (blocks + more[i]) * per_block[i], gran), cap[i]);
+    }
+    int64_t cells() const {
+        int64_t b = pages;
+        for (int i = 0; i < n; ++i) b = std::min(b, (int64_t) (mapped[i] / per_block[i]) - more[i]);
+        return b * page_size;
+    }
+};
+
+const char* vram_grow_open(VramGrow& v, int dev) {
+    const HostVmm& h = host_vmm();
+    if (!h.ok) return "the driver has no virtual memory API";
+    CUdevice cd = 0;
+    int vmm = 0;
+    if (h.dev_get(&cd, dev) != CUDA_SUCCESS || h.attr(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cd) != CUDA_SUCCESS || !vmm)
+        return "the GPU has no virtual memory management";
+    v.prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    v.prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    v.prop.location.id = cd;
+    v.acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    v.acc.location.id = cd;
+    v.acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (h.gran(&v.gran, &v.prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || v.gran == 0) return "no allocation granularity";
+    return nullptr;
+}
+
+bool vram_grow_to(VramGrow& v, int64_t cells, std::string& err) {
+    const HostVmm& h = host_vmm();
+    for (int i = 0; i < v.n; ++i)
+        for (const uint64_t want = v.want(i, cells); v.mapped[i] < want; v.mapped[i] += v.gran) {   // (one mapping a granule: qsa_kv_vram_drop)
+            const CUdeviceptr at = v.base + v.off[i] + v.mapped[i];
+            CUmemGenericAllocationHandle m{};
+            const CUresult r = h.create(&m, v.gran, &v.prop, 0);
+            bool ok = r == CUDA_SUCCESS;
+            if (ok) {
+                ok = h.map(at, v.gran, 0, m, 0) == CUDA_SUCCESS;
+                h.release(m);   // (the mapping keeps the memory)
+                if (ok && h.access(at, v.gran, &v.acc, 1) != CUDA_SUCCESS) { h.unmap(at, v.gran); ok = false; }
+            }
+            if (!ok) {
+                cudaGetLastError();
+                err = "no VRAM for the context's cells up to " + std::to_string(cells) + " (" + std::to_string((int) r) + ")";
+                return false;
+            }
+            cudaMemset((void*) (uintptr_t) at, 0, v.gran);
+        }
+    return true;
+}
+}  // namespace
+
+const char* qsa_kv_vram_grow(bool on) {
+    g_kv_vram_grow = false;
+    if (!on) return nullptr;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    VramGrow v;
+    if (const char* why = vram_grow_open(v, dev); why != nullptr) return why;
+    g_kv_vram_grow = true;
+    return nullptr;
+}
+
+int64_t qsa_kv_vram_cells(const QsaState& st) {
+    return st.vram_grow != nullptr ? std::min(st.max_cells, static_cast<const VramGrow*>(st.vram_grow)->cells()) : st.max_cells;
+}
+
+uint64_t qsa_kv_vram_missing(const QsaState& st, int64_t cells) {
+    uint64_t b = 0;
+    if (const VramGrow* v = static_cast<const VramGrow*>(st.vram_grow); v != nullptr)
+        for (int i = 0; i < v->n; ++i) b += v->want(i, cells) > v->mapped[i] ? v->want(i, cells) - v->mapped[i] : 0;
+    return b;
+}
+
+bool qsa_kv_vram_reserve(const QsaState& st, int64_t cells, std::string& err) {
+    return st.vram_grow == nullptr || vram_grow_to(*static_cast<VramGrow*>(st.vram_grow), cells, err);
+}
+
+uint64_t qsa_kv_vram_drop(const QsaState& st, int64_t cells) {
+    VramGrow* v = static_cast<VramGrow*>(st.vram_grow);
+    if (v == nullptr) return 0;
+    uint64_t freed = 0;
+    for (int i = 0; i < v->n; ++i)
+        while (v->mapped[i] > v->want(i, std::max<int64_t>(cells, 1))) {
+            if (host_vmm().unmap(v->base + v->off[i] + v->mapped[i] - v->gran, v->gran) != CUDA_SUCCESS) return freed;
+            v->mapped[i] -= v->gran;
+            freed += v->gran;
+        }
+    return freed;
+}
+
 bool qsa_kv_host_reserve(const QsaState& st, int64_t cells, std::string& err) {
     if (st.host_grow == nullptr) return true;
     HostGrow& g = *static_cast<HostGrow*>(st.host_grow);
@@ -692,7 +806,52 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-    if (st.kv_hybrid) {
+    st.vram_grow = nullptr;
+    if (kv_vram_grows(p, ring_cells)) {
+        auto v = std::make_unique<VramGrow>();
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const uint64_t scales = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, block = (uint64_t) s.n_head_kv * s.page_size;
+        const auto pools = [&](std::initializer_list<uint64_t> row) {
+            v->n = 0;
+            v->total = 0;
+            for (const uint64_t r : row) {
+                v->per_block[v->n] = r * block;
+                v->more[v->n++] = 0;
+            }
+            v->per_block[v->n] = (uint64_t) s.idx_dim * 4 * s.page_size / s.idx_block;
+            v->more[v->n++] = (p.pooled_rows * s.idx_block + s.page_size - 1) / s.page_size - pages;
+            for (int i = 0; i < v->n; ++i) {
+                v->cap[i] = round_up((uint64_t) (pages + v->more[i]) * v->per_block[i], v->gran);
+                v->off[i] = v->total;
+                v->total += v->cap[i];
+            }
+        };
+        const char* why = vram_grow_open(*v, dev);
+        if (why == nullptr) {
+            if (st.kv_hybrid) pools({(uint64_t) s.head_dim, scales, q4_row});
+            else if (st.kv_q4) pools({q4_row, q4_row});
+            else if (st.kv_int8) pools({(uint64_t) s.head_dim, (uint64_t) s.head_dim, scales, scales});
+            else pools({(uint64_t) s.head_dim * 2, (uint64_t) s.head_dim * 2});
+            v->pages = pages;
+            v->page_size = s.page_size;
+        }
+        std::string gerr;
+        if (why != nullptr || host_vmm().reserve(&v->base, (size_t) v->total, 0, 0, 0) != CUDA_SUCCESS || !vram_grow_to(*v, 1, gerr)) {
+            std::fprintf(stderr, "mantissa: the context's K/V cannot grow in VRAM: %s\n", why != nullptr ? why : gerr.empty() ? "cuMemAddressReserve" : gerr.c_str());
+            return 0;
+        }
+        uint8_t* b = (uint8_t*) (uintptr_t) v->base;
+        if (st.kv_hybrid) { st.k_q = (int8_t*) b; st.k_scale = (uint16_t*) (b + v->off[1]); st.v_q4 = b + v->off[2]; }
+        else if (st.kv_q4) { st.k_q4 = b; st.v_q4 = b + v->off[1]; }
+        else if (st.kv_int8) {
+            st.k_q = (int8_t*) b;
+            st.v_q = (int8_t*) (b + v->off[1]);
+            st.k_scale = (uint16_t*) (b + v->off[2]);
+            st.v_scale = (uint16_t*) (b + v->off[3]);
+        } else { st.k_pool = (uint16_t*) b; st.v_pool = (uint16_t*) (b + v->off[1]); }
+        st.vram_grow = v.release();   // lives as long as the process
+    } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
         st.v_q4 = c.take<uint8_t>(rows * q4_row);
@@ -726,12 +885,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    if (const VramGrow* v = static_cast<const VramGrow*>(st.vram_grow); v != nullptr)
+        st.idx_pooled = (float*) (uintptr_t) (v->base + v->off[v->n - 1]);
+    else
+        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
     st.idx_block_pos = c.take<int32_t>(1);
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
-    } else {
+    } else if (rope_table_read()) {
         st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
         st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
     }
@@ -847,7 +1009,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
-    if (share_rope == nullptr) {
+    if (share_rope == nullptr && rope_table_read()) {
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
         strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::qsa_freq_base(), (int) max_cells,
                                           hc.data(), hs.data());
@@ -872,7 +1034,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
-    const size_t rows = (size_t) st.n_slots * s.n_head_kv * s.page_size;
+    const int64_t blocks = st.vram_grow != nullptr ? static_cast<const VramGrow*>(st.vram_grow)->cells() / s.page_size : st.n_slots;
+    const size_t rows = (size_t) std::min(blocks, st.n_slots) * s.n_head_kv * s.page_size;
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
         cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
@@ -895,7 +1058,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    size_t keys = (size_t) st.idx_pooled_rows * s.idx_dim * 4;
+    if (const VramGrow* v = static_cast<const VramGrow*>(st.vram_grow); v != nullptr) keys = std::min<size_t>(keys, (size_t) v->mapped[v->n - 1]);
+    cudaMemsetAsync(st.idx_pooled, 0, keys, cs);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
