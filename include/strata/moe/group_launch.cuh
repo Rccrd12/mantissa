@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace strata::moe {
 
@@ -51,24 +52,30 @@ struct GroupLayer {
     float* sum = nullptr;                        // [T][n_embd]: added to
 };
 
-// Group g, its experts' weights from w on.  act(rows): l.hidden [rows][n_ff] from l.up [rows][n_up], on stream s
-template <class Act>
-void run_group(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const Group& g, const uint8_t* w, Act&& act, cudaStream_t s) {
+// Group g.  weights(down): its experts' up or down matrices, l.stride apart, asked for just before their product.
+// act(rows): l.hidden [rows][n_ff] from l.up [rows][n_up], on stream s
+template <class Weights, class Act>
+void run_group_of(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const Group& g, Weights&& weights, Act&& act, cudaStream_t s) {
     namespace mq = strata::prefill::mmq;
     mq::Product pr;
     pr.n = g.n; pr.bounds = l.ints + g.bnd; pr.ids = l.ids; pr.total_rows = g.rows; pr.max_rows = g.most;
     pr.expert_bytes = l.stride; pr.tile_rows = g.tile;
     mq::quantize(l.x, l.tok + g.at, l.xq, l.up_type, l.n_embd, l.n_embd, g.rows, s);
-    pr.w = w; pr.type = l.up_type; pr.w_rows = l.n_up; pr.w_cols = l.n_embd;
+    pr.w = weights(false); pr.type = l.up_type; pr.w_rows = l.n_up; pr.w_cols = l.n_embd;
     pr.xq = l.xq; pr.dst = l.up; pr.ld_dst = l.n_up;
     ctx.run(pr, s);
     act(g.rows);
     mq::quantize(l.hidden, nullptr, l.hq, l.down_type, l.n_ff, l.n_ff, g.rows, s);
-    pr.w = w + l.down_at; pr.type = l.down_type; pr.w_rows = l.n_embd; pr.w_cols = l.n_ff;
+    pr.w = weights(true); pr.type = l.down_type; pr.w_rows = l.n_embd; pr.w_cols = l.n_ff;
     pr.xq = l.hq; pr.dst = l.down; pr.ld_dst = l.n_embd;
     ctx.run(pr, s);
     k_group_add<<<g.n_tok, GROUP_BLOCK, 0, s>>>(l.down, l.ints + g.tok, l.ints + g.tok + g.n_tok, l.row + g.at, l.wt + g.at,
                                                 l.sum, l.n_embd);
+}
+// Group g, its experts' weights from w on
+template <class Act>
+void run_group(strata::prefill::mmq::Context& ctx, const GroupLayer& l, const Group& g, const uint8_t* w, Act&& act, cudaStream_t s) {
+    run_group_of(ctx, l, g, [&](bool down) { return w + (down ? l.down_at : 0); }, std::forward<Act>(act), s);
 }
 
 }  // namespace strata::moe

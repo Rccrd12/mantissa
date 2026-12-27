@@ -830,7 +830,8 @@ struct RowBufs {
     float *g_t3 = nullptr, *g_t4 = nullptr, *g_w = nullptr;
     int *g_tok = nullptr, *g_grp = nullptr;   // (g_grp: each group's bounds, tokens, first rows and rows)
     uint8_t *mq_x = nullptr, *mq_h = nullptr;   // an expert's tokens, then its hidden rows, as MMQ's q8_1 blocks
-    uint8_t* tq_q8 = nullptr;                   // (Gyro's: a matrix written out as Q8_0 for them)
+    uint8_t* tq_q8 = nullptr;                   // (Gyro's: tq_n experts' matrices written out as Q8_0 for them)
+    int tq_n = 1;
 };
 
 struct Engine : RowBufs {
@@ -2115,7 +2116,8 @@ struct Engine : RowBufs {
             if (prompt)
                 for (const Layer& l : L)
                     if (k::tq_supported(l.up_type) || k::tq_supported(l.dn_type)) {
-                        take(b.tq_q8, mq::matrix_bytes(8, ffmax, latent));
+                        b.tq_n = P >= 256 ? std::min(group_n, 16) : 1;   // (few of a shorter prompt's experts are worth it)
+                        take(b.tq_q8, mq::matrix_bytes(8, ffmax, latent) * b.tq_n);
                         break;
                     }
         }
@@ -2706,7 +2708,7 @@ struct Engine : RowBufs {
                 float *al = ba + (size_t) t0 * l.alpha.n_out, *be = bb + (size_t) t0 * l.beta.n_out;
                 nemo::k_gdp_prep<128, 3><<<dim3(4 * H, n), 128, 0, s>>>(t_conv, al, be, l.dt_b, l.ssm_a, decay_min, H, (size_t) C,
                                                                         (size_t) l.alpha.n_out, (size_t) l.beta.n_out);
-                nemo::k_gdp_seq<128, 64, 3><<<H, 256, 0, s>>>(t_conv, al, be, l.state, bo + (size_t) t0 * H * DV, H, n,
+                nemo::k_gdp_seq<128, 64, 3, 16><<<4 * H, 64, 0, s>>>(t_conv, al, be, l.state, bo + (size_t) t0 * H * DV, H, n,
                                                               (size_t) C, (size_t) l.alpha.n_out, (size_t) l.beta.n_out,
                                                               (size_t) H * DV);
             }
@@ -3067,10 +3069,13 @@ struct Engine : RowBufs {
     }
 
     // whether a prompt runs layer l's experts group_n a launch
+    // Gyro's types: they have no MMQ kernels, so a group's matrices are written out as Q8_0, the same int8 weights
+    static bool trellis(const Layer& l) { return k::tq_supported(l.up_type) && k::tq_supported(l.dn_type); }
     bool can_group(const Layer& l) const {
 #if defined(NEMO_MMQ)
-        return group_n > 1 && mmq_ctx && mmq_min > 0 && l.grp_bytes > 0 && strata::prefill::mmq::supported(l.up_type) &&
-               strata::prefill::mmq::supported(l.dn_type);
+        namespace mq = strata::prefill::mmq;
+        return group_n > 1 && mmq_ctx && mmq_min > 0 && l.grp_bytes > 0 &&
+               (trellis(l) || (mq::supported(l.up_type) && mq::supported(l.dn_type)));
 #else
         (void) l;
         return false;
@@ -3181,7 +3186,7 @@ struct Engine : RowBufs {
         // (alike in rows: tile_groups.hpp)
         using strata::moe::Group;
         std::vector<Group> groups;   // (place: in the ring)
-        const bool grouped = can_group(l);
+        const bool grouped = can_group(l), wide = grouped && trellis(l);
         const int n_items = (int) (cached.size() + copied.size());
         const auto item = [&](int i) -> const std::pair<int, int>& {
             return i < (int) cached.size() ? cached[i] : copied[i - cached.size()];
@@ -3190,8 +3195,12 @@ struct Engine : RowBufs {
             const int n_cached = (int) cached.size(), most = std::min(group_n, n_ring);
             std::vector<int> rows;
             for (int i = 0; i < n_items; ++i) rows.push_back((int) by[item(i).first].size());
-            strata::moe::add_groups(groups, rows, 0, n_cached, most, RMAX);
-            strata::moe::add_groups(groups, rows, n_cached, n_items, most, RMAX);
+            // (wide: those of few rows alone, on their own weights)
+            for (const auto& [i0, i1] : {std::pair(0, n_cached), std::pair(n_cached, n_items)}) {
+                const int big = !wide ? i1 : (int) (std::partition_point(rows.begin() + i0, rows.begin() + i1, [&](int r) { return r >= mmq_min; }) - rows.begin());
+                strata::moe::add_groups(groups, rows, i0, big, wide ? std::min(most, tq_n) : most, RMAX);
+                strata::moe::add_groups(groups, rows, big, i1, 1, RMAX);
+            }
             int r = 0;
             for (Group& g : groups) {
                 if (r + g.n > n_ring) r = 0;
@@ -3224,8 +3233,8 @@ struct Engine : RowBufs {
         }
         CK(cudaMemsetAsync(acc_b, 0, (size_t) T * latent * 4, s));
         const size_t cb = k::native_q8_1_bytes(latent, 1), cb3 = k::native_q8_1_bytes(l.n_ff_exp, 1);
-        for (int c = 0; c < T && !grouped; c += 8)
-            k::native_quantize_q8_1(lat_b + (size_t) c * latent, g_qall + c * cb, latent, std::min(8, T - c), s);
+        if (!grouped || std::any_of(groups.begin(), groups.end(), [&](const Group& g) { return wide && g.most < mmq_min; }))
+            k::quantize_q8_1_rows(lat_b, T, latent, g_qall, s);
         auto run = [&](int e, const uint8_t* d) {
           for (int q0 = 0; q0 < (int) by[e].size(); q0 += RMAX) {
             const int n = std::min(RMAX, (int) by[e].size() - q0), F = l.n_ff_exp;
@@ -3241,7 +3250,7 @@ struct Engine : RowBufs {
                 return (const uint8_t*) tq_q8;
             };
             const int ut = mq_type(l.up_type), dt = mq_type(l.dn_type);
-            if (mmq_ctx && mmq_min > 0 && (grouped || n >= mmq_min) && mq::supported(ut) && mq::supported(dt)) {
+            if (mmq_ctx && mmq_min > 0 && ((grouped && !wide) || n >= mmq_min) && mq::supported(ut) && mq::supported(dt)) {
                 mq::Product pr;
                 pr.n = 1; pr.bounds = mq_bnd + 2 * n; pr.ids = mq_ids; pr.total_rows = n; pr.max_rows = n;
                 mq::quantize(lat_b, tk, mq_x, ut, latent, latent, n, s);
@@ -3282,9 +3291,26 @@ struct Engine : RowBufs {
         gl.ids = mq_ids; gl.xq = mq_x; gl.hq = mq_h;
         gl.up = g_t3; gl.hidden = g_t3; gl.down = g_t4; gl.sum = acc_b;
 #endif
+        const size_t q8 = wide ? strata::prefill::mmq::matrix_bytes(8, l.n_ff_exp, latent) : 0;
+        if (wide) {
+            gl.up_type = gl.down_type = 8;
+            gl.stride = q8;
+        }
         const auto run_group = [&](const Group& g) {
-            if (g.n == 1) return run(item(g.i0).first, in_ring(g, 0));
+            // (wide: read where they are, in the cache or in the ring)
+            const auto from = [&](int k) { return wide && g.i0 + k < (int) cached.size() ? (const uint8_t*) slot_ptr(cached[g.i0 + k].second) : in_ring(g, k); };
+            if (g.n == 1) return run(item(g.i0).first, from(0));
 #if defined(NEMO_MMQ)
+            if (wide) {
+                const void* w[16];
+                for (int k = 0; k < g.n; ++k) w[k] = from(k);
+                strata::moe::run_group_of(*mmq_ctx, gl, g, [&](bool down) {
+                    k::tq_to_q8_0_experts(down ? l.dn_type : l.up_type, w, down ? l.up_bytes : 0, g.n, tq_q8, q8, (int64_t) l.n_ff_exp * latent, s);
+                    return (const uint8_t*) tq_q8;
+                }, [&](int n) { squash(l, g_t3, n, s); }, s);
+                mmq_experts += g.n;
+                return;
+            }
             strata::moe::run_group(*mmq_ctx, gl, g, in_ring(g, 0), [&](int n) { squash(l, g_t3, n, s); }, s);
             mmq_experts += g.n;
 #endif
@@ -3379,7 +3405,7 @@ struct Engine : RowBufs {
         };
         for (const Group& g : groups) {
             const int c0 = std::max(0, (int) cached.size() - g.i0);   // (its first copied expert)
-            if (c0 > 0) {
+            if (c0 > 0 && !wide) {
                 const int n = std::min(c0, g.n);
                 strata::moe::GroupSlots from{};
                 for (int k = 0; k < n; ++k) from.p[k] = (const uint4*) slot_ptr(cached[g.i0 + k].second);
@@ -3796,6 +3822,7 @@ struct Engine : RowBufs {
     // a prompt's T tokens at p .. (up to PMAX): a pass of them, or a batch when they are few
     bool read(const int* toks, int T, int p, bool want_logits, const std::vector<Mark>& marks = {}) {
         if (prompt_chunked && T > GROUP_FROM && n_moe > 0) {
+            store.writing = false;
             store.hold = store_hold && T < 1024;   // (a longer one wants nearly every expert, as the fill does)
             const bool whole = pass(toks, T, p, want_logits, marks);
             store.hold = false;
