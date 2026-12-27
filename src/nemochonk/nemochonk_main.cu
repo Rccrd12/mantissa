@@ -1197,6 +1197,17 @@ struct Engine : RowBufs {
         k_relu2<<<nblk(n), TB, 0, st>>>(h, n);
         if (l.dn_signs) k::rotate128(h, l.dn_signs, l.n_ff_exp, rows, st);
     }
+#if defined(NEMO_MMQ)
+    // squash, and h rounded into y for an MMQ product with weights of a type, in one launch.  False, and nothing done, where
+    // there is no kernel for it
+    bool squash_mmq(const float* h, const float* signs, void* y, int type, int F, int rows, cudaStream_t st) {
+        namespace mq = strata::prefill::mmq;
+        const bool plain = mq::same_rows(type, 8), sums = mq::same_rows(type, 12);   // (Q8_0, Q4_K)
+        if (F % 512 != 0 || (!plain && !sums)) return false;
+        nemo::hidden_mmq(h, signs, y, sums, F, rows, st);
+        return true;
+    }
+#endif
     float* dalloc(size_t n) {
         float* p = nullptr;
         CK(cudaMalloc(&p, n * 4));
@@ -1401,6 +1412,14 @@ struct Engine : RowBufs {
             k::native_quantize_q8_1(xin + (size_t) c * w.n_in, q8, w.n_in, nc, s);
             k::native_mmvq(w.type, w.p, q8, yout + (size_t) c * w.n_out, w.n_in, w.n_out, nc, s);
         }
+    }
+    // mvb of the activation of xin (overwritten)
+    void mvb_squashed(const DW& w, float* xin, float* yout, int T) {
+#if defined(NEMO_MMQ)
+        if (on_mmq(w, T) && squash_mmq(xin, nullptr, mq_x, w.type, w.n_in, T, s)) return mvb(w, xin, yout, T, true, true);
+#endif
+        k_relu2<<<nblk((long) T * w.n_in), TB, 0, s>>>(xin, T * w.n_in);
+        mvb(w, xin, yout, T);
     }
     // several matrices with the same columns: these are rounded once for all the types that take them alike
     struct Mv { const DW* w; float* y; };
@@ -3058,8 +3077,7 @@ struct Engine : RowBufs {
     void moe_shared(int li, int T) {
         Layer& l = L[li];
         mvb(l.sh_up, y_b, bup, T);
-        k_relu2<<<nblk((long) T * l.n_ff_exp), TB, 0, s>>>(bup, T * l.n_ff_exp);
-        mvb(l.sh_down, bup, f_b, T);
+        mvb_squashed(l.sh_down, bup, f_b, T);
     }
     // (C) alone: the routed experts' sum normed, brought back up and added to the shared expert's
     void moe_post(int li, int T, int c = 0) {
@@ -3400,8 +3418,10 @@ struct Engine : RowBufs {
                 pr.expert_bytes = mq::matrix_bytes(ut, F, latent);
                 pr.xq = mq_x; pr.dst = g_t3; pr.ld_dst = F;
                 mmq_ctx->run(pr, s);
-                squash(l, g_t3, n, s);
-                mq::quantize(g_t3, nullptr, mq_h, dt, F, F, n, s);
+                if (!squash_mmq(g_t3, l.dn_signs, mq_h, dt, F, n, s)) {
+                    squash(l, g_t3, n, s);
+                    mq::quantize(g_t3, nullptr, mq_h, dt, F, F, n, s);
+                }
                 pr.w = mq_weights(l.dn_type, d + l.up_bytes); pr.type = dt; pr.w_rows = latent; pr.w_cols = F;
                 pr.expert_bytes = mq::matrix_bytes(dt, latent, F);
                 pr.xq = mq_h; pr.dst = g_t4; pr.ld_dst = latent;
@@ -3438,6 +3458,13 @@ struct Engine : RowBufs {
             gl.up_type = gl.down_type = 8;
             gl.stride = q8;
         }
+#if defined(NEMO_MMQ)
+        const auto hidden = [&](int n) {
+            if (squash_mmq(g_t3, l.dn_signs, mq_h, gl.down_type, l.n_ff_exp, n, s)) return true;
+            squash(l, g_t3, n, s);
+            return false;
+        };
+#endif
         const auto run_group = [&](const Group& g) {
             const auto from = [&](int k) { return in_slots(g) ? (const uint8_t*) slot_ptr(cached[g.i0 + k].second) : in_ring(g, k); };
             if (is_few(g)) {
@@ -3472,11 +3499,11 @@ struct Engine : RowBufs {
                     }
                     k::tq_to_q8_0_experts(down ? l.dn_type : l.up_type, w, down ? l.up_bytes : 0, g.n, tq_q8, q8, (int64_t) l.n_ff_exp * latent, s);
                     return (const uint8_t*) tq_q8;
-                }, [&](int n) { squash(l, g_t3, n, s); }, s);
+                }, hidden, s);
                 mmq_experts += g.n;
                 return;
             }
-            strata::moe::run_group(*mmq_ctx, gl, g, in_ring(g, 0), [&](int n) { squash(l, g_t3, n, s); }, s);
+            strata::moe::run_group(*mmq_ctx, gl, g, in_ring(g, 0), hidden, s);
             mmq_experts += g.n;
 #endif
         };
@@ -3732,8 +3759,7 @@ struct Engine : RowBufs {
                                                 (size_t) n_stream * E, E);
         if (l.ffn == Ffn::Dense) {
             mvb(l.up, y_b, bup, T);
-            k_relu2<<<nblk((long) T * l.up.n_out), TB, 0, s>>>(bup, T * l.up.n_out);
-            mvb(l.down, bup, f_b, T);
+            mvb_squashed(l.down, bup, f_b, T);
         }
     }
     // a layer's work up to its experts (routed: moe_read is already queued, with moe_route after it)
@@ -3858,28 +3884,84 @@ struct Engine : RowBufs {
     uint8_t* h_embs = nullptr;         // [PMAX] a pass's rows of the table
     int embs_end = 0;                  // (after the last ones written)
     cudaEvent_t embs_ev = nullptr;     // (which are on the GPU)
+    // a row's bytes; h_embs is there after it (pinned: a copy from memory of the host's own may still be reading it when the
+    // call returns)
+    size_t embs_row() {
+        const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
+        if (!h_embs) {
+            CK(cudaMallocHost(&h_embs, (size_t) PMAX * rb));
+            CK(cudaEventCreateWithFlags(&embs_ev, cudaEventDisableTiming));
+        }
+        return rb;
+    }
+    bool table_only(int T, int p) const {   // (T tokens from p on, more than a generated token's few, none of them an image's)
+        if (T <= GRAPH_T || !k::embed_supported(embd->type)) return false;
+        for (int t = 0; t < T; ++t)
+            if (row_at(p + t)) return false;
+        return true;
+    }
+    // A pass's rows from the file to h_embs while the GPU makes room for the pass (lend_for): one that isn't in the RAM yet
+    // is a wait for the disk, 0.1 s for 6,000 tokens
+    struct RowsAhead {
+        static constexpr int CHUNK = 16;
+        const int* toks = nullptr;
+        int n = 0;
+        std::atomic<int> next{0};
+        std::unique_ptr<std::atomic<char>[]> ready;
+        std::vector<std::thread> threads;
+        void wait(int from, int to) const {   // (until the rows of tokens from .. to - 1 are there)
+            for (int i = from / CHUNK; i * CHUNK < to; ++i)
+                while (!ready[i].load(std::memory_order_acquire)) std::this_thread::yield();
+        }
+        void end() {
+            for (auto& t : threads) t.join();
+            threads.clear();
+            toks = nullptr;
+        }
+        ~RowsAhead() { end(); }
+    } rows_ahead;
+    void rows_start(const int* toks, int T, int p) {
+        rows_ahead.end();
+        if (T < 256 || !table_only(T, p)) return;
+        for (int t = 0; t < T; ++t)
+            if (toks[t] < 0 || toks[t] >= n_vocab) return;   // (put_streams says it)
+        const size_t rb = embs_row();
+        if (embs_end > 0) CK(cudaEventSynchronize(embs_ev));
+        RowsAhead& a = rows_ahead;
+        const int chunks = (T + a.CHUNK - 1) / a.CHUNK;
+        a.ready.reset(new std::atomic<char>[chunks]);
+        for (int i = 0; i < chunks; ++i) a.ready[i].store(0);
+        a.toks = toks;
+        a.n = T;
+        a.next = 0;
+        const uint8_t* base = g->tensor_data(*embd);
+        for (int k = 0; k < 8; ++k)
+            a.threads.emplace_back([&a, base, rb, chunks, to = h_embs] {
+                for (int i; (i = a.next.fetch_add(1)) < chunks;) {
+                    for (int t = i * a.CHUNK; t < std::min(a.n, (i + 1) * a.CHUNK); ++t)
+                        std::memcpy(to + (size_t) t * rb, base + (size_t) a.toks[t] * rb, rb);
+                    a.ready[i].store(1, std::memory_order_release);
+                }
+            });
+    }
     // T tokens' rows of the table to out, in the stream's order, by way of the pinned rows from c on (y_b on the GPU).  False
     // for a generated token's few, for an image's among them and for a type the GPU doesn't take: input_rows has those
     // (the rows as the file has them, dequantized where they are read: as floats by way of the host the GPU waited a quarter
     // of a second in a prompt of 6,000 tokens)
     bool table_rows(const int* toks, int T, int p, int c, float* out) {
-        if (T <= GRAPH_T || !k::embed_supported(embd->type)) return false;
-        for (int t = 0; t < T; ++t)
-            if (row_at(p + t)) return false;
-        const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
-        const uint8_t* base = g->tensor_data(*embd);
-        // (pinned: a copy from memory of the host's own may still be reading it when the call returns)
-        if (!h_embs) {
-            CK(cudaMallocHost(&h_embs, (size_t) PMAX * rb));
-            CK(cudaEventCreateWithFlags(&embs_ev, cudaEventDisableTiming));
-        }
+        if (!table_only(T, p)) return false;
+        const size_t rb = embs_row();
         if (c < embs_end) CK(cudaEventSynchronize(embs_ev));
         embs_end = c + T;
         uint8_t* raw = h_embs + (size_t) c * rb;
-        // (from the mapped file, on the lane's threads: a row that isn't in the RAM yet is a wait for the disk)
-        const auto row = [&](int t) { std::memcpy(raw + (size_t) t * rb, base + (size_t) toks[t] * rb, rb); };
-        if (lane && pool) pool->run((T + 3) / 4, [&](int i) { for (int t = i * 4; t < std::min(T, i * 4 + 4); ++t) row(t); });
-        else for (int t = 0; t < T; ++t) row(t);
+        if (rows_ahead.toks && toks == rows_ahead.toks + c && c + T <= rows_ahead.n) {
+            rows_ahead.wait(c, c + T);
+        } else {
+            const uint8_t* base = g->tensor_data(*embd);
+            const auto row = [&](int t) { std::memcpy(raw + (size_t) t * rb, base + (size_t) toks[t] * rb, rb); };
+            if (lane && pool) pool->run((T + 3) / 4, [&](int i) { for (int t = i * 4; t < std::min(T, i * 4 + 4); ++t) row(t); });
+            else for (int t = 0; t < T; ++t) row(t);
+        }
         CK(cudaMemcpyAsync(y_b, raw, (size_t) T * rb, cudaMemcpyHostToDevice, s));
         CK(cudaEventRecord(embs_ev, s));
         k::iq_dequant_f32(embd->type, y_b, (int64_t) T * E, out, s);
@@ -3935,6 +4017,7 @@ struct Engine : RowBufs {
         laps.n = 0;
         laps.lane = 0;
         laps.cached = laps.copied = laps.pinned = laps.cpu = laps.rows = 0;
+        rows_start(toks, T, p);
         lend_for(T);
         struct Back {   // (whatever way it ends: a generated token's buffers)
             Engine* e;
@@ -3954,6 +4037,7 @@ struct Engine : RowBufs {
         if (T >= 1024) prefetch_ahead(-1, n_expert);   // (so many tokens pick nearly every expert)
         held |= hold_cache();
         for (const Part& a : parts) put_streams(toks + a.c, a.n, p + a.c, a.c);
+        rows_ahead.end();
         size_t at = 0;   // (where a layer's states go in a checkpoint)
         for (int li = 0; li < n_layer; ++li) {
             Layer& l = L[li];

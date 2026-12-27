@@ -489,6 +489,23 @@ static void test_hidden() {
             for (int i = 0; i < 32; ++i) ok &= std::fabs(q[b * 32 + i] * (am / 127.0f) - h[b * 32 + i]) <= 0.501f * am / 127.0f;
         }
         CHECK(ok);
+        for (const bool sums : {false, true}) {   // (the same for MMQ, every row)
+            Vec<MmqBlock> y(x.size() / 128);
+            const auto run = [&] { sums ? k_hidden_mmq<true>(x.data(), sg, y.data(), F, n) : k_hidden_mmq<false>(x.data(), sg, y.data(), F, n); };
+            launch(2, 1, 256, run);
+            ok = true;
+            for (size_t b = 0; b < s.size(); ++b) {
+                const int r = (int) (b * 32 / F), c = (int) (b * 32 % F / 128), g = (int) (b % 4);
+                const MmqBlock& m = y[(size_t) c * n + r];
+                float am = 0, sum = 0;
+                for (int i = 0; i < 32; ++i) am = std::max(am, std::fabs(h[b * 32 + i])), sum += h[b * 32 + i];
+                const float d = sums ? __half2float({(uint16_t) m.d[g]}) : __uint_as_float(m.d[g]);
+                ok &= std::fabs(d - am / 127.0f) <= (sums ? 1e-3f : 1e-5f) * am;
+                if (sums) ok &= std::fabs(__half2float({(uint16_t) (m.d[g] >> 16)}) - sum) <= 1e-3f * (32 * am);
+                for (int i = 0; i < 32; ++i) ok &= std::fabs(m.q[g * 32 + i] * (am / 127.0f) - h[b * 32 + i]) <= 0.501f * am / 127.0f;
+            }
+            CHECK(ok);
+        }
     }
 }
 

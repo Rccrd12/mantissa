@@ -54,6 +54,7 @@ static float __half2float(__half h) {
 [[maybe_unused]] static float __uint_as_float(uint32_t v) { return std::bit_cast<float>(v); }
 [[maybe_unused]] alignas(16) static uint4 cpu_shared[8192];   // (a block's dynamic shared memory: one block at a time)
 [[maybe_unused]] static __half __ushort_as_half(unsigned short v) { return {v}; }
+[[maybe_unused]] static unsigned short __half_as_ushort(__half h) { return h.b; }
 [[maybe_unused]] static int __popc(uint32_t v) { return std::popcount(v); }
 [[maybe_unused]] static int __float2int_rn(float f) { return (int) std::nearbyint(f); }
 [[maybe_unused]] static int __dp4a(int a, int b, int c) {   // (signed bytes)

@@ -40,4 +40,9 @@ void fetch(const void* const* from, void* const* to, int n, std::size_t bytes, i
 void expert_hidden(const unsigned char* const* at, const float* x, const float* signs, void* q, float* s, int F, int n,
                    CUstream_st* stream);
 
+/// x [n][F] (F a multiple of 512) through the experts' activation, rotated by signs unless they are nullptr, and rounded into
+/// y as strata::prefill::mmq::quantize does, for the types with a scale every 32 values: with sums (Q4_K's kind) or without
+/// (Q8_0's).
+void hidden_mmq(const float* x, const float* signs, void* y, bool sums, int F, int n, CUstream_st* stream);
+
 }  // namespace nemo

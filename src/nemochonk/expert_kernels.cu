@@ -185,4 +185,10 @@ void expert_hidden(const unsigned char* const* at, const float* x, const float* 
     check(cudaGetLastError());
 }
 
+void hidden_mmq(const float* x, const float* signs, void* y, bool sums, int F, int n, cudaStream_t st) {
+    if (F % 512 != 0) throw std::invalid_argument("experts: the width");
+    (sums ? k_hidden_mmq<true> : k_hidden_mmq<false>)<<<(n * (F / 128) + 7) / 8, 256, 0, st>>>(x, signs, (MmqBlock*) y, F, n);
+    check(cudaGetLastError());
+}
+
 }  // namespace nemo

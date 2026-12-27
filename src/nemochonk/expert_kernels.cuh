@@ -1,5 +1,5 @@
 // expert_kernels.cuh - a written token's experts on the GPU, and those few of a prompt's tokens picked: the products with
-// their two matrices, and the activation between them (launched by expert_kernels.cu, declared in expert_kernels.hpp).
+// their two matrices, and the activation between them, a prompt's others' too (launched by expert_kernels.cu, declared in expert_kernels.hpp).
 //
 // mmvq_experts_at_kernel (src/kernels/cuda/iq_kernels.cu) has a block for every four rows of every expert, the absent ones
 // too, and looks the codes up through the L1 cache.  Here the blocks are a few a multiprocessor, each with its format's
@@ -440,6 +440,63 @@ __global__ void __launch_bounds__(256) k_expert_hidden(const unsigned char* cons
         q[(size_t) i * 128 + 32 * j + lane] = (int8_t) max(-127, min(127, __float2int_rn(v[j] * inv)));
         if (lane == 0) s[(size_t) i * 4 + j] = float2{d, 0.0f};
     }
+}
+
+// An MMQ product's rounded input (llama.cpp's block_q8_1_mmq, ggml-cuda mmq.cuh, MIT): 128 values and what each 32 of them
+// are to be multiplied by, with SUMS as a half beside their sum's
+struct MmqBlock {
+    uint32_t d[4];
+    int8_t q[128];
+};
+static_assert(sizeof(MmqBlock) == 144);
+
+// The first product's rows x [rows][F] through the experts' activation, rotated where the next matrix is stored so, and
+// rounded for MMQ, in one launch: apart, each step wrote the rows out for the next one to read, more than a prompt's L2
+// holds.  The bits of k_relu2, rotate128 and quantize_mmq_q8_1.  A warp has 128 values, a lane four side by side; y: a row's
+// blocks `rows` apart
+template <bool SUMS>
+__global__ void __launch_bounds__(256) k_hidden_mmq(const float* __restrict__ x, const float* __restrict__ signs,
+                                                    MmqBlock* __restrict__ y, int F, int rows) {
+    const int lane = threadIdx.x & 31, i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), per = F >> 7, r = i / per, c = i % per;
+    if (r >= rows) return;
+    const float4 in = *(const float4*) (x + (size_t) i * 128 + lane * 4);
+    float v[4] = {in.x, in.y, in.z, in.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float h = fmaxf(16.0f * tanhf(v[j] * (1.0f / 16.0f)), 0.0f);
+        v[j] = h * h;
+    }
+    if (signs) {
+        const float4 g = *(const float4*) (signs + c * 128 + lane * 4);
+        const float w[4] = {v[0] * g.x, v[1] * g.y, v[2] * g.z, v[3] * g.w};
+        const float a = w[0] + w[1], b = w[0] - w[1], e = w[2] + w[3], d = w[2] - w[3];
+        v[0] = a + e; v[1] = b + d; v[2] = a - e; v[3] = b - d;
+#pragma unroll
+        for (int h = 1; h < 32; h <<= 1)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float o = __shfl_xor_sync(0xffffffffu, v[j], h);
+                v[j] = lane & h ? o - v[j] : v[j] + o;
+            }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= 0.08838834764831845f;   // 1 / sqrt(128)
+    }
+    // (eight lanes have the 32 values of a scale)
+    float top = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))), sum = v[0] + v[1] + v[2] + v[3];
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+        top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+        if (SUMS) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float inv = top > 0.0f ? 127.0f / top : 0.0f, d = top > 0.0f ? 1.0f / inv : 0.0f;
+    uint32_t q = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) q |= ((uint32_t) (int) roundf(v[j] * inv) & 255u) << (8 * j);
+    MmqBlock* to = y + (size_t) c * rows + r;
+    *(uint32_t*) (to->q + lane * 4) = q;
+    if ((lane & 7) == 0)
+        to->d[lane >> 3] = SUMS ? (uint32_t) __half_as_ushort(__float2half(d)) | (uint32_t) __half_as_ushort(__float2half(sum)) << 16
+                                : __float_as_uint(d);
 }
 
 }  // namespace nemo
