@@ -15,6 +15,7 @@
                                                          chances of the next word are from the first's (oggi twice: its own spread)
     python -B finale.py rumore [--quant gyro] [--bracci oggi,oggi@prefill-until=0,oggi:DENSE_TC=0]    each engine reads the same words
                                                          twice: how far it is from itself, and from which word on
+    python -B finale.py lingua [--bracci nuovo,pulito] [--giri 6]    Italian answers at temperature 1: the foreign words in a thousand
     python -B finale.py cresce [--bracci prova:KV_GROW=0,prova]    the context's memory that grows, at the app's 128K
     python -B finale.py voci                             every number of the engine's, by arm and text
     python -B finale.py leggi                            the tables again: each arm against the first
@@ -686,6 +687,55 @@ def cresce(a):
         time.sleep(3)
 
 
+ENGLISH = set("the and of with was were only that this from which but not have had his her she they what when where who would could "
+              "there their then than because about into over under after before again never always just like still while been being "
+              "said learned remember knew thought looked it's didn't my your our its them him you we he is are for to by an as at be if".split())
+STORIES = ("Scrivi un racconto breve ambientato in un piccolo porto della Liguria, con una pescatrice anziana, una lettera mai spedita e un finale aperto.",
+           "Racconta la giornata di un orologiaio di Torino che ripara un orologio che va all'indietro.",
+           "Spiega a uno studente come funziona la memoria cache di un processore, con un paragone della vita di tutti i giorni.",
+           "Scrivi una lettera a un vecchio amico in cui racconti un viaggio in treno attraverso l'Appennino in inverno.")
+
+
+def lingua(a):
+    """Italian answers at the app's temperature, --giri of each request an arm, the arms in turn: the words that are not Italian
+    (letters of other alphabets, English words) in a thousand, with the spread that chance alone gives them."""
+    import misura_qwen as m
+    m.free_gpu()
+    m.q4.CTX = a.contesto or 131072
+    s = m.Setup((HERE / f"{a.quant.split(',')[0]}.json").resolve(), SRC)
+    ids = m.prompts_of(s, OUT)
+    ask = [s.encode(t) for t in STORIES]
+    arms = arms_of(a.bracci, m.EXT)
+    said = {n: [] for n, _, _ in arms}
+    half = max(1, a.giri // 2)
+    for block in range(2):   # (each arm twice, in opposite orders)
+        for name, exe, env in arms if block == 0 else arms[::-1]:
+            eng = m.q4.Engine(*s.command(exe, True, env, OUT, f"{s.name}-mtp"), OUT / f"lingua-{name}-{block}.log")
+            try:
+                eng.ask(ids["warmup"], 64)
+                for _ in range(half):
+                    for n, q in enumerate(ask):
+                        r = eng.ask(q, a.gen, "temperature=1 top_p=0.95 top_k=20")
+                        said[name].append((n, s.decode(r["ids"]), r["gen_tps"]))
+            finally:
+                eng.close()
+            time.sleep(3)
+    print(f"| Braccio | risposte | parole | con lettere di altri alfabeti | inglesi | estranee ogni mille | risposte con almeno una | token/s | esempi |\n" + "|---" * 9 + "|")
+    for name, rows in said.items():
+        words = letters = english = bad = 0
+        found = []
+        for _, text, _ in rows:
+            w = re.findall(r"(?:[^\W\d_]|\ufffd)+(?:'(?:[^\W\d_]|\ufffd)+)?", text)
+            x = [v for v in w if ODD.search(v) or "\ufffd" in v]
+            y = [v for v in w if v.lower() in ENGLISH]
+            words, letters, english, bad = words + len(w), letters + len(x), english + len(y), bad + bool(x or y)
+            found += (x + y)[:2]
+        n = letters + english
+        print(f"| {name} | {len(rows)} | {words} | {letters} | {english} | {1e3 * n / max(words, 1):.2f} +- {1e3 * max(n, 1) ** 0.5 / max(words, 1):.2f} | {bad} | "
+              f"{sum(r[2] or 0 for r in rows) / max(len(rows), 1):.1f} | {' '.join(found[:12])} |")
+    (OUT / "lingua.json").write_text(json.dumps(said, ensure_ascii=False), encoding="utf-8")
+
+
 def voci(a):
     """Every number the engine gives, its mean by arm and text."""
     for f in sorted(OUT.glob("finale*.jsonl")):
@@ -698,7 +748,7 @@ def voci(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci", "cresce", "lati"))
+    p.add_argument("che", choices=("costruisci", "confronta", "traccia", "prove", "banco", "cache", "pdl", "processore", "esperti", "nsight", "attese", "strada", "risposte", "rumore", "leggi", "voci", "cresce", "lati", "lingua"))
     p.add_argument("--commit")
     p.add_argument("--dove", default="nuovo")
     p.add_argument("--quant", default="gyro,iq3")
@@ -718,7 +768,7 @@ def main():
     if a.contesto:
         import misura_qwen
         misura_qwen.q4.CTX = a.contesto
-    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi, "cresce": cresce, "lati": lati}[a.che](a)
+    {"costruisci": costruisci, "confronta": confronta, "traccia": traccia, "prove": prove, "banco": banco, "cache": cache, "pdl": pdl, "processore": processore, "esperti": esperti, "nsight": nsight, "attese": attese, "strada": strada, "risposte": risposte, "rumore": rumore, "voci": voci, "leggi": leggi, "cresce": cresce, "lati": lati, "lingua": lingua}[a.che](a)
 
 
 if __name__ == "__main__":
