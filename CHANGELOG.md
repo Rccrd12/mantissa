@@ -40,7 +40,7 @@ setup now gives the CPU part 8 threads instead of 12.
 75 instead of 37 with unsloth's `UD-IQ2_XXS`, and a short question is read in 380 and 280 ms instead of 515 and 500. A
 token's work goes to the GPU as one list, the experts the card can't hold wait in RAM where the GPU reads part of them
 by itself, and a laptop's CPU leaves the GPU more of the power they share. Mistral now keeps those experts in RAM of its
-own, leaves a tenth of the PC's free, 3 GB at least, and gives some back when other programs need it. It is ready 4 s
+own, leaves a sixth of the PC's free, 3 GB at least, and gives some back when other programs need it. It is ready 4 s
 later than before, and the first answer comes while the RAM fills. The other cards write as before: this was only run on
 an RTX 5070 Laptop.
 

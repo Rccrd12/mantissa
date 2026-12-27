@@ -22,7 +22,7 @@
 // takes it again once they have been done with it for a while.
 //
 //   NEMO_LINK=0/auto/1-100   off, on (the default with NEMO_STEP's path), or a fixed share of a layer's absent experts in percent
-//   NEMO_LINK_GB             the RAM it may take, NEMO_LINK_FREE left to the rest (by default a tenth of the PC's is, 3 GB at least)
+//   NEMO_LINK_GB             the RAM it may take, NEMO_LINK_FREE left to the rest (by default a sixth of the PC's is, 3 GB at least)
 //   NEMO_LINK_FREE           GB: with less RAM free than this it gives some back (1.5; 0: never)
 //   NEMO_ASIDE=0/1           what a prompt takes out of the VRAM leaves on a stream of its own, the products going on (on)
 //   NEMO_LINK_CHECK=1        after every step some of its experts held against the file, and who is where
@@ -65,6 +65,7 @@
         std::vector<Job> filled;                     // read by store_fill's threads (m)
         int filling = 0;                             // the experts it has still to bring
         std::atomic<bool> hold{false};               // a prompt is being read: the disk is its own
+        std::atomic<bool> writing{false};            // an answer is being written: most of the disk is its lane's
         // the memory, a piece at a time: its entries, the step it was closed at (nothing new goes there), and freed
         struct Piece { void* p; int first, n; bool pinned; size_t bytes; unsigned closed = 0; bool gone = false; };
         std::vector<Piece> pieces;
@@ -310,7 +311,7 @@
         const double ram = g4cpu::ram_bytes() / 1073741824.0;
         if (const char* f = std::getenv("NEMO_LINK_FREE")) store.least = std::atof(f);
         const char* asked = std::getenv("NEMO_LINK_GB");
-        store.leave = asked ? store.least + 0.25 : std::max(3.0, ram / 10);
+        store.leave = asked ? store.least + 0.25 : std::max(3.0, ram / 6);
         const double leave = store.leave + ckpt_bytes() / 1073741824.0;   // (the checkpoints are still to come)
         // (those the cache won't hold, and a few: it takes the VRAM that is free now, but for some buffers)
         size_t fr = 0, tot = 0, bytes = 0;
@@ -493,9 +494,8 @@
         const auto fill = [this, spans = store_spans(std::move(jobs)), n] {
             const double t0 = now_s();
             store_read(spans.size(), STORE_FILL, true, [&](strata::moe::FileReads& rd, int t, size_t i, uint8_t*) {
-                while (store.hold.load(std::memory_order_relaxed)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 store_span(rd, t, spans[i]);
-            });
+            }, [this](int t) { return store.hold.load(std::memory_order_relaxed) || (t >= soft_threads && store.writing.load(std::memory_order_relaxed)); });
             std::fprintf(stderr, "nemochonk: %d experts read into the RAM kept for them, %.1f s\n", n, now_s() - t0);
         };
         // the experts that are nowhere here, read once: the system keeps them in the RAM nobody uses, where the lane finds them
@@ -542,6 +542,9 @@
         for (const auto& [_, i] : order) out.push_back(std::move(spans[i]));
         return out;
     }
+    // (while an answer is written one thread reads a little at a time: what its lane asks for waits behind it)
+    const int soft_threads = env_int("NEMO_FILL_THREADS", 1, 0, STORE_FILL);
+    const size_t soft_bytes = (size_t) env_int("NEMO_FILL_MB", 2, 1, 16) << 20;
     void store_span(strata::moe::FileReads& rd, int t, const std::vector<ExpertStore::Job>& v) {
         thread_local std::vector<uint8_t> b;
         const Layer& l = L[tok.moe[v[0].x / n_expert]];
@@ -549,7 +552,10 @@
         bool ok = l.exp_file >= 0;
         for (const auto& [from, bytes, to] : {std::tuple(l.up_foff, l.up_bytes, (size_t) 0), std::tuple(l.dn_foff, l.dn_bytes, l.up_bytes)}) {
             if (b.size() < n * bytes) b.resize(n * bytes);
-            ok = ok && rd.read(t, l.exp_file, from + (uint64_t) first * bytes, b.data(), n * bytes);
+            for (size_t at = 0, k; ok && at < n * bytes; at += k) {
+                k = std::min(n * bytes - at, store.writing.load(std::memory_order_relaxed) ? soft_bytes : SPAN);
+                ok = rd.read(t, l.exp_file, from + (uint64_t) first * bytes + at, b.data() + at, k);
+            }
             for (const auto& j : v)
                 if (ok) std::memcpy(store.at[j.entry] + to, b.data() + (size_t) (j.x - v.front().x) * bytes, bytes);
         }
@@ -558,8 +564,9 @@
         std::lock_guard<std::mutex> lk(store.m);
         store.filled.insert(store.filled.end(), v.begin(), v.end());
     }
-    // each of n reads by one of so many threads, with a buffer of its own
-    void store_read(size_t n, int threads, bool direct, const std::function<void(strata::moe::FileReads&, int, size_t, uint8_t*)>& one) {
+    // each of n reads by one of so many threads, with a buffer of its own; wait(t): thread t takes no other for now
+    void store_read(size_t n, int threads, bool direct, const std::function<void(strata::moe::FileReads&, int, size_t, uint8_t*)>& one,
+                    const std::function<bool(int)>& wait = nullptr) {
         strata::moe::FileReads rd;
         rd.open(exp_files, threads, direct);
         std::atomic<size_t> at{0};
@@ -567,7 +574,12 @@
         for (int t = 0; t < threads; ++t)
             th.emplace_back([&, t] {
                 std::vector<uint8_t> b(slot_bytes);
-                for (size_t i; (i = at.fetch_add(1)) < n;) one(rd, t, i, b.data());
+                for (;;) {
+                    while (wait && at.load() < n && wait(t)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    const size_t i = at.fetch_add(1);
+                    if (i >= n) return;
+                    one(rd, t, i, b.data());
+                }
             });
         for (auto& t : th) t.join();
     }
@@ -746,6 +758,7 @@
     // alone for STORE_CALM seconds
     void store_idle() {
         if (!store.on) return;
+        store.writing = false;
         store_filled();
         if (store.filling > 0 || store.least <= 0) return;
         const double free_gb = store_free_gb();

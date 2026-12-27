@@ -41,13 +41,15 @@
     std::vector<int> guess_round(int a, int P, const std::function<int(const float*)>& pick) {
         if (mtp && (pend_n == 0 || pend_pos + pend_n != P)) die("the MTP head is behind the trunk");
         const double t0 = now_s();
-        const int most = std::min(GRAPH_T - 1, max_ctx - P - 1);
+        // (none while the RAM still fills: a guess asks the disk for experts of its own)
+        const bool filling = store.filling > 0;
+        const int most = filling ? 0 : std::min(GRAPH_T - 1, max_ctx - P - 1);
         int d[GRAPH_T] = {a}, k = 0, match = 0, asked = 0;   // (d: a, then its guesses; asked: the head's)
         float conf[GRAPH_T] = {};
         const bool text = copies && copies->size() == (size_t) P;
         if (text) {
             copies->append(a);
-            k = policy.copied(copy_guesses(most, d + 1, match), match);
+            if (most > 0) k = policy.copied(copy_guesses(most, d + 1, match), match);
         }
         const bool by_copy = k > 0, by_head = !by_copy && most > 0 && policy.head();
         const int room = std::min(TMAX, GRAPH_T + MTP_REST_ROWS);
@@ -84,7 +86,7 @@
             out.push_back(pick(all_at + (size_t) kept * n_vocab));
             if (kept == k || out.back() != d[kept + 1]) break;
         }
-        policy.step_took(k + 1, (t2 - t1) * 1e3, (t2 - t0) * 1e3, kept + 1);
+        if (!filling) policy.step_took(k + 1, (t2 - t1) * 1e3, (t2 - t0) * 1e3, kept + 1);
         if (by_head) {
             policy.head_held(conf, k, kept, (t2 - t0) * 1e3);
             if (kept == k && k < asked) policy.head_unchecked(conf[k], out.back() == d[k + 1]);

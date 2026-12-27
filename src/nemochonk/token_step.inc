@@ -630,6 +630,7 @@
             into += t - t0;
             t0 = t;
         };
+        store.writing = true;
         const bool sel = p + T > idx_top_k;
         auto& gs = tok.graphs[T][sel];
         if (gs.empty()) tok_capture(T, sel);
