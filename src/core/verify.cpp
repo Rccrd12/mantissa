@@ -24,6 +24,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_tc.hpp"
 #include "strata/kernels/head2.hpp"
+#include "strata/kernels/read_ahead.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -167,6 +168,8 @@ Verifier::~Verifier() {
     for (cudaEvent_t ev : ev_br_) if (ev) cudaEventDestroy(ev);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
+    if (ahead_chunks_) cudaFree(ahead_chunks_);
+    if (ahead_words_) cudaFree(ahead_words_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_plan_err_, h_pleflag_, h_draft_};
@@ -359,9 +362,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     {
         const char* sh = std::getenv("MANTISSA_SHORT");
-        short_ = sh != nullptr ? std::atoi(sh) : 3;
+        short_ = sh != nullptr ? std::atoi(sh) : 0;
+        const char* ah = std::getenv("MANTISSA_AHEAD");
+        ahead_ = ah != nullptr ? std::atoi(ah) : 1;
         const char* e = std::getenv("MANTISSA_FORK");
-        fork_ = e != nullptr ? std::atoi(e) : 15;
+        fork_ = e != nullptr ? std::atoi(e) : 9;
         bool ok = (fork_ & 7) == 0 || cudaStreamCreateWithFlags(&fork_cs_, cudaStreamNonBlocking) == cudaSuccess;
         for (cudaEvent_t& ev : ev_br_) ok = ok && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
         if (!ok) {
@@ -817,6 +822,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         return true;
     };
     // ---------------------------------------------------------------- post(l): experts, combine
+    // a wait of layer l's: `which` 0 for the pool's plan, 1 for the CPU's experts
+    auto wait_for = [&](int64_t l, int which, const uint32_t* flag, uint32_t ring, cudaStream_t st) {
+        if ((ahead_ & (which == 1 ? 1 : 2)) == 0 || ahead_n_.empty() || ahead_n_[(size_t) l] == 0) { wait_flag_ge(flag, ring, st); return; }
+        const size_t layers = (size_t) g.n_layers, later = ((size_t) l + layers / 2) % layers, cap = ahead_cap_;
+        ReadAhead a;
+        a.chunks = ahead_chunks_ + (size_t) l * cap;
+        a.n = ahead_n_[(size_t) l];
+        a.cursor = ahead_words_ + (size_t) l * 4;
+        a.done = a.cursor + 1 + which;
+        a.next_cursor = ahead_words_ + later * 4;              // (zeroed by both waits: nothing of that layer runs near this one)
+        a.next_done = a.next_cursor + 1;
+        wait_flag_read_ahead(flag, ring, a, side_blocks_, st);
+    };
     auto post = [&](int64_t l) -> bool {
         const int n = T;
         const uint32_t ring = (uint32_t) (l - lb_ + 1);
@@ -825,7 +843,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         if (ar) {
             // (the plan is pre()'s, on the device)
         } else if (!own_plan) {
-            wait_flag_ge(m_flagA_, ring, cs);                  // the pool published this layer's GPU plan
+            wait_for(l, 0, m_flagA_, ring, cs);                // the pool published this layer's GPU plan
             copy_i32_from_mapped(pl, m_plan_, plan_i32_, cs);
         }
         stamp(l, 19);
@@ -900,7 +918,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 grouped(p_ptr2, p_start2, p2_counts + 2, p2_dst, p2_tok, hit_out);
             }
             stamp(l, 22);
-            if (own_plan && (short_ & 2) != 0 && native_moe_combine_enabled()) {   // the three below and the combine in one
+            if (own_plan && (short_ & 2) != 0 && (ahead_ & 1) == 0 && native_moe_combine_enabled()) {   // the three below and the combine in one
                 if ((fork_ & 1) != 0) after(br, cs, 2);
                 try {
                     native_moe_combine_wait(parts_, m_ymiss_, p2_dst, p2_counts + 1, m_flag_, ring, w_, shared_, raw_gate ? sh_g_ : nullptr,
@@ -908,7 +926,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
                 return end_layer(l);
             }
-            wait_flag_ge(m_flag_, ring, cs);                   // the CPU's share is in the mapped rows
+            wait_for(l, 1, m_flag_, ring, cs);                 // the CPU's share is in the mapped rows
             stamp(l, 23);
             // only the CPU rows cross PCIe (p2_dst[0, counts[1]) = the GPU's own rows)
             copy_rows_from_mapped(parts_, m_ymiss_, (int64_t) n * K, N, p2_dst, p2_counts + 1, cs, !own_plan);
@@ -1044,6 +1062,7 @@ void Verifier::set_dflash2_commit(TapCommitFn fn, void* ctx) {
 bool Verifier::capture(int T, bool ar, std::string& err) {
     cudaGraphExec_t& exec = ar ? exec_ar_[T] : exec_[no_pcie_][T];
     if (exec != nullptr) return true;
+    if (!ar && lb_ == 0 && le_ == g_->n_layers && !list_ahead(err)) return false;
     ++captures_;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
@@ -1173,11 +1192,64 @@ bool Verifier::capture_commit(std::string& err) {
     return true;
 }
 
-// MANTISSA_OWN_PLAN=0: a window's VRAM groups wait for the pool's plan of the layer, as they did.
+// The weights a layer's waits read into the L2 (read_ahead.hpp): the next layer's, in the order it uses them, up to
+// MANTISSA_AHEAD_MB (20) - the L2 holds 32 MB on an RTX 5070 Laptop and the layer's own experts pass through it too.  After the
+// last layer comes the vocabulary head.
+bool Verifier::list_ahead(std::string& err) {
+    if (ahead_ == 0 || !ahead_n_.empty()) return true;
+    constexpr size_t kChunk = strata::kernels::kReadAheadChunk;
+    static const size_t most = [] { const char* e = std::getenv("MANTISSA_AHEAD_MB"); return (size_t) (e != nullptr ? std::atoi(e) : 20) << 20; }();
+    const size_t cap = ahead_cap_ = most / kChunk, layers = (size_t) g_->n_layers;
+    std::vector<unsigned long long> list(cap * layers, 0);
+    ahead_n_.assign(layers, 0);
+    const auto add = [&](size_t l, const void* p, size_t bytes) {
+        for (size_t o = 0; p != nullptr && o + kChunk / 2 <= bytes && ahead_n_[l] < cap; o += kChunk)   // (a tail under half a chunk is left out)
+            list[l * cap + ahead_n_[l]++] = (unsigned long long) (uintptr_t) p + std::min(o, bytes > kChunk ? bytes - kChunk : 0);
+    };
+    const auto tensor = [&](size_t l, const std::string& name) {
+        const WeightRef* w = wt_->find(name);
+        if (w == nullptr) return;
+        const size_t n = (size_t) (w->ne0 * w->ne1);
+        if (w->native_data != nullptr) {
+            const int per = w->native_type == 8 ? 272 : w->native_type == 12 ? 144 : w->native_type == 13 ? 176 : w->native_type == 14 ? 210 : 0;
+            add(l, w->native_data, n / 256 * (size_t) per);        // (another type: left out)
+        } else if (w->data != nullptr && w->resident) {
+            add(l, w->data, (size_t) w->bytes);
+        }
+    };
+    for (size_t l = 0; l + 1 < layers; ++l) {
+        const std::string v = "blk." + std::to_string(l + 1) + ".";
+        for (const char* n : {"hc_attn_down.weight", "hc_attn_up.weight", "attn_qkv.weight", "attn_q.weight", "attn_gate.weight",
+                              "attn_k.weight", "attn_v.weight", "ssm_out.weight", "attn_output.weight", "hc_ffn_down.weight",
+                              "hc_ffn_up.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+            tensor(l, v + n);
+    }
+    tensor(layers - 1, "output_hc_down.weight");
+    tensor(layers - 1, "output_hc_up.weight");
+    if (head_ != nullptr && head_->loaded() && head_->tiles() == nullptr) add(layers - 1, head_->weights(), most);
+    else if (head_ != nullptr && head_->loaded()) {   // (in two passes: the first one's words, at the start of every tile of 32 rows)
+        const size_t tile = (size_t) 32 * 8 * (head_->type() == 13 ? 176 : 210);
+        for (size_t t = 0; (t + 32) <= (size_t) n_vocab_; t += 32) add(layers - 1, (const uint8_t*) head_->tiles() + t / 32 * tile, kChunk);
+    }
+    if (cudaMalloc((void**) &ahead_chunks_, list.size() * sizeof(list[0])) != cudaSuccess ||
+        cudaMalloc((void**) &ahead_words_, layers * 4 * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMemset(ahead_words_, 0, layers * 4 * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMemcpy(ahead_chunks_, list.data(), list.size() * sizeof(list[0]), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "verify: the read-ahead lists: " + std::string(cudaGetErrorString(cudaGetLastError()));
+        return false;
+    }
+    size_t all = 0;
+    for (const uint32_t n : ahead_n_) all += n;
+    std::fprintf(stderr, "mantissa verify: a layer's waits read up to %zu MB of the next one's weights ahead (%.1f on average)\n", most >> 20,
+                 (double) all * kChunk / 1048576.0 / (double) layers);
+    return true;
+}
+
+// MANTISSA_OWN_PLAN=1: a window's VRAM groups take their plan on the device instead of waiting for the pool's.
 bool Verifier::own_plan() const {
     static const bool on = [] {
         const char* e = std::getenv("MANTISSA_OWN_PLAN");
-        return e == nullptr || *e != '0';
+        return e != nullptr && *e != '0';
     }();
     return on && host_res_ != nullptr && hits_.cache_base != nullptr && g_ != nullptr && lb_ == 0 && le_ == g_->n_layers &&
            next_ == nullptr && (hits_.slot_off == nullptr || slot_off_d_ != nullptr) && (int64_t) max_t_ * ss_->k <= 128;

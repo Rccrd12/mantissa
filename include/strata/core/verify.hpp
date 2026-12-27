@@ -249,6 +249,12 @@ private:
     cudaStream_t fork_cs_ = nullptr;      ///< short kernels beside a long one: the shared expert, a mixer's small steps
     cudaEvent_t ev_br_[3] = {};
     int short_ = 0;                       ///< MANTISSA_SHORT, fewer launches: 1 the shared expert, 2 the combine with its wait
+    int ahead_ = 0;                       ///< MANTISSA_AHEAD, the next layer's weights read while a layer waits: 1 for the CPU's experts, 2 for its plan
+    std::vector<uint32_t> ahead_n_;       ///< the chunks each layer's waits read (none without the lists below)
+    unsigned long long* ahead_chunks_ = nullptr;   ///< (device) ahead_cap_ of them a layer
+    size_t ahead_cap_ = 0;
+    uint32_t* ahead_words_ = nullptr;     ///< (device) each layer's cursor and its two waits' done words
+    bool list_ahead(std::string& err);
     int fork_ = 0;                        ///< MANTISSA_FORK: 1 shared expert, 2 GDN layers, 4 QSA layers, 8 the commit beside the drafter
     bool commit_pending_ = false;
 

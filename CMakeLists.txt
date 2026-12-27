@@ -384,6 +384,7 @@ if(STRATA_ENABLE_CUDA)
     src/kernels/cuda/s2_expert_grouped.cu
                           src/kernels/cuda/shared_expert.cu
                           src/kernels/cuda/head2.cu
+                          src/kernels/cuda/read_ahead.cu
                           src/kernels/cuda/pdl.cu
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/gdn.cu
@@ -1461,9 +1462,12 @@ if(STRATA_NATIVE_EXPERTS AND TARGET strata_kernels_cpu AND TARGET ggml-cpu)
   endif()
 endif()
 
-# misure/tq_banco.cu, a measuring program of the trials' branch
+# misure/tq_banco.cu, misure/cache_banco.cu: measuring programs of the trials' branch
 if(TARGET strata_kernels_cpu AND STRATA_ENABLE_CUDA AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/misure/tq_banco.cu)
   add_executable(tq_banco EXCLUDE_FROM_ALL misure/tq_banco.cu src/kernels/cuda/pdl.cu)
   target_include_directories(tq_banco PRIVATE include third_party/ggml)
   target_link_libraries(tq_banco PRIVATE ${_strata_gpu_runtime_target})
+  add_executable(cache_banco EXCLUDE_FROM_ALL misure/cache_banco.cu)
+  target_include_directories(cache_banco PRIVATE include)
+  target_link_libraries(cache_banco PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 endif()
