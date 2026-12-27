@@ -11,6 +11,7 @@
 #include "expert_kernels.cuh"   // (and trunk_kernels.hpp)
 #include "dense_tiles.cuh"
 #include "expert_tiles.cuh"
+#include "iq_tiles.cuh"
 
 namespace nemo {
 namespace {
@@ -144,6 +145,20 @@ void launch_tiles(const Tiles& a, int K) {
     if (K == 768) launch_tiles<F, 768, 4096, true>(a);
     else launch_tiles<F, 4096, 768, false>(a);
 }
+template <int T, int K, int N, bool ACT>
+void launch_iq_tiles(const Tiles& a) {
+    constexpr auto kernel = k_expert_iq_tiles<TileIq<T>, K, N, ACT>;
+    constexpr int shared = IQ_TILE_BYTES<TileIq<T>>;
+    static const bool asked = ask_shared(kernel, shared);
+    (void) asked;
+    kernel<<<a.units * (N / TILE_OUT), TILE_WARPS * 32, shared, a.st>>>(a.set, a.q, a.s, a.pick, trunk_iq_tables(), a.out, a.out_s);
+    check(cudaGetLastError());
+}
+template <int T>
+void launch_iq_tiles(const Tiles& a, int K) {
+    if (K == 768) launch_iq_tiles<T, 768, 4096, true>(a);
+    else launch_iq_tiles<T, 4096, 768, false>(a);
+}
 
 }  // namespace
 
@@ -209,8 +224,9 @@ bool tensor_cores() {
     return cores;
 }
 bool expert_tiles_supported(int type, int n_in, int n_out) {
-    const bool trellis = type == 144 || type == 145 || type == 146 || type == 150 || type == 151;
-    return trellis && tensor_cores() && ((n_in == 768 && n_out == 4096) || (n_in == 4096 && n_out == 768));
+    const bool trellis = type == 144 || type == 145 || type == 146 || type == 150 || type == 151,
+               iq = (type == 16 || type == 17 || type == 19 || type == 22 || type == 29) && trunk_iq_tables();
+    return (trellis || iq) && tensor_cores() && ((n_in == 768 && n_out == 4096) || (n_in == 4096 && n_out == 768));
 }
 
 void expert_tiles_quant(const float* x, int rows, int n, void* q, float* s, cudaStream_t st, bool relu2) {
@@ -222,7 +238,8 @@ void expert_tiles_quant(const float* x, int rows, int n, void* q, float* s, cuda
 
 void expert_tiles(int type, const unsigned char* const* w, const int* rows, int n, const void* q, const float* s, const int* pick,
                   int n_in, int n_out, const float* signs, void* out, float* out_s, cudaStream_t st) {
-    if (n < 1 || n > EXPERT_TILES || !expert_tiles_supported(type, n_in, n_out) || (out_s != nullptr) != (n_in == 768))
+    if (n < 1 || n > EXPERT_TILES || !expert_tiles_supported(type, n_in, n_out) || (out_s != nullptr) != (n_in == 768) ||
+        (signs && type < 144))
         throw std::invalid_argument("experts: no such product on the tensor cores");
     TileSet set{};
     int units = 0, at = 0;
@@ -240,6 +257,11 @@ void expert_tiles(int type, const unsigned char* const* w, const int* rows, int 
     if (units == 0) return;
     const Tiles a{set, units, (const int8_t*) q, s, pick, signs, out, out_s, st};
     switch (type) {
+        case 16: launch_iq_tiles<16>(a, n_in); break;
+        case 17: launch_iq_tiles<17>(a, n_in); break;
+        case 19: launch_iq_tiles<19>(a, n_in); break;
+        case 22: launch_iq_tiles<22>(a, n_in); break;
+        case 29: launch_iq_tiles<29>(a, n_in); break;
         case 144: launch_tiles<ExpertTq<144>>(a, n_in); break;
         case 145: launch_tiles<ExpertTq<145>>(a, n_in); break;
         case 146: launch_tiles<ExpertTq<146>>(a, n_in); break;

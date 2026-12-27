@@ -33,9 +33,9 @@ void expert_q8(int type, const unsigned char* const* w, int n, long weights, voi
 /// Whether the card has mma.sync as the kernels here use it: Ampere on.
 bool tensor_cores();
 
-/// The rows of a prompt through several experts of one of Gyro's types on the tensor cores: rows[i] of them with w[i], one after
+/// The rows of a prompt through several experts of one of Gyro's types, or in IQ1_S to IQ2_S, on the tensor cores: rows[i] of them with w[i], one after
 /// another, row r being x's row pick[r] (on the GPU; r itself for nullptr).  q, s: x as expert_tiles_quant makes it.  With
-/// out_s the products come activated, rotated by signs [n_out] (unless nullptr) and rounded, as q and s are: out int8
+/// out_s the products come activated, rotated by signs [n_out] (unless nullptr, as for IQ1_S to IQ2_S) and rounded, as q and s are: out int8
 /// [rows][n_out], out_s [rows][n_out / 128]; without, out is float [rows][n_out].  At most EXPERT_TILES experts, and
 /// expert_tiles_units of their rows at most EXPERT_TILE_UNITS in all.
 constexpr int EXPERT_TILES = 48, EXPERT_TILE_UNITS = 128;

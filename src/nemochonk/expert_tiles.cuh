@@ -223,6 +223,41 @@ __device__ __forceinline__ void tile_write(float* y, int N, int tid, int n, cons
         }
 }
 
+// The sums activated, rotated by signs [N] (unless nullptr) and rounded: out int8 [rows of x][N] and out_s [rows of x][N / 128],
+// the block's TILE_OUT columns from part * TILE_OUT on of the n rows from r0 on.  mem: 32 KB of the block's shared memory
+__device__ __forceinline__ void tile_write_act(int8_t* out, float* out_s, const float* signs, int N, int part, int r0, int n, int tid,
+                                               uint4* mem, const TileSums<TILE_ROWS>& acc) {
+    const int warp = tid >> 5, lane = tid & 31, gid = lane >> 2, lid = lane & 3;
+    // 32 rows of x at a time through the shared memory [32][TILE_OUT], then a warp has 128 values of one of them
+    // (the values' places moved by a row's number, as above)
+    float* f = reinterpret_cast<float*>(mem);
+    const auto shift = [](int r) { return (r >> 1 & 3) << 3; };
+#pragma unroll
+    for (int c0 = 0; c0 < TILE_ROWS / 8; c0 += 4) {
+        if (c0 * 8 >= n) break;
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < 4; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = t * 8 + 2 * lid + (i & 1);
+                f[r * TILE_OUT + ((warp * 32 + (i >> 1) * 8 + gid) ^ shift(r))] = acc[c0 + t][i >> 2][i & 3];
+            }
+        __syncthreads();
+#pragma unroll 1
+        for (int p = warp; p < 64; p += TILE_WARPS) {
+            const int r = p >> 1, c = (p & 1) * 128, to = c0 * 8 + r;
+            if (to >= n) break;
+            const float4 in = *(const float4*) (f + r * TILE_OUT + ((c + lane * 4) ^ shift(r)));
+            float v[4] = {in.x, in.y, in.z, in.w}, d;
+            tile_act(v, signs ? signs + part * TILE_OUT + c : nullptr, lane);
+            const uint32_t z = tile_round(v, d);
+            *(uint32_t*) (out + (size_t) (r0 + to) * N + part * TILE_OUT + c + lane * 4) = z;
+            if (lane == 0) out_s[(size_t) (r0 + to) * (N / 128) + part * 2 + (p & 1)] = d;
+        }
+    }
+}
+
 // Up to TILE_ROWS rows with TILE_OUT rows of an expert's matrix [N][K].  Unit i is rows u[i].r0 .. + n of those the launch
 // makes, matrix w[u[i].e], and row r of them is x's row pick[r] (r itself for nullptr).  ACT: out is int8 [rows][N] and out_s
 // [rows][N / 128], the products activated, rotated by signs [N] and rounded; else out is float [rows][N]
@@ -295,34 +330,7 @@ __global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_expert_tiles(TileSet set
     if constexpr (!ACT) {
         tile_write<TILE_ROWS>((float*) out + (size_t) u.r0 * N + part * TILE_OUT, N, tid, u.n, acc);
     } else {
-        // 32 rows of x at a time through the shared memory [32][TILE_OUT], then a warp has 128 values of one of them
-        // (the values' places moved by a row's number, as above)
-        float* f = reinterpret_cast<float*>(x.x);
-        const auto shift = [](int r) { return (r >> 1 & 3) << 3; };
-#pragma unroll
-        for (int c0 = 0; c0 < TILE_ROWS / 8; c0 += 4) {
-            if (c0 * 8 >= u.n) break;
-            __syncthreads();
-#pragma unroll
-            for (int t = 0; t < 4; ++t)
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int r = t * 8 + 2 * lid + (i & 1);
-                    f[r * TILE_OUT + ((warp * 32 + (i >> 1) * 8 + gid) ^ shift(r))] = acc[c0 + t][i >> 2][i & 3];
-                }
-            __syncthreads();
-#pragma unroll 1
-            for (int p = warp; p < 64; p += TILE_WARPS) {
-                const int r = p >> 1, c = (p & 1) * 128, to = c0 * 8 + r;
-                if (to >= u.n) break;
-                const float4 in = *(const float4*) (f + r * TILE_OUT + ((c + lane * 4) ^ shift(r)));
-                float v[4] = {in.x, in.y, in.z, in.w}, d;
-                tile_act(v, signs ? signs + part * TILE_OUT + c : nullptr, lane);
-                const uint32_t z = tile_round(v, d);
-                *(uint32_t*) ((int8_t*) out + (size_t) (u.r0 + to) * N + part * TILE_OUT + c + lane * 4) = z;
-                if (lane == 0) out_s[(size_t) (u.r0 + to) * (N / 128) + part * 2 + (p & 1)] = d;
-            }
-        }
+        tile_write_act((int8_t*) out, out_s, signs, N, part, u.r0, u.n, tid, x.x, acc);
     }
 }
 

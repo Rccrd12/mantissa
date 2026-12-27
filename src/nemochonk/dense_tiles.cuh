@@ -108,6 +108,27 @@ struct TileQ45 {
 using TileQ4 = TileQ45<false>;
 using TileQ5 = TileQ45<true>;
 
+// the pieces that hold n bytes from p on
+template <int N> __device__ __forceinline__ void tile_pieces(const uint8_t* p, int n, uint4 (&to)[N]) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(p) & ~(uintptr_t) 15;
+#pragma unroll
+    for (int i = 0; i < N; ++i)
+        if (at + 16 * i < reinterpret_cast<uintptr_t>(p) + n) to[i] = ldw16(reinterpret_cast<const uint8_t*>(at + 16 * i));
+}
+// and their words from p on
+template <int N, int M> __device__ __forceinline__ void tile_words(const uint4 (&v)[N], uint32_t p, uint32_t (&to)[M]) {
+    uint32_t w[4 * N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) { w[4 * i] = v[i].x; w[4 * i + 1] = v[i].y; w[4 * i + 2] = v[i].z; w[4 * i + 3] = v[i].w; }
+#pragma unroll
+    for (int i = 0; i < M + 2; ++i) w[i] = p & 8u && i + 2 < 4 * N ? w[i + 2] : w[i];
+#pragma unroll
+    for (int i = 0; i < M + 1; ++i) w[i] = p & 4u && i + 1 < 4 * N ? w[i + 1] : w[i];
+    const uint32_t sk = p & 2u;
+#pragma unroll
+    for (int i = 0; i < M; ++i) to[i] = i + 1 < 4 * N ? join(w[i], w[i + 1], sk) : w[i];
+}
+
 // Q6_K (210 bytes for 256 weights: four bits each, two more, 16 scales, the half they share), at any even address: ten pieces
 // of 16 bytes a step where Q4_K has five, so half the rows of x
 struct TileQ6 {
@@ -119,39 +140,19 @@ struct TileQ6 {
     uint4 nl[5], nh[3], ns[2];
     __device__ __forceinline__ TileQ6(uint4* mem, int tid)
         : q(mem), g(mem + 2 * 6 * TILE_OUT), d(reinterpret_cast<float*>(mem + 2 * 8 * TILE_OUT)), tid(tid) {}
-    // the pieces that hold n bytes from p on
-    template <int N> static __device__ __forceinline__ void pieces(const uint8_t* p, int n, uint4 (&to)[N]) {
-        const uintptr_t at = reinterpret_cast<uintptr_t>(p) & ~(uintptr_t) 15;
-#pragma unroll
-        for (int i = 0; i < N; ++i)
-            if (at + 16 * i < reinterpret_cast<uintptr_t>(p) + n) to[i] = ldw16(reinterpret_cast<const uint8_t*>(at + 16 * i));
-    }
-    // and their words from p on
-    template <int N, int M> static __device__ __forceinline__ void words(const uint4 (&v)[N], uint32_t p, uint32_t (&to)[M]) {
-        uint32_t w[4 * N];
-#pragma unroll
-        for (int i = 0; i < N; ++i) { w[4 * i] = v[i].x; w[4 * i + 1] = v[i].y; w[4 * i + 2] = v[i].z; w[4 * i + 3] = v[i].w; }
-#pragma unroll
-        for (int i = 0; i < M + 2; ++i) w[i] = p & 8u && i + 2 < 4 * N ? w[i + 2] : w[i];
-#pragma unroll
-        for (int i = 0; i < M + 1; ++i) w[i] = p & 4u && i + 1 < 4 * N ? w[i + 1] : w[i];
-        const uint32_t sk = p & 2u;
-#pragma unroll
-        for (int i = 0; i < M; ++i) to[i] = i + 1 < 4 * N ? join(w[i], w[i + 1], sk) : w[i];
-    }
     __device__ __forceinline__ void load(const uint8_t* row, int k) {
         const uint8_t* p = row + (size_t) (k >> 1) * 210;
-        pieces(p + (k & 1) * 64, 64, nl);
-        pieces(p + 128 + (k & 1) * 32, 32, nh);
-        pieces(p + 192, 18, ns);
+        tile_pieces(p + (k & 1) * 64, 64, nl);
+        tile_pieces(p + 128 + (k & 1) * 32, 32, nh);
+        tile_pieces(p + 192, 18, ns);
     }
     __device__ __forceinline__ void put(int k, const uint8_t* row) const {
         const uint32_t p = (uint32_t) (reinterpret_cast<uintptr_t>(row) & 15) + (uint32_t) (k >> 1) * 210u;
         const int to = (k & 1) * 6 * TILE_OUT + tid;
         uint32_t l[16], u[8], sd[5];
-        words(nl, p, l);   // (64 and 128 bytes further on are at the same place in 16)
-        words(nh, p, u);
-        words(ns, p, sd);
+        tile_words(nl, p, l);   // (64 and 128 bytes further on are at the same place in 16)
+        tile_words(nh, p, u);
+        tile_words(ns, p, sd);
 #pragma unroll
         for (int i = 0; i < 4; ++i) q[to + i * TILE_OUT] = uint4{l[4 * i], l[4 * i + 1], l[4 * i + 2], l[4 * i + 3]};
 #pragma unroll

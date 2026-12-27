@@ -1075,8 +1075,8 @@ struct Engine : RowBufs {
     // written token's kernels (nemo::expert_cols), where MMQ has none for the type
     static constexpr int FEW_CACHED = 16;
     static constexpr int few_rows = 16;
-    // Gyro's types: tiles_min rows or more on the tensor cores as the file has them (nemo::expert_tiles; NEMO_TILES, 0: written
-    // out as Q8_0 for MMQ)
+    // Gyro's types and IQ1_S to IQ2_S: tiles_min rows or more on the tensor cores as the file has them (nemo::expert_tiles), the
+    // others on the written token's kernels.  NEMO_TILES, 0: all on MMQ, Gyro's written out as Q8_0
     int tiles_min = env_int("NEMO_TILES", 16, 0, 1 << 20);
     // a pass of at most so many tokens has its experts brought from the pinned RAM by a kernel, faster than the copy engine; in
     // a longer one the GPU has the experts before them to compute meanwhile
@@ -1089,12 +1089,11 @@ struct Engine : RowBufs {
     // the types MMQ has no kernels for (Gyro's, MXFP4): a prompt's experts written out as Q8_0, the same int8 weights
     static bool as_q8(int t) { return k::tq_supported(t) || nemo::expert_q8_supported(t); }
     static bool wide_experts(const Layer& l) { return as_q8(l.up_type) && as_q8(l.dn_type); }
-    bool can_few(const Layer& l) const {
-        return wide_experts(l) && trunk && nemo::expert_supported(l.up_type, latent, l.n_ff_exp) &&
-               nemo::expert_supported(l.dn_type, l.n_ff_exp, latent);
+    bool can_token(const Layer& l) const {
+        return trunk && nemo::expert_supported(l.up_type, latent, l.n_ff_exp) && nemo::expert_supported(l.dn_type, l.n_ff_exp, latent);
     }
     bool can_tile(const Layer& l) const {
-        return tiles_min > 0 && can_few(l) && nemo::expert_tiles_supported(l.up_type, latent, l.n_ff_exp) &&
+        return tiles_min > 0 && can_token(l) && nemo::expert_tiles_supported(l.up_type, latent, l.n_ff_exp) &&
                nemo::expert_tiles_supported(l.dn_type, l.n_ff_exp, latent);
     }
 #if defined(NEMO_MMQ)
@@ -3456,11 +3455,11 @@ struct Engine : RowBufs {
         // (alike in rows: tile_groups.hpp)
         using strata::moe::Group;
         std::vector<Group> groups;   // (place: in the ring)
-        const bool grouped = can_group(l), wide = grouped && wide_experts(l), few = grouped && can_few(l);
-        const bool tiles = grouped && g_qt && can_tile(l);
+        const bool grouped = can_group(l), wide = grouped && wide_experts(l), tiles = grouped && g_qt && can_tile(l);
+        const bool few = tiles || (wide && can_token(l));
         const int few_most = tiles ? tiles_min : few_rows;
         const auto is_few = [&](const Group& g) { return few && g.most < few_most; };
-        const auto in_slots = [&](const Group& g) { return (wide || is_few(g)) && g.i0 < (int) cached.size(); };   // (read there)
+        const auto in_slots = [&](const Group& g) { return (wide || few) && g.i0 < (int) cached.size(); };   // (read there)
         const auto on_way = [&](const Group& g) { return g.i0 >= (int) cached.size() && g.i0 < (int) cached.size() + n_sent; };
         const int n_items = (int) (cached.size() + copied.size());
         const auto item = [&](int i) -> const std::pair<int, int>& {

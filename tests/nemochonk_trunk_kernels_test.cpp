@@ -14,6 +14,7 @@ static std::atomic<int> g_bad{0};
 #include "expert_kernels.cuh"
 #include "dense_tiles.cuh"
 #include "expert_tiles.cuh"
+#include "iq_tiles.cuh"
 #include "trunk_head.cuh"
 #include "strata/artifact/hadamard.hpp"
 #include "strata/moe/cpu_lane.hpp"
@@ -446,8 +447,29 @@ template <class F> static void test_q8(const Format& f) {
     if (!ok) { std::printf("FAIL %s as Q8_0\n", f.name); ++fails; }
     if (g_bad) { std::printf("FAIL %s as Q8_0: %d loads out of the matrices or not aligned\n", f.name, g_bad.exchange(0)); ++fails; }
 }
+// an IQ matrix's weights w as TileIq has them: multiples of a 127th of the largest its 128 could be
+template <int T> static void tile_weights(const uint8_t* p, size_t n, float* w) {
+    using F = TrunkIq<T>;
+    for (size_t b = 0; b < n / 128; ++b) {
+        const uint8_t* at = p + b / 2 * F::BYTES;
+        const int h = (int) (b % 2);
+        const auto word = [&](int o) { return at[o] | at[o + 1] << 8; };
+        int half = word(0), top = 0;
+        if (F::M1) half = word(48) >> 12 | (word(50) >> 12) << 4 | (word(52) >> 12) << 8 | (word(54) >> 12) << 12;
+        for (int g = 0; g < 8; ++g)
+            top = std::max(top, F::XXS ? at[2 + h * 32 + g / 2 * 8 + 7] >> 4
+                              : F::S1  ? word(34 + h * 8 + g / 2 * 2) >> 12 & 7
+                              : F::M1  ? word(48 + h * 4 + g / 4 * 2) >> 3 * (g % 4) & 7
+                                       : at[(F::XS ? 66 : 74) + h * 4 + g / 2] >> 4 * (g % 2) & 15);
+        const double unit = std::fabs(__half2float({(uint16_t) half})) / 8 * (F::ONE ? 9 : 43) * (2 * top + 1) / 127;
+        for (int i = 0; i < 128; ++i) w[b * 128 + i] = (float) (std::nearbyint(w[b * 128 + i] / unit) * unit);
+    }
+}
+template <class F> constexpr int IQ_TYPE = 0;
+template <int T> constexpr int IQ_TYPE<TileIq<T>> = T;
 // k_expert_tiles: 128 rows of x and fewer, two experts, the products with the matrices' floats, or activated and rounded
 template <class F, int K, int N, bool ACT> static void test_tiles(const Format& f) {
+    constexpr bool IQ = IQ_TYPE<F> != 0;
     constexpr int X = 5;
     const int rows[] = {ACT ? 45 : 130, 3};
     const size_t slot = row_bytes(f, K) * N;
@@ -468,19 +490,21 @@ template <class F, int K, int N, bool ACT> static void test_tiles(const Format& 
     const auto x = rnd((size_t) X * K);
     Vec<int8_t> q((size_t) X * K);
     Vec<float> s((size_t) X * (K / 128)), y((size_t) M * N, 1e30f), ys((size_t) M * (N / 128), 1e30f), signs(N);
-    for (float& g : signs) g = rng() & 1 ? 1.0f : -1.0f;
+    for (float& g : signs) g = !IQ && rng() & 1 ? -1.0f : 1.0f;
     launch((X * (K / 128) + 7) / 8, 1, 256, [&] { k_tile_quant<false>(x.data(), q.data(), s.data(), X * (K / 128)); });
     Vec<int8_t> yq((size_t) M * N, 99);
     g_lo = all.data();
     g_hi = all.data() + all.size();
     void* out = ACT ? (void*) yq.data() : (void*) y.data();
     launch(units * (N / TILE_OUT), 1, TILE_WARPS * 32, [&] {
-        k_expert_tiles<F, K, N, ACT>(set, q.data(), s.data(), pick.data(), signs.data(), out, ys.data());
+        if constexpr (IQ) k_expert_iq_tiles<F, K, N, ACT>(set, q.data(), s.data(), pick.data(), g_tables.data(), out, ys.data());
+        else k_expert_tiles<F, K, N, ACT>(set, q.data(), s.data(), pick.data(), signs.data(), out, ys.data());
     });
     std::vector<float> w((size_t) N * K);
     bool ok = true;
     for (int e = 0, r0 = 0; e < 2; r0 += rows[e++]) {
         CHECK(dequant(f, set.w[e], (size_t) N * K, w.data()));
+        if constexpr (IQ) tile_weights<IQ_TYPE<F>>(set.w[e], w.size(), w.data());
         std::vector<std::vector<float>> want(X);
         for (int i = 0; i < X; ++i) {
             auto& h = want[i];
@@ -492,7 +516,7 @@ template <class F, int K, int N, bool ACT> static void test_tiles(const Format& 
             }
             if (!ACT) continue;
             for (float& v : h) v = std::max(16.0f * std::tanh(v / 16.0f), 0.0f), v *= v;
-            strata::hadamard128(h.data(), signs.data(), N);
+            if (!IQ) strata::hadamard128(h.data(), signs.data(), N);
         }
         for (int r = r0; r < r0 + rows[e]; ++r)
             for (int b = 0; b < N / 128; ++b) {
@@ -637,12 +661,22 @@ int main(int argc, char** argv) {
         test_expert_format<ExpertTq<151>>(TQ_FORMATS[4]);
         test_expert_format<ExpertMx>({39, 128, 68, "MXFP4"});
         test_expert_format<ExpertIq<16>>(IQ_FORMATS[0]);
+        test_tiles<TileIq<16>, 768, 512, true>(IQ_FORMATS[0]);
+        test_tiles<TileIq<16>, 1024, 256, false>(IQ_FORMATS[0]);
         test_expert_format<ExpertIq<17>>(IQ_FORMATS[1]);
+        test_tiles<TileIq<17>, 768, 512, true>(IQ_FORMATS[1]);
+        test_tiles<TileIq<17>, 1024, 256, false>(IQ_FORMATS[1]);
         test_expert_format<ExpertIq<18>>(IQ_FORMATS[2]);
         test_expert_format<ExpertIq<19>>(IQ_FORMATS[3]);
+        test_tiles<TileIq<19>, 768, 512, true>(IQ_FORMATS[3]);
+        test_tiles<TileIq<19>, 1024, 256, false>(IQ_FORMATS[3]);
         test_expert_format<ExpertIq<21>>(IQ_FORMATS[4]);
         test_expert_format<ExpertIq<22>>(IQ_FORMATS[5]);
+        test_tiles<TileIq<22>, 768, 512, true>(IQ_FORMATS[5]);
+        test_tiles<TileIq<22>, 1024, 256, false>(IQ_FORMATS[5]);
         test_expert_format<ExpertIq<29>>(IQ_FORMATS[6]);
+        test_tiles<TileIq<29>, 768, 512, true>(IQ_FORMATS[6]);
+        test_tiles<TileIq<29>, 1024, 256, false>(IQ_FORMATS[6]);
         test_hidden();
     }
     if (only == 0 || only == 2) {

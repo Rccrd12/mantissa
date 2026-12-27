@@ -107,6 +107,46 @@ template <int TYPE> struct TrunkIq {
         constexpr uint32_t E = S3 ? 0x4B000001u : X3 ? 0x4A000001u : 0x49800001u;
         return d * (__uint_as_float(s * 2u + E) - (S3 ? 8388608.0f : X3 ? 2097152.0f : 1048576.0f));
     }
+    // a group's weights as nibbles (IQ_WORDS above), eight a word, from its codes g0 and g1 and signs sg, and r's e and f
+    static __device__ __forceinline__ void nibbles(const Raw& r, uint32_t g0, [[maybe_unused]] uint32_t g1, [[maybe_unused]] uint32_t sg,
+                                                   const uint32_t* tb, uint32_t (&n)[4]) {
+        if constexpr (XXS) {
+            n[0] = look(tb, IQ_XXS - T0, (g0 << 2) & 0x3FCu) | look(tb, IQ_SIGN7 - T0, (g1 << 2) & 0x1FCu);
+            n[1] = look(tb, IQ_XXS - T0, (g0 >> 6) & 0x3FCu) | look(tb, IQ_SIGN7 - T0, (g1 >> 5) & 0x1FCu);
+            n[2] = look(tb, IQ_XXS - T0, (g0 >> 14) & 0x3FCu) | look(tb, IQ_SIGN7 - T0, (g1 >> 12) & 0x1FCu);
+            n[3] = look(tb, IQ_XXS - T0, (g0 >> 22) & 0x3FCu) | look(tb, IQ_SIGN7 - T0, (g1 >> 19) & 0x1FCu);
+        } else if constexpr (XS) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t c = h ? g1 : g0, i = (c << 2) & 0x07FC07FCu, j = (c >> 7) & 0x01FC01FCu;
+                n[2 * h] = look(tb, IQ_XS - T0, i & 0xFFFFu) | look(tb, IQ_SIGN7 - T0, j & 0xFFFFu);
+                n[2 * h + 1] = look(tb, IQ_XS - T0, i >> 16) | look(tb, IQ_SIGN7 - T0, j >> 16);
+            }
+        } else {   // two indexes a word: a byte of code each, and above it the bits kept apart (a product puts two fields in place)
+            uint32_t i0 = __byte_perm(g0, 0u, 0x4140u) << 2, i1 = __byte_perm(g0, 0u, 0x4342u) << 2;
+            if constexpr (S2) {
+                i0 |= (r.f * 0x01000400u) & 0x0C000C00u;
+                i1 |= (r.f * 0x00100040u) & 0x0C000C00u;
+                n[0] = look(tb, IQ_S2 - T0, i0 & 0xFFFFu) | look(tb, IQ_SIGN8 - T0, (sg << 2) & 0x3FCu);
+                n[1] = look(tb, IQ_S2 - T0, i0 >> 16) | look(tb, IQ_SIGN8 - T0, (sg >> 6) & 0x3FCu);
+                n[2] = look(tb, IQ_S2 - T0, i1 & 0xFFFFu) | look(tb, IQ_SIGN8 - T0, (sg >> 14) & 0x3FCu);
+                n[3] = look(tb, IQ_S2 - T0, i1 >> 16) | look(tb, IQ_SIGN8 - T0, (sg >> 22) & 0x3FCu);
+            } else {
+                if constexpr (M1) {
+                    i0 |= ((r.e & 0x00FFu) * 0x00400400u) & 0x3C003C00u;
+                    i1 |= ((r.e & 0xFF00u) * 0x00004004u) & 0x3C003C00u;
+                } else {
+                    const uint32_t neg = (r.e >> 15) * 0x20002000u;
+                    i0 |= (((r.e & 0x003Fu) * 0x00800400u) & 0x1C001C00u) | neg;
+                    i1 |= (((r.e & 0x0FC0u) * 0x00020010u) & 0x1C001C00u) | neg;
+                }
+                n[0] = look(tb, 0, i0 & 0xFFFFu);
+                n[1] = look(tb, 0, i0 >> 16);
+                n[2] = look(tb, 0, i1 & 0xFFFFu);
+                n[3] = look(tb, 0, i1 >> 16);
+            }
+        }
+    }
     static __device__ __forceinline__ void decode(const Raw& r, int lane, uint32_t sk, const uint32_t* tb, Dec& v) {
         [[maybe_unused]] const uint32_t ib = lane & 7;
         const uint32_t g0 = join(r.c0, r.c1, sk);
@@ -149,42 +189,7 @@ template <int TYPE> struct TrunkIq {
                 if constexpr (TWO) v.s1 = scale(d, r.e >> 4);
                 else v.s1 = v.s0;
             }
-            if constexpr (XXS) {
-                n[0] = look(tb, IQ_XXS - T0, (g0 << 2) & 0x3FCu) | look(tb, IQ_SIGN7 - T0, (g1 << 2) & 0x1FCu);
-                n[1] = look(tb, IQ_XXS - T0, (g0 >> 6) & 0x3FCu) | look(tb, IQ_SIGN7 - T0, (g1 >> 5) & 0x1FCu);
-                n[2] = look(tb, IQ_XXS - T0, (g0 >> 14) & 0x3FCu) | look(tb, IQ_SIGN7 - T0, (g1 >> 12) & 0x1FCu);
-                n[3] = look(tb, IQ_XXS - T0, (g0 >> 22) & 0x3FCu) | look(tb, IQ_SIGN7 - T0, (g1 >> 19) & 0x1FCu);
-            } else if constexpr (XS) {
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const uint32_t c = h ? g1 : g0, i = (c << 2) & 0x07FC07FCu, j = (c >> 7) & 0x01FC01FCu;
-                    n[2 * h] = look(tb, IQ_XS - T0, i & 0xFFFFu) | look(tb, IQ_SIGN7 - T0, j & 0xFFFFu);
-                    n[2 * h + 1] = look(tb, IQ_XS - T0, i >> 16) | look(tb, IQ_SIGN7 - T0, j >> 16);
-                }
-            } else {   // two indexes a word: a byte of code each, and above it the bits kept apart (a product puts two fields in place)
-                uint32_t i0 = __byte_perm(g0, 0u, 0x4140u) << 2, i1 = __byte_perm(g0, 0u, 0x4342u) << 2;
-                if constexpr (S2) {
-                    i0 |= (r.f * 0x01000400u) & 0x0C000C00u;
-                    i1 |= (r.f * 0x00100040u) & 0x0C000C00u;
-                    n[0] = look(tb, IQ_S2 - T0, i0 & 0xFFFFu) | look(tb, IQ_SIGN8 - T0, (sg << 2) & 0x3FCu);
-                    n[1] = look(tb, IQ_S2 - T0, i0 >> 16) | look(tb, IQ_SIGN8 - T0, (sg >> 6) & 0x3FCu);
-                    n[2] = look(tb, IQ_S2 - T0, i1 & 0xFFFFu) | look(tb, IQ_SIGN8 - T0, (sg >> 14) & 0x3FCu);
-                    n[3] = look(tb, IQ_S2 - T0, i1 >> 16) | look(tb, IQ_SIGN8 - T0, (sg >> 22) & 0x3FCu);
-                } else {
-                    if constexpr (M1) {
-                        i0 |= ((r.e & 0x00FFu) * 0x00400400u) & 0x3C003C00u;
-                        i1 |= ((r.e & 0xFF00u) * 0x00004004u) & 0x3C003C00u;
-                    } else {
-                        const uint32_t neg = (r.e >> 15) * 0x20002000u;
-                        i0 |= (((r.e & 0x003Fu) * 0x00800400u) & 0x1C001C00u) | neg;
-                        i1 |= (((r.e & 0x0FC0u) * 0x00020010u) & 0x1C001C00u) | neg;
-                    }
-                    n[0] = look(tb, 0, i0 & 0xFFFFu);
-                    n[1] = look(tb, 0, i0 >> 16);
-                    n[2] = look(tb, 0, i1 & 0xFFFFu);
-                    n[3] = look(tb, 0, i1 >> 16);
-                }
-            }
+            nibbles(r, g0, g1, sg, tb, n);
             // 8 v - 7 | 8 v - 9 for v = 0, 1, 2; or 8, 25, 43 | -8, -25, -43
             constexpr uint32_t A = ONE ? 0x110901F9u : 0x002B1908u, B = ONE ? 0x0F07FFF7u : 0x00D5E7F8u;
 #pragma unroll
