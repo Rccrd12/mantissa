@@ -249,7 +249,8 @@ setup, the card and the Models page say so. Its engine settings are the MoE engi
 ### Models on llama.cpp
 
 The first model that needs it downloads llama.cpp once, its official release for CUDA from GitHub (about 0.7 GB on
-Windows), into `build-llama/`: the version this Mantissa was tried with, each file checked by sha256. It needs an NVIDIA
+Windows), into `build-llama/`: the latest stable version, each file checked by sha256. When GitHub can't be asked which one
+that is, or it doesn't start on this PC, it is the version this Mantissa was tried with, v1.2.0. It needs an NVIDIA
 GPU from the RTX 20 series on; on Windows and on Linux, x64 and ARM. The Models page says which engine each model runs
 on, and **Settings › Engines** which version of llama.cpp is here: a newer stable one is looked for every six hours and
 installed with a click on **Update**; when the loaded model does not start with it, the version before comes back.
@@ -257,7 +258,8 @@ installed with a click on **Update**; when the loaded model does not start with 
 The chats, the API, the tools, the Monitor and the model switch are the same. What is different:
 
 - pictures work when the model's repository has its image encoder, an `mmproj` file: the setup downloads it with the
-  model (`--no-vision`: not) and the Models page has its **Images** switch; no videos, no drafter;
+  model (`--no-vision`: not) and the Models page has its **Images** switch; no videos;
+- **Drafting** is only for Qwen4 and Gemma 4, with their own MTP, and off until you turn it on;
 - the loop guard works on the thinking, the answer and the same tool call made again and again; the text inside a tool
   call is not watched;
 - the chat template, the tokenizer and the tool calls are llama.cpp's, read from the GGUF;
@@ -266,11 +268,28 @@ The chats, the API, the tools, the Monitor and the model switch are the same. Wh
 - as many layers as fit go to the GPU and the CPU runs the rest. With images on, Mantissa asks llama.cpp to leave less
   VRAM unused (`--fit-target 256`); if another program needs that memory, a larger value in `"args"` gives it back;
 - the setup starts it at a 16K context: a dense model that leaves the VRAM slows down much more than a MoE one;
-- `"args"` in its config go to `llama-server` as they are, after `--model` and `--max-context`.
+- its Engine settings are llama.cpp's own ([SETTINGS.md](SETTINGS.md#a-model-on-llamacpp)), any other option of
+  `llama-server` in **More llama.cpp options**. They are the `"args"` in its config, after `--model` and `--max-context`.
 
 Mantissa has not measured these models one by one: their speed is llama.cpp's. One was tried on an RTX 5070 Laptop (8 GB):
 Qwen3.5-9B Q4_K_M, images on and 16K of context, all on the GPU with 256 MiB, wrote at about 58 tok/s (46 after a prompt of
 12,000 tokens) and read that prompt at about 2,100.
+
+### llama.cpp in place of Mantissa's engine
+
+A model with an engine of Mantissa's can run on llama.cpp instead: open it on the Models page, choose llama.cpp under
+**Engine** and press **Reload on llama.cpp**. The model menu over a chat has the same choice. The first time, the button
+downloads llama.cpp. The files are the same, and nothing of the model is downloaded or converted again.
+
+- Mantissa Engine stays the default. llama.cpp is usually slower unless the whole model fits in VRAM; the measurements are
+  on [each model's page](models/qwen4-35b-a3b.md#against-llamacpp).
+- Each engine keeps its own settings, its tuning included, so switching back finds Mantissa's as they were. The first
+  switch starts llama.cpp with the model's GPUs, its images and its context, 64K at most.
+- llama.cpp can't read Gyro files, and v1.2.0 doesn't have Mistral 5 Nano's architecture (a newer version may): there the
+  choice says why.
+- If llama.cpp's folder is gone, the model starts on Mantissa's engine.
+
+A model Mantissa has no engine for stays on llama.cpp.
 
 ## A model Mantissa does not run yet
 

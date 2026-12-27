@@ -51,6 +51,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "tools"))
 import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, downloads (nothing runs on import)
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
+import engine_choice as EC  # noqa: E402  a model on its own engine, or on llama.cpp picked in its place
 import mantissa_import as MI  # noqa: E402  --import-model: model files downloaded some other way, found by size + sha256
 import mantissa_names as N  # noqa: E402  the settings' names users see (MANTISSA_*) and the older ones the code reads
 import mantissa_privacy as P  # noqa: E402  --report and --bench: no user's or PC's name, API key or token in what people post
@@ -230,6 +231,9 @@ INKLING_GYRO = {
     "Gyro-S": (7732436320, "67f16623cc8c282ffc24c5c6829a6f520b28dc188336ea68f3db08309baa059d"),
     "Gyro-M": (8438455392, "a4926f08d00afca6ad4de456a2d0deec62aa0629c96c8f9c187df93984c758d3"),
 }
+# UD-Q4_K_XL's experts, all in RAM under a 24 GB card: the engine stops with less RAM than them and 2.5 GiB (ik2_main.cu)
+INKLING_Q4_RAM_GIB = 17.5
+INKLING_SMALL_RAM_QUANT = "Gyro-S"
 INKLING_FOUND: dict = {}
 _inkling_forms: dict = {}
 # Gemma 4 26B-A4B (Google's mixture of experts, 4B active), set up the same way when its engine is there
@@ -2066,7 +2070,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     if os.environ.get("MANTISSA_START_UNLOADED") == "1":
         cmd.append("--start-unloaded")                 # (Mantissa for Windows: the page at once, the model when chosen)
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
+    ctx = EC.value(EC.running(cfg).get("args"), "--max-context")   # (on llama.cpp in place of its engine: llama.cpp's)
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")
     info = {"model": cfg.get("model_name", QWEN4_MODEL_NAME), "quant": (cfg.get("installer") or {}).get("quant"),
             "label": Q.config_label(cfg),                # (what the screen's card shows)
@@ -2596,7 +2600,7 @@ def set_up(a, prev: dict) -> Path | None:
 
 def pc_tuning(a, cfg_path: Path | None) -> Path | None:
     """The setup's last, optional step: the engine's settings that depend on the PC (tools/calibrate.py - the CPU
-    threads, the CPU lane, the PCIe share, the drafter's floor) measured here, about 5 minutes with the PC busy.  An
+    threads, the CPU lane, the PCIe share, the drafter's floor) measured here, 5 to 8 minutes with the PC busy.  An
     earlier tuning of this PC and model is applied again without asking; else asked, "not now" the default (--yes:
     not now, --tune-pc: measured).  The Models page's downloads (--keep-config) skip it."""
     if cfg_path is None or getattr(a, "keep_config", False) or getattr(a, "no_tune_pc", False) or \
@@ -2618,7 +2622,7 @@ def pc_tuning(a, cfg_path: Path | None) -> Path | None:
         else:
             say()
             say("  Optional: Mantissa can measure a few engine settings on this PC (the CPU threads, and for some models")
-            say("  the CPU lane, the PCIe share or the drafter): about 5 minutes, with the PC busy.")
+            say("  the CPU lane, the PCIe share or the drafter): 5 to 8 minutes, with the PC busy.")
             if ask("  Tune it now? (y/n)", ["y", "n"], "n", a.yes) != "y":
                 return cfg_path
     if S.UI is not None:
@@ -2776,9 +2780,10 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         where = Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0])
         here = inkling_on_pc(where)
         before_q = str((p.get("installer") or {}).get("quant") or "")
+        rec_q = recommended_inkling_quant(total, g["vram_gb"])
         iq = [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": INKLING_DIR,
                "note": " · ".join(x for x in ("on this PC" if inkling_on_pc(where, k) else "",
-                                              "recommended" if k == INKLING_QUANT else "") if x) or None,
+                                              "recommended" if k == rec_q else "") if x) or None,
                "about": about[:1].upper() + about[1:] + ".", "memory": None, "on_pc": inkling_on_pc(where, k)}
               for k, (_, gb, about) in INKLING_QUANTS.items()] + window_other_quants(INKLING_REPO, INKLING_QUANTS,
                                                                                     INKLING_DIR) + \
@@ -2788,7 +2793,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                        "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits "
                                 "in VRAM and it is very fast; on a smaller one its experts sit in RAM.",
                        "quants": iq, "quant": next((i for i, x in enumerate(iq) if x["id"] == before_q),
-                                                   list(INKLING_QUANTS).index(INKLING_QUANT)),
+                                                   list(INKLING_QUANTS).index(rec_q)),
                        "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
                                      if c == INKLING_DEFAULT_CONTEXT else None,
                                      "about": f"this GPU holds about {context_label(fits)}: a chat longer than that "
@@ -2886,7 +2891,7 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    quant = inkling_quant(a, prev)
+    quant = inkling_quant(a, prev, g["vram_gb"])
     gb = inkling_files(quant)[1]
     if quant != INKLING_QUANT or len(INKLING_QUANTS) > 1:
         ok(f"file: {file_label('ik2', quant)} ({gb:.1f} GB)")
@@ -2922,6 +2927,12 @@ def inkling_quant_of(name: str | None) -> str | None:
     return hit
 
 
+def recommended_inkling_quant(ram_gib: float, vram_gib: float) -> str:
+    """The file for this PC: INKLING_QUANT, or the smallest where its experts would not fit the RAM (16 GB)."""
+    small = 0 < ram_gib < INKLING_Q4_RAM_GIB and vram_gib < INKLING_BIG_VRAM_GB
+    return INKLING_SMALL_RAM_QUANT if small else INKLING_QUANT
+
+
 def inkling_files(quant: str) -> tuple:
     """(file, GB, about) of a listed quant or of one found on Hugging Face."""
     return INKLING_QUANTS.get(quant) or INKLING_FOUND[quant]
@@ -2941,7 +2952,7 @@ def inkling_another(quant: str) -> str:
     return hit
 
 
-def inkling_quant(a, prev: dict) -> str:
+def inkling_quant(a, prev: dict, vram_gib: float = 0.0) -> str:
     """The file: --inkling-quant (or --model's), else asked - the one listed (recommended), the one set up before when
     it is another, and "Another file ..." (the repo's others, from Hugging Face); --yes: the one set up before, else
     the default."""
@@ -2954,10 +2965,11 @@ def inkling_quant(a, prev: dict) -> str:
     before = str((prev.get("installer") or {}).get("quant") or "")
     keys = list(INKLING_QUANTS)
     mine = [before] if before and before not in keys else []
-    default = keys.index(before) if before in keys else len(keys) if mine else keys.index(INKLING_QUANT)
+    rec = recommended_inkling_quant(mem_gb()[0], vram_gib)
+    default = keys.index(before) if before in keys else len(keys) if mine else keys.index(rec)
     pick = choose("Which file?", [f"{INKLING_SHOWN} in unsloth's and AgentionAI's GGUFs: a smaller one leaves more VRAM for the experts, "
                                   "a larger one answers a little better."],
-                  [(f"{k}  {gb:.1f} GB", "recommended" if k == INKLING_QUANT else None, about)
+                  [(f"{k}  {gb:.1f} GB", "recommended" if k == rec else None, about)
                    for k, (_, gb, about) in INKLING_QUANTS.items()] +
                   [(Q.source_label(k) or k, "set up now", "Not tried by Mantissa: its header is checked again.")
                    for k in mine] +
@@ -3103,7 +3115,11 @@ def quant_config(stem: str, quant: str) -> tuple:
     have = (model.get("installer") or {}).get("quant")
     if not model or have == quant or (have is None and not own.is_file()):
         return first, model
-    return own, read_json(own) or {k: v for k, v in model.items() if k != "mtp_off"}
+    before = read_json(own)
+    if before:
+        return own, before
+    # (nor with what Tune for this PC kept for the other quant: pc_tuning puts this one's own back, if it was tuned)
+    return own, {**{k: v for k, v in model.items() if k != "mtp_off"}, "args": S.untuned_args(model)}
 
 
 def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
@@ -3133,6 +3149,7 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
                         **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
                            else {})}
+    EC.carry(old, cfg)                                 # (llama.cpp's settings, where it was picked for this model)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -3633,6 +3650,7 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    EC.carry(old, cfg)                                 # (llama.cpp's settings, where it was picked for this model)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -3872,6 +3890,7 @@ def write_config_mistral5(a, g: dict, gguf: Path, tok: Path, ctx: int, models: P
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    EC.carry(old, cfg)                                 # (llama.cpp's settings, where it was picked for this model)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -4353,12 +4372,16 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
     step(8, "the configuration" if in_window() else "the configuration and the start script")   # 8
     port = a.port or old.get("port") or 8080
     args = ["--model", str(gguf), "--max-context", str(ctx)] + (["--arch-untested"] if v.get("untested") else [])
-    for f in () if on_llama else GEMMA4_KEPT_FLAGS:    # (the Models page's engine settings, kept)
+    if on_llama:                                       # (the Models page's engine settings, and those written by hand, kept)
+        args += EC.without(old_args, "--model", "--max-context") if Q.family_of(old) == "llama" else []
+    for f in () if on_llama else GEMMA4_KEPT_FLAGS:
         if f in old_args[:-1]:
             args += [f, old_args[old_args.index(f) + 1]]
     sampling = moe_sampling(gguf, v["family"])
+    notes = {k: inst[k] for k in ("tuned", "no_auto_tune") if on_llama and k in inst}   # (what its tuning found)
     inst = {"family": v["family"], "quant": v["source"], "external": True, "shown": name,
-            "architecture": v["architecture"], "untested": bool(v.get("untested")), "model_sampling": sampling}
+            "architecture": v["architecture"], "untested": bool(v.get("untested")), "model_sampling": sampling,
+            **notes}
     cfg = {"exe": str(GEMMA4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok), "model_name": Q.slug(name),
            "gpu": [g["index"]], "sampling": sampling, "reasoning_effort": Q.MODEL_DEFAULTS["moe"][1],
            "lib_dirs": [str(BUILD)], "port": port}
@@ -4381,6 +4404,7 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    EC.carry(old, cfg)                                 # (llama.cpp's settings, where it was picked for this model)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -5000,6 +5024,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (--vram-reserve-mib kept only when set by hand: a config's 1200 is what every setup before the tiers wrote, and
     #  keeping it would hold a 6 GB card at 8 GB's reserve; --vram-reserve-mib on the command line wins over both)
     old_args = list(old.get("args") or [])
+    if (old.get("installer") or {}).get("qwen_quant") not in (None, quant):
+        old_args = S.untuned_args(old)                 # (Tune for this PC measured them on another quant)
     if "--vram-reserve-mib" in old_args[:-1] and (getattr(a, "vram_reserve_mib", None) is not None or
                                                   old_args[old_args.index("--vram-reserve-mib") + 1] ==
                                                   str(QWEN4_RESERVE_MIB)):
@@ -5049,6 +5075,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
                         **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
                            else {})}
+    EC.carry(old, cfg)                                 # (llama.cpp's settings, where it was picked for this model)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -6198,7 +6225,7 @@ def main() -> int:
                                                          "and prefill at 2k / 8k tokens; writes mantissa-bench.txt")
     ap.add_argument("--tune-pc", dest="tune_pc", action="store_true",
                     help="at the end of the setup, measure the engine settings that depend on this PC "
-                         "(tools/calibrate.py, about 5 minutes) without asking")
+                         "(tools/calibrate.py, 5 to 8 minutes) without asking")
     ap.add_argument("--no-tune-pc", dest="no_tune_pc", action="store_true",
                     help="skip the setup's optional tuning for this PC (an earlier one is not applied again either)")
     ap.add_argument("--calibrate", "--speed-calibration", dest="calibrate", action="store_true",

@@ -1,6 +1,7 @@
 // src/kernels/cpu/tq_native.cpp - see tq_native.hpp: the choice of code, and the plain form (a CPU without AVX2, ARM).
 #include "tq_native.hpp"
 
+#include "strata/artifact/hadamard.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/platform/cpu_relax.hpp"
 #include "tq_rows.hpp"
@@ -70,11 +71,25 @@ void tq_quant(const float* x, void* dst, int n) {
     quant_plain(x, dst, n);
 }
 
+void tq_rotate(float* x, const float* signs, int n) {
+#if defined(STRATA_X86)
+    if (avx2()) return tq_rotate_avx2(x, signs, n);
+#endif
+    hadamard128(x, signs, n);
+}
+
 TqRowsFn tq_rows() {
 #if defined(STRATA_X86)
     if (avx2()) return tq_rows_avx2;
 #endif
     return rows_plain;
+}
+
+TqRowsFn tq_rows_e_core() {
+#if defined(STRATA_X86)
+    if (avx2()) return tq_rows_e_core_avx2;
+#endif
+    return nullptr;
 }
 
 }  // namespace strata::kernels::cpu

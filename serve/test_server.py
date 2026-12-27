@@ -2414,6 +2414,44 @@ class CpuVision(unittest.TestCase):
         self.assertEqual(v.args[v.args.index("--max-tokens") + 1], str(S.CPU_VISION_MAX_TOKENS))
         self.assertNotIn("--gpu", v.args)
 
+    def test_threads_follow_the_cores(self):
+        cfg = {"exe": "mantissa-vision", "mmproj": "m.gguf", "model": "t.gguf"}
+        for cores, threads in ((2, 4), (4, 4), (6, 4), (8, 6), (12, 9), (16, 12), (24, 16), (64, 16)):
+            with self.subTest(cores=cores), unittest.mock.patch.dict(
+                    sys.modules, psutil=unittest.mock.Mock(cpu_count=lambda logical=True, n=cores: n if not logical else n * 2)):
+                v = S.Vision(S.cpu_vision(cfg), start=False)
+                self.assertEqual(v.args[v.args.index("--threads") + 1], str(threads))
+        with unittest.mock.patch.dict(sys.modules, psutil=None):    # (not installed: mantissa-vision's own 4)
+            self.assertNotIn("--threads", S.Vision(S.cpu_vision(cfg), start=False).args)
+        self.assertEqual(S.cpu_vision(dict(cfg, threads=5))["threads"], 5)     # (the config's own stays)
+
+
+class BriefCpuVision(unittest.TestCase):
+    """stay=False (Mistral 5 Nano): the encoder on the CPU runs only while a request's pictures are read, so the RAM is
+    the model's between them; a picture read before is not read again."""
+
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for mantissa-vision")
+    def test_it_ends_with_the_request(self):
+        import base64
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        exe = d / "fake-vision"
+        exe.write_text('#!/bin/sh\necho x >> "%s"\necho READY 8\nwhile read c rest; do [ "$c" = QUIT ] && exit 0; echo OK 3; done\n'
+                       % (d / "starts"))
+        exe.chmod(0o755)
+        v = S.Vision(S.cpu_vision({"exe": str(exe), "mmproj": "m.gguf", "model": "t.gguf"}), stay=False)
+        self.addCleanup(v.close)
+        self.assertIsNone(v.proc)
+        self.assertFalse((d / "starts").exists())
+        picture = lambda i: "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes([i])).decode()
+        for asked, starts in (((1, 2), 1), ((1,), 1), ((3,), 2)):
+            with v.active():
+                for i in asked:
+                    self.assertEqual(v.encode(picture(i))[1], 3)
+            self.assertIsNone(v.proc)
+            self.assertEqual((d / "starts").read_text().count("x"), starts)
+
 
 class OnDemandVisionFallback(unittest.TestCase):
     """The on-demand encoder: when the model cannot lend the GPU's memory this time (another program took some), the
@@ -2443,6 +2481,32 @@ class OnDemandVisionFallback(unittest.TestCase):
         self.assertEqual(args[args.index("--max-tokens") + 1], str(S.CPU_VISION_MAX_TOKENS))   # (not the GPU's cap)
         self.assertEqual(calls, ["lend", "reclaim"])
         self.assertIsNone(v.proc)
+
+
+class UnreadablePicture(unittest.TestCase):
+    """A picture the encoder gives no numbers for (an ERR) fails the request with the encoder's words, and is not kept:
+    sent again, it is encoded again."""
+
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for mantissa-vision")
+    def test_the_encoders_words_reach_the_user(self):
+        import base64
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        exe = d / "fake-vision"
+        exe.write_text('#!/bin/sh\necho READY 8\nwhile read c rest; do [ "$c" = QUIT ] && exit 0; echo x >> "%s"\n'
+                       'echo "ERR the encoder failed on it, try it cropped or at another size"; done\n' % (d / "asked"))
+        exe.chmod(0o755)
+        v = S.Vision(S.cpu_vision({"exe": str(exe), "mmproj": "m.gguf", "model": "t.gguf"}))
+        self.addCleanup(v.close)
+        picture = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+        for _ in range(2):
+            with self.assertRaises(ValueError) as e:
+                v.encode(picture)
+            self.assertEqual(str(e.exception), "the image could not be read: the encoder failed on it, try it cropped "
+                                               "or at another size")
+        self.assertEqual((d / "asked").read_text().count("x"), 2)
+        self.assertEqual(v.cache, {})
 
 
 class VisionFootprint(unittest.TestCase):

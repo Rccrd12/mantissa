@@ -93,7 +93,7 @@ The model is computed as the GGUF holds it, with no pruning and no requantizing:
 
 ### When the RAM is short
 
-The experts the card can't hold stay pinned in RAM, 14.7 GiB of them: keep about 16 GB free, so 32 GB in the PC. A PC with 16 GB of RAM isn't measured yet.
+The experts the card can't hold stay pinned in RAM, 14.7 GiB of them: keep about 16 GB free, so 32 GB in the PC. With 16 GB of RAM and a card under 24 GB, UD-Q4_K_XL doesn't start and the setup recommends Gyro-S, 7.7 GB. A PC with 16 GB of RAM isn't measured yet.
 
 ### On other card sizes
 

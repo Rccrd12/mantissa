@@ -42,6 +42,8 @@ import urllib.request
 import zlib
 from pathlib import Path
 
+from serve import injection
+
 SEARCH, FETCH = "web_search", "web_fetch"
 NAMES = (SEARCH, FETCH)
 
@@ -921,7 +923,9 @@ INLINE = {"a", "b", "i", "em", "strong", "span", "u", "small", "sup", "sub", "co
 
 def extract(html: str):
     """The page's title and its main text, one paragraph a line: its <article> (or <main>) when that holds enough, else
-    the whole body, without scripts, menus, footers and the short lines around them."""
+    the whole body, without scripts, menus, footers and the short lines around them, nor orders to the model hidden from
+    the page's readers (serve/injection.py)."""
+    html = injection.visible(html)
     t = next(iter(tags(html, "title")), None)
     title = inline_text(html[t[1]:t[2]]) if t else ""
     lower = html.lower()

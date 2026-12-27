@@ -3,6 +3,7 @@ variables that make the engine's expert cache start where the last run's ended (
 from __future__ import annotations
 
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -12,9 +13,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from serve import server  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (WARM_UP_TOKENS, ByteTokenizer, MockEngine, Service, StrataEngine,  # noqa: E402
                           learned_experts_env, learned_experts_path)
+from tools.nemochonk_picks import start_list  # noqa: E402
 from serve.test_multi import script_exe  # noqa: E402
 
 # an engine that writes each GEN line it reads to the file named by its last argument (StrataEngine adds --serve first), then answers two tokens
@@ -134,11 +137,12 @@ class LearnedExperts(unittest.TestCase):
     QWEN = {"exe": "build/mantissa", "args": ["--pack", "p", "--expert-profile", "p/expert-profile.bin"]}
     IK2 = {"exe": "build/mantissa-ik2", "args": ["--model", "m.gguf"]}
     MOE = {"exe": "build/mantissa-gemma4", "args": ["--model", "m.gguf"]}
+    MISTRAL = {"exe": "build/mantissa-nemochonk", "args": ["--model", "m.gguf"]}
 
     def env(self, cfg, config="/x/configs/qwen4-iq4.json", **extra):
         with unittest.mock.patch.dict(os.environ, {}, clear=False):
             for k in ("MANTISSA_LEARNED_EXPERTS", "STRATA_LEARNED_EXPERTS", "MAYA_LEARNED_EXPERTS", "IK2_WARM",
-                      "IK2_WARM_SAVE", "MANTISSA_EXPERT_PROFILE_LEARNED", "MANTISSA_G4_WARM"):
+                      "IK2_WARM_SAVE", "MANTISSA_EXPERT_PROFILE_LEARNED", "MANTISSA_G4_WARM", "NEMO_PICKS"):
                 os.environ.pop(k, None)
             os.environ.update(extra)
             return learned_experts_env(cfg, config)
@@ -167,11 +171,42 @@ class LearnedExperts(unittest.TestCase):
         self.assertEqual(self.env(dict(self.IK2, env={"IK2_WARM": "picks.bin"}), "/x/inkling.json"), {})
         self.assertEqual(self.env(self.IK2, "/x/inkling.json", IK2_WARM="picks.bin"), {})
 
+    def test_mistral_starts_from_our_list_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            seed, own = Path(d) / "seed.bin", Path(d) / "m.experts-learned.bin"
+            learned = self.env(self.MISTRAL, str(Path(d) / "m.json"))
+            self.assertEqual(learned, {"NEMO_PICKS": str(own)})
+            with unittest.mock.patch.dict(server.START_EXPERTS, {"mistral5": seed}):
+                self.assertFalse(server.start_experts(self.MISTRAL, learned))      # (no list came with this copy)
+                seed.write_bytes(b"ours")
+                self.assertTrue(server.start_experts(self.MISTRAL, learned))
+                self.assertEqual(own.read_bytes(), b"ours")
+                own.write_bytes(b"this PC's")
+                self.assertFalse(server.start_experts(self.MISTRAL, learned))
+                self.assertEqual(own.read_bytes(), b"this PC's")
+                self.assertFalse(server.start_experts(self.QWEN, self.env(self.QWEN)))
+
+    def test_mistrals_list_is_one_the_engine_reads(self):
+        data = server.START_EXPERTS["mistral5"].read_bytes()
+        magic, layers, experts = struct.unpack("<4s2I", data[:12])
+        self.assertEqual((magic, layers, experts, len(data)), (b"NPK2", 40, 512, 12 + 40 * 512 * 4))
+        picks = struct.unpack(f"<{40 * 512}I", data[12:])
+        by_layer = [sum(picks[i * 512:(i + 1) * 512]) for i in range(40)]
+        self.assertEqual(sum(n > 0 for n in by_layer), 28)       # (its layers with experts)
+        self.assertLess(max(by_layer), 10 * 4096)                # (little beside what a PC's own conversations add)
+        self.assertEqual(start_list(data), data)                 # (tools/nemochonk_picks.py made it)
+
     def test_moe_engine(self):
         p = str(Path("/x/configs/moe.experts-learned.bin"))
         self.assertEqual(self.env(self.MOE, "/x/configs/moe.json"), {"MANTISSA_G4_WARM": p})
         self.assertEqual(self.env(dict(self.MOE, env={"MANTISSA_G4_WARM": "mine.bin"}), "/x/moe.json"), {})
         self.assertEqual(self.env(self.MOE, "/x/moe.json", MANTISSA_LEARNED_EXPERTS="0"), {})
+
+    def test_mistral(self):
+        p = str(Path("/x/configs/mistral.experts-learned.bin"))
+        self.assertEqual(self.env(self.MISTRAL, "/x/configs/mistral.json"), {"NEMO_PICKS": p})
+        self.assertEqual(self.env(dict(self.MISTRAL, env={"NEMO_PICKS": "mine.bin"}), "/x/mistral.json"), {})
+        self.assertEqual(self.env(self.MISTRAL, "/x/mistral.json", MANTISSA_LEARNED_EXPERTS="0"), {})
 
     def test_off(self):
         self.assertEqual(self.env(self.QWEN, MANTISSA_LEARNED_EXPERTS="0"), {})
