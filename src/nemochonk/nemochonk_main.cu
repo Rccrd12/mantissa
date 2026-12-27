@@ -2651,12 +2651,20 @@ struct Engine : RowBufs {
         std::vector<char> used(T, 0);
         for (const auto& c : cpu)
             for (const auto& tw : c.second) used[tw.first] = 1;
+        // (nullptr: in the file, read a piece at a time (lane_part).  Through the mapping every page of it would stay this
+        // process's, RAM the store gives back experts for: 5 to 8 GB of them after a few prompts of a file larger than the RAM)
         std::vector<std::pair<const uint8_t*, const uint8_t*>> at(ne);
         for (int m = 0; m < ne; ++m) {
             const size_t e = (size_t) cpu[m].first;
-            const uint8_t* w = in_ram(l, (int) e);
-            at[m] = w ? std::pair(w, w + l.up_bytes) : std::pair(l.host_up + e * l.up_bytes, l.host_dn + e * l.dn_bytes);
+            if (const uint8_t* w = in_ram(l, (int) e)) at[m] = {w, w + l.up_bytes};
+            else if (!store.on) at[m] = {l.host_up + e * l.up_bytes, l.host_dn + e * l.dn_bytes};
         }
+        // expert m's rows from r0 on
+        const auto rows_of = [&](int m, bool dn, int r0, int n) {
+            const uint8_t* w = dn ? at[m].second : at[m].first;
+            const size_t rb = dn ? dn_rb : up_rb;
+            return w ? w + r0 * rb : lane_part(l, {cpu[m].first, 0, {}, {}, nullptr, nullptr}, dn, r0 * rb, n * rb);
+        };
         double tp = prof ? now_s() : 0;
         auto phase = [&](int i) {
             if (!prof) return;
@@ -2685,9 +2693,9 @@ struct Engine : RowBufs {
             for (int k = 0; k < np; ++k) g4cpu::quantize_prepare(F, q_hid[k]);
         pool->run(ne * upn, [&](int it) {
             const int m = it / upn, r0 = (it % upn) * upc, r1 = std::min(F, r0 + upc);
-            const uint8_t* w = at[m].first;
+            const uint8_t* w = rows_of(m, false, r0, r1 - r0);
             for (int k = first[m]; k < first[m + 1]; ++k) {
-                g4cpu::rows(l.up_type, w, up_rb, r0, r1, q_lat_b[cpu[m].second[k - first[m]].first], hid[k].data() + r0);
+                g4cpu::rows(l.up_type, w, up_rb, 0, r1 - r0, q_lat_b[cpu[m].second[k - first[m]].first], hid[k].data() + r0);
                 if (fused) {
                     relu2(hid[k].data() + r0, r1 - r0);
                     if (l.dn_signs_h) strata::hadamard128(hid[k].data() + r0, l.dn_signs_h + r0, r1 - r0);
@@ -2706,9 +2714,9 @@ struct Engine : RowBufs {
         const int dnc = lane_dn_chunk, dnn = (latent + dnc - 1) / dnc;
         pool->run(ne * dnn, [&](int it) {
             const int m = it / dnn, r0 = (it % dnn) * dnc, r1 = std::min(latent, r0 + dnc);
-            const uint8_t* w = at[m].second;
+            const uint8_t* w = rows_of(m, true, r0, r1 - r0);
             for (int k = first[m]; k < first[m + 1]; ++k)
-                g4cpu::rows(l.dn_type, w, dn_rb, r0, r1, q_hid[k], dout[k].data() + r0);
+                g4cpu::rows(l.dn_type, w, dn_rb, 0, r1 - r0, q_hid[k], dout[k].data() + r0);
         });
         phase(3);
         // each token's pairs in the order it picked them (the order token at a time sums them in)
