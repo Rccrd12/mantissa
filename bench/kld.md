@@ -152,6 +152,12 @@ far llama.cpp moves from itself when its experts run elsewhere. `kld_vs_llama.py
 These two engines write no logits as shipped. `python tools/kld/add_dump.py SOURCES` adds `--dump-logits` to a checkout made
 for the measurement, which is then built as usual; the arithmetic stays the engine's own. No numbers yet.
 
+## Comparing two quants
+
+The runs above say how faithfully an engine computes one file, not how good the file is. For two quants of one model, add
+a better one as the reference: `--hq-gguf UD-Q4_K_XL.gguf --hq-gpu --also gyro:gyro.json` scores the config's own file and
+the one in `gyro.json` against llama.cpp on the Q4, on the same texts and positions.
+
 ## Reading the report
 
 `kld-out/report.md` (and `report.json`): one table per pair, by text and in all; Mantissa's two paths; `long` by depth;
