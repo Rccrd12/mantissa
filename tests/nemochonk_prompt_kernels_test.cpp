@@ -1,7 +1,6 @@
 // nemochonk_prompt_kernels_test.cpp - the kernels a prompt runs in mantissa-nemochonk (src/nemochonk/prompt_kernels.cuh)
 // on the CPU: a block's threads as threads of the host, a warp's shuffles and the block's barriers between them, against
-// plain loops.  The recurrence and the routers have to give the bits of the kernels they replace, so theirs add in the
-// same order.  No GPU needed.
+// plain loops.  The recurrence has to give the bits of the kernel it replaces, so the loops add in the same order.  No GPU needed.
 #include "cuda_on_cpu.hpp"
 #include "prompt_kernels.cuh"
 
@@ -104,18 +103,28 @@ static void test_gdp() {
 }
 
 static void test_router() {
-    constexpr int N = 4;
-    const int E = N * 32, n_out = 10, T = 19;
-    const auto W = rnd((size_t) n_out * E), x = rnd((size_t) T * E);
+    const int E = 128, n_out = 68, T = 71;   // (a block of whole tokens and rows, and the ends of others)
+    const auto x = rnd((size_t) T * E);
+    auto W = rnd((size_t) n_out * E);
+    std::vector<uint16_t> B(W.size());
+    for (size_t i = 0; i < W.size(); ++i) B[i] = (uint16_t) (__float_as_uint(W[i]) >> 16), W[i] = __uint_as_float((uint32_t) B[i] << 16);
     std::vector<float> want((size_t) T * n_out), got(want.size());
     for (int t = 0; t < T; ++t)
         for (int r = 0; r < n_out; ++r) {
-            float v[32] = {};
-            for (int i = 0; i < E; ++i) v[i & 31] += W[(size_t) r * E + i] * x[(size_t) t * E + i];
-            want[(size_t) t * n_out + r] = tree(v);
+            double v = 0;
+            for (int i = 0; i < E; ++i) v += (double) W[(size_t) r * E + i] * x[(size_t) t * E + i];
+            want[(size_t) t * n_out + r] = (float) v;
         }
-    launch(2, 2, 256, [&] { nemo::k_mv_f32_batch<N>(W.data(), x.data(), got.data(), n_out, 8, T); });
-    CHECK(same_bits(got, want));
+    const auto off = [&] {   // (sums of 128 products of about 1)
+        double w = 0;
+        for (size_t i = 0; i < got.size(); ++i) w = std::max(w, std::fabs((double) got[i] - want[i]));
+        return w;
+    };
+    launch(2, 2, 256, [&] { nemo::k_router_batch<128>(W.data(), x.data(), got.data(), n_out, T); });
+    CHECK(off() < 5e-5);
+    std::fill(got.begin(), got.end(), 0.0f);
+    launch(2, 2, 256, [&] { nemo::k_router_batch<128>(B.data(), x.data(), got.data(), n_out, T); });
+    CHECK(off() < 5e-5);
 }
 
 static void test_attention() {
