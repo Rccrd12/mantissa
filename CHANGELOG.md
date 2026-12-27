@@ -37,8 +37,9 @@ given back to other programs return once 3.5 GB are free, and a long prompt leav
 11.4, with the same result. `"threads"` under `vision` in the model's config sets another number.
 
 **A photo is read while you write about it.** With an image encoder on the CPU, as Mistral 5 Nano's, the chat reads a
-picture as soon as you attach it, so the answer no longer waits for it. Take it out of the message and the reading stops
-and its RAM is free again; edit a message and its picture isn't read twice. Stop ends the reading of a picture at once.
+picture as soon as you attach it. Sent once it is read, a photo gets its first word in 1.6 s instead of 36. Take it out
+of the message and the reading stops and its RAM is free again; edit a message and its picture isn't read twice. Stop
+ends the reading of a picture at once.
 
 **Add a model counts only what it downloads.** A file already on this PC is no longer in the total, and the Models page
 shows its quant instead of its path.

@@ -133,6 +133,8 @@ Numbers between 12 and 16, and other processors, were not measured.
 
 In Mantissa's own chat a picture is read as soon as it is attached, while nothing else runs, and the request finds it read. A request that doesn't bring it goes first: the encoder ends and starts again at the next quiet moment. Taken out of the box, the picture is no longer read and the encoder ends. The last 64 pictures stay read until Mantissa closes or another model loads, without the encoder running, so a message edited with the same picture doesn't read it again. An app that uses the API has its pictures read when it sends them.
 
+With the model, `Gyro-S` on the same processor and an RTX 5070 Laptop, 1260x924 pictures at 12 threads, one run, from sending to the first word: 1.6 s for a picture read before, 1.4 s for a message edited with the same picture, 24.1 s for one sent 10 s after it was attached, 36.2 s for one read only when sent (62.5 s at 4 threads). A text-only question asked during a reading got its first word in 0.4 s, as without one, and the picture was then read again from the start. The encoder took 0.4 s to end once its picture was removed. Free RAM fell to 0.5 GB for a moment while the first picture's encoder loaded, and to 1.8 to 2.2 GB with the next ones.
+
 On the CPU, `mantissa-vision` keeps the inputs of the encoder's F16 weights within FP16's range, 65504. Its last layer works near that limit and passed it on some pictures: one row of the picture became NaN, and the answer made no sense. On `assets/social-preview.png` that row now matches a float32 run at cosine 0.999997, and the other 1,010 are the same bytes as before. On a GPU this isn't done; there too, a picture with such a row is refused.
 
 ## MTP
