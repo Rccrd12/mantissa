@@ -225,6 +225,9 @@ without them.
 **A download takes only what you pick.** Mistral 5 Nano's and Gemma 4's drafter and image encoder can be left out, and
 added later from the same place. One that another quant of the model already has is not downloaded again.
 
+**On a PC with 16 GB of RAM the setup recommends Inkling 2 Mini's Gyro-S**, 7.7 GB. It recommended UD-Q4_K_XL, 17.6 GB,
+which doesn't start there unless the GPU has 24 GB.
+
 **Another quant of Gemma 4 or Inkling 2 Mini is set up beside the first**, with a config of its own. It took the first
 one's place.
 

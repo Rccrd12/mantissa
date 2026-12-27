@@ -231,6 +231,9 @@ INKLING_GYRO = {
     "Gyro-S": (7732436320, "67f16623cc8c282ffc24c5c6829a6f520b28dc188336ea68f3db08309baa059d"),
     "Gyro-M": (8438455392, "a4926f08d00afca6ad4de456a2d0deec62aa0629c96c8f9c187df93984c758d3"),
 }
+# UD-Q4_K_XL's experts, all in RAM under a 24 GB card: the engine stops with less RAM than them and 2.5 GiB (ik2_main.cu)
+INKLING_Q4_RAM_GIB = 17.5
+INKLING_SMALL_RAM_QUANT = "Gyro-S"
 INKLING_FOUND: dict = {}
 _inkling_forms: dict = {}
 # Gemma 4 26B-A4B (Google's mixture of experts, 4B active), set up the same way when its engine is there
@@ -2777,9 +2780,10 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         where = Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0])
         here = inkling_on_pc(where)
         before_q = str((p.get("installer") or {}).get("quant") or "")
+        rec_q = recommended_inkling_quant(total, g["vram_gb"])
         iq = [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": INKLING_DIR,
                "note": " · ".join(x for x in ("on this PC" if inkling_on_pc(where, k) else "",
-                                              "recommended" if k == INKLING_QUANT else "") if x) or None,
+                                              "recommended" if k == rec_q else "") if x) or None,
                "about": about[:1].upper() + about[1:] + ".", "memory": None, "on_pc": inkling_on_pc(where, k)}
               for k, (_, gb, about) in INKLING_QUANTS.items()] + window_other_quants(INKLING_REPO, INKLING_QUANTS,
                                                                                     INKLING_DIR) + \
@@ -2789,7 +2793,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                        "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits "
                                 "in VRAM and it is very fast; on a smaller one its experts sit in RAM.",
                        "quants": iq, "quant": next((i for i, x in enumerate(iq) if x["id"] == before_q),
-                                                   list(INKLING_QUANTS).index(INKLING_QUANT)),
+                                                   list(INKLING_QUANTS).index(rec_q)),
                        "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
                                      if c == INKLING_DEFAULT_CONTEXT else None,
                                      "about": f"this GPU holds about {context_label(fits)}: a chat longer than that "
@@ -2887,7 +2891,7 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    quant = inkling_quant(a, prev)
+    quant = inkling_quant(a, prev, g["vram_gb"])
     gb = inkling_files(quant)[1]
     if quant != INKLING_QUANT or len(INKLING_QUANTS) > 1:
         ok(f"file: {file_label('ik2', quant)} ({gb:.1f} GB)")
@@ -2923,6 +2927,12 @@ def inkling_quant_of(name: str | None) -> str | None:
     return hit
 
 
+def recommended_inkling_quant(ram_gib: float, vram_gib: float) -> str:
+    """The file for this PC: INKLING_QUANT, or the smallest where its experts would not fit the RAM (16 GB)."""
+    small = 0 < ram_gib < INKLING_Q4_RAM_GIB and vram_gib < INKLING_BIG_VRAM_GB
+    return INKLING_SMALL_RAM_QUANT if small else INKLING_QUANT
+
+
 def inkling_files(quant: str) -> tuple:
     """(file, GB, about) of a listed quant or of one found on Hugging Face."""
     return INKLING_QUANTS.get(quant) or INKLING_FOUND[quant]
@@ -2942,7 +2952,7 @@ def inkling_another(quant: str) -> str:
     return hit
 
 
-def inkling_quant(a, prev: dict) -> str:
+def inkling_quant(a, prev: dict, vram_gib: float = 0.0) -> str:
     """The file: --inkling-quant (or --model's), else asked - the one listed (recommended), the one set up before when
     it is another, and "Another file ..." (the repo's others, from Hugging Face); --yes: the one set up before, else
     the default."""
@@ -2955,10 +2965,11 @@ def inkling_quant(a, prev: dict) -> str:
     before = str((prev.get("installer") or {}).get("quant") or "")
     keys = list(INKLING_QUANTS)
     mine = [before] if before and before not in keys else []
-    default = keys.index(before) if before in keys else len(keys) if mine else keys.index(INKLING_QUANT)
+    rec = recommended_inkling_quant(mem_gb()[0], vram_gib)
+    default = keys.index(before) if before in keys else len(keys) if mine else keys.index(rec)
     pick = choose("Which file?", [f"{INKLING_SHOWN} in unsloth's and AgentionAI's GGUFs: a smaller one leaves more VRAM for the experts, "
                                   "a larger one answers a little better."],
-                  [(f"{k}  {gb:.1f} GB", "recommended" if k == INKLING_QUANT else None, about)
+                  [(f"{k}  {gb:.1f} GB", "recommended" if k == rec else None, about)
                    for k, (_, gb, about) in INKLING_QUANTS.items()] +
                   [(Q.source_label(k) or k, "set up now", "Not tried by Mantissa: its header is checked again.")
                    for k in mine] +
