@@ -5492,7 +5492,11 @@ int main(int argc, char** argv) {
                 // A failure in the window (the graph's first use allocates, and the memory may be gone) ends this
                 // request, not the engine: the next request reads its prompt again and runs.
                 const bool win_ok = guarded([&] { return ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err); }, err);
-                if (link) drive.d.link.end(T);
+                if (link) {   // (the next prompt's windows start without a share, as without the split)
+                    drive.d.link.end(T);
+                    drive.d.pcie_num = 0;
+                    ver.set_no_pcie(true);
+                }
                 if (!win_ok || drive.d.failed) {
                     const std::string why = drive.d.failed && drive.d.fail ? drive.d.fail : err;
                     std::printf("ERR %s\n", why.c_str());

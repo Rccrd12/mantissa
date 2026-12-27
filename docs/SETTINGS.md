@@ -392,7 +392,7 @@ them spin.
 **Writing: the vocabulary head in two passes (on by default where its tensor cores are).** The head is the largest matrix
 a word needs, 350 MB in Gyro-M-fast and 417 in IQ3_XXS, all of it read to keep one word. A first pass reads the two high
 bits of each weight and scores every word roughly; the 8,192 best get their exact score, with the bits the whole head
-gives them, and the others can't be picked. The best word was the same on each of 1,512 tokens. With DFlash 2 the head is
+gives them, and the others can't be picked. The best word was the same on each of 4,591 tokens. With DFlash 2 the head is
 still read whole. `MANTISSA_HEAD2=0` reads it whole.
 
 **Writing: a window's missed experts shared with the PCIe link.** With the MTP, or no drafter, the CPU computed every
