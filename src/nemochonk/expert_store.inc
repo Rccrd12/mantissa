@@ -269,8 +269,9 @@
     }
     // A prompt's pass writes over slot sl: its expert goes to the pinned RAM first, in the place of expert e of layer li, the
     // slot's next one, or (li -1: nothing else reads these entries) of one picked less.  On s, or on `on`; the host waits for it
-    // before it looks for an expert again
-    void store_keep(int sl, int li = -1, int e = -1, cudaStream_t on = nullptr) {
+    // before it looks for an expert again.  later: the copy is left to the caller, from and to as nemo::fetch takes them
+    struct Later { std::vector<const void*> from; std::vector<void*> to; std::vector<size_t> bytes; };
+    void store_keep(int sl, int li = -1, int e = -1, cudaStream_t on = nullptr, Later* later = nullptr) {
         if (!store.on) return;
         const int x = store_lacks(slot_key[sl]);
         if (x < 0) return;
@@ -278,9 +279,32 @@
         if (li < 0 || (entry < 0 && store_entry(L[li], e) >= 0)) entry = store_place(L[slot_key[sl] >> 16].cls, store_picks(x));
         if (entry < 0 || entry >= store.cap) return;
         store_give(entry, x);
-        CK(cudaMemcpyAsync(store.at[entry], slot_ptr(sl), store_bytes(x), cudaMemcpyDeviceToHost, on ? on : s));
+        if (later && store_bytes(x) % 16 == 0) {
+            // (an entry given twice: the first one's expert is out of it already)
+            const size_t i = (size_t) (std::find(later->to.begin(), later->to.end(), store.gpu_at[entry]) - later->to.begin());
+            if (i == later->to.size()) {
+                later->from.push_back(nullptr);
+                later->to.push_back(const_cast<uint8_t*>(store.gpu_at[entry]));
+                later->bytes.push_back(0);
+            }
+            later->from[i] = slot_ptr(sl);
+            later->bytes[i] = store_bytes(x);
+        } else {
+            CK(cudaMemcpyAsync(store.at[entry], slot_ptr(sl), store_bytes(x), cudaMemcpyDeviceToHost, on ? on : s));
+        }
         store_landed(x, entry);
         ++store.kept;
+    }
+    // those copies on s, by a kernel: pieces of the same size a launch
+    void copy_later(Later& c) {
+        for (size_t i = 0; i < c.from.size();) {
+            size_t n = 1;
+            while (n < (size_t) nemo::FETCH_SET && i + n < c.from.size() && c.bytes[i + n] == c.bytes[i]) ++n;
+            nemo::fetch(&c.from[i], &c.to[i], (int) n, c.bytes[i], store.blocks, store.deep, s);
+            i += n;
+        }
+        send(s);
+        c = Later{};
     }
 
     // the RAM other programs could take now, and be promised
