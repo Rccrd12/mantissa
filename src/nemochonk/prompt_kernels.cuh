@@ -102,36 +102,53 @@ __global__ void __launch_bounds__(DK) k_gdp_prep(float* mixed, const float* __re
 
 // k_gdp for T tokens in order, after k_gdp_prep: a block of 4 CB threads for every CB of a head's DV columns (block
 // c H + h: head h's c-th), a warp eight columns, a thread holding 16 of the DK values of two of them in registers from the
-// first token to the last.  No barrier, and no column reads another's
+// first token to the last.  No column reads another's
 //
 // k_gdp takes the R updates one after another, each a sum over the state the one before left.  Here all of a token's sums
 // are over the state it finds, S k_r and S q at once, and the products between the k's (pair) give what the updates
 // before each one add: S_1 k_1 = S k_1 + (k_0 k_1) delta_0, .. .  One trip through the shuffles a token in place of four
 //
-// The threads read the rows of the token AHEAD after this one too, a sector each, and find them in the L1 at its turn
+// The tokens' rows come through the block's memory, N tokens at a time: a thread holds its part of the next N in registers
+// while the block works on these, so the VRAM is waited for once in N tokens, not at each
 template <int DK, int DV, int R, int CB>
 __global__ void __launch_bounds__(4 * CB) k_gdp_seq(const float* __restrict__ mixed, const GdpPair* __restrict__ pair,
                                                     float* __restrict__ state, float* __restrict__ out, int H, int T, size_t mst,
                                                     size_t ost) {
-    static_assert(DK == 128 && R == 3 && CB % 8 == 0);
+    static_assert(DK == 128 && DV == 64 && R == 3 && CB == 16, "what a thread brings in");
     constexpr int PARTS = 8, Q = DK / PARTS / 4;   // (a column's threads; the float4s of a row a thread holds)
-    constexpr int AHEAD = 2, S8 = 8, KS = (1 + R) * DK / S8, SECTORS = KS + R * DV / S8 + 2;   // (a sector: S8 floats)
-    constexpr int PER = (SECTORS + 4 * CB - 1) / (4 * CB);   // (those a thread reads)
-    const int h = blockIdx.x % H, tid = threadIdx.x, p = tid & 7, j = blockIdx.x / H * CB + (tid >> 5) * 8 + (tid >> 3 & 3) * 2;
-    const float* next[PER];
-    size_t hop[PER];
+    constexpr int N = 8;
+    __shared__ float4 xs[N][1 + R][DK / 4], vb[N * R * CB / 4], ps[N * 3];
+    const int h = blockIdx.x % H, tid = threadIdx.x, p = tid & 7, j0 = blockIdx.x / H * CB, j = j0 + (tid >> 5) * 8 + (tid >> 3 & 3) * 2;
+    const size_t row = (size_t) H * DK, vrow = (size_t) H * DV;
+    // its part of N tokens: 32 float4s of two rows of each (q and k_1, or k_0 and k_2), and two pieces of the v's and the pairs
+    const float* const x0 = mixed + (size_t) h * DK + (size_t) (tid >> 5) * row + (tid & 31) * 4;
+    struct Piece { const float* from; size_t hop; float4* to; int token; };
+    const auto piece = [&](int i) -> Piece {
+        if (i < N * R * CB / 4)
+            return {mixed + row * (1 + R) + (size_t) (i / 4 % R) * vrow + (size_t) h * DV + j0 + i % 4 * 4 + (size_t) (i / (4 * R)) * mst,
+                    N * mst, vb + i, i / (4 * R)};
+        i -= N * R * CB / 4;
+        return {(const float*) (pair + (size_t) (i / 3) * H + h) + i % 3 * 4, (size_t) N * H * (sizeof(GdpPair) / 4), ps + i,
+                i < N * 3 ? i / 3 : 1 << 30};
+    };
+    Piece e0 = piece(tid), e1 = piece(tid + 4 * CB);
+    float4 nx[2 * N], n0 = {}, n1 = {};
+    const auto ask = [&](int t) {
+        const float* at = x0 + (size_t) t * mst;
 #pragma unroll
-    for (int s = 0; s < PER; ++s) {
-        const int i = tid + s * 4 * CB;
-        if (i < KS) next[s] = mixed + (size_t) (i / (DK / S8)) * H * DK + (size_t) h * DK + i % (DK / S8) * S8, hop[s] = mst;
-        else if (const int v = i - KS; v < R * DV / S8)
-            next[s] = mixed + (size_t) H * DK * (1 + R) + (size_t) (v / (DV / S8)) * H * DV + (size_t) h * DV + v % (DV / S8) * S8, hop[s] = mst;
-        else next[s] = (const float*) (pair + h) + ((i - KS - R * DV / S8) & 1) * S8, hop[s] = (size_t) H * (sizeof(GdpPair) / 4);
-        next[s] += AHEAD * hop[s];
-    }
-    float came[PER], seen = 0.0f;   // (what the token before asked for: by now it is here)
+        for (int n = 0; n < N; ++n)
+            if (t + n < T) {
+                nx[2 * n] = *(const float4*) (at + (size_t) n * mst);
+                nx[2 * n + 1] = *(const float4*) (at + (size_t) n * mst + 2 * row);
+            }
+        if (t + e0.token < T) n0 = *(const float4*) e0.from;
+        if (e1.token < T - t) n1 = *(const float4*) e1.from;
+        e0.from += e0.hop;
+        e1.from += e1.hop;
+    };
 #pragma unroll
-    for (int s = 0; s < PER; ++s) came[s] = 0.0f;
+    for (int n = 0; n < 2 * N; ++n) nx[n] = {};
+    ask(0);
     // the thread's DK values: four at (m PARTS + p) 4 for each m, so that a warp's reads of a row are a cache line each
     float2* sg = (float2*) (state + (size_t) h * DK * DV + (size_t) p * 4 * DV + j);
     float S0[Q * 4], S1[Q * 4];
@@ -141,31 +158,33 @@ __global__ void __launch_bounds__(4 * CB) k_gdp_seq(const float* __restrict__ mi
         S0[m] = f.x; S1[m] = f.y;
     }
     const float root = rsqrtf((float) DK);
-    const size_t row = (size_t) H * DK, vrow = (size_t) H * DV;
-    const float* x = mixed + (size_t) h * DK + p * 4;
-    const float* vs = mixed + row * (1 + R) + (size_t) h * DV + j;
-    const GdpPair* pr = pair + h;
     out += (size_t) h * DV + j;
-    for (int t = 0; t < T; ++t, x += mst, vs += mst, pr += H, out += ost) {
+    for (int t = 0; t < T; ++t, out += ost) {
+        const int n = t % N;
+        if (n == 0) {
+            __syncthreads();   // (the N before are read)
 #pragma unroll
-        for (int s = 0; s < PER; ++s) {
-            seen += came[s];
-            if (t + AHEAD < T) came[s] = *next[s];
-            next[s] += hop[s];
+            for (int i = 0; i < N; ++i) {
+                xs[i][tid >> 5][tid & 31] = nx[2 * i];
+                xs[i][(tid >> 5) + 2][tid & 31] = nx[2 * i + 1];
+            }
+            *e0.to = n0;
+            if (e1.token < N) *e1.to = n1;
+            if (t + N < T) ask(t + N);
+            __syncthreads();
         }
         float u[1 + R][Q * 4];   // q and the k's
 #pragma unroll
         for (int r = 0; r < 1 + R; ++r)
 #pragma unroll
             for (int m = 0; m < Q; ++m) {
-                const float4 f = *(const float4*) (x + (size_t) r * row + m * PARTS * 4);
+                const float4 f = xs[n][r][m * PARTS + p];
                 u[r][4 * m] = f.x; u[r][4 * m + 1] = f.y; u[r][4 * m + 2] = f.z; u[r][4 * m + 3] = f.w;
             }
-        const float4 g0 = ((const float4*) pr)[0], g1 = ((const float4*) pr)[1];
-        const float2 g2 = ((const float2*) pr)[4];
+        const float4 g0 = ps[n * 3], g1 = ps[n * 3 + 1], g2 = ps[n * 3 + 2];
         float2 v[R];
 #pragma unroll
-        for (int r = 0; r < R; ++r) v[r] = *(const float2*) (vs + (size_t) r * vrow);
+        for (int r = 0; r < R; ++r) v[r] = ((const float2*) (vb + (n * R + r) * (CB / 4)))[(j - j0) / 2];
         // (each sum in two halves: a thread's next one waits less for the one before)
         float d0[1 + R], d1[1 + R];
 #pragma unroll
@@ -200,7 +219,6 @@ __global__ void __launch_bounds__(4 * CB) k_gdp_seq(const float* __restrict__ mi
     }
 #pragma unroll
     for (int m = 0; m < Q * 4; ++m) sg[(size_t) ((m >> 2) * PARTS * 4 + (m & 3)) * (DV / 2)] = {S0[m], S1[m]};
-    if (H < 0) sg[0] = {seen, seen};   // (never: without a use the compiler drops the reads)
 }
 
 // ---- the routers ----

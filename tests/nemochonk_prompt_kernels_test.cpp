@@ -82,7 +82,7 @@ static void ref_gdp(const float* mixed, const float* alpha, const float* beta, c
 
 static void test_gdp() {
     constexpr int DK = 128, DV = 64, R = 3;
-    const int H = 2, T = 9, C = H * DK + R * H * (DK + DV), na = H + 1, nb = R * H + 2;   // (rows wider than used)
+    const int H = 2, T = 19, C = H * DK + R * H * (DK + DV), na = H + 1, nb = R * H + 2;   // (rows wider than used)
     auto mixed = rnd((size_t) T * C), alpha = rnd((size_t) T * na, 3.0f), beta = rnd((size_t) T * nb);
     alpha[1] = 25.0f;   // (past the softplus' short cut)
     const auto dt_b = rnd(H), state0 = rnd((size_t) H * DK * DV, 0.1f);
