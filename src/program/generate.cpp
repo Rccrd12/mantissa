@@ -16,6 +16,7 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/platform/env_alias.hpp"
+#include "strata/platform/cpu_rest.hpp"
 #include "strata/platform/idle_gate.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/on_device.hpp"
@@ -59,6 +60,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dense_tc.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/core/progress.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
@@ -1594,6 +1596,8 @@ static bool cuda_context_broken(const std::string& why) {
 
 int main(int argc, char** argv) {
     strata::platform::env_aliases();   // (MANTISSA_* settings under their older names too)
+    strata_cpu_rest_wanted() = true;    // both measured on this engine; the others keep their waits and launches
+    strata::kernels::pdl::wanted();
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
