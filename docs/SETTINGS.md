@@ -425,6 +425,8 @@ same bits.
 of the pack's BF16 copy: about 320 MB of VRAM goes to the expert cache instead (on the 8 GB laptop 1354 slots instead
 of 1187). Answers can differ slightly from the BF16 copy, because they use
 the file's exact values.
+UD-IQ4_XS and UD-IQ3_S keep the up matrices in Q6_K: those are read as they are too, each row at 8-byte steps (338 MiB of
+VRAM with UD-IQ4_XS, 2,028 slots instead of 1,820 on the 8 GB laptop at 128K).
 In a decode window the read's norm takes a block per token and stream instead of one per token (a window's 8 blocks
 left most of the GPU idle), and its down step copies the next activation tile in while it uses this one; the same
 bits.
