@@ -318,7 +318,7 @@ def run(cfg: dict, say=print, start_engine=None, on_progress=None, cancel: threa
                 return eng
             return StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg))
     from serve import models
-    family = models.family(cfg)
+    family = models.engine(cfg)
     if family == "llama":
         import calibrate_llama
         return calibrate_llama.measure(models.llama_args(cfg), start_engine, say, budget_s, on_progress, cancel)
@@ -927,6 +927,7 @@ DEFAULTS = {
     "ik2": {"--threads": None},
     "llama": {"--cpu-weights": None, "--fit-target": None, "--threads": None, "--ubatch-size": None},
 }
+DEFAULTS["moe"] = DEFAULTS["gemma4"]            # (another mixture-of-experts model: the same engine)
 
 
 # what the Models page calls them

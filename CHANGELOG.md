@@ -13,6 +13,12 @@ repository's git history and on Project Maya's releases page.
 with its address on Hugging Face. Most of the layers that read the conversation are Mamba-2: they keep a state of a fixed
 size instead of every past token. It was checked against llama.cpp token by token, and writes about 60 tok/s on 8 GB.
 
+**Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
+in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
+nothing starts before you confirm it there.
+- **GLM-4.7-Flash and the other mixture-of-experts models can be tuned**, as Gemma 4, whose engine they run on.
+- **Mistral 5 Nano no longer shows Tune for this PC**, which ended in an error: its engine has no settings to measure.
+
 ## 2.2.0 (2026-12-24)
 
 The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.

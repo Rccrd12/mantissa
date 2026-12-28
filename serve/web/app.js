@@ -11,6 +11,7 @@ import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openCh
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {UpdateCard} from "./update-card.js";
+import {TuneCard} from "./tune-card.js";
 import {ContextMenuHost} from "./context-menu.js";
 import {Rail, SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
 import {ChatPage} from "./chat-view.js";
@@ -44,6 +45,7 @@ function App() {
     ${S.settings ? html`<${SettingsDialog}/>` : null}
     ${S.search ? html`<${SearchDialog}/>` : null}
     <${UpdateCard}/>
+    <${TuneCard}/>
     <${DialogHost}/>
     <${Toasts}/>
     <${ContextMenuHost}/>

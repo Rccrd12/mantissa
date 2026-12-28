@@ -16,7 +16,7 @@ Open an issue with:
 
   Measure the way `--bench` does: three questions of 256 tokens, greedy, thinking off, one short warm-up first;
   prefill (reading the prompt) at 2048 and 8192 tokens. For Inkling 2 Mini, the method of
-  [docs/INKLING2-MINI.md](docs/INKLING2-MINI.md) gives numbers comparable with the README's.
+  [bench/inkling2-mini](bench/inkling2-mini/README.md) is the one to follow.
 - **Several conversations at once** (agents): `--bench` measures one request at a time. Add runs of
   `tools/agent_bench.py` against your running server ([docs/AGENT_BENCH.md](docs/AGENT_BENCH.md)): a scripted agent
   workload, the same requests every run, with per-request decode, read speeds and latencies.

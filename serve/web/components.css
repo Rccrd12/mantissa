@@ -225,6 +225,8 @@ a:hover { color: var(--st-ink); }
    a dialog; Later folds it into a pill there.  Its toasts meanwhile go to the bottom corner. */
 .upd-wrap { position: fixed; z-index: 45; top: 26px; right: 28px; display: flex; justify-content: flex-end; pointer-events: none; }
 .upd-wrap--chat { right: 72px; }
+.upd-wrap--low { top: 66px; }                          /* (the tuning card, tune-card.js, under a folded update's pill) */
+@media (min-width: 768px) { .upd-wrap--chat.upd-wrap--pill { right: 112px; } }   /* (beside Preview as well) */
 .upd-wrap > * { pointer-events: auto; }
 .upd { width: 392px; max-width: calc(100vw - 32px); box-sizing: border-box; overflow: hidden; border-radius: 14px;
        border: 1px solid var(--mt-edge); background: var(--st-surface); box-shadow: 0 16px 40px rgba(0, 0, 0, .45);

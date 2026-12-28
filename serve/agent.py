@@ -323,6 +323,8 @@ def announces(text: str) -> bool:
 # (serve/web/choices-core.js)
 ASKS_USER = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:mantissa|lumo)-(?:ask|questions?)\b", re.M | re.I)
 ABOUT_QUESTION = "\n\n(About your question"
+# an attached file's text in the message (chats.js fileBlock), a long paste too: its words are not the user's request
+FILE_BLOCK = re.compile(r"(?:\A|\n\n)File: [^\n]+\n(`{3,})\n.*?\n\1(?=\n\n|\Z)", re.S)
 
 
 def written_call(text: str, names) -> str | None:
@@ -346,7 +348,7 @@ class Agent:
 
     def __init__(self, mode: str, query: str = "", plan=None, names=()):
         self.mode = mode_of(mode)
-        self.query = (query or "").split(ABOUT_QUESTION)[0]
+        self.query = FILE_BLOCK.sub("", query or "").split(ABOUT_QUESTION)[0]
         self.names = [n for n in names]
         self.plan = plan if plan else None            # the plan as shown now
         self.planned = False                          # update_plan called in this turn

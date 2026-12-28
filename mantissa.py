@@ -4378,7 +4378,8 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
         if f in old_args[:-1]:
             args += [f, old_args[old_args.index(f) + 1]]
     sampling = moe_sampling(gguf, v["family"])
-    notes = {k: inst[k] for k in ("tuned", "no_auto_tune") if on_llama and k in inst}   # (what its tuning found)
+    notes = {k: inst[k] for k in ("tuned", "no_auto_tune")                       # (what its tuning found)
+             if k in inst and inst.get("family") == v["family"]}
     inst = {"family": v["family"], "quant": v["source"], "external": True, "shown": name,
             "architecture": v["architecture"], "untested": bool(v.get("untested")), "model_sampling": sampling,
             **notes}
