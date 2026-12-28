@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -208,6 +209,14 @@ class Calibrate(unittest.TestCase):
             self.assertLess(took, 12 * 60)
         self.assertIsNone(CAL.estimate_s("qwen", None, 20))
         self.assertIsNone(CAL.estimate_s("llama", 40, 20))
+
+    def test_another_moe_model_is_tuned_as_gemma_4(self):
+        cfg = {"exe": "x", "args": G4_BASE, "tokenizer": "t", "installer": {"family": "moe"}}
+        with unittest.mock.patch.object(CAL, "prompt_ids", return_value=[[1], [2], [3]]), \
+                unittest.mock.patch.object(CAL, "measure", return_value={}) as m:
+            CAL.run(cfg, say=lambda *_: None, start_engine=lambda a: None)
+        self.assertEqual(m.call_args.kwargs["family"], "gemma4")
+        self.assertFalse(CAL.at_defaults(G4_BASE + ["--cpu-threads", "0"], "moe"))
 
     def test_worker_candidates(self):
         self.assertEqual(CAL.worker_candidates(6), [6, 4, 3])

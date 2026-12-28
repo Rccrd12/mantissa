@@ -150,13 +150,14 @@ function bare(text: string): string {
  * or null. A key is short and plain: a sentence with a colon in it stays text.
  */
 function field(line: string): [string, string] | null {
-  const m =
+  const bold =
     /^\*\*([^*]+?):\*\*\s*(.*)$/.exec(line) ??
-    /^\*\*([^*]+?)\*\*\s*:\s*(.*)$/.exec(line) ??
-    /^([^:]+?)\s*:(?:\s+(.*)|)$/.exec(line);
+    /^\*\*([^*]+?)\*\*\s*:\s*(.*)$/.exec(line);
+  const m = bold ?? /^([^:]+?)\s*:(?:\s+(.*)|)$/.exec(line);
   if (!m) return null;
   const key = bare(m[1]);
-  if (!key || key.length > 40 || /[$`[\]]/.test(key) || /^https?$/i.test(key)) return null;
+  if (!key || key.length > (bold ? 40 : 24) || (!bold && key.split(/\s+/).length > 3)) return null;
+  if (/[$`[\]]/.test(key) || /^https?$/i.test(key)) return null;
   return [key, (m[2] ?? "").trim()];
 }
 

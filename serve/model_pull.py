@@ -54,7 +54,7 @@ GEMMA4_OTHER = {"gemma-4-26b-a4b-iq2_m": ("UD-IQ2_M", 10.01), "gemma-4-26b-a4b-q
                 "gemma-4-26b-a4b-q5_k_xl": ("UD-Q5_K_XL", 21.22),
                 "gemma-4-26b-a4b-q6_k": ("UD-Q6_K", 23.17)}   # {catalog id: (quant, GB)}
 GEMMA4_EXE = ROOT / "build" / ("mantissa-gemma4.exe" if os.name == "nt" else "mantissa-gemma4")
-# Mistral 5 Nano (unsloth's GGUFs, AgentionAI's Gyro ones): where mantissa-nemochonk is (build/) and a GPU it runs on (mantissa.MISTRAL5_MIN_CC);
+# Mistral 5 Nano (unsloth's GGUFs, AgentionAI's Gyro ones, ISTA-DASLab's GSQ-RCO IQ2_XXS): where mantissa-nemochonk is (build/) and a GPU it runs on (mantissa.MISTRAL5_MIN_CC);
 # UD-IQ2_XXS a model of its own, the larger ones under it with the RAM they want (mantissa.MISTRAL5_QUANTS)
 MISTRAL5 = ("mistral-5-nano", "mistral5", "UD-IQ2_XXS", "unsloth")
 MISTRAL5_MIN_CC = 75
@@ -62,7 +62,8 @@ MISTRAL5_GB = 26.76 + 3.53 + 3.34                    # (the model, its MTP head 
 MISTRAL5_OTHER = {"mistral-5-nano-q2_k_xl": ("UD-Q2_K_XL", 38.33), "mistral-5-nano-iq3_xxs": ("UD-IQ3_XXS", 41.40),
                   "mistral-5-nano-q3_k_xl": ("UD-Q3_K_XL", 49.91), "mistral-5-nano-q4_k_xl": ("UD-Q4_K_XL", 53.38),
                   "mistral-5-nano-q8_k_xl": ("UD-Q8_K_XL", 58.02),
-                  "mistral-5-nano-gyro-s": ("Gyro-S", 23.21), "mistral-5-nano-gyro-m": ("Gyro-M", 27.43)}   # {catalog id: (quant, GB of the model alone)}
+                  "mistral-5-nano-gyro-s": ("Gyro-S", 23.21), "mistral-5-nano-gyro-m": ("Gyro-M", 27.43),
+                  "mistral-5-nano-gsq-rco-iq2_xxs": ("GSQ-RCO-IQ2_XXS", 28.14)}   # {catalog id: (quant, GB of the model alone)}
 MISTRAL5_EXE = ROOT / "build" / ("mantissa-nemochonk.exe" if os.name == "nt" else "mantissa-nemochonk")
 
 
@@ -164,9 +165,9 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
                     "group": "model", "by": by, "note": "", "installed": (fam, key) in have,
                     "size_gb": round(MISTRAL5_GB, 1)})
         for oid, (q, gb) in MISTRAL5_OTHER.items():
-            maker = "AgentionAI" if q.startswith("Gyro") else by
-            out.append({"id": oid, "family": fam, "name": "Mistral 5 Nano", "quant": f"{maker} {q}", "group": "other",
-                        "by": maker, "note": "", "installed": (fam, q) in have,
+            label = Q.OTHERS.get((fam, q)) or f"{by} {q}"
+            out.append({"id": oid, "family": fam, "name": "Mistral 5 Nano", "quant": label, "group": "other",
+                        "by": label.split(" ", 1)[0], "note": "", "installed": (fam, q) in have,
                         "size_gb": round(gb + MISTRAL5_GB - 26.76, 1)})
     here = {fam: _extras_here(root, fam, cfg) for fam in EXTRAS}
     best = recommended_qwen(cfg)

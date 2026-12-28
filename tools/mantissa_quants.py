@@ -158,6 +158,7 @@ QWEN4_VISION_VOCAB = "qwen4-vocab.gguf"
 # the other files the setup offers, as shown after the model's name
 OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, quant in QWEN4_QUANTS.items()}
 OTHERS.update({("mistral5", q): f"AgentionAI {q}" for q in ("Gyro-S", "Gyro-M")})
+OTHERS[("mistral5", "GSQ-RCO-IQ2_XXS")] = "ISTA-DASLab GSQ-RCO-IQ2_XXS"
 OTHERS.update({("ik2", q): f"AgentionAI {q}" for q in ("Gyro-S", "Gyro-M")})
 # Any other of unsloth's Qwen4-35B-A3B files, once a setup read it from Hugging Face (mantissa.py qwen_another: its
 # header checked, its bytes and sha256 from the API): its manifest written beside the others, as

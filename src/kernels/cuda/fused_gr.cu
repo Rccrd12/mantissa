@@ -2,6 +2,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/q6k_rows.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -51,8 +52,10 @@ __device__ __forceinline__ float dot8(const uint4 w, const float* x) {
 //           so the codes are read as 16-bit halves.  A warp's 32 chunks are 8 whole consecutive blocks
 //           (272 contiguous bytes), so the loads stay coalesced.  The values are the file's exactly, 1.06 bytes
 //           per weight instead of 2, and no BF16 rounding of a dequantized Q8_0 value in between.
-// The order of the sums is the same for both (one chunk at a time, lanes in the same order), so the multi-token
-// kernels stay bitwise equal to the single-token ones for either form.
+//   WQ6   - the GGUF's own Q6_K blocks in the rows of q6k_rows.hpp, for the up weights alone (256 a row): 0.84 bytes
+//           per weight, the file's values exactly.
+// The order of the sums is the same for all (one chunk at a time, lanes in the same order), so the multi-token
+// kernels stay bitwise equal to the single-token ones for each form.
 struct WBf16 {
     using C = uint4;
     __host__ __device__ static constexpr int row_u16(int n) { return n; }
@@ -98,6 +101,49 @@ struct WQ8 {
         for (int k = 0; k < 4; ++k) {
             f[k] = __uint_as_float(__byte_perm(a, 0x4B00u, 0x5440u | k)) - 8388736.0f;
             f[4 + k] = __uint_as_float(__byte_perm(b, 0x4B00u, 0x5440u | k)) - 8388736.0f;
+        }
+    }
+    __device__ __forceinline__ static float scale(const C& w) { return w.d; }
+    static constexpr bool kScaled = true;
+    __device__ __forceinline__ static float dot(const C& w, const float* x) {
+        float f[8];
+        expand(w, f);
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc = fmaf(f[k], x[k], acc);
+        return acc * w.d;
+    }
+    __device__ __forceinline__ static C zero() { return C{0.0f, 0u, 0u}; }
+};
+struct WQ6 {
+    using C = WQ8::C;   // the scale of the chunk's 16 weights, and its 8 codes a byte each (0..63, the code + 32)
+    static_assert(kQ6KRowBytes % 8 == 0, "WQ6: a row starts on 8 bytes");
+    __host__ __device__ static constexpr int row_u16(int n) { return n / kQ6KRowWeights * (kQ6KRowBytes / 2); }
+    // Q6_K keeps the 32-value groups 0..3 of each half row in one 64-byte run of low bits (groups 0 and 1 in the low
+    // nibbles, 2 and 3 in the high ones) and one 32-byte run of high bits (two bits a group in each byte).
+    template <bool EARLY = false>
+    __device__ __forceinline__ static C load(const uint16_t* row, int j) {
+        const auto ld = [](const auto* p) { return EARLY ? pdl::early(p) : __ldg(p); };
+        const uint16_t* blk = row + (j >> 5) * (kQ6KRowBytes / 2);
+        const int c = j & 31, half = c >> 4, group = (c >> 2) & 3, at = c & 3;
+        const uint2* u8x8 = reinterpret_cast<const uint2*>(blk);
+        const uint2 lo = ld(u8x8 + half * 8 + (group & 1) * 4 + at);
+        const uint2 hi = ld(u8x8 + 16 + half * 4 + at);
+        const uint16_t sc = ld(blk + 96 + (c >> 2));      // the scales of the group's two halves
+        const float d = __half2float(__ushort_as_half(ld(blk + 104)));
+        const int sl = (group >> 1) * 4, sh = group * 2;
+        C w;
+        w.d = d * (float) (int8_t) (sc >> ((c & 2) * 4));   // exact: 11 bits by 7
+        w.a = ((lo.x >> sl) & 0x0F0F0F0Fu) | (((hi.x >> sh) & 0x03030303u) << 4);
+        w.b = ((lo.y >> sl) & 0x0F0F0F0Fu) | (((hi.y >> sh) & 0x03030303u) << 4);
+        return w;
+    }
+    // WQ8's way with 32 for 128: the byte in 2^23's low bits, and 2^23 + 32 taken off
+    __device__ __forceinline__ static void expand(const C& w, float* f) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            f[k] = __uint_as_float(__byte_perm(w.a, 0x4B00u, 0x5440u | k)) - 8388640.0f;
+            f[4 + k] = __uint_as_float(__byte_perm(w.b, 0x4B00u, 0x5440u | k)) - 8388640.0f;
         }
     }
     __device__ __forceinline__ static float scale(const C& w) { return w.d; }
@@ -801,7 +847,8 @@ template <int N> const FusedGrChoice& choice_for() {
     return N == 2048 || g_choice_explicit ? g_choice : kBefore;
 }
 
-template <int N, int LR, class P>
+// P: the form of the down and inject weights, PU: the up weights'
+template <int N, int LR, class P, class PU = P>
 void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                      unsigned long long* stamp_buf, int stamp_i0) {
     static_assert(LR_OK<LR> && TILE_OK<N>, "fused_gr: unsupported (n_embd, hc_lr) instance");
@@ -893,10 +940,10 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
-#define STRATA_HC_UP(TT) strata::kernels::pdl::launch(gr_up_reg_kernel<N, LR, P, TT>, UPM_BLOCKS_OF<N>, UPR_THREADS, 0, st, m)
+#define STRATA_HC_UP(TT) strata::kernels::pdl::launch(gr_up_reg_kernel<N, LR, PU, TT>, UPM_BLOCKS_OF<N>, UPR_THREADS, 0, st, m)
     const int pf = choice_for<N>().up[n_tok - 1];
     if (pf > 0) {
-#define STRATA_HC_PF1(PF, TT) strata::kernels::pdl::launch(gr_up_pf_kernel<N, LR, P, TT, PF>, UPM_BLOCKS_OF<N>, UPR_THREADS, 0, st, m)
+#define STRATA_HC_PF1(PF, TT) strata::kernels::pdl::launch(gr_up_pf_kernel<N, LR, PU, TT, PF>, UPM_BLOCKS_OF<N>, UPR_THREADS, 0, st, m)
 #define STRATA_HC_PF(TT) \
     { if (pf == 4) STRATA_HC_PF1(4, TT); else if (pf == 8) STRATA_HC_PF1(8, TT); else STRATA_HC_PF1(16, TT); }
         switch (n_tok) {
@@ -917,10 +964,10 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
     }
 }
 
-template <int N, int LR, class P>
+template <int N, int LR, class P, class PU = P>
 void launch_single(const FusedGrArgs& a, cudaStream_t st) {
     strata::kernels::pdl::launch(gr_down_kernel<N, LR, P>, DOWN_BLOCKS_OF<LR> + 1, THREADS, 0, st, a);
-    strata::kernels::pdl::launch(gr_up_kernel<N, LR, P>, N / UP_COLS, THREADS, 0, st, a);
+    strata::kernels::pdl::launch(gr_up_kernel<N, LR, PU>, N / UP_COLS, THREADS, 0, st, a);
 }
 
 }  // namespace
@@ -939,7 +986,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         if (!x.R || !x.w_norm || !x.w_down || !x.w_up || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.n_embd != n_embd || x.hc_lr != hc_lr ||
-            x.q8 != a[0].q8) {
+            x.q8 != a[0].q8 || x.up_q6 != a[0].up_q6 || (x.up_q6 && !(x.q8 && hc_lr == kQ6KRowWeights))) {
             std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
             std::exit(1);
         }
@@ -949,7 +996,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         if (q8) read_multi_impl<2560, 320, WQ8>(m, a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
         else read_multi_impl<2560, 320, WBf16>(m, a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
     } else if (n_embd == 2048 && hc_lr == 256) {
-        if (q8) read_multi_impl<2048, 256, WQ8>(m, a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+        if (a[0].up_q6) read_multi_impl<2048, 256, WQ8, WQ6>(m, a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+        else if (q8) read_multi_impl<2048, 256, WQ8>(m, a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
         else read_multi_impl<2048, 256, WBf16>(m, a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
     } else {
         std::fprintf(stderr, "fused_gr_read_multi: no kernel for n_embd %d, hc_lr %d\n", n_embd, hc_lr);
@@ -970,7 +1018,7 @@ bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
 void fused_gr_read(const FusedGrArgs& a, void* stream) {
     if (!a.R || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs || !a.mixed ||
         (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev || !a.R_out)) ||
-        (a.apply && a.inj_prev == a.inject_out)) {
+        (a.apply && a.inj_prev == a.inject_out) || (a.up_q6 && !(a.q8 && a.hc_lr == kQ6KRowWeights))) {
         std::fprintf(stderr, "fused_gr_read: invalid arguments\n");
         std::exit(1);
     }
@@ -979,7 +1027,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         if (a.q8) launch_single<2560, 320, WQ8>(a, st);
         else launch_single<2560, 320, WBf16>(a, st);
     } else if (a.n_embd == 2048 && a.hc_lr == 256) {
-        if (a.q8) launch_single<2048, 256, WQ8>(a, st);
+        if (a.up_q6) launch_single<2048, 256, WQ8, WQ6>(a, st);
+        else if (a.q8) launch_single<2048, 256, WQ8>(a, st);
         else launch_single<2048, 256, WBf16>(a, st);
     } else {
         std::fprintf(stderr, "fused_gr_read: no kernel for n_embd %d, hc_lr %d\n", a.n_embd, a.hc_lr);

@@ -1398,14 +1398,13 @@ const char* pre[2] = {"hc_attn_", "hc_ffn_"};    const WeightRef* w_norm[2];    
 // The GR weights are BF16 and the arena holds them re-rounded to 2 B/elem.  `gr_read` wants exactly
 // that; handing it f32 bytes would walk 2x the tensor inside the arena without faulting.
 if (w_down[h]->kind != WeightKind::Bf16InF32 || w_up[h]->kind != WeightKind::Bf16InF32 ||            w_inject[h]->kind != WeightKind::Bf16InF32 || w_norm[h]->kind != WeightKind::F32) {            err = v.name(pre[h]) + "has the wrong engine forms (norm must be F32, the other three bf16)";            return false;        }
-        // the three may be the GGUF's Q8_0 blocks - all three or none, and only the fused read takes them
-        const bool q8 = hc_q8(w_down[h]);
-        if (hc_q8(w_up[h]) != q8 || hc_q8(w_inject[h]) != q8) {
-            err = v.name(pre[h]) + "{down,up,inject}: some are served as Q8_0 and some as BF16";
+        // the three may be the GGUF's blocks - all three or none, and only the fused read takes them
+        if (!hc_one_form(w_down[h], w_up[h], w_inject[h])) {
+            err = v.name(pre[h]) + "{down,up,inject}: some are served as the GGUF's blocks and some as BF16";
             return false;
         }
-        if (q8 && !fused) {
-            err = v.name(pre[h]) + "{down,up,inject} are Q8_0, which only the fused hyper-connection read takes";
+        if (hc_native(w_down[h]) && !fused) {
+            err = v.name(pre[h]) + "{down,up,inject} are the GGUF's blocks, which only the fused hyper-connection read takes";
             return false;
         }
     }
@@ -1415,7 +1414,7 @@ float* R = bb.R;
         strata::kernels::FusedGrArgs fa;
         fa.R = R; fa.R_out = R; fa.apply = pending_ffn; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject2;
         fa.w_norm = (const float*) w_norm[0]->data; fa.w_down = hc_bytes(w_down[0]);
-        fa.w_up = hc_bytes(w_up[0]); fa.w_inject = hc_bytes(w_inject[0]); fa.q8 = hc_q8(w_down[0]);
+        fa.w_up = hc_bytes(w_up[0]); fa.w_inject = hc_bytes(w_inject[0]); fa.q8 = hc_q8(w_down[0]); fa.up_q6 = hc_q6(w_up[0]);
         fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject; fa.mixed = bb.mixed;
         fa.n_embd = (int) g.n_embd; fa.hc_lr = (int) g.hc_lr;
         strata::kernels::fused_gr_read(fa, stream);
@@ -1431,7 +1430,7 @@ float* R = bb.R;
         strata::kernels::FusedGrArgs fa;
         fa.R = R; fa.R_out = R; fa.apply = true; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject;
         fa.w_norm = (const float*) w_norm[1]->data; fa.w_down = hc_bytes(w_down[1]);
-        fa.w_up = hc_bytes(w_up[1]); fa.w_inject = hc_bytes(w_inject[1]); fa.q8 = hc_q8(w_down[1]);
+        fa.w_up = hc_bytes(w_up[1]); fa.w_inject = hc_bytes(w_inject[1]); fa.q8 = hc_q8(w_down[1]); fa.up_q6 = hc_q6(w_up[1]);
         fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject2; fa.mixed = bb.mixed;
         fa.n_embd = (int) g.n_embd; fa.hc_lr = (int) g.hc_lr;
         strata::kernels::fused_gr_read(fa, stream);
