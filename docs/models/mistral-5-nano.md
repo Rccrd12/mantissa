@@ -22,6 +22,20 @@ On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Downlo
 
 ## What to expect
 
+**Against llama.cpp, with the app's prompt and settings.** ISTA-DASLab's `GSQ-RCO IQ2_XXS`, the same file in both engines, on an RTX 5070 Laptop 8 GB with 32 GB of RAM and a Core Ultra 9 285H, 2026-12-27: a 64K context, the app's instructions and tools in the prompt (5,093 tokens), thinking on low, temperature 0.7, top_p 0.95, answers that end by themselves or at 4,000 tokens. Mantissa is 2.2.0's engine with the MTP; llama.cpp is b13654 with its own expert cache and no drafter. Medians of 3 rounds taking turns, minimum and maximum in brackets, in tok/s:
+
+| Question | Mantissa, all it writes | llama.cpp, all it writes | Mantissa, after the thinking | llama.cpp, after the thinking |
+|---|---:|---:|---:|---:|
+| A Python program | **83** (79–91) | 32 (32–32) | **100** (91–108) | 34 (34–34) |
+| How a lighthouse works | **77** (75–81) | 33 (32–34) | **90** (82–92) | 36 (36–36) |
+| A story of 500 words | **75** (71–80) | 33 (32–34) | **79** (74–80) | 36 (33–37) |
+| Reading the 5,093 tokens | **6.2 s** | 15.6 s | | |
+
+- The engine ran on its own, without the image encoder, and each start began from the experts list that comes with Mantissa.
+- Once, on the program, Mantissa was still thinking at 4,000 tokens: that answer counts in the first column and not in the third, which there has two rounds.
+- The file is close to the RAM's size: 17 to 22 GB were free before each start, and both engines read part of the experts from the SSD during an answer.
+- llama.cpp's CPU share, 0.95, is the best one found for `UD-IQ2_XXS` and wasn't searched again for this file.
+
 **On an RTX 50, from 2.2.0.** RTX 5070 Laptop 8 GB, 32 GB of RAM, Core Ultra 9 285H, 2026-12-27, with a 64K context, MTP and answers of 200 tokens. `Gyro-S`: before, the path the other cards still run, and the new one took turns, means of two runs each; the texts of 4K and more were read once by each, three hours apart.
 
 | `Gyro-S` | First word, before | First word, 2.2.0 | Writing, before | Writing, 2.2.0 |
@@ -36,21 +50,15 @@ On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Downlo
 
 With unsloth's `UD-IQ2_XXS`, six questions of 34 to 60 tokens and answers of 256: 74.8 tok/s instead of 37.5, one run each. The engine is ready 5 s after it starts instead of 3.3. The RAM it keeps for the experts fills behind the first question, in about 10 s. A program that took 10 GB at once got them in 6 s, with an answer being written: the engine gave back 6.5 GB, the answer went on, and Windows had almost no RAM free for 3 s.
 
-The numbers below are of the engine before, which other cards still run.
-
-On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
-
-**unsloth's `UD-IQ2_XXS` against llama.cpp's own expert cache**, 2026-12-24: b13654 with `--moe-cache-fit`, the CPU share it does best with and no MTP, which slowed it by 26%; Mantissa as the setup runs it. Greedy answers, medians of 2 runs taking turns, in tok/s:
+**unsloth's `UD-IQ2_XXS` against llama.cpp**, 2026-12-27, the same laptop and engines at a 32K context: short greedy answers of 200 tokens, which start with the thinking, medians of 3 rounds taking turns, in tok/s:
 
 | | Mantissa | llama.cpp b13654, tuned |
 |---|---:|---:|
-| Writing: code / prose / thinking | **33** / **34** / **38** | 27 / 29 / 28 |
-| Writing after an 8,000-token prompt | **35** | 28 |
-| Reading that prompt | **1,123** | 407 |
+| Writing: code / prose / reasoning | **67** / **69** / **71** | 27 / 30 / 28 |
+| Writing after an 8,000-token prompt | **58** | 28 |
+| Reading that prompt | **1,944** | 442 |
 
-Both fill the 32 GB of RAM to the last few hundred MB, so with other programs open either can be slower.
-
-`Gyro-S` ([below](#agentionais-gyro-ggufs)) writes at 32–37 tok/s. The other files aren't measured with the current engine yet. The experts that don't fit in RAM are read from the SSD, so an answer's speed depends on how many Windows' file cache holds.
+Both fill the 32 GB of RAM to the last few hundred MB, so with other programs open either can be slower. The cards before the RTX 50 run the engine of 24 December, about half as fast: its figures are in [the archive](../../bench/archive/other-figures.md#docsmodelsmistral-5-nanomd). The other files aren't measured with the current engine yet.
 
 AtomicChat's `IQ2_S` loses too much: on the same 760-token text its perplexity is 17.3 in llama.cpp PR 35028 and 17.4 in Mantissa, against 3.6 and 3.5 for `MXFP4_MOE`, and in chat its thinking falls into loops. Check a new quant with `llama-perplexity` before trusting it.
 
@@ -89,15 +97,11 @@ On the same laptop, both in Mantissa with the CPU lane on, 2026-12-23, lower is 
 | Perplexity, Italian prose, 8 windows of 512 | 10.81 | 13.08 |
 | Perplexity, C++ / Python, 8 windows of 512 each | 2.17 / 3.67 | 2.27 / 3.79 |
 
-Speeds on the same laptop on 2026-12-24, with a 64K context, MTP, images on and the app's sampling: 300 tokens an answer, medians of 3 rounds, `NEMO_CPU_THREADS=8` and `NEMO_BATCH=8192` as the setup writes them.
+Its speeds are [above](#what-to-expect). `Gyro-M` was not measured.
 
-| `Gyro-S` | |
-|---|---:|
-| Writing: code / Italian prose / reasoning | **32** / **34** / **37** tok/s |
-| Writing after a 5,000-token prompt | **33** tok/s |
-| First token after that prompt | **5.5 s** |
+## ISTA-DASLab's GGUF
 
-The Italian and code texts are short, so the 3-4% on code is small. `Gyro-M` was not measured.
+`GSQ-RCO IQ2_XXS` (28.1 GB) isn't on the Models page yet. Set up `UD-IQ2_XXS` first, for its tokenizer, MTP head and image encoder. Then download NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf from [ISTA-DASLab's repository](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF), copy the model's config under a new name, change its `model_name`, and point the copy's `--model` at the file. It appears on the Models page beside the first.
 
 ## Pictures
 

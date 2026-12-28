@@ -38,9 +38,10 @@ save(rounded(gif.convert("RGB").crop((438, 0, 1920, 1131))), "why-live.png")   #
 gif.seek(TERMINAL)
 save(rounded(gif.convert("RGB").crop((585, 115, 1790, 700))), "why-terminal.png")
 
-# the README's table, writing code, Qwen4 2026-12-27, the others 2026-12-23 and 24: Mantissa, llama.cpp
-ROWS = [("Qwen4-35B-A3B", "GSQ-RCO IQ3_XXS", 134, 63), ("Gemma 4 26B-A4B", "UD-Q4_K_XL", 80, 64),
-        ("GLM-4.7-Flash", "UD-Q4_K_XL", 49, 35), ("Inkling 2 Mini", "UD-Q4_K_XL", 43, 29)]
+# the README's table, writing code, 2026-12-27, Inkling 2026-12-23: Mantissa, llama.cpp
+ROWS = [("Qwen4-35B-A3B", "GSQ-RCO IQ3_XXS", 152, 62), ("Mistral 5 Nano 95B-A7B", "GSQ-RCO IQ2_XXS", 83, 32),
+        ("Gemma 4 26B-A4B", "UD-Q4_K_XL", 101, 65),
+        ("GLM-4.7-Flash", "UD-Q4_K_XL", 74, 43), ("Inkling 2 Mini", "UD-Q4_K_XL", 43, 29)]
 old = (REPO / "assets/qwen4-35b-8gb-bench.svg").read_text(encoding="utf-8")
 style = old[old.index("<style>"):old.index("</style>") + 8]
 X, W = 250, 600
@@ -59,5 +60,5 @@ for i, (name, quant, ours, theirs) in enumerate(ROWS):
     s += [f'<text class="n1" x="24" y="{y + 16}">{name}</text><text class="t3" x="24" y="{y + 34}">{quant}</text>',
           bar("hi", y, ours), f'<text class="v1" x="{X + ours / ROWS[0][2] * W + 8:.1f}" y="{y + 15}">{ours}</text>',
           bar("lo", y + 22, theirs), f'<text class="v2" x="{X + theirs / ROWS[0][2] * W + 8:.1f}" y="{y + 37}">{theirs}</text>']
-s.append(f'<text class="t3" x="24" y="{H - 18}">RTX 5070 Laptop 8 GB · 32 GB of RAM · 32K context · the same file in both engines · Qwen4 with 2.2.0 on 2026-12-27, the others on 2026-12-23 and 24</text></svg>')
+s.append(f'<text class="t3" x="24" y="{H - 18}">RTX 5070 Laptop 8 GB · 32 GB of RAM · the same file in both engines · 2.2.0 on 2026-12-27, Inkling on 2026-12-23</text></svg>')
 (REPO / "assets/why-speed.svg").write_text("".join(s) + "\n", encoding="utf-8")
