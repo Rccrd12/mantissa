@@ -4972,9 +4972,10 @@ int main(int argc, char** argv) {
     double cache_gb = -1;
     int max_ctx = 8192;
     bool serve = false, check_batch = false, check_attn = false, check_step = false, vision = false;
-    int score_from = -1, score_tail = 64, check_ckpt = 0, cpu_threads = -1;
+    int score_from = -1, score_tail = 64, check_ckpt = 0;
     std::string mtp_file;
     std::vector<int> eos;
+    int cpu_threads = -1;   // (the engine's own)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {

@@ -5,7 +5,6 @@
 #include <chrono>
 
 #include "strata/artifact/dequant.hpp"
-#include "strata/platform/cpu_threads.hpp"
 #include "../kernels/cpu/tq_rows.hpp"
 
 #include <algorithm>
@@ -16,6 +15,8 @@
 #include <string>
 #include <system_error>
 #include <vector>
+
+#include "strata/platform/cpu_threads.hpp"
 
 #if defined(__AVX2__)
 #include <immintrin.h>
