@@ -103,6 +103,8 @@ Its speeds are [above](#what-to-expect). `Gyro-M` was not measured.
 
 `GSQ-RCO IQ2_XXS` (28.1 GB), from `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`, is in the Models page's list from 2.2.1, or `python mantissa.py --setup --model mistral-5-nano-gsq-rco-iq2_xxs`. It runs as it is downloaded, with unsloth's MTP head and image encoder beside it; its tokenizer is the same as unsloth's, token for token. The setup takes it at one commit, the file whose speeds are [above](#what-to-expect). They were measured at a 64K context, and the setup starts it at 32K.
 
+On 8,196 positions of English, Italian, code and a 32K text its perplexity is 6.72 in Mantissa and in llama.cpp. From llama.cpp with its experts on the CPU, Mantissa is at a KL divergence of 0.0092 and llama.cpp's own expert cache at 0.0022 (2026-12-28, [the measurement](../../bench/kld.md#measured-2026-12-28)).
+
 On 2.2.0 it is set up by hand. Set up `UD-IQ2_XXS` first, for its tokenizer, MTP head and image encoder. Then download NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf from [ISTA-DASLab's repository](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF), copy the model's config under a new name, change its `model_name`, and point the copy's `--model` at the file. It appears on the Models page beside the first.
 
 ## Pictures

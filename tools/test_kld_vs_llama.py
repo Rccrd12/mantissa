@@ -78,8 +78,7 @@ class Dumps(unittest.TestCase):
             p = Path(d) / "x.bin"
             p.write_bytes(struct.pack("<ii", 5, 3) + np.arange(15, dtype=np.float32).tobytes())
             nv, rows = K.read_dump(p)
-            self.assertEqual((nv, rows.shape, float(rows[2, 4])), (5, (3, 5), 14.0))
-            del rows
+            self.assertEqual((nv, rows.shape, float(rows[2:3][0, 4])), (5, (3, 5), 14.0))
             p.write_bytes(struct.pack("<ii", 5, 3) + np.arange(14, dtype=np.float32).tobytes())   # cut short
             with self.assertRaises(ValueError):
                 K.read_dump(p)
