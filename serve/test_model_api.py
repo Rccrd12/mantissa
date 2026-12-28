@@ -721,7 +721,8 @@ class OtherQuantsTest(unittest.TestCase):
         import mantissa
         gpus = [{"index": 0, "arch": 120, "vram_gb": 8.0}]
         with mock.patch.object(model_pull, "MISTRAL5_EXE", Path(__file__)), mock.patch.object(mantissa, "mem_gb", return_value=(31.4, 20.0)), \
-                mock.patch.object(model_pull, "_nvidia_gpus", return_value=gpus):
+                mock.patch.object(model_pull, "_nvidia_gpus", return_value=gpus), \
+                mock.patch.object(model_pull.pc_fit, "drive_kind", return_value="nvme"):
             warn = {c["id"]: c["warn"] for c in self.cat(ccs=(120,))}
         self.assertIsNone(warn["mistral-5-nano-gyro-s"])
         self.assertEqual(warn["mistral-5-nano-q8_k_xl"], "Slower on this PC: it needs 64 GB of RAM.")

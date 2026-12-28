@@ -133,6 +133,37 @@ def recommended_qwen(cfg: dict | None = None) -> str | None:
         return None
 
 
+def short_of(family: str, gb: float | None, root: Path, cfg: dict | None = None, experts_gib: float | None = None) -> str | None:
+    """What to know before downloading a file on this PC (pc_fit.warning): its RAM, the GPUs `cfg` runs on, else its
+    largest, and the drive of the models folder; None when it suits, or they can't be read."""
+    gpus = [g for g in _nvidia_gpus() if not g.get("unified_memory")]
+    own = [g for g in gpus if g["index"] in models.gpus_of(cfg or {})] or sorted(gpus, key=lambda g: g["vram_gb"])[-1:]
+    if not own or not (gb or experts_gib):
+        return None
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        import mantissa
+        ram, vram = mantissa.mem_gb()[0], sum(g["vram_gb"] for g in own)
+        if pc_fit.warning(family, gb, ram, vram, experts_gib) is None:
+            return None
+        where = ((cfg or {}).get("installer") or {}).get("models_dir") or next(iter(models.models_dirs(root)), root)
+        return pc_fit.warning(family, gb, ram, vram, experts_gib, pc_fit.drive_kind(Path(where)))
+    except (Exception, SystemExit):  # noqa: BLE001 - a nicety: the download goes on without it
+        return None
+
+
+def _qwen_experts(ident: str) -> float | None:
+    """The GiB of experts of one of the setup's Qwen4 quants, None when its manifest doesn't say."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        import mantissa
+        return mantissa.qwen_entry(ident).get("experts_gib")
+    except (Exception, SystemExit):  # noqa: BLE001
+        return None
+
+
 def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_sizes: dict | None = None,
             setting_up: str | None = None) -> list:
     """The models the setup can download: [{"id" (the setup's --model id), "family", "name" (as users see it), "group"
@@ -198,7 +229,8 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
         c["tested"] = (c["family"], c["key"]) not in Q.NOT_TESTED
     for c in out + (listed := _listed(out, have, here, ccs)):
         c["level"] = Q.level(c["quant"])
-        c["warn"] = short_of(c["family"], c["parts"]["model"], cfg, c.pop("experts_gib", None) or _qwen_experts(c))
+        gib = c.pop("experts_gib", None) or (_qwen_experts(c["id"]) if c["family"] == "qwen" else None)
+        c["warn"] = short_of(c["family"], c["parts"]["model"], root, cfg, gib)
     return out + listed
 
 
@@ -233,35 +265,6 @@ def _listed(offered: list, have: set, here: dict, ccs: list) -> list:
 
 
 UNSLOTH = {"gemma4": "unsloth/gemma-4-26B-A4B-it-GGUF", "ik2": "unsloth/Inkling-2-Mini-GGUF"}   # (their quants' keys: the name alone)
-
-
-def _qwen_experts(c: dict) -> float | None:
-    """The GiB of experts of one of the setup's Qwen4 quants, None when its manifest doesn't say."""
-    if c["family"] != "qwen":
-        return None
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    try:
-        import mantissa
-        return mantissa.qwen_entry(c["id"]).get("experts_gib")
-    except (Exception, SystemExit):  # noqa: BLE001 - a nicety: no warning
-        return None
-
-
-def short_of(family: str, gb: float | None, cfg: dict | None = None, experts_gib: float | None = None) -> str | None:
-    """What to know before downloading a file on this PC (pc_fit.warning), by its RAM and the GPUs `cfg` runs on, else its
-    largest; None when it suits, or they can't be read."""
-    gpus = [g for g in _nvidia_gpus() if not g.get("unified_memory")]
-    own = [g for g in gpus if g["index"] in models.gpus_of(cfg or {})] or sorted(gpus, key=lambda g: g["vram_gb"])[-1:]
-    if not own or not (gb or experts_gib):
-        return None
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    try:
-        import mantissa
-        return pc_fit.warning(family, gb, mantissa.mem_gb()[0], sum(g["vram_gb"] for g in own), experts_gib)
-    except (Exception, SystemExit):  # noqa: BLE001 - a nicety: the download goes on without it
-        return None
 
 
 def _extras_here(root: Path, fam: str, cfg: dict | None) -> list:
