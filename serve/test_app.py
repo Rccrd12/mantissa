@@ -176,9 +176,38 @@ class ThisPC(unittest.TestCase):
         self.assertEqual((code, info["window"], info["setup"]), (200, False, False))
         self.assertEqual(self.call("/api/app/setup", b"{}")[0], 409)
         self.assertIsNone(info["background"])
+        self.assertIs(info["notifications_off"], False)
         self.assertEqual(self.call("/api/app/background", b'{"on": true}')[0], 400)
         self.assertIsNone(self.p.p.poll())
         self.assertFalse((self.tmp / ".mantissa-switch.json").exists())
+
+
+class WindowsNotifications(unittest.TestCase):
+    """Windows' own switches (Settings > System > Notifications), read from a registry made up here."""
+
+    def off(self, values):
+        class Key(str):
+            __enter__ = lambda k: k  # noqa: E731
+            __exit__ = lambda k, *a: None  # noqa: E731
+
+        def value(key, name):
+            if (str(key), name) not in values:
+                raise FileNotFoundError(name)
+            return values[str(key), name], 4
+        reg = mock.Mock(HKEY_CURRENT_USER=1, OpenKey=lambda root, key: Key(key), QueryValueEx=value)
+        with mock.patch.dict(sys.modules, {"winreg": reg}):
+            return SRV.Service.notifications_off()
+
+    def test_off_for_every_app_or_for_mantissa(self):
+        every, own = SRV.NOTIFICATIONS_KEYS
+        self.assertFalse(self.off({}))                         # (never changed: Windows writes neither)
+        self.assertFalse(self.off({every: 1, own: 1}))
+        self.assertTrue(self.off({every: 0}))
+        self.assertTrue(self.off({every: 1, own: 0}))
+
+    def test_not_windows(self):
+        with mock.patch.dict(sys.modules, {"winreg": None}):   # (its import fails)
+            self.assertFalse(SRV.Service.notifications_off())
 
 
 class StartUnloaded(unittest.TestCase):
@@ -421,6 +450,7 @@ class Package(unittest.TestCase):
         self.assertIn("{localappdata}\\" + conf["identifier"], iss)    # (the window's storage goes on uninstall)
         self.assertIn('AppUserModelID: "Rccrd12.Mantissa"', iss)
         self.assertIn('"Rccrd12.Mantissa"', main)
+        self.assertTrue(SRV.NOTIFICATIONS_KEYS[1][0].endswith("\\Rccrd12.Mantissa"))
         self.assertIn('Filename: "{app}\\Mantissa.exe"', iss)
         self.assertIn("window.mantissaStatus", (PKG / "app" / "splash" / "splash.js").read_text(encoding="utf-8"))
         self.assertIn("window.mantissaStatus", main)

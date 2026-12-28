@@ -51,9 +51,11 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   uninstall): the window starts hidden, with that icon. Mantissa.exe tells the server it can hide
   (`MANTISSA_APP_BACKGROUND=1`, and where it is in `MANTISSA_APP_EXE`); an older one leaves the switch off. A second start brings the window to the front (tauri-plugin-single-instance; while it
   stops, Mantissa starts again after). Links to other sites open in the browser; the window's title is the page's;
-  its place and size come back (`.mantissa-window.json`); the page's storage (its settings, the chats) is WebView2's
+  its place and size come back (`.mantissa-window.json`); the page's notifications (Settings > Appearance > Tell me when
+  an answer is ready) are allowed in WebView2's profile at every start, over a Block saved before, since the window has no
+  address bar to undo one from; the page's storage (its settings, the chats) is WebView2's
   in `%LOCALAPPDATA%\com.rccrd12.mantissa`, removed on uninstall. `Mantissa.exe --self-test <url>` (the workflow)
-  shows a page and checks its storage; the workflow also runs the app end to end with the server's mock engine. Built in a checkout it runs the checkout's
+  shows a page, checks its storage and that its notifications are allowed; the workflow also runs the app end to end with the server's mock engine. Built in a checkout it runs the checkout's
   `START-MANTISSA.bat` (it looks in the folders above it). `Mantissa.exe --start <script>` runs that script in place of `START-MANTISSA.bat` (a checkout's `START-UI-DEV.bat`: the app with
   the mock engine; `--start START-UI-DEV.bat --setup` first shows the setup's page with a made-up setup). Other arguments go to `START-MANTISSA.bat` (`Mantissa.exe --setup` starts with the
   setup). Its version

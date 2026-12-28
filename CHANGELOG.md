@@ -7,6 +7,12 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
+notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
+switch on says so.
+
 ## 2.2.0 (2026-12-24)
 
 The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.
