@@ -90,9 +90,13 @@ public:
                float* probs = nullptr, const More& more = {});
 
     /// `draft` in two halves: the round graph queued, then its outputs collected (the host waits here, and runs any
-    /// chain steps).  The host can do its own work in between while the GPU drafts.
+    /// chain steps).  The host can do its own work in between while the GPU drafts, and during the waits themselves:
+    /// `beside` does a piece of it (some 0.1 ms, so that a guess that is ready waits little for its next one) and
+    /// returns whether there was one left.
+    using Beside = std::function<bool()>;
     bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err);
-    bool draft_collect(int32_t* drafts, std::string& err, float* probs = nullptr, const More& more = {});
+    bool draft_collect(int32_t* drafts, std::string& err, float* probs = nullptr, const More& more = {},
+                       const Beside& beside = {});
 
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
