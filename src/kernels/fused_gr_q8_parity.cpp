@@ -1,16 +1,19 @@
-// src/kernels/fused_gr_q8_parity.cpp - the fused hyper-connection read with Q8_0 weights.
+// src/kernels/fused_gr_q8_parity.cpp - the fused hyper-connection read with Q8_0 weights, and with Q6_K up weights.
 //
-// Three checks per instance (2048/256 for Qwen4 35B-A3B, 2560/320), each with the previous half's write folded in
-// and without:
+// Three checks per instance (2048/256 for Qwen4 35B-A3B, that one with its up weights in the Q6_K rows of q6k_rows.hpp,
+// 2560/320), each with the previous half's write folded in and without:
 //   1. fused_gr_read with the GGUF's Q8_0 blocks against a double-precision reference over the DEQUANTIZED values
 //      (d * q, the file's exact weights) - the kernel's own summation order is the only difference allowed;
 //   2. fused_gr_read_multi with 1..8 tokens, bitwise equal to the single-token calls (the verify window's promise),
 //      with every choice of its kernels (FusedGrChoice: the kernels of before, the q-split down step, the up step
 //      that loads ahead, the norm in registers);
 //   3. a trap: the BF16 rounding of the same weights (what the --compat-bf16 copy holds) must move the answer by
-//      well more than check 1's tolerance, or check 1 could not tell the exact Q8_0 read from a BF16 one.
+//      well more than check 1's tolerance, or check 1 could not tell the exact read from a BF16 one.
+// With the Q6_K rows, also their BF16 image for the prompt path (dequant_bf16), value for value.
 // Needs a CUDA GPU: exit 77 (SKIPPED) without one.
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/q6k_rows.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -51,6 +54,42 @@ std::vector<uint8_t> quantize_q8_0(const std::vector<float>& x, std::vector<floa
             deq[b * 32 + i] = dd * (float) q;
         }
     }
+    return out;
+}
+
+// Q6_K super-blocks (ql[128] qh[64] scales[16] d) of about x's size, in the rows of q6k_rows.hpp: every scale and code
+// of the format turns up, the negative scales too; `deq` gets their values, d * scale * (code - 32), exact in FP32
+std::vector<uint8_t> quantize_q6k_rows(const std::vector<float>& x, std::vector<float>& deq) {
+    using namespace strata::kernels;
+    const size_t nb = x.size() / kQ6KRowWeights;
+    std::vector<uint8_t> blocks(nb * kQ6KBlockBytes, 0), out(nb * kQ6KRowBytes);
+    deq.resize(x.size());
+    for (size_t b = 0; b < nb; ++b) {
+        const float* v = &x[b * kQ6KRowWeights];
+        uint8_t* blk = &blocks[b * kQ6KBlockBytes];
+        float amax = 0.0f;
+        for (int i = 0; i < kQ6KRowWeights; ++i) amax = std::fmax(amax, std::fabs(v[i]));
+        const __half hd = __float2half(amax / (127.0f * 31.0f));
+        const float d = __half2float(hd);
+        std::memcpy(blk + 208, &hd, 2);
+        for (int s = 0; s < 16; ++s) {
+            float m = 0.0f;
+            for (int i = 0; i < 16; ++i) m = std::fmax(m, std::fabs(v[s * 16 + i]));
+            int sc = d > 0 ? (int) std::ceil(m / (31.0f * d)) : 0;
+            sc = sc > 127 ? 127 : sc < 1 ? 1 : sc;
+            if ((b + (size_t) s) % 3 == 0) sc = -sc;
+            blk[192 + s] = (uint8_t) (int8_t) sc;
+            for (int i = 0; i < 16; ++i) {
+                const int at = s * 16 + i, half = at / 128, group = at % 128 / 32, l = at % 32;
+                int q = (int) std::lround(v[at] / (d * (float) sc)) + 32;
+                q = q < 0 ? 0 : q > 63 ? 63 : q;
+                blk[half * 64 + (group & 1) * 32 + l] |= (uint8_t) ((q & 15) << ((group >> 1) * 4));
+                blk[128 + half * 32 + l] |= (uint8_t) ((q >> 4) << (group * 2));
+                deq[b * kQ6KRowWeights + (size_t) at] = d * (float) sc * (float) (q - 32);
+            }
+        }
+    }
+    q6k_pad_rows(blocks.data(), (int64_t) nb, out.data());
     return out;
 }
 
@@ -117,7 +156,8 @@ template <class T> std::vector<T> host(const T* p, size_t n) {
     return h;
 }
 
-int run(int N, int LR) {
+int run(int N, int LR, bool up_q6 = false) {
+    const char* form = up_q6 ? "Q8_0 + Q6_K up" : "Q8_0";
     constexpr int T = strata::kernels::kFusedGrMaxT;
     const int D = HC * N;
     const float eps = 1e-6f;
@@ -135,7 +175,8 @@ int run(int N, int LR) {
     for (auto& x : wu) x = 0.1f * g(rng);
     for (auto& x : wi) x = 0.02f * g(rng);
     std::vector<float> dqd, dqu, dqi;
-    const auto qd = quantize_q8_0(wd, dqd), qu = quantize_q8_0(wu, dqu), qi = quantize_q8_0(wi, dqi);
+    const auto qd = quantize_q8_0(wd, dqd), qu = up_q6 ? quantize_q6k_rows(wu, dqu) : quantize_q8_0(wu, dqu),
+               qi = quantize_q8_0(wi, dqi);
 
     float *dR = dev(R), *dBo = dev(bo), *dInj = dev(inj), *dWn = dev(wn);
     const uint16_t* dWd = (const uint16_t*) dev(qd);
@@ -155,7 +196,7 @@ int run(int N, int LR) {
         a.bo_prev = dBo + (size_t) t * N; a.inj_prev = dInj + (size_t) t * HC;
         a.w_norm = dWn; a.w_down = dWd; a.w_up = dWu; a.w_inject = dWi; a.eps = eps;
         a.lo = dLo + (size_t) t * LR; a.rs = dRs + (size_t) t * HC; a.inject_out = dIo + (size_t) t * HC;
-        a.mixed = dMix + (size_t) t * N; a.n_embd = N; a.hc_lr = LR; a.q8 = q8;
+        a.mixed = dMix + (size_t) t * N; a.n_embd = N; a.hc_lr = LR; a.q8 = q8; a.up_q6 = up_q6;
         return a;
     };
     int bad = 0;
@@ -168,8 +209,8 @@ int run(int N, int LR) {
         ck(cudaDeviceSynchronize(), "single");
         const double em = rel(wm, host(dMix, (size_t) N)), ej = rel(wj, host(dIo, (size_t) HC));
         const bool ok = em < 1e-4 && ej < 1e-4;   // gr_parity's bound for the BF16 kernels
-        std::printf("  %d/%d %s Q8_0 single vs reference: mixed %.2e, inject %.2e %s\n", N, LR,
-                    apply ? "apply" : "plain", em, ej, ok ? "pass" : "*** FAIL ***");
+        std::printf("  %d/%d %s %s single vs reference: mixed %.2e, inject %.2e %s\n", N, LR,
+                    apply ? "apply" : "plain", form, em, ej, ok ? "pass" : "*** FAIL ***");
         bad += !ok;
         if (!ok) continue;
         // 2. 1..8 tokens in one call, bitwise the single-token calls: with every choice of kernels (FusedGrChoice)
@@ -206,14 +247,14 @@ int run(int N, int LR) {
                 }
             }
             if (!same) {
-                std::printf("  %d/%d %s Q8_0 multi T=%d (down %d, up %d) differs from the single-token calls *** FAIL ***\n",
-                            N, LR, apply ? "apply" : "plain", n, ch.down[n - 1], ch.up[n - 1]);
+                std::printf("  %d/%d %s %s multi T=%d (down %d, up %d) differs from the single-token calls *** FAIL ***\n",
+                            N, LR, apply ? "apply" : "plain", form, n, ch.down[n - 1], ch.up[n - 1]);
                 ++bad;
             }
         }
         strata::kernels::fused_gr_set_choice(saved);
-        std::printf("  %d/%d %s Q8_0 multi T=1..%d bitwise the single-token calls: %s\n", N, LR,
-                    apply ? "apply" : "plain", T, bad ? "see above" : "pass");
+        std::printf("  %d/%d %s %s multi T=1..%d bitwise the single-token calls: %s\n", N, LR,
+                    apply ? "apply" : "plain", form, T, bad ? "see above" : "pass");
     }
     // 3. the trap, on the reference side: a BF16 rounding of the dequantized weights changes the answer by more
     //    than check 1's tolerance, so check 1 does tell the exact Q8_0 values from a BF16 copy of them.
@@ -234,9 +275,35 @@ int run(int N, int LR) {
         reference(N, LR, R0, false, bo0, inj0, wn, bf(dqd), bf(dqu), bf(dqi), eps, bm, bj);
         std::vector<float> bmf(bm.begin(), bm.end());
         const double e = rel(wm, bmf);
-        std::printf("  %d/%d BF16 copy vs exact Q8_0 (what serving the blocks changes): mixed %.2e (%s the tolerance)\n",
-                    N, LR, e, e > 3e-4 ? "well above" : "*** NOT above ***");
+        std::printf("  %d/%d BF16 copy vs exact %s (what serving the blocks changes): mixed %.2e (%s the tolerance)\n",
+                    N, LR, form, e, e > 3e-4 ? "well above" : "*** NOT above ***");
         bad += !(e > 3e-4);
+        if (up_q6) {   // the prompt path's copy of the rows, from the 100th on, and the test path's FP32 one
+            const size_t n = (size_t) D * LR, r0 = 100;
+            uint16_t* dH = nullptr;
+            float* dF = nullptr;
+            ck(cudaMalloc(&dH, n * 2), "bf16");
+            ck(cudaMalloc(&dF, n * 4), "f32");
+            strata::kernels::dequant_bf16(strata::kernels::kQ6KRows, dWu, (int64_t) r0, D - (int64_t) r0, LR, dH, nullptr);
+            strata::kernels::dequant_f32(strata::kernels::kQ6KRows, dWu, 0, D, LR, dF, nullptr);
+            ck(cudaDeviceSynchronize(), "dequant");
+            const auto h = host(dH, n - r0 * LR);
+            const auto f = host(dF, n);
+            const auto want = bf(dqu);
+            size_t off = 0;
+            for (size_t i = 0; i < n; ++i) {
+                off += f[i] != dqu[i];
+                if (i < r0 * LR) continue;
+                const uint32_t u = (uint32_t) h[i - r0 * LR] << 16;
+                float v;
+                std::memcpy(&v, &u, 4);
+                off += v != want[i];
+            }
+            std::printf("  %d/%d Q6_K rows dequantized for the prompt: %zu values off %s\n", N, LR, off, off ? "*** FAIL ***" : "pass");
+            bad += off != 0;
+            cudaFree(dH);
+            cudaFree(dF);
+        }
     }
     cudaFree(dR); cudaFree(dBo); cudaFree(dInj); cudaFree(dWn); cudaFree((void*) dWd); cudaFree((void*) dWu);
     cudaFree((void*) dWi); cudaFree(dRo); cudaFree(dLo); cudaFree(dRs); cudaFree(dIo); cudaFree(dMix); cudaFree(dXn);
@@ -250,7 +317,7 @@ int main() {
         std::printf("fused_gr_q8_parity: no CUDA device - SKIPPED\n");
         return 77;
     }
-    int bad = run(2048, 256) + run(2560, 320);
+    int bad = run(2048, 256) + run(2048, 256, true) + run(2560, 320);
     std::printf("fused_gr_q8_parity: %s\n", bad ? "FAILED" : "OK");
     return bad ? 1 : 0;
 }

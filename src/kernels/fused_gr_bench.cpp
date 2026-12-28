@@ -5,9 +5,10 @@
 // size, as fused_gr.cu's g_choice holds them.
 // The weights are Qwen4 35B-A3B's shape (n_embd 2048, hc_lr 256) in the GGUF's Q8_0, and each call of a timed run
 // reads another copy of them, more than the L2 holds, as a decode window reads 80 layers' weights from VRAM.
-//   fused_gr_bench [--bf16] [--reps N]
+//   fused_gr_bench [--bf16 | --up-q6] [--reps N]      (--up-q6: the up weights in Q6_K, as UD-IQ4_XS and UD-IQ3_S have them)
 // Needs a CUDA GPU: exit 77 (SKIPPED) without one.
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/q6k_rows.hpp"
 
 #include <cuda_runtime.h>
 
@@ -56,6 +57,18 @@ std::vector<uint8_t> weights(size_t n, bool bf16, std::mt19937& rng, float scale
     return out;
 }
 
+// random Q6_K super-blocks in the rows of q6k_rows.hpp, `rows` rows of 256 weights
+std::vector<uint8_t> weights_q6(size_t rows, std::mt19937& rng) {
+    std::vector<uint8_t> blocks(rows * kQ6KBlockBytes), out(rows * kQ6KRowBytes);
+    for (auto& b : blocks) b = (uint8_t) rng();
+    for (size_t r = 0; r < rows; ++r) {
+        const uint16_t d = 0x0400 + (uint16_t) (rng() & 0x3ff);   // fp16 around 2^-14: up to 0.25 with a scale and a code
+        std::memcpy(&blocks[r * kQ6KBlockBytes + 208], &d, 2);
+    }
+    q6k_pad_rows(blocks.data(), (int64_t) rows, out.data());
+    return out;
+}
+
 struct Set {
     uint16_t *down, *up, *inject;
 };
@@ -68,11 +81,16 @@ std::string table(const int* v) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool bf16 = false;
+    bool bf16 = false, up_q6 = false;
     int reps = 40;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bf16")) bf16 = true;
+        else if (!std::strcmp(argv[i], "--up-q6")) up_q6 = true;
         else if (!std::strcmp(argv[i], "--reps") && i + 1 < argc) reps = std::atoi(argv[++i]);
+    }
+    if (bf16 && up_q6) {
+        std::fprintf(stderr, "fused_gr_bench: --bf16 or --up-q6, not both\n");
+        return 2;
     }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
@@ -85,12 +103,12 @@ int main(int argc, char** argv) {
     const size_t per_set = (size_t) (LR + D + HC) * D / 32 * 34;
     const int nset = std::max(8, (int) (4 * (size_t) prop.l2CacheSize / per_set) + 1);
     std::printf("fused_gr_bench: %s, sm_%d%d, L2 %d MB, %s weights, %d copies of %.1f MB\n", prop.name, prop.major,
-                prop.minor, prop.l2CacheSize >> 20, bf16 ? "BF16" : "Q8_0", nset, per_set / 1048576.0);
+                prop.minor, prop.l2CacheSize >> 20, bf16 ? "BF16" : up_q6 ? "Q8_0 + Q6_K up" : "Q8_0", nset, per_set / 1048576.0);
     std::mt19937 rng(7);
     std::normal_distribution<float> g(0.0f, 1.0f);
     std::vector<Set> sets((size_t) nset);
     for (auto& s : sets) {
-        const auto wd = weights((size_t) LR * D, bf16, rng, 0.03f), wu = weights((size_t) D * LR, bf16, rng, 0.1f),
+        const auto wd = weights((size_t) LR * D, bf16, rng, 0.03f), wu = up_q6 ? weights_q6((size_t) D, rng) : weights((size_t) D * LR, bf16, rng, 0.1f),
                    wi = weights((size_t) HC * D, bf16, rng, 0.02f);
         ck(cudaMalloc(&s.down, wd.size()), "down");
         ck(cudaMalloc(&s.up, wu.size()), "up");
@@ -126,7 +144,7 @@ int main(int argc, char** argv) {
             x.bo_prev = dBo + (size_t) t * N; x.inj_prev = dInj + (size_t) t * HC;
             x.w_norm = dWn; x.w_down = s.down; x.w_up = s.up; x.w_inject = s.inject; x.eps = 1e-6f;
             x.lo = dLo + (size_t) t * LR; x.rs = dRs + (size_t) t * HC; x.inject_out = dIo + (size_t) t * HC;
-            x.mixed = dMix + (size_t) t * N; x.n_embd = N; x.hc_lr = LR; x.q8 = !bf16;
+            x.mixed = dMix + (size_t) t * N; x.n_embd = N; x.hc_lr = LR; x.q8 = !bf16; x.up_q6 = up_q6;
         }
     };
     auto outputs = [&](int T) {
