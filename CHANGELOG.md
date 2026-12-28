@@ -9,6 +9,10 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**Mistral 5 Nano in ISTA-DASLab's GSQ-RCO IQ2_XXS is on the Models page**, 28.1 GB: the file that writes code at 83 tok/s
+on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
+do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
+
 **Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
 in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
 nothing starts before you confirm it there.
