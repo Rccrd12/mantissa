@@ -1088,7 +1088,7 @@ function Turns({scroller}) {
     const look = () => {
       frame = 0;
       const t = s.querySelector(".thread"), els = s.querySelectorAll(".you");
-      const top = s.getBoundingClientRect().top, side = t ? t.getBoundingClientRect().left + 24 - s.getBoundingClientRect().left : 0;
+      const top = s.getBoundingClientRect().top, side = t ? t.getBoundingClientRect().left + parseFloat(getComputedStyle(t).paddingLeft) - s.getBoundingClientRect().left : 0;
       setRoom(side >= 48 && s.scrollHeight > s.clientHeight + 40);
       // the last question at or above the top third - the last of all at the chat's end
       let a = 0, b = els.length;
