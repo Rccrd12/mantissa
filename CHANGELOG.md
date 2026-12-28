@@ -9,6 +9,10 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
+notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
+switch on says so.
+
 **The Models page marks the Qwen4 35B A3B quant recommended for this PC**, the same one the setup recommends: on a GPU
 under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS. Gyro-M-fast stays in the list for speed on code. It writes 14% faster on
 average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full model, in Italian most of all.

@@ -4635,7 +4635,24 @@ class Service:
                 # (Settings > Connect your tools' In the background: Mantissa.exe 2.1.0+ says it reads them)
                 "background": bool(opts.get("background")) if window else None,
                 "background_ok": window and os.environ.get("MANTISSA_APP_BACKGROUND") == "1",
-                "autostart": self.autostart() if window else None}
+                "autostart": self.autostart() if window else None,
+                "notifications_off": window and self.notifications_off()}
+
+    @staticmethod
+    def notifications_off() -> bool:
+        """Whether Windows' Settings > System > Notifications hides the window's: all of them, or Mantissa's own."""
+        try:
+            import winreg
+        except ImportError:                              # (not Windows)
+            return False
+        for key, name in NOTIFICATIONS_KEYS:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                    if winreg.QueryValueEx(k, name)[0] == 0:
+                        return True
+            except OSError:                              # (never changed there: on)
+                pass
+        return False
 
     def app_options(self) -> dict:
         """APP_OPTIONS beside the configs: what Mantissa.exe reads when its window closes ({"background": true}: it
@@ -10403,6 +10420,9 @@ def stop_watchdog() -> None:
 APP_NOTE_PID = [None]
 APP_OPTIONS = ".mantissa-app-options.json"      # (packaging/windows/app reads it when its window closes)
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+# Windows' switches for notifications (0: off): every app's, and Mantissa's, by the AppUserModelID of its window
+NOTIFICATIONS_KEYS = ((r"Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled"),
+                      (r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Rccrd12.Mantissa", "Enabled"))
 AUTOSTART_NAME = "Mantissa"
 
 
