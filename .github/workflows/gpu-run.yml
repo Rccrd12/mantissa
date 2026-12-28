@@ -1,6 +1,6 @@
 # A job on the GPU runner (a self-hosted runner labelled gpu, such as a rented card): .github/gpu-job.sh from the pushed
 # commit, whatever the work in progress needs measured on a real card.  Only on a push to a claude/ branch whose commit
-# message holds [gpu-run], or by hand; never on a pull request.  The summary is the job's own; its files are the artifact.
+# message holds [gpu-run] (or [gpu-run older], .github/gpu-older-cards.sh alone), or by hand; never on a pull request.  The summary is the job's own; its files are the artifact.
 name: gpu-run
 
 on:
@@ -32,14 +32,14 @@ permissions:
 
 jobs:
   run:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[gpu-run]')
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[gpu-run]') || contains(github.event.head_commit.message, '[gpu-run older]')
     runs-on: [self-hosted, linux, gpu]
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
       - name: The job
         env:
-          PARTS: ${{ github.event.inputs.parts || 'all' }}
+          PARTS: ${{ github.event.inputs.parts || (contains(github.event.head_commit.message, '[gpu-run older]') && 'older') || 'all' }}
           VARIANTS: ${{ github.event.inputs.variants }}
           FILES: ${{ github.event.inputs.files }}
           LIST: ${{ github.event.inputs.list }}
