@@ -2,24 +2,31 @@
 // cores they are on.  Like the engine's CPU lane at a generated token: 28 layers, 3 or 4 experts each from anywhere in the
 // RAM, and a pause between layers as long as the GPU's part.
 //
-//     cl /O2 /arch:AVX2 /std:c++20 /EHsc /I include /I src/kernels/cpu tools/experts_lane_bench.cpp
-//     g++ -O2 -mavx2 -mfma -mf16c -std=c++20 -pthread -Iinclude -Isrc/kernels/cpu tools/experts_lane_bench.cpp
+//     cl /O2 /arch:AVX2 /std:c++20 /EHsc /I include tools/experts_lane_bench.cpp src/moe/cpu_lane.cpp
+//     g++ -O2 -mavx2 -mfma -mf16c -std=c++20 -pthread -Iinclude tools/experts_lane_bench.cpp src/moe/cpu_lane.cpp
+//
+// experts_lane_bench [GB of experts] [0: one core of each class alone, without the lane].  Before the lane it times a core of
+// each class on experts from the RAM, for one to four tokens at once, the codebook read by gathers and by plain loads
+// (set_book_reads).
 #if defined(_WIN32)
 #define NOMINMAX
 #include <windows.h>
 #include <intrin.h>
 #endif
-#include "tq_rows.hpp"
+#include "strata/kernels/tq_types.hpp"
+#include "strata/moe/cpu_lane.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <random>
 #include <thread>
 #include <vector>
-namespace tq = strata::kernels::cpu::tq;
+namespace g4cpu = strata::moe::cpu;
 namespace sk = strata::kernels;
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 constexpr int H = 768, F = 4096, UT = 145, DT = 146;
@@ -138,28 +145,46 @@ int main(int argc, char** argv) {
         });
         for (auto& x : t) x.join();
     }
-    std::vector<int8_t> q(F);
-    std::vector<float> d(F / 32, 0.01f);
     std::mt19937 r(5);
-    for (auto& v : q) v = (int) (r() % 255) - 127;
-    (void) tq::state_table();
-    // one core: an expert already in its caches
+    std::normal_distribution<float> nd;
+    g4cpu::Q8 qu[4], qd[4];
+    const g4cpu::Q8 *xu[4], *xd[4];
+    for (int t = 0; t < 4; ++t) {
+        std::vector<float> v(F);
+        for (auto& a : v) a = nd(r);
+        g4cpu::quantize(v.data(), H, qu[t]);
+        g4cpu::quantize(v.data(), F, qd[t]);
+        xu[t] = &qu[t];
+        xd[t] = &qd[t];
+    }
     for (int cls = cs.front().cls; cls >= cs.back().cls; --cls) {
         const auto it = std::find_if(cs.begin(), cs.end(), [&](const Core& c) { return c.cls == cls; });
         if (it == cs.end()) continue;
         std::thread([&] {
             place(PIN, cs, (int) (it - cs.begin()), 1);
-            std::vector<float> o(F);
-            double best = 1e9;
-            for (int k = 0; k < 40; ++k) {
-                const double t = now();
-                tq::rows(UT, w.get(), ur, 0, F, q.data(), d.data(), H, o.data());
-                tq::rows(DT, w.get() + ur * F, dr, 0, H, q.data(), d.data(), F, o.data());
-                best = std::min(best, now() - t);
-            }
-            std::printf("a core of class %d: %.0f us an expert (%.1f GB/s)\n", cls, best * 1e6, sz / best / 1e9);
+            std::vector<float> o(4 * F);
+            float* os[4] = {o.data(), o.data() + F, o.data() + 2 * F, o.data() + 3 * F};
+            for (int how : {1, 2})
+                for (int nt = 1; nt <= 4; ++nt) {
+                    g4cpu::set_book_reads(how);
+                    double best = 1e9;
+                    std::mt19937 rr(nt);
+                    for (int k = 0; k < 8; ++k) {
+                        const double t = now();
+                        for (int m = 0; m < 32; ++m) {
+                            const uint8_t* p = w.get() + rr() % ne * sz;
+                            g4cpu::rows_multi(UT, p, ur, 0, F, xu, nt, os);
+                            g4cpu::rows_multi(DT, p + ur * F, dr, 0, H, xd, nt, os);
+                        }
+                        best = std::min(best, (now() - t) / 32);
+                    }
+                    std::printf("a core of class %d, by %s, %d token%s: %.0f us an expert (%.1f GB/s)\n", cls, how == 1 ? "gathers" : "loads", nt,
+                                nt > 1 ? "s" : "", best * 1e6, sz / best / 1e9);
+                }
+            g4cpu::set_book_reads(0);
         }).join();
     }
+    if (argc > 2 && std::atoi(argv[2]) == 0) return 0;
     std::printf("\n%-22s %7s | %10s %10s | %s\n", "threads", "count", "us/expert", "ms/token", "cores the pieces ran on, by class");
     for (int order = 0; order < 2; ++order)
         for (int nt : {4, 6, 8, 10, 12, 14})
@@ -184,12 +209,12 @@ int main(int argc, char** argv) {
                         const double t = now();
                         pool.run(n * 16, [&](int i, int me) {
                             const int k = i / 16, a = (i % 16) * 256;
-                            tq::rows(UT, w.get() + e[k] * sz, ur, a, a + 256, q.data(), d.data(), H, hid[k].data() + a);
+                            g4cpu::rows(UT, w.get() + e[k] * sz, ur, a, a + 256, qu[0], hid[k].data() + a);
                             ++by[(size_t) me * 16 + where_now() % 16];
                         });
                         pool.run(n * 12, [&](int i, int me) {
                             const int k = i / 12, a = (i % 12) * 64;
-                            tq::rows(DT, w.get() + e[k] * sz + ur * F, dr, a, a + 64, q.data(), d.data(), F, out[k].data() + a);
+                            g4cpu::rows(DT, w.get() + e[k] * sz + ur * F, dr, a, a + 64, qd[0], out[k].data() + a);
                             ++by[(size_t) me * 16 + where_now() % 16];
                         });
                         lane += now() - t;

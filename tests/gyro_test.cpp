@@ -6,6 +6,7 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/hadamard.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -211,6 +212,29 @@ int main() {
             check(off / mag < 0.02, strata::ggml_type_name(type), off / mag);
             g4cpu::rows(type, W.data(), rb, 5, 16, q, part.data());
             check(std::memcmp(part.data(), a.data() + 5, 11 * 4) == 0, "  rows 5 .. 15 alone");
+            // one to five activations at once, the codebook read either way: each the bits it gets alone
+            std::vector<g4cpu::Q8> qs(5);
+            std::vector<std::vector<float>> alone(5, std::vector<float>(rn)), many(alone);
+            std::vector<const g4cpu::Q8*> qp;
+            std::vector<float*> mp;
+            for (int k = 0; k < 5; ++k) {
+                for (auto& v : xv) v = nd(rng);
+                g4cpu::quantize(xv.data(), n, qs[k]);
+                g4cpu::rows(type, W.data(), rb, 0, rn, qs[k], alone[k].data());
+                qp.push_back(&qs[k]);
+                mp.push_back(many[k].data());
+            }
+            for (int how : {1, 2}) {
+                g4cpu::set_book_reads(how);
+                bool same = true;
+                for (int nx = 1; nx <= 5; ++nx) {
+                    for (auto& m : many) std::fill(m.begin(), m.end(), 0.0f);
+                    g4cpu::rows_multi(type, W.data(), rb, 0, rn, qp.data(), nx, mp.data());
+                    for (int k = 0; k < nx; ++k) same &= std::memcmp(many[k].data(), alone[k].data(), rn * 4) == 0;
+                }
+                check(same, how == 1 ? "  one to five at once, by gathers" : "  one to five at once, by loads", n);
+            }
+            g4cpu::set_book_reads(0);
         }
     std::printf("%d of %d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;
