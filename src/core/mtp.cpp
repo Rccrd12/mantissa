@@ -810,16 +810,12 @@ bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, st
     return true;
 }
 
-bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, const More& more, const Beside& beside) {
+bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, const More& more) {
     const OnDevice on_device(device_);
     if (!pend_) { err = "mtp: no draft in flight"; return false; }
     pend_ = false;
     const auto ended = [&] { return cudaStreamQuery(cs_) != cudaErrorNotReady; };
-    const auto wait = [&] {
-        while (beside && !ended() && beside()) {}   // (the question also hands Windows' driver what is queued)
-        strata_rest_until(ended);
-    };
-    wait();
+    strata_rest_until(ended);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -844,7 +840,7 @@ bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, 
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const bool launched = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
         if (launched && draw_) draw(j, p + a + 1 + j);
-        if (launched) wait();
+        if (launched) strata_rest_until(ended);
         if (!launched || cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
             return false;

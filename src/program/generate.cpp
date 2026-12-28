@@ -4182,27 +4182,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa serve: the context's K/V is back to %lld cells: %zu more experts in VRAM\n",
                          (long long) strata::core::qsa_kv_vram_cells(*kv_states[0]), lent.size());
         };
-        // the VRAM tier follows the conversation (TierRule), a piece at a time: the ranking, then a swap a piece, for the
-        // waits of the drafter's guesses (MtpDrafter::draft_collect's `beside`).  All at once they held the second guess
-        // back until the last swap was queued.
-        struct {
-            std::vector<strata::core::tier::Swap> swaps;
-            size_t at = 0;
-            bool ranked = true, ok = true;
-            double ms = 0.0;
-        } adapting;
-        auto adapt_begin = [&]() {
-            adapting.swaps.clear();
-            adapting.at = 0;
-            adapting.ranked = !pending.empty();   // the previous swaps are still in flight: none now
-            adapting.ok = true;
-            adapting.ms = 0.0;
-        };
-        // one piece; false: none left, or a copy failed (`ok`)
-        auto adapt_piece = [&]() -> bool {
-            if (!adapting.ok || (adapting.ranked && adapting.at == adapting.swaps.size())) return false;
-            const Clock::time_point t0 = Clock::now();
-            const auto queue = [&](const strata::core::tier::Swap& s) -> bool {
+        // the VRAM tier follows the conversation (TierRule)
+        auto adapt = [&]() -> bool {
+            if (!pending.empty()) return true;   // the previous swaps are still in flight
+            const std::vector<strata::core::tier::Swap> swaps = tier.swaps(host_res);
+            bool main_live = false;
+            for (const strata::core::tier::Swap& s : swaps) {
                 const int32_t layer = s.in / (int32_t) g.n_expert, in = s.in % (int32_t) g.n_expert;
                 const int32_t slot = host_res[(size_t) s.out];
                 const uint8_t* b = srcp->blob(layer, in);
@@ -4231,33 +4216,20 @@ int main(int argc, char** argv) {
                     if (from_gguf) gguf_src.hold(layer, in);
                 }
                 if (gs) gs->adapt_live = true;
+                else main_live = true;
                 host_res[(size_t) s.out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 pending.emplace_back(s.in, slot);              // resident once the copy has landed
                 evicted_unsent = true;                         // (and the GPU's table told before the next round)
-                return true;
-            };
-            if (!adapting.ranked) {
-                adapting.swaps = tier.swaps(host_res);
-                adapting.ranked = true;
-            } else {
-                adapting.ok = queue(adapting.swaps[adapting.at++]);
             }
-            if (adapting.ok && adapting.at == adapting.swaps.size()) {   // the last one
-                if (!adapting.swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
-                for (auto& st : stages)
-                    if (st->adapt_live) {
-                        const strata::core::OnDevice on(st->dev);
-                        cudaEventRecord(st->adapt_ev, st->adapt_stream);
-                    }
-                tier.fade();
-            }
-            adapting.ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            return adapting.ok;
-        };
-        auto adapt = [&]() -> bool {
-            adapt_begin();
-            while (adapt_piece()) {}
-            return adapting.ok;
+            if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+            (void) main_live;
+            for (auto& st : stages)
+                if (st->adapt_live) {
+                    const strata::core::OnDevice on(st->dev);
+                    cudaEventRecord(st->adapt_ev, st->adapt_stream);
+                }
+            tier.fade();
+            return true;
         };
         // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
         // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
@@ -5720,6 +5692,7 @@ int main(int argc, char** argv) {
                 // The adaptive tier's host work (ranking, its copies' submission) runs while the GPU commits and drafts.
                 // On the host thread, between queuing the draft and collecting it: on its own thread it waited ~5 ms a
                 // window to be scheduled beside the spinning expert pool (the thread ran 2.4 ms, the join waited 5.4).
+                bool adapt_ok = true;
                 const bool adapt_now = !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0;
                 // (the tokens this window will emit, worked out first: the draft is queued behind the commit before
                 // the host prints them, so the GPU commits and drafts while the host writes the stream)
@@ -5816,23 +5789,20 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
-                // (the GPU commits and drafts meanwhile: with the MTP on this card, in the waits for its guesses; else here)
-                const bool adapt_beside = adapt_now && defer && mtp_next && !multi_gpu;
-                if (adapt_beside) adapt_begin();
-                else if (adapt_now) adapt();
+                if (adapt_now) {   // (the GPU commits and drafts meanwhile)
+                    const Clock::time_point ta = Clock::now();
+                    adapt_ok = adapt();
+                    dt_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+                }
                 if (mtp_sized && !from_sfx) mtp_window.guesses(dprob.data(), T - 1, a);
                 copying = false;
                 if (mtp_next && o.suffix_draft > 0 && !eos) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     copying = policy.trust(2, k, sfx.last_match());
                 }
-                strata::core::MtpDrafter::Beside beside;
-                if (adapt_beside) beside = std::ref(adapt_piece);
-                bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), more, beside)
+                bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), more)
                                                  : !mtp_next || eos || produced_n >= max_new ||
                                                        mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), more);
-                while (adapt_beside && adapt_piece()) {}   // (the swaps left when the last guess came)
-                if (adapt_now) dt_adapt += adapting.ms;
                 // --draft-switch, DFlash 2 drafting next: the MTP's own cells still take the round's kept rows (its
                 // round reads them back as context), on its stream while the block runs on the verifier's
                 if (s_both && df_next && drafted && !eos && produced_n < max_new)
@@ -5854,7 +5824,7 @@ int main(int argc, char** argv) {
                 }
                 // between two windows, no expert pointer out: the arena gives RAM back / takes it again if it must
                 if (srcp == &arena_src) arena_src.maintain();
-                if (adapt_now && !adapting.ok) {
+                if (!adapt_ok) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
