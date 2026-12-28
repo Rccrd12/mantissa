@@ -136,7 +136,7 @@ const CSS_PATCHES = {
   ],
 };
 for (const name of CSS) {
-  let src = readFileSync(join(here, "vendor", "views", "rich", `${name}.css`), "utf8");
+  let src = readFileSync(join(here, "vendor", "views", "rich", `${name}.css`), "utf8").replace(/\r\n/g, "\n");
   for (const [from, to] of CSS_PATCHES[name] || []) {
     const next = src.replace(from, to);
     if (next === src) throw new Error(`${name}.css changed, patch no longer applies: ${from}`);
