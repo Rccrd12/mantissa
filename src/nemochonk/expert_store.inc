@@ -940,20 +940,23 @@
         store.waited[m] = waited;
     }
     // before step tok.seq, of T rows: each layer's share, of 256, from how the steps of as many went (a row more is more for
-    // both sides, but the mixer meanwhile takes as long)
+    // both sides, but the mixer meanwhile takes as long).  A size of step met for the first time starts from the one below it,
+    // and its first ones move the shares most: steps of 3 and 4 tokens are rare
     void store_shares(int* share, int T) {
         if (!store.on) return;
         const int last = store.rows;
+        const double by = 0.04 * std::max(1.0, 6.0 - store.steps_of[last] / 4.0);
         store.rows = T;
-        ++store.steps_of[T];
         for (size_t m = 0; m < tok.moe.size(); ++m) {
             double& x = store.share[last][m];
             const bool late = store.late[m * FLAG] != 0 && store.late[m * FLAG] + 1 == tok.seq;
             store.late_n += late;
-            if (store.adapt && (store.waited[m] || late)) x = std::min(1.0, std::max(0.05, x * (store.waited[m] ? 1.04 : 0.96)));
+            if (store.adapt && (store.waited[m] || late)) x = std::min(1.0, std::max(0.05, x * (store.waited[m] ? 1 + by : 1 - by)));
             store.waited[m] = 0;
+            if (store.adapt && T > 1 && store.steps_of[T] == 0) store.share[T][m] = store.share[T - 1][m];
             share[m] = (int) std::lround(256.0 * store.share[T][m]);
         }
+        ++store.steps_of[T];
     }
     void store_report() const {
         if (!store.on || tok.steps == 0) return;
