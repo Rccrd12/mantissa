@@ -1,4 +1,4 @@
-// node record-agent.js URL OUTDIR [--prompt-file F] [--allow-wait-s 1.2] [--open-s 1.2] [--end-s 60] [--preview-s 4] [--monitor-s 0]
+// node record-agent.js URL OUTDIR [--prompt-file F] [--allow-wait-s 1.2] [--open-s 1.2] [--end-s 60] [--preview-s 3] [--monitor-s 0]
 // (npm i playwright-core; uses the installed Edge.)  Encode: python3 concat.py OUTDIR, then ffmpeg as in README.md.
 // The scene, 20-30 s: the prompt is already in the box and Enter sends it; the tools write the files and run the script (a
 // card, if one shows, is answered with Allow), the page it made opens in the Preview, and the answer's text is written
@@ -11,9 +11,9 @@ const [url, out] = process.argv.slice(2);
 const opt = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : d; };
 const num = (k, d) => Number(opt(k, d));
 const SCALE = num('--scale', 1.5), ALLOW_WAIT = num('--allow-wait-s', 1.2), OPEN_S = num('--open-s', 1.2), END_S = num('--end-s', 60);
-const PREVIEW_S = num('--preview-s', 4), MON_S = num('--monitor-s', 0), CHANNEL = opt('--channel', 'msedge');
+const PREVIEW_S = num('--preview-s', 3), MON_S = num('--monitor-s', 0), CHANNEL = opt('--channel', 'msedge');
 const PROMPT = opt('--prompt-file') ? fs.readFileSync(opt('--prompt-file'), 'utf8').trim()
-  : 'Make expenses.csv with five sample expenses, then write and run a short Python script that turns it into chart.html: a dark page in plain HTML and CSS with one wide blue bar per category, rising from the bottom and filling the window, amounts on top and names below. Then tell me in about 250 words what the numbers say and how to spend less.';
+  : 'Make expenses.csv with five sample expenses, then write chart.py, a short standard-library Python script that writes chart.html: a dark page with a full-height SVG bar chart (viewBox 0 0 500 700, 60px margins), one wide blue bar per category, amounts on top and short names below. Run it with just "python chart.py". Then tell me in about 250 words what the numbers say and how to spend less.';
 
 (async () => {
   fs.mkdirSync(out, { recursive: true });

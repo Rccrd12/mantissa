@@ -3,14 +3,14 @@ var __defProp = Object.defineProperty;
 var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
 var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);
 
-// shims/bridge.ts
+// serve/text/shims/bridge.ts
 var Bridge = {
   openUrl(url) {
     if (/^https?:\/\//i.test(url)) window.open(url, "_blank", "noopener,noreferrer");
   }
 };
 
-// shims/i18n.ts
+// serve/text/shims/i18n.ts
 var N_ = (key) => key;
 function t(key, vars) {
   return vars ? key.replace(/\{(\w+)\}/g, (all, name) => name in vars ? String(vars[name]) : all) : key;
@@ -41,7 +41,7 @@ function dayMonth(month, day) {
   return `${MONTHS[month] ?? ""} ${day}`;
 }
 
-// vendor/views/dom.ts
+// serve/text/vendor/views/dom.ts
 var bindings = /* @__PURE__ */ new Set();
 var sincePrune = 0;
 function read(node2, attr) {
@@ -133,7 +133,7 @@ function svg(path, size = 14, opts = {}) {
   return el2;
 }
 
-// vendor/views/icons.ts
+// serve/text/vendor/views/icons.ts
 var ICONS = {
   // minus (stroke): hides the island into its edge
   minus: "M6.5 12h11",
@@ -264,7 +264,7 @@ var ICONS = {
   terminal: "M4.5 7l5 5-5 5M12 17.5h7.5"
 };
 
-// vendor/views/math.ts
+// serve/text/vendor/views/math.ts
 var SYMBOLS = {
   // Greek
   alpha: "\u03B1",
@@ -2041,7 +2041,7 @@ function renderMath(tex, display = false, breakable = false) {
   }
 }
 
-// shims/code.ts
+// serve/text/shims/code.ts
 var drawer = null;
 function setCodeBlock(fn) {
   drawer = fn;
@@ -2064,7 +2064,7 @@ function alignCell(el2, align) {
   return el2;
 }
 
-// vendor/views/scan.ts
+// serve/text/vendor/views/scan.ts
 var MARK_BASE = 57344;
 var MARK_LAST = 63743;
 var MARKS = MARK_LAST - MARK_BASE + 1;
@@ -2211,7 +2211,7 @@ function blankFences(text) {
   }).join("\n");
 }
 
-// vendor/core/checklists.ts
+// serve/text/vendor/core/checklists.ts
 var TASK = /^([ \t]*)[-*+][ \t]+\[([ xX])\][ \t]+(\S.*)$/;
 var MAX_ITEMS = 60;
 function taskItem(line) {
@@ -2272,10 +2272,10 @@ function scopeMessage(scope) {
   return m2 ? { chatId: m2[1], message: Number(m2[2]) } : null;
 }
 
-// shims/state.ts
+// serve/text/shims/state.ts
 var State = { mode: "expanded" };
 
-// vendor/views/rich/resize.ts
+// serve/text/vendor/views/rich/resize.ts
 var SETTLE_MS = 140;
 var dragging = false;
 var draggedAt = 0;
@@ -2317,7 +2317,7 @@ function onResize(el2, fit) {
   return watch;
 }
 
-// vendor/views/rich/steps.ts
+// serve/text/vendor/views/rich/steps.ts
 var STEPS_STRINGS = {
   previous: N_("Previous step"),
   next: N_("Next step"),
@@ -2615,7 +2615,7 @@ function navButton(icon2, label, onClick) {
   return h("button", { class: "rc-nav", title: label, "aria-label": label, onclick: onClick }, icon2);
 }
 
-// vendor/views/rich/cards.ts
+// serve/text/vendor/views/rich/cards.ts
 var CARDS_STRINGS = {
   count: N_("{count} cards"),
   next: N_("Next card"),
@@ -2682,10 +2682,12 @@ function bare(text) {
   return text.trim().replace(/^(\*\*|__|`)(.+)\1$/, "$2").trim();
 }
 function field(line) {
-  const m2 = /^\*\*([^*]+?):\*\*\s*(.*)$/.exec(line) ?? /^\*\*([^*]+?)\*\*\s*:\s*(.*)$/.exec(line) ?? /^([^:]+?)\s*:(?:\s+(.*)|)$/.exec(line);
+  const bold = /^\*\*([^*]+?):\*\*\s*(.*)$/.exec(line) ?? /^\*\*([^*]+?)\*\*\s*:\s*(.*)$/.exec(line);
+  const m2 = bold ?? /^([^:]+?)\s*:(?:\s+(.*)|)$/.exec(line);
   if (!m2) return null;
   const key = bare(m2[1]);
-  if (!key || key.length > 40 || /[$`[\]]/.test(key) || /^https?$/i.test(key)) return null;
+  if (!key || key.length > (bold ? 40 : 24) || !bold && key.split(/\s+/).length > 3) return null;
+  if (/[$`[\]]/.test(key) || /^https?$/i.test(key)) return null;
   return [key, (m2[2] ?? "").trim()];
 }
 var HEADING2 = /^#{1,4}(?:\s+(.*?)(?:\s+#+)?)?\s*$/;
@@ -2834,7 +2836,7 @@ function renderCards(cards2, ctx, key) {
   return el2;
 }
 
-// vendor/core/expr.ts
+// serve/text/vendor/core/expr.ts
 var ExprError = class extends Error {
   constructor(message) {
     super(message);
@@ -3175,7 +3177,7 @@ function normalizeName(text) {
   return /^[A-Za-z_][A-Za-z0-9_]*'*$/.test(s) ? s : null;
 }
 
-// vendor/views/rich/calc.ts
+// serve/text/vendor/views/rich/calc.ts
 function compile2(source) {
   return compile(fromTeX(source));
 }
@@ -4473,7 +4475,7 @@ function renderPlot(plot, ctx, key) {
   return el2;
 }
 
-// vendor/views/rich/quiz.ts
+// serve/text/vendor/views/rich/quiz.ts
 var QUIZ_STRINGS = {
   hint: N_("Pick an answer \xB7 keys 1\u2013{n}"),
   answer: N_("Answer {letter}"),
@@ -4790,7 +4792,7 @@ function holdsFocus2(el2) {
   return false;
 }
 
-// vendor/core/clip.ts
+// serve/text/vendor/core/clip.ts
 function clipUnits(text, max) {
   if (text.length <= max) return text;
   const end = Math.max(0, max);
@@ -4798,7 +4800,7 @@ function clipUnits(text, max) {
   return text.slice(0, code >= 55296 && code <= 56319 ? end - 1 : end);
 }
 
-// vendor/views/rich/chart.ts
+// serve/text/vendor/views/rich/chart.ts
 var CHART_STRINGS = {
   bars: N_("Bars"),
   lines: N_("Lines"),
@@ -5285,7 +5287,7 @@ function renderTable(chart) {
   return h("div", { class: "rc-chart-table" + (chart.kind === "line" ? " across" : "") }, table);
 }
 
-// vendor/views/rich/timeline.ts
+// serve/text/vendor/views/rich/timeline.ts
 var TIMELINE_STRINGS = {
   hint: N_("Click a point to read what happened \xB7 \u2190 \u2192 to move"),
   previous: N_("Previous event"),
@@ -5811,14 +5813,14 @@ function ticks(lo, hi, unit) {
   return out;
 }
 
-// shims/chats.ts
+// serve/text/shims/chats.ts
 function chatChecklists(_id) {
   return {};
 }
 function setChatChecklists(_id, _checklists) {
 }
 
-// vendor/views/rich/checklist.ts
+// serve/text/vendor/views/rich/checklist.ts
 var CHECKLIST_STRINGS = {
   done: N_("Completed \xB7 {done}/{total}"),
   moved: N_("Updated below"),
@@ -5955,7 +5957,7 @@ function listMarkdown(list, done) {
   return (list.title ? [list.title, ...lines2] : lines2).join("\n");
 }
 
-// vendor/views/rich/callout.ts
+// serve/text/vendor/views/rich/callout.ts
 var CALLOUT_STRINGS = {
   note: N_("Note"),
   tip: N_("Tip"),
@@ -5991,14 +5993,14 @@ function renderCallout(type, title, body, inline2) {
   );
 }
 
-// shims/rich-image.ts
+// serve/text/shims/rich-image.ts
 var MAX_PER_ANSWER = 8;
 function renderImage(alt, url, _before) {
   const a = h("a", { class: "md-link", href: url, title: url, target: "_blank", rel: "noopener noreferrer", text: alt || url });
   return h("div", { class: "md-p md-image-link" }, a);
 }
 
-// vendor/views/rich/index.ts
+// serve/text/vendor/views/rich/index.ts
 var CALLOUT_TYPES = ["note", "tip", "important", "warning", "caution"];
 var RICH_KINDS = ["steps", "cards", "calc", "plot", "quiz", "chart", "timeline", "checklist"];
 var RICH_STRINGS = {
@@ -6095,7 +6097,7 @@ function remember(key, init) {
   return value;
 }
 
-// mantissa/plot.ts
+// serve/text/mantissa/plot.ts
 var NS = "http://www.w3.org/2000/svg";
 var COLOURS = 6;
 var heightFor = (w) => Math.round(Math.max(220, Math.min(400, w * 0.46)));
@@ -6408,7 +6410,7 @@ function renderMantissaPlot(plot, ctx, key) {
   return card;
 }
 
-// shims/rich-index.ts
+// serve/text/shims/rich-index.ts
 var CALLOUT_TYPES2 = CALLOUT_TYPES;
 var RICH_KINDS2 = RICH_KINDS;
 function renderDiffCard2(_code, _file, _ctx) {
@@ -6490,7 +6492,7 @@ function hydrate(root) {
   }
 }
 
-// vendor/views/markdown.ts
+// serve/text/vendor/views/markdown.ts
 var STRINGS = {
   copy: N_("Copy"),
   copied: N_("Copied")
@@ -6647,7 +6649,9 @@ function parseMarkdown(input, partial = false) {
         code.push(lines2[i].replace(new RegExp(`^[ \\t]{0,${indent2}}`), ""));
       }
       if (loosePlot(lang, code)) blocks.push({ kind: "rich", type: "plot", title: "", body: code.join("\n"), open: i >= lines2.length });
-      else blocks.push({ kind: "code", lang, code: code.join("\n"), ...i >= lines2.length ? { open: true } : {} });
+      else if (i < lines2.length && !code.some((l) => l.trim()) && /\s/.test(lang) && !/^diff\s/i.test(lang)) {
+        blocks.push({ kind: "code", lang: "", code: lang });
+      } else blocks.push({ kind: "code", lang, code: code.join("\n"), ...i >= lines2.length ? { open: true } : {} });
       i++;
       continue;
     }
@@ -7157,7 +7161,7 @@ function renderMarkdown(into, markdown, opts = {}) {
   else shown.delete(into);
 }
 
-// entry.ts
+// serve/text/entry.ts
 function markdownHtml(text, streaming = false, scope = "") {
   const box = document.createElement("div");
   renderMarkdown(box, text, { streaming, scope });

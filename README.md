@@ -16,8 +16,8 @@
 <a href="docs/TROUBLESHOOTING.md"><b>Didn't work as expected?</b></a>
 </p>
 
-<p align="center"><img src="docs/media/mantissa-demo.gif" width="960" alt="Mantissa's chat with Qwen4-35B-A3B Gyro-M on an 8 GB laptop GPU: the model writes expenses.csv and a Python script, runs it in the sandbox, fixes the script's error and runs it again, and the bar chart page it made opens in the Preview, at 113 tok/s for the whole answer"><br>
-<sub>Real time, not sped up: Qwen4-35B-A3B Gyro-M on an RTX 5070 Laptop (8 GB) with 32 GB of RAM, the app's default settings, Thinking Off, recorded 2026-12-24.</sub></p>
+<p align="center"><img src="docs/media/mantissa-demo.gif" width="960" alt="Mantissa's chat with Qwen4-35B-A3B Gyro-M on an 8 GB laptop GPU: the model writes expenses.csv and a Python script and runs it in the sandbox, the bar chart page it made opens in the Preview, and it writes its analysis beside it, at 142 tok/s for the whole answer"><br>
+<sub>Real time, not sped up: Mantissa 2.2.0 with Qwen4-35B-A3B Gyro-M on an RTX 5070 Laptop (8 GB) with 32 GB of RAM, the app's default settings, Thinking Off, recorded 2026-12-27.</sub></p>
 
 <h1 align="center" id="why-mantissa">Why Mantissa</h1>
 
@@ -51,7 +51,7 @@ Each chat has its own permissions. **Chat** only reads and plans. **Ask**, the d
 
 Qwen4-35B-A3B is bigger than an 8 GB card, and so are the other four here. Mantissa has its own engines for them: the parts in use stay on the GPU, and the rest waits in RAM. The GGUF you download is the one that runs, with no pruning and no requantizing.
 
-<p align="center"><a href="#speed-at-a-glance"><img src="assets/why-speed.svg" width="760" alt="Writing code on an 8 GB laptop GPU, in tok/s, Mantissa against llama.cpp b13654 tuned: Qwen4-35B-A3B GSQ-RCO IQ3_XXS 152 against 62; Mistral 5 Nano 95B-A7B GSQ-RCO IQ2_XXS 83 against 32; Gemma 4 26B-A4B UD-Q4_K_XL 80 against 64; GLM-4.7-Flash UD-Q4_K_XL 49 against 35; Inkling 2 Mini UD-Q4_K_XL 43 against 29"></a></p>
+<p align="center"><a href="#speed-at-a-glance"><img src="assets/why-speed.svg" width="760" alt="Writing code on an 8 GB laptop GPU, in tok/s, Mantissa against llama.cpp b13654 tuned: Qwen4-35B-A3B GSQ-RCO IQ3_XXS 152 against 62; Mistral 5 Nano 95B-A7B GSQ-RCO IQ2_XXS 83 against 32; Gemma 4 26B-A4B UD-Q4_K_XL 101 against 65; GLM-4.7-Flash UD-Q4_K_XL 74 against 43; Inkling 2 Mini UD-Q4_K_XL 43 against 29"></a></p>
 
 ### Almost any model, dense or MoE
 
@@ -79,17 +79,16 @@ Five models on one laptop: an RTX 5070 Laptop with 8 GB, 32 GB of RAM and a Core
 |---|---:|---:|---:|
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md#against-llamacpp), GSQ-RCO IQ3_XXS | **152** / 62 | **131** / 60 | **2,653** / 1,255 |
 | [Mistral 5 Nano 95B-A7B](docs/models/mistral-5-nano.md#what-to-expect), GSQ-RCO IQ2_XXS | **83** / 32 | **75** / 33 | **825** / 327 |
-| [Gemma 4 26B-A4B](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **80** / 64 | **72** / 59 | **2,678** / 1,328 |
-| [GLM-4.7-Flash](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **49** / 35 | **46** / 35 | **1,206** / 1,038 |
+| [Gemma 4 26B-A4B](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **101** / 65 | **101** / 58 | **3,112** / 1,563 |
+| [GLM-4.7-Flash](docs/models/other-models.md#what-runs), UD-Q4_K_XL | **74** / 43 | **67** / 37 | **1,897** / 1,074 |
 | [Inkling 2 Mini](docs/models/inkling-2-mini.md#against-llamacpp), UD-Q4_K_XL | **43** / 29 | **43** / 28 | **1,282** / 728 |
 
-Qwen4 and Mistral 5 Nano are measured on 2026-12-27 with 2.2.0's engines, the others on 2026-12-23 and 24, before its last speedups. The long prompt is 6,300 tokens for Qwen4, 5,100 for Mistral and 8,000 for the others. Answers are greedy, of 600 tokens for Qwen4 and 200 to 300 for the others, but for Mistral; the figures are medians of 2 or 3 runs, means of 2 for GLM.
+Measured on 2026-12-27 with 2.2.0's engines, but for Inkling 2 Mini, on 2026-12-23. The long prompt is 6,300 tokens for Qwen4, 5,100 for Mistral and 8,000 for the others. Answers are greedy and of 600 tokens, except Mistral's, below, and Inkling's, of 200. Gemma's and GLM's are mostly thinking. The figures are medians of 3 runs.
 
 * **Mistral 5 Nano is measured with the app's prompt and settings:** its instructions and tools, whole answers of 500 to 4,000 tokens, thinking included, temperature 0.7. The program alone, after the thinking, comes at 100 tok/s against 34. ISTA-DASLab's file is on the Models page from 2.2.1; [the guide](docs/models/mistral-5-nano.md#ista-daslabs-gguf) says how to run it on 2.2.0.
 * **Qwen4 is faster still with Gyro-M-fast:** 179 tok/s on code, 145 after the long prompt and 140 on average over eight prompts, measured in the same way. It is [less precise on prose](#quality), and close on code. It isn't in the table because llama.cpp can't open that file. The setup's choice is IQ3_XXS, and Gyro-M-fast is a click away on the Models page.
-* **2.2.0 is faster than this table** on Gemma 4 and GLM-4.7-Flash. They are being measured again beside llama.cpp.
 * **llama.cpp is b13654 at its best here:** its expert cache is on and tuned for this laptop. Started with only the model and the context, it writes Qwen4 at 31 tok/s on average. On Qwen4 both engines have a 4-bit KV cache, which at 128K makes llama.cpp faster than its default.
-* **Drafters:** Mantissa drafts with the MTP on Qwen4, Mistral 5 Nano and Gemma 4. llama.cpp does on Gemma 4 alone, because it slows the other two down.
+* **Drafters:** Mantissa drafts with the MTP on Qwen4, Mistral 5 Nano and Gemma 4. llama.cpp does on Gemma 4 alone, because it slows the other two down. On Gemma 4 and GLM Mantissa also guesses from text that repeats.
 * **The gap depends on the text.** Qwen4 is closest on Italian prose, 95 tok/s against 65. Over eight prompts it averages 123 against 63.
 * **Your PC will differ.** The same laptop moves by 10–18% from one session to the next.
 

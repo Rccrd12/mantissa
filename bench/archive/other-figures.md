@@ -101,6 +101,19 @@ The same question asked a second time runs faster, 20–30 tok/s, because the ex
 
 GSQ-RCO IQ2_XS is run here as Strata's tools pack it, with their expert profile and MTP layer; Unsloth's UD-IQ2_XS is 76 GB with 39.4 GB of experts. Each arm ran once, so these numbers are rough. In 2.0.2 a pack whose experts the RAM can't hold reads them in tiers, VRAM, then RAM, then the SSD, instead of loading them all; the card leaves room for the drafter; and DFlash 2 reads the layer Qwen3.8's drafter was trained on ([CHANGELOG.md](../../CHANGELOG.md)).
 
+With the engine of 23 December 2026:
+
+**What is measured.** On the 8 GB laptop of the guides, 2026-12-23, against llama.cpp b13654 with its own expert cache, tuned by its `moe-cache-tune.py`. A 32K context, 200 greedy tokens an answer, the engines taking turns, unsloth's `UD-Q4_K_XL` of each model, in tok/s:
+
+| | Mantissa | llama.cpp, tuned |
+|---|---:|---:|
+| **Gemma 4 26B-A4B**, its MTP drafter in both: code / thinking / after an 8,000-token prompt | **80** / **94** / **72** | 64 / 74 / 59 |
+| Reading that prompt | **2,678** | 1,328 |
+| **GLM-4.7-Flash**, no drafter in either: code / prose / thinking / after an 8,000-token prompt | **49** / **50** / **49** / **46** | 35 / 38 / 36 / 35 |
+| Reading that prompt | **1,206** | 1,038 |
+
+Gemma's rows are medians of 3 runs, GLM's means of 2; Mantissa was ahead in every pair of runs. Speeds move by 10-18% from one session to the next, so compare only within the table.
+
 ## docs/MODELS.md
 
 Any of unsloth's eight Q3 and Q4 quants runs, ISTA-DASLab's GSQ-RCO IQ3_XXS and AgentionAI's Gyro ones. Each is two files: the weights with

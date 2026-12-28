@@ -4,6 +4,7 @@
 // The ggml authors): dequantize_row_q2_0/q4_0/q5_0/q8_0/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs.
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/q6k_rows.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -120,8 +121,8 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             const int nib = hi ? (ql[l] >> 4) : (ql[l] & 0xF);
             put(out, l, d1 * (float) (nib + ((qh[l] & u) ? 16 : 0)) - m1);
         }
-    } else if constexpr (TYPE == 14) {                             // Q6_K: ql[128] qh[64] scales[16] d
-        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 210;
+    } else if constexpr (TYPE == 14 || TYPE == kQ6KRows) {         // Q6_K: ql[128] qh[64] scales[16] d
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * (TYPE == 14 ? kQ6KBlockBytes : kQ6KRowBytes);
         const int gi = gi_in_row % 8, n = gi / 4, qu = gi % 4;
         const uint8_t* ql = b + 64 * n;
         const uint8_t* qh = b + 128 + 32 * n;
@@ -202,6 +203,30 @@ __global__ void dequant_q8_0_bf16_kernel(const uint8_t* __restrict__ blocks, int
     out[i] = make_uint4(h[0], h[1], h[2], h[3]);
 }
 
+// And Q6_K in the rows of q6k_rows.hpp -> BF16 (the up weights of UD-IQ4_XS and UD-IQ3_S, 80 matrices a sub-batch).
+__global__ void dequant_q6k_rows_bf16_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
+                                             int64_t runs_per_row, uint4* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * runs_per_row) return;
+    const int64_t r = i / runs_per_row, c8 = i % runs_per_row;
+    const uint8_t* b = blocks + (row0 + r) * row_bytes + (c8 / 32) * kQ6KRowBytes;
+    const int c = (int) (c8 % 32), half = c / 16, group = (c / 4) % 4, at = c % 4;
+    const uint2* u8x8 = reinterpret_cast<const uint2*>(b);
+    const uint2 lo = u8x8[half * 8 + (group & 1) * 4 + at], hi = u8x8[16 + half * 4 + at];
+    const float ds = h2f(b + 208) * (float) reinterpret_cast<const int8_t*>(b + 192)[c / 2];
+    const int sl = (group >> 1) * 4, sh = group * 2;
+    const uint32_t q[2] = {((lo.x >> sl) & 0x0F0F0F0Fu) | (((hi.x >> sh) & 0x03030303u) << 4),
+                           ((lo.y >> sl) & 0x0F0F0F0Fu) | (((hi.y >> sh) & 0x03030303u) << 4)};
+    uint32_t h[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t w = q[k / 2] >> ((k % 2) * 16);
+        h[k] = (uint32_t) f2bf(ds * (float) ((int) (w & 0xff) - 32)) |
+               ((uint32_t) f2bf(ds * (float) ((int) ((w >> 8) & 0xff) - 32)) << 16);
+    }
+    out[i] = make_uint4(h[0], h[1], h[2], h[3]);
+}
+
 // Q4_K / Q5_K / Q6_K -> f16 the same way: 8 values (a quarter of one 32-value group) a thread, one 16-byte store; the
 // expressions are group32's, value for value.  (The prompt path's KDA/DSA projections are Q5_K: ~2 s of a 2.6k prompt
 // per GPU went to the generic kernel; a Q4_K attention cost 13-19% of prefill there.)
@@ -277,7 +302,8 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 11: block_elems = 256; block_bytes = 110; return true;
     case 12: block_elems = 256; block_bytes = 144; return true;
     case 13: block_elems = 256; block_bytes = 176; return true;
-    case 14: block_elems = 256; block_bytes = 210; return true;
+    case 14: block_elems = 256; block_bytes = kQ6KBlockBytes; return true;
+    case kQ6KRows: block_elems = kQ6KRowWeights; block_bytes = kQ6KRowBytes; return true;
     case 23: block_elems = 256; block_bytes = 136; return true;
     case 42: block_elems = 64; block_bytes = 18; return true;
     default: return false;
@@ -305,6 +331,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     case 12: STRATA_DQ(12);
     case 13: STRATA_DQ(13);
     case 14: STRATA_DQ(14);
+    case kQ6KRows: STRATA_DQ(kQ6KRows);
     case 20: STRATA_DQ(20);
     case 23: STRATA_DQ(23);
     case 42: STRATA_DQ(42);
@@ -333,6 +360,15 @@ void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows,
         const int64_t runs = cols / 8, total = rows * runs;
         dequant_q8_0_bf16_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
             (const uint8_t*) blocks, cols / 32 * 34, row0, rows, runs, reinterpret_cast<uint4*>(out));
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+    if (ggml_type == kQ6KRows && cols % kQ6KRowWeights == 0 && rows > 0 && ((uintptr_t) out & 15u) == 0 &&
+        ((uintptr_t) blocks & 7u) == 0) {
+        const int64_t runs = cols / 8, total = rows * runs;
+        dequant_q6k_rows_bf16_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const uint8_t*) blocks, cols / kQ6KRowWeights * kQ6KRowBytes, row0, rows, runs, reinterpret_cast<uint4*>(out));
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
