@@ -594,7 +594,7 @@
     // experts that are in RAM, then those that aren't (last in jobs).  Of each kind every up product's rows, then the
     // down's, a down waiting for its own expert's ups alone
     void lane_step(const Layer& l, const LaneJob* jobs, int ne, int np) {
-        const int F = l.n_ff_exp, upc = lane_up_chunk, upn = F / upc, dnc = lane_dn_chunk, dnn = (latent + dnc - 1) / dnc;
+        const int F = l.n_ff_exp, upc = lane_up_chunk, upn = F / upc, dnc = step_dn_chunk, dnn = (latent + dnc - 1) / dnc;
         const size_t up_rb = l.up_bytes / F, dn_rb = l.dn_bytes / latent;
         if ((int) hid.size() < np) {
             hid.resize(np, std::vector<float>(F));

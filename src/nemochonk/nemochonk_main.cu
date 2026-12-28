@@ -2958,8 +2958,9 @@ struct Engine : RowBufs {
                          (double) ne * (l.up_bytes + l.dn_bytes) / (tu + td) / 1e9, pool->size(), tp / ne * 1e3);
         }
     }
-    // the rows a lane task takes: an up's (of F) and a down's (of the latent)
-    static constexpr int lane_up_chunk = 256, lane_dn_chunk = 64;
+    // the rows a lane task takes: an up's (of F) and a down's (of the latent).  A step's layers often have one expert or two:
+    // in tasks of 64 rows eight threads would wait for the last four
+    static constexpr int lane_up_chunk = 256, lane_dn_chunk = 64, step_dn_chunk = 32;
     static int env_int(const char* name, int dflt, int lo, int hi) {
         const char* v = std::getenv(name);
         return v == nullptr ? dflt : std::max(lo, std::min(hi, std::atoi(v)));
