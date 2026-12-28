@@ -107,7 +107,8 @@ GPU) measures the decode speed with a few values of the settings that depend on 
   of its own, the current one before and after the other, and Drafting switches only when the other is faster than both
   runs by more than 5%. On RTX 30 cards DFlash 2's block can cost more than it saves. Undo this tuning and Reset to
   defaults put the drafter before back.
-- **Gemma 4:** the CPU lane on or off (`--cpu-threads 0`), `--mtp-min-p` and the lane's threads.
+- **Gemma 4 and other mixture-of-experts models:** the CPU lane on or off (`--cpu-threads 0`), `--mtp-min-p` and the
+  lane's threads.
 - **Inkling:** `--threads`.
 - **A model on llama.cpp:** by itself, see [below](#a-model-on-llamacpp).
 
@@ -125,6 +126,14 @@ value tried and the final check. **See result** in the Engine settings' Tune for
 PC button, shows it again. **Undo this tuning** in it puts back what the tuning changed, as it was before it (an
 earlier tuning's value it did not confirm, for instance), while nothing was set by hand since. **Reset to defaults** there puts every setting a tuning sets back to the product default and
 forgets the tuning for this PC (the setup no longer applies it again); the running model restarts with them.
+
+**The offer.** For Gemma 4 and the other mixture-of-experts models a card in the page's corner offers the tuning, because
+which side of the CPU lane is faster depends on the quant and the PC. It comes after five answers, the first time the model
+has been idle for two minutes, on this PC's page only, and says about how long it takes. It does not come while another
+program uses the GPU, on a laptop's battery, when every expert is in VRAM, or when the model was tuned or its settings
+changed by hand. **Tune now** opens Tune for this PC on the Models page, the same as its button there. **Later** offers it
+once more after a week, and a tuning cancelled while it runs is not offered again for that model. The button on the Models
+page is always there. `MANTISSA_AUTO_TUNE=0` turns the offer off.
 
 #### A model on llama.cpp
 

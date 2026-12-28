@@ -8,7 +8,7 @@ import {html, useEffect, useState} from "./preact.js";
 import {GIB, api, fmt, modelName} from "./lib.js";
 import {P, S, confirmDialog, copyText, emit, savePrefs, toast} from "./state.js";
 import {fetchReport, speculationText} from "./server.js";
-import {MS, loadModels, openModelSheet, tuneRunning} from "./models.js";
+import {MS, canTune, loadModels, openModelSheet, tuneRunning} from "./models.js";
 import {showView} from "./sidebar.js";
 import {newChat} from "./chats.js";
 import {hotOf} from "./monitor.js";
@@ -221,7 +221,8 @@ export function Help() {
     if (!MS.data) loadModels();
   }, []);
   const m = S.metrics, hw = (m && m.hardware) || {};
-  const checks = helpChecks(m, {conn: S.conn, tuned: MS.data ? !!MS.data.tuned : null, restarts: MS.data && MS.data.restarts});
+  const tunes = MS.data && canTune(MS.data.models.find((x) => x.running));
+  const checks = helpChecks(m, {conn: S.conn, tuned: tunes ? !!MS.data.tuned : null, restarts: MS.data && MS.data.restarts});
   const models = [...new Set(((MS.data && MS.data.models) || []).map((x) => famOf(x.model || x.file)))];
   const c = {os: (app && app.os) || "", fam: famOf(S.health.model), models, ram: hw.ram_total ? hw.ram_total / GIB : 0,
              cjk: !!(S.health && S.health.block_cjk) && famOf(S.health.model) === "qwen", setup: !!(app && app.setup)};

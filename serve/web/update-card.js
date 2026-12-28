@@ -71,7 +71,7 @@ export function UpdateCard() {
   if (S.updateShow === "pill") {
     if (phone) return null;                          // (the phone: Settings' dot, in the chats)
     const p = w && updateProgress(w, app);
-    return html`<div class=${`upd-wrap${side}`}><button type="button" class="upd-pill" onClick=${() => show("card")}
+    return html`<div class=${`upd-wrap${side} upd-wrap--pill`}><button type="button" class="upd-pill" onClick=${() => show("card")}
       title=${w ? `Updating to ${w.to}` : `Mantissa ${u.latest.version} is out`}><${Icon} name="download" sm/>${w
         ? `Updating${p.pct != null && p.pct < 100 ? ` ${p.pct}%` : "…"}` : `Update to ${u.latest.version}`}${w ? null : html`<i></i>`}</button></div>`;
   }
