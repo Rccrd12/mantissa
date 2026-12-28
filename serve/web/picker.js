@@ -70,7 +70,8 @@ const before = (a, b) => { const x = rank(a), y = rank(b), i = x.findIndex((v, j
 // (other configs of the same files), engine (the one it runs on: "mantissa" or "llama"), llama (how it is, or would be, set
 // on llama.cpp in place of its own engine: {why, draft, now}; null: no choice), draft (the drafters it can run with on its
 // own engine), images (whether it can read them), now (how it is set there, or would be), parts (bytes of each part), get
-// (bytes of the parts not on this PC), ok, why}
+// (bytes of the parts not on this PC), ok, why, best (the one
+// recommended for this PC)}
 function itemsOf(g, C) {
   const out = [];
   for (const m of g.cfgs) {
@@ -112,6 +113,9 @@ function itemsOf(g, C) {
               now: {draft: !c.choices.draft.length ? null : like && c.choices.draft.includes(like.draft) ? like.draft : "mtp",
                     images: c.choices.images && (!like || !g.head.choices.images || like.images)}});
   }
+  // (the one the setup recommends for this PC, here or to download)
+  const best = C.find((c) => c.recommended && c.family === g.family);
+  for (const it of out) it.best = !!best && best.key === (it.m ? it.m.key : it.id);
   return out;
 }
 
@@ -122,7 +126,7 @@ export const PICKS = {};   // {a model's key: {id, engine, draft, llamaDraft, im
 // images chosen for it - else as it is set on that engine (each has its own drafter)
 export function pickOf(g) {
   const p = PICKS[g.key] || {}, base = g.items.find((x) => x.m && (x.m === g.head || x.also.includes(g.head))) 
-    || g.items.find((x) => x.c && x.c === g.cat[0]) || g.items[0];   // (none here: the one the catalog lists first)
+    || g.items.find((x) => x.c && x.best) || g.items.find((x) => x.c && x.c === g.cat[0]) || g.items[0];   // (none here: the recommended one, else the catalog's first)
   const it = g.items.find((x) => x.id === p.id) || base;
   if (!it) return null;
   const engine = it.llama && (p.engine === "mantissa" || (p.engine === "llama" && !it.llama.why)) ? p.engine : it.engine;
@@ -251,7 +255,7 @@ function QuantList({g, p, small}) {
     return x.m && x.m.used && !small ? html`<span class="pick-tag">used ${relTime(x.m.used * 1000).replace("Yesterday", "yesterday")}</span>` : null;
   };
   const row = ({x}) => html`<span class="pick-row__text"><code title=${(x.m && x.m.source) || undefined}>${x.name}</code>${x.by && !small ? html`<small>by ${x.by}</small>` : null}</span>
-    ${state(x)}<${Weight} n=${gb(x.parts.model)}/>`;
+    ${x.best && !small ? html`<span class="pick-tag" title="The setup's pick for this PC">Recommended</span>` : null}${state(x)}<${Weight} n=${gb(x.parts.model)}/>`;
   const also = ({x}) => (small ? null : x.also.map((m) => html`<div class="pick-also" key=${m.file}>
     <span>Also set up in <code>${m.file}</code></span><${RowMenu} m=${m} load/></div>`));
   const more = away.filter((x) => !shown.includes(x)).length;

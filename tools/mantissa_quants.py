@@ -144,6 +144,9 @@ QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
 # UD-IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ2_M / Q2_K_XL, 2026-12-09: run end to end on the GPU runner's RTX 5060
 # 8 GB, 63 GB of RAM (setup, --bench, a chat: 104 / 93 / 80 / 70 / 62 / 55 / 51 tok/s), placed after GSQ-RCO so that it stays the smallest one recommended; their
 # answers on a 16/32 GB PC not measured)
+# Gyro-M-fast / Gyro-L-fast, 2026-12-27: M writes faster than GSQ-RCO IQ3_XXS on the 8 GB laptop but is further from
+# UD-Q4_K_XL on prose (bench/kld.md: 0.223 against 0.120 nats in English, 0.407 against 0.239 in Italian), Riccardo's
+# choice: GSQ-RCO stays the recommended one; L's speed and distance not measured
 QWEN4_NOT_RECOMMENDED = frozenset({"qwen4-35b-q5_k_m", "qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs",
                                    "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s", "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl",
                                    "qwen4-35b-gyro-m-fast", "qwen4-35b-gyro-l-fast"})
