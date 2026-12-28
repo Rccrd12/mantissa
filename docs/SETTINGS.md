@@ -32,6 +32,7 @@ Most settings are a click away, and each one says what it does on screen:
 - [Qwen4-35B-A3B](#qwen4-35b-a3b): its flags, the language correction, drafting, tuning for your PC, several conversations at once
 - [Inkling 2 Mini](#inkling-2-mini)
 - [The thinking level and the thinking budget](#the-thinking-level-and-the-thinking-budget)
+- [Qwen tool calls after literal backticks](#qwen-tool-calls-after-literal-backticks)
 - [The loop guard](#the-loop-guard)
 - [A warm start](#a-warm-start)
 - [The Responses API](#the-responses-api)
@@ -228,6 +229,24 @@ Two config settings shape the thinking, and only one of them counts tokens:
 
 A `reasoning_effort` the model does not take stops the start before the model loads, with a message that points to
 `thinking_budget`.
+
+## Qwen tool calls after literal backticks
+
+| Run config setting | Default | Applies to |
+|---|---|---|
+| `"qwen_tool_call_recovery": true` | Off | Native Qwen engine, Anthropic Messages, automatic tool choice |
+
+A .NET type name can contain a backtick followed by a number. The server can mistake that backtick for the
+start of inline code and return the next tool call as text. Enable this option in the model's run config and
+restart Mantissa if this happens. It requires `jsonschema`.
+
+The server looks for a single .NET arity marker in the line before the call. For example, a sentence
+could end with ``WeatherGrid\`2.``. Only the possible call waits for the turn to end.
+The server requires native opening and closing tokens, an immediate end-of-message token and a single complete
+call matching a tool schema from the request. Incomplete calls, unsupported schemas and tails over 32,768
+characters or tokens stay text. Requests with custom stop strings keep their usual behavior.
+
+Use fenced code blocks for examples. These checks are a heuristic, and clients should still confirm tool actions.
 
 ## The loop guard
 

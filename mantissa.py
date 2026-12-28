@@ -1888,7 +1888,7 @@ def write_run_script(cfg_path: Path, port: int) -> Path:
 # unload, the loop guard, the output limit fitted to the context and the thinking budget) - a --port / --host /
 # --api-key given to this setup wins.
 SERVER_KEYS = ("host", "port", "api_key", "cors_origins", "mcp_servers", "model_management", "idle_unload_s",
-               "loop_guard", "fit_max_tokens")
+               "loop_guard", "fit_max_tokens", "qwen_tool_call_recovery")
 
 
 def keep_server_settings(cfg: dict, old: dict, a) -> list:

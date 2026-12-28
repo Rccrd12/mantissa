@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import unittest
 import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, OutputParser, parse_tool_call  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, anthropic_collect, anthropic_events, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = [
@@ -172,6 +173,108 @@ class QuotedCalls(unittest.TestCase):
         for pieces in (None, 1):
             got = calls(run(text, pieces))
             self.assertEqual([c.name for c in got], ["get_weather"], pieces)
+
+
+class QwenToolTokens(ByteTokenizer):
+    SPECIALS = ByteTokenizer.SPECIALS + ["<tool_call>", "</tool_call>"]
+    special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
+
+
+class LiteralBackticks(unittest.TestCase):
+    """Exercise native markers separately from identical XML spelled out in ordinary tokens."""
+    prefixes = (r"Forecasts use WeatherGrid\`2.", 'The station tag ends in "`3".',
+                "Compare `RainMap`2` and `Sunshine`.")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = QwenToolTokens()
+        cls.template = ChatTemplate(ROOT / "serve/chat_template.jinja")
+
+    def answer(self, text, enabled=True, plain=None, eos=True, tools=TOOLS, **kwargs):
+        tok = self.tok
+        eng = MockEngine(tok, text, max_context=8192)
+        if plain:
+            before, marker, after = text.partition(plain)
+            eng.script = (tok.encode(before, parse_special=True) + tok.encode(marker) +
+                          tok.encode(after + "<|im_end|>", parse_special=True))
+        if not eos:
+            eng.script.pop()
+        svc = Service(eng, tok, self.template)
+        if enabled:
+            svc.qwen_tool_call_recovery = True
+        req = {"_api": "anthropic", **kwargs}
+        events = list(anthropic_events(svc, req, [1], False, tools, 4096, threading.Event()))
+        msg = anthropic_collect(events)
+        return (msg["stop_reason"], "".join(b["text"] for b in msg["content"] if b["type"] == "text"),
+                [(b["name"], b["input"]) for b in msg["content"] if b["type"] == "tool_use"])
+
+    def test_native_call_after_literal_tick(self):
+        for prefix in self.prefixes:
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.answer(prefix + QWEN), ("tool_use", prefix,
+                                 [("get_weather", {"city": "Paris", "days": 3})]))
+
+    def test_existing_behavior_by_default_and_for_other_requests(self):
+        text = self.prefixes[0] + QWEN
+        for opts in (dict(enabled=False), dict(_api="openai"), dict(tools=[]),
+                     dict(tool_choice={"type": "none"}), dict(stop_sequences=["END"])):
+            self.assertEqual(self.answer(text, **opts), ("end_turn", text, []), opts)
+        for text in ("Normal." + QWEN, QWEN + QWEN):
+            self.assertEqual(self.answer(text), self.answer(text, enabled=False))
+
+    def test_both_native_markers_and_normal_end_required(self):
+        text = self.prefixes[0] + QWEN
+        for marker in ("<tool_call>", "</tool_call>"):
+            self.assertEqual(self.answer(text, plain=marker), ("end_turn", text, []))
+        self.assertEqual(self.answer(text, eos=False), ("max_tokens", text, []))
+
+    def test_recovered_call_still_passes_through_loop_guard(self):
+        from serve import loop_guard
+        prefix = self.prefixes[0]
+        key = ("get_weather", loop_guard.args_key({"city": "Paris", "days": 3}))
+        blocked = {key: (loop_guard.ToolRepeat("get_weather", 5), [1], False)}
+        self.assertEqual(self.answer([prefix + QWEN, "Done."], _blocked=blocked),
+                         ("end_turn", prefix + "Done.", []))
+
+    def test_schema_metadata_and_required_arguments(self):
+        schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+                  "properties": {"city": {"type": "string"}, "days": {"type": "integer", "default": 5}},
+                  "required": ["city"]}
+        tools = [{"name": "get_weather", "parameters": schema}]
+        prefix = self.prefixes[0]
+        city_only = QWEN.replace("<parameter=days>\n3\n</parameter>\n", "")
+        self.assertEqual(self.answer(prefix + city_only, tools=tools),
+                         ("tool_use", prefix, [("get_weather", {"city": "Paris"})]))
+        self.assertEqual(schema["properties"]["days"]["default"], 5)
+        missing = prefix + QWEN.replace("<parameter=city>\nParis\n</parameter>\n", "")
+        self.assertEqual(self.answer(missing, tools=tools), ("end_turn", missing, []))
+        schema["properties"]["city"]["pattern"] = ".*"  # unsupported by compile_schema
+        self.assertEqual(self.answer(prefix + QWEN, tools=tools), ("end_turn", prefix + QWEN, []))
+
+    def test_cancel_and_overflow_preserve_text(self):
+        from serve.qwen_calls import QwenCallTail
+        cancel = threading.Event()
+        cancel.set()
+        tail = QwenCallTail(1)
+        self.assertEqual(tail.feed(0, QWEN[:-len("</tool_call>")]), [])
+        self.assertEqual(tail.feed(1, "</tool_call>"), [])
+        self.assertEqual(content(tail.finish(TOOLS, cancel)), QWEN)
+        cancel.clear()
+        tail = QwenCallTail(1)
+        long_text = "x" * 32769
+        out = tail.feed(0, long_text) + tail.feed(1, QWEN) + tail.finish(TOOLS, cancel)
+        self.assertEqual(content(out), long_text + QWEN)
+        self.assertFalse(calls(out))
+
+    def test_keep_examples_and_unverified_tails_as_text(self):
+        prefix = self.prefixes[1]
+        for text in ("```xml\n" + prefix + QWEN + "\n```", "Example `" + QWEN + "`",
+                     "An unfinished `span." + QWEN, prefix + QWEN + "`", prefix + QWEN + QWEN,
+                     prefix + QWEN[:-4], prefix + QWEN.replace("</function>", ""),
+                     prefix + QWEN.replace("get_weather", "unknown"),
+                     prefix + QWEN.replace("days", "city"), prefix + QWEN.replace("3", "invalid")):
+            with self.subTest(text=text):
+                self.assertEqual(self.answer(text), ("end_turn", text, []))
 
 
 class HttpToolCalls(unittest.TestCase):

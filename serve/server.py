@@ -81,6 +81,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
                             Gemma4Rewriter, MS_EOS, MS_THINK, MS_THINK_END, ToolCall)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+from serve.qwen_calls import QwenCallTail, after_arity  # noqa: E402
 from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
 from serve import injection  # noqa: E402  (orders to the model in what comes from outside: found, told, and asked about)
 from serve import zim  # noqa: E402  (the web app's offline library: ZIM files, an extra off until files are added)
@@ -2889,6 +2890,7 @@ class Service:
         # the loop guard (serve/loop_guard.py; MANTISSA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
         self.loop_guard = True
+        self.qwen_tool_call_recovery = False
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
@@ -6029,6 +6031,14 @@ class Service:
         # the client's own stop strings (OpenAI "stop", Anthropic "stop_sequences"): the answer ends before one.  They
         # apply to the answer, not inside the reasoning; the model's own end-of-turn markers apply everywhere
         client_stops = client_stop_strings(sampling)
+        # A native Qwen marker after a literal arity may have been mistaken for inline code.
+        # Limit the opt-in to automatic tool choice on Anthropic Messages.
+        native = {}
+        if (self.qwen_tool_call_recovery and getattr(self.template, "qwen", False)
+                and (sampling or {}).get("_api") == "anthropic" and tools and not prefill and not client_stops
+                and (tc is None or tc == "auto" or isinstance(tc, dict) and tc.get("type") == "auto")):
+            native = getattr(self.tok, "special_tokens", None) or {}
+        tool_tail = None
         matched = None                                  # the client stop string that ended the answer
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         raw_ids = []                                    # every generated id (MANTISSA_DEBUG: dump raw model text)
@@ -6274,6 +6284,13 @@ class Service:
                         quoted = t in self.stop_ids and t not in self.eos_ids and (
                             parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
                         if t in self.stop_ids and not quoted:
+                            if tool_tail is not None:
+                                # Use the normal repetition check before any tool event leaves the server.
+                                end = t == native.get(IM_END) and not held
+                                recovered = tool_tail.finish(tools if end else None, cancel)
+                                tool_tail = None
+                                called = called or any(ev.kind == "tool_call" for ev in recovered)
+                                pending.extend(recovered)
                             finish = "stop"
                             key = blocked_call() if blocked else None
                             if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
@@ -6353,8 +6370,15 @@ class Service:
                                          if held.endswith(s[:j])), default=0)
                                 text, held = held[:len(held) - k], held[len(held) - k:]
                         was = parser.state
-                        evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
-                                      else parser.feed(text), was)
+                        if (native and tool_tail is None and text == CALL_START and t == native.get(CALL_START)
+                                and CALL_END in native and not stopped and not held and not called and not pending
+                                and not sent_call and after_arity(parser)):
+                            tool_tail = QwenCallTail(native[CALL_END])
+                        if tool_tail is not None:
+                            evs = with_lp(tool_tail.feed(t, text), was)
+                        else:
+                            evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
+                                          else parser.feed(text), was)
                         self._say_malformed(parser)
                         self._note(n, evs, stat)
                         last_print = self._progress(last_print)
@@ -6389,6 +6413,8 @@ class Service:
                         if time.monotonic() - last_out >= quiet_every:   # (see quiet_every above)
                             last_out = time.monotonic()
                             yield "ping", None
+                    if tool_tail is not None:   # interrupted, stopped by the guard or out of tokens
+                        pending.extend(tool_tail.finish())
                     yield from flush()
                     if held:                    # the run ended on what only looked like a marker's start
                         was = parser.state
@@ -11078,6 +11104,7 @@ def main() -> int:
     if svc.model_management:
         print("[mantissa] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (MANTISSA_LOOP_GUARD=0 or "loop_guard": false: off)
+    svc.qwen_tool_call_recovery = cfg.get("qwen_tool_call_recovery") is True
     if not svc.loop_guard:
         print("[mantissa] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "") or remote.api_key()
