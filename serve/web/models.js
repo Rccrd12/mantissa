@@ -361,6 +361,9 @@ const fmtEst = (s) => {
   return `~${Math.max(1, sec)}s`;
 };
 
+// whether Tune for this PC has settings to measure for this model (serve/server.py's TUNED_FAMILIES)
+export const canTune = (m) => !!m && (onLlama(m) || ["qwen", "gemma4", "moe", "ik2"].includes(m.family));
+
 async function tuneModel(m) {
   if (MS.restart || isTuning()) return;
   const ok = await confirmDialog(`Tune ${titleOf(m)} for this PC?`,
@@ -386,12 +389,13 @@ async function tuneModel(m) {
     toast("error", "Not tuned", e.message, 8000);
   }
 }
-// Settings' Help: Tune for this PC on the running model, from the Models page (its sheet where Mantissa can't restart it)
+// Settings' Help and the card that offers it (tune-card.js): Tune for this PC on the running model, from the Models page
+// (its sheet where Mantissa can't restart it)
 export async function tuneRunning() {
   showView("models");
   if (!MS.data) await loadModels();
   const m = MS.data && MS.data.models.find((x) => x.running);
-  if (m && MS.data.restarts) tuneModel(m);
+  if (canTune(m) && MS.data.restarts) tuneModel(m);
   else if (m) openSheet(m, "engine");
 }
 // what the last tuning found, under Tune for this PC
@@ -872,7 +876,7 @@ function Editor({m}) {
           <${Command} c=${MS.preview} saved=${m.command}/></div>`
       : tabs[tab].rows}
     </div>
-    ${restarts ? html`<${Row} label="Tune for this PC" hint=${tunedLine()}>
+    ${restarts && canTune(m) ? html`<${Row} label="Tune for this PC" hint=${tunedLine()}>
         ${MS.data.tuned ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
           onClick=${() => showTuneResult(m)}>See result</button>` : null}
         ${MS.data.tuned && !MS.data.tuned.at_defaults ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
@@ -1454,7 +1458,7 @@ function Acts({m}) {
       <div class="mdl-acts">
         ${m.running ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
         ${tab("engine", "sliders", "Engine settings", !m.ok)}${tab("overview", "info", "Details")}${tab("storage", "disk", "Storage")}
-        ${m.running && (onLlama(m) || ["qwen", "gemma4", "ik2"].includes(m.family)) ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
+        ${m.running && canTune(m) ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
           disabled=${!!r || isTuning() || !!busyWord()} title=${tunedLine()} onClick=${() => tuneOrResult(m)}><${Icon} name="gauge" sm/>Tune for this PC</button>` : null}
         ${m.running && MS.data.can_unload && MS.data.loaded && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!busyWord() || isTuning()}
           onClick=${() => loadOrUnload("unload")}><${Icon} name="stop" sm/>Unload</button>` : null}

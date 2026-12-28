@@ -38,16 +38,17 @@ save(rounded(gif.convert("RGB").crop((438, 0, 1920, 1131))), "why-live.png")   #
 gif.seek(TERMINAL)
 save(rounded(gif.convert("RGB").crop((585, 115, 1790, 700))), "why-terminal.png")
 
-# the README's table, writing code, 2026-12-23 and 24: Mantissa, llama.cpp
-ROWS = [("Qwen4-35B-A3B", "GSQ-RCO IQ3_XXS", 109, 62), ("Gemma 4 26B-A4B", "UD-Q4_K_XL", 80, 64),
-        ("GLM-4.7-Flash", "UD-Q4_K_XL", 49, 35), ("Inkling 2 Mini", "UD-Q4_K_XL", 43, 29)]
+# the README's table, writing code, 2026-12-27, Inkling 2026-12-23: Mantissa, llama.cpp
+ROWS = [("Qwen4-35B-A3B", "GSQ-RCO IQ3_XXS", 152, 62), ("Mistral 5 Nano 95B-A7B", "GSQ-RCO IQ2_XXS", 83, 32),
+        ("Gemma 4 26B-A4B", "UD-Q4_K_XL", 101, 65),
+        ("GLM-4.7-Flash", "UD-Q4_K_XL", 74, 43), ("Inkling 2 Mini", "UD-Q4_K_XL", 43, 29)]
 old = (REPO / "assets/qwen4-35b-8gb-bench.svg").read_text(encoding="utf-8")
 style = old[old.index("<style>"):old.index("</style>") + 8]
 X, W = 250, 600
 H = 120 + len(ROWS) * 62 + 40
 label = "Writing code on an 8 GB laptop GPU, in tok/s, Mantissa against llama.cpp b13654 tuned: " + "; ".join(
     f"{n} {q} {m} against {c}" for n, q, m, c in ROWS)
-bar = lambda cls, y, v: f'<rect class="{cls}" x="{X}" y="{y}" width="{v / 109 * W:.1f}" height="20" rx="4"/>'
+bar = lambda cls, y, v: f'<rect class="{cls}" x="{X}" y="{y}" width="{v / ROWS[0][2] * W:.1f}" height="20" rx="4"/>'
 s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 {H}" width="960" height="{H}" role="img" aria-label="{label}">',
      style, f'<rect class="bg" width="960" height="{H}" rx="12"/>',
      '<text class="h" x="24" y="40">Writing code on an 8 GB laptop GPU</text>',
@@ -57,7 +58,7 @@ s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 {H}" width="960"
 for i, (name, quant, ours, theirs) in enumerate(ROWS):
     y = 104 + i * 62
     s += [f'<text class="n1" x="24" y="{y + 16}">{name}</text><text class="t3" x="24" y="{y + 34}">{quant}</text>',
-          bar("hi", y, ours), f'<text class="v1" x="{X + ours / 109 * W + 8:.1f}" y="{y + 15}">{ours}</text>',
-          bar("lo", y + 22, theirs), f'<text class="v2" x="{X + theirs / 109 * W + 8:.1f}" y="{y + 37}">{theirs}</text>']
-s.append(f'<text class="t3" x="24" y="{H - 18}">RTX 5070 Laptop 8 GB · 32 GB of RAM · 32K context · the same file in both engines · 2026-12-23 and 24</text></svg>')
+          bar("hi", y, ours), f'<text class="v1" x="{X + ours / ROWS[0][2] * W + 8:.1f}" y="{y + 15}">{ours}</text>',
+          bar("lo", y + 22, theirs), f'<text class="v2" x="{X + theirs / ROWS[0][2] * W + 8:.1f}" y="{y + 37}">{theirs}</text>']
+s.append(f'<text class="t3" x="24" y="{H - 18}">RTX 5070 Laptop 8 GB · 32 GB of RAM · the same file in both engines · 2.2.0 on 2026-12-27, Inkling on 2026-12-23</text></svg>')
 (REPO / "assets/why-speed.svg").write_text("".join(s) + "\n", encoding="utf-8")

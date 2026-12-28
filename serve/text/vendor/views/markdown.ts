@@ -291,7 +291,11 @@ export function parseMarkdown(input: string, partial = false): Block[] {
         code.push(lines[i].replace(new RegExp(`^[ \\t]{0,${indent}}`), ""));
       }
       if (loosePlot(lang, code)) blocks.push({ kind: "rich", type: "plot", title: "", body: code.join("\n"), open: i >= lines.length });
-      else blocks.push({ kind: "code", lang, code: code.join("\n") });
+      // A closed empty fence whose info string has spaces (e.g. ```pip install pygame)
+      // is a line of code written on the opening fence line, not a language name.
+      else if (i < lines.length && !code.some((l) => l.trim()) && /\s/.test(lang) && !/^diff\s/i.test(lang)) {
+        blocks.push({ kind: "code", lang: "", code: lang });
+      } else blocks.push({ kind: "code", lang, code: code.join("\n") });
       i++;
       continue;
     }

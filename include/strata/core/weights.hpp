@@ -27,6 +27,8 @@
 // logits.  Python wrote the manifest and already parses it correctly.
 #pragma once
 
+#include "strata/kernels/q6k_rows.hpp"
+
 #include <cstdint>
 #include <map>
 #include <set>
@@ -96,11 +98,20 @@ struct WeightRef {
 };
 
 /// native_dense.cpp: a hyper-connection weight (hc_{attn,ffn}_{down,up,inject}) may be
-/// served from the GGUF's own Q8_0 blocks instead of the pack's BF16 copy.  These two say which and where; every
-/// reader of those weights goes through them, so the two forms cannot be mixed up.
+/// served from the GGUF's own Q8_0 blocks (or, an up matrix, its Q6_K ones: q6k_rows.hpp) instead of the pack's BF16
+/// copy.  These say which and where; every reader of those weights goes through them, so the forms cannot be mixed up.
 inline bool hc_q8(const WeightRef* w) { return w->native_data != nullptr && w->native_type == 8; }
+inline bool hc_q6(const WeightRef* w) {
+    return w->native_data != nullptr && w->native_type == strata::kernels::kQ6KRows;
+}
+inline bool hc_native(const WeightRef* w) { return hc_q8(w) || hc_q6(w); }
 inline const uint16_t* hc_bytes(const WeightRef* w) {
-    return static_cast<const uint16_t*>(hc_q8(w) ? w->native_data : w->data);
+    return static_cast<const uint16_t*>(hc_native(w) ? w->native_data : w->data);
+}
+/// Whether the fused read takes the three of a group as they are served: all in BF16, or down and inject in Q8_0 and up
+/// in Q8_0 or Q6_K.
+inline bool hc_one_form(const WeightRef* down, const WeightRef* up, const WeightRef* inject) {
+    return !hc_q6(down) && !hc_q6(inject) && hc_native(up) == hc_q8(down) && hc_q8(inject) == hc_q8(down);
 }
 
 struct LoadReport {
