@@ -1,8 +1,9 @@
 ## Highlights
 
-- Every engine is faster on an 8 GB laptop, and Mistral 5 Nano writes twice as fast on an RTX 50
-- llama.cpp is the second engine, for models Mantissa has none for or when you choose it, and tunes itself for your PC
-- Gemma 4 26B-A4B and GLM-4.7-Flash now run in Mantissa for Windows
-- A new look, and a model picker with quant, drafter and images together
-- In the chat: diagrams, questions with options, answer versions and drafts
-- AgentionAI's Gyro quants of Qwen4, Inkling 2 Mini and Mistral 5 Nano
+- Notifications for finished answers work again in the Windows app, even after a Block
+- The Models page marks the Qwen4 35B A3B quant recommended for your PC
+- Mistral 5 Nano in ISTA-DASLab's GSQ-RCO IQ2_XXS, the file for faster code
+- Tune for this PC is offered where it may help, now for GLM-4.7-Flash and the other mixture-of-experts models too
+- Fixes in the chat: answers no longer written twice after a pasted text, code blocks and cards drawn right
+
+New in 2.2.0: faster engines, llama.cpp as the second engine, Gemma 4 and GLM-4.7-Flash on Windows, and a new look.

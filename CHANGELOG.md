@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
+## 2.2.1 (2026-12-28)
 
 **Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
 notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
@@ -26,6 +26,15 @@ in the corner offers the tuning and says about how long it takes on this PC. Tun
 nothing starts before you confirm it there.
 - **GLM-4.7-Flash and the other mixture-of-experts models can be tuned**, as Gemma 4, whose engine they run on.
 - **Mistral 5 Nano no longer shows Tune for this PC**, which ended in an error: its engine has no settings to measure.
+
+**Qwen4 35B A3B in UD-IQ4_XS writes about 6% faster** on an RTX 5070 Laptop 8 GB: some of its weights are read as the file
+has them, UD-IQ3_S's too, instead of from a copy twice the size, and the VRAM saved holds more experts.
+
+**In the chat:**
+- A text pasted or attached no longer makes the model write its answer twice when a word in it looks like a request.
+- A command written on a code block's first line shows as code, where the block came out empty.
+- Code inside steps takes the whole width, and a card's sentence with a colon stays a sentence.
+- The messages and the message box keep the same edges when the chat scrolls.
 
 ## 2.2.0 (2026-12-24)
 
