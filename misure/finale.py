@@ -43,7 +43,8 @@ BRANCH = "claude/project-thread-qu6f41"
 CHECKS = {"nuovo": ("head2_parity", "gyro_experts_parity", "dense_tc_parity"), "prova": ("sampler_parity", "resident_plan_parity", "head2_parity", "shared_short_parity", "dense_tc_parity", "fused_gr_q8_parity", "expert_cache_lend_test", "qsa_scores_multi_parity"),
           "pulito": ("sampler_parity", "resident_plan_parity", "head2_parity", "gyro_experts_parity", "dense_tc_parity", "fused_gr_q8_parity", "expert_cache_lend_test", "qsa_scores_multi_parity", "tq_native_test")}
 CHECKS["bozza"] = CHECKS["nuovo"]   # (the 2.2.0 draft's engine, PR 241)
-EXTRA = {"prova": ("tq_banco", "cache_banco", "cpu_banco", "pdl_banco", "cache_sim")}
+CHECKS["hc6"] = CHECKS["scambi"] = ("fused_gr_q8_parity", "sampler_parity", "expert_cache_lend_test", "resident_plan_parity")   # (28 December: ab0e4d78, 97331931)
+EXTRA = {"prova": ("tq_banco", "cache_banco", "cpu_banco", "pdl_banco", "cache_sim"), "hc6": ("fused_gr_bench",)}
 T0 = time.time()
 
 
