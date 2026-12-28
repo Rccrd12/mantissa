@@ -52,8 +52,8 @@ static std::vector<Core> cores() {
     std::stable_sort(v.begin(), v.end(), [](const Core& a, const Core& b) { return a.cls > b.cls; });
     return v;
 }
-enum Mode { FREE, HIQOS, SETS, PIN };
-static const char* mode_name[] = {"free", "free, HighQoS", "preferred (CPU sets)", "pinned"};
+enum Mode { FREE, HIQOS, SETS, PIN, SAVING };   // (SAVING: the engine's on a laptop, NEMO_CPU_PLACE=3)
+static const char* mode_name[] = {"free", "free, HighQoS", "preferred (CPU sets)", "pinned", "saving power"};
 // mode of the calling thread, the k-th of n
 static void place(Mode m, const std::vector<Core>& c, int k, int n) {
 #if defined(_WIN32)
@@ -63,6 +63,7 @@ static void place(Mode m, const std::vector<Core>& c, int k, int n) {
     THREAD_POWER_THROTTLING_STATE q{};
     q.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
     q.ControlMask = m == FREE ? 0 : THREAD_POWER_THROTTLING_EXECUTION_SPEED;   // (state 0: never slowed to save power)
+    q.StateMask = m == SAVING && k > 0 ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0;   // (not the thread that drives the GPU)
     SetThreadInformation(t, ThreadPowerThrottling, &q, sizeof q);
     if (m == PIN) SetThreadAffinityMask(t, 1ull << c[k % c.size()].id);
     if (m == SETS) {
@@ -188,7 +189,7 @@ int main(int argc, char** argv) {
     std::printf("\n%-22s %7s | %10s %10s | %s\n", "threads", "count", "us/expert", "ms/token", "cores the pieces ran on, by class");
     for (int order = 0; order < 2; ++order)
         for (int nt : {4, 6, 8, 10, 12, 14})
-            for (Mode m : {FREE, HIQOS, SETS, PIN}) {
+            for (Mode m : {FREE, HIQOS, SETS, PIN, SAVING}) {
                 if (nt > (int) cs.size()) continue;
                 Pool pool(nt);
                 {   // each thread to its place: one item each, waiting for one another
