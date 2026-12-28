@@ -60,6 +60,8 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 
 The answers start with the thinking, which takes most of the 600 tokens. Gemma 4 drafts with its MTP in both engines; with GLM neither uses one. Mantissa also guesses from text that repeats, with both models. The expert caches start empty, where the app starts from the experts of your last chats. Speeds move by 10-18% from one session to the next, so compare only within the table. Qwen3-30B-A3B and Flint 1.1 aren't measured against other engines yet, and the MoE engine's files say "not measured by Mantissa".
 
+Gemma 4 guesses four texts as well as in llama.cpp, with a perplexity of 11.11 in both. Its KL divergence from llama.cpp with the experts on the CPU is 0.0104, against 0.0083 for llama.cpp's own expert cache (2026-12-28, [the measurement](../../bench/kld.md#measured-2026-12-28)).
+
 ## What doesn't run, and why
 
 | What | Why |

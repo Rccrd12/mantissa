@@ -104,6 +104,13 @@ The speed costs next to no accuracy. On the same Qwen4 GSQ-RCO IQ3_XXS file, bot
 
 <p align="center"><a href="bench/kld.md"><img src="assets/qwen4-kld-vs-llama.svg" width="860" alt="KL divergence on Qwen4-35B-A3B with a 4-bit KV cache, in nats, over four texts. From llama.cpp with an F16 cache on the same IQ3_XXS file: Mantissa 0.0289, llama.cpp 0.0252. From the larger UD-Q4_K_XL: IQ3_XXS 0.151 in Mantissa and 0.149 in llama.cpp, Gyro-M-fast 0.243"></a></p>
 
+**Mistral and Gemma guess the next word as well as in llama.cpp.** The perplexity over the same four texts is 6.72 in both engines for Mistral 5 Nano (ISTA-DASLab's GSQ-RCO IQ2_XXS) and 11.11 in both for Gemma 4 26B (UD-Q4_K_XL). The single probabilities still move a little. From llama.cpp with its experts on the CPU, the KL divergence is:
+
+| File | Mantissa | llama.cpp with its expert cache |
+|---|---:|---:|
+| Mistral 5 Nano, GSQ-RCO IQ2_XXS | 0.0092 | 0.0022 |
+| Gemma 4 26B, UD-Q4_K_XL | 0.0104 | 0.0083 |
+
 **[How it was measured →](bench/kld.md)**
 
 ## Models
