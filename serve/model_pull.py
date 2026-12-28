@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import mantissa_quants as Q  # noqa: E402  (tools/) the quants the setup offers
+import pc_fit  # noqa: E402  (tools/) whether a file suits this PC
 
 from serve import models  # noqa: E402
 # the setup's progress line: "12.3 / 96.5 GB (13%) · 40 MB/s · 4 files at once"
@@ -124,13 +125,45 @@ def recommended_qwen(cfg: dict | None = None) -> str | None:
         return None
 
 
+def short_of(family: str, gb: float | None, root: Path, cfg: dict | None = None, experts_gib: float | None = None) -> str | None:
+    """What to know before downloading a file on this PC (pc_fit.warning): its RAM, the GPUs `cfg` runs on, else its
+    largest, and the drive of the models folder; None when it suits, or they can't be read."""
+    gpus = [g for g in _nvidia_gpus() if not g.get("unified_memory")]
+    own = [g for g in gpus if g["index"] in models.gpus_of(cfg or {})] or sorted(gpus, key=lambda g: g["vram_gb"])[-1:]
+    if not own or not (gb or experts_gib):
+        return None
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        import mantissa
+        ram, vram = mantissa.mem_gb()[0], sum(g["vram_gb"] for g in own)
+        if pc_fit.warning(family, gb, ram, vram, experts_gib) is None:
+            return None
+        where = ((cfg or {}).get("installer") or {}).get("models_dir") or next(iter(models.models_dirs(root)), root)
+        return pc_fit.warning(family, gb, ram, vram, experts_gib, pc_fit.drive_kind(Path(where)))
+    except (Exception, SystemExit):  # noqa: BLE001 - a nicety: the download goes on without it
+        return None
+
+
+def _qwen_experts(ident: str) -> float | None:
+    """The GiB of experts of one of the setup's Qwen4 quants, None when its manifest doesn't say."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        import mantissa
+        return mantissa.qwen_entry(ident).get("experts_gib")
+    except (Exception, SystemExit):  # noqa: BLE001
+        return None
+
+
 def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_sizes: dict | None = None,
             setting_up: str | None = None) -> list:
     """The models the setup can download: [{"id" (the setup's --model id), "family", "name" (as users see it), "group"
     ("other": the files the setup offers, by their makers), "by", "note", "installed" (a config here runs it),
     "size_gb" (None when the setup tells it at its start), "key" (the setup's own), "choices" (the drafters and images it
     can be set up with, as models.choices says them), "parts" (GB of each: "model", "mtp", "images"), "have" (the parts
-    already on this PC), "recommended" (the quant of Qwen4 the setup recommends for this PC)}].  cfg: the running model's config; ccs: the NVIDIA GPUs' compute capabilities (None: read);
+    already on this PC), "recommended" (the quant of Qwen4 the setup recommends for this PC), "warn" (short_of's, or
+    None)}].  cfg: the running model's config; ccs: the NVIDIA GPUs' compute capabilities (None: read);
     setting_up: the id the download running sets up (not installed until it ends)."""
     have = set()
     for p in models.config_paths(root):
@@ -184,6 +217,7 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
             c["parts"] = {"model": MODEL_GB[c["id"]], **{k: extras[k][0] if k in extras else None for k in ("mtp", "images")}}
             c["choices"] = {"draft": ["mtp", "none"] if "mtp" in extras else [], "images": "images" in extras}
         c["have"] = here.get(c["family"], [])
+        c["warn"] = short_of(c["family"], c["parts"]["model"], root, cfg, _qwen_experts(c["id"]) if c["family"] == "qwen" else None)
     return out
 
 

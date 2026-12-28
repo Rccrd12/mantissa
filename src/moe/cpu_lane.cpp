@@ -5,6 +5,7 @@
 #include <chrono>
 
 #include "strata/artifact/dequant.hpp"
+#include "strata/platform/cpu_threads.hpp"
 #include "../kernels/cpu/tq_rows.hpp"
 
 #include <algorithm>
@@ -890,53 +891,9 @@ int Pool::take(unsigned g, int) {
         if (next_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) return i;
     }
 }
-int perf_cores() {
-#if defined(_WIN32)
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) return 0;
-    std::vector<char> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
-        return 0;
-    int top = -1, n = 0, all = 0;
-    for (const char* p = buf.data(); p < buf.data() + len;) {
-        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-        if (e->Relationship == RelationProcessorCore) {
-            const int eff = (int) e->Processor.EfficiencyClass;
-            ++all;
-            if (eff > top) { top = eff; n = 1; }
-            else if (eff == top) ++n;
-        }
-        p += e->Size;
-    }
-    return n < all ? n : 0;   // (one class of cores: not a hybrid CPU)
-#else
-    return 0;
-#endif
-}
-int lane_threads() {
-    const int half = std::max(1, (int) std::thread::hardware_concurrency() / 2);
-#if defined(_WIN32)
-    const int fast = perf_cores();
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
-    std::vector<char> buf(len);
-    if (fast == 0 || len == 0 ||
-        !GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
-        return half;
-    KAFFINITY l3 = 0;   // (group 0: a hybrid CPU has no more processors than one group holds)
-    int in_l3 = 0;
-    for (const int pass : {0, 1})
-        for (DWORD at = 0; at < len;) {
-            const auto* i = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) (buf.data() + at);
-            if (pass == 0 && i->Relationship == RelationCache && i->Cache.Level == 3) l3 |= i->Cache.GroupMask.Mask;
-            if (pass == 1 && i->Relationship == RelationProcessorCore) in_l3 += (i->Processor.GroupMask[0].Mask & l3) != 0;
-            at += i->Size;
-        }
-    return in_l3 > fast ? fast + (in_l3 - fast) / 2 : half;
-#else
-    return half;
-#endif
+int lane_threads(int share) {
+    static const strata::platform::CpuCores cores = strata::platform::cpu_cores();
+    return strata::platform::lane_threads(cores, share);
 }
 namespace {
 #if defined(_WIN32)

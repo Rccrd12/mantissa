@@ -25,7 +25,22 @@ do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
 in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
 nothing starts before you confirm it there.
 - **GLM-4.7-Flash and the other mixture-of-experts models can be tuned**, as Gemma 4, whose engine they run on.
-- **Mistral 5 Nano no longer shows Tune for this PC**, which ended in an error: its engine has no settings to measure.
+- **Qwen4 is offered it on an RTX 20, 30 or 40**, where its engine doesn't share the missing experts with the PCIe link by
+  itself.
+- **Mistral 5 Nano can be tuned**: its CPU threads, also on the Models page.
+
+**Each engine picks its CPU threads from the CPU.** Until now some numbers were those of one laptop, a Core Ultra 9 285H.
+Mistral 5 Nano took 8 threads on every PC: it now takes the fast cores and a quarter of the efficiency ones, or every core
+of a CPU without them. Gemma 4 and the MoE engine no longer leave half of a CPU without Hyper-Threading unused, 5 threads
+instead of 3 on a Core i5-9400F. Qwen4 counts the fast cores of every hybrid CPU. The laptop keeps the counts it had; the
+others are worked out from its measures, not measured.
+
+**A file too big for the PC says so before the download**, on the Models page, in Add a model and in the setup: slower,
+much slower from a hard disk or a SATA SSD, or that it may not start, with the RAM or VRAM it needs.
+
+**`MANTISSA_LINK=1`** lets Qwen4 share the missing experts with the PCIe link on cards before the RTX 50 too. It is off by
+default there until it is measured: `.github/gpu-older-cards.sh` does it on a rented card, with Mistral 5 Nano's
+`NEMO_STEP=1`.
 
 ## 2.2.0 (2026-12-24)
 

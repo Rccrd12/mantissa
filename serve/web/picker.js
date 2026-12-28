@@ -203,8 +203,8 @@ function actionOf(g, p) {
   if (pulling(P)) return {word: need == null ? "Load" : "Download", off: true, note: "Waits for the download running."};
   if (need != null) {
     const what = it.get.model ? `${it.name}` : [p.draft === "mtp" && it.get.mtp != null ? "MTP" : null, p.images && it.get.images != null ? "the image encoder" : null].filter(Boolean).join(" and ");
-    return {word: gb(need) ? `Download ${gbText(gb(need))}` : "Set it up", icon: "download", run: () => getPick(p), warn: !!mine,
-            note: mine ? `It stopped: ${mine.error}` : it.get.model ? "Then load it from here." : `Adds ${what}, then load it from here.`};
+    return {word: gb(need) ? `Download ${gbText(gb(need))}` : "Set it up", icon: "download", run: () => getPick(p), warn: !!mine || !!(it.get.model && it.c.warn),
+            note: mine ? `It stopped: ${mine.error}` : it.get.model ? it.c.warn || "Then load it from here." : `Adds ${what}, then load it from here.`};
   }
   if (p.onLlama && it.llama && S.engines && !S.engines.llama.installed) {   // (llama.cpp itself first)
     const st = llamaState(), failed = st && st.state === "failed";
@@ -251,7 +251,7 @@ function QuantList({g, p, small}) {
     if (x.m && x.m.running && !MS.restart) return html`<span class="pick-tag is-on">In use</span>`;
     if (!x.ok) return html`<span class="pick-tag is-warn">${x.m ? (/^its model files/.test(x.why || "") ? "Files missing" : "Incomplete") : "Not set up"}</span>`;
     if (mine(x)) return html`<span class="pick-tag">${pullPct(P) != null ? `${Math.round(pullPct(P))}%` : "Downloading…"}</span>`;
-    if (!x.m && !x.q) return html`<${Icon} name="download" sm cls="pick-get"/>`;
+    if (!x.m && !x.q) return html`${x.c.warn && !x.best ? html`<span class="pick-tag is-warn" title=${x.c.warn}>${x.c.warn.split(/ on this PC:|: /)[0]}</span>` : null}<${Icon} name="download" sm cls="pick-get"/>`;
     return x.m && x.m.used && !small ? html`<span class="pick-tag">used ${relTime(x.m.used * 1000).replace("Yesterday", "yesterday")}</span>` : null;
   };
   const row = ({x}) => html`<span class="pick-row__text"><code title=${(x.m && x.m.source) || undefined}>${x.name}</code>${x.by && !small ? html`<small>by ${x.by}</small>` : null}</span>

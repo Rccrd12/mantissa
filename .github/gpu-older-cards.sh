@@ -1,0 +1,131 @@
+#!/bin/bash
+# What a rented RTX 30 or RTX 40 decides, in one command: the choices Mantissa was only ever measured for on an RTX 50.
+#
+#     git clone --branch BRANCH https://github.com/Rccrd12/mantissa && cd mantissa && bash .github/gpu-older-cards.sh
+#
+# The machine: Linux with an NVIDIA GPU of 8 GB or more, 32 GB of RAM (48 is better), 150 GB free on an SSD, a desktop
+# CPU if there is a choice.  As root in a container it installs what is missing, CUDA's compiler included.
+#   LIST         the models, in this order: mistral qwen moe inkling (all by default; the most is decided by the first two)
+#   VRAM_CAP_GB  the card used as one of that much VRAM.  By default a card over 10 GB is measured whole, then as 8 GB
+#   ROUNDS       how many times the arms take turns (3)
+# About two hours, half of them downloads and builds; what is done is not done again when it is started a second time.
+# $1: the folder for the results (default ~/mantissa-older).  summary.md there is what to send back: each table ends in
+# what its row says.  What it decides:
+#   mistral: NEMO_STEP=1 (a token as one CUDA graph, twice as fast on an RTX 5070 Laptop) on by default before the RTX 50?
+#   qwen:    MANTISSA_LINK=1 (missed experts shared with the PCIe link) on by default there, with the MTP and DFlash 2?
+#   all:     are the CPU threads the engines pick right for this CPU (Tune for this PC finds nothing better)?
+set -uo pipefail
+cd "$(dirname "$0")/.."
+OUT=${1:-$HOME/mantissa-older}
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+S=$OUT/summary.md
+: > "$S"
+say() { echo "$@" | tee -a "$S"; }
+MODELS=${MODELS_DIR:-$HOME/mantissa-models}
+mkdir -p "$MODELS"
+
+# 1. what the builds need
+if [ "$(id -u)" = 0 ] && command -v apt-get > /dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  { apt-get update -qq && apt-get install -y -qq build-essential cmake git curl python3-venv python3-pip util-linux; } > "$OUT/apt.log" 2>&1 ||
+    say "apt-get failed ($OUT/apt.log): the builds may miss something"
+fi
+export PATH=/usr/local/cuda/bin:$PATH
+if ! command -v nvcc > /dev/null; then              # (NVIDIA's wheels, as .github/workflows/engine-build.yml)
+  CV=$HOME/mantissa-cuda
+  [ -x "$CV/bin/pip" ] || python3 -m venv "$CV"
+  "$CV/bin/pip" install --quiet nvidia-cuda-nvcc==13.5.79 nvidia-cuda-crt==13.5.79 nvidia-nvvm==13.5.79 \
+    nvidia-cuda-runtime==13.5.76 nvidia-cuda-cccl nvidia-cublas > "$OUT/cuda.log" 2>&1
+  CU=$(ls -d "$CV"/lib/python3*/site-packages/nvidia/cu13 2> /dev/null | head -1)
+  [ -n "$CU" ] || { say "CUDA's compiler could not be installed: $(tail -1 "$OUT/cuda.log")"; exit 1; }
+  for l in cudart cublas cublasLt; do ln -sf "lib$l.so.13" "$CU/lib/lib$l.so"; done
+  ln -sfn lib "$CU/lib64"
+  export PATH=$CU/bin:$PATH LD_LIBRARY_PATH=$CU/lib:${LD_LIBRARY_PATH:-}
+fi
+
+# 2. this machine
+q() { nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits | head -1; }
+GPU=$(q name) CC=$(q compute_cap | tr -d ' .') MIB=$(q memory.total)
+[ -n "$GPU" ] || { say "no NVIDIA GPU here"; exit 1; }
+say "# Mantissa on $GPU"
+say ""
+say "- commit $(git rev-parse --short HEAD), $(date -u +%Y-%m-%d), driver $(q driver_version), $(nvcc --version | grep -o 'release [0-9.]*')"
+say "- $MIB MiB of VRAM, compute capability $CC, PCIe $(q pcie.link.gen.max) x$(q pcie.link.width.max)"
+say "- $(lscpu | sed -n 's/^Model name: *//p' | head -1), $(nproc) threads here, $(free -g | awk '/^Mem/ {print $2}') GiB of RAM, $(df -h --output=avail "$MODELS" | tail -1 | tr -d ' ') free"
+[ "$CC" -lt 120 ] || say "- an RTX 50 or newer: these choices are on by default here, so this run decides nothing"
+if nvcc -O2 -std=c++17 -arch=native tools/hw_bandwidth.cu -o "$OUT/hw_bandwidth" -lpthread > "$OUT/hw_bandwidth.log" 2>&1; then
+  { echo '```'; "$OUT/hw_bandwidth" 2>&1; echo '```'; } | tee -a "$S"
+fi
+
+# 3. llama.cpp, the reference: the release the guides compare with, for this card, built while the first model downloads
+LL=$HOME/llama-b13654
+( [ -x "$LL/build/bin/llama-server" ] || { rm -rf "$LL"; git clone -q --depth 1 --branch b13654 https://github.com/ggml-org/llama.cpp "$LL" &&
+  cmake -S "$LL" -B "$LL/build" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="$CC" -DLLAMA_CURL=OFF \
+    -DLLAMA_BUILD_TESTS=OFF && cmake --build "$LL/build" --target llama-server -j "$(nproc)"; } ) > "$OUT/llama-build.log" 2>&1 &
+LPID=$!
+
+BPID=
+trap '[ -z "$BPID" ] || kill "$BPID" 2> /dev/null; kill "$LPID" 2> /dev/null; echo; echo "The results: $S"' EXIT
+GSQ=$(python3 -c 'import sys; sys.path.insert(0, "tools"); import mantissa_quants as Q; print(Q.QWEN4_GSQ)')
+
+one() {   # the model, the pass's name
+  local m=$1 pass=$2 flag arms cf t0 dir=$OUT/$2/$1
+  mkdir -p "$dir"
+  case $m in
+    mistral) flag=(--model mistral-5-nano)
+             arms=(--arm "today" --arm "graphs NEMO_STEP=1" --arm "graphs-no-link NEMO_STEP=1 NEMO_LINK=0") ;;
+    qwen)    flag=(--qwen-quant "$GSQ")
+             arms=(--arm "mtp draft=mtp" --arm "mtp-link draft=mtp MANTISSA_LINK=1"
+                   --arm "dflash2 draft=dflash2" --arm "dflash2-link draft=dflash2 MANTISSA_LINK=1") ;;
+    moe)     flag=(--gemma4-quant UD-Q4_K_XL)
+             arms=(--arm "today" --arm "gpu-only --cpu-threads 0") ;;
+    inkling) flag=(--inkling-quant UD-Q4_K_XL)
+             arms=(--arm "today") ;;
+    *) say "$m: not one of mistral qwen moe inkling"; return ;;
+  esac
+  say ""
+  say "## $m, $pass"
+  say ""
+  t0=$(date +%s)
+  touch "$dir/.start"
+  ./mantissa.sh --setup --yes --plain --download-model --no-start --no-vision --no-tune-pc --drafting on --models-dir "$MODELS" \
+    "${flag[@]}" > "$dir/setup.log" 2>&1
+  local rc=$?
+  cf=$(find . -maxdepth 1 -name 'mantissa-*.json' -newer "$dir/.start" -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2)
+  if [ $rc -ne 0 ] || [ -z "$cf" ]; then
+    say "The setup failed (exit $rc):"
+    { echo '```'; grep -v '^\s*$' "$dir/setup.log" | tail -8; echo '```'; } | tee -a "$S"
+    return
+  fi
+  say "Set up in $(( $(date +%s) - t0 )) s."
+  if [ -n "$LPID" ]; then wait "$LPID"; LPID=; fi      # (never a build beside a measure)
+  local ref=()
+  [ -x "$LL/build/bin/llama-server" ] && ref=(--llama "$LL/build/bin/llama-server")
+  .venv/bin/python tools/card_arms.py "$cf" --out "$dir" --rounds "${ROUNDS:-3}" "${ref[@]}" "${arms[@]}" 2>&1 | tee "$dir/arms.log"
+  if [ -f "$dir/summary.md" ]; then cat "$dir/summary.md" >> "$S"; else say "The arms did not run:"; tail -5 "$dir/arms.log" >> "$S"; fi
+  timeout 1500 .venv/bin/python tools/calibrate.py "$cf" > "$dir/tune.log" 2>&1
+  say "Tune for this PC (exit $?):"
+  { echo '```'; grep -E '^    |"settings"|"--' "$dir/tune.log" | cut -c1-160 | tail -20; echo '```'; } | tee -a "$S"
+}
+
+run_pass() {   # the pass's name, its VRAM in GB ("": the whole card)
+  if [ -n "$2" ]; then
+    nvcc -O2 -arch=native .github/vram-ballast.cu -o "$OUT/ballast" > "$OUT/ballast.log" 2>&1 || { say "the ballast did not build"; return; }
+    "$OUT/ballast" "$2" > "$OUT/ballast.txt" 2>&1 &
+    BPID=$!
+    sleep 5
+    say ""
+    say "As a card of $2 GB: $(cat "$OUT/ballast.txt")"
+    export MANTISSA_TEST_VRAM_GB=$2
+  fi
+  for m in ${LIST:-mistral qwen moe inkling}; do one "$m" "$1"; done
+  if [ -n "$BPID" ]; then kill "$BPID"; wait "$BPID" 2> /dev/null; BPID=; unset MANTISSA_TEST_VRAM_GB; fi
+}
+
+if [ -n "${VRAM_CAP_GB:-}" ]; then
+  run_pass "${VRAM_CAP_GB}gb" "$VRAM_CAP_GB"
+else
+  run_pass whole ""
+  [ "$MIB" -le 10500 ] || run_pass 8gb 8
+fi

@@ -24,6 +24,11 @@ if [ "$PARTS" = pctune ]; then
   OUT=$OUT S=$S PY=$PY REPO_DIR=$REPO_DIR bash .github/gpu-pctune.sh
   exit $?
 fi
+# older alone: what an RTX 30 or 40 decides (.github/gpu-older-cards.sh; LIST names the models)
+if [ "$PARTS" = older ]; then
+  LIST=${LIST:-} bash .github/gpu-older-cards.sh "$OUT"
+  exit $?
+fi
 
 say "## Kernels"
 say ""

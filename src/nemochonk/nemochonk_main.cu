@@ -1186,11 +1186,11 @@ struct Engine : RowBufs {
         if (!t && required) die("missing tensor " + name);
         return t;
     }
-    // the CPU lane's threads: a hybrid CPU's P-cores only (on a Core Ultra 9 285H 6 threads made 11.5 tok/s, 8 made 10.7, 12
-    // made 9.6), else half the hardware threads
-    static int lane_threads() {
-        const int cores = g4cpu::perf_cores();
-        return env_int("NEMO_CPU_THREADS", cores > 0 ? cores : (int) std::thread::hardware_concurrency() / 2, 0, 256);
+    // the CPU lane's threads: --cpu-threads, else NEMO_CPU_THREADS, else one a core and on a hybrid CPU the fast ones and one
+    // in 4 of the others (Gyro-S on a Core Ultra 9 285H: 77.2 tok/s with 6, 81.6 with 8, 81.1 with 10)
+    int cpu_threads = -1;
+    int lane_threads() const {
+        return cpu_threads >= 0 ? cpu_threads : env_int("NEMO_CPU_THREADS", g4cpu::lane_threads(4), 0, 256);
     }
     int meta_i(const std::string& key, long dflt = -1) {
         const strata::MetaValue* v = g->get("nemochonk." + key);
@@ -4972,7 +4972,7 @@ int main(int argc, char** argv) {
     double cache_gb = -1;
     int max_ctx = 8192;
     bool serve = false, check_batch = false, check_attn = false, check_step = false, vision = false;
-    int score_from = -1, score_tail = 64, check_ckpt = 0;
+    int score_from = -1, score_tail = 64, check_ckpt = 0, cpu_threads = -1;
     std::string mtp_file;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
@@ -4989,6 +4989,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") max_ctx = std::atoi(next().c_str());
         else if (a == "--serve") serve = true;
         else if (a == "--eos") eos = parse_ids(next());
+        else if (a == "--cpu-threads") cpu_threads = std::max(0, std::min(256, std::atoi(next().c_str())));
         else if (a == "--no-cpu-lane")   // an option that is gone: a config that still gives it starts
             std::fprintf(stderr, "nemochonk: %s no longer exists, ignored (NEMO_CPU_THREADS=0 turns the CPU lane off)\n", a.c_str());
         else if (a == "--check-batch") check_batch = true;
@@ -5003,7 +5004,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "nemochonk: unknown argument %s\n"
                          "usage: mantissa-nemochonk --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
-                         "                          [--cache-gb G] [--max-context N] [--eos ID,..]\n"
+                         "                          [--cache-gb G] [--max-context N] [--cpu-threads N] [--eos ID,..]\n"
                          "                          [--score-from K [--tail N] [--check-attn | --check-step]]\n"
                          "                          [--check-ckpt D]\n"
                          "                          [--mtp HEAD.gguf] [--vision (--serve takes pictures: GENI requests, "
@@ -5018,6 +5019,7 @@ int main(int argc, char** argv) {
     e.max_ctx = std::max(16, max_ctx);
     e.mtp_path = mtp_file;
     e.serving = serve;
+    e.cpu_threads = cpu_threads;
     e.load(model, cache_gb);
     if (const char* v = std::getenv("NEMO_DISK_BENCH"); v != nullptr && v[0] == '1') {
         e.disk_bench();
@@ -5333,8 +5335,9 @@ int main(int argc, char** argv) {
         if (img_pad < 0) die("--vision: the vocabulary has no [IMG] token");
     }
     std::printf("INFO engine=nemochonk engine_kind=nemochonk model=%s ctx=%d experts_cached=%d cpu_lane=0 mtp=%d "
-                "lookup=0 arch=nemochonk arch_checked=1%s\n",
-                mname.c_str(), e.max_ctx, e.n_slots, e.mtp ? 1 : 0, vision ? " vision=on vision_lend=0" : "");
+                "lookup=0 arch=nemochonk arch_checked=1 cpu_threads=%d%s\n",
+                mname.c_str(), e.max_ctx, e.n_slots, e.mtp ? 1 : 0, e.pool ? e.pool->size() : 0,
+                vision ? " vision=on vision_lend=0" : "");
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
     std::mutex qm;

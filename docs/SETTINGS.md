@@ -109,7 +109,7 @@ GPU) measures the decode speed with a few values of the settings that depend on 
   defaults put the drafter before back.
 - **Gemma 4 and other mixture-of-experts models:** the CPU lane on or off (`--cpu-threads 0`), `--mtp-min-p` and the
   lane's threads.
-- **Inkling:** `--threads`.
+- **Inkling and Mistral 5 Nano:** the CPU threads (`--threads`, `--cpu-threads`).
 - **A model on llama.cpp:** by itself, see [below](#a-model-on-llamacpp).
 
 Each value is measured beside the default, prompt by prompt, the two taking turns at going first. A value is kept only when it beats the default in every
@@ -420,6 +420,8 @@ still read whole. `MANTISSA_HEAD2=0` reads it whole.
 expert outside the VRAM. Each window now sends some of them to the GPU, as many as let the CPU and the link end together
 by what each was measured to take, and none where that would save less than sending costs, as in most prose. It needs an
 RTX 50 and every expert in RAM; `--pcie-frac` sets a fixed share instead, and `MANTISSA_LINK=0` leaves them all to the CPU.
+`MANTISSA_LINK=1` turns it on for an RTX 20, 30 or 40 too, where it was never measured: there the CPU computes them all by
+default, and Tune for this PC finds a fixed share.
 
 **A conversation's memory grows with the text (Qwen4, in the app and its server).** With a context above 16K and the expert
 cache on auto, the K/V and the indexer's keys take VRAM for the text there is instead of the whole context, and the rest

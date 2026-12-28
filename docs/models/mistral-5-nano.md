@@ -145,7 +145,7 @@ The setup turns it on, and Drafting on the Models page turns it off. By hand it 
 
 The engine reads a few environment variables, through the config's `env`:
 
-- `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; the setup writes 8, the best on the laptop (6 P-cores and 8 E-cores).
+- `--cpu-threads N` in the config's `args`, CPU threads on the Models page: the CPU lane's threads. By default the engine picks them: the P-cores and a quarter of the E-cores on a hybrid CPU, 8 on the laptop (6 P-cores and 8 E-cores), where 8 was the fastest; one a core on the others. Only the laptop's were measured, and Tune for this PC finds the best on yours. `NEMO_CPU_THREADS` does the same through `env`, except for `8` and `12`, which older setups wrote on every PC: the server drops them.
 - `NEMO_BATCH`: the tokens of a prompt read in one pass, 256 by default; the setup writes 8192, the fastest on the laptop.
 - `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.
 - `NEMO_DENSE_Q=5`: the dense layers on the GPU in Q5_0 instead of Q8_0, which leaves room for twice the experts, with a perplexity 1.2-1.6% higher on code and technical prose. The config sets it; with `4` it is about 9% higher.

@@ -1,7 +1,7 @@
 """Tune the engine's hardware-dependent settings on this PC (run by hand or at the end of the setup, with a config).
 
 Some settings depend on the machine more than on the model; the defaults are right for the 8 GB laptop Mantissa is
-measured on (RTX 5070 Laptop, Core Ultra 9 285H, 32 GB), not always for another PC.  Per engine:
+measured on (RTX 5070 Laptop, Core Ultra 9 285H, 32 GB), a guess on another PC.  Per engine:
   Qwen4 (mantissa)
     --pcie-frac     the share of the experts missing from VRAM that are copied over PCIe and run on the GPU instead of
                     on the CPU.  A fast PCIe link and a slow CPU want more; a laptop's x8 link or a fast CPU want less.
@@ -17,8 +17,8 @@ measured on (RTX 5070 Laptop, Core Ultra 9 285H, 32 GB), not always for another 
                     on the laptop.
     --mtp-min-p     how sure the MTP drafter must be to add another guess.
     --cpu-threads   the lane's threads, while it stays on.
-  Inkling (mantissa-ik2)
-    --threads       its CPU threads.
+  Inkling (mantissa-ik2) and Mistral 5 Nano (mantissa-nemochonk)
+    --threads, --cpu-threads   their CPU threads.
 The per-request ones are measured through one engine (`strata_tune` keys); the thread counts need a restart per value.
 Decode speed only: the prompt path streams every expert whatever these settings say.
 
@@ -164,11 +164,11 @@ def answer_tokens(tok_s: float | None) -> int:
 def estimate_s(family: str, tok_s: float | None, load_s: float | None, drafter: bool = False) -> int | None:
     """About how long a tuning with no budget takes on a PC that writes at tok_s and loads the model in load_s; None
     when it can't say (llama.cpp's depends on what is on the GPU)."""
-    if not tok_s or not load_s or family not in ("qwen", "gemma4", "ik2"):
+    if not tok_s or not load_s or family not in ("qwen", "gemma4", "ik2", "mistral5"):
         return None
     threads, starts = 4 * 3, 1 + 4 + 1                  # (three thread counts and the default again; the model back)
     rounds = threads
-    if family != "ik2":
+    if family not in ("ik2", "mistral5"):
         values = len(PCIE_FRACS) - 1 if family == "qwen" else 1 + len(GEMMA_MTP_MIN_PS) - 1
         rounds += 2 + values * SWEEP_PAIRS * 2 + CONFIRM_ROUNDS * 2
     if drafter:
@@ -246,7 +246,8 @@ def _num(info: dict, key: str, default: float) -> float:
 def plan_for(family: str, info: dict) -> Plan:
     """Qwen4 (mantissa): the PCIe share per request, the expert pool's workers by restart.
     Gemma 4 (mantissa-gemma4): the CPU lane on or off and the MTP drafter's floor per request, the lane's threads by
-    restart (only while the lane stays on).  Inkling (mantissa-ik2): its CPU threads by restart."""
+    restart (only while the lane stays on).  Inkling (mantissa-ik2), Mistral 5 Nano (mantissa-nemochonk): their CPU
+    threads by restart."""
     tune = set(str(info.get("tune") or "").split(","))
     if family == "gemma4":
         knobs = []
@@ -260,6 +261,8 @@ def plan_for(family: str, info: dict) -> Plan:
                     restart_if=lambda chosen: chosen.get("cpu_lane", 1) != 0)
     if family == "ik2":
         return Plan(family, [], "--threads", int(_num(info, "threads", 0)) or None)
+    if family == "mistral5":
+        return Plan(family, [], "--cpu-threads", int(_num(info, "cpu_threads", 0)) or None)
     knobs = [Knob("pcie_frac", "PCIe share", _num(info, "pcie_frac", 0.55), PCIE_FRACS,
                   lambda v: {"--pcie-frac": f"{v:.2f}"})]
     return Plan("qwen", knobs, "--pool-workers", int(_num(info, "pool_workers", 0)) or None, "CPU workers")
@@ -925,6 +928,7 @@ DEFAULTS = {
     "qwen": {"--pcie-frac": None, "--spec-min-p": None, "--pool-workers": None},
     "gemma4": {"--cpu-threads": None, "--mtp-min-p": None},
     "ik2": {"--threads": None},
+    "mistral5": {"--cpu-threads": None},
     "llama": {"--cpu-weights": None, "--fit-target": None, "--threads": None, "--ubatch-size": None},
 }
 DEFAULTS["moe"] = DEFAULTS["gemma4"]            # (another mixture-of-experts model: the same engine)

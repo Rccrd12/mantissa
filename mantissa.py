@@ -56,6 +56,7 @@ import mantissa_import as MI  # noqa: E402  --import-model: model files download
 import mantissa_names as N  # noqa: E402  the settings' names users see (MANTISSA_*) and the older ones the code reads
 import mantissa_privacy as P  # noqa: E402  --report and --bench: no user's or PC's name, API key or token in what people post
 import mantissa_quants as Q  # noqa: E402  the models' names users see and each config's family
+import pc_fit as PF  # noqa: E402  the RAM, VRAM and drive a model's file wants
 
 WIN = S.WIN
 ME = "START-MANTISSA.bat" if WIN else "./mantissa.sh"      # how this is started, for the messages
@@ -339,8 +340,8 @@ MISTRAL5_MIN_CC = 75
 MISTRAL5_CONTEXTS = [8192, 16384, 32768, 65536]
 MISTRAL5_DEFAULT_CONTEXT = 32768                    # (at 64K it no longer finds a long text's first file again)
 MISTRAL5_CONFIG = "mantissa-mistral-5-nano"
-MISTRAL5_ENV = {"NEMO_CPU_THREADS": "8", "NEMO_BATCH": "8192", "NEMO_DENSE_Q": "5"}
-MISTRAL5_OLD_ENV = {"NEMO_CPU_THREADS": "12", "NEMO_BATCH": "2048"}   # (what the setup wrote before: ours, not the user's)
+MISTRAL5_ENV = {"NEMO_BATCH": "8192", "NEMO_DENSE_Q": "5"}   # (its CPU threads: the engine's own, from the CPU)
+MISTRAL5_OLD_ENV = {"NEMO_CPU_THREADS": ("8", "12"), "NEMO_BATCH": ("2048",)}   # (what the setup wrote before: ours, not the user's)
 QWEN_STEPS_NO_9 = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing",
                    7: "Preparing", 8: "Preparing"}   # (the window's steps when the speed test is left out)
 # the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,
@@ -469,15 +470,18 @@ def existing(path: Path) -> Path:
 
 
 def rotational(path: Path) -> bool:
-    """True when `path` is on a spinning disk (best effort: findmnt + lsblk; on Windows the drive's MediaType)."""
-    if WIN:
-        drive = existing(path).drive[:1]
-        return drive.isalpha() and S.out(
-            ["powershell", "-NoProfile", "-Command", "Get-PhysicalDisk | Where-Object DeviceId -eq "
-             f"(Get-Partition -DriveLetter {drive}).DiskNumber | Select-Object -ExpandProperty MediaType"]).strip() == "HDD"
-    src = S.out(["findmnt", "-no", "SOURCE", "--target", str(existing(path))]).strip().split("[")[0]
-    rota = S.out(["lsblk", "-ndo", "ROTA", src]).split() if src.startswith("/dev/") else []
-    return bool(rota) and rota[0] == "1"
+    """True when `path` is on a spinning disk (best effort: tools/pc_fit.py)."""
+    return PF.drive_kind(path) == "hdd"
+
+
+def short_of(family: str, gb: float, gpus: list, d: Path, experts_gib: float | None = None) -> None:
+    """Before a download: the warning that the file is more than this PC holds, when it is (tools/pc_fit.py)."""
+    if any(g.get("unified_memory") for g in gpus):
+        return
+    vram = sum(g["vram_gb"] for g in gpus)
+    text = PF.warning(family, gb, mem_gb()[0], vram, experts_gib)
+    if text:                                           # (the drive is asked only then: about a second on Windows)
+        warn(PF.warning(family, gb, mem_gb()[0], vram, experts_gib, PF.drive_kind(d)))
 
 
 def tool_version(exe: str) -> tuple:
@@ -2597,8 +2601,8 @@ def set_up(a, prev: dict) -> Path | None:
         return pc_tuning(a, set_up_inkling(a, of("ik2"), pc, prev))
     if family == "gemma4":
         return pc_tuning(a, set_up_gemma4(a, of("gemma4"), pc, prev))
-    if family == "mistral5":                           # (no PC tuning of its own yet)
-        return set_up_mistral5(a, of("mistral5"), pc, prev)
+    if family == "mistral5":
+        return pc_tuning(a, set_up_mistral5(a, of("mistral5"), pc, prev))
     if family in ("moe", "llama"):                     # (--add-model: another model - no PC tuning of its own yet)
         cfg_path = set_up_moe(a, {}, pc, prev)         # (llama.cpp's is by itself, once the model runs; --tune-pc: now)
         return pc_tuning(a, cfg_path) if family == "llama" and getattr(a, "tune_pc", False) else cfg_path
@@ -2723,6 +2727,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     if tier["small"] and g is None and gem is None:
         return None
     total, _ = mem_gb()
+    short = lambda fam, gb, gpus, gib=None: [w for w in (PF.warning(fam, gb, total, sum(x["vram_gb"] for x in gpus), gib),) if w]   # noqa: E731
     models = []
     if not tier["small"]:
         p = of("qwen")
@@ -2748,6 +2753,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                            "size_gb": round(float(m["download_gb"]) + extra, 1),
                            "need_gb": round(float(m["download_gb"]) + float(m.get("also_gb") or 0) + extra + 3, 1),
                            "sub": QWEN_UNSLOTH[key][0],
+                           "warnings": short("qwen", float(m["download_gb"]), pc["gpus"], m.get("experts_gib")),
                            "note": " · ".join(x for x in ("on this PC" if here else "",
                                                           "recommended for this PC" if key == rec else
                                                           "set up now" if key == before else "") if x) or None,
@@ -2789,7 +2795,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         here = inkling_on_pc(where)
         before_q = str((p.get("installer") or {}).get("quant") or "")
         rec_q = recommended_inkling_quant(total, g["vram_gb"])
-        iq = [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": INKLING_DIR,
+        iq = [{"id": k, "label": k, "size_gb": gb, "warnings": short("ik2", gb, [g]), "need_gb": round(gb + 1, 1), "sub": INKLING_DIR,
                "note": " · ".join(x for x in ("on this PC" if inkling_on_pc(where, k) else "",
                                               "recommended" if k == rec_q else "") if x) or None,
                "about": about[:1].upper() + about[1:] + ".", "memory": None, "on_pc": inkling_on_pc(where, k)}
@@ -2816,7 +2822,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         ctx = prev_ctx if prev_ctx in GEMMA4_CONTEXTS else GEMMA4_DEFAULT_CONTEXT
         where = Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0])
         before_q = str((p.get("installer") or {}).get("quant") or "")
-        gq = [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": GEMMA4_DIR,
+        gq = [{"id": k, "label": k, "size_gb": gb, "warnings": short("gemma4", gb, [gem]), "need_gb": round(gb + 1, 1), "sub": GEMMA4_DIR,
                "note": " · ".join(x for x in ("on this PC" if gemma4_on_pc(where, k) else "",
                                               "recommended" if k == GEMMA4_QUANT else
                                               "set up now" if k == before_q else "") if x) or None,
@@ -2853,6 +2859,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         "tune_label": setup_web.TUNE_LABEL, "tune_about": setup_web.TUNE_ABOUT,
         # (another model, typed on the card: tools/model_add.py - the contexts of a MoE model, and the engines here)
         "add_contexts": [{"value": c, "label": context_label(c), "note": None} for c in MOE_CONTEXTS],
+        "pc": {"ram_gib": total, "vram_gb": max(x["vram_gb"] for x in pc["gpus"])},
         "add_context": MOE_DEFAULT_CONTEXT,
         "add_families": (["qwen"] if not tier["small"] else []) + (["ik2"] if g is not None else []) +
                         (["gemma4", "moe"] if gem is not None else []) + (["llama"] if llama_here(pc) else [])})
@@ -2913,6 +2920,7 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
         models = ask_models_dir(models, gb + 1, INKLING_DIR)
     d = models / INKLING_DIR
     ok(f"model folder: {d}")
+    short_of("ik2", gb, [g], d)
     engine_step(a, pc, "mantissa-ik2", g)              # (3), 4
     gguf = inkling_model_step(a, d, quant)             # 5
     if gguf is None:
@@ -3396,6 +3404,7 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
         models = ask_models_dir(models, gb + 1, GEMMA4_DIR)
     d = models / GEMMA4_DIR
     ok(f"model folder: {d}")
+    short_of("gemma4", gb, [g], d)
     llama = engine_step(a, pc, "mantissa-gemma4", g)   # (3), 4
     gguf = gemma4_model_step(a, d, quant)              # 5
     if gguf is None:
@@ -3855,6 +3864,7 @@ def set_up_mistral5(a, prev: dict, pc: dict | None, before: dict | None = None) 
         models = ask_models_dir(models, gb + MISTRAL5_MTP_GB + MISTRAL5_MMPROJ_GB + 1, MISTRAL5_DIR)
     d = models / MISTRAL5_DIR
     ok(f"model folder: {d}")
+    short_of("mistral5", gb, [g], d)
     llama = engine_step(a, pc, "mantissa-nemochonk", g)   # (3), 4
     gguf = mistral5_model_step(a, d / quant if len(mistral5_parts(quant)) > 1 else d, quant)   # 5
     if gguf is None:
@@ -3879,6 +3889,8 @@ def write_config_mistral5(a, g: dict, gguf: Path, tok: Path, ctx: int, models: P
     sampling, effort = Q.model_defaults({"installer": inst})
     args = ["--model", str(gguf), "--max-context", str(ctx)]
     old_args = [str(x) for x in old.get("args") or []]
+    if "--cpu-threads" in old_args[:-1]:
+        args += ["--cpu-threads", old_args[old_args.index("--cpu-threads") + 1]]
     cfg = {"exe": str(MISTRAL5_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok),
            "model_name": MISTRAL5_MODEL_NAME, "gpu": [g["index"]], "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": [str(BUILD)], "port": port}
@@ -3891,7 +3903,7 @@ def write_config_mistral5(a, g: dict, gguf: Path, tok: Path, ctx: int, models: P
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if old.get(k) is not None:
             cfg[k] = old[k]
-    kept = {k: v for k, v in (old.get("env") or {}).items() if MISTRAL5_OLD_ENV.get(k) != v}
+    kept = {k: v for k, v in (old.get("env") or {}).items() if v not in MISTRAL5_OLD_ENV.get(k, ())}
     cfg["env"] = {**MISTRAL5_ENV, **kept, **parse_env(a.env)}
     if a.host:
         cfg["host"] = a.host
@@ -4341,6 +4353,8 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
         models = ask_models_dir(models, float(v.get("size_gb") or 0) + 1, folder)
     d = models / folder
     ok(f"model folder: {d}")
+    if v.get("size_gb") and v.get("experts_gib") and g:
+        short_of("moe", float(v["size_gb"]), [g], d)
     if on_llama:
         llama_step(a)                                  # (3), 4
     else:
@@ -5987,6 +6001,8 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama)                    # 4
+    if vram + total >= m["memory_gb"]:                 # (far below it: said above)
+        short_of("qwen", float(m["download_gb"]), pc["gpus"], d, m.get("experts_gib"))
     files = qwen_model_step(a, d, quant, models, qwen_extras_gb(a, pc, d, models, quant))   # 5
     while isinstance(files, str):                      # (another quant this PC has, chosen instead)
         quant = a.qwen_quant = files

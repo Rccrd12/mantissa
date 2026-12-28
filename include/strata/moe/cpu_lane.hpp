@@ -22,13 +22,9 @@ namespace strata::moe::cpu {
 /// Whether this CPU runs the AVX2 kernels (AVX2, FMA, F16C); without them the lane is off.
 bool available();
 
-/// A hybrid CPU's fastest cores (Windows: those of the highest EfficiencyClass, a Core Ultra's P-cores); 0 where all
-/// cores are alike or it can't be told.
-int perf_cores();
-/// The lane's threads when none are asked for: half the processors.  On a hybrid CPU each fast core and half the others that
-/// share the L3 with it: the same half where a fast core counts as two processors, more where it is one (a Core Ultra 9
-/// 285H's 6 + 8 / 2 = 10 instead of 8).
-int lane_threads();
+/// The lane's threads when none are asked for: a thread a core; on a hybrid CPU the fast cores and one in `share` of the
+/// others that share the L3 with them (strata/platform/cpu_threads.hpp): on a Core Ultra 9 285H, 10 with one in two.
+int lane_threads(int share = 2);
 
 /// The PC's RAM in bytes, 0 when it can't be read.
 uint64_t ram_bytes();

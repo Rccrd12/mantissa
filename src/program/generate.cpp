@@ -169,7 +169,7 @@ struct Options {
     /// candidate VRAM expert cache is computed from, and it needs no new kernels - the doorbell already
     /// publishes exactly this much to pinned memory.
     std::string dump_routing;
-    int pool_workers = 0;         ///< R2.2: 0 = "all physical cores minus the host's"; >0 overrides
+    int pool_workers = 0;         ///< R2.2: 0 = platform::pool_workers' own; >0 overrides
     /// v1.1.32: the experts straight from the model's GGUF - the hottest the GPUs leave in RAM as far as it goes, the
     /// rest read when routed.  "auto" (default): when this PC's RAM cannot hold them all; "on" / "off".
     std::string experts_from_gguf = "auto";
@@ -421,7 +421,8 @@ void usage() {
                  "                       GPU via `moe_hit_grouped_s2`.  DEFAULT 0; auto = what the free\n"
                  "                       VRAM holds\n"
                  "  --pool-workers N     R2.2: CPU expert pool worker count.  Default 0 = every physical core\n"
-                 "                       except the one the host loop spins on.  A sweep is how the pool's\n"
+                 "                       except the one the host loop spins on, fewer on a CPU with P- and\n"
+                 "                       E-cores.  A sweep is how the pool's\n"
                  "                       deviation from `cpu_s2` is attributed.\n"
                  "  --experts-from-gguf auto|on|off  a native pack without experts.bin: the experts straight from the\n"
                  "                       model GGUF - those the GPUs do not hold kept in RAM, hottest first, as far as\n"
@@ -505,6 +506,13 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
     }
     if (out.empty()) { err = "token list was empty"; return false; }
     return true;
+}
+
+// MANTISSA_LINK=1: the link takes its share of the missed experts by itself on a GPU before the RTX 50 too, where it was
+// never measured (.github/gpu-older-cards.sh measures it).
+bool link_asked() {
+    const char* e = std::getenv("MANTISSA_LINK");
+    return e != nullptr && *e != '\0' && *e != '0';
 }
 
 // The PCIe share of the missed experts for a link measured at `gbps` (Strata #485, MIT): `base` (the share measured on
@@ -2052,7 +2060,7 @@ int main(int argc, char** argv) {
     // CPU's experts, and a share of them over PCIe pays: the laptop (RTX 5070 Laptop, JSON, IQ3_XXS, --dflash2) 154 ->
     // 163 tok/s at 0.55 with the copy kernel, the CPU wait 10.5 -> 1.5 ms a window; prose and chat even.  --pcie-frac
     // sets it.
-    const bool tc_room = native_pack && !o.dflash2.empty() && strata::kernels::dense_tc_mask() != 0;
+    const bool tc_room = native_pack && !o.dflash2.empty() && (strata::kernels::dense_tc_mask() != 0 || link_asked());
     if (o.pcie_frac < 0.0 && !o.dflash2.empty() && !tc_room) {
         // --dflash2's windows run 5-8 rows: on Riccardo's RTX 5070 Laptop (round 5, the async prompt) reading a share
         // of the missed experts over PCIe cost more than computing them all on the CPU (62.0 -> 79.4 tok/s with
@@ -4056,7 +4064,7 @@ int main(int argc, char** argv) {
         // without a share of its own (--pcie-frac, DFlash 2's rule) and with every expert in RAM, each window splits its
         // missed experts between the CPU and the link by what the two take (LinkSplit)
         if (const char* e = std::getenv("MANTISSA_LINK"); (e == nullptr || *e != '0') && native_pack && !o.pcie_given && !o.pcie_auto &&
-            o.pcie_frac == 0.0 && split_drive.n <= 1 && strata::kernels::dense_tc_mask() != 0 &&
+            o.pcie_frac == 0.0 && split_drive.n <= 1 && (strata::kernels::dense_tc_mask() != 0 || link_asked()) &&
             (!from_gguf || gguf_src.resident_blobs() == g.n_layers * g.n_expert)) {
             const double bw = probe_pcie_h2d_gbps(nullptr);
             drive.d.link.gbps = 0.85 * bw;   // (a kernel reads the link a little slower than the copy engine)

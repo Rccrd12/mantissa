@@ -362,7 +362,7 @@ const fmtEst = (s) => {
 };
 
 // whether Tune for this PC has settings to measure for this model (serve/server.py's TUNED_FAMILIES)
-export const canTune = (m) => !!m && (onLlama(m) || ["qwen", "gemma4", "moe", "ik2"].includes(m.family));
+export const canTune = (m) => !!m && (onLlama(m) || ["qwen", "gemma4", "moe", "ik2", "mistral5"].includes(m.family));
 
 async function tuneModel(m) {
   if (MS.restart || isTuning()) return;
@@ -663,8 +663,8 @@ function llamaFields(m, d, s, ch, gpus) {
   ];
 }
 
-// Mistral 5 Nano's (mantissa-nemochonk: one GPU; it stops at a flag it does not know, so only --mtp is offered, its
-// other settings are environment variables; pictures through its "vision" entry)
+// Mistral 5 Nano's (mantissa-nemochonk: one GPU; it stops at a flag it does not know, so only its own are offered, the
+// others are environment variables; pictures through its "vision" entry)
 function mistral5Fields(m, d, s, ch, gpus) {
   return [
     {label: "Model", rows: [
@@ -674,11 +674,15 @@ function mistral5Fields(m, d, s, ch, gpus) {
           : "This model was set up without its image encoder."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus]},
-    ...(m.choices.draft.includes("mtp") ? [{label: "Speed", rows: [
-      html`<${Row} label="Drafting" flag="--mtp" changed=${ch("draft")}
+    {label: "Speed", rows: [
+      ...(m.choices.draft.includes("mtp") ? [html`<${Row} label="Drafting" flag="--mtp" changed=${ch("draft")}
         hint="The MTP head guesses the next tokens for the model to check. Faster on code.">
         <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, {id: "none", label: "Off"}]}
-          onChange=${(v) => setDraft({draft: v})}/><//>`]}] : []),
+          onChange=${(v) => setDraft({draft: v})}/><//>`] : []),
+      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
+        hint="Compute the experts not in VRAM. Empty: chosen from your CPU."
+        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
   ];
 }
 
@@ -703,7 +707,7 @@ function gemma4Fields(m, d, s, ch, gpus) {
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
       html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
-        hint="The threads that compute the experts not in VRAM on the CPU. 0: none, they wait for the GPU. Empty: half the CPU's."
+        hint="The threads that compute the experts not in VRAM on the CPU. 0: none, they wait for the GPU. Empty: chosen from your CPU."
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
   ];
