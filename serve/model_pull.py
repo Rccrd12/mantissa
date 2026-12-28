@@ -54,7 +54,7 @@ GEMMA4_OTHER = {"gemma-4-26b-a4b-iq2_m": ("UD-IQ2_M", 10.01), "gemma-4-26b-a4b-q
                 "gemma-4-26b-a4b-q5_k_xl": ("UD-Q5_K_XL", 21.22),
                 "gemma-4-26b-a4b-q6_k": ("UD-Q6_K", 23.17)}   # {catalog id: (quant, GB)}
 GEMMA4_EXE = ROOT / "build" / ("mantissa-gemma4.exe" if os.name == "nt" else "mantissa-gemma4")
-# Mistral 5 Nano (unsloth's GGUFs, AgentionAI's Gyro ones): where mantissa-nemochonk is (build/) and a GPU it runs on (mantissa.MISTRAL5_MIN_CC);
+# Mistral 5 Nano (unsloth's GGUFs, AgentionAI's Gyro ones, ISTA-DASLab's GSQ-RCO IQ2_XXS): where mantissa-nemochonk is (build/) and a GPU it runs on (mantissa.MISTRAL5_MIN_CC);
 # UD-IQ2_XXS a model of its own, the larger ones under it with the RAM they want (mantissa.MISTRAL5_QUANTS)
 MISTRAL5 = ("mistral-5-nano", "mistral5", "UD-IQ2_XXS", "unsloth")
 MISTRAL5_MIN_CC = 75
@@ -62,7 +62,8 @@ MISTRAL5_GB = 26.76 + 3.53 + 3.34                    # (the model, its MTP head 
 MISTRAL5_OTHER = {"mistral-5-nano-q2_k_xl": ("UD-Q2_K_XL", 38.33), "mistral-5-nano-iq3_xxs": ("UD-IQ3_XXS", 41.40),
                   "mistral-5-nano-q3_k_xl": ("UD-Q3_K_XL", 49.91), "mistral-5-nano-q4_k_xl": ("UD-Q4_K_XL", 53.38),
                   "mistral-5-nano-q8_k_xl": ("UD-Q8_K_XL", 58.02),
-                  "mistral-5-nano-gyro-s": ("Gyro-S", 23.21), "mistral-5-nano-gyro-m": ("Gyro-M", 27.43)}   # {catalog id: (quant, GB of the model alone)}
+                  "mistral-5-nano-gyro-s": ("Gyro-S", 23.21), "mistral-5-nano-gyro-m": ("Gyro-M", 27.43),
+                  "mistral-5-nano-gsq-rco-iq2_xxs": ("GSQ-RCO-IQ2_XXS", 28.14)}   # {catalog id: (quant, GB of the model alone)}
 MISTRAL5_EXE = ROOT / "build" / ("mantissa-nemochonk.exe" if os.name == "nt" else "mantissa-nemochonk")
 
 
@@ -82,22 +83,45 @@ def _offered(fam: str, key: str, ccs: list) -> bool:
     return max(ccs) >= QWEN_MIN_CC if ccs else True
 
 
-_ccs_cache: list = []
+_gpus_cache: list = []
 
 
-def _nvidia_ccs() -> list:
-    """This PC's NVIDIA compute capabilities (70 = V100), asked once a minute; [] when none is readable."""
-    if _ccs_cache and time.time() - _ccs_cache[0] < 60:
-        return _ccs_cache[1]
+def _nvidia_gpus() -> list:
+    """This PC's NVIDIA GPUs as the setup reads them (setup.gpus), asked once a minute; [] when none is readable."""
+    if _gpus_cache and time.time() - _gpus_cache[0] < 60:
+        return _gpus_cache[1]
     found = []
     try:
         sys.path.insert(0, str(ROOT))
         import setup as SU                             # (the project's setup.py: nvidia-smi)
-        found = [int(g["arch"]) for g in SU.gpus() or []]
+        found = [{**g, "arch": int(g["arch"])} for g in SU.gpus() or []]
     except Exception:  # noqa: BLE001 - no NVIDIA tools: the setup's PC check says
         found = []
-    _ccs_cache[:] = [time.time(), found]
+    _gpus_cache[:] = [time.time(), found]
     return found
+
+
+def _nvidia_ccs() -> list:
+    """This PC's NVIDIA compute capabilities (70 = V100); [] when none is readable."""
+    return [g["arch"] for g in _nvidia_gpus()]
+
+
+def recommended_qwen(cfg: dict | None = None) -> str | None:
+    """The Qwen4 quant the setup recommends for this PC (mantissa.recommended_qwen_quant: under 10 GB of VRAM
+    ISTA-DASLab's GSQ-RCO IQ3_XXS), by its RAM and the GPUs `cfg` runs on, else its largest; None when they can't be read
+    or the card is too small for Qwen4."""
+    gpus = _nvidia_gpus()
+    own = [g for g in gpus if g["index"] in models.gpus_of(cfg or {})]
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        import mantissa                                    # (the setup's own rule; nothing runs on import)
+        ram, vram = mantissa.mem_gb()[0], mantissa.qwen4_vram_gib(own or sorted(gpus, key=lambda g: g["vram_gb"])[-1:])
+        if not ram or not vram or mantissa.qwen4_tier(vram)["small"]:
+            return None
+        return mantissa.recommended_qwen_quant(ram, vram)
+    except (Exception, SystemExit):  # noqa: BLE001 - a nicety: no quant is marked
+        return None
 
 
 def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_sizes: dict | None = None,
@@ -106,7 +130,7 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
     ("other": the files the setup offers, by their makers), "by", "note", "installed" (a config here runs it),
     "size_gb" (None when the setup tells it at its start), "key" (the setup's own), "choices" (the drafters and images it
     can be set up with, as models.choices says them), "parts" (GB of each: "model", "mtp", "images"), "have" (the parts
-    already on this PC)}].  cfg: the running model's config; ccs: the NVIDIA GPUs' compute capabilities (None: read);
+    already on this PC), "recommended" (the quant of Qwen4 the setup recommends for this PC)}].  cfg: the running model's config; ccs: the NVIDIA GPUs' compute capabilities (None: read);
     setting_up: the id the download running sets up (not installed until it ends)."""
     have = set()
     for p in models.config_paths(root):
@@ -141,12 +165,14 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
                     "group": "model", "by": by, "note": "", "installed": (fam, key) in have,
                     "size_gb": round(MISTRAL5_GB, 1)})
         for oid, (q, gb) in MISTRAL5_OTHER.items():
-            maker = "AgentionAI" if q.startswith("Gyro") else by
-            out.append({"id": oid, "family": fam, "name": "Mistral 5 Nano", "quant": f"{maker} {q}", "group": "other",
-                        "by": maker, "note": "", "installed": (fam, q) in have,
+            label = Q.OTHERS.get((fam, q)) or f"{by} {q}"
+            out.append({"id": oid, "family": fam, "name": "Mistral 5 Nano", "quant": label, "group": "other",
+                        "by": label.split(" ", 1)[0], "note": "", "installed": (fam, q) in have,
                         "size_gb": round(gb + MISTRAL5_GB - 26.76, 1)})
     here = {fam: _extras_here(root, fam, cfg) for fam in EXTRAS}
+    best = recommended_qwen(cfg)
     for c in out:
+        c["recommended"] = c["family"] == "qwen" and c["id"] == best
         extras = EXTRAS.get(c["family"], {})
         if c["family"] == "qwen":                      # (its MTP drafter comes in the model's own files)
             c["key"], images = c["id"], _other_images.get(c["id"])

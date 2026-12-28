@@ -145,6 +145,11 @@ class Ledger:
                       "(MANTISSA_USAGE_PATH names another file, 'off' keeps none)", flush=True)
             self.save_failed = True
 
+    def answers(self) -> int:
+        """How many requests the running model has answered here, in every start."""
+        with self.lock:
+            return self.doc["models"][self.key].get("requests", 0)
+
     def summary(self) -> dict:
         """What /metrics carries (every second): the answers and tokens counted, for Settings' list of pages."""
         with self.lock:

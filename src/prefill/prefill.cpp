@@ -1240,11 +1240,11 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     return true;
 }
 
-// The hyper-connection weights: the pack's BF16 copy, or the GGUF's Q8_0 blocks dequantized to
+// The hyper-connection weights: the pack's BF16 copy, or the GGUF's Q8_0 or Q6_K blocks dequantized to
 // BF16 per chunk - the same BF16 values `iq_pack.py --compat-bf16` writes, so either way the product is the same.
 bool hc_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
              std::string& err) {
-    if (!core::hc_q8(w)) return bf16_proj(gm, w, X, Y, T, name, err);
+    if (!core::hc_native(w)) return bf16_proj(gm, w, X, Y, T, name, err);
     gm.native_bf16(X, w->native_type, w->native_data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0);
     return true;
 }
@@ -1829,10 +1829,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     for (size_t k = 0; k < df_targets_.size(); ++k) tap_here = tap_here || (int64_t) df_targets_[k] + 1 == l;
                 bool upmixed = false;
                 if (T >= HC_UPMIX_MIN_T && wu->ne0 == LR && wu->ne1 == D) {
-                    // the up weight in BF16: the pack's copy, or the GGUF's Q8_0 blocks dequantized
+                    // the up weight in BF16: the pack's copy, or the GGUF's blocks dequantized
                     // into the GEMM scratch as hc_proj does, the same values
                     const uint16_t* wu16 = nullptr;
-                    if (!core::hc_q8(wu)) {
+                    if (!core::hc_native(wu)) {
                         if (wu->kind == core::WeightKind::Bf16InF32 && wu->data) wu16 = (const uint16_t*) wu->data;
                     } else if (D * LR <= m.gemm.scratch_elems()) {
                         strata::kernels::dequant_bf16(wu->native_type, wu->native_data, 0, D, LR, m.gemm.scratch(), m.cs);
