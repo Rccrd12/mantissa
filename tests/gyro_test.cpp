@@ -191,6 +191,12 @@ int main() {
         std::printf("no AVX2: the row products skipped\n");
         return fails ? 1 : 0;
     }
+    for (const float* signs : {(const float*) s.data(), (const float*) nullptr}) {
+        std::vector<float> a = x, b = x;
+        strata::hadamard128(a.data(), signs, 256);
+        g4cpu::rotate(b.data(), signs, 256);
+        check(std::memcmp(a.data(), b.data(), 256 * 4) == 0, signs ? "the lane's rotation" : "  without signs");
+    }
     for (int type : {151, 150, 145, 146, 144, 147, 148, 149})
         for (int n : {768, 4096, 1152}) {
             const int rn = 33;

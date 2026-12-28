@@ -2876,7 +2876,7 @@ struct Engine : RowBufs {
                 g4cpu::rows(l.up_type, w, up_rb, 0, r1 - r0, q_lat_b[cpu[m].second[k - first[m]].first], hid[k].data() + r0);
                 if (fused) {
                     relu2(hid[k].data() + r0, r1 - r0);
-                    if (l.dn_signs_h) strata::hadamard128(hid[k].data() + r0, l.dn_signs_h + r0, r1 - r0);
+                    if (l.dn_signs_h) g4cpu::rotate(hid[k].data() + r0, l.dn_signs_h + r0, r1 - r0);
                     g4cpu::quantize_range(hid[k].data(), r0 / 256, r1 / 256, q_hid[k]);
                 }
             }
@@ -2885,7 +2885,7 @@ struct Engine : RowBufs {
         if (!fused)
             pool->run(np, [&](int k) {
                 relu2(hid[k].data(), F);
-                if (l.dn_signs_h) strata::hadamard128(hid[k].data(), l.dn_signs_h, F);
+                if (l.dn_signs_h) g4cpu::rotate(hid[k].data(), l.dn_signs_h, F);
                 g4cpu::quantize(hid[k].data(), F, q_hid[k]);
             });
         phase(2);

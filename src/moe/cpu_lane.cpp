@@ -5,6 +5,7 @@
 #include <chrono>
 
 #include "strata/artifact/dequant.hpp"
+#include "strata/artifact/hadamard.hpp"
 #include "../kernels/cpu/tq_rows.hpp"
 
 #include <algorithm>
@@ -430,6 +431,14 @@ void quantize(const float* x, int n, Q8& o) {
     o.x = x;
     if (o.blocks) quantize_blocks(x, 0, n / 32, o);
     for (int b = 0; b < n / 256; ++b) quantize_k(x, b, o);
+}
+
+void rotate(float* x, const float* signs, int n) {
+#if defined(__AVX2__)
+    strata::kernels::cpu::tq::rotate(x, signs, n);
+#else
+    strata::hadamard128(x, signs, n);
+#endif
 }
 
 // a type the 4-row kernels take (nullptr: none, or not built in)

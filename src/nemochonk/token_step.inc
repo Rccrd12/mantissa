@@ -637,7 +637,7 @@
                 for (int k = 0; k < j.n; ++k) {
                     float* h = hid[j.out[k]].data();
                     g4cpu::relu2_tanh16(h + r0, upc);
-                    if (l.dn_signs_h) strata::hadamard128(h + r0, l.dn_signs_h + r0, upc);
+                    if (l.dn_signs_h) g4cpu::rotate(h + r0, l.dn_signs_h + r0, upc);
                     g4cpu::quantize_range(h, r0 / 256, r1 / 256, q_hid[j.out[k]]);
                 }
                 ups[m].fetch_add(1, std::memory_order_release);
