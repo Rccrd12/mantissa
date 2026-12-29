@@ -3,6 +3,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include "strata/core/pinned.hpp"
+#include "strata/platform/cpu_limit.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -1584,7 +1585,7 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
     res_off_.assign((size_t) (n_layers * n_expert), kNone);
     pf_stamp_.assign((size_t) (n_layers * n_expert), -1);
     // the stagers: a quarter of the hardware threads, 2 to 8 - or, where the misses are read unbuffered (Linux), the reads at once the drive serves fastest (measured once a drive)
-    int stagers = std::clamp((int) std::thread::hardware_concurrency() / 4, 2, 8);
+    int stagers = std::clamp(strata::platform::cpus() / 4, 2, 8);
 #if defined(_WIN32)
     // unbuffered, a stager waits on its read rather than computing: the NVMe wants many reads in flight (the 16 GB
     // laptop runs: 16 stagers, Core Ultra 9 285H); the mapping's page-ins keep the count above

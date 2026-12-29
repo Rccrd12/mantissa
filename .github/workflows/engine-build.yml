@@ -45,6 +45,12 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/langfix_test.cpp -o "$RUNNER_TEMP/langfix_test"
           "$RUNNER_TEMP/langfix_test"
+      - name: The CPUs a container leaves the engines (host)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/platform/cpu_limit_test.cpp -o "$RUNNER_TEMP/cpu_limit_test"
+          "$RUNNER_TEMP/cpu_limit_test"
+          taskset -c 0 "$RUNNER_TEMP/cpu_limit_test" 1
+          docker run --rm --cpus 2 -v "$RUNNER_TEMP:/t:ro" ubuntu:24.04 /t/cpu_limit_test 2
       - name: The FP4 instructions in the Blackwell build, the software path in the others
         run: |
           for a in sm_120f sm_120 sm_86; do
