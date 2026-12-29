@@ -4529,10 +4529,10 @@ class Service:
                     return model_pull.setup_command(ident, cfg, keep_config, options)
                 return [a.replace("{model}", ident) for a in json.loads(hook)]
 
-            def add_command(source, cfg, keep_config=False):
+            def add_command(source, cfg, keep_config=False, options=None):
                 hook = os.environ.get("MANTISSA_PULL_COMMAND")
                 if not hook:
-                    return model_pull.add_command(source, cfg, keep_config)
+                    return model_pull.add_command(source, cfg, keep_config, options)
                 return [a.replace("{model}", source) for a in json.loads(hook)]
             self.puller = model_pull.Puller(self.models_root(), command, add_command)
         return self.puller
@@ -4560,7 +4560,7 @@ class Service:
                 self.looked.pop(next(iter(self.looked)))
         return out
 
-    def add_model(self, source) -> dict:
+    def add_model(self, source, options=None) -> dict:
         """Add a model: the file looked at (inspect_model's verdict, else looked at again) downloaded and set up by the
         setup (mantissa.py --add-model, model_pull.Puller.start_add), one download at a time.  Refused when it would not
         run, saying why."""
@@ -4574,7 +4574,7 @@ class Service:
         cfg = models.read(Path(self.config_path)) if self.config_path else None
         # (a file on this PC is used where it is: only its drafter and image encoder may download, sizes the setup says)
         size = None if v.get("path") else v.get("size_gb")
-        return self.pull_slot().start_add(v["source"], v["family"], cfg, size).snapshot()
+        return self.pull_slot().start_add(v["source"], v["family"], cfg, size, options).snapshot()
 
     def delete_installed(self, name) -> dict:
         """DELETE /api/delete and the Models page: the model's config and its own files (models.delete_plan
@@ -8231,7 +8231,7 @@ def make_handler(svc: Service):
                     pull = slot.current
                 elif isinstance(name, str) and "/" in name and not slot.busy():
                     # (a model by its address, as Ollama pulls hf.co/ORG/NAME:QUANT: added as the Models page does)
-                    svc.add_model(re.sub(r"^(?:https?://)?(?:hf\.co|huggingface\.co)/", "", name.strip()))
+                    svc.add_model(re.sub(r"^(?:https?://)?(?:hf\.co|huggingface\.co)/", "", name.strip()), req.get("options"))
                     pull = slot.current
                 else:
                     pull = slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None,
