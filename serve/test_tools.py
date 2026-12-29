@@ -8,6 +8,7 @@ import json
 import sys
 import threading
 import unittest
+import unittest.mock
 import urllib.request
 from pathlib import Path
 
@@ -182,7 +183,7 @@ class QwenToolTokens(ByteTokenizer):
 
 class LiteralBackticks(unittest.TestCase):
     """Exercise native markers separately from identical XML spelled out in ordinary tokens."""
-    prefixes = (r"Forecasts use WeatherGrid\`2.", 'The station tag ends in "`3".',
+    prefixes = (r"Forecasts use WeatherGrid\`2.", "It is a WeatherGrid`2.", 'The station tag ends in "`3".',
                 "Compare `RainMap`2` and `Sunshine`.")
 
     @classmethod
@@ -191,6 +192,11 @@ class LiteralBackticks(unittest.TestCase):
         cls.template = ChatTemplate(ROOT / "serve/chat_template.jinja")
 
     def answer(self, text, enabled=True, plain=None, eos=True, tools=TOOLS, **kwargs):
+        msg = anthropic_collect(self.events(text, enabled, plain, eos, tools, **kwargs))
+        return (msg["stop_reason"], "".join(b["text"] for b in msg["content"] if b["type"] == "text"),
+                [(b["name"], b["input"]) for b in msg["content"] if b["type"] == "tool_use"])
+
+    def events(self, text, enabled=True, plain=None, eos=True, tools=TOOLS, **kwargs):
         tok = self.tok
         eng = MockEngine(tok, text, max_context=8192)
         if plain:
@@ -203,16 +209,50 @@ class LiteralBackticks(unittest.TestCase):
         if enabled:
             svc.qwen_tool_call_recovery = True
         req = {"_api": "anthropic", **kwargs}
-        events = list(anthropic_events(svc, req, [1], False, tools, 4096, threading.Event()))
-        msg = anthropic_collect(events)
-        return (msg["stop_reason"], "".join(b["text"] for b in msg["content"] if b["type"] == "text"),
-                [(b["name"], b["input"]) for b in msg["content"] if b["type"] == "tool_use"])
+        return list(anthropic_events(svc, req, [1], False, tools, 4096, threading.Event()))
 
     def test_native_call_after_literal_tick(self):
         for prefix in self.prefixes:
             with self.subTest(prefix=prefix):
                 self.assertEqual(self.answer(prefix + QWEN), ("tool_use", prefix,
                                  [("get_weather", {"city": "Paris", "days": 3})]))
+
+    def test_call_on_the_next_line_and_after_other_lines_of_code(self):
+        want = [("get_weather", {"city": "Paris", "days": 3})]
+        for prefix in self.prefixes:
+            for before in ("", "It is in `Grid.cs`.\n"):
+                with self.subTest(prefix=prefix, before=before):
+                    text = before + prefix + "\n" + QWEN
+                    self.assertEqual(self.answer(text), ("tool_use", before + prefix, want))
+                    self.assertEqual(self.answer(text, enabled=False), ("end_turn", text, []))
+            text = prefix + "\n\n" + QWEN                        # the template's own form: a call with no recovery too
+            self.assertEqual(self.answer(text), ("tool_use", prefix, want))
+            self.assertEqual(self.answer(text, enabled=False), ("tool_use", prefix, want))
+
+    def test_text_after_an_example_is_read_as_without_the_recovery(self):
+        for text in (self.prefixes[2] + QWEN + "\n\nNow the real one.\n\n" + QWEN,
+                     self.prefixes[2] + "\n" + QWEN + " is the form.\n\n" + QWEN):
+            off = self.answer(text, enabled=False)
+            self.assertEqual((off[0], len(off[2])), ("tool_use", 1))
+            self.assertEqual(self.answer(text), off)
+
+    def test_text_after_an_example_streams(self):
+        after = " is the form. " + " ".join(map(str, range(100)))
+        got = [e[1]["delta"]["text"] for e in self.events(self.prefixes[2] + QWEN + after)
+               if e and e[0] == "content_block_delta"]
+        self.assertEqual("".join(got), self.prefixes[2] + QWEN + after)
+        self.assertLess(max(map(len, got)), len(QWEN) + 20)
+
+    def test_loop_guard_stop_keeps_the_order(self):
+        from serve.server import LOOP_STOP
+        text = self.prefixes[0] + QWEN[:-len("</tool_call>")] + "<|end"      # (the start of a stop marker: held)
+        real = Service._sliced
+
+        def stopped(svc, *a, **k):
+            yield from real(svc, *a, **k)
+            yield LOOP_STOP
+        with unittest.mock.patch.object(Service, "_sliced", stopped):
+            self.assertEqual(self.answer(text, eos=False), ("end_turn", text, []))
 
     def test_existing_behavior_by_default_and_for_other_requests(self):
         text = self.prefixes[0] + QWEN
@@ -248,6 +288,8 @@ class LiteralBackticks(unittest.TestCase):
         self.assertEqual(schema["properties"]["days"]["default"], 5)
         missing = prefix + QWEN.replace("<parameter=city>\nParis\n</parameter>\n", "")
         self.assertEqual(self.answer(missing, tools=tools), ("end_turn", missing, []))
+        schema["$schema"] = "http://json-schema.org/draft-07/schema#"      # what many MCP servers write
+        self.assertEqual(self.answer(prefix + city_only, tools=tools)[0], "tool_use")
         schema["properties"]["city"]["pattern"] = ".*"  # unsupported by compile_schema
         self.assertEqual(self.answer(prefix + QWEN, tools=tools), ("end_turn", prefix + QWEN, []))
 
@@ -256,18 +298,21 @@ class LiteralBackticks(unittest.TestCase):
         cancel = threading.Event()
         cancel.set()
         tail = QwenCallTail(1)
-        self.assertEqual(tail.feed(0, QWEN[:-len("</tool_call>")]), [])
-        self.assertEqual(tail.feed(1, "</tool_call>"), [])
-        self.assertEqual(content(tail.finish(TOOLS, cancel)), QWEN)
+        self.assertTrue(tail.feed(0, QWEN[:-len("</tool_call>")]))
+        self.assertIsNone(tail.call(TOOLS))                                 # not closed yet
+        self.assertTrue(tail.feed(1, "</tool_call>"))
+        self.assertIsNone(tail.call(TOOLS, cancel))
+        self.assertEqual(tail.text, QWEN)
         cancel.clear()
-        tail = QwenCallTail(1)
-        long_text = "x" * 32769
-        out = tail.feed(0, long_text) + tail.feed(1, QWEN) + tail.finish(TOOLS, cancel)
-        self.assertEqual(content(out), long_text + QWEN)
-        self.assertFalse(calls(out))
+        self.assertEqual(tail.call(TOOLS, cancel).call.name, "get_weather")
+        self.assertFalse(tail.feed(0, "\n"))                                # more after its end: no final call
+        self.assertFalse(QwenCallTail(1).feed(0, "x" * 32769))
+        with unittest.mock.patch("serve.qwen_calls._LIMIT", 100):
+            text = self.prefixes[0] + QWEN
+            self.assertEqual(self.answer(text), ("end_turn", text, []))
 
     def test_keep_examples_and_unverified_tails_as_text(self):
-        prefix = self.prefixes[1]
+        prefix = self.prefixes[2]
         for text in ("```xml\n" + prefix + QWEN + "\n```", "Example `" + QWEN + "`",
                      "An unfinished `span." + QWEN, prefix + QWEN + "`", prefix + QWEN + QWEN,
                      prefix + QWEN[:-4], prefix + QWEN.replace("</function>", ""),

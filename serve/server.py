@@ -6226,6 +6226,8 @@ class Service:
                             continue
                         if t is LOOP_STOP:              # the loop guard ended the answer (a loop that persisted)
                             finish = "stop"
+                            if tool_tail is not None:
+                                held, tool_tail = tool_tail.text + held, None
                             if held:
                                 for ev in parser.feed(held):
                                     answered = answered or ev.kind != "reasoning"
@@ -6285,12 +6287,19 @@ class Service:
                             parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
                         if t in self.stop_ids and not quoted:
                             if tool_tail is not None:
-                                # Use the normal repetition check before any tool event leaves the server.
-                                end = t == native.get(IM_END) and not held
-                                recovered = tool_tail.finish(tools if end else None, cancel)
+                                call = tool_tail.call(tools, cancel) if t == native.get(IM_END) and not held else None
+                                if call is not None:   # (pending: the repetition check below comes before it goes out)
+                                    parser.buf, called = "", True   # (the newline before a call is not text)
+                                    pending.append(call)
+                                else:                  # (its text, and any call in it, as without the recovery)
+                                    for ev in parser.feed(tool_tail.text):
+                                        said.append(ev.text)
+                                        called = called or ev.kind == "tool_call"
+                                        if blocked and (pending or ev.kind.startswith("tool")):
+                                            pending.append(ev)
+                                        else:
+                                            yield "event", ev
                                 tool_tail = None
-                                called = called or any(ev.kind == "tool_call" for ev in recovered)
-                                pending.extend(recovered)
                             finish = "stop"
                             key = blocked_call() if blocked else None
                             if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
@@ -6374,9 +6383,11 @@ class Service:
                                 and CALL_END in native and not stopped and not held and not called and not pending
                                 and not sent_call and after_arity(parser)):
                             tool_tail = QwenCallTail(native[CALL_END])
-                        if tool_tail is not None:
-                            evs = with_lp(tool_tail.feed(t, text), was)
+                        if tool_tail is not None and tool_tail.feed(t, text):
+                            evs = []
                         else:
+                            if tool_tail is not None:   # no final call: the parser reads it all, and what follows
+                                text, tool_tail = tool_tail.text, None
                             evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
                                           else parser.feed(text), was)
                         self._say_malformed(parser)
@@ -6413,9 +6424,9 @@ class Service:
                         if time.monotonic() - last_out >= quiet_every:   # (see quiet_every above)
                             last_out = time.monotonic()
                             yield "ping", None
-                    if tool_tail is not None:   # interrupted, stopped by the guard or out of tokens
-                        pending.extend(tool_tail.finish())
                     yield from flush()
+                    if tool_tail is not None:   # interrupted or out of tokens
+                        held, tool_tail = tool_tail.text + held, None
                     if held:                    # the run ended on what only looked like a marker's start
                         was = parser.state
                         for ev in with_lp(parser.feed(held), was):
@@ -6447,6 +6458,8 @@ class Service:
                         print(f"[mantissa] the engine's numbers went non-finite after {n} tokens ({e}): the answer ends "
                               "there, as an error", flush=True)
                         yield from flush()
+                        if tool_tail is not None:
+                            held, tool_tail = tool_tail.text + held, None
                         if held:
                             was = parser.state
                             for ev in with_lp(parser.feed(held), was):

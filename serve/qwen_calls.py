@@ -5,19 +5,20 @@ import json
 import re
 import time
 
-from serve.frontend import CALL_END, CALL_START, Event, OutputParser
+from serve.frontend import CALL_END, CALL_START, OutputParser
 from serve.response_schema import VALIDATION_CONTEXT, compile_schema
 
 
-# An escaped arity, a double-quoted arity, or a type wrapped in single backticks.
-_ARITY = re.compile(r'(?<![\w`\\])(?:[\w.]+\\`[1-9][0-9]?(?!\w)|"`[1-9][0-9]?"|`[\w.]+`[1-9][0-9]?`)')
+# A type's arity, its backtick escaped or not, a double-quoted arity, or a type wrapped in single backticks.
+_ARITY = re.compile(r'(?<![\w`\\])(?:[\w.]+\\?`[1-9][0-9]?(?!\w)|"`[1-9][0-9]?"|`[\w.]+`[1-9][0-9]?`)')
 _LIMIT = 32768
 
 
 def after_arity(parser: OutputParser) -> bool:
-    """One literal arity in a complete sentence, with all other inline spans balanced."""
-    line = parser.line
-    if (parser.state != "content" or parser.fence or parser.ticks or parser.buf or len(line) > 4096
+    """One literal arity in a complete sentence, with all other inline spans balanced.  The call may follow on the next
+    line: the parser still holds that newline."""
+    line = parser.line.rstrip(" ")
+    if (parser.state != "content" or parser.fence or parser.ticks % 2 or parser.buf not in ("", "\n") or len(line) > 4096
             or not line.endswith((".", "!", "?")) or line.count("`") % 2 != 1
             or "``" in line or CALL_START in line or line.startswith(("    ", "\t"))
             or line.lstrip().startswith((">", "~~~"))):
@@ -30,7 +31,8 @@ def after_arity(parser: OutputParser) -> bool:
 
 
 class QwenCallTail:
-    """Hold only the ambiguous suffix. Never emit a tool_start before seeing the end of the turn."""
+    """Hold only the ambiguous suffix, until the turn ends or it can no longer be a final call.  Text that turns out not
+    to be one goes back to the parser, which reads it as it does without the recovery."""
 
     def __init__(self, end_id: int):
         self.end_id = end_id
@@ -38,29 +40,27 @@ class QwenCallTail:
         self.size = 0
         self.closed = False
 
-    def feed(self, token: int, text: str) -> list[Event]:
-        if self.parts is None:                 # overflow: keep the entire remainder as text
-            return [Event("content", text)] if text else []
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+    def feed(self, token: int, text: str) -> bool:
+        """Take one token.  False when the tail is no final call: more came after its end, or it is over the limit."""
+        more = self.closed
         self.parts.append(text)
         self.size += len(text)
         self.closed = token == self.end_id and text == CALL_END
-        if self.size > _LIMIT or len(self.parts) > _LIMIT:
-            return self.finish()
-        return []
+        return not more and self.size <= _LIMIT and len(self.parts) <= _LIMIT
 
-    def finish(self, tools=None, cancel=None) -> list[Event]:
-        if not self.parts:
-            return []
-        xml = "".join(self.parts)
-        self.parts = None
-        if tools and self.closed and (cancel is None or not cancel.is_set()):
-            try:
-                call = _checked_call(xml, tools, cancel)
-                if call is not None and (cancel is None or not cancel.is_set()):
-                    return [call]
-            except (ValueError, TypeError, KeyError, RecursionError, ArithmeticError):
-                pass                           # malformed call or unsupported schema: preserve the text
-        return [Event("content", xml)]
+    def call(self, tools, cancel=None):
+        """The tool_call event when the tail is one complete call that fits the request's tools, else None."""
+        if not self.closed or cancel is not None and cancel.is_set():
+            return None
+        try:
+            call = _checked_call(self.text, tools, cancel)
+        except (ValueError, TypeError, KeyError, RecursionError, ArithmeticError):
+            return None                        # malformed call or unsupported schema: it stays text
+        return None if cancel is not None and cancel.is_set() else call
 
 
 def _checked_call(xml, tools, cancel):
@@ -79,8 +79,7 @@ def _checked_call(xml, tools, cancel):
     if len(specs) != 1:
         return None
     schema = dict(specs[0]["parameters"])
-    if schema.pop("$schema", None) not in (None, "https://json-schema.org/draft/2020-12/schema"):
-        return None
+    schema.pop("$schema", None)    # any draft: compile_schema takes only keywords that mean the same in all of them
     # Defaults are annotations. Never fill in missing values.
     props = schema["properties"]
     if not isinstance(props, dict) or not all(isinstance(p, dict) for p in props.values()):

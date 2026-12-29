@@ -240,11 +240,12 @@ A .NET type name can contain a backtick followed by a number. The server can mis
 start of inline code and return the next tool call as text. Enable this option in the model's run config and
 restart Mantissa if this happens. It requires `jsonschema`.
 
-The server looks for a single .NET arity marker in the line before the call. For example, a sentence
-could end with ``WeatherGrid\`2.``. Only the possible call waits for the turn to end.
+The server looks for a single .NET arity marker in the sentence before the call, on the same line or on the line
+above. For example, a sentence could end with ``WeatherGrid`2.`` or ``WeatherGrid\`2.``. Only the possible call waits
+for the turn to end: when anything follows it, it goes out as text at once, and the rest of the answer is read as usual.
 The server requires native opening and closing tokens, an immediate end-of-message token and a single complete
-call matching a tool schema from the request. Incomplete calls, unsupported schemas and tails over 32,768
-characters or tokens stay text. Requests with custom stop strings keep their usual behavior.
+call matching a tool schema from the request. Incomplete calls, two calls in a row, unsupported schemas and tails over
+32,768 characters or tokens stay text. Requests with custom stop strings keep their usual behavior.
 
 Use fenced code blocks for examples. These checks are a heuristic, and clients should still confirm tool actions.
 
