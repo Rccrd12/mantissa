@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## 2.2.1 (2026-12-28)
+## 2.2.1 (2026-12-29)
 
 **Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
 notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
@@ -20,11 +20,6 @@ average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full mod
 **Mistral 5 Nano in ISTA-DASLab's GSQ-RCO IQ2_XXS is on the Models page**, 28.1 GB: the file that writes code at 83 tok/s
 on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
 do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
-
-**Qwen4 35B A3B can run a tool call that a .NET type name hid**, by [David030520](https://github.com/David030520) (#266).
-In apps that use the Anthropic API, a backtick as in ``List`1`` just before a call could make the call come back as text,
-and the turn ended there. It is off by default: `"qwen_tool_call_recovery": true` in the run config turns it on
-([docs/SETTINGS.md](docs/SETTINGS.md#qwen-tool-calls-after-literal-backticks)).
 
 **Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
 in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
@@ -40,6 +35,11 @@ has them, UD-IQ3_S's too, instead of from a copy twice the size, and the VRAM sa
 - A command written on a code block's first line shows as code, where the block came out empty.
 - Code inside steps takes the whole width, and a card's sentence with a colon stays a sentence.
 - The messages and the message box keep the same edges when the chat scrolls.
+
+**Qwen4 35B A3B can run a tool call that a .NET type name hid**, by [David030520](https://github.com/David030520) (#266).
+In apps that use the Anthropic API, a backtick as in ``List`1`` just before a call could make the call come back as text,
+and the turn ended there. It is off by default: `"qwen_tool_call_recovery": true` in the run config turns it on
+([docs/SETTINGS.md](docs/SETTINGS.md#qwen-tool-calls-after-literal-backticks)).
 
 ## 2.2.0 (2026-12-24)
 
