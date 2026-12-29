@@ -91,6 +91,7 @@
 .mdl-card__del:not(:disabled):hover { color: var(--st-danger-text); }
 .mdl-model.is-open > .mdl-row__line { padding-bottom: 6px; }
 .mdl-c--quant { font-family: var(--st-font-mono); font-size: var(--st-fs-sm); }
+.mdl-c--away { grid-column: 2 / -2; }
 .mdl-row.is-away .mdl-c { font-family: inherit; font-weight: 500; color: var(--st-ink-muted); }
 /* a download: its progress */
 .mdl-prog { display: flex; flex-direction: column; gap: 6px; min-width: 0; }

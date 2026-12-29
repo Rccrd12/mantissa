@@ -81,6 +81,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
                             Gemma4Rewriter, MS_EOS, MS_THINK, MS_THINK_END, ToolCall)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+from serve.qwen_calls import QwenCallTail, after_arity  # noqa: E402
 from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
 from serve import injection  # noqa: E402  (orders to the model in what comes from outside: found, told, and asked about)
 from serve import zim  # noqa: E402  (the web app's offline library: ZIM files, an extra off until files are added)
@@ -2889,6 +2890,7 @@ class Service:
         # the loop guard (serve/loop_guard.py; MANTISSA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
         self.loop_guard = True
+        self.qwen_tool_call_recovery = False
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
@@ -4527,10 +4529,10 @@ class Service:
                     return model_pull.setup_command(ident, cfg, keep_config, options)
                 return [a.replace("{model}", ident) for a in json.loads(hook)]
 
-            def add_command(source, cfg, keep_config=False):
+            def add_command(source, cfg, keep_config=False, options=None):
                 hook = os.environ.get("MANTISSA_PULL_COMMAND")
                 if not hook:
-                    return model_pull.add_command(source, cfg, keep_config)
+                    return model_pull.add_command(source, cfg, keep_config, options)
                 return [a.replace("{model}", source) for a in json.loads(hook)]
             self.puller = model_pull.Puller(self.models_root(), command, add_command)
         return self.puller
@@ -4558,7 +4560,7 @@ class Service:
                 self.looked.pop(next(iter(self.looked)))
         return out
 
-    def add_model(self, source) -> dict:
+    def add_model(self, source, options=None) -> dict:
         """Add a model: the file looked at (inspect_model's verdict, else looked at again) downloaded and set up by the
         setup (mantissa.py --add-model, model_pull.Puller.start_add), one download at a time.  Refused when it would not
         run, saying why."""
@@ -4572,7 +4574,7 @@ class Service:
         cfg = models.read(Path(self.config_path)) if self.config_path else None
         # (a file on this PC is used where it is: only its drafter and image encoder may download, sizes the setup says)
         size = None if v.get("path") else v.get("size_gb")
-        return self.pull_slot().start_add(v["source"], v["family"], cfg, size).snapshot()
+        return self.pull_slot().start_add(v["source"], v["family"], cfg, size, options).snapshot()
 
     def delete_installed(self, name) -> dict:
         """DELETE /api/delete and the Models page: the model's config and its own files (models.delete_plan
@@ -4635,7 +4637,24 @@ class Service:
                 # (Settings > Connect your tools' In the background: Mantissa.exe 2.1.0+ says it reads them)
                 "background": bool(opts.get("background")) if window else None,
                 "background_ok": window and os.environ.get("MANTISSA_APP_BACKGROUND") == "1",
-                "autostart": self.autostart() if window else None}
+                "autostart": self.autostart() if window else None,
+                "notifications_off": window and self.notifications_off()}
+
+    @staticmethod
+    def notifications_off() -> bool:
+        """Whether Windows' Settings > System > Notifications hides the window's: all of them, or Mantissa's own."""
+        try:
+            import winreg
+        except ImportError:                              # (not Windows)
+            return False
+        for key, name in NOTIFICATIONS_KEYS:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                    if winreg.QueryValueEx(k, name)[0] == 0:
+                        return True
+            except OSError:                              # (never changed there: on)
+                pass
+        return False
 
     def app_options(self) -> dict:
         """APP_OPTIONS beside the configs: what Mantissa.exe reads when its window closes ({"background": true}: it
@@ -6012,6 +6031,14 @@ class Service:
         # the client's own stop strings (OpenAI "stop", Anthropic "stop_sequences"): the answer ends before one.  They
         # apply to the answer, not inside the reasoning; the model's own end-of-turn markers apply everywhere
         client_stops = client_stop_strings(sampling)
+        # A native Qwen marker after a literal arity may have been mistaken for inline code.
+        # Limit the opt-in to automatic tool choice on Anthropic Messages.
+        native = {}
+        if (self.qwen_tool_call_recovery and getattr(self.template, "qwen", False)
+                and (sampling or {}).get("_api") == "anthropic" and tools and not prefill and not client_stops
+                and (tc is None or tc == "auto" or isinstance(tc, dict) and tc.get("type") == "auto")):
+            native = getattr(self.tok, "special_tokens", None) or {}
+        tool_tail = None
         matched = None                                  # the client stop string that ended the answer
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         raw_ids = []                                    # every generated id (MANTISSA_DEBUG: dump raw model text)
@@ -6199,6 +6226,8 @@ class Service:
                             continue
                         if t is LOOP_STOP:              # the loop guard ended the answer (a loop that persisted)
                             finish = "stop"
+                            if tool_tail is not None:
+                                held, tool_tail = tool_tail.text + held, None
                             if held:
                                 for ev in parser.feed(held):
                                     answered = answered or ev.kind != "reasoning"
@@ -6257,6 +6286,20 @@ class Service:
                         quoted = t in self.stop_ids and t not in self.eos_ids and (
                             parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
                         if t in self.stop_ids and not quoted:
+                            if tool_tail is not None:
+                                call = tool_tail.call(tools, cancel) if t == native.get(IM_END) and not held else None
+                                if call is not None:   # (pending: the repetition check below comes before it goes out)
+                                    parser.buf, called = "", True   # (the newline before a call is not text)
+                                    pending.append(call)
+                                else:                  # (its text, and any call in it, as without the recovery)
+                                    for ev in parser.feed(tool_tail.text):
+                                        said.append(ev.text)
+                                        called = called or ev.kind == "tool_call"
+                                        if blocked and (pending or ev.kind.startswith("tool")):
+                                            pending.append(ev)
+                                        else:
+                                            yield "event", ev
+                                tool_tail = None
                             finish = "stop"
                             key = blocked_call() if blocked else None
                             if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
@@ -6336,8 +6379,17 @@ class Service:
                                          if held.endswith(s[:j])), default=0)
                                 text, held = held[:len(held) - k], held[len(held) - k:]
                         was = parser.state
-                        evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
-                                      else parser.feed(text), was)
+                        if (native and tool_tail is None and text == CALL_START and t == native.get(CALL_START)
+                                and CALL_END in native and not stopped and not held and not called and not pending
+                                and not sent_call and after_arity(parser)):
+                            tool_tail = QwenCallTail(native[CALL_END])
+                        if tool_tail is not None and tool_tail.feed(t, text):
+                            evs = []
+                        else:
+                            if tool_tail is not None:   # no final call: the parser reads it all, and what follows
+                                text, tool_tail = tool_tail.text, None
+                            evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
+                                          else parser.feed(text), was)
                         self._say_malformed(parser)
                         self._note(n, evs, stat)
                         last_print = self._progress(last_print)
@@ -6373,6 +6425,8 @@ class Service:
                             last_out = time.monotonic()
                             yield "ping", None
                     yield from flush()
+                    if tool_tail is not None:   # interrupted or out of tokens
+                        held, tool_tail = tool_tail.text + held, None
                     if held:                    # the run ended on what only looked like a marker's start
                         was = parser.state
                         for ev in with_lp(parser.feed(held), was):
@@ -6404,6 +6458,8 @@ class Service:
                         print(f"[mantissa] the engine's numbers went non-finite after {n} tokens ({e}): the answer ends "
                               "there, as an error", flush=True)
                         yield from flush()
+                        if tool_tail is not None:
+                            held, tool_tail = tool_tail.text + held, None
                         if held:
                             was = parser.state
                             for ev in with_lp(parser.feed(held), was):
@@ -8175,7 +8231,7 @@ def make_handler(svc: Service):
                     pull = slot.current
                 elif isinstance(name, str) and "/" in name and not slot.busy():
                     # (a model by its address, as Ollama pulls hf.co/ORG/NAME:QUANT: added as the Models page does)
-                    svc.add_model(re.sub(r"^(?:https?://)?(?:hf\.co|huggingface\.co)/", "", name.strip()))
+                    svc.add_model(re.sub(r"^(?:https?://)?(?:hf\.co|huggingface\.co)/", "", name.strip()), req.get("options"))
                     pull = slot.current
                 else:
                     pull = slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None,
@@ -10403,6 +10459,9 @@ def stop_watchdog() -> None:
 APP_NOTE_PID = [None]
 APP_OPTIONS = ".mantissa-app-options.json"      # (packaging/windows/app reads it when its window closes)
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+# Windows' switches for notifications (0: off): every app's, and Mantissa's, by the AppUserModelID of its window
+NOTIFICATIONS_KEYS = ((r"Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled"),
+                      (r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Rccrd12.Mantissa", "Enabled"))
 AUTOSTART_NAME = "Mantissa"
 
 
@@ -11058,6 +11117,7 @@ def main() -> int:
     if svc.model_management:
         print("[mantissa] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (MANTISSA_LOOP_GUARD=0 or "loop_guard": false: off)
+    svc.qwen_tool_call_recovery = cfg.get("qwen_tool_call_recovery") is True
     if not svc.loop_guard:
         print("[mantissa] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "") or remote.api_key()

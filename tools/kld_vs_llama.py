@@ -42,6 +42,9 @@ Mistral 5 Nano and the models of the general engine (a config whose engine is ma
 engines keep an F16 KV cache there, so `llama` is llama.cpp's own other way through the same file, with its cache of
 experts in VRAM (--moe-cache-mib, --moe-cache-cpu-share) where `ref` computes every expert on the CPU.  How far apart
 those two are is the measure for `mantissa` against `ref`.  The engine is a build with tools/kld/add_dump.py's options.
+Every sequence begins with the model's first token where its vocabulary asks for one (Gemma, Mistral; not Qwen).
+--before TEXT puts a text with special tokens after it: a model trained only on chats gives a plain text a perplexity of
+thousands, so its texts go in as an answer of its chat format.  Its positions are not scored.
 --kv config: Mantissa with its config's own KV cache (what the app runs: NVFP4 in the Qwen4 setup, where some prompt
 kernels differ from q4_0's) instead of q4_0; --kv <type> any other.  The `llama` run keeps q4_0 either way.
 """
@@ -150,10 +153,16 @@ def make_texts(out: Path) -> dict[str, Path]:
     return paths
 
 
-def make_ids(out: Path, gguf: Path, dump: Path, texts: dict[str, Path]) -> dict[str, list[int]]:
-    """Each segment's token ids (llama.cpp's tokenizer), in <out>/ids/<segment>.txt."""
+def make_ids(out: Path, gguf: Path, dump: Path, texts: dict[str, Path], before: str = "") -> tuple[dict[str, list[int]], int]:
+    """Each segment's token ids (llama.cpp's tokenizer), in <out>/ids/<segment>.txt, and how many start tokens they have:
+    the model's first token, where its vocabulary asks for one, then `before`."""
     d = out / "ids"
     d.mkdir(parents=True, exist_ok=True)
+    fs = d / "start.txt"
+    if not fs.exists():
+        (d / "before.txt").write_bytes(before.encode("utf-8"))
+        run([str(dump), "--tokenize-start", str(d / "before.txt"), str(gguf), str(fs)], out / "logs" / "tokenize-start.log")
+    start = [int(x) for x in fs.read_text().split()]
     full = {}
     for seg, text, first, n, _every, _until in SEGMENTS:
         f = d / f"{seg}.txt"
@@ -163,11 +172,11 @@ def make_ids(out: Path, gguf: Path, dump: Path, texts: dict[str, Path]) -> dict[
                 if not ft.exists():
                     run([str(dump), "--tokenize", str(texts[text]), str(gguf), str(ft)], out / "logs" / f"tokenize-{text}.log")
                 full[text] = [int(x) for x in ft.read_text().split()]
-            ids = full[text][first:first + n]
+            ids = (start + full[text][first:])[:n]
             if len(ids) < n:
                 sys.exit(f"the {text} text has {len(full[text])} tokens: {first + n} are needed for {seg}")
             f.write_text(" ".join(map(str, ids)) + "\n")
-    return {s[0]: [int(x) for x in (d / f"{s[0]}.txt").read_text().split()] for s in SEGMENTS}
+    return {s[0]: [int(x) for x in (d / f"{s[0]}.txt").read_text().split()] for s in SEGMENTS}, len(start)
 
 
 # ------------------------------------------------------------------ running things
@@ -288,6 +297,7 @@ def mantissa_env(cfg: dict) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in gpus)
     mantissa_names.export_env(env, cfg.get("env"))
     env["MANTISSA_HEAD2"] = "0"          # every word's exact score (an answer leaves the unlikely words out)
+    env["MANTISSA_G4_HEAD2"] = "0"       # (the general engine's)
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -296,26 +306,44 @@ def mantissa_env(cfg: dict) -> dict:
 
 
 def llama_cmd(dump_exe: Path, gguf: Path, ids_file: Path, out: Path, n: int, every: int, kv: str, gpu: bool,
-              cache: tuple[int, float] | None = None) -> list[str]:
+              cache: tuple[int, float] | None = None, cpu_experts: int = 0) -> list[str]:
     cmd = [str(dump_exe), "--ctk", kv, "--ctv", kv, "--fa", "on", "--ubatch", "512", "--ctx", str(n + 8),
-           "--keep-every", str(every), "--header", "--quiet"]
+           "--keep-every", str(every), "--header", "--quiet", "--swa-cut"]
     if gpu:
         cmd += ["--ngl", "999", "--ot", LLAMA_OT]
     if cache:
         cmd += ["--moe-cache-mib", str(cache[0]), "--moe-cache-cpu-share", str(cache[1])]
+    if cpu_experts:                      # (without it a prompt's batches take the experts to the GPU, as `llama` does)
+        cmd += ["--no-op-offload", "--threads", str(cpu_experts)]
     return cmd + [str(gguf), str(out), "@" + str(ids_file)]
 
 
 # ------------------------------------------------------------------ dumps and scores
+class Rows:
+    """A dump's float32 rows [n_rows, n_vocab], read from the file when they are asked for: a map of three dumps would
+    fill the RAM of a PC in use."""
+
+    def __init__(self, path: Path, nr: int, nv: int):
+        self.path, self.shape = path, (nr, nv)
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, s: slice):
+        import numpy as np
+        lo, hi, _ = s.indices(self.shape[0])
+        nv = self.shape[1]
+        return np.fromfile(self.path, dtype=np.float32, count=(hi - lo) * nv, offset=8 + lo * nv * 4).reshape(hi - lo, nv)
+
+
 def read_dump(path: Path):
-    """(n_vocab, rows as a float32 memmap [n_rows, n_vocab]) from a dump with the engine's header."""
-    import numpy as np
+    """(n_vocab, Rows) from a dump with the engine's header."""
     with open(path, "rb") as f:
         nv, nr = struct.unpack("<ii", f.read(8))
     size = path.stat().st_size
     if size != 8 + nv * nr * 4:
         raise ValueError(f"{path}: the header says {nr} x {nv}, the file has {size} bytes")
-    return nv, np.memmap(path, dtype=np.float32, mode="r", offset=8, shape=(nr, nv))
+    return nv, Rows(path, nr, nv)
 
 
 def log_softmax(x):
@@ -459,6 +487,8 @@ def main(argv=None) -> int:
     ap.add_argument("--hq-gguf", help="also a higher-precision GGUF of the same model as a second reference")
     ap.add_argument("--llama-cpu", action="store_true", help="llama.cpp on the CPU only (slow)")
     ap.add_argument("--llama-desc", default="", help="the llama.cpp build, for the report (e.g. b13090 / its commit)")
+    ap.add_argument("--before", default="", help="a text with special tokens before every segment, not scored (a chat model's format)")
+    ap.add_argument("--cpu-threads", type=int, default=max(4, (os.cpu_count() or 8) // 2), help="F16 engines: llama.cpp's threads in the ref run")
     ap.add_argument("--keep-dumps", action="store_true")
     ap.add_argument("--report-only", action="store_true")
     ap.add_argument("--force", action="store_true", help="run even with another program on the GPU")
@@ -523,7 +553,8 @@ def main(argv=None) -> int:
     if not gguf.is_file() or not dump_exe.is_file():
         sys.exit(f"not found: {gguf if not gguf.is_file() else dump_exe}")
     texts = make_texts(out)
-    ids = make_ids(out, gguf, dump_exe, texts)
+    ids, n_start = make_ids(out, gguf, dump_exe, texts, a.before)
+    meta["before"], meta["start_tokens"] = a.before, n_start
     meta["texts_sha256"] = {k: hashlib.sha256(p.read_bytes()).hexdigest()[:16] for k, p in texts.items()}
     (out / "meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     timings = json.loads((out / "timings.json").read_text()) if (out / "timings.json").exists() else {}
@@ -553,7 +584,8 @@ def main(argv=None) -> int:
                 g = Path(a.hq_gguf).resolve() if r == "hq" else gguf
                 cmd = llama_cmd(dump_exe, g, ids_file, dumps[r], n, every, "q4_0" if r == "llama" and not f16 else "f16",
                                 gpu=not a.llama_cpu and (r != "hq" or a.hq_gpu),
-                                cache=(a.moe_cache_mib, a.moe_cache_cpu_share) if f16 and r == "llama" else None)
+                                cache=(a.moe_cache_mib, a.moe_cache_cpu_share) if f16 and r == "llama" else None,
+                                cpu_experts=a.cpu_threads if f16 and r == "ref" else 0)
                 env = None
             say(f"{seg}: {LABEL[r]}, {n} tokens, {len(positions)} rows ...")
             dt = run(cmd, out / "logs" / f"{seg}.{r}.log", env=env,
@@ -562,7 +594,6 @@ def main(argv=None) -> int:
             (out / "timings.json").write_text(json.dumps(timings, indent=1))
             nv, rows = read_dump(dumps[r])
             n_rows = rows.shape[0]
-            del rows                     # (a mapped file cannot be deleted on Windows)
             if n_rows != len(positions):
                 sys.exit(f"{dumps[r]}: {n_rows} rows, {len(positions)} expected")
             say(f"{seg}: {LABEL[r]} done in {dt:.0f} s ({nv} logits a row)")
@@ -571,8 +602,15 @@ def main(argv=None) -> int:
         (out / "stats").mkdir(exist_ok=True)
         for (x, y), f in stats.items():
             s = score_pair(loaded[x], loaded[y], positions, ids[seg])
-            np.savez(f, pos=np.asarray(positions), **s)
-            say(f"{seg}: KL({x} || {y}) = {s['kld'].mean():.5f}, same top-1 {100 * s['top1'].mean():.2f}%")
+            pos = np.asarray(positions)
+            text = pos >= n_start - 1    # (from the start's last token on, the next one is the text's)
+            pos, s = pos[text], {k: v[text] for k, v in s.items()}
+            if not np.isfinite(s["kld"]).all():
+                sys.exit(f"{seg}: {x} or {y} gave {int((~np.isfinite(s['kld'])).sum())} rows that are not numbers")
+            np.savez(f, pos=pos, **s)
+            m = summarize(s)
+            say(f"{seg}: KL({x} || {y}) = {m['kld_mean']:.5f}, same top-1 {100 * m['top1_same']:.2f}%, "
+                f"perplexity {m['ppl_a']:.2f} and {m['ppl_b']:.2f}")
         del loaded
         gc.collect()
         if not a.keep_dumps:

@@ -103,6 +103,10 @@ Its speeds are [above](#what-to-expect). `Gyro-M` was not measured.
 
 `GSQ-RCO IQ2_XXS` (28.1 GB), from `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`, is in the Models page's list from 2.2.1, or `python mantissa.py --setup --model mistral-5-nano-gsq-rco-iq2_xxs`. It runs as it is downloaded, with unsloth's MTP head and image encoder beside it; its tokenizer is the same as unsloth's, token for token. The setup takes it at one commit, the file whose speeds are [above](#what-to-expect). They were measured at a 64K context, and the setup starts it at 32K.
 
+The repository's larger files, `IQ2_XS` (31.1 GB), `IQ2_S` (34.1 GB), `IQ3_XXS` (37.0 GB) and `IQ3_S` (40.0 GB), are in the list too. They hold the same types and were not run.
+
+On 8,196 positions of English, Italian, code and a 32K text its perplexity is 6.72 in Mantissa and in llama.cpp. From llama.cpp with its experts on the CPU, Mantissa is at a KL divergence of 0.0092 and llama.cpp's own expert cache at 0.0022 (2026-12-28, [the measurement](../../bench/kld.md#measured-2026-12-28)).
+
 On 2.2.0 it is set up by hand. Set up `UD-IQ2_XXS` first, for its tokenizer, MTP head and image encoder. Then download NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf from [ISTA-DASLab's repository](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF), copy the model's config under a new name, change its `model_name`, and point the copy's `--model` at the file. It appears on the Models page beside the first.
 
 ## Pictures
@@ -131,7 +135,7 @@ In Mantissa's own chat a picture is read as soon as it is attached, while nothin
 
 With the model, `Gyro-S` on the same processor and an RTX 5070 Laptop, 1260x924 pictures at 12 threads, one run, from sending to the first word: 1.6 s for a picture read before, 1.4 s for a message edited with the same picture, 24.1 s for one sent 10 s after it was attached, 36.2 s for one read only when sent (62.5 s at 4 threads). A text-only question asked during a reading got its first word in 0.4 s, as without one, and the picture was then read again from the start. The encoder took 0.4 s to end once its picture was removed. Free RAM fell to 0.5 GB for a moment while the first picture's encoder loaded, and to 1.8 to 2.2 GB with the next ones.
 
-On the CPU, `mantissa-vision` keeps the inputs of the encoder's F16 weights within FP16's range, 65504. Its last layer works near that limit and passed it on some pictures: one row of the picture became NaN, and the answer made no sense. On `assets/social-preview.png` that row now matches a float32 run at cosine 0.999997, and the other 1,010 are the same bytes as before. On a GPU this isn't done; there too, a picture with such a row is refused.
+On the CPU, `mantissa-vision` keeps the inputs of the encoder's F16 weights within FP16's range, 65504. Its last layer works near that limit and passed it on some pictures: one row of the picture became NaN, and the answer made no sense. On `assets/social-preview.png` as it was in 2.2.0 that row now matches a float32 run at cosine 0.999997, and the other 1,010 are the same bytes as before. On a GPU this isn't done; there too, a picture with such a row is refused.
 
 ## MTP
 

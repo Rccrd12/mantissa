@@ -19,19 +19,23 @@ Any of unsloth's eight Q3 and Q4 quants runs, ISTA-DASLab's GSQ-RCO IQ3_XXS and 
 the MTP block, which differ, and the per-layer n-gram table (11.5 GB, IQ4_NL), which is the same file in all of them, so
 a second quant downloads only its first file. The setup asks which one. On a GPU under 10 GB it recommends GSQ-RCO
 IQ3_XXS whatever the RAM: it leaves about 4 GB more RAM free than UD-IQ4_XS (below). UD-IQ4_XS answers a little better,
-but on 32 GB of RAM its 16 GiB of experts leave too little for Windows and the app, and the answers slow down. On a larger GPU it recommends the largest whose experts
+but on 32 GB of RAM its 16 GiB of experts leave too little for Windows and the app, and the answers slow down.
+Gyro-M-fast writes faster, but on prose it is further from the full model (below). On a larger GPU it recommends the largest whose experts
 leave about 13 GiB of the RAM free, less the experts the GPU caches beyond an 8 GB one's (its VRAM less ~3.3 GiB for
 the engine and the desktop's reserve), never less than UD-IQ4_XS from 32 GB of RAM, and the smallest when none fits
 (16 GB + 32 GB: UD-Q4_K_XL; never UD-Q5_K_M, offered for PCs with the RAM for it); `--qwen-quant` (or `--model`)
-names one without asking. Any other quant on Hugging Face: `python tools/hf_quant.py manifest REPO QUANT` writes its
+names one without asking. The Models page marks the same quant as Recommended, and lists the others by level
+([Which quants the Models page lists](#which-quants-the-models-page-lists)). Any other quant on Hugging Face: `python tools/hf_quant.py manifest REPO QUANT` writes its
 manifest (the commit, each file's bytes and sha256) and reads its header first, about a MB, to say whether an engine
 runs it (its architecture, the experts' types the GPU kernels take) before anything is downloaded.
 
 | `--qwen-quant` | Files | Download | Experts in RAM |
 | --- | --- | ---: | ---: |
 | `qwen4-35b-gsq-iq3_xxs` | **ISTA-DASLab GSQ-RCO IQ3_XXS** (the choice under 10 GB of VRAM): IQ1_M ... IQ3_S experts and down, per layer | 27.1 GB | 11.3 GiB |
-| `qwen4-35b-gyro-m-fast` | AgentionAI Gyro-M-fast (offered, not recommended yet): TQ2_T experts, 2.1 bits a weight | 22.9 GB | 8.0 GiB |
-| `qwen4-35b-gyro-l-fast` | AgentionAI Gyro-L-fast (offered, not recommended yet): TQP6 experts, TQP7 down, 3.1-3.6 bits a weight | 27.6 GB | 12.3 GiB |
+| `qwen4-35b-gyro-m-fast` | AgentionAI Gyro-M-fast (offered, for speed on code): TQ2_T experts, 2.1 bits a weight | 22.9 GB | 8.0 GiB |
+| `qwen4-35b-gyro-l-fast` | AgentionAI Gyro-L-fast (offered, its speed not measured yet): TQP6 experts, TQP7 down, 3.1-3.6 bits a weight | 27.6 GB | 12.3 GiB |
+| `qwen4-35b-gyro-m`, `-gyro-l` | AgentionAI Gyro-M and Gyro-L: the same experts, dense weights in Q8_0 (offered, not run yet) | 23.7, 28.4 GB | 8.0, 12.3 GiB |
+| `qwen4-35b-gsq-iq2_s`, `-gsq-q3_k_xxs`, `-gsq-q2_k_xl`, `-gsq-q3_k`, `-gsq-iq3_s`, `-gsq-q3_k_xl`, `-gsq-q4_k_s` | ISTA-DASLab's other GSQ-RCO files (offered, not run yet) | 24.9 to 32.4 GB | 9.4 to 15.8 GiB |
 | `qwen4-35b-iq3_xxs` | UD-IQ3_XXS: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / Q4_K / IQ4_XS down | 28.7 GB | 13.2 GiB |
 | `qwen4-35b-iq3_s` | UD-IQ3_S: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / IQ4_XS / Q4_K down | 29.8 GB | 14.5 GiB |
 | `qwen4-35b-q3_k_xl` | UD-Q3_K_XL: IQ3_S / IQ4_XS experts, Q4_K down | 30.9 GB | 15.0 GiB |
@@ -46,9 +50,9 @@ runs it (its architecture, the experts' types the GPU kernels take) before anyth
 GGUFs](https://huggingface.co/agentionai/Qwen4-35B-A3B-Gyro-GGUF) keep the experts trellis-coded: each group of four
 weights (Gyro-M) or two (Gyro-L) is looked up in a fixed codebook by 15 bits of the block. The experts' rows are stored
 rotated by a Hadamard transform, so the engine rotates each expert's input the same way. The files run as they are
-downloaded, with unsloth's n-gram table as their second file. The repo's other two files keep the dense weights in Q8_0,
-0.8 GB more; AgentionAI measures the "fast" ones listed here faster to decode, and a little further
-from the full model. Pictures: the setup writes a small copy of the file's header for the image encoder, whose
+downloaded, with unsloth's n-gram table as their second file. The repo's other two files, `qwen4-35b-gyro-m` and
+`qwen4-35b-gyro-l`, keep the dense weights in Q8_0, 0.8 GB more; AgentionAI measures the "fast" ones faster to decode, and
+a little further from the full model. Pictures: the setup writes a small copy of the file's header for the image encoder, whose
 llama.cpp doesn't know the trellis types (`tools/vision_vocab.py`).
 
 Perplexity on an RTX 5070 Laptop 8 GB, 2,048 positions of each text's 8,192 tokens, lower is better:
@@ -186,6 +190,24 @@ tokenizer folder and a run config by hand, then `serve/server.py` ([INKLING2.md]
 | unsloth's UD-Q3_K_XL (IQ3_XXS / IQ4_XS experts) | 266 GiB; ~260 GiB of pinned RAM | the same |
 
 Text only, one request at a time. Its engine settings: [SETTINGS.md](SETTINGS.md#inkling-2-small).
+
+## Which quants the Models page lists
+
+Every quant of the five models Mantissa has an engine for, when that engine reads each type in the file: Qwen4 35B A3B,
+Qwen3.8-Flash-Next, Inkling 2 Mini, Gemma 4 26B A4B and Mistral 5 Nano, from unsloth, ISTA-DASLab and AgentionAI.
+
+- **By level.** Q1 to Q8 as the file's name says it, IQ and TQ counted with Q. AgentionAI's Gyro-S, M and L are Q1, Q2 and
+  Q3.
+- **Tested** means Mantissa has run the file on a PC. **Not tested** means only its header was read: the engine has a
+  kernel for every type in it, and nobody has looked at its speed or its answers yet.
+- **Slower** or **It may not start** is about this PC: hover it for the reason.
+- The list is part of a release: the setup's own files and `tools/quant_list.json`. `python tools/quant_list.py` reads the
+  repositories again and writes it, the headers alone, 13 MB a file.
+- **Left out:** files with a type no engine reads, such as a BF16 output head on Qwen4; files without Qwen4's n-gram table,
+  unless the setup knows where to take it; and AgentionAI's two MXFP4 files of Mistral 5 Nano, in two parts, which the
+  setup doesn't take from anyone but unsloth yet.
+
+Any other file is added by its address, as below.
 
 ## Another model
 

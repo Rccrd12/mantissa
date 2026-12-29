@@ -69,6 +69,12 @@ class Choice(unittest.TestCase):
     def test_ista(self):
         """ISTA-DASLab's file: its own repository at one commit, its bytes and sha256, its maker named on the page and in
         a config's label; the default stays unsloth's."""
+        self.assertEqual(tuple(mantissa.MISTRAL5_GSQ), Q.MISTRAL5_GSQ)
+        for q in Q.MISTRAL5_GSQ:                         # (the other four: the same types, not run)
+            f = mantissa.mistral5_form(q)
+            self.assertEqual(list(f["files"]), [f"NemoChonk-Nano-95B-A7B-Preview-{q}.gguf"])
+            self.assertAlmostEqual(sum(f["files"].values()) / 1e9, mantissa.MISTRAL5_QUANTS[q][1], 2)
+            self.assertEqual(("mistral5", q) in Q.NOT_TESTED, q != "GSQ-RCO-IQ2_XXS")
         q, ident = "GSQ-RCO-IQ2_XXS", "mistral-5-nano-gsq-rco-iq2_xxs"
         a = args(model=ident)
         self.assertIsNone(mantissa.model_option(a))
@@ -203,7 +209,7 @@ class Catalog(unittest.TestCase):
             self.assertEqual([(m["id"], m["group"], m["quant"]) for m in got][:2],
                              [("mistral-5-nano", "model", "unsloth UD-IQ2_XXS"),
                               ("mistral-5-nano-q2_k_xl", "other", "unsloth UD-Q2_K_XL")])
-            self.assertEqual(len(got), 9)
+            self.assertEqual(len(got), 13)
             self.assertEqual([m for m in model_pull.catalog(Path(tmp), ccs=[61], other_sizes={})
                               if m["family"] == "mistral5"], [])
         with tempfile.TemporaryDirectory() as tmp, patch.object(model_pull, "MISTRAL5_EXE", Path(tmp) / "none"):
