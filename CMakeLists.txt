@@ -251,6 +251,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/layer_kinds_test.cpp")
   add_test(NAME layer_kinds_test COMMAND layer_kinds_test)
 endif()
 
+# ---- chat_file_test --------------------------------------------------------
+# A conversation's memory in a file (strata/platform/chat_file.hpp): saved, gone on with, damaged, read back.  Host code
+# only.  "chat_file_test bench <file> <GB>" times it on a disk.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/chat_file_test.cpp")
+  find_package(Threads)
+  if(Threads_FOUND)
+    add_executable(chat_file_test EXCLUDE_FROM_ALL tests/platform/chat_file_test.cpp src/platform/chat_file.cpp
+                   src/platform/direct_file.cpp)
+    target_include_directories(chat_file_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(chat_file_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME chat_file_test COMMAND chat_file_test)
+  endif()
+endif()
+
 # ---- kv_nvfp4_codec_test --------------------------------------------------
 # The NVFP4 KV codec's host reference (strata/kernels/kv_nvfp4.hpp) against a brute-force oracle: host code only,
 # so it builds and runs without CUDA too (the GitHub workflow runs it).
@@ -273,20 +287,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/idle_gate_test.cpp")
     target_link_libraries(idle_gate_test PRIVATE Threads::Threads)
   endif()
   add_test(NAME idle_gate_test COMMAND idle_gate_test)
-endif()
-
-# ---- chat_file_test --------------------------------------------------------
-# A conversation's memory in a file (strata/platform/chat_file.hpp): saved, gone on with, damaged, read back.  Host code
-# only.  "chat_file_test bench <file> <GB>" times it on a disk.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/chat_file_test.cpp")
-  find_package(Threads)
-  if(Threads_FOUND)
-    add_executable(chat_file_test EXCLUDE_FROM_ALL tests/platform/chat_file_test.cpp src/platform/chat_file.cpp
-                   src/platform/direct_file.cpp)
-    target_include_directories(chat_file_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-    target_link_libraries(chat_file_test PRIVATE strata_warnings Threads::Threads)
-    add_test(NAME chat_file_test COMMAND chat_file_test)
-  endif()
 endif()
 
 # ---- ik2_cpu_test ----------------------------------------------------------

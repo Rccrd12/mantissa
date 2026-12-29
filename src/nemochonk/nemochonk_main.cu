@@ -49,8 +49,8 @@
 #include <sys/sysinfo.h>
 #endif
 #endif
-#include "strata/platform/chat_file.hpp"
 #include "strata/platform/power.hpp"
+#include "strata/platform/chat_file.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -5440,6 +5440,9 @@ int main(int argc, char** argv) {
     std::string mname = "NemoChonk";
     if (const strata::MetaValue* v = e.g->get("general.name")) mname = v->s;
     for (char& ch : mname) if (ch == ' ') ch = '-';
+    // (chat= on GEN / GENI, and SAVE; the number is of the files this engine can read)
+    const bool chats_on = e.chat_init(model);
+    if (chats_on) std::printf("INFO chat_files=v%016llx\n", (unsigned long long) e.chat_fmt.hash());
     // --vision: pictures come as GENI <max_new> [keys] <embeddings file> <ids>, the file one or more mantissa-vision
     // records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order, each picture's rows going to
     // its run of [IMG] tokens (the server writes [IMG] x n [IMG_END]: the Pixtral encoder's rows hold its own
@@ -5455,9 +5458,6 @@ int main(int argc, char** argv) {
     std::printf("INFO engine=nemochonk engine_kind=nemochonk model=%s ctx=%d experts_cached=%d cpu_lane=0 mtp=%d "
                 "lookup=0 arch=nemochonk arch_checked=1%s\n",
                 mname.c_str(), e.max_ctx, e.n_slots, e.mtp ? 1 : 0, vision ? " vision=on vision_lend=0" : "");
-    // (chat= on GEN / GENI, and SAVE; the number is of the files this engine can read)
-    const bool chats_on = e.chat_init(model);
-    if (chats_on) std::printf("INFO chat_files=v%016llx\n", (unsigned long long) e.chat_fmt.hash());
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
     std::mutex qm;
