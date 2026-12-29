@@ -230,7 +230,7 @@ class Pull(Api):
 
     def test_catalog_and_pull_stream(self):
         s, b = self.req("GET", "/api/catalog")
-        self.assertEqual({m["id"] for m in b["models"]}, set(model_pull.Q.QWEN4_QUANTS))
+        self.assertEqual({m["id"] for m in b["models"] if "/" not in m["id"]}, set(model_pull.Q.QWEN4_QUANTS))   # (then quant_list.json's)
         quants = {m["id"]: m["quant"] for m in b["models"]}       # (the Models page lists them under the model, by quant)
         self.assertEqual((quants["qwen4-35b"], quants["qwen4-35b-gsq-iq3_xxs"]), ("unsloth UD-Q4_K_S", "ISTA-DASLab GSQ-RCO-IQ3_XXS"))
         self.hook()
@@ -511,14 +511,14 @@ class OtherQuantsTest(unittest.TestCase):
     def test_offered_from_v100_on(self):
         self.assertEqual([m["id"] for m in self.cat(ccs=(61,))], [])         # (Pascal: before the Qwen path's kernels)
         every = list(model_pull.Q.QWEN4_QUANTS)                              # (smallest first, UD-Q4_K_S among them)
-        self.assertEqual(len(every), 19)                       # (ISTA-DASLab's GSQ-RCO, AgentionAI's 2 Gyro, unsloth's 16)
+        self.assertEqual(len(every), 28)                       # (ISTA-DASLab's 8 GSQ-RCO, AgentionAI's 4 Gyro, unsloth's 16)
         self.assertEqual(every[0], "qwen4-35b-gsq-iq3_xxs")
-        self.assertEqual([by for _, _, _, by in model_pull.OTHER][:4], ["ISTA-DASLab", "AgentionAI", "AgentionAI",
-                                                                              "unsloth"])
+        self.assertEqual([by for _, _, _, by in model_pull.OTHER][:13],
+                         ["ISTA-DASLab"] + ["AgentionAI"] * 4 + ["ISTA-DASLab"] * 7 + ["unsloth"])
         self.assertIn("qwen4-35b", every)
-        self.assertEqual([m["id"] for m in self.cat(ccs=(70,))], every)
-        self.assertEqual([m["id"] for m in self.cat(ccs=(61, 89))], every)
-        self.assertEqual([m["id"] for m in self.cat(ccs=())], every)  # (no GPU readable: the setup's check says)
+        self.assertEqual([m["id"] for m in self.cat(ccs=(70,)) if "/" not in m["id"]], every)
+        self.assertEqual([m["id"] for m in self.cat(ccs=(61, 89)) if "/" not in m["id"]], every)
+        self.assertEqual([m["id"] for m in self.cat(ccs=()) if "/" not in m["id"]], every)  # (no GPU readable: the setup's check says)
 
     def test_the_recommended_quant_is_the_setups(self):
         """One quant marked, the one the setup recommends for this PC's RAM and the GPU the model runs on: on 8 GB
@@ -684,6 +684,71 @@ class OtherQuantsTest(unittest.TestCase):
         for word in ("--drafting", "--no-vision", "--context"):
             self.assertNotIn(word, model_pull.setup_command("mistral-5-nano-gyro-s", None))
             self.assertIn(f'ap.add_argument("{word}"', (model_pull.ROOT / "mantissa.py").read_text(encoding="utf-8"))
+
+    def test_inkling_s_quants_are_the_setup_s(self):
+        """Every quant of Inkling 2 Mini the setup offers, by the same ids and sizes."""
+        sys.path.insert(0, str(model_pull.ROOT))
+        import mantissa
+        self.assertEqual({mantissa.inkling_id(q): (q, gb) for q, (_, gb, _) in mantissa.INKLING_QUANTS.items()
+                          if q != mantissa.INKLING_QUANT}, model_pull.INKLING_OTHER)
+
+    def test_the_listed_quants(self):
+        """tools/quant_list.json's files: after the setup's own and never twice, by their address, with their level, and
+        "not tested"; one set up here is installed under the key its setup gives it."""
+        def f(family, model, repo, quant, label, shown=None):
+            return {"family": family, "model": model, "shown": shown, "repo": repo, "quant": quant, "label": label,
+                    "by": {"agentionai": "AgentionAI"}.get(repo.split("/")[0], repo.split("/")[0]), "gb": 20.0, "experts_gib": 15.0}
+        heretic = f("gemma4", "gemma-4-26b-a4b", "ISTA-DASLab/G-GGUF", "IQ3_S", "GSQ-RCO-IQ3_S")
+        files = [f("qwen", "qwen4-35b-a3b", "unsloth/Qwen4-35B-A3B-GGUF", "UD-Q4_K_S", "UD-Q4_K_S"),      # (the setup's own)
+                 f("qwen", "qwen4-35b-a3b", "unsloth/Qwen4-35B-A3B-GGUF", "UD-Q6_K", "UD-Q6_K"),
+                 f("qwen", "qwen3.8-flash-next", "agentionai/Q-GGUF", "TQ1_0", "Gyro-TQ1_0", "Qwen3.8-Flash-Next"), heretic]
+        with mock.patch.object(model_pull.Q, "quant_list", return_value=files), \
+                mock.patch.object(model_pull, "GEMMA4_EXE", Path(__file__)):
+            got = {c["id"]: c for c in self.cat(ccs=(120,)) if "/" in c["id"]}
+            self.assertEqual(list(got), ["unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K", "agentionai/Q-GGUF:TQ1_0", "ISTA-DASLab/G-GGUF:IQ3_S"])
+            self.assertEqual([(c["level"], c["tested"], c["model"], c["quant"], c["key"]) for c in got.values()], [
+                ("Q6", False, "qwen4-35b-a3b", "unsloth UD-Q6_K", "qwen4-35b-hf-ud-q6_k"),
+                ("Q1", False, "qwen3.8-flash-next", "AgentionAI Gyro-TQ1_0", "qwen4-35b-hf-agentionai-q-tq1_0"),
+                ("Q3", False, "gemma-4-26b-a4b", "ISTA-DASLab GSQ-RCO-IQ3_S", "ISTA-DASLab/G-GGUF:IQ3_S")])
+            self.assertEqual([c["choices"]["images"] for c in got.values()], [True, False, True])
+            self.assertEqual([m for m in self.cat(ccs=(70,)) if m["id"] == "ISTA-DASLab/G-GGUF:IQ3_S"], [])   # (no GPU its engine runs on)
+            p = self.root / "mantissa-gemma.json"
+            p.write_text(json.dumps({"exe": "mantissa-gemma4", "installer": {"family": "gemma4", "quant": "ISTA-DASLab/G-GGUF:IQ3_S"}}))
+            with mock.patch.object(model_pull.models, "config_paths", return_value=[p]):
+                self.assertTrue(next(c for c in self.cat(ccs=(120,)) if c["id"] == "ISTA-DASLab/G-GGUF:IQ3_S")["installed"])
+
+    def test_the_list_as_it_ships(self):
+        """Each file of tools/quant_list.json: one of the models of the page, from a publisher quant_list.py reads, with a
+        level, and the name its publisher and quant make."""
+        import quant_list
+        files = model_pull.Q.quant_list()
+        self.assertTrue(files)
+        for f in files:
+            with self.subTest(file=f"{f['repo']}:{f['quant']}"):
+                family, shown, repos = quant_list.REPOS[f["model"]]
+                self.assertEqual((f["family"], f["shown"], f["by"], f["label"]),
+                                 (family, shown, quant_list.maker(f["repo"]), quant_list.label(f["repo"], f["quant"], f["model"])))
+                self.assertIn(f["repo"], repos)
+                self.assertRegex(model_pull.Q.level(f"{f['by']} {f['label']}"), r"^(Q[1-8]|BF16)$")
+                self.assertGreater(f["gb"], 1)
+
+    def test_what_a_file_runs_into_on_this_pc(self):
+        """A quant whose experts this PC's RAM can't hold says so before its download; one that fits says nothing."""
+        import mantissa
+        gpus = [{"index": 0, "arch": 120, "vram_gb": 8.0}]
+        with mock.patch.object(model_pull, "MISTRAL5_EXE", Path(__file__)), mock.patch.object(mantissa, "mem_gb", return_value=(31.4, 20.0)), \
+                mock.patch.object(model_pull, "_nvidia_gpus", return_value=gpus), \
+                mock.patch.object(model_pull.pc_fit, "drive_kind", return_value="nvme"):
+            warn = {c["id"]: c["warn"] for c in self.cat(ccs=(120,))}
+        self.assertIsNone(warn["mistral-5-nano-gyro-s"])
+        self.assertEqual(warn["mistral-5-nano-q8_k_xl"], "Slower on this PC: it needs 64 GB of RAM.")
+        self.assertIsNone(warn["qwen4-35b-gsq-iq3_xxs"])
+
+    def test_levels(self):
+        for quant, level in {"UD-IQ3_XXS": "Q3", "GSQ-RCO-IQ3_S": "Q3", "MXFP4_MOE": "Q4", "Gyro-M-fast": "Q2", "Gyro-S": "Q1",
+                             "Gyro-S-TQ1_0": "Q1", "AP-Q8_0": "Q8", "UD-Q2_0": "Q2", "BF16": "BF16", "my-mix": ""}.items():
+            with self.subTest(quant=quant):
+                self.assertEqual(model_pull.Q.level(quant), level)
 
     def test_another_qwen_quant_leaves_the_qwen_config_as_it_is(self):
         """The page's download of another Qwen4 quant rewrote the Qwen4 config (maybe the one running): its settings

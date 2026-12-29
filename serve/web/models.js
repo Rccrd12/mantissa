@@ -13,13 +13,13 @@ import {showView} from "./sidebar.js";
 import {confirmContext, ctxEstimate, ctxHint, ctxStops, ctxStopsIn, loadCtxInfo} from "./server.js";
 import {CtxSlider, Icon, Menu, MenuItem, MenuSep, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {Mn} from "./monitor.js";
-import {Picker, draftName, gbText, groupsOf, pickOf, weigh} from "./picker.js";
+import {Picker, draftName, gbText, groupsOf, noDraft, noImages, pickOf, span, weigh} from "./picker.js";
 
 // the page's own state (beside S: nothing else reads it but the model menu's count).  sheet: the model sheet open
 // ({file, tab: overview / engine / storage, from: the button}); plans: each model's files, as deleting it would go
 // (the delete's dry run); want: the sheet to open on the running model once the list is read (Settings' link)
 export const MS = {data: null, err: null, add: false, edit: null, draft: null, tab: 0, preview: null, sheet: null, plans: {},
-                   moreQ: {}, want: null, check: "", saving: false, restart: null, del: null, gone: null, cat: null, catErr: null, loadBusy: null,
+                   levels: {}, want: null, check: "", saving: false, restart: null, del: null, gone: null, cat: null, catErr: null, loadBusy: null,
                    tune: null, tuneAt: 0, tuneCancelling: false,
                    left: false, open: undefined};   // (open: the model open in the list, its group's key)
 
@@ -1423,8 +1423,8 @@ function ModelGroup({g, open}) {
                                                        //  a model the setup offers, not here: to download)
     const n = g.items.length;
     return html`<${Fold} g=${g} open=${open} cls=" is-away" state=${dl}
-      sub=${html`<${EngineTag} llama=${g.family === "llama"}/>${g.avail ? " · to download" : " · not set up"}`}
-      cells=${columns().map((k) => cell(k, k === "Quant" ? `${n} ${n === 1 ? "quant" : "quants"}` : "–"))}>
+      sub=${html`<${EngineTag} llama=${g.family === "llama"}/>${g.avail ? null : " · not set up"}`}
+      cells=${html`<span class="mdl-c mdl-c--away num">${n} ${n === 1 ? "quant" : "quants"}, ${span(g.items)}</span>`}>
       <${Picker} g=${g}/></${Fold}>`;
   }
   const s = m.settings, tuning = m.running && isTuning();
@@ -1433,8 +1433,8 @@ function ModelGroup({g, open}) {
   const loading = r && r.why === "switch" && g.cfgs.some((x) => x.file === r.file);
   // (its line says how it is set, not what is being picked in its body)
   const it = pickOf(g).base, own = {...it, draft: m.choices.draft, parts: m.parts}, gpu = gpuCell(s);
-  const cells = {Quant: [it.name, it.by ? `by ${it.by}` : m.source || undefined], Draft: [m.choices.draft.length ? draftName(s.draft) : "–", m.choices.draft.length ? undefined : "This model has no drafter"],
-                 Images: [m.choices.images ? (s.images ? "On" : "Off") : "–", m.choices.images ? undefined : "This model reads text only"], Context: [ctxfmt(s.context)],
+  const cells = {Quant: [it.name, it.by ? `by ${it.by}` : m.source || undefined], Draft: [m.choices.draft.length ? draftName(s.draft) : "–", m.choices.draft.length ? undefined : noDraft(m.family, m.model)],
+                 Images: [m.choices.images ? (s.images ? "On" : "Off") : "–", m.choices.images ? undefined : noImages(m.family, m.model)], Context: [ctxfmt(s.context)],
                  Size: [html`<${Mn} v=${weigh(own, s.draft, s.images).total || null} d=${1} unit="GB"/>`, "The model with its drafter and images as set"], GPU: [gpu.shown, gpu.title]};
   const pill = (tone, word, pulse) => html`<span class=${`pill pill--${tone}`} role="status"><i class=${`status__dot${pulse ? " is-pulse" : ""}`}></i>${word}</span>`;
   const state = stopping ? pill("warn", "Stopping…", true) : loading ? pill("info", "Loading…", true)
@@ -1599,7 +1599,7 @@ export function ModelsPage() {
       : null}
     <div class="mon__scroll"><div class="mon__page mdl__page">
       <div class="mon__head">
-        <div><h1>Models</h1><p>The models set up on ${here("this machine", "your PC")}. Mantissa runs one at a time.</p></div>
+        <div><h1>Models</h1><p>The models on ${here("this machine", "your PC")} and the ones to download.</p></div>
         <div class="mon__acts"><button type="button" class=${`btn btn--secondary btn--sm${MS.add ? " is-on" : ""}`} aria-expanded=${String(MS.add)}
           onClick=${() => { MS.add = !MS.add; emit(); if (MS.add) setTimeout(() => { const el = document.getElementById("mdl-from"); if (el) el.scrollIntoView({block: "nearest", behavior: "smooth"}); }, 50); }}><${Icon} name="plus" sm/>Add a model</button></div>
       </div>
@@ -1616,9 +1616,10 @@ export function ModelsPage() {
         : !D ? html`<div class="card mon__wait">Reading the models…</div>`
         : html`${D.models.length ? null : html`<section class="card mdl-add mdl-empty" aria-label="No model yet">
             <p>No model yet. Run the setup to download one:</p><${Cmds}/></section>`}
-          ${gs.length ? html`<section class=${`card mdl-grid${columns().includes("GPU") ? " mdl-grid--gpu" : ""}`} aria-label=${here("On this machine", "On your PC")}>
-            <div class="mdl-head" aria-hidden="true"><span>${D.models.length || (D.quants || []).length ? here("On this machine", "On your PC") : "To download"}</span>${columns().map((k) => html`<span>${k}</span>`)}</div>
-            ${gs.map((g) => html`<${ModelGroup} g=${g} key=${g.key} open=${g.key === on}/>`)}</section>` : null}`}
+          ${[[here("On this machine", "On your PC"), gs.filter((g) => !g.avail)], ["To download", gs.filter((g) => g.avail)]].map(([title, list]) => list.length ? html`
+            <section class=${`card mdl-grid${columns().includes("GPU") ? " mdl-grid--gpu" : ""}`} aria-label=${title} key=${title}>
+            <div class="mdl-head" aria-hidden="true"><span>${title}</span>${list[0].avail ? null : columns().map((k) => html`<span>${k}</span>`)}</div>
+            ${list.map((g) => html`<${ModelGroup} g=${g} key=${g.key} open=${g.key === on}/>`)}</section>` : null)}`}
       ${MS.add ? html`<${AddFrom}/>` : null}
       ${MS.add ? html`<section class="card mdl-add" aria-label="Run the setup yourself">
         <b>Or run the setup yourself</b>

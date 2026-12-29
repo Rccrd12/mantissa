@@ -142,7 +142,59 @@ the CPU (`ref`), llama.cpp with its own cache of experts on the GPU (`llama`: `-
 far llama.cpp moves from itself when its experts run elsewhere. `kld_vs_llama.py` picks this from the config's engine.
 
 These two engines write no logits as shipped. `python tools/kld/add_dump.py SOURCES` adds `--dump-logits` to a checkout made
-for the measurement, which is then built as usual; the arithmetic stays the engine's own. Not measured yet.
+for the measurement, which is then built as usual; the arithmetic stays the engine's own. Both
+need the model's first token before the text, and Gemma 4 its chat format too (`--before`): on plain text its perplexity
+is in the tens of thousands in llama.cpp as well.
+
+### Measured (2026-12-28)
+
+The same laptop, texts, engines (`a66fe829`, llama.cpp b13654) and units as Qwen4's above, one run each. The reference is
+llama.cpp with every expert really computed on the CPU (`--no-op-offload`). llama.cpp's cache of experts was 2,048 MiB.
+
+**Mistral 5 Nano, ISTA-DASLab's GSQ-RCO IQ2_XXS**, 8,196 positions:
+
+| | Mantissa | llama.cpp with its expert cache |
+|---|---:|---:|
+| English | 0.0079 ± 0.0004, 95.6% | 0.0017 ± 0.0001, 98.1% |
+| Italian | 0.0124 ± 0.0005, 95.1% | 0.0028 ± 0.0001, 97.1% |
+| Code | 0.0093 ± 0.0004, 96.6% | 0.0027 ± 0.0001, 98.2% |
+| 32K | 0.0074 ± 0.0004, 96.3% | 0.0016 ± 0.0001, 98.4% |
+| **All** | **0.0092 ± 0.0002, 95.9%** | **0.0022 ± 0.0001, 97.9%** |
+| Perplexity (reference 6.72) | 6.72 | 6.71 |
+
+Mantissa is about four times further from the reference than llama.cpp is from itself, 0.0070 ± 0.0002 position by
+position, on all four texts. It guesses the texts equally well. One possible cause, not measured here: Mantissa takes the
+dense weights from Q8 to Q5 when it loads them, to fit them in the VRAM (`NEMO_DENSE_Q=5`).
+
+**Gemma 4 26B-A4B, UD-Q4_K_XL**, the general engine, 8,183 positions:
+
+| | Mantissa | llama.cpp with its expert cache |
+|---|---:|---:|
+| English | 0.0088 ± 0.0010, 97.0% | 0.0074 ± 0.0011, 97.1% |
+| Italian | 0.0168 ± 0.0024, 95.1% | 0.0117 ± 0.0022, 96.0% |
+| Code | 0.0074 ± 0.0006, 98.0% | 0.0071 ± 0.0005, 97.8% |
+| 32K | 0.0088 ± 0.0013, 97.6% | 0.0072 ± 0.0011, 97.0% |
+| **All** | **0.0104 ± 0.0008, 96.9%** | **0.0083 ± 0.0007, 97.0%** |
+| Perplexity (reference 11.11) | 11.11 | 11.17 |
+
+Position by position the difference is 0.0021 ± 0.0007. Two runs of Mantissa on the same texts are 0.0095 ± 0.0015 apart,
+about as far as Mantissa is from llama.cpp. Each text went in as the answer to "Write a text.", so this perplexity doesn't
+compare with Mistral's.
+
+| `long` by depth | 0-2K | 2-8K | 8-16K | 16-24K | 24-32K |
+|---|---:|---:|---:|---:|---:|
+| Mistral 5 Nano, Mantissa | 0.0085 | 0.0073 | 0.0084 | 0.0063 | 0.0071 |
+| Mistral 5 Nano, llama.cpp | 0.0021 | 0.0021 | 0.0017 | 0.0014 | 0.0014 |
+| Gemma 4, Mantissa | 0.0074 | 0.0181 | 0.0052 | 0.0079 | 0.0065 |
+| Gemma 4, llama.cpp | 0.0054 | 0.0148 | 0.0055 | 0.0051 | 0.0058 |
+
+No distance grows with the depth.
+
+**What the app does differently with Gemma 4.** These runs score every word. In the app a quick estimate first picks about
+8,192 words, and only those get their exact score. The scores are the same to the bit, but the estimate can leave a word
+out: over 3,120 positions the likeliest word was never missing, one of the ten likeliest was in 58 and one of the 64
+likeliest in 505. The words left out hold under 0.1% of the probability on average, and the likeliest of them had 2.2%.
+Whether it shows in the answers wasn't measured.
 
 ## Comparing two quants
 

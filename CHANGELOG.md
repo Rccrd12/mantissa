@@ -9,22 +9,13 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
-**Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
-notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
-switch on says so.
+**Each engine picks its CPU threads from the CPU.** Until now some numbers were those of one laptop, a Core Ultra 9 285H.
+Mistral 5 Nano took 8 threads on every PC: it now takes the fast cores and a quarter of the efficiency ones, or every core
+of a CPU without them. Gemma 4 and the MoE engine no longer leave half of a CPU without Hyper-Threading unused, 5 threads
+instead of 3 on a Core i5-9400F. Qwen4 counts the fast cores of every hybrid CPU. The laptop keeps the counts it had; the
+others are worked out from its measures, not measured.
 
-**The Models page marks the Qwen4 35B A3B quant recommended for this PC**, the same one the setup recommends: on a GPU
-under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS. Gyro-M-fast stays in the list for speed on code. It writes 14% faster on
-average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full model, in Italian most of all.
-
-**Mistral 5 Nano in ISTA-DASLab's GSQ-RCO IQ2_XXS is on the Models page**, 28.1 GB: the file that writes code at 83 tok/s
-on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
-do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
-
-**Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
-in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
-nothing starts before you confirm it there.
-- **GLM-4.7-Flash and the other mixture-of-experts models can be tuned**, as Gemma 4, whose engine they run on.
+**Tune for this PC reaches more models and PCs.**
 - **Qwen4 is offered it on an RTX 20, 30 or 40**, where its engine doesn't share the missing experts with the PCIe link by
   itself.
 - **Mistral 5 Nano can be tuned**: its CPU threads, also on the Models page.
@@ -39,18 +30,53 @@ nothing starts before you confirm it there.
 
 The first two ideas are from [Wizza Engine](https://github.com/siriwiz/wizza-engine) (MIT).
 
-**Each engine picks its CPU threads from the CPU.** Until now some numbers were those of one laptop, a Core Ultra 9 285H.
-Mistral 5 Nano took 8 threads on every PC: it now takes the fast cores and a quarter of the efficiency ones, or every core
-of a CPU without them. Gemma 4 and the MoE engine no longer leave half of a CPU without Hyper-Threading unused, 5 threads
-instead of 3 on a Core i5-9400F. Qwen4 counts the fast cores of every hybrid CPU. The laptop keeps the counts it had; the
-others are worked out from its measures, not measured.
-
-**A file too big for the PC says so before the download**, on the Models page, in Add a model and in the setup: slower,
-much slower from a hard disk or a SATA SSD, or that it may not start, with the RAM or VRAM it needs.
+**A file too big for the PC says so before the download** in Add a model and in the setup too, as the Models page does:
+slower, much slower from a hard disk or a SATA SSD, or that it may not start, with the RAM or VRAM it needs.
 
 **`MANTISSA_LINK=1`** lets Qwen4 share the missing experts with the PCIe link on cards before the RTX 50 too. It is off by
 default there until it is measured: `.github/gpu-older-cards.sh` does it on a rented card, with Mistral 5 Nano's
 `NEMO_STEP=1`.
+
+## 2.2.1 (2026-12-29)
+
+**Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
+notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
+switch on says so.
+
+**The Models page marks the Qwen4 35B A3B quant recommended for this PC**, the same one the setup recommends: on a GPU
+under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS. Gyro-M-fast stays in the list for speed on code. It writes 14% faster on
+average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full model, in Italian most of all.
+
+**The Models page lists every quant Mantissa's own engines read, by level.** A model opens on Q1, Q2, Q3 and so on, each
+with its files' sizes and whether they are too large for this PC. A level shows one file first and the others with Show
+all, each with who made it and whether Mantissa has run it yet. The models to download have a list of their own.
+- **New files:** 109 in all, from unsloth, ISTA-DASLab and AgentionAI, for Qwen4 35B A3B, Qwen3.8-Flash-Next, Inkling 2
+  Mini, Gemma 4 26B A4B and Mistral 5 Nano. "Not tested" ones had only their header read.
+- **Qwen3.8-Flash-Next is on the page** without adding it by its address first: 58 to 188 GB.
+
+**Mistral 5 Nano in ISTA-DASLab's GSQ-RCO IQ2_XXS is on the Models page**, 28.1 GB: the file that writes code at 83 tok/s
+on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
+do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
+
+**Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
+in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
+nothing starts before you confirm it there.
+- **GLM-4.7-Flash and the other mixture-of-experts models can be tuned**, as Gemma 4, whose engine they run on.
+- **Mistral 5 Nano no longer shows Tune for this PC**, which ended in an error: its engine has no settings to measure.
+
+**Qwen4 35B A3B in UD-IQ4_XS writes about 6% faster** on an RTX 5070 Laptop 8 GB: some of its weights are read as the file
+has them, UD-IQ3_S's too, instead of from a copy twice the size, and the VRAM saved holds more experts.
+
+**In the chat:**
+- A text pasted or attached no longer makes the model write its answer twice when a word in it looks like a request.
+- A command written on a code block's first line shows as code, where the block came out empty.
+- Code inside steps takes the whole width, and a card's sentence with a colon stays a sentence.
+- The messages and the message box keep the same edges when the chat scrolls.
+
+**Qwen4 35B A3B can run a tool call that a .NET type name hid**, by [David030520](https://github.com/David030520) (#266).
+In apps that use the Anthropic API, a backtick as in ``List`1`` just before a call could make the call come back as text,
+and the turn ended there. It is off by default: `"qwen_tool_call_recovery": true` in the run config turns it on
+([docs/SETTINGS.md](docs/SETTINGS.md#qwen-tool-calls-after-literal-backticks)).
 
 ## 2.2.0 (2026-12-24)
 

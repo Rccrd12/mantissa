@@ -312,6 +312,10 @@ MISTRAL5_QUANTS = {
     "Gyro-S": ("NemoChonk-Nano-95B-A7B-Gyro-S.gguf", 23.21, "the smallest, fits 32 GB of RAM; perplexity 8.05 on wikitext"),
     "Gyro-M": ("NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf", 27.43, "fits 32 GB of RAM"),
     "GSQ-RCO-IQ2_XXS": (f"{MISTRAL5_STEM}-GSQ-RCO-IQ2_XXS.gguf", 28.14, "for 32 GB of RAM"),
+    "GSQ-RCO-IQ2_XS": (f"{MISTRAL5_STEM}-GSQ-RCO-IQ2_XS.gguf", 31.09, "for 48 GB of RAM or more"),
+    "GSQ-RCO-IQ2_S": (f"{MISTRAL5_STEM}-GSQ-RCO-IQ2_S.gguf", 34.05, "for 48 GB of RAM or more"),
+    "GSQ-RCO-IQ3_XXS": (f"{MISTRAL5_STEM}-GSQ-RCO-IQ3_XXS.gguf", 37.01, "for 48 GB of RAM or more"),
+    "GSQ-RCO-IQ3_S": (f"{MISTRAL5_STEM}-GSQ-RCO-IQ3_S.gguf", 39.97, "for 48 GB of RAM or more"),
 }
 # AgentionAI's Gyro quants (trellis types, the experts' rows stored rotated), at one commit: they were encoded again
 # under the same names.  {quant: (bytes, sha256)}
@@ -321,12 +325,21 @@ MISTRAL5_GYRO = {
     "Gyro-S": (23206001120, "74f5f6fdc824ec2a5b07feb4f29644374f7de3b992f9c103a8313f45d1cfbed1"),
     "Gyro-M": (27433859552, "9e396ca74550438af8dccd9d83a289069b014f4eb7f125ef23521a2ebc7f9e8c"),
 }
-# the files that aren't unsloth's: {quant: (repository, commit, bytes, sha256)}.  ISTA-DASLab's GSQ-RCO IQ2_XXS is the
-# one measured in docs/models/mistral-5-nano.md; its tokenizer is unsloth's, token for token
+# ISTA-DASLab's GSQ-RCO quants, at one commit.  IQ2_XXS is the one measured in docs/models/mistral-5-nano.md; its
+# tokenizer is unsloth's, token for token.  The others hold the same types, by their headers: not run
+MISTRAL5_GSQ_REPO = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+MISTRAL5_GSQ_REVISION = "e91443894077fb5c48c426c242fe05e277bf9137"
+MISTRAL5_GSQ = {
+    "GSQ-RCO-IQ2_XXS": (28141301344, "b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906"),
+    "GSQ-RCO-IQ2_XS": (31086095968, "4ad38de37c7f537aa6ee4d23699a890f2b1fd05d9c91f53325353e8ebc15997a"),
+    "GSQ-RCO-IQ2_S": (34051706464, "b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d"),
+    "GSQ-RCO-IQ3_XXS": (37009231456, "2cf406d8e2e4d1ac09012c77a5e47a0933ff91d2a80b174dffa053b067285276"),
+    "GSQ-RCO-IQ3_S": (39965122144, "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409"),
+}
+# the files that aren't unsloth's: {quant: (repository, commit, bytes, sha256)}
 MISTRAL5_PINNED = {
     **{q: (MISTRAL5_GYRO_REPO, MISTRAL5_GYRO_REVISION, *f) for q, f in MISTRAL5_GYRO.items()},
-    "GSQ-RCO-IQ2_XXS": ("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF", "e91443894077fb5c48c426c242fe05e277bf9137",
-                        28141301344, "b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906"),
+    **{q: (MISTRAL5_GSQ_REPO, MISTRAL5_GSQ_REVISION, *f) for q, f in MISTRAL5_GSQ.items()},
 }
 MISTRAL5_QUANT = "UD-IQ2_XXS"                       # (the default: the installer record's quant)
 MISTRAL5_SHOWN = "Mistral 5 Nano"
@@ -1892,7 +1905,7 @@ def write_run_script(cfg_path: Path, port: int) -> Path:
 # unload, the loop guard, the output limit fitted to the context and the thinking budget) - a --port / --host /
 # --api-key given to this setup wins.
 SERVER_KEYS = ("host", "port", "api_key", "cors_origins", "mcp_servers", "model_management", "idle_unload_s",
-               "loop_guard", "fit_max_tokens")
+               "loop_guard", "fit_max_tokens", "qwen_tool_call_recovery")
 
 
 def keep_server_settings(cfg: dict, old: dict, a) -> list:
