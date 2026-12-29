@@ -21,6 +21,14 @@ average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full mod
 on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
 do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
 
+**Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
+in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
+nothing starts before you confirm it there.
+- **GLM-4.7-Flash and the other mixture-of-experts models can be tuned**, as Gemma 4, whose engine they run on.
+- **Qwen4 is offered it on an RTX 20, 30 or 40**, where its engine doesn't share the missing experts with the PCIe link by
+  itself.
+- **Mistral 5 Nano can be tuned**: its CPU threads, also on the Models page.
+
 **Tune for this PC finds the right number of CPU threads more often.**
 - **The fast cores alone are tried** on a Core i9 or a Core Ultra 9 285K, and one of the two L3 caches on a Ryzen 9 with 12 or
   16 cores: 5 threads on a Ryzen 9 7900, where it tried 11, 7 and 6. Not measured on those CPUs yet.
@@ -30,14 +38,6 @@ do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
 - **After an update the Models page says when a tuning is from another version**, because a value it kept stays fixed.
 
 The first two ideas are from [Wizza Engine](https://github.com/siriwiz/wizza-engine) (MIT).
-
-**Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
-in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
-nothing starts before you confirm it there.
-- **GLM-4.7-Flash and the other mixture-of-experts models can be tuned**, as Gemma 4, whose engine they run on.
-- **Qwen4 is offered it on an RTX 20, 30 or 40**, where its engine doesn't share the missing experts with the PCIe link by
-  itself.
-- **Mistral 5 Nano can be tuned**: its CPU threads, also on the Models page.
 
 **Each engine picks its CPU threads from the CPU.** Until now some numbers were those of one laptop, a Core Ultra 9 285H.
 Mistral 5 Nano took 8 threads on every PC: it now takes the fast cores and a quarter of the efficiency ones, or every core
