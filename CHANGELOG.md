@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
+## 2.2.1 (2026-12-29)
 
 **Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
 notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
@@ -28,16 +28,25 @@ all, each with who made it and whether Mantissa has run it yet. The models to do
 on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
 do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
 
-**Qwen4 35B A3B can run a tool call that a .NET type name hid**, by [David030520](https://github.com/David030520) (#266).
-In apps that use the Anthropic API, a backtick as in ``List`1`` just before a call could make the call come back as text,
-and the turn ended there. It is off by default: `"qwen_tool_call_recovery": true` in the run config turns it on
-([docs/SETTINGS.md](docs/SETTINGS.md#qwen-tool-calls-after-literal-backticks)).
-
 **Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
 in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
 nothing starts before you confirm it there.
 - **GLM-4.7-Flash and the other mixture-of-experts models can be tuned**, as Gemma 4, whose engine they run on.
 - **Mistral 5 Nano no longer shows Tune for this PC**, which ended in an error: its engine has no settings to measure.
+
+**Qwen4 35B A3B in UD-IQ4_XS writes about 6% faster** on an RTX 5070 Laptop 8 GB: some of its weights are read as the file
+has them, UD-IQ3_S's too, instead of from a copy twice the size, and the VRAM saved holds more experts.
+
+**In the chat:**
+- A text pasted or attached no longer makes the model write its answer twice when a word in it looks like a request.
+- A command written on a code block's first line shows as code, where the block came out empty.
+- Code inside steps takes the whole width, and a card's sentence with a colon stays a sentence.
+- The messages and the message box keep the same edges when the chat scrolls.
+
+**Qwen4 35B A3B can run a tool call that a .NET type name hid**, by [David030520](https://github.com/David030520) (#266).
+In apps that use the Anthropic API, a backtick as in ``List`1`` just before a call could make the call come back as text,
+and the turn ended there. It is off by default: `"qwen_tool_call_recovery": true` in the run config turns it on
+([docs/SETTINGS.md](docs/SETTINGS.md#qwen-tool-calls-after-literal-backticks)).
 
 ## 2.2.0 (2026-12-24)
 
