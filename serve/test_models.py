@@ -486,6 +486,15 @@ class Page(Served):
         s, b = self.req("GET", "/api/models")
         self.assertEqual((s, b["tuned"]["tok_s"], b["tuned"]["at_defaults"]), (200, 82.1, False))
         self.assertIn({"flag": "--pcie-frac", "label": "PCIe share", "value": "0.35"}, b["tuned"]["current"])
+        # what it kept was measured on another version, or on one that did not say; not a tuning of this one, nor one whose
+        # values are gone, nor one that kept nothing (the value is one set by hand)
+        kept = cfg["installer"]["tuned"]
+        for version, args, more, want in (
+                (None, cfg["args"], {}, True), ("2.0.0", cfg["args"], {}, True), (SV.MANTISSA_VERSION, cfg["args"], {}, False),
+                ("2.0.0", cfg["args"][:-2], {}, False), ("2.0.0", cfg["args"], {"settings": {}}, False)):
+            cfg["args"], cfg["installer"]["tuned"] = args, {**kept, "version": version, **more}
+            self.cfg.write_text(json.dumps(cfg))
+            self.assertIs(self.req("GET", "/api/models")[1]["tuned"]["older"], want, (version, more))
 
     def test_reset_tuning(self):
         """Reset to defaults: what a tuning sets back to the product defaults, its record dropped and forgotten for this

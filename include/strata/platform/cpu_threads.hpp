@@ -30,6 +30,7 @@ struct CpuCores {
     int fast = 0;      ///< on a hybrid CPU its fastest kind, a Core's P-cores; 0: one kind of core, or it can't be told
     int in_l3 = 0;     ///< the ones that share an L3 (all of them where the system names none)
     int logical = 0;   ///< the hardware threads: twice `all` where every core has two
+    int one_l3 = 0;    ///< the cores of one L3 where the CPU has two alike of 6 cores or more (a Ryzen 9); 0 on others
 };
 
 /// The MoE engine's CPU lane and Mistral 5 Nano's: a thread a core, less one for the thread that drives the GPU where the
@@ -48,6 +49,19 @@ inline int pool_workers(const CpuCores& c) {
     const int most = std::max(1, c.all - 1);
     if (c.fast == 0 && c.in_l3 == c.all) return most;
     return std::min(most, std::max({1, std::min(4, c.in_l3 - 1), c.fast - 1, c.in_l3 - 6}));
+}
+
+/// The expert pool's threads that stay together, the host's core left to it: on a hybrid CPU's fast cores, or on one of a
+/// Ryzen 9's two L3s, so that no thread waits for a slower core or for the other L3.  0 on other CPUs.  Never a default:
+/// Tune for this PC tries it (INFO pool_near), because fewer threads also read the RAM slower.
+inline int near_workers(const CpuCores& c) {
+    const int group = c.fast > 0 ? c.fast : c.one_l3;
+    return group > 1 ? group - 1 : 0;
+}
+
+/// CpuCores::one_l3 from the cores of each L3.
+inline int one_of_two_l3(const std::vector<int>& cores) {
+    return cores.size() == 2 && cores[0] == cores[1] && cores[0] >= 6 ? cores[0] : 0;
 }
 
 #if defined(_WIN32)
@@ -73,13 +87,18 @@ inline CpuCores cpu_cores() {
     int top = 0;
     c.all = (int) cores.size();
     c.logical = c.in_l3 = 0;
+    std::vector<int> per_l3(l3.size(), 0);
     for (const Core& k : cores) {
         top = std::max(top, k.kind);
         for (KAFFINITY m = k.at.Mask; m != 0; m &= m - 1) ++c.logical;
-        c.in_l3 += std::any_of(l3.begin(), l3.end(), [&](const GROUP_AFFINITY& g) {
-            return g.Group == k.at.Group && (g.Mask & k.at.Mask) != 0;
-        });
+        for (size_t i = 0; i < l3.size(); ++i)
+            if (l3[i].Group == k.at.Group && (l3[i].Mask & k.at.Mask) != 0) {
+                ++c.in_l3;
+                ++per_l3[i];
+                break;
+            }
     }
+    c.one_l3 = one_of_two_l3(per_l3);
     c.fast = (int) std::count_if(cores.begin(), cores.end(), [&](const Core& k) { return k.kind == top; });
     if (c.fast == c.all) c.fast = 0;
     if (c.in_l3 == 0) c.in_l3 = c.all;
@@ -124,6 +143,8 @@ inline CpuCores cpu_cores() {
     const std::vector<bool> fast = fast_cpus();
     struct Core { long package, core; };
     std::vector<Core> seen;
+    std::vector<long> l3;       // each L3's id, and its cores
+    std::vector<int> per_l3;
     int logical = 0, n_fast = 0, in_l3 = 0;
     char path[112];
     for (int i = 0; i < CPU_SETSIZE; ++i) {
@@ -138,13 +159,22 @@ inline CpuCores cpu_cores() {
         seen.push_back({package, core});
         n_fast += !fast.empty() && fast[(size_t) i];
         std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index3/level", i);
-        in_l3 += number(path) == 3;
+        if (number(path) != 3) continue;
+        ++in_l3;
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index3/id", i);
+        const size_t at = (size_t) (std::find(l3.begin(), l3.end(), number(path)) - l3.begin());
+        if (at == l3.size()) {
+            l3.push_back(number(path));
+            per_l3.push_back(0);
+        }
+        ++per_l3[at];
     }
     if (seen.empty()) return c;
     c.all = (int) seen.size();
     c.logical = logical;
     c.fast = n_fast < c.all ? n_fast : 0;
     c.in_l3 = in_l3 > 0 ? in_l3 : c.all;
+    c.one_l3 = one_of_two_l3(per_l3);
 #endif
     return c;
 }

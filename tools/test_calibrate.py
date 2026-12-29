@@ -76,8 +76,62 @@ class Calibrate(unittest.TestCase):
         # a hybrid CPU: half the workers is 20% faster
         res, starts = self.run_with(lambda f, w: 60.0 if w == 3 else 50.0, workers=6)
         self.assertEqual(res["settings"].get("--pool-workers"), "3")
-        # one start per worker count and the default's second, plus the sweep
-        self.assertEqual(len(starts), 2 + len(CAL.worker_candidates(6)))
+        # one start per worker count and the default's second, the sweep's, and the winner and the default once more
+        self.assertEqual(len(starts), 2 + len(CAL.worker_candidates(6)) + 2)
+        self.assertEqual([CAL.arg_value(a, "--pool-workers") for a in starts[-2:]], ["3", None])
+        self.assertEqual(res["report"]["threads_confirm"], {"threads": 3, "gain": 1.2, "kept": True})
+
+    def test_the_count_that_fits_one_l3_is_tried(self):
+        # a Ryzen 9 7900: INFO pool_near=5, and only 5 threads are faster
+        class Ryzen(FakeEngine):
+            def __init__(self, *a):
+                super().__init__(*a)
+                self.info["pool_near"] = 5
+        for eng, want in ((Ryzen, "5"), (FakeEngine, None)):               # (an engine that does not say: as before)
+            res = CAL.measure(BASE, [[1], [2], [3]], lambda a: eng(a, lambda f, w: 60.0 if w == 5 else 50.0, 11),
+                              say=lambda *_: None)
+            self.assertEqual(res["settings"].get("--pool-workers"), want)
+
+    def test_a_count_that_does_not_run_is_left_out(self):
+        # 4 workers do not start: the PCIe share already confirmed stays, and 3 are still measured
+        def start(args):
+            if CAL.arg_value(args, "--pool-workers") == "4":
+                raise RuntimeError("the engine exited")
+            return FakeEngine(args, lambda f, w: (60.0 if abs(f - 0.35) < 1e-6 else 50.0) * (1.2 if w == 3 else 1.0))
+        snaps = []
+        res = CAL.measure(BASE, [[1], [2], [3]], start, say=lambda *_: None, on_progress=snaps.append)
+        self.assertEqual(res["settings"], {"--pcie-frac": "0.35", "--pool-workers": "3"})
+        self.assertEqual(res["report"]["threads_failed"], {"4": "the engine exited"})
+        self.assertIn({"what": "CPU workers 4", "gain": None}, res["report"]["tried"])
+        self.assertEqual(snaps[-1]["eta_s"] or 0, 0)
+
+    def test_the_default_or_the_winner_not_running_again_keeps_the_default(self):
+        for fail_at in (3, 4, 5, 6):                                       # (the starts after the sweep's and the first default)
+            n = [0]
+
+            def start(args):
+                n[0] += 1
+                if n[0] > fail_at:
+                    raise RuntimeError("the engine exited")
+                return FakeEngine(args, lambda f, w: (60.0 if abs(f - 0.35) < 1e-6 else 50.0) * (1.2 if w == 3 else 1.0))
+            res = CAL.measure(BASE, [[1], [2], [3]], start, say=lambda *_: None)
+            self.assertEqual(res["settings"], {"--pcie-frac": "0.35"}, fail_at)
+
+    def test_a_lucky_start_is_measured_again(self):
+        # 3 workers' first start 10% fast by chance, the second as slow as the default: not kept
+        n = {"3": 0}
+
+        def start(args):
+            w = CAL.arg_value(args, "--pool-workers")
+            if w == "3":
+                n["3"] += 1
+            lucky = 1.1 if w == "3" and n["3"] == 1 else 1.0
+            return FakeEngine(args, lambda f, w: 50.0 * lucky)
+        res = CAL.measure(BASE, [[1], [2], [3]], start, say=lambda *_: None)
+        self.assertEqual(res["settings"], {})
+        self.assertFalse(res["report"]["threads_confirm"]["kept"])
+        self.assertEqual(res["report"]["gain"], 1.0)
+        self.assertIn({"what": "CPU workers 3, measured again", "gain": 1.0}, res["report"]["tried"])
 
     def test_noise_alone_changes_nothing(self):
         # every setting the same speed, each request +-12% at random and prose half as fast as code: a single
@@ -223,6 +277,12 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(CAL.worker_candidates(23), [23, 15, 12])
         self.assertEqual(CAL.worker_candidates(3), [3, 2])
         self.assertEqual(CAL.worker_candidates(1), [1])
+        # the count that fits on one L3 of a Ryzen 9, or on the P-cores, in place of the nearest: as many starts as before
+        self.assertEqual(CAL.worker_candidates(11, 5), [11, 7, 5])         # Ryzen 9 7900
+        self.assertEqual(CAL.worker_candidates(15, 7), [15, 10, 7])        # Ryzen 9 7950X
+        self.assertEqual(CAL.worker_candidates(18, 7), [18, 12, 7])        # Core i9-14900K
+        self.assertEqual(CAL.worker_candidates(8, 5), [8, 5, 4])           # Core Ultra 9 285H: there already
+        self.assertEqual(CAL.worker_candidates(5, 5), [5, 3, 2])           # the default itself
 
     def test_pick(self):
         self.assertEqual(CAL.pick({"a": [50, 51, 49], "b": [53, 52, 60]}, "a"), "b")
@@ -288,7 +348,7 @@ class CalibrateGemma(unittest.TestCase):
         # the lane a gain, and 4 threads 20% faster than 8 (a hybrid CPU's efficiency cores)
         res, starts = self.run_with(lambda lane, p, t: (60.0 if t == 4 else 50.0) if lane else 40.0)
         self.assertEqual(res["settings"], {"--cpu-threads": "4"})
-        self.assertEqual(len(starts), 1 + len(CAL.worker_candidates(8)) + 1)
+        self.assertEqual(len(starts), 1 + len(CAL.worker_candidates(8)) + 1 + 2)
 
     def test_mtp_floor(self):
         res, _ = self.run_with(lambda lane, p, t: 60.0 if abs(p - 0.8) < 1e-6 else 50.0)
@@ -316,7 +376,7 @@ class CalibrateInkling(unittest.TestCase):
                           family="ik2")
         self.assertEqual(res["settings"], {"--threads": "8"})
         self.assertIsNone(CAL.arg_value(starts[0], "--threads"))      # measured from the engine's own count (12)
-        self.assertEqual(len(starts), 1 + len(CAL.worker_candidates(12)) + 1)
+        self.assertEqual(len(starts), 1 + len(CAL.worker_candidates(12)) + 1 + 2)
 
 
 class CalibrateMistral(unittest.TestCase):
@@ -372,6 +432,8 @@ class SetupIntegration(unittest.TestCase):
         self.assertEqual(CAL.arg_value(written["args"], "--pcie-frac"), "0.20")
         saved = self.S.saved_calibration(written)
         self.assertEqual(saved["settings"], {"--pcie-frac": "0.20"})
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()       # (which Mantissa measured it)
+        self.assertEqual((written["installer"]["tuned"]["version"], saved["version"]), (version, version))
         # another model on the same PC has no calibration yet
         self.assertIsNone(self.S.saved_calibration({**written, "model_name": "swift-iq2_xs"}))
         # another context size is another key (its KV cache changes the expert cache)

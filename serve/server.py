@@ -3905,7 +3905,8 @@ class Service:
         (setup.calibrate_config's installer.tuned: the speed before and after, what was tried and changed, or why it did
         not finish), else what an older one remembered for this PC (setup.saved_calibration: {settings, tok_s, date});
         with "at_defaults", whether the config runs the defaults for what a tuning sets (the page's Reset to
-        defaults)."""
+        defaults), and "older", whether what it kept was measured on another version of Mantissa: a value kept stays fixed
+        while the engine's own choices change (a PCIe share kept turns off the one the engine finds while it writes)."""
         if not self.config_path:
             return None
         p = Path(self.config_path)
@@ -3919,7 +3920,12 @@ class Service:
                     "current": [{"flag": f, "label": CAL.LABELS.get(f, f), "value": v}
                                 for f, v in CAL.tuning_of(cfg.get("args") or [], fam).items()]}
         except Exception:                                   # (never stops the page)
-            base = {"at_defaults": True, "current": []}
+            fam, base = None, {"at_defaults": True, "current": []}
+
+        def older(t: dict) -> bool:                         # (llama.cpp has a version of its own, and tunes by itself)
+            kept = t.get("settings") or any(isinstance(c, dict) and c.get("flag") == "drafting" for c in t.get("changed") or [])
+            return bool(kept and not base["at_defaults"] and fam not in (None, "llama")
+                        and MANTISSA_VERSION is not None and t.get("version") != MANTISSA_VERSION)
         own = (cfg.get("installer") or {}).get("tuned")
         if isinstance(own, dict):
             base["can_undo"] = can_undo_tuning(cfg)
@@ -3927,7 +3933,7 @@ class Service:
             sw = next((c for c in own.get("changed") or [] if isinstance(c, dict) and c.get("flag") == "drafting"), None)
             if sw and models.settings_of(cfg).get("draft") == sw.get("to"):
                 base["at_defaults"] = False
-            return {**own, **base}
+            return {**own, **base, "older": older(own)}
         try:
             stamp = p.stat().st_mtime
         except OSError:
@@ -3942,7 +3948,7 @@ class Service:
             except Exception:                               # (never stops the page)
                 found = None
             self._tuned_hit = ((str(p), stamp), found)
-        return {**found, **base} if found else None
+        return {**found, **base, "older": older(found)} if found else None
 
     def tune_estimate(self) -> int | None:
         """The seconds Tune for this PC takes with the running model, from how fast it wrote its last answers here and how

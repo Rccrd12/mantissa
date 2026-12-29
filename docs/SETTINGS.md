@@ -102,7 +102,8 @@ Mantissa closes the model, measures and starts again with it; `--tune-pc` withou
 `--no-tune-pc` never; or by hand: `python tools/calibrate.py <config>.json`, with the server stopped, because it needs the
 GPU) measures the decode speed with a few values of the settings that depend on the PC:
 - **Qwen4:** `--pcie-frac` (the share of the experts missing from VRAM that go over PCIe instead of to the CPU) and
-  `--pool-workers` (the CPU threads that compute experts). From the Models page it also compares
+  `--pool-workers` (the CPU threads that compute experts: the engine's own count, about two thirds and half of it, or
+  the count that stays on a hybrid CPU's fast cores or on one of a Ryzen 9's two L3 caches). From the Models page it also compares
   the drafters: DFlash 2 (or Auto) against the MTP drafter, or the other way round. Each drafter runs in an engine start
   of its own, the current one before and after the other, and Drafting switches only when the other is faster than both
   runs by more than 5%. On RTX 30 cards DFlash 2's block can cost more than it saves. Undo this tuning and Reset to
@@ -114,10 +115,14 @@ GPU) measures the decode speed with a few values of the settings that depend on 
 
 Each value is measured beside the default, prompt by prompt, the two taking turns at going first. A value is kept only when it beats the default in every
 check, by more than 3%, and the gain is not noise. The defaults' side runs as the engine runs for you, its own PCIe share
-included. A PC that writes under 32 tok/s gets shorter answers, so a tuning takes about 5 minutes at 60 tok/s and 12 at 8.
+included. A number of CPU threads needs a start of the engine, and two starts can differ by 10%: the best one is started
+and measured again, the default after it, which takes about a minute more. One that does not start is left out, and the
+rest of the tuning stays. A PC that writes under 32 tok/s gets shorter answers, so a tuning takes about 5 minutes at 60 tok/s and 12 at 8.
 The setup's stops at about 8: it leaves values out, but still confirms the best of those it tried. The setup writes what it
 keeps into the config, and applies it again when the setup runs again on the same PC, model and quant. Switching to another
-quant takes out what was measured on the one before and brings back that quant's own tuning, if it had one.
+quant takes out what was measured on the one before and brings back that quant's own tuning, if it had one. A tuning
+remembers the version of Mantissa it measured: after an update the Models page says when a value it kept is from another one,
+since that value stays fixed while the engine's own choices improve.
 
 When a tuning from the Models page ends, the page shows its result once: the speed with what was kept against the
 defaults' (both measured side by side in the same engine, since two starts of the engine can differ by 10% on a laptop),

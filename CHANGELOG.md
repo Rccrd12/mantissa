@@ -21,6 +21,16 @@ average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full mod
 on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
 do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
 
+**Tune for this PC finds the right number of CPU threads more often.**
+- **The fast cores alone are tried** on a Core i9 or a Core Ultra 9 285K, and one of the two L3 caches on a Ryzen 9 with 12 or
+  16 cores: 5 threads on a Ryzen 9 7900, where it tried 11, 7 and 6. Not measured on those CPUs yet.
+- **The best number is started and measured again** before it is kept. Two starts of the engine can differ by 10%, and in a
+  simulation of such starts with every number equally fast, one won by chance in 6% of the tunings instead of 21%.
+- **A number of threads that does not start is left out.** It ended the tuning, and what was already confirmed was lost.
+- **After an update the Models page says when a tuning is from another version**, because a value it kept stays fixed.
+
+The first two ideas are from [Wizza Engine](https://github.com/siriwiz/wizza-engine) (MIT).
+
 **Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
 in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
 nothing starts before you confirm it there.
