@@ -21,6 +21,11 @@ average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full mod
 on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
 do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
 
+**Qwen4 35B A3B can run a tool call that a .NET type name hid**, by [David030520](https://github.com/David030520) (#266).
+In apps that use the Anthropic API, a backtick as in ``List`1`` just before a call could make the call come back as text,
+and the turn ended there. It is off by default: `"qwen_tool_call_recovery": true` in the run config turns it on
+([docs/SETTINGS.md](docs/SETTINGS.md#qwen-tool-calls-after-literal-backticks)).
+
 **Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
 in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
 nothing starts before you confirm it there.

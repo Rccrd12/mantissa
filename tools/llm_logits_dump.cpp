@@ -20,6 +20,8 @@
 //                       the other positions are still read, their logits not computed)
 //   --header            start the file with int32 n_vocab, int32 n_rows (the engine's --dump-logits header)
 //   --quiet             no line per position on stdout
+//   --swa-cut           a sliding window's KV cache as long as the window (llama.cpp's own programs' default)
+//   --no-op-offload     what is in RAM is computed on the CPU, whatever the batch (else batches of 32+ go to the GPU)
 //   --moe-cache-mib N   llama.cpp's cache of experts in VRAM, for the experts --ot keeps in RAM; --moe-cache-cpu-share F the
 //                       share of its misses the CPU computes, as llama.cpp's own options (a llama.cpp that has them)
 //
@@ -146,7 +148,7 @@ static void usage(const char* a0) {
     std::fprintf(stderr,
                  "usage: %s [--ngl N] [--ot PATTERN=BUFT[,...]] [--ubatch N] [--threads N] [--ctx N] [--fa on|off|auto]\n"
                  "          [--split-mode layer|none] [--ts a,b,c] [--main-gpu N] [--ctk TYPE] [--ctv TYPE]\n"
-                 "          [--keep-every N] [--header] [--quiet] [--moe-cache-mib N] [--moe-cache-cpu-share F]\n"
+                 "          [--keep-every N] [--header] [--quiet] [--swa-cut] [--no-op-offload] [--moe-cache-mib N] [--moe-cache-cpu-share F]\n"
                  "          <model.gguf> <out.bin> <token>... | @tokens.txt\n"
                  "       %s --tokenize <text.txt> <model.gguf> <ids.txt>\n",
                  a0, a0);
@@ -170,8 +172,9 @@ static bool kept(int64_t pos, int64_t total, int64_t every) {
     return pos % every == 0 || pos == total - 1;
 }
 
-// --tokenize: the text's ids, as llama.cpp's tokenizer gives them (vocab only: no weights loaded)
-static int tokenize_file(const char* text_path, const char* model_path, const char* ids_path) {
+// --tokenize: the text's ids, as llama.cpp's tokenizer gives them (vocab only: no weights loaded).  --tokenize-start:
+// what a sequence begins with - the model's first token, where its vocabulary asks for one, and a text with special tokens
+static int tokenize_file(const char* text_path, const char* model_path, const char* ids_path, bool start) {
     std::ifstream tf(text_path, std::ios::binary);
     if (!tf) {
         std::fprintf(stderr, "llm_logits_dump: cannot read %s\n", text_path);
@@ -189,10 +192,10 @@ static int tokenize_file(const char* text_path, const char* model_path, const ch
     }
     const llama_vocab* vocab = llama_model_get_vocab(model);
     std::vector<llama_token> ids(text.size() + 16);
-    int n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), false, false);
+    int n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), start, start);
     if (n < 0) {
         ids.resize((size_t) -n);
-        n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), false, false);
+        n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), start, start);
     }
     if (n < 0) {
         std::fprintf(stderr, "llm_logits_dump: tokenizing failed\n");
@@ -243,11 +246,12 @@ static bool add_overrides(const std::string& value, std::vector<llama_model_tens
 }
 
 int main(int argc, char** argv) {
-    if (argc == 5 && std::strcmp(argv[1], "--tokenize") == 0) return tokenize_file(argv[2], argv[3], argv[4]);
+    if (argc == 5 && std::strcmp(argv[1], "--tokenize") == 0) return tokenize_file(argv[2], argv[3], argv[4], false);
+    if (argc == 5 && std::strcmp(argv[1], "--tokenize-start") == 0) return tokenize_file(argv[2], argv[3], argv[4], true);
     int ngl = 0, ubatch = 1, threads = 0, n_ctx = 0, main_gpu = 0;
     int64_t keep_every = 1, moe_mib = 0;
     float moe_share = 0.0f;
-    bool header = false, quiet = false;
+    bool header = false, quiet = false, swa_cut = false, no_offload = false;
     ggml_type type_k = GGML_TYPE_F16, type_v = GGML_TYPE_F16;
     std::string fa = "auto", split = "layer";
     std::vector<std::string> ot_args;
@@ -255,8 +259,8 @@ int main(int argc, char** argv) {
     int i = 1;
     for (; i < argc && argv[i][0] == '-' && argv[i][1] == '-'; ++i) {
         const std::string a = argv[i];
-        if (a == "--header" || a == "--quiet") {   // (the two switches without a value)
-            (a == "--header" ? header : quiet) = true;
+        if (a == "--header" || a == "--quiet" || a == "--swa-cut" || a == "--no-op-offload") {   // (no value)
+            (a == "--header" ? header : a == "--quiet" ? quiet : a == "--swa-cut" ? swa_cut : no_offload) = true;
             continue;
         }
         if (i + 1 >= argc) {
@@ -347,6 +351,8 @@ int main(int argc, char** argv) {
     cp.n_batch  = (uint32_t) ubatch;
     cp.n_ubatch = (uint32_t) ubatch;           // every position's logits: one output per token of the ubatch
     cp.no_perf  = true;
+    if (swa_cut) cp.swa_full = false;
+    if (no_offload) cp.op_offload = false;
     cp.type_k   = type_k;
     cp.type_v   = type_v;
     if (moe_mib > 0 && !set_moe_cache(cp, (size_t) moe_mib << 20, moe_share, 0)) {

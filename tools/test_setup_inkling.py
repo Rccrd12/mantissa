@@ -250,14 +250,14 @@ class SetUp(unittest.TestCase):
         cfg_path, _ = self.run_setup([GPU(120, 8.0, 0)])
         cfg = json.loads(cfg_path.read_text())
         cfg.update(port=8091, model_management=False, idle_unload_s=600, loop_guard=False, fit_max_tokens=False,
-                   thinking_budget=4096, api_key="k")
+                   thinking_budget=4096, api_key="k", qwen_tool_call_recovery=True)
         cfg["installer"]["thinking_budget_set"] = True
         cfg["args"] += ["--parallel", "3"]
         cfg_path.write_text(json.dumps(cfg))
         cfg_path, _ = self.run_setup([GPU(120, 8.0, 0)])
         new = json.loads(cfg_path.read_text())
         for k in ("port", "model_management", "idle_unload_s", "loop_guard", "fit_max_tokens", "thinking_budget",
-                  "api_key"):
+                  "api_key", "qwen_tool_call_recovery"):
             self.assertEqual(new[k], cfg[k], k)
         self.assertTrue(new["installer"]["thinking_budget_set"])
         self.assertEqual(new["args"][-2:], ["--parallel", "3"])
