@@ -15,7 +15,7 @@ The engine follows `ref/nemochonk.py`, a reference forward pass held to llama.cp
 On Mantissa for Windows from 2.1.0, Mistral 5 Nano is on the Models page: Download takes unsloth's `UD-IQ2_XXS`, its MTP head and its image encoder, and writes the tokenizer and the config. The other quants of unsloth's, `UD-Q2_K_XL` up to `UD-Q8_K_XL`, are in the same list, and Drafting and Images beside it say whether the MTP head (3.5 GB) and the image encoder (3.3 GB) come along. The setup does the same with `python mantissa.py --setup --model mistral-5-nano` (or `mistral-5-nano-q4_k_xl` and so on). By hand:
 
 1. Mantissa for Windows has `build/mantissa-nemochonk.exe` from 2.1.0. Elsewhere, build it as in [CONTRIBUTING.md](../../CONTRIBUTING.md): `cmake --build build --target mantissa-nemochonk`.
-2. Download unsloth's `UD-IQ2_XXS` (26.8 GB) from `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`; [mantissa-mistral5-nano-unsloth.json](../mistral5-nano/mantissa-mistral5-nano-unsloth.json) runs it. With 32 GB of RAM it is the best choice: perplexity 9.36 against 14.06 for AtomicChat's `IQ2_XXS`, and smaller. unsloth's larger ones, `UD-Q2_K_XL` (38.3 GB) up to `UD-Q8_K_XL` (58 GB), need more RAM or are read from the SSD; point the config's `--model` at the file, or at the first part of a split one.
+2. Download unsloth's `UD-IQ2_XXS` (26.8 GB) from `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`; [mantissa-mistral5-nano-unsloth.json](../mistral5-nano/mantissa-mistral5-nano-unsloth.json) runs it. Its perplexity is 9.36 against 14.06 for AtomicChat's `IQ2_XXS`, and it is smaller; [`Gyro-S`](#which-file-with-32-gb-of-ram) does better still. unsloth's larger ones, `UD-Q2_K_XL` (38.3 GB) up to `UD-Q8_K_XL` (58 GB), need more RAM or are read from the SSD; point the config's `--model` at the file, or at the first part of a split one.
    Or AtomicChat's, from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF`: `IQ2_XXS` (29 GB), which [mantissa-mistral5-nano.json](../mistral5-nano/mantissa-mistral5-nano.json) runs. Both parts of `MXFP4_MOE` (53.4 GB) keep the original expert weights but run much slower, from the SSD; `IQ2_S` (28.8 GB) answers much worse.
 3. Write the tokenizer: `python tools/strata_tokenizer.py --gguf models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf --out mistral5-nano`.
 4. Copy the config to Mantissa's folder, and the model appears on the Models page.
@@ -64,7 +64,22 @@ Both fill the 32 GB of RAM to the last few hundred MB, so with other programs op
 
 AtomicChat's `IQ2_S` loses too much: on the same 760-token text its perplexity is 17.3 in llama.cpp PR 35028 and 17.4 in Mantissa, against 3.6 and 3.5 for `MXFP4_MOE`, and in chat its thinking falls into loops. Check a new quant with `llama-perplexity` before trusting it.
 
-The config stops at 32K of context: at 32K and 64K neither engine found the first file of a long text again.
+### Long texts
+
+A novel in Italian (I promessi sposi) and this project's sources, cut to each length, on the same laptop with the MTP and the app's settings, 2026-12-29. Seven questions on each text: three facts in its first 2,400 tokens, one at a quarter, one at half, one near the end, and one on something that isn't there. The first word is of the second text, with the RAM already full of experts:
+
+| Context | Right, `Gyro-S` | Right, `UD-IQ2_XXS` | First word, `Gyro-S` | Writing, `Gyro-S` |
+|---|---:|---:|---:|---:|
+| 16K | 14 of 14 | 14 of 14 | 6.6 s | 86.7 tok/s |
+| 32K | 14 of 14 | 14 of 14 | 14.0 s | 84.3 tok/s |
+| 64K | 14 of 14 | 14 of 14 | 31.9 s | 78.2 tok/s |
+| 128K | 14 of 14 | 14 of 14 | 72.5 s | 71.7 tok/s |
+| 256K, without the MTP | 14 of 14 | 13 of 14 | 206.8 s | 53.6 tok/s |
+
+- `GSQ-RCO IQ2_XXS` was asked up to 64K: 14 of 14 at 16K, 32K and 64K.
+- These are facts to find again, one at a time. They don't say how well the model reasons over a whole long text.
+- The setup still starts the model at 32K. That limit came from AtomicChat's `IQ2_XXS`, which on 18 December didn't find the first file of a long text again at 32K and 64K, in Mantissa or in llama.cpp.
+- At 256K the attention's cache leaves little of 8 GB of VRAM. Up to 2.2.1 the engine doesn't start there with the MTP; after it, it reads the prompt in shorter passes. On the sources, with `Gyro-S`, the first word took 378 s with the MTP and 232 s without, one run each: at that length turn Drafting off.
 
 How it runs: the experts the GPU's cache holds run there, the others on the CPU from RAM (the CPU lane), and the cache keeps the most picked. The prompt goes in passes of up to 8,192 tokens, each expert run once for all the tokens that picked it. A generated token's fixed work is replayed from CUDA graphs.
 
@@ -84,6 +99,20 @@ Perplexity on the same tokens in both engines, llama.cpp b13506 with `-ngl 99 -o
 | AtomicChat `IQ2_XXS`, 29 GB | Mantissa 14.04, llama.cpp 14.06 ± 0.63 | 9.46-9.75, 9.74 ± 1.63 |
 
 The 8 matrices `UD-IQ2_XXS` keeps in F32 or BF16 cost nothing measurable as Q8_0. With the CPU lane on, Mantissa's perplexity moves about 1.5% between runs on the short text and 0.03% on wikitext; without it, it repeats exactly. The file is larger than the RAM Windows leaves it, so part of a token's experts comes from the SSD.
+
+## Which file with 32 GB of RAM
+
+Three files that fit, in Mantissa with the same settings on the same laptop, 2026-12-29; `Gyro-M` was not measured. Perplexity over 12 texts of 4,096 tokens, 48,372 positions a file, lower is better: web pages in English and Italian, and this project's code, four texts each.
+
+| | `Gyro-S`, 23.2 GB | `UD-IQ2_XXS`, 26.8 GB | `GSQ-RCO IQ2_XXS`, 28.1 GB |
+|---|---:|---:|---:|
+| English | **11.86** | 12.69 | 12.55 |
+| Italian | **14.68** | 16.58 | 17.27 |
+| Code | **3.44** | 3.55 | 3.65 |
+| All | **8.43** | 9.07 | 9.25 |
+| Questions right, of 84 | 81 | 76 | 78 |
+
+`Gyro-S` is the lowest on each of the 12 texts: 7.1% ± 1.2 under `UD-IQ2_XXS` and 8.8% ± 1.6 under `GSQ-RCO IQ2_XXS`. The other two are 1.8% ± 0.8 apart. The questions, short problems, programs to read and facts, asked once each at temperature 0.7, are too few to tell the three apart.
 
 ## AgentionAI's Gyro GGUFs
 
@@ -145,7 +174,7 @@ AtomicChat's GGUFs leave out the model's MTP head, which guesses the next three 
 
 It guesses up to two tokens a step, only while the head gives its guess a probability of 0.85 or more, and among the vocabulary's first 32,768 rows. After 4 steps in a row that gave one token the head rests. More guesses don't pay here: the tokens a step checks pick their own experts, and the CPU computes most of them.
 
-The setup turns it on, and Drafting on the Models page turns it off. By hand it is off unless `--mtp` is given.
+The setup turns it on, and Drafting on the Models page turns it off. By hand it is off unless `--mtp` is given. On an RTX 50 it no longer makes writing faster: on the laptop, `Gyro-S` at a 64K context wrote six answers of up to 300 tokens at 72.7 and 73.4 tok/s with it, and at 73.7 without (2026-12-29).
 
 ## Settings
 
