@@ -108,6 +108,7 @@ static ChatSaveResult put(const std::string& path, Engine& e, ChatSaved& out, st
 static void flip(const std::string& path, uint64_t at) {
     std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
     char c = 0;
+    CHECK(f.is_open());
     f.seekg((std::streamoff) at);
     f.read(&c, 1);
     c = (char) (c ^ 4);
@@ -235,12 +236,14 @@ int main(int argc, char** argv) {
     const uint64_t slot = e.f.slot(), index = 4096 + 3 * slot;
     for (uint64_t at : {(uint64_t) 20, 4096 + slot + 777, index + 40, out.bytes - 9000}) {
         flip(path, at);
-        ChatFile c;
-        bool ok = c.open(path, e.f, err);
-        ok = ok && c.rows(0, [](size_t, int64_t, int64_t, const void*) { return true; }, err);
-        std::vector<uint8_t> p(100003);
-        for (size_t i = 0; ok && i < c.parts().size(); ++i) ok = c.part(i, p.data(), err);
-        CHECK(!ok && !err.empty());
+        {   // (closed before the next flip: Windows lets no one write a file that is being read)
+            ChatFile c;
+            bool ok = c.open(path, e.f, err);
+            ok = ok && c.rows(0, [](size_t, int64_t, int64_t, const void*) { return true; }, err);
+            std::vector<uint8_t> p(100003);
+            for (size_t i = 0; ok && i < c.parts().size(); ++i) ok = c.part(i, p.data(), err);
+            CHECK(!ok && !err.empty());
+        }
         flip(path, at);
         same(path, e, 0);
     }

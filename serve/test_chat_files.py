@@ -118,6 +118,15 @@ class Files(unittest.TestCase):
         self.c.answered(n, 9000)
         self.assertEqual(self.c.due(0), [n])
 
+    def test_a_file_being_read_when_its_chat_is_deleted_goes_after(self):
+        n = name_of("chat-1")
+        put(self.c.folder, n, 1000)
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError):      # Windows, while the engine reads it
+            self.c.forget("chat-1")
+        self.assertEqual(len(self.names()), 1)
+        self.c.answered(n, 9000)
+        self.assertEqual((self.names(), self.c.due(0)), ([], []))
+
     def test_files_of_another_engine_version_go(self):
         put(self.c.folder, "a", 1000, fmt=7)
         put(self.c.folder, "b", 1000, fmt=8)

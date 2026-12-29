@@ -83,6 +83,8 @@ class ChatFiles:
     def answered(self, name: str, tokens: int) -> None:
         """A request of that chat ended with `tokens` in the engine: to save."""
         with self.lock:
+            if name in self.gone:            # deleted meanwhile: Windows keeps a file that was being read then
+                self._remove_all(name)
             if name in self.gone or tokens < LEAST:
                 self.dirty.pop(name, None)
                 return
@@ -116,6 +118,12 @@ class ChatFiles:
         with contextlib.suppress(OSError):
             f.unlink()
         return not f.exists()
+
+    def _remove_all(self, name: str) -> None:
+        for d in self._folders():
+            f = d / f"{name}.chat"
+            if f.is_file():
+                self._remove(f)
 
     def _all(self) -> list[tuple[float, int, Path]]:
         """Every model's files: (last used, bytes, path), the longest unused first."""
@@ -191,10 +199,7 @@ class ChatFiles:
         with self.lock:
             self.gone.add(name)
             self.dirty.pop(name, None)
-            for d in self._folders():
-                f = d / f"{name}.chat"
-                if f.is_file():
-                    self._remove(f)
+            self._remove_all(name)
 
     def set_gb(self, gb: int) -> None:
         """The user's limit: what is over it goes now, the longest unused first; 0 removes them all."""
