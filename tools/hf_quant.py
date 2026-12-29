@@ -185,12 +185,12 @@ def projector(files: list, beside: str = "") -> dict | str | None:
     return min(found, key=lambda f: (rank(f), path(f))) if found else None
 
 
-def check(repo: str, sha: str, first: str, opener=None) -> dict:
+def check(repo: str, sha: str, first: str, opener=None, chunk: int = 1 << 20) -> dict:
     """The first shard's header (and the other shards', for their tensors) read in ranges: whether an engine runs
     it.  {"ok", "problems", "architecture", "name", "ple_file" (the shard with the n-gram table, or None),
     "named_types" (the n-gram table's, the head's and the token embedding's types), "engine", "experts_gib", "types",
     "types_without_gpu_kernel", "unknown_types", "fetched_bytes"}."""
-    f0, files, fetched = GI.open_model(f"hf:{repo}/{first}", sha, opener=opener or urlopen)
+    f0, files, fetched = GI.open_model(f"hf:{repo}/{first}", sha, opener=opener or urlopen, chunk=chunk)
     return verdict(GI.inspect(f0, files), fetched)
 
 

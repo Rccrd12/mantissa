@@ -811,6 +811,13 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["day"], ["10 December", "2 March 2025", ""])
         self.assertEqual(got["lead"], "Mantissa 2.1.0: faster.")
 
+    def test_the_tuning_card_says_how_long(self):
+        got = self.node("""
+const tc = await import(web + "/tune-card.js");
+console.log(JSON.stringify([{seconds: 441}, {seconds: 50}, {seconds: null}].map((t) => tc.tuneLead(t, "Gemma 4 26B-A4B"))));""")
+        self.assertEqual(got, [f"Gemma 4 26B-A4B may answer faster after {t} of measuring."
+                               for t in ("about 7 minutes", "about 1 minute", "a few minutes")])
+
     def test_the_model_names_a_chat_from_its_start(self):
         got = self.node("""
 const cn = await import(web + "/chat-names.js");

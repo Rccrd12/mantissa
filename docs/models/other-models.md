@@ -46,16 +46,21 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 
 **The first-load check.** A model of an architecture Mantissa never ran is set up with a warning that it may not start or may answer wrong. When it first loads, the engine scores a short text of about 500 tokens in English, Italian and code; a model it computes wrong predicts that text badly, a perplexity above 60 or fewer than a quarter of its tokens guessed, and is not served. The verdict is kept, so the check runs once per model file.
 
-**What is measured.** On the 8 GB laptop of the other guides, 2026-12-23, against llama.cpp b13654 with its own expert cache, tuned by its `moe-cache-tune.py`. A 32K context, 200 greedy tokens an answer, the engines taking turns, unsloth's `UD-Q4_K_XL` of each model, in tok/s:
+**What is measured.** On the 8 GB laptop of the other guides, 2026-12-27, Mantissa 2.2.0 against llama.cpp b13654 with its own expert cache, tuned by its `moe-cache-tune.py`. Unsloth's `UD-Q4_K_XL` of each model, a 32K context, greedy answers of 600 tokens, medians of 3 rounds taking turns, in tok/s:
 
-| | Mantissa | llama.cpp, tuned |
-|---|---:|---:|
-| **Gemma 4 26B-A4B**, its MTP drafter in both: code / thinking / after an 8,000-token prompt | **80** / **94** / **72** | 64 / 74 / 59 |
-| Reading that prompt | **2,678** | 1,328 |
-| **GLM-4.7-Flash**, no drafter in either: code / prose / thinking / after an 8,000-token prompt | **49** / **50** / **49** / **46** | 35 / 38 / 36 / 35 |
-| Reading that prompt | **1,206** | 1,038 |
+| | Gemma 4 26B-A4B, Mantissa | llama.cpp | GLM-4.7-Flash, Mantissa | llama.cpp |
+|---|---:|---:|---:|---:|
+| Code | **101** | 65 | **74** | 43 |
+| Prose | **96** | 55 | **76** | 44 |
+| Reasoning | **138** | 79 | **76** | 40 |
+| After an 8,000-token prompt | **101** | 58 | **67** | 37 |
+| **Mean** | **109** | 64 | **73** | 41 |
+| Reading that prompt | **3,112** | 1,563 | **1,897** | 1,074 |
+| First word after it | **2.6 s** | 5.2 s | **4.2 s** | 7.5 s |
 
-Gemma's rows are medians of 3 runs, GLM's means of 2; Mantissa was ahead in every pair of runs. Speeds move by 10-18% from one session to the next, so compare only within the table. Qwen3-30B-A3B and Flint 1.1 aren't measured against other engines yet, and the MoE engine's files say "not measured by Mantissa".
+The answers start with the thinking, which takes most of the 600 tokens. Gemma 4 drafts with its MTP in both engines; with GLM neither uses one. Mantissa also guesses from text that repeats, with both models. The expert caches start empty, where the app starts from the experts of your last chats. Speeds move by 10-18% from one session to the next, so compare only within the table. Qwen3-30B-A3B and Flint 1.1 aren't measured against other engines yet, and the MoE engine's files say "not measured by Mantissa".
+
+Gemma 4 guesses four texts as well as in llama.cpp, with a perplexity of 11.11 in both. Its KL divergence from llama.cpp with the experts on the CPU is 0.0104, against 0.0083 for llama.cpp's own expert cache (2026-12-28, [the measurement](../../bench/kld.md#measured-2026-12-28)).
 
 ## What doesn't run, and why
 

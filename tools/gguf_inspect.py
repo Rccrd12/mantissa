@@ -217,14 +217,14 @@ def shard_names(name: str) -> list[str]:
     return [name[:m.start()] + f"-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
 
 
-def open_model(spec: str, revision: str = "main", opener=None) -> tuple[GGUFFile, list[GGUFFile], int]:
-    """(first shard, every shard, bytes fetched over the network)."""
+def open_model(spec: str, revision: str = "main", opener=None, chunk: int = 1 << 20) -> tuple[GGUFFile, list[GGUFFile], int]:
+    """(first shard, every shard, bytes fetched over the network, `chunk` a request)."""
     remote = spec.startswith(("hf:", "https://"))
     base = hf_url(spec, revision) if spec.startswith("hf:") else spec
     files, fetched = [], 0
     for name in shard_names(base):
         if remote:
-            rf = RangeFile(name, opener=opener)
+            rf = RangeFile(name, chunk, opener)
             files.append(GGUFFile(pathlib.Path(name.rsplit("/", 1)[-1]), fh=rf))
             fetched += rf.fetched
         else:

@@ -116,6 +116,28 @@ class Turn(unittest.TestCase):
         self.assertFalse(a.repeat(W.READ, {"path": "a"}, "x"), "said once")
 
 
+class PastedText(unittest.TestCase):
+    """The words of an attached file or a long paste are not the user's request (GLM summed up a diary with "cancello",
+    a gate, twice: asked to go on as if it had to delete something)."""
+    TOOLS = ["workspace_copy", "workspace_read", "workspace_write", "workspace_edit"]
+
+    def turn(self, query):
+        a = A.Agent("ask", query, None, self.TOOLS)
+        a.after_round("", [("workspace_copy", {"path": "C:\\x.txt"})], ["error: C:\\x.txt doesn't exist."])
+        return a.after_answer("Il diario racconta la vita di un quartiere.")
+
+    def test_a_paste_with_a_change_word(self):
+        paste = "File: Pasted text.txt\n```\nIl custode chiude il cancello.\n\nPoi scrive.\n```"
+        self.assertIsNone(self.turn("Riassumi questo diario.\n\n" + paste))
+        self.assertIsNone(self.turn(paste))
+        self.assertIsNone(self.turn("Riassumi.\n\n" + paste + "\n\n" + paste.replace("```", "````")))
+
+    def test_the_user_s_own_words_still_count(self):
+        paste = "File: a.txt\n```\nciao\n```"
+        self.assertEqual(self.turn("Correggi il testo.\n\n" + paste)[0], "stopped")
+        self.assertEqual(self.turn(paste + "\n\nCorreggi il testo.")[0], "stopped")
+
+
 class ChatToolsPermissions(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

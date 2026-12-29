@@ -81,6 +81,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
                             Gemma4Rewriter, MS_EOS, MS_THINK, MS_THINK_END, ToolCall)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+from serve.qwen_calls import QwenCallTail, after_arity  # noqa: E402
 from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
 from serve import injection  # noqa: E402  (orders to the model in what comes from outside: found, told, and asked about)
 from serve import zim  # noqa: E402  (the web app's offline library: ZIM files, an extra off until files are added)
@@ -2840,7 +2841,7 @@ def can_undo_tuning(cfg: dict) -> bool:
         import calibrate as CAL
         own = (cfg.get("installer") or {}).get("tuned") or {}
         ch = own.get("changed") or []
-        now = CAL.tuning_of([str(a) for a in cfg.get("args") or []], models.family(cfg))
+        now = CAL.tuning_of([str(a) for a in cfg.get("args") or []], models.engine(cfg))
         if any(isinstance(c, dict) and c.get("flag") == CAL.DRAFT_KEY for c in ch):
             now[CAL.DRAFT_KEY] = models.settings_of(cfg).get("draft")    # (a drafter the tuning switched to)
         return bool(ch) and not own.get("failed") and all(
@@ -2889,6 +2890,7 @@ class Service:
         # the loop guard (serve/loop_guard.py; MANTISSA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
         self.loop_guard = True
+        self.qwen_tool_call_recovery = False
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
@@ -2909,6 +2911,8 @@ class Service:
         self.tune_state = None
         self.tune_cancel = None
         self.tune_auto = False                           # it started by itself: a request that comes stops it
+        self.gave_way, self.tune_after = False, 0.0      # (it stopped for one; none starts, or is offered, before this time)
+        self.tune_offer = None                           # what the card offers (offer_tuning), or None
         # "idle_unload_s" / --idle-unload (as Strata's): after this long without a request the engine ends, giving back
         # its GPU memory and its pinned RAM tier, and the next request starts it again (0: never).
         self.idle_unload_s = 0.0
@@ -3897,7 +3901,7 @@ class Service:
             return None
         try:
             import calibrate as CAL                         # (tools/calibrate.py: what a tuning sets)
-            fam = models.family(cfg)
+            fam = models.engine(cfg)
             base = {"at_defaults": CAL.at_defaults(cfg.get("args") or [], fam),
                     "current": [{"flag": f, "label": CAL.LABELS.get(f, f), "value": v}
                                 for f, v in CAL.tuning_of(cfg.get("args") or [], fam).items()]}
@@ -3939,7 +3943,7 @@ class Service:
             tok_s = statistics.median(speeds) if speeds else self._tuned_tok_s(cfg)
             if not cfg or not tok_s:
                 return None
-            return CAL.estimate_s(models.family(cfg), tok_s, self.expected_load_s(),
+            return CAL.estimate_s(models.engine(cfg), tok_s, self.expected_load_s(),
                                   drafter=CAL.drafter_alternative(cfg) is not None)
         except Exception:  # noqa: BLE001 - an estimate: never stops the page
             return None
@@ -3959,7 +3963,7 @@ class Service:
         if not own:
             raise ValueError(f"{p.name}: not a config Mantissa can read")
         cfg = engine_choice.running(own)
-        fam = models.family(cfg)
+        fam = models.engine(cfg)
         if fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         import calibrate as CAL
@@ -4016,8 +4020,8 @@ class Service:
         with self.tune_lock:
             if not self.tune_auto or not self.tune_state:
                 return False
-            ev = self.tune_cancel
-        if ev is not None and not ev.is_set():
+            ev, saving = self.tune_cancel, self.tune_state.get("phase") == "saving"
+        if ev is not None and not ev.is_set() and not saving:   # (saving: done, the model loading again already)
             print("[mantissa] the tuning stops for a request; it runs again when the model is idle", flush=True)
             self.gave_way = True
             ev.set()
@@ -4027,8 +4031,87 @@ class Service:
         """(LlamaService: a model tuned by itself.  Mantissa's own engines are tuned when asked.)"""
         return False
 
+    def _can_tune(self, idle_for: float) -> bool:
+        """The model loaded, nothing running or waiting, idle for that long, and the PC free to be measured."""
+        if not self.engine.alive() or self.tuning() or self.stopping:
+            return False
+        now = time.time()
+        if now - (self.last_request_at or self.started_at) < idle_for or now < self.tune_after:
+            return False
+        with self.status_lock:
+            if self.status.get("busy") or self.status.get("queued") or self.active:
+                return False
+        if self._pc_busy(gpu=idle_for > 0):            # (just loaded: the load is what the GPU shows)
+            self.tune_after = now + 300
+            return False
+        return True
+
+    def _pc_busy(self, gpu: bool) -> bool:
+        """A tuning would measure something else: a game or another program on the GPU, or a laptop on its battery."""
+        now = getattr(getattr(self, "telemetry", None), "now", None) or {}
+        if gpu and (now.get("gpu_util") or 0) > AUTO_TUNE_GPU_BUSY:
+            return True
+        try:
+            import psutil
+            power = psutil.sensors_battery()
+            return power is not None and power.power_plugged is False
+        except Exception:  # noqa: BLE001 - psutil is optional, and not every PC has the reading
+            return False
+
+    # ---- the card that offers it (web/tune-card.js), where it may help: a model whose missing experts the CPU computes
+    def offer_tuning(self) -> None:
+        """Set tune_offer, what the card says: offered after a few answers of a model never tuned here, the first time it
+        is idle with the PC free, and until it is answered; not while a laptop is on its battery."""
+        try:
+            if not self._may_offer() or (self._pc_busy(gpu=False) if self.tune_offer else not self._can_tune(AUTO_TUNE_IDLE_S)):
+                self.tune_offer = None
+            elif not self.tune_offer:
+                self.tune_offer = {"file": Path(self.config_path).name, "seconds": self.tune_estimate()}
+        except Exception as e:  # noqa: BLE001 - an offer: the server goes on without it
+            print(f"[mantissa] tuning not offered: {e}", flush=True)
+            self.tune_offer = None
+
+    def _may_offer(self) -> bool:
+        if not self.config_path or self.tuning() or not auto_tune_on() or \
+                not os.environ.get("MANTISSA_RESTART_ON_UPDATE"):
+            return False
+        if (self.usage.answers() if self.usage is not None else len(self.history)) < TUNE_OFFER_ANSWERS:
+            return False
+        p = Path(self.config_path)
+        cfg = models.read(p)
+        if not offers_tuning(cfg) or (cfg.get("installer") or {}).get("no_auto_tune"):
+            return False
+        if not int((getattr(self.engine, "info", None) or {}).get("cpu_lane") or 0):   # (every expert in VRAM)
+            return False
+        said = self._offers_put_off().get(p.name) or {}
+        if said.get("times", 0) >= TUNE_OFFERS or time.time() - said.get("at", 0) < TUNE_OFFER_AGAIN_S:
+            return False
+        import calibrate as CAL
+        return CAL.at_defaults([str(a) for a in cfg.get("args") or []], "gemma4") and self.tune_estimate() is not None \
+            and self._tuned() is None
+
+    def _offers_put_off(self) -> dict:
+        v = self.app_options().get("tune_later")
+        return v if isinstance(v, dict) else {}
+
+    def tune_later(self) -> dict:
+        """Later on the card: offered again in a week, TUNE_OFFERS times in all."""
+        name, said = Path(self.config_path or "").name, self._offers_put_off()
+        times = (said.get(name) or {}).get("times", 0) + 1
+        self.tune_offer = None
+        self._save_app_options({**self.app_options(), "tune_later": {**said, name: {"times": times, "at": round(time.time())}}})
+        return {"times": times}
+
+    def start_tune_watch(self) -> None:
+        def loop():
+            while not self.stopping:
+                time.sleep(15)
+                if not self.auto_tune(AUTO_TUNE_IDLE_S):
+                    self.offer_tuning()
+        threading.Thread(target=loop, daemon=True).start()
+
     def _no_auto_tune(self) -> None:
-        """The tuning that started by itself was cancelled: this model is not tuned again unless asked."""
+        """A tuning was cancelled: this model is not tuned by itself, nor offered one, again."""
         p = Path(self.config_path)
         cfg = models.read(p)
         if cfg:
@@ -4054,8 +4137,8 @@ class Service:
 
     def cancel_tuning(self) -> dict:
         """Request a clean cancellation of the active in-process tuning; previous settings stay untouched."""
-        if self.tune_auto and self.tuning():
-            self._no_auto_tune()
+        if self.tuning() and (self.tune_auto or offers_tuning(models.read(Path(self.config_path)))):
+            self._no_auto_tune()                            # (nor offered on the card)
         with self.tune_lock:
             if not self.tune_state or self.tune_state.get("phase") not in ("running", "saving", "cancelling"):
                 return {"cancelling": False, "tuning": None}
@@ -4079,7 +4162,7 @@ class Service:
         if not self._is_running(p):
             raise ValueError(f"{p.name} is not the model running now: switch to it, then tune it")
         cfg = engine_choice.running(models.read(p))
-        fam = models.family(cfg) if cfg else ""
+        fam = models.engine(cfg) if cfg else ""
         if not cfg or fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         self._restart_busy()
@@ -4091,6 +4174,7 @@ class Service:
         cancel_ev = threading.Event()
         with self.tune_lock:
             self.tune_cancel, self.tune_auto = cancel_ev, auto
+            self.tune_offer = None
             self.tune_state = {
                 "phase": "running",
                 "auto": auto,
@@ -4445,10 +4529,10 @@ class Service:
                     return model_pull.setup_command(ident, cfg, keep_config, options)
                 return [a.replace("{model}", ident) for a in json.loads(hook)]
 
-            def add_command(source, cfg, keep_config=False):
+            def add_command(source, cfg, keep_config=False, options=None):
                 hook = os.environ.get("MANTISSA_PULL_COMMAND")
                 if not hook:
-                    return model_pull.add_command(source, cfg, keep_config)
+                    return model_pull.add_command(source, cfg, keep_config, options)
                 return [a.replace("{model}", source) for a in json.loads(hook)]
             self.puller = model_pull.Puller(self.models_root(), command, add_command)
         return self.puller
@@ -4476,7 +4560,7 @@ class Service:
                 self.looked.pop(next(iter(self.looked)))
         return out
 
-    def add_model(self, source) -> dict:
+    def add_model(self, source, options=None) -> dict:
         """Add a model: the file looked at (inspect_model's verdict, else looked at again) downloaded and set up by the
         setup (mantissa.py --add-model, model_pull.Puller.start_add), one download at a time.  Refused when it would not
         run, saying why."""
@@ -4490,7 +4574,7 @@ class Service:
         cfg = models.read(Path(self.config_path)) if self.config_path else None
         # (a file on this PC is used where it is: only its drafter and image encoder may download, sizes the setup says)
         size = None if v.get("path") else v.get("size_gb")
-        return self.pull_slot().start_add(v["source"], v["family"], cfg, size).snapshot()
+        return self.pull_slot().start_add(v["source"], v["family"], cfg, size, options).snapshot()
 
     def delete_installed(self, name) -> dict:
         """DELETE /api/delete and the Models page: the model's config and its own files (models.delete_plan
@@ -4553,7 +4637,24 @@ class Service:
                 # (Settings > Connect your tools' In the background: Mantissa.exe 2.1.0+ says it reads them)
                 "background": bool(opts.get("background")) if window else None,
                 "background_ok": window and os.environ.get("MANTISSA_APP_BACKGROUND") == "1",
-                "autostart": self.autostart() if window else None}
+                "autostart": self.autostart() if window else None,
+                "notifications_off": window and self.notifications_off()}
+
+    @staticmethod
+    def notifications_off() -> bool:
+        """Whether Windows' Settings > System > Notifications hides the window's: all of them, or Mantissa's own."""
+        try:
+            import winreg
+        except ImportError:                              # (not Windows)
+            return False
+        for key, name in NOTIFICATIONS_KEYS:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                    if winreg.QueryValueEx(k, name)[0] == 0:
+                        return True
+            except OSError:                              # (never changed there: on)
+                pass
+        return False
 
     def app_options(self) -> dict:
         """APP_OPTIONS beside the configs: what Mantissa.exe reads when its window closes ({"background": true}: it
@@ -5930,6 +6031,14 @@ class Service:
         # the client's own stop strings (OpenAI "stop", Anthropic "stop_sequences"): the answer ends before one.  They
         # apply to the answer, not inside the reasoning; the model's own end-of-turn markers apply everywhere
         client_stops = client_stop_strings(sampling)
+        # A native Qwen marker after a literal arity may have been mistaken for inline code.
+        # Limit the opt-in to automatic tool choice on Anthropic Messages.
+        native = {}
+        if (self.qwen_tool_call_recovery and getattr(self.template, "qwen", False)
+                and (sampling or {}).get("_api") == "anthropic" and tools and not prefill and not client_stops
+                and (tc is None or tc == "auto" or isinstance(tc, dict) and tc.get("type") == "auto")):
+            native = getattr(self.tok, "special_tokens", None) or {}
+        tool_tail = None
         matched = None                                  # the client stop string that ended the answer
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         raw_ids = []                                    # every generated id (MANTISSA_DEBUG: dump raw model text)
@@ -6117,6 +6226,8 @@ class Service:
                             continue
                         if t is LOOP_STOP:              # the loop guard ended the answer (a loop that persisted)
                             finish = "stop"
+                            if tool_tail is not None:
+                                held, tool_tail = tool_tail.text + held, None
                             if held:
                                 for ev in parser.feed(held):
                                     answered = answered or ev.kind != "reasoning"
@@ -6175,6 +6286,20 @@ class Service:
                         quoted = t in self.stop_ids and t not in self.eos_ids and (
                             parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
                         if t in self.stop_ids and not quoted:
+                            if tool_tail is not None:
+                                call = tool_tail.call(tools, cancel) if t == native.get(IM_END) and not held else None
+                                if call is not None:   # (pending: the repetition check below comes before it goes out)
+                                    parser.buf, called = "", True   # (the newline before a call is not text)
+                                    pending.append(call)
+                                else:                  # (its text, and any call in it, as without the recovery)
+                                    for ev in parser.feed(tool_tail.text):
+                                        said.append(ev.text)
+                                        called = called or ev.kind == "tool_call"
+                                        if blocked and (pending or ev.kind.startswith("tool")):
+                                            pending.append(ev)
+                                        else:
+                                            yield "event", ev
+                                tool_tail = None
                             finish = "stop"
                             key = blocked_call() if blocked else None
                             if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
@@ -6254,8 +6379,17 @@ class Service:
                                          if held.endswith(s[:j])), default=0)
                                 text, held = held[:len(held) - k], held[len(held) - k:]
                         was = parser.state
-                        evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
-                                      else parser.feed(text), was)
+                        if (native and tool_tail is None and text == CALL_START and t == native.get(CALL_START)
+                                and CALL_END in native and not stopped and not held and not called and not pending
+                                and not sent_call and after_arity(parser)):
+                            tool_tail = QwenCallTail(native[CALL_END])
+                        if tool_tail is not None and tool_tail.feed(t, text):
+                            evs = []
+                        else:
+                            if tool_tail is not None:   # no final call: the parser reads it all, and what follows
+                                text, tool_tail = tool_tail.text, None
+                            evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
+                                          else parser.feed(text), was)
                         self._say_malformed(parser)
                         self._note(n, evs, stat)
                         last_print = self._progress(last_print)
@@ -6291,6 +6425,8 @@ class Service:
                             last_out = time.monotonic()
                             yield "ping", None
                     yield from flush()
+                    if tool_tail is not None:   # interrupted or out of tokens
+                        held, tool_tail = tool_tail.text + held, None
                     if held:                    # the run ended on what only looked like a marker's start
                         was = parser.state
                         for ev in with_lp(parser.feed(held), was):
@@ -6322,6 +6458,8 @@ class Service:
                         print(f"[mantissa] the engine's numbers went non-finite after {n} tokens ({e}): the answer ends "
                               "there, as an error", flush=True)
                         yield from flush()
+                        if tool_tail is not None:
+                            held, tool_tail = tool_tail.text + held, None
                         if held:
                             was = parser.state
                             for ev in with_lp(parser.feed(held), was):
@@ -6512,6 +6650,20 @@ AUTO_TUNE_S = 300                       # a tuning that starts by itself: past t
 AUTO_TUNE_IDLE_S = 120                  # ... and how long the model has been idle before it does
 AUTO_TUNE_GPU_BUSY = 25                 # ... and the GPU's load (%) that says another program is using it
 AUTO_TUNE_AGAIN_S = 900                 # ... and after it stopped for a request
+TUNE_OFFER_ANSWERS = 5                  # Service.offer_tuning: answers the model gave here before the card offers a tuning
+TUNE_OFFER_AGAIN_S = 7 * 86400          # ... and how long after Later it does again
+TUNE_OFFERS = 2                         # ... and how many times in all
+
+
+def auto_tune_on() -> bool:
+    """MANTISSA_AUTO_TUNE=0: no tuning starts by itself, nor is offered."""
+    return os.environ.get("MANTISSA_AUTO_TUNE", "1").strip().lower() not in ("0", "off", "no", "false")
+
+
+def offers_tuning(cfg: dict | None) -> bool:
+    """Whether the card offers this model's tuning: where missing experts are computed (the CPU lane or the GPU) is much
+    faster or slower with the quant and the PC."""
+    return bool(cfg) and models.engine(cfg) == "gemma4"
 
 
 class LlamaService(Service):
@@ -6523,7 +6675,6 @@ class LlamaService(Service):
 
     def __init__(self, engine, *args, **kw):
         super().__init__(engine, llamacpp.LlamaTok(engine), llamacpp.LlamaTemplate(engine), *args, **kw)
-        self.gave_way, self.tune_after = False, 0.0     # (auto_tune: it stopped for a request; not before this time)
         self.think_end_id = -1                          # (a thinking budget works: llama.cpp closes the reasoning)
 
     def reads_pictures(self) -> bool:
@@ -6533,7 +6684,7 @@ class LlamaService(Service):
     def needs_tuning(self) -> bool:
         """Whether the running model was never tuned on this PC with its context and images: not when its settings were
         put in by hand, nor after the user cancelled or reset a tuning."""
-        if not self.config_path or os.environ.get("MANTISSA_AUTO_TUNE", "1").strip().lower() in ("0", "off", "no", "false"):
+        if not self.config_path or not auto_tune_on():
             return False
         cfg = engine_choice.running(models.read(Path(self.config_path)))
         inst = cfg.get("installer") or {}
@@ -6547,16 +6698,7 @@ class LlamaService(Service):
     def auto_tune(self, idle_for: float = 0) -> bool:
         """Start the tuning by itself: the model loaded, nothing running or waiting, idle for that long, no download.
         True when it started."""
-        if not self.engine.alive() or self.tuning() or self.stopping:
-            return False
-        now = time.time()
-        if now - (self.last_request_at or self.started_at) < idle_for or now < self.tune_after:
-            return False
-        with self.status_lock:
-            if self.status.get("busy") or self.status.get("queued") or self.active:
-                return False
-        if self._pc_busy(gpu=idle_for > 0):            # (just loaded: the load is what the GPU shows)
-            self.tune_after = now + 300
+        if not self._can_tune(idle_for):
             return False
         try:
             if not self.needs_tuning():
@@ -6565,21 +6707,9 @@ class LlamaService(Service):
             self.tune_model(Path(self.config_path).name, auto=True)
         except Exception as e:  # noqa: BLE001 - a download, an update: tried again later
             print(f"[mantissa] not tuned for this PC yet: {e}", flush=True)
-            self.tune_after = now + 300
+            self.tune_after = time.time() + 300
             return False
         return True
-
-    def _pc_busy(self, gpu: bool) -> bool:
-        """A tuning would measure something else: a game or another program on the GPU, or a laptop on its battery."""
-        now = getattr(getattr(self, "telemetry", None), "now", None) or {}
-        if gpu and (now.get("gpu_util") or 0) > AUTO_TUNE_GPU_BUSY:
-            return True
-        try:
-            import psutil
-            power = psutil.sensors_battery()
-            return power is not None and power.power_plugged is False
-        except Exception:  # noqa: BLE001 - psutil is optional, and not every PC has the reading
-            return False
 
     def _run_live_tune(self, p, cancel_ev):
         super()._run_live_tune(p, cancel_ev)
@@ -6588,14 +6718,8 @@ class LlamaService(Service):
             with self.tune_lock:
                 self.tune_state = None                      # (nobody cancelled it: nothing to say)
 
-    def start_idle_unload(self):
-        super().start_idle_unload()
-
-        def loop():
-            while not self.stopping:
-                time.sleep(15)
-                self.auto_tune(AUTO_TUNE_IDLE_S)
-        threading.Thread(target=loop, daemon=True).start()
+    def offer_tuning(self) -> None:
+        pass                                                # (nothing to offer: it starts by itself)
 
     def check_request(self, req: dict) -> None:
         check_request_sampling(req)
@@ -8107,7 +8231,7 @@ def make_handler(svc: Service):
                     pull = slot.current
                 elif isinstance(name, str) and "/" in name and not slot.busy():
                     # (a model by its address, as Ollama pulls hf.co/ORG/NAME:QUANT: added as the Models page does)
-                    svc.add_model(re.sub(r"^(?:https?://)?(?:hf\.co|huggingface\.co)/", "", name.strip()))
+                    svc.add_model(re.sub(r"^(?:https?://)?(?:hf\.co|huggingface\.co)/", "", name.strip()), req.get("options"))
                     pull = slot.current
                 else:
                     pull = slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None,
@@ -9004,6 +9128,8 @@ def make_handler(svc: Service):
                     out = svc.metrics(all_requests="requests=all" in self.path, look=q.get("hw", [""])[-1] != "0")
                     if self.who is None or self.who.cls == "loopback" or self.session or self._key_ok():
                         out["chats_rev"] = svc.chats.rev()   # (Same chats everywhere: a change, and the page pulls)
+                    if self.who is None or self.who.cls == "loopback":   # (who is at this PC decides about its time)
+                        out["tune"] = svc.tune_offer
                     self._json(200, out)
                 return
             if path == "/metrics/prometheus":
@@ -9353,6 +9479,7 @@ def make_handler(svc: Service):
                     return
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
                             "/api/models/tune", "/api/models/tune/cancel", "/api/models/tune-reset", "/api/models/tune-undo",
+                            "/api/models/tune-later",
                             "/api/models/inspect", "/api/models/add"):
                     self._models("tune-cancel" if path == "/api/models/tune/cancel" else path.rsplit("/", 1)[1])
                     return
@@ -9571,6 +9698,8 @@ def make_handler(svc: Service):
                     out = svc.delete_leftover(req.get("path"))
                 elif what == "tune":
                     out = svc.tune_model(req.get("file"))
+                elif what == "tune-later":
+                    out = svc.tune_later()
                 elif what == "tune-cancel":
                     out = svc.cancel_tuning()
                 elif what in ("tune-reset", "tune-undo"):
@@ -9584,7 +9713,7 @@ def make_handler(svc: Service):
             except (TypeError, ValueError, OSError) as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
-            self._json(200 if what in ("delete", "leftovers") and not out.get("deleting") or what in ("inspect", "tune-cancel")
+            self._json(200 if what in ("delete", "leftovers") and not out.get("deleting") or what in ("inspect", "tune-cancel", "tune-later")
                        or (what == "settings" and req.get("dry_run")) or (what in ("tune-reset", "tune-undo") and not out.get("restarts"))
                        else 202, out)
 
@@ -10330,6 +10459,9 @@ def stop_watchdog() -> None:
 APP_NOTE_PID = [None]
 APP_OPTIONS = ".mantissa-app-options.json"      # (packaging/windows/app reads it when its window closes)
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+# Windows' switches for notifications (0: off): every app's, and Mantissa's, by the AppUserModelID of its window
+NOTIFICATIONS_KEYS = ((r"Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled"),
+                      (r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Rccrd12.Mantissa", "Enabled"))
 AUTOSTART_NAME = "Mantissa"
 
 
@@ -10985,6 +11117,7 @@ def main() -> int:
     if svc.model_management:
         print("[mantissa] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (MANTISSA_LOOP_GUARD=0 or "loop_guard": false: off)
+    svc.qwen_tool_call_recovery = cfg.get("qwen_tool_call_recovery") is True
     if not svc.loop_guard:
         print("[mantissa] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "") or remote.api_key()
@@ -11052,6 +11185,7 @@ def main() -> int:
     svc.warm_up()                                       # (before the port opens: the first answer starts warm)
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()
+    svc.start_tune_watch()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
     # (the chat, loaded or not: the first message loads the model, and the Models page is one click away)
     page = f"http://{here}:{a.port}/"

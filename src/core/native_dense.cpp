@@ -3,6 +3,7 @@
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q6k_rows.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -21,6 +22,7 @@ namespace {
 // The hyper-connection weights (hc_{attn,ffn}_{down,up,inject}) are served
 // from the GGUF's own Q8_0 blocks instead of the pack's BF16 copy (`iq_pack.py --compat-bf16` widens them from Q8_0): 1.06 bytes per
 // weight instead of 2 (~320 MB less VRAM and dense traffic per token on Qwen4 35B-A3B), and the file's exact values.
+// An up matrix may be in Q6_K instead (UD-IQ4_XS and UD-IQ3_S), served in the rows of q6k_rows.hpp.
 // Read by the fused hyper-connection kernels (fused_gr.cu, WQ8) and, for prompts, dequantized to BF16 per chunk.
 // Field tests: +5-6 tok/s decode and 1354 expert slots instead of 1187 on 8 GB, more prompt speed too on 6 GB.
 // The program turns it off (native_dense_set_hc) for the canonical pack, whose hyper-connection read only takes
@@ -37,27 +39,31 @@ std::string hc_group(const std::string& name) {
         if (name.ends_with(tail)) return name.substr(0, name.size() - std::strlen(tail));
     return name;
 }
-// The groups whose down, up and inject are all Q8_0 in the GGUF. The fused read takes a group's three in one format,
-// so a group with one matrix in another type (UD-IQ4_XS and UD-IQ3_S ship hc_*_up as Q6_K, which the pack widens to
-// BF16) keeps the BF16 copy for all three, instead of mixing Q8_0 and BF16 and failing at the first request.
-std::set<std::string> hc_q8_groups(const std::vector<std::string>& shards) {
-    std::map<std::string, int> q8;   // group -> how many of its three are Q8_0; -1 once one is not
+bool hc_up_q6(const strata::TensorInfo& tensor) {   // GGML_TYPE_Q6_K, a super-block a row
+    return tensor.type == 14 && tensor.name.ends_with("up.weight") && tensor.shape.size() == 2 &&
+           tensor.shape[0] == (uint64_t) strata::kernels::kQ6KRowWeights;
+}
+// The groups the fused read takes from the GGUF: down and inject in Q8_0, up in Q8_0 or Q6_K. A group with a matrix in
+// another type keeps the pack's BF16 copy for all three, instead of mixing native and BF16 weights and failing at the
+// first request.
+std::set<std::string> hc_native_groups(const std::vector<std::string>& shards) {
+    std::map<std::string, int> found;   // group -> how many of its three can be served; -1 once one cannot
     for (const auto& path : shards) {
         strata::GgufFile gguf(path);
         for (const auto& tensor : gguf.tensors()) {
             if (!is_hc_weight(tensor.name)) continue;
-            int& n = q8[hc_group(tensor.name)];
-            if (n >= 0) n = tensor.type == 8 ? n + 1 : -1;   // GGML_TYPE_Q8_0
+            int& n = found[hc_group(tensor.name)];
+            if (n >= 0) n = tensor.type == 8 || hc_up_q6(tensor) ? n + 1 : -1;   // 8: GGML_TYPE_Q8_0
         }
     }
     std::set<std::string> out;
-    for (const auto& [group, n] : q8) if (n == 3) out.insert(group);
+    for (const auto& [group, n] : found) if (n == 3) out.insert(group);
     return out;
 }
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key, const std::set<std::string>& hc_ok) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
-    if (is_hc_weight(name)) return g_hc_allowed && tensor.type == 8 && hc_ok.count(hc_group(name));
+    if (is_hc_weight(name)) return g_hc_allowed && hc_ok.count(hc_group(name)) != 0;
     // Match the native PLE kernel: Q2_0, IQ3_XXS and IQ4_XS. Other keys retain the packed BF16 fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23);
@@ -72,12 +78,17 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key, const std:
 // bf16_row_to_q8_0 rebuilds from the same values), -1 for neither. The hyper-connection weights and the PLE key
 // keep their own rules.
 int upload_type(const strata::TensorInfo& tensor) {
+    if (is_hc_weight(tensor.name) && hc_up_q6(tensor)) return strata::kernels::kQ6KRows;
     if (strata::kernels::native_mmvq_supported(tensor.type)) return tensor.type;
     static const char* bf16_ok[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight", ".attn_q.weight",
                                     ".attn_k.weight", ".attn_v.weight", ".attn_output.weight"};
     if (tensor.type != 30 || tensor.shape.size() != 2 || tensor.shape[0] % kQ8_0Elems != 0) return -1;   // 30: BF16
     for (const char* suffix : bf16_ok) if (tensor.name.ends_with(suffix)) return 8;                     // 8: Q8_0
     return -1;
+}
+uint64_t upload_bytes(int type, uint64_t ne0, uint64_t ne1) {
+    if (type == strata::kernels::kQ6KRows) return ne1 * strata::kernels::kQ6KRowBytes;
+    return strata::kernels::native_mmvq_weight_bytes(type, (int) ne0, (int) ne1);
 }
 // the trunk's layers: a GGUF that ships its MTP block counts it into block_count (nextn_predict_layers more) - the
 // runner serves the trunk, so blk.<trunk>.* and above are not its (and have no canonical entry)
@@ -112,7 +123,7 @@ void native_dense_set_hc(bool allowed) { g_hc_allowed = allowed; }
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
-        const auto hc_ok = g_hc_allowed ? hc_q8_groups(shards) : std::set<std::string>{};
+        const auto hc_ok = g_hc_allowed ? hc_native_groups(shards) : std::set<std::string>{};
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             const int trunk = trunk_layers(gguf);
@@ -147,7 +158,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         bool have_architecture = false;
         DevicePtr hc_pool;
         uint64_t hc_total = 0, hc_at = 0;
-        const auto hc_ok = g_hc_allowed ? hc_q8_groups(shards) : std::set<std::string>{};
+        const auto hc_ok = g_hc_allowed ? hc_native_groups(shards) : std::set<std::string>{};
         if (g_hc_allowed) {
             for (const auto& path : shards) {
                 strata::GgufFile gguf(path);
@@ -155,8 +166,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 for (const auto& tensor : gguf.tensors())
                     if (is_hc_weight(tensor.name) && eligible(tensor, include_ple_key, hc_ok) && !in_mtp_block(tensor, trunk) &&
                         tensor.shape.size() == 2 && tensor.shape[0] <= INT_MAX && tensor.shape[1] <= INT_MAX)
-                        hc_total += hc_aligned(strata::kernels::native_mmvq_weight_bytes(
-                            tensor.type, (int) tensor.shape[0], (int) tensor.shape[1]));
+                        hc_total += hc_aligned(upload_bytes(upload_type(tensor), tensor.shape[0], tensor.shape[1]));
             }
             if (hc_total) {
                 void* allocation = nullptr;
@@ -246,10 +256,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = strata::kernels::native_mmvq_weight_bytes(type, (int) ref.ne0, (int) ref.ne1);
+                const auto bytes = upload_bytes(type, (uint64_t) ref.ne0, (uint64_t) ref.ne1);
                 // a BF16 projection: its Q8_0 blocks, row by row (a few MB: attn_k / attn_v of a QSA layer)
                 std::vector<uint8_t> converted;
-                if (type != (int) tensor.type) {
+                if (type == strata::kernels::kQ6KRows) {
+                    converted.resize(bytes);
+                    strata::kernels::q6k_pad_rows(gguf.tensor_data(tensor), ref.ne1, converted.data());
+                } else if (type != (int) tensor.type) {
                     converted.resize(bytes);
                     const auto* src = reinterpret_cast<const uint16_t*>(gguf.tensor_data(tensor));
                     const size_t row_bytes = bytes / (size_t) ref.ne1;

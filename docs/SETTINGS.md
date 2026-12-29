@@ -32,6 +32,7 @@ Most settings are a click away, and each one says what it does on screen:
 - [Qwen4-35B-A3B](#qwen4-35b-a3b): its flags, the language correction, drafting, tuning for your PC, several conversations at once
 - [Inkling 2 Mini](#inkling-2-mini)
 - [The thinking level and the thinking budget](#the-thinking-level-and-the-thinking-budget)
+- [Qwen tool calls after literal backticks](#qwen-tool-calls-after-literal-backticks)
 - [The loop guard](#the-loop-guard)
 - [A warm start](#a-warm-start)
 - [The Responses API](#the-responses-api)
@@ -107,7 +108,8 @@ GPU) measures the decode speed with a few values of the settings that depend on 
   of its own, the current one before and after the other, and Drafting switches only when the other is faster than both
   runs by more than 5%. On RTX 30 cards DFlash 2's block can cost more than it saves. Undo this tuning and Reset to
   defaults put the drafter before back.
-- **Gemma 4:** the CPU lane on or off (`--cpu-threads 0`), `--mtp-min-p` and the lane's threads.
+- **Gemma 4 and other mixture-of-experts models:** the CPU lane on or off (`--cpu-threads 0`), `--mtp-min-p` and the
+  lane's threads.
 - **Inkling:** `--threads`.
 - **A model on llama.cpp:** by itself, see [below](#a-model-on-llamacpp).
 
@@ -125,6 +127,14 @@ value tried and the final check. **See result** in the Engine settings' Tune for
 PC button, shows it again. **Undo this tuning** in it puts back what the tuning changed, as it was before it (an
 earlier tuning's value it did not confirm, for instance), while nothing was set by hand since. **Reset to defaults** there puts every setting a tuning sets back to the product default and
 forgets the tuning for this PC (the setup no longer applies it again); the running model restarts with them.
+
+**The offer.** For Gemma 4 and the other mixture-of-experts models a card in the page's corner offers the tuning, because
+which side of the CPU lane is faster depends on the quant and the PC. It comes after five answers, the first time the model
+has been idle for two minutes, on this PC's page only, and says about how long it takes. It does not come while another
+program uses the GPU, on a laptop's battery, when every expert is in VRAM, or when the model was tuned or its settings
+changed by hand. **Tune now** opens Tune for this PC on the Models page, the same as its button there. **Later** offers it
+once more after a week, and a tuning cancelled while it runs is not offered again for that model. The button on the Models
+page is always there. `MANTISSA_AUTO_TUNE=0` turns the offer off.
 
 #### A model on llama.cpp
 
@@ -219,6 +229,25 @@ Two config settings shape the thinking, and only one of them counts tokens:
 
 A `reasoning_effort` the model does not take stops the start before the model loads, with a message that points to
 `thinking_budget`.
+
+## Qwen tool calls after literal backticks
+
+| Run config setting | Default | Applies to |
+|---|---|---|
+| `"qwen_tool_call_recovery": true` | Off | Native Qwen engine, Anthropic Messages, automatic tool choice |
+
+A .NET type name can contain a backtick followed by a number. The server can mistake that backtick for the
+start of inline code and return the next tool call as text. Enable this option in the model's run config and
+restart Mantissa if this happens. It requires `jsonschema`.
+
+The server looks for a single .NET arity marker in the sentence before the call, on the same line or on the line
+above. For example, a sentence could end with ``WeatherGrid`2.`` or ``WeatherGrid\`2.``. Only the possible call waits
+for the turn to end: when anything follows it, it goes out as text at once, and the rest of the answer is read as usual.
+The server requires native opening and closing tokens, an immediate end-of-message token and a single complete
+call matching a tool schema from the request. Incomplete calls, two calls in a row, unsupported schemas and tails over
+32,768 characters or tokens stay text. Requests with custom stop strings keep their usual behavior.
+
+Use fenced code blocks for examples. These checks are a heuristic, and clients should still confirm tool actions.
 
 ## The loop guard
 
@@ -425,6 +454,8 @@ same bits.
 of the pack's BF16 copy: about 320 MB of VRAM goes to the expert cache instead (on the 8 GB laptop 1354 slots instead
 of 1187). Answers can differ slightly from the BF16 copy, because they use
 the file's exact values.
+UD-IQ4_XS and UD-IQ3_S keep the up matrices in Q6_K: those are read as they are too, each row at 8-byte steps (338 MiB of
+VRAM with UD-IQ4_XS, 2,028 slots instead of 1,820 on the 8 GB laptop at 128K).
 In a decode window the read's norm takes a block per token and stream instead of one per token (a window's 8 blocks
 left most of the GPU idle), and its down step copies the next activation tile in while it uses this one; the same
 bits.
