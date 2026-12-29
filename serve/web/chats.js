@@ -874,6 +874,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
     if (chat.incognito) body.strata_private = true;   // nothing of it on the server's disk: no answer file, no transcript
+    else body.strata_keep = chat.id;               // (a long one may keep what the model read of it there: serve/chat_files.py)
   }
   let firstAt = null, thinkStart = null, usage = null, pending = false, lastPaint = 0, jobId = resumeJob, nRecv = 0, finished = false;
   let ended = false;                               // a repaint queued while streaming must not land after the end

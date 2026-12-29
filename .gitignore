@@ -46,6 +46,7 @@ td.log
 /token-usage.json*
 /vision-memory.json
 /answers/
+/chat-memory/
 /run-mantissa-*.sh
 /run-mantissa-*.bat
 /mantissa-report.txt

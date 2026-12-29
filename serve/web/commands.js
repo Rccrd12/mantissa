@@ -37,6 +37,7 @@ const SETTINGS = [
   ["Repetition", "chat", "gauge", "penalty repeat frequency presence"],
   ["Block Chinese, Japanese and Korean characters", "chat", "chat", "language cjk", () => S.health.block_cjk],
   ["Compact by itself when the context is full", "chat", "compact", "summary long chats"],
+  ["Disk space for chats", "chat", "memory", "ssd save long faster gb"],
   ["Use these for other apps too", "chat", "swap", "share api"],
   ["Mantissa's instructions", "instr", "edit", "system prompt built-in"],
   ["Chat names", "instr", "chat", "titles automatic"],

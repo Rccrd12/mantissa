@@ -172,6 +172,8 @@ The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prom
 
 Mistral 5 Nano's written token as a fixed list of CUDA graphs, where the GPU picks its own experts, and its wide-load products with the matrices that stay on the GPU come from the C2-Lite fork of Strata ([Makdok/strata-c2-lite](https://github.com/Makdok/strata-c2-lite), MIT).
 
+Keeping what a long chat has read on the SSD is an idea of [nimblechonk](https://github.com/hamb1y/nimblechonk) by hamb1y (MIT); no code of it is used.
+
 Models without an engine of Mantissa's run on [llama.cpp](https://github.com/ggml-org/llama.cpp) by the ggml authors (MIT), its official release unchanged.
 
 The Qwen4 decode window's dense projections on int8 tensor cores and its PCIe rules (a share only on layers with 4 or more misses, the experts with the most tokens first) come from [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT).

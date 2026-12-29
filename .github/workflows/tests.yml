@@ -10,6 +10,22 @@ permissions:
   contents: read
 
 jobs:
+  # The long chats' files (src/platform/chat_file.cpp), written past the system's file cache: each system's own calls
+  chat-files:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Save, go on, damage, read back
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Iinclude tests/platform/chat_file_test.cpp src/platform/chat_file.cpp \
+            src/platform/direct_file.cpp -pthread -static -o chat_file_test
+          ./chat_file_test
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 20

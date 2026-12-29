@@ -49,6 +49,7 @@
 #include <sys/sysinfo.h>
 #endif
 #endif
+#include "strata/platform/chat_file.hpp"
 #include "strata/platform/power.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -4906,17 +4907,22 @@ struct Engine : RowBufs {
         std::sort(m.begin(), m.end(), [](const Mark& a, const Mark& b) { return a.pos < b.pos; });
         return m;
     }
-    // back to the latest checkpoint at or before position limit: its position, or 0 (nothing to go back to: reset).
-    // toks: the request's tokens, for the prefix checkpoints (theirs must start it; the caches hold the conversation
-    // up to limit, which the request agrees with)
-    int ckpt_restore(int limit, const int* toks = nullptr, size_t n_toks = 0) {
-        Ckpt* best = nullptr;
-        for (Ckpt& k : ckpts) {
+    // the latest checkpoint at or before position limit (toks: as ckpt_restore's), nullptr: none
+    const Ckpt* ckpt_best(int limit, const int* toks, size_t n_toks) const {
+        const Ckpt* best = nullptr;
+        for (const Ckpt& k : ckpts) {
             if (k.pos <= 0 || k.pos > limit || (best != nullptr && k.pos <= best->pos)) continue;
             if (k.prefix && (toks == nullptr || (size_t) k.pos > n_toks || !std::equal(k.toks.begin(), k.toks.end(), toks)))
                 continue;
             best = &k;
         }
+        return best;
+    }
+    // back to the latest checkpoint at or before position limit: its position, or 0 (nothing to go back to: reset).
+    // toks: the request's tokens, for the prefix checkpoints (theirs must start it; the caches hold the conversation
+    // up to limit, which the request agrees with)
+    int ckpt_restore(int limit, const int* toks = nullptr, size_t n_toks = 0) {
+        const Ckpt* best = ckpt_best(limit, toks, n_toks);
         if (best == nullptr) return 0;
         const float* o = best->buf;
         for (int i = 0; i < n_layer; ++i) {
@@ -4941,6 +4947,120 @@ struct Engine : RowBufs {
         for (Ckpt& k : ckpts) if (!k.prefix && k.pos > best->pos) k.pos = -1;   // (another continuation's)
         pos = best->pos;
         return best->pos;
+    }
+
+    // ---- conversations on the SSD (MANTISSA_CHAT_DIR, set by the server; strata/platform/chat_file.hpp): the attention
+    // layers' rows, the recurrence at the conversation's end and at the last points a prompt may part from it, so a long
+    // chat also comes back after a restart or another model
+    strata::platform::ChatFormat chat_fmt;
+    std::vector<std::pair<__half*, int>> chat_rows;    // (a stream's array and its row's width)
+    enum : uint32_t { CHAT_STATE = 1, CHAT_PEND = 2 };  // (a checkpoint's buf; the MTP head's pending rows)
+    static constexpr int CHAT_GAIN = 512;              // (tokens a file must save over what the engine holds)
+    bool chat_init(const std::string& model) {
+        if (ckpt_n() < 4 || ckpts.empty() || strata::platform::chat_dir().empty()) return false;
+        chat_fmt.print = "nemochonk 1 " STRATA_VERSION " " + strata::platform::chat_file_stamp(model) + " " +
+                         (mtp ? strata::platform::chat_file_stamp(mtp_path) : "");
+        for (const Layer& l : L) {
+            if (l.mixer != Mixer::Mqa) continue;
+            for (const auto& [at, w] : {std::pair(l.Kc, head), std::pair(l.Vc, head), std::pair(l.IKc, idx_dim)}) {
+                chat_rows.push_back({at, w});
+                chat_fmt.streams.push_back({(uint64_t) w * 2, 1});
+            }
+        }
+        return true;
+    }
+    static std::vector<uint8_t> chat_pend(const Ckpt& c) {   // (pend_pos, pend_n, the tokens' count, them, the rows)
+        const int32_t head3[3] = {c.pend_pos, c.pend_n, (int32_t) c.pend_tok.size()};
+        std::vector<uint8_t> v(sizeof head3 + c.pend_tok.size() * 4 + c.hin.size() * 4);
+        if (c.pend_n <= 0) return {};
+        std::memcpy(v.data(), head3, sizeof head3);
+        if (!c.pend_tok.empty()) std::memcpy(v.data() + sizeof head3, c.pend_tok.data(), c.pend_tok.size() * 4);
+        std::memcpy(v.data() + sizeof head3 + c.pend_tok.size() * 4, c.hin.data(), c.hin.size() * 4);
+        return v;
+    }
+    // the conversation of these tokens (the ones the caches hold) into the file at path; the states are where it ends
+    strata::platform::ChatSaveResult chat_save(const std::string& path, const std::vector<int>& toks, uint64_t max_bytes,
+                                               const std::atomic<bool>& stop_now, strata::platform::ChatSaved& out, std::string& err) {
+        CK(cudaStreamSynchronize(s));
+        std::vector<float> now_buf(ckpt_floats);
+        Ckpt now;
+        now.buf = now_buf.data();
+        ckpt_write(&now);
+        now.pos = (int) toks.size();
+        // the last two points a prompt parted at (where the last message or the tools start: the next turn's prompt does
+        // too), or without one the last checkpoint
+        std::vector<const Ckpt*> of{&now};
+        for (int limit = now.pos - 1; of.size() < 3;) {
+            const Ckpt* k = nullptr;
+            for (const Ckpt& c : ckpts)
+                if (c.prefix && c.pos > 0 && c.pos <= limit && (k == nullptr || c.pos > k->pos) &&
+                    std::equal(c.toks.begin(), c.toks.end(), toks.begin())) k = &c;
+            if (k == nullptr) break;
+            of.push_back(k);
+            limit = k->pos - 1;
+        }
+        if (of.size() == 1)
+            if (const Ckpt* k = ckpt_best(now.pos - 1, toks.data(), toks.size())) of.push_back(k);
+        strata::platform::ChatSave in;
+        in.ids.assign(toks.begin(), toks.end());
+        std::list<std::vector<uint8_t>> pend;
+        for (const Ckpt* k : of) {
+            in.parts.push_back({k->pos, CHAT_STATE, ckpt_floats * 4, k->buf});
+            pend.push_back(chat_pend(*k));
+            if (!pend.back().empty()) in.parts.push_back({k->pos, CHAT_PEND, pend.back().size(), pend.back().data()});
+        }
+        in.rows = [&](size_t i, int64_t row, int64_t n, void* dst) {
+            const auto [at, w] = chat_rows[i];
+            return cudaMemcpy(dst, at + (size_t) row * w, (size_t) n * w * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
+        };
+        in.stop = [&] { return stop_now.load(); };
+        in.max_bytes = max_bytes;
+        return strata::platform::chat_save(path, chat_fmt, in, out, err);
+    }
+    // the file's conversation into the caches, which hold its first `from` tokens already: its rows, its checkpoints as
+    // ordinary ones, the states where it ends.  False: the caches hold no conversation (reset() comes next)
+    bool chat_load(strata::platform::ChatFile& f, int from, std::string& err) {
+        const int n = (int) f.ids().size();
+        kv_hold = n;
+        kv_fit(n);   // (the experts out of the rows' way: their copies to the RAM are on s)
+        CK(cudaStreamSynchronize(s));
+        if (s_in) CK(cudaStreamSynchronize(s_in));
+        if (!f.rows(from, [&](size_t i, int64_t row, int64_t k, const void* src) {
+                const auto [at, w] = chat_rows[i];
+                return cudaMemcpy(at + (size_t) row * w, src, (size_t) k * w * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+            }, err)) {
+            if (err.empty()) err = "copying its rows failed";
+            return false;
+        }
+        for (Ckpt& k : ckpts) if (!k.prefix && k.pos > from) k.pos = -1;   // (the conversation's that was here)
+        Ckpt* c = nullptr;
+        for (size_t i = 0; i < f.parts().size(); ++i) {
+            const strata::platform::ChatPart& p = f.parts()[i];
+            if (p.what == CHAT_STATE) {
+                if (p.bytes != ckpt_floats * 4 || p.tokens < 1 || p.tokens > n) { err = "its states' size differs"; return false; }
+                c = nullptr;   // (one of the same position gives way, or the lowest)
+                for (Ckpt& k : ckpts)
+                    if (!k.prefix && (c == nullptr || k.pos == p.tokens || (c->pos != p.tokens && k.pos < c->pos))) c = &k;
+                c->pos = -1;
+                c->pend_n = 0;
+                if (!f.part(i, c->buf, err)) return false;
+                c->pos = (int) p.tokens;
+            } else if (p.what == CHAT_PEND && c != nullptr && c->pos == p.tokens) {
+                std::vector<uint8_t> v((size_t) p.bytes);
+                int32_t head3[3];
+                if (v.size() < sizeof head3 || !f.part(i, v.data(), err)) { if (err.empty()) err = "a part too short"; return false; }
+                std::memcpy(head3, v.data(), sizeof head3);
+                const size_t rows = (size_t) std::max(head3[1], 0) * E * 4, ids4 = (size_t) std::max(head3[2], 0) * 4;
+                if (v.size() != sizeof head3 + ids4 + rows || head3[1] > std::max(rows_cfg, SMALL_T) + GRAPH_T + MTP_REST_ROWS) { err = "the head's rows' size differs"; return false; }
+                c->pend_pos = head3[0], c->pend_n = head3[1];
+                c->pend_tok.resize(ids4 / 4);
+                c->hin.resize(rows / 4);
+                if (ids4 > 0) std::memcpy(c->pend_tok.data(), v.data() + sizeof head3, ids4);
+                if (rows > 0) std::memcpy(c->hin.data(), v.data() + sizeof head3 + ids4, rows);
+            }
+        }
+        if (ckpt_restore(n) != n) { err = "its last states are missing"; return false; }
+        return true;
     }
 
     // a new conversation: the recurrent states and the convolutions' history back to zero (the KV caches are written
@@ -5335,6 +5455,9 @@ int main(int argc, char** argv) {
     std::printf("INFO engine=nemochonk engine_kind=nemochonk model=%s ctx=%d experts_cached=%d cpu_lane=0 mtp=%d "
                 "lookup=0 arch=nemochonk arch_checked=1%s\n",
                 mname.c_str(), e.max_ctx, e.n_slots, e.mtp ? 1 : 0, vision ? " vision=on vision_lend=0" : "");
+    // (chat= on GEN / GENI, and SAVE; the number is of the files this engine can read)
+    const bool chats_on = e.chat_init(model);
+    if (chats_on) std::printf("INFO chat_files=v%016llx\n", (unsigned long long) e.chat_fmt.hash());
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
     std::mutex qm;
@@ -5359,6 +5482,7 @@ int main(int argc, char** argv) {
     // what the caches hold, position by position.  The DeltaProduct's state cannot go back: a prompt that is not this
     // plus more tokens starts over from position 0.
     std::vector<int> ctx_ids;
+    std::string ctx_chat;   // the name the server gave that conversation ("": never saved)
     std::mt19937_64 rng(12345);
     for (;;) {
         std::string line;
@@ -5380,6 +5504,37 @@ int main(int argc, char** argv) {
         if (cmd == "WRAP") continue;   // (the server stopping: one request at a time, it ends on its own)
         if (cmd == "VLEND") { std::printf("VLENT 0\n"); std::fflush(stdout); continue; }
         if (cmd == "VRECLAIM") { std::printf("VRECLAIMED\n"); std::fflush(stdout); continue; }
+        if (cmd == "SAVE") {
+            // SAVE NAME MAX_BYTES: the conversation of that name into its file.  "SAVED NAME TOKENS BYTES WRITTEN MS", the
+            // file's size and what was written of it; TOKENS 0 and the reason after it: not saved (BYTES then is what
+            // "too large" needs).  A STOP ends it, and the request it was for goes on at once
+            std::string name, why;
+            uint64_t most = 0;
+            ss >> name >> most;
+            stop_flag = false;
+            const double ts = now_s();
+            strata::platform::ChatSaved out;
+            size_t saved = 0;
+            if (!chats_on || !strata::platform::chat_name_ok(name)) why = "not supported";
+            else if (ctx_ids.empty() || ctx_chat != name) why = "not held";
+            else
+                switch (e.chat_save(strata::platform::chat_path(name), ctx_ids, most, stop_flag, out, why)) {
+                    case strata::platform::ChatSaveResult::saved: saved = ctx_ids.size(); break;
+                    case strata::platform::ChatSaveResult::stopped: why = "stopped"; break;
+                    case strata::platform::ChatSaveResult::too_large: why = "too large"; break;
+                    case strata::platform::ChatSaveResult::failed:
+                        std::fprintf(stderr, "nemochonk: the conversation was not saved on disk: %s\n", why.c_str());
+                        break;
+                }
+            const double ms = (now_s() - ts) * 1e3;
+            if (saved > 0)
+                std::fprintf(stderr, "nemochonk: a conversation of %zu tokens saved on disk (%.0f MiB, %.0f written, %.0f ms)\n",
+                             saved, out.bytes / 1048576.0, out.written / 1048576.0, ms);
+            std::printf("SAVED %s %zu %llu %llu %.0f%s%s\n", name.c_str(), saved, (unsigned long long) out.bytes,
+                        (unsigned long long) out.written, ms, saved > 0 ? "" : " ", saved > 0 ? "" : why.c_str());
+            std::fflush(stdout);
+            continue;
+        }
         if (cmd == "PPL") {
             long skip = 0;
             std::string ids_s;
@@ -5425,6 +5580,7 @@ int main(int argc, char** argv) {
         float temp = 0.0f, top_p = 1.0f, min_p = 0.0f, pen_rep = 1.0f, pen_freq = 0.0f, pen_pres = 0.0f;
         int top_k = 0, pen_n = 64;
         long think_budget = 0, think_end = -1;
+        std::string chat;   // (chat=NAME: the conversation this is, which may have a file)
         for (size_t i = 0; i + 1 < rest.size(); ++i) {
             const size_t eq = rest[i].find('=');
             if (eq == std::string::npos) continue;
@@ -5440,6 +5596,7 @@ int main(int argc, char** argv) {
             else if (kk == "penalty_last_n") pen_n = std::atoi(v.c_str());
             else if (kk == "think_budget") think_budget = std::max(0L, std::atol(v.c_str()));
             else if (kk == "think_end") think_end = std::atol(v.c_str());
+            else if (kk == "chat" && chats_on && strata::platform::chat_name_ok(v)) chat = v;
         }
         long think_left = think_budget > 0 && think_end >= 0 ? think_budget : 0;
         bool force_end = false;
@@ -5507,6 +5664,45 @@ int main(int argc, char** argv) {
         // the conversation so far, when the prompt goes on from it; else from the start
         size_t from = 0, same = 0;
         while (same < ctx_ids.size() && same < keys.size() && ctx_ids[same] == keys[same]) ++same;
+        double loaded_s = 0;
+        if (!chat.empty()) {   // (or the one its file holds, when it goes on from that one further)
+            const auto held = [&]() -> size_t {
+                if (same == ctx_ids.size() && same < ids.size()) return same;
+                const Engine::Ckpt* k = e.ckpt_best((int) std::min(same, ids.size() - 1), keys.data(), keys.size());
+                return k != nullptr ? (size_t) k->pos : 0;
+            };
+            const size_t least = (ctx_ids.empty() ? 0 : held()) + (size_t) Engine::CHAT_GAIN;
+            strata::platform::ChatFile f;
+            std::string why;
+            const double tl = now_s();
+            if (ids.size() > least && f.open(strata::platform::chat_path(chat), e.chat_fmt, why) &&
+                f.ids().size() <= (size_t) e.max_ctx) {
+                const std::vector<int32_t>& have = f.ids();
+                size_t agree = 0, at = 0, kept = 0;
+                while (agree < have.size() && agree < keys.size() && have[agree] == keys[agree]) ++agree;
+                for (const strata::platform::ChatPart& p : f.parts())
+                    if (p.what == Engine::CHAT_STATE && (size_t) p.tokens <= std::min(agree, ids.size() - 1))
+                        at = std::max(at, (size_t) p.tokens);
+                if (at >= least) {
+                    while (kept < ctx_ids.size() && kept < have.size() && ctx_ids[kept] == have[kept]) ++kept;
+                    if (e.chat_load(f, (int) kept, why)) {
+                        ctx_ids.assign(have.begin(), have.end());
+                        same = agree;
+                        loaded_s = now_s() - tl;
+                        std::fprintf(stderr, "nemochonk: a conversation of %zu tokens back from disk in %.0f ms (rows from %zu)\n",
+                                     ctx_ids.size(), loaded_s * 1e3, kept);
+                    } else {
+                        std::fprintf(stderr, "nemochonk: bringing a conversation back from disk failed (%s); reading it again\n",
+                                     why.c_str());
+                        ctx_ids.clear();   // (the caches are in between)
+                        same = 0;
+                    }
+                }
+            } else if (!why.empty()) {
+                std::fprintf(stderr, "nemochonk: this conversation's file is not used: %s\n", why.c_str());
+            }
+        }
+        ctx_chat = chat;
         if (!ctx_ids.empty() && ctx_ids.size() < ids.size() && same == ctx_ids.size())
             from = ctx_ids.size();
         if (from == 0 && !ctx_ids.empty()) {   // (it parts from the conversation: back to a checkpoint before that)
@@ -5530,7 +5726,7 @@ int main(int argc, char** argv) {
             e.reset();
             ctx_ids.clear();
         }
-        const double t0 = now_s();
+        const double t0 = now_s() - loaded_s;
         bool cancelled = false;
         const auto progress = [&](size_t p) {
             const double ms = (now_s() - t0) * 1e3;

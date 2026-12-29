@@ -17,6 +17,15 @@ switch on says so.
 under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS. Gyro-M-fast stays in the list for speed on code. It writes 14% faster on
 average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full model, in Italian most of all.
 
+**Long chats go on after a restart without being read again**, with Qwen4 35B A3B and Mistral 5 Nano. What the model has read
+of a chat of 4,096 tokens or more is saved on the SSD, and comes back when you open it again after a restart, an unload or
+another model.
+- **Disk space for chats, in Settings › Chat defaults, sets how much they may take:** 8 GB, up to 64, 0 for none. When it is
+  full, the chat unused for longest makes room, and is only read again.
+- **Incognito chats are never saved**, and deleting a chat deletes its file.
+
+The idea is from [nimblechonk](https://github.com/hamb1y/nimblechonk), which keeps Mistral 5 Nano's conversations on the SSD.
+
 **The Models page lists every quant Mantissa's own engines read, by level.** A model opens on Q1, Q2, Q3 and so on, each
 with its files' sizes and whether they are too large for this PC. A level shows one file first and the others with Show
 all, each with who made it and whether Mantissa has run it yet. The models to download have a list of their own.

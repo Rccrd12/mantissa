@@ -259,6 +259,26 @@ function KeepAwake() {
     <${Switch} label="Keep the PC awake while it answers" on=${on} onChange=${set}/><//>`;
 }
 
+// the SSD space the long chats may take, so one reopens without being read again (kept by the server: serve/chat_files.py).
+// Saved when the slider is let go: less space removes the chats' files over it at once
+function ChatSpace() {
+  const [r, setR] = useState(null), [gb, setGb] = useState(0);
+  const got = (v) => { setR(v); setGb(v.gb); };
+  useEffect(() => { api("api/chat-files").then(got, () => {}); }, []);
+  if (!r || r.gb == null) return null;             // (an older server)
+  const save = async (n) => {
+    try { got(await api("api/chat-files", {method: "POST", body: {gb: n}})); }
+    catch (e) { setGb(r.gb); toast("error", "Not changed", e.message, 6000); }
+  };
+  return html`<div class="set-slider" title="For Qwen4 and Mistral 5 Nano. The chat unused for longest makes room first.">
+    <label for="set-chat-space" class="set-slider__text"><span class="set-row__label">Disk space for chats</span>
+      <span class="set-row__sub">${gb ? `long chats reopen faster${r.used_gb ? `, ${r.used_gb} GB used now` : ""}`
+                                      : "long chats are read again when reopened"}</span></label>
+    <span class="set-slider__track"><input id="set-chat-space" type="range" class="range set-range" min="0" max=${r.max_gb} step="1" value=${gb}
+      style=${`--p:${gb / r.max_gb}`} onInput=${(e) => setGb(+e.target.value)} onChange=${(e) => save(+e.target.value)}/></span>
+    <output for="set-chat-space" class="set-slider__val num">${gb ? `${gb} GB` : "off"}</output></div>`;
+}
+
 // ------------------------------------------------------------------ the port (with the running model): a restart
 function Port() {
   const [port, setPort] = useState("");
@@ -407,7 +427,8 @@ function ChatDefaults({flash}) {
     <${Group} cap="Long chats">
     <${Row} icon="compact" label="Compact by itself when the context is full" sub="Above 80%, the model continues from a summary of the chat.">
       <${Switch} label="Compact by itself when the context is full" on=${P.auto_compact !== false}
-        onChange=${(v) => { savePrefs({auto_compact: v}); flash(); }}/><//><//>
+        onChange=${(v) => { savePrefs({auto_compact: v}); flash(); }}/><//>
+    <${ChatSpace}/><//>
     <${Group} cap="Other apps">
     <${Row} icon="swap" label="Use these for other apps too" sub=${sharedNow}>
       <${Switch} label="Use these for other apps too" on=${S.shared.on} onChange=${share}/><//><//>`;
