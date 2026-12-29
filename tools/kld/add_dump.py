@@ -63,7 +63,7 @@ ROWS = """        if (kld_row && nx_mode == 0) {   // (a prompt's pass: the logi
             for (int t = 0; t < T; ++t) {
                 if (!kld_keep(pos0 + t)) continue;
                 rms(h + (size_t) t * E, out_norm, x, E, 1);
-                mv(head, x, logits, 1);
+                head_mv(head, x, logits, 1, true, false);   // (every word exact, however the matrix is laid out)
                 if (c.softcap > 0) k_softcap<<<nblk(c.n_vocab), TB, 0, s>>>(logits, c.softcap, c.n_vocab);
                 CK(cudaMemcpyAsync(h_logits, logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
