@@ -22,28 +22,26 @@ export function groupsOf(D) {
     if (!g) gs.push(g = {family: m.family, model: m.model, cfgs: [], quants: [], cat: []});
     g.cfgs.push(m);
   }
-  // (Qwen4's own group: the one the catalog's Qwen quants go under - another model of the Qwen4 engine, such as
-  //  Qwen3.8-Flash-Next, has a group of its own)
-  const home = (fam) => gs.find((x) => x.family === fam && (fam !== "qwen" || /^qwen4-/.test(x.model)))
-    || (fam === "qwen" ? null : gs.find((x) => x.family === fam));
+  // (the group a catalog's quant goes under: its model's - the Qwen4 engine runs more than one - or, for the other
+  //  engines, the one of its family)
+  const home = (fam, model) => gs.find((x) => x.family === fam && (fam !== "qwen" || x.model === model || (/^qwen4-/.test(model) && /^qwen4-/.test(x.model))));
   for (const q of D.quants || []) {                    // (downloaded Qwen quants: their model's config runs them)
     let g = gs.find((x) => x.family === "qwen" && x.model === q.model)
-      || (/^qwen4-/.test(q.model) ? home("qwen") : null);
+      || home("qwen", q.model);
     if (!g) gs.push(g = {family: "qwen", model: q.model, shown: q.shown, cfgs: [], quants: [], cat: []});
     g.quants.push(q);
   }
   const C = (MS.cat && MS.cat.models) || [];
   for (const c of C) {                                 // (a model the setup offers and none of it here: to download)
-    if (home(c.family) || c.installed) continue;
-    if (c.group === "model") gs.push({family: c.family, model: c.model || c.id, cfgs: [], quants: [], cat: [], avail: true});
-    else if (c.family === "qwen") gs.push({family: "qwen", model: "qwen4-35b-a3b", cfgs: [], quants: [], cat: [], avail: true});
+    if (home(c.family, c.model) || c.installed) continue;
+    gs.push({family: c.family, model: c.model, shown: c.shown, cfgs: [], quants: [], cat: [], avail: true});
   }
   for (const g of gs) {
     g.head = g.cfgs.find((m) => m.running) || [...g.cfgs].sort((x, y) => (y.used || 0) - (x.used || 0))[0] || null;
     g.key = `${g.family}:${g.model}`;
     g.name = g.head ? shownOf(g.head) : g.shown || modelName(g.model);
     const have = new Set([...g.cfgs.map((m) => m.key), ...g.quants.map((q) => q.id)].filter(Boolean));
-    g.cat = g === home(g.family) ? C.filter((c) => c.family === g.family && !c.installed && !have.has(c.key)) : [];
+    g.cat = C.filter((c) => !c.installed && !have.has(c.key) && g === home(c.family, c.model));
     g.items = itemsOf(g, C);
   }
   return gs;
@@ -114,7 +112,7 @@ function itemsOf(g, C) {
                     images: c.choices.images && (!like || !g.head.choices.images || like.images)}});
   }
   // (the one the setup recommends for this PC, here or to download)
-  const best = C.find((c) => c.recommended && c.family === g.family);
+  const best = C.find((c) => c.recommended && c.family === g.family && (g.family !== "qwen" || g.model === c.model));
   for (const it of out) it.best = !!best && best.key === (it.m ? it.m.key : it.id);
   return out;
 }
@@ -203,8 +201,8 @@ function actionOf(g, p) {
   if (pulling(P)) return {word: need == null ? "Load" : "Download", off: true, note: "Waits for the download running."};
   if (need != null) {
     const what = it.get.model ? `${it.name}` : [p.draft === "mtp" && it.get.mtp != null ? "MTP" : null, p.images && it.get.images != null ? "the image encoder" : null].filter(Boolean).join(" and ");
-    return {word: gb(need) ? `Download ${gbText(gb(need))}` : "Set it up", icon: "download", run: () => getPick(p), warn: !!mine,
-            note: mine ? `It stopped: ${mine.error}` : it.get.model ? "Then load it from here." : `Adds ${what}, then load it from here.`};
+    return {word: gb(need) ? `Download ${gbText(gb(need))}` : "Set it up", icon: "download", run: () => getPick(p), warn: !!mine || !!(it.get.model && it.c.warn),
+            note: mine ? `It stopped: ${mine.error}` : it.get.model ? it.c.warn || "Then load it from here." : `Adds ${what}, then load it from here.`};
   }
   if (p.onLlama && it.llama && S.engines && !S.engines.llama.installed) {   // (llama.cpp itself first)
     const st = llamaState(), failed = st && st.state === "failed";
@@ -220,50 +218,88 @@ function actionOf(g, p) {
 
 // ------------------------------------------------------------------ the pieces
 // a list of choices, one picked: a radio group whose rows are drawn by `row` (the arrow keys move the choice; `off`: one
-// that can't be picked)
+// that can't be picked; `bar`: a line between them that is no choice)
 function Radios({label, by, value, options, onChange, cls = "", row, after}) {
   const keys = (e) => {
     const d = {ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1}[e.key];
     if (!d || !e.target.matches('[role="radio"]')) return;
     e.preventDefault();
     e.stopPropagation();
-    const root = e.currentTarget, can = options.filter((o) => !o.off), i = can.findIndex((o) => o.id === value);
+    const root = e.currentTarget, can = options.filter((o) => !o.off && !o.bar), i = can.findIndex((o) => o.id === value);
     onChange(can[(i + d + can.length) % can.length].id);
     setTimeout(() => { const b = root.querySelector('[aria-checked="true"]'); if (b) b.focus(); }, 0);
   };
-  const none = !options.some((o) => o.id === value);
+  const none = !options.some((o) => o.id === value), first = options.find((o) => !o.bar);
   return html`<div class=${`pick-list ${cls}`} role="radiogroup" aria-label=${label} aria-labelledby=${by} onKeyDown=${keys}>
-    ${options.map((o) => html`<div class=${`pick-row${o.id === value ? " is-on" : ""}${o.cls || ""}`} role="presentation" key=${o.id}>
+    ${options.map((o) => o.bar ? html`<div class="pick-line-of" key=${o.id}>${o.bar}</div>` : html`<div class=${`pick-row${o.id === value ? " is-on" : ""}${o.cls || ""}`} role="presentation" key=${o.id}>
       <button type="button" role="radio" aria-checked=${String(o.id === value)} class="pick-row__btn" disabled=${!!o.off}
-        tabIndex=${o.id === value || (none && o === options[0]) ? 0 : -1} onClick=${() => onChange(o.id)}>
+        tabIndex=${o.id === value || (none && o === first) ? 0 : -1} onClick=${() => onChange(o.id)}>
         <span class="pick-dot" aria-hidden="true"></span>${row(o)}</button>${after ? after(o) : null}</div>`)}</div>`;
 }
 const Weight = ({n, plus}) => (n ? html`<span class="pick-gb num">${plus ? "+" : ""}<${Mn} v=${n} d=${1} unit="GB"/></span>` : null);
 
-// the quants: those on this PC, then those to download, folded away
+// the quants to download by their level, the smallest first: [{id: "Q2", items (the one to suggest first), best (the
+// recommended one is in it), warn (what every file of it runs into on this PC, or null)}]
+function levelsOf(items) {
+  const by = new Map();
+  for (const x of items) {
+    const id = x.c.level || "Other";
+    if (!by.has(id)) by.set(id, []);
+    by.get(id).push(x);
+  }
+  const bits = (id) => (/^Q\d/.test(id) ? +id.slice(1) : id === "Other" ? 99 : 16);
+  const first = (x) => (x.best ? 0 : x.c.group === "model" ? 1 : x.c.tested ? 2 : 3) + (x.c.warn ? 4 : 0);   // ("model": the setup's own choice)
+  return [...by].sort((a, b) => bits(a[0]) - bits(b[0])).map(([id, xs]) => ({id, best: xs.some((x) => x.best),
+    items: [...xs].sort((a, b) => first(a) - first(b) || gb(a.parts.model) - gb(b.parts.model)),
+    warn: xs.every((x) => x.c.warn) ? xs[0].c.warn : null}));
+}
+export const span = (xs) => {   // ("26.8–38.3 GB")
+  const n = xs.map((x) => gb(x.parts.model)).filter(Boolean), lo = Math.min(...n), hi = Math.max(...n);
+  return !n.length ? "" : lo === hi ? gbText(lo) : `${fmt(lo, 1)}–${gbText(hi)}`;
+};
+const shortWarn = (w) => w.split(/ on this PC:|: /)[0];   // ("Slower on this PC: it needs 48 GB of RAM.": "Slower")
+const FEW = 3;   // (a level with this many files shows them all)
+
+// the quants: those on this PC, then those to download, a line a level: open, its first file and the others behind Show all
 function QuantList({g, p, small}) {
-  const P = MS.cat && MS.cat.pull;
-  const here = g.items.filter((x) => x.m || x.q), away = g.items.filter((x) => !x.m && !x.q);
-  const mine = (x) => P && x.c && P.model === x.c.id && pulling(P);
-  const open = g.avail || !!MS.moreQ[g.key];
-  const shown = small ? here : [...here, ...away.filter((x) => open || mine(x) || x === p.it)];
+  const P = MS.cat && MS.cat.pull, L = MS.levels[g.key] || {};
+  const here = g.items.filter((x) => x.m || x.q), away = small ? [] : g.items.filter((x) => !x.m && !x.q);
+  const mine = (x) => !!(P && x.c && P.model === x.c.id && pulling(P));
+  const levels = levelsOf(away);
+  const isOpen = (l) => L[l.id] ?? (l.items.some((x) => x === p.it || mine(x)) || (g.avail && l.best));
+  const set = (id, v) => { MS.levels = {...MS.levels, [g.key]: {...L, [id]: v}}; emit(); };
   const state = (x) => {
     if (x.m && x.m.running && !MS.restart) return html`<span class="pick-tag is-on">In use</span>`;
     if (!x.ok) return html`<span class="pick-tag is-warn">${x.m ? (/^its model files/.test(x.why || "") ? "Files missing" : "Incomplete") : "Not set up"}</span>`;
     if (mine(x)) return html`<span class="pick-tag">${pullPct(P) != null ? `${Math.round(pullPct(P))}%` : "Downloading…"}</span>`;
-    if (!x.m && !x.q) return html`<${Icon} name="download" sm cls="pick-get"/>`;
+    if (!x.m && !x.q) return x.c.warn ? html`<span class="pick-tag is-warn" title=${x.c.warn}>${shortWarn(x.c.warn)}</span>` : null;
     return x.m && x.m.used && !small ? html`<span class="pick-tag">used ${relTime(x.m.used * 1000).replace("Yesterday", "yesterday")}</span>` : null;
   };
-  const row = ({x}) => html`<span class="pick-row__text"><code title=${(x.m && x.m.source) || undefined}>${x.name}</code>${x.by && !small ? html`<small>by ${x.by}</small>` : null}</span>
-    ${x.best && !small ? html`<span class="pick-tag" title="The setup's pick for this PC">Recommended</span>` : null}${state(x)}<${Weight} n=${gb(x.parts.model)}/>`;
-  const also = ({x}) => (small ? null : x.also.map((m) => html`<div class="pick-also" key=${m.file}>
+  const best = () => html`<span class="pick-tag is-best" title="The setup's pick for this PC">Recommended</span>`;
+  const tested = (x) => (x.c && !x.m && !x.q ? html`<span title=${x.c.tested ? "Run with Mantissa on a real PC" : "Mantissa reads its format, nobody ran it here yet"}>${x.c.tested ? "tested" : "not tested"}</span>` : null);
+  const row = ({x}) => html`<span class="pick-row__text"><code title=${(x.m && x.m.source) || undefined}>${x.name}</code>${small ? null
+      : html`<small>${x.by ? `by ${x.by}` : null}${x.by && tested(x) ? " · " : null}${tested(x)}</small>`}</span>
+    ${x.best && !small ? best() : null}${state(x)}<${Weight} n=${gb(x.parts.model)}/>`;
+  const also = ({x}) => (small || !x ? null : x.also.map((m) => html`<div class="pick-also" key=${m.file}>
     <span>Also set up in <code>${m.file}</code></span><${RowMenu} m=${m} load/></div>`));
-  const more = away.filter((x) => !shown.includes(x)).length;
-  return html`<${Radios} by=${`pick-q-${g.key}`} label=${small ? "Quant" : undefined} value=${p.it.id} row=${row} after=${also} cls=${small ? "pick-list--small" : ""}
-      options=${shown.map((x) => ({id: x.id, x, cls: x.m || x.q ? "" : " is-away"}))} onChange=${(id) => setPick(g, {id})}/>
-    ${!small && !g.avail && (more || open) && away.length ? html`<button type="button" class="btn btn--ghost btn--sm pick-more" aria-expanded=${String(open)}
-      onClick=${() => { MS.moreQ = {...MS.moreQ, [g.key]: !open}; emit(); }}><${Icon} name="chevron-right" sm cls=${open ? "is-open" : ""}/>${
-      open ? "Hide the quants to download" : `${more} more to download`}</button>` : null}`;
+  const rows = (xs, cls = "") => xs.map((x) => ({id: x.id, x, cls}));
+  const head = (l) => {
+    const open = isOpen(l), n = l.items.length;
+    return {id: `level:${l.id}`, bar: html`<button type="button" class="pick-level" aria-expanded=${String(open)} onClick=${() => set(l.id, !open)}>
+      <${Icon} name="chevron-right" sm cls=${open ? "is-open" : ""}/><b>${l.id}</b><small>${n} ${n === 1 ? "quant" : "quants"}</small>
+      ${l.best && !open ? best() : null}${l.warn ? html`<span class="pick-tag is-warn" title=${l.warn}>${shortWarn(l.warn)}</span>` : null}
+      <span class="pick-gb num">${span(l.items)}</span></button>`};
+  };
+  const body = (l) => {
+    if (!isOpen(l)) return [];
+    const all = L[`${l.id}:all`] || l.items.length <= FEW, shown = l.items.filter((x, i) => all || !i || x === p.it || mine(x));
+    const more = l.items.length > shown.length;
+    return [...rows(shown, " is-away"), ...(more ? [{id: `more:${l.id}`, bar: html`<button type="button" class="pick-all" onClick=${() => set(`${l.id}:all`, true)}>Show all ${l.items.length}</button>`}] : [])];
+  };
+  const list = (options, cls) => html`<${Radios} by=${`pick-q-${g.key}`} label=${small ? "Quant" : undefined} value=${p.it.id} row=${row} after=${also} cls=${cls}
+      options=${options} onChange=${(id) => setPick(g, {id})}/>`;
+  return html`${here.length ? list(rows(here), small ? "pick-list--small" : "") : null}
+    ${levels.length ? html`${here.length ? html`<h4 class="pick-sub">To download</h4>` : null}${list(levels.flatMap((l) => [head(l), ...body(l)]), "pick-list--levels")}` : null}`;
 }
 
 // the engines a model can run on, the one Mantissa takes by itself first
@@ -271,6 +307,10 @@ const ENGINES = [{id: "mantissa", icon: "mantissa", name: "Mantissa Engine", lin
                  {id: "llama", icon: "box", name: "llama.cpp", line: "Usually slower unless the whole model fits in VRAM."}];
 const DRAFT_LINES = {auto: "Uses whichever is faster as it writes.", dflash2: "Guesses whole blocks. Best on JSON and tables.",
   mtp: "Guesses the next words, so answers come faster.", none: "The model writes on its own."};
+// what the app doesn't offer yet for a model that has it: Inkling's drafter and its images, Qwen3.8's images
+export const notYet = (family, model) => ({draft: family === "ik2", images: family === "ik2" || (family === "qwen" && !/^qwen4-/.test(model))});
+export const noDraft = (family, model) => (notYet(family, model).draft ? "Mantissa can't draft with this model yet." : "This model has no drafter.");
+export const noImages = (family, model) => (notYet(family, model).images ? "Mantissa can't read images with this model yet." : "This model reads text only.");
 const draftLine = (p, d) => (p.onLlama && d === "mtp" ? "Helps most when the whole model fits in VRAM." : DRAFT_LINES[d]);
 const Default = () => html`<span class="pick-tag">Default</span>`;
 const draftGb = (it, d) => gb(it.parts[DRAFT_PART[d]]);
@@ -316,12 +356,12 @@ export function Picker({g}) {
           ${p.drafts.length > 1 ? html`<${Radios} by=${id("d")} value=${p.draft} options=${p.drafts.map((d) => ({id: d}))} onChange=${(d) => setDraft(g, p, d)}
               row=${({id: d}) => html`<span class="pick-row__text"><b>${draftName(d)}</b><small>${draftLine(p, d)}</small></span>
                 ${p.onLlama && d === "none" ? html`<${Default}/>` : null}<${Weight} n=${draftGb(it, d)} plus/>`}/>`
-            : html`<p class="pick-none">${p.onLlama && it.llama && it.draft.length > 1 ? "No drafting for this model on llama.cpp." : "This model has no drafter."}</p>`}</section>
+            : html`<p class="pick-none">${p.onLlama && it.llama && it.draft.length > 1 ? "No drafting for this model on llama.cpp." : noDraft(g.family, g.model)}</p>`}</section>
         <section class="pick-sec"><h3 id=${id("i")}>Images</h3>
           ${it.images ? html`<${Radios} by=${id("i")} value=${p.images ? "on" : "off"} options=${[{id: "on"}, {id: "off"}]} onChange=${(v) => setPick(g, {images: v === "on"})}
               row=${({id: v}) => html`<span class="pick-row__text"><b>${v === "on" ? "On" : "Off"}</b><small>${v === "on" ? "Reads the pictures you attach." : "Reads text only."}</small></span>
                 ${v === "on" ? html`<${Weight} n=${gb(it.parts.images)} plus/>` : null}`}/>`
-            : html`<p class="pick-none">${it.m && it.m.family === "qwen" && !it.m.choices.text_only ? "Set up without images." : "This model reads text only."}</p>`}</section>
+            : html`<p class="pick-none">${it.m && /^qwen4-/.test(it.m.model) && !it.m.choices.text_only ? "Set up without images." : noImages(g.family, g.model)}</p>`}</section>
       </div>
     </div>
     <${PickBar} g=${g} p=${p}/>

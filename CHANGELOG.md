@@ -17,6 +17,13 @@ switch on says so.
 under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS. Gyro-M-fast stays in the list for speed on code. It writes 14% faster on
 average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full model, in Italian most of all.
 
+**The Models page lists every quant Mantissa's own engines read, by level.** A model opens on Q1, Q2, Q3 and so on, each
+with its files' sizes and whether they are too large for this PC. A level shows one file first and the others with Show
+all, each with who made it and whether Mantissa has run it yet. The models to download have a list of their own.
+- **New files:** 109 in all, from unsloth, ISTA-DASLab and AgentionAI, for Qwen4 35B A3B, Qwen3.8-Flash-Next, Inkling 2
+  Mini, Gemma 4 26B A4B and Mistral 5 Nano. "Not tested" ones had only their header read.
+- **Qwen3.8-Flash-Next is on the page** without adding it by its address first: 58 to 188 GB.
+
 **Mistral 5 Nano in ISTA-DASLab's GSQ-RCO IQ2_XXS is on the Models page**, 28.1 GB: the file that writes code at 83 tok/s
 on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
 do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
