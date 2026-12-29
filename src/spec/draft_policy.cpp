@@ -16,7 +16,6 @@ namespace {
 // last slope, extrapolated.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0,  1.0,  1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
                                                    3.95, 4.3,  4.65, 5.0, 5.35, 5.7,  6.05, 6.4};
-constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // Before a bucket has data: the longer the match, the likelier its continuation (llama.cpp's lookup decoding gates
@@ -81,6 +80,7 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     if (lookup_k <= 0) return p;
     const double base = mtp_tokens(p.t) / cost_ms(p.t);
     const double q = lookup_rate(match);
+    const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
     for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
@@ -91,12 +91,13 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     }
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
-        p.t = best_t;
+        // (the whole proposal again when its size was not measured lately and it holds more often than not: a size a
+        // slow stretch priced out is otherwise never measured again while the copies go on in a smaller one)
+        p.t = best_t < t_full && qi >= kTryOdds && unsure(t_full) ? t_full : best_t;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
     // need a size not measured yet, it is tried (verification keeps the output; only the one round's speed is at stake)
-    const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
     if (t_full > p.t && cost_n_[(size_t) band_][t_full] < kProbes && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
@@ -104,14 +105,12 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     return p;
 }
 
-void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms, bool cold) {
     t = std::clamp(t, 1, kMaxT);
-    if (round_ms > 0) {
-        double& c = cost_[(size_t) band_][t];
-        double& cn = cost_n_[(size_t) band_][t];
-        c = cn > 0 ? (1.0 - kCostAlpha) * c + kCostAlpha * round_ms : round_ms;
-        cn += 1.0;
-    }
+    // (priced as the cost-aware window's rounds: with a running mean, one copy of 8 tokens that took 100-365 ms instead
+    // of 35 sent the next ones down to 7, 6 or 4 tokens, often to the end of the answer - RTX 5070 Laptop, IQ3_XXS, a
+    // document written again: 210 tok/s with every copy at 8, 150-165 with them at 4-6)
+    if (round_ms > 0) observe_cost(t, round_ms, cold);
     if (lookup) {
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;

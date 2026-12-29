@@ -48,6 +48,10 @@ In apps that use the Anthropic API, a backtick as in ``List`1`` just before a ca
 and the turn ended there. It is off by default: `"qwen_tool_call_recovery": true` in the run config turns it on
 ([docs/SETTINGS.md](docs/SETTINGS.md#qwen-tool-calls-after-literal-backticks)).
 
+**Qwen4 35B A3B keeps its speed when it writes a text again.** A file or a document rewritten with small changes is taken 8
+tokens a round from the one in the conversation. One slow round could bring that down to 4-7 tokens, often to the end of
+the answer. The engine now goes by the usual time of a round, and tries 8 again.
+
 ## 2.2.0 (2026-12-24)
 
 The speeds here are from one laptop, an RTX 5070 Laptop 8 GB with 32 GB of RAM, on 23 and 24 December 2026.

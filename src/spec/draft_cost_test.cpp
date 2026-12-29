@@ -10,7 +10,8 @@
 //      than a doubtful one; the rows in all stay within the limit; no window can move to a better step alone; the
 //      step is never worse than each request's share cut by the product of the confidences;
 //   7. the acceptance table: drafts that hold less often than their confidence says pull it down, by position;
-//   8. the lookup's choices are those of the policy before the cost-aware window, bit for bit (random rounds).
+//   8. with steady round times the lookup's choices are those of the policy before the cost-aware window (random rounds),
+//      but for a whole proposal of a size not measured lately, tried again; its acceptance rates are the same always.
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
@@ -388,35 +389,50 @@ int main() {
         check(std::fabs(qb[0] - 0.6) < 0.06 && std::fabs(qb[1] - 0.36) < 0.06, "... and drafts that hold 6 in 10 chain as such");
         check(t.window(qb, 5, 16) < w_trust, "a drafter less right than it says gets a shorter window");
     }
-    {   // 8. the lookup, bit for bit
+    {   // 8. the lookup beside the policy before
         std::mt19937 rng(20261028);
-        long long picks = 0, diffs = 0;
+        long long picks = 0, again = 0, diffs = 0;
         for (int seq = 0; seq < 200; ++seq) {
             const int max_t = 2 + (int) (rng() % 15);
+            const double one = 10.0 + (double) (rng() % 1000) / 37.0, row = one * (0.05 + (double) (rng() % 1000) / 3500.0);
             DraftPolicy now(max_t);
             before::Policy was(max_t);
+            long long priced = 0, n[17] = {}, last[17] = {};
+            for (int i = 0; i < 48; ++i) {   // (every size measured first: a guess weighs the sizes by their counts)
+                const int t = 1 + i % 16;
+                now.observe(false, t, 0, 0, one + row * (t - 1));
+                was.observe(false, t, 0, 0, one + row * (t - 1));
+                last[t] = ++priced, ++n[t];
+            }
             for (int step = 0; step < 2000; ++step) {
                 const int t = 1 + (int) (rng() % 16), match = (int) (rng() % 40);
                 if (rng() % 3 == 0) {
                     const int k = (int) (rng() % 16);
                     const DraftPolicy::Pick a = now.choose(t, k, match), b = was.choose(t, k, match);
                     ++picks;
-                    diffs += a.lookup != b.lookup || a.t != b.t;
+                    if (a.lookup == b.lookup && a.t == b.t) continue;
+                    const int full = std::min(k, max_t - 1) + 1;
+                    const bool retried = a.lookup && a.t == full && (n[full] < 3 || priced - last[full] > 32);
+                    ++(retried ? again : diffs);
                 } else {
                     const bool lookup = rng() % 2 == 0;
                     const int acc = (int) (rng() % (unsigned) t);
-                    const double ms = rng() % 50 == 0 ? 0.0 : 5.0 + (double) (rng() % 100000) / 997.0;
+                    const double ms = rng() % 50 == 0 ? 0.0 : one + row * (t - 1);
                     now.observe(lookup, t, acc, match, ms);
                     was.observe(lookup, t, acc, match, ms);
+                    if (!(ms > 0)) continue;
+                    if (++priced - last[t] > 32) n[t] = 0;   // (measured anew)
+                    last[t] = priced, ++n[t];
                 }
             }
-            for (int t = 1; t <= 16; ++t) diffs += now.cost_ms(t) != was.cost_ms(t);
+            for (int t = 1; t <= 16; ++t) diffs += std::fabs(now.cost_ms(t) - was.cost_ms(t)) > 1e-9;
             for (int m = 0; m < 40; m += 5) diffs += now.lookup_rate(m) != was.lookup_rate(m);
         }
-        char what[128];
-        std::snprintf(what, sizeof what, "the lookup's %lld picks, costs and rates as before the change (%lld differ)",
-                      picks, diffs);
+        char what[160];
+        std::snprintf(what, sizeof what, "the lookup's %lld picks as before at steady costs (%lld sizes tried again, %lld differ)",
+                      picks, again, diffs);
         check(diffs == 0, what);
+        check(again < picks / 20, "... few of them a size tried again");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

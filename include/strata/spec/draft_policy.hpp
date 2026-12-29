@@ -11,8 +11,9 @@
 //           match was about as long (4 buckets of match length, decayed counts), at the measured cost of k + 1
 //
 // and takes the lookup window only when its best E/cost beats the MTP's by `margin`. Costs are the measured round
-// times per window size (EMA; sizes not seen yet are scaled from seen ones by a prior shape), so the policy adapts
-// to the machine and the context length. It only chooses which drafts to verify: the output is unchanged.
+// times per window size (the median of the last ones; sizes not seen yet are scaled from seen ones by a prior shape),
+// so the policy adapts to the machine and the context length; a whole proposal whose size was not measured lately is
+// tried again. It only chooses which drafts to verify: the output is unchanged.
 //
 // THE COST-AWARE WINDOW sizes a block drafter's window (DSpark: its drafts all at
 // once, each with a confidence) the same way. Verified up to draft k, a window of k + 1 rows commits
@@ -25,7 +26,7 @@
 // charged for the time they add to every other request in the step. Its costs are kept apart by context length
 // (set_context: a row's attention costs more at 50K than at 1K); a round time far above what its size is known to
 // cost (a stall, a cold read) counts as twice that at most, and as a quarter of a round; a size not measured enough,
-// or not for a long stretch, is tried when its drafts are likely to hold. The lookup's calls above never touch any of it (band 0, as before).
+// or not for a long stretch, is tried when its drafts are likely to hold.
 #pragma once
 
 #include <array>
@@ -47,8 +48,9 @@ public:
     };
     /// `t_mtp`: the MTP's window; `lookup_k`: the lookup proposal's length (0 = none); `match`: its match length.
     Pick choose(int t_mtp, int lookup_k, int match) const;
-    /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
-    void observe(bool lookup, int t, int accepted, int match, double round_ms);
+    /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft; 0: not
+    /// a cost). `cold`: as observe_cost()'s.
+    void observe(bool lookup, int t, int accepted, int match, double round_ms, bool cold = false);
     /// A lookup proposal trusted enough to be verified alone, the drafter not run for the round (its draft time
     /// saved; the drafter's context still follows every verified token): its match is kTrustMatch tokens or longer,
     /// lookup windows of that match length were measured (kTrustN, decayed) with their drafts holding at kTrustQ or
@@ -105,7 +107,7 @@ private:
     int max_t_;
     double margin_;
     int band_ = 0;                                         // (0 unless set_context moved it)
-    double rounds_ = 0;                                    // observe_cost() calls so far
+    double rounds_ = 0;                                    // rounds priced so far
     std::array<std::array<double, kMaxT + 1>, kBands> cost_{}, cost_n_{};   // round ms by band and window size
     std::array<std::array<double, kMaxT + 1>, kBands> last_{};              // the round each size was last measured
     std::array<std::array<bool, kMaxT + 1>, kBands> seeded_{};              // a figure copied from another band

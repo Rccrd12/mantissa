@@ -5837,7 +5837,7 @@ int main(int argc, char** argv) {
                     const bool cold = ver.captures() != caps0;
                     if (df_now && !from_sfx) policy.observe_cost(T, rms, cold);
                     // (--draft-switch: an MTP round's time is not the block drafter's window cost: its tokens only)
-                    else policy.observe(from_sfx, T, a, sfx_match, s_both && !from_sfx ? 0.0 : rms);
+                    else policy.observe(from_sfx, T, a, sfx_match, s_both && !from_sfx ? 0.0 : rms, cold);
                     if (mtp_sized && !from_sfx) mtp_window.round(T, a + 1, cold ? 0.0 : rms);
                     // (a lookup window's guesses are not the drafter's; a capture's time says nothing of its rounds)
                     if (s_both && !from_sfx)
@@ -6900,7 +6900,7 @@ int main(int argc, char** argv) {
             total_ms += round_ms;
             const bool cold = ver.captures() != caps0;
             if (timed_round && df_now && !from_sfx) policy.observe_cost(T, round_ms, cold);
-            else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, use_both && !from_sfx ? 0.0 : round_ms);
+            else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, use_both && !from_sfx ? 0.0 : round_ms, cold);
             if (timed_round && mtp_sized && !from_sfx) mtp_window.round(T, a + 1, cold ? 0.0 : round_ms);
             if (timed_round && use_both && !from_sfx)
                 dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp, T, a,

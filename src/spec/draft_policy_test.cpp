@@ -5,7 +5,8 @@
 //   2. lookup drafts that are mostly rejected stop being taken (their bucket's rate falls);
 //   3. lookup drafts that are always accepted are taken, and the window grows with them;
 //   4. match-length buckets learn separately (short matches failing does not stop long ones);
-//   5. the policy never proposes a window beyond its cap.
+//   5. the policy never proposes a window beyond its cap;
+//   6. a copy goes on at the full window after a slow round, and comes back to it after a slow stretch.
 #include "strata/spec/draft_policy.hpp"
 
 #include <cstdio>
@@ -55,7 +56,8 @@ int main() {
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 3, 0, cost(4));      // a near-perfect MTP, only size 4 seen
         const DraftPolicy::Pick k = p.choose(4, 5, 40);
         check(k.lookup && k.t == 6, "an unmeasured size is probed for a confident lookup");
-        for (int i = 0; i < 3; ++i) p.observe(true, 6, 5, 40, 3.0 * cost(6));   // it turns out very expensive
+        // it turns out very expensive (the first of them, over twice the guess, counts as a stall: a fourth is needed)
+        for (int i = 0; i < 4; ++i) p.observe(true, 6, 5, 40, 3.0 * cost(6));
         check(!p.choose(4, 5, 40).lookup, "after the probes, the measured cost decides");
     }
     {
@@ -69,6 +71,37 @@ int main() {
         check(!p.trust(4, 1, 40), "trust: never for a one-token proposal");
         for (int i = 0; i < 30; ++i) p.observe(true, 16, 2, 40, cost(16));   // then they stop holding
         check(!p.trust(4, 15, 40), "trust: withdrawn once its drafts stop holding");
+    }
+    {
+        // a file written again with the MTP's drafts: every copy holds, 34.6 ms for 8 rows and 3 less a row (the laptop)
+        const auto ms = [](int t) { return 34.6 - 3.0 * (8 - t); };
+        DraftPolicy p(8);
+        for (int i = 0; i < 60; ++i) p.observe(false, 2 + i % 3, 1, 0, ms(2 + i % 3));   // an answer before it
+        const auto copy = [&](int n, double slow) {   // n rounds of copies (8 rows take `slow` when > 0): how many at 8
+            int full = 0;
+            for (int i = 0; i < n; ++i) {
+                const DraftPolicy::Pick k = p.choose(2, 7, 40);
+                if (k.lookup && k.t == 8) ++full;
+                p.observe(k.lookup, k.t, k.t - 1, 40, slow > 0 && k.t == 8 ? slow : ms(k.t));
+            }
+            return full;
+        };
+        check(copy(40, 0) == 40, "copies: the full window from the first round");
+        p.observe(true, 7, 6, 40, ms(7));                                    // (narrower copies are known too)
+        p.observe(true, 6, 5, 40, ms(6));
+        copy(1, 365.0);
+        check(copy(40, 0) == 40, "copies: one slow round leaves them at the full window");
+        copy(12, 120.0);
+        check(p.choose(2, 7, 40).t < 8, "copies: a slow stretch makes them narrower");
+        copy(40, 0);
+        check(copy(40, 0) >= 39, "copies: the full window again once it is quick again");
+    }
+    {
+        DraftPolicy p(8);
+        for (int i = 0; i < 20; ++i) p.observe(true, 6, 5, 40, 28.6);
+        p.observe(true, 8, 7, 40, 283.0, true);
+        for (int i = 0; i < 3; ++i) p.observe(true, 8, 7, 40, 34.6);
+        check(p.cost_ms(8) < 35.0, "a round that captured its graph is not a cost");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
