@@ -897,6 +897,7 @@ struct Engine : RowBufs {
     // is copied once a pass; the rest of the layer TMAX tokens at a time (rows_cfg, NEMO_ROWS), whose buffers take 3 times
     // the VRAM a token, and an expert's products on up to RMAX rows (group_rows_cfg)
     int PMAX = 16, rows_cfg = 16, group_rows_cfg = 16;
+    static constexpr int ROWS_LEAST = 128;   // (the fewest a prompt's buffers are cut to where the VRAM is short)
     float *h_router_b = nullptr, *h_lat_b = nullptr, *h_acc_b = nullptr;
     float *m_router_b = nullptr, *m_lat_b = nullptr, *m_acc_b = nullptr;   // (their device addresses)
     int *h_acc_tok = nullptr, *m_acc_tok = nullptr;   // the tokens of h_acc_b's rows, where lane_experts packs them,
@@ -2029,12 +2030,21 @@ struct Engine : RowBufs {
             const int most = std::max(1, places.n() * 3 / 4);   // (a pass keeps a quarter of the cache at least)
             ring_most = std::max(n_expert, RING_FEW);
             while (ring_most > RING_FEW && slots_for(PMAX) > most) ring_most = std::max(RING_FEW, ring_most - 32);
-            while (PMAX > rows_cfg && slots_for(PMAX) > most) PMAX /= 2;
+            // (then shorter passes, down to 2,048 tokens; an expert's products on fewer rows; shorter passes again)
+            while (slots_for(PMAX) > most && PMAX > rows_cfg) {
+                if (PMAX <= 2048 && group_rows_cfg > rows_cfg) group_rows_cfg = std::max(rows_cfg, group_rows_cfg / 2);
+                else PMAX /= 2;
+            }
+            // (a context whose attention caches leave less than that, 256K on 8 GB: the whole of it to a pass, and fewer rows)
+            while (slots_for(PMAX) > places.n() && rows_cfg > ROWS_LEAST) {
+                if (group_rows_cfg > rows_cfg) group_rows_cfg = std::max(rows_cfg, group_rows_cfg / 2);
+                else PMAX = rows_cfg = group_rows_cfg = std::max(ROWS_LEAST, rows_cfg / 2);
+            }
             if (slots_for(PMAX) > places.n()) die("VRAM for " + std::to_string(n_slots) + " experts, a prompt's buffers take " +
                                                std::to_string(slots_for(PMAX)) + " of them: set a smaller NEMO_ROWS");
             std::fprintf(stderr, "nemochonk: a prompt's buffers in the cache's slots while it is read: %d of %d for %d tokens "
-                         "(%d experts at a time), %d for 100\n", slots_for(PMAX), n_slots, PMAX, ring_for(PMAX),
-                         slots_for(std::min(PMAX, 100)));
+                         "(%d experts at a time, rows of %d and %d), %d for 100\n", slots_for(PMAX), n_slots, PMAX, ring_for(PMAX),
+                         rows_cfg, group_rows_cfg, slots_for(std::min(PMAX, 100)));
         }
         double cached_gb = 0;
         for (uint8_t c : slot_cls) cached_gb += sizes.bytes[c] / 1e9;
