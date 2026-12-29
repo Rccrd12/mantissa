@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import mantissa_quants as Q  # noqa: E402  (tools/) the quants the setup offers
+import pc_fit  # noqa: E402  (tools/) whether a file suits this PC
 
 from serve import models  # noqa: E402
 # the setup's progress line: "12.3 / 96.5 GB (13%) · 40 MB/s · 4 files at once"
@@ -39,7 +40,12 @@ QWEN_MIN_CC = 70                                     # (mantissa.MIN_CC: V100 on
 INKLING = ("inkling-2-mini", "ik2", "UD-Q4_K_XL", "unsloth")
 INKLING_MIN_CC = 80
 INKLING_GB = 17.6                                    # (mantissa.INKLING_GB)
-INKLING_OTHER = {"inkling-2-mini-gyro-s": ("Gyro-S", 7.73), "inkling-2-mini-gyro-m": ("Gyro-M", 8.44)}   # {catalog id: (quant, GB)}
+INKLING_OTHER = {"inkling-2-mini-gyro-s": ("Gyro-S", 7.73), "inkling-2-mini-iq1_s": ("UD-IQ1_S", 7.76),
+                 "inkling-2-mini-iq1_m": ("UD-IQ1_M", 8.02), "inkling-2-mini-gyro-m": ("Gyro-M", 8.44),
+                 "inkling-2-mini-iq2_xxs": ("UD-IQ2_XXS", 8.49), "inkling-2-mini-q2_k_xl": ("UD-Q2_K_XL", 9.14),
+                 "inkling-2-mini-iq3_xxs": ("UD-IQ3_XXS", 11.66), "inkling-2-mini-q3_k_xl": ("UD-Q3_K_XL", 13.63),
+                 "inkling-2-mini-iq4_xs": ("UD-IQ4_XS", 15.73),
+                 "inkling-2-mini-q4_k_m": ("UD-Q4_K_M", 16.61)}   # {catalog id: (quant, GB)}: mantissa.INKLING_QUANTS
 IK2_EXE = ROOT / "build" / ("mantissa-ik2.exe" if os.name == "nt" else "mantissa-ik2")
 # Gemma 4 26B-A4B (unsloth's GGUFs): the same, where mantissa-gemma4 is (build/) and a GPU it runs on
 # (mantissa.GEMMA4_MIN_CC: sm_75 on).  Its default file a model of its own, the others under it (mantissa.GEMMA4_QUANTS:
@@ -54,7 +60,7 @@ GEMMA4_OTHER = {"gemma-4-26b-a4b-iq2_m": ("UD-IQ2_M", 10.01), "gemma-4-26b-a4b-q
                 "gemma-4-26b-a4b-q5_k_xl": ("UD-Q5_K_XL", 21.22),
                 "gemma-4-26b-a4b-q6_k": ("UD-Q6_K", 23.17)}   # {catalog id: (quant, GB)}
 GEMMA4_EXE = ROOT / "build" / ("mantissa-gemma4.exe" if os.name == "nt" else "mantissa-gemma4")
-# Mistral 5 Nano (unsloth's GGUFs, AgentionAI's Gyro ones, ISTA-DASLab's GSQ-RCO IQ2_XXS): where mantissa-nemochonk is (build/) and a GPU it runs on (mantissa.MISTRAL5_MIN_CC);
+# Mistral 5 Nano (unsloth's GGUFs, AgentionAI's Gyro ones, ISTA-DASLab's GSQ-RCO ones): where mantissa-nemochonk is (build/) and a GPU it runs on (mantissa.MISTRAL5_MIN_CC);
 # UD-IQ2_XXS a model of its own, the larger ones under it with the RAM they want (mantissa.MISTRAL5_QUANTS)
 MISTRAL5 = ("mistral-5-nano", "mistral5", "UD-IQ2_XXS", "unsloth")
 MISTRAL5_MIN_CC = 75
@@ -63,7 +69,10 @@ MISTRAL5_OTHER = {"mistral-5-nano-q2_k_xl": ("UD-Q2_K_XL", 38.33), "mistral-5-na
                   "mistral-5-nano-q3_k_xl": ("UD-Q3_K_XL", 49.91), "mistral-5-nano-q4_k_xl": ("UD-Q4_K_XL", 53.38),
                   "mistral-5-nano-q8_k_xl": ("UD-Q8_K_XL", 58.02),
                   "mistral-5-nano-gyro-s": ("Gyro-S", 23.21), "mistral-5-nano-gyro-m": ("Gyro-M", 27.43),
-                  "mistral-5-nano-gsq-rco-iq2_xxs": ("GSQ-RCO-IQ2_XXS", 28.14)}   # {catalog id: (quant, GB of the model alone)}
+                  "mistral-5-nano-gsq-rco-iq2_xxs": ("GSQ-RCO-IQ2_XXS", 28.14),
+                  "mistral-5-nano-gsq-rco-iq2_xs": ("GSQ-RCO-IQ2_XS", 31.09), "mistral-5-nano-gsq-rco-iq2_s": ("GSQ-RCO-IQ2_S", 34.05),
+                  "mistral-5-nano-gsq-rco-iq3_xxs": ("GSQ-RCO-IQ3_XXS", 37.01),
+                  "mistral-5-nano-gsq-rco-iq3_s": ("GSQ-RCO-IQ3_S", 39.97)}   # {catalog id: (quant, GB of the model alone)}
 MISTRAL5_EXE = ROOT / "build" / ("mantissa-nemochonk.exe" if os.name == "nt" else "mantissa-nemochonk")
 
 
@@ -83,22 +92,76 @@ def _offered(fam: str, key: str, ccs: list) -> bool:
     return max(ccs) >= QWEN_MIN_CC if ccs else True
 
 
-_ccs_cache: list = []
+_gpus_cache: list = []
 
 
-def _nvidia_ccs() -> list:
-    """This PC's NVIDIA compute capabilities (70 = V100), asked once a minute; [] when none is readable."""
-    if _ccs_cache and time.time() - _ccs_cache[0] < 60:
-        return _ccs_cache[1]
+def _nvidia_gpus() -> list:
+    """This PC's NVIDIA GPUs as the setup reads them (setup.gpus), asked once a minute; [] when none is readable."""
+    if _gpus_cache and time.time() - _gpus_cache[0] < 60:
+        return _gpus_cache[1]
     found = []
     try:
         sys.path.insert(0, str(ROOT))
         import setup as SU                             # (the project's setup.py: nvidia-smi)
-        found = [int(g["arch"]) for g in SU.gpus() or []]
+        found = [{**g, "arch": int(g["arch"])} for g in SU.gpus() or []]
     except Exception:  # noqa: BLE001 - no NVIDIA tools: the setup's PC check says
         found = []
-    _ccs_cache[:] = [time.time(), found]
+    _gpus_cache[:] = [time.time(), found]
     return found
+
+
+def _nvidia_ccs() -> list:
+    """This PC's NVIDIA compute capabilities (70 = V100); [] when none is readable."""
+    return [g["arch"] for g in _nvidia_gpus()]
+
+
+def recommended_qwen(cfg: dict | None = None) -> str | None:
+    """The Qwen4 quant the setup recommends for this PC (mantissa.recommended_qwen_quant: under 10 GB of VRAM
+    ISTA-DASLab's GSQ-RCO IQ3_XXS), by its RAM and the GPUs `cfg` runs on, else its largest; None when they can't be read
+    or the card is too small for Qwen4."""
+    gpus = _nvidia_gpus()
+    own = [g for g in gpus if g["index"] in models.gpus_of(cfg or {})]
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        import mantissa                                    # (the setup's own rule; nothing runs on import)
+        ram, vram = mantissa.mem_gb()[0], mantissa.qwen4_vram_gib(own or sorted(gpus, key=lambda g: g["vram_gb"])[-1:])
+        if not ram or not vram or mantissa.qwen4_tier(vram)["small"]:
+            return None
+        return mantissa.recommended_qwen_quant(ram, vram)
+    except (Exception, SystemExit):  # noqa: BLE001 - a nicety: no quant is marked
+        return None
+
+
+def short_of(family: str, gb: float | None, root: Path, cfg: dict | None = None, experts_gib: float | None = None) -> str | None:
+    """What to know before downloading a file on this PC (pc_fit.warning): its RAM, the GPUs `cfg` runs on, else its
+    largest, and the drive of the models folder; None when it suits, or they can't be read."""
+    gpus = [g for g in _nvidia_gpus() if not g.get("unified_memory")]
+    own = [g for g in gpus if g["index"] in models.gpus_of(cfg or {})] or sorted(gpus, key=lambda g: g["vram_gb"])[-1:]
+    if not own or not (gb or experts_gib):
+        return None
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        import mantissa
+        ram, vram = mantissa.mem_gb()[0], sum(g["vram_gb"] for g in own)
+        if pc_fit.warning(family, gb, ram, vram, experts_gib) is None:
+            return None
+        where = ((cfg or {}).get("installer") or {}).get("models_dir") or next(iter(models.models_dirs(root)), root)
+        return pc_fit.warning(family, gb, ram, vram, experts_gib, pc_fit.drive_kind(Path(where)))
+    except (Exception, SystemExit):  # noqa: BLE001 - a nicety: the download goes on without it
+        return None
+
+
+def _qwen_experts(ident: str) -> float | None:
+    """The GiB of experts of one of the setup's Qwen4 quants, None when its manifest doesn't say."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        import mantissa
+        return mantissa.qwen_entry(ident).get("experts_gib")
+    except (Exception, SystemExit):  # noqa: BLE001
+        return None
 
 
 def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_sizes: dict | None = None,
@@ -107,7 +170,7 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
     ("other": the files the setup offers, by their makers), "by", "note", "installed" (a config here runs it),
     "size_gb" (None when the setup tells it at its start), "key" (the setup's own), "choices" (the drafters and images it
     can be set up with, as models.choices says them), "parts" (GB of each: "model", "mtp", "images"), "have" (the parts
-    already on this PC)}].  cfg: the running model's config; ccs: the NVIDIA GPUs' compute capabilities (None: read);
+    already on this PC), "recommended" (the quant of Qwen4 the setup recommends for this PC)}].  cfg: the running model's config; ccs: the NVIDIA GPUs' compute capabilities (None: read);
     setting_up: the id the download running sets up (not installed until it ends)."""
     have = set()
     for p in models.config_paths(root):
@@ -127,8 +190,9 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
         out.append({"id": ident, "family": fam, "model": ident, "name": "Inkling 2 Mini", "quant": f"{by} {key}",
                     "group": "model", "by": by, "note": "", "installed": (fam, key) in have, "size_gb": INKLING_GB})
         for oid, (q, gb) in INKLING_OTHER.items():
-            out.append({"id": oid, "family": fam, "name": "Inkling 2 Mini", "quant": f"AgentionAI {q}", "group": "other",
-                        "by": "AgentionAI", "note": "", "installed": (fam, q) in have, "size_gb": gb})
+            label = Q.OTHERS.get((fam, q)) or f"{by} {q}"
+            out.append({"id": oid, "family": fam, "name": "Inkling 2 Mini", "quant": label, "group": "other",
+                        "by": label.split(" ", 1)[0], "note": "", "installed": (fam, q) in have, "size_gb": gb})
     if gemma4_offered(ccs):
         ident, fam, key, by = GEMMA4
         out.append({"id": ident, "family": fam, "model": ident, "name": "Gemma 4 26B-A4B", "quant": f"{by} {key}",
@@ -147,7 +211,9 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
                         "by": label.split(" ", 1)[0], "note": "", "installed": (fam, q) in have,
                         "size_gb": round(gb + MISTRAL5_GB - 26.76, 1)})
     here = {fam: _extras_here(root, fam, cfg) for fam in EXTRAS}
+    best = recommended_qwen(cfg)
     for c in out:
+        c["recommended"] = c["family"] == "qwen" and c["id"] == best
         extras = EXTRAS.get(c["family"], {})
         if c["family"] == "qwen":                      # (its MTP drafter comes in the model's own files)
             c["key"], images = c["id"], _other_images.get(c["id"])
@@ -159,7 +225,46 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
             c["parts"] = {"model": MODEL_GB[c["id"]], **{k: extras[k][0] if k in extras else None for k in ("mtp", "images")}}
             c["choices"] = {"draft": ["mtp", "none"] if "mtp" in extras else [], "images": "images" in extras}
         c["have"] = here.get(c["family"], [])
+        c["model"], c["shown"] = MODEL_ID.get(c["family"], c["id"]), None
+        c["tested"] = (c["family"], c["key"]) not in Q.NOT_TESTED
+    for c in out + (listed := _listed(out, have, here, ccs)):
+        c["level"] = Q.level(c["quant"])
+        gib = c.pop("experts_gib", None) or (_qwen_experts(c["id"]) if c["family"] == "qwen" else None)
+        c["warn"] = short_of(c["family"], c["parts"]["model"], root, cfg, gib)
+    return out + listed
+
+
+# a model's served name, the same for each of its quants
+MODEL_ID = {"qwen": Q.QWEN4_ID, "ik2": INKLING[0], "gemma4": GEMMA4[0], "mistral5": MISTRAL5[0]}
+QWEN4_IMAGES_GB = 0.9                                # (its vision tower: a file of anyone else's takes unsloth's)
+
+
+def _listed(offered: list, have: set, here: dict, ccs: list) -> list:
+    """The catalog's rows for tools/quant_list.json's files that the setup's own lists don't have, on a PC their engine
+    runs on.  Their id is their address, ORG/NAME:QUANT: downloading one is adding a model by its address."""
+    mine = {(c["family"], c["by"].lower(), Q.slug(Q.QWEN4_QUANTS.get(c["key"], c["key"]))) for c in offered}
+    out = []
+    for f in Q.quant_list():
+        fam, by = f["family"], f["by"]
+        runs = _offered(fam, None, ccs) if fam == "qwen" else ccs and not engine_missing(fam, ccs)
+        if not runs or (fam, by.lower(), Q.slug(f["label"])) in mine:
+            continue
+        qwen4, extras = f["model"] == Q.QWEN4_ID, EXTRAS.get(fam, {})
+        source = f"{f['repo']}:{f['quant']}"
+        key = (Q.qwen4_hf_key(f["quant"], f["repo"]) if fam == "qwen" else
+               f["quant"] if f["repo"] == UNSLOTH.get(fam) else source)
+        images = QWEN4_IMAGES_GB if qwen4 else extras["images"][0] if "images" in extras else None
+        name = f["shown"] or Q.SHOWN.get(fam, f["model"])
+        out.append({"id": source, "family": fam, "name": name, "quant": f"{by} {f['label']}", "group": "other", "by": by,
+                    "note": "", "installed": (fam, key) in have, "size_gb": round(f["gb"] + (images or 0), 1),
+                    "recommended": False, "key": key, "model": f["model"], "shown": f["shown"], "tested": False,
+                    "parts": {"model": f["gb"], "mtp": extras["mtp"][0] if "mtp" in extras else None, "images": images},
+                    "choices": {"draft": ["mtp", "none"] if fam == "qwen" or "mtp" in extras else [], "images": images is not None},
+                    "have": here.get(fam, []), "experts_gib": f.get("experts_gib")})
     return out
+
+
+UNSLOTH = {"gemma4": "unsloth/gemma-4-26B-A4B-it-GGUF", "ik2": "unsloth/Inkling-2-Mini-GGUF"}   # (their quants' keys: the name alone)
 
 
 def _extras_here(root: Path, fam: str, cfg: dict | None) -> list:
@@ -269,13 +374,17 @@ def setup_command(model_id: str, cfg: dict | None, keep_config: bool = False, op
     return cmd
 
 
-def add_command(source: str, cfg: dict | None, keep_config: bool = False) -> list:
+def add_command(source: str, cfg: dict | None, keep_config: bool = False, options: dict | None = None) -> list:
     """The setup run that adds a model by its address (Add a model: mantissa.py --add-model, tools/model_add.py) - a
     repository's file, ORG/NAME:QUANT, or a GGUF on this PC - the way this install was set up (its models folder).
-    keep_config: Qwen4-35B-A3B's files where a Qwen4 config is set up already (setup_command's)."""
-    inst = (cfg or {}).get("installer") or {}
+    keep_config: Qwen4-35B-A3B's files where a Qwen4 config is set up already (setup_command's).  options: picked()'s."""
+    inst, o = (cfg or {}).get("installer") or {}, options or picked(None)
     cmd = [sys.executable, str(ROOT / "mantissa.py"), "--setup", "--add-model", source, "--download-model", "--yes",
            "--plain", "--no-start"] + (["--keep-config"] if keep_config else [])
+    if o["draft"] == "none" and not keep_config:
+        cmd += ["--drafting", "off"]
+    if not o["images"]:
+        cmd += ["--no-vision"]
     if inst.get("models_dir"):
         cmd += ["--models-dir", str(inst["models_dir"])]
     return cmd
@@ -440,15 +549,17 @@ class Puller:
                 os.utime(newest, (time.time(), max(time.time(), stamp)))
         return keep_order
 
-    def start_add(self, source: str, family: str, cfg: dict | None, size_gb=None) -> Pull:
+    def start_add(self, source: str, family: str, cfg: dict | None, size_gb=None, options=None) -> Pull:
         """Add a model by its address (tools/model_add.py's verdict: its source and family): the setup run as
-        add_command, one download at a time.  Its id in the snapshot is the source."""
+        add_command, with the drafter and images picked (picked()), one download at a time.  Its id in the snapshot is the
+        source."""
+        options = picked(options)
         with self._lock:
             if self.current is not None and self.current.active():
                 raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")
             keep = family == "qwen" and any(models.family(models.read(p)) == "qwen"
                                             for p in models.config_paths(self.root))
-            cmd = (self.add or add_command)(source, cfg, keep)
+            cmd = (self.add or add_command)(source, cfg, keep, options)
             self.current = Pull(source, cmd, on_success=self._keep_order(),
                                 expected=int(float(size_gb or 0) * 1e9))
             return self.current

@@ -132,6 +132,11 @@ QWEN4 = "qwen4-35b"
 QWEN4_GSQ = "qwen4-35b-gsq-iq3_xxs"
 QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
                 "qwen4-35b-gyro-m-fast": "Gyro-M-fast", "qwen4-35b-gyro-l-fast": "Gyro-L-fast",
+                "qwen4-35b-gyro-m": "Gyro-M", "qwen4-35b-gyro-l": "Gyro-L",
+                "qwen4-35b-gsq-iq2_s": "GSQ-RCO-IQ2_S", "qwen4-35b-gsq-q2_k_xl": "GSQ-RCO-Q2_K_XL",
+                "qwen4-35b-gsq-q3_k_xxs": "GSQ-RCO-Q3_K_XXS", "qwen4-35b-gsq-iq3_s": "GSQ-RCO-IQ3_S",
+                "qwen4-35b-gsq-q3_k": "GSQ-RCO-Q3_K", "qwen4-35b-gsq-q3_k_xl": "GSQ-RCO-Q3_K_XL",
+                "qwen4-35b-gsq-q4_k_s": "GSQ-RCO-Q4_K_S",
                 "qwen4-35b-iq1_s": "UD-IQ1_S", "qwen4-35b-iq1_m": "UD-IQ1_M",
                 "qwen4-35b-iq2_xxs": "UD-IQ2_XXS", "qwen4-35b-iq2_xs": "UD-IQ2_XS", "qwen4-35b-iq2_s": "UD-IQ2_S",
                 "qwen4-35b-iq2_m": "UD-IQ2_M",
@@ -144,18 +149,27 @@ QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
 # UD-IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ2_M / Q2_K_XL, 2026-12-09: run end to end on the GPU runner's RTX 5060
 # 8 GB, 63 GB of RAM (setup, --bench, a chat: 104 / 93 / 80 / 70 / 62 / 55 / 51 tok/s), placed after GSQ-RCO so that it stays the smallest one recommended; their
 # answers on a 16/32 GB PC not measured)
-QWEN4_NOT_RECOMMENDED = frozenset({"qwen4-35b-q5_k_m", "qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs",
-                                   "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s", "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl",
-                                   "qwen4-35b-gyro-m-fast", "qwen4-35b-gyro-l-fast"})
+# Gyro-M-fast / Gyro-L-fast, 2026-12-27: M writes faster than GSQ-RCO IQ3_XXS on the 8 GB laptop but is further from
+# UD-Q4_K_XL on prose (bench/kld.md: 0.223 against 0.120 nats in English, 0.407 against 0.239 in Italian), Riccardo's
+# choice: GSQ-RCO stays the recommended one; L's speed and distance not measured
+# the other seven GSQ-RCO files and Gyro-M / Gyro-L, 2026-12-28: every type in their headers has a kernel here; none run
+QWEN4_NOT_RUN = frozenset({"qwen4-35b-gyro-m", "qwen4-35b-gyro-l", "qwen4-35b-gsq-iq2_s", "qwen4-35b-gsq-q2_k_xl",
+                           "qwen4-35b-gsq-q3_k_xxs", "qwen4-35b-gsq-iq3_s", "qwen4-35b-gsq-q3_k", "qwen4-35b-gsq-q3_k_xl",
+                           "qwen4-35b-gsq-q4_k_s"})
+QWEN4_NOT_RECOMMENDED = QWEN4_NOT_RUN | {
+    "qwen4-35b-q5_k_m", "qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs", "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s",
+    "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl", "qwen4-35b-gyro-m-fast", "qwen4-35b-gyro-l-fast"}
 # who made each quant's files (unsloth unless named here)
-QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab", "qwen4-35b-gyro-m-fast": "AgentionAI", "qwen4-35b-gyro-l-fast": "AgentionAI"}
+QWEN4_MAKERS = {key: "ISTA-DASLab" if quant.startswith("GSQ") else "AgentionAI" for key, quant in QWEN4_QUANTS.items()
+                if quant.startswith(("GSQ", "Gyro"))}
 # the vocabulary file mantissa-vision opens in place of a quant's own GGUF, in <model folder>/vision, when the GGUF holds
 # types its llama.cpp can't read (Gyro's: tools/vision_vocab.py writes it)
 QWEN4_VISION_VOCAB = "qwen4-vocab.gguf"
 # the other files the setup offers, as shown after the model's name
 OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, quant in QWEN4_QUANTS.items()}
 OTHERS.update({("mistral5", q): f"AgentionAI {q}" for q in ("Gyro-S", "Gyro-M")})
-OTHERS[("mistral5", "GSQ-RCO-IQ2_XXS")] = "ISTA-DASLab GSQ-RCO-IQ2_XXS"
+MISTRAL5_GSQ = tuple(f"GSQ-RCO-{q}" for q in ("IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"))
+OTHERS.update({("mistral5", q): f"ISTA-DASLab {q}" for q in MISTRAL5_GSQ})
 OTHERS.update({("ik2", q): f"AgentionAI {q}" for q in ("Gyro-S", "Gyro-M")})
 # Any other of unsloth's Qwen4-35B-A3B files, once a setup read it from Hugging Face (mantissa.py qwen_another: its
 # header checked, its bytes and sha256 from the API): its manifest written beside the others, as
@@ -181,6 +195,40 @@ QWEN4_SHAPE = {"layers": 40, "experts": 256}       # (40 decoder layers, 256 rou
 QWEN4_MODELS: dict = {}
 # its MTP layer where the model's files have none (tools/qwen/<manifest>: a GGUF of the layer alone), by model
 QWEN_MTP_MANIFESTS = {"Qwen3.8-Flash-Next": "download_qwen38_mtp.json"}
+
+
+# The files of the setup's lists nobody ran with Mantissa yet: the Models page says "Not tested" on them, as on every file
+# of tools/quant_list.json, whose headers alone were read
+NOT_TESTED = {("mistral5", q) for q in ("UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-Q4_K_XL", "UD-Q8_K_XL", "Gyro-M",
+                                        *MISTRAL5_GSQ[1:])} | {("qwen", key) for key in QWEN4_NOT_RUN}
+GYRO_LEVEL = {"s": "Q1", "m": "Q2", "l": "Q3"}      # (AgentionAI's sizes, as their own names say them: TQ1_0, TQ2_0, TQ3_0)
+
+
+def level(quant: str) -> str:
+    """The level the Models page lists a quant under, by its name: "Q3" for UD-IQ3_XXS, GSQ-RCO-IQ3_S and TQ3_0, "Q4" for
+    MXFP4_MOE, "Q2" for Gyro-M, "BF16"; "" for a name that doesn't say."""
+    m = re.search(r"(?:^|[-_ ])(?:[IT]?Q|MXFP|NVFP)(\d)", quant, re.I)
+    if m:
+        return "Q" + m.group(1)
+    m = re.search(r"Gyro-(?:[A-Za-z]+-)?([SML])(?![A-Za-z])", quant, re.I)
+    if m:
+        return GYRO_LEVEL[m.group(1).lower()]
+    m = re.search(r"(?:^|[-_ ])(BF16|F16|F32)$", quant, re.I)
+    return m.group(1).upper() if m else ""
+
+
+# The files of a few publishers whose headers say an engine here runs them, past the setup's own lists: written by
+# tools/quant_list.py, shown on the Models page, set up as "Add a model" does
+QUANT_LIST = Path(__file__).resolve().parent / "quant_list.json"
+
+
+def quant_list() -> list:
+    """tools/quant_list.json's files: [{"family", "model" (its served name), "shown" (None: the model's own), "repo",
+    "quant", "label" (as users see it), "by", "gb", "experts_gib"}]; [] when it can't be read."""
+    try:
+        return list(json.loads(QUANT_LIST.read_text(encoding="utf-8"))["files"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
 
 
 def slug(text: str) -> str:

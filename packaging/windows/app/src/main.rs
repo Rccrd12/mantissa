@@ -27,7 +27,7 @@
 //!   its server and its engine too, instead of leaving them holding the folder and the GPU's memory.
 //! * Links to other sites open in the browser.
 //! * `Mantissa.exe --self-test <url>`: the window loads <url>, its storage is written and read, and the app ends with 0
-//!   (the release workflow's check that WebView2 shows Mantissa's page).
+//!   (the release workflow's check that WebView2 shows Mantissa's page), its notifications allowed over a saved block.
 //!
 //! * `Mantissa.exe --start <script>`: that script in place of START-MANTISSA.bat, its folder in place of this one (the
 //!   notes, the window's place): a checkout's START-UI-DEV.bat, the app with the mock engine, while the GPU is busy.
@@ -794,6 +794,10 @@ fn watch(h: AppHandle) {
             let same = page.as_ref().map(|p| p == &u || (p.origin() == u.origin() && state != "setup")).unwrap_or(false);
             if !same {
                 if let Some(w) = h.get_webview_window(WINDOW) {
+                    if state != "setup" {
+                        // (Settings' Tell me when an answer is ready; the setup's page sends none)
+                        sys::notifications(&w, &u, true);
+                    }
                     log(&format!("{}: {}", if state == "setup" { "the setup's page" } else { "the server listens" }, u.as_str().split('?').next().unwrap_or("")));
                     if w.navigate(u.clone()).is_ok() {
                         a.s.lock().unwrap().page = Some(u.clone());
@@ -852,7 +856,8 @@ fn http(base: &Url, method: &str, path: &str, token: Option<&str>) -> Option<u16
 static TEST_URL: OnceLock<Url> = OnceLock::new();
 
 /// --self-test <url>: the window loads the page, writes and reads its storage, then names the result in the page's title
-/// (self_test_seen: 0 when it all worked).  No result within 60 s: 1.
+/// (self_test_seen: 0 when it all worked).  Its notifications are blocked first, then allowed as at every start: the page
+/// must see them allowed.  No result within 60 s: 1.
 fn self_test_start(w: &WebviewWindow, url: &str) {
     let Ok(u) = Url::parse(url) else {
         eprintln!("--self-test: not an address: {url}");
@@ -862,6 +867,9 @@ fn self_test_start(w: &WebviewWindow, url: &str) {
     let w2 = w.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(500));
+        sys::notifications(&w2, &u, false);
+        std::thread::sleep(Duration::from_millis(500));
+        sys::notifications(&w2, &u, true);
         let _ = w2.navigate(u.clone());
         let t = Instant::now();
         loop {
@@ -869,11 +877,12 @@ fn self_test_start(w: &WebviewWindow, url: &str) {
             if w2.url().map(|cur| cur.origin() == u.origin()).unwrap_or(false) {
                 let _ = w2.eval(
                     "try{localStorage.setItem('mantissa-self-test','1');var ok=localStorage.getItem('mantissa-self-test')==='1';\
+                     if(Notification.permission==='granted')\
                      document.title='mantissa-'+(ok?'ok':'nostorage')+' '+navigator.userAgent}catch(e){document.title='mantissa-error '+e}",
                 );
             }
             if t.elapsed() > Duration::from_secs(60) {
-                eprintln!("--self-test: the page did not load within 60 s");
+                eprintln!("--self-test: the page did not load, or its notifications stayed blocked, within 60 s");
                 std::process::exit(1);
             }
         }
@@ -921,6 +930,44 @@ mod sys {
         let id = wide(std::ffi::OsStr::new("Rccrd12.Mantissa"));
         unsafe {
             let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(id.as_ptr()));
+        }
+    }
+
+    /// Notifications allowed (or blocked: the self-test) for `page`'s address, in the window's profile.  WebView2 asked,
+    /// and kept a Block for good: the window has no address bar to undo it from.  Set at every start, so it goes over a
+    /// Block already saved; whether Mantissa sends any is its own switch (serve/web/notify.js, off by default).
+    pub fn notifications(w: &tauri::WebviewWindow, page: &tauri::Url, on: bool) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Profile4, ICoreWebView2_13, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+        };
+        use webview2_com::SetPermissionStateCompletedHandler;
+        use windows::core::{Interface, HSTRING};
+        let origin = HSTRING::from(page.origin().ascii_serialization());
+        let state = if on { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY };
+        let said = |r: windows::core::Result<()>| {
+            if let Err(e) = r {
+                super::log(&format!("the page's notifications could not be allowed: {e}"));
+            }
+        };
+        let asked = w.with_webview(move |v| {
+            let set = || unsafe {
+                let profile = v.controller().CoreWebView2()?.cast::<ICoreWebView2_13>()?.Profile()?;
+                let done = SetPermissionStateCompletedHandler::create(Box::new(move |r| {
+                    said(r);
+                    Ok(())
+                }));
+                profile.cast::<ICoreWebView2Profile4>()?.SetPermissionState(
+                    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                    &origin,
+                    state,
+                    &done,
+                )
+            };
+            said(set());
+        });
+        if let Err(e) = asked {
+            super::log(&format!("the page's notifications could not be allowed: {e}"));
         }
     }
 
@@ -1052,6 +1099,7 @@ mod sys {
 mod sys {
     use std::path::Path;
     pub fn app_id() {}
+    pub fn notifications(_w: &tauri::WebviewWindow, _page: &tauri::Url, _on: bool) {}
     pub fn spawn(_bat: &Path, _args: &[String], _cwd: &Path, _out: &Path, _env: &[(&str, String)]) -> Result<(u32, isize), String> {
         Err("Mantissa.exe runs on Windows".into())
     }
