@@ -2028,6 +2028,7 @@ struct Engine : RowBufs {
         slot_used.assign(n_slots, 0);
         if (lending) {
             const int most = std::max(1, places.n() * 3 / 4);   // (a pass keeps a quarter of the cache at least)
+            const int longest = PMAX;
             ring_most = std::max(n_expert, RING_FEW);
             while (ring_most > RING_FEW && slots_for(PMAX) > most) ring_most = std::max(RING_FEW, ring_most - 32);
             // (then shorter passes, down to 2,048 tokens; an expert's products on fewer rows; shorter passes again)
@@ -2035,10 +2036,18 @@ struct Engine : RowBufs {
                 if (PMAX <= 2048 && group_rows_cfg > rows_cfg) group_rows_cfg = std::max(rows_cfg, group_rows_cfg / 2);
                 else PMAX /= 2;
             }
-            // (a context whose attention caches leave less than that, 256K on 8 GB: the whole of it to a pass, and fewer rows)
-            while (slots_for(PMAX) > places.n() && rows_cfg > ROWS_LEAST) {
-                if (group_rows_cfg > rows_cfg) group_rows_cfg = std::max(rows_cfg, group_rows_cfg / 2);
-                else PMAX = rows_cfg = group_rows_cfg = std::max(ROWS_LEAST, rows_cfg / 2);
+            // (a context whose attention caches leave less than that, 256K on 8 GB: the whole of it to a pass, and of the rows
+            // that fit those with the longest pass, as an expert is copied once a pass)
+            if (slots_for(PMAX) > places.n()) {
+                int pass = PMAX, rows = rows_cfg;
+                for (int r = rows_cfg, best = 0; r >= std::min(rows, ROWS_LEAST); r /= 2) {
+                    rows_cfg = group_rows_cfg = r;
+                    int p = slots_for(r) <= places.n() ? r : 0;
+                    while (p > 0 && 2 * p <= longest && slots_for(2 * p) <= places.n()) p *= 2;
+                    if (p > best) best = pass = p, rows = r;
+                }
+                PMAX = pass;
+                rows_cfg = group_rows_cfg = rows;
             }
             if (slots_for(PMAX) > places.n()) die("VRAM for " + std::to_string(n_slots) + " experts, a prompt's buffers take " +
                                                std::to_string(slots_for(PMAX)) + " of them: set a smaller NEMO_ROWS");
