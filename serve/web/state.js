@@ -254,7 +254,7 @@ export const familyOf = (model = S.health.model) => {
   if (/inkling/i.test(m)) return "inkling";
   if (/gemma[-_ ]?4/i.test(m)) return "gemma4";
   if (/mistral[-_ ]?5|nemochonk/i.test(m)) return "mistral5";
-  if (/qwen[-_ ]?4/i.test(m)) return "qwen4";
+  if (/qwen[-_ ]?(4|3\.8)/i.test(m)) return "qwen4";   // (Qwen3.8-Flash-Next too: Qwen4's engine, template and presets)
   return "other";
 };
 export let THINKING = THINK_LEVELS.other;
@@ -321,16 +321,10 @@ export function levelFor(level) {
   return (NEAREST[level] || []).find((l) => THINKING.includes(l)) || null;
 }
 
-// each model keeps its own (Inkling: "sampling", where every model's were kept before v1.2; Qwen4: "sampling_qwen4";
-// Gemma 4, Mistral 5 and other models each get their own key so their defaults never overwrite each other)
-const modelSlug = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
-export const prefsKey = (model = S.health.model) => {
-  const f = familyOf(model);
-  if (f === "inkling") return "sampling";
-  if (f !== "other") return `sampling_${f}`;
-  const s = modelSlug(model);
-  return s && s !== "mantissa" ? `sampling_${s}` : "sampling";
-};
+// one set for every model but Inkling, which has its own ("sampling", where every model's were kept before v1.2): the
+// instructions, the web search and the tools a user set stay when the model changes.  What is a model's own - its
+// sampling and thinking level - goes back to its defaults at a switch (newModelCheck).
+export const prefsKey = () => (familyOf() === "inkling" ? "sampling" : "sampling_qwen4");
 export let P = null;                     // the running model's chat settings: its defaults, then its user's own choices
 // stored: only what the user chose (a preset, a slider, a level) - the model's own defaults fill the rest, so they apply
 // until its user picks something.  Before (prefs_v 3) a change saved every value as it was then, the defaults too:

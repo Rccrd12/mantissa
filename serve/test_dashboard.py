@@ -1281,9 +1281,8 @@ console.log(JSON.stringify(out));""")
         self.assertEqual((got["name"], got["qwen"]), ("Inkling 2", "Qwen4 35B A3B"))
 
     def test_gemma4_mistral5_and_server_thinking_levels(self):
-        # Gemma 4 has only Off / On, Mistral 5 has Off / Low / High / Max, each family and custom model keeps its own
-        # prefsKey (never colliding with Qwen4), and /health thinking_levels overrides the fallback (including [] for
-        # non-thinking models)
+        # Gemma 4 has only Off / On, Mistral 5 has Off / Low / High / Max, and /health thinking_levels overrides the
+        # fallback (including [] for non-thinking models)
         got = self.node("""
 const mem = new Map();
 globalThis.localStorage = {getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)),
@@ -1314,10 +1313,7 @@ out.mistral = {
   presetNow: st.presetOf(st.P),
   nearest: ["none", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l)),
 };
-st.S.health = {model: "glm-4.7-flash"};
-out.keyGlm = st.prefsKey();
 st.S.health = {model: "llama-3-8b"};
-out.keyLlama = st.prefsKey();
 // server-supplied levels: custom subset and non-thinking []
 st.setFamily("llama-3-8b", []); st.loadPrefs();
 out.nonThink = {levels: st.LEVELS, binary: st.isBinaryThinking(), pill: st.thinkPill("none"),
@@ -1338,7 +1334,7 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["gemma"]["family"], "gemma4")
         self.assertEqual(got["gemma"]["levels"], ["none", "on"])
         self.assertTrue(got["gemma"]["binary"])
-        self.assertEqual((got["gemma"]["dflt"], got["gemma"]["key"]), ("on", "sampling_gemma4"))
+        self.assertEqual((got["gemma"]["dflt"], got["gemma"]["key"]), ("on", "sampling_qwen4"))
         self.assertEqual(got["gemma"]["presets"], {"recommended": "Recommended", "exact": "Exact"})
         self.assertEqual((got["gemma"]["presetNow"], got["gemma"]["topK"]), ("recommended", 64))
         self.assertEqual(got["gemma"]["nearest"], ["none", None, "on", "on", "on", "on", "on", "on"])
@@ -1347,9 +1343,8 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["mistral"]["levels"], ["none", "low", "high", "max"])
         self.assertFalse(got["mistral"]["binary"])
         self.assertEqual((got["mistral"]["dflt"], got["mistral"]["key"], got["mistral"]["presetNow"]),
-                         ("low", "sampling_mistral5", "recommended"))
+                         ("low", "sampling_qwen4", "recommended"))
         self.assertEqual(got["mistral"]["nearest"], ["none", "low", "high", "high", "max", "max"])
-        self.assertEqual((got["keyGlm"], got["keyLlama"]), ("sampling_glm_4_7_flash", "sampling_llama_3_8b"))
         self.assertEqual(got["nonThink"]["levels"], [])
         self.assertFalse(got["nonThink"]["binary"])
         self.assertEqual(got["nonThink"]["pill"]["n"], 0)
@@ -1360,6 +1355,49 @@ console.log(JSON.stringify(out));""")
         self.assertEqual((got["custom"]["pill"]["i"], got["custom"]["pill"]["n"]), (3, 4))
         self.assertEqual(got["health"], {"levels": ["none", "on"], "dflt": "on", "p": "on",
                                          "presetNow": "recommended", "recTopK": 64})
+
+    def test_qwen38_is_a_qwen4_model(self):
+        # Qwen3.8-Flash-Next (served as "qwen3.8-flash-next") runs on Qwen4's engine and template: its levels, default
+        # and Thinking / No thinking presets; an older Qwen's 8B is not one
+        got = self.node("""
+st.S.health = {model: "qwen3.8-flash-next"};
+st.setFamily("qwen3.8-flash-next", ["none", "low", "high", "xhigh"]); st.loadPrefs();
+console.log(JSON.stringify({family: st.familyOf(), dflt: st.DEFAULTS.thinking, presets: Object.keys(st.PRESETS),
+                            now: st.presetOf(st.P), older: ["qwen3-8b", "qwen3-30b-a3b"].map((m) => st.familyOf(m))}));""")
+        self.assertEqual(got, {"family": "qwen4", "dflt": "high", "presets": ["thinking", "instant", "exact"],
+                               "now": "thinking", "older": ["other", "other"]})
+
+    def test_saved_chat_settings_stay_with_every_model(self):
+        # what a user of 2.2.1 saved is still there after the update, on every model; at a switch the instructions, the
+        # web search and the compacting stay, the sampling and the level are the new model's own
+        got = self.node("""
+const mem = new Map();
+globalThis.localStorage = {getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)),
+                           removeItem: (k) => mem.delete(k), key: (i) => [...mem.keys()][i], get length() { return mem.size; }};
+const own = {system: "Answer in Italian", web_search: true, auto_compact: false, temperature: 0.6, thinking: "low", prefs_v: 3};
+const see = () => [st.P.system, st.P.web_search, st.P.auto_compact, st.P.temperature, st.P.thinking];
+const load = (model, levels) => { st.S.health = {model}; st.setFamily(model, levels); const sw = st.newModelCheck(); st.loadPrefs(); return sw; };
+const MODELS = [["gemma-4-26b-a4b", ["none", "on"]], ["mistral-5-nano", ["none", "low", "high", "max"]],
+                ["qwen3.8-flash-next", ["none", "low", "high", "xhigh"]], ["glm-4.7-flash", ["none", "on"]]];
+const out = {updated: {}, switched: {}};
+for (const [m, lv] of MODELS) {
+  mem.clear(); mem.set("mantissa.sampling_qwen4", JSON.stringify(own)); mem.set("mantissa.model", JSON.stringify(m + "|"));
+  out.updated[m] = [load(m, lv), ...see()];
+}
+for (const [m, lv] of MODELS) {
+  mem.clear(); mem.set("mantissa.sampling_qwen4", JSON.stringify(own)); mem.set("mantissa.model", JSON.stringify("qwen4-35b-a3b|"));
+  out.switched[m] = [load(m, lv), ...see()];
+}
+console.log(JSON.stringify(out));""")
+        kept = ["Answer in Italian", True, False]
+        self.assertEqual(got["updated"], {"gemma-4-26b-a4b": [False, *kept, 0.6, "on"],
+                                          "mistral-5-nano": [False, *kept, 0.6, "low"],
+                                          "qwen3.8-flash-next": [False, *kept, 0.6, "low"],
+                                          "glm-4.7-flash": [False, *kept, 0.6, "on"]})
+        self.assertEqual(got["switched"], {"gemma-4-26b-a4b": [True, *kept, 1.0, "on"],
+                                           "mistral-5-nano": [True, *kept, 0.7, "low"],
+                                           "qwen3.8-flash-next": [True, *kept, 1.0, "high"],
+                                           "glm-4.7-flash": [True, *kept, 0.8, "on"]})
 
     def test_no_sponsor_link_and_the_mantissa_look(self):
         # Mantissa (2026-12-04): no link to the upstream project's sponsors anywhere in the page (About, the sidebar), and
