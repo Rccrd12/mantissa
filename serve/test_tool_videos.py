@@ -61,10 +61,15 @@ class ToolVideos(unittest.TestCase):
 
         class Vision:
             owed = False
+            VIDEO_FPS = 4.0
 
             def __init__(self, directory):
+                import threading
                 self.dir = directory
                 self.sources = []
+                self.lock = threading.Lock()
+                self.cache = {}
+                self.raw_keys = {}
 
             def active(self):
                 return contextlib.nullcontext()
@@ -76,10 +81,22 @@ class ToolVideos(unittest.TestCase):
                 return path
 
             def encode(self, source):
-                return self._record(source), 3
+                from serve.server import Vision as RealVision
+                path = self._record(source)
+                key = RealVision.key_of(RealVision.load(source))
+                self.cache[key] = (path, 3)
+                return path, 3
 
             def encode_video(self, source):
-                return self._record(source), [2, 5]
+                from serve.server import Vision as RealVision
+                path = self._record(source)
+                key = RealVision.key_of(RealVision.load(source))
+                self.cache[key] = (path, [2, 5])
+                return path, [2, 5]
+
+            cached_tokens = __import__("serve.server", fromlist=["Vision"]).Vision.cached_tokens
+            load = staticmethod(__import__("serve.server", fromlist=["Vision"]).Vision.load)
+            key_of = staticmethod(__import__("serve.server", fromlist=["Vision"]).Vision.key_of)
 
         req = {"messages": [
             {"role": "user", "content": [{"type": "text", "text": "watch"}, video()]},
@@ -97,15 +114,34 @@ class ToolVideos(unittest.TestCase):
                 tok = Tokenizer()
                 vision = Vision(Path(directory))
                 svc = Service(MockEngine(tok, "ok", max_context=8192), tok, template, vision=vision)
+                # before encoding: count_tokens is approximate
+                before = svc.count_tokens(req)
+                self.assertTrue(before["approximate"])
                 ids, _, _ = svc.prepare(messages, tools, dict(kwargs), 10)
                 self.assertEqual(vision.sources, ["data:video/mp4;base64,dmlkZW8=",
                                                   "data:image/png;base64,aW1hZ2U="])
                 expanded = tok.decode(ids)
-                # the video's frames, every frame an independent image between its markers, before the image
-                self.assertIn(start + pad * 2 + end, expanded)
-                self.assertIn(start + pad * 5 + end, expanded)
+                # Qwen timestamped frame sequence, no duplicate outer <|vision_start|> / <|vision_end|>
+                self.assertIn("<0.0 seconds>" + start + pad * 2 + end, expanded)
+                self.assertIn("<0.2 seconds>" + start + pad * 5 + end, expanded)
+                self.assertNotIn(start + start, expanded)
+                self.assertNotIn(end + end, expanded)
                 self.assertLess(expanded.index(start + pad * 2 + end), expanded.index(start + pad * 5 + end))
                 self.assertEqual(svc.embeddings.path.read_bytes(), b"\x01\x02")
+                # after encoding: count_tokens matches prepare() to the exact token, both by data: URL and sha256 key
+                after = svc.count_tokens(req)
+                self.assertEqual((after["tokens"], after["approximate"]), (len(ids), False))
+                vid_key = Vision.key_of(Vision.load("data:video/mp4;base64,dmlkZW8="))
+                img_key = Vision.key_of(Vision.load("data:image/png;base64,aW1hZ2U="))
+                light_req = {"messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "watch"},
+                                                 {"type": "video_url", "video_url": {"url": f"data:mantissa-sha256,{vid_key}"}}]},
+                    {"role": "assistant", "content": [{"type": "text", "text": "sure"}]},
+                    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:mantissa-sha256,{img_key}"}},
+                                                 {"type": "text", "text": "compare"}]},
+                ]}
+                light = svc.count_tokens(light_req)
+                self.assertEqual((light["tokens"], light["approximate"]), (len(ids), False))
 
 
 class VideoGuards(unittest.TestCase):

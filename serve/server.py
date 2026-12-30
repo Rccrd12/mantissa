@@ -2030,6 +2030,7 @@ class Vision:
         self.owed = False                 # the engine's memory is not back yet (a reclaim that kept failing)
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        self.raw_keys: dict[str, str] = {}   # sha256(raw_bytes)[:32] -> sha256(normalized_bytes)[:32]
         if start and stay:
             self._start()
 
@@ -2168,8 +2169,43 @@ class Vision:
 
     def encode(self, source: str) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens)."""
-        data = self.normalize(self.load(source))
-        return self.encode_data(data, self.key_of(data))
+        raw = self.load(source)
+        raw_key = self.key_of(raw)
+        data = self.normalize(raw)
+        key = self.key_of(data)
+        if raw_key != key:
+            with self.lock:
+                self.raw_keys[raw_key] = key
+        return self.encode_data(data, key)
+
+    def cached_tokens(self, kind: str, source: str):
+        """Cached token count (int for an image, list[int] of per-frame counts for a video) without encoding anything.
+        Accepts a real data: URL or the web app's lightweight `data:mantissa-sha256,<32-hex>` key."""
+        if not isinstance(source, str) or not source.startswith("data:"):
+            return None
+        key = None
+        if source.startswith("data:mantissa-sha256,"):
+            cand = source.split(",", 1)[1].strip().lower()
+            if len(cand) == 32 and all(c in "0123456789abcdef" for c in cand):
+                key = cand
+        elif "," in source and source != "data:,":
+            try:
+                raw = self.load(source)
+                key = self.key_of(raw)
+            except (ValueError, OSError):
+                return None
+        if not key:
+            return None
+        with self.lock:
+            hit = self.cache.get(key)
+            if hit is None and key in self.raw_keys:
+                hit = self.cache.get(self.raw_keys[key])
+        if hit is None:
+            return None
+        val = hit[1]
+        if kind == "video":
+            return val if isinstance(val, list) else None
+        return val if isinstance(val, int) else None
 
     @staticmethod
     def key_of(data: bytes) -> str:
@@ -5322,21 +5358,28 @@ class Service:
             if k != len(encoded):
                 raise ValueError("the prompt and its images do not match")
             ids = out
-            # each <|video|> marker -> its frames, every frame an independent image wrapped in the image's own
-            # markers (no timestamp text between the frames)
+            # each <|vision_start|><|video_pad|><|vision_end|> -> Qwen's timestamped frame sequence:
+            # `<0.0 seconds><|vision_start|><|image_pad|>...<|vision_end|>` per frame (no duplicate outer markers)
             videos = [e for kind, e in enc if kind == "video"]
             if videos:
                 vliteral = self.tok.encode(video_pad, parse_special=False)
-                out, k = [], 0
-                for j, t in enumerate(ids):
-                    if t == vp and j > 0 and ids[j - 1] == vstart and k < len(videos):
-                        for n in videos[k][1]:
-                            out += [frame[0]] + [pad] * n + [frame[2]]
+                out, k, j = [], 0, 0
+                while j < len(ids):
+                    if ids[j] == vstart and j + 2 < len(ids) and ids[j + 1] == vp and ids[j + 2] == iend and k < len(videos):
+                        out += self._video_frame_tokens(videos[k][1], frame)
                         k += 1
-                    elif t == vp:
+                        j += 3
+                    elif ids[j] == vp and j > 0 and ids[j - 1] == vstart and k < len(videos):
+                        out.pop()
+                        out += self._video_frame_tokens(videos[k][1], frame)
+                        k += 1
+                        j += 1
+                    elif ids[j] == vp:
                         out += vliteral
+                        j += 1
                     else:
-                        out.append(t)
+                        out.append(ids[j])
+                        j += 1
                 if k != len(videos):
                     raise ValueError("the prompt and its videos do not match")
                 ids = out
@@ -5432,19 +5475,51 @@ class Service:
         text = self.tok.decode(ids)
         return {"content": text, "prompt": text}
 
+    def _video_frame_tokens(self, counts: list[int], frame: tuple[int, int, int]) -> list[int]:
+        """Expand a video's per-frame token counts into Qwen's timestamped frame sequence (`<0.0 seconds>` +
+        `<|vision_start|><|image_pad|>*n<|vision_end|>` per frame), shared by prepare() and count_tokens()."""
+        fps = getattr(self.vision, "VIDEO_FPS", Vision.VIDEO_FPS) or Vision.VIDEO_FPS
+        start, pad, end = frame
+        out: list[int] = []
+        for idx, n in enumerate(counts):
+            ts = f"<{idx / fps:.1f} seconds>"
+            out += self.tok.encode(ts, parse_special=False) + [start] + [pad] * n + [end]
+        return out
+
     def count_tokens(self, req: dict, api: str = "openai") -> dict:
         """POST /api/tokens: how many tokens this chat request's prompt takes - the same template, thinking level,
-        tools and tokenizer as prepare(), with nothing run (no image encoder: a picture or a video counts as its
-        marker, so the count is approximate then).  The web app's context meter.  {"text": ...} alone: that text's
-        tokens (a file the page is about to attach)."""
+        tools and tokenizer as prepare(), with nothing run.  Any image or video already in Vision's cache (looked up
+        by data: URL or lightweight `data:mantissa-sha256,<key>`) is counted at its exact expanded token count;
+        uncached media counts as its marker and sets approximate=True.  {"text": ...} alone: that text's tokens."""
         if isinstance(req.get("text"), str) and "messages" not in req:
             # a file's text alone (the page asks before it attaches a big one: is it over the context?), its special
             # tokens' text read as text - as the file goes into the prompt
             return {"tokens": len(self.tok.encode(req["text"], parse_special=False)), "max_context": self.engine.max_context}
         messages, tools, kw = self.chat_prompt(req, api)
         media = media_of(messages)
-        return {"tokens": len(self.render_ids(messages, tools, kw)), "images": len(media),
-                "approximate": bool(media), "max_context": self.engine.max_context}
+        total = len(self.render_ids(messages, tools, kw))
+        approx = False
+        if media:
+            gemma4 = getattr(self.template, "gemma4", False)
+            mistral = getattr(self.template, "mistral", False)
+            cached_fn = getattr(self.vision, "cached_tokens", None) if self.vision is not None else None
+            frame = None
+            for kind, src in media:
+                hit = cached_fn(kind, src) if cached_fn is not None else None
+                if hit is None:
+                    approx = True
+                    continue
+                if kind == "image":
+                    total += (hit + 1) if gemma4 else hit if mistral else (hit - 1)
+                else:
+                    if frame is None:
+                        frame = (self.tok.encode(VISION_START, parse_special=True)[0],
+                                 self.tok.encode(IMAGE_PAD, parse_special=True)[0],
+                                 self.tok.encode("<|vision_end|>", parse_special=True)[0])
+                    # replaces the 3 template tokens (<|vision_start|><|video_pad|><|vision_end|>)
+                    total += len(self._video_frame_tokens(hit, frame)) - 3
+        return {"tokens": total, "images": len(media),
+                "approximate": approx, "max_context": self.engine.max_context}
 
     @staticmethod
     def _say_malformed(parser):
