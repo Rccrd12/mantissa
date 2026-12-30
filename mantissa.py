@@ -292,6 +292,7 @@ GEMMA4_CONFIG = "mantissa-gemma-4-26b-a4b"
 GEMMA4_KV_BYTES, GEMMA4_RING_GIB = 20480, 0.31
 GEMMA4_KEPT_FLAGS = ("--cache-gb", "--chunk", "--cpu-threads")   # (set on the Models page: a setup again keeps them)
 INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Download", 5: "Download", 6: "Preparing", 8: "Preparing"}
+LLAMA_STEPS = {n: s for n, s in INKLING_STEPS.items() if n != 6}   # (a model on llama.cpp: no tokenizer to write)
 # Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview: 95B parameters, 7B at work for each token) on its own
 # engine (build/mantissa-nemochonk: src/nemochonk/nemochonk_main.cu): unsloth's GGUFs used in place, the tokenizer
 # written from the file, unsloth's MTP head (--mtp) and image encoder beside it (docs/models/mistral-5-nano.md).  Its
@@ -855,6 +856,9 @@ def choose_context(a, prev_ctx, contexts=QWEN4_CONTEXTS, recommended=QWEN4_DEFAU
     if a.context:
         return a.context
     default = prev_ctx if prev_ctx in contexts else recommended
+    most = getattr(a, "context_most", None)
+    if most:                                           # (another_model_route: answered already, for another model)
+        return min(default, max([c for c in contexts if c <= most] or [min(contexts)]))
     pick = choose("Context?", ["How much text the model sees at once: the chat, files, tool output.",
                                "A longer one takes more memory, and answers get a little slower."],
                   [(f"{context_label(c)} tokens", "recommended" if c == recommended else None,
@@ -2625,11 +2629,12 @@ class AnotherModel(Exception):
 
 def another_model_route(a, v: dict, family: str) -> str:
     """The model picked at step 5 (AnotherModel) in place of `family`'s, set up as --add-model would: the options of the
-    one before cleared, its context asked again where the engine is another.  Its family."""
+    one before cleared.  The context chosen for that one is not asked again: another engine's model gets its own
+    recommended one, and never more than was chosen (choose_context).  Its family."""
     for k in ("qwen_quant", "qwen_repo", "qwen_gguf", "gemma4_quant", "inkling_quant", "model_dir", "search_roots"):
         setattr(a, k, None)
     if v["family"] != family:
-        a.context = None
+        a.context, a.context_most = None, a.context or getattr(a, "context_most", None)
         if v["family"] == "qwen":                      # (the others name their own steps)
             S.UI.plan(QWEN_STEPS_NO_9 if getattr(a, "drafting", None) in ("on", "off") else
                       {**QWEN_STEPS_NO_9, 9: "Speed test"})
@@ -4378,7 +4383,8 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
     name = v["file_name"]
     S.model_named(name)
     if in_window():
-        S.UI.plan({**INKLING_STEPS, 7: "Download"} if on_llama and not getattr(a, "no_vision", False) else INKLING_STEPS)
+        S.UI.plan(INKLING_STEPS if not on_llama else LLAMA_STEPS if getattr(a, "no_vision", False) else
+                  {**LLAMA_STEPS, 7: "Download"})
     chose = pc is not None
     pc = pc or check_pc(a)                             # 1
     g = gemma4_gpu(pc)

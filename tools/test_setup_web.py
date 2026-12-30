@@ -3,6 +3,7 @@ failure's Try again, a stop.  python -m unittest discover -s tools -p "test_*.py
 from __future__ import annotations
 
 import http.client
+import itertools
 import json
 import os
 import sys
@@ -143,6 +144,21 @@ class TestBoard(unittest.TestCase):
         st = b.state()["steps"]
         self.assertEqual([(x["n"], x["short"]) for x in st],
                          [(1, "This PC"), (2, "Choices"), (4, "Engine"), (5, "Model"), (6, "Tokenizer"), (8, "Config")])
+
+    def test_another_model_at_step_5_keeps_the_names_of_the_steps_done(self):
+        """Qwen's steps to the model, then one of the folder's own on llama.cpp: no step under its long title, no name
+        listed twice."""
+        import mantissa
+        b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
+        for n, title in ((1, "checking this PC"), (2, "your choices"), (3, "Python packages and llama.cpp's source"),
+                         (4, "the engine"), (5, "the model")):
+            b.ev_step(n, title)
+        b.ev_plan({**mantissa.LLAMA_STEPS, 7: "Download"})
+        shown = lambda: [k for k, _ in itertools.groupby(x["short"] for x in b.state()["steps"])]   # noqa: E731
+        self.assertEqual(shown(), ["This PC", "Choices", "Download", "Preparing"])
+        for n, title in ((4, "llama.cpp"), (5, "the model"), (8, "the configuration")):
+            b.ev_step(n, title)
+            self.assertEqual(shown(), ["This PC", "Choices", "Download", "Preparing"], n)
 
     def test_what_runs_now_and_the_bar_say_it_once(self):
         b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)

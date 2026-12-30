@@ -272,7 +272,8 @@ class Board:
         return True
 
     def ev_plan(self, steps: dict) -> None:
-        self.plan = dict(steps)
+        """Another set of steps: one that ran already and is not in it keeps its name (3, when the model changes at 5)."""
+        self.plan = {n: name for n, name in self.plan.items() if n in self.steps} | dict(steps)
 
     def ev_say(self, msg: str) -> None:
         self.out("say", msg)

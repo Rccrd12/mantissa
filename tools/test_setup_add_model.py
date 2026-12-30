@@ -223,7 +223,19 @@ class NotFoundInTheWindow(unittest.TestCase):
         with patch.object(mantissa, "set_up_family", set_up_family), quiet():
             self.assertEqual(mantissa.set_up(a, {}), "written")
         self.assertEqual(ran, [("qwen", "qwen4-35b", 65536, ["x"]), ("moe", None, None, None)])
+        self.assertEqual(a.context_most, 65536)
         self.assertEqual(mantissa.MOE_SOURCE["path"], str(mine))
+
+    def test_the_context_is_not_asked_again(self):
+        """Its own recommended one, or the one it had, and never more than what was chosen for the model before."""
+        ask = lambda most, prev=None, contexts=(8192, 16384, 32768), rec=16384: mantissa.choose_context(   # noqa: E731
+            types.SimpleNamespace(context=None, context_most=most, yes=False), prev, list(contexts), rec)
+        with patch.object(mantissa, "choose", side_effect=AssertionError("asked")):
+            self.assertEqual([ask(65536), ask(8192), ask(65536, prev=32768), ask(16384, prev=32768), ask(4096)],
+                             [16384, 8192, 32768, 16384, 8192])
+        with patch.object(mantissa, "choose", return_value=2) as choose:
+            self.assertEqual(ask(None), 32768)                                    # (nothing chosen before: asked)
+            choose.assert_called_once()
 
     def test_only_the_file_chosen_is_taken_for_it(self):
         """Another quant, or a fine-tune, in the folder shown is not the one being set up."""
