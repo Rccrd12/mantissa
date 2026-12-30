@@ -52,7 +52,13 @@ say "# Mantissa on $GPU"
 say ""
 say "- commit $(git rev-parse --short HEAD), $(date -u +%Y-%m-%d), driver $(q driver_version), $(nvcc --version | grep -o 'release [0-9.]*')"
 say "- $MIB MiB of VRAM, compute capability $CC, PCIe $(q pcie.link.gen.max) x$(q pcie.link.width.max)"
-say "- $(lscpu | sed -n 's/^Model name: *//p' | head -1), $(nproc) threads here, $(free -g | awk '/^Mem/ {print $2}') GiB of RAM, $(df -h --output=avail "$MODELS" | tail -1 | tr -d ' ') free"
+# (a rented machine is a container: nproc and free count the whole computer, its cgroup says what it may use)
+CPUS=$(python3 -c 'import sys; sys.path.insert(0, "tools"); import cpu_limit; print(cpu_limit.cpus())')
+RAM=$(awk '/^MemTotal/ {printf "%d", $2 / 1048576}' /proc/meminfo)
+CAP=$(cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes 2> /dev/null | head -1)
+if [[ $CAP =~ ^[0-9]{1,15}$ ]] && [ $((CAP >> 30)) -lt "$RAM" ]; then RAM=$((CAP >> 30)); fi
+JOBS=$((RAM / 3 < CPUS ? RAM / 3 : CPUS)); [ "$JOBS" -ge 2 ] || JOBS=2
+say "- $(lscpu | sed -n 's/^Model name: *//p' | head -1), $CPUS CPUs of $(nproc --all) for this container, $RAM GiB of RAM, $(df -h --output=avail "$MODELS" | tail -1 | tr -d ' ') free"
 [ "$CC" -lt 120 ] || say "- an RTX 50 or newer: these choices are on by default here, so this run decides nothing"
 if nvcc -O2 -std=c++17 -arch=native tools/hw_bandwidth.cu -o "$OUT/hw_bandwidth" -lpthread > "$OUT/hw_bandwidth.log" 2>&1; then
   { echo '```'; "$OUT/hw_bandwidth" 2>&1; echo '```'; } | tee -a "$S"
@@ -62,7 +68,7 @@ fi
 LL=$HOME/llama-b13654
 ( [ -x "$LL/build/bin/llama-server" ] || { rm -rf "$LL"; git clone -q --depth 1 --branch b13654 https://github.com/ggml-org/llama.cpp "$LL" &&
   cmake -S "$LL" -B "$LL/build" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="$CC" -DLLAMA_CURL=OFF \
-    -DLLAMA_BUILD_TESTS=OFF && cmake --build "$LL/build" --target llama-server -j "$(nproc)"; } ) > "$OUT/llama-build.log" 2>&1 &
+    -DLLAMA_BUILD_TESTS=OFF && cmake --build "$LL/build" --target llama-server -j "$JOBS"; } ) > "$OUT/llama-build.log" 2>&1 &
 LPID=$!
 
 BPID=

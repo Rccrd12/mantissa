@@ -1188,10 +1188,12 @@ struct Engine : RowBufs {
         return t;
     }
     // the CPU lane's threads: --cpu-threads, else NEMO_CPU_THREADS, else one a core and on a hybrid CPU the fast ones and one
-    // in 4 of the others (Gyro-S on a Core Ultra 9 285H: 77.2 tok/s with 6, 81.6 with 8, 81.1 with 10)
+    // in 4 of the others (Gyro-S on a Core Ultra 9 285H: 77.2 tok/s with 6, 81.6 with 8, 81.1 with 10), within the CPUs a
+    // container leaves the engine: a number given by hand is kept as it is
     int cpu_threads = -1;
     int lane_threads() const {
-        return cpu_threads >= 0 ? cpu_threads : env_int("NEMO_CPU_THREADS", g4cpu::lane_threads(4), 0, 256);
+        if (cpu_threads >= 0) return cpu_threads;
+        return env_int("NEMO_CPU_THREADS", strata::platform::within_cpu_limit(g4cpu::lane_threads(4)), 0, 256);
     }
     int meta_i(const std::string& key, long dflt = -1) {
         const strata::MetaValue* v = g->get("nemochonk." + key);
@@ -2083,7 +2085,7 @@ struct Engine : RowBufs {
             h_logits_all.resize((size_t) GRAPH_T * n_vocab);
             std::fprintf(stderr, "nemochonk: MTP on, %d guesses a step\n", mtp_draft);
         }
-        const int threads = std::getenv("NEMO_CPU_THREADS") ? lane_threads() : strata::platform::within_cpu_limit(lane_threads());
+        const int threads = lane_threads();
         if (threads > 0 && types_ok && g4cpu::available()) {
             // (the workers aren't tied to cores: on the 285H a pinned worker a DPC or another process took its core from
             // held the whole phase, and unpinned the lane ran 16.9 tok/s against 14.6)
