@@ -24,6 +24,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/blocks/attn_blocks.hpp"
 #include "strata/core/model_spec.hpp"
+#include "strata/platform/cpu_limit.hpp"
 #include "strata/platform/cpu_rest.hpp"
 #include "strata/platform/power.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -2879,7 +2880,7 @@ struct Engine {
                     }
                     std::vector<std::thread> th;
                     std::atomic<int> next{0};
-                    for (unsigned w = 0; w < std::clamp(std::thread::hardware_concurrency(), 1u, 16u); ++w)
+                    for (unsigned w = 0; w < std::clamp((unsigned) strata::platform::cpus(), 1u, 16u); ++w)
                         th.emplace_back([&] { for (int e; (e = next.fetch_add(1)) < c.n_expert;) f(e); });
                     for (auto& t : th) t.join();
                 };
@@ -3063,7 +3064,7 @@ struct Engine {
             CK(cudaEventCreateWithFlags(&ev_lane, cudaEventDisableTiming));
         }
         // the CPU lane
-        if (cpu_threads < 0) cpu_threads = g4cpu::lane_threads();
+        if (cpu_threads < 0) cpu_threads = strata::platform::within_cpu_limit(g4cpu::lane_threads());
         // a layer whose experts' types the CPU lane does not compute (MXFP4; any without a kernel): its experts off
         // the card read in place over PCIe by the GPU, the others' on the CPU - before, one such layer turned the
         // lane off for the whole model

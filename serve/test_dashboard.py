@@ -1464,6 +1464,22 @@ console.log(JSON.stringify({m1: sv.ctxStopsIn(r1m, 131072), m256: sv.ctxStopsIn(
         self.assertTrue(got["vram"].startswith("≈ 2.9 GB of GPU memory for the context, taken from the experts"), got["vram"])
         self.assertTrue(got["vram"].endswith("GB more than now."), got["vram"])
 
+    def test_video_preview_tile_is_bounded_and_light_messages_send_media_hash(self):
+        css = (ROOT / "serve" / "web" / "app.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.pics--one \.pics__tile \{[^}]*max-width: min\(260px, 100%\);[^}]*max-height: 260px;")
+        got = self.node("""
+const ch = await import(web + "/chats.js");
+const chat = {system: "", messages: []};
+const msgs = [{role: "user", text: "watch", images: [
+  {kind: "video", url: "data:video/mp4;base64,AAAA", hash: "0123456789abcdef0123456789abcdef"},
+  {kind: "image", url: "data:image/png;base64,BBBB"},
+]}];
+const light = ch.apiMessages(chat, msgs, true), full = ch.apiMessages(chat, msgs, false);
+console.log(JSON.stringify({light: light[light.length - 1].content, full: full[full.length - 1].content}));""")
+        self.assertEqual(got["light"][1], {"type": "video_url", "video_url": {"url": "data:mantissa-sha256,0123456789abcdef0123456789abcdef"}})
+        self.assertEqual(got["light"][2], {"type": "image_url", "image_url": {"url": "data:,"}})
+        self.assertEqual(got["full"][1]["video_url"]["url"], "data:video/mp4;base64,AAAA")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -361,10 +361,13 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
       // (about: the question it may answer, choices-core.js; the note: orders found in what was pasted, guard.js)
+      // light (POST /api/tokens): send the 32-char sha256 key instead of megabytes of base64 so Vision's cache returns
+      // the exact image/video token count without re-uploading or re-encoding
+      const urlOf = (i) => (light ? (i.hash ? `data:mantissa-sha256,${i.hash}` : "data:,") : i.url);
       const text = [userText(m), m.about, noteFor(chat, m.suspect)].filter(Boolean).join("\n\n");
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: light ? "data:," : i.url}}
-                                              : {type: "image_url", image_url: {url: light ? "data:," : i.url}})] : text});
+        ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: urlOf(i)}}
+                                              : {type: "image_url", image_url: {url: urlOf(i)}})] : text});
     } else if (!m.error) {
       out.push(...assistantMessages(chat, m));
     }
@@ -637,13 +640,39 @@ export function liveCtx() {
   }
   return b.ctx || null;
 }
-export function updateCtxMeter() {
+// 32-char sha256 hex matching serve/server.py Vision.key_of (for lightweight exact media token counting)
+async function sha256Key(bytes) {
+  if (!(globalThis.crypto && crypto.subtle)) return null;
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest).slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch (e) { return null; }
+}
+async function ensureMediaHashes(msgs) {
+  if (!(globalThis.crypto && crypto.subtle)) return;
+  for (const m of msgs) {
+    for (const i of m.images || []) {
+      if (i.hash || !i.url || !i.url.startsWith("data:") || i.url === "data:,") continue;
+      const comma = i.url.indexOf(",");
+      if (comma < 0) continue;
+      try {
+        const bin = atob(i.url.slice(comma + 1)), bytes = new Uint8Array(bin.length);
+        for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+        const h = await sha256Key(bytes);
+        if (h) i.hash = h;
+      } catch (e) { /* leave unhashed */ }
+    }
+  }
+}
+export function updateCtxMeter(force = false) {
   clearTimeout(ctxTimer);
   if (liveCtx()) return;
   const msgs = draftChat();
   if (!msgs.length) { ctxKey = null; S.ctx = {tokens: null, approx: false, why: ""}; emit(); return; }
   ctxTimer = setTimeout(async () => {
     const c = S.current;
+    await ensureMediaHashes(msgs);
+    if (c !== S.current || liveCtx()) return;
     const body = {messages: apiMessages(c, msgs, true)};
     if (THINKING.length) body.reasoning_effort = thinkingOf(c);
     if (mcpOn()) body.strata_mcp = true;
@@ -653,7 +682,7 @@ export function updateCtxMeter() {
     body.strata_permissions = modeOf(c);
     if (guardOn()) body.strata_guard = {};           // (its line in the system message counts too)
     const key = JSON.stringify(body);
-    if (key === ctxKey && S.ctx.tokens != null) return;
+    if (!force && key === ctxKey && S.ctx.tokens != null && !S.ctx.approx) return;
     const seq = ++ctxSeq;
     let tokens = null, approx = false;
     try {
@@ -664,11 +693,11 @@ export function updateCtxMeter() {
       tokens = estimateTokens(msgs);
       approx = true;
     }
-    if (seq !== ctxSeq || liveCtx()) return;      // typed on, or an answer started meanwhile
+    if (seq !== ctxSeq || c !== S.current || liveCtx()) return;      // typed on, or an answer started meanwhile
     ctxKey = key;
     S.ctx = {tokens, approx, why: "This chat"};
     emit();
-  }, 400);
+  }, force ? 0 : 250);
 }
 // what the meter shows now: {tokens, approx, why, max, pct, level, title} or null
 export function ctxMeter() {
@@ -1077,6 +1106,10 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
   }
   if (m._md) m._md = null;
   ended = true;
+  // keep the exact token count from the finished answer on screen immediately (no flicker before /api/tokens replies)
+  if (chat === S.current && usage && usage.prompt_tokens != null) {
+    S.ctx = {tokens: usage.prompt_tokens + (usage.completion_tokens || 0), approx: false, why: "This chat"};
+  }
   S.busy = null;
   if (watch) {
     // its own page saves it, and that copy comes here; if none comes (that page was closed), this one is kept
@@ -1088,7 +1121,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
   if (!watch && !m.stopped && !keep && !(queueOf(chat).length && !m.error))   // (a question queued goes next: not over yet)
     notify(m.error ? "The answer stopped" : questionsOf(m).length ? "Mantissa has a question" : "Your answer is ready", chatTitle(chat), chat.id, () => openChat(chat));
   // (after the page has drawn the answer's bar - copy, regenerate, its numbers - so the chat follows it down to them)
-  if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(); }
+  if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(true); }
   // what was typed meanwhile and did not go at a step: the next question - or back in the box after a stop or an error
   if (m.stopped || m.error || keep) queueToBox(chat);
   else if (queueOf(chat).length) sendQueued(chat);
@@ -1400,7 +1433,11 @@ function already(f) {
 }
 function asDataUrl(f, kind) {
   const r = new FileReader(), src = srcOf(f), c = S.current;
-  r.onload = () => attached({kind, name: f.name || `pasted ${kind}`, url: r.result, ...(src ? {src} : {})}, c);
+  const hashP = typeof f.arrayBuffer === "function" ? f.arrayBuffer().then(sha256Key, () => null) : Promise.resolve(null);
+  r.onload = async () => {
+    const hash = await hashP;
+    attached({kind, name: f.name || `pasted ${kind}`, url: r.result, ...(hash ? {hash} : {}), ...(src ? {src} : {})}, c);
+  };
   r.onerror = () => toast("error", "The file could not be read", `${f.name}: ${r.error ? r.error.message : "the browser could not open it"}.`);
   r.readAsDataURL(f);
 }

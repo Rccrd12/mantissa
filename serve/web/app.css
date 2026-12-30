@@ -245,12 +245,12 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .you__cards { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 100%; }
 .pics { display: grid; grid-template-columns: repeat(var(--pics-cols, 4), 88px); grid-auto-rows: 88px; gap: 4px; justify-content: end; }
 @media (max-width: 767px) { .pics { grid-template-columns: repeat(var(--pics-cols, 4), 68px); grid-auto-rows: 68px; } }
-.pics--one { grid-template-columns: auto; grid-auto-rows: auto; }
+.pics--one { grid-template-columns: minmax(0, auto); grid-auto-rows: auto; max-width: min(260px, 100%); }
 .pics__tile { position: relative; display: block; width: 100%; height: 100%; padding: 0; border: 0; border-radius: var(--st-r-sm); overflow: hidden;
               background: var(--st-inset); box-shadow: inset 0 0 0 1px var(--st-hair); cursor: zoom-in; }
 .pics__tile img, .pics__tile video { display: block; width: 100%; height: 100%; object-fit: cover; }
-.pics--one .pics__tile { width: auto; height: auto; border-radius: var(--st-r-md); }
-.pics--one .pics__tile img, .pics--one .pics__tile video { width: auto; height: auto; max-width: min(260px, 100%); max-height: 260px; }
+.pics--one .pics__tile { width: auto; height: auto; max-width: min(260px, 100%); max-height: 260px; border-radius: var(--st-r-md); }
+.pics--one .pics__tile img, .pics--one .pics__tile video { width: auto; height: auto; max-width: 100%; max-height: 260px; }
 .pics__tile:focus-visible { outline: 2px solid var(--st-accent); outline-offset: 2px; }
 .pics__more span { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0, 0, 0, .55); color: #fff;
                    font-size: 18px; font-weight: 600; }
