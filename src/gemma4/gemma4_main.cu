@@ -25,6 +25,7 @@
 #include "strata/blocks/attn_blocks.hpp"
 #include "strata/core/model_spec.hpp"
 #include "strata/platform/cpu_rest.hpp"
+#include "strata/platform/pages.hpp"
 #include "strata/platform/power.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -1130,6 +1131,7 @@ struct Layer {
     size_t grp_stride = 0;        // from an expert to the next in a group's launch, whole blocks of both types; 0: no groups
     uint8_t* host_gu = nullptr;   // n_expert * gu_bytes
     uint8_t* host_dn = nullptr;
+    const uint8_t *pcie_gu = nullptr, *pcie_dn = nullptr;   // the same two where a kernel reads them over PCIe
     bool pinned = false;
     bool cpu_ok = true;   // the CPU lane computes this layer's experts (its types have a CPU kernel); else the GPU
                           // reads the ones off the card in place over PCIe
@@ -2723,6 +2725,27 @@ struct Engine {
 #endif
         if (const char* v = std::getenv("MANTISSA_PIN_LIMIT_GB"); v && *v && std::atof(v) >= 0)
             pin_cap = (size_t) (std::atof(v) * 1073741824.0);
+        // MANTISSA_G4_PIN_64K=1 (a trial): that memory in 64 KB pages, registered with CUDA, instead of cudaHostAlloc's
+        const char* p64 = std::getenv("MANTISSA_G4_PIN_64K");
+        bool pages64 = p64 && p64[0] == '1';
+        const auto pin_take = [&](size_t bytes) -> void* {
+            void* hp = nullptr;
+            if (pages64) {
+                if (hp = strata::platform::take_64k(bytes); hp) {
+                    if (cudaHostRegister(hp, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) return hp;
+                    cudaGetLastError();
+                    strata::platform::give_64k(hp);
+                    hp = nullptr;
+                }
+                std::fprintf(stderr, "gemma4: no 64 KB pages for %.0f MiB, cudaHostAlloc's from here on\n", bytes / 1048576.0);
+                pages64 = false;
+            }
+            if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                return nullptr;
+            }
+            return hp;
+        };
         // MANTISSA_G4_PIN_FIRST=1 (a trial): the experts' pinned memory all taken before any of the file is read
         std::vector<std::pair<void*, size_t>> early((size_t) c.n_layers, {nullptr, 0});
         if (const char* v = std::getenv("MANTISSA_G4_PIN_FIRST"); v && v[0] == '1') {
@@ -2733,8 +2756,8 @@ struct Engine {
                     if (const strata::TensorInfo* t = g->find("blk." + std::to_string(i) + "." + n + ".weight"))
                         all += strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1] * t->shape[2];
                 if (all == 0 || sum + all > pin_cap) continue;
-                void* hp = nullptr;
-                if (cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) { cudaGetLastError(); break; }
+                void* hp = pin_take(all);
+                if (!hp) break;
                 early[(size_t) i] = {hp, all};
                 sum += all;
             }
@@ -2928,14 +2951,13 @@ struct Engine {
                     cudaMemGetInfo(&vfree0, &vtot);
                     if (early[(size_t) i].first && early[(size_t) i].second == all) {
                         hp = early[(size_t) i].first;
-                    } else if (cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-                        cudaGetLastError();
-                        hp = nullptr;
+                    } else if (hp = pin_take(all); !hp) {
                     } else if (cudaMemGetInfo(&vfree1, &vtot) == cudaSuccess && vfree1 + (256ull << 20) < vfree0) {
                         // (the pin took VRAM: the shared memory is spent - give it back, the rest pageable)
                         std::fprintf(stderr, "gemma4: pinned memory took VRAM at layer %d (%.0f -> %.0f MiB free): "
                                      "the experts from here on are pageable\n", i, vfree0 / 1048576.0, vfree1 / 1048576.0);
-                        cudaFreeHost(hp);
+                        if (pages64) cudaHostUnregister(hp), strata::platform::give_64k(hp);
+                        else cudaFreeHost(hp);
                         hp = nullptr;
                         pin_cap = pinned_bytes;
                     }
@@ -2945,6 +2967,8 @@ struct Engine {
                     l.pinned = true;
                     l.host_gu = (uint8_t*) hp;
                     l.host_dn = l.host_gu + l.gu_bytes * c.n_expert;
+                    CK(cudaHostGetDevicePointer((void**) &l.pcie_gu, hp, 0));   // (registered memory has another address there)
+                    l.pcie_dn = l.pcie_gu + l.gu_bytes * c.n_expert;
                     fill_gu(l.host_gu);
                     fill_dn(l.host_dn);
                     for (const strata::TensorInfo* t : {gu, ge, ue, dn})
@@ -4695,13 +4719,13 @@ struct Engine {
         strata::kernels::pdl::launch(k_route_dev, dim3(1), dim3(256), 0, s, rl, T, NE, K, c.norm_topk ? 1 : 0, c.sigmoid ? 1 : 0,
                                       d_ebias ? d_ebias + (size_t) li * NE : nullptr, c.n_group, c.n_group_used,
                                       d_dscale + (size_t) li * NE, c.w_scale, tb,
-                                      l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off,
+                                      l.pcie_gu, l.gu_bytes, l.pcie_dn, l.dn_bytes, l.dn_off,
                                       pcie, list2, stage, slot_bytes, n_stage, d_sid, z, E,
                                       li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
                                       m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
         mark(2);
         auto stage_on = [&](cudaStream_t st) {
-            k_stage_experts<<<stage_blocks, 256, 0, st>>>(d_sid, d_ng, l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes,
+            k_stage_experts<<<stage_blocks, 256, 0, st>>>(d_sid, d_ng, l.pcie_gu, l.gu_bytes, l.pcie_dn, l.dn_bytes,
                                                           stage, slot_bytes, l.dn_off);
         };
         if (staged && ss) {   // (the copy waits on the link, the kernels below on VRAM: side by side)
