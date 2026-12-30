@@ -3185,7 +3185,7 @@ struct Engine {
             for (int pass = 0; pass < 3; ++pass) {
                 const double t0 = now_s();
                 double sum = 0;
-                for (const int i : ls) {
+                for (const int& i : ls) {
                     const Layer& l = L[pass == 1 ? ls[ls.size() - 1 - (size_t) (&i - ls.data())] : i];
                     const size_t m = std::min(cache_bytes, (l.gu_bytes + l.dn_bytes) * c.n_expert);
                     const double t1 = now_s();
