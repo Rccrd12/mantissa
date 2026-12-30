@@ -195,9 +195,40 @@ def check(repo: str, sha: str, first: str, opener=None, chunk: int = 1 << 20) ->
 
 
 def check_local(path) -> dict:
-    """check() for a GGUF on this PC (its first shard or its only file): the headers read from the disk."""
+    """check() for a GGUF on this PC (its first shard or its only file): the headers read from the disk.  And "short":
+    [(name, bytes, the bytes a whole one has)] of its files cut short; "not_a_model": what it is, when it is a file
+    that goes with a model (not_a_model())."""
     f0, files, _ = GI.open_model(str(path))
-    return verdict(GI.inspect(f0, files), 0)
+    short = [(f.path.name, f.path.stat().st_size, f.whole_size()) for f in files
+             if f.path.stat().st_size < f.whole_size()]
+    what = not_a_model(f0, files)
+    if what:                                           # (no layers to look at)
+        c = {"ok": False, "problems": [f"it is {what}, not a model"], "types": {},
+             "architecture": f0.metadata.get("general.architecture"), "name": f0.metadata.get("general.name")}
+    else:
+        c = verdict(GI.inspect(f0, files), 0)
+    return {**c, "short": short, "not_a_model": what}
+
+
+def not_a_model(f0, files: list) -> str | None:
+    """What a GGUF is when it goes with a model and is not one itself, by its header - an image encoder, a vocabulary
+    with no weights, an n-gram table, a drafter's layer, an adapter -, or None."""
+    kind = str(f0.metadata.get("general.type") or "model")
+    names = [t.name for f in files for t in f.tensors]
+    layers = {int(m.group(1)) for m in map(GI.LAYER_RE.match, names) if m}
+    if kind == "mmproj" or f0.metadata.get("general.architecture") == "clip":
+        return "an image encoder"
+    if kind == "imatrix":
+        return "an importance matrix"
+    if kind == "adapter":
+        return "an adapter"
+    if not names:
+        return "a vocabulary without a model"
+    if all(n.startswith("per_layer_token_embd") for n in names):
+        return "an n-gram table"
+    if layers and 0 not in layers:                     # (Qwen's MTP layer in a file of its own: blk.40 alone)
+        return "a drafter"
+    return None
 
 
 def verdict(rep: dict, fetched: int) -> dict:

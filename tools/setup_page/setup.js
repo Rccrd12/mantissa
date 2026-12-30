@@ -290,6 +290,7 @@ function drawAsk(s) {
         h("p", { class: "way__about" }, "Pick the folder with the model's files, or the file itself.")),
       haveField(q, h("button", { class: "btn", id: "go", disabled: true, onclick: () => answer(q, form.have) },
         "Use it from there"))));
+    if (q.there) kids.push(modelsThere(q));
     actions = [h("span", { class: "grow total" }, "Or get it from Hugging Face."),
                h("button", { class: `btn${q.whole ? "" : " btn--pri"}`, id: "download", onclick: () => answer(q, "") },
                  q.options[0].label)];
@@ -370,7 +371,7 @@ function choicesForm(q) {
     row("Model", "row-model", h("div", { class: "seg seg--wide", id: "models", role: "radiogroup", "aria-label": "Model" }),
         h("p", { class: "row__about", id: "model-about" }), h("ul", { class: "warns", id: "model-warn" })),
     q.add_contexts ? row("Other model", "row-add", addField(q), h("div", { class: "pick", id: "add-quants", hidden: true }),
-        h("p", { class: "row__about", id: "add-about" }, ADD_HINT)) : null,
+        h("p", { class: "row__about", id: "add-about" }, ADD_HINT), h("ul", { class: "warns", id: "add-no" })) : null,
     row("Quant", "row-quant", h("div", { class: "pick", id: "quant" }),
         h("p", { class: "row__about", id: "quant-about" })),
     row("Context", "row-context", h("div", { class: "seg", id: "contexts", role: "radiogroup", "aria-label": "Context" }),
@@ -416,10 +417,10 @@ function drawChoices(q) {
 }
 
 /** Another model, by its Hugging Face repository or a .gguf file on this PC: its header read on this PC, then, when
-    it runs here, one more model on the card, chosen; a repository first lists its files to pick one. */
+    it runs here, one more model on the card, chosen; a repository or a folder first lists its files to pick one. */
 function addField(q) {
   const input = h("input", { class: "field", id: "add", type: "text", spellcheck: "false", autocomplete: "off",
-                             placeholder: "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF or a .gguf file",
+                             placeholder: "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF, a .gguf file or a folder",
                              title: ADD_TIP, "aria-label": "Another model" });
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); lookAdd(q, input.value); }
@@ -428,16 +429,17 @@ function addField(q) {
            h("button", { class: "btn", id: "add-go", onclick: () => lookAdd(q, input.value) }, "Check"));
 }
 
-const ADD_HINT = "A mixture-of-experts GGUF from Hugging Face or this PC.";
-const ADD_TIP = "A repository, its link or a file's path. Only the header is read before the download.";
+const ADD_HINT = "A chat model in GGUF, from Hugging Face or this PC.";
+const ADD_TIP = "A repository, its link, or the path of a file or a folder. Only the header is read before the download.";
 
-async function lookAdd(q, source, quant) {
+/** quant: one of a repository's files; picked: source is one of a folder's (the list stays). */
+async function lookAdd(q, source, quant, picked = !!quant) {
   source = String(source || "").trim();
   if (!source) return;
   const about = $("add-about"), files = $("add-quants"), go = $("add-go");
   const say = (text, isBad) => { about.textContent = text || ADD_HINT; about.classList.toggle("is-bad", !!isBad); };
   say("Reading its header…");
-  if (!quant) files.hidden = true;
+  if (!picked) { files.hidden = true; $("add-no").replaceChildren(); }
   go.disabled = true;
   try {
     const r = await api(`/api/look?source=${encodeURIComponent(source)}${quant ? `&quant=${encodeURIComponent(quant)}` : ""}`);
@@ -450,6 +452,14 @@ async function lookAdd(q, source, quant) {
       files.hidden = false;
       return say(v.need_token ? "The repository is gated. Accept its terms on Hugging Face and set HF_TOKEN on this PC."
         : "A smaller file leaves more memory for the context.", v.need_token);
+    }
+    if (v.kind === "folder") {
+      const items = v.files.filter((x) => x.ok !== false).map((x) => ({ label: x.name, size_gb: x.size_gb, path: x.path }));
+      const pickFile = (i) => { dropdown(files, items, i, pickFile); lookAdd(q, items[i].path, null, true); };
+      dropdown(files, items, -1, pickFile);
+      files.hidden = !items.length;
+      $("add-no").replaceChildren(...v.files.filter((x) => x.ok === false).map((x) => h("li", {}, h("b", {}, x.name), " ", sentences(x.problems))));
+      return say(!items.length ? "No model in this folder runs here." : v.partial ? MORE_THERE : "Pick one of this folder's models.", !items.length);
     }
     if (!v.ok) return say(`${v.name} won't run here: ${v.problems.join("; ")}.`, true);
     q.models = r.models;
@@ -531,6 +541,22 @@ async function checkHave() {
     gate();
   } catch (e) { /* typed on */ }
 }
+
+/** The models in the folder shown that are not the one being set up: each with its button, or why it can't run. */
+function modelsThere(q) {
+  const t = q.there;
+  return h("div", { class: "way way--col" },
+    h("div", { class: "way__text" }, h("div", { class: "way__name" }, "Models in this folder"),
+      t.note ? h("p", { class: "way__about" }, t.note) : null),
+    h("ul", { class: "there" }, t.models.map((m) => h("li", { class: "there__m", title: m.path },
+      h("div", { class: "there__text" }, h("span", { class: "there__name" }, m.name),
+        m.ok === false ? h("span", { class: "there__why" }, sentences(m.problems)) : null),
+      h("span", { class: "pick__size" }, m.size_gb ? `${m.size_gb.toFixed(1)} GB` : ""),
+      m.ok === false ? null : h("button", { class: "btn", onclick: () => answer(q, { model: m.path }) }, "Use it")))),
+    t.partial ? h("p", { class: "way__about" }, MORE_THERE) : null);
+}
+const MORE_THERE = "This folder holds more. Choose one inside it to see the rest.";
+const sentences = (list) => (list || []).map((x) => `${cap(x)}.`).join(" ");
 
 function segs(box, items, on, pick) {
   box.replaceChildren(...items.map(([label, note], i) => h("button", {

@@ -20,7 +20,8 @@ takes 20-40 minutes plus the download:
    for Windows' window the search shows on the page, place by place, with a Stop button, and by itself it looks only in
    the usual places: Mantissa's models folder, Hugging Face's cache, LM Studio's folders, Downloads, Desktop and
    Documents. When the model isn't there, the page asks: search the whole PC (every drive, stoppable too), choose the
-   folder or the file, or download it. A file it
+   folder or the file, or download it. When the folder chosen holds other models, the page lists them: use one of them
+   instead, or read why it can't run. A file it
    finds is checked against its published sha256 and used where it is: hard-linked into the model folder (the same
    drive: one copy on the disk), linked to (another drive), or copied after a yes when Windows allows no link (that
    needs Developer Mode). A file of the same name that is another version (unsloth uploaded it again) is named and not
@@ -126,7 +127,7 @@ WantedBy=multi-user.target
 | `--qwen-gguf FILE` | a Qwen4-35B-A3B GGUF already on this PC (its first shard, when split), used where it is: the header checked, the sha256 read once, the pack written beside it |
 | `--gemma4-repo ORG/NAME` / `--inkling-repo ORG/NAME` | Gemma 4 26B-A4B's or Inkling 2 Mini's file from another Hugging Face repository than unsloth's; `--gemma4-quant` / `--inkling-quant` picks one of its quants, else it is asked. The header is checked before the download ([MODELS.md](MODELS.md#anyone-elses-inkling-2-mini-and-gemma-4-files)) |
 | `--gemma4-gguf FILE` / `--inkling-gguf FILE` | a Gemma 4 26B-A4B or Inkling 2 Mini GGUF already on this PC, used where it is: the header checked first |
-| `--add-model SOURCE` | another model, by its Hugging Face repository (`ORG/NAME:QUANT`, or `ORG/NAME` to pick a file) or a `.gguf` file on this PC: its header read first, then set up on the engine that runs it, or refused saying what is missing ([MODELS.md](MODELS.md#another-model)) |
+| `--add-model SOURCE` | another model, by its Hugging Face repository (`ORG/NAME:QUANT`, or `ORG/NAME` to pick a file) or a `.gguf` file on this PC, or a folder of them to pick one: its header read first, then set up on the engine that runs it, or refused saying what is missing ([MODELS.md](MODELS.md#another-model)) |
 | `--model-dir DIR` | use the model's files you already have: their folder (it must be writable: the pack is written there) |
 | `--import-model PATH ...` | use files downloaded some other way, in these folders or these files: found by size and sha256 (Inkling 2 Mini by its name and header) and linked into the models folder, nothing moved (`--copy` copies the ones no link can be made to) |
 | `--no-search` | do not look for the model's files on this PC before downloading them |

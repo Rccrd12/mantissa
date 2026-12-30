@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import model_api, model_pull  # noqa: E402
+from serve import model_api, model_pull, models  # noqa: E402
 from serve.server import Service  # noqa: E402
 from serve.test_models import Served, quant_cfg  # noqa: E402
 
@@ -411,7 +411,7 @@ class AddModel(Pull):
         import model_add
         got = []
 
-        def look(source, quant=None, opener=None):
+        def look(source, quant=None, opener=None, folders=True):
             got.append((source, quant))
             return dict(v or self.V)
         p = mock.patch.object(model_add, "look", look)
@@ -472,6 +472,51 @@ class AddModel(Pull):
             self.assertIsNone(model_pull.engine_missing("moe", [89]))
             self.assertIsNone(model_pull.engine_missing("moe", []))      # (no GPU readable: the setup's check says)
         self.assertIsNone(model_pull.engine_missing("qwen", [61]))
+
+    def test_a_folder_on_this_pc_lists_its_models(self):
+        """Those to pick first, then the ones in the list already, then what can't run: refused by its header, or by
+        this PC's GPU."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from test_model_add import dense, qwen3moe, whole
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp).resolve()
+            whole(d / "a-moe.gguf", *qwen3moe())
+            mine = whole(d / "b-listed.gguf", *dense())
+            whole(d / "c-new.gguf", *dense())
+            meta, t = dense()
+            whole(d / "d-unknown.gguf", dict(meta, **{"general.architecture": "newthing"}), t)
+            stop = lambda family, ccs=None: "this PC's GPU can't run its engine" if family == "moe" else None  # noqa: E731
+            with mock.patch.object(model_pull, "engine_missing", stop), \
+                    mock.patch.object(models, "files_here", lambda root: {models.file_id(mine)}):
+                s, b = self.req("POST", "/api/models/inspect", {"source": str(d)})
+            self.assertEqual((s, b["kind"]), (200, "folder"))
+            self.assertEqual([(f["name"], f["here"], f["ok"]) for f in b["files"]],
+                             [("c-new", False, True), ("b-listed", True, True), ("a-moe", False, False),
+                              ("d-unknown", False, False)])
+            self.assertEqual(b["files"][2]["problems"], ["this PC's GPU can't run its engine"])
+            self.assertIn("newthing", b["files"][3]["problems"][0])
+
+    def test_a_folder_is_listed_only_on_this_pc(self):
+        import model_add
+        got = []
+        with mock.patch.object(model_add, "folder", lambda p: got.append(p)), \
+                self.assertRaisesRegex(ValueError, "only on the PC Mantissa runs on"):
+            self.svc.inspect_model(tempfile.gettempdir())                 # (as another device's request asks it)
+        self.assertEqual(got, [])
+
+    def test_the_files_of_the_models_in_the_list(self):
+        """Known by the file itself, whatever name or link leads to it."""
+        gguf = self.d / "mine" / "m.gguf"
+        gguf.parent.mkdir()
+        gguf.write_bytes(b"x")
+        cfg = json.loads(self.other.read_text())
+        cfg["args"] = [str(gguf) if str(x).endswith(".gguf") else x for x in cfg["args"]]
+        self.other.write_text(json.dumps(cfg))
+        os.link(gguf, self.d / "same.gguf")
+        (self.d / "not-it.gguf").write_bytes(b"x")
+        here = models.files_here(self.d)
+        self.assertEqual([models.file_id(self.d / n) in here for n in ("mine/m.gguf", "same.gguf", "not-it.gguf")],
+                         [True, True, False])
 
     def test_only_from_the_apps_own_page(self):
         self.look()

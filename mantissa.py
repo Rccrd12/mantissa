@@ -2607,6 +2607,39 @@ def set_up(a, prev: dict) -> Path | None:
         step(2, "your choices")                        # 2
         family = window_choices(a, prev, pc, of) if in_window() and not a.context and not a.model_dir else None
         family, choosing = family or choose_family(a, prev, pc), True
+    while True:
+        try:
+            return set_up_family(a, prev, family, pc, choosing, of)
+        except AnotherModel as other:                  # (the window: one of the folder's own models, picked at step 5)
+            family, choosing = another_model_route(a, other.verdict, family), True
+
+
+class AnotherModel(Exception):
+    """(Mantissa's window, step 5) a GGUF in the folder the user showed, picked in place of the model being set up: its
+    verdict (tools/model_add.py).  set_up goes on with it."""
+
+    def __init__(self, verdict: dict):
+        super().__init__(verdict.get("source"))
+        self.verdict = verdict
+
+
+def another_model_route(a, v: dict, family: str) -> str:
+    """The model picked at step 5 (AnotherModel) in place of `family`'s, set up as --add-model would: the options of the
+    one before cleared, its context asked again where the engine is another.  Its family."""
+    for k in ("qwen_quant", "qwen_repo", "qwen_gguf", "gemma4_quant", "inkling_quant", "model_dir", "search_roots"):
+        setattr(a, k, None)
+    if v["family"] != family:
+        a.context = None
+        if v["family"] == "qwen":                      # (the others name their own steps)
+            S.UI.plan(QWEN_STEPS_NO_9 if getattr(a, "drafting", None) in ("on", "off") else
+                      {**QWEN_STEPS_NO_9, 9: "Speed test"})
+    add_model_said(v)
+    add_model_route(a, v)
+    return a.family
+
+
+def set_up_family(a, prev: dict, family: str, pc: dict | None, choosing: bool, of) -> Path | None:
+    """The steps of the model chosen, by its family.  of(family): that family's config before, {} without one."""
     if family == "ik2":
         return pc_tuning(a, set_up_inkling(a, of("ik2"), pc, prev))
     if family == "gemma4":
@@ -2856,6 +2889,8 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     # (the MTP drafter of Qwen's updated MTP layer drafts when the setup can download it: write_config_qwen)
     drafter = "the DFlash 2 drafter" if not tier["small"] and dm and (getattr(a, "mtp_from_model", False) or
                                                                        qwen_mtp_model() is None) else "the MTP drafter"
+    a.engines_here = (["qwen"] if not tier["small"] else []) + (["ik2"] if g is not None else []) + \
+        (["gemma4", "moe"] if gem is not None else []) + (["llama"] if llama_here(pc) else [])
     import setup_web                                   # (the card's texts)
     got = S.UI.choices({
         "question": "How should Mantissa be set up?",
@@ -2868,8 +2903,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         # (another model, typed on the card: tools/model_add.py - the contexts of a MoE model, and the engines here)
         "add_contexts": [{"value": c, "label": context_label(c), "note": None} for c in MOE_CONTEXTS],
         "add_context": MOE_DEFAULT_CONTEXT,
-        "add_families": (["qwen"] if not tier["small"] else []) + (["ik2"] if g is not None else []) +
-                        (["gemma4", "moe"] if gem is not None else []) + (["llama"] if llama_here(pc) else [])})
+        "add_families": a.engines_here})
     if not got:
         return None
     if got["model"] == "add":                          # (another model: as --add-model, its header read on the card)
@@ -3045,10 +3079,18 @@ def inkling_whole(p: Path) -> bool:
     return p.is_file() and MI.whole_gguf(p, "inkling2", 5 * 10**9) is None   # (unsloth's smallest: 7.8 GB)
 
 
-def inkling_in(folder: Path) -> Path | None:
-    """Inkling 2 Mini's GGUF in a folder the user showed (any name, a minute at most), or None."""
-    hits = MI.scan([folder], lambda name, size: name.lower().endswith(".gguf"), budget=60, away=())
-    return next((p for p, _ in sorted(hits, key=lambda x: -x[1]) if inkling_whole(p)), None)
+def inkling_in(folder: Path, name: str = "", gb: float = 0.0) -> Path | None:
+    """Inkling 2 Mini's GGUF in a folder the user showed (a minute at most), or None: any of them, or the file `name` of
+    `gb` GB alone (gguf_in)."""
+    return gguf_in(folder, inkling_whole, name, gb)
+
+
+def gguf_in(folder: Path, whole, name: str = "", gb: float = 0.0) -> Path | None:
+    """The largest GGUF in a folder that whole(path) takes, or None; with `name`: the one called so, else one of its
+    size to the 10 MB its list says (a copy renamed) - another quant or a fine-tune there is not taken for it."""
+    hits = MI.scan([folder], lambda n, size: n.lower().endswith(".gguf") and (
+        not name or n.lower() == name.lower() or abs(size / 1e9 - gb) < 0.0051), budget=60, away=())
+    return next((p for p, _ in sorted(hits, key=lambda x: (x[0].name.lower() != name.lower(), -x[1])) if whole(p)), None)
 
 
 def inkling_place(a, src: Path | None, gguf: Path) -> bool:
@@ -3101,7 +3143,8 @@ def inkling_model_step(a, d: Path, quant: str = INKLING_QUANT) -> Path | None:
             src = look_on_pc(wanted, verify, whole=True, exclude=[gguf])[0].get(name)
             return {"ik2"} if src is not None and inkling_place(a, Path(src), gguf) else set()
         window_not_found(INKLING_SHOWN, gb,
-                         lambda root: {"ik2"} if inkling_place(a, inkling_in(root), gguf) else set(), whole_pc)
+                         lambda root: {"ik2"} if inkling_place(a, inkling_in(root, name, gb), gguf) else set(), whole_pc,
+                         engines_here(a))
     if not inkling_whole(gguf):
         if not offer_download(a, f"{INKLING_SHOWN} {quant} ({gb:.0f} GB)", d, [gguf], inkling_form(quant)):
             return None
@@ -3459,10 +3502,9 @@ def gemma4_whole(p: Path) -> bool:
     return p.is_file() and MI.whole_gguf(p, "gemma4", 5 * 10**9) is None   # (anyone's IQ1: from ~7 GB)
 
 
-def gemma4_in(folder: Path) -> Path | None:
-    """Gemma 4's GGUF in a folder the user showed (any name, a minute at most), or None."""
-    hits = MI.scan([folder], lambda name, size: name.lower().endswith(".gguf"), budget=60, away=())
-    return next((p for p, _ in sorted(hits, key=lambda x: -x[1]) if gemma4_whole(p)), None)
+def gemma4_in(folder: Path, name: str, gb: float) -> Path | None:
+    """Gemma 4's file `name`, of `gb` GB, in a folder the user showed (a minute at most), or None (gguf_in)."""
+    return gguf_in(folder, gemma4_whole, name, gb)
 
 
 def gemma4_place(a, src: Path | None, gguf: Path) -> bool:
@@ -3529,7 +3571,8 @@ def gemma4_model_step(a, d: Path, quant: str = GEMMA4_QUANT) -> Path | None:
             src = look_on_pc(wanted, verify, whole=True, exclude=[gguf])[0].get(name)
             return {"gemma4"} if src is not None and gemma4_place(a, Path(src), gguf) else set()
         window_not_found(GEMMA4_SHOWN, gb,
-                         lambda root: {"gemma4"} if gemma4_place(a, gemma4_in(root), gguf) else set(), whole_pc)
+                         lambda root: {"gemma4"} if gemma4_place(a, gemma4_in(root, name, gb), gguf) else set(), whole_pc,
+                         engines_here(a))
     if not gemma4_whole(gguf):
         if not offer_download(a, f"{GEMMA4_SHOWN} {quant} ({gb:.0f} GB)", d, [gguf], gemma4_form(quant)):
             return None
@@ -4028,7 +4071,7 @@ def any_local(family: str, gguf: str) -> str:
     p = Path(gguf).expanduser()
     if not p.is_file():
         fail(f"{p}: no such file", "give the GGUF file itself (its first shard, when it is split)")
-    first = Path(GI.shard_names(str(p.resolve()))[0])
+    first = Path(GI.shard_names(str(GI.named_path(p)))[0])
     say(f"  Looking at {first.name} (its header only) ...")
     try:
         c = hf_quant.check_local(first)
@@ -4145,15 +4188,15 @@ GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p
 
 
 def add_model_look(source: str) -> dict:
-    """--add-model's model looked at (its header only): tools/model_add.py's verdict.  A repository without a quant: its
-    files listed and asked in a terminal, else the setup stops naming them.  What will not run stops the setup, saying
-    what is missing."""
+    """--add-model's model looked at (its header only): tools/model_add.py's verdict.  A repository without a quant, or a
+    folder: its files listed and asked in a terminal, else the setup stops naming them.  What will not run stops the
+    setup, saying what is missing."""
     import model_add as MA
     say(f"  Looking at {source} (its header only) ...")
     try:
         v = MA.look(source)
     except ValueError as e:
-        fail(str(e).rstrip("."), "check the name, or give ORG/NAME:QUANT or the path of a .gguf file")
+        fail(str(e).rstrip("."), "check the name, or give ORG/NAME:QUANT or the path of a .gguf file or a folder")
     except OSError as e:
         fail(f"Hugging Face could not be read ({e})", "check the connection, and try again")
     if v["kind"] == "repo":
@@ -4166,6 +4209,18 @@ def add_model_look(source: str) -> dict:
         pick = choose("Which file?", [f"{v['repo']}'s GGUF files: a smaller one leaves more VRAM for the experts."],
                       [(f"{q['quant']}  {q['size_gb']:.1f} GB", None, None) for q in v["quants"]], 0, False)
         return add_model_look(f"{v['repo']}:{names[pick]}")
+    if v["kind"] == "folder":
+        for r in v["files"]:
+            if r["ok"] is False:
+                say(f"  {r['name']}: {'; '.join(r['problems'])}")
+        runs = [r for r in v["files"] if r["ok"] is not False]
+        if not runs:
+            fail(f"nothing in {v['path']} would run here", "choose another folder")
+        if len(runs) > 1 and (in_window() or sys.stdin is None or not sys.stdin.isatty()):
+            fail(f"{v['path']}: which model? It has " + ", ".join(r["name"] for r in runs), "give the path of its .gguf file")
+        pick = 0 if len(runs) == 1 else choose("Which model?", [f"The models in {v['path']}."],
+                                               [(f"{r['name']}  {r['size_gb']:.1f} GB", None, None) for r in runs], 0, False)
+        return add_model_look(runs[pick]["path"])
     if not v["ok"]:
         fail(f"{v['file_name']} would not run here: " + "; ".join(v["problems"]), "choose another model or file")
     return add_model_said(v)
@@ -4711,14 +4766,41 @@ def find_on_pc(a, wanted: list) -> None:
         say("  Not found on this PC.")
 
 
-def window_not_found(what: str, gb: float, look, whole=None) -> set:
+def engines_here(a) -> list | None:
+    """The families whose engine runs on this PC (window_choices'), or None when the card was not shown."""
+    return getattr(a, "engines_here", None)
+
+
+def models_in(where: Path, engines: list | None = None) -> dict | None:
+    """(Mantissa's window) the models in a folder the user showed, or the GGUF they showed, as the "Not found" card lists
+    them: {"folder", "partial", "note", "models": tools/model_add.py's rows, one whose engine is not here (engines:
+    engines_here) saying so}; None without any."""
+    import model_add as MA
+    say(f"  Reading the models in {where} ...")
+    try:
+        got = MA.folder(where)
+    except (ValueError, OSError):
+        return None
+    for r in got["files"]:
+        if r["ok"] and engines is not None and r["family"] not in engines:
+            r.update(ok=False, problems=[f"the {r['engine']} doesn't run on this PC's GPU"])
+    got["files"].sort(key=lambda r: r["ok"] is False)
+    some = any(r["ok"] is not False for r in got["files"])
+    return {"folder": str(where), "partial": got["partial"], "note": MA.NOT_MEASURED if some else "",
+            "models": got["files"]}
+
+
+def window_not_found(what: str, gb: float, look, whole=None, engines: list | None = None) -> set:
     """(Mantissa's window) the model was not found in the usual places: the user searches the whole PC - whole() ->
     what that found (empty: nothing, asked again, without it once every drive was searched) -, shows where it is - a
-    folder (or the file) looked at with look(folder) -> what it found there (empty: nothing, asked again) -, or
-    downloads it.  Returns what was found, or an empty set for the download."""
-    intro, searched = looked_in(), False
+    folder (or the file) looked at with look(folder) -> what it found there (empty: nothing, asked again, with the other
+    models of that folder to pick one: AnotherModel) -, or downloads it.  Returns what was found, or an empty set for the
+    download."""
+    intro, searched, there = looked_in(), False, None
     while True:
         offer = {} if searched or whole is None else {"whole": "Search the whole PC"}
+        if there:
+            offer["there"] = there
         where = S.UI.locate(f"{what} is not {'on this PC' if searched else 'in the usual places'}", [intro],
                             f"Download it ({max(1, round(gb))} GB)", **offer)
         if where is True:                              # (Search the whole PC)
@@ -4731,12 +4813,26 @@ def window_not_found(what: str, gb: float, look, whole=None) -> set:
             continue
         if not where:
             return set()
+        if isinstance(where, dict):                    # (one of the folder's own models)
+            import model_add as MA
+            try:
+                v = MA.look_file(Path(where["model"]))
+            except (ValueError, OSError) as e:
+                v = {"ok": False, "file_name": Path(where["model"]).name, "problems": [str(e)]}
+            if v["ok"] and (engines is None or v["family"] in engines):
+                raise AnotherModel(v)
+            why = v["problems"] or [f"the {v['engine']} doesn't run on this PC's GPU"]
+            intro = f"{v['file_name']} won't run here: {'; '.join(why).rstrip('.')}."
+            continue
         p = Path(where)
         root = p.parent if p.is_file() else p
         got = look(root)
         if got:
             return got
-        intro = f"It is not in {root}. Choose another folder, or download it."
+        there = models_in(p, engines)
+        some = there and any(r["ok"] is not False for r in there["models"])
+        intro = f"It is not in {root}. " + ("Use a model that is there, choose another folder, or download it." if some
+                                            else "Choose another folder, or download it.")
 
 
 def qwen_same_file(sha: str, name: str) -> list:
@@ -4765,7 +4861,7 @@ def window_find_quants(a, models: Path, quant: str, gb: float) -> str:
             got, where = models_on_pc(a, models, list(QWEN_QUANTS), False, roots=None if whole else [root], whole=whole)
             a.search_roots = list(dict.fromkeys(a.search_roots + where))
             return got
-        have = window_not_found("The model", gb, look, lambda: look(models, whole=True))
+        have = window_not_found("The model", gb, look, lambda: look(models, whole=True), engines_here(a))
         if quant in have or not have:
             return quant
     other = [k for k in QWEN_QUANTS if k in have]
@@ -5885,8 +5981,7 @@ def qwen_local(gguf: str) -> str:
     p = Path(gguf).expanduser()
     if not p.is_file():
         fail(f"{p}: no such file", "give the GGUF file itself (its first shard, when it is split)")
-    p = p.resolve()
-    first = Path(GI.shard_names(str(p))[0])
+    first = Path(GI.shard_names(str(GI.named_path(p)))[0])
     say(f"  Looking at {first.name} (its header only) ...")
     try:
         c = hf_quant.check_local(first)
@@ -6174,7 +6269,7 @@ def main() -> int:
                          "by Mantissa")
     ap.add_argument("--add-model", metavar="SOURCE",
                     help="add a model by its address: a Hugging Face repository's file (ORG/NAME:QUANT, or ORG/NAME to "
-                         "list them) or a GGUF on this PC. Its header is checked first (tools/model_add.py): "
+                         "list them), a GGUF on this PC or a folder of them. Its header is checked first (tools/model_add.py): "
                          "Qwen4-35B-A3B, Gemma 4 and Inkling 2 Mini go through their own setup, another "
                          "mixture-of-experts model the MoE engine composes gets a config of its own (text only, not "
                          "measured by Mantissa), anything else is refused saying what is missing")

@@ -1011,6 +1011,24 @@ def runs_from(cfg: dict) -> list:
     return [r for r in map(_res, found) if r is not None]
 
 
+def file_id(p):
+    """What makes two paths one file (a hard link, a link): its drive and number on it, else its resolved path; None when
+    it is not there."""
+    try:
+        st = os.stat(p)
+        return (st.st_dev, st.st_ino) if st.st_ino else _res(p)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def files_here(root: Path) -> set:
+    """The files (file_id) of the models in the page's list: those the configs run from, and Qwen4's quants downloaded."""
+    found = [p for c in config_paths(root) for p in runs_from(read(c))]
+    for q in downloaded_quants(root):
+        found += [Path(q["folder"]) / n for n in qwen_manifest(root, q["id"]).get("files") or {}]
+    return {file_id(p) for p in found} - {None}
+
+
 def _size(p: Path) -> int:
     try:
         st = os.lstat(p)

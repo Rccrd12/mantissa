@@ -178,13 +178,15 @@ class WindowBridge(Bridge):
         self._note("answer", "  Your choices: " + " · ".join(f"{k}: {v}" for k, v in got.items()))
         return got
 
-    def locate(self, question: str, intro: list, download: str, whole: str = ""):
+    def locate(self, question: str, intro: list, download: str, whole: str = "", there: dict | None = None):
         """The model not found on this PC: where the user has it (a folder or the file, on this PC), None for
-        `download` (the button that downloads it), or True for `whole` (the search of the whole PC; "": not offered)."""
+        `download` (the button that downloads it), True for `whole` (the search of the whole PC; "": not offered), or
+        {"model": its path} for one of the models of the folder shown before (there: mantissa.py's models_in)."""
         if not self._here():
             return None
-        where = self._wait("locate", question.strip(), list(intro), download, whole)
-        self._note("answer", f"  {question.strip()} -> {whole if where is True else where or download}")
+        where = self._wait("locate", question.strip(), list(intro), download, whole, there)
+        said = whole if where is True else where["model"] if isinstance(where, dict) else where or download
+        self._note("answer", f"  {question.strip()} -> {said}")
         return True if where is True else where or None
 
     def folder(self, question: str, intro: list, default, need_gb: float, sub: str = ""):
@@ -385,12 +387,12 @@ class Board:
         self.looked = {}
         self.question["can_pick"] = CAN_PICK
 
-    def ev_locate(self, question: str, intro: list, download: str, whole: str, fut: Future) -> None:
-        """Where the model is, typed or picked (Browse...), `download` ("" for it) or `whole` (the search of the whole
-        PC: {"whole": true} for it, when it is offered)."""
+    def ev_locate(self, question: str, intro: list, download: str, whole: str, there: dict | None, fut: Future) -> None:
+        """Where the model is, typed or picked (Browse...), `download` ("" for it), `whole` (the search of the whole
+        PC: {"whole": true} for it, when it is offered) or one of the models `there` that can run ({"model": its path})."""
         self.ask_page("locate", fut, question, [" ".join(x.strip() for x in intro)], [(download, None, None)], [""], 0,
                       [], [])
-        self.question.update(can_pick=CAN_PICK, whole=whole)
+        self.question.update(can_pick=CAN_PICK, whole=whole, there=there)
 
     def chosen(self, value) -> dict | None:
         """The choices' card's answer as the setup takes it, or None when it is not one the card offered."""
@@ -421,6 +423,11 @@ class Board:
                 raise ValueError("Nothing to choose now.")
             if v["kind"] == "file" and v["ok"] and v["family"] not in (q.get("add_families") or (v["family"],)):
                 v = dict(v, ok=False, problems=[f"the {v['engine']} doesn't run on this PC's GPU"])
+            if v["kind"] == "folder":
+                for r in v["files"]:
+                    if r["ok"] and r["family"] not in (q.get("add_families") or (r["family"],)):
+                        r.update(ok=False, problems=[f"the {r['engine']} doesn't run on this PC's GPU"])
+                v["files"].sort(key=lambda r: r["ok"] is False)
             if v["kind"] != "file" or not v["ok"]:
                 return {"verdict": v}
             models = [m for m in q["models"] if m["id"] != "add"] + [added_model(v, q)]
@@ -506,6 +513,11 @@ class Board:
                     if not self.question.get("whole"):
                         return False
                     value = True
+                elif isinstance(value, dict):
+                    there = (self.question.get("there") or {}).get("models") or []
+                    if value.get("model") not in [r["path"] for r in there if r["ok"] is not False]:
+                        return False
+                    value = {"model": value["model"]}
                 elif value != "":
                     place = model_place(value if isinstance(value, str) else "")
                     if not place["exists"]:
@@ -947,6 +959,20 @@ def again_or_close(board: Board) -> tuple:
 
 
 # -------------------------------------------------------------------------------------------- --demo
+def demo_there(where: str) -> dict:
+    """--demo: a folder of the user's own models, as mantissa.py's models_in gives it."""
+    import model_add as MA
+
+    def row(name, gb, family=None, problem=None):
+        return {"name": name, "where": "", "path": f"{where}/{name}.gguf", "size_gb": gb, "files": 1,
+                "ok": problem is None, "family": family, "engine": MA.ENGINE_SHOWN.get(family),
+                "problems": [problem] if problem else []}
+    return {"folder": where, "partial": False, "note": MA.NOT_MEASURED, "models": [
+        row("Qwen3-30B-A3B-Instruct-2507-UD-Q4_K_XL", 17.7, "moe"), row("Ministral-3-14B-Instruct-Q5_K_M", 9.6, "llama"),
+        row("gemma-4-26B-A4B-it-UD-Q6_K", 22.1, problem="it is incomplete, 22.1 GB of 23.3"),
+        row("GLM-4.7-Flash-Q8_0", 31.8, problem="GLM-4.7-Flash-Q8_0-00002-of-00002.gguf is missing")]}
+
+
 def demo_body(fast: float = 1.0):
     """A made-up setup with each kind of event (no GPU, nothing installed): the page's look, in a browser."""
     import setup as S
@@ -1029,10 +1055,10 @@ def demo_body(fast: float = 1.0):
                  ("Desktop", f"{me}\\Desktop", "wait"), ("Documents", f"{me}\\Documents", "wait")], False, nap)
     S.say("  Not found on this PC.")
     intro = "Mantissa looked in Mantissa's models, Hugging Face, Downloads, Desktop and Documents."
-    whole = "Search the whole PC"
+    whole, there = "Search the whole PC", None
     while True:
         where = S.UI.locate(f"The model is not {'in the usual places' if whole else 'on this PC'}", [intro],
-                            "Download it (29 GB)", whole)
+                            "Download it (29 GB)", whole, there)
         if where is True:
             if demo_search([("C:", "C:\\", "wait"), ("D:", "D:\\", "wait")], True, nap):
                 intro = "You stopped the search. Search again, choose the folder, or download it."
@@ -1041,12 +1067,16 @@ def demo_body(fast: float = 1.0):
             continue
         if not where:
             break
+        if isinstance(where, dict):
+            S.ok(f"the model: {where['model']}, used where it is")
+            break
         S.say(f"  Looking for the model in {where} ...")
         nap(1.0)
         if "qwen" in where.lower():
             S.ok(f"the model: found in {where} - linked, not downloaded")
             break
-        intro = f"It is not in {where}. Choose another folder, or download it."
+        intro = f"It is not in {where}. Use a model that is there, choose another folder, or download it."
+        there = demo_there(where)
     S.say("  Downloading the model ...")
     for i in range(0, 101, 2):
         left = max(1, (100 - i) // 20)

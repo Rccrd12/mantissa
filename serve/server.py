@@ -4582,16 +4582,25 @@ class Service:
         cfg = models.read(Path(self.config_path)) if self.config_path else None
         return self.pull_slot().start(ident, cfg).snapshot()
 
-    def inspect_model(self, source, quant=None) -> dict:
+    def inspect_model(self, source, quant=None, near=False) -> dict:
         """The Models page's Add a model: what a Hugging Face repository or a GGUF on this PC is, and whether Mantissa
-        runs it (tools/model_add.py: its header only, nothing downloaded).  A file's verdict is kept for add_model."""
+        runs it (tools/model_add.py: its header only, nothing downloaded).  A file's verdict is kept for add_model.
+        near: asked from this PC, where a folder's models are listed too ("here": in the page's list already)."""
         import model_add
         if not isinstance(source, str) or not source.strip() or len(source) > 1000:
-            raise ValueError("type a Hugging Face repository or the path of a GGUF file")
+            raise ValueError("type a Hugging Face repository, or the path of a GGUF file or a folder")
         try:
-            out = model_add.look(source, quant if isinstance(quant, str) and quant.strip() else None)
+            out = model_add.look(source, quant if isinstance(quant, str) and quant.strip() else None, folders=near)
         except OSError as e:
             raise ValueError(f"Hugging Face could not be read: {e}") from None
+        if out.get("kind") == "folder":
+            here = models.files_here(self.models_root())
+            stops = {fam: model_pull.engine_missing(fam) for fam in {f["family"] for f in out["files"] if f["ok"]}}
+            for f in out["files"]:
+                f["here"] = models.file_id(f["path"]) in here
+                if f["ok"] and stops[f["family"]]:
+                    f.update(ok=False, problems=[stops[f["family"]]])
+            out["files"].sort(key=lambda f: 1 if f["here"] else 2 if f["ok"] is False else 0)   # (to pick, here, no)
         if out.get("kind") == "file":
             why = model_pull.engine_missing(out.get("family")) if out.get("ok") else None
             if why:                                      # (a release without its engine, a GPU it doesn't run on)
@@ -9785,7 +9794,8 @@ def make_handler(svc: Service):
                 elif what in ("tune-reset", "tune-undo"):
                     out = svc.reset_tuning(req.get("file"), undo=what == "tune-undo")
                 elif what == "inspect":
-                    out = svc.inspect_model(req.get("source"), req.get("quant"))
+                    out = svc.inspect_model(req.get("source"), req.get("quant"),
+                                            near=self.who is None or self.who.cls == "loopback")
                 elif what == "add":
                     out = {"pull": svc.add_model(req.get("source"))}
                 else:

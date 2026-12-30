@@ -24,7 +24,7 @@ The first two are tuned for one model each, which is where Mantissa's fastest nu
 
 ## Adding a model
 
-1. On the Models page, **Add a model › From Hugging Face or a file**, and type the model's repository (`ORG/NAME`, or `ORG/NAME:QUANT` for one of its files), a Hugging Face link, or the path of a `.gguf` on this PC. The setup window has the same field under **Other model**, and a terminal has `./mantissa.sh --setup --add-model unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q4_K_XL`.
+1. On the Models page, **Add a model › From Hugging Face or this PC**, and type the model's repository (`ORG/NAME`, or `ORG/NAME:QUANT` for one of its files), a Hugging Face link, or the path of a `.gguf` or of a folder of them on this PC. The setup window has the same field under **Other model**, and a terminal has `./mantissa.sh --setup --add-model unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q4_K_XL`.
 2. Mantissa reads the file's header alone, a few MB, and answers before any download: which engine runs it, how big it is, and what is missing when it can't run it.
 3. **Download and set up** fetches the files at the repository's current commit and checks them, writes the model's tokenizer and chat template from the GGUF, and adds the model to the Models page with a config of its own.
 

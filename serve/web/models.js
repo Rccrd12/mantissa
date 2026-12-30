@@ -1158,7 +1158,7 @@ function watchPull() {
         const c = MS.cat.models.find((x) => x.id === out.pull.model);
         const added = fromMatch ? MS.from.v.name : c ? c.name.includes(c.quant) ? c.name : `${c.name} ${c.quant}` : out.pull.model;
         if (fromMatch) {
-          MS.from = {text: "", busy: false, err: null, repo: null, v: null};
+          MS.from = null;
           MS.add = false;
         }
         toast("success", "Download finished", `${added} is on ${here("this PC", "your PC")} and in the list.`, 8000);
@@ -1206,21 +1206,23 @@ export async function cancelPull() {
 }
 
 // ------------------------------------------------------------------ any model by its address (POST /api/models/inspect, /add)
-// MS.from: {text (what is typed), busy, err, repo (a repository's files to pick from), v (one file's verdict: what it is,
-// the engine that runs it, its warnings - or what is missing)}.  Nothing is downloaded until Download and set up: the
-// header is read first (tools/model_add.py), then the setup runs as for a model of the catalog.
+// MS.from: {text (what is typed), busy, err, repo (a repository's files to pick from), folder (a folder's on this PC), at (the file picked),
+// v (one file's verdict: what it is, the engine that runs it, its warnings - or what is missing)}.  Nothing is downloaded
+// until Download and set up: the header is read first (tools/model_add.py), then the setup runs as for a model of the catalog.
 const FROM_PH = "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF";
-const FROM_TIP = "A repository, its link or a file's path. Only the header is read before the download.";
-const fromState = () => (MS.from = MS.from || {text: "", busy: false, err: null, repo: null, v: null});
+const FROM_TIP = "Only the header is read before the download.";
+const fromState = () => (MS.from = MS.from || {text: "", busy: false, err: null, repo: null, folder: null, v: null});
 
-async function inspectFrom(source, quant) {
+// picked: source is one of the files listed (the list stays)
+async function inspectFrom(source, quant, picked = !!quant) {
   const F = fromState();
   if (!String(source || "").trim()) return;
-  Object.assign(F, {busy: true, err: null, v: null, ...(quant ? {} : {repo: null})});
+  Object.assign(F, {busy: true, err: null, v: null, at: picked ? source : null, ...(picked ? {} : {repo: null, folder: null})});
   emit();
   try {
     const out = await api("api/models/inspect", {method: "POST", body: {source, ...(quant ? {quant} : {})}});
     if (out.kind === "repo") Object.assign(F, {repo: out, v: null});
+    else if (out.kind === "folder") Object.assign(F, {folder: out, v: null});
     else F.v = out;
   } catch (e) { F.err = e.message; }
   F.busy = false;
@@ -1267,17 +1269,36 @@ function FromVerdict({v}) {
   </div>`;
 }
 
+// a folder's models (tools/model_add.py's folder): one to pick, one in the list already, or one that can't run and why
+function FolderFiles({D, F}) {
+  const facts = (f) => [f.size_gb ? `${fmt(f.size_gb, 1)} GB` : null, f.files > 1 ? `${f.files} files` : null].filter(Boolean).join(" · ");
+  const name = (f) => html`<span class="mdl-from__fname"><b>${f.name}</b>${f.where ? html`<code>${f.where}</code>` : null}</span>
+    <span class="mdl-from__fsize num">${facts(f)}</span>`;
+  const line = (f) => {
+    if (f.here) return html`<li key=${f.path} class="mdl-from__f is-here" title=${f.path}>${name(f)}<small>Already in your models.</small></li>`;
+    if (f.ok === false) return html`<li key=${f.path} class="mdl-from__f is-no" title=${f.path}>${name(f)}
+      <small>${(f.problems || []).map((x) => `${x[0].toUpperCase()}${x.slice(1)}.`).join(" ")}</small></li>`;
+    return html`<li key=${f.path}><button type="button" title=${f.path} disabled=${F.busy} aria-pressed=${String(F.at === f.path)}
+      class=${`mdl-from__f${F.at === f.path ? " is-on" : ""}`} onClick=${() => inspectFrom(f.path, null, true)}>${name(f)}</button></li>`;
+  };
+  return html`<div class="mdl-from__quants">
+    <span class="mdl-from__cap">${D.files.some((f) => !f.here && f.ok !== false) ? "Pick a model" : "Nothing new to add from here"}</span>
+    <ul class="mdl-from__files" aria-label="Models in this folder">${D.files.map(line)}</ul>
+    ${D.partial ? html`<span class="mdl-from__note">This folder holds more. Choose one inside it to see the rest.</span>` : null}
+  </div>`;
+}
+
 function AddFrom() {
   const F = fromState();
   const submit = (e) => { e.preventDefault(); inspectFrom(F.text); };
-  const R = F.repo;
-  return html`<section class="card mdl-add mdl-from" id="mdl-from" aria-label="Add from Hugging Face or a file">
-    <b>From Hugging Face or a file</b>
-    <span>Any chat model in GGUF, from Hugging Face or ${here("this PC", "the PC")}.</span>
+  const R = F.repo, D = F.folder;
+  return html`<section class="card mdl-add mdl-from" id="mdl-from" aria-label=${`Add from Hugging Face or ${here("this PC", "the PC")}`}>
+    <b>From Hugging Face or ${here("this PC", "the PC")}</b>
+    <span>${here("Paste a repository, a GGUF file's path or a folder's.", "Paste a repository or a GGUF file's path on the PC.")}</span>
     <form class="mdl-from__row" onSubmit=${submit}>
-      <input class="input mdl-mono" aria-label="Repository or file" placeholder=${FROM_PH} title=${FROM_TIP} value=${F.text} spellcheck="false"
+      <input class="input mdl-mono" aria-label=${here("Repository, file or folder", "Repository or file")} placeholder=${FROM_PH} title=${FROM_TIP} value=${F.text} spellcheck="false"
         autocomplete="off" onInput=${(e) => { F.text = e.target.value; emit(); }}/>
-      <button type="submit" class="btn btn--secondary btn--sm" disabled=${F.busy || !F.text.trim()}>${F.busy && !R ? "Checking…" : "Check"}</button>
+      <button type="submit" class="btn btn--secondary btn--sm" disabled=${F.busy || !F.text.trim()}>${F.busy && !R && !D ? "Checking…" : "Check"}</button>
     </form>
     ${F.err ? html`<div class="mdl-warn mdl-warn--err" role="alert">${F.err}</div>` : null}
     ${R ? html`<div class="mdl-from__quants" role="group" aria-label=${`${R.repo}'s files`}>
@@ -1286,7 +1307,8 @@ function AddFrom() {
             class=${`mdl-from__q${F.v && F.v.quant === q.quant ? " is-on" : ""}`} onClick=${() => inspectFrom(R.repo, q.quant)}>
           <code>${q.quant}</code><span class="num">${fmt(q.size_gb, 1)} GB</span></button>`)}
       </div>` : null}
-    ${F.busy && R ? html`<span class="mdl-grid__note" role="status">Reading its header…</span>` : null}
+    ${D ? html`<${FolderFiles} D=${D} F=${F}/>` : null}
+    ${F.busy && (R || D) ? html`<span class="mdl-grid__note" role="status">Reading its header…</span>` : null}
     ${F.v ? html`<${FromVerdict} v=${F.v}/>` : null}
   </section>`;
 }

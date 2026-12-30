@@ -388,8 +388,7 @@ def whole_gguf(path: Path, arch_prefix: str = "", least: int = 0) -> str | None:
     arch = str(g.metadata.get("general.architecture") or "")
     if arch_prefix and not arch.startswith(arch_prefix):
         return f"a GGUF of {arch or 'another model'}"
-    need = (g.data_start + max(t.offset + (t.expected_bytes() or 0) for t in g.tensors) if g.tensors
-            else g.header_end)
+    need = g.whole_size()
     return None if size >= need else f"short: {size:,} of {need:,} bytes"
 
 

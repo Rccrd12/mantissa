@@ -26,6 +26,20 @@
 .mdl-from__q span { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
 .mdl-from__q:hover:not(:disabled) { border-color: var(--mt-ctl-bd-hover); }
 .mdl-from__q.is-on { border-color: var(--st-accent); box-shadow: 0 0 0 3px var(--st-accent-tint); }
+/* (a folder's models: a line each, with why one can't be picked under its name) */
+.mdl-from__files { list-style: none; width: 100%; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px;
+                   max-height: 420px; overflow-y: auto; }
+.mdl-from__f { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; width: 100%; padding: 8px 12px; border-radius: var(--mt-r-ctl, 8px);
+               border: 1px solid var(--mt-ctl-bd); background: transparent; color: var(--st-ink); font-size: var(--st-fs-sm); text-align: left; }
+button.mdl-from__f { cursor: pointer; }
+button.mdl-from__f:hover:not(:disabled) { border-color: var(--mt-ctl-bd-hover); }
+button.mdl-from__f.is-on { border-color: var(--st-accent); }
+.mdl-from__f.is-here, .mdl-from__f.is-no { border-color: transparent; background: var(--st-surface-2); color: var(--st-ink-muted); }
+.mdl-from__fname { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.mdl-from__fname code { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.mdl-from__fsize { font-size: var(--st-fs-xs); color: var(--st-ink-muted); white-space: nowrap; }
+.mdl-from__f small { width: 100%; font-size: var(--st-fs-xs); line-height: 1.5; }
+.mdl-from__f.is-no small { color: var(--st-warn-text); }
 .mdl-from__v { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-radius: var(--st-r-row);
                background: var(--st-surface-2); }
 .mdl-from__v.is-no { background: var(--st-danger-tint); color: var(--st-danger-text); }

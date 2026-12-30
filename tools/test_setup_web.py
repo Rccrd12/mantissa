@@ -315,6 +315,12 @@ class TestPage(unittest.TestCase):
                    "someone/Gemma-GGUF:Q4_K_M": dict(moe, family="gemma4", source="someone/Gemma-GGUF:Q4_K_M",
                                                      context_trained=None)}
 
+        row = {"where": "", "path": "/m/x.gguf", "size_gb": 1.0, "files": 1, "ok": True, "problems": []}
+        answers["/m"] = {"kind": "folder", "path": "/m", "partial": False, "files": [
+            dict(row, name="gemma", family="gemma4", engine="MoE engine"),
+            dict(row, name="qwen3", family="moe", engine="MoE engine"),
+            dict(row, name="later", ok=None, family=None, engine=None)]}
+
         def look(source, quant=None, opener=None):
             key = f"{source}:{quant}" if quant else source
             if key not in answers:
@@ -344,6 +350,10 @@ class TestPage(unittest.TestCase):
             self.assertEqual((no["verdict"]["ok"], "models" in no), (False, False))
             no = get("/api/look?source=someone/Gemma-GGUF&quant=Q4_K_M")      # (no Gemma 4 engine on this PC)
             self.assertEqual(no["verdict"]["problems"], ["the MoE engine doesn't run on this PC's GPU"])
+            there = get("/api/look?source=/m")                                       # (a folder: its models to pick)
+            self.assertEqual(("models" in there, [(f["name"], f["ok"], f["problems"]) for f in there["verdict"]["files"]]),
+                             (False, [("qwen3", True, []), ("later", None, []),
+                                      ("gemma", False, ["the MoE engine doesn't run on this PC's GPU"])]))
             got = get("/api/look?source=someone/Qwen3-30B-A3B-GGUF&quant=Q4_K_M")
             self.assertEqual((got["index"], [m["id"] for m in got["models"]]), (1, ["qwen", "add"]))
             m = got["models"][1]
@@ -388,6 +398,28 @@ class TestPage(unittest.TestCase):
             r.end()
             self.assertIsNone(r.error)
             self.assertEqual(r.result, (tmp, None))
+
+    def test_a_model_of_the_folder_shown_is_picked(self):
+        """The models in the folder shown: only one of those listed, and that can run, is an answer."""
+        row = {"where": "", "size_gb": 1.0, "files": 1, "family": "moe", "engine": "MoE engine", "problems": []}
+        there = {"folder": "/m", "partial": False, "note": "", "models": [
+            dict(row, name="mine", path="/m/mine.gguf", ok=True), dict(row, name="later", path="/m/later.gguf", ok=None),
+            dict(row, name="half", path="/m/half.gguf", ok=False, problems=["it is incomplete"])]}
+
+        def body():
+            S.step(5, "the model")
+            return S.UI.locate("The model is not on this PC", ["It is not there."], "Download it (29 GB)", there=there)
+
+        r = Run(body)
+        q = r.state(lambda s: s["question"] is not None)["question"]
+        self.assertEqual(q["there"], there)
+        post = lambda v: call(r.url, "POST", "/api/answer", {"id": q["id"], "value": v}, r.token)[0]  # noqa: E731
+        for no in ({"model": "/m/half.gguf"}, {"model": "/etc/passwd"}, {"model": ["/m/mine.gguf"]}, {}, {"whole": True}):
+            self.assertEqual(post(no), 409, no)
+        self.assertEqual(post({"model": "/m/mine.gguf", "more": 1}), 200)
+        r.end()
+        self.assertIsNone(r.error)
+        self.assertEqual(r.result, {"model": "/m/mine.gguf"})
 
     def test_the_whole_pc_searched_when_offered_and_asked(self):
         def body():
