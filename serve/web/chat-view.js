@@ -508,6 +508,8 @@ class Answer extends Component {
     // (a later stretch's clock and tokens count from where it began)
     const o = (ph) => ({
       streaming, show: P.show, level: lv && lv.id !== "none" ? lv : null,
+      // (its reader is back in the reasoning: the chat doesn't follow the answer down and take it away from them)
+      stay: () => { chatView.follow = false; },
       live: tok && {tokens: tok.n - (ph.p._n0 || 0), rate: tok.rate,
                     secs: (ph.p._t0 || m._th0) ? (performance.now() - (ph.p._t0 || m._th0)) / 1000 : null},
       reading: reading ? {tokens: live.prompt_total || live.prompt_tokens,

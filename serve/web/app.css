@@ -391,7 +391,8 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .trace { display: flex; flex-direction: column; padding: 2px 18px 14px 14px; }
 .think-card:not(.is-live) .trace { padding-top: 14px; }
 /* (live, one fixed height: the text scrolls inside it and follows the last line, so the page never moves while it thinks;
-   where it is stays on top, the lines going under it fade out; the scrollbar shows on hover) */
+   where it is stays on top, the lines going under it fade out; the scrollbar shows on hover.  It stays so after the
+   thinking when its reader was scrolled up in it) */
 .think-card.is-live .trace { display: block; height: 272px; overflow-y: auto; overscroll-behavior: contain; }
 .think-card.is-live .trace:not(:hover) { scrollbar-color: transparent transparent; }
 .think-card.is-live .trace-sum { position: sticky; top: -2px; z-index: 2; background: var(--st-card); }

@@ -1,7 +1,8 @@
 // serve/web/trace.js - an answer's reasoning as a trace: its steps (a paragraph each) on a vertical rail, the MCP tool
 // calls it made as square nodes where it made them.  While the model thinks, a live card of one fixed height: its clock,
 // and its last steps scrolling inside it, the one being written at the bottom.  The whole list, which runs to hundreds
-// of steps on a long think, is drawn only while the reader scrolls back up in it.
+// of steps on a long think, is drawn only while the reader scrolls back up in it - and if the thinking ends then, the card
+// stays as it is under their eyes until they close it.
 // Afterwards a capsule: "Thought for 4 min", at most 8 marks standing for the whole reasoning (a square at a tool call),
 // and the true numbers; opened, the trace - its first and last steps, each tool call with the steps around it, and the
 // runs in between folded into one row that opens the whole run at once.  Painted in place (chat-view.js' Answer), its rows
@@ -363,30 +364,36 @@ const levelHtml = (lv) => lv ? `<span class="think-lv"><svg class="gauge" viewBo
 
 // ------------------------------------------------------------------ the whole of it
 // The reader's choices for each stretch of an answer's reasoning (open, the live card's steps hidden, the runs opened),
-// for this visit
+// for this visit; stay: the thinking ended while they were reading back in its card
 const VIEW = new WeakMap();
 export const viewOf = (m, k = 0) => {
   let vs = VIEW.get(m);
   if (!vs) VIEW.set(m, vs = []);
-  return vs[k] || (vs[k] = {open: false, hide: null, runs: new Set()});
+  return vs[k] || (vs[k] = {open: false, stay: false, hide: null, runs: new Set()});
 };
 const LIVE_CHARS = 6000;              // while it follows the last line, the live card draws about this much of the reasoning
 
 // el: a .think box, ph: the stretch it shows (phasesOf).  o: {streaming, level ({id, name} or null), live ({tokens, rate, secs} while it thinks),
-// reading ({tokens, pct} while the prompt is read), loading ({pct} while the model loads for it), show (P.show: the live card's steps shown by default)}.
+// reading ({tokens, pct} while the prompt is read), loading ({pct} while the model loads for it), show (P.show: the live card's steps shown by default),
+// stay (called once, when the thinking ends under a reader scrolled up in its card)}.
 // Returns the state it drew: "", "wait", "live", "cap" or "open".
 export function paintTrace(el, m, o, ph) {
   const v = viewOf(m, ph.k), mine = phaseTools(m, ph), hasTools = mine.length > 0;
   const thinking = o.streaming && openPhase(m, ph) && !m.error;
   // (stopped in this stretch, before it wrote anything after it)
   const stopped = !!m.stopped && openPhase(m, ph);
+  if (thinking) v.stay = false;
+  else if (el.dataset.state === "live" && el._rail._follow === false && !el.lastChild.classList.contains("is-hidden")) {
+    v.stay = true;
+    if (o.stay) o.stay();
+  }
   const state = ph.r1 <= ph.r0 && !hasTools ? (thinking && ph.k === 0 && !(m.tools || []).length ? "wait" : "")
-    : thinking ? "live" : v.open ? "open" : "cap";
+    : thinking ? "live" : v.open || v.stay ? "open" : "cap";
   if (!el._built) {
     el._built = true;
     el.innerHTML = `<button type="button" class="think-cap" aria-expanded="false"></button>` +
       `<div class="think-card"><div class="think-head"></div><div class="trace" role="list"></div></div>`;
-    const rail = el.querySelector(".trace");
+    const rail = el._rail = el.querySelector(".trace");
     rail.addEventListener("scroll", () => {
       rail.classList.toggle("is-top", rail.scrollTop < 2);
       if (Math.abs(rail.scrollTop - (rail._top || 0)) < 2) return;   // (the scroll it made itself)
@@ -472,29 +479,29 @@ export function paintTrace(el, m, o, ph) {
     if (had) { const b = head.querySelector(`[data-think="${had}"]`); if (b) b.focus({preventScroll: true}); }
   }
   if (head._stats !== stats) { head._stats = stats; head.querySelector(".think-head__stats").innerHTML = stats; }
-  card.classList.toggle("is-live", state === "live");
+  card.classList.toggle("is-live", state === "live" || v.stay);
   if (card.classList.contains("is-hidden")) { sync(rail, []); return state; }
 
   const rows = [];
   let hold = null;
-  if (state === "live") {
+  if (state === "live" || v.stay) {
     // where it is, then its last steps in full, the one being written at the bottom: the card keeps one height (app.css)
     // and the text scrolls inside it, following the last line - a new step, a long one, a tool call never move the page.
     // Scrolled up by the reader, every step from the first, until they are back at the bottom
     const L = o.live || {}, nSteps = items.filter((x) => x[0] === "s").length;
     let from = items.length, chars = 0;
-    if (rail._follow === false) from = 0;
+    if (rail._follow === false || v.stay) from = 0;
     while (from > 0 && items.length - from < 12 && chars < LIVE_CHARS) { const x = items[--from]; if (x[0] === "s") chars += x[2] - x[1]; }
     // (the earlier steps come in above: what the reader is on stays where it is)
     if (rail._cut && !from && rail.children[1]) hold = {key: rail.children[1].dataset.key, top: rail.children[1].getBoundingClientRect().top};
     rail._cut = from > 0;
     rail._draw = () => paintTrace(el, m, o, phasesOf(m)[ph.k] || ph);
-    rows.push({key: "sum", sig: from ? "sum" : "sum0", text: [`Step ${fmt(Math.max(1, nSteps))}`, L.tokens ? `${ktok(L.tokens)} tokens` : null,
+    rows.push({key: "sum", sig: from ? "sum" : "sum0", text: v.stay ? `${fmt(nSteps)} step${nSteps === 1 ? "" : "s"}` : [`Step ${fmt(Math.max(1, nSteps))}`, L.tokens ? `${ktok(L.tokens)} tokens` : null,
                                               L.rate ? `${fmt(L.rate, L.rate < 10 ? 1 : 0)} tok/s` : null].filter(Boolean).join(" · "),
                html: `<div class="trace-row trace-sum" role="listitem"><span class="trace-node"><i></i></span><div class="trace-text num"></div></div>`});
     items.slice(from).forEach((x, i, shown) => {
       if (x[0] === "t") rows.push(toolRow(m, x[1]));
-      else rows.push(stepRow(`s${x[1]}`, i === shown.length - 1 && !o.reading ? "is-now" : "is-full", r.slice(x[1], x[2])));
+      else rows.push(stepRow(`s${x[1]}`, i === shown.length - 1 && !o.reading && !v.stay ? "is-now" : "is-full", r.slice(x[1], x[2])));
     });
     if (o.reading) {
       const rd = o.reading;
@@ -528,6 +535,8 @@ export function paintTrace(el, m, o, ph) {
       }
       i = j;
     }
+  }
+  if (state === "open") {
     // (the errors, the stop and the answer being written belong to the last stretch)
     const secs = ph.secs != null ? secondsText(ph.secs) : null;
     const end = ph.last && m.error ? ["error", `Cut off${secs ? ` after ${secs}` : ""}`] : ph.last && m.stopped ? ["stop", `Stopped${secs ? ` after ${secs}` : ""}`]
@@ -543,7 +552,11 @@ export function paintTrace(el, m, o, ph) {
       const row = rail.querySelector(`[data-key="${hold.key}"]`), by = row ? row.getBoundingClientRect().top - hold.top : 0;
       if (Math.abs(by) >= 1) rail.scrollTop += by;
     }
-  } else { rail._follow = true; rail._cut = false; }
+  } else {
+    rail._follow = true;
+    rail._cut = false;
+    if (v.stay) rail.classList.toggle("is-top", rail.scrollTop < 2);
+  }
   return state;
 }
 // a click inside the reasoning's box: open or close it, hide the live steps, open a folded run.  Returns where the
@@ -552,7 +565,7 @@ export function traceClick(e, m, el) {
   const v = viewOf(m, +(el.dataset.ph || 0)), b = e.target.closest("[data-think], [data-run], .think-cap");
   if (!b || !el.contains(b)) return null;
   if (b.classList.contains("think-cap")) { v.open = true; return "[data-think=close]"; }
-  if (b.dataset.think === "close") { v.open = false; return ".think-cap"; }
+  if (b.dataset.think === "close") { v.open = v.stay = false; return ".think-cap"; }
   if (b.dataset.think === "hide") { v.hide = !b.closest(".think-card").classList.contains("is-hidden"); return "[data-think=hide]"; }
   const i = +b.dataset.run;
   v.runs.add(i);
