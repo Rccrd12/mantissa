@@ -502,6 +502,17 @@ class OnLlama(unittest.TestCase):
         self.assertEqual(target("--mmproj", "m", "--fit-target", "2048"), "2048")   # (the config's own)
         self.assertIsNone(target("--mmproj", "m", "--fit", "off"))
 
+    def test_its_threads_in_a_container(self):
+        def threads(most, *more):
+            exe, args, *rest = self.engine.spawn
+            with mock.patch.object(self.engine, "spawn", (exe, args + list(more), *rest)), \
+                    mock.patch.object(L.cpu_limit, "threads", return_value=most):
+                cmd = self.engine.command()
+            return cmd[cmd.index("--threads") + 1] if "--threads" in cmd else None
+        self.assertIsNone(threads(None))                              # (no limit: llama.cpp's own choice)
+        self.assertEqual(threads(15), "15")
+        self.assertEqual(threads(15, "--threads", "20"), "20")        # (the config's own)
+
     def test_a_context_change(self):
         self.svc.set_context(8192)
         for _ in range(200):

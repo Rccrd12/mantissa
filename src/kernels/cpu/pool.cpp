@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include "strata/platform/cpu_limit.hpp"
 #include "strata/platform/cpu_relax.hpp"
 #include "strata/platform/cpu_rest.hpp"
 #include "strata/platform/cpu_threads.hpp"
@@ -253,6 +254,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     const std::vector<int> cores = physical_cores(true);
     n_ = n_workers > 0 ? n_workers : strata::platform::pool_workers(strata::platform::cpu_cores());
     if (n_ < 1) n_ = 1;
+    if (n_workers <= 0) n_ = strata::platform::within_cpu_limit(n_);   // (a container's share of the CPU)
     scratch_.resize((size_t) n_);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);

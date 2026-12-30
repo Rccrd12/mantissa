@@ -897,6 +897,13 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(plain.get("CUDA_VISIBLE_DEVICES"), os.environ.get("CUDA_VISIBLE_DEVICES"))
         self.assertEqual(plain.get("CUDA_DEVICE_ORDER"), os.environ.get("CUDA_DEVICE_ORDER"))
 
+    def test_mistrals_threads_in_a_small_container(self):
+        from serve.server import child_env
+        cfg = {"exe": "/b/mantissa-nemochonk", "env": {"NEMO_CPU_THREADS": "8"}}      # (what the setup writes)
+        for most, given, want in ((None, "8", "8"), (15, "8", "8"), (3, "8", "3"), (3, "6", "6")):
+            with self.subTest(most=most, given=given), unittest.mock.patch.object(S.cpu_limit, "threads", return_value=most):
+                self.assertEqual(child_env(dict(cfg, env={"NEMO_CPU_THREADS": given}))["NEMO_CPU_THREADS"], want)
+
 
 class RecordingPrompt(MockEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -2416,6 +2423,9 @@ class CpuVision(unittest.TestCase):
 
     def test_threads_follow_the_cores(self):
         cfg = {"exe": "mantissa-vision", "mmproj": "m.gguf", "model": "t.gguf"}
+        limit = unittest.mock.patch.object(S.cpu_limit, "threads", return_value=None)   # (these tests may run in a container)
+        most = limit.start()
+        self.addCleanup(limit.stop)
         for cores, threads in ((2, 4), (4, 4), (6, 4), (8, 6), (12, 9), (16, 12), (24, 16), (64, 16)):
             with self.subTest(cores=cores), unittest.mock.patch.dict(
                     sys.modules, psutil=unittest.mock.Mock(cpu_count=lambda logical=True, n=cores: n if not logical else n * 2)):
@@ -2423,6 +2433,8 @@ class CpuVision(unittest.TestCase):
                 self.assertEqual(v.args[v.args.index("--threads") + 1], str(threads))
         with unittest.mock.patch.dict(sys.modules, psutil=None):    # (not installed: mantissa-vision's own 4)
             self.assertNotIn("--threads", S.Vision(S.cpu_vision(cfg), start=False).args)
+            most.return_value = 2                                   # (a container with fewer CPUs)
+            self.assertEqual(S.cpu_vision(cfg)["threads"], 2)
         self.assertEqual(S.cpu_vision(dict(cfg, threads=5))["threads"], 5)     # (the config's own stays)
 
 

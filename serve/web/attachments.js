@@ -75,6 +75,14 @@ export function Viewer() {
 
 // ------------------------------------------------------------------ a sent message's pictures: a grid of thumbnails
 const GRID_MAX = 8;   // past this many, the last tile says how many more the viewer holds
+// size a standalone <video> to its real aspect ratio within 260x260 so the <button> wraps tightly with no empty band
+function fitSingleVideo(e) {
+  const v = e.currentTarget, w = v.videoWidth, h = v.videoHeight;
+  if (!w || !h) return;
+  const s = Math.min(260 / w, 260 / h, 1);
+  v.style.width = `${Math.round(w * s)}px`;
+  v.style.height = `${Math.round(h * s)}px`;
+}
 export function PictureGrid({items}) {
   if (!items.length) return null;
   const one = items.length === 1;
@@ -83,7 +91,7 @@ export function PictureGrid({items}) {
   return html`<div class=${`pics${one ? " pics--one" : ""}`} style=${`--pics-cols:${cols}`}>
     ${shown.map((a, k) => html`<button type="button" class="pics__tile" aria-label=${`Open ${a.name || "picture"}`} title=${a.name}
         onClick=${() => openViewer(items, k)}>
-        ${a.kind === "video" ? html`<video src=${a.url} preload="metadata" muted></video><span class="pics__play" aria-hidden="true"></span>`
+        ${a.kind === "video" ? html`<video src=${a.url} preload="metadata" muted onLoadedMetadata=${one ? fitSingleVideo : undefined}></video><span class="pics__play" aria-hidden="true"></span>`
                              : html`<img src=${a.url} alt="" loading="lazy" decoding="async"/>`}</button>`)}
     ${more ? html`<button type="button" class="pics__tile pics__more" aria-label=${`Open the other ${more}`}
         onClick=${() => openViewer(items, shown.length)}>

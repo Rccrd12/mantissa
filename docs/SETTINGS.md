@@ -113,6 +113,8 @@ GPU) measures the decode speed with a few values of the settings that depend on 
 - **Inkling and Mistral 5 Nano:** the CPU threads (`--threads`, `--cpu-threads`).
 - **A model on llama.cpp:** by itself, see [below](#a-model-on-llamacpp).
 
+In a container with fewer CPUs than the computer, every engine counts only the container's.
+
 Each value is measured beside the default, prompt by prompt, the two taking turns at going first. A value is kept only when it beats the default in every
 check, by more than 3%, and the gain is not noise. The defaults' side runs as the engine runs for you, its own PCIe share
 included. A PC that writes under 32 tok/s gets shorter answers, so a tuning takes about 5 minutes at 60 tok/s and 12 at 8.

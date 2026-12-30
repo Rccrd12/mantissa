@@ -21,6 +21,7 @@ import {SettingsDialog} from "./settings.js";
 import {MonitorPage} from "./monitor.js";
 import {PreviewPane, previewOpen} from "./preview.js";
 import {ModelsPage} from "./models.js";
+import {notifyClicked} from "./notify.js";
 
 applyTheme();
 applyScheme();
@@ -193,5 +194,8 @@ window.mantissa = {S, chatView};   // for a look from the browser's console
 window.mantissaApp = {
   downloaded(name, show) {
     toast("success", "Saved to Downloads", name, 6000, {label: "Show in folder", run: () => { location.href = show; }});
+  },
+  notifyClicked(tag) {
+    notifyClicked(tag);
   },
 };

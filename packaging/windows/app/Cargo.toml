@@ -23,10 +23,14 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39" # (Tauri's own: the page's notifications, allowed in WebView2's profile)
 windows = { version = "0.62", features = [
+  "Data_Xml_Dom",
+  "Foundation",
+  "UI_Notifications",
   "Win32_Foundation",
   "Win32_Security",
   "Win32_System_Console",
   "Win32_System_JobObjects",
+  "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

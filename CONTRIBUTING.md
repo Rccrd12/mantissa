@@ -41,6 +41,8 @@ of its log (the `.log` next to your config).
 - **Base it on `main`** and keep it to one topic.
 - **Measure before and after** on your hardware, same harness, and put the numbers in the description. If the output
   changes (it can: which expert runs on the CPU or the GPU changes the last bits), say so.
+  A gain under about 10% is easily the PC's own noise: run the two versions in turn, at least five times each, and let
+  `bench/ab_judge.py` say whether it is a gain. `--plan 4` says how many runs a 4% gain takes.
 - **New settings** are off or at today's behaviour by default unless measured better, with a row in
   [docs/SETTINGS.md](docs/SETTINGS.md).
 - **Text in the app** (a setting's description, a tooltip, a toast) is short and plain: the rules are in
