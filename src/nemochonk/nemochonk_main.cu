@@ -1994,50 +1994,76 @@ struct Engine : RowBufs {
         // the expert cache: what --cache-gb asks, else the free VRAM less a margin (NEMO_VRAM_MARGIN_GB, 0.75 GB by
         // default: the desktop and other apps' share of the card, which Windows would otherwise page out)
         size_t fr = 0, tot = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
-        size_t margin = 768ull << 20;
-        if (const char* v = std::getenv("NEMO_VRAM_MARGIN_GB")) margin = (size_t) (std::max(0.25, std::atof(v)) * 1073741824.0);
-        size_t want = cache_gb >= 0 ? (size_t) (cache_gb * 1073741824.0) : (fr > margin ? fr - margin : (size_t) 0);
-        want = std::min<size_t>(want, fr > (256ull << 20) ? fr - (256ull << 20) : (size_t) 0);
-        places = nemo::deal_places(sizes, want);
-        CK(cudaMalloc(&slots, std::max<size_t>(places.at.back(), 1)));
-        if (env_on("NEMO_KV_SLOTS", tok.on))
-            for (Layer& l : L) {
-                if (l.mixer != Mixer::Mqa) continue;
-                for (const auto& [to, w] : {std::pair(l.Kc, head), std::pair(l.Vc, head), std::pair(l.IKc, idx_dim)}) {
-                    if (max_ctx <= KV_FIRST) break;
-                    const size_t row = (size_t) w * 2, first = (KV_FIRST * row + 255) / 256 * 256;
-                    const nemo::Places in = nemo::deal_places(sizes, max_ctx * row - first);
-                    for (int i = 0; i < in.n(); ++i) {
-                        slot_at.push_back((uint8_t*) to + first + in.at[i]);
-                        slot_cls.push_back(in.cls[i]);
-                        slot_row.push_back((int) ((first + in.at[i]) / row));
+        const auto deal = [&] {
+            if (slots) CK(cudaFree(slots));   // (dealt again: see below)
+            slots = nullptr;
+            slot_at.clear(), slot_cls.clear(), slot_row.clear();
+            CK(cudaMemGetInfo(&fr, &tot));
+            size_t margin = 768ull << 20;
+            if (const char* v = std::getenv("NEMO_VRAM_MARGIN_GB")) margin = (size_t) (std::max(0.25, std::atof(v)) * 1073741824.0);
+            size_t want = cache_gb >= 0 ? (size_t) (cache_gb * 1073741824.0) : (fr > margin ? fr - margin : (size_t) 0);
+            want = std::min<size_t>(want, fr > (256ull << 20) ? fr - (256ull << 20) : (size_t) 0);
+            places = nemo::deal_places(sizes, want);
+            CK(cudaMalloc(&slots, std::max<size_t>(places.at.back(), 1)));
+            if (env_on("NEMO_KV_SLOTS", tok.on))
+                for (Layer& l : L) {
+                    if (l.mixer != Mixer::Mqa || !l.Kc) continue;
+                    for (const auto& [to, w] : {std::pair(l.Kc, head), std::pair(l.Vc, head), std::pair(l.IKc, idx_dim)}) {
+                        if (max_ctx <= KV_FIRST) break;
+                        const size_t row = (size_t) w * 2, first = (KV_FIRST * row + 255) / 256 * 256;
+                        const nemo::Places in = nemo::deal_places(sizes, max_ctx * row - first);
+                        for (int i = 0; i < in.n(); ++i) {
+                            slot_at.push_back((uint8_t*) to + first + in.at[i]);
+                            slot_cls.push_back(in.cls[i]);
+                            slot_row.push_back((int) ((first + in.at[i]) / row));
+                        }
                     }
                 }
+            kv_slots = (int) slot_at.size();
+            slot_shut.assign(kv_slots, 0);
+            for (int i = 0; i < places.n(); ++i) {
+                slot_at.push_back(slots + places.at[i]);
+                slot_cls.push_back(places.cls[i]);
             }
-        kv_slots = (int) slot_at.size();
-        slot_shut.assign(kv_slots, 0);
-        for (int i = 0; i < places.n(); ++i) {
-            slot_at.push_back(slots + places.at[i]);
-            slot_cls.push_back(places.cls[i]);
+            n_slots = (int) slot_at.size();
+            slot_key.assign(n_slots, -1);
+            slot_used.assign(n_slots, 0);
+        };
+        deal();
+        const int longest = PMAX, most_rows = group_rows_cfg;
+        if (lending) {
+            const auto fit = [&] {
+                const int most = std::max(1, places.n() * 3 / 4);   // (a pass keeps a quarter of the cache at least)
+                ring_most = std::max(n_expert, RING_FEW);
+                while (ring_most > RING_FEW && slots_for(PMAX) > most) ring_most = std::max(RING_FEW, ring_most - 32);
+                // (then shorter passes, down to 2,048 tokens; an expert's products on fewer rows; shorter passes again)
+                while (slots_for(PMAX) > most && PMAX > rows_cfg) {
+                    if (PMAX <= 2048 && group_rows_cfg > rows_cfg) group_rows_cfg = std::max(rows_cfg, group_rows_cfg / 2);
+                    else PMAX /= 2;
+                }
+            };
+            fit();
+            // (a context whose attention caches leave less than that, 256K on 8 GB: the MTP head gives up its own. With it a
+            // text of 258,564 tokens was read in 378 s instead of 232, in passes of 1,024 instead of 4,096, and written no faster)
+            if (mtp && slots_for(PMAX) > places.n()) {
+                std::fprintf(stderr, "nemochonk: MTP off: with a context of %d its memory leaves too little VRAM to read a prompt\n",
+                             max_ctx);
+                mtp = false;
+                for (__half** c : {&L[mtp_li].Kc, &L[mtp_li].Vc, &L[mtp_li].IKc}) {
+                    CK(cudaFree(*c));
+                    *c = nullptr;
+                }
+                if (tok.on) tok.logits_g = dalloc((size_t) GRAPH_T * n_vocab);   // (tok_init's, without the head's)
+                PMAX = longest, group_rows_cfg = most_rows;
+                deal();
+                fit();
+            }
         }
-        n_slots = (int) slot_at.size();
         if (places.n() < n_used) die("VRAM for " + std::to_string(n_slots) + " experts, a token needs " + std::to_string(n_used) +
                                   " (free " + std::to_string(fr >> 20) + " MB)");
-        slot_key.assign(n_slots, -1);
-        slot_used.assign(n_slots, 0);
         if (lending) {
-            const int most = std::max(1, places.n() * 3 / 4);   // (a pass keeps a quarter of the cache at least)
-            const int longest = PMAX;
-            ring_most = std::max(n_expert, RING_FEW);
-            while (ring_most > RING_FEW && slots_for(PMAX) > most) ring_most = std::max(RING_FEW, ring_most - 32);
-            // (then shorter passes, down to 2,048 tokens; an expert's products on fewer rows; shorter passes again)
-            while (slots_for(PMAX) > most && PMAX > rows_cfg) {
-                if (PMAX <= 2048 && group_rows_cfg > rows_cfg) group_rows_cfg = std::max(rows_cfg, group_rows_cfg / 2);
-                else PMAX /= 2;
-            }
-            // (a context whose attention caches leave less than that, 256K on 8 GB: the whole of it to a pass, and of the rows
-            // that fit those with the longest pass, as an expert is copied once a pass)
+            // (still less: the whole of it to a pass, and of the rows that fit those with the longest pass, as an expert is
+            // copied once a pass)
             if (slots_for(PMAX) > places.n()) {
                 int pass = PMAX, rows = rows_cfg;
                 for (int r = rows_cfg, best = 0; r >= std::min(rows, ROWS_LEAST); r /= 2) {

@@ -79,7 +79,7 @@ A novel in Italian (I promessi sposi) and this project's sources, cut to each le
 - `GSQ-RCO IQ2_XXS` was asked up to 64K: 14 of 14 at 16K, 32K and 64K.
 - These are facts to find again, one at a time. They don't say how well the model reasons over a whole long text.
 - The setup starts the model at 64K. Up to 2.2.1 it was 32K, because of AtomicChat's `IQ2_XXS`, which on 18 December didn't find the first file of a long text again at 32K and 64K, in Mantissa or in llama.cpp.
-- At 256K the attention's cache leaves little of 8 GB of VRAM. Up to 2.2.1 the engine doesn't start there with the MTP; after it, it reads the prompt in shorter passes. On the sources, with `Gyro-S`, the first word took 378 s with the MTP and 232 s without, one run each: at that length turn Drafting off.
+- At 256K the attention's cache leaves little of 8 GB of VRAM. Up to 2.2.1 the engine doesn't start there with the MTP: turn Drafting off. After it, the engine leaves the MTP out by itself and the log says so. With `Gyro-S`, a text of 258,564 tokens was read in 232 s without the MTP and in 378 s with it in shorter passes, one run each.
 
 How it runs: the experts the GPU's cache holds run there, the others on the CPU from RAM (the CPU lane), and the cache keeps the most picked. The prompt goes in passes of up to 8,192 tokens, each expert run once for all the tokens that picked it. A generated token's fixed work is replayed from CUDA graphs.
 
@@ -174,7 +174,7 @@ AtomicChat's GGUFs leave out the model's MTP head, which guesses the next three 
 
 It guesses up to two tokens a step, only while the head gives its guess a probability of 0.85 or more, and among the vocabulary's first 32,768 rows. After 4 steps in a row that gave one token the head rests. More guesses don't pay here: the tokens a step checks pick their own experts, and the CPU computes most of them.
 
-The setup turns it on, and Drafting on the Models page turns it off. By hand it is off unless `--mtp` is given. On an RTX 50 it no longer makes writing faster: on the laptop, `Gyro-S` at a 64K context wrote six answers of up to 300 tokens at 72.7 and 73.4 tok/s with it, and at 73.7 without (2026-12-29).
+The setup turns it on, and Drafting on the Models page turns it off. By hand it is off unless `--mtp` is given. On an RTX 50 it no longer makes writing faster: on the laptop, `Gyro-S` at a 64K context wrote six answers of up to 300 tokens at 72.7 and 73.4 tok/s with it, and at 73.7 without (2026-12-29). Where a long context leaves too little VRAM to read a prompt with it, the engine turns it off by itself.
 
 ## Settings
 
