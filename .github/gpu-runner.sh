@@ -7,6 +7,7 @@
 # one hour and only registers a runner.  The runner goes on in the background once the terminal is closed, and stops with
 # the machine: destroy the machine when the work is done, then take the runner off the same page.
 set -euo pipefail
+main() {                     # (read whole before it runs: piped into bash, a command that reads its input would eat the rest)
 TOKEN=${1:?the token from Settings > Actions > Runners > New self-hosted runner}
 URL=https://github.com/Rccrd12/mantissa
 DIR=$HOME/actions-runner
@@ -24,16 +25,26 @@ echo "$GPU, $RAM GB of RAM, $DISK GB free"
 
 export DEBIAN_FRONTEND=noninteractive RUNNER_ALLOW_RUNASROOT=1
 if [ "$(id -u)" = 0 ]; then
-  { apt-get update -qq && apt-get install -y -qq curl git tar ca-certificates; } > /tmp/gpu-runner-apt.log 2>&1 || fail "apt-get, see /tmp/gpu-runner-apt.log"
+  echo "What it needs ..."
+  timeout 300 bash -c 'apt-get update -qq && apt-get install -y -qq curl git tar ca-certificates' > /tmp/gpu-runner-apt.log 2>&1 || fail "apt-get, see /tmp/gpu-runner-apt.log"
 fi
 mkdir -p "$DIR"
 cd "$DIR"
-if [ ! -x config.sh ]; then
-  V=$(curl -fsSIL -o /dev/null -w '%{url_effective}' https://github.com/actions/runner/releases/latest | sed 's#.*/v##')
+if [ ! -f .unpacked ]; then
+  V=$(curl -fsSIL -m 60 --retry 3 -o /dev/null -w '%{url_effective}' https://github.com/actions/runner/releases/latest | sed 's#.*/v##')
   [[ $V =~ ^[0-9.]+$ ]] || fail "GitHub did not say which runner is the latest"
-  echo "GitHub's runner $V ..."
-  curl -fsSL "https://github.com/actions/runner/releases/download/v$V/actions-runner-linux-x64-$V.tar.gz" | tar xz || fail "the runner did not download"
-  if [ "$(id -u)" = 0 ]; then ./bin/installdependencies.sh > /tmp/gpu-runner-deps.log 2>&1 || fail "the runner's libraries, see /tmp/gpu-runner-deps.log"; fi
+  echo "GitHub's runner $V, about 200 MB:"
+  # (a download under 100 KB/s for 20 s is started again)
+  curl -fL --progress-bar --connect-timeout 20 --speed-limit 100000 --speed-time 20 --retry 5 --retry-all-errors -o runner.tar.gz \
+    "https://github.com/actions/runner/releases/download/v$V/actions-runner-linux-x64-$V.tar.gz" || fail "the runner did not download"
+  tar xzf runner.tar.gz || fail "the runner's archive is broken"
+  rm runner.tar.gz
+  touch .unpacked
+fi
+if [ ! -f .runner ] && [ "$(id -u)" = 0 ]; then
+  echo "Its libraries ..."
+  timeout 300 ./bin/installdependencies.sh > /tmp/gpu-runner-deps.log 2>&1 ||
+    { tail -5 /tmp/gpu-runner-deps.log; echo "WARNING: its libraries did not install, trying without"; }
 fi
 NAME=$(echo "$GPU" | sed 's/NVIDIA //; s/GeForce //' | tr -c 'A-Za-z0-9\n' '-')-$(hostname | cut -c1-12)
 [ -f .runner ] || ./config.sh --unattended --replace --url "$URL" --token "$TOKEN" --name "$NAME" --labels gpu ||
@@ -51,3 +62,5 @@ for _ in $(seq 30); do
 done
 tail -5 runner.log
 fail "the runner did not start, its last lines are above"
+}
+main "$@" < /dev/null
