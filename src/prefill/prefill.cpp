@@ -26,6 +26,7 @@
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/platform/cpu_limit.hpp"
 #include "strata/prefill/cpu_share.hpp"
 #include "strata/prefill/failure.hpp"
 #include "strata/prefill/gemm.hpp"
@@ -816,7 +817,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     if (!m.stager) {
         m.stager = std::make_unique<Stager>();
         m.stager->from = src;
-        const int hw = (int) std::thread::hardware_concurrency();
+        const int hw = strata::platform::cpus();
         if (!m.stager->init((size_t) MAXBLOB(), std::max(2, std::min(4, hw / 4))))   // D-5: the host copy threads
             ok = false;
     }
