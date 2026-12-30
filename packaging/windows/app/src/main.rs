@@ -216,7 +216,7 @@ fn window(h: &AppHandle, test: bool) -> tauri::Result<WebviewWindow> {
         .min_inner_size(420.0, 520.0)
         .background_color(tauri::window::Color(0x0f, 0x0f, 0x0f, 255))
         .visible(false)
-        .initialization_script("window.__mantissaNativeNotify = true;")
+        .initialization_script("window.__mantissaNotifyUrl = 'http://tauri.localhost/action/notify';")
         .on_navigation(allowed)
         .on_new_window(|url, _| {
             outside(&url);

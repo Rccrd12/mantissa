@@ -6,7 +6,7 @@ import {emit, toast} from "./state.js";
 
 // (Mantissa for Windows' window, not a browser: it has no address bar to allow a page's notifications from)
 const inWindow = () => !!(window.chrome && window.chrome.webview);
-const nativeNotify = () => inWindow() && !!window.__mantissaNativeNotify;
+const nativeNotify = () => inWindow() && typeof window.__mantissaNotifyUrl === "string" && !!window.__mantissaNotifyUrl;
 const openByTag = new Map();
 
 // (a phone's browser shows them only through a service worker; a plain http address other than this PC's, never)
@@ -35,7 +35,7 @@ export function notify(title, body, tag, open) {
     const k = String(tag || "");
     if (open) openByTag.set(k, open);
     const q = new URLSearchParams({title: String(title || ""), body: String(body || ""), tag: k});
-    location.href = `http://tauri.localhost/action/notify?${q}`;
+    location.href = `${window.__mantissaNotifyUrl}?${q}`;
     return;
   }
   try {
