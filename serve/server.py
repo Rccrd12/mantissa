@@ -94,6 +94,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.read_ahead import ReadAhead  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
+import cpu_limit  # noqa: E402  (tools/) the CPUs a container leaves this process
 import engine_choice  # noqa: E402  (tools/) a model on its own engine, or on llama.cpp picked in its place
 import llamacpp as llama_release  # noqa: E402  (tools/) llama.cpp's release: what is installed, newer ones
 import mantissa_names  # noqa: E402  (tools/) the settings' names users see (MANTISSA_*) and the older ones the code reads
@@ -2291,7 +2292,8 @@ def cpu_vision_threads() -> int | None:
         cores = psutil.cpu_count(logical=False)
     except Exception:  # noqa: BLE001 - psutil is optional
         cores = None
-    return max(4, min(16, cores * 3 // 4)) if cores else None
+    n, most = max(4, min(16, cores * 3 // 4)) if cores else None, cpu_limit.threads()
+    return min(n or 4, most) if most else n             # (a container's share of the CPU)
 
 
 def cpu_vision(vcfg: dict) -> dict:
@@ -2481,6 +2483,9 @@ def child_env(cfg: dict) -> dict:
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    most = cpu_limit.threads()                         # (the setup's 8 threads for Mistral 5 Nano, in a small container)
+    if most and is_nemochonk_engine(cfg) and env.get("NEMO_CPU_THREADS") == "8":
+        env["NEMO_CPU_THREADS"] = str(min(8, most))
     return env
 
 

@@ -961,7 +961,7 @@ def demo_body(fast: float = 1.0):
     nap(1.0)
     S.ok("Python 3.12.10 (C:\\Users\\you\\AppData\\Local\\Programs\\Mantissa\\python)")
     nap(.4)
-    S.ok("RAM: 31 GB, 16 GB available now - it runs with 32 GB; more RAM keeps more experts close and is faster")
+    S.ok("RAM: 31 GB, 16 GB available now - more RAM keeps more experts close and is faster")
     nap(.4)
     S.ok("CPU: Intel(R) Core(TM) Ultra 9 285H (AVX2, 16 threads)")
     nap(.4)
