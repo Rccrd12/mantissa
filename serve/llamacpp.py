@@ -15,9 +15,13 @@ import secrets
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+import cpu_limit  # noqa: E402  (tools/) the CPUs a container leaves this process
 
 FIT_TARGET_MIB = 256      # the VRAM left free beside the image encoder's own (LlamaEngine.command)
 CACHE_RAM_MIB = 2048                    # the RAM kept for earlier chats' prompts, so going back to one is not read again
@@ -163,6 +167,10 @@ class LlamaEngine:
         # free at any moment was 968 MiB. The encoder's part is margin enough: 256 MiB beside it.
         if "--mmproj" in rest and not {"--fit", "-fit", "--fit-target", "-fitt"} & set(rest):
             rest += ["--fit-target", str(FIT_TARGET_MIB)]
+        # (llama.cpp's own count is the computer's cores, in a container with fewer CPUs too)
+        most = cpu_limit.threads()
+        if most and not {"--threads", "-t"} & set(rest):
+            rest += ["--threads", str(most)]
         return [exe, "--model", self.model_path, *(["--ctx-size", ctx] if ctx else []), "--parallel", "1",
                 "--host", "127.0.0.1", "--port", str(self.port), "--jinja", "--no-ui", "--offline",
                 "--cache-ram", str(CACHE_RAM_MIB), *rest]

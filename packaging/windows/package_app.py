@@ -60,8 +60,8 @@ a monitor and the models in a window of its own, and an OpenAI / Anthropic compa
 
 What you need: an NVIDIA GPU of the RTX 20, 30, 40 or 50 series with 6 GB of VRAM or more (8 GB
 recommended), the NVIDIA driver
-{driver} or newer, 32 GB of RAM, and about 40 GB free on an SSD for the model. No CUDA toolkit, Visual
-Studio or Python to install: they are in this folder.
+{driver} or newer, 16 GB of RAM or more (32 GB recommended), and about 40 GB free on an SSD for the model. No CUDA
+toolkit, Visual Studio or Python to install: they are in this folder.
 
 1. Start "Mantissa" from the Start menu (or double-click START-MANTISSA.bat in this folder).
 2. The first time it checks the PC, asks how long the conversations may be, finds the model if it is already on the PC

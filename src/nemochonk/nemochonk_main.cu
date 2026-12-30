@@ -49,6 +49,7 @@
 #include <sys/sysinfo.h>
 #endif
 #endif
+#include "strata/platform/cpu_limit.hpp"
 #include "strata/platform/power.hpp"
 #include "strata/platform/chat_file.hpp"
 #include <cuda_fp16.h>
@@ -2083,7 +2084,7 @@ struct Engine : RowBufs {
             h_logits_all.resize((size_t) GRAPH_T * n_vocab);
             std::fprintf(stderr, "nemochonk: MTP on, %d guesses a step\n", mtp_draft);
         }
-        const int threads = lane_threads();
+        const int threads = std::getenv("NEMO_CPU_THREADS") ? lane_threads() : strata::platform::within_cpu_limit(lane_threads());
         if (threads > 0 && types_ok && g4cpu::available()) {
             // (the workers aren't tied to cores: on the 285H a pinned worker a DPC or another process took its core from
             // held the whole phase, and unpinned the lane ran 16.9 tok/s against 14.6)

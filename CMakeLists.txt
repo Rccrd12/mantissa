@@ -275,6 +275,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/kv_nvfp4_codec_test.cpp")
   add_test(NAME kv_nvfp4_codec_test COMMAND kv_nvfp4_codec_test)
 endif()
 
+# ---- cpu_limit_test --------------------------------------------------------
+# The CPUs a container leaves this process, and the engines' threads within them (strata/platform/cpu_limit.hpp).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/cpu_limit_test.cpp")
+  add_executable(cpu_limit_test EXCLUDE_FROM_ALL tests/platform/cpu_limit_test.cpp)
+  target_include_directories(cpu_limit_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(cpu_limit_test PRIVATE strata_warnings)
+  add_test(NAME cpu_limit_test COMMAND cpu_limit_test)
+endif()
+
 # ---- idle_gate_test --------------------------------------------------------
 # The gate an idle engine's service threads sleep on, and a request's line wakes (strata/platform/idle_gate.hpp):
 # host code only, like env_switch_test above.

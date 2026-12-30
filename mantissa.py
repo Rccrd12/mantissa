@@ -51,6 +51,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "tools"))
 import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, downloads (nothing runs on import)
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
+import cpu_limit  # noqa: E402  the CPUs a container leaves this process
 import engine_choice as EC  # noqa: E402  a model on its own engine, or on llama.cpp picked in its place
 import mantissa_import as MI  # noqa: E402  --import-model: model files downloaded some other way, found by size + sha256
 import mantissa_names as N  # noqa: E402  the settings' names users see (MANTISSA_*) and the older ones the code reads
@@ -767,7 +768,7 @@ def check_pc(a) -> dict:
 
     total, avail = mem_gb()
     ok(f"RAM: {total:.0f} GB, {avail:.0f} GB available now" +
-       ("" if total >= 60 or MOE_SOURCE.get("family") == "llama" else " - it runs with 32 GB; more RAM keeps more experts close and is faster"))
+       ("" if total >= 60 or MOE_SOURCE.get("family") == "llama" else " - more RAM keeps more experts close and is faster"))
     pf = S.page_file_gb()
     need_pf = int(vram + 8.999)   # the card's memory and the pinned RAM tier are both charged to RAM + page file
     if pf is not None and pf < need_pf:
@@ -783,11 +784,11 @@ def check_pc(a) -> dict:
              "systemctl stop systemd-oomd) or exempt your session: docs/SETUP.md, 'Linux: systemd-oomd'")
     cpu, avx2, avx512 = S.cpu_info()
     if S.ARM:
-        ok(f"CPU: {cpu} (ARM64, {os.cpu_count()} threads; the expert kernels use ggml-cpu's NEON paths)")
+        ok(f"CPU: {cpu} (ARM64, {cpu_limit.cpus()} threads; the expert kernels use ggml-cpu's NEON paths)")
     elif not avx2:
         warn(f"the CPU ({cpu}) has no AVX2: the engine runs, its CPU expert lane on ggml's own kernels (slower)")
     else:
-        ok(f"CPU: {cpu} ({'AVX-512' if avx512 else 'AVX2'}, {os.cpu_count()} threads)")
+        ok(f"CPU: {cpu} ({'AVX-512' if avx512 else 'AVX2'}, {cpu_limit.cpus()} threads)")
 
     if problems:
         say()
@@ -1003,7 +1004,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     # (CMake's compiler checks see only the chosen cards, numbered as nvidia-smi numbers them)
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
     # nvcc takes 2-4 GB per job on the big kernels: half the threads, and no more jobs than RAM / 4 GB
-    jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+    jobs = max(2, min(cpu_limit.cpus() // 2, int(mem_gb()[0] // 4) or 2))
     build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
     say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) +
         " (10-30 minutes the first time, a few minutes after an update) ...")
@@ -1858,7 +1859,7 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     if meta.get("host_compiler"):
         conf.append(f"-DCMAKE_CUDA_HOST_COMPILER={shutil.which(meta['host_compiler']) or meta['host_compiler']}")
-    jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+    jobs = max(2, min(cpu_limit.cpus() // 2, int(mem_gb()[0] // 4) or 2))
     say("  Compiling the vision encoder (llama.cpp's image library with ggml's CUDA kernels: 10-20 minutes, once) ...")
     if cmake_steps(conf, [cmake, "--build", str(VBUILD), "--target", "mantissa-vision", "-j", str(jobs)],
                    None, "build-mantissa-vision.bat", nvcc=nvcc):
@@ -2337,7 +2338,7 @@ def report(version: str, cfg_path: Path | None = None) -> int:
     cpu, avx2, avx512 = S.cpu_info()
     total, avail = mem_gb()
     pf = S.page_file_gb()
-    add("CPU and RAM", f"{cpu}, {os.cpu_count()} threads, {'AVX-512' if avx512 else 'AVX2' if avx2 else 'no AVX2'}\n"
+    add("CPU and RAM", f"{cpu}, {cpu_limit.cpus()} threads, {'AVX-512' if avx512 else 'AVX2' if avx2 else 'no AVX2'}\n"
                        f"RAM {total:.1f} GB, {avail:.1f} GB available now" +
                        (f", page file {pf:.0f} GB" if pf is not None else ""))
     if WIN:
