@@ -1,7 +1,7 @@
 // serve/web/trace.js - an answer's reasoning as a trace: its steps (a paragraph each) on a vertical rail, the MCP tool
 // calls it made as square nodes where it made them.  While the model thinks, a live card of one fixed height: its clock,
-// and its last steps scrolling inside it, the one being written at the bottom - never the whole list, which runs to
-// hundreds of steps on a long think.
+// and its last steps scrolling inside it, the one being written at the bottom.  The whole list, which runs to hundreds
+// of steps on a long think, is drawn only while the reader scrolls back up in it.
 // Afterwards a capsule: "Thought for 4 min", at most 8 marks standing for the whole reasoning (a square at a tool call),
 // and the true numbers; opened, the trace - its first and last steps, each tool call with the steps around it, and the
 // runs in between folded into one row that opens the whole run at once.  Painted in place (chat-view.js' Answer), its rows
@@ -370,7 +370,7 @@ export const viewOf = (m, k = 0) => {
   if (!vs) VIEW.set(m, vs = []);
   return vs[k] || (vs[k] = {open: false, hide: null, runs: new Set()});
 };
-const LIVE_CHARS = 6000;              // the live card keeps about this much of the reasoning to scroll back to
+const LIVE_CHARS = 6000;              // while it follows the last line, the live card draws about this much of the reasoning
 
 // el: a .think box, ph: the stretch it shows (phasesOf).  o: {streaming, level ({id, name} or null), live ({tokens, rate, secs} while it thinks),
 // reading ({tokens, pct} while the prompt is read), loading ({pct} while the model loads for it), show (P.show: the live card's steps shown by default)}.
@@ -388,8 +388,10 @@ export function paintTrace(el, m, o, ph) {
       `<div class="think-card"><div class="think-head"></div><div class="trace" role="list"></div></div>`;
     const rail = el.querySelector(".trace");
     rail.addEventListener("scroll", () => {
+      rail.classList.toggle("is-top", rail.scrollTop < 2);
       if (Math.abs(rail.scrollTop - (rail._top || 0)) < 2) return;   // (the scroll it made itself)
       rail._follow = rail.scrollTop + rail.clientHeight >= rail.scrollHeight - 24;
+      if (!rail._follow && rail._cut) rail._draw();                 // (scrolled up: the earlier steps, before this frame shows)
     }, {passive: true});
   }
   el.hidden = !state;
@@ -474,12 +476,19 @@ export function paintTrace(el, m, o, ph) {
   if (card.classList.contains("is-hidden")) { sync(rail, []); return state; }
 
   const rows = [];
+  let hold = null;
   if (state === "live") {
     // where it is, then its last steps in full, the one being written at the bottom: the card keeps one height (app.css)
-    // and the text scrolls inside it, following the last line - a new step, a long one, a tool call never move the page
+    // and the text scrolls inside it, following the last line - a new step, a long one, a tool call never move the page.
+    // Scrolled up by the reader, every step from the first, until they are back at the bottom
     const L = o.live || {}, nSteps = items.filter((x) => x[0] === "s").length;
     let from = items.length, chars = 0;
+    if (rail._follow === false) from = 0;
     while (from > 0 && items.length - from < 12 && chars < LIVE_CHARS) { const x = items[--from]; if (x[0] === "s") chars += x[2] - x[1]; }
+    // (the earlier steps come in above: what the reader is on stays where it is)
+    if (rail._cut && !from && rail.children[1]) hold = {key: rail.children[1].dataset.key, top: rail.children[1].getBoundingClientRect().top};
+    rail._cut = from > 0;
+    rail._draw = () => paintTrace(el, m, o, phasesOf(m)[ph.k] || ph);
     rows.push({key: "sum", sig: from ? "sum" : "sum0", text: [`Step ${fmt(Math.max(1, nSteps))}`, L.tokens ? `${ktok(L.tokens)} tokens` : null,
                                               L.rate ? `${fmt(L.rate, L.rate < 10 ? 1 : 0)} tok/s` : null].filter(Boolean).join(" · "),
                html: `<div class="trace-row trace-sum" role="listitem"><span class="trace-node"><i></i></span><div class="trace-text num"></div></div>`});
@@ -528,8 +537,13 @@ export function paintTrace(el, m, o, ph) {
   }
   sync(rail, rows);
   // (live, the box follows the last line - unless the reader scrolled up in it, until they scroll back down)
-  if (state === "live") { if (rail._follow !== false) { rail.scrollTop = rail.scrollHeight; rail._top = rail.scrollTop; } }
-  else rail._follow = true;
+  if (state === "live") {
+    if (rail._follow !== false) { rail.scrollTop = rail.scrollHeight; rail._top = rail.scrollTop; rail.classList.toggle("is-top", rail._top < 2); }
+    else if (hold) {
+      const row = rail.querySelector(`[data-key="${hold.key}"]`), by = row ? row.getBoundingClientRect().top - hold.top : 0;
+      if (Math.abs(by) >= 1) rail.scrollTop += by;
+    }
+  } else { rail._follow = true; rail._cut = false; }
   return state;
 }
 // a click inside the reasoning's box: open or close it, hide the live steps, open a folded run.  Returns where the
