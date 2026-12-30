@@ -51,6 +51,7 @@ use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBui
 
 const WINDOW: &str = "main";
 static DOWNLOADS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new()); // the files the page saved, by the id its toast has
+static HANDLE: OnceLock<AppHandle> = OnceLock::new();
 const READY: &str = ".mantissa-app-ready.json"; // the server's (or the setup's) note: {"url", "pid"}, {"state": ...}
 const OUTPUT: &str = "mantissa-output.log"; // what Mantissa prints (no console shows it); the one before: .prev.log
 const OUTPUT_PREV: &str = "mantissa-output.prev.log";
@@ -155,7 +156,7 @@ fn main() {
     let hidden = self_test.is_none() && argv.iter().any(|a| a == "--background");
     let _ = APP.set(Arc::new(App { root, start, token: token(), args, hidden, s: Mutex::new(State::default()) }));
     log(&format!("Mantissa.exe {}: starts {}", env!("CARGO_PKG_VERSION"), app().start.display()));
-    sys::app_id();
+    sys::app_id(&app().root);
 
     let mut builder = tauri::Builder::default();
     if self_test.is_none() && other.is_none() {
@@ -164,6 +165,7 @@ fn main() {
     let test = self_test.clone();
     let built = builder
         .setup(move |a| {
+            let _ = HANDLE.set(a.handle().clone());
             let w = window(a.handle(), test.is_some())?;
             match &test {
                 Some(url) => self_test_start(&w, url),
@@ -214,6 +216,7 @@ fn window(h: &AppHandle, test: bool) -> tauri::Result<WebviewWindow> {
         .min_inner_size(420.0, 520.0)
         .background_color(tauri::window::Color(0x0f, 0x0f, 0x0f, 255))
         .visible(false)
+        .initialization_script("window.__mantissaNotifyUrl = 'http://tauri.localhost/action/notify';")
         .on_navigation(allowed)
         .on_new_window(|url, _| {
             outside(&url);
@@ -380,6 +383,25 @@ fn action(u: &Url) -> bool {
             let id = u.query_pairs().find(|(k, _)| k == "id").and_then(|(_, v)| v.parse::<usize>().ok());
             if let Some(p) = id.and_then(|i| DOWNLOADS.lock().unwrap().get(i).cloned()) {
                 sys::show_file(&p);
+            }
+        }
+        "/action/notify" => {
+            // (serve/web/notify.js: native Windows toast under Rccrd12.Mantissa instead of WebView2's 127.0.0.1:8080)
+            if let Some(h) = HANDLE.get() {
+                let (mut title, mut body, mut tag) = (String::new(), String::new(), String::new());
+                for (k, v) in u.query_pairs() {
+                    match k.as_ref() {
+                        "title" => title = v.into_owned(),
+                        "body" => body = v.into_owned(),
+                        "tag" => tag = v.into_owned(),
+                        _ => {}
+                    }
+                }
+                if !title.is_empty() {
+                    let h = h.clone();
+                    let h_run = h.clone();
+                    let _ = h.run_on_main_thread(move || sys::notify(&h_run, &title, &body, &tag));
+                }
             }
         }
         "/action/end-other" => {
@@ -914,6 +936,10 @@ mod sys {
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+        REG_SZ,
+    };
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -921,15 +947,154 @@ mod sys {
     use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+    const AUMID: &str = "Rccrd12.Mantissa";
+
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    /// The Start menu shortcut's AppUserModelID (mantissa.iss): the taskbar button is the shortcut's, and pins it.
-    pub fn app_id() {
-        let id = wide(std::ffi::OsStr::new("Rccrd12.Mantissa"));
+    fn reg_sz(key: HKEY, name: &str, value: &std::ffi::OsStr) {
+        let n = wide(std::ffi::OsStr::new(name));
+        let v = wide(value);
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
+        unsafe {
+            let _ = RegSetValueExW(key, PCWSTR(n.as_ptr()), None, REG_SZ, Some(bytes));
+        }
+    }
+
+    /// The Start menu shortcut's AppUserModelID (mantissa.iss): the taskbar button is the shortcut's, and pins it;
+    /// HKCU\Software\Classes\AppUserModelId\Rccrd12.Mantissa gives Windows Toast notifications the app's name and icon
+    /// even when run outside an installed shortcut.
+    pub fn app_id(root: &Path) {
+        let id = wide(std::ffi::OsStr::new(AUMID));
         unsafe {
             let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(id.as_ptr()));
+        }
+        let sub = wide(std::ffi::OsStr::new(&format!("Software\\Classes\\AppUserModelId\\{AUMID}")));
+        let mut key = HKEY::default();
+        let ok = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            )
+            .is_ok()
+        };
+        if ok {
+            reg_sz(key, "DisplayName", std::ffi::OsStr::new("Mantissa"));
+            let icon = [root.join("serve").join("web").join("icon-192.png"), root.join("mantissa.ico")]
+                .into_iter()
+                .find(|p| p.is_file());
+            if let Some(p) = icon {
+                reg_sz(key, "IconUri", p.as_os_str());
+            }
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+        }
+    }
+
+    fn xml_escape(s: &str, max_chars: usize) -> String {
+        let mut out = String::with_capacity(s.len().min(max_chars * 2));
+        for ch in s.chars().take(max_chars) {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                c if c < ' ' && c != '\n' && c != '\t' => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn toast_tag(tag: &str) -> String {
+        // Windows ToastNotification.Tag allows up to 64 characters.
+        let clean: String = tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        if !clean.is_empty() && clean.len() <= 64 {
+            return clean;
+        }
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        tag.hash(&mut h);
+        format!("c{:016x}", h.finish())
+    }
+
+    /// Native Windows toast under Rccrd12.Mantissa: shows Mantissa's name and icon in the header (no 127.0.0.1:8080
+    /// web origin), replaces older notifications of the same chat, and brings the window to the front on click.
+    pub fn notify(h: &tauri::AppHandle, title: &str, body: &str, tag: &str) {
+        use std::sync::{Mutex, OnceLock};
+        use tauri::Manager;
+        use windows::core::{IInspectable, Ref, HSTRING};
+        use windows::Data::Xml::Dom::XmlDocument;
+        use windows::Foundation::TypedEventHandler;
+        use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+
+        static ACTIVE: OnceLock<Mutex<Vec<(String, ToastNotification)>>> = OnceLock::new();
+
+        let body_xml = if body.is_empty() {
+            String::new()
+        } else {
+            format!("<text>{}</text>", xml_escape(body, 400))
+        };
+        let xml = format!(
+            "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text>{}</binding></visual></toast>",
+            xml_escape(title, 200),
+            body_xml,
+        );
+        let run = || -> windows::core::Result<()> {
+            let doc = XmlDocument::new()?;
+            doc.LoadXml(&HSTRING::from(xml))?;
+            let toast = ToastNotification::CreateToastNotification(&doc)?;
+            let key = if tag.is_empty() { String::new() } else { toast_tag(tag) };
+            if !key.is_empty() {
+                toast.SetTag(&HSTRING::from(&key))?;
+                toast.SetGroup(&HSTRING::from("chat"))?;
+            }
+            let h2 = h.clone();
+            let raw_tag = tag.to_string();
+            let _ = toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+                move |_sender: Ref<ToastNotification>, _args: Ref<IInspectable>| {
+                    let h3 = h2.clone();
+                    let tag3 = raw_tag.clone();
+                    let _ = h2.run_on_main_thread(move || {
+                        super::front(&h3);
+                        if let Some(w) = h3.get_webview_window(super::WINDOW) {
+                            let js = format!(
+                                "window.mantissaApp && window.mantissaApp.notifyClicked({})",
+                                serde_json::json!(tag3)
+                            );
+                            let _ = w.eval(js);
+                        }
+                    });
+                    Ok(())
+                },
+            ));
+            let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?;
+            notifier.Show(&toast)?;
+            // Keep the ToastNotification COM wrapper alive so the Activated handler fires when clicked later.
+            let mut list = ACTIVE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
+            if !key.is_empty() {
+                list.retain(|(k, _)| k != &key);
+            }
+            list.push((key, toast));
+            if list.len() > 16 {
+                let extra = list.len() - 16;
+                list.drain(0..extra);
+            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            super::log(&format!("native notification failed: {e}"));
         }
     }
 
@@ -1098,7 +1263,8 @@ mod sys {
 #[cfg(not(windows))]
 mod sys {
     use std::path::Path;
-    pub fn app_id() {}
+    pub fn app_id(_root: &Path) {}
+    pub fn notify(_h: &tauri::AppHandle, _title: &str, _body: &str, _tag: &str) {}
     pub fn notifications(_w: &tauri::WebviewWindow, _page: &tauri::Url, _on: bool) {}
     pub fn spawn(_bat: &Path, _args: &[String], _cwd: &Path, _out: &Path, _env: &[(&str, String)]) -> Result<(u32, isize), String> {
         Err("Mantissa.exe runs on Windows".into())

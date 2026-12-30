@@ -83,6 +83,9 @@ Filename: "{app}\Mantissa.exe"; WorkingDir: "{app}"; Description: "Start Mantiss
 [Registry]
 ; Settings > Connect your tools' Start with Windows (serve/server.py writes it): gone with Mantissa
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Mantissa"; Flags: uninsdeletevalue dontcreatekey
+; Windows Toast notifications: Mantissa's name and icon in the notification header (Rccrd12.Mantissa), gone on uninstall
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Rccrd12.Mantissa"; ValueType: string; ValueName: "DisplayName"; ValueData: "Mantissa"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Rccrd12.Mantissa"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\serve\web\icon-192.png"; Flags: uninsdeletekey
 
 [UninstallDelete]
 ; what Mantissa wrote beside itself: the configs, their start scripts and logs, the reports, Python's caches
