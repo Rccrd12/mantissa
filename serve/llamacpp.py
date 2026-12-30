@@ -415,6 +415,25 @@ class LlamaTok:
         return self.engine.ask("/detokenize", {"tokens": [int(i) for i in ids]})["content"]
 
 
+def gguf_chat_template(model_path: str) -> str | None:
+    """Read tokenizer.chat_template from the GGUF header (milliseconds, no tensor data read)."""
+    if not model_path:
+        return None
+    p = Path(model_path)
+    if not p.is_file():
+        return None
+    try:
+        import sys
+        tools = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from gguf_reader import GGUFFile
+        tpl = GGUFFile(p).metadata.get("tokenizer.chat_template")
+        return tpl if isinstance(tpl, str) and tpl.strip() else None
+    except Exception:  # noqa: BLE001 - not a GGUF v3 file (e.g. a test stub), or unreadable
+        return None
+
+
 class LlamaTemplate:
     """The model's chat template as the rest of the server asks about it: llama.cpp renders it, none of Mantissa's
     special cases (Qwen, Inkling, Gemma, Mistral) apply."""
@@ -423,34 +442,59 @@ class LlamaTemplate:
 
     def __init__(self, engine: LlamaEngine):
         self.engine = engine
+        self._levels_cache: tuple | None = None
 
     @property
     def source(self) -> str:
         return self.engine.chat_template
 
-    _LEVEL_ORDER = ("none", "low", "medium", "high", "xhigh", "max")
+    _LEVEL_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
     @property
     def thinking_levels(self) -> tuple[str, ...] | None:
-        """The thinking levels llama.cpp's loaded template acts on (None until /props has been read; empty when the
-        model does not think)."""
-        if not self.engine.props_loaded:
-            return None
+        """The thinking levels llama.cpp's model acts on: probed from the GGUF header before load, then confirmed
+        against /props (chat_template_caps and chat_template) once llama-server is running."""
         caps = self.engine.caps or {}
+        key = (self.engine.props_loaded, getattr(self.engine, "model_path", ""), self.source,
+               tuple(caps.get("reasoning_effort_levels") or ()),
+               tuple(caps.get("reasoning_effort_rejected") or ()),
+               bool(caps.get("supports_preserve_reasoning")))
+        if self._levels_cache is not None and self._levels_cache[0] == key:
+            return self._levels_cache[1]
+        from serve.frontend import probe_jinja_thinking
+        if not self.engine.props_loaded:
+            tpl = gguf_chat_template(getattr(self.engine, "model_path", ""))
+            result = probe_jinja_thinking(tpl) if tpl else None
+            self._levels_cache = (key, result)
+            return result
         raw = caps.get("reasoning_effort_levels") or ()
         if raw:
-            mapped = {"none" if str(x).lower() == "off" else str(x).lower() for x in raw}
+            mapped, extras = [], []
+            for x in raw:
+                w = "none" if str(x).lower() == "off" else str(x).lower()
+                if w in self._LEVEL_ORDER:
+                    if w not in mapped:
+                        mapped.append(w)
+                elif w and w not in extras:
+                    extras.append(w)
             rejected = {str(x).lower() for x in (caps.get("reasoning_effort_rejected") or ())}
             if "none" not in mapped and "none" not in rejected and "off" not in rejected:
-                mapped.add("none")
-            levels = tuple(x for x in self._LEVEL_ORDER if x in mapped)
-            if levels:
-                return levels
+                mapped.append("none")
+            ordered = [w for w in self._LEVEL_ORDER if w in mapped] + extras
+            if ordered:
+                result = tuple(ordered)
+                self._levels_cache = (key, result)
+                return result
         src = self.source or ""
-        if (caps.get("supports_preserve_reasoning") or
-                any(m in src for m in ("<|channel>thought", "enable_thinking", "<think>", "[THINK]", "reasoning_content"))):
-            return ("none", "on")
-        return ()
+        probed = probe_jinja_thinking(src) if src else ()
+        if probed:
+            result = probed
+        elif caps.get("supports_preserve_reasoning"):
+            result = ("none", "on")
+        else:
+            result = ()
+        self._levels_cache = (key, result)
+        return result
 
 
 class LlamaPrompt(list):
@@ -531,13 +575,17 @@ def chat_body(messages: list, tools: list | None, kwargs: dict, caps: dict | Non
             body["tool_choice"] = {"type": "function", "function": {"name": force}} if force else "required"
     extra = {k: v for k, v in kwargs.items() if not k.startswith("_") and k not in ("reasoning_effort", "effort_name")}
     levels = (caps or {}).get("reasoning_effort_levels") or ()   # (one the template does not know would be a 400)
+    level = next((x for x in (kwargs.get("effort_name"), kwargs.get("reasoning_effort")) if x in levels), None)
+    if level and kwargs.get("effort_name") != "auto" and force is None and extra.get("enable_thinking") is False \
+            and kwargs.get("effort_name") == level:
+        # e.g. "minimal" when this template explicitly supports it as a reasoning_effort level (not thinking off)
+        extra.pop("enable_thinking", None)
     if (force is not None and tools) or kwargs.get("reasoning_effort") == "none":
         extra["enable_thinking"] = False
     elif kwargs.get("effort_name") == "on" and not levels:
         extra["enable_thinking"] = True
     if extra:
         body["chat_template_kwargs"] = extra
-    level = next((x for x in (kwargs.get("effort_name"), kwargs.get("reasoning_effort")) if x in levels), None)
     if level and kwargs.get("effort_name") != "auto" and extra.get("enable_thinking") is not False:
         body["reasoning_effort"] = level
     if go_on:

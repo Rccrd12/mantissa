@@ -183,18 +183,43 @@ class Bodies(unittest.TestCase):
 
     def test_thinking_levels_from_props(self):
         class FakeEng:
-            def __init__(self, loaded=True, caps=None, tpl=""):
-                self.props_loaded, self.caps, self.chat_template = loaded, caps or {}, tpl
+            def __init__(self, loaded=True, caps=None, tpl="", path=""):
+                self.props_loaded, self.caps, self.chat_template, self.model_path = loaded, caps or {}, tpl, path
         self.assertIsNone(L.LlamaTemplate(FakeEng(loaded=False)).thinking_levels)
         self.assertEqual(L.LlamaTemplate(FakeEng(caps={"reasoning_effort_levels": ["low", "high"]})).thinking_levels,
                          ("none", "low", "high"))
+        self.assertEqual(L.LlamaTemplate(FakeEng(caps={"reasoning_effort_levels": ["low", "high", "ultra"]})).thinking_levels,
+                         ("none", "low", "high", "ultra"))
         self.assertEqual(L.LlamaTemplate(FakeEng(caps={"reasoning_effort_levels": ["low", "high"],
                                                        "reasoning_effort_rejected": ["off"]})).thinking_levels,
                          ("low", "high"))
         self.assertEqual(L.LlamaTemplate(FakeEng(caps={"reasoning_effort_levels": ["off", "low", "high", "xhigh"]})).thinking_levels,
                          ("none", "low", "high", "xhigh"))
-        self.assertEqual(L.LlamaTemplate(FakeEng(tpl="<|channel>thought")).thinking_levels, ("none", "on"))
+        # Gemma 4 template on llama.cpp: probed to binary Off/On (no fake effort levels)
+        g4_tpl = (ROOT / "tools" / "gemma4" / "chat_template.jinja").read_text(encoding="utf-8")
+        self.assertEqual(L.LlamaTemplate(FakeEng(tpl=g4_tpl)).thinking_levels, ("none", "on"))
+        # Always-thinking template that ignores enable_thinking=False: no fake Off on llama.cpp
+        self.assertEqual(L.LlamaTemplate(FakeEng(tpl="{{ messages }}<think>")).thinking_levels, ())
+        # Non-thinking template: empty tuple
         self.assertEqual(L.LlamaTemplate(FakeEng(tpl="{{ messages }}")).thinking_levels, ())
+        # "minimal" forwarded when the template declares it, else treated as thinking off
+        msgs = [{"role": "user", "content": "x"}]
+        min_kw = {"enable_thinking": False, "effort_name": "minimal"}
+        min_caps = {"reasoning_effort_levels": ["minimal", "low", "high"]}
+        got_min = L.chat_body(msgs, None, min_kw, min_caps)
+        self.assertEqual((got_min.get("reasoning_effort"), "chat_template_kwargs" in got_min), ("minimal", False))
+        got_off = L.chat_body(msgs, None, min_kw, {"reasoning_effort_levels": ["low", "high"]})
+        self.assertEqual((got_off.get("chat_template_kwargs"), "reasoning_effort" in got_off), ({"enable_thinking": False}, False))
+        # Unloaded llama.cpp model: reads tokenizer.chat_template directly from the GGUF header
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_gguf_inspect import header
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "gemma4.gguf"
+            p.write_bytes(header({"general.architecture": "gemma4", "tokenizer.chat_template": g4_tpl}, []))
+            self.assertEqual(L.LlamaTemplate(FakeEng(loaded=False, path=str(p))).thinking_levels, ("none", "on"))
+            p2 = Path(d) / "plain.gguf"
+            p2.write_bytes(header({"general.architecture": "llama", "tokenizer.chat_template": "{{ messages }}"}, []))
+            self.assertEqual(L.LlamaTemplate(FakeEng(loaded=False, path=str(p2))).thinking_levels, ())
 
     def test_sampling(self):
         b = L.sampling_body({"temperature": 0, "repetition_penalty": 1.1, "seed": 0, "logit_bias": {"5": -1}}, ["END"], 3)

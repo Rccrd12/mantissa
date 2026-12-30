@@ -181,14 +181,14 @@ export const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k:
                          repetition_penalty: "", frequency_penalty: "", presence_penalty: ""};
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];
 // Fallback thinking levels by model family when /health does not report `thinking_levels` (older servers, or llama.cpp
-// before the model loads):
+// before the model loads when the GGUF has no chat_template):
 // - Qwen4-35B-A3B: Off and its own three, low / high (default) / xhigh
-// - Inkling 2: Off, Low 0.2, Medium 0.7, High 0.9 (default), XHigh 0.99
+// - Inkling 2: Off, Minimal 0.1, Low 0.2, Medium 0.7, High 0.9 (default), XHigh 0.99
 // - Gemma 4: on or off only (its template has no effort levels)
 // - Mistral 5 Nano: Off and its own three, low (default) / high / max
 const THINK_LEVELS = {
   qwen4: ["none", "low", "high", "xhigh"],
-  inkling: ["none", "low", "medium", "high", "xhigh"],
+  inkling: ["none", "minimal", "low", "medium", "high", "xhigh"],
   gemma4: ["none", "on"],
   mistral5: ["none", "low", "high", "max"],
   other: ["none", "on"],
@@ -219,11 +219,17 @@ const FAMILY_PRESETS = {
 };
 const NAMES = {thinking: "Thinking", instant: "No thinking", recommended: "Recommended", exact: "Exact"};
 const LEVEL = {none: ["Off", "Answers right away"], on: ["On", "Thinks before answering"],
-               low: ["Low", "A short think"], medium: ["Medium", "A moderate think"],
+               minimal: ["Minimal", "A brief think"], low: ["Low", "A short think"], medium: ["Medium", "A moderate think"],
                high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"], max: ["Max", "Thinks hard"]};
+const levelInfo = (id) => {
+  if (id in LEVEL) return {id, name: LEVEL[id][0], desc: LEVEL[id][1]};
+  const name = String(id).replace(/[_-]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+  return {id, name, desc: `Effort ${id}`};
+};
 const DEFAULT_TITLES = {
   none: "No thinking: answers right away",
   on: "Thinking on: thinks before answering",
+  minimal: "Reasoning effort minimal: a brief think",
   low: "Reasoning effort low: a short think",
   medium: "Reasoning effort medium: a moderate think",
   high: "Reasoning effort high: thinks it through",
@@ -234,8 +240,9 @@ export const THINK_TITLES = {
   qwen4: {none: "No thinking: answers right away", low: "Reasoning effort low: a short think",
           high: "Reasoning effort high, the default: thinks it through",
           xhigh: "Reasoning effort xhigh: the most thorough"},
-  inkling: {none: "No thinking: answers right away", low: "Effort 0.2: a short think",
-            medium: "Effort 0.7: thinks it through", high: "Effort 0.9, the default: thinks it through carefully",
+  inkling: {none: "No thinking: answers right away", minimal: "Effort 0.1: a brief think",
+            low: "Effort 0.2: a short think", medium: "Effort 0.7: thinks it through",
+            high: "Effort 0.9, the default: thinks it through carefully",
             xhigh: "Effort 0.99: the most thorough, and the longest"},
   gemma4: {none: "No thinking: answers right away", on: "Thinking on: thinks before answering"},
   mistral5: {none: "No thinking: answers right away", low: "Reasoning effort low, the default: a short think",
@@ -256,9 +263,9 @@ export let PRESETS = {};                          // the running model's presets
 export let PRESET_NAMES = {};
 export function setFamily(model, levels = null) {
   const f = familyOf(model);
-  const given = Array.isArray(levels) ? levels.filter((id) => id in LEVEL) : null;
+  const given = Array.isArray(levels) ? levels.filter((id) => typeof id === "string" && id) : null;
   THINKING = given !== null ? given : THINK_LEVELS[f];
-  LEVELS = THINKING.map((id) => ({id, name: LEVEL[id][0], desc: LEVEL[id][1]}));
+  LEVELS = THINKING.map(levelInfo);
   DEFAULTS.thinking = THINKING.includes(THINK_DEFAULT[f]) ? THINK_DEFAULT[f]
     : (THINKING.find((id) => id !== "none") || THINKING[0] || "none");
   Object.assign(DEFAULTS, SAMPLING_DEFAULTS[f]);  // (the server's run config, read after this, wins: loadHealth)
@@ -278,7 +285,7 @@ setFamily("");
 export const isBinaryThinking = () => LEVELS.length === 2 && LEVELS[0].id === "none" && LEVELS[1].id === "on";
 export const thinkTitles = () => {
   const fam = THINK_TITLES[familyOf()] || {};
-  return Object.fromEntries(THINKING.map((id) => [id, fam[id] || DEFAULT_TITLES[id] || LEVEL[id][1]]));
+  return Object.fromEntries(THINKING.map((id) => [id, fam[id] || DEFAULT_TITLES[id] || `Reasoning effort ${id}`]));
 };
 // the thinking bar's pill (chat-view.js' ThinkingBar): over the chosen level's segment only, whatever the model's levels
 // - `i` its place (the first when the level is not the model's), `at` / `width` in percent of the track
@@ -307,7 +314,8 @@ export function presetPatch(id) {
 // a level this model does not offer (a chat started on another model, or an older page's Max): the nearest it has -
 // not the default whatever it was
 const NEAREST = {xhigh: ["max", "high", "on"], medium: ["high", "low", "on"], max: ["xhigh", "high", "on"],
-                 high: ["medium", "max", "on"], low: ["low", "on"], on: ["high", "medium", "low", "max"], none: ["none"]};
+                 high: ["medium", "max", "on"], low: ["minimal", "low", "on"], minimal: ["low", "none", "on"],
+                 on: ["high", "medium", "low", "max"], none: ["none"]};
 export function levelFor(level) {
   if (THINKING.includes(level)) return level;
   return (NEAREST[level] || []).find((l) => THINKING.includes(l)) || null;

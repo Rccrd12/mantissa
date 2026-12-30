@@ -90,11 +90,11 @@ class Dashboard(unittest.TestCase):
         h = json.loads(self.req("GET", "/health")[2])
         self.assertEqual(h["thinking_levels"], ["none", "low", "high", "xhigh"])
         self.assertEqual(h["defaults"]["reasoning_effort"], "xhigh")
-        # Inkling 2: Off + low / medium / high / xhigh
+        # Inkling 2: Off + minimal / low / medium / high / xhigh (deduplicating max == xhigh)
         self.svc.template = ChatTemplate(ROOT / "tools/ik2/chat_template.jinja")
         self.svc.default_effort = "auto"
         h = json.loads(self.req("GET", "/health")[2])
-        self.assertEqual(h["thinking_levels"], ["none", "low", "medium", "high", "xhigh"])
+        self.assertEqual(h["thinking_levels"], ["none", "minimal", "low", "medium", "high", "xhigh"])
         self.assertEqual(h["defaults"]["reasoning_effort"], "auto")
         # Gemma 4: binary Off / On (a config's "high" becomes "on", "none" stays "none")
         self.svc.template = ChatTemplate(ROOT / "tools/gemma4/chat_template.jinja")
@@ -104,6 +104,29 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(h["defaults"]["reasoning_effort"], "on")
         self.svc.default_effort = "none"
         self.assertEqual(json.loads(self.req("GET", "/health")[2])["defaults"]["reasoning_effort"], "none")
+        # Proprietary thinking tag without <think> or reasoning_effort: discovered via enable_thinking probe
+        prop = Path(self.tmp.name) / "prop.jinja"
+        prop.write_text("{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking %}<reason>{% endif %}",
+                        encoding="utf-8")
+        self.svc.template = ChatTemplate(prop)
+        self.assertEqual(json.loads(self.req("GET", "/health")[2])["thinking_levels"], ["none", "on"])
+        # Future model with a custom effort name ("ultra"): discovered by probe, accepted in chat & /settings
+        ultra = Path(self.tmp.name) / "ultra.jinja"
+        ultra.write_text(
+            "{% set e = reasoning_effort if reasoning_effort in ('low', 'high', 'ultra') else 'high' %}"
+            "{% if enable_thinking is not defined or enable_thinking %}EFF={{ e }}|{% endif %}"
+            "{% for m in messages %}{{ m.content }}{% endfor %}", encoding="utf-8")
+        self.svc.template = ChatTemplate(ultra)
+        self.svc.default_effort = "ultra"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], ["none", "low", "high", "ultra"])
+        self.assertEqual(h["defaults"]["reasoning_effort"], "ultra")
+        s, _, b = self.req("POST", "/v1/chat/completions",
+                           {"model": "m", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "ultra"})
+        self.assertEqual(s, 200)
+        s, _, _ = self.req("POST", "/v1/chat/completions",
+                           {"model": "m", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "bogus"})
+        self.assertEqual(s, 400)
         # Non-thinking template: empty list and no reasoning_effort default
         plain = Path(self.tmp.name) / "plain.jinja"
         plain.write_text("{% for m in messages %}{{ m.content }}{% endfor %}", encoding="utf-8")
@@ -972,7 +995,7 @@ for (const model of ["qwen4-35b-a3b", "inkling-2"]) {
 }
 console.log(JSON.stringify(out));""")
         self.assertEqual([lv for lv, _ in got["qwen4-35b-a3b"]], ["none", "low", "high", "xhigh"])
-        self.assertEqual(len(got["inkling-2"]), 5)
+        self.assertEqual(len(got["inkling-2"]), 6)
         for model, levels in got.items():
             n = len(levels)
             for i, (lv, pill) in enumerate(levels):
@@ -1240,20 +1263,20 @@ console.log(JSON.stringify(out));""")
             self.assertTrue((Path(__file__).parent / "web" / f"logo-{n}.svg").is_file())
 
     def test_inkling_its_five_efforts(self):
-        # Inkling 2 ("inkling-2"): Off and the efforts low / medium / high / xhigh, High its default; the fastest Turbo
-        # level is Off; its name as people write it
+        # Inkling 2 ("inkling-2"): Off and the efforts minimal / low / medium / high / xhigh, High its default; the
+        # fastest Turbo level is Off; its name as people write it
         got = self.node("""
 const lib = await import(web + "/lib.js"), tc = await import(web + "/turbo-core.js");
 st.setFamily("inkling-2");
 st.S.health = {model: "inkling-2"};
 const out = {levels: st.LEVELS.map((l) => l.id), dflt: st.DEFAULTS.thinking, titles: Object.keys(st.thinkTitles()),
-             nearest: ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l)),
+             nearest: ["none", "auto", "minimal", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l)),
              fastest: tc.fastestThinking(st.THINKING), name: lib.modelName("inkling-2"), qwen: lib.modelName("qwen4-35b-a3b")};
 console.log(JSON.stringify(out));""")
-        self.assertEqual(got["levels"], ["none", "low", "medium", "high", "xhigh"])
+        self.assertEqual(got["levels"], ["none", "minimal", "low", "medium", "high", "xhigh"])
         self.assertEqual(got["dflt"], "high")
-        self.assertEqual(sorted(got["titles"]), ["high", "low", "medium", "none", "xhigh"])
-        self.assertEqual(got["nearest"], ["none", None, "low", "medium", "high", "xhigh", "xhigh"])
+        self.assertEqual(sorted(got["titles"]), ["high", "low", "medium", "minimal", "none", "xhigh"])
+        self.assertEqual(got["nearest"], ["none", None, "minimal", "low", "medium", "high", "xhigh", "xhigh"])
         self.assertEqual(got["fastest"], "none")
         self.assertEqual((got["name"], got["qwen"]), ("Inkling 2", "Qwen4 35B A3B"))
 
@@ -1299,8 +1322,9 @@ out.keyLlama = st.prefsKey();
 st.setFamily("llama-3-8b", []); st.loadPrefs();
 out.nonThink = {levels: st.LEVELS, binary: st.isBinaryThinking(), pill: st.thinkPill("none"),
                 shared: sv.sharedDefaults({thinking: "none", temperature: 0.7, top_p: 0.9})};
-st.setFamily("custom-model", ["none", "low", "high"]); st.loadPrefs();
-out.custom = {levels: st.LEVELS.map((l) => l.id), dflt: st.DEFAULTS.thinking, titles: Object.keys(st.thinkTitles())};
+st.setFamily("custom-model", ["none", "low", "high", "ultra"]); st.loadPrefs();
+out.custom = {levels: st.LEVELS.map((l) => [l.id, l.name]), dflt: st.DEFAULTS.thinking,
+              titles: st.thinkTitles(), pill: st.thinkPill("ultra")};
 // loadHealth applies /health thinking_levels and refreshes the Recommended preset
 globalThis.fetch = async () => ({ok: true, status: 200, json: async () => ({
   status: "ok", model: "gemma-4-26b-a4b", model_label: "Gemma-4-26B-A4B · UD-Q4_K_XL",
@@ -1330,9 +1354,10 @@ console.log(JSON.stringify(out));""")
         self.assertFalse(got["nonThink"]["binary"])
         self.assertEqual(got["nonThink"]["pill"]["n"], 0)
         self.assertNotIn("reasoning_effort", got["nonThink"]["shared"])
-        self.assertEqual(got["custom"]["levels"], ["none", "low", "high"])
+        self.assertEqual(got["custom"]["levels"], [["none", "Off"], ["low", "Low"], ["high", "High"], ["ultra", "Ultra"]])
         self.assertEqual(got["custom"]["dflt"], "low")
-        self.assertEqual(got["custom"]["titles"], ["none", "low", "high"])
+        self.assertEqual(got["custom"]["titles"]["ultra"], "Reasoning effort ultra")
+        self.assertEqual((got["custom"]["pill"]["i"], got["custom"]["pill"]["n"]), (3, 4))
         self.assertEqual(got["health"], {"levels": ["none", "on"], "dflt": "on", "p": "on",
                                          "presetNow": "recommended", "recTopK": 64})
 

@@ -3183,7 +3183,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults)
+        self.shared = clean_shared_defaults(defaults, self.thinking_levels() or ())
         if self.shared_path:
             try:
                 if self.shared:
@@ -5175,7 +5175,7 @@ class Service:
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
-            kwargs = {**kwargs, **effort_kwargs(self.default_effort)}   # the run config's thinking level
+            kwargs = {**kwargs, **effort_kwargs(self.default_effort, self.thinking_levels() or ())}   # the run config's thinking level
         prefill = ""
         if force == "" and tools and len(tools) == 1 and getattr(self.template, "inkling", False):
             # "required" with one tool offered is that tool: Inkling's opening below names it, as for a named tool.
@@ -5195,6 +5195,7 @@ class Service:
             else:
                 prefill = CALL_START + "\n" + (f"<function={force}>\n" if force else "")
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
+                kwargs.get("effort_name") != "minimal" and \
                 (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
             # Inkling 2 has no switch for its thinking, only its effort level - and at the lowest ("none": 0.0) it
             # still thinks a little.  With thinking off the prompt opens the answer's text segment itself, as the
@@ -5406,7 +5407,7 @@ class Service:
         if tools and injection.watch(req) is not None:
             messages = workspace.with_note(messages, injection.NOTE)
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
-            kw = {**kw, **effort_kwargs(self.default_effort)}
+            kw = {**kw, **effort_kwargs(self.default_effort, self.thinking_levels() or ())}
         return messages, tools, kw
 
     def tokenize(self, req: dict) -> dict:
@@ -6789,7 +6790,7 @@ class LlamaService(Service):
             raise ValueError(f"{self.model} reads pictures, not videos")
         given = kwargs
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
-            kwargs = {**kwargs, **effort_kwargs(self.default_effort)}
+            kwargs = {**kwargs, **effort_kwargs(self.default_effort, self.thinking_levels() or ())}
         given["_prefill"], given["_blocked"], given["_start"] = "", None, None
         self.embeddings.path = None
         on, asked, force = self.loop_guard if guard is None else guard, messages, kwargs.get("_force_tool")
@@ -8341,7 +8342,8 @@ def make_handler(svc: Service):
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq, inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(oreq, inkling=getattr(svc.template, "inkling", False),
+                                                     extra_efforts=svc.thinking_levels() or ())
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq),
                                                  cjk=svc._cjk_on(oreq))
@@ -9177,9 +9179,11 @@ def make_handler(svc: Service):
                         eff = effort_level(svc.default_effort) or svc.default_effort
                         rec["reasoning_effort"] = QWEN4_EFFORT.get(eff, eff)
                     else:
-                        named = getattr(svc.template, "inkling", False)
+                        extra = levels or ()
+                        named = getattr(svc.template, "inkling", False) or (
+                            str(svc.default_effort).strip().lower() in extra)
                         rec["reasoning_effort"] = (effort_name if named else effort_level)(
-                            svc.default_effort) or svc.default_effort
+                            svc.default_effort, extra) or svc.default_effort
                         if getattr(svc.template, "forced_thinking", False) or (
                                 levels and "medium" in levels and "high" not in levels):
                             rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
@@ -9882,7 +9886,8 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling, inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(sampling, inkling=getattr(svc.template, "inkling", False),
+                                                     extra_efforts=svc.thinking_levels() or ())
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -9916,7 +9921,8 @@ def make_handler(svc: Service):
             req["_private"] = req.get("strata_private") is True   # an incognito chat: no transcript, no answer file
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
-            messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False),
+                                                     extra_efforts=svc.thinking_levels() or ())
             # the web app's: orders to the model in what comes from outside, the message's pasted text first
             watch, suspect = injection.watch(req), None      # (serve/injection.py)
             if watch is not None:
@@ -10134,7 +10140,8 @@ def make_handler(svc: Service):
             req["_api"] = "anthropic"
             svc.check_request(req)                             # a bad sampling field: a 400, now
             check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
-            messages, tools, kw = anthropic_to_messages(req, inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = anthropic_to_messages(req, inkling=getattr(svc.template, "inkling", False),
+                                                        extra_efforts=svc.thinking_levels() or ())
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
                                                  cjk=svc._cjk_on(req))
@@ -10311,7 +10318,7 @@ SHARED_KEYS = ("reasoning_effort", "temperature", "top_p", "top_k", "seed", "max
                "repetition_penalty", "frequency_penalty", "presence_penalty", "block_cjk")
 
 
-def clean_shared_defaults(d) -> dict:
+def clean_shared_defaults(d, extra_efforts=()) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -10322,10 +10329,10 @@ def clean_shared_defaults(d) -> dict:
         if value is None or value == "":
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "reasoning_effort":   # (kept by its own name: medium / xhigh are a template's own words)
-            if effort_level(value) is None:
+        if key == "reasoning_effort":   # (kept by its own name: medium / xhigh / custom are a template's own words)
+            if effort_level(value, extra_efforts) is None:
                 raise ValueError(f"reasoning_effort: {EFFORT_WORDS}")
-            value = effort_name(value)
+            value = effort_name(value, extra_efforts)
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
@@ -10373,7 +10380,8 @@ def checked_config_effort(cfg: dict, template, mantissa: bool) -> dict:
         cfg = dict(cfg, reasoning_effort=mantissa_quants.model_defaults(cfg)[1])
     if cfg.get("reasoning_effort"):
         try:
-            cfg = dict(cfg, reasoning_effort=config_effort(cfg["reasoning_effort"]))
+            extra = getattr(template, "thinking_levels", None) or ()
+            cfg = dict(cfg, reasoning_effort=config_effort(cfg["reasoning_effort"], extra))
         except ValueError as e:
             raise SystemExit(f"[mantissa] config reasoning_effort: {e}")
     return cfg
@@ -11182,7 +11190,8 @@ def main() -> int:
         # (a dot first: the configs are mantissa-*.json, and a file of that name beside them was taken for one)
         svc.start_path = str(Path(a.config).with_name("." + Path(a.config).stem + ".chat-start.json"))
         try:
-            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
+            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")),
+                                               svc.thinking_levels() or ())
             if svc.shared:
                 print("[mantissa] other apps use the Chat settings: " +
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

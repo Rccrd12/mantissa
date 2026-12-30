@@ -46,19 +46,144 @@ class GenerationBlocks(jinja2.ext.Extension):
         return jinja2.nodes.Scope(body, lineno=lineno)
 
 
+_STD_LEVELS = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max")
+_PROBE_SENTINEL = "__mantissa_probe_unknown__"
+_PROBE_SKIP = frozenset({
+    "system", "user", "assistant", "model", "tool", "developer", "role", "content", "text", "type",
+    "function", "name", "arguments", "args", "tools", "messages", "true", "false", "null", "undefined",
+    "auto", "default", "reasoning", "reasoning_effort", "reasoning_content", "enable_thinking",
+    "thinking", "thinking_mode", "preserve_thinking", "add_generation_prompt", "bos_token", "eos_token",
+    "image", "image_url", "video", "video_url", "audio", "audio_url", "input_text", "input_image",
+    "id", "tool_call_id", "tool_calls", "thought", "string", "mapping", "iterable", "boolean",
+})
+_EFFORT_LIT = re.compile(r"""['"]([a-z][a-z0-9_-]{1,15})['"]""")
+
+
+def _jinja_env() -> ImmutableSandboxedEnvironment:
+    def raise_exception(message):
+        raise jinja2.exceptions.TemplateError(message)
+
+    def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
+        return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
+
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                        extensions=["jinja2.ext.loopcontrols", GenerationBlocks])
+    env.filters["tojson"] = tojson
+    env.globals["raise_exception"] = raise_exception
+    return env
+
+
+def _extra_effort_candidates(source: str) -> list[str]:
+    """Short quoted words appearing near 'effort' in a Jinja template (e.g. a future model's 'ultra'), in source order."""
+    if "effort" not in (source or "").lower():
+        return []
+    found, seen = [], set(_STD_LEVELS) | _PROBE_SKIP
+    chunks = [ln for ln in source.splitlines() if "effort" in ln.lower()]
+    for m in re.finditer(r"effort[a-z0-9_]*\s*=\s*\{[^}]{0,600}\}", source, re.I | re.S):
+        chunks.append(m.group(0))
+    for chunk in chunks:
+        for word in _EFFORT_LIT.findall(chunk):
+            if word not in seen:
+                seen.add(word)
+                found.append(word)
+    return found
+
+
+def probe_jinja_thinking(source: str, template=None, *, can_close_think: bool = False) -> tuple[str, ...]:
+    """Discover the thinking levels a Jinja chat template actually acts on by rendering a one-message probe.
+
+    Returns an ordered tuple of level names (e.g. ('none', 'on'), ('none', 'low', 'high', 'xhigh'),
+    ('none', 'minimal', 'low', 'medium', 'high', 'xhigh'), ('none', 'low', 'high', 'ultra'), or () when the
+    template has no thinking support).  Duplicate aliases that produce the exact same rendered prompt (such as
+    Inkling's 'max' == 'xhigh' or Qwen3's 'high' == 'xhigh') are collapsed to one level.
+    """
+    src = source or ""
+    if template is None:
+        if not src.strip():
+            return ()
+        try:
+            template = _jinja_env().from_string(src)
+        except Exception:  # noqa: BLE001 - malformed/unsupported template: fall back to markers
+            if any(m in src for m in ("<|channel>thought", "enable_thinking", "<think>", "[THINK]", "reasoning_content")):
+                return ("none", "on")
+            return ()
+
+    probe_msgs = [{"role": "user", "content": "hi"}]
+
+    def render(**kw) -> str | None:
+        try:
+            return template.render(messages=probe_msgs, add_generation_prompt=True,
+                                   bos_token="<bos>", eos_token="<eos>", **kw)
+        except Exception:  # noqa: BLE001
+            return None
+
+    base = render()
+    if base is None:
+        return ()
+    on_out = render(enable_thinking=True)
+    off_out = render(enable_thinking=False)
+    has_off = on_out is not None and off_out is not None and on_out != off_out
+
+    candidates = list(_STD_LEVELS) + _extra_effort_candidates(src)
+
+    def probe_efforts(extra_kw: dict) -> tuple[bool, list[str]]:
+        sent = render(reasoning_effort=_PROBE_SENTINEL, **extra_kw)
+        groups: OrderedDict[str, list[str]] = OrderedDict()
+        for w in candidates:
+            if extra_kw.get("enable_thinking") is True and w in ("none", "off"):
+                continue
+            out = render(reasoning_effort=w, **extra_kw)
+            if out is None:
+                continue
+            groups.setdefault(out, []).append(w)
+
+        if not any(out != sent for out in groups):
+            return False, []
+
+        off_via_effort = False
+        chosen: list[str] = []
+        for out, words in groups.items():
+            if has_off and out == off_out:
+                off_via_effort = True
+                continue
+            if out == sent:
+                non_off = [w for w in words if w not in ("none", "off")]
+                rep = next((w for w in non_off if re.search(rf"\b{re.escape(w)}\b", out)), None)
+                if rep is None:
+                    rep = next((w for w in non_off if re.search(rf"""['"]{re.escape(w)}['"]""", src)), None)
+                if rep is not None:
+                    chosen.append(rep)
+                continue
+            if all(w in ("none", "off") for w in words):
+                off_via_effort = True
+                continue
+            rep = next((w for w in words if re.search(rf"\b{re.escape(w)}\b", out)), None) or words[0]
+            chosen.append(rep)
+        return off_via_effort, chosen
+
+    off_eff, levels = probe_efforts({})
+    if not levels and has_off and base == off_out:
+        off_eff2, levels2 = probe_efforts({"enable_thinking": True})
+        if levels2:
+            off_eff, levels = off_eff or off_eff2, levels2
+
+    if levels:
+        order = {w: i for i, w in enumerate(candidates)}
+        levels = sorted(dict.fromkeys(levels), key=lambda w: order.get(w, 999))
+        return ("none", *levels) if (has_off or off_eff) else tuple(levels)
+
+    if has_off:
+        return ("none", "on")
+    if can_close_think and (base.rstrip().endswith("<think>") or bool(re.search(r"set\s+enable_thinking\s*=\s*true", src))):
+        return ("none", "on")
+    return ()
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
     def __init__(self, path: str | Path):
-        def raise_exception(message):
-            raise jinja2.exceptions.TemplateError(message)
-
-        def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
-            return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
-
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", GenerationBlocks])
-        env.filters["tojson"] = tojson
-        env.globals["raise_exception"] = raise_exception
+        env = _jinja_env()
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
         # a Qwen template that sets enable_thinking = true itself opens <think> whatever it is told.  Thinking off (a
@@ -95,26 +220,17 @@ class ChatTemplate:
         self.mistral = "[MODEL_SETTINGS]" in self.source and "[INST]" in self.source
         # the text that ends a tool call in this template's own form (the loop guard's block, _block_suffixes)
         self.call_end = G4_CALL_END if self.gemma4 else CALL_END
+        probed = probe_jinja_thinking(self.source, self.template, can_close_think=True)
+        # Mistral 5 Nano's template has low/high/max, and Mantissa turns thinking off via empty [THINK][/THINK]
+        if self.mistral and "none" not in probed:
+            probed = ("none", *(probed or ("low", "high", "max")))
+        self._thinking_levels = probed
 
     @property
     def thinking_levels(self) -> tuple[str, ...]:
         """The thinking levels this template acts on, from off / shortest to longest (empty: the model does not think).
-        Exposed on /health so the web app shows only the levels the running model actually has."""
-        if self.qwen4_effort:
-            return ("none", "low", "high", "xhigh")
-        if self.inkling:
-            return ("none", "low", "medium", "high", "xhigh")
-        if self.mistral:
-            return ("none", "low", "high", "max")
-        if self.gemma4:
-            return ("none", "on")
-        if self.qwen and "Supported types are xhigh (default), medium, and low" in self.source:
-            return ("none", "low", "medium", "xhigh")
-        if "reasoning_effort" in self.source:
-            return ("none", "low", "high", "xhigh") if "xhigh" in self.source else ("none", "low", "high", "max")
-        if "enable_thinking" in self.source or "<think>" in self.source or "reasoning_content" in self.source:
-            return ("none", "on")
-        return ()
+        Discovered by probing the compiled Jinja template once at load and exposed on /health."""
+        return self._thinking_levels
 
     def opens_thinking(self, prompt: str) -> bool:
         """Whether a rendered prompt ends in an open thinking block."""
@@ -127,13 +243,15 @@ class ChatTemplate:
             kwargs.pop("reasoning_effort")
             name = None
         if self.inkling:
-            # thinking off is effort "none" (the template's 0); a level it knows by name goes as it is; none named:
-            # the template's default (0.9, its "high")
+            # thinking off is effort "none" (the template's 0); "minimal" is its own 0.1; a level it knows by name goes
+            # as it is; none named: the template's default (0.9, its "high")
             off = kwargs.pop("enable_thinking", None) is False
             level = kwargs.pop("reasoning_effort", None)
             level = name or level
             kwargs.pop("thinking_mode", None)
-            if off:
+            if name == "minimal":
+                kwargs["reasoning_effort"] = "minimal"
+            elif off:
                 kwargs["reasoning_effort"] = "none"
             elif level in INKLING_EFFORT:
                 kwargs["reasoning_effort"] = level
@@ -173,7 +291,11 @@ class ChatTemplate:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
-        if kwargs.get("reasoning_effort") in QWEN_EFFORT:
+        if name and name in self._thinking_levels and name not in ("none", "on"):
+            # a template whose probe discovered this effort word (including "minimal" or a future model's custom word)
+            kwargs.pop("enable_thinking", None)
+            kwargs["reasoning_effort"] = name
+        elif kwargs.get("reasoning_effort") in QWEN_EFFORT:
             kwargs["reasoning_effort"] = QWEN_EFFORT[kwargs["reasoning_effort"]]
         if add_generation_prompt:
             # The parser treats a generated turn as reasoning unless explicitly disabled. Pass
@@ -212,45 +334,53 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 QWEN_EFFORT = {"low": "low", "high": "medium", "max": "xhigh"}   # the same levels in a Qwen3.x template's words
 QWEN4_EFFORT = {"low": "low", "high": "high", "max": "xhigh", "xhigh": "xhigh"}   # ... and in Qwen4's
 # the client's own word among these reaches a template that names its levels (effort_kwargs' "effort_name": Inkling's,
-# or binary "on" for on/off templates), the other templates get the four above
-EFFORT_NAMES = ("on", "low", "medium", "high", "xhigh", "max")
-EFFORT_WORDS = "none, auto, on, low, medium, high, xhigh or max"
+# binary "on" for on/off templates, or "minimal" where a template distinguishes it from off), the other templates get
+# the four above
+EFFORT_NAMES = ("on", "minimal", "low", "medium", "high", "xhigh", "max")
+EFFORT_WORDS = "none, auto, on, minimal, low, medium, high, xhigh or max"
 
 
-def effort_level(value) -> str | None:
-    """A client's spelling -> the level's name (none / low / high / max, or auto: the model's own default); None when
-    none is given or it is unknown."""
+def effort_level(value, extra=()) -> str | None:
+    """A client's spelling -> the level's name (none / low / high / max, auto, or a word in `extra`); None when none
+    is given or it is unknown."""
     if value is None or value == "":
         return None
     if value is False:
         return "none"
     key = str(value).strip().lower()
-    return (EFFORT[key] or "none") if key in EFFORT else None
+    if key in EFFORT:
+        return EFFORT[key] or "none"
+    return key if extra and key in extra else None
 
 
-def effort_name(value) -> str | None:
-    """A client's spelling -> the level's own name (none / auto / low / medium / high / xhigh / max); None when none is
-    given or it is unknown."""
-    level = effort_level(value)
-    if level is None or level == "none":
-        return level
+def effort_name(value, extra=()) -> str | None:
+    """A client's spelling -> the level's own name (none / auto / on / minimal / low / medium / high / xhigh / max, or
+    a word in `extra`); None when none is given or it is unknown."""
+    level = effort_level(value, extra)
+    if level is None:
+        return None
     key = str(value).strip().lower()
-    return key if key in EFFORT_NAMES else level
+    if key in EFFORT_NAMES or (extra and key in extra):
+        return key
+    return level
 
 
-def effort_kwargs(value) -> dict:
-    """A reasoning effort as given by a client -> the template's kwargs.  Unknown values are a 400, not a crash."""
+def effort_kwargs(value, extra=()) -> dict:
+    """A reasoning effort as given by a client -> the template's kwargs.  Unknown values are a 400, not a crash;
+    `extra` accepts any custom effort level discovered on the active template (e.g. a future model's 'ultra')."""
     if value is None or value == "":
         return {}
     if value is False:
         return {"enable_thinking": False}
     key = str(value).strip().lower()
     if key not in EFFORT:
+        if extra and key in extra:
+            return {"reasoning_effort": key, "effort_name": key}
         raise ValueError(f"unknown reasoning effort {value!r}: use {EFFORT_WORDS}")
     level = EFFORT[key]
     if level is None:
-        return {"enable_thinking": False}
-    name = effort_name(value)
+        return {"enable_thinking": False, "effort_name": key} if key in EFFORT_NAMES else {"enable_thinking": False}
+    name = effort_name(value, extra)
     return {"reasoning_effort": level} if name == level else {"reasoning_effort": level, "effort_name": name}
 
 
@@ -258,13 +388,13 @@ TOKEN_CAP_HINT = ('to cap the thinking in tokens, set "thinking_budget" (the das
                   'reasoning_effort is not a token count')
 
 
-def config_effort(value):
+def config_effort(value, extra=()):
     """A run config's reasoning_effort, checked before the model loads (#807) -> the value the server keeps: a named
     effort only.  ValueError says what is wrong; a number meant as tokens is pointed to thinking_budget."""
     if (type(value) is int or type(value) is float or
             isinstance(value, str) and value.strip().lstrip("+-").replace(".", "", 1).isdecimal()):
         raise ValueError(f"reasoning_effort is a level ({EFFORT_WORDS}), not a number: {TOKEN_CAP_HINT}")
-    effort_kwargs(value)
+    effort_kwargs(value, extra)
     return value
 
 
@@ -582,7 +712,7 @@ def check_messages(req: dict, nonempty: bool = False) -> None:
             raise ValueError(f"`messages[{i}]` has no role")
 
 
-def openai_to_messages(req: dict, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, inkling: bool = False, extra_efforts=()) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  inkling (ChatTemplate.inkling):
     a tool call's id, a tool result's tool_call_id and a tool message's name go to the template too - Inkling 2's
     names a result's header <|message_tool|>NAME by them (without, the result reached the model with no tool's name;
@@ -622,13 +752,13 @@ def openai_to_messages(req: dict, inkling: bool = False) -> tuple[list[dict], li
     kwargs = {}
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
-    kwargs.update(effort_kwargs(req.get("reasoning_effort") or reasoning.get("effort")))
+    kwargs.update(effort_kwargs(req.get("reasoning_effort") or reasoning.get("effort"), extra_efforts))
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
     for k, v in (req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
+            kwargs.update(effort_kwargs(v, extra_efforts))
     # "required" / a named function: the answer starts with the call (Service.prepare; from Strata #790)
     if tools and tc == "required":
         kwargs["_force_tool"] = ""
@@ -637,7 +767,7 @@ def openai_to_messages(req: dict, inkling: bool = False) -> tuple[list[dict], li
     return _late_system_to_user(_json_format_note(req, messages)), tools, kwargs
 
 
-def anthropic_to_messages(req: dict, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, inkling: bool = False, extra_efforts=()) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  inkling: as openai_to_messages
     (a tool_use's id and a tool_result's tool_use_id, as tool_call_id)."""
     check_messages(req)
@@ -692,7 +822,7 @@ def anthropic_to_messages(req: dict, inkling: bool = False) -> tuple[list[dict],
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         kwargs["enable_thinking"] = False
     elif effort:
-        kwargs.update(effort_kwargs(effort))
+        kwargs.update(effort_kwargs(effort, extra_efforts))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
     tc = req.get("tool_choice") if isinstance(req.get("tool_choice"), dict) else {}

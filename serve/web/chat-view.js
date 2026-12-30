@@ -745,6 +745,7 @@ function textWidth(t, el) {
 // or a click outside closes it.  It opens above the box, below it when the chat has no room above (a new chat's box, high on a short
 // screen); on a phone it spans the box.
 const LEVEL_LINE = {none: "No thinking first: the fastest.", on: "Slower, and more careful.",
+                    minimal: "A quick check, almost as fast as off.",
                     low: "Enough for simple questions, and quick.", medium: "A balance between speed and care.",
                     high: "Careful, at a fair speed.", xhigh: "The most thorough, and the slowest.",
                     max: "The most thorough, and the slowest."};
