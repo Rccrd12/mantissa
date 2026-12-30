@@ -96,6 +96,26 @@ class ChatTemplate:
         # the text that ends a tool call in this template's own form (the loop guard's block, _block_suffixes)
         self.call_end = G4_CALL_END if self.gemma4 else CALL_END
 
+    @property
+    def thinking_levels(self) -> tuple[str, ...]:
+        """The thinking levels this template acts on, from off / shortest to longest (empty: the model does not think).
+        Exposed on /health so the web app shows only the levels the running model actually has."""
+        if self.qwen4_effort:
+            return ("none", "low", "high", "xhigh")
+        if self.inkling:
+            return ("none", "low", "medium", "high", "xhigh")
+        if self.mistral:
+            return ("none", "low", "high", "max")
+        if self.gemma4:
+            return ("none", "on")
+        if self.qwen and "Supported types are xhigh (default), medium, and low" in self.source:
+            return ("none", "low", "medium", "xhigh")
+        if "reasoning_effort" in self.source:
+            return ("none", "low", "high", "xhigh") if "xhigh" in self.source else ("none", "low", "high", "max")
+        if "enable_thinking" in self.source or "<think>" in self.source or "reasoning_content" in self.source:
+            return ("none", "on")
+        return ()
+
     def opens_thinking(self, prompt: str) -> bool:
         """Whether a rendered prompt ends in an open thinking block."""
         return prompt.rstrip().endswith("<think>")
@@ -187,14 +207,14 @@ VIDEO_PARTS = ("video_url", "input_video", "video")
 # template is told no level at all.
 AUTO = "auto"
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None, "no_think": None,
-          "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max",
+          "on": AUTO, "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max",
           "auto": AUTO, "default": AUTO}
 QWEN_EFFORT = {"low": "low", "high": "medium", "max": "xhigh"}   # the same levels in a Qwen3.x template's words
 QWEN4_EFFORT = {"low": "low", "high": "high", "max": "xhigh", "xhigh": "xhigh"}   # ... and in Qwen4's
-# the client's own word among these five reaches a template that names its levels (effort_kwargs' "effort_name":
-# Inkling's), the other templates get the four above
-EFFORT_NAMES = ("low", "medium", "high", "xhigh", "max")
-EFFORT_WORDS = "none, auto, low, medium, high, xhigh or max"
+# the client's own word among these reaches a template that names its levels (effort_kwargs' "effort_name": Inkling's,
+# or binary "on" for on/off templates), the other templates get the four above
+EFFORT_NAMES = ("on", "low", "medium", "high", "xhigh", "max")
+EFFORT_WORDS = "none, auto, on, low, medium, high, xhigh or max"
 
 
 def effort_level(value) -> str | None:

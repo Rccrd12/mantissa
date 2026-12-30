@@ -73,7 +73,7 @@ from serve import arch_check  # noqa: E402  (the first-load check of an architec
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
 from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputParser,  # noqa: E402
-                            EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages, config_effort,
+                            EFFORT_WORDS, QWEN_EFFORT, QWEN4_EFFORT, anthropic_to_messages, check_messages, config_effort,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
                             unmark_literals, LiteralMemo,
@@ -3675,9 +3675,17 @@ class Service:
         except (OSError, ValueError) as e:
             print(f"[mantissa] could not save the new context in {self.config_path}: {e}", flush=True)
 
+    def thinking_levels(self) -> list[str] | None:
+        """The thinking levels this model's template acts on, for /health (None when not known yet; empty when the
+        model does not think)."""
+        lv = getattr(getattr(self, "template", None), "thinking_levels", None)
+        return list(lv) if lv is not None else None
+
     def think_budget_info(self) -> dict:
         """The dashboard's Thinking budget: tokens (0 = no limit), whether this model has a think block at all."""
-        return {"budget": int(self.think_budget or 0), "supported": self.think_end_id is not None,
+        lv = self.thinking_levels()
+        supported = self.think_end_id is not None and (lv is None or len(lv) > 0)
+        return {"budget": int(self.think_budget or 0), "supported": supported,
                 "saved": bool(self.config_path)}
 
     def set_think_budget(self, value) -> dict:
@@ -9161,12 +9169,20 @@ def make_handler(svc: Service):
             elif path == "/health":
                 # the run config's recommended settings: the web app's Chat defaults until its user picks their own
                 rec = {k: v for k, v in svc.sampling_defaults.items() if k in ("temperature", "top_p", "top_k", "min_p")}
-                if svc.default_effort:   # (Inkling's by their own names, a forced-thinking Qwen template's by Qwen's three)
-                    named = getattr(svc.template, "inkling", False)
-                    rec["reasoning_effort"] = (effort_name if named else effort_level)(
-                        svc.default_effort) or svc.default_effort
-                    if getattr(svc.template, "forced_thinking", False):
-                        rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
+                levels = svc.thinking_levels()
+                if svc.default_effort and levels != []:
+                    if levels == ["none", "on"]:
+                        rec["reasoning_effort"] = "none" if effort_level(svc.default_effort) == "none" else "on"
+                    elif getattr(svc.template, "qwen4_effort", False):
+                        eff = effort_level(svc.default_effort) or svc.default_effort
+                        rec["reasoning_effort"] = QWEN4_EFFORT.get(eff, eff)
+                    else:
+                        named = getattr(svc.template, "inkling", False)
+                        rec["reasoning_effort"] = (effort_name if named else effort_level)(
+                            svc.default_effort) or svc.default_effort
+                        if getattr(svc.template, "forced_thinking", False) or (
+                                levels and "medium" in levels and "high" not in levels):
+                            rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                 self._json(200, {"status": "updating" if svc.updater.busy() else
                                            "reloading" if svc.reloading() else "ok",
                                  "max_context": svc.engine.max_context, "model": svc.model,
@@ -9175,6 +9191,7 @@ def make_handler(svc: Service):
                                  "images": svc.images_on(),
                                  "read_ahead": svc.read_ahead.on(),   # (the page says which pictures its box holds)
                                  "api_key": bool(svc.api_key), "defaults": rec,
+                                 "thinking_levels": levels,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities)
                                  "videos": isinstance(svc.vision, Vision),
                                  "version": MANTISSA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,

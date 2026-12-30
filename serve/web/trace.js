@@ -356,7 +356,7 @@ function barHtml(m, ph) {
 }
 
 // the thinking level the answer was asked with: Gauge's needle (ui.js), as markup
-const NEEDLE = {none: -70, auto: -47, low: -25, medium: 0, high: 25, xhigh: 47, max: 70};
+const NEEDLE = {none: -70, auto: -47, low: -25, medium: 0, on: 25, high: 25, xhigh: 47, max: 70};
 const levelHtml = (lv) => lv ? `<span class="think-lv"><svg class="gauge" viewBox="0 0 24 24" fill="none" stroke="currentColor" ` +
   `stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.34 19a10 10 0 1 1 17.32 0"/>` +
   `<path d="M12 14V8.5" transform="rotate(${NEEDLE[lv.id] ?? 25} 12 14)"/></svg>${esc(lv.name)}</span>` : "";

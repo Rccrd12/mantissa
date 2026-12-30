@@ -5,7 +5,7 @@ import {CARDS_NOTE} from "./cards-note.js";
 import {ASK_NOTE, choiceState, isQuiet, marksOf, picksText, questionsOf, shownText, typedAnswer} from "./choices-core.js";
 import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
-import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
+import {P, PENALTIES, S, THINKING, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {cjkCounts, mcpOn, webOn, zimOn} from "./server.js";
 import {attachTo, dropDraft, keepDraft, pruneDrafts, takeDraft} from "./drafts.js";
 import {guardField, guardOn, noteFor, pastedIn, resultText, typedOf} from "./guard.js";
@@ -644,7 +644,8 @@ export function updateCtxMeter() {
   if (!msgs.length) { ctxKey = null; S.ctx = {tokens: null, approx: false, why: ""}; emit(); return; }
   ctxTimer = setTimeout(async () => {
     const c = S.current;
-    const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
+    const body = {messages: apiMessages(c, msgs, true)};
+    if (THINKING.length) body.reasoning_effort = thinkingOf(c);
     if (mcpOn()) body.strata_mcp = true;
     if (webOn()) body.strata_web = webField();
     if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
@@ -832,7 +833,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _w: undefined, _th0: undefined});
   } else {
     // (level: the thinking level it was asked with, for its reasoning's card)
-    m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now(), level: thinkingOf(chat), by: PAGE, ...versions};
+    m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now(), level: THINKING.length ? thinkingOf(chat) : null, by: PAGE, ...versions};
     messages.push(m);
   }
   const controller = new AbortController();
@@ -843,7 +844,8 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
 
   let body = null;
   if (!resumeJob) {
-    body = {model: S.health.model, messages: apiMessages(chat, messages.slice(0, -1)), stream: true, reasoning_effort: thinkingOf(chat)};
+    body = {model: S.health.model, messages: apiMessages(chat, messages.slice(0, -1)), stream: true};
+    if (THINKING.length) body.reasoning_effort = thinkingOf(chat);
     if (P.temperature > 0) {
       // (top-k and min-p go even when off - 0: no top-k cut, no min-p - else the run config's or the shared ones applied
       //  while the page said "off")

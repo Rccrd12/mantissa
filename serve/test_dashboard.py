@@ -77,6 +77,42 @@ class Dashboard(unittest.TestCase):
         s, _, b = self.req("GET", "/health")
         self.assertIs(json.loads(b)["history_thinking"], False)
 
+    def test_health_thinking_levels(self):
+        """/health reports the exact thinking levels each template acts on, and normalizes defaults.reasoning_effort."""
+        # Qwen3.8 (serve/chat_template.jinja): Off + low / medium / xhigh
+        self.svc.default_effort = "high"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], ["none", "low", "medium", "xhigh"])
+        self.assertEqual(h["defaults"]["reasoning_effort"], "medium")
+        # Qwen4: Off + low / high / xhigh
+        self.svc.template = ChatTemplate(ROOT / "serve/fixtures/qwen4_35b/chat_template.jinja")
+        self.svc.default_effort = "xhigh"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], ["none", "low", "high", "xhigh"])
+        self.assertEqual(h["defaults"]["reasoning_effort"], "xhigh")
+        # Inkling 2: Off + low / medium / high / xhigh
+        self.svc.template = ChatTemplate(ROOT / "tools/ik2/chat_template.jinja")
+        self.svc.default_effort = "auto"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], ["none", "low", "medium", "high", "xhigh"])
+        self.assertEqual(h["defaults"]["reasoning_effort"], "auto")
+        # Gemma 4: binary Off / On (a config's "high" becomes "on", "none" stays "none")
+        self.svc.template = ChatTemplate(ROOT / "tools/gemma4/chat_template.jinja")
+        self.svc.default_effort = "high"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], ["none", "on"])
+        self.assertEqual(h["defaults"]["reasoning_effort"], "on")
+        self.svc.default_effort = "none"
+        self.assertEqual(json.loads(self.req("GET", "/health")[2])["defaults"]["reasoning_effort"], "none")
+        # Non-thinking template: empty list and no reasoning_effort default
+        plain = Path(self.tmp.name) / "plain.jinja"
+        plain.write_text("{% for m in messages %}{{ m.content }}{% endfor %}", encoding="utf-8")
+        self.svc.template = ChatTemplate(plain)
+        self.svc.default_effort = "high"
+        h = json.loads(self.req("GET", "/health")[2])
+        self.assertEqual(h["thinking_levels"], [])
+        self.assertNotIn("reasoning_effort", h["defaults"])
+
     def test_context_range(self):
         s, _, b = self.req("GET", "/api/context")
         j = json.loads(b)
@@ -1220,6 +1256,85 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["nearest"], ["none", None, "low", "medium", "high", "xhigh", "xhigh"])
         self.assertEqual(got["fastest"], "none")
         self.assertEqual((got["name"], got["qwen"]), ("Inkling 2", "Qwen4 35B A3B"))
+
+    def test_gemma4_mistral5_and_server_thinking_levels(self):
+        # Gemma 4 has only Off / On, Mistral 5 has Off / Low / High / Max, each family and custom model keeps its own
+        # prefsKey (never colliding with Qwen4), and /health thinking_levels overrides the fallback (including [] for
+        # non-thinking models)
+        got = self.node("""
+const mem = new Map();
+globalThis.localStorage = {getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)),
+                           removeItem: (k) => mem.delete(k), key: (i) => [...mem.keys()][i], get length() { return mem.size; }};
+const out = {};
+st.S.health = {model: "gemma-4-26b-a4b"};
+st.setFamily("gemma-4-26b-a4b"); st.loadPrefs();
+out.gemma = {
+  family: st.familyOf("gemma-4-26b-a4b"),
+  levels: st.LEVELS.map((l) => l.id),
+  binary: st.isBinaryThinking(),
+  dflt: st.DEFAULTS.thinking,
+  key: st.prefsKey(),
+  presets: st.PRESET_NAMES,
+  presetNow: st.presetOf(st.P),
+  topK: st.DEFAULTS.top_k,
+  nearest: ["none", "auto", "low", "medium", "high", "xhigh", "max", "on"].map((l) => st.levelFor(l)),
+  titles: Object.keys(st.thinkTitles()),
+};
+st.S.health = {model: "mistral-5-nano"};
+st.setFamily("mistral-5-nano"); st.loadPrefs();
+out.mistral = {
+  family: st.familyOf("mistral-5-nano"),
+  levels: st.LEVELS.map((l) => l.id),
+  binary: st.isBinaryThinking(),
+  dflt: st.DEFAULTS.thinking,
+  key: st.prefsKey(),
+  presetNow: st.presetOf(st.P),
+  nearest: ["none", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l)),
+};
+st.S.health = {model: "glm-4.7-flash"};
+out.keyGlm = st.prefsKey();
+st.S.health = {model: "llama-3-8b"};
+out.keyLlama = st.prefsKey();
+// server-supplied levels: custom subset and non-thinking []
+st.setFamily("llama-3-8b", []); st.loadPrefs();
+out.nonThink = {levels: st.LEVELS, binary: st.isBinaryThinking(), pill: st.thinkPill("none"),
+                shared: sv.sharedDefaults({thinking: "none", temperature: 0.7, top_p: 0.9})};
+st.setFamily("custom-model", ["none", "low", "high"]); st.loadPrefs();
+out.custom = {levels: st.LEVELS.map((l) => l.id), dflt: st.DEFAULTS.thinking, titles: Object.keys(st.thinkTitles())};
+// loadHealth applies /health thinking_levels and refreshes the Recommended preset
+globalThis.fetch = async () => ({ok: true, status: 200, json: async () => ({
+  status: "ok", model: "gemma-4-26b-a4b", model_label: "Gemma-4-26B-A4B · UD-Q4_K_XL",
+  thinking_levels: ["none", "on"],
+  defaults: {temperature: 1.0, top_p: 0.95, top_k: 64, reasoning_effort: "high"},
+})});
+await sv.loadHealth();
+out.health = {levels: st.LEVELS.map((l) => l.id), dflt: st.DEFAULTS.thinking, p: st.P.thinking,
+              presetNow: st.presetOf(st.P), recTopK: st.PRESETS.recommended.top_k};
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["gemma"]["family"], "gemma4")
+        self.assertEqual(got["gemma"]["levels"], ["none", "on"])
+        self.assertTrue(got["gemma"]["binary"])
+        self.assertEqual((got["gemma"]["dflt"], got["gemma"]["key"]), ("on", "sampling_gemma4"))
+        self.assertEqual(got["gemma"]["presets"], {"recommended": "Recommended", "exact": "Exact"})
+        self.assertEqual((got["gemma"]["presetNow"], got["gemma"]["topK"]), ("recommended", 64))
+        self.assertEqual(got["gemma"]["nearest"], ["none", None, "on", "on", "on", "on", "on", "on"])
+        self.assertEqual(got["gemma"]["titles"], ["none", "on"])
+        self.assertEqual(got["mistral"]["family"], "mistral5")
+        self.assertEqual(got["mistral"]["levels"], ["none", "low", "high", "max"])
+        self.assertFalse(got["mistral"]["binary"])
+        self.assertEqual((got["mistral"]["dflt"], got["mistral"]["key"], got["mistral"]["presetNow"]),
+                         ("low", "sampling_mistral5", "recommended"))
+        self.assertEqual(got["mistral"]["nearest"], ["none", "low", "high", "high", "max", "max"])
+        self.assertEqual((got["keyGlm"], got["keyLlama"]), ("sampling_glm_4_7_flash", "sampling_llama_3_8b"))
+        self.assertEqual(got["nonThink"]["levels"], [])
+        self.assertFalse(got["nonThink"]["binary"])
+        self.assertEqual(got["nonThink"]["pill"]["n"], 0)
+        self.assertNotIn("reasoning_effort", got["nonThink"]["shared"])
+        self.assertEqual(got["custom"]["levels"], ["none", "low", "high"])
+        self.assertEqual(got["custom"]["dflt"], "low")
+        self.assertEqual(got["custom"]["titles"], ["none", "low", "high"])
+        self.assertEqual(got["health"], {"levels": ["none", "on"], "dflt": "on", "p": "on",
+                                         "presetNow": "recommended", "recTopK": 64})
 
     def test_no_sponsor_link_and_the_mantissa_look(self):
         # Mantissa (2026-12-04): no link to the upstream project's sponsors anywhere in the page (About, the sidebar), and

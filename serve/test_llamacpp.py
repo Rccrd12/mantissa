@@ -174,6 +174,27 @@ class Bodies(unittest.TestCase):
             self.assertNotIn("reasoning_effort", L.chat_body(msgs, None, kw, c))
         off = L.chat_body(msgs, None, {"reasoning_effort": "none"}, caps)
         self.assertEqual((off["chat_template_kwargs"], "reasoning_effort" in off), ({"enable_thinking": False}, False))
+        # binary "on" (e.g. Gemma 4 on llama.cpp): enables thinking without sending an unknown reasoning_effort
+        on_bin = L.chat_body(msgs, None, {"reasoning_effort": "auto", "effort_name": "on"}, {})
+        self.assertEqual((on_bin["chat_template_kwargs"], "reasoning_effort" in on_bin), ({"enable_thinking": True}, False))
+        on_lv = L.chat_body(msgs, None, {"reasoning_effort": "auto", "effort_name": "on"}, caps)
+        self.assertNotIn("chat_template_kwargs", on_lv)
+        self.assertNotIn("reasoning_effort", on_lv)
+
+    def test_thinking_levels_from_props(self):
+        class FakeEng:
+            def __init__(self, loaded=True, caps=None, tpl=""):
+                self.props_loaded, self.caps, self.chat_template = loaded, caps or {}, tpl
+        self.assertIsNone(L.LlamaTemplate(FakeEng(loaded=False)).thinking_levels)
+        self.assertEqual(L.LlamaTemplate(FakeEng(caps={"reasoning_effort_levels": ["low", "high"]})).thinking_levels,
+                         ("none", "low", "high"))
+        self.assertEqual(L.LlamaTemplate(FakeEng(caps={"reasoning_effort_levels": ["low", "high"],
+                                                       "reasoning_effort_rejected": ["off"]})).thinking_levels,
+                         ("low", "high"))
+        self.assertEqual(L.LlamaTemplate(FakeEng(caps={"reasoning_effort_levels": ["off", "low", "high", "xhigh"]})).thinking_levels,
+                         ("none", "low", "high", "xhigh"))
+        self.assertEqual(L.LlamaTemplate(FakeEng(tpl="<|channel>thought")).thinking_levels, ("none", "on"))
+        self.assertEqual(L.LlamaTemplate(FakeEng(tpl="{{ messages }}")).thinking_levels, ())
 
     def test_sampling(self):
         b = L.sampling_body({"temperature": 0, "repetition_penalty": 1.1, "seed": 0, "logit_bias": {"5": -1}}, ["END"], 3)
@@ -232,6 +253,17 @@ class OnLlama(unittest.TestCase):
         s, b = self.chat("hi", reasoning_effort="none")
         self.assertFalse(b["choices"][0]["message"].get("reasoning_content"))
         self.assertEqual(self.svc.history[-1]["finish"], "stop")
+        s, h = self.req("/health")
+        self.assertEqual((s, h["thinking_levels"]), (200, ["none", "low", "high"]))
+        self.assertTrue(self.svc.think_budget_info()["supported"])
+        # a non-thinking model on llama.cpp: empty thinking_levels and no thinking budget
+        old_caps = self.engine.caps
+        try:
+            self.engine.caps = {}
+            self.assertEqual(self.req("/health")[1]["thinking_levels"], [])
+            self.assertFalse(self.svc.think_budget_info()["supported"])
+        finally:
+            self.engine.caps = old_caps
 
     def test_weights_placed_for_the_cpu(self):
         """--cpu-weights: the output head, then the feed-forward matrices, those a CPU is quick at first."""

@@ -128,7 +128,7 @@ class LlamaEngine:
         self.last, self.vram = {}, []
         self.progress = self.prefill_tok_s_mean = None
         self.load_s, self.t0 = None, time.time()
-        self.chat_template, self.caps = "", {}
+        self.chat_template, self.caps, self.props_loaded = "", {}, False
         self.port, self.key = 0, ""
         self.info = {"engine_kind": self.kind, "version": self._version(), "logit_bias": 1, "logprobs": 20}
         if start:
@@ -241,6 +241,7 @@ class LlamaEngine:
         self.max_context = int(gen.get("n_ctx") or self.max_context)
         self.chat_template = str(props.get("chat_template") or "")
         self.caps = props.get("chat_template_caps") or {}
+        self.props_loaded = True
         self.pictures = bool((props.get("modalities") or {}).get("vision"))
         self.info["version"] = self._version()
         self.load_s = round(time.time() - self.t0, 1)
@@ -427,6 +428,30 @@ class LlamaTemplate:
     def source(self) -> str:
         return self.engine.chat_template
 
+    _LEVEL_ORDER = ("none", "low", "medium", "high", "xhigh", "max")
+
+    @property
+    def thinking_levels(self) -> tuple[str, ...] | None:
+        """The thinking levels llama.cpp's loaded template acts on (None until /props has been read; empty when the
+        model does not think)."""
+        if not self.engine.props_loaded:
+            return None
+        caps = self.engine.caps or {}
+        raw = caps.get("reasoning_effort_levels") or ()
+        if raw:
+            mapped = {"none" if str(x).lower() == "off" else str(x).lower() for x in raw}
+            rejected = {str(x).lower() for x in (caps.get("reasoning_effort_rejected") or ())}
+            if "none" not in mapped and "none" not in rejected and "off" not in rejected:
+                mapped.add("none")
+            levels = tuple(x for x in self._LEVEL_ORDER if x in mapped)
+            if levels:
+                return levels
+        src = self.source or ""
+        if (caps.get("supports_preserve_reasoning") or
+                any(m in src for m in ("<|channel>thought", "enable_thinking", "<think>", "[THINK]", "reasoning_content"))):
+            return ("none", "on")
+        return ()
+
 
 class LlamaPrompt(list):
     """A chat ready for llama.cpp: its token ids (what it takes of the context), and the request's own part of the body -
@@ -505,11 +530,13 @@ def chat_body(messages: list, tools: list | None, kwargs: dict, caps: dict | Non
         if force is not None:
             body["tool_choice"] = {"type": "function", "function": {"name": force}} if force else "required"
     extra = {k: v for k, v in kwargs.items() if not k.startswith("_") and k not in ("reasoning_effort", "effort_name")}
+    levels = (caps or {}).get("reasoning_effort_levels") or ()   # (one the template does not know would be a 400)
     if (force is not None and tools) or kwargs.get("reasoning_effort") == "none":
         extra["enable_thinking"] = False
+    elif kwargs.get("effort_name") == "on" and not levels:
+        extra["enable_thinking"] = True
     if extra:
         body["chat_template_kwargs"] = extra
-    levels = (caps or {}).get("reasoning_effort_levels") or ()   # (one the template does not know would be a 400)
     level = next((x for x in (kwargs.get("effort_name"), kwargs.get("reasoning_effort")) if x in levels), None)
     if level and kwargs.get("effort_name") != "auto" and extra.get("enable_thinking") is not False:
         body["reasoning_effort"] = level

@@ -126,6 +126,7 @@ class Template(unittest.TestCase):
         self.assertTrue(t.gemma4)
         self.assertFalse(t.qwen or t.qwen4_effort or t.keeps_thinking or t.inkling or t.forced_thinking)
         self.assertEqual(t.call_end, CALL_END)
+        self.assertEqual(t.thinking_levels, ("none", "on"))
 
     def test_other_templates_are_not(self):
         for path in ("serve/chat_template.jinja", "serve/fixtures/qwen4_35b/chat_template.jinja",
@@ -138,7 +139,7 @@ class Template(unittest.TestCase):
         # any level is on (<|think|> in the system turn; the model opens its own channel), "none" off (the prompt
         # closes an empty channel); told nothing: on, as the parser reads the turn
         t = public()
-        for word in ("low", "medium", "high", "xhigh", "max", "auto", None):
+        for word in ("on", "low", "medium", "high", "xhigh", "max", "auto", None):
             with self.subTest(word=word):
                 out = t.render(ASK, **effort_kwargs(word))
                 self.assertEqual(out, BOS + TURN + "system\n" + THINK + "\n" + TURN_END + "\n" + TURN + "user\n"
@@ -440,6 +441,9 @@ class Defaults(unittest.TestCase):
     def test_config_effort(self):
         cfg = server.checked_config_effort(dict(self.CFG, reasoning_effort="high"), public(), True)
         self.assertEqual(cfg["reasoning_effort"], "high")
+        cfg_on = server.checked_config_effort(dict(self.CFG, reasoning_effort="on"), public(), True)
+        self.assertEqual(cfg_on["reasoning_effort"], "on")
+        self.assertEqual(server.clean_shared_defaults({"reasoning_effort": "on"}), {"reasoning_effort": "on"})
 
     def test_settings(self):
         s = models.settings_of(dict(self.CFG, args=self.CFG["args"] + ["--cache-gb", "6", "--cpu-threads", "0"]))

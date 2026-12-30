@@ -2,8 +2,9 @@
 // under node): what a chat's stored settings become when Turbo goes on, and what comes back when it goes off.  The engine's
 // half (the context, the expert skipping, the drafting) is the server's: serve/models.py turbo_enable / turbo_disable.
 
-// the fastest thinking level a model has: none where it offers it (Qwen4, Inkling), else its lowest
-export const fastestThinking = (levels) => (levels.includes("none") ? "none" : levels[0]);
+// the fastest thinking level a model has: none where it offers it (Qwen4, Inkling, Gemma 4, Mistral 5), else its lowest
+// (null when the model does not think)
+export const fastestThinking = (levels) => (!levels || !levels.length ? null : levels.includes("none") ? "none" : levels[0]);
 
 // Turbo on: `stored` is what the browser holds for this model's chat settings (only what its user chose; null for nothing).
 // The snapshot keeps it whole, so that going off puts back exactly it; `next` is what Turbo stores: greedy decoding
@@ -13,7 +14,7 @@ export function turboEnter(stored, levels, chatThinking = null) {
   const think = fastestThinking(levels);
   return {
     snapshot: {stored: own ? JSON.parse(JSON.stringify(own)) : null, chatThinking, think},
-    next: {...(own || {}), temperature: 0, thinking: think, prefs_v: 3},
+    next: {...(own || {}), temperature: 0, ...(think != null ? {thinking: think} : {}), prefs_v: 3},
   };
 }
 
