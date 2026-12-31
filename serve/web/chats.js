@@ -426,13 +426,13 @@ const mailKey = () => (globalThis.crypto && crypto.randomUUID ? crypto.randomUUI
 export const queueOf = (c = S.current) => (c && S.queue[c.id]) || [];
 const setQueue = (c, list) => { if (list.length) S.queue[c.id] = list; else delete S.queue[c.id]; emit(); };
 // the text in the box, queued for the answer being written in the open chat
-export async function enqueue() {
-  const c = S.current, b = S.busy, text = S.draft.trim();
-  if (!b || b.chat !== c || !text || S.attachments.length) return;
-  const pasted = pastedIn(text, S.pasted), item = {id: uid(), text, midTurn: !!b.mail, ...(pasted.length ? {pasted} : {})};
+// (own: a reply's text, reply.js; the box stays as it is)
+export async function enqueue(own = null) {
+  const c = S.current, b = S.busy, text = own || S.draft.trim();
+  if (!b || b.chat !== c || !text || (!own && S.attachments.length)) return;
+  const pasted = own ? [] : pastedIn(text, S.pasted), item = {id: uid(), text, midTurn: !!b.mail, ...(own ? {reply: true} : {}), ...(pasted.length ? {pasted} : {})};
   setQueue(c, [...queueOf(c), item]);
-  S.draft = "";
-  S.pasted = [];
+  if (!own) { S.draft = ""; S.pasted = []; }
   emit();
   updateCtxMeter();
   focusInput();
@@ -487,6 +487,11 @@ function sendQueued(c) {
     c.messages.push({id: uid(), role: "user", text, images: [], files: [], time: Date.now(), ...(pasted.length ? {pasted} : {})});
     saveChat(c);
     S.waits = [c, ...S.waits];
+    return;
+  }
+  // (a reply never was in the box: it goes, and what is in the box stays there)
+  if (list.every((x) => x.reply)) {
+    setTimeout(() => { if (!sendReply(text)) { S.draft = [text, S.draft.trim()].filter(Boolean).join("\n"); emit(); } }, 0);
     return;
   }
   S.pasted = [...(S.pasted || []), ...list.flatMap((x) => x.pasted || [])];
@@ -1243,9 +1248,11 @@ export async function send(own = null) {
   const blank = () => !own && !S.draft.trim() && !S.attachments.length;
   const c = S.current, turn = elsewhere(c);        // (another chat answers: this question goes after it)
   if (blank() || ((S.busy || S.compacting) && !turn)) return;
-  if (waiting(c) && !own && S.editIndex == null) {   // (more, while the first waits: one question)
-    const q = c.messages[c.messages.length - 1], pasted = pastedIn(S.draft, S.pasted), files = S.attachments;
-    q.text = [q.text, S.draft.trim()].filter(Boolean).join("\n\n");
+  if (waiting(c) && S.editIndex == null) {           // (more, while the first waits: one question)
+    const q = c.messages[c.messages.length - 1];
+    q.text = [q.text, own ? own.text : S.draft.trim()].filter(Boolean).join("\n\n");
+    if (own) { saveChat(c); return; }
+    const pasted = pastedIn(S.draft, S.pasted), files = S.attachments;
     q.images = [...(q.images || []), ...files.filter((a) => a.kind !== "file")];
     q.files = [...(q.files || []), ...files.filter((a) => a.kind === "file")];
     if (pasted.length) q.pasted = [...(q.pasted || []), ...pasted];
@@ -1293,6 +1300,20 @@ export async function send(own = null) {
 export function sendNow(text) {
   if (S.busy || S.reload || S.compacting || S.editIndex != null || moving) return;
   send({text});
+}
+// a reply to text selected in an answer (reply.js), that text quoted above it: as if typed, without touching the box.
+// false: it can't go now, and stays where it was written
+export function sendReply(text) {
+  const c = S.current, b = S.busy;
+  if (S.editIndex != null || (b && b.chat === c && b.stopping)) return false;
+  if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return false; }
+  if (S.compacting && S.compacting.chat === c) { toast("info", "This chat is being compacted", "Send it once it's done."); return false; }
+  if (b && b.chat === c) { enqueue(text); return true; }
+  // (nearly full: it waits in the box while the chat is compacted, as a question typed there)
+  const pct = P.auto_compact !== false && !elsewhere(c) ? lastAnswerPct(c) : null;
+  if (pct != null && pct >= AUTO_COMPACT_PCT && !S.draft.trim() && !S.attachments.length) { S.draft = text; send(); return true; }
+  send({text, ...typedAnswer(c.messages)});
+  return true;
 }
 // option `k` of question `q` of the answer `m`, clicked (choices.js): kept on its card while its other questions wait,
 // sent once the last is answered - until then another option can be clicked instead

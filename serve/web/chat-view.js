@@ -22,6 +22,7 @@ import {Gauge, Icon, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, useDismiss} 
 import {PictureGrid, Viewer, docOf, groups, openViewer} from "./attachments.js";
 import {choiceAt, choicesSig, paintChoices} from "./choices.js";
 import {isQuiet, shownText} from "./choices-core.js";
+import {ReplyHost, said} from "./reply.js";
 
 // ------------------------------------------------------------------ the header
 function MeterRing({c}) {
@@ -1029,7 +1030,7 @@ function Composer({strip}) {
     ${queue.length ? html`<div class="queue" role="list" aria-label="Messages waiting">${queue.map((q) => html`<div key=${q.id} class="queue__row" role="listitem"
         title="Enters at the next step, or as soon as this answer ends">
         <span class="queue__label"><${Icon} name="clock" sm/>At the next step</span>
-        <span class="queue__text">${q.text}</span>
+        <span class="queue__text">${said(q.text)}</span>
         <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit" title="Edit" onClick=${() => unqueue(S.current, q, true)}><${Icon} name="edit" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" aria-label="Remove" title="Remove" onClick=${() => unqueue(S.current, q, false)}><${Icon} name="close" sm/></button>
       </div>`)}</div>` : null}
@@ -1187,7 +1188,7 @@ function Turns({scroller}) {
       ${Array.from({length: n}, (_, j) => html`<i data-k=${Math.ceil((j * qs.length) / n)} class=${markOf(now) === j ? "is-now" : ""}></i>`)}</button>
     <div ref=${list} class="turns__list">
       ${qs.map((m, k) => html`<button type="button" key=${m.id} tabIndex=${open ? 0 : -1} class=${k === now ? "is-now" : ""} aria-current=${k === now ? "true" : undefined}
-        onClick=${() => go(k)}>${plainText(m.text).slice(0, 120) || (m.files || []).map((f) => f.name).join(", ") || "Picture"}</button>`)}</div>
+        onClick=${() => go(k)}>${plainText(said(m.text)).slice(0, 120) || (m.files || []).map((f) => f.name).join(", ") || "Picture"}</button>`)}</div>
   </nav>`;
 }
 
@@ -1272,6 +1273,7 @@ export function ChatPage() {
       ${jump && !empty ? html`<button type="button" class="jump" onClick=${() => scrollDown(true)} aria-label="Scroll to the latest">
         <${Icon} name="arrow-down" sm/></button>` : null}<${Composer} strip=${empty}/></div>`}
     <${Viewer}/>
+    ${empty ? null : html`<${ReplyHost}/>`}
     ${drop ? html`<div class="drop" aria-hidden="true"><${Icon} name="attach" lg/><span>Drop files${S.health.images ? " or images" : ""} to attach them</span></div>` : null}
   </main>`;
 }

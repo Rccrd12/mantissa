@@ -29,6 +29,9 @@ its tabs no longer move under the pointer, and the GPU choice shows only with mo
 **A question sent while another chat answers waits for its turn.** It shows in its chat with Take back, and is answered
 when the other one ends. A question left without an answer has an Answer button.
 
+**Select a part of an answer and reply to it there.** A small box opens beside the text; what you write goes as a question
+with that text quoted above it, and the message box keeps what it holds. Quoting code keeps it as code.
+
 **In the chat:**
 - A chat is dragged onto a folder in the sidebar, or out of it.
 - With a wide Preview the message box puts its text on a row of its own, where it was squeezed to a few words.

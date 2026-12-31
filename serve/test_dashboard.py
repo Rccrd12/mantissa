@@ -818,6 +818,47 @@ console.log(JSON.stringify([{seconds: 441}, {seconds: 50}, {seconds: null}].map(
         self.assertEqual(got, [f"Gemma 4 26B-A4B may answer faster after {t} of measuring."
                                for t in ("about 7 minutes", "about 1 minute", "a few minutes")])
 
+    def test_a_reply_quotes_the_text_selected(self):
+        got = self.node("""
+const r = await import(web + "/reply.js");
+const q = [r.quoted("one\\n\\n\\n\\ntwo\\n"), r.quoted("a = 1\\n  b = 2", true), r.quoted("len(x)", true), r.quoted("a `b` c", true),
+           r.quoted("```\\nx\\n```", true)];
+console.log(JSON.stringify({q, said: [...q.map((x) => r.said(x + "\\n\\nwhy?")), r.said("> only a quote"), r.said("plain\\n> later"), r.said("")]}));""")
+        self.assertEqual(got["q"], ["> one\n>\n> two", "```\na = 1\n  b = 2\n```", "> `len(x)`", "> `` a `b` c ``",
+                                    "````\n```\nx\n```\n````"])
+        self.assertEqual(got["said"], ["why?"] * 5 + ["> only a quote", "plain\n> later", ""])
+
+    def test_a_reply_leaves_the_message_box_as_it_is(self):
+        got = self.node("""
+const {S} = await import(web + "/state.js");
+const ch = await import(web + "/chats.js");
+document.getElementById = () => null;
+const out = {}, wait = () => new Promise((ok) => setTimeout(ok, 5));
+const other = {id: "o", title: "Other", messages: []};
+S.current = {id: "c", title: "T", messages: [{id: "1", role: "user", text: "q"}, {id: "2", role: "assistant", text: "a"}]};
+S.chats = [S.current, other];
+S.draft = "mine";
+S.busy = {chat: other};                             // (another chat answers: it waits, and a second one joins it)
+out.sent = [ch.sendReply("> a\\n\\none")]; await wait();
+out.sent.push(ch.sendReply("> b\\n\\ntwo")); await wait();
+out.waits = [S.waits.length, S.current.messages.length, S.current.messages[2].text, S.draft];
+S.waits = []; S.current.messages.pop();
+S.busy = {chat: S.current};                         // (this chat answers: at the next step)
+out.sent.push(ch.sendReply("> a\\n\\nthree")); await wait();
+out.queue = [ch.queueOf().map((x) => x.text), S.current.messages.length, S.draft];
+S.busy.stopping = true;
+out.refused = [ch.sendReply("x")];
+S.busy = null; S.compacting = {chat: S.current};
+out.refused.push(ch.sendReply("x"));
+S.compacting = null; S.reload = {}; out.refused.push(ch.sendReply("x"));
+S.reload = null; S.editIndex = 0; out.refused.push(ch.sendReply("x"));
+console.log(JSON.stringify(out));
+process.exit(0);""")
+        self.assertEqual(got["sent"], [True, True, True])
+        self.assertEqual(got["waits"], [1, 3, "> a\n\none\n\n> b\n\ntwo", "mine"])
+        self.assertEqual(got["queue"], [["> a\n\nthree"], 2, "mine"])
+        self.assertEqual(got["refused"], [False] * 4)
+
     def test_the_model_names_a_chat_from_its_start(self):
         got = self.node("""
 const cn = await import(web + "/chat-names.js");
