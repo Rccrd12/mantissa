@@ -55,30 +55,27 @@ public:
         if (room_) ::operator delete(room_, std::align_val_t(PAGE));
     }
     // n places for experts of `most` bytes at most, the two matrices together; false, and nothing asked is ever here, when a
-    // file didn't open or there is no RAM
-    bool open(const std::vector<std::string>& files, int n, size_t most) {
-        for (const std::string& f : files) {
-#if defined(_WIN32)
-            const Handle h = CreateFileA(f.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
-            if (h == INVALID_HANDLE_VALUE) return false;
-#else
-            const Handle h = ::open(f.c_str(), O_RDONLY);
-            if (h < 0) return false;
-#endif
-            h_.push_back(h);
-        }
+    // file didn't open or there is no RAM.  piece: the bytes of a read, whole pages
+    bool open(const std::vector<std::string>& files, int n, size_t most, size_t piece = (size_t) 256 << 10) {
+        piece_ = pages(piece);
+        if (!open_files(files)) return false;
         bytes_ = pages(most) + 4 * PAGE;   // (each matrix from the page it starts in to the one it ends in)
         room_ = (uint8_t*) ::operator new(bytes_ * n, std::align_val_t(PAGE), std::nothrow);
         if (!room_) return false;
         slots_ = std::vector<Slot>(n);
         for (int i = 0; i < n; ++i) {
             slots_[i].room = room_ + (size_t) i * bytes_;
-            slots_[i].piece.reset(new Piece[bytes_ / PIECE + 4]);
+            slots_[i].piece.reset(new Piece[bytes_ / piece_ + 4]);
         }
         return true;
     }
     bool on() const { return !slots_.empty(); }
+    // the files opened again, with nothing on its way: false, a file didn't open
+    bool again(const std::vector<std::string>& files) {
+        for (const Handle h : h_) shut(h);
+        h_.clear();
+        return open_files(files);
+    }
 
     // ---- by one thread, the one that says what is needed
     // the slot expert x is in, or on its way to; -1
@@ -106,11 +103,11 @@ public:
             s.first[m] = s.pieces;
             s.skip[m] = skip;
             s.data[m] = to + skip;
-            for (size_t o = 0; o < whole; o += PIECE) {
+            for (size_t o = 0; o < whole; o += piece_) {
                 Piece& p = s.piece[s.pieces++];
                 p.file = w.file;
                 p.at = from + o;
-                p.n = std::min(PIECE, whole - o);
+                p.n = std::min(piece_, whole - o);
                 p.least = std::min(p.n, skip + w.n - o);   // (the file may end before its last page does)
                 p.to = to + o;
                 p.state.store(NEW, std::memory_order_relaxed);
@@ -132,7 +129,7 @@ public:
     const uint8_t* wait(int slot, int m, size_t at, size_t n, const Turn& turn) {
         Slot& s = slots_[slot];
         const size_t a = s.skip[m] + at;
-        for (size_t k = a / PIECE; k <= (a + n - 1) / PIECE; ++k)
+        for (size_t k = a / piece_; k <= (a + n - 1) / piece_; ++k)
             if (!landed(s.piece[s.first[m] + (int) k], turn)) return nullptr;
         return s.data[m] + at;
     }
@@ -145,7 +142,7 @@ private:
     using Handle = int;
     static void shut(Handle h) { ::close(h); }
 #endif
-    static constexpr size_t PAGE = 4096, PIECE = (size_t) 256 << 10;
+    static constexpr size_t PAGE = 4096;
     enum : unsigned { NEW, ASKING, ASKED, HERE, FAILED };
     struct Piece {
         int file = 0;
@@ -166,6 +163,20 @@ private:
         uint8_t* room = nullptr;
         std::unique_ptr<Piece[]> piece;
     };
+    bool open_files(const std::vector<std::string>& files) {
+        for (const std::string& f : files) {
+#if defined(_WIN32)
+            const Handle h = CreateFileA(f.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+#else
+            const Handle h = ::open(f.c_str(), O_RDONLY);
+            if (h < 0) return false;
+#endif
+            h_.push_back(h);
+        }
+        return true;
+    }
     static size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
 
     void ask(Piece& p) {
@@ -223,7 +234,7 @@ private:
     std::vector<Handle> h_;
     std::vector<Slot> slots_;
     uint8_t* room_ = nullptr;
-    size_t bytes_ = 0;
+    size_t bytes_ = 0, piece_ = 0;
     uint64_t tick_ = 0;
 };
 
