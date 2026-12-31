@@ -34,21 +34,6 @@ if [ "$PARTS" = stop ]; then
   bash .github/gpu-stop.sh 2>&1 | tee -a "$S"
   exit "${PIPESTATUS[0]}"
 fi
-# resume alone: RESUME_REF's Mistral engine against this commit's on a long chat (.github/gpu-resume.sh)
-if [ "$PARTS" = resume ]; then
-  RESUME_REF=${TUNE_REF:-} bash .github/gpu-resume.sh "$OUT"
-  exit $?
-fi
-# self280 alone: PR 280's engine against itself, with what resume left in ~/pr280 (.github/pr280/self.py)
-if [ "$PARTS" = self280 ]; then
-  PATH=/usr/local/cuda/bin:$PATH LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-} python3 .github/pr280/self.py "$OUT" 2>&1 | tee "$OUT/self.txt"
-  exit "${PIPESTATUS[0]}"
-fi
-# worknote alone: RESUME_REF's work note with the models already there (.github/gpu-worknote.sh)
-if [ "$PARTS" = worknote ]; then
-  RESUME_REF=${TUNE_REF:-} bash .github/gpu-worknote.sh "$OUT"
-  exit $?
-fi
 
 say "## Kernels"
 say ""

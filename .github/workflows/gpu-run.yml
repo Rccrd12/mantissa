@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       parts:
-        description: "the parts of .github/gpu-job.sh to run (comma-separated; all), or older for a rented RTX 30 or 40, resume, worknote or stop"
+        description: "the parts of .github/gpu-job.sh to run (comma-separated; all), older for a rented RTX 30 or 40, or stop"
         default: all
       files:
         description: "quants part: other GGUF files of the repository to try, space-separated"
@@ -25,10 +25,10 @@ on:
         description: "older part: 1 for only the models already on the machine, or the names of the ones not to download"
         default: ""
       tune_ref:
-        description: "older part: a branch whose Tune for this PC is run, twice, in place of the measures; resume and worknote parts: the branch or commit to check"
+        description: "older part: a branch whose Tune for this PC is run, twice, in place of the measures"
         default: ""
       with_ref:
-        description: "older part: a branch or commit to merge first, on the machine only: its defaults against the older way, then its Tune for this PC twice"
+        description: "older part: a branch or commit to merge first, on the machine only, then its Tune for this PC twice"
         default: ""
       qwen_quant:
         description: "qwen part: the --qwen-quant key to set up and bench"

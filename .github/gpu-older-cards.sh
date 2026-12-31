@@ -12,7 +12,7 @@
 #   CORES        only that many of the CPU's cores, both threads of each: a rented server as a desktop
 #   OFFLINE      1: only the models already here, nothing downloaded; or the names of the ones not to download
 #   VARIANTS     other arms for LIST's one model, |-separated (tools/card_arms.py): "today|eight --cpu-threads 8"
-#   WITH_REF     a branch or commit to merge first, here only: its defaults against the older way, then Tune for this PC twice
+#   WITH_REF     a branch or commit to merge first, here only: the same choices with it, then Tune for this PC twice
 #   TUNE_REF     the same, Tune for this PC alone
 #   ROUNDS       how many times the arms take turns (3, Qwen4's and Gemma 4's 5)
 # About two hours, half of them downloads and builds; what is done is not done again when it is started a second time.
@@ -144,8 +144,7 @@ one() {   # the model, the pass's name, its long prompt's tokens
   if [ -n "${WITH_REF:-}" ]; then
     rounds=${ROUNDS:-3}
     case $m in
-      mistral*) arms=(--arm "launches NEMO_STEP=0" --arm "default") ;;
-      qwen)     arms=(--arm "cpu-alone draft=mtp MANTISSA_LINK=0" --arm "default draft=mtp") ;;
+      qwen) arms=(--arm "cpu-alone draft=mtp MANTISSA_LINK=0" --arm "link draft=mtp MANTISSA_LINK=1") ;;
     esac
   fi
   if [ -n "${VARIANTS:-}" ]; then
