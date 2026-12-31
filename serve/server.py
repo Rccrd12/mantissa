@@ -81,7 +81,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             unmark_literals, LiteralMemo,
                             INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter,
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
-                            Gemma4Rewriter, MS_EOS, MS_THINK, MS_THINK_END, ToolCall)
+                            Gemma4Rewriter, MS_ARGS, MS_CALLS, MS_EOS, MS_THINK, MS_THINK_END, ToolCall)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.qwen_calls import QwenCallTail, after_arity  # noqa: E402
 from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
@@ -3165,7 +3165,7 @@ class Service:
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
-        template (or the suffix) writes are special tokens."""
+        template (or the suffix) writes are special tokens.  `suffix` may be a function of the rendered prompt."""
         memo = prompt_memo_on()
         turn_mark("render_start")
         if memo:
@@ -3185,6 +3185,8 @@ class Service:
             # written inside an open <think>.  Close it empty, the form a template writes for a past turn that did not
             # think.
             prompt += "</think>"
+        if callable(suffix):
+            suffix = suffix(prompt)
         if memo and not suffix and self._prompt_memo.usable():
             ids = self._prompt_memo.encode(prompt, changed)
             turn_mark("encoded")
@@ -5383,7 +5385,9 @@ class Service:
         With the loop guard (`guard`, else the server's) a tool call the model keeps making with the same result gets
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
-        may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
+        may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix).
+        "_call_now", a tool's name: the same as "_force_tool" in the middle of a turn, after its tools ran (_tool_loop):
+        the prompt so far stays word for word as the engine read it, the thinking level too."""
         if cjk and writes_cjk(messages):            # (block_cjk, asked in CJK: the model told, so the bans don't
             messages = with_cjk_note(messages)      #  surprise it; elsewhere the note made it answer in English)
         on = self.loop_guard if guard is None else guard
@@ -5397,7 +5401,8 @@ class Service:
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._collapse(messages) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
-        kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_start")}
+        now = kwargs.get("_call_now") if tools else None
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_call_now", "_start")}
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
@@ -5409,17 +5414,9 @@ class Service:
             # holding it to a call needs a ban on that segment's token, which mantissa-ik2 has no logit bias for.)
             force = str(((tools[0] or {}).get("function") or tools[0] or {}).get("name") or "")
         if force is not None and tools:
-            # Qwen's form opens with <function=NAME>
-            if getattr(self.template, "inkling", False):
-                # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
-                # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
-                prefill = "<|message_model|>" + (force + "<|content_invoke_tool_json|>" if force else "")
-            elif getattr(self.template, "gemma4", False):
-                # Gemma 4: <|tool_call>call:NAME{...}, after the empty thinking channel its template writes with the
-                # thinking off; the parser reads it through Gemma4Rewriter
-                prefill = G4_CALL + "call:" + (force + "{" if force else "")
-            else:
-                prefill = CALL_START + "\n" + (f"<function={force}>\n" if force else "")
+            prefill = self._call_opening(force)
+        elif now:
+            prefill = self._call_opening(now)
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
                 kwargs.get("effort_name") != "minimal" and \
                 (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
@@ -5436,12 +5433,14 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": False}
             prefill = MS_THINK + MS_THINK_END
         given["_prefill"] = prefill
-        given["_blocked"] = self._block_suffixes(blocked, tools, kwargs) if blocked and force is None else None
-        if looping and tools and force is None and not loop_guard.answers_user(asked):   # (an answer to the user ends)
+        free = force is None and not now
+        given["_blocked"] = self._block_suffixes(blocked, tools, kwargs) if blocked and free else None
+        if looping and tools and free and not loop_guard.answers_user(asked):   # (an answer to the user ends)
             keep = self._keep_suffix(tools, kwargs)
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
-        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        suffix = (lambda prompt: self._shut_thinking(prompt) + prefill) if now else prefill
+        ids = self._as_written(self.render_ids(messages, tools, kwargs, suffix))   # (Qwen3.x: the model's own ids)
         given["_start"] = self._note_start(messages, tools, kwargs, ids)
         self.embeddings.path = None
         media = media_of(messages)
@@ -5602,7 +5601,7 @@ class Service:
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated", len(ids) + max_new, len(ids) + room)
             max_new = room                  # a shorter completion beats a 400 (llama.cpp's way); room >= 1 here
-        thinking = kwargs.get("enable_thinking", True) is not False
+        thinking = kwargs.get("enable_thinking", True) is not False and not now
         if thinking and self.think_end_id is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
@@ -5610,6 +5609,28 @@ class Service:
             if resume is not None and resume[1]:
                 given["_think_resume"] = resume
         return ids, thinking, max_new
+
+    def _call_opening(self, name: str) -> str:
+        """A call to the tool `name` ("": any) as this model begins to write it, for the end of the prompt; run() gives
+        it to the parser."""
+        if getattr(self.template, "inkling", False):
+            # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
+            # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
+            return "<|message_model|>" + (name + "<|content_invoke_tool_json|>" if name else "")
+        if getattr(self.template, "gemma4", False):
+            # Gemma 4: <|tool_call>call:NAME{...} - in a new turn after the empty thinking channel its template writes
+            # with the thinking off; the parser reads it through Gemma4Rewriter
+            return G4_CALL + "call:" + (name + "{" if name else "")
+        if getattr(self.template, "mistral", False):
+            return MS_CALLS + (name + MS_ARGS if name else "")     # Mistral 5 Nano: [TOOL_CALLS]NAME[ARGS]{...}
+        return CALL_START + "\n" + (f"<function={name}>\n" if name else "")     # Qwen's form
+
+    def _shut_thinking(self, prompt: str) -> str:
+        """What closes the thinking a rendered prompt opens, in the form its template writes a past turn that did not
+        think: Qwen's <think>, two line ends, </think>, two line ends; Qwen4's <think></think>.  "" when it opens none."""
+        if not self._opens_thinking(prompt):
+            return ""
+        return "\n</think>\n\n" if prompt.endswith("\n") else "</think>"
 
     def chat_prompt(self, req: dict, api: str = "openai"):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
@@ -7614,10 +7635,13 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
     watch = getattr(hub, "watch", None)                  # what looks for orders in outside text (serve/injection.py)
     total, rounds, done = 0, 0, None
     hush = False                                         # a round the user doesn't see (the plan put right after it)
+    note_now = False                                     # this round is a line in the work note, asked for (worknote.Track)
     thought, clock = None, None                          # every round's reasoning tokens and timings, summed
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
+        if note_now:
+            max_new = min(max_new, worknote.MAX_CALL)
         for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel):
             if kind == "done":
                 done = x
@@ -7632,6 +7656,8 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                     continue                             # its argument pieces are not streamed to the client
                 if ev.kind == "tool_call":
                     own_calls += 1
+                elif note_now:                           # (its words around the call: neither shown nor kept)
+                    continue
                 elif ev.kind == "content":
                     text.append(ev.text)
                     if hush:
@@ -7646,6 +7672,14 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
             thought = (thought or 0) + done["reasoning_tokens"]
         clock = add_timings(clock, done.get("timings"))
         hush = False
+        if (note_now and not own_calls and not cancel.is_set()
+                and (done["finish"] == "length" or done["finish"] == "stop" and not calls)):
+            note_now = False                             # (no whole call came of it: the job goes on without)
+            for c in calls:
+                yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
+                              "chars": 0, "truncated": False, "ms": 0}
+            kw, sampling, ids, thinking, max_new = _next_round(svc, messages, tools, kw, max_req, sampling)
+            continue
         if (agent is not None and not calls and not own_calls and done["finish"] in ("stop", "length")
                 and not cancel.is_set()):
             fix = agent.after_answer("".join(text), cut=done["finish"] == "length")
@@ -7660,11 +7694,7 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                                  **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {})})
                 messages.append({"role": "user", "content": note})
                 hush = kind_ == "plan"
-                kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
-                sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
-                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
-                                                     cjk=svc._cjk_on(sampling))
-                sampling = {**(sampling or {}), "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
+                kw, sampling, ids, thinking, max_new = _next_round(svc, messages, tools, kw, max_req, sampling)
                 continue
         run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
         if run_them and max_rounds and rounds >= max_rounds:
@@ -7725,7 +7755,7 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                           **({"exit": r["exit"]} if r.get("exit") is not None else {}),   # a command's exit code
                           **({"plan": r["plan"]} if r.get("plan") else {}),      # update_plan's steps (serve/agent.py)
                           **({"worknote": r["worknote"]} if r.get("worknote") else {})}   # what it adds to the work note
-            if agent is not None and agent.repeat(c.name, c.arguments, r["text"]):
+            if agent is not None and not note_now and agent.repeat(c.name, c.arguments, r["text"]):
                 stuck = agent_mod.stuck_note()           # (the module's: `agent` is the turn's)
                 results[-1] = f"{results[-1]}\n\n{stuck}"
                 yield "mcp", {"event": "stuck", "id": c.id, "name": c.name, "note": stuck}
@@ -7734,11 +7764,14 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
             break
         if asks_note:
             break
+        note_now = False
         if agent is not None:
             note = agent.after_round("".join(text), [(c.name, c.arguments) for c in calls], results)
             if agent.note is not None:                   # (how full the context is: the results at 4 characters a token)
                 full = len(ids) + done["completion_tokens"] + sum(map(len, results)) // 4
                 more = agent.note.after_round([c.name for c in calls], full / max(1, svc.engine.max_context or 0))
+                # (the model's next words are the call, unless its rounds are over)
+                note_now = agent.note.asked and not (max_rounds and rounds >= max_rounds)
                 note = "\n\n".join(x for x in (note, more) if x)
             if note:
                 results[-1] = f"{results[-1]}\n\n{note}"
@@ -7748,6 +7781,7 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                     yield "mcp", {"event": "plan", "plan": agent.plan}
         sent = mail.drain() if mail is not None else []
         if sent:                                         # the user's messages, read with the last result
+            note_now = False                             # (they come before the note)
             results[-1] = f"{results[-1]}\n\n{mail_block([t for _, t, _ in sent])}"
             found = [f for _, t, typed in sent for f in watch.message(t, typed)] if watch is not None else []
             if found:
@@ -7763,17 +7797,30 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
         # is only at the top of the prompt); at the end of the last result, so what came before stays cached
         results = results[:-1] + [results[-1] + LANGUAGE_AGAIN] if results else results
         messages += [{"role": "tool", "tool_call_id": c.id, "content": r} for c, r in zip(calls, results)]
-        # a required tool call applies to the first answer only: after the tools ran, the model answers freely
-        kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked", "_start")}
-        sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
-        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
-                                             cjk=svc._cjk_on(sampling))
-        sampling["_blocked"] = kw.get("_blocked")
-        sampling["_think_resume"] = kw.get("_think_resume")
+        kw, sampling, ids, thinking, max_new = _next_round(svc, messages, tools, kw, max_req, sampling,
+                                                           worknote.TOOL if note_now else None)
+        note_now = note_now and "_prefill" in sampling   # (llama.cpp's own server: only the line under the result asks)
     # (the whole answer's counts, not its last round's: "Thought for 10 min" over 17 tools is not 183 tokens)
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids),
                    **({"reasoning_tokens": thought} if thought is not None else {}),
                    **({"timings": clock} if clock else {})}
+
+
+def _next_round(svc, messages, tools, kw, max_req, sampling, call=None):
+    """The next round of an answer under way: (kw, sampling, ids, thinking, max_new) for Service.run.  A required tool
+    call applies to the first round only: after the tools ran, the model answers freely - or makes the call to the tool
+    `call` at once (Service.prepare's "_call_now")."""
+    mine = ("_force_tool", "_call_now", "_prefill", "_blocked", "_start", "_think_resume")
+    kw = {k: v for k, v in kw.items() if k not in mine}
+    sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
+    if call:
+        kw["_call_now"] = call
+    ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
+                                         cjk=svc._cjk_on(sampling))
+    if call and kw.get("_prefill"):
+        sampling["_prefill"] = kw["_prefill"]
+    sampling["_blocked"], sampling["_think_resume"] = kw.get("_blocked"), kw.get("_think_resume")
+    return kw, sampling, ids, thinking, max_new
 
 
 def add_timings(a: dict | None, b: dict | None) -> dict | None:
@@ -10357,7 +10404,8 @@ def make_handler(svc: Service):
             if note_ask:
                 if helper is None or helper.note is None:
                     raise ValueError("strata_note_ask needs strata_note, and a chat with its tools on")
-                messages = worknote.ask_messages(messages)
+                helper.note.asked = helper.note.whole = True
+                messages = worknote.ask_messages(messages, req["strata_note"])
             use_mcp = bool(extra)
             tools = (tools or []) + extra or None
             turn_mark("prepare_start")

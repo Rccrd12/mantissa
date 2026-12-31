@@ -84,7 +84,7 @@ function One({c, n, part}) {
 }
 
 export function WorkNotePane() {
-  const c = S.current, now = noteOf(c), n = copyOf(now), phone = isPhone();
+  const c = S.current, now = noteOf(c), n = copyOf(now), phone = isPhone(), noting = S.noting && S.noting.chat === c;
   const clear = async () => {
     if (await confirmDialog("Clear the work note?", "<p>The model forgets what only the note says.</p>", "Clear", true)) {
       save(c, (x) => Object.assign(x, copyOf(null)));
@@ -93,7 +93,7 @@ export function WorkNotePane() {
   };
   return html`<aside key=${c.id} class=${`pv wn${phone ? " pv--sheet" : ""}`} aria-label="Work note">
     <header class="pv__head"><span class="pv__tile"><${Icon} name="clipboard-list" sm/></span>
-      <span class="pv__label"><span class="pv__name">Work note</span><span class="pv__sub">Kept whole when the chat is compacted</span></span>
+      <span class="pv__label"><span class="pv__name">Work note</span><span class="pv__sub" role="status">${noting ? "Updating…" : "Kept whole when the chat is compacted"}</span></span>
       <span class="pv__acts">${now ? html`<button type="button" class="pv__ib" aria-label="Clear the note" title="Clear the note" onClick=${clear}><${Icon} name="trash" sm/></button>` : null}
         <button type="button" class="pv__ib" aria-label="Close the work note" title="Close the work note" onClick=${closeNote}><${Icon} name="close" sm/></button></span></header>
     <div class="pv__scroll wn__scroll">
