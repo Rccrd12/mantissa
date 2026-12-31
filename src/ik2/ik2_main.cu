@@ -26,6 +26,7 @@
 #include "ik2_kernels.cuh"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/hadamard.hpp"
+#include "strata/platform/cpu_limit.hpp"
 #include "strata/platform/env_alias.hpp"   // (a MAYA_X setting from before the rename counts as MANTISSA_X)
 
 #include <cublas_v2.h>
@@ -5895,8 +5896,8 @@ int main(int argc, char** argv) {
             if (env_default(k, v)) set += std::string(set.empty() ? "" : " ") + k + "=" + v;
         };
         if (!threads_set) {
-            const int pc = physical_core_count();
-            if (pc > 0 && pc < threads) threads = pc, set += std::string(set.empty() ? "" : " ") + "--threads " + std::to_string(pc);
+            const int cores = physical_core_count(), pc = std::min(cores > 0 ? cores : threads, strata::platform::cpus());
+            if (pc < threads) threads = pc, set += std::string(set.empty() ? "" : " ") + "--threads " + std::to_string(pc);
         }
         def("IK2_BATCH_PREFILL", "1");
         def("IK2_Q8_UNROLL", "1");
@@ -6003,9 +6004,9 @@ int main(int argc, char** argv) {
             // responsive at 9; at 13 the lane waits for its slowest threads).  Elsewhere 8, as before.  (Pinning the 9 to the
             // L3's cores was slower, the OS's choice kept: 32.4 tok/s on the 14 as a set, 30.2 on a core each, 34.6 unpinned)
             if (!threads_set) {
-                const int l3 = l3_core_count();
-                if (l3 > 0 && l3 - 4 > threads) {
-                    threads = l3 - 4;
+                const int most = std::min(l3_core_count() - 4, strata::platform::cpus());   // (-1: no such CPU)
+                if (most > threads) {
+                    threads = most;
                     set += std::string(set.empty() ? "" : " ") + "--threads " + std::to_string(threads);
                 }
             }

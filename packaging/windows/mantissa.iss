@@ -50,7 +50,7 @@ WizardStyle=modern
 CloseApplications=yes
 
 [Messages]
-WelcomeLabel2=This installs Mantissa [ver]: big mixture-of-experts models on your own NVIDIA GPU, with a chat in a window of its own and an OpenAI-compatible server.%n%nYou need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.%n%nNothing else to install: no CUDA, Visual Studio or Python. The first start finds the model if it is already on the PC, or downloads it (after asking).
+WelcomeLabel2=This installs Mantissa [ver]: big mixture-of-experts models on your own NVIDIA GPU, with a chat in a window of its own and an OpenAI-compatible server.%n%nYou need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 16 GB of RAM or more (32 GB recommended) and about 40 GB free on an SSD.%n%nNothing else to install: no CUDA, Visual Studio or Python. The first start finds the model if it is already on the PC, or downloads it (after asking).
 SelectDirBrowseLabel=Mantissa goes into this folder, and the models (about 35 GB) into Mantissa-data beside it. A fast SSD is best. To continue, click Next.
 
 [Tasks]
@@ -83,6 +83,9 @@ Filename: "{app}\Mantissa.exe"; WorkingDir: "{app}"; Description: "Start Mantiss
 [Registry]
 ; Settings > Connect your tools' Start with Windows (serve/server.py writes it): gone with Mantissa
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Mantissa"; Flags: uninsdeletevalue dontcreatekey
+; Windows Toast notifications: Mantissa's name and icon in the notification header (Rccrd12.Mantissa), gone on uninstall
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Rccrd12.Mantissa"; ValueType: string; ValueName: "DisplayName"; ValueData: "Mantissa"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Rccrd12.Mantissa"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\serve\web\icon-192.png"; Flags: uninsdeletekey
 
 [UninstallDelete]
 ; what Mantissa wrote beside itself: the configs, their start scripts and logs, the reports, Python's caches
