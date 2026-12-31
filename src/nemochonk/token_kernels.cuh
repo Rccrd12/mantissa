@@ -36,6 +36,7 @@ struct alignas(128) TokPub {     // GPU -> host, one a layer with experts and ro
     int gpad[15];
 };
 constexpr int TOK_OWN = 6;       // (the most of a row's experts the GPU brings in from the pinned RAM, expert_store.inc)
+constexpr int TOK_ROWS = 4;      // (the most rows k_tok_pick_rows takes)
 struct TokSnaps { float* p[3]; };   // (where the state after rows 0, 1, 2 goes, nullptr: nowhere)
 
 // v summed over a block of 256 threads in nemochonk_main.cu's block_sum order; every thread gets it.  red: 8 floats of the
@@ -103,10 +104,10 @@ __global__ void __launch_bounds__(256) k_tok_router(const V* __restrict__ W, con
 }
 
 // The `used` best of a router's n (at most 1024) experts, best first, the lower number first among equals: probability or
-// logit plus bias, as the host's moe_batch picks them.  256 threads; s_id, s_p: the picks and their probabilities
+// logit plus bias, as the host's moe_batch picks them.  256 threads, this one the tid-th of them (a block has as many a row
+// of its own arrays, all in step); s_id, s_p: the picks and their probabilities
 __device__ __forceinline__ void tok_best(const float* __restrict__ hr, const float* __restrict__ bias, int n, int used,
-                                         int on_logits, int* s_id, float* s_p, float* s_b, int* s_i) {
-    const int tid = threadIdx.x;
+                                         int on_logits, int* s_id, float* s_p, float* s_b, int* s_i, int tid) {
     float sel[4], pr[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -167,7 +168,7 @@ __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logi
     __shared__ int s_id[TOK_USED], s_i[8], s_at[TOK_USED];
     __shared__ float s_p[TOK_USED], s_b[8], s_sum;
     const int r = blockIdx.x, tid = threadIdx.x;
-    tok_best(logits + (size_t) r * n, bias, n, used, on_logits, s_id, s_p, s_b, s_i);
+    tok_best(logits + (size_t) r * n, bias, n, used, on_logits, s_id, s_p, s_b, s_i, tid);
     if (tid == 0) {
         float sum = 0.0f;
         for (int i = 0; i < used; ++i) sum += s_p[i];
@@ -214,6 +215,93 @@ __global__ void __launch_bounds__(256) k_tok_pick(const float* __restrict__ logi
     if (tid == 0) pub->flag = row[r].seq;
 }
 
+// k_tok_pick for the rows of a step together, one block of 256 threads a row (2 to TOK_ROWS), with room: the same picks and
+// weights, but the layer's share is of its absent experts, each counted once, and those brought in come once for every row
+// that picked them, the ones picked by more rows first.  They go to the rows' rooms in turn, for k_tok_fetch.
+// last (or nullptr, with later): the first half of them goes to the rooms of the first ahead rows and into later, the others
+// to the other rows' and into last: two launches, one after the other
+__global__ void __launch_bounds__(TOK_ROWS * 256) k_tok_pick_rows(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                  const int* __restrict__ tab, const unsigned char* const* __restrict__ slots,
+                                                  const unsigned char* const* __restrict__ ram, const int* __restrict__ share,
+                                                  const unsigned char* room,
+                                                  size_t slot_bytes, const unsigned char** __restrict__ from,
+                                                  const unsigned char** __restrict__ at, const unsigned char** __restrict__ later,
+                                                  const unsigned char** __restrict__ last, int ahead,
+                                                  float* __restrict__ wts, int n, int used, float scale, int norm, int on_logits,
+                                                  const TokRow* __restrict__ row, const float* __restrict__ lat, int m,
+                                                  float* __restrict__ h_lat, TokPub* __restrict__ pub) {
+    constexpr int NONE = 1 << 30;
+    __shared__ int s_id[TOK_ROWS * TOK_USED], s_at[TOK_ROWS * TOK_USED], s_key[TOK_ROWS * TOK_USED], s_i[TOK_ROWS * 8];
+    __shared__ float s_p[TOK_ROWS * TOK_USED], s_b[TOK_ROWS * 8], s_sum[TOK_ROWS];
+    __shared__ bool s_own[TOK_ROWS * TOK_USED];
+    const int R = blockDim.x >> 8, r = threadIdx.x >> 8, tid = threadIdx.x & 255;
+    // (the arrays: a row's picks at r * used)
+    tok_best(logits + (size_t) r * n, bias, n, used, on_logits, s_id + r * used, s_p + r * used, s_b + r * 8, s_i + r * 8, tid);
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < used; ++i) sum += s_p[r * used + i];
+        s_sum[r] = fmaxf(sum, 6.103515625e-5f);
+    }
+    if (tid < used) s_at[r * used + tid] = tab[s_id[r * used + tid]];
+    __syncthreads();
+    // a thread a pick.  An absent expert's first pick has its place in the order, those of more rows and then the best ranked
+    // first; in the pinned RAM or not, it is one of the layer's
+    const int p = threadIdx.x, np = R * used;
+    int first = p;
+    if (p < np) {
+        const int e = s_id[p], a = s_at[p];
+        int rows = 0;
+        for (int q = np - 1; q >= 0; --q)
+            if (s_id[q] == e) {
+                first = q;
+                ++rows;
+            }
+        s_key[p] = a >= 0 || first != p ? -1 : a == -1 ? NONE : ((R - rows) * used + p % used) * R + p / used;
+    }
+    __syncthreads();
+    int absent = 0, here = 0, before = 0;
+    if (p < np || p < R * TOK_OWN)
+        for (int q = 0; q < np; ++q) {
+            const int k = s_key[q];
+            absent += k >= 0;
+            here += k >= 0 && k < NONE;
+            before += k >= 0 && p < np && k < s_key[first];
+        }
+    const int take = min(min(here, R * TOK_OWN), (absent * *share + 128) >> 8);
+    const int A = last ? ahead : R, half = last ? max((take + 1) / 2, take - (R - A) * TOK_OWN) : take;
+    if (p < np) {
+        const int sl = s_at[p], pr = p / used, i = p % used;
+        const bool mine = sl < -1 && before < take;
+        const bool second = before >= half;
+        const size_t to = second && last ? (size_t) (A + (before - half) % (R - A)) * TOK_OWN + (before - half) / (R - A)
+                                         : (size_t) (before % A) * TOK_OWN + before / A;
+        const unsigned char* own = mine ? room + to * slot_bytes : nullptr;
+        at[p] = sl >= 0 ? slots[sl] : later ? nullptr : own;
+        if (later) later[p] = second ? nullptr : own;
+        if (last) last[p] = second ? own : nullptr;
+        if (mine && first == p) from[to] = ram[-2 - sl];
+        wts[p] = (norm ? s_p[p] / s_sum[pr] : s_p[p]) * scale;
+        pub[pr].ids[i] = s_id[p];
+        s_own[p] = mine;
+    }
+    if (p < R * TOK_OWN) {
+        const int list = p / TOK_OWN, j = p % TOK_OWN;
+        if (list < A ? j * A + list >= half : j * (R - A) + list - A >= take - half) from[p] = nullptr;
+    }
+    const float4* l = (const float4*) (lat + (size_t) r * m);
+    float4* hl = (float4*) (h_lat + (size_t) r * m);
+    for (int i = tid; i < m / 4; i += 256) hl[i] = l[i];
+    __syncthreads();
+    if (tid == 0) {
+        unsigned bits = 0;
+        for (int i = 0; i < used; ++i) bits |= (unsigned) s_own[r * used + i] << i;
+        pub[r].own = bits;
+    }
+    __threadfence_system();   // (what the flags announce, before them)
+    __syncthreads();
+    if (tid == 0) pub[r].flag = row[r].seq;
+}
+
 // blocks (b, r) of 1024 threads: the experts row r reads from the pinned RAM, `bytes` each, to their places in the VRAM,
 // a warp 512 bytes in a row at a time, a thread's next N reads on their way together (few blocks: the other
 // multiprocessors are the mixer's meanwhile).
@@ -248,7 +336,7 @@ __global__ void __launch_bounds__(256) k_tok_guess(const float* __restrict__ log
     __shared__ int s_id[TOK_USED], s_i[8];
     __shared__ float s_p[TOK_USED], s_b[8];
     const int r = blockIdx.x;
-    tok_best(logits + (size_t) r * n, bias, n, used, on_logits, s_id, s_p, s_b, s_i);
+    tok_best(logits + (size_t) r * n, bias, n, used, on_logits, s_id, s_p, s_b, s_i, threadIdx.x);
     if (threadIdx.x < used) pub[r].guess[threadIdx.x] = s_id[threadIdx.x];
     __threadfence_system();
     __syncthreads();

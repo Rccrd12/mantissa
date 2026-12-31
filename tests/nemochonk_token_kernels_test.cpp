@@ -198,6 +198,105 @@ static void test_pick() {
     CHECK(std::all_of(pub[0].ids, pub[0].ids + used, [&](int e) { return e >= 0 && e < n; }));
 }
 
+// the rows of a step picking together against each by itself: the same picks, weights and latents; of the layer's absent
+// experts, once each, the share goes to the GPU, those of more rows first, one place for all the rows that have it.  In halves: the first one's in the first rows' rooms and in later, the rest in last
+static void test_pick_rows() {
+    const int n = 512, used = 10, m = 768;
+    std::vector<const unsigned char*> slots, ram;
+    for (size_t i = 0; i < (size_t) n; ++i) {
+        slots.push_back((const unsigned char*) (0x1000 + i * 256));
+        ram.push_back((const unsigned char*) (0x100000000 + i * 256));
+    }
+    const unsigned char* room = (const unsigned char*) 0x800000;
+    long both = 0, most_used = 0;
+    for (int kind = 0; kind < 24; ++kind) {
+        const int T = 2 + kind % 3, share = kind % 12 < 3 ? 256 : kind % 12 < 6 ? 0 : 90 + 10 * (kind % 12), ahead = (T + 1) / 2;
+        const bool halves = kind >= 12, apart = halves || kind % 2;
+        const auto base = rnd(n, 2.0f), bias = rnd(n, 0.05f), lat = rnd((size_t) T * m);
+        auto logits = rnd((size_t) T * n, 1.0f);
+        for (int i = 0; i < T * n; ++i) logits[i] += base[i % n];   // (rows alike: experts in common)
+        std::vector<int> tab(n);
+        for (int e = 0; e < n; ++e) tab[e] = e % 4 == 1 ? e / 4 : e % 8 == 3 ? -1 : -2 - e / 2;
+        auto row = rows_at(10, T, 42);
+        struct Out {
+            std::vector<const unsigned char*> from, at, later, last;
+            Floats wts, h_lat;
+            std::vector<nemo::TokPub> pub;
+        } a, b;
+        for (Out* o : {&a, &b}) {
+            o->from.assign((size_t) T * nemo::TOK_OWN, slots[0]);
+            o->at.resize((size_t) T * used);
+            o->later.resize(o->at.size());
+            o->last.resize(o->at.size());
+            o->wts.resize(o->at.size());
+            o->h_lat.resize((size_t) T * m);
+            o->pub.resize(T);
+        }
+        {
+            Out& o = a;
+            launch(T, 1, 256, [&] {
+                nemo::k_tok_pick(logits.data(), bias.data(), tab.data(), slots.data(), ram.data(), &share, room, 100, o.from.data(), o.at.data(),
+                                 apart ? o.later.data() : nullptr, o.wts.data(), n, used, 1.5f, 1, kind & 1, row.data(), lat.data(), m, o.h_lat.data(), o.pub.data());
+            });
+        }
+        launch(1, 1, T * 256, [&] {
+            nemo::k_tok_pick_rows(logits.data(), bias.data(), tab.data(), slots.data(), ram.data(), &share, room, 100, b.from.data(), b.at.data(),
+                                  apart ? b.later.data() : nullptr, halves ? b.last.data() : nullptr, ahead, b.wts.data(), n, used, 1.5f, 1, kind & 1,
+                                  row.data(), lat.data(), m, b.h_lat.data(), b.pub.data());
+        });
+        CHECK(same_bits(a.wts, b.wts) && same_bits(b.h_lat, lat));
+        std::vector<int> count(n), absent, pinned;
+        for (int t = 0; t < T; ++t) {
+            CHECK(std::equal(a.pub[t].ids, a.pub[t].ids + used, b.pub[t].ids) && b.pub[t].flag == 42);
+            for (int i = 0; i < used; ++i) ++count[b.pub[t].ids[i]];
+        }
+        for (int e = 0; e < n; ++e)
+            if (count[e] && tab[e] < 0) {
+                absent.push_back(e);
+                if (tab[e] < -1) pinned.push_back(e);
+            }
+        const int take = std::min({(int) pinned.size(), T * nemo::TOK_OWN, ((int) absent.size() * share + 128) / 256});
+        // (the expert each place of the room is for)
+        std::vector<const unsigned char*> in((size_t) T * nemo::TOK_OWN, nullptr);
+        std::vector<int> taken(n);
+        bool where = true;
+        int ones = 0, others = 0;   // (in the first rows' rooms, in the others')
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < used; ++i) {
+                const size_t p = (size_t) t * used + i;
+                const int e = b.pub[t].ids[i];
+                const bool own = b.pub[t].own >> i & 1u;
+                const unsigned char* got = b.at[p] ? b.at[p] : b.later[p] ? b.later[p] : b.last[p];
+                where &= (b.at[p] != nullptr) + (b.later[p] != nullptr) + (b.last[p] != nullptr) == (got != nullptr) && (own && apart) == (got && !b.at[p]);
+                if (!own) {
+                    where &= got == (tab[e] < 0 ? nullptr : slots[tab[e]]);
+                    continue;
+                }
+                const size_t to = (size_t) (got - room) / 100;
+                where &= tab[e] < -1 && (got - room) % 100 == 0 && to < in.size() && (!in[to] || in[to] == ram[-2 - tab[e]]);
+                if (!where) break;
+                if (!in[to]) ++(to < (size_t) ahead * nemo::TOK_OWN ? ones : others);
+                where &= !halves || (to < (size_t) ahead * nemo::TOK_OWN) == (b.later[p] != nullptr);
+                in[to] = ram[-2 - tab[e]];
+                ++taken[e];
+            }
+        CHECK(where);
+        CHECK(in == b.from);
+        CHECK(!halves || (ones >= others && (ones - others < 2 || others == (T - ahead) * nemo::TOK_OWN)));
+        for (int t = 0; t < T; ++t)   // (k_tok_fetch stops at a row's first empty place)
+            for (int j = 1; j < nemo::TOK_OWN; ++j) CHECK(!b.from[(size_t) t * nemo::TOK_OWN + j] || b.from[(size_t) t * nemo::TOK_OWN + j - 1]);
+        int k = 0, least = T, left = 0;
+        for (int e : pinned) {
+            CHECK(taken[e] == 0 || taken[e] == count[e]);
+            if (taken[e]) ++k, least = std::min(least, count[e]), both += count[e] > 1;
+            else left = std::max(left, count[e]);
+        }
+        CHECK(k == take && (take == 0 || least >= left));
+        most_used = std::max(most_used, (long) k);
+    }
+    CHECK(both > 0 && most_used > nemo::TOK_OWN);
+}
+
 static void test_router() {
     const int T = 2, n_in = 768, n_out = 13;
     const auto x = rnd((size_t) T * n_in);
@@ -501,6 +600,7 @@ static void test_attention() {
 int main() {
     test_begin();
     test_pick();
+    test_pick_rows();
     test_router();
     test_sum_write();
     test_recurrence();

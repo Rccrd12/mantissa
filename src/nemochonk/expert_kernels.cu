@@ -38,6 +38,7 @@ struct Args {
     int N;
     float* y;
     cudaStream_t st;
+    bool once;
 };
 template <class F, int K, int R, int P, bool OWN>
 void launch(const Args& a) {
@@ -45,6 +46,11 @@ void launch(const Args& a) {
     // product, 64 the second)
     constexpr int W = 8, PER = F::TAB > 4096 || !OWN ? 3 : 4;
     static_assert(F::TAB * 4 * PER <= 99 * 1024);
+    if (a.once) {
+        k_expert_union<F, K, R, P, W, OWN><<<3 * (multiprocessors() - trunk_spared()), W * 32, F::TAB * 4, a.st>>>(
+            a.at, a.off, a.used, a.rows, a.q, a.s, trunk_iq_tables(), a.N, a.y);
+        return check(cudaGetLastError());
+    }
     k_expert_rows<F, K, R, P, W, OWN><<<dim3(PER * (multiprocessors() - trunk_spared()), a.rows), W * 32, F::TAB * 4, a.st>>>(
         a.at, a.off, a.used, a.q, a.s, trunk_iq_tables(), a.N, a.y);
     check(cudaGetLastError());
@@ -174,8 +180,8 @@ bool expert_supported(int type, int n_in, int n_out) {
 }
 
 void expert_rows(int type, const unsigned char* const* at, size_t off, int used, int rows, bool own, const void* q, const float* s,
-                 int n_in, int n_out, float* y, cudaStream_t st) {
-    const Args a{at, off, used, rows, (const int8_t*) q, (const float2*) s, n_out, y, st};
+                 int n_in, int n_out, float* y, cudaStream_t st, bool once) {
+    const Args a{at, off, used, rows, (const int8_t*) q, (const float2*) s, n_out, y, st, once && rows > 1 && rows <= EXPERT_ROWS};
     if (used < 1 || used > EXPERT_PICKS) throw std::invalid_argument("experts: 1 to 16 a row");
     launch_type(type, a, n_in, own);
 }

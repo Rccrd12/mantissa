@@ -388,6 +388,29 @@ template <class F, int K, int R, int P, bool OWN> static void test_experts(const
     }
     if (g_bad) { std::printf("FAIL %s, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
 }
+// k_expert_union against k_expert_rows: the same bits, some experts picked by several rows, nothing written for those not there
+template <class F, int K, int R, int P, bool OWN> static void test_union(const Format& f) {
+    constexpr int T = 3, used = 5, W = 3, N = 12, HOLD = 5;
+    const size_t off = 2 * F::BYTES, slot = off + row_bytes(f, K) * N;
+    Vec<uint8_t> all(slot * HOLD);
+    for (int i = 0; i < HOLD; ++i) {
+        const auto w = matrix(f, K, N);
+        std::copy(w.begin(), w.end(), all.begin() + (long) (i * slot + off));
+    }
+    const int picks[][T * used] = {{2, -1, 0, 3, -1, -1, 0, 1, 2, -1, 4, 0, -1, -1, 1}, {-1, -1, -1, -1, -1, 3, -1, -1, 1, -1, 1, -1, -1, -1, 3}};
+    const auto x = rounded(rnd((size_t) T * used * K));
+    g_lo = all.data();
+    g_hi = all.data() + all.size();
+    for (const auto& pick : picks) {
+        std::vector<const unsigned char*> at;
+        for (int p : pick) at.push_back(p < 0 ? nullptr : all.data() + p * slot);
+        Vec<float> y((size_t) T * used * N, 1e30f), one(y);
+        launch(2, 1, W * 32, [&] { k_expert_union<F, K, R, P, W, OWN>(at.data(), off, used, T, x.q.data(), x.s.data(), g_tables.data(), N, y.data()); });
+        launch(2, T, W * 32, [&] { k_expert_rows<F, K, R, P, W, OWN>(at.data(), off, used, x.q.data(), x.s.data(), g_tables.data(), N, one.data()); });
+        CHECK(same(y, one, y.size()));
+    }
+    if (g_bad) { std::printf("FAIL %s, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
+}
 // k_expert_cols against k_expert_rows: the same bits, the experts anywhere, 1 to 8 rows each, x's rows picked or in order
 template <class F, int K, int R, int P> static void test_cols(const Format& f) {
     constexpr int N = 24, HOLD = 3, X = 5, W = 3;
@@ -595,6 +618,10 @@ template <class F> static void test_expert_format(const Format& f) {
     CHECK(F::BYTES == f.bytes && F::BLOCK == f.per);
     test_experts<F, 768, 4, 3, false>(f);
     test_experts<F, 4096, 1, F::TRELLIS ? 4 : 2, true>(f);
+    if (f.type == 19 || f.type == 39 || f.type == 144) {   // (a format of each kind: the walk is the same)
+        test_union<F, 768, 4, 3, false>(f);
+        test_union<F, 4096, 1, F::TRELLIS ? 4 : 2, true>(f);
+    }
     test_cols<F, 768, 4, 3>(f);
     test_cols<F, 4096, 1, F::TRELLIS ? 4 : 2>(f);
     if constexpr (F::BLOCK == 128) test_q8<F>(f);
