@@ -50,7 +50,20 @@ static void prompt(std::vector<int>& pos, int from, int to) {
 
 int main() {
     using strata::moe::answer_slot;
+    using strata::moe::before_end;
     using strata::moe::spare_slot;
+    // the last before the turn's end, not one a few tokens from it; none where there are too few
+    CHECK(before_end({2048, 4096, 6144, 6500}, 6500) == 6144);
+    CHECK(before_end({2048, 4096, 6400, 6500}, 6500) == 4096);
+    CHECK(before_end({4096, 6144, 6500}, 6500) == 0);
+    CHECK(before_end({-1, -1, -1, 100}, 100) == 0);
+    // 258,564 tokens of text with a question at its end: the last pass ended 516 before it, and stays for the next question
+    {
+        std::vector<int> pos = {122880, 184320, 217088, 233472, 243712, 245760, 258048, 258564};
+        answer(pos, 258564, 1000, 3);
+        CHECK(has(pos, 258048));
+        CHECK(has(pos, 258564));
+    }
     // a free one first; never one that stays
     CHECK(spare_slot({100, -1, 300}, {0, 0, 0}, 400) == 1);
     CHECK(spare_slot({100, 0, 300}, {0, 1, 0}, 400) != 1);
@@ -66,6 +79,7 @@ int main() {
     CHECK(answer_slot({-1, 100, -1}, 100, 100, 128) == 0);
     CHECK(answer_slot({300, 100, 200}, 300, 300, 384) == 1);
     CHECK(answer_slot({300, 100, 200}, 300, 100, 384) == 2);
+    CHECK(answer_slot({1000, 700, 400, 100}, 1000, 1000, 1024) != 1);
     CHECK(answer_slot({300, 100}, 300, 100, 384) == -1);
     CHECK(answer_slot({100}, 100, 100, 128) == -1);
     CHECK(answer_slot({}, 100, 100, 128) == -1);
