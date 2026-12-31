@@ -496,6 +496,24 @@ class AddModel(Pull):
             self.assertEqual(b["files"][2]["problems"], ["this PC's GPU can't run its engine"])
             self.assertIn("newthing", b["files"][3]["problems"][0])
 
+    def test_browse_opens_this_pcs_dialog(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        import pick_path
+        with mock.patch.object(pick_path, "can_pick", return_value=True), \
+                mock.patch.object(pick_path, "model", lambda start: start + "/m.gguf"):
+            self.assertEqual(self.req("POST", "/api/models/pick", {"start": "/x"}), (200, {"path": "/x/m.gguf"}))
+        with mock.patch.object(pick_path, "can_pick", return_value=False):
+            s, b = self.req("POST", "/api/models/pick", {})
+        self.assertEqual((s, b["error"]["message"]), (400, "This system has no file picker. Paste the path instead."))
+        s, _, _ = self.raw("POST", "/api/models/pick", {}, {"Origin": "http://evil.example"})
+        self.assertEqual(s, 403)
+
+    def test_no_connection_is_said_plainly(self):
+        import model_add
+        with mock.patch.object(model_add, "look", side_effect=OSError("<urlopen error [Errno 11001]>")):
+            s, b = self.req("POST", "/api/models/inspect", {"source": "x/y"})
+        self.assertEqual((s, b["error"]["message"]), (400, "Hugging Face doesn't answer. Check the connection."))
+
     def test_a_folder_is_listed_only_on_this_pc(self):
         import model_add
         got = []

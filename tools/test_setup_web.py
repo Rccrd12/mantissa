@@ -181,6 +181,14 @@ class TestBoard(unittest.TestCase):
         b.ev_say("mkdir D:\\models")
         self.assertEqual(b.last, "The model is 27.1 GB in 2 files")
 
+    def test_a_failures_hint_keeps_what_to_do(self):
+        me = "START-MANTISSA.bat"
+        self.assertEqual(W.window_hint(f"install the newest driver from https://www.nvidia.com/drivers, restart, and run {me} again", me),
+                         "install the newest driver from https://www.nvidia.com/drivers, restart, and try again")
+        self.assertEqual(W.window_hint(f"run {me} again", me), "")
+        self.assertEqual(W.window_hint(f"let the download finish, or delete the file and run {me} --download-model", me),
+                         "let the download finish")
+
 
 class TestPage(unittest.TestCase):
     def tearDown(self):
@@ -329,7 +337,10 @@ class TestPage(unittest.TestCase):
                    "someone/Qwen3-30B-A3B-GGUF:Q4_K_M": moe,
                    "someone/Dense-GGUF:Q4_K_M": dict(moe, ok=False, family=None, problems=["it is a dense model"]),
                    "someone/Gemma-GGUF:Q4_K_M": dict(moe, family="gemma4", source="someone/Gemma-GGUF:Q4_K_M",
-                                                     context_trained=None)}
+                                                     context_trained=None),
+                   "ISTA/Qwen4-GGUF:Q3": dict(moe, family="qwen", listed="q3", source="ISTA/Qwen4-GGUF:Q3"),
+                   "/m/nano.gguf": dict(moe, family="mistral5", listed="UD", name="Mistral 5 Nano", repo=None, quant=None,
+                                        path="/m/nano.gguf", source="/m/nano.gguf", size_gb=26.8)}
 
         row = {"where": "", "path": "/m/x.gguf", "size_gb": 1.0, "files": 1, "ok": True, "problems": []}
         answers["/m"] = {"kind": "folder", "path": "/m", "partial": False, "files": [
@@ -347,7 +358,9 @@ class TestPage(unittest.TestCase):
             ctxs = [{"value": v, "label": f"{v // 1024}K", "note": None} for v in (8192, 32768, 131072)]
             spec = {"question": "How should Mantissa be set up?", "intro": [], "model": 0, "path": tmp,
                     "measure_label": "Measure", "measure_about": "",
-                    "add_contexts": ctxs, "add_context": 32768, "add_families": ["qwen", "moe"],
+                    "add_contexts": ctxs, "add_context": 32768, "add_families": ["qwen", "moe", "mistral5"],
+                    "add_own": {"mistral5": {"contexts": ctxs[:2], "context": 1, "extra_gb": 6.9}},
+                    "warnings": [{"text": "Answers may be slower.", "tip": "System"}],
                     "models": [{"id": "qwen", "label": "Qwen4", "note": None, "about": "", "measure": True,
                                 "quants": [{"id": "q3", "label": "Q3", "size_gb": 1, "need_gb": 1, "sub": "Q-3",
                                             "note": None, "about": "", "memory": None}],
@@ -370,6 +383,14 @@ class TestPage(unittest.TestCase):
             self.assertEqual(("models" in there, [(f["name"], f["ok"], f["problems"]) for f in there["verdict"]["files"]]),
                              (False, [("qwen3", True, []), ("later", None, []),
                                       ("gemma", False, ["the MoE engine doesn't run on this PC's GPU"])]))
+            self.assertEqual(q["warnings"], spec["warnings"])
+            got = get("/api/look?source=ISTA/Qwen4-GGUF&quant=Q3")                   # (on the card already: chosen there)
+            self.assertEqual((got["index"], got["quant"], [m["id"] for m in got["models"]]), (0, 0, ["qwen"]))
+            got = get("/api/look?source=/m/nano.gguf")                               # (here, its drafter and encoder not)
+            m = got["models"][got["index"]]
+            self.assertEqual((m["label"], len(m["contexts"]), m["context"]), ("Mistral 5 Nano", 2, 1))
+            self.assertEqual({k: m["quants"][0][k] for k in ("on_pc", "left_gb", "need_gb")},
+                             {"on_pc": True, "left_gb": 6.9, "need_gb": 7.9})
             got = get("/api/look?source=someone/Qwen3-30B-A3B-GGUF&quant=Q4_K_M")
             self.assertEqual((got["index"], [m["id"] for m in got["models"]]), (1, ["qwen", "add"]))
             m = got["models"][1]
@@ -389,6 +410,16 @@ class TestPage(unittest.TestCase):
             self.assertIsNone(r.error)
             self.assertEqual(r.result, {"model": "add", "quant": "someone/Qwen3-30B-A3B-GGUF:Q4_K_M", "context": 32768,
                                         "folder": tmp, "measure": False, "tune": False, "verdict": moe})
+
+    def test_browse_picks_a_file_or_its_folder(self):
+        from unittest.mock import patch
+        r = Run(lambda: S.ask("Go? (y/n)", ["y", "n"], "y", False))
+        r.state(lambda s: s["question"] is not None)
+        with patch.object(W.pick_path, "model", lambda start: f"{start}/m.gguf"):
+            self.assertEqual(call(r.url, "POST", "/api/pick-model", {"start": "/x"}, r.token)[1], {"path": "/x/m.gguf"})
+            self.assertEqual(call(r.url, "POST", "/api/pick-model", {"start": "/x"}, "wrong")[0], 403)
+        r.answer("y")
+        r.end()
 
     def test_not_found_the_user_shows_where_it_is(self):
         """The model not found: a place on this PC where the user has it (checked as it is typed), or "" for the

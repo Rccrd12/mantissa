@@ -9,7 +9,9 @@ workflow runs Mantissa.exe on Windows: --self-test, and the app end to end).
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -70,6 +72,22 @@ class AppNote(unittest.TestCase):
             SRV.app_note()                                     # (not its address any more: left for the next server)
             self.assertEqual(self.read(), {"state": "restarting"})
         self.assertEqual([p.name for p in self.tmp.iterdir()], [self.note.name])   # (no temporary file left)
+
+
+    def test_a_model_that_does_not_start_is_said_plainly(self):
+        log = self.tmp / "engine.log"
+        log.write_text("loading\nmantissa: not enough VRAM\n\n", encoding="utf-8")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"MANTISSA_APP_READY": str(self.note)}), contextlib.redirect_stdout(out):
+            self.assertEqual(SRV.not_started(RuntimeError("the engine exited before it was ready"), str(log)), 1)
+        note = self.read()
+        self.assertEqual((note["state"], note["why"]), ("failed", "The model didn't start"))
+        self.assertIn("try again", note["hint"])
+        self.assertIn("The model didn't start: mantissa: not enough VRAM", out.getvalue())
+        self.assertIn(str(log), out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:        # (llama.cpp's reason, picked from its log; no log)
+            SRV.not_started(RuntimeError("llama.cpp could not load the model: out of memory"), None)
+        self.assertIn("could not load the model: out of memory", out.getvalue())
 
 
 class Quit(unittest.TestCase):

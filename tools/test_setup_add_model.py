@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -144,7 +145,7 @@ class NotFoundInTheWindow(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name).resolve()
 
-    def ask(self, *answers, look=lambda root: set(), engines=None):
+    def ask(self, *answers, look=lambda root: set(), engines=None, **kw):
         asked = []
 
         class UI:
@@ -158,7 +159,7 @@ class NotFoundInTheWindow(unittest.TestCase):
                 return answers[len(asked) - 1]
         with patch.object(mantissa.S, "UI", UI()), quiet():
             try:
-                got = mantissa.window_not_found("The model", 29, look, None, engines)
+                got = mantissa.window_not_found("The model", 29, look, None, engines, **kw)
             except mantissa.AnotherModel as e:
                 got = e.verdict
         return got, asked
@@ -180,6 +181,22 @@ class NotFoundInTheWindow(unittest.TestCase):
         mine = whole(self.dir / "mine.gguf", *dense())
         _, asked = self.ask(str(mine), None)
         self.assertEqual([r["name"] for r in asked[1][1]["models"]], ["mine"])
+        self.assertTrue(asked[1][0].startswith("mine.gguf is another model. Use it"), asked[1][0])
+
+    def test_the_file_shown_is_looked_at_alone(self):
+        """Never another model beside it: look() gets the file, not its folder."""
+        mine, seen = whole(self.dir / "mine.gguf", *dense()), []
+        self.ask(str(mine), None, look=lambda p: seen.append(p) or set())
+        self.assertEqual(seen, [mine])
+
+    def test_one_that_is_incomplete_is_said_at_first(self):
+        half = cut(whole(self.dir / "m.gguf", *dense()))
+        text = mantissa.cut_text([(half, "m", "not whole")])
+        self.assertRegex(text, rf"^The file in {re.escape(str(self.dir))} is incomplete, \d+\.\d GB of \d+\.\d\.$")
+        self.assertEqual(mantissa.cut_text([(whole(self.dir / "n.gguf", *dense()), "n", "another")]), "")
+        _, asked = self.ask(str(self.dir / "none"), None, cut=text)
+        self.assertEqual(asked[0][0], f"{text} Download it again, or choose another folder.")
+        self.assertIn("It is not in ", asked[1][0])
 
     def test_the_model_being_set_up_wins(self):
         whole(self.dir / "mine.gguf", *qwen3moe())
@@ -346,6 +363,7 @@ class SetUpMoE(unittest.TestCase):
         hf.commit = lambda repo: "beef"
         hf.tree = lambda repo, sha: [{"path": n, "size": len(body), "sha256": "ab" * 32} for n in self.repo_files]
         hf.projector = hf_quant.projector
+        hf.projector_beside = lambda gguf: next(gguf.parent.glob("mmproj*"), None)
         a = types.SimpleNamespace(**{**dict(yes=True, context=None, models_dir=str(self.d / "models"), port=None,
                                             host=None, api_key=None, env=[], family="moe", setup=True), **kw})
         mantissa.MOE_SOURCE.update(v)

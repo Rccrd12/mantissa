@@ -20,7 +20,8 @@ takes 20-40 minutes plus the download:
    for Windows' window the search shows on the page, place by place, with a Stop button, and by itself it looks only in
    the usual places: Mantissa's models folder, Hugging Face's cache, LM Studio's folders, Downloads, Desktop and
    Documents. When the model isn't there, the page asks: search the whole PC (every drive, stoppable too), choose the
-   folder or the file, or download it. When the folder chosen holds other models, the page lists them: use one of them
+   folder or the file, or download it. When only some of its files are here, it says so and downloads the rest; a file
+   chosen is the one set up, never another model beside it. When the folder chosen holds other models, the page lists them: use one of them
    instead, or read why it can't run. A file it
    finds is checked against its published sha256 and used where it is: hard-linked into the model folder (the same
    drive: one copy on the disk), linked to (another drive), or copied after a yes when Windows allows no link (that

@@ -226,12 +226,14 @@ in a terminal:
 The address may be `ORG/NAME:QUANT`, `ORG/NAME` (its GGUF files are listed to pick one), a huggingface.co or hf.co
 link, a `.gguf` path, or a folder on this PC: its models are listed to pick one, a split model once, and each that can't
 run says why (a shard missing, a download cut short, an architecture nothing here runs). Image encoders, drafters and
-vocabularies are left out, and a folder is listed only for the PC Mantissa runs on, not for other devices. Before anything is downloaded `tools/model_add.py` reads the header alone (a few MB) and says
+vocabularies are left out, and a folder is listed only for the PC Mantissa runs on, not for other devices. **Browse**, there too,
+picks the file or its folder. An image encoder beside a file on this PC is used only when it is that model's. Before anything is downloaded `tools/model_add.py` reads the header alone (a few MB) and says
 which engine runs it:
 
 | The file | What the setup does |
 | --- | --- |
 | Qwen4-35B-A3B, Gemma 4 26B-A4B, Inkling 2 Mini (anyone's) | their own setup, as `--qwen-repo`, `--gemma4-repo`, `--inkling-repo` would |
+| Mistral 5 Nano, a file the Models page lists (by its name and size) | its own setup; a file on this PC is used where it is. Its other files are refused |
 | `qwen3moe` (Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B...), `deepseek2` (DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes) | the MoE engine, with a config of its own (`mantissa-<model>-<quant>.json`) |
 | a dense model, another MoE architecture, a tokenizer Mantissa can't read | [llama.cpp](#models-on-llamacpp), when it has the architecture |
 | Flint 1.1, or another MoE architecture llama.cpp does not have, whose blocks the MoE engine has | the MoE engine with `--arch-untested`: checked at its first load, and the setup says so |

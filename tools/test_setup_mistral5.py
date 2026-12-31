@@ -107,7 +107,7 @@ class SetUp(unittest.TestCase):
         self.exe = self.d / "build" / "mantissa-nemochonk.exe"
         self.exe.write_bytes(b"x")
 
-    def run_setup(self, quant="UD-IQ2_XXS", model="mistral-5-nano"):
+    def run_setup(self, quant="UD-IQ2_XXS", model="mistral-5-nano", file=None):
         offered = []
 
         def offer(a, what, d, shards, m=None, extra_gb=0, addon=False):
@@ -138,6 +138,8 @@ class SetUp(unittest.TestCase):
                 patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
             a = args(models_dir=str(self.d / "models"), model=model)
             self.assertIsNone(mantissa.model_option(a))
+            if file:                                   # (as the setup's card and --add-model give it)
+                mantissa.add_model_route(a, {"family": "mistral5", "listed": quant, "path": str(file)})
             cfg = mantissa.set_up(a, {})
         return cfg, offered
 
@@ -165,6 +167,17 @@ class SetUp(unittest.TestCase):
         self.assertEqual(models.apply(off, {"draft": "mtp"})["args"], cfg["args"])
         with self.assertRaises(ValueError):
             models.apply(cfg, {"cache_gb": 4})        # (not a flag mantissa-nemochonk takes)
+
+    def test_a_file_of_the_list_on_this_pc_is_used_where_it_is(self):
+        mine = self.d / "Downloads" / "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"
+        mine.parent.mkdir()
+        mine.write_bytes(b"g")
+        with patch.dict(mantissa.MISTRAL5_QUANTS, {"UD-IQ2_XXS": (mine.name, 1e-9, "")}):
+            cfg_path, offered = self.run_setup(file=mine)
+            self.assertEqual([o[1] for o in offered], [[mantissa.MISTRAL5_MTP]])       # (its drafter only)
+            args = json.loads(cfg_path.read_text())["args"]
+            self.assertEqual(args[:2], ["--model", str(mine)])
+            self.assertEqual(json.loads(self.run_setup()[0].read_text())["args"], args)   # (set up again: still there)
 
     def test_set_up_again(self):
         # the pass the setup wrote before (2048) becomes today's; a value of the user's stays

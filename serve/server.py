@@ -4591,8 +4591,8 @@ class Service:
             raise ValueError("type a Hugging Face repository, or the path of a GGUF file or a folder")
         try:
             out = model_add.look(source, quant if isinstance(quant, str) and quant.strip() else None, folders=near)
-        except OSError as e:
-            raise ValueError(f"Hugging Face could not be read: {e}") from None
+        except OSError:                                  # (what it answered is a ValueError: model_add.answered)
+            raise ValueError("Hugging Face doesn't answer. Check the connection.") from None
         if out.get("kind") == "folder":
             here = models.files_here(self.models_root())
             stops = {fam: model_pull.engine_missing(fam) for fam in {f["family"] for f in out["files"] if f["ok"]}}
@@ -9569,7 +9569,7 @@ def make_handler(svc: Service):
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
                             "/api/models/tune", "/api/models/tune/cancel", "/api/models/tune-reset", "/api/models/tune-undo",
                             "/api/models/tune-later",
-                            "/api/models/inspect", "/api/models/add"):
+                            "/api/models/inspect", "/api/models/add", "/api/models/pick"):
                     self._models("tune-cancel" if path == "/api/models/tune/cancel" else path.rsplit("/", 1)[1])
                     return
                 if path == "/api/usage/reset":
@@ -9796,6 +9796,13 @@ def make_handler(svc: Service):
                 elif what == "inspect":
                     out = svc.inspect_model(req.get("source"), req.get("quant"),
                                             near=self.who is None or self.who.cls == "loopback")
+                elif what == "pick":                    # (Browse: this PC's Open dialog, for who is at this PC)
+                    if not (self.who is None or self.who.cls == "loopback"):
+                        raise ValueError("Browse works on the PC Mantissa runs on. Paste the path instead.")
+                    import pick_path
+                    if not pick_path.can_pick():
+                        raise ValueError("This system has no file picker. Paste the path instead.")
+                    out = {"path": pick_path.model(str(req.get("start") or ""))}
                 elif what == "add":
                     out = {"pull": svc.add_model(req.get("source"))}
                 else:
@@ -9803,7 +9810,7 @@ def make_handler(svc: Service):
             except (TypeError, ValueError, OSError) as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
-            self._json(200 if what in ("delete", "leftovers") and not out.get("deleting") or what in ("inspect", "tune-cancel", "tune-later")
+            self._json(200 if what in ("delete", "leftovers") and not out.get("deleting") or what in ("inspect", "pick", "tune-cancel", "tune-later")
                        or (what == "settings" and req.get("dry_run")) or (what in ("tune-reset", "tune-undo") and not out.get("restarts"))
                        else 202, out)
 
@@ -10576,6 +10583,26 @@ def app_note(**note) -> None:
         pass
 
 
+def not_started(e: RuntimeError, log: str | None) -> int:
+    """The model didn't start: said in plain words with the engine's last line, here and in Mantissa for Windows' window
+    (its note: setup.tell_app_window's), which then shows them with Try again; the exit code."""
+    last = ""
+    try:
+        with open(log or "", "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            last = next((x.strip() for x in reversed(f.read().decode("utf-8", "replace").splitlines()) if x.strip()), "")
+    except OSError:
+        pass
+    why = "The model didn't start"
+    hint = "Close other programs and try again, or set Mantissa up again with a smaller model or context"
+    said = str(e) if "llama.cpp" in str(e) else last       # (llama.cpp's reason is picked from its log already)
+    print(f"\n[mantissa] {why}{': ' + said[:300] if said else ''}\n[mantissa] {hint}."
+          + (f"\n[mantissa] The engine's log: {log}" if log else ""), flush=True)
+    app_note(state="failed", why=why, hint=hint)
+    return 1
+
+
 def open_page(url: str) -> None:
     """--open, once the server listens: its page in the browser."""
     import webbrowser
@@ -11162,8 +11189,11 @@ def main() -> int:
             engine_env = vision_before()
             print("loading the model (the first start takes a minute or two) ...", flush=True)
             t0 = time.time()
-            engine = (llamacpp.LlamaEngine if on_llama else StrataEngine)(
-                cfg["exe"], llama_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+            try:
+                engine = (llamacpp.LlamaEngine if on_llama else StrataEngine)(
+                    cfg["exe"], llama_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+            except RuntimeError as e:
+                return not_started(e, cfg.get("log"))
             engine.t0 = t0
             vision_after(engine)
     else:

@@ -270,14 +270,14 @@ function drawAsk(s) {
   const kicker = { fail: "What went wrong", nothing: "Nothing to start yet", choose: "Your choice", folder: "Your choice",
                    choices: "Your choices", locate: "Not found" }[q.kind] || "Question";
   const kids = [h("div", { class: "ask__kicker" }, kicker), h("h2", { class: "ask__title" }, cap(q.question))];
-  for (const t of q.intro || []) if (t) kids.push(h("p", { class: "ask__text" }, cap(t)));
+  for (const t of q.intro || []) if (t) kids.push(h("p", { class: "ask__text" }, linked(cap(t))));
   kids.push(...(q.context || []).map((p) => h("p", { class: "ask__text" }, cap(p.text))));
   if (q.facts) kids.push(h("dl", { class: "facts" }, q.facts.flatMap((f) => [h("dt", {}, f.name), h("dd", {}, cap(f.value))])));
   let actions;
   if (q.kind === "choices") {
     kids.push(...choicesForm(q));
     actions = [h("span", { class: "grow total", id: "total" }),
-               h("button", { class: "btn btn--pri", id: "go", onclick: () => answer(q, { ...form }) }, "Install")];
+               h("button", { class: "btn btn--pri", id: "go", onclick: () => install(q) }, "Install")];
   } else if (q.kind === "locate") {
     if (q.whole) {
       kids.push(h("div", { class: "way" },
@@ -336,7 +336,7 @@ function folderField(q) {
     clearTimeout(timer); timer = setTimeout(() => checkFolder(input.value), 250);
   });
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); answer(q, q.kind === "choices" ? { ...form } : input.value); }
+    if (e.key === "Enter") { e.preventDefault(); if (q.kind === "choices") install(q); else answer(q, input.value); }
   });
   const row = h("div", { class: "folder" }, input);
   if (q.can_pick) {
@@ -367,7 +367,9 @@ function choicesForm(q) {
   bad.folder = bad.have = false;
   const row = (label, id, ...kids) => h("div", { class: "row", id }, h("div", { class: "row__label" }, label),
                                         h("div", { class: "row__ctl" }, ...kids));
-  return [h("div", { class: "rows" },
+  add = { text: "", at: "", said: "" };
+  return [q.warnings && q.warnings.length ? h("ul", { class: "warns" }, q.warnings.map((w) => h("li", { title: w.tip }, w.text))) : null,
+    h("div", { class: "rows" },
     row("Model", "row-model", h("div", { class: "seg seg--wide", id: "models", role: "radiogroup", "aria-label": "Model" }),
         h("p", { class: "row__about", id: "model-about" }), h("ul", { class: "warns", id: "model-warn" })),
     q.add_contexts ? row("Other model", "row-add", addField(q), h("div", { class: "pick", id: "add-quants", hidden: true }),
@@ -386,7 +388,7 @@ function choicesForm(q) {
           h("input", { type: "checkbox", id: "tune", checked: false,
                         onchange: (e) => { form.tune = e.target.checked; } }),
           h("span", {}, q.tune_label)),
-        h("p", { class: "row__about" }, q.tune_about)) : null)];
+        h("p", { class: "row__about" }, q.tune_about)) : null)].filter(Boolean);
 }
 
 /** The card after a change: what the model chosen offers (its quants, contexts), what it downloads. */
@@ -397,10 +399,10 @@ function drawChoices(q) {
   const qu = chosenQuant(q);
   $("row-model").hidden = q.models.length < 2;
   segs($("models"), q.models.map((x) => [x.label, x.note]), form.model, (i) => {
-    form.model = i; form.quant = q.models[i].quant; form.context = q.models[i].context; drawChoices(q);
+    form.model = i; form.quant = q.models[i].quant; form.context = q.models[i].context; drawChoices(q); clearAdd();
   });
   $("model-about").textContent = m.about || "";
-  $("model-warn").replaceChildren(...(m.warnings || []).map((w) => h("li", {}, w)));
+  $("model-warn").replaceChildren(...(m.warnings || []).concat(qu.warning || []).map((w) => h("li", {}, w)));
   $("row-quant").hidden = m.quants.length < 2;
   dropdown($("quant"), m.quants, form.quant, (i) => { form.quant = i; drawChoices(q); });
   $("quant-about").textContent = "A larger quant answers a little better, and takes more space and memory.";
@@ -411,8 +413,9 @@ function drawChoices(q) {
     .filter(Boolean).join(". ") ||
     "How much text the model sees at once: the chat, files, tool output.";
   $("row-measure").hidden = !m.measure;
-  $("total").textContent = qu.on_pc ? "Already on this PC: nothing to download for the model"
-    : `About ${Math.round(qu.size_gb)} GB to download`;
+  const left = Math.round(qu.left_gb ?? (qu.on_pc ? 0 : qu.size_gb));
+  $("total").textContent = !qu.on_pc ? `About ${left || 1} GB to download`
+    : left ? `Already on this PC: about ${left} GB more to download` : "Already on this PC: nothing to download for the model";
   checkFolder(form.folder);
 }
 
@@ -420,13 +423,60 @@ function drawChoices(q) {
     it runs here, one more model on the card, chosen; a repository or a folder first lists its files to pick one. */
 function addField(q) {
   const input = h("input", { class: "field", id: "add", type: "text", spellcheck: "false", autocomplete: "off",
-                             placeholder: "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF, a .gguf file or a folder",
+                             placeholder: "Repository, .gguf file or folder",
                              title: ADD_TIP, "aria-label": "Another model" });
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); lookAdd(q, input.value); }
   });
+  input.addEventListener("input", () => { add.text = input.value.trim(); if (!add.text) clearAdd(); });
   return h("div", { class: "folder" }, input,
+           q.can_pick ? browseButton("add-browse", input, (path) => { add.text = path; lookAdd(q, path); }) : null,
            h("button", { class: "btn", id: "add-go", onclick: () => lookAdd(q, input.value) }, "Check"));
+}
+
+/** Browse… beside a field for a model: this PC's own dialog, a file or its folder. */
+function browseButton(id, input, picked) {
+  return h("button", { class: "btn", id, onclick: async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    try {
+      const r = await api("/api/pick-model", { start: input.value });
+      if (r.path) { input.value = r.path; picked(r.path); }
+    } finally { b.disabled = false; }
+  } }, h("span", { class: "ico-folder", html: ICON.folder, "aria-hidden": "true" }), "Browse…");
+}
+
+// what is typed in Other model (text), the one of its models chosen (at), and what the page said of it when none was (said)
+let add = { text: "", at: "", said: "" };
+
+/** Another model of the card is chosen: what was typed in Other model no longer counts. */
+function clearAdd() {
+  if (!$("add")) return;
+  $("add").value = "";
+  add = { text: "", at: "", said: "" };
+  $("add-quants").hidden = true;
+  $("add-no").replaceChildren();
+  $("add-about").textContent = ADD_HINT;
+  $("add-about").classList.remove("is-bad");
+}
+
+/** Install: what the card says.  A model typed in Other model and not checked yet is checked first; one that can't be
+    installed stops here, never another model in its place. */
+async function install(q) {
+  if (add.text && add.at !== add.text) {
+    if (!add.said || add.said !== add.text) await lookAdd(q, add.text);
+    if (shownQ !== q.id) return;
+    if (add.at !== add.text) {
+      const hint = `${$("add-quants").hidden ? "Clear" : "Pick one of its files, or clear"} the field to install ${chosenModel(q).label}.`;
+      const about = $("add-about");
+      if (!about.textContent.endsWith(hint)) about.textContent += ` ${hint}`;
+      about.classList.add("is-bad");
+      $("row-add").scrollIntoView({ block: "center" });
+      $("add").focus({ preventScroll: true });
+      return;
+    }
+  }
+  answer(q, { ...form });
 }
 
 const ADD_HINT = "A chat model in GGUF, from Hugging Face or this PC.";
@@ -436,6 +486,8 @@ const ADD_TIP = "A repository, its link, or the path of a file or a folder. Only
 async function lookAdd(q, source, quant, picked = !!quant) {
   source = String(source || "").trim();
   if (!source) return;
+  const typed = $("add").value.trim();
+  Object.assign(add, { text: typed, at: "", said: "" });
   const about = $("add-about"), files = $("add-quants"), go = $("add-go");
   const say = (text, isBad) => { about.textContent = text || ADD_HINT; about.classList.toggle("is-bad", !!isBad); };
   say("Reading its header…");
@@ -444,6 +496,7 @@ async function lookAdd(q, source, quant, picked = !!quant) {
   try {
     const r = await api(`/api/look?source=${encodeURIComponent(source)}${quant ? `&quant=${encodeURIComponent(quant)}` : ""}`);
     if (r.error) return say(r.error, true);
+    add.said = typed;
     const v = r.verdict;
     if (v.kind === "repo") {
       const items = v.quants.map((x) => ({ label: x.quant, size_gb: x.size_gb }));
@@ -461,11 +514,12 @@ async function lookAdd(q, source, quant, picked = !!quant) {
       $("add-no").replaceChildren(...v.files.filter((x) => x.ok === false).map((x) => h("li", {}, h("b", {}, x.name), " ", sentences(x.problems))));
       return say(!items.length ? "No model in this folder runs here." : v.partial ? MORE_THERE : "Pick one of this folder's models.", !items.length);
     }
-    if (!v.ok) return say(`${v.name} won't run here: ${v.problems.join("; ")}.`, true);
+    if (!v.ok) return say(`${v.file_name} won't run here: ${v.problems.join("; ")}.`, true);
     q.models = r.models;
-    form.model = r.index; form.quant = 0; form.context = r.models[r.index].context;
-    say(v.need_token ? "The repository is gated. Accept its terms on Hugging Face and set HF_TOKEN on this PC." : "",
-        v.need_token);
+    form.model = r.index; form.quant = r.quant || 0; form.context = r.models[r.index].context;
+    add.at = typed;
+    say(v.need_token ? "The repository is gated. Accept its terms on Hugging Face and set HF_TOKEN on this PC."
+        : r.quant != null ? "It is already in the list, and now chosen." : "", v.need_token);
     drawChoices(q);
   } catch (e) {
     say("Mantissa couldn't read it. Try again.", true);
@@ -518,14 +572,7 @@ function haveField(q, go) {
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !bad.have) { e.preventDefault(); answer(q, form.have); }
   });
-  const browse = h("button", { class: "btn", id: "browse", onclick: async (e) => {
-    const b = e.currentTarget;
-    b.disabled = true;
-    try {
-      const r = await api("/api/pick-folder", { start: input.value });
-      if (r.path) { input.value = r.path; form.have = r.path; checkHave(); }
-    } finally { b.disabled = false; }
-  } }, h("span", { class: "ico-folder", html: ICON.folder, "aria-hidden": "true" }), "Browse…");
+  const browse = browseButton("browse", input, (path) => { form.have = path; checkHave(); });
   return h("div", {}, h("div", { class: "folder" }, input, q.can_pick ? browse : null, go),
            h("p", { class: "folder__info", id: "have-info" }));
 }
@@ -593,6 +640,12 @@ function gate() {
       if (b) b.classList.toggle("btn--pri", bad.have && (id === "whole" || !$("whole")));
     }
   }
+}
+
+/** A text with its web addresses as links: they open in the user's browser. */
+function linked(t) {
+  return t.split(/(https:\/\/[^\s,;)]*[^\s,;.)])/).map((x, i) => i % 2
+    ? h("a", { href: x, target: "_blank", rel: "noreferrer" }, x.replace(/^https:\/\/(www\.)?/, "")) : x);
 }
 
 function cap(t) { t = String(t || "").trim(); return t.charAt(0).toUpperCase() + t.slice(1); }

@@ -44,6 +44,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))       # (setup.py)
+import pick_path  # noqa: E402
 from setup_bridge import Bridge, curl_meter, describe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -115,8 +116,12 @@ def brief(kind: str, text: str) -> str:
 
 def window_hint(hint: str, me: str) -> str:
     """A failure's hint on the page: its parts that are not a command to type ("let the download finish, or delete the
-    file and run START-MANTISSA.bat --download-model" -> "let the download finish") - the page has Try again."""
-    parts = re.split(r",? or |, then |; ", hint or "")
+    file and run START-MANTISSA.bat --download-model" -> "let the download finish") - the page has Try again, which is
+    what "run START-MANTISSA.bat again" is there."""
+    hint = re.sub(rf"\brun {re.escape(me)} again(?=$|[.;,])", "try again", hint or "")
+    if hint == "try again":
+        return ""
+    parts = re.split(r",? or |, then |; ", hint)
     keep = [x for x in parts if me not in x and " --" not in x and not x.lstrip().startswith("--")]
     return ", or ".join(x.strip() for x in keep if x.strip())
 
@@ -378,13 +383,14 @@ class Board:
         """The choices' card: spec = {"question", "intro", "models": [{"id", "label", "note", "about", "measure",
         "quants": [{"id", "label", "size_gb", "need_gb", "sub", "note", "about", "memory": [a text per context]}],
         "quant", "contexts": [{"value", "label", "note"}], "context"}], "model", "path", "measure_label",
-        "measure_about", "tune_label", "tune_about"} - the page keeps what is chosen; answer() checks it.  tune_label:
-        a box (off at first) for the tuning for this PC at the end, whatever the model."""
+        "measure_about", "tune_label", "tune_about", "warnings": [{"text", "tip"}]} - the page keeps what is chosen;
+        answer() checks it.  tune_label: a box (off at first) for the tuning for this PC at the end, whatever the
+        model; warnings: what this PC runs into whatever is chosen."""
         self.ask_page("choices", fut, spec.get("question") or "Your choices", list(spec.get("intro") or []), [], [], 0,
                       [], [])
         self.question.update({k: spec[k] for k in ("models", "model", "path", "measure_label", "measure_about",
                                                    "tune_label", "tune_about", "add_contexts", "add_context",
-                                                   "add_families") if k in spec})
+                                                   "add_families", "add_own", "warnings") if k in spec})
         self.looked = {}
         self.question["can_pick"] = CAN_PICK
 
@@ -415,7 +421,8 @@ class Board:
     def look(self, source: str, quant: str | None = None, opener=None) -> dict:
         """Another model typed on the choices' card (tools/model_add.py, its header only): {"verdict"}, and for one that
         runs here the card's models with it added (id "add", the one added last replacing it) and its "index" - Install
-        then sets it up as --add-model would.  ValueError: not a model, or not on Hugging Face; OSError: no answer."""
+        then sets it up as --add-model would -, or, for a repository's file the card has already, the "index" of its
+        model and its "quant".  ValueError: not a model, or not on Hugging Face; OSError: no answer."""
         import model_add as MA
         v = MA.look(source, quant or None, opener)
         with self.cv:
@@ -431,6 +438,10 @@ class Board:
                 v["files"].sort(key=lambda r: r["ok"] is False)
             if v["kind"] != "file" or not v["ok"]:
                 return {"verdict": v}
+            on = next(((i, j) for i, m in enumerate(q["models"]) if m["id"] == v["family"]
+                       for j, x in enumerate(m["quants"]) if x["id"] == v["listed"]), None) if v.get("listed") else None
+            if on:
+                return {"verdict": v, "models": q["models"], "index": on[0], "quant": on[1]}
             models = [m for m in q["models"] if m["id"] != "add"] + [added_model(v, q)]
             q["models"] = models
             self.looked[v["source"]] = v
@@ -667,6 +678,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": self.board.stop_search()})
         if u.path == "/api/pick-folder":                # (Browse...: Windows' own folder dialog)
             return self._json({"path": pick_folder(str(body.get("start") or ""))})
+        if u.path == "/api/pick-model":                 # (Browse...: a model's file, or the folder it is in)
+            return self._json({"path": DEMO_PICK or pick_path.model(str(body.get("start") or ""))})
         if u.path == "/api/open-log":
             return self._json({"ok": open_file(self.board.log_path)})
         return self._json({"error": "not found"}, 404)
@@ -675,7 +688,7 @@ class Handler(BaseHTTPRequestHandler):
 def added_model(v: dict, q: dict) -> dict:
     """Another model that runs here (tools/model_add.py's verdict) as the choices' card shows a model: its one file,
     the contexts of its family's card when the card has it, else the ones it was trained for."""
-    same = next((m for m in q["models"] if m["id"] == v["family"]), None)
+    same = next((m for m in q["models"] if m["id"] == v["family"]), None) or (q.get("add_own") or {}).get(v["family"])
     if same is not None:
         contexts, context = same["contexts"], same["context"]
     else:
@@ -684,11 +697,12 @@ def added_model(v: dict, q: dict) -> dict:
         want = int(q.get("add_context") or contexts[0]["value"])
         context = max((i for i, c in enumerate(contexts) if int(c["value"]) <= want), default=0)
     local = bool(v.get("path"))
-    size = float(v.get("size_gb") or 0)
+    extra = float(same.get("extra_gb") or 0) if same else 0.0    # (what comes with it: a drafter, an image encoder)
+    size = float(v.get("size_gb") or 0) + (0 if local else extra)
     return {"id": "add", "label": v["name"], "note": None, "measure": False, "on_pc": local,
             "about": " ".join(v.get("notes") or []), "warnings": list(v.get("warnings") or []),
             "quants": [{"id": v["source"], "label": v.get("quant") or Path(v["path"]).name, "size_gb": size,
-                        "need_gb": 1.0 if local else round(size + 1, 1),
+                        "left_gb": extra if local else round(size, 1), "need_gb": round((extra if local else size) + 1, 1),
                         "sub": "" if local else v["repo"].replace("/", "--"), "note": None, "about": "",
                         "memory": None, "on_pc": local}],
             "quant": 0, "contexts": contexts, "context": context}

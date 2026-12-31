@@ -32,9 +32,11 @@ import os
 import re
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gguf_inspect as GI  # noqa: E402
 import hf_quant  # noqa: E402
 import llamacpp  # noqa: E402
 import mantissa_import as MI  # noqa: E402
@@ -42,16 +44,18 @@ import mantissa_quants as Q  # noqa: E402
 
 # the architectures with a setup of their own, by the family that sets them up
 FAMILY_OF_ARCH = {"qwen4exp": "qwen", "gemma4": "gemma4", "inkling2": "ik2", "inkling2_loop": "ik2"}
-FAMILY_SHOWN = {"qwen": "Qwen4-35B-A3B", "gemma4": "Gemma 4 26B-A4B", "ik2": "Inkling 2 Mini"}
+FAMILY_SHOWN = {"qwen": "Qwen4-35B-A3B", "gemma4": "Gemma 4 26B-A4B", "ik2": "Inkling 2 Mini",
+                "mistral5": "Mistral 5 Nano"}
 # the architectures besides Gemma 4 the MoE engine was checked on against llama.cpp (gemma4_main.cu's kChecked)
 MOE_CHECKED = ("qwen3moe", "deepseek2")
 # ... and the ones it was made to run fast without that check: they stay on it, "untested" (Flint 1.1)
 MOE_RUN = ("flint",)
-# an architecture with an engine and a setup of its own that take the files of the Models page's list alone
-LISTED_ONLY = {"nemochonk": "Mistral 5 Nano"}
+# an architecture with an engine and a setup of its own that take the files of the Models page's list alone: its family,
+# its name (a file of the list is recognised: listed_file, listed_repo)
+LISTED_ONLY = {"nemochonk": ("mistral5", "Mistral 5 Nano")}
 # the engine each family runs on, as users see it
 ENGINE_SHOWN = {"qwen": "Qwen4 engine", "gemma4": "MoE engine", "ik2": "Inkling engine", "moe": "MoE engine",
-                "llama": llamacpp.LABEL}
+                "mistral5": "Mistral engine", "llama": llamacpp.LABEL}
 REPO_RE = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+")
 HF_URL = re.compile(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([^/\s]+)/([^/\s?#]+)(?:/(?:blob|resolve|tree)/"
                     r"([^/\s?#]+)(?:/([^\s?#]+))?)?")
@@ -60,6 +64,7 @@ HF_URL = re.compile(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([^/\s
 NOT_MEASURED = "Not measured by Mantissa: it may run slower or answer worse than the listed files."
 UNTESTED = "Mantissa never ran this architecture: it may not start, or answer wrong."
 MOE_LIMITS = "Runs on the MoE engine, text only and without a drafter."
+LISTED_NOTE = "One of the files Mantissa lists."
 LLAMA_LIMITS = "Runs on llama.cpp, text only."
 LLAMA_IMAGES = "Runs on llama.cpp and reads images."
 LLAMA_DOWNLOAD = "llama.cpp downloads with it once, about 0.7 GB."
@@ -145,11 +150,11 @@ def llama_problems(c: dict) -> list:
     arch, tk = c.get("architecture"), c.get("tokenizer") or {}
     out = []
     if arch in LISTED_ONLY and not llamacpp.runs(arch):
-        return [f"{LISTED_ONLY[arch]} is set up from the Models page's list only"]
+        return [f"Mantissa runs {LISTED_ONLY[arch][1]} only in the files its Models page lists"]
     if not llamacpp.runs(arch):
         out.append(f"neither Mantissa nor llama.cpp runs the architecture {arch}")
     if c.get("unknown_types"):
-        out.append("types the reader cannot size: " + ", ".join(sorted(c["unknown_types"])))
+        out.append(hf_quant.unread_text(c["unknown_types"]))
     if not tk.get("model") or tk.get("model") == "none":
         out.append("it has no tokenizer")
     elif not tk.get("chat_template"):
@@ -206,11 +211,64 @@ def own_route(c: dict, shards: int = 1) -> dict:
             "problems": problems, "warnings": warnings, "notes": notes}
 
 
+def setup_module():
+    """mantissa.py, for the files the setup lists (running already, or imported: nothing runs on import)."""
+    main = sys.modules.get("__main__")
+    if hasattr(main, "MISTRAL5_QUANTS"):
+        return main
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(1, root)
+    import mantissa
+    return mantissa
+
+
+def listed_file(arch: str | None, first: Path) -> tuple | None:
+    """(family, the setup's key) of a GGUF on this PC that is one of the files the setup lists, for a model whose
+    engine takes those alone; else None."""
+    if arch not in LISTED_ONLY:
+        return None
+    key = setup_module().mistral5_listed(first)
+    return (LISTED_ONLY[arch][0], key) if key else None
+
+
+def listed_repo(repo: str, files: list) -> tuple | None:
+    """(family, the setup's key, {a file's name: [bytes, sha256]}, {a file its repository doesn't have: its address})
+    of a repository's quant (`files`: hf_quant.quants') that the setup lists itself - Qwen4-35B-A3B's by the first
+    file's sha256, Mistral 5 Nano's by its repository and file -, or None."""
+    first = files[0]
+    for key in Q.QWEN4_QUANTS:
+        try:
+            m = json.loads((Q.QWEN4_MANIFESTS / Q.qwen4_manifest_name(key)).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        sums = [v[1] for v in m["files"].values()] + [x for k, v in (m.get("also_sha256") or {}).items() if k != "_" for x in v]
+        if key in Q.QWEN4_EXTERNAL or str(m.get("repo")).lower() != repo.lower() or first["sha256"] not in sums:
+            continue
+        hub, src = m.get("hub_names") or {}, m.get("sources") or {}
+        return "qwen", key, m["files"], {n: hf_quant.resolve_url(v["repo"], v["revision"], v.get("folder", ""), hub.get(n, n))
+                                         for n, v in src.items()}
+    M = setup_module()
+    name = first["path"].rsplit("/", 1)[-1]
+    for key, (its, _, _) in M.MISTRAL5_QUANTS.items():
+        pinned = M.MISTRAL5_PINNED.get(key)
+        if name == its and repo.lower() == (pinned[0] if pinned else M.MISTRAL5_REPO).lower() and \
+                (not pinned or first["size"] == pinned[2]):
+            return "mistral5", key, {f["path"].rsplit("/", 1)[-1]: [f["size"], f["sha256"]] for f in files}, {}
+    return None
+
+
 def verdict(c: dict, *, repo: str | None = None, quant: str | None = None, path: str | None = None,
-            files: dict | None = None, gated: bool = False, unsloth_listed: bool = False, images: bool = False) -> dict:
+            files: dict | None = None, gated: bool = False, unsloth_listed: bool = False, images: bool = False,
+            listed: tuple | None = None) -> dict:
     """The answer for one file: what it is, its size, the family that sets it up and the key the setup takes
-    (--add-model's: ORG/NAME:QUANT, or the file's path), the problems and warnings."""
-    r = route(c, len(files or {}) or 1)
+    (--add-model's: ORG/NAME:QUANT, or the file's path), the problems and warnings.  listed: (family, the setup's key)
+    of a file the setup lists itself ("listed": that key)."""
+    if listed:
+        unsloth_listed = listed not in Q.NOT_TESTED
+        r = {"family": listed[0], "untested": False, "ok": True, "problems": [], "warnings": [], "notes": [LISTED_NOTE]}
+    else:
+        r = route(c, len(files or {}) or 1)
     gb = round(sum(v[0] for v in (files or {}).values()) / 1e9, 1) if files else None
     w = list(r["warnings"])
     if not unsloth_listed:
@@ -219,7 +277,7 @@ def verdict(c: dict, *, repo: str | None = None, quant: str | None = None, path:
     if fam == "llama" and images:
         r["notes"] = [LLAMA_IMAGES if n == LLAMA_LIMITS else n for n in r["notes"]]
     return {"kind": "file", "ok": r["ok"], "family": fam, "untested": r["untested"],
-            "engine": ENGINE_SHOWN.get(fam), "name": shown_name(fam, c, repo, path),
+            "engine": ENGINE_SHOWN.get(fam), "name": shown_name(fam, c, repo, path), "listed": listed[1] if listed else None,
             "file_name": model_name(c, repo, path), "architecture": c.get("architecture"),
             "repo": repo, "quant": quant, "path": path, "source": f"{repo}:{quant}" if repo else path,
             "size_gb": gb, "files": len(files or {}) or 1, "experts_gib": c.get("experts_gib"),
@@ -228,27 +286,36 @@ def verdict(c: dict, *, repo: str | None = None, quant: str | None = None, path:
             "problems": r["problems"], "warnings": w if r["ok"] else [], "notes": r["notes"] if r["ok"] else []}
 
 
+def lost_text(lost: list, files: int) -> str:
+    """What a split model says when some of its `files` files are not beside the others."""
+    what = f"{lost[0]} is" if len(lost) == 1 else f"{len(lost)} of its {files} files are"
+    return f"{what} missing, so put {'it' if len(lost) == 1 else 'them'} in the same folder or download the model again"
+
+
 def look_file(p: Path) -> dict:
     """verdict() for a GGUF on this PC, any of its shards: a file cut short, or one that is not a model, does not run.
     ValueError when it is not there or is not a GGUF."""
-    import gguf_inspect as GI
     if not p.is_file():
         raise ValueError(f"No such file: {p}")
     first = Path(GI.shard_names(str(GI.named_path(p)))[0])
+    lost = [Path(n).name for n in GI.shard_names(str(first)) if not Path(n).is_file()]
+    if lost:
+        raise ValueError(f"{lost_text(lost, len(GI.shard_names(str(first))))}.")
     try:
         c = hf_quant.check_local(first)
-    except SystemExit as e:                               # (a shard missing beside it)
+    except SystemExit as e:
         raise ValueError(str(e)) from None
     except Exception as e:  # noqa: BLE001 - not a GGUF: its header breaks the reader anywhere
         raise ValueError(f"{first.name} is not a GGUF file Mantissa can read ({e})") from None
     shards = [Path(n) for n in GI.shard_names(str(first))]
     files = {s.name: [s.stat().st_size, None] for s in shards if s.exists()}
-    v = verdict(c, path=str(first), files=files, unsloth_listed=False,
-                images=bool(hf_quant.projector([x.name for x in first.parent.glob("*.gguf")])))
+    images = not c["not_a_model"] and hf_quant.projector_beside(first, c["metadata"]) is not None
+    v = verdict(c, path=str(first), files=files, unsloth_listed=False, images=images,
+                listed=None if c["not_a_model"] else listed_file(c["architecture"], first))
     cut = [f"{'it' if len(shards) == 1 else name} is incomplete, {have / 1e9:.1f} GB of {whole / 1e9:.1f}"
            for name, have, whole in c["short"]]
     if c["not_a_model"]:
-        v.update(ok=False, problems=c["problems"], warnings=[], notes=[])
+        v.update(ok=False, problems=c["problems"], warnings=[], notes=[], name=first.name, file_name=first.name)
     elif cut:
         v.update(ok=False, problems=([] if v["ok"] else v["problems"]) + cut, warnings=[], notes=[])
     return dict(v, not_a_model=c["not_a_model"])
@@ -267,7 +334,6 @@ def folder(p: Path) -> dict:
     folder in this one), "path" (the first shard: what look() takes), "size_gb", "files", "ok" (None: its header not
     read yet), "family", "engine", "problems"}]}, those that run first.  Only headers are read.  ValueError when no
     model is in it."""
-    import gguf_inspect as GI
     end = [1.0]
     found = [(p, p.stat().st_size)] if p.is_file() else MI.scan(
         [p], lambda name, size: name.lower().endswith(".gguf"), budget=FOLDER_SCAN_S, depth=FOLDER_DEPTH,
@@ -299,8 +365,7 @@ def folder(p: Path) -> dict:
                "size_gb": round(sum(s.stat().st_size for s in whole if s.is_file()) / 1e9, 1),
                "ok": None, "family": None, "engine": None, "problems": []}
         if lost:
-            row.update(ok=False, problems=[f"{lost[0]} is missing" if len(lost) == 1 else
-                                           f"{len(lost)} of its {len(whole)} files are missing"])
+            row.update(ok=False, problems=[lost_text(lost, len(whole))])
         elif time.monotonic() - started < FOLDER_READ_S:
             try:
                 v = look_file(path)
@@ -328,11 +393,14 @@ def look(text: str, quant: str | None = None, opener=None, folders: bool = True)
         p = Path(src["path"])
         if not folders and (src["kind"] == "folder" or p.is_dir()):
             raise ValueError(FOLDER_HERE)
-        if p.is_dir():
-            return folder(p)
-        if src["kind"] == "folder":
-            raise ValueError(f"{p.name} is not a .gguf file." if p.is_file() else f"No such folder: {p}")
-        return look_file(p)
+        try:
+            if p.is_dir():
+                return folder(p)
+            if src["kind"] == "folder":
+                raise ValueError(f"{p.name} is not a .gguf file." if p.is_file() else f"No such folder: {p}")
+            return look_file(p)
+        except OSError:                                # (never taken for Hugging Face not answering)
+            raise ValueError(f"{p} can't be read.") from None
     repo, quant = src["repo"], quant or src["quant"]
     try:
         sha = hf_quant.commit(repo, "main", opener)
@@ -342,15 +410,7 @@ def look(text: str, quant: str | None = None, opener=None, folders: bool = True)
     except SystemExit as e:
         raise ValueError(str(e)) from None
     except OSError as e:
-        code = getattr(e, "code", None)
-        if code in (401, 403) and getattr(e, "token_refused", False):
-            raise ValueError(f"{repo} is gated, private or not there, and Hugging Face refused your token: "
-                             "set a new HF_TOKEN.") from None
-        if code in (401, 403):
-            raise ValueError(f"{repo} is gated or private: accept its terms on Hugging Face and set HF_TOKEN.") from None
-        if code == 404:
-            raise ValueError(f"{repo} was not found on Hugging Face.") from None
-        raise
+        raise answered(e, repo, f"{repo} was not found on Hugging Face.") from None
     if not by:
         raise ValueError(f"{repo} has no GGUF file.")
     if not quant:
@@ -361,14 +421,49 @@ def look(text: str, quant: str | None = None, opener=None, folders: bool = True)
     if hit is None:
         raise ValueError(f"{repo} has no file {quant}. It has: {', '.join(by)}.")
     fs = by[hit]
+    family, key, files, away = listed_repo(repo, fs) or (None, None, {f["path"].rsplit("/", 1)[-1]: [f["size"], f["sha256"]]
+                                                                      for f in fs}, {})
+    lost = [n for n in GI.shard_names(fs[0]["path"].rsplit("/", 1)[-1]) if n not in files]
+    if lost:
+        raise ValueError(f"{repo} doesn't have the whole {hit}: {lost[0]} is missing.")
     try:
-        c = hf_quant.check(repo, sha, fs[0]["path"], opener)
+        c = hf_quant.check(repo, sha, fs[0]["path"], redirected(away, opener))
     except SystemExit as e:
         raise ValueError(str(e)) from None
-    files = {f["path"].rsplit("/", 1)[-1]: [f["size"], f["sha256"]] for f in fs}
+    except OSError as e:
+        raise answered(e, repo, f"{repo} doesn't have the whole {hit}, so pick another quant.") from None
     return verdict(c, repo=repo, quant=hit, files=files, gated=gated, images=bool(hf_quant.projector(tree, fs[0]["path"])),
                    unsloth_listed=repo.lower().startswith("unsloth/") and FAMILY_OF_ARCH.get(c.get("architecture"))
-                   is not None)
+                   is not None, listed=(family, key) if key else None)
+
+
+def answered(e: OSError, repo: str, gone: str) -> Exception:
+    """The error to raise for a request to Hugging Face that failed: a ValueError saying what it answered (gone: for a
+    404), or `e` itself when it didn't answer at all (no connection: the pages say so)."""
+    code = getattr(e, "code", None)
+    if code in (401, 403) and getattr(e, "token_refused", False):
+        return ValueError(f"{repo} is gated, private or not there, and Hugging Face refused your token: "
+                          "set a new HF_TOKEN.")
+    if code in (401, 403):
+        return ValueError(f"{repo} is gated or private: accept its terms on Hugging Face and set HF_TOKEN.")
+    if code == 404:
+        return ValueError(gone)
+    if code == 429:
+        return ValueError("Hugging Face is busy. Try again in a minute.")
+    return ValueError(f"Hugging Face answered with error {code}. Try again later.") if code else e
+
+
+def redirected(away: dict, opener=None):
+    """The opener that reads a file its repository doesn't have where the setup's list says it is: {its name: address}."""
+    if not away:
+        return opener
+
+    def f(req):
+        url = away.get(req.full_url.rsplit("/", 1)[-1])
+        if url:
+            req = urllib.request.Request(url, headers=dict(req.header_items()))
+        return (opener or hf_quant.urlopen)(req)
+    return f
 
 
 def main(argv=None) -> int:

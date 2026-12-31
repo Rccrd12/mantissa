@@ -239,7 +239,7 @@ function Radios({label, by, value, options, onChange, cls = "", row, after}) {
 const Weight = ({n, plus}) => (n ? html`<span class="pick-gb num">${plus ? "+" : ""}<${Mn} v=${n} d=${1} unit="GB"/></span>` : null);
 
 // the quants to download by their level, the smallest first: [{id: "Q2", items (the one to suggest first), best (the
-// recommended one is in it), warn (what every file of it runs into on this PC, or null)}]
+// recommended one is in it), badge (it says so), warn (what every file of it runs into on this PC, or null)}]
 function levelsOf(items) {
   const by = new Map();
   for (const x of items) {
@@ -249,7 +249,7 @@ function levelsOf(items) {
   }
   const bits = (id) => (/^Q\d/.test(id) ? +id.slice(1) : id === "Other" ? 99 : 16);
   const first = (x) => (x.best ? 0 : x.c.group === "model" ? 1 : x.c.tested ? 2 : 3) + (x.c.warn ? 4 : 0);   // ("model": the setup's own choice)
-  return [...by].sort((a, b) => bits(a[0]) - bits(b[0])).map(([id, xs]) => ({id, best: xs.some((x) => x.best),
+  return [...by].sort((a, b) => bits(a[0]) - bits(b[0])).map(([id, xs]) => ({id, best: xs.some((x) => x.best), badge: xs.some(praised),
     items: [...xs].sort((a, b) => first(a) - first(b) || gb(a.parts.model) - gb(b.parts.model)),
     warn: xs.every((x) => x.c.warn) ? xs[0].c.warn : null}));
 }
@@ -257,6 +257,7 @@ export const span = (xs) => {   // ("26.8–38.3 GB")
   const n = xs.map((x) => gb(x.parts.model)).filter(Boolean), lo = Math.min(...n), hi = Math.max(...n);
   return !n.length ? "" : lo === hi ? gbText(lo) : `${fmt(lo, 1)}–${gbText(hi)}`;
 };
+const praised = (x) => x.best && !(x.c && x.c.warn);   // (never "Recommended" beside "Much slower": the pick stays, without the word)
 const shortWarn = (w) => w.split(/ on this PC:|: /)[0];   // ("Slower on this PC: it needs 48 GB of RAM.": "Slower")
 const FEW = 3;   // (a level with this many files shows them all)
 
@@ -279,7 +280,7 @@ function QuantList({g, p, small}) {
   const tested = (x) => (x.c && !x.m && !x.q ? html`<span title=${x.c.tested ? "Run with Mantissa on a real PC" : "Mantissa reads its format, nobody ran it here yet"}>${x.c.tested ? "tested" : "not tested"}</span>` : null);
   const row = ({x}) => html`<span class="pick-row__text"><code title=${(x.m && x.m.source) || undefined}>${x.name}</code>${small ? null
       : html`<small>${x.by ? `by ${x.by}` : null}${x.by && tested(x) ? " · " : null}${tested(x)}</small>`}</span>
-    ${x.best && !small ? best() : null}${state(x)}<${Weight} n=${gb(x.parts.model)}/>`;
+    ${praised(x) && !small ? best() : null}${state(x)}<${Weight} n=${gb(x.parts.model)}/>`;
   const also = ({x}) => (small || !x ? null : x.also.map((m) => html`<div class="pick-also" key=${m.file}>
     <span>Also set up in <code>${m.file}</code></span><${RowMenu} m=${m} load/></div>`));
   const rows = (xs, cls = "") => xs.map((x) => ({id: x.id, x, cls}));
@@ -287,7 +288,7 @@ function QuantList({g, p, small}) {
     const open = isOpen(l), n = l.items.length;
     return {id: `level:${l.id}`, bar: html`<button type="button" class="pick-level" aria-expanded=${String(open)} onClick=${() => set(l.id, !open)}>
       <${Icon} name="chevron-right" sm cls=${open ? "is-open" : ""}/><b>${l.id}</b><small>${n} ${n === 1 ? "quant" : "quants"}</small>
-      ${l.best && !open ? best() : null}${l.warn ? html`<span class="pick-tag is-warn" title=${l.warn}>${shortWarn(l.warn)}</span>` : null}
+      ${l.badge && !open ? best() : null}${l.warn ? html`<span class="pick-tag is-warn" title=${l.warn}>${shortWarn(l.warn)}</span>` : null}
       <span class="pick-gb num">${span(l.items)}</span></button>`};
   };
   const body = (l) => {

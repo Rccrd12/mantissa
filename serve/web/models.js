@@ -1229,6 +1229,19 @@ async function inspectFrom(source, quant, picked = !!quant) {
   emit();
 }
 
+// Browse: the PC's own Open dialog, a file or its folder (only from the PC itself), checked as if typed
+async function browseFrom() {
+  const F = fromState();
+  F.busy = true;
+  emit();
+  try {
+    const {path} = await api("api/models/pick", {method: "POST", body: {start: F.text}});
+    if (path) { F.text = path; return inspectFrom(path); }
+  } catch (e) { F.err = e.message; }
+  F.busy = false;
+  emit();
+}
+
 async function addFrom(v) {
   try {
     const out = await api("api/models/add", {method: "POST", body: {source: v.source}});
@@ -1254,7 +1267,7 @@ function FromVerdict({v}) {
   return html`<div class="mdl-from__v" role="status">
     <div class="mdl-from__name"><${ModelLogo} model=${v.name} size=${28}/><span><b>${v.name}</b>
       <span>${what}</span></span></div>
-    ${["qwen", "gemma4", "ik2"].includes(v.family) ? html`<span class="mdl-from__note">Runs on Mantissa's own engine.</span>` : null}
+    ${["qwen", "gemma4", "ik2", "mistral5"].includes(v.family) ? html`<span class="mdl-from__note">Runs on Mantissa's own engine.</span>` : null}
     ${(v.notes || []).map((n) => html`<span class="mdl-from__note">${n}</span>`)}
     ${(v.warnings || []).map((w) => html`<div class="mdl-warn">${w}</div>`)}
     ${v.need_token ? html`<div class="mdl-warn">The repository is gated. Accept its terms on Hugging Face and set HF_TOKEN on ${here("this PC", "the PC")}.</div>` : null}
@@ -1298,6 +1311,7 @@ function AddFrom() {
     <form class="mdl-from__row" onSubmit=${submit}>
       <input class="input mdl-mono" aria-label=${here("Repository, file or folder", "Repository or file")} placeholder=${FROM_PH} title=${FROM_TIP} value=${F.text} spellcheck="false"
         autocomplete="off" onInput=${(e) => { F.text = e.target.value; emit(); }}/>
+      ${here(html`<button type="button" class="btn btn--ghost btn--sm" disabled=${F.busy} onClick=${browseFrom}><${Icon} name="folder" sm/>Browse</button>`, null)}
       <button type="submit" class="btn btn--secondary btn--sm" disabled=${F.busy || !F.text.trim()}>${F.busy && !R && !D ? "Checking…" : "Check"}</button>
     </form>
     ${F.err ? html`<div class="mdl-warn mdl-warn--err" role="alert">${F.err}</div>` : null}

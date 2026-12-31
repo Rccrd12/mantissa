@@ -286,6 +286,26 @@ def common_places(env=None, home: Path | None = None) -> list:
             ("Desktop", mine("Desktop")), ("Documents", mine("Documents"))]
 
 
+def handy(home: Path | None = None) -> list:
+    """The .gguf files in Downloads, Desktop and Documents and in the folders right inside them, as [(path, bytes)]:
+    what the setup's card can tell at once is on this PC already (common_places' search goes deeper, once a model is
+    chosen)."""
+    out = []
+    for name, roots in common_places({}, home)[-3:]:
+        for root in roots:
+            try:
+                inside = [x.path for x in os.scandir(root) if x.is_dir(follow_symlinks=False)]
+            except OSError:
+                continue
+            for d in [str(root), *inside[:200]]:
+                try:
+                    out += [(Path(x.path), x.stat().st_size) for x in os.scandir(d)
+                            if x.name.lower().endswith(".gguf") and x.is_file()]
+                except OSError:
+                    pass
+    return out
+
+
 def whole_pc_places() -> list:
     """Every drive, as Mantissa's window lists them when the user asks for the search of the whole PC: Windows' drives
     one by one ("C:"), elsewhere one place."""

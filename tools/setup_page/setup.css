@@ -185,6 +185,8 @@ button{font:inherit;color:inherit}
 .rows{display:grid;grid-template-columns:96px minmax(0,1fr);gap:16px 18px;margin-top:18px}
 .row{display:contents}
 .row[hidden]{display:none !important}
+.ask__text a{color:var(--accent-text)}
+.warns + .rows{margin-top:12px}
 .row__label{padding-top:9px;font-size:13.5px;font-weight:600;color:var(--ink-muted)}
 .row__ctl{min-width:0}
 .row__ctl .folder{margin-top:0}
