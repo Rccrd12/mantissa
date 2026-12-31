@@ -7,7 +7,18 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
+## 2.2.2 (2026-12-31)
+
+**Mistral 5 Nano writes faster where its experts don't all fit in the GPU and the RAM.** On an RTX 5070 Laptop with 8 GB and
+32 GB of RAM, `GSQ-RCO-IQ3_XXS`, 37 GB, goes from 40 to 56 tok/s, and `GSQ-RCO-IQ2_XXS` from about 79 to 85. The engine reads
+the experts from the SSD itself instead of leaving it to Windows, and keeps in RAM the ones used lately. Measured on that PC
+only.
+
+**GLM-4.7-Flash writes about 12% faster and Gemma 4 without Drafting about 6%**, on an RTX 5070 Laptop 8 GB: 69 to 77 tok/s
+and 72 to 76 on code. Part of it is for an RTX 50 only. Not tried on another card.
+
+**GLM-4.7-Flash comes with its drafter.** Adding the model downloads its MTP layer too, 2 GB, and the page says so first. A
+model already set up gets it from Models › Drafting › MTP.
 
 **Tune for this PC keeps the gains it used to throw away on some cards.** The second to answer the same question finds its
 experts in VRAM already, 20% faster on an RTX 3070, and that decided the final check instead of the setting being tried. Each
@@ -38,8 +49,6 @@ another model.
 - **Incognito chats are never saved**, and deleting a chat deletes its file.
 
 The idea is from [nimblechonk](https://github.com/hamb1y/nimblechonk), which keeps Mistral 5 Nano's conversations on the SSD.
-
-## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks
 up from a point close to the end. On an RTX 5070 Laptop 8 GB, a chat stopped by the loop guard goes on after 0.9 s where it
