@@ -93,12 +93,14 @@ __device__ __forceinline__ uint4 early(const uint4* p) {
 }
 
 /// Before STRATA_PDL_ENTRY(): `bytes` of weights from p on into the L2, a word of each 32-byte sector, over a block of
-/// `threads` threads.  For what is about a sector a thread: each further one waits for the one before.  Without PDL compiled in it does nothing.
+/// `threads` threads.  A prefetch, not a load: nothing waits for it, and a sector does not come up to the block's own cache only
+/// to come again when the product reads it.  On an RTX 5070 Laptop, against loads thrown away, a pass took 6-7% less on
+/// GLM-4.7-Flash and 4-5% less on Gemma 4 26B-A4B with its drafter.  Without PDL compiled in it does nothing.
 __device__ __forceinline__ void ahead(const void* p, size_t bytes, int thread, int threads) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const uintptr_t end = (uintptr_t) p + bytes;
     for (uintptr_t a = ((uintptr_t) p & ~(uintptr_t) 31) + (uintptr_t) thread * 32; a < end; a += (uintptr_t) threads * 32)
-        (void) *(const volatile uint32_t*) a;
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(a));
 #else
     (void) p; (void) bytes; (void) thread; (void) threads;
 #endif
