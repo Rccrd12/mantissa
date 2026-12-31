@@ -23,6 +23,13 @@ moves none. The browser is mentioned only when this start opens it.
 - **`Mantissa-Server-Windows.zip` writes UTF-8** to a log file or to the program that started it, instead of Windows' old
   code page.
 
+**Inkling 2 Mini reads pictures.** The setup downloads its image encoder, 0.64 GB, with the model, and the Models page has
+its Images switch. The encoder uses the GPU only while it reads a picture. A model already set up gets it from the Models
+page or by running the setup again.
+
+**Qwen3.8-Flash-Next reads pictures too**, with its own image encoder, 0.9 GB. Run its setup again to add it to a model
+already set up. Its answers about a picture haven't been tried on a GPU yet.
+
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks

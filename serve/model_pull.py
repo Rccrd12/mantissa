@@ -84,7 +84,8 @@ MISTRAL5_EXE = ROOT / "build" / ("mantissa-nemochonk.exe" if os.name == "nt" els
 EXTRAS = {"gemma4": {"mtp": (0.46, "gemma-4-26B-A4B-it/mtp-gemma-4-26B-A4B-it.gguf"),
                      "images": (1.19, "gemma-4-26B-A4B-it/vision/mmproj-F16.gguf")},
           "mistral5": {"mtp": (3.53, "NemoChonk-Nano-95B-A7B-Preview/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"),
-                       "images": (3.34, "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj-F16.gguf")}}
+                       "images": (3.34, "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj-F16.gguf")},
+          "ik2": {"images": (0.64, "Inkling-2-Mini/vision/mmproj-F16.gguf")}}
 MODEL_GB = {INKLING[0]: INKLING_GB, GEMMA4[0]: GEMMA4_GB, MISTRAL5[0]: 23.21,    # {catalog id: GB of the quant alone}
             **{i: gb for d in (INKLING_OTHER, GEMMA4_OTHER, MISTRAL5_OTHER) for i, (_, gb) in d.items()}}
 
@@ -239,7 +240,7 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
 
 # a model's served name, the same for each of its quants
 MODEL_ID = {"qwen": Q.QWEN4_ID, "ik2": INKLING[0], "gemma4": GEMMA4[0], "mistral5": MISTRAL5[0]}
-QWEN4_IMAGES_GB = 0.9                                # (its vision tower: a file of anyone else's takes unsloth's)
+QWEN4_IMAGES_GB = 0.9                                # (its vision tower: a file of anyone else's takes unsloth's; Qwen3.8's too)
 
 
 def _listed(offered: list, have: set, here: dict, ccs: list) -> list:
@@ -256,7 +257,7 @@ def _listed(offered: list, have: set, here: dict, ccs: list) -> list:
         source = f"{f['repo']}:{f['quant']}"
         key = (Q.qwen4_hf_key(f["quant"], f["repo"]) if fam == "qwen" else
                f["quant"] if f["repo"] == UNSLOTH.get(fam) else source)
-        images = QWEN4_IMAGES_GB if qwen4 else extras["images"][0] if "images" in extras else None
+        images = QWEN4_IMAGES_GB if qwen4 or f["shown"] in Q.QWEN_VISION_MANIFESTS else extras["images"][0] if "images" in extras else None
         name = f["shown"] or Q.SHOWN.get(fam, f["model"])
         out.append({"id": source, "family": fam, "name": name, "quant": f"{by} {f['label']}", "group": "other", "by": by,
                     "note": "", "installed": (fam, key) in have, "size_gb": round(f["gb"] + (images or 0), 1),

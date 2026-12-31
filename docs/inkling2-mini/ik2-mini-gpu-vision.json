@@ -6,8 +6,8 @@
  "model_name": "inkling-2-mini",
  "vision": {
   "exe": "build-vision/bin/mantissa-vision",
-  "mmproj": "models/mmproj-BF16.gguf",
-  "model": "models/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+  "mmproj": "models/mmproj-F16.gguf",
+  "model": "models/inkling2-vocab.gguf",
   "gpu": true,
   "resident": true
  }

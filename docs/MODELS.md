@@ -153,6 +153,8 @@ as they are. [AgentionAI's Gyro-S and Gyro-M](https://huggingface.co/agentionai/
 The engine picks its settings at load (`IK2_AUTO`), so a model file and a context size are all it needs. The full guide: [models/inkling-2-mini.md](models/inkling-2-mini.md); on a 24 GB card:
 [INKLING2-MINI.md](INKLING2-MINI.md).
 
+- **Pictures:** the model's vision tower (`mmproj-F16.gguf`, 0.64 GB), read by `mantissa-vision` on the GPU only while a
+  picture is encoded.
 - **Thinking levels:** none, low, medium, high and xhigh.
 
 ### Anyone else's Inkling 2 Mini and Gemma 4 files

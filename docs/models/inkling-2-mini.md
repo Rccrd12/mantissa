@@ -9,6 +9,7 @@ Back to the [README](../../README.md) · the other model: [Qwen4-35B-A3B](qwen4-
 - [Benchmarks](#benchmarks)
 - [Quick start](#quick-start)
 - [How it fits in 8 GB](#how-it-fits-in-8-gb)
+- [Pictures](#pictures)
 - [Limits](#limits)
 
 <p align="center"><a href="#against-llamacpp"><img src="../../assets/inkling2-mini-8gb-bench.svg" alt="Inkling 2 Mini UD-Q4_K_XL on an RTX 5070 Laptop 8 GB at a 32K context, both engines on the same file: after an 8,000-token prompt Mantissa writes at 43 tok/s and llama.cpp b13654 with its expert cache tuned at 28; they read that prompt at 1,282 and 728 tok/s" width="860"></a></p>
@@ -84,7 +85,7 @@ A PC already set up with another model adds Inkling 2 Mini from Settings › Abo
 You need:
 - an NVIDIA RTX 30 or newer with 4 GB of VRAM or more, 8 GB recommended;
 - about 16 GB of free RAM for the experts the card can't hold, so 32 GB in the PC ([When the RAM is short](#when-the-ram-is-short));
-- 17.6 GB of disk for the model.
+- 17.6 GB of disk for the model, and 0.6 GB for its image encoder.
 
 ### Linux, or from the source
 
@@ -127,7 +128,7 @@ plug and play (14.71 GiB of experts, 6.84 GiB free, host -> GPU 23.7 GB/s): IK2_
 
 ### Using it from other apps
 
-The server speaks the OpenAI and Anthropic APIs, with streaming, tool calls, reasoning effort and pictures (with the image encoder built, see the [guide](../INKLING2-MINI.md#2-build-the-image-encoder-optional)). Through the app the port is 8080, by hand 18000:
+The server speaks the OpenAI and Anthropic APIs, with streaming, tool calls, reasoning effort and pictures ([Pictures](#pictures)). Through the app the port is 8080, by hand 18000:
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -155,12 +156,28 @@ Inkling 2 Mini has 24 layers, and layers 6 to 17 run three times, so a token is 
 5. **The KV cache grows with the conversation** (`IK2_KV_GROW`): memory backs only the rows the chat has reached.
 6. **Plug and play** (`IK2_AUTO`) decides all of the above at load from three numbers: the VRAM free next to the experts, the dense weights and the KV at your context, the host-to-GPU bandwidth it measures, and the CPU's kernels and cores. Every choice and its threshold is in [SETTINGS.md](../SETTINGS.md) under `IK2_AUTO`; `IK2_AUTO=0` turns it all off.
 
+## Pictures
+
+The setup downloads the model's image encoder, unsloth's `mmproj-F16.gguf` (0.64 GB), with the model; `--no-vision` leaves it out. A model set up without it gets it from the Models page or by running the setup again.
+
+`mantissa-vision` reads a picture on the GPU, in memory the expert cache lends it and takes back after. Where the card can't lend enough, it reads on the CPU, at up to 1,024 image tokens a picture. It starts when a picture arrives. To build it by hand, see the [guide](../INKLING2-MINI.md#2-build-the-image-encoder-optional).
+
+On the laptop, Gyro-S at a 32K context, thinking off, one run each (2026-12-31). The first word of the answer comes after:
+
+| Picture | Image encoder on the GPU | On the CPU |
+|---|---:|---:|
+| A drawing, 800 x 512 | 2.2 s | 2.0 s |
+| A receipt, 600 x 800 | 2.2 s | 2.5 s |
+| A screenshot, 1908 x 988 | 3.1 s | 9.1 s |
+
+All three were read correctly both ways. The encoder needs 2.17 GB of VRAM: the expert cache lent 1.44 GB of it and took it back after each picture. The same text question got the same answer before and after the pictures, at 46 to 47 tok/s with the encoder on the GPU and 47 to 48 without one.
+
 ## Limits
 
 * **One machine measured.** The 8 GB laptop. Other cards, from 4 to 24 GB, haven't been measured with the current engine ([On other card sizes](#on-other-card-sizes)).
 * **The CPU and the RAM matter.** The CPU computes the experts that miss the cache, so fewer cores mean slower answers, and the experts need ~16 GB of free RAM.
 * **UD-Q4_K_XL is the measured quant.** The setup also offers unsloth's quants from UD-IQ1_S to UD-Q4_K_M, run end to end only on an RTX 5060 8 GB; `UD-Q8_K_XL` keeps BF16 experts the engine doesn't read.
-* **AgentionAI's Gyro-S and Gyro-M are new here.** The engine reads [their GGUFs](https://huggingface.co/agentionai/Inkling-2-Mini-Gyro-GGUF) in place, on the GPU only: an expert outside its cache is copied there, never computed by the CPU. On the laptop both find a word hidden in 13,800 tokens; their speed isn't measured with the current engine yet. Gyro-S wrote its reasoning as the answer to one long prompt with thinking off; Gyro-M did not. Their quality isn't measured. For pictures, `mantissa-vision` needs a vocabulary file in place of the model's: `python tools/vision_vocab.py Inkling-2-Mini-Gyro-S.gguf inkling-vocab.gguf`.
+* **AgentionAI's Gyro-S and Gyro-M are new here.** The engine reads [their GGUFs](https://huggingface.co/agentionai/Inkling-2-Mini-Gyro-GGUF) in place, on the GPU only: an expert outside its cache is copied there, never computed by the CPU. On the laptop both find a word hidden in 13,800 tokens; their speed isn't measured with the current engine yet. Gyro-S wrote its reasoning as the answer to one long prompt with thinking off; Gyro-M did not. Their quality isn't measured.
 * **One request at a time on 8 GB.** `--parallel N` works on cards that hold every expert; on smaller ones requests queue.
 * **No drafter on 8 GB** ([Drafting](#drafting)).
 * **RTX 30 or newer (`sm_80`).** The kernels use instructions Turing and older don't have.

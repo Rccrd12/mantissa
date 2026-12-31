@@ -313,10 +313,12 @@ const ENGINES = [{id: "mantissa", icon: "mantissa", name: "Mantissa Engine", lin
                  {id: "llama", icon: "box", name: "llama.cpp", line: "Usually slower unless the whole model fits in VRAM."}];
 const DRAFT_LINES = {auto: "Uses whichever is faster as it writes.", dflash2: "Guesses whole blocks. Best on JSON and tables.",
   mtp: "Guesses the next words, so answers come faster.", none: "The model writes on its own."};
-// what the app doesn't offer yet for a model that has it: Inkling's drafter and its images, Qwen3.8's images
-export const notYet = (family, model) => ({draft: family === "ik2", images: family === "ik2" || (family === "qwen" && !/^qwen4-/.test(model))});
-export const noDraft = (family, model) => (notYet(family, model).draft ? "Mantissa can't draft with this model yet." : "This model has no drafter.");
-export const noImages = (family, model) => (notYet(family, model).images ? "Mantissa can't read images with this model yet." : "This model reads text only.");
+// what the app doesn't offer yet for a model that has it: Inkling's drafter
+export const notYet = (family) => ({draft: family === "ik2"});
+export const noDraft = (family, model) => (notYet(family).draft ? "Mantissa can't draft with this model yet." : "This model has no drafter.");
+// (a model whose images the setup can add, set up without them: Qwen4, Qwen3.8, Inkling)
+const withImages = (family, model) => family === "ik2" || /^qwen(4|3\.8)-/.test(model);
+export const noImages = (family, model, textOnly) => (withImages(family, model) && !textOnly ? "Set up without images." : "This model reads text only.");
 const draftLine = (p, d) => (p.onLlama && d === "mtp" ? "Helps most when the whole model fits in VRAM." : DRAFT_LINES[d]);
 const Default = () => html`<span class="pick-tag">Default</span>`;
 const draftGb = (it, d) => gb(it.parts[DRAFT_PART[d]]);
@@ -367,7 +369,7 @@ export function Picker({g}) {
           ${it.images ? html`<${Radios} by=${id("i")} value=${p.images ? "on" : "off"} options=${[{id: "on"}, {id: "off"}]} onChange=${(v) => setPick(g, {images: v === "on"})}
               row=${({id: v}) => html`<span class="pick-row__text"><b>${v === "on" ? "On" : "Off"}</b><small>${v === "on" ? "Reads the pictures you attach." : "Reads text only."}</small></span>
                 ${v === "on" ? html`<${Weight} n=${gb(it.parts.images)} plus/>` : null}`}/>`
-            : html`<p class="pick-none">${it.m && /^qwen4-/.test(it.m.model) && !it.m.choices.text_only ? "Set up without images." : noImages(g.family, g.model)}</p>`}</section>
+            : html`<p class="pick-none">${noImages(g.family, g.model, !it.m || it.m.choices.text_only)}</p>`}</section>
       </div>
     </div>
     <${PickBar} g=${g} p=${p}/>

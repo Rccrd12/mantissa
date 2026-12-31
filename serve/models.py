@@ -702,8 +702,9 @@ def weights_id(cfg: dict) -> str | None:
     return f"{Path(gguf).name}:{sum(_size(p) for p in gguf_parts(Path(gguf)))}" if gguf else None
 
 
-# the engines whose MTP drafter and image encoder are files beside the model, the same ones for every quant of it
-SHARED_PARTS = ("gemma4", "mistral5")
+# the engines whose MTP drafter and image encoder are files beside the model, the same ones for every quant of it (Inkling:
+# the encoder alone, its drafter is given by hand)
+SHARED_PARTS = ("gemma4", "mistral5", "ik2")
 
 
 def with_shared_parts(cfg: dict, root: Path) -> dict:
@@ -718,7 +719,8 @@ def with_shared_parts(cfg: dict, root: Path) -> dict:
         if family(c) != family(cfg) or c.get("model_name") != cfg.get("model_name"):
             continue
         mtp, v = drafter_of(c), c.get("vision") or c.get("vision_off")
-        if not (flag(out.get("args") or [], "--mtp") or out.get("mtp_off")) and mtp is not None and mtp.is_file():
+        if family(cfg) != "ik2" and not (flag(out.get("args") or [], "--mtp") or out.get("mtp_off")) \
+                and mtp is not None and mtp.is_file():
             out = {**out, "mtp_off": str(mtp)}
         if not (out.get("vision") or out.get("vision_off")) and isinstance(v, dict) and Path(str(v.get("mmproj"))).is_file():
             v, gguf = dict(v), flag(out.get("args") or [], "--model")

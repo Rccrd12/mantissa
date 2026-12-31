@@ -721,6 +721,8 @@ class OtherQuantsTest(unittest.TestCase):
             v = {k: getattr(mantissa, f"{name}_{k}") for k in ("DIR", "MTP", "MTP_GB", "MMPROJ", "MMPROJ_GB")}
             self.assertEqual(model_pull.EXTRAS[fam], {"mtp": (v["MTP_GB"], f"{v['DIR']}/{v['MTP']}"),
                                                       "images": (v["MMPROJ_GB"], f"{v['DIR']}/vision/{v['MMPROJ']}")})
+        self.assertEqual(model_pull.EXTRAS["ik2"], {"images": (mantissa.INKLING_MMPROJ_GB,
+                                                               f"{mantissa.INKLING_DIR}/vision/{mantissa.INKLING_MMPROJ}")})
         self.assertEqual(model_pull.MODEL_GB[model_pull.MISTRAL5[0]], mantissa.MISTRAL5_QUANTS[mantissa.MISTRAL5_QUANT][1])
 
     def test_a_download_is_weighed_by_its_parts(self):
@@ -802,7 +804,8 @@ class OtherQuantsTest(unittest.TestCase):
                 ("Q6", False, "qwen4-35b-a3b", "unsloth UD-Q6_K", "qwen4-35b-hf-ud-q6_k"),
                 ("Q1", False, "qwen3.8-flash-next", "AgentionAI Gyro-TQ1_0", "qwen4-35b-hf-agentionai-q-tq1_0"),
                 ("Q3", False, "gemma-4-26b-a4b", "ISTA-DASLab GSQ-RCO-IQ3_S", "ISTA-DASLab/G-GGUF:IQ3_S")])
-            self.assertEqual([c["choices"]["images"] for c in got.values()], [True, False, True])
+            self.assertEqual([c["choices"]["images"] for c in got.values()], [True, True, True])
+            self.assertEqual(got["agentionai/Q-GGUF:TQ1_0"]["parts"]["images"], 0.9)
             self.assertEqual([m for m in self.cat(ccs=(70,)) if m["id"] == "ISTA-DASLab/G-GGUF:IQ3_S"], [])   # (no GPU its engine runs on)
             p = self.root / "mantissa-gemma.json"
             p.write_text(json.dumps({"exe": "mantissa-gemma4", "installer": {"family": "gemma4", "quant": "ISTA-DASLab/G-GGUF:IQ3_S"}}))
