@@ -55,8 +55,9 @@ public:
         if (room_) ::operator delete(room_, std::align_val_t(PAGE));
     }
     // n places for experts of `most` bytes at most, the two matrices together; false, and nothing asked is ever here, when a
-    // file didn't open or there is no RAM
-    bool open(const std::vector<std::string>& files, int n, size_t most) {
+    // file didn't open or there is no RAM.  piece: the bytes of a read, whole pages
+    bool open(const std::vector<std::string>& files, int n, size_t most, size_t piece = (size_t) 256 << 10) {
+        piece_ = pages(piece);
         for (const std::string& f : files) {
 #if defined(_WIN32)
             const Handle h = CreateFileA(f.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -74,7 +75,7 @@ public:
         slots_ = std::vector<Slot>(n);
         for (int i = 0; i < n; ++i) {
             slots_[i].room = room_ + (size_t) i * bytes_;
-            slots_[i].piece.reset(new Piece[bytes_ / PIECE + 4]);
+            slots_[i].piece.reset(new Piece[bytes_ / piece_ + 4]);
         }
         return true;
     }
@@ -106,11 +107,11 @@ public:
             s.first[m] = s.pieces;
             s.skip[m] = skip;
             s.data[m] = to + skip;
-            for (size_t o = 0; o < whole; o += PIECE) {
+            for (size_t o = 0; o < whole; o += piece_) {
                 Piece& p = s.piece[s.pieces++];
                 p.file = w.file;
                 p.at = from + o;
-                p.n = std::min(PIECE, whole - o);
+                p.n = std::min(piece_, whole - o);
                 p.least = std::min(p.n, skip + w.n - o);   // (the file may end before its last page does)
                 p.to = to + o;
                 p.state.store(NEW, std::memory_order_relaxed);
@@ -132,7 +133,7 @@ public:
     const uint8_t* wait(int slot, int m, size_t at, size_t n, const Turn& turn) {
         Slot& s = slots_[slot];
         const size_t a = s.skip[m] + at;
-        for (size_t k = a / PIECE; k <= (a + n - 1) / PIECE; ++k)
+        for (size_t k = a / piece_; k <= (a + n - 1) / piece_; ++k)
             if (!landed(s.piece[s.first[m] + (int) k], turn)) return nullptr;
         return s.data[m] + at;
     }
@@ -145,7 +146,7 @@ private:
     using Handle = int;
     static void shut(Handle h) { ::close(h); }
 #endif
-    static constexpr size_t PAGE = 4096, PIECE = (size_t) 256 << 10;
+    static constexpr size_t PAGE = 4096;
     enum : unsigned { NEW, ASKING, ASKED, HERE, FAILED };
     struct Piece {
         int file = 0;
@@ -223,7 +224,7 @@ private:
     std::vector<Handle> h_;
     std::vector<Slot> slots_;
     uint8_t* room_ = nullptr;
-    size_t bytes_ = 0;
+    size_t bytes_ = 0, piece_ = 0;
     uint64_t tick_ = 0;
 };
 

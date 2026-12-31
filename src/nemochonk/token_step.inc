@@ -189,7 +189,7 @@
         tok.on = true;
         store_init();
         if (store.on && !std::getenv("NEMO_STEP_GUESS")) tok.guess = false;   // (few of them are only in the file then)
-        if (store.on && store.direct && !incoming.open(exp_files, INCOMING, slot_bytes))
+        if (store.on && store.direct && !incoming.open(exp_files, INCOMING, slot_bytes, (size_t) env_int("NEMO_DIRECT_KB", 256, 4, 65536) << 10))
             std::fprintf(stderr, "nemochonk: NEMO_DIRECT: no reads past the file cache\n");
     }
 
