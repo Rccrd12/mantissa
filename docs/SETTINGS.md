@@ -363,6 +363,10 @@ what not to do, what is done, what was tried and didn't work, and the next step.
   calls, or at 3 when a file was changed or a command ran. A message, a summary or a question in another chat stops the
   update at once, and the next answer asks again. When two answers in a row without tools had nothing to add, it waits for
   the tools to run again.
+- **What it costs**, on an RTX 5070 Laptop 8 GB on 31 December 2026, with Qwen4 35B A3B in IQ3_XXS and Mistral 5 Nano in
+  Gyro-S: a line asked for while the model works took 0.8 to 3.0 s, once 10.8, and was written 19 times out of 19. The
+  update after an answer took 1.3 to 3.1 s with Qwen4 and 2.6 to 5.8 s with Mistral, and the first word of the next answer
+  came up to 0.4 s later. In 6 small jobs the note held 35 of the 36 facts looked for before any summary.
 - **Under a summary it goes back whole**, word for word, and before compacting a job Mantissa asks for what is still
   missing. In 8 small jobs on 31 December 2026, half with Qwen4 35B A3B in IQ3_XXS and half with Mistral 5 Nano in Gyro-S,
   after three summaries more the way that had failed was still known in 8 jobs of 8 with the note, and in 1 of 8 without.

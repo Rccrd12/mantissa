@@ -11,9 +11,11 @@ repository's git history and on Project Maya's releases page.
 
 **The work note is written while the model works, not only before a summary.** In a long job the model adds a line when a
 part works and when what it tries has failed twice, then goes on. After each answer of a job the note is brought up to date
-while you read, also with the rules and the next step you gave in your message, and a new message stops that at once.
-- A line of the note said again in other words no longer appears twice, and the last question no longer takes the place of
-  the job's goal.
+while you read, also with the rules and the next step you gave in your message, and a new message stops that at once. In 6
+small jobs with Qwen4 and Mistral 5 Nano the note held 35 of the 36 facts looked for before any summary; a line took 0.8 to
+3.0 s, once 10.8, on an RTX 5070 Laptop 8 GB.
+- The last question no longer takes the place of the job's goal, and a line is said twice in
+  other words less often.
 - `tool_choice` with a named tool opens the call in Mistral 5 Nano's own form; it was opened in Qwen's.
 - An incognito chat's summary, and what the model is asked for its note, stay out of the transcripts, like the chat.
 
