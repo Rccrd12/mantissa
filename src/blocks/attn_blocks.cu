@@ -7,6 +7,7 @@
 #include "strata/blocks/attn_blocks.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/q8_1.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -187,16 +188,22 @@ __global__ void k_angles(double2* __restrict__ tab, int n_rot, int pos0, const i
 
 // An MLA layer after its first products, in one launch where there were five; the same expressions, the same bits.
 // Block (0, t): the query's low rank normed in place (k_rms).  Block (1, t): the KV row's latent part normed and its rope
-// key turned (k_rms, k_rope with k_angles' table), both into the cache (k_store).  nq 0: only the KV row.
+// key turned (k_rms, k_rope with k_angles' table), both into the cache (k_store).  nq 0: only the KV row.  qa8: null, or the
+// query's Q8_1 copy (q8_1.cuh), for W_qb
 __global__ void k_mla_rows(float* __restrict__ qa, const float* __restrict__ w_qa, int nq, const float* __restrict__ kva,
                            const float* __restrict__ w_kva, int R, int rope, float eps, const double2* __restrict__ tab, int neox,
-                           __half* __restrict__ latent, __half* __restrict__ key, int pos0, const int* dpos, int slots) {
+                           __half* __restrict__ latent, __half* __restrict__ key, int pos0, const int* dpos, int slots,
+                           kernels::Q8_1Row* __restrict__ qa8) {
     STRATA_PDL_ENTRY();
     const int t = blockIdx.y;
     if (nq > 0 && blockIdx.x == 0) {
         float* x = qa + (size_t) t * nq;
         const float r = row_rms(x, nq, eps);
-        for (int i = threadIdx.x; i < nq; i += blockDim.x) x[i] = x[i] * r * (w_qa ? w_qa[i] : 1.0f);
+        for (int i = threadIdx.x; i < nq; i += blockDim.x) {
+            const float v = x[i] * r * (w_qa ? w_qa[i] : 1.0f);
+            x[i] = v;
+            if (qa8) kernels::q8_1_put(v, qa8 + ((size_t) t * nq + i) / 32);
+        }
         return;
     }
     const float* x = kva + (size_t) t * (R + rope);
@@ -327,7 +334,8 @@ void mla_angles(const core::AttnSpec& a, void* angles, int T, int pos0, const in
                                  (const float*) nullptr);
 }
 
-bool linear(const Linear& l, const float* x, float* y, int T, void* q8, Stream s) {
+// given: q8 is x's Q8_1 copy already
+static bool linear_of(const Linear& l, const float* x, float* y, int T, void* q8, Stream s, bool given) {
     if (!l.w || l.n_in <= 0 || l.n_out <= 0) return fail("a linear layer without weights");
     if (l.type == 0 || l.type == 1 || l.type == 30) {
         k_linear<<<dim3((l.n_out + 7) / 8, T), 256, 0, s>>>(l.w, l.type, x, y, l.n_in, l.n_out);
@@ -337,15 +345,16 @@ bool linear(const Linear& l, const float* x, float* y, int T, void* q8, Stream s
     if (l.n_in % 32) return fail("a quantized linear layer's width is not a multiple of 32");
     for (int t0 = 0; t0 < T; t0 += 8) {   // (native_mmvq takes up to 8 columns a call)
         const int n = std::min(8, T - t0);
-        strata::kernels::native_quantize_q8_1(x + (size_t) t0 * l.n_in, q8, l.n_in, n, s);
+        if (!given) strata::kernels::native_quantize_q8_1(x + (size_t) t0 * l.n_in, q8, l.n_in, n, s);
         strata::kernels::native_mmvq(l.type, l.w, q8, y + (size_t) t0 * l.n_out, l.n_in, l.n_out, n, s);
     }
     return launched("linear (native_mmvq)");
 }
+bool linear(const Linear& l, const float* x, float* y, int T, void* q8, Stream s) { return linear_of(l, x, y, T, q8, s, false); }
 
-// linear() for up to three layers on the same x: its int8 copy made once, and those of one type in one launch
+// linear() for up to three layers on the same x: its int8 copy made once (x8: it is made), and those of one type in one launch
 struct LinearOut { const Linear* l; float* y; };
-static bool linears(std::initializer_list<LinearOut> to, const float* x, int T, void* q8, Stream s) {
+static bool linears(std::initializer_list<LinearOut> to, const float* x, int T, void* q8, Stream s, const void* x8 = nullptr) {
     const LinearOut* o = to.begin();
     const int n = (int) to.size();
     bool same = T <= 8 && n <= 3;
@@ -354,11 +363,12 @@ static bool linears(std::initializer_list<LinearOut> to, const float* x, int T, 
     if (same && strata::kernels::native_mmvq_joins(o[0].l->type, o[0].l->n_in)) {
         strata::kernels::MmvqPart part[3];
         for (int i = 0; i < n; ++i) part[i] = {o[i].l->w, o[i].y, o[i].l->n_out};
-        strata::kernels::native_quantize_q8_1(x, q8, o[0].l->n_in, T, s);
-        return strata::kernels::native_mmvq_join(o[0].l->type, part, n, q8, o[0].l->n_in, T, s) && launched("linears (native_mmvq_join)");
+        if (!x8) strata::kernels::native_quantize_q8_1(x, q8, o[0].l->n_in, T, s);
+        return strata::kernels::native_mmvq_join(o[0].l->type, part, n, x8 ? x8 : q8, o[0].l->n_in, T, s) &&
+               launched("linears (native_mmvq_join)");
     }
     for (int i = 0; i < n; ++i)
-        if (!linear(*o[i].l, x, o[i].y, T, q8, s)) return false;
+        if (!linear_of(*o[i].l, x, o[i].y, T, x8 ? const_cast<void*>(x8) : q8, s, x8 != nullptr)) return false;
     return true;
 }
 
@@ -438,6 +448,9 @@ bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeight
     void* q8 = p;
     const float* normed = pass && !given ? pass->normed : nullptr;
     const double2* tab = pass && !given ? static_cast<const double2*>(pass->angles) : nullptr;
+    const void* normed8 = normed && T <= 8 ? pass->normed8 : nullptr;
+    const int qb = a.q_lora_rank > 0 ? w.q_b.type : 0;   // (W_qb reads its input in Q8_1: k_mla_rows makes the copy)
+    const bool qa8 = normed8 && tab && qb != 0 && qb != 1 && qb != 30 && kernels::q8_1_fits(a.q_lora_rank);
     if (w.attn_norm && !given && !normed) strata::kernels::pdl::launch(k_rms, dim3(T), dim3(256), 0, s, x, w.attn_norm, h, n_embd, n_embd, n_embd, eps);
     const float* hin = normed ? normed : w.attn_norm ? h : x;
     // (with a pass's angles: the norms, the KV row's rope and the cache's rows in one launch, q's rope beside its absorption)
@@ -445,7 +458,7 @@ bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeight
         if (tab)
             strata::kernels::pdl::launch(k_mla_rows, dim3(a.q_lora_rank > 0 ? 2 : 1, T), dim3(256), 0, s, qa, w.q_a_norm, std::max(0, a.q_lora_rank),
                                          kva, w.kv_a_norm, R, rope, eps, tab, a.rope.neox ? 1 : 0, (__half*) c.latent, (__half*) c.k_rope,
-                                         pos0, d_pos, c.slots);
+                                         pos0, d_pos, c.slots, qa8 ? static_cast<kernels::Q8_1Row*>(q8) : nullptr);
         return tab != nullptr;
     };
     // the query: its low-rank pair with the norm between, or one projection
@@ -453,11 +466,11 @@ bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeight
         cudaMemcpyAsync(q, given->q, (size_t) T * H * Dk * 4, cudaMemcpyDeviceToDevice, s);
         cudaMemcpyAsync(kva, given->kva, (size_t) T * (R + rope) * 4, cudaMemcpyDeviceToDevice, s);
     } else if (a.q_lora_rank > 0) {
-        if (!linears({{&w.q_a, qa}, {&w.kv_a, kva}}, hin, T, q8, s)) return false;
+        if (!linears({{&w.q_a, qa}, {&w.kv_a, kva}}, hin, T, q8, s, normed8)) return false;
         if (!rows()) strata::kernels::pdl::launch(k_rms, dim3(T), dim3(256), 0, s, qa, w.q_a_norm, qa, a.q_lora_rank, a.q_lora_rank, a.q_lora_rank, eps);
-        if (!linear(w.q_b, qa, q, T, q8, s)) return false;
+        if (!linear_of(w.q_b, qa, q, T, q8, s, qa8)) return false;
     } else {
-        if (!linears({{&w.q, q}, {&w.kv_a, kva}}, hin, T, q8, s)) return false;
+        if (!linears({{&w.q, q}, {&w.kv_a, kva}}, hin, T, q8, s, normed8)) return false;
         rows();
     }
     if (!tab) {   // the KV: the latent row (normed) and the rope key, into the cache

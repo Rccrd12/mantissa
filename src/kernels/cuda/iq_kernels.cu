@@ -819,11 +819,20 @@ __device__ __forceinline__ void row_dot_gather(const uint8_t* row, const block_q
     for (int c = 0; c < NC; ++c) s[c] = warp_sum(s[c]);
 }
 
+// The 4 rows a block of the products below reads, on their way from the VRAM while the kernel before it ends:
+// STRATA_PDL_WEIGHTS_FIRST(), this, STRATA_PDL_ENTRY() (pdl.hpp)
+__device__ __forceinline__ void rows_ahead(const uint8_t* w, size_t row_bytes, int n_out) {
+    const int row0 = blockIdx.x * 4, n = n_out - row0 < 4 ? n_out - row0 : 4;
+    if (n > 0) pdl::ahead(w + (size_t) row0 * row_bytes, (size_t) n * row_bytes, threadIdx.y * 32 + threadIdx.x, 128);
+}
+
 template<int TY, int NC>
 __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                          const block_q8_1* __restrict__ x, float* __restrict__ y,
-                                                         int n_in, int n_out, int ncols) { STRATA_PDL_ENTRY();
+                                                         int n_in, int n_out, int ncols) { STRATA_PDL_WEIGHTS_FIRST();
     const int row = blockIdx.x * 4 + threadIdx.y;
+    rows_ahead(w, row_bytes, n_out);
+    STRATA_PDL_ENTRY();
     if (row >= n_out) return;
     const int lane = threadIdx.x;
     const int nb = n_in / Fmt<TY>::qk;
@@ -868,8 +877,10 @@ inline void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float*
 template<int TY>
 __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                    const block_q8_1* __restrict__ x, float* __restrict__ y, int n_in,
-                                                   int n_out, int ncols) { STRATA_PDL_ENTRY();
+                                                   int n_out, int ncols) { STRATA_PDL_WEIGHTS_FIRST();
     const int row = blockIdx.x * 4 + threadIdx.y;
+    rows_ahead(w, row_bytes, n_out);
+    STRATA_PDL_ENTRY();
     if (row >= n_out) return;
     const int lane = threadIdx.x;
     const int nb = n_in / Fmt<TY>::qk;
@@ -915,6 +926,12 @@ __global__ void __launch_bounds__(128) mmvq_experts_at_kernel(const uint8_t* con
 
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
+// The same for a grouped kernel's block: `bytes` at `off` of its first group's expert, whose place is known (NativeExpertLayout::early)
+__device__ __forceinline__ void hit_ahead(const unsigned long long* grp_ptr, const int32_t* n_groups, size_t off, size_t bytes) {
+    const uint2 p = pdl::early(reinterpret_cast<const uint2*>(grp_ptr + blockIdx.y));
+    const int ng = __float_as_int(pdl::early(reinterpret_cast<const float*>(n_groups)));
+    if ((int) blockIdx.y < ng) pdl::ahead((const uint8_t*) (uintptr_t) ((uint64_t) p.y << 32 | p.x) + off, bytes, threadIdx.x, 256);
+}
 
 /// A weight row against a group's entries NC at a time (from e, while NC remain): the row is read once for the NC
 /// tokens instead of once per token, the same sums.  Returns the first entry left.
@@ -942,7 +959,10 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
                                                         const int32_t* __restrict__ n_groups,
                                                         const int32_t* __restrict__ ent_tok,
                                                         const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                        float* __restrict__ gate, float* __restrict__ up) { STRATA_PDL_ENTRY();
+                                                        float* __restrict__ gate, float* __restrict__ up) { STRATA_PDL_WEIGHTS_FIRST();
+    if (const int r0 = blockIdx.x * GU_ROWS; L.early > 1 && r0 < 2 * L.n_ff)   // (n_ff a multiple of 32: all of the gate's, or of the up's)
+        hit_ahead(grp_ptr, n_groups, r0 >= L.n_ff ? L.up_off + (size_t) (r0 - L.n_ff) * L.gu_row : (size_t) r0 * L.gu_row, GU_ROWS * L.gu_row);
+    STRATA_PDL_ENTRY();
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     __shared__ uint32_t grid_buf[kStageGrid<TG> ? 256 : 1];
@@ -976,7 +996,10 @@ __global__ void __launch_bounds__(256) native_gu_half_kernel(const unsigned long
                                                              const int32_t* __restrict__ n_groups,
                                                              const int32_t* __restrict__ ent_tok,
                                                              const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                             float* __restrict__ dst) { STRATA_PDL_ENTRY();
+                                                             float* __restrict__ dst) { STRATA_PDL_WEIGHTS_FIRST();
+    if (const int r0 = blockIdx.x * GU_ROWS; L.early > 1 && r0 < L.n_ff)
+        hit_ahead(grp_ptr, n_groups, UP ? L.up_off + (size_t) r0 * L.u_row : (size_t) r0 * L.gu_row, GU_ROWS * (UP ? L.u_row : L.gu_row));
+    STRATA_PDL_ENTRY();
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     __shared__ uint32_t grid_buf[kStageGrid<TG> ? 256 : 1];
@@ -1090,7 +1113,11 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
                                                           const int32_t* __restrict__ n_groups,
                                                           const int32_t* __restrict__ ent_dst,
                                                           const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                          float* __restrict__ out, int h16) { STRATA_PDL_ENTRY();
+                                                          float* __restrict__ out, int h16) { STRATA_PDL_WEIGHTS_FIRST();
+    if (const int n = h16 ? 16 : 8, r0 = blockIdx.x * n; L.early > 0 && r0 < L.n_embd)
+        hit_ahead(grp_dptr ? grp_dptr : grp_ptr, n_groups, (grp_dptr ? 0 : L.down_off) + (size_t) r0 * L.d_row,
+                  (size_t) (r0 + n <= L.n_embd ? n : L.n_embd - r0) * L.d_row);
+    STRATA_PDL_ENTRY();
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     __shared__ uint32_t grid_buf[kStageGrid<TD> ? 256 : 1];
