@@ -7,7 +7,20 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
+## 2.2.2 (2026-12-31)
+
+**A folder of GGUFs can be added as it is.** Models › Add a model, the setup and `--add-model` take a folder, list every
+model in it, and say why one can't run.
+
+**The setup says what stopped it, and what to do.** An NVIDIA driver too old or missing, half a model already on the PC, no
+connection, or a file that can't be read each have their own message. A file you choose is the only one set up, and only
+what is missing is downloaded. Browse picks a file or a folder.
+
+**Each model shows the thinking levels it really has.** Gemma 4 is on or off, Mistral 5 Nano has Low, High and Max, and
+Inkling 2 gets Minimal. A model that doesn't think shows none, and Recommended is the model's own sampling.
+
+**The reasoning is drawn as a trace, a bar for each step.** While the model thinks you can scroll back to its first line and
+the text stays where you are; a click on a bar goes to that step.
 
 **Tune for this PC no longer covers the app.** It runs in a card on the Models page, in the app's own colors. The status
 says Tuning with the time left on every page, and a question sent meanwhile waits and is answered when it ends. It ended in
@@ -55,17 +68,24 @@ server for a terminal, Open WebUI or a launcher of your own: extract it and run 
 `mantissa.py`. It opens no browser and never waits for a key.
 [How to use it](docs/WINDOWS.md#from-a-terminal-without-the-window).
 
-## 2.2.1 (2026-12-29)
-
-**Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
-notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
-switch on says so.
-
 **A benchmark in the app.** Benchmark, on the running model on the Models page, measures the tokens your PC writes and reads
 in a second. It takes about two minutes: code, JSON, a chat and a story three times each, then a long document. Every mark
 on the page is a token, white when the model wrote it and coral when the drafter guessed it. It runs with your own settings
 and sampling, so it can be lower than the tables in the docs, which use temperature 0. A question in a chat goes first. The
 result can be saved as an image or copied as text, and nothing is sent anywhere.
+
+**Notifications in Mantissa for Windows carry its name and icon**, where they said 127.0.0.1. A click opens the chat.
+
+**Qwen4 reads a video with the time of each frame**, and the context meter counts pictures and videos exactly.
+
+**In a container Mantissa counts only the CPUs it may use**, in every engine. The Windows installer asks for 16 GB of RAM or
+more, with 32 recommended.
+
+## 2.2.1 (2026-12-29)
+
+**Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
+notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
+switch on says so.
 
 **The Models page marks the Qwen4 35B A3B quant recommended for this PC**, the same one the setup recommends: on a GPU
 under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS. Gyro-M-fast stays in the list for speed on code. It writes 14% faster on
