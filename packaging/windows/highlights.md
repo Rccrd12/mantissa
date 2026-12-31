@@ -1,6 +1,7 @@
 ## Highlights
 
 - Mistral 5 Nano goes on with a long chat instead of reading it again, starts at 256K on 8 GB, and is set up with a better file and a 64K context
+- Mistral 5 Nano writes about twice as fast on an RTX 30, and Gemma 4 and GLM-4.7-Flash read a prompt sooner
 - Point Mantissa at a folder of your own GGUFs: it lists every model, and says why one can't run
 - A benchmark in the app: the tokens your PC writes and reads in a second, saved as an image or as text
 - A clearer setup: what is missing, from the NVIDIA driver to half a download, and what to do
