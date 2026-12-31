@@ -13,6 +13,12 @@ repository's git history and on Project Maya's releases page.
 notifications at every start, where a Block pressed once could not be undone. If Windows' settings hide them, turning the
 switch on says so.
 
+**A benchmark in the app.** Benchmark, on the running model on the Models page, measures the tokens your PC writes and reads
+in a second. It takes about two minutes: code, JSON, a chat and a story three times each, then a long document. Every mark
+on the page is a token, white when the model wrote it and coral when the drafter guessed it. It runs with your own settings
+and sampling, so it can be lower than the tables in the docs, which use temperature 0. A question in a chat goes first. The
+result can be saved as an image or copied as text, and nothing is sent anywhere.
+
 **The Models page marks the Qwen4 35B A3B quant recommended for this PC**, the same one the setup recommends: on a GPU
 under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS. Gyro-M-fast stays in the list for speed on code. It writes 14% faster on
 average on an RTX 5070 Laptop 8 GB, but on prose it is further from the full model, in Italian most of all.

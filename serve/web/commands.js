@@ -105,6 +105,7 @@ function actions() {
     live.state === "unloaded" ? ["Load the model", "Ready for your next message.", "play", "memory", () => power("load")]
       : ["Unload the model", "Gives its memory back now.", "stop", "memory free vram ram", () => power("unload")],
     ["Tune for this PC", "Measures the fastest settings.", "bolt", "speed", () => tuneRunning()],
+    ["Open Benchmark", "What this model does in one second.", "clock", "speed measure tokens test", () => showView("benchmark")],
     S.turbo && !S.turbo.unavailable && [`Turn Turbo ${S.turbo.on ? "off" : "on"}`, "The fastest answers, for code.", "bolt", "speed", () => setTurbo(!S.turbo.on)],
     ["Open Monitor", "Speed, GPU and memory.", "activity", "usage hardware", () => showView("monitor")],
     ["Open Settings", "Every setting, by page.", "settings", "preferences options", () => openSettings()],
