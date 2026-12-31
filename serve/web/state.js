@@ -362,10 +362,10 @@ export function loadPrefs(key = prefsKey()) {
   if (own.prefs_v !== 3 && S.health && S.health.model) {   // (once, against this model's defaults - not the built-in)
     own = {...own, prefs_v: 3};
     for (const k of CHOSEN) if (k in own && String(own[k]) === String(DEFAULTS[k])) delete own[k];
-    if (own.block_cjk === false) delete own.block_cjk;   // (the default then: not a choice either)
     store.set(key, own);
   }
   const p = {...DEFAULTS, ...own};
+  if (!own.cjk_chosen) p.block_cjk = DEFAULTS.block_cjk;   // (off was the default up to 2.2.2, and stored: no choice)
   if (!THINKING.length) p.thinking = "none";
   else if (!THINKING.includes(p.thinking)) p.thinking = levelFor(p.thinking) || DEFAULTS.thinking;
   P = p;
@@ -374,7 +374,7 @@ export function loadPrefs(key = prefsKey()) {
 export function savePrefs(patch) {
   P = {...P, ...patch};
   const key = prefsKey();
-  store.set(key, {...(store.get(key, {}) || {}), ...patch, prefs_v: 3});
+  store.set(key, {...(store.get(key, {}) || {}), ...patch, ...("block_cjk" in patch ? {cjk_chosen: true} : {}), prefs_v: 3});
   emit();
 }
 // the model running: its id and its files (the label: "Qwen4-35B-A3B · unsloth UD-Q4_K_S") - another one is a model switch

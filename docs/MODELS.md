@@ -112,7 +112,8 @@ code it is about 8% slower. Its reasoning was about 10% longer, within the error
 
 #### GSQ-RCO Q4_K_S on 8 GB
 
-ISTA-DASLab's 4-bit file runs on the same laptop, slower and with little RAM to spare, 2026-12-31. Its answers weren't compared.
+ISTA-DASLab's 4-bit file runs on the same laptop, slower and with little RAM to spare: 2.2.1 at a 128K context, 2026-12-31.
+Its answers weren't compared.
 
 | | GSQ-RCO IQ3_XXS | GSQ-RCO Q4_K_S |
 | --- | ---: | ---: |

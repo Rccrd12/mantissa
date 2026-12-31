@@ -1027,14 +1027,18 @@ console.log(JSON.stringify(out));""")
 
     def test_block_cjk_is_on_unless_turned_off(self):
         got = self.node("""
-let kept = "{}";
-globalThis.localStorage = {getItem: (k) => k === "mantissa." + st.prefsKey() ? kept : null, setItem: noop, removeItem: noop};
-const store = (v) => { kept = JSON.stringify(v); return st.loadPrefs().block_cjk; };
+let kept = {};
+globalThis.localStorage = {getItem: (k) => k in kept ? kept[k] : null, setItem: (k, v) => { kept[k] = String(v); }, removeItem: noop};
 st.S.health = {model: "qwen4-35b-a3b"};
-console.log(JSON.stringify([st.DEFAULTS.block_cjk, store({}), store({prefs_v: 3, block_cjk: false}), store({prefs_v: 3, block_cjk: true}),
-  store({block_cjk: false})]));""")
-        # (before prefs_v 3 a change saved every value, the defaults too: that false is no choice)
-        self.assertEqual(got, [True, True, False, True, True])
+const at = (v) => { kept = {["mantissa." + st.prefsKey()]: JSON.stringify(v)}; return st.loadPrefs().block_cjk; };
+const out = [at({}), at({prefs_v: 3, block_cjk: false}), at({block_cjk: false})];
+st.savePrefs({temperature: 0.5}); out.push(st.loadPrefs().block_cjk);
+st.savePrefs({block_cjk: false}); out.push(st.loadPrefs().block_cjk);
+st.savePrefs({temperature: 0.6}); out.push(st.loadPrefs().block_cjk);
+st.savePrefs({block_cjk: true}); out.push(st.loadPrefs().block_cjk);
+console.log(JSON.stringify(out));""")
+        # (an "off" stored up to 2.2.2 was the default then, saved with the rest: not a choice)
+        self.assertEqual(got, [True, True, True, True, False, False, True])
 
     def test_thinking_pill_covers_the_chosen_level_only(self):
         # the owner's phone: Low chosen, the fill spanned Off and Low.  Every model's levels, every level: the pill sits

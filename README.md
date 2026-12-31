@@ -95,6 +95,36 @@ Measured on 2026-12-27 with 2.2.0's engines, but for Inkling 2 Mini, on 2026-12-
 
 <p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-llamacpp"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 128K context, both engines on the same file: after a 6,300-token prompt Mantissa writes at 131 tok/s with the MTP drafter and llama.cpp b13654 with its expert cache tuned at 60; they read that prompt at 2,653 and 1,255 tok/s"></a></p>
 
+### Other files of Qwen4 and Mistral 5 Nano
+
+Mantissa alone, on the same laptop, with the MTP drafter. A bigger file is mostly slower and takes more RAM. For Qwen4 at a 128K context, in tok/s, **the file** / GSQ-RCO IQ3_XXS on the same day:
+
+| Qwen4-35B-A3B file | Its experts, in RAM | Writing code | Writing Italian |
+|---|---:|---:|---:|
+| Gyro-M-fast ¹ | 8.0 GiB | **179** / 152 | **105** / 95 |
+| UD-IQ2_XS ² | 9.5 GiB | **138** / 132 | **84** / 83 |
+| UD-Q2_K_XL ² | 12.4 GiB | **121** / 132 | **81** / 83 |
+| GSQ-RCO Q4_K_S ³ | 15.8 GiB | **121** / 154 | **84** / 92 |
+| UD-IQ4_XS ⁴ | 16.2 GiB | **107** / – | **76** / – |
+| UD-Q4_K_XL ⁴ | 19.9 GiB | **90** / – | **69** / – |
+
+These are four days and three engines, and IQ3_XXS itself moved from 132 to 154 on code. So compare a file with the IQ3_XXS beside it, not with the other rows:
+
+1. 2026-12-27, 2.2.0, answers of 600 tokens, median of 3 runs.
+2. 2026-12-29, a build just after 2.2.1, answers of 300 tokens, median of 3. UD-IQ2_XS is unsloth's newer Dynamic v3.5 file, not yet the one on the Models page.
+3. 2026-12-31, 2.2.1, answers of 300 tokens, median of 3. This file leaves 2.5 GiB of RAM free, and almost none with 3 GiB more of programs open: IQ3_XXS is the choice with 32 GB.
+4. 2026-12-28, 2.2.0, answers of 500 tokens, mean of 5, without IQ3_XXS. A browser and a few programs were open, and UD-Q4_K_XL left between 0.6 and 1.8 GiB of RAM free.
+
+The three files of Mistral 5 Nano ran on the same evening with the same engine and settings, so their rows compare with each other:
+
+| Mistral 5 Nano 95B-A7B file | Size | Short questions | Writing after a 64K text | Reading that text |
+|---|---:|---:|---:|---:|
+| Gyro-S | 23.2 GB | **93** | **78** | **1,970** |
+| UD-IQ2_XXS | 26.8 GB | **93** | **83** | **1,988** |
+| GSQ-RCO IQ2_XXS | 28.1 GB | **95** | **85** | **2,013** |
+
+2026-12-29, an engine between 2.2.1 and 2.2.2, a 64K context, temperature 0.7, one run. The short questions are 84, with answers of about 210 tokens, thinking included. The long text is a novel in Italian, with seven questions on it. The table at the top has GSQ-RCO IQ2_XXS at 83: there the prompt has the app's instructions and tools, and the answers are longer.
+
 Only this laptop is measured with the current engines. Speeds from other cards and earlier engines are in the [archive](bench/archive/README.md).
 
 ## Quality
