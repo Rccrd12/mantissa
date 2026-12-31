@@ -34,6 +34,8 @@ export function status(plain = false) {
     const fig = live.tok_s && !plain ? `${fmt(live.tok_s, 1)} tok/s` : "";
     return {tone: "accent", text: (fig ? `Writing · ${fig}` : "Writing") + many, word: "Writing", fig: fig + many};
   }
+  // (the Benchmark page's rounds: serve/benchmark.py)
+  if (live.measuring && !live.loading) return {tone: "accent", text: "Measuring", word: "Measuring", fig: ""};
   if (live.loading) {
     const pct = live.load_pct != null && !plain ? `${live.load_pct}%` : "";
     return {tone: "info", text: pct ? `Loading · ${pct}` : "Loading the model", word: "Loading", fig: pct};
@@ -215,6 +217,8 @@ function StatusCard() {
     </button></div>`;
 }
 
+const inModels = () => S.view === "models" || S.view === "benchmark";   // (the Benchmark page opens from Models)
+
 // drawer: the phone's chats (app.js's PhonePush), in the page whether open or not - shut, nothing in them is reached
 export function Sidebar({drawer, open}) {
   const newer = (S.update && S.update.newer && !S.updateWatch) || !!newerLlama();
@@ -244,7 +248,7 @@ export function Sidebar({drawer, open}) {
       <span>New chat</span><${Kbd} k=${`${MOD} ⇧ O`}/></button>
     <button type="button" class="nav-item nav-item--search" onClick=${() => { S.search = true; S.drawer = false; emit(); }}>
       <${Icon} name="search"/><span>Search chats</span><${Kbd} k=${`${MOD} K`}/></button>
-    <button type="button" class=${`nav-item${S.view === "models" ? " is-current" : ""}`} aria-current=${S.view === "models" ? "page" : undefined}
+    <button type="button" class=${`nav-item${inModels() ? " is-current" : ""}`} aria-current=${inModels() ? "page" : undefined}
       onClick=${() => showView("models")}><${Icon} name="boxes"/><span>Models</span></button>
     <button type="button" class=${`nav-item${S.view === "monitor" ? " is-current" : ""}`} aria-current=${S.view === "monitor" ? "page" : undefined}
       onClick=${() => showView("monitor")}><${Icon} name="activity"/><span>Monitor</span></button>
@@ -261,7 +265,7 @@ export function Rail() {
   const newer = S.update && S.update.newer && !S.updateWatch;
   const st = status(S.view === "monitor"), name = S.health.model_label || modelName(S.health.model), state = `${name}, ${st.text}`;
   const item = ({icon, label, view, cls = "", dot, onClick}) => {
-    const cur = !!view && S.view === view;
+    const cur = !!view && (view === "models" ? inModels() : S.view === view);
     return html`<button type="button" class=${`nav-item ${cls}${cur ? " is-current" : ""}`} aria-current=${cur ? "page" : undefined} aria-label=${label}
       title=${label} onClick=${onClick || (() => showView(view))}><${Icon} name=${icon}/>${dot ? html`<i class="nav-item__dot"></i>` : null}</button>`;
   };

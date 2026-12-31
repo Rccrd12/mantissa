@@ -93,6 +93,7 @@ from serve import mcp_script  # noqa: E402  (a server picked as a file: how to s
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.read_ahead import ReadAhead  # noqa: E402
+from serve.benchmark import Benchmark  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
 import cpu_limit  # noqa: E402  (tools/) the CPUs a container leaves this process
 import engine_choice  # noqa: E402  (tools/) a model on its own engine, or on llama.cpp picked in its place
@@ -2903,6 +2904,7 @@ class Service:
         self.start_path = None                        # the app's chats' start, for the warm-up (remember_start)
         self.fifo = FairLock()
         self.read_ahead = ReadAhead(self)                 # (a picture in the chat's box, read before it is sent)
+        self.benchmark = Benchmark(self, sys.modules[__name__])   # (the app's Benchmark page)
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -3320,7 +3322,7 @@ class Service:
         if tc is not None:
             tc.set()
         app_note(state="restarting")                    # (Mantissa.exe's window keeps the page: it starts again)
-        for part in (self.response_jobs, self.read_ahead, self.engine, self.vision, self.mcp):
+        for part in (getattr(self, "benchmark", None), self.response_jobs, self.read_ahead, self.engine, self.vision, self.mcp):
             try:
                 if part is not None and hasattr(part, "close"):
                     part.close()
@@ -4074,7 +4076,7 @@ class Service:
 
     def _can_tune(self, idle_for: float) -> bool:
         """The model loaded, nothing running or waiting, idle for that long, and the PC free to be measured."""
-        if not self.engine.alive() or self.tuning() or self.stopping:
+        if not self.engine.alive() or self.tuning() or self.stopping or self.benchmark.running():
             return False
         now = time.time()
         if now - (self.last_request_at or self.started_at) < idle_for or now < self.tune_after:
@@ -4207,6 +4209,7 @@ class Service:
         if not cfg or fam not in TUNED_FAMILIES:
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         self._restart_busy()
+        self.benchmark.stop()
         import calibrate as CAL
         loaded_now = bool(hasattr(self.engine, "alive") and self.engine.alive())
         prep_msg = "Unloading current model to free GPU memory…" if loaded_now else "Loading the model…"
@@ -5002,6 +5005,7 @@ class Service:
         else:
             state = "unloaded" if self.unloaded else "idle"
         live = {"state": state, "queued": s.get("queued", 0), "active": active,   # (answering at once: --parallel)
+                "measuring": self.benchmark.running(),   # (the Benchmark page's rounds: in no request's figures)
                 "loading": self.loading(),          # (the model being loaded now: the Models page's Load, or a request)
                 "load_pct": self.load_progress(),   # (that load's progress, estimated from the last one's time)
                 "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
@@ -9320,6 +9324,10 @@ def make_handler(svc: Service):
             elif path == "/api/models/tune/status":
                 if self._authorized():
                     self._json(200, svc.tune_snapshot() or {"phase": "idle"})
+            elif path == "/api/benchmark":
+                # the Benchmark page: what it measures now, else the last result (serve/benchmark.py)
+                if self._authorized():
+                    self._json(200, svc.benchmark.snapshot())
             elif path == "/api/usage":
                 # Settings > Usage: the tokens served, each model's speeds, the last 30 days
                 if self._authorized():
@@ -9563,6 +9571,9 @@ def make_handler(svc: Service):
                             "/api/models/inspect", "/api/models/add"):
                     self._models("tune-cancel" if path == "/api/models/tune/cancel" else path.rsplit("/", 1)[1])
                     return
+                if path in ("/api/benchmark", "/api/benchmark/stop"):
+                    self._benchmark(path.endswith("/stop"))
+                    return
                 if path == "/api/usage/reset":
                     # it clears every model's count: the app's own page only
                     self._body()
@@ -9758,6 +9769,22 @@ def make_handler(svc: Service):
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(202, out)
+
+        def _benchmark(self, stop: bool):
+            """The Benchmark page's Start and Stop (serve/benchmark.py); "sampling": the page's Chat settings, as its
+            chats send them."""
+            body = self._body()
+            if not self._own_page("the benchmark can be run"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict) or not isinstance(req.get("sampling") or {}, dict):
+                    raise ValueError("the request body must be a JSON object")
+                out = svc.benchmark.stop() if stop else svc.benchmark.start(req.get("sampling"))
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200 if stop else 202, out)
 
         def _models(self, what: str):
             # They change which model runs, or how, for every client: only the app's own page

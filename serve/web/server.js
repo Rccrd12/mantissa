@@ -58,7 +58,7 @@ export const reqAll = {on: false};       // the request table: the last 12, or e
 // `hw=0` while the page shows no hardware numbers (the chat, or the window hidden): the server then leaves the GPU alone
 // when nothing runs (serve/telemetry.py, Telemetry.quiet) - its readings, once a second, made the desktop stutter
 export const looksAtHardware = (s = S, hidden = document.hidden) =>
-  !hidden && (s.view === "monitor" || s.view === "models" || !!s.settings);
+  !hidden && (s.view === "monitor" || s.view === "models" || s.view === "benchmark" || !!s.settings);
 export const metricsUrl = (all, look) => "metrics" + ((q) => (q ? `?${q}` : ""))(
   [all && "requests=all", !look && "hw=0"].filter(Boolean).join("&"));
 export async function poll() {

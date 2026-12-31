@@ -21,6 +21,7 @@ import {SettingsDialog} from "./settings.js";
 import {MonitorPage} from "./monitor.js";
 import {PreviewPane, previewOpen} from "./preview.js";
 import {ModelsPage} from "./models.js";
+import {BenchmarkPage} from "./benchmark.js";
 import {notifyClicked} from "./notify.js";
 
 applyTheme();
@@ -32,12 +33,13 @@ function App() {
   useStore();
   const phone = isPhone();
   useEffect(() => {
-    // the address follows the view: #monitor, #models, #help, #settings (an old #about opens Settings' About)
-    const want = S.view === "monitor" ? "#monitor" : S.view === "models" ? "#models" : S.settings === "help" ? "#help"
+    // the address follows the view: #monitor, #models, #benchmark, #help, #settings (an old #about opens Settings' About)
+    const want = S.view !== "chat" ? `#${S.view}` : S.settings === "help" ? "#help"
       : S.settings ? "#settings" : "";
     if (location.hash !== want) history.replaceState(null, "", want || location.pathname + location.search);
   });
-  const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>` : html`<${ChatPage}/>`;
+  const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>`
+    : S.view === "benchmark" ? html`<${BenchmarkPage}/>` : html`<${ChatPage}/>`;
   const preview = S.view === "chat" && previewOpen();
   return html`<div class=${`shell${preview ? " shell--pv" : ""}`}>
     ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : html`<${Rail}/>`}
@@ -144,15 +146,16 @@ if (vv) {
   addEventListener("scroll", () => { if (root.classList.contains("kb-open")) ask(); }, {passive: true});
 }
 
-// the address: #monitor, #models, #settings, #help, #about
+// the address: #monitor, #models, #benchmark, #settings, #help, #about
+const PAGES = ["monitor", "models", "benchmark"];
 function route() {
   const h = location.hash.slice(1);
-  if (h === "monitor" || h === "models") showView(h);
+  if (PAGES.includes(h)) showView(h);
   else if (h === "settings" || h === "about" || h === "help") {
-    S.view = S.view === "monitor" || S.view === "models" ? S.view : "chat";
+    S.view = PAGES.includes(S.view) ? S.view : "chat";
     openSettings(h === "settings" ? "general" : h);
   }
-  else if (!h && (S.view === "monitor" || S.view === "models")) showView("chat");
+  else if (!h && PAGES.includes(S.view)) showView("chat");
 }
 addEventListener("hashchange", route);
 
