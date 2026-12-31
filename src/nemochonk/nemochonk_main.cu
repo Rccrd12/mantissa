@@ -2055,14 +2055,23 @@ struct Engine : RowBufs {
         const int longest = PMAX, most_rows = group_rows_cfg;
         if (lending) {
             const auto fit = [&] {
-                const int most = std::max(1, places.n() * 3 / 4);   // (a pass keeps a quarter of the cache at least)
+                int most = std::max(1, places.n() * 3 / 4);   // (a pass keeps a quarter of the cache, a fifth before it is shorter)
+                const auto over = [&] { return slots_for(PMAX) > most; };
+                const auto fewer_rows = [&] {
+                    while (over() && group_rows_cfg > rows_cfg) group_rows_cfg = std::max(rows_cfg, group_rows_cfg / 2);
+                };
                 ring_most = std::max(n_expert, RING_FEW);
-                while (ring_most > RING_FEW && slots_for(PMAX) > most) ring_most = std::max(RING_FEW, ring_most - 32);
-                // (then shorter passes, down to 2,048 tokens; an expert's products on fewer rows; shorter passes again)
-                while (slots_for(PMAX) > most && PMAX > rows_cfg) {
-                    if (PMAX <= 2048 && group_rows_cfg > rows_cfg) group_rows_cfg = std::max(rows_cfg, group_rows_cfg / 2);
-                    else PMAX /= 2;
+                while (ring_most > RING_FEW && over()) ring_most = std::max(RING_FEW, ring_most - 32);
+                most = std::max(1, places.n() * 4 / 5);
+                while (over() && PMAX > 4096) PMAX /= 2;
+                // (4,096 tokens with an expert's products on fewer rows before 2,048 on all of them: at 256K on 8 GB a text of
+                // 258,564 tokens took 232 s with 4,096 and rows of 512, 296 s with 2,048 and rows of 2,048)
+                if (PMAX > 2048) {
+                    fewer_rows();
+                    if (over() && PMAX > rows_cfg) PMAX /= 2, group_rows_cfg = most_rows;
                 }
+                fewer_rows();
+                while (over() && PMAX > rows_cfg) PMAX /= 2;
             };
             fit();
             // (a context whose attention caches leave less than that, 256K on 8 GB: the MTP head gives up its own. With it a
