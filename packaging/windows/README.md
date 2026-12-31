@@ -85,6 +85,21 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
 * The installer and the programs are not code-signed (SmartScreen warns once). Signing needs a certificate: the
   workflow would sign `Mantissa-Setup.exe` and the programs in it before the release step.
 
+## Without the window: Mantissa-Server-Windows.zip
+
+The app's folder for a terminal or another program ([docs/WINDOWS.md](../../docs/WINDOWS.md#from-a-terminal-without-the-window)),
+made from `dist/Mantissa` by `package_app.py --server-zip`.
+
+* **What differs:** no `Mantissa.exe`, `mantissa_app.py` or `mantissa.ico`; `START-MANTISSA.bat` is
+  `START-MANTISSA-SERVER.bat`, which runs `mantissa.py` with the options given, waits for no key and passes its exit code
+  on; a `README-WINDOWS.txt` of its own.
+* **`"package": "server"`** in `build/MANTISSA-BUILD.json`: a start opens no browser and the messages name the command to
+  set up again (`mantissa.py`'s `server_zip()`), and the page gives the steps to update by hand (`serve/update.py`): the
+  installer would put the app in its place.
+* **`smoke_server.py <folder>`** (the workflow, on the zip extracted into a folder with a space in its name): the engine
+  starts with nothing but the folder, `--help` and `--check` end by themselves with their input left open, and a stand-in
+  model answers on `/v1`, whole and streamed, then ends with the program that started it.
+
 ## Inkling 2 Mini: the prebuilt mantissa-ik2 zip
 
 `.github/workflows/windows-release.yml` builds `mantissa-ik2.exe` on a GitHub Windows runner and packs it with what it
@@ -104,7 +119,7 @@ double-clicks `START-MANTISSA-IK2.bat`.
 ## A release
 
 Push a tag `v*` (for example `v1.2.0`: the dashboard's update check reads plain `vX.Y.Z` tags). The workflow builds both, and makes a **draft** release
-with `Mantissa-Setup.exe` and its `.sha256` alone (the portable zip and Inkling's zip and installer stay the run's
+with `Mantissa-Setup.exe`, `Mantissa-Server-Windows.zip` and their `.sha256` alone (the portable zip and Inkling's zip and installer stay the run's
 artifacts); read it and press Publish. Or, without pushing a tag: "Run workflow" on the Actions page with `release_tag` set does the
 same (the tag is made at that commit when the draft is published). A pull request that changes these files, or "Run
 workflow" with `release_tag` empty, builds the same files as an artifact only.

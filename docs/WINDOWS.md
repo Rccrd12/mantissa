@@ -36,6 +36,41 @@ It needs the NVIDIA driver 580 or newer, 4 GB of VRAM or more (6 GB for Qwen4-35
 
 How it's built: `.github/workflows/windows-release.yml` and [packaging/windows](../packaging/windows/README.md).
 
+## From a terminal, without the window
+
+`Mantissa-Server-Windows.zip`, in the [releases](https://github.com/Rccrd12/mantissa/releases) after 2.2.1, has the same
+compiled engines and server without the app's window: for Open WebUI and other clients, scripts, or a launcher of your
+own. It needs what the app needs and nothing else to install.
+
+1. Extract the whole zip into a folder that stays there, on an SSD: the setup writes the folder's full path in its
+   settings.
+2. In a terminal opened in that folder:
+
+   ```powershell
+   .\START-MANTISSA.bat --check    # only checks this PC
+   .\START-MANTISSA.bat            # the first time it sets up, asking before the download; later it just starts
+   ```
+
+   It takes the [options](SETUP.md#options) of `./mantissa.sh`. It opens no browser (`MANTISSA_OPEN=1` does), never waits
+   for a key and ends with an exit code. To set up without questions, with the recommended model:
+   `.\START-MANTISSA.bat --yes --download-model --no-start`.
+3. Clients reach it at `http://127.0.0.1:8080/v1` (OpenAI) or `/v1/messages` (Anthropic). The page with the chat, the
+   monitor and the models is still at `http://127.0.0.1:8080/`.
+
+- **Open WebUI:** in its admin settings, under Connections, add an OpenAI-compatible connection to
+  `http://127.0.0.1:8080/v1`, or `http://host.docker.internal:8080/v1` when Open WebUI runs in Docker. Installed with pip,
+  Open WebUI uses port 8080 too: start one of the two on another port with `--port`.
+- **A launcher of your own:** run Python directly, with full paths. Ending that process ends the server and the engine too,
+  while ending `START-MANTISSA.bat`'s `cmd.exe` alone leaves them running.
+
+  ```powershell
+  python\python.exe mantissa.py --config mantissa-qwen4-35b.json --plain --yes --port 8080
+  ```
+
+  `mantissa-<model>.json` is the file the setup wrote for that model.
+- **Updating:** stop Mantissa and extract the new zip over the folder. The models, in `Mantissa-data\models` beside it, and
+  the settings stay.
+
 ## From the source
 
 The same installer sets Mantissa up natively on Windows 10/11 (64-bit), and the engine and the image encoder

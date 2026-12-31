@@ -7,6 +7,13 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Mantissa for Windows also comes without its window.** `Mantissa-Server-Windows.zip` has the same compiled engines and
+server for a terminal, Open WebUI or a launcher of your own: extract it and run `START-MANTISSA.bat` with the options of
+`mantissa.py`. It opens no browser and never waits for a key.
+[How to use it](docs/WINDOWS.md#from-a-terminal-without-the-window).
+
 ## 2.2.1 (2026-12-29)
 
 **Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
