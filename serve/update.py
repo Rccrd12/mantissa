@@ -6,7 +6,8 @@ six hours (MANTISSA_UPDATE_CHECK=0 turns it off).  A repository with no publishe
 Updating fast-forwards the git checkout to that release's tag, then the server ends with UPDATE_EXIT: mantissa.sh /
 START-MANTISSA.bat (mantissa.py) start Mantissa again, which compiles what changed in the engine and loads the model.  A folder
 that can't do that (no git, local changes, a server started some other way) gets the reason and the steps by hand.
-Mantissa for Windows (is_app) updates from the release's Mantissa-Setup.exe instead: _update_app."""
+Mantissa for Windows (is_app) updates from the release's Mantissa-Setup.exe instead: _update_app.  Its server zip, which
+has no window and no installer (is_server_zip), gets the steps by hand."""
 import json
 import os
 import re
@@ -127,12 +128,27 @@ APP_UPDATE = ".mantissa-update.json"   # the Windows app: the installer download
 INSTALLER = "Mantissa-Setup.exe"            # (the release's asset, packaging/windows/mantissa.iss)
 
 
-def is_app(root=ROOT) -> bool:
-    """Mantissa for Windows (Mantissa-Setup.exe): its engine came compiled, build/MANTISSA-BUILD.json says "prebuilt"."""
+SERVER_ZIP = "Mantissa-Server-Windows.zip"   # (the release's asset without the window, packaging/windows/package_app.py)
+
+
+def package(root=ROOT) -> str | None:
+    """How this folder's engine came compiled (build/MANTISSA-BUILD.json says "prebuilt"): "app" (Mantissa-Setup.exe) or
+    "server" (SERVER_ZIP); None in a source checkout."""
     try:
-        return bool(json.loads((Path(root) / "build" / "MANTISSA-BUILD.json").read_text(encoding="utf-8")).get("prebuilt"))
+        meta = json.loads((Path(root) / "build" / "MANTISSA-BUILD.json").read_text(encoding="utf-8"))
+        return (meta.get("package") or "app") if meta.get("prebuilt") else None
     except (OSError, ValueError, AttributeError):
-        return False
+        return None
+
+
+def is_app(root=ROOT) -> bool:
+    """Mantissa for Windows (Mantissa-Setup.exe): it updates from the release's installer."""
+    return package(root) == "app"
+
+
+def is_server_zip(root=ROOT) -> bool:
+    """Mantissa for Windows without its window (SERVER_ZIP): the installer would put the app in its place."""
+    return package(root) == "server"
 
 
 def on_windows() -> bool:
@@ -145,6 +161,9 @@ def archive_steps(root=ROOT) -> str:
     if is_app(root):
         return ("close Mantissa, then download Mantissa-Setup.exe from the release and run it: it updates this "
                 "install, and your models and settings stay")
+    if is_server_zip(root):
+        return (f"stop Mantissa, then download {SERVER_ZIP} from the release and extract it over this folder: your models "
+                "and settings stay")
     return "download the new release from GitHub into a new folder"
 
 
@@ -217,6 +236,8 @@ class Updater:
             return "this server was not started by ./setup.sh or START-MANTISSA.bat, which start it again after an update"
         if is_app(self.root):                           # (Mantissa for Windows: from the release's installer)
             return None if on_windows() else "the installer runs on Windows only"
+        if is_server_zip(self.root):
+            return f"this Mantissa came as a zip ({SERVER_ZIP}), not with the installer"
         if not (self.root / ".git").exists():
             return "this folder is not a git checkout (it was downloaded as an archive)"
         try:

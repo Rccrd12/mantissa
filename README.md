@@ -137,6 +137,8 @@ Add a model by its Hugging Face address or from a file on your disk, fine-tunes 
 
 Updates happen in the app: **Update** downloads the new version while you chat and opens Mantissa again, with your models and settings.
 
+For Open WebUI, scripts or a launcher of your own, the releases after 2.2.1 also have `Mantissa-Server-Windows.zip`: the same compiled engines and server, [run from a terminal](docs/WINDOWS.md#from-a-terminal-without-the-window) without the app's window.
+
 ### Linux, or from the source
 
 ```bash

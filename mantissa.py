@@ -429,6 +429,20 @@ def prebuilt() -> dict:
     return {**meta, "lib_dirs": [str(BUILD)], "nvcc": None, "host_compiler": None}
 
 
+def server_zip() -> bool:
+    """Mantissa for Windows without its window (Mantissa-Server-Windows.zip, packaging/windows/package_app.py): run from a
+    terminal or another program's launcher, so a start opens no browser unless MANTISSA_OPEN=1 asks for it."""
+    return read_json(STAMP).get("package") == "server"
+
+
+def setup_again(model: str = "") -> str:
+    """How to set up again, or set another model up, for the messages: from Mantissa for Windows' window, else the
+    command."""
+    if WIN and not server_zip():
+        return "Set up again in Mantissa's Settings > About"
+    return f"{ME} --setup" + (f" --model {model}" if model else "")
+
+
 def prebuilt_runs(cc: int, meta: dict) -> bool:
     """Whether the prebuilt engine runs on a GPU of compute capability `cc` (75 = sm_75): compiled for it or for an
     older GPU of the same generation (sm_86's code runs on an 8.9 card), or newer than its PTX's (the driver compiles
@@ -863,7 +877,7 @@ def check_small_gpu(a, vram_gib: float) -> None:
     not start there (measured on a 4 GB card: its fixed weights take all the VRAM, the head finds none)."""
     if not qwen4_tier(vram_gib)["small"]:
         return
-    later = "Set up again in Mantissa's Settings > About" if WIN else f"{ME} --setup --model inkling-2-mini"
+    later = setup_again("inkling-2-mini")
     fail(f"this GPU has {vram_gib:.0f} GB of VRAM, and Qwen4-35B-A3B needs at least "
          f"{QWEN4_MIN_VRAM_GIB + 0.5:.0f} GB",
          f"set up Inkling 2 Mini instead, which runs on this GPU: {later}" if IK2_EXE.exists() else
@@ -2134,8 +2148,9 @@ def server_command(cfg_path: Path, a) -> tuple:
     if a.gpus or a.gpu is not None:                    # this start only, on these cards
         cmd += ["--gpu", str(a.gpus or a.gpu)]
     if (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) \
-            and os.environ.get("MANTISSA_OPEN") != "0":  # (0: after the app's update - its page reloads by itself)
-        cmd.append("--open")                           # a desktop: the browser opens when the model is ready
+            and os.environ.get("MANTISSA_OPEN", "0" if server_zip() else "1") != "0":
+        cmd.append("--open")                           # a desktop: the browser opens when the model is ready (0: after
+        #                                                the app's update - its page reloads by itself)
     if os.environ.get("MANTISSA_START_UNLOADED") == "1":
         cmd.append("--start-unloaded")                 # (Mantissa for Windows: the page at once, the model when chosen)
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
@@ -2770,7 +2785,7 @@ def choose_family(a, prev: dict, pc: dict) -> str:
                (f"Inkling 2 Mini  {INKLING_GB:.1f} GB", None,
                 "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits in VRAM and it "
                 "is very fast; on a smaller one its experts sit in RAM.")]
-    later = "Set up again in Mantissa's Settings > About" if WIN else f"{ME} --setup"
+    later = setup_again()
     pick = choose("Which model?", [f"Both run on this PC's GPU. You can set up the other one later with {later}."],
                   options, before, getattr(a, "yes", False))
     return ("qwen", "ik2")[pick]
@@ -2797,7 +2812,7 @@ def choose_family3(a, prev: dict, pc: dict) -> str:
         return "gemma4"
     ids = [f[0] for f in fams]
     before = ids.index(config_family(prev)) if prev and config_family(prev) in ids else 0
-    later = "Set up again in Mantissa's Settings > About" if WIN else f"{ME} --setup"
+    later = setup_again()
     pick = choose("Which model?", [f"They all run on this PC's GPU. You can set up another one later with {later}."],
                   [(label, "recommended" if i == 0 else None, about) for i, (_, label, about) in enumerate(fams)],
                   before, getattr(a, "yes", False))

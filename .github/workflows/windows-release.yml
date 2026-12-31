@@ -7,12 +7,14 @@
 #   server and the web page: the Start menu's "Mantissa" checks the PC, asks which model, finds or downloads it (after
 #   asking) and opens the page in a window of its own (Mantissa.exe, Tauri).
 #   packaging/windows/package_app.py, mantissa.iss, app/.
+# * The same without the app's window - Mantissa-Server-Windows.zip: the engines and the server, run from a terminal or
+#   another program with mantissa.py's options (package_app.py --server-zip, smoke_server.py).
 # * mantissa-ik2 (Inkling 2 Mini): mantissa-ik2.exe for sm_80 / 86 / 89 / 120 with its starter, as a zip and a
 #   per-user installer (package.py, mantissa-ik2.iss).
 # A tester needs only the NVIDIA driver (580 or newer: CUDA 13), no CUDA toolkit, Visual Studio or Python.
 #
-# A tag v* builds them and makes a DRAFT release with Mantissa-Setup.exe alone (the portable zip and Inkling's files
-# stay the run's artifacts): a maintainer reads it and presses Publish.  "Run workflow" with
+# A tag v* builds them and makes a DRAFT release with Mantissa-Setup.exe and Mantissa-Server-Windows.zip (the portable zip
+# and Inkling's files stay the run's artifacts): a maintainer reads it and presses Publish.  "Run workflow" with
 # release_tag does the same without pushing a tag first (the tag is made at the commit when the draft is published).  A
 # pull request that changes the packaging, or "Run workflow" by hand, builds the same files as Actions artifacts only.
 name: windows-release
@@ -321,7 +323,7 @@ jobs:
         run: |
           $gemma4 = @()
           if ("$env:SHIP_GEMMA4" -eq "true") { $gemma4 = @("--gemma4", "compiled/app-engine/mantissa-gemma4.exe") }
-          python packaging/windows/package_app.py --app packaging/windows/app/target/release/Mantissa.exe `
+          python packaging/windows/package_app.py --server-zip --app packaging/windows/app/target/release/Mantissa.exe `
             --engine compiled/app-engine/mantissa.exe --ik2 compiled/app-engine/mantissa-ik2.exe @gemma4 `
             --nemochonk compiled/app-engine/mantissa-nemochonk.exe `
             --vision compiled/app-vision/mantissa-vision.exe `
@@ -457,6 +459,14 @@ jobs:
           Write-Host $out
           if ($out -notmatch "no NVIDIA GPU found") { throw "mantissa.py --check did not reach the GPU check" }
           exit 0
+      # the zip without the window, extracted as a user does, into a folder with a space in its name
+      - name: Smoke test Mantissa-Server-Windows.zip
+        run: |
+          $to = "$env:RUNNER_TEMP\server zip"
+          Expand-Archive dist\Mantissa-Server-Windows.zip $to
+          python packaging\windows\smoke_server.py "$to\Mantissa-Server"
+          if ($LASTEXITCODE -ne 0) { throw "Mantissa-Server-Windows.zip does not work from a terminal" }
+          Remove-Item -Recurse -Force $to
       - name: Mantissa-Setup.exe (Inno Setup)
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -527,6 +537,14 @@ jobs:
             dist/Mantissa-Windows-portable.zip.sha256
           retention-days: 14
           compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mantissa-Server-Windows-${{ steps.name.outputs.version }}
+          path: |
+            dist/Mantissa-Server-Windows.zip
+            dist/Mantissa-Server-Windows.zip.sha256
+          retention-days: 14
+          compression-level: 0
 
   release:
     if: github.ref_type == 'tag' || github.event.inputs.release_tag != ''
@@ -539,11 +557,17 @@ jobs:
         with:
           sparse-checkout: packaging/windows/highlights.md
           sparse-checkout-cone-mode: false
-      # (the release holds Mantissa-Setup.exe alone; the portable zip and Inkling's files stay this run's artifacts)
+      # (the release holds Mantissa-Setup.exe and Mantissa-Server-Windows.zip; the portable zip and Inkling's files stay
+      #  this run's artifacts)
       - uses: actions/download-artifact@v4
         with:
           path: dist
           pattern: Mantissa-Windows-*
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: Mantissa-Server-Windows-*
           merge-multiple: true
       - name: Draft release
         env:
@@ -560,9 +584,12 @@ jobs:
           2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long the conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it from Hugging Face after showing the size and asking, and builds its index.
           3. Mantissa's window opens with the chat (in a browser too: \`http://127.0.0.1:8080/\`). After the first time it opens at once with no model loaded: choose the model and its settings on the Models page and press **Load**, or just write. Other programs can use \`http://127.0.0.1:8080/v1\` (OpenAI) or \`/v1/messages\` (Anthropic).
 
+          **Without the app's window, for a terminal, Open WebUI or a launcher of your own:** \`Mantissa-Server-Windows.zip\` has the same engines and server. Extract it, then run \`START-MANTISSA.bat\` in a terminal ([how](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/docs/WINDOWS.md#from-a-terminal-without-the-window)).
+
           Built with CUDA ${CUDA_VERSION} for sm_75, 80, 86, 89 and 120 by the [windows-release workflow](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
           EOF
           # (the release's main changes: serve/update.py shows them in the app's update card)
           { echo; cat packaging/windows/highlights.md; echo; echo "Everything is in the [CHANGELOG](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/CHANGELOG.md)."; } >> notes.md
-          gh release create "$RELEASE_TAG" dist/Mantissa-Setup.exe dist/Mantissa-Setup.exe.sha256 --repo "$GITHUB_REPOSITORY" \
+          gh release create "$RELEASE_TAG" dist/Mantissa-Setup.exe dist/Mantissa-Setup.exe.sha256 \
+            dist/Mantissa-Server-Windows.zip dist/Mantissa-Server-Windows.zip.sha256 --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --draft --title "Mantissa $RELEASE_TAG for Windows${DRAFT_LABEL:+ ($DRAFT_LABEL)}" --notes-file notes.md

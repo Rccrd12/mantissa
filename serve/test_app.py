@@ -414,6 +414,21 @@ class SwitchToInkling(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--config") + 1], str(self.tmp / "mantissa-ik2.json"))
         self.assertEqual(cmd[cmd.index("--port") + 1], "8095")
 
+    def test_the_server_zip_opens_no_browser(self):
+        cfg = self.config()
+        for package, asked, opens in (("server", None, False), ("server", "1", True), (None, None, True),
+                                      (None, "0", False)):
+            env = {k: v for k, v in os.environ.items() if k != "MANTISSA_OPEN"}
+            env.update({"DISPLAY": ":0"}, **({"MANTISSA_OPEN": asked} if asked else {}))
+            stamp = self.tmp / "MANTISSA-BUILD.json"
+            stamp.write_text(json.dumps({"prebuilt": "v1", **({"package": package} if package else {})}))
+            from types import SimpleNamespace
+            a = SimpleNamespace(port=None, host=None, api_key=None, gpus=None, gpu=None)
+            with self.subTest(package=package, asked=asked), mock.patch("builtins.print"), \
+                    mock.patch.object(self.M.S, "UI", None), mock.patch.object(self.M, "STAMP", stamp), \
+                    mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual("--open" in self.M.server_command(cfg, a)[0], opens)
+
     def test_its_model_file_missing_still_stops_it(self):
         (self.tmp / "model.gguf").unlink()
         with self.assertRaises(SystemExit), mock.patch("builtins.print"):
@@ -440,6 +455,41 @@ class Package(unittest.TestCase):
         self.assertIn(f"const UPDATE_EXIT: i64 = {APP.UPDATE_EXIT};", main)
         self.assertIn(f"const BUSY_EXIT: i64 = {APP.BUSY_EXIT};", main)
         self.assertIn('"START-MANTISSA.bat"', main)
+
+    def test_the_server_zips_bat_only_runs_mantissa_py(self):
+        """START-MANTISSA.bat of Mantissa-Server-Windows.zip: another program may run it - no key waited for, no window's
+        starter, mantissa.py's exit code."""
+        bat = (PKG / "START-MANTISSA-SERVER.bat").read_text(encoding="utf-8")
+        lines = [ln.strip() for ln in bat.splitlines() if ln.strip() and not ln.startswith("rem")]
+        self.assertEqual(lines[-2:], ['"python\\python.exe" mantissa.py %*', "exit /b %errorlevel%"])
+        self.assertFalse([ln for ln in lines if "pause" in ln or "mantissa_app" in ln])
+
+    def test_the_server_zip_is_the_apps_folder_without_its_window(self):
+        import zipfile
+        with mock.patch.object(sys, "path", [str(PKG), *sys.path]):
+            import package_app as P
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        dist = tmp / P.NAME
+        for f in (*P.APP_ONLY, "START-MANTISSA.bat", "README-WINDOWS.txt", "THIRD-PARTY.txt", "mantissa.py",
+                  "serve/server.py", "build/mantissa.exe"):
+            (dist / f).parent.mkdir(parents=True, exist_ok=True)
+            (dist / f).write_text("the app's")
+        (dist / "build" / "MANTISSA-BUILD.json").write_text('{"prebuilt": "v9.9.9", "archs": [75]}')
+        with mock.patch("builtins.print"):
+            P.server_zip(dist, tmp, "v9.9.9", "abc1234", "13.5.0")
+        with zipfile.ZipFile(tmp / "Mantissa-Server-Windows.zip") as z:
+            got = {n.removeprefix("Mantissa-Server/"): z.read(n).decode() for n in z.namelist()}
+        self.assertEqual(sorted(got), sorted(["START-MANTISSA.bat", "README-WINDOWS.txt", "THIRD-PARTY.txt", "mantissa.py",
+                                              "serve/server.py", "build/mantissa.exe", "build/MANTISSA-BUILD.json"]))
+        self.assertEqual(got["mantissa.py"], "the app's")
+        self.assertIn("mantissa.py %*\r\n", got["START-MANTISSA.bat"])
+        self.assertIn("python\\python.exe mantissa.py --config", got["README-WINDOWS.txt"])
+        self.assertNotIn("Mantissa.exe", got["THIRD-PARTY.txt"] + got["README-WINDOWS.txt"])
+        self.assertEqual(json.loads(got["build/MANTISSA-BUILD.json"]),
+                         {"prebuilt": "v9.9.9", "archs": [75], "package": "server"})
+        self.assertEqual((tmp / "Mantissa-Server-Windows.zip.sha256").read_text().split(),
+                         [P.sha256_file(tmp / "Mantissa-Server-Windows.zip"), "Mantissa-Server-Windows.zip"])
 
     def test_no_console_window(self):
         """Mantissa.exe runs START-MANTISSA.bat with no window (its output in a file), the bat waits for no key then,
