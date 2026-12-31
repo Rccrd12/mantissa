@@ -18,9 +18,9 @@ has the switch.
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano writes faster where its experts don't all fit in the GPU and the RAM.** On an RTX 5070 Laptop with 8 GB and
-32 GB of RAM, `GSQ-RCO-IQ3_XXS`, 37 GB, goes from 40 to 56 tok/s, and `GSQ-RCO-IQ2_XXS` from about 79 to 85. The engine reads
-the experts from the SSD itself instead of leaving it to Windows, and keeps in RAM the ones used lately. Measured on that PC
-only.
+32 GB of RAM, `GSQ-RCO-IQ3_XXS`, 37 GB, goes from 40 to 56 tok/s with Drafting off and from 35 to 50 with it, and
+`GSQ-RCO-IQ2_XXS` from about 79 to 85 with it off. The engine reads the experts from the SSD itself instead of leaving it to
+Windows, and keeps in RAM the ones used lately. Measured on that PC only.
 
 **GLM-4.7-Flash writes about 12% faster and Gemma 4 without Drafting about 6%**, on an RTX 5070 Laptop 8 GB: 69 to 77 tok/s
 and 72 to 76 on code. Part of it is for an RTX 50 only. Not tried on another card.
