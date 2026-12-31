@@ -10,9 +10,10 @@ Each round starts every arm's engine once, the order turned round every other ro
 four questions greedy, then reads a long prompt and goes on from it.  An arm whose engine stops is reported with its
 log's last lines, and the others go on.
 
-The answers: where the engine scores a text (its PPL command: mantissa-nemochonk, mantissa-gemma4) each arm scores
-serve/arch_check.txt, and a perplexity more than 2% from the first arm's says the setting is broken on this card.  For
-every engine: how many tokens an arm writes before it leaves the first arm's answer, beside how far the first arm's own
+The answers: where the engine scores a text (its PPL command: mantissa-nemochonk, mantissa-gemma4) each run scores
+serve/arch_check.txt as the answer to a question (a model trained only on chats, Gemma 4, scores a plain text at random),
+and a perplexity more than 2% from the first arm's, outside what its own runs give, says the setting is broken on this
+card.  For every engine: how many tokens an arm writes before it leaves the first arm's answer, beside how far the first arm's own
 runs agree (with a drafter two runs of one engine can differ too).  The answers are kept in answers.md, to be read.
 
 --llama LLAMA_SERVER adds llama.cpp on the same file, with its own cache of experts in VRAM sized by itself: a
@@ -41,7 +42,9 @@ QUESTIONS = [
     "Write a JSON array of 12 products, each with id, name, price, currency, stock and a list of three tags.",
 ]
 FASTER = 1.03                   # an arm is ahead, or behind, past this in every round
-PPL_OFF = 1.02                  # ... and its perplexity off past this
+PPL_OFF = 1.02                  # ... and its perplexity off past this, and outside the first arm's own runs
+PPL_ASK = "Write a text."       # (bench/kld.md's question)
+PPL_SKIP = 32
 PPL_ENGINES = ("nemochonk", "gemma4")   # (mantissa-ik2 leaves a command it doesn't know unanswered)
 LLAMA_FLAGS = ("-c", "32768", "-ngl", "99", "-cmoe", "--moe-cache-fit", "-fitt", "512", "-fa", "on", "-np", "1", "--jinja")
 LLAMA_PORT = 18291
@@ -130,12 +133,11 @@ class Engine:
                     raise RuntimeError("the engine refused a request: " + " ".join(done[1:]))
                 return toks, done
 
-    def ppl(self, ids: list) -> float | None:
-        """The perplexity of a text, None where the engine has no PPL command."""
-        import serve.arch_check as AC
+    def ppl(self, skip: int, ids: list) -> float | None:
+        """The perplexity of `ids` past the first `skip`, None where the engine has no PPL command."""
         if not any(f"engine_kind={k}" in self.info for k in PPL_ENGINES):
             return None
-        self.p.stdin.write(f"PPL {AC.SKIP} {','.join(map(str, ids))}\n")
+        self.p.stdin.write(f"PPL {skip} {','.join(map(str, ids))}\n")
         self.p.stdin.flush()
         for line in self.lines(REPLY_S):
             f = line.split()
@@ -162,8 +164,8 @@ def tok_s(n: int, ms: str) -> float:
     return n / float(ms) * 1000.0 if float(ms) > 0 else 0.0
 
 
-def measure(cfg: dict, log: Path, tok, fmt, doc: list, max_new: int, long_n: int, turn: int, text: list | None) -> dict:
-    """One start of one arm: its answers' tokens and speeds, the long prompt's, `text`'s perplexity when given."""
+def measure(cfg: dict, log: Path, tok, fmt, doc: list, max_new: int, long_n: int, turn: int, text: str) -> dict:
+    """One start of one arm: its answers' tokens and speeds, the long prompt's, `text`'s perplexity."""
     e, out = None, {}
     try:
         e = Engine(cfg, log)
@@ -177,8 +179,8 @@ def measure(cfg: dict, log: Path, tok, fmt, doc: list, max_new: int, long_n: int
             ids = doc[turn * 97:turn * 97 + long_n]
             _, f = e.gen(ids, 64)
             out.update(read_tok_s=tok_s(len(ids), f[3]), after_tok_s=tok_s(int(f[1]), f[4]))
-        if text:
-            out["ppl"] = e.ppl(text)
+        before = ask(PPL_ASK)
+        out["ppl"] = e.ppl(len(before) + PPL_SKIP, before + tok.encode(text))
     except (RuntimeError, OSError, ValueError, IndexError) as x:
         out["error"] = str(x)
     finally:
@@ -237,7 +239,7 @@ def judge(arms: list[dict], runs: dict) -> list[dict]:
     good = {n: [r for r in rs if "error" not in r] for n, rs in runs.items()}
     ref = good[base]
     own = [same_until(x["tokens"], y["tokens"]) for r in ref[1:] for x, y in zip(ref[0]["answers"], r["answers"])]
-    out = []
+    out, ppls = [], {base: []}
     for arm in arms:
         n, rs = arm["name"], good[arm["name"]]
         row = {"name": n, "failed": len(runs[n]) - len(rs), "own": statistics.mean(own) if own else None}
@@ -249,15 +251,17 @@ def judge(arms: list[dict], runs: dict) -> list[dict]:
         for k, key in (("read", "read_tok_s"), ("after", "after_tok_s")):
             xs = [r[key] for r in rs if r.get(key)]
             row[k] = statistics.mean(xs) if xs else None
-        row["ppl"] = next((r["ppl"] for r in rs if r.get("ppl")), None)
+        ppls[n] = [r["ppl"] for r in rs if r.get("ppl")]
+        row["ppl"] = statistics.mean(ppls[n]) if ppls[n] else None
         if not ref or n == base:
             row["says"] = "the reference"
             continue
         row["same"] = statistics.mean(same_until(x["tokens"], y["tokens"]) for x, y in zip(ref[0]["answers"], rs[0]["answers"]))
         pairs = [write_speed(b) / write_speed(a) for a, b in zip(runs[base], runs[n]) if "error" not in a and "error" not in b]
         row["ratio"] = pairs
-        ppl0 = next((r["ppl"] for r in ref if r.get("ppl")), None)
-        if row["ppl"] and ppl0 and not 1 / PPL_OFF < row["ppl"] / ppl0 < PPL_OFF:
+        mine, first = ppls[n], ppls[base]
+        if mine and first and (min(mine) > max(first) or max(mine) < min(first)) and \
+                not 1 / PPL_OFF < statistics.mean(mine) / statistics.mean(first) < PPL_OFF:
             row["says"] = "WRONG ANSWERS: leave it off"
         elif row["failed"]:
             row["says"] = "STOPPED in a run: leave it off"
@@ -272,6 +276,7 @@ def judge(arms: list[dict], runs: dict) -> list[dict]:
 
 def table(title: str, rows: list[dict], runs: dict) -> str:
     num = lambda v, d=1: "" if v is None else f"{v:.{d}f}"   # noqa: E731
+    span = lambda v: f" ({min(v):.3f}-{max(v):.3f})" if len(v) > 1 else ""   # noqa: E731
     out = [f"### {title}", "",
            "| arm | writes, tok/s | against the first | after the long prompt | reads, tok/s | perplexity | same tokens | |",
            "|---|---:|---:|---:|---:|---:|---:|---|"]
@@ -280,7 +285,7 @@ def table(title: str, rows: list[dict], runs: dict) -> str:
         against = f"x{statistics.mean(x):.2f} ({min(x):.2f}-{max(x):.2f})" if x else ""
         same = num(r.get("same"), 0) if "same" in r else f"{num(r['own'], 0)} (its own runs)" if r["own"] is not None else ""
         out.append(f"| {r['name']} | {num(r.get('write'))} | {against} | {num(r.get('after'))} | {num(r.get('read'), 0)} | "
-                   f"{num(r.get('ppl'), 3)} | {same} | {r['says']} |")
+                   f"{num(r.get('ppl'), 3)}{span([x['ppl'] for x in runs[r['name']] if x.get('ppl')])} | {same} | {r['says']} |")
     for name, rs in runs.items():
         bad = next((r for r in rs if "error" in r), None)
         if bad:
@@ -315,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
     tdir = Path(cfg.get("tokenizer") or Path(args[args.index("--pack") + 1]) / "tokenizer")
     tok, fmt = ST.Tokenizer.from_dir(tdir), mantissa.bench_chat(mantissa.config_family(cfg), tdir)
     text = "\n\n".join(p.read_text(encoding="utf-8") for p in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))])
-    doc, scored = tok.encode(text), AC.encode(tok, AC.text())
+    doc = tok.encode(text)
     a.out.mkdir(parents=True, exist_ok=True)
     runs: dict = {x["name"]: [] for x in arms}
     for r in range(a.rounds):
@@ -326,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
                 runs[x["name"]].append({"error": str(why)})
                 continue
             done = sum(map(len, runs.values()))
-            got = measure(acfg, a.out / f"{x['name']}-{r + 1}.log", tok, fmt, doc, a.max_new, a.long, done, scored if r == 0 else None)
+            got = measure(acfg, a.out / f"{x['name']}-{r + 1}.log", tok, fmt, doc, a.max_new, a.long, done, AC.text())
             runs[x["name"]].append(got)
             print(f"  round {r + 1}  {x['name']}: " + (got["error"] if "error" in got else f"{write_speed(got):.1f} tok/s"), flush=True)
             (a.out / "runs.json").write_text(json.dumps({"config": a.config.name, "arms": arms, "runs": runs}, indent=1), encoding="utf-8")

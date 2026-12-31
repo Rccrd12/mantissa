@@ -52,6 +52,12 @@ class Arms(unittest.TestCase):
         self.assertEqual(out["env"], {"NEMO_BATCH": "8192", "NEMO_STEP": "1"})
         self.assertEqual(cfg["env"], {"NEMO_BATCH": "8192"})
 
+    def test_a_perplexity_is_off_past_the_first_arms_own_runs(self):
+        run = lambda v: {"answers": [{"tokens": [1], "tok_s": 10.0}], "ppl": v}   # noqa: E731
+        arms = [{"name": "today"}, {"name": "same"}, {"name": "worse"}]
+        rows = CA.judge(arms, {"today": [run(10.0), run(11.0)], "same": [run(10.9), run(11.6)], "worse": [run(11.7), run(11.8)]})
+        self.assertEqual([r["says"].split(":")[0] for r in rows], ["the reference", "no clear difference", "WRONG ANSWERS"])
+
     def test_a_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)

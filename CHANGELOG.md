@@ -16,16 +16,21 @@ instead of 3 on a Core i5-9400F. Qwen4 counts the fast cores of every hybrid CPU
 others are worked out from its measures, not measured.
 
 **Tune for this PC reaches more models and PCs.**
-- **Qwen4 is offered it on an RTX 20, 30 or 40**, where its engine doesn't share the missing experts with the PCIe link by
+- **Qwen4 is offered it on an RTX 20 or 40**, where its engine doesn't share the missing experts with the PCIe link by
   itself.
 - **Mistral 5 Nano can be tuned**: its CPU threads, also on the Models page.
 
 **A file too big for the PC says so before the download** in Add a model and in the setup too, as the Models page does:
 slower, much slower from a hard disk or a SATA SSD, or that it may not start, with the RAM or VRAM it needs.
 
-**`MANTISSA_LINK=1`** lets Qwen4 share the missing experts with the PCIe link on cards before the RTX 50 too. It is off by
-default there until it is measured: `.github/gpu-older-cards.sh` does it on a rented card, with Mistral 5 Nano's
-`NEMO_STEP=1`.
+**An RTX 30 writes faster**, measured on a rented RTX 3070 with 8 GB.
+- **Mistral 5 Nano about twice as fast**, 40-45 tok/s to 79-86, with the path that was only on with an RTX 50. llama.cpp
+  writes 51 on the same file there.
+- **Qwen4 35B A3B shares the missing experts with the PCIe link**, as on an RTX 50: 109 to 115 tok/s with a server's
+  processor, 90 to 119 with five of its threads, as on a CPU of six cores. With DFlash 2 the CPU still computes them alone.
+
+On an RTX 20 or 40 both stay off until they are measured there: `NEMO_STEP=1` and `MANTISSA_LINK=1` try them, and
+`.github/gpu-older-cards.sh` measures them on a rented card.
 
 ## 2.2.1 (2026-12-29)
 

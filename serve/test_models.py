@@ -1101,19 +1101,22 @@ class TuneOffer(Served):
         svc.last_request_at = None
         self.assertTrue(self.offered())
 
-    def test_qwen_is_offered_before_the_rtx_50(self):
-        """Its engine shares the missing experts with the PCIe link by itself on an RTX 50 only: on the others the tuning
-        finds the share."""
+    def test_qwen_is_offered_where_its_engine_leaves_the_link_alone(self):
+        """It shares the missing experts with the PCIe link by itself on an RTX 50, and with the MTP on an RTX 30: on the
+        others the tuning finds the share."""
         self.put(family="qwen")
         info = {"engine_kind": "qwen", "vram_slots": 900, "experts": 6144}
         card = lambda arch: mock.patch.object(SV.model_pull, "_nvidia_gpus", return_value=[{"index": 0, "arch": arch, "vram_gb": 8.0}])   # noqa: E731
         with mock.patch.dict(self.svc.engine.info, info, clear=True):
-            for arch, want in ((75, True), (86, True), (89, True), (120, False)):
+            for arch, want in ((75, True), (86, False), (89, True), (120, False)):
                 with card(arch):
                     self.assertEqual(self.offered(), want, arch)
                 self.svc.tune_offer = None
-            with card(86), mock.patch.dict(self.svc.engine.info, {"vram_slots": 6144}):      # (every expert in VRAM)
+            with card(89), mock.patch.dict(self.svc.engine.info, {"vram_slots": 6144}):      # (every expert in VRAM)
                 self.assertFalse(self.offered())
+            self.put("--dflash2", "d", family="qwen")
+            with card(86):
+                self.assertTrue(self.offered())
 
     def test_later_is_a_week_and_twice_is_never(self):
         self.assertTrue(self.offered())

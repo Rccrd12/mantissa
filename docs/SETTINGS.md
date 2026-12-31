@@ -440,10 +440,12 @@ still read whole. `MANTISSA_HEAD2=0` reads it whole.
 
 **Writing: a window's missed experts shared with the PCIe link.** With the MTP, or no drafter, the CPU computed every
 expert outside the VRAM. Each window now sends some of them to the GPU, as many as let the CPU and the link end together
-by what each was measured to take, and none where that would save less than sending costs, as in most prose. It needs an
-RTX 50 and every expert in RAM; `--pcie-frac` sets a fixed share instead, and `MANTISSA_LINK=0` leaves them all to the CPU.
-`MANTISSA_LINK=1` turns it on for an RTX 20, 30 or 40 too, where it was never measured: there the CPU computes them all by
-default, and Tune for this PC finds a fixed share.
+by what each was measured to take, and none where that would save less than sending costs, as in most prose. It needs
+every expert in RAM, and is on by default with an RTX 50, and with an RTX 30 unless DFlash 2 drafts; `--pcie-frac` sets a
+fixed share instead, and `MANTISSA_LINK=0` leaves them all to the CPU. On an RTX 3070 (PCIe 4 x16, IQ3_XXS, the MTP,
+2026-12-31) it took 109 tok/s to 115 beside 14 threads of an EPYC 7302P, and 90 to 119 beside 5, about what a CPU of six
+cores has. `MANTISSA_LINK=1` turns it on for an RTX 20 or 40 too, where it was never measured: there the CPU computes them
+all by default, and Tune for this PC finds a fixed share.
 
 **A conversation's memory grows with the text (Qwen4, in the app and its server).** With a context above 16K and the expert
 cache on auto, the K/V and the indexer's keys take VRAM for the text there is instead of the whole context, and the rest

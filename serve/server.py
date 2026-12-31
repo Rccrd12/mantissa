@@ -6762,13 +6762,15 @@ def auto_tune_on() -> bool:
 
 def offers_tuning(cfg: dict | None) -> bool:
     """Whether the card offers this model's tuning: where missing experts are computed (the CPU or the GPU) is much faster
-    or slower with the quant and the PC.  Qwen4's engine settles it by itself on an RTX 50, on the CPU alone on others."""
+    or slower with the quant and the PC.  Qwen4's engine settles it by itself on an RTX 50, and with the MTP on an RTX 30
+    (generate.cpp's link_default); on the CPU alone on others."""
     if not cfg:
         return False
     if models.engine(cfg) == "qwen":
         mine = models.gpus_of(cfg)                      # (none named: every GPU)
         own = [g["arch"] for g in model_pull._nvidia_gpus() if not mine or g["index"] in mine]
-        return bool(own) and max(own) < 120
+        shares = {86} if not models.flag(cfg.get("args") or [], "--dflash2") else set()
+        return bool(own) and max(own) < 120 and max(own) not in shares
     return models.engine(cfg) == "gemma4"
 
 

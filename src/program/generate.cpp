@@ -508,11 +508,21 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
     return true;
 }
 
-// MANTISSA_LINK=1: the link takes its share of the missed experts by itself on a GPU before the RTX 50 too, where it was
-// never measured (.github/gpu-older-cards.sh measures it).
+// MANTISSA_LINK=1: the link takes its share of the missed experts by itself on a GPU before the RTX 50 too.
 bool link_asked() {
     const char* e = std::getenv("MANTISSA_LINK");
     return e != nullptr && *e != '\0' && *e != '0';
+}
+
+// ... and where it does without asking: an RTX 50, and with the MTP or no drafter an RTX 30.  Measured on a 3070 (PCIe 4
+// x16, Qwen4-35B-A3B IQ3_XXS, the MTP, 2026-12-31): 14 workers of an EPYC 7302P 108.9 -> 115.2 tok/s, 5 of them as on a
+// CPU of six cores 90.5 -> 118.8, ahead in each of five rounds; with DFlash 2 no gain.  An RTX 20 or 40 was not measured.
+bool link_default(const Options& o) {
+    if (strata::kernels::dense_tc_mask() != 0) return true;
+    int dev = 0, major = 0, minor = 0;
+    return o.dflash2.empty() && cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6;
 }
 
 // The PCIe share of the missed experts for a link measured at `gbps` (Strata #485, MIT): `base` (the share measured on
@@ -4064,7 +4074,7 @@ int main(int argc, char** argv) {
         // without a share of its own (--pcie-frac, DFlash 2's rule) and with every expert in RAM, each window splits its
         // missed experts between the CPU and the link by what the two take (LinkSplit)
         if (const char* e = std::getenv("MANTISSA_LINK"); (e == nullptr || *e != '0') && native_pack && !o.pcie_given && !o.pcie_auto &&
-            o.pcie_frac == 0.0 && split_drive.n <= 1 && (strata::kernels::dense_tc_mask() != 0 || link_asked()) &&
+            o.pcie_frac == 0.0 && split_drive.n <= 1 && (link_default(o) || link_asked()) &&
             (!from_gguf || gguf_src.resident_blobs() == g.n_layers * g.n_expert)) {
             const double bw = probe_pcie_h2d_gbps(nullptr);
             drive.d.link.gbps = 0.85 * bw;   // (a kernel reads the link a little slower than the copy engine)

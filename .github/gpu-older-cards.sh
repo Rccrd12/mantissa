@@ -7,12 +7,12 @@
 # CPU if there is a choice.  As root in a container it installs what is missing, CUDA's compiler included.
 #   LIST         the models, in this order: mistral qwen moe inkling (all by default; the most is decided by the first two)
 #   VRAM_CAP_GB  the card used as one of that much VRAM.  By default a card over 10 GB is measured whole, then as 8 GB
-#   ROUNDS       how many times the arms take turns (3, Qwen4's 5)
+#   ROUNDS       how many times the arms take turns (3, Qwen4's and Gemma 4's 5)
 # About two hours, half of them downloads and builds; what is done is not done again when it is started a second time.
 # $1: the folder for the results (default ~/mantissa-older).  summary.md there is what to send back: each table ends in
 # what its row says.  What it decides:
 #   mistral: NEMO_STEP=1 (a token as one CUDA graph, twice as fast on an RTX 5070 Laptop and a 3070) on by default here too?
-#   qwen:    MANTISSA_LINK=1 (missed experts shared with the PCIe link) on by default there, whatever the CPU?
+#   qwen:    MANTISSA_LINK=1 (missed experts shared with the PCIe link) on by default there, as on a 3070, whatever the CPU?
 #   all:     are the CPU threads the engines pick right for this CPU (Tune for this PC finds nothing better)?
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -83,11 +83,13 @@ one() {   # the model, the pass's name
              arms=(--arm "launches NEMO_STEP=0" --arm "graphs NEMO_STEP=1" --arm "default") ;;
     qwen)    flag=(--qwen-quant "$GSQ")
              # (on a CPU with many cores, and as on one of six: a rented machine's is rarely a desktop's)
-             arms=(--arm "mtp draft=mtp" --arm "mtp-link draft=mtp MANTISSA_LINK=1" --arm "six-cores draft=mtp --pool-workers 5"
+             arms=(--arm "cpu-alone draft=mtp MANTISSA_LINK=0" --arm "link draft=mtp MANTISSA_LINK=1" --arm "default draft=mtp"
+                   --arm "six-cores draft=mtp MANTISSA_LINK=0 --pool-workers 5"
                    --arm "six-cores-link draft=mtp MANTISSA_LINK=1 --pool-workers 5")
              rounds=${ROUNDS:-5} ;;           # (the drafts make a round 10% faster or slower than the next)
     moe)     flag=(--gemma4-quant UD-Q4_K_XL)
-             arms=(--arm "today" --arm "gpu-only --cpu-threads 0") ;;
+             arms=(--arm "today" --arm "gpu-only --cpu-threads 0")
+             rounds=${ROUNDS:-5} ;;
     inkling) flag=(--inkling-quant UD-Q4_K_XL)
              arms=(--arm "today") ;;
     *) say "$m: not one of mistral qwen moe inkling"; return ;;
