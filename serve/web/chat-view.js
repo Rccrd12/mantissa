@@ -13,7 +13,9 @@ import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, phasesOf, planHtml, secondsText, stuckHtml,
         toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, plainText, showView, status} from "./sidebar.js";
-import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
+import {autoPreview, noteOpen, openPreview, previewOpen, togglePreview} from "./preview.js";
+import {hasNote, toggleNote} from "./worknote.js";
+import {noteText} from "./worknote-core.js";
 import {MS, RunningContext, loadCatalog, loadModels} from "./models.js";
 import {PickList} from "./picker.js";
 import {callSafe, guardOn, noteInput, suspectHtml, suspectSig} from "./guard.js";
@@ -132,6 +134,8 @@ function Header({empty}) {
       <span class="chat-head__name"><button type="button" class="chat-head__title" title="Rename this chat" onClick=${() => renameChat(S.current)}>${chatTitle(S.current)}</button></span>`}
     </div>
     <div class="chat-head__right">
+      ${!empty && (hasNote() || noteOpen()) ? html`<button type="button" class="icon-btn" aria-label="Work note" title="Work note" aria-pressed=${String(noteOpen())}
+        onClick=${toggleNote}><${Icon} name="clipboard-list"/></button>` : null}
       ${empty ? null : html`<button type="button" class="icon-btn" aria-label="Preview" title="Preview" aria-pressed=${String(previewOpen())}
         onClick=${togglePreview}><${Icon} name="panel-right"/></button>`}
       <${IncognitoBtn} cls="icon-btn"/>
@@ -725,7 +729,7 @@ function CompactMark({cp}) {
       <button type="button" class="compact-mark__label" aria-expanded=${String(open)} title="Show the summary the model continues from"
         onClick=${() => setOpen(!open)}><${Icon} name="compact" sm/><span>Chat compacted</span><${Icon} name="chevron" sm cls=${open ? "is-open" : ""}/></button>
       <span class="compact-mark__rule"></span></div>
-    ${open ? html`<div class="compact-mark__summary">${cp.summary}</div>` : null}
+    ${open ? html`<div class="compact-mark__summary">${cp.summary}${cp.note ? `\n\nWork note\n${noteText(cp.note)}` : ""}</div>` : null}
   </div>`;
 }
 

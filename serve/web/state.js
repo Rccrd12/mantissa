@@ -38,6 +38,7 @@ export const S = {
   aside: null,              // {draft, attachments, pasted}: the box's own words while a message is edited in it
   queue: {},                // chat id -> messages typed while it answered, waiting over the box (chats.js enqueue)
   compacting: null,         // {chat, auto, controller}: a chat being summed up (chats.js compactChat)
+  worknote: null,           // {chat, at}: the work note open beside its chat (worknote.js)
   ctx: {tokens: null, approx: false, why: ""},
 };
 

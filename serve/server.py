@@ -65,6 +65,7 @@ from serve import access, attach  # noqa: E402  (access: Settings > Use on other
 from serve import workspace  # noqa: E402  (the web app chats' folders of copies)
 from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
 agent_mod = agent       # (inside _tool_loop, `agent` is the turn's serve.agent.Agent)
+from serve import worknote  # noqa: E402  (the work note of a long job, whole again after a summary)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
 from serve.awake import Awake  # noqa: E402  (the PC doesn't sleep in the middle of an answer)
 from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
@@ -5440,7 +5441,7 @@ class Service:
         if zim_asked(req):
             tools = (tools or []) + zim_tools(req, exclude=own | {t.get("name") for t in tools or []}) or None
         if req.get("strata_chat") and tools and agent.PLAN not in {t.get("name") for t in tools}:
-            tools = tools + [agent.plan_tool()]
+            tools = tools + [agent.plan_tool()] + ([worknote.tool()] if req.get("strata_note") else [])
             if agent.MODE_NOTES.get(mode):
                 messages = workspace.with_note(messages, agent.MODE_NOTES[mode])
         if tools and injection.watch(req) is not None:
@@ -7398,6 +7399,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel, mcp_names, mail):
     max_rounds = int(hub.settings.get("max_rounds") or 0)   # 0: no limit (mcp.max_rounds in the config sets one)
     agent = getattr(hub, "agent", None)                  # the chat's plan and guards (serve/agent.py), web app only
+    asks_note = getattr(hub, "asks_note", False)         # only the work note is asked for (serve/worknote.py): one round
+    if asks_note:
+        agent = None
     watch = getattr(hub, "watch", None)                  # what looks for orders in outside text (serve/injection.py)
     total, rounds, done = 0, 0, None
     hush = False                                         # a round the user doesn't see (the plan put right after it)
@@ -7510,7 +7514,8 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                           **({"files": r["files"]} if r.get("files") else {}),   # the copies it touched (serve/workspace.py)
                           **({"suspect": r["suspect"]} if r.get("suspect") else {}),   # orders found in it (serve/injection.py)
                           **({"exit": r["exit"]} if r.get("exit") is not None else {}),   # a command's exit code
-                          **({"plan": r["plan"]} if r.get("plan") else {})}      # update_plan's steps (serve/agent.py)
+                          **({"plan": r["plan"]} if r.get("plan") else {}),      # update_plan's steps (serve/agent.py)
+                          **({"worknote": r["worknote"]} if r.get("worknote") else {})}   # what it adds to the work note
             if agent is not None and agent.repeat(c.name, c.arguments, r["text"]):
                 stuck = agent_mod.stuck_note()           # (the module's: `agent` is the turn's)
                 results[-1] = f"{results[-1]}\n\n{stuck}"
@@ -7518,8 +7523,14 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
+        if asks_note:
+            break
         if agent is not None:
             note = agent.after_round("".join(text), [(c.name, c.arguments) for c in calls], results)
+            if agent.note is not None:                   # (how full the context is: the results at 4 characters a token)
+                full = len(ids) + done["completion_tokens"] + sum(map(len, results)) // 4
+                more = agent.note.after_round([c.name for c in calls], full / max(1, svc.engine.max_context or 0))
+                note = "\n\n".join(x for x in (note, more) if x)
             if note:
                 results[-1] = f"{results[-1]}\n\n{note}"
                 yield "mcp", {"event": "note", "id": calls[-1].id, "note": note}   # (sent back with the chat, not shown)
@@ -9987,7 +9998,8 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False))
             # the web app's: orders to the model in what comes from outside, the message's pasted text first
             watch, suspect = injection.watch(req), None      # (serve/injection.py)
-            if watch is not None:
+            note_ask = req.get("strata_note_ask") is True      # before a summary: the work note brought up to date
+            if watch is not None and not note_ask:            # (then the last question is one already read)
                 messages, suspect = watch.request(messages)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
@@ -10032,7 +10044,8 @@ def make_handler(svc: Service):
                 extra += zim_tools(req, exclude=own | {t["name"] for t in extra})
             helper = asked = None
             if chat and extra and agent.PLAN not in own:          # the web app's chat: the plan and the guards
-                extra = extra + [agent.plan_tool()]
+                keeps_note = bool(req.get("strata_note"))        # a long job's work note (serve/worknote.py)
+                extra = extra + [agent.plan_tool()] + ([worknote.tool()] if keeps_note else [])
                 if agent.MODE_NOTES.get(mode):
                     messages = workspace.with_note(messages, agent.MODE_NOTES[mode])
                 plan = agent.plan_from_input({"plan": req.get("strata_plan")}) if req.get("strata_plan") else None
@@ -10043,9 +10056,14 @@ def make_handler(svc: Service):
                         and isinstance(messages[-1].get("content"), str):
                     asked = agent.turn_note(plan)
                     messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + asked}]
-                helper = agent.Agent(mode, query, plan, [t["name"] for t in extra])
+                helper = agent.Agent(mode, query, plan, [t["name"] for t in extra],
+                                     worknote.Track(commands) if keeps_note else None)
             if watch is not None and extra:
                 messages = workspace.with_note(messages, injection.NOTE)
+            if note_ask:
+                if helper is None or helper.note is None:
+                    raise ValueError("strata_note_ask needs strata_note, and a chat with its tools on")
+                messages = worknote.ask_messages(messages)
             use_mcp = bool(extra)
             tools = (tools or []) + extra or None
             turn_mark("prepare_start")
@@ -10069,8 +10087,9 @@ def make_handler(svc: Service):
                                       asks_tools="strata_permissions" in req,
                                       turn=req.get("strata_turn") if isinstance(req.get("strata_turn"), str) else None,
                                       watch=watch)
+            box.asks_note = note_ask                       # (any other call is not run: it ends there)
             run = run_with_mcp(svc, box, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}, mailbox_for(req)) if use_mcp else None
+                               {worknote.TOOL} if note_ask else {t["name"] for t in extra}, mailbox_for(req)) if use_mcp else None
             if asked and run is not None:                  # (what the model read under the question: the page sends it back)
                 run = with_first({"event": "asked", "note": asked}, run)
             if suspect:

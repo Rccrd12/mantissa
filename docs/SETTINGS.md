@@ -16,6 +16,7 @@ Most settings are a click away, and each one says what it does on screen:
 | **Settings** › Engines | Mantissa Engine's and llama.cpp's versions, and its update when a newer stable one is out ([more](MODELS.md#models-on-llamacpp)) |
 | **Settings** › Appearance | the theme, the chats' **Text size** and **Chat width** (Normal), **Turn long pasted text into a file** (on: from 4,000 characters; Ctrl Shift V pastes it as text), and **Tell me when an answer is ready** (off): a notification while you are in another window |
 | **Settings** › Global instructions › **Questions** | on: when something only you can decide changes the work, the model may end its answer with up to three questions, each with options lettered A, B, C. A click answers; if you answer in words, the model says which option that was and its box lights. Off: the model isn't told how |
+| **Settings** › Global instructions › **Work note** | on: in a long job with files the model keeps a short note of the goal, what not to do, what is done, what was tried and didn't work, and the next step ([more](#the-work-note)). Needs **Files** on. Off: the model gets no tool for it |
 | **Settings** › Help | nothing to change: what looks wrong on this PC now, and for each usual problem the button that fixes it ([the long version](TROUBLESHOOTING.md)) |
 | A chat's **+** › Permissions, or the word left of Thinking | what the model's tools may do in that chat: **Chat** reads and makes a plan, changes nothing; **Ask** (the default) works freely on the copies and asks before a command uses the internet or an MCP tool acts; **Run** asks only after suspicious text (the switch below), and never with that switch off. A copy goes back over your file only on your click, in every mode. An app that sends no `strata_permissions` keeps MCP tools as before, with no card |
 | **Settings** › Use on other devices | other devices on your Wi-Fi or Tailscale, their PIN, password or API key, and **Files on this PC**: whether a chat on another device may copy this PC's files into its folder (on, but only with a PIN, a password or the API key) |
@@ -24,7 +25,7 @@ Most settings are a click away, and each one says what it does on screen:
 | **Settings** › Model tools › **Look for suspicious text** | on: Mantissa looks for orders to the model (prompt injection) in what comes from outside: web pages, files, MCP answers, commands' output, and the text you paste or attach. The words you type are never looked at. A finding shows in the chat with its words and where they come from, and the model is told not to follow it. From then on the web, a command's internet and the MCP tools that may reach outside wait for your click, in every permission, until you press **It's safe**. It knows the usual tricks, not every one: an order written as an ordinary sentence gets through. An app that sends no `strata_guard` is left alone |
 | **Settings** › Model tools › **Offline library** | **Install** first downloads the ZIM reader, libzim (GPL-3.0, so not in Mantissa's builds), from PyPI. Then .zim files already on the PC (Kiwix: Wikipedia, Stack Overflow, documentation), added by their path or from those found in Downloads, Documents and Kiwix's folder, only on the PC itself. Read in place through libzim, in `zim.json` beside the run config. **Let the model search ZIM files** (on, also in the **+** menu): with the web search off the model gets `offline_search` and `offline_read`, the sources named as "Wikipedia (ZIM)" with a link to the article on Mantissa's page; with the web search on, the library answers when the web can't be reached |
 | The message box while an answer is written | **Enter** puts the message "At the next step": the model reads it after the tool round running, or it goes as soon as the answer ends when no step comes. Edit or × on its row takes it back; Stop puts it back in the box |
-| A chat's **⋯** menu, or the model menu over it | **Compact the chat**: the model continues from a summary of the messages so far, which stay on screen |
+| A chat's **⋯** menu, or the model menu over it | **Compact the chat**: the model continues from a summary of the messages so far, which stay on screen. A long job's [work note](#the-work-note) goes under the summary, word for word |
 
 ## Contents
 
@@ -34,6 +35,7 @@ Most settings are a click away, and each one says what it does on screen:
 - [The thinking level and the thinking budget](#the-thinking-level-and-the-thinking-budget)
 - [Qwen tool calls after literal backticks](#qwen-tool-calls-after-literal-backticks)
 - [The loop guard](#the-loop-guard)
+- [The work note](#the-work-note)
 - [A warm start](#a-warm-start)
 - [The Responses API](#the-responses-api)
 - [For developers: the Qwen4 engine's internals](#for-developers-the-qwen4-engines-internals)
@@ -324,6 +326,28 @@ same arguments and result: a note after it`, `mantissa:loop_guard_tool_repeats_t
 
 Off for the server: `MANTISSA_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
 with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completions, Anthropic Messages).
+
+## The work note
+
+Compacting a chat keeps a summary, and in a long job a summary loses what matters most: what was already tried and what
+you said not to do. With **Files** on, the model has a tool, `work_note`, for a note of the job with five parts: the goal,
+what not to do, what is done, what was tried and didn't work, and the next step.
+
+- **It opens beside the chat**, from the clipboard at the top right once there is one, or from Ctrl K. Every line can be
+  changed, added or deleted, also while the model works. The model only adds lines and never deletes yours; it can
+  rewrite just the goal and the next step. A part keeps 12 to 24 lines, and past them the oldest leaves.
+- **Done needs a check.** A line counts as done after a command that ended well following the last change to the files,
+  and says which one. Before that it stays under **Not checked yet**, and moves by itself when a command ends well.
+- **Under a summary it goes back whole**, word for word. Before compacting a job, Mantissa asks the model to bring the note
+  up to date. In an answer with many steps it reminds the model every 8 rounds without a line, and once when the context
+  is 70% full.
+- **It doesn't make the chat be read again.** The note goes to the model only under a summary, or under your next message
+  when it changed in a way the model hasn't seen.
+
+The switch is **Settings** › Global instructions › **Work note**. It adds the tool's description, about 250 tokens, to the
+start of the chats with Files on, so turning it on or off in the middle of a chat reads that chat again once. An app that
+sends no `strata_note` gets none of this. `tools/worknote_check.py` tries it on the running model with two small jobs: what
+the model notes by itself, what it notes once asked, and what it still knows after a summary with and without the note.
 
 ## A warm start
 

@@ -1,0 +1,95 @@
+"""worknote_check tests (no GPU, no model): its copies of the page's words, how it counts, and a job of its own against the
+real server with a scripted engine.
+Run: python -m unittest discover -s tools -p test_worknote_check.py"""
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT)]
+
+import worknote_check as wc  # noqa: E402
+
+WEB = ROOT / "serve" / "web"
+NOTE = [{"goal": "Print the visits of each address", "avoid": ["no regular expressions", "lines under 80 characters"]},
+        {"failed": ["the csv module on a comma: one column"], "check": ["top.py"]}, {"proved": "python top.py"},
+        {"done": ["--errors"], "by": "python top.py --errors", "next": "JSON export"}]
+
+
+class Words(unittest.TestCase):
+    def test_the_pages_own(self):
+        js = re.sub(r'" \+\s*"', "", (WEB / "chats.js").read_text(encoding="utf-8"))
+        core = (WEB / "worknote-core.js").read_text(encoding="utf-8")
+        for words, where in ((wc.COMPACT_SYSTEM, js), (wc.SUMMARY_LEAD, js), (wc.SUMMARY_ACK, js), (wc.LANGUAGE_AGAIN, js),
+                             (wc.AFTER_SUMMARY, core)):
+            self.assertIn(words.replace("\n", "\\n"), where)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
+    def test_the_note_reads_as_the_pages(self):
+        r = subprocess.run(["node", "--input-type=module", "-e", f"""
+const n = await import({json.dumps((WEB / 'worknote-core.js').as_uri())});
+console.log(JSON.stringify(n.noteText({json.dumps(NOTE)}.reduce((x, a) => n.applyNote(x, a), null))));"""],
+                           capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(json.loads(r.stdout), wc.note_text(wc.note_of(NOTE)), r.stderr)
+
+    def test_facts(self):
+        facts = wc.JOBS["visits"]["facts"]
+        self.assertTrue(all(wc.in_note(facts, wc.note_of(NOTE)).values()))
+        self.assertEqual([k for k, v in wc.in_note(facts, wc.note_of(NOTE[:1])).items() if not v], ["failed", "done", "next"])
+        self.assertFalse(any(wc.in_note(facts, wc.note_of([])).values()))
+
+
+class Job(unittest.TestCase):
+    def test_a_job(self):
+        from serve import workspace as W
+        from serve.frontend import ChatTemplate
+        from serve.server import ByteTokenizer, Service, serve
+        from serve.test_mcp import ScriptedEngine
+        from serve.test_worknote import call
+        engine = ScriptedEngine(ByteTokenizer(), [
+            call("work_note", "The note.", goal="Count the visits", avoid="no regular expressions\nlines under 80"),
+            call(W.WRITE, "The log.", path="visits.log", content="10.0.0.7 | /home | 200"), "</think>\n\nWritten.",
+            "</think>\n\nThe option is there.", "</think>\n\nNext, the JSON.",
+            call("work_note", "The rest.", failed="splitting on a comma", done="top.py", next="JSON export"),
+            "</think>\n\nThey count visits.", "</think>\n\nVisits, JSON next.",
+            "</think>\n\nVisits, no regex, 80 characters, the comma failed, top.py is done, JSON next."], max_context=65536)
+        svc = Service(engine, engine.tok if hasattr(engine, "tok") else ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        with tempfile.TemporaryDirectory() as d:
+            svc.workspaces = W.Workspaces(Path(d) / "workspaces")
+            httpd = serve(svc, port=0)
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    code = wc.main(["--url", f"http://127.0.0.1:{httpd.server_address[1]}", "--jobs", "visits", "--runs", "1",
+                                    "--out", str(Path(d) / "r.json")])
+                    saved = json.loads((Path(d) / "r.json").read_text(encoding="utf-8"))
+                    wc.main(["--rejudge", str(Path(d) / "r.json")])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+            left = [p.name for p in (Path(d) / "workspaces").glob("*")] if (Path(d) / "workspaces").exists() else []
+        said = out.getvalue()
+        self.assertEqual(code, 0, said)
+        self.assertEqual(left, [], "the job's folder is deleted")
+        for line in ("note, by itself        3/6   missing: failed, done, next", "note, once asked       6/6",
+                     "memory, summary alone  2/6", "memory, with the note  6/6"):
+            self.assertIn(line, said)
+        self.assertTrue(saved["results"][0]["ask"]["called"])
+        prompts = [engine.prompt_text(i) for i in range(len(engine.prompts))]
+        self.assertEqual(len(prompts), 9)
+        for i in range(5):                               # each request goes on from the one before: nothing is read again
+            self.assertEqual(os.path.commonprefix([prompts[i], prompts[i + 1]]), prompts[i], f"prompt {i + 1}")
+        self.assertNotIn("Your work note", prompts[7])
+        self.assertIn("Tried and didn't work, don't try again:\n- splitting on a comma", prompts[8])
+
+
+if __name__ == "__main__":
+    unittest.main()

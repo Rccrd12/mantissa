@@ -28,6 +28,11 @@ all, each with who made it and whether Mantissa has run it yet. The models to do
 on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
 do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
 
+**A work note for long jobs with files.** The model keeps the goal, what not to do, what is done, what was tried and didn't
+work, and the next step. When the chat is compacted the note goes under the summary, word for word. It opens beside the
+chat, where you can correct it, and a line counts as done only after a command that ended well. Settings › Global
+instructions › Work note turns it off.
+
 **Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
 in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and
 nothing starts before you confirm it there.

@@ -11,6 +11,7 @@ import {attachTo, dropDraft, keepDraft, pruneDrafts, takeDraft} from "./drafts.j
 import {guardField, guardOn, noteFor, pastedIn, resultText, typedOf} from "./guard.js";
 import {notify} from "./notify.js";
 import {onPulled, pull, syncChat, syncDelete, syncFolders} from "./sync.js";
+import {applyNote, copyOf, isJob, noteOf, questionNote, summaryNote, unseen} from "./worknote-core.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -347,7 +348,7 @@ const webField = () => ({lang: navigator.language || "en"});
 export function apiMessages(chat, msgs = chat.messages, light = false) {
   const out = [{role: "system", content: systemText(chat)}];
   const from = summedUp(chat, msgs);
-  if (from) out.push(...summaryTurns(chat.compact.summary));
+  if (from) out.push(...summaryTurns(chat.compact.summary, chat.compact.note));
   const rest = msgs.slice(from);
   for (let k = 0; k < rest.length; k++) {
     const m = rest[k], prev = out[out.length - 1];
@@ -365,8 +366,9 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
       // light (POST /api/tokens): send the 32-char sha256 key instead of megabytes of base64 so Vision's cache returns
       // the exact image/video token count without re-uploading or re-encoding
       const urlOf = (i) => (light ? (i.hash ? `data:mantissa-sha256,${i.hash}` : "data:,") : i.url);
+      // (noted: the work note, where the model hadn't read it as it was; worknote-core.js unseen)
       // (asked: what the server added under a question already answered; it adds the last one's itself)
-      const text = [userText(m), m.about, noteFor(chat, m.suspect), k < rest.length - 1 && m.asked].filter(Boolean).join("\n\n");
+      const text = [userText(m), m.about, m.noted && questionNote(m.noted), noteFor(chat, m.suspect), k < rest.length - 1 && m.asked].filter(Boolean).join("\n\n");
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: urlOf(i)}}
                                               : {type: "image_url", image_url: {url: urlOf(i)}})] : text});
@@ -513,7 +515,9 @@ const COMPACT_SYSTEM = "You sum up a conversation between a user and an AI assis
 const SUMMARY_LEAD = "Summary of our conversation so far, written when it was compacted:\n\n";
 const SUMMARY_ACK = "Understood. I'll continue from this summary.";
 const COMPACT_MAX = 200000;                    // the longest transcript summed up, in characters (its end is kept)
-const summaryTurns = (summary) => [{role: "user", content: SUMMARY_LEAD + summary}, {role: "assistant", content: SUMMARY_ACK}];
+// (note: the work note as it was then, whole under the summary; one changed since comes under a question: worknote-core.js)
+const summaryTurns = (summary, note = null) => [{role: "user", content: [SUMMARY_LEAD + summary, note && summaryNote(note)].filter(Boolean).join("\n\n")},
+                                                {role: "assistant", content: SUMMARY_ACK}];
 // how many of `msgs` (the chat's messages, or the first of them) the chat's summary stands for: 0 without one, or when
 // `msgs` stops before its end (an edit before it)
 function summedUp(chat, msgs) {
@@ -553,23 +557,15 @@ function lastAnswerPct(c) {
   if (c.compact && c.compact.upto > i) return null;          // (its numbers are from before the summary)
   return Math.round((100 * (m.usage.prompt + (m.usage.completion || 0))) / max);
 }
-// the summary, streamed (thinking off: a summary needs none, and a small context has no room for it)
-async function summarize(text, signal) {
-  const max = S.health.max_context || 32768;
-  const room = Math.max(512, Math.min(4096, Math.floor(max / 4)));
-  const fit = Math.max(4000, Math.min(COMPACT_MAX, Math.floor((max - room - 600) * 2.5)));   // (about 2.5 characters a token)
-  if (text.length > fit) text = text.slice(text.length - fit);
-  const body = {model: S.health.model, stream: true, reasoning_effort: "none", max_tokens: room,
-                messages: [{role: "system", content: COMPACT_SYSTEM},
-                           {role: "user", content: `Here is the conversation:\n\n${text}\n\nWrite the summary now.`}]};
-  const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body), signal});
+// a side request's stream, chunk by chunk; its error thrown
+async function eachChunk(r, fn) {
   if (!r.ok) {
     let msg = `HTTP ${r.status}`;
     try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
     throw new Error(msg);
   }
   const reader = r.body.getReader(), dec = new TextDecoder();
-  let buf = "", out = "";
+  let buf = "";
   for (;;) {
     const {value, done} = await reader.read();
     if (done) break;
@@ -584,10 +580,47 @@ async function summarize(text, signal) {
       let j;
       try { j = JSON.parse(data); } catch (e) { continue; }
       if (j.error) throw new Error(j.error.message || "the engine reported an error");
-      const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
-      if (d.content) out += d.content;
+      fn(j);
     }
   }
+}
+// ------------------------------------------------------------------ the work note
+// A long job's note (serve/worknote.py, worknote-core.js): the model adds to it with a tool, and after a summary it reads
+// it whole.  Only where the chat's files are on: a chat without tools has none.
+export const noteOn = () => P.work_note !== false && P.files !== false;
+// what a call added, put into the note: kept with the answer that made it, so one taken back takes its lines with it
+function noteAdd(c, m, add) {
+  const now = noteOf(c);
+  if (add.proved && !(now && now.check.length)) return;
+  m.note = {...applyNote(now, add), time: Date.now()};
+}
+// Before a long job is summed up: what the note doesn't have yet, asked of the model while it still has the whole
+// conversation.  The request is the chat's own with one message more, so the engine goes on from what it has read.
+// A short answer (ASK_MAX: the server keeps half of it for the call); without one the note stays as it is.
+const ASK_MAX = 1024;
+async function askNote(c, upto, signal) {
+  const last = c.messages[upto - 1], used = last.usage && !last.error ? last.usage.prompt + (last.usage.completion || 0) : 0;
+  if (S.health.max_context && used + ASK_MAX + 400 > S.health.max_context) return;
+  const body = {...requestOf(c, c.messages.slice(0, upto)), max_tokens: ASK_MAX, strata_note_ask: true};
+  try {
+    const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body), signal});
+    await eachChunk(r, (j) => { const x = j.strata_mcp; if (x && x.event === "result" && x.worknote) noteAdd(c, last, x.worknote); });
+  } catch (e) {
+    if (e.name === "AbortError") throw e;          // (Stop; anything else: summed up all the same)
+  }
+}
+// the summary, streamed (thinking off: a summary needs none, and a small context has no room for it)
+async function summarize(text, signal) {
+  const max = S.health.max_context || 32768;
+  const room = Math.max(512, Math.min(4096, Math.floor(max / 4)));
+  const fit = Math.max(4000, Math.min(COMPACT_MAX, Math.floor((max - room - 600) * 2.5)));   // (about 2.5 characters a token)
+  if (text.length > fit) text = text.slice(text.length - fit);
+  const body = {model: S.health.model, stream: true, reasoning_effort: "none", max_tokens: room,
+                messages: [{role: "system", content: COMPACT_SYSTEM},
+                           {role: "user", content: `Here is the conversation:\n\n${text}\n\nWrite the summary now.`}]};
+  const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body), signal});
+  let out = "";
+  await eachChunk(r, (j) => { const d = (j.choices && j.choices[0] && j.choices[0].delta) || {}; if (d.content) out += d.content; });
   // (a template that writes its thinking as text even when told not to think: only what comes after it)
   const end = out.lastIndexOf("</think>");
   return (end >= 0 ? out.slice(end + 8) : out).trim();
@@ -608,10 +641,12 @@ export async function compactChat(c = S.current, auto = null, ended = false) {
   if (c === S.current) requestAnimationFrame(() => scrollDown(true));
   let done = false;
   try {
+    if (noteOn() && isJob(c, c.messages.slice(summedUp(c, c.messages), upto))) await askNote(c, upto, controller.signal);
     const summary = await summarize(transcript(c, upto), controller.signal);
     if (!summary) throw new Error("The model gave no summary. Try again.");
     if (c.messages[upto - 1] !== last) throw new Error("The chat changed while it was being summed up. Compact it again.");
-    const next = {upto, summary, time: Date.now()};
+    const note = noteOn() ? noteOf(c) : null;
+    const next = {upto, summary, time: Date.now(), ...(note ? {note: copyOf(note)} : {})};
     // measured on what goes to the model: a summary longer than the messages it replaces is not kept
     if (historyChars(c, next) >= historyChars(c)) throw new Error("Its summary would be longer than the messages it replaces.");
     c.compact = next;
@@ -697,6 +732,7 @@ export function updateCtxMeter(force = false) {
     if (mcpOn()) body.strata_mcp = true;
     if (webOn()) body.strata_web = webField();
     if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
+    if (noteOn()) body.strata_note = true;
     if (zimOn()) body.strata_zim = true;
     body.strata_permissions = modeOf(c);
     if (guardOn()) body.strata_guard = {};           // (its line in the system message counts too)
@@ -802,6 +838,7 @@ export function onTool(m, x, chat) {
                       state: x.skipped ? "skipped" : x.ok ? "done" : x.exit != null ? "exited" : "error"});
     if (x.files) t.files = x.files;                // the copies it touched: [kind, copy, original]
     if (x.suspect) t.suspect = x.suspect;          // orders to the model found in it (guard.js)
+    if (x.worknote) t.worknote = x.worknote;       // what it added to the work note (worknote-core.js noteRead)
     if (x.plan) {                                  // update_plan: the plan's card, not a tool row
       if (!m.plan) m.planLate = x.plan.every((s) => s.status === "completed");   // (first sent with all done)
       m.plan = x.plan;
@@ -861,6 +898,39 @@ const PAGE = (() => {
 // a page that follows an answer another page asked for saves it only when that page didn't, this long after its end
 const ADOPT_MS = 8000;
 
+// A request about chat `chat` with its first messages `msgs`: what goes to the model, how it is sampled, and the tools it
+// may use - the start of the prompt depends on these, so two requests built here share what the engine has read
+function requestOf(chat, msgs) {
+  const body = {model: S.health.model, messages: apiMessages(chat, msgs), stream: true, reasoning_effort: thinkingOf(chat)};
+  if (P.temperature > 0) {
+    // (top-k and min-p go even when off - 0: no top-k cut, no min-p - else the run config's or the shared ones applied
+    //  while the page said "off")
+    Object.assign(body, {temperature: +P.temperature, top_p: +P.top_p, top_k: Math.max(0, +P.top_k || 0),
+                         min_p: Math.max(0, +P.min_p || 0)});
+  } else {
+    body.temperature = 0;
+  }
+  // the penalties the user set (blank: none sent - no model has any as a standard)
+  for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
+  if (cjkCounts(S.health)) body.block_cjk = !!P.block_cjk;   // (Chat settings: out of the answer only)
+  if (P.seed) body.seed = +P.seed;
+  if (P.max) body.max_tokens = +P.max;
+  if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
+  if (webOn()) body.strata_web = webField();     // and search the web (serve/websearch.py)
+  if (zimOn()) body.strata_zim = true;           // and the offline library (serve/zim.py)
+  // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
+  // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
+  if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id});
+  if (noteOn()) body.strata_note = true;         // and the note of a long job (serve/worknote.py)
+  body.strata_permissions = modeOf(chat);        // what its tools may do without asking (serve/agent.py)
+  if (guardOn()) {                               // orders to the model, looked for (guard.js)
+    body.strata_guard = guardField(chat, msgs);
+    const last = msgs[msgs.length - 1];          // (the work note under a question is Mantissa's, not pasted)
+    if (body.strata_guard.typed != null && last.noted) body.strata_guard.typed += `\n\n${questionNote(last.noted)}`;
+  }
+  return body;
+}
+
 // One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob).
 // watch: the answer of another page or device, shown here as it is written (Same chats everywhere): this page reads
 // the same stream, Stop stops it, but its own page saves it, names the chat and goes on from it.
@@ -879,7 +949,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
       if (at >= 0 && at < messages.length - 1) messages.splice(at + 1);
       m = head;
       if (S.busy) S.busy.msg = head;
-      Object.assign(head, {text: "", reasoning: "", tools: [], notes: undefined, phases: undefined, pending: true});
+      Object.assign(head, {text: "", reasoning: "", tools: [], notes: undefined, note: undefined, phases: undefined, pending: true});
     };
     Object.assign(m, {error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _w: undefined, _th0: undefined});
@@ -896,35 +966,21 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
 
   let body = null;
   if (!resumeJob) {
-    body = {model: S.health.model, messages: apiMessages(chat, messages.slice(0, -1)), stream: true, reasoning_effort: thinkingOf(chat)};
-    if (P.temperature > 0) {
-      // (top-k and min-p go even when off - 0: no top-k cut, no min-p - else the run config's or the shared ones applied
-      //  while the page said "off")
-      Object.assign(body, {temperature: +P.temperature, top_p: +P.top_p, top_k: Math.max(0, +P.top_k || 0),
-                           min_p: Math.max(0, +P.min_p || 0)});
-    } else {
-      body.temperature = 0;
+    const question = messages[messages.length - 2], before = messages.slice(0, -1);
+    if (question) {
+      delete question.asked;                       // (what the server adds under it for the open plan: it says so again)
+      delete question.noted;
+      const from = summedUp(chat, before), noted = noteOn() && question.role === "user" && !question.mail &&
+        unseen(chat, before.slice(from, -1), from ? chat.compact.note : null);
+      if (noted) question.noted = noted;           // (the work note as it is, where the model hasn't read it so)
     }
-    // the penalties the user set (blank: none sent - no model has any as a standard)
-    for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
-    if (cjkCounts(S.health)) body.block_cjk = !!P.block_cjk;   // (Chat settings: out of the answer only)
-    if (P.seed) body.seed = +P.seed;
-    if (P.max) body.max_tokens = +P.max;
-    if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
-    if (webOn()) body.strata_web = webField();     // and search the web (serve/websearch.py)
-    if (zimOn()) body.strata_zim = true;           // and the offline library (serve/zim.py)
-    // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
-    // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
-    // (strata_turn: what this answer changes there is undone if it's written again)
-    if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id, strata_turn: m.id});
+    body = requestOf(chat, before);
+    // (strata_turn: what this answer changes in the chat's folder is undone if it's written again)
+    if (body.strata_files) body.strata_turn = m.id;
     // (messages at the next step: any tools, the file tools too)
     if (body.strata_mcp || body.strata_web || body.strata_zim || body.strata_files) S.busy.mail = body.strata_mail = mailKey();
-    body.strata_permissions = modeOf(chat);        // what its tools may do without asking (serve/agent.py)
-    if (guardOn()) body.strata_guard = guardField(chat, messages.slice(0, -1));   // orders to the model, looked for (guard.js)
-    const plan = openPlan({messages: messages.slice(0, -1)});
+    const plan = openPlan({messages: before});
     if (plan) body.strata_plan = plan;             // the plan it is working through, carried to this turn
-    const question = messages[messages.length - 2];
-    if (question) delete question.asked;           // (what the server adds under it for that plan: it says so again)
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
@@ -1018,7 +1074,11 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
           if (q && q.role === "user") q.asked = j.strata_mcp.note;
           continue;
         }
-        if (j.strata_mcp) { onTool(m, j.strata_mcp, watch ? null : chat); emit(); }
+        if (j.strata_mcp) {
+          onTool(m, j.strata_mcp, watch ? null : chat);
+          if (j.strata_mcp.event === "result" && j.strata_mcp.worknote) noteAdd(chat, m, j.strata_mcp.worknote);
+          emit();
+        }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content || d.content) {               // (the line under the answer being written: its tokens so far)
@@ -1385,7 +1445,8 @@ export async function forkChat(m) {
     return y;
   });
   const f = {...newChatObj(), title: `${chatTitle(c)} · fork`, named: "fork", messages, system: c.system, thinking: c.thinking,
-             thinkingFor: c.thinkingFor, ...(c.folder ? {folder: c.folder} : {}), ...(c.safe ? {safe: c.safe} : {})};
+             thinkingFor: c.thinkingFor, ...(c.folder ? {folder: c.folder} : {}), ...(c.safe ? {safe: c.safe} : {}),
+             ...(c.note && i === c.messages.length - 1 ? {note: c.note} : {})};   // (the work note as the user saved it)
   // its folder: the chat's files as they were after this answer
   try { await api("api/files/fork", {method: "POST", body: {chat: c.id, to: f.id, keep}}); } catch (e) { /* no folder */ }
   S.chats.unshift(f);

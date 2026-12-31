@@ -15,6 +15,7 @@ The server's tool loop (server.py run_with_mcp) asks an `Agent` after each round
 - **Guards.**  A tool call written as text, a change said but not made, an answer that only says what it will do next,
   and nothing written after the tools: the model is told once and goes on, and the page shows a line that says so.
   The same call with the same result three times in a turn shows the user a card (a hint, Chat, or stop).
+- **The work note** of a long job, which comes back whole after a summary: serve/worknote.py.
 
 The notes the model reads are marked as Mantissa's.  The words lists and rules come from a desktop app's local-model chat
 that has used them on small models for months.
@@ -23,6 +24,8 @@ from __future__ import annotations
 
 import json
 import re
+
+from serve import worknote
 
 MODES = ("chat", "ask", "run")
 DEFAULT_MODE = "ask"
@@ -344,9 +347,11 @@ def written_call(text: str, names) -> str | None:
 # ------------------------------------------------------------------------------------------------ a turn
 class Agent:
     """One answer's guards and plan, asked by the tool loop.  `query`: the user's last message; `plan`: the chat's
-    plan as the page last showed it (or None); `names`: the tools offered."""
+    plan as the page last showed it (or None); `names`: the tools offered; `note`: the work note's side of this answer
+    (worknote.Track), or None."""
 
-    def __init__(self, mode: str, query: str = "", plan=None, names=()):
+    def __init__(self, mode: str, query: str = "", plan=None, names=(), note=None):
+        self.note = note
         self.mode = mode_of(mode)
         self.query = FILE_BLOCK.sub("", query or "").split(ABOUT_QUESTION)[0]
         self.names = [n for n in names]
@@ -376,7 +381,7 @@ class Agent:
         self.rounds += 1
         names = [n for n, _ in calls]
         plan_called = PLAN in names
-        others = any(n != PLAN for n in names)
+        others = any(n not in (PLAN, worknote.TOOL) for n in names)
         after_plan = plan_called and names.index(PLAN) < len(names) - 1 and others
         for n, a in calls:
             if n == PLAN:

@@ -38,7 +38,7 @@ export function closePreview() {
 // an answer being written made or changed a page or a picture: the panel opens on it by itself (Settings > General),
 // unless the user closed it in this chat; a page it shows stays rather than give way to a picture
 export function autoPreview(chat, m) {
-  if (!chat || !previewAuto() || dismissed.has(chat) || isPhone()) return;
+  if (!chat || !previewAuto() || dismissed.has(chat) || isPhone() || (noteOpen() && S.worknote.chat === chat)) return;
   const seen = m._pv || (Object.defineProperty(m, "_pv", {value: new Set(), enumerable: false}), m._pv);
   let pick = null;
   (m.tools || []).forEach((t, k) => {
@@ -56,7 +56,10 @@ export function autoPreview(chat, m) {
   S.preview = {chat, path: pick, at: Date.now()};
   emit();
 }
-export const previewOpen = () => !!(S.preview && S.current && S.preview.chat === S.current.id);
+// the work note (worknote.js) takes the same place: the one opened last is the one shown
+export const noteOpen = () => !!(S.worknote && S.current && S.worknote.chat === S.current.id &&
+  !(S.preview && S.preview.chat === S.current.id && S.preview.at > S.worknote.at));
+export const previewOpen = () => !!(S.preview && S.current && S.preview.chat === S.current.id) && !noteOpen();
 // the header's button: the panel closed again, or opened on the newest page (else the newest file) of the chat's folder
 export async function togglePreview() {
   if (previewOpen()) { closePreview(); return; }
