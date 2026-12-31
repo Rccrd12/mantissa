@@ -22,10 +22,13 @@ on:
         description: "older part: only this many of the CPU's cores"
         default: ""
       offline:
-        description: "older part: 1 for only the models already on the machine"
+        description: "older part: 1 for only the models already on the machine, or the names of the ones not to download"
         default: ""
       tune_ref:
-        description: "older part: a branch whose Tune for this PC is run, twice, in place of the measures; resume part: a branch whose Mistral engine is compared"
+        description: "older part: a branch whose Tune for this PC is run, twice, in place of the measures; resume and worknote parts: the branch or commit to check"
+        default: ""
+      with_ref:
+        description: "older part: a branch or commit to merge first, on the machine only: its defaults against the older way, then its Tune for this PC twice"
         default: ""
       qwen_quant:
         description: "qwen part: the --qwen-quant key to set up and bench"
@@ -59,6 +62,7 @@ jobs:
           CORES: ${{ github.event.inputs.cores }}
           OFFLINE: ${{ github.event.inputs.offline }}
           TUNE_REF: ${{ github.event.inputs.tune_ref }}
+          WITH_REF: ${{ github.event.inputs.with_ref }}
           QWEN_QUANT: ${{ github.event.inputs.qwen_quant }}
         run: |
           OUT="$HOME/gpu-out/${{ github.run_id }}"
