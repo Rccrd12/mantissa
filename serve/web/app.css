@@ -339,7 +339,7 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .compact-run { display: flex; align-items: center; gap: 8px; font-size: var(--st-fs-md); color: var(--st-ink-muted); }
 
 /* the reasoning (trace.js): a bar a step, as tall as the step is long, a hollow coral square at a tool call.  Closed, a
-   capsule with small bars; live or opened, a card: one row with its bars, and the text scrolling under it */
+   capsule; live or opened, a card: one row with its bars, and the text scrolling under it */
 .think { --bar: color-mix(in srgb, var(--st-ink-muted) 55%, var(--st-card)); align-self: stretch; min-width: 0; }
 .think[hidden] { display: none; }
 .think[data-state="wait"], .think[data-state="cap"] { display: flex; }
@@ -355,10 +355,6 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .think-cap:focus-visible, .think-head__act:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--st-focus); }
 .think-cap .chev { flex: none; color: var(--st-ink-muted); transform: rotate(-90deg); margin-left: -3px; }
 .think-cap__title { overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
-.trace-mini { flex: none; display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; }
-.trace-mini i { width: 3px; border-radius: 1px; background: var(--bar, var(--st-ink-muted)); }
-.trace-mini i.is-tool, .trace-mini i.is-now { background: var(--st-accent); }
-.trace-mini i.is-tool { height: 4px; }
 /* (waiting for the model or the prompt: words alone, a shade passing over them - moved, never painted again) */
 .think-cap.is-wait { position: relative; height: 32px; padding: 0; border: 0; border-radius: 0; overflow: hidden; cursor: default; color: var(--st-ink); }
 .think-cap.is-wait:hover { background: transparent; }

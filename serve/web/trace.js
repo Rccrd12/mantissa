@@ -3,7 +3,7 @@
 // the bars, the one being written in coral, and the counts, over four lines of text that follow the last one.  The reader
 // can scroll back up to the first word, or click a bar to read that step: the text then stays where they are, and if the
 // thinking ends meanwhile the card stays open under their eyes until they close it.
-// Afterwards a capsule: the same bars, smaller, and "Thought for 4 min"; opened, the same card with more lines.
+// Afterwards a capsule, "Thought for 4 min"; opened, the same card with more lines.
 // The page's work is kept small while the engine works on the same CPU: painted in place (chat-view.js' Answer), its rows
 // and bars kept and patched, so a frame of a live answer touches a text node or two; the whole reasoning, which runs to
 // hundreds of steps on a long think, is drawn only while the reader is back in it.
@@ -318,10 +318,7 @@ const toolRow = (m, k) => {
 // ------------------------------------------------------------------ the bars
 // 16 at most, so they stay one short row: past that each stands for two steps, then four...
 const MOST = 16;
-// the capsule's
-const miniHtml = (items) => `<span class="trace-mini" aria-hidden="true">${barsOf(items, MOST).map((b) =>
-  b.len == null ? `<i class="is-tool"></i>` : `<i style="height:${Math.round(4 + 10 * riseOf(b.len))}px"></i>`).join("")}</span>`;
-// The card's: a button each, kept and patched in place, so a press and its release always meet the same one
+// A button each, kept and patched in place, so a press and its release always meet the same one
 function paintBars(el, items, live) {
   const box = el._bars, bars = barsOf(items, MOST);
   el._each = bars.length ? bars[0].n : 1;
@@ -519,7 +516,7 @@ export function paintTrace(el, m, o, ph) {
                                t ? `${ktok(t)} tokens` : null, speed(rate)].filter(Boolean).join(" · ");
 
   if (state === "cap") {
-    const h = `${miniHtml(items)}<span class="think-cap__title">${esc(done)}</span>${ico("chevron", "chev")}`;
+    const h = `<span class="think-cap__title">${esc(done)}</span>${ico("chevron", "chev")}`;
     if (cap._h !== h) {
       cap._h = h;
       cap.innerHTML = h;
