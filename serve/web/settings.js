@@ -169,16 +169,17 @@ const Mini = ({k, cut}) => html`<span class=${`mini mini--${k}${cut ? " mini--cu
   <span class="mini__side"><i></i><i></i></span><span class="mini__page"><i></i><i></i><i class="mini__send"></i></span></span>`;
 const Thumb = ({k}) => html`<span class="thumb">${k === "system" ? html`<${Mini} k="dark"/><${Mini} k="light" cut/>` : html`<${Mini} k=${k}/>`}</span>`;
 // "Show thinking as it's written", before and after: what a chat shows while the model thinks, and once it answers
-// (after: the chat's own capsule, trace.js - its bulb, the fixed bar with a tool call's tick)
+// (trace.js: a bar a step, coral the one being written and a tool call)
+const Trace = () => html`<span class="tprev__bars"><i style="height:7px"></i><i style="height:12px"></i><i class="is-on" style="height:4px"></i><i style="height:9px"></i>
+  <i class="is-on" style="height:11px"></i></span>`;
 const ThinkPreview = ({on}) => html`<div class="tprev" aria-hidden="true">
   <div class="tprev__row"><span class="tprev__when">While it thinks</span>
-    ${on ? html`<span class="tprev__live"><i></i>Thinking<b class="num">2.1 s</b></span>
+    ${on ? html`<span class="tprev__live">Thinking<b class="num">2.1 s</b><${Trace}/></span>
         <span class="tprev__text">The file has headers: use <code>DictReader</code> and skip the columns that aren't numbers<span class="tprev__caret"></span></span>`
-      : html`<span class="tprev__fold"><i></i>Thinking<b class="num">2.1 s</b><${Icon} name="chevron-right" sm/></span>
-        <span class="tprev__text tprev__text--off">Folded: open it to read along</span>`}</div>
+      : html`<span class="tprev__live">Thinking<b class="num">2.1 s</b><${Trace}/></span>
+        <span class="tprev__text tprev__text--off">Only its steps show until you click one.</span>`}</div>
   <div class="tprev__row"><span class="tprev__when">Once the answer starts</span>
-    <span class="tprev__fold tprev__fold--cap"><${Icon} name="thinking" sm cls="tprev__ico"/>Thought for <b class="num">3.9 s</b>
-      <span class="trace-marks"><i></i><b></b><i></i><i></i><i></i></span><${Icon} name="chevron-right" sm/></span>
+    <span class="tprev__fold">Thought for 3.9 s<${Icon} name="chevron-right" sm/></span>
     <span class="tprev__text tprev__text--a">The standard library's <code>csv</code> module is enough.</span></div></div>`;
 // a shortcut as keycaps, one a key
 const Keys = ({k}) => html`<span class="keys">${k.split(" ").map((x) => html`<${Kbd} k=${x}/>`)}</span>`;

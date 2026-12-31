@@ -344,15 +344,15 @@ class Answer extends Component {
     super();
     this.sig = "";
     this.paint = () => this.update(this.props, true);
-    // the reasoning's box: open it, close it, hide the live steps, open a folded run - and the keyboard follows
+    // the reasoning's box: open it, close it, hide the live text, follow it again - and the keyboard follows
     // (the first stretch's box above the text, a later one's in it)
     this.onThink = (e) => {
       const el = e.target.closest(".think");
       if (!el) return false;
       const to = traceClick(e, this.props.m, el);
-      if (to === null && !e.target.closest("[data-run]")) return true;
+      if (to === null) return true;
       this.paint();
-      const f = to && el.querySelector(to);
+      const f = el.querySelector(to);
       if (f) f.focus({preventScroll: true});
       return true;
     };
@@ -514,7 +514,9 @@ class Answer extends Component {
       reading: reading ? {tokens: live.prompt_total || live.prompt_tokens,
         pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null,
       // (a message sent with the model unloaded waits for its load: that, not the prompt, is what it waits for)
-      loading: streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null});
+      loading: streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null,
+      // (its reader is back in the reasoning: the chat doesn't follow the answer down and take it away from them)
+      stay: () => { chatView.follow = false; }});
     const state = paintTrace(this.det, m, o(phases[0]), phases[0]);
     const body = this.body;
     const thinking = state === "live" || state === "wait";

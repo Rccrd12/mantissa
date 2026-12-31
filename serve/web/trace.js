@@ -1,12 +1,14 @@
-// serve/web/trace.js - an answer's reasoning as a trace: its steps (a paragraph each) on a vertical rail, the MCP tool
-// calls it made as square nodes where it made them.  While the model thinks, a live card of one fixed height: its clock,
-// and its last steps scrolling inside it, the one being written at the bottom - never the whole list, which runs to
-// hundreds of steps on a long think.
-// Afterwards a capsule: "Thought for 4 min", at most 8 marks standing for the whole reasoning (a square at a tool call),
-// and the true numbers; opened, the trace - its first and last steps, each tool call with the steps around it, and the
-// runs in between folded into one row that opens the whole run at once.  Painted in place (chat-view.js' Answer), its rows
-// kept and patched by key: a frame of a live answer touches a text node or two, not the list.
+// serve/web/trace.js - an answer's reasoning as a trace: a bar a step (steps.js: what a step is), as tall as the step is
+// long, a small hollow square where it called a tool.  While the model thinks, a small live card: one row with its clock,
+// the bars, the one being written in coral, and the counts, over four lines of text that follow the last one.  The reader
+// can scroll back up to the first word, or click a bar to read that step: the text then stays where they are, and if the
+// thinking ends meanwhile the card stays open under their eyes until they close it.
+// Afterwards a capsule, "Thought for 4 min"; opened, the same card with more lines.
+// The page's work is kept small while the engine works on the same CPU: painted in place (chat-view.js' Answer), its rows
+// and bars kept and patched, so a frame of a live answer touches a text node or two; the whole reasoning, which runs to
+// hundreds of steps on a long think, is drawn only while the reader is back in it.
 import {SPRITE, esc, fmt} from "./lib.js";
+import {barsOf, cutSteps, riseOf, titleOf} from "./steps.js";
 
 const ico = (name, cls = "") => `<svg class="st-icon st-icon--sm${cls ? ` ${cls}` : ""}" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
 // a count as the trace says it: 940, 12.4K, 312K
@@ -234,70 +236,38 @@ const phaseTools = (m, ph) => (m.tools || []).map((t, k) => [t, k]).filter(([t, 
 const openPhase = (m, ph) => ph.last && !(m.text || "").slice(ph.at).trim();
 
 // ------------------------------------------------------------------ the steps
-// The reasoning cut into steps: a paragraph each (a blank line ends one), and a paragraph past 1,200 characters cut at its
-// next line break, so a model that never leaves a blank line still reads as steps.  Kept per message and carried on as
-// the reasoning grows: only the paragraph being written is scanned again.
-const CUT = 1200, CACHE = new WeakMap();
+// The reasoning cut into steps (steps.js), kept per message and carried on as it grows: only the step being written is
+// read again.  A tool call ends a step, and so does the start of another stretch.
+const CACHE = new WeakMap();
 function stepsOf(m) {
-  const r = m.reasoning || "";
+  const r = m.reasoning || "", stops = (m.tools || []).map((t) => t.rat || 0).concat((m.phases || []).map((p) => p.r));
   let c = CACHE.get(m);
-  if (!c || r.length < c.len) CACHE.set(m, c = {len: 0, from: 0, steps: []});
-  if (r.length === c.len) return c;
-  const close = (a, b) => {
-    for (;;) {
-      while (a < b && /\s/.test(r[a])) a++;
-      let e = b;
-      while (e > a && /\s/.test(r[e - 1])) e--;
-      if (e <= a) return;
-      const nl = e - a > CUT ? r.indexOf("\n", a + CUT) : -1;
-      if (nl < 0 || nl >= e) { c.steps.push([a, e]); return; }
-      c.steps.push([a, nl]);
-      a = nl + 1;
-    }
-  };
-  const re = /\n[ \t]*\n\s*/g;
-  re.lastIndex = c.from;
-  let x;
-  while ((x = re.exec(r))) { close(c.from, x.index); c.from = x.index + x[0].length; }
-  // the paragraph still open: its finished part (cut at its line breaks past 1,200 characters) becomes steps too
-  for (;;) {
-    let a = c.from;
-    while (a < r.length && /\s/.test(r[a])) a++;
-    const nl = r.length - a > CUT ? r.indexOf("\n", a + CUT) : -1;
-    if (nl < 0) break;
-    close(a, nl);
-    c.from = nl + 1;
-  }
-  c.len = r.length;
+  if (!c || r.length < c.len) CACHE.set(m, c = {len: 0, stops: 0, from: 0, steps: []});
+  if (r.length === c.len && stops.length === c.stops) return c;
+  const x = cutSteps(r, c.from, stops.sort((a, b) => a - b));
+  c.steps.push(...x.steps);
+  Object.assign(c, {len: r.length, stops: stops.length, from: x.from});
   return c;
 }
-// the trace's items in order: [kind, ...] - ["s", start, end] a step (the last one open while it streams), ["t", k] a tool
+// a stretch's items in order: {s, e, len, no, open} a step (its characters, its number; the last one open while it is
+// written), {tool, k, no} a tool call after step `no`
 function itemsOf(m, ph) {
-  const c = stepsOf(m), r = m.reasoning || "", all = c.steps.slice();
-  let a = c.from;
-  while (a < r.length && /\s/.test(r[a])) a++;
-  if (a < r.length) all.push([a, r.length, true]);
-  // (this stretch's steps: a paragraph across its start or end cut there)
-  const steps = [];
-  for (const [s, e, open] of all) {
-    let x = Math.max(s, ph.r0), y = Math.min(e, ph.r1);
-    while (x < y && /\s/.test(r[x])) x++;
-    while (y > x && /\s/.test(r[y - 1])) y--;
-    if (y > x) steps.push([x, y, open && y === e]);
-  }
+  const c = stepsOf(m), r = m.reasoning || "", out = [];
   const tools = phaseTools(m, ph).filter(([t]) => !t.plan);   // (the plan: its card)
-  const out = [];
-  let ti = 0;
-  for (const s of steps) {
-    while (ti < tools.length && (tools[ti][0].rat || 0) <= s[0]) out.push(["t", tools[ti++][1]]);
-    out.push(["s", s[0], s[1], !!s[2]]);
-  }
-  while (ti < tools.length) out.push(["t", tools[ti++][1]]);
+  let ti = 0, no = 0;
+  const step = (s, e, open) => {
+    if (s < ph.r0 || s >= ph.r1) return;
+    while (ti < tools.length && (tools[ti][0].rat || 0) <= s) out.push({tool: true, k: tools[ti++][1], no});
+    out.push({s, e, len: e - s, no: ++no, open});
+  };
+  for (const [s, e] of c.steps) step(s, e, false);
+  if (c.from < r.length) step(c.from, r.trimEnd().length, true);
+  while (ti < tools.length) out.push({tool: true, k: tools[ti++][1], no});
   return out;
 }
 
 // ------------------------------------------------------------------ rows, kept by key
-// rows: [{key, sig, html, text}] - a row whose key and sig are the same stays as it is (its text node patched if it
+// rows: [{key, sig, html, text, run}] - a row whose key and sig are the same stays as it is (its text node patched if it
 // changed), any other is built from its html; then they are put in order
 function sync(box, rows) {
   const old = new Map();
@@ -316,8 +286,7 @@ function sync(box, rows) {
     }
     old.delete(r.key);
     if (r.text != null) {
-      const p = el.querySelector(".trace-text");
-      if (p.textContent !== r.text) p.textContent = r.text;
+      if (el._text !== r.text) { el._text = r.text; paragraphs(el, r.text); }
     }
     if (r.run != null) {                           // (a tool running: its time ticks on, the row kept)
       const p = el.querySelector(".tool__run");
@@ -329,220 +298,294 @@ function sync(box, rows) {
   }
   for (const e of old.values()) e.remove();
 }
-const stepRow = (key, cls, text) => ({key, sig: cls, text,
-  html: `<div class="trace-row trace-step ${cls}" role="listitem"><span class="trace-node"><i></i></span><div class="trace-text"></div></div>`});
+// a step's text, a <p> a paragraph (short ones are part of the step after them): only the one that grew is written again
+function paragraphs(el, text) {
+  const parts = text.split(/\n[ \t]*\n\s*/);
+  while (el.children.length > parts.length) el.lastChild.remove();
+  parts.forEach((t, i) => {
+    const p = el.children[i] || el.appendChild(document.createElement("p"));
+    if (p.textContent !== t) p.textContent = t;
+  });
+}
+const stepRow = (x, r) => ({key: `s${x.s}`, sig: "s", text: r.slice(x.s, x.e), html: `<div class="trace-step"></div>`});
 const toolRow = (m, k) => {
   const t = m.tools[k];
   return {key: `t${k}`, sig: `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}${t.ms}${JSON.stringify(t.arguments || "").length}`,
-          html: `<div class="trace-row trace-tool" role="listitem"><span class="trace-node"><span class="trace-sq">${ico("tool")}</span></span>${toolHtml(t, k)}</div>`,
+          html: `<div class="trace-tool">${toolHtml(t, k)}</div>`,
           run: t.state === "running" && !(t.ask && !t.ask.running) ? runningText(t) : null};
 };
 
-// ------------------------------------------------------------------ the marks: the whole reasoning in at most 8 signs
-// a dot a step and a coral square a tool call, in order, while they fit; past 8 the reasoning is cut into 8 equal
-// stretches by its characters, a dot each, a square where a tool call was made in it - 300 tokens or 30,000, 8 signs
-const MARKS = 8;
-function barHtml(m, ph) {
-  const items = itemsOf(m, ph);
-  let marks;
-  if (items.length <= MARKS) marks = items.map((x) => x[0] === "t");
-  else {
-    const len = ph.r1 - ph.r0 || 1;
-    marks = new Array(MARKS).fill(false);
-    for (const [t] of phaseTools(m, ph))
-      marks[Math.min(MARKS - 1, Math.max(0, Math.floor((MARKS * ((t.rat || 0) - ph.r0)) / len)))] = true;
+// ------------------------------------------------------------------ the bars
+// 16 at most, so they stay one short row: past that each stands for two steps, then four...
+const MOST = 16;
+// A button each, kept and patched in place, so a press and its release always meet the same one
+function paintBars(el, items, live) {
+  const box = el._bars, bars = barsOf(items, MOST);
+  el._each = bars.length ? bars[0].n : 1;
+  while (box.children.length > bars.length) box.lastChild.remove();
+  bars.forEach((b, i) => {
+    let btn = box.children[i];
+    if (!btn) {
+      btn = box.appendChild(document.createElement("button"));
+      btn.type = "button";
+      btn.className = "trace-bar";
+      btn.tabIndex = i === (box._tab || 0) ? 0 : -1;
+      btn.appendChild(document.createElement("i"));
+    }
+    const now = live && i === bars.length - 1, one = b.len == null;
+    const h = one ? 7 : Math.round(4 + 14 * riseOf(b.len)), sig = `${b.at} ${b.n} ${b.tool} ${now}`;
+    if (btn._h !== h) { btn._h = h; btn.firstChild.style.height = `${h}px`; }
+    if (btn._sig === sig) return;
+    btn._sig = sig;
+    btn._bar = b;
+    btn.classList.toggle("is-tool", one);
+    btn.classList.toggle("has-tool", b.tool && !one);
+    btn.classList.toggle("is-now", now);
+    btn.setAttribute("aria-label", now && !one ? "The step being written" : barName(el, b));
+  });
+  if ((box._tab || 0) >= bars.length) tabTo(box, 0);
+}
+const tabTo = (box, i) => {
+  if (box.children[box._tab || 0]) box.children[box._tab || 0].tabIndex = -1;
+  box._tab = i;
+  if (box.children[i]) box.children[i].tabIndex = 0;
+};
+// what a bar, or the step being read, is called: "Step 12: Nested intervals are the usual bug.", "Steps 21 to 24: ..."
+function barName(el, {at, n}) {
+  const m = el._m, part = el._items.slice(at, at + n), steps = part.filter((x) => !x.tool);
+  if (!steps.length) { const t = m.tools[part[0].k]; return `Tool call: ${t.tool || t.name || "tool"}`; }
+  const a = steps[0], b = steps[steps.length - 1];
+  return `${a === b ? `Step ${fmt(a.no)}` : `Steps ${fmt(a.no)} to ${fmt(b.no)}`}: ${titleOf(m.reasoning.slice(a.s, a.e))}`;
+}
+// Which step is being read: its text and its bar in ink, and its name where the counts were (a bar under the pointer, or
+// the keyboard's, comes first there).  While the text follows the last line, the step being written.
+function paintPlace(el) {
+  const box = el._bars, rail = el._rail, items = el._items, last = items.length - 1;
+  const at = rail._follow ? null : rail._at, live = el.dataset.state === "live";
+  const row = at != null ? rail.children[at] : rail._follow && live ? rail.lastChild : null;
+  if (rail._on !== row) {
+    if (rail._on) rail._on.classList.remove("is-at");
+    if (row) row.classList.add("is-at");
+    rail._on = row;
   }
-  return `<span class="trace-marks" aria-hidden="true">${marks.map((t) => t ? "<b></b>" : "<i></i>").join("")}</span>`;
+  // (the caret, on the step being written)
+  const pen = live && last >= 0 && items[last].open && !el._reading ? rail.lastChild : null;
+  if (rail._pen !== pen) {
+    if (rail._pen) rail._pen.classList.remove("is-now");
+    if (pen) pen.classList.add("is-now");
+    rail._pen = pen;
+  }
+  const on = at != null ? box.children[Math.floor(at / el._each)] : null;
+  if (box._on !== on) {
+    if (box._on) box._on.classList.remove("is-at");
+    if (on) on.classList.add("is-at");
+    box._on = on;
+  }
+  const tip = box._tip && box._tip.isConnected ? box._tip : null;
+  const text = tip ? barName(el, tip._bar) : at != null && items[at] ? barName(el, {at, n: 1}) : el._counts;
+  put(el._line, text);
+  el.lastChild.classList.toggle("is-back", live && !rail._follow);
 }
 
-// the thinking level the answer was asked with: Gauge's needle (ui.js), as markup
-const NEEDLE = {none: -70, auto: -47, minimal: -47, low: -25, medium: 0, on: 25, high: 25, xhigh: 47, max: 70};
-const levelHtml = (lv) => lv ? `<span class="think-lv"><svg class="gauge" viewBox="0 0 24 24" fill="none" stroke="currentColor" ` +
-  `stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.34 19a10 10 0 1 1 17.32 0"/>` +
-  `<path d="M12 14V8.5" transform="rotate(${NEEDLE[lv.id] ?? 25} 12 14)"/></svg>${esc(lv.name)}</span>` : "";
-
 // ------------------------------------------------------------------ the whole of it
-// The reader's choices for each stretch of an answer's reasoning (open, the live card's steps hidden, the runs opened),
-// for this visit
+// The reader's choices for each stretch of an answer's reasoning (open, the live card's text hidden), for this visit; kept:
+// the thinking ended while they were back in it, so the card keeps its height until they close it
 const VIEW = new WeakMap();
 export const viewOf = (m, k = 0) => {
   let vs = VIEW.get(m);
   if (!vs) VIEW.set(m, vs = []);
-  return vs[k] || (vs[k] = {open: false, hide: null, runs: new Set()});
+  return vs[k] || (vs[k] = {open: false, kept: false, hide: null});
 };
-const LIVE_CHARS = 6000;              // the live card keeps about this much of the reasoning to scroll back to
+const LIVE_STEPS = 12, LIVE_CHARS = 6000;   // while it follows the last line, about how much of the reasoning is drawn
+
+const put = (e, text) => { if (e.textContent !== text) e.textContent = text; };
+
+// The box, once: the capsule, and the card with its row (the title, the clock, the bars, the counts, a button) and the text
+function build(el, m, ph) {
+  el.innerHTML = `<button type="button" class="think-cap" aria-expanded="false"></button>` +
+    `<div class="think-card"><div class="think-head"><span class="think-head__title"></span><span class="think-head__clock num"></span>` +
+    `<div class="trace-bars" role="group" aria-label="Steps of the reasoning"></div>` +
+    `<span class="trace-line num"></span><button type="button" class="think-head__act"></button></div>` +
+    `<div class="trace" role="region" aria-label="Reasoning" tabindex="0"></div></div>`;
+  const rail = el._rail = el.querySelector(".trace"), box = el._bars = el.querySelector(".trace-bars");
+  el._line = el.querySelector(".trace-line");
+  el._items = [];
+  rail._follow = true;
+  // (scrolled by the reader: up, the text stays where they are and every earlier step is drawn, before this frame shows;
+  //  back down at the end, it follows again)
+  rail.addEventListener("scroll", () => {
+    edges(rail);
+    if (Math.abs(rail.scrollTop - rail._top) < 2) return;         // (the scroll it made itself)
+    rail._top = -9;
+    const follow = el.dataset.state === "live" && rail.scrollTop + rail.clientHeight >= rail.scrollHeight - 24;
+    if (follow !== rail._follow) { rail._follow = follow; el._draw(); }
+    rail._at = rail.scrollTop < 2 && el.dataset.state === "open" ? null : placeOf(rail);
+    paintPlace(el);
+  }, {passive: true});
+  // a bar: its step's name under the pointer, a click goes there (the one being written: back to following it)
+  const barAt = (e) => e.target.closest(".trace-bar"), tip = (b) => { if (box._tip !== b) { box._tip = b; paintPlace(el); } };
+  box.addEventListener("pointerover", (e) => { if (e.pointerType === "mouse") tip(barAt(e)); });
+  box.addEventListener("pointerleave", () => tip(null));
+  box.addEventListener("focusin", (e) => { const b = barAt(e); if (b.matches(":focus-visible")) tip(b); tabTo(box, [...box.children].indexOf(b)); });
+  box.addEventListener("focusout", () => tip(null));
+  box.addEventListener("keydown", (e) => {
+    const n = box.children.length, i = box._tab || 0;
+    const to = {ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: n - 1}[e.key];
+    if (to == null || e.ctrlKey || e.metaKey || e.altKey) return;
+    e.preventDefault();
+    box.children[Math.max(0, Math.min(n - 1, to))].focus({preventScroll: true});
+  });
+  box.addEventListener("click", (e) => {
+    const b = barAt(e);
+    if (!b) return;
+    viewOf(el._m, +(el.dataset.ph || 0)).hide = false;
+    rail._follow = b.classList.contains("is-now");
+    const at = b._bar.at;
+    el._draw();
+    if (!rail._follow) {
+      rail.scrollTop = at ? rail.children[at].offsetTop - FADE : 0;
+      rail._top = rail.scrollTop;
+      rail._at = at;
+      edges(rail);
+    }
+    paintPlace(el);
+  });
+}
+const FADE = 24;                      // (the faded edge of the text, app.css: a step gone to starts under it)
+const edges = (rail) => {
+  rail.classList.toggle("is-top", rail.scrollTop < 2);
+  rail.classList.toggle("is-end", rail.scrollTop + rail.clientHeight >= rail.scrollHeight - 2);
+};
+// the row being read: the one under a line near the top, which slides to the bottom over the last screenful, so the last
+// rows get their turn too
+function placeOf(rail) {
+  const h = rail.clientHeight, max = rail.scrollHeight - h, span = Math.min(max, h) || 1;
+  const y = rail.scrollTop + 40 + (h - 40) * Math.max(0, (rail.scrollTop - max + span) / span);
+  let a = 0, b = rail.children.length - 1;
+  while (a < b) { const c = (a + b + 1) >> 1; if (rail.children[c].offsetTop <= y) a = c; else b = c - 1; }
+  return a;
+}
 
 // el: a .think box, ph: the stretch it shows (phasesOf).  o: {streaming, level ({id, name} or null), live ({tokens, rate, secs} while it thinks),
-// reading ({tokens, pct} while the prompt is read), loading ({pct} while the model loads for it), show (P.show: the live card's steps shown by default)}.
+// reading ({tokens, pct} while the prompt is read), loading ({pct} while the model loads for it), show (P.show: the live card's text shown by default),
+// stay (called once, when the thinking ends under a reader back in its card)}.
 // Returns the state it drew: "", "wait", "live", "cap" or "open".
 export function paintTrace(el, m, o, ph) {
   const v = viewOf(m, ph.k), mine = phaseTools(m, ph), hasTools = mine.length > 0;
-  const thinking = o.streaming && openPhase(m, ph) && !m.error;
-  // (stopped in this stretch, before it wrote anything after it)
-  const stopped = !!m.stopped && openPhase(m, ph);
+  const now = openPhase(m, ph), thinking = o.streaming && now && !m.error;
+  if (!el._rail) build(el, m, ph);
+  const cap = el.firstChild, card = el.lastChild, head = card.firstChild, rail = el._rail, was = el.dataset.state;
+  if (!thinking && was === "live" && !rail._follow && !card.classList.contains("is-hidden")) {
+    v.open = v.kept = true;
+    if (o.stay) o.stay();
+  }
   const state = ph.r1 <= ph.r0 && !hasTools ? (thinking && ph.k === 0 && !(m.tools || []).length ? "wait" : "")
     : thinking ? "live" : v.open ? "open" : "cap";
-  if (!el._built) {
-    el._built = true;
-    el.innerHTML = `<button type="button" class="think-cap" aria-expanded="false"></button>` +
-      `<div class="think-card"><div class="think-head"></div><div class="trace" role="list"></div></div>`;
-    const rail = el.querySelector(".trace");
-    rail.addEventListener("scroll", () => {
-      if (Math.abs(rail.scrollTop - (rail._top || 0)) < 2) return;   // (the scroll it made itself)
-      rail._follow = rail.scrollTop + rail.clientHeight >= rail.scrollHeight - 24;
-    }, {passive: true});
-  }
   el.hidden = !state;
   el.dataset.state = state;
   if (!state) return state;
-  const cap = el.firstChild, card = el.lastChild, head = card.firstChild, rail = card.lastChild;
-  const ran = mine.filter(([t]) => t.state === "done" || t.state === "error" || t.state === "exited").length;
+
+  if (state === "wait") {
+    const r = o.reading, l = o.loading, title = l ? "Loading the model" : "Reading the prompt";
+    const nums = l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
+      : r && r.tokens ? `${fmt(r.tokens)} tokens${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
+    // (one shell while it waits, its words and numbers patched in place: drawn again at every percent, the light over them
+    //  started again each time)
+    if (cap._h !== state) { cap._h = state; cap.innerHTML = `<span class="think-cap__title"></span><span class="think-cap__nums num"></span>`; }
+    const [t, n] = cap.children;
+    put(t, title);
+    put(n, nums);
+    cap.classList.add("is-wait");
+    cap.disabled = true;
+    cap.setAttribute("aria-label", title);
+    return state;
+  }
+
+  const items = el._items = itemsOf(m, ph), r = m.reasoning || "", hide = state === "live" && (v.hide != null ? v.hide : !o.show);
+  el._m = m;
   // (the reasoning's tokens: the engine's count once the answer is done, the stream's while it is written; a stretch
   //  gets its share of them by its characters)
   const all = m.speed && m.speed.reasoning != null ? m.speed.reasoning : o.streaming && m._nr ? m._nr : null;
-  const len = (m.reasoning || "").length;
-  const rtok = all && len && (ph.r0 > 0 || ph.r1 < len) ? Math.round((all * (ph.r1 - ph.r0)) / len) : all;
+  const rtok = all && r.length && (ph.r0 > 0 || ph.r1 < r.length) ? Math.round((all * (ph.r1 - ph.r0)) / r.length) : all;
+  const secs = ph.secs != null ? secondsText(ph.secs) : null, after = secs ? ` after ${secs}` : "";
+  // (stopped or cut off in this stretch, before it wrote anything after it)
+  const done = now && m.error ? `Cut off${after}` : now && m.stopped ? `Stopped${after}` : secs ? `Thought for ${secs}` : "Thoughts";
+  const steps = items.length ? items[items.length - 1].no : 0, many = (n, what) => `${fmt(n)} ${what}${n === 1 ? "" : "s"}`;
+  const speed = (x) => x ? `${fmt(x, x < 10 ? 1 : 0)} tok/s` : null;
+  const counts = (t, rate) => [many(steps, "step"), items.length > steps ? many(items.length - steps, "tool call") : null,
+                               t ? `${ktok(t)} tokens` : null, speed(rate)].filter(Boolean).join(" · ");
 
-  if (state === "wait" || state === "cap") {
-    let h, title, nums;
-    if (state === "wait") {
-      const r = o.reading, l = o.loading;
-      title = l ? "Loading the model" : "Reading the prompt";
-      nums = l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
-        : r && r.tokens ? `${fmt(r.tokens)} tok${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
-      // (one shell while it waits, its words and numbers patched in place: drawn again at every percent, the spinner
-      //  started its turn over each time)
-      h = `<span class="spin" aria-hidden="true"></span><span class="think-cap__title"></span><span class="think-cap__nums num"></span>`;
-    } else {
-      const secs = ph.secs != null ? secondsText(ph.secs) : null;
-      title = stopped ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts";
-      nums = [rtok ? `${ktok(rtok)} tokens` : null, ran ? `${ran} tool${ran > 1 ? "s" : ""}` : null].filter(Boolean).join(" · ");
-      h = ico(stopped ? "stop" : "thinking", "think-cap__ico") + `<span class="think-cap__title"></span>` +
-          barHtml(m, ph) + `<span class="think-cap__nums num"></span>` + ico("chevron", "chev");
+  if (state === "cap") {
+    const h = `<span class="think-cap__title">${esc(done)}</span>${ico("chevron", "chev")}`;
+    if (cap._h !== h) {
+      cap._h = h;
+      cap.innerHTML = h;
+      cap.classList.remove("is-wait");
+      cap.disabled = false;
+      cap.setAttribute("aria-label", `${done}. Show the reasoning`);
     }
-    if (cap._h !== h) { cap._h = h; cap.innerHTML = h; }
-    const t = cap.querySelector(".think-cap__title"), n = cap.querySelector(".think-cap__nums");
-    if (t.textContent !== title) t.textContent = title;
-    if (n.textContent !== nums) n.textContent = nums;
-    n.hidden = !nums;
-    cap.classList.toggle("is-wait", state === "wait");
-    cap.classList.toggle("is-stopped", state === "cap" && stopped);
-    cap.disabled = state === "wait";
-    cap.setAttribute("aria-expanded", "false");
-    cap.setAttribute("aria-label", state === "wait" ? (o.loading ? "Loading the model" : "Reading the prompt")
-      : `${cap.textContent.trim()}. Show the reasoning`);
+    const title = [counts(rtok), o.level ? `Thinking ${o.level.name}` : null].filter(Boolean).join(" · ");
+    if (cap.title !== title) cap.title = title;
     return state;
   }
 
   // the card: live, or open after the fact
-  const items = itemsOf(m, ph), r = m.reasoning;
-  let h, stats;
-  if (state === "live") {
-    const L = o.live || {}, hide = v.hide != null ? v.hide : !o.show;
-    stats = [L.secs != null ? `<span>${fmt(L.secs, L.secs < 10 ? 1 : 0)} <small>s</small></span>` : "",
-                   hide && L.tokens ? `<span>${ktok(L.tokens)} <small>tok</small></span>` : "",
-                   hide && L.rate ? `<span title="Speed over the last few seconds">${fmt(L.rate, L.rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
-    // (between two rounds it reads the tools' results again: say so here too, not only in the sidebar)
-    const rd = o.reading;
-    if (rd) stats = rd.pct != null ? `<span>${fmt(rd.pct)} <small>%</small></span>` : "";
-    h = `<span class="think-pulse" aria-hidden="true"></span><span class="think-head__title">${rd ? "Reading" : "Thinking"}</span>${levelHtml(o.level)}` +
-        `<span class="think-head__stats num"></span>` +
-        `<button type="button" class="think-hide" data-think="hide" aria-expanded="${!hide}">${hide ? "Show" : "Hide"}</button>`;
-    card.classList.toggle("is-hidden", hide);
-  } else {
-    const secs = ph.secs != null ? secondsText(ph.secs) : null;
-    const rate = m.speed && m.speed.rate;
-    stats = [rtok ? `<span>${fmt(rtok)} <small>tok</small></span>` : "",
-                   rate ? `<span title="The answer's average speed">${fmt(rate, rate < 10 ? 1 : 0)} <small>tok/s</small></span>` : ""].join("");
-    h = `<button type="button" class="think-head__btn" data-think="close" aria-expanded="true">` +
-        ico(stopped ? "stop" : "thinking", "think-cap__ico") +
-        `<span class="think-head__title">${esc(stopped ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts")}</span>` +
-        barHtml(m, ph) + `<span class="think-head__stats num"></span>${levelHtml(o.level)}${ico("chevron", "chev")}</button>`;
-    card.classList.remove("is-hidden");
-  }
-  // the head is drawn again only when what it says changes, its clock and counts patched in place: drawn again every
-  // tick, its Hide / Show button was a new one between the press and the release, and the click went nowhere
-  if (head._h !== h) {
-    const had = document.activeElement && head.contains(document.activeElement) ? document.activeElement.dataset.think : null;
-    head._h = h;
-    head._stats = null;
-    head.innerHTML = h;
-    if (had) { const b = head.querySelector(`[data-think="${had}"]`); if (b) b.focus({preventScroll: true}); }
-  }
-  if (head._stats !== stats) { head._stats = stats; head.querySelector(".think-head__stats").innerHTML = stats; }
-  card.classList.toggle("is-live", state === "live");
-  if (card.classList.contains("is-hidden")) { sync(rail, []); return state; }
+  const live = state === "live", L = o.live || {}, rd = live ? o.reading : null;
+  // (between two rounds it reads the tools' results: say so here too, not only in the sidebar)
+  const [title, clock] = head.children, act = head.lastChild;
+  put(title, !live ? done : rd ? "Reading the results" : "Thinking");
+  put(clock, !live ? "" : rd ? (rd.pct != null ? `${fmt(rd.pct)}%` : "") : L.secs != null ? secondsText(L.secs) : "");
+  // (opened, a click on its title closes it too)
+  if (live) delete title.dataset.think;
+  else title.dataset.think = "close";
+  const back = live && !hide && !rail._follow;
+  act.dataset.think = !live ? "close" : back ? "live" : "hide";
+  act.setAttribute("aria-expanded", String(!hide));
+  put(act, !live ? "Close" : back ? "Back to live" : hide ? "Show" : "Hide");
+  card.classList.toggle("is-live", live);
+  card.classList.toggle("is-kept", !live && v.kept);
+  card.classList.toggle("is-hidden", hide);
+  el._reading = !!rd;
+  el._draw = () => paintTrace(el, m, o, phasesOf(m)[ph.k] || ph);
+  paintBars(el, items, live);
+  el._counts = live ? [L.tokens ? `${ktok(L.tokens)} tokens` : null, speed(L.rate)].filter(Boolean).join(" · ")
+    : counts(rtok, m.speed && m.speed.rate);
+  if (hide) { rail._follow = true; sync(rail, []); paintPlace(el); return state; }
 
-  const rows = [];
-  if (state === "live") {
-    // where it is, then its last steps in full, the one being written at the bottom: the card keeps one height (app.css)
-    // and the text scrolls inside it, following the last line - a new step, a long one, a tool call never move the page
-    const L = o.live || {}, nSteps = items.filter((x) => x[0] === "s").length;
-    let from = items.length, chars = 0;
-    while (from > 0 && items.length - from < 12 && chars < LIVE_CHARS) { const x = items[--from]; if (x[0] === "s") chars += x[2] - x[1]; }
-    rows.push({key: "sum", sig: from ? "sum" : "sum0", text: [`Step ${fmt(Math.max(1, nSteps))}`, L.tokens ? `${ktok(L.tokens)} tokens` : null,
-                                              L.rate ? `${fmt(L.rate, L.rate < 10 ? 1 : 0)} tok/s` : null].filter(Boolean).join(" · "),
-               html: `<div class="trace-row trace-sum" role="listitem"><span class="trace-node"><i></i></span><div class="trace-text num"></div></div>`});
-    items.slice(from).forEach((x, i, shown) => {
-      if (x[0] === "t") rows.push(toolRow(m, x[1]));
-      else rows.push(stepRow(`s${x[1]}`, i === shown.length - 1 && !o.reading ? "is-now" : "is-full", r.slice(x[1], x[2])));
-    });
-    if (o.reading) {
-      const rd = o.reading;
-      rows.push({key: "read", sig: "read", text: ["Reading the results", rd.tokens ? `${fmt(rd.tokens)} tok` : null,
-                                                  rd.pct != null ? `${fmt(rd.pct)}%` : null].filter(Boolean).join(" · "),
-                 html: `<div class="trace-row trace-read" role="listitem"><span class="trace-node"><span class="spin" aria-hidden="true"></span></span><div class="trace-text num"></div></div>`});
-    }
-  } else {
-    // the trace, folded: the first step, each tool call with the step before and after it, the last three steps; the runs
-    // in between one row each ("… 142 steps · ≈18.4K tokens"), each opened whole by a click
-    const n = items.length, keep = new Uint8Array(n);
-    const firstStep = items.findIndex((x) => x[0] === "s");
-    if (firstStep >= 0) keep[firstStep] = 1;
-    for (let i = Math.max(0, n - 3); i < n; i++) keep[i] = 1;
-    items.forEach((x, i) => { if (x[0] === "t") { keep[i] = 1; if (i > 0) keep[i - 1] = 1; if (i < n - 1) keep[i + 1] = 1; } });
-    const perChar = rtok && ph.r1 > ph.r0 ? rtok / (ph.r1 - ph.r0) : null;
-    const step = (x) => rows.push(stepRow(`s${x[1]}`, "is-full", r.slice(x[1], x[2])));
-    for (let i = 0; i < n;) {
-      if (keep[i]) { const x = items[i++]; if (x[0] === "t") rows.push(toolRow(m, x[1])); else step(x); continue; }
-      let j = i;
-      while (j < n && !keep[j]) j++;
-      const run = items.slice(i, j);
-      if (run.length === 1 || v.runs.has(i)) run.forEach(step);
-      else {
-        const chars = run.reduce((s, x) => s + (x[2] - x[1]), 0);
-        const label = `${fmt(run.length)} steps${perChar ? ` · ≈${ktok(Math.round(chars * perChar))} tokens` : ""}`;
-        rows.push({key: `r${i}`, sig: "r", text: label,
-                   html: `<div class="trace-row trace-run" role="listitem"><span class="trace-node"><i></i><i></i><i></i></span>` +
-                         `<button type="button" class="trace-run__btn" data-run="${i}" aria-label="Show these ${fmt(run.length)} steps">` +
-                         `<span class="trace-text num"></span>${ico("chevron", "chev")}</button></div>`});
-      }
-      i = j;
-    }
-    // (the errors, the stop and the answer being written belong to the last stretch)
-    const secs = ph.secs != null ? secondsText(ph.secs) : null;
-    const end = ph.last && m.error ? ["error", `Cut off${secs ? ` after ${secs}` : ""}`] : ph.last && m.stopped ? ["stop", `Stopped${secs ? ` after ${secs}` : ""}`]
-      : ph.last && o.streaming ? ["edit", "Writing the answer"] : ["check", `Answered${secs ? ` after ${secs}` : ""}`];
-    rows.push({key: "end", sig: end[0], text: end[1],
-               html: `<div class="trace-row trace-end is-${end[0]}" role="listitem"><span class="trace-node"><span class="trace-end__dot">${ico(end[0])}</span></span><div class="trace-text"></div></div>`});
+  // its steps.  Live, the text follows the last line inside a box of one height - a new step, a long one, a tool call never
+  // move the page - and only the last ones are drawn.  With the reader back in it, or opened, every step from the first
+  const opened = !live && was !== "open" && (was !== "live" || rail._follow);      // (at its first line)
+  if (opened) rail._at = null;
+  if (!live) rail._follow = false;
+  let from = 0, hold = null;
+  if (rail._follow) {
+    let chars = 0;
+    for (from = items.length; from > 0 && items.length - from < LIVE_STEPS && chars < LIVE_CHARS;) chars += items[--from].len || 0;
+  } else if (rail._cut && rail.firstChild) {
+    // (the earlier steps come in above: what the reader is on stays where it is)
+    hold = {row: rail.firstChild, top: rail.firstChild.getBoundingClientRect().top};
   }
-  sync(rail, rows);
-  // (live, the box follows the last line - unless the reader scrolled up in it, until they scroll back down)
-  if (state === "live") { if (rail._follow !== false) { rail.scrollTop = rail.scrollHeight; rail._top = rail.scrollTop; } }
-  else rail._follow = true;
+  rail._cut = from > 0;
+  sync(rail, items.slice(from).map((x) => x.tool ? toolRow(m, x.k) : stepRow(x, r)));
+  if (rail._follow) { rail.scrollTop = rail.scrollHeight; rail._top = rail.scrollTop; }
+  else if (hold) {
+    const by = hold.row.getBoundingClientRect().top - hold.top;
+    if (Math.abs(by) >= 1) rail.scrollTop += by;
+  } else if (opened) rail.scrollTop = rail._top = 0;
+  edges(rail);
+  paintPlace(el);
   return state;
 }
-// a click inside the reasoning's box: open or close it, hide the live steps, open a folded run.  Returns where the
-// keyboard goes next (a selector in the box), or null when the click was not one of these.
+// a click inside the reasoning's box: open or close it, hide the live text, follow it again.  Returns where the keyboard
+// goes next (a selector in the box), or null when the click was not one of these.
 export function traceClick(e, m, el) {
-  const v = viewOf(m, +(el.dataset.ph || 0)), b = e.target.closest("[data-think], [data-run], .think-cap");
+  const v = viewOf(m, +(el.dataset.ph || 0)), b = e.target.closest("[data-think], .think-cap");
   if (!b || !el.contains(b)) return null;
-  if (b.classList.contains("think-cap")) { v.open = true; return "[data-think=close]"; }
-  if (b.dataset.think === "close") { v.open = false; return ".think-cap"; }
-  if (b.dataset.think === "hide") { v.hide = !b.closest(".think-card").classList.contains("is-hidden"); return "[data-think=hide]"; }
-  const i = +b.dataset.run;
-  v.runs.add(i);
-  return null;
+  if (b.classList.contains("think-cap")) { v.open = true; return ".think-head__act"; }
+  if (b.dataset.think === "close") { v.open = v.kept = false; return ".think-cap"; }
+  if (b.dataset.think === "live") { el._rail._follow = true; return ".think-head__act"; }
+  v.hide = !b.closest(".think-card").classList.contains("is-hidden");
+  return ".think-head__act";
 }
 // an error under the answer (the text already written stays above it): what happened, when, Try again and Copy error
 export function errorHtml(m, retry) {
