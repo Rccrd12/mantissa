@@ -10,7 +10,8 @@ measured on (RTX 5070 Laptop, Core Ultra 9 285H, 32 GB), a guess on another PC. 
                     the other kept only when it beats both by more than DRAFT_MARGIN, for sure.  On an RTX 30 card
                     (sm_86) DFlash 2's block can cost more than it saves.
     --pool-workers  the CPU threads that compute experts.  Every physical core is not always best: on hybrid CPUs the
-                    efficiency cores can make the whole window wait for them.
+                    efficiency cores can make the whole window wait for them, and on a Ryzen 9 the threads of one L3
+                    wait for the other's.
   Gemma 4 (mantissa-gemma4)
     the CPU lane    on, or off (--cpu-threads 0): whether an expert missing from VRAM is computed by the CPU or copied
                     to the GPU.  It depends on the quant's types and on the CPU: a gain on UD-Q6_K, a loss on UD-Q2_K_XL
@@ -24,7 +25,9 @@ Decode speed only: the prompt path streams every expert whatever these settings 
 
 Single measurements are noisy by 10-15% on a laptop (measured on an RTX 5070 Laptop: the GPU at its power limit moves
 its clock by hundreds of MHz, the adaptive expert tier keeps learning, greedy decoding does not always give the same
-text, so the drafts accepted change), and a code prompt decodes much faster than prose.  So every value is measured
+text, so the drafts accepted change), and a code prompt decodes much faster than prose.  Two starts of the engine differ
+by up to 10% too, so the best thread count is started and measured again, with the default beside it, before it is kept.
+So every value is measured
 right beside the default, prompt by prompt (the two alternate which goes first from one prompt to the next, so a
 GPU clock that drifts or an expert cache that warms up favours neither), and the best one is kept only when it beats
 the default in each of CONFIRM_ROUNDS more pairs and by more than MIN_GAIN overall, for sure.
@@ -85,12 +88,19 @@ def with_arg(args: list[str], flag: str, value: str | None) -> list[str]:
     return out
 
 
-def worker_candidates(default: int) -> list[int]:
-    """The engine's own count, and fewer: two thirds and a half (at least 2), without repeats."""
+def worker_candidates(default: int, near: int = 0) -> list[int]:
+    """The engine's own count, and fewer: two thirds and a half (at least 2), without repeats.  `near`: the threads that
+    fit on the CPU's fast cores, or on one of its two L3s (the engine's INFO pool_near; 0: neither), in place of the
+    nearest of the two: a Ryzen 9 7900 tries 11, 7 and 5, where its half was 6, one thread over on the other L3."""
     c = [default]
     for w in (round(default * 2 / 3), round(default / 2)):
         if w >= 2 and w not in c:
             c.append(w)
+    if 2 <= near < default and near not in c:
+        less = c[1:]
+        if less:
+            less.remove(min(less, key=lambda w: (abs(w - near), w)))
+        c = [default, *sorted([*less, near], reverse=True)]
     return c
 
 
@@ -166,7 +176,8 @@ def estimate_s(family: str, tok_s: float | None, load_s: float | None, drafter: 
     when it can't say (llama.cpp's depends on what is on the GPU)."""
     if not tok_s or not load_s or family not in ("qwen", "gemma4", "ik2", "mistral5"):
         return None
-    threads, starts = 4 * 3, 1 + 4 + 1                  # (three thread counts and the default again; the model back)
+    # three thread counts and the default again; the model back (a count that wins takes two starts more, to confirm it)
+    threads, starts = 4 * 3, 1 + 4 + 1
     rounds = threads
     if family not in ("ik2", "mistral5"):
         values = len(PCIE_FRACS) - 1 if family == "qwen" else 1 + len(GEMMA_MTP_MIN_PS) - 1
@@ -230,8 +241,9 @@ class Plan:
     the setting that needs a restart per value (the CPU threads)."""
 
     def __init__(self, family: str, knobs: list[Knob], restart_flag: str | None = None, restart_default: int | None = None,
-                 restart_label: str = "CPU threads", restart_if=None):
+                 restart_label: str = "CPU threads", restart_if=None, restart_near: int = 0):
         self.family, self.knobs = family, knobs
+        self.restart_near = restart_near                # worker_candidates' near
         self.restart_flag, self.restart_default, self.restart_label = restart_flag, restart_default, restart_label
         self.restart_if = restart_if or (lambda chosen: True)
 
@@ -265,7 +277,8 @@ def plan_for(family: str, info: dict) -> Plan:
         return Plan(family, [], "--cpu-threads", int(_num(info, "cpu_threads", 0)) or None)
     knobs = [Knob("pcie_frac", "PCIe share", _num(info, "pcie_frac", 0.55), PCIE_FRACS,
                   lambda v: {"--pcie-frac": f"{v:.2f}"})]
-    return Plan("qwen", knobs, "--pool-workers", int(_num(info, "pool_workers", 0)) or None, "CPU workers")
+    return Plan("qwen", knobs, "--pool-workers", int(_num(info, "pool_workers", 0)) or None, "CPU workers",
+                restart_near=int(_num(info, "pool_near", 0)))
 
 
 def drafter_alternative(cfg: dict) -> dict | None:
@@ -381,7 +394,8 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
             cancel: threading.Event | None = None, drafter: dict | None = None) -> dict:
     """Every value is measured against the default right beside it, prompt by prompt; the best is confirmed in
     CONFIRM_ROUNDS more pairs (alternating which goes first) and kept only when it wins every one of them and its
-    gain is sure (sure_gain).  With a `budget_s`, values that would not leave the time to confirm are not tried, and what
+    gain is sure (sure_gain).  A thread count needs a start of its own: the best is started once more, the default after
+    it, and kept only when it wins again by more than MIN_GAIN; one that does not run is left out.  With a `budget_s`, values that would not leave the time to confirm are not tried, and what
     was not confirmed stays default.  When `cancel` is set, stops cleanly and raises Cancelled.  `drafter`
     (drafter_alternative's): the other drafter measured first, by restart, between two runs of the current one; the
     knobs are then measured with the drafter kept.  The result's "draft" names the other drafter when it is kept, else
@@ -534,7 +548,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
 
     # Build the complete step plan now that the engine reported its knobs and worker count
     d_w = plan.restart_default
-    w_cands = worker_candidates(d_w) if (plan.restart_flag and d_w) else []
+    w_cands = worker_candidates(d_w, plan.restart_near) if (plan.restart_flag and d_w) else []
     has_threads = bool(plan.restart_flag and d_w and len(w_cands) > 1)
     steps[0].update(state="done", detail=None, elapsed_s=round(load_s_est[0]), result="Done")
     del steps[1:]
@@ -573,7 +587,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
     steps += ks
     total_units += ku
     if has_threads:
-        w_runs = len(w_cands) + 1                      # each candidate + default measured again at the end
+        w_runs = len(w_cands) + 1 + 2                  # each candidate, the default again, then the best and the default
         w_units = w_runs * 3                           # 1 warm-up + 2 measured rates() per worker run
         w_str = " / ".join(str(w) for w in w_cands)
         steps.append({"id": "threads", "label": f"Test {plan.restart_label} ({w_str})", "state": "wait",
@@ -807,12 +821,12 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
         if chosen[knob.key] != knob.default:
             settings.update(knob.flags(chosen[knob.key]))
     # 3. fewer CPU threads (a restart each), with the chosen settings; the default is measured first and last, and a
-    # count is kept only when it beats both by more than MIN_GAIN, for sure (a restart's cache and clocks are never the
-    # same)
+    # count is kept only when it beats both by more than MIN_GAIN, for sure, and then once more, started again with the
+    # default after it (a restart's cache and clocks are never the same)
     st_t = _step("threads")
     w_seq = w_cands + [d_w]
     if has_threads and plan.restart_if(chosen):
-        while len(w_seq) > 2 and not room(3 * len(w_seq), len(w_seq)):   # (fewer counts; one alone says nothing)
+        while len(w_seq) > 2 and not room(3 * len(w_seq) + 6, len(w_seq) + 2):   # (fewer counts; one alone says nothing)
             del w_seq[-2]
             work["total_units"] -= 3
             work["total_restarts"] -= 1
@@ -823,46 +837,61 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
         for f, v in settings.items():
             tuned = with_arg(tuned, f, v)
         by_workers: dict = {}
+        failed: dict = {}                              # {count: why it did not run}
         st_t.update(label=f"Test {plan.restart_label} ({' / '.join(str(w) for w in w_seq[:-1])})",
-                    _units=3 * len(w_seq), _restarts=len(w_seq))
-        try:
-            for idx, w in enumerate(w_seq):
-                check(budget=False)
-                if 0 < idx < len(w_seq) - 1 and not room(6, 2):   # (its run and the default's second)
-                    report["out_of_time"] = report.get("out_of_time") or "threads"
-                    continue
-                if idx == len(w_seq) - 1 and len(by_workers) < 2:   # (no other count measured: nothing to compare)
-                    break
-                st_t.update(state="run", detail=f"Testing {w} {plan.restart_label} ({idx + 1} of {len(w_seq)})…",
-                            sub_frac=idx / len(w_seq))
-                emit("running")
-                say(f"  Measuring with {w} {plan.restart_label} (restarts the engine) ...")
-                t_r0 = clock()
+                    _units=3 * len(w_seq) + 6, _restarts=len(w_seq) + 2)
+
+        def run_count(w: int) -> list[float] | None:
+            """The engine started with w threads: its rates (a warm-up, then two rounds), or None when it does not run
+            (the other counts, and what is already kept, stay)."""
+            units, e = work["done_units"] + 3, None
+            t_r0 = clock()
+            try:
                 e = start_engine(with_arg(tuned, plan.restart_flag, None if w == d_w else str(w)))
                 load_s_est[0] = 0.5 * load_s_est[0] + 0.5 * max(1.0, clock() - t_r0)
+                check(budget=False)
+                sw = Session(e, ids_list, cancel=cancel)
+                timed_rates(sw)
+                emit("running")
+                r = timed_rates(sw)
+                emit("running")
+                r = r + timed_rates(sw)
+                say(f"    {w}: {statistics.median([x for x in r if x > 0] or [0.0]):.1f} tok/s")
+                return r
+            except (Cancelled, OutOfTime):
+                raise
+            except Exception as err:  # noqa: BLE001 - this count is left out
+                failed[w] = str(err)[:200]
+                say(f"    {w} {plan.restart_label} did not run ({failed[w]}): left out")
+                st_t["_done_units"] = st_t.get("_done_units", 0) + units - work["done_units"]
+                work["done_units"] = units
+                return None
+            finally:
                 work["done_restarts"] += 1
                 st_t["_done_restarts"] = st_t.get("_done_restarts", 0) + 1
-                try:
-                    check(budget=False)
-                    sw = Session(e, ids_list, cancel=cancel)
-                    timed_rates(sw)
-                    emit("running")
-                    r1 = timed_rates(sw)
-                    emit("running")
-                    r2 = timed_rates(sw)
-                    by_workers.setdefault(w, []).append(r1 + r2)
-                    w_med = statistics.median([x for x in by_workers[w][-1] if x > 0] or [0.0])
-                    if work["baseline_tok_s"] is None and w == d_w and w_med > 0:
-                        work["baseline_tok_s"] = w_med
-                        work["best_tok_s"] = w_med
-                    say(f"    {w}: {w_med:.1f} tok/s")
-                finally:
+                if e is not None:
                     close(e)
-                st_t.update(sub_frac=(idx + 1) / len(w_seq))
-                emit("running")
-        except OutOfTime:
-            report["out_of_time"] = "threads"
-            say("    out of time: the thread count stays")
+
+        for idx, w in enumerate(w_seq):
+            check(budget=False)
+            if 0 < idx < len(w_seq) - 1 and not room(12, 4):   # (its run, the default's second and the confirmation)
+                report["out_of_time"] = report.get("out_of_time") or "threads"
+                continue
+            if idx == len(w_seq) - 1 and len(by_workers) < 2:   # (no other count measured: nothing to compare)
+                break
+            st_t.update(state="run", detail=f"Testing {w} {plan.restart_label} ({idx + 1} of {len(w_seq)})…",
+                        sub_frac=idx / (len(w_seq) + 2))
+            emit("running")
+            say(f"  Measuring with {w} {plan.restart_label} (restarts the engine) ...")
+            r = run_count(w)
+            if r is None and w == d_w:                 # (nothing to compare the others with)
+                break
+            if r is not None:
+                by_workers.setdefault(w, []).append(r)
+                if work["baseline_tok_s"] is None and w == d_w and _med(r):
+                    work["baseline_tok_s"] = work["best_tok_s"] = _med(r)
+            st_t.update(sub_frac=(idx + 1) / (len(w_seq) + 2))
+            emit("running")
         dw = by_workers.get(d_w, [])
         best_w, best_g = d_w, 1.0 + MIN_GAIN
         for w, runs in by_workers.items():
@@ -873,12 +902,40 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
             if g > best_g and sure_gain(ratios(both, runs[0])):
                 best_w, best_g = w, g
             tried.append({"what": f"{plan.restart_label} {w}", "gain": round(g, 3)})
+        tried += [{"what": f"{plan.restart_label} {w}", "gain": None} for w in failed if w != d_w]
+        if best_w != d_w and not room(6, 2):
+            report["out_of_time"] = report.get("out_of_time") or "threads"
+            say("    out of time: the thread count stays")
+            best_w = d_w
+        elif best_w != d_w:
+            st_t.update(detail=f"Confirming {best_w} {plan.restart_label}…", sub_frac=len(w_seq) / (len(w_seq) + 2))
+            emit("running")
+            say(f"  Measuring {best_w} {plan.restart_label} again, and the default after it ...")
+            again = run_count(best_w)
+            d_again = run_count(d_w) if again is not None else None
+            best_g = gain(ratios(d_again, again)) if d_again is not None else 0.0
+            won = best_g > 1.0 + MIN_GAIN
+            report["threads_confirm"] = {"threads": best_w, "gain": round(best_g, 3), "kept": won}
+            for w, r in ((best_w, again), (d_w, d_again)):
+                if r is not None:
+                    by_workers[w].append(r)
+            tried.append({"what": f"{plan.restart_label} {best_w}, measured again",
+                          "gain": round(best_g, 3) if d_again is not None else None})
+            say(f"    {best_w} again: " + (f"{100 * (best_g - 1):+.1f}%" if d_again is not None else "did not run")
+                + f" -> {'kept' if won else 'not kept (the default stays)'}")
+            if not won:
+                best_w = d_w
+        else:                                          # (nothing to confirm)
+            work["total_units"] -= 6
+            work["total_restarts"] -= 2
         report["threads"] = {str(k): [round(statistics.median([x for x in r if x > 0] or [0.0]), 1) for r in v]
                              for k, v in by_workers.items()}
+        if failed:
+            report["threads_failed"] = {str(k): v for k, v in failed.items()}
         if best_w != d_w:
             settings[plan.restart_flag] = str(best_w)
             gain_all *= best_g
-            base_rate = statistics.median([x for x in by_workers[best_w][0] if x > 0] or [0.0])
+            base_rate = statistics.median([x for x in by_workers[best_w][-1] if x > 0] or [0.0])
             work["best_gain"] = gain_all
             work["best_tok_s"] = base_rate
             st_t.update(state="done", detail=None, sub_frac=None,
@@ -889,7 +946,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                 base_rate = statistics.median([x for r in dw for x in r if x > 0] or [0.0])
             st_t.update(state="done", detail=None, sub_frac=None,
                         elapsed_s=round(clock() - t_t0) if on_progress is not None else None,
-                        result=f"Default ({d_w}) fastest", positive=False)
+                        result=f"Default ({d_w}) stays", positive=False)
         emit("running")
     elif st_t is not None:
         st_t.update(state="skip", detail=None, sub_frac=None, result="Skipped")

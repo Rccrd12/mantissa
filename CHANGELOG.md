@@ -92,6 +92,16 @@ others are worked out from its measures, not measured.
   itself.
 - **Mistral 5 Nano can be tuned**: its CPU threads, also on the Models page.
 
+**Tune for this PC finds the right number of CPU threads more often.**
+- **The fast cores alone are tried** on a Core i9 or a Core Ultra 9 285K, and one of the two L3 caches on a Ryzen 9 with 12 or
+  16 cores: 5 threads on a Ryzen 9 7900, where it tried 11, 7 and 6. Not measured on those CPUs yet.
+- **The best number is started and measured again** before it is kept. Two starts of the engine can differ by 10%, and in a
+  simulation of such starts with every number equally fast, one won by chance in 6% of the tunings instead of 21%.
+- **A number of threads that does not start is left out.** It ended the tuning, and what was already confirmed was lost.
+- **After an update the Models page says when a tuning is from another version**, because a value it kept stays fixed.
+
+The first two ideas are from [Wizza Engine](https://github.com/siriwiz/wizza-engine) (MIT).
+
 **A file too big for the PC says so before the download** in Add a model and in the setup too, as the Models page does:
 slower, much slower from a hard disk or a SATA SSD, or that it may not start, with the RAM or VRAM it needs.
 

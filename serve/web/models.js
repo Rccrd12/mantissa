@@ -422,6 +422,7 @@ function tunedLine() {
   if (!t) return "Finds the fastest engine settings for this PC.";
   if (nothingToTune(t)) return `Checked on ${t.date}: this model has nothing to tune here.`;
   if (t.failed) return `The tuning on ${t.date} did not finish, so nothing changed.`;
+  if (t.older) return `Tuned with ${t.version ? `Mantissa ${t.version}` : "an older Mantissa"}, worth doing again.`;
   const n = Object.keys(t.settings || {}).length + (tunedDrafter(t) ? 1 : 0);
   return n ? `Tuned on ${t.date}: ${n} setting${n === 1 ? "" : "s"} changed for this PC.`
     : `Tuned on ${t.date}: the default settings were already the fastest.`;
@@ -487,6 +488,7 @@ function showTuneResult(m, again = false) {
     if (t.out_of_time) body += "<p>Time ran out first, so the settings not yet confirmed stay at their defaults.</p>";
     if (t.time) body += `<p class="muted">Each setting runs right beside the defaults and is kept only when it is surely faster.</p>`;
   }
+  if (t.older) body += "<p>Mantissa has changed since, so tuning again may be faster.</p>";
   const at = !!t.at_defaults;
   const actions = [];
   if (t.can_undo && MS.data.restarts) actions.push({label: "Undo this tuning", run: () => resetTuning(m, true)});

@@ -787,7 +787,7 @@ def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="de
     say()
     say("  Tuning Mantissa for this PC: the output speed is measured with a few engine settings (the CPU threads, and")
     say("  for some models the CPU lane, the PCIe share or the drafter). The PC is busy meanwhile.")
-    when = {"date": time.strftime("%Y-%m-%d"), "time": round(time.time())}
+    when = {"date": time.strftime("%Y-%m-%d"), "time": round(time.time()), "version": mantissa_version()}
     kw = {}
     if on_progress is not None:
         kw["on_progress"] = on_progress
@@ -845,6 +845,7 @@ def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="de
     write_config(cfg_path, EC.kept(own, cfg))
     st = load_settings()
     st.setdefault("calibration", {})[key] = {"settings": res["settings"], "tok_s": rep.get("tok_s"), "date": when["date"],
+                                             "version": when["version"],
                                              **({"tuned": cfg["installer"]["tuned"], "model": cfg.get("model_name")}
                                                 if family == "llama" else {})}
     save_settings(st)
@@ -858,6 +859,14 @@ def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="de
         ok("tuned for this PC: the default settings are already the fastest here"
            + (f" ({rep['tok_s']} tok/s)" if rep.get("tok_s") else ""))
     return True
+
+
+def mantissa_version() -> str | None:
+    """This Mantissa's release (the VERSION file): a tuning says which one it measured (server.py's _tuned)."""
+    try:
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
 
 
 def write_config(path: Path, cfg: dict) -> None:
