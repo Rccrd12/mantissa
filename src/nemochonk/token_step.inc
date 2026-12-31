@@ -189,12 +189,12 @@
         tok.on = true;
         store_init();
         if (store.on && !std::getenv("NEMO_STEP_GUESS")) tok.guess = false;   // (few of them are only in the file then)
-        if (store.on && env_on("NEMO_DIRECT", store.recent) && !incoming.open(exp_files, INCOMING, slot_bytes))
+        if (store.on && store.direct && !incoming.open(exp_files, INCOMING, slot_bytes))
             std::fprintf(stderr, "nemochonk: NEMO_DIRECT: no reads past the file cache\n");
     }
 
-    // ---- NEMO_DIRECT=1: the experts only the file has, read past the system's file cache (incoming.hpp).  On with
-    // NEMO_LINK_RECENT, where they stay in our own RAM; off otherwise: most were in the file cache, 0.9 ms a layer against 2.4
+    // ---- NEMO_DIRECT=1: the experts only the file has, read past the system's file cache (incoming.hpp).  Off: faster in
+    // the bench, slower here, 2.4 ms a layer against 0.9 on the laptop, and 4.3 against 1.9 with a file in 241,000 fragments
     strata::moe::Incoming incoming;
     static constexpr int INCOMING = 48;   // (more than a layer of a step picks)
     // a slot for expert e of layer l, the m-th with experts, held for its job; -1: none
@@ -812,7 +812,7 @@
     void tok_guessed(int m, int e, std::vector<std::pair<const void*, size_t>>& r) {
         const Layer& l = L[tok.moe[m]];
         const int x = m * n_expert + e;
-        if (tok.where[x] != -1 || ram_has(l, e)) return;
+        if (tok.where[x] != -1 || in_ram(l, e)) return;
         if (!incoming.on() || l.exp_file < 0) return tok_ask(m, e, r);
         if (incoming.find(x) >= 0) return;
         if (const int k = incoming_slot(l, m, e); k >= 0) {
