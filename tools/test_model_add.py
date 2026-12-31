@@ -18,6 +18,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import model_add as MA  # noqa: E402
+from gguf_reader import GGUFFile  # noqa: E402
 import strata_tokenizer as ST  # noqa: E402
 from test_gguf_inspect import deepseek_like, header, mixtral_like, qwen4exp  # noqa: E402
 
@@ -51,6 +52,16 @@ def dense(n_layers=2, n_embd=512):
     return meta, t
 
 
+def whole(p: Path, meta, tensors) -> Path:
+    """A GGUF as long as its header says (a sparse file: its weights are never read)."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(header(meta, tensors))
+    size = GGUFFile(p).whole_size()
+    with open(p, "r+b") as f:
+        f.truncate(max(size, p.stat().st_size))
+    return p
+
+
 class Parse(unittest.TestCase):
     def test_repositories_in_every_form(self):
         self.assertEqual(MA.parse("unsloth/Qwen3-30B-A3B-GGUF"),
@@ -67,6 +78,11 @@ class Parse(unittest.TestCase):
         self.assertEqual(MA.parse(r"C:\models\x.gguf")["kind"], "file")
         self.assertEqual(MA.parse("~/x.gguf")["kind"], "file")
 
+    def test_a_folder_on_this_pc(self):
+        for path in ("/models/mine", r"C:\models\mine", "C:/models", "~/models", ".\\models", r"\\nas\models"):
+            self.assertEqual(MA.parse(path)["kind"], "folder", path)
+        self.assertEqual(MA.parse("models/mine")["kind"], "repo")               # (ORG/NAME: as it always was)
+
     def test_anything_else_is_refused(self):
         for bad in ("", "   ", "just words", "a/b/c/d"):
             with self.assertRaises(ValueError):
@@ -82,9 +98,7 @@ class Verdict(unittest.TestCase):
         self.tmp.cleanup()
 
     def file(self, meta, tensors, name="m.gguf") -> str:
-        p = self.dir / name
-        p.write_bytes(header(meta, tensors))
-        return str(p)
+        return str(whole(self.dir / name, meta, tensors))
 
     def test_qwen3moe_goes_to_the_moe_engine_checked(self):
         v = MA.look(self.file(*qwen3moe()))
@@ -168,6 +182,165 @@ class Verdict(unittest.TestCase):
         for pre in ("qwen2", "glm4", "deepseek-v3", "flint", "qwen35"):
             self.assertIsNone(MA.tokenizer_problem({"tokenizer": {"model": "gpt2", "pre": pre}}))
             self.assertIn(pre, ST.KNOWN_PRE)
+
+
+def cut(p: Path, keep=0.5) -> Path:
+    """A download that stopped halfway."""
+    with open(p, "r+b") as f:
+        f.truncate(int(p.stat().st_size * keep))
+    return p
+
+
+class Folder(unittest.TestCase):
+    """A folder on this PC: every model in it, once, with what stops the ones that can't run."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name).resolve()
+
+    def rows(self, where=None) -> dict:
+        got = MA.look(str(where or self.dir))
+        self.assertEqual((got["kind"], got["partial"]), ("folder", False))
+        return {r["name"]: r for r in got["files"]}
+
+    def test_every_model_with_its_engine(self):
+        whole(self.dir / "Qwen3-30B-Q4_K_M.gguf", *qwen3moe())
+        whole(self.dir / "deep" / "er" / "dense.gguf", *dense())
+        rows = self.rows()
+        self.assertEqual({n: (r["ok"], r["family"], r["where"]) for n, r in rows.items()},
+                         {"Qwen3-30B-Q4_K_M": (True, "moe", ""), "dense": (True, "llama", "deep/er")})
+        # (what a row gives is what look() takes: the same verdict as the file typed)
+        v = MA.look(rows["Qwen3-30B-Q4_K_M"]["path"])
+        self.assertEqual((v["ok"], v["family"], v["warnings"]), (True, "moe", [MA.NOT_MEASURED]))
+
+    def test_a_split_model_is_one_and_a_missing_shard_is_named(self):
+        meta, t = dense()
+        for i in (1, 2):
+            whole(self.dir / f"big-0000{i}-of-00002.gguf", meta, t[(i - 1) * 8:i * 8])
+        for i in (1, 3):
+            whole(self.dir / f"lost-0000{i}-of-00003.gguf", meta, t)
+        whole(self.dir / "tail-00002-of-00002.gguf", meta, t)                     # (its first shard is the lost one)
+        rows = self.rows()
+        gone = lambda n: f"{n} is missing, so put it in the same folder or download the model again"   # noqa: E731
+        self.assertEqual({n: (r["files"], r["ok"], r["problems"]) for n, r in rows.items()},
+                         {"big": (2, True, []), "lost": (3, False, [gone("lost-00002-of-00003.gguf")]),
+                          "tail": (2, False, [gone("tail-00001-of-00002.gguf")])})
+        with self.assertRaises(ValueError) as e:                                  # (typed on its own: no whole path)
+            MA.look(str(self.dir / "lost-00001-of-00003.gguf"))
+        self.assertEqual(str(e.exception), gone("lost-00002-of-00003.gguf") + ".")
+        self.assertEqual(list(rows)[0], "big")                                    # (what runs comes first)
+
+    def test_files_that_go_with_a_model_are_left_out(self):
+        whole(self.dir / "dense.gguf", *dense())
+        clip = {"general.architecture": "clip"}
+        whole(self.dir / "mistral5-nano-mmproj-F16.gguf", clip, [("v.patch_embd.weight", [64, 64], "F32")])
+        whole(self.dir / "encoder.gguf", clip, [("v.patch_embd.weight", [64, 64], "F32")])   # (by its header alone)
+        whole(self.dir / "mistral5-nano-vocab.gguf", dense()[0], [])
+        whole(self.dir / "table.gguf", dense()[0], [("per_layer_token_embd.weight", [64, 64], "F32")])
+        whole(self.dir / "layer.gguf", dense()[0], [("blk.40.attn_q.weight", [64, 64], "F32")])
+        whole(self.dir / "MTP" / "drafter.gguf", *dense())
+        self.assertEqual(list(self.rows()), ["dense"])
+        v = MA.look(str(self.dir / "encoder.gguf"))                                # (typed: the file is named, no model)
+        self.assertEqual((v["ok"], v["file_name"], v["problems"]),
+                         (False, "encoder.gguf", ["it is an image encoder, not a model"]))
+
+    def test_an_image_encoder_is_its_own_models(self):
+        """The mmproj of another model beside a file doesn't make it read images: the pictures' width, then the name."""
+        meta, t = dense()
+        eye = lambda name, wide: (dict({"general.architecture": "clip", "general.type": "mmproj",   # noqa: E731
+                                        "clip.vision.projection_dim": wide}, **({"general.name": name} if name else {})),
+                                  [("v.patch_embd.weight", [64, 64], "F32")])
+        beside = MA.hf_quant.projector_beside
+        a = whole(self.dir / "Mine-8B-Q4_K_M.gguf", dict(meta, **{"general.name": "Mine 8B",
+                                                                  "llama.embedding_length": 512}), t)
+        self.assertIsNone(beside(a))
+        its = whole(self.dir / "mmproj-F16.gguf", *eye("", 1024))
+        self.assertIsNone(beside(a))                                               # (another width: refused when it starts)
+        whole(its, *eye("", 512))
+        self.assertEqual(beside(a), its)                                           # (alone in the folder with it)
+        self.assertIn(MA.LLAMA_IMAGES, MA.look(str(a))["notes"])
+        b = whole(self.dir / "Other-8B-Q4_K_M.gguf", dict(meta, **{"general.name": "Other 8B"}), t)
+        self.assertEqual((beside(a), beside(b)), (None, None))                     # (whose is it?  neither's)
+        named = whole(self.dir / "mmproj-Mine-8B-BF16.gguf", *eye("Mine 8B", 512))
+        self.assertEqual((beside(a), beside(b)), (named, None))
+        self.assertIn(MA.LLAMA_LIMITS, MA.look(str(b))["notes"])
+
+    def test_why_one_does_not_run(self):
+        meta, t = dense()
+        cut(whole(self.dir / "half.gguf", meta, t))
+        whole(self.dir / "new.gguf", dict(meta, **{"general.architecture": "newthing"}), t)
+        whole(self.dir / "nano.gguf", dict(meta, **{"general.architecture": "nemochonk"}), t)
+        (self.dir / "page.gguf").write_bytes(b"<html>not a model</html>" * 9)
+        why = {n: r["problems"] for n, r in self.rows().items()}
+        self.assertRegex(why["half"][0], r"^it is incomplete, \d+\.\d GB of \d+\.\d$")
+        self.assertEqual(why["new"], ["neither Mantissa nor llama.cpp runs the architecture newthing"])
+        self.assertEqual(why["nano"], ["Mantissa runs Mistral 5 Nano only in the files its Models page lists"])
+        self.assertEqual(why["page"], ["it is damaged, or not a GGUF Mantissa can read"])
+        # the file typed on its own says the same
+        v = MA.look(str(self.dir / "half.gguf"))
+        self.assertEqual((v["ok"], v["problems"], v["warnings"]), (False, why["half"], []))
+
+    def test_a_mistral_5_nano_of_the_list_runs(self):
+        mantissa = MA.setup_module()
+        meta, t = dense()
+        name = "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"
+        p = whole(self.dir / name.replace(".gguf", " (1).gguf"), dict(meta, **{"general.architecture": "nemochonk"}), t)
+        with patch.dict(mantissa.MISTRAL5_QUANTS, {"UD-IQ2_XXS": (name, p.stat().st_size / 1e9, "")}):
+            v = MA.look(str(p))
+        self.assertEqual((v["ok"], v["family"], v["listed"], v["name"], v["warnings"], v["notes"]),
+                         (True, "mistral5", "UD-IQ2_XXS", "Mistral 5 Nano", [], [MA.LISTED_NOTE]))
+
+    def test_no_model_there(self):
+        with self.assertRaisesRegex(ValueError, "^No GGUF file in "):
+            self.rows()
+        whole(self.dir / "mmproj-F16.gguf", {"general.architecture": "clip"}, [("v.a", [64, 64], "F32")])
+        with self.assertRaisesRegex(ValueError, "only files that go with one"):
+            self.rows()
+        with self.assertRaisesRegex(ValueError, "^No such folder"):
+            MA.look(str(self.dir / "nowhere"))
+        (self.dir / "notes.txt").write_text("x")
+        with self.assertRaisesRegex(ValueError, "notes.txt is not a .gguf file"):
+            MA.look(str(self.dir / "notes.txt"))
+
+    def test_the_same_file_under_two_names_is_listed_once(self):
+        import os
+        a = whole(self.dir / "a.gguf", *dense())
+        try:
+            os.link(a, self.dir / "b.gguf")
+        except OSError:
+            self.skipTest("no hard links here")
+        self.assertEqual(list(self.rows()), ["a"])
+
+    def test_hugging_faces_cache_keeps_the_names(self):
+        blobs, snap = self.dir / "blobs", self.dir / "snapshots" / "abc"
+        snap.mkdir(parents=True)
+        meta, t = dense()
+        for i in (1, 2):
+            whole(blobs / f"sha{i}", meta, t[(i - 1) * 8:i * 8])
+            try:
+                (snap / f"big-0000{i}-of-00002.gguf").symlink_to(blobs / f"sha{i}")
+            except OSError:
+                self.skipTest("no links here")
+        v = MA.look(str(snap / "big-00001-of-00002.gguf"))
+        self.assertEqual((v["ok"], v["files"], v["path"]), (True, 2, str(snap / "big-00001-of-00002.gguf")))
+
+    def test_its_limits(self):
+        for i in range(5):
+            whole(self.dir / f"m{i}.gguf", *dense())
+        with patch.object(MA, "FOLDER_MODELS", 3):
+            got = MA.look(str(self.dir))
+        self.assertEqual((len(got["files"]), got["partial"]), (3, True))
+        with patch.object(MA, "FOLDER_READ_S", 0.0):                              # (listed, its header read when picked)
+            self.assertEqual({r["ok"] for r in MA.look(str(self.dir))["files"]}, {None})
+
+    def test_another_device_can_not_list_a_folder(self):
+        whole(self.dir / "dense.gguf", *dense())
+        for path in (self.dir, self.dir / "nowhere"):                             # (nor learn which ones are there)
+            with self.assertRaises(ValueError) as e:
+                MA.look(str(path), folders=False)
+            self.assertEqual(str(e.exception), MA.FOLDER_HERE)
+        self.assertTrue(MA.look(str(self.dir / "dense.gguf"), folders=False)["ok"])
 
 
 class PreTokenizers(unittest.TestCase):
@@ -293,6 +466,43 @@ class Repository(unittest.TestCase):
         with self.assertRaises(ValueError) as e:
             MA.look("nobody/nothing", opener=FakeHF("x/y", {}))
         self.assertIn("not found", str(e.exception))
+
+    def test_what_hugging_face_answers_is_not_no_connection(self):
+        def says(code):
+            def answer(req):
+                raise urllib.error.HTTPError(req.full_url, code, "", {}, None) if code else urllib.error.URLError("no route")
+            return answer
+        for code, text in ((429, "Hugging Face is busy. Try again in a minute."),
+                           (503, "Hugging Face answered with error 503. Try again later.")):
+            with self.assertRaises(ValueError) as e:
+                MA.look("someone/x-GGUF", opener=says(code))
+            self.assertEqual(str(e.exception), text)
+        with self.assertRaises(OSError):                                          # (no answer: the page says so)
+            MA.look("someone/x-GGUF", opener=says(None))
+
+    def test_a_quant_of_the_setups_list(self):
+        """ISTA-DASLab's GSQ-RCO IQ3_XXS, by its repository's address: the listed model - its second file read where the
+        list says it is -, in either version it was published in; another file there is anyone's."""
+        repo, name = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+        man = json.loads((MA.Q.QWEN4_MANIFESTS / MA.Q.qwen4_manifest_name("qwen4-35b-gsq-iq3_xxs")).read_text(encoding="utf-8"))
+        meta, t = qwen4exp()
+        body, asked = header(with_tokenizer(meta), t), []
+
+        def answer(req):
+            asked.append(req.full_url)
+            if "/tree/" in req.full_url:
+                return FakeHF._json([{"type": "file", "path": name, "size": 15537914144, "lfs": {"oid": sha, "size": 15537914144}}])
+            if "/resolve/" in req.full_url and repo not in req.full_url:
+                return _Resp(header({"general.architecture": "qwen4exp"}, []).ljust(1 << 20, b"\0"), 206)
+            return FakeHF(repo, {name: body})(req)
+        for sha in (man["files"][name][1], *man["also_sha256"][name]):
+            v = MA.look(f"{repo}:IQ3_XXS", opener=answer)
+            self.assertEqual((v["ok"], v["family"], v["listed"], v["files"], v["warnings"]),
+                             (True, "qwen", "qwen4-35b-gsq-iq3_xxs", 2, []), v["problems"])
+        self.assertTrue(any("/unsloth/Qwen4-35B-A3B-GGUF/resolve/" in u for u in asked))
+        sha = "0" * 64
+        with self.assertRaisesRegex(ValueError, "doesn't have the whole IQ3_XXS: .*-00002-of-00002.gguf is missing"):
+            MA.look(f"{repo}:IQ3_XXS", opener=answer)
 
 
 if __name__ == "__main__":

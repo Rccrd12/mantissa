@@ -45,6 +45,7 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))       # (setup.py)
 import pc_fit  # noqa: E402
+import pick_path  # noqa: E402
 from setup_bridge import Bridge, curl_meter, describe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,8 +117,12 @@ def brief(kind: str, text: str) -> str:
 
 def window_hint(hint: str, me: str) -> str:
     """A failure's hint on the page: its parts that are not a command to type ("let the download finish, or delete the
-    file and run START-MANTISSA.bat --download-model" -> "let the download finish") - the page has Try again."""
-    parts = re.split(r",? or |, then |; ", hint or "")
+    file and run START-MANTISSA.bat --download-model" -> "let the download finish") - the page has Try again, which is
+    what "run START-MANTISSA.bat again" is there."""
+    hint = re.sub(rf"\brun {re.escape(me)} again(?=$|[.;,])", "try again", hint or "")
+    if hint == "try again":
+        return ""
+    parts = re.split(r",? or |, then |; ", hint)
     keep = [x for x in parts if me not in x and " --" not in x and not x.lstrip().startswith("--")]
     return ", or ".join(x.strip() for x in keep if x.strip())
 
@@ -179,13 +184,15 @@ class WindowBridge(Bridge):
         self._note("answer", "  Your choices: " + " · ".join(f"{k}: {v}" for k, v in got.items()))
         return got
 
-    def locate(self, question: str, intro: list, download: str, whole: str = ""):
+    def locate(self, question: str, intro: list, download: str, whole: str = "", there: dict | None = None):
         """The model not found on this PC: where the user has it (a folder or the file, on this PC), None for
-        `download` (the button that downloads it), or True for `whole` (the search of the whole PC; "": not offered)."""
+        `download` (the button that downloads it), True for `whole` (the search of the whole PC; "": not offered), or
+        {"model": its path} for one of the models of the folder shown before (there: mantissa.py's models_in)."""
         if not self._here():
             return None
-        where = self._wait("locate", question.strip(), list(intro), download, whole)
-        self._note("answer", f"  {question.strip()} -> {whole if where is True else where or download}")
+        where = self._wait("locate", question.strip(), list(intro), download, whole, there)
+        said = whole if where is True else where["model"] if isinstance(where, dict) else where or download
+        self._note("answer", f"  {question.strip()} -> {said}")
         return True if where is True else where or None
 
     def folder(self, question: str, intro: list, default, need_gb: float, sub: str = ""):
@@ -271,7 +278,8 @@ class Board:
         return True
 
     def ev_plan(self, steps: dict) -> None:
-        self.plan = dict(steps)
+        """Another set of steps: one that ran already and is not in it keeps its name (3, when the model changes at 5)."""
+        self.plan = {n: name for n, name in self.plan.items() if n in self.steps} | dict(steps)
 
     def ev_say(self, msg: str) -> None:
         self.out("say", msg)
@@ -376,22 +384,23 @@ class Board:
         """The choices' card: spec = {"question", "intro", "models": [{"id", "label", "note", "about", "measure",
         "quants": [{"id", "label", "size_gb", "need_gb", "sub", "note", "about", "memory": [a text per context]}],
         "quant", "contexts": [{"value", "label", "note"}], "context"}], "model", "path", "measure_label",
-        "measure_about", "tune_label", "tune_about"} - the page keeps what is chosen; answer() checks it.  tune_label:
-        a box (off at first) for the tuning for this PC at the end, whatever the model."""
+        "measure_about", "tune_label", "tune_about", "warnings": [{"text", "tip"}]} - the page keeps what is chosen;
+        answer() checks it.  tune_label: a box (off at first) for the tuning for this PC at the end, whatever the
+        model; warnings: what this PC runs into whatever is chosen."""
         self.ask_page("choices", fut, spec.get("question") or "Your choices", list(spec.get("intro") or []), [], [], 0,
                       [], [])
         self.question.update({k: spec[k] for k in ("models", "model", "path", "measure_label", "measure_about",
                                                    "tune_label", "tune_about", "add_contexts", "add_context",
-                                                   "add_families") if k in spec})
+                                                   "add_families", "add_own", "warnings") if k in spec})
         self.looked = {}
         self.question["can_pick"] = CAN_PICK
 
-    def ev_locate(self, question: str, intro: list, download: str, whole: str, fut: Future) -> None:
-        """Where the model is, typed or picked (Browse...), `download` ("" for it) or `whole` (the search of the whole
-        PC: {"whole": true} for it, when it is offered)."""
+    def ev_locate(self, question: str, intro: list, download: str, whole: str, there: dict | None, fut: Future) -> None:
+        """Where the model is, typed or picked (Browse...), `download` ("" for it), `whole` (the search of the whole
+        PC: {"whole": true} for it, when it is offered) or one of the models `there` that can run ({"model": its path})."""
         self.ask_page("locate", fut, question, [" ".join(x.strip() for x in intro)], [(download, None, None)], [""], 0,
                       [], [])
-        self.question.update(can_pick=CAN_PICK, whole=whole)
+        self.question.update(can_pick=CAN_PICK, whole=whole, there=there)
 
     def chosen(self, value) -> dict | None:
         """The choices' card's answer as the setup takes it, or None when it is not one the card offered."""
@@ -413,7 +422,8 @@ class Board:
     def look(self, source: str, quant: str | None = None, opener=None) -> dict:
         """Another model typed on the choices' card (tools/model_add.py, its header only): {"verdict"}, and for one that
         runs here the card's models with it added (id "add", the one added last replacing it) and its "index" - Install
-        then sets it up as --add-model would.  ValueError: not a model, or not on Hugging Face; OSError: no answer."""
+        then sets it up as --add-model would -, or, for a repository's file the card has already, the "index" of its
+        model and its "quant".  ValueError: not a model, or not on Hugging Face; OSError: no answer."""
         import model_add as MA
         v = MA.look(source, quant or None, opener)
         with self.cv:
@@ -422,8 +432,17 @@ class Board:
                 raise ValueError("Nothing to choose now.")
             if v["kind"] == "file" and v["ok"] and v["family"] not in (q.get("add_families") or (v["family"],)):
                 v = dict(v, ok=False, problems=[f"the {v['engine']} doesn't run on this PC's GPU"])
+            if v["kind"] == "folder":
+                for r in v["files"]:
+                    if r["ok"] and r["family"] not in (q.get("add_families") or (r["family"],)):
+                        r.update(ok=False, problems=[f"the {r['engine']} doesn't run on this PC's GPU"])
+                v["files"].sort(key=lambda r: r["ok"] is False)
             if v["kind"] != "file" or not v["ok"]:
                 return {"verdict": v}
+            on = next(((i, j) for i, m in enumerate(q["models"]) if m["id"] == v["family"]
+                       for j, x in enumerate(m["quants"]) if x["id"] == v["listed"]), None) if v.get("listed") else None
+            if on:
+                return {"verdict": v, "models": q["models"], "index": on[0], "quant": on[1]}
             models = [m for m in q["models"] if m["id"] != "add"] + [added_model(v, q)]
             q["models"] = models
             self.looked[v["source"]] = v
@@ -507,6 +526,11 @@ class Board:
                     if not self.question.get("whole"):
                         return False
                     value = True
+                elif isinstance(value, dict):
+                    there = (self.question.get("there") or {}).get("models") or []
+                    if value.get("model") not in [r["path"] for r in there if r["ok"] is not False]:
+                        return False
+                    value = {"model": value["model"]}
                 elif value != "":
                     place = model_place(value if isinstance(value, str) else "")
                     if not place["exists"]:
@@ -655,6 +679,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": self.board.stop_search()})
         if u.path == "/api/pick-folder":                # (Browse...: Windows' own folder dialog)
             return self._json({"path": pick_folder(str(body.get("start") or ""))})
+        if u.path == "/api/pick-model":                 # (Browse...: a model's file, or the folder it is in)
+            return self._json({"path": DEMO_PICK or pick_path.model(str(body.get("start") or ""))})
         if u.path == "/api/open-log":
             return self._json({"ok": open_file(self.board.log_path)})
         return self._json({"error": "not found"}, 404)
@@ -663,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
 def added_model(v: dict, q: dict) -> dict:
     """Another model that runs here (tools/model_add.py's verdict) as the choices' card shows a model: its one file,
     the contexts of its family's card when the card has it, else the ones it was trained for."""
-    same = next((m for m in q["models"] if m["id"] == v["family"]), None)
+    same = next((m for m in q["models"] if m["id"] == v["family"]), None) or (q.get("add_own") or {}).get(v["family"])
     if same is not None:
         contexts, context = same["contexts"], same["context"]
     else:
@@ -672,13 +698,14 @@ def added_model(v: dict, q: dict) -> dict:
         want = int(q.get("add_context") or contexts[0]["value"])
         context = max((i for i, c in enumerate(contexts) if int(c["value"]) <= want), default=0)
     local = bool(v.get("path"))
-    size = float(v.get("size_gb") or 0)
+    extra = float(same.get("extra_gb") or 0) if same else 0.0    # (what comes with it: a drafter, an image encoder)
+    size = float(v.get("size_gb") or 0) + (0 if local else extra)
     pc = q.get("pc") or {}
-    short = pc and v.get("experts_gib") and pc_fit.warning(v["family"], size, pc["ram_gib"], pc["vram_gb"], v["experts_gib"])
+    short = pc and v.get("experts_gib") and pc_fit.warning(v["family"], float(v.get("size_gb") or 0), pc["ram_gib"], pc["vram_gb"], v["experts_gib"])
     return {"id": "add", "label": v["name"], "note": None, "measure": False, "on_pc": local,
             "about": " ".join(v.get("notes") or []), "warnings": [*(v.get("warnings") or []), *([short] if short else [])],
             "quants": [{"id": v["source"], "label": v.get("quant") or Path(v["path"]).name, "size_gb": size,
-                        "need_gb": 1.0 if local else round(size + 1, 1),
+                        "left_gb": extra if local else round(size, 1), "need_gb": round((extra if local else size) + 1, 1),
                         "sub": "" if local else v["repo"].replace("/", "--"), "note": None, "about": "",
                         "memory": None, "on_pc": local}],
             "quant": 0, "contexts": contexts, "context": context}
@@ -950,6 +977,20 @@ def again_or_close(board: Board) -> tuple:
 
 
 # -------------------------------------------------------------------------------------------- --demo
+def demo_there(where: str) -> dict:
+    """--demo: a folder of the user's own models, as mantissa.py's models_in gives it."""
+    import model_add as MA
+
+    def row(name, gb, family=None, problem=None):
+        return {"name": name, "where": "", "path": f"{where}/{name}.gguf", "size_gb": gb, "files": 1,
+                "ok": problem is None, "family": family, "engine": MA.ENGINE_SHOWN.get(family),
+                "problems": [problem] if problem else []}
+    return {"folder": where, "partial": False, "note": MA.NOT_MEASURED, "models": [
+        row("Qwen3-30B-A3B-Instruct-2507-UD-Q4_K_XL", 17.7, "moe"), row("Ministral-3-14B-Instruct-Q5_K_M", 9.6, "llama"),
+        row("gemma-4-26B-A4B-it-UD-Q6_K", 22.1, problem="it is incomplete, 22.1 GB of 23.3"),
+        row("GLM-4.7-Flash-Q8_0", 31.8, problem="GLM-4.7-Flash-Q8_0-00002-of-00002.gguf is missing")]}
+
+
 def demo_body(fast: float = 1.0):
     """A made-up setup with each kind of event (no GPU, nothing installed): the page's look, in a browser."""
     import setup as S
@@ -1032,10 +1073,10 @@ def demo_body(fast: float = 1.0):
                  ("Desktop", f"{me}\\Desktop", "wait"), ("Documents", f"{me}\\Documents", "wait")], False, nap)
     S.say("  Not found on this PC.")
     intro = "Mantissa looked in Mantissa's models, Hugging Face, Downloads, Desktop and Documents."
-    whole = "Search the whole PC"
+    whole, there = "Search the whole PC", None
     while True:
         where = S.UI.locate(f"The model is not {'in the usual places' if whole else 'on this PC'}", [intro],
-                            "Download it (29 GB)", whole)
+                            "Download it (29 GB)", whole, there)
         if where is True:
             if demo_search([("C:", "C:\\", "wait"), ("D:", "D:\\", "wait")], True, nap):
                 intro = "You stopped the search. Search again, choose the folder, or download it."
@@ -1044,12 +1085,16 @@ def demo_body(fast: float = 1.0):
             continue
         if not where:
             break
+        if isinstance(where, dict):
+            S.ok(f"the model: {where['model']}, used where it is")
+            break
         S.say(f"  Looking for the model in {where} ...")
         nap(1.0)
         if "qwen" in where.lower():
             S.ok(f"the model: found in {where} - linked, not downloaded")
             break
-        intro = f"It is not in {where}. Choose another folder, or download it."
+        intro = f"It is not in {where}. Use a model that is there, choose another folder, or download it."
+        there = demo_there(where)
     S.say("  Downloading the model ...")
     for i in range(0, 101, 2):
         left = max(1, (100 - i) // 20)

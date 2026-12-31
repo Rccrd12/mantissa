@@ -96,6 +96,7 @@ class MistralTemplate(unittest.TestCase):
     def test_recognised(self):
         self.assertTrue(self.t.mistral)
         self.assertFalse(self.t.qwen or self.t.gemma4 or self.t.inkling)
+        self.assertEqual(self.t.thinking_levels, ("none", "low", "high", "max"))
 
     def test_levels(self):
         head = '<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "%s"}[/MODEL_SETTINGS]'

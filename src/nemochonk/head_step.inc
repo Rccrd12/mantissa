@@ -104,7 +104,7 @@
             lin({{&l.lat_up, h + 3 * E}}, acc_b, 1);
         }
         head_read(h, used > 0 ? 4 : 3, l.head_norm, m_out);
-        head_lin(m_out, logits, 1, nv);
+        head_lin(m_out, logits, 1, nv, GUESS_WANT);
         nemo::k_tok_to_host<<<nblk((nv + 3) / 4), TB, 0, s>>>(logits, hd.d_logits, nv);
         nemo::k_tok_flag<<<1, 1, 0, s>>>(hd.row, hd.d_flags + HD_DONE * FLAG);
     }

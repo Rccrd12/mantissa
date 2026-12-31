@@ -102,14 +102,15 @@ struct HeadQ5 {
 };
 template <class F> __host__ __device__ constexpr int head_first(int nsb) { return HEAD_BLOCK * nsb + F::more(nsb); }                   // words of a row
 template <class F> __host__ __device__ constexpr size_t head_tile(int nsb) { return (size_t) HEAD_ROWS * (head_first<F>(nsb) + F::LOW * nsb); }   // and of a tile
-// tile t of the matrix at src, in the file's order, to its place in dst
-template <class F> static void lay_head_tile(const uint8_t* src, int nsb, size_t t, uint8_t* dst) {
+// tile t of the matrix at src, in the file's order (or its row r the file's words[r]), to its place in dst
+template <class F> static void lay_head_tile(const uint8_t* src, int nsb, size_t t, uint8_t* dst, const int* words = nullptr) {
     uint8_t* o = dst + t * head_tile<F>(nsb) * 16;
-    const uint8_t* p = src + t * HEAD_ROWS * nsb * F::BYTES;
     uint8_t high[HEAD_BLOCK * 16], more[64];
     for (int r = 0; r < HEAD_ROWS; ++r) {
         const auto put = [&](int k, const uint8_t* w) { std::memcpy(o + ((size_t) k * HEAD_ROWS + r) * 16, w, 16); };
         std::memset(more, 0, sizeof more);
+        const size_t from = t * HEAD_ROWS + r;
+        const uint8_t* p = src + (words ? (size_t) words[from] : from) * nsb * F::BYTES;
         for (int b = 0; b < nsb; ++b, p += F::BYTES) {
             F::lay(p, high, o + ((size_t) head_first<F>(nsb) * HEAD_ROWS + (size_t) (r * nsb + b) * F::LOW) * 16);
             for (int k = 0; k < HEAD_BLOCK; ++k) put(HEAD_BLOCK * b + k, high + 16 * k);
@@ -117,6 +118,12 @@ template <class F> static void lay_head_tile(const uint8_t* src, int nsb, size_t
         }
         for (int k = 0; k < F::more(nsb); ++k) put(HEAD_BLOCK * nsb + k, more + 16 * k);
     }
+}
+
+// a row's scores from the matrix's order to the vocabulary's
+__global__ void k_head_words(const float* __restrict__ from, const int* __restrict__ words, float* __restrict__ to, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) to[(size_t) blockIdx.y * n + words[i]] = from[(size_t) blockIdx.y * n + i];
 }
 
 constexpr int HEAD_BINS = 1024;                  // a score's bin: eight a unit, from -64 on

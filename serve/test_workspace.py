@@ -501,6 +501,20 @@ class ServerLoop(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertFalse((Path(self.tmp.name) / "workspaces" / "chat-1").exists())
 
+    def test_clear_forgets_every_chat_over_http(self):
+        root = Path(self.tmp.name) / "workspaces"
+        for chat in ("chat-7", "chat-8", "chat-9"):
+            folder = self.svc.workspaces.of(chat).dir
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "notes.txt").write_text("beta", encoding="utf-8")
+        kept = lambda: sorted(p.name for p in root.iterdir() if p.is_dir() and p.name in ("chat-7", "chat-8", "chat-9"))
+        self.assertEqual(kept(), ["chat-7", "chat-8", "chat-9"])
+        self.assertEqual(self.post("/api/files/forget", {"chats": ["chat-7", "chat-8"]})[0], 200)
+        self.assertEqual(kept(), ["chat-9"])
+        self.assertEqual(self.post("/api/files/forget", {"chats": []})[0], 200)
+        self.assertEqual(self.post("/api/files/forget", {"chats": ["chat-9", 3]})[0], 400)
+        self.assertEqual(kept(), ["chat-9"])
+
     def test_the_page_changes_version_over_http(self):
         self.post("/v1/chat/completions", {"model": "m", "stream": True, "strata_files": True, "strata_chat": "chat-3",
                                             "strata_turn": "a1", "messages": [{"role": "user", "content": "fix my notes"}]})

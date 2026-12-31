@@ -134,12 +134,12 @@ void head_rows(const TrunkX& x, const uint8_t* w, int N, int want, float* y, int
     }
 }
 template <class F>
-std::vector<uint8_t> lay_head(const uint8_t* src, int nsb, size_t tiles, int threads) {
+std::vector<uint8_t> lay_head(const uint8_t* src, int nsb, size_t tiles, int threads, const int* words) {
     std::vector<uint8_t> out(tiles * head_tile<F>(nsb) * 16);
     std::vector<std::thread> th;
     for (int k = 0; k < threads; ++k)
         th.emplace_back([&, k] {
-            for (size_t t = tiles * k / threads; t < tiles * (k + 1) / threads; ++t) lay_head_tile<F>(src, nsb, t, out.data());
+            for (size_t t = tiles * k / threads; t < tiles * (k + 1) / threads; ++t) lay_head_tile<F>(src, nsb, t, out.data(), words);
         });
     for (auto& t : th) t.join();
     return out;
@@ -249,9 +249,12 @@ void trunk_head(const TrunkMat& w, const void* q, const float* s, int want, floa
     const auto run = w.type == Q6_K_TILES ? head_rows<HeadQ6> : head_rows<HeadQ5>;
     run(x, (const uint8_t*) w.p, w.n_out, want, y, rows, (uint32_t*) counts, st);
 }
-std::vector<uint8_t> trunk_lay_head(const uint8_t* src, int type, int n_in, int n_out, int threads) {
+std::vector<uint8_t> trunk_lay_head(const uint8_t* src, int type, int n_in, int n_out, int threads, const int* words) {
     const size_t tiles = (size_t) n_out / HEAD_ROWS;
-    return type == HeadQ6::TYPE ? lay_head<HeadQ6>(src, n_in / 256, tiles, threads) : lay_head<HeadQ5>(src, n_in / 256, tiles, threads);
+    return type == HeadQ6::TYPE ? lay_head<HeadQ6>(src, n_in / 256, tiles, threads, words) : lay_head<HeadQ5>(src, n_in / 256, tiles, threads, words);
+}
+void trunk_head_words(const float* from, const int* words, float* to, int n, int rows, cudaStream_t st) {
+    k_head_words<<<dim3((n + 255) / 256, rows), 256, 0, st>>>(from, words, to, n);
 }
 
 }  // namespace nemo

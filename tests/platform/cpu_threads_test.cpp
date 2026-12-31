@@ -15,6 +15,13 @@ static void check(const char* cpu, const CpuCores& c, int moe, int mistral, int 
     std::fprintf(stderr, "FAIL: %s: MoE %d (want %d), Mistral %d (want %d), Qwen %d (want %d)\n", cpu, m, moe, n, mistral, p, pool);
 }
 
+static void check_near(const char* cpu, const CpuCores& c, int want) {
+    const int n = strata::platform::near_workers(c);
+    if (n == want) return;
+    ++failures;
+    std::fprintf(stderr, "FAIL: %s: %d threads together (want %d)\n", cpu, n, want);
+}
+
 int main() {
     //                          all fast l3 logical   the MoE engine, Mistral 5 Nano, Qwen4
     check("Core Ultra 9 285H", {16, 6, 14, 16}, 10, 8, 8);   // (measured)
@@ -33,8 +40,19 @@ int main() {
     check("Core i3-9100F", {4, 0, 4, 4}, 3, 3, 3);
     check("one core", {1, 0, 1, 1}, 1, 1, 1);
 
+    // the threads that stay on the fast cores, or on one L3 of two
+    using strata::platform::one_of_two_l3;
+    check_near("Core Ultra 9 285H", {16, 6, 14, 16}, 5);
+    check_near("Core i9-14900K", {24, 8, 24, 32}, 7);
+    check_near("Ryzen 9 7900", {12, 0, 12, 24, one_of_two_l3({6, 6})}, 5);
+    check_near("Ryzen 9 7950X", {16, 0, 16, 32, one_of_two_l3({8, 8})}, 7);
+    check_near("Ryzen 7 5700", {8, 0, 8, 16, one_of_two_l3({8})}, 0);
+    check_near("Ryzen 7 3700X", {8, 0, 8, 16, one_of_two_l3({4, 4})}, 0);          // (three threads: too few)
+    check_near("Threadripper 7960X", {24, 0, 24, 48, one_of_two_l3({6, 6, 6, 6})}, 0);
+
     const CpuCores c = strata::platform::cpu_cores();
-    if (c.all < 1 || c.logical < c.all || c.in_l3 < 1 || c.in_l3 > c.all || c.fast < 0 || c.fast >= c.all + (c.all == 1)) {
+    if (c.all < 1 || c.logical < c.all || c.in_l3 < 1 || c.in_l3 > c.all || c.fast < 0 || c.fast >= c.all + (c.all == 1) ||
+        (c.one_l3 != 0 && 2 * c.one_l3 != c.in_l3)) {
         ++failures;
         std::fprintf(stderr, "FAIL: this CPU's counts\n");
     }

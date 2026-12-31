@@ -293,24 +293,27 @@ GEMMA4_CONFIG = "mantissa-gemma-4-26b-a4b"
 GEMMA4_KV_BYTES, GEMMA4_RING_GIB = 20480, 0.31
 GEMMA4_KEPT_FLAGS = ("--cache-gb", "--chunk", "--cpu-threads")   # (set on the Models page: a setup again keeps them)
 INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Download", 5: "Download", 6: "Preparing", 8: "Preparing"}
+INKLING_STEPS_IMAGES = {**INKLING_STEPS, 6: "Download", 7: "Download"}   # (7: the image encoder; 6, seconds, not a line
+# of its own between two downloads)
+LLAMA_STEPS = {n: s for n, s in INKLING_STEPS.items() if n != 6}   # (a model on llama.cpp: no tokenizer to write)
 # Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview: 95B parameters, 7B at work for each token) on its own
-# engine (build/mantissa-nemochonk: src/nemochonk/nemochonk_main.cu): unsloth's GGUFs used in place, the tokenizer
+# engine (build/mantissa-nemochonk: src/nemochonk/nemochonk_main.cu): the GGUFs used in place, the tokenizer
 # written from the file, unsloth's MTP head (--mtp) and image encoder beside it (docs/models/mistral-5-nano.md).  Its
-# experts the VRAM does not hold are read from RAM, or from the SSD where the file is larger than the RAM: on a PC with
-# 32 GB only UD-IQ2_XXS fits, perplexity 9.35 on wikitext and 20-22 tok/s on an RTX 5070 Laptop 8 GB; the others were
-# not measured by Mantissa.  {quant: (file, or its first part, GB, about)}
+# experts the VRAM does not hold are read from RAM, or from the SSD where the file is larger than the RAM.  Of the files
+# that fit 32 GB, three were measured side by side (the doc's "Which file with 32 GB of RAM"): Gyro-S has the lowest
+# perplexity on all 12 texts, at the same speed.  {quant: (file, or its first part, GB, about)}
 MISTRAL5_EXE = BUILD / ("mantissa-nemochonk.exe" if WIN else "mantissa-nemochonk")
 MISTRAL5_REPO = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 MISTRAL5_DIR = "NemoChonk-Nano-95B-A7B-Preview"
 MISTRAL5_STEM = "NemoChonk-Nano-95B-A7B-Preview"
 MISTRAL5_QUANTS = {
-    "UD-IQ2_XXS": (f"{MISTRAL5_STEM}-UD-IQ2_XXS.gguf", 26.76, "the one that fits 32 GB of RAM"),
+    "UD-IQ2_XXS": (f"{MISTRAL5_STEM}-UD-IQ2_XXS.gguf", 26.76, "fits 32 GB of RAM"),
     "UD-Q2_K_XL": (f"{MISTRAL5_STEM}-UD-Q2_K_XL.gguf", 38.33, "for 48 GB of RAM or more"),
     "UD-IQ3_XXS": (f"{MISTRAL5_STEM}-UD-IQ3_XXS.gguf", 41.40, "for 48 GB of RAM or more"),
     "UD-Q3_K_XL": (f"{MISTRAL5_STEM}-UD-Q3_K_XL.gguf", 49.91, "for 64 GB of RAM or more"),
     "UD-Q4_K_XL": (f"{MISTRAL5_STEM}-UD-Q4_K_XL-00001-of-00002.gguf", 53.38, "for 64 GB of RAM or more"),
     "UD-Q8_K_XL": (f"{MISTRAL5_STEM}-UD-Q8_K_XL-00001-of-00002.gguf", 58.02, "for 64 GB of RAM or more"),
-    "Gyro-S": ("NemoChonk-Nano-95B-A7B-Gyro-S.gguf", 23.21, "the smallest, fits 32 GB of RAM; perplexity 8.05 on wikitext"),
+    "Gyro-S": ("NemoChonk-Nano-95B-A7B-Gyro-S.gguf", 23.21, "the smallest and, of those that fit 32 GB of RAM, the best measured"),
     "Gyro-M": ("NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf", 27.43, "fits 32 GB of RAM"),
     "GSQ-RCO-IQ2_XXS": (f"{MISTRAL5_STEM}-GSQ-RCO-IQ2_XXS.gguf", 28.14, "for 32 GB of RAM"),
     "GSQ-RCO-IQ2_XS": (f"{MISTRAL5_STEM}-GSQ-RCO-IQ2_XS.gguf", 31.09, "for 48 GB of RAM or more"),
@@ -342,7 +345,8 @@ MISTRAL5_PINNED = {
     **{q: (MISTRAL5_GYRO_REPO, MISTRAL5_GYRO_REVISION, *f) for q, f in MISTRAL5_GYRO.items()},
     **{q: (MISTRAL5_GSQ_REPO, MISTRAL5_GSQ_REVISION, *f) for q, f in MISTRAL5_GSQ.items()},
 }
-MISTRAL5_QUANT = "UD-IQ2_XXS"                       # (the default: the installer record's quant)
+MISTRAL5_QUANT = "Gyro-S"                           # (the default: the installer record's quant)
+MISTRAL5_PLAIN_QUANT = "UD-IQ2_XXS"                 # (the default up to 2.2.1: its config keeps the name without a quant)
 MISTRAL5_SHOWN = "Mistral 5 Nano"
 MISTRAL5_MODEL_NAME = "mistral-5-nano"
 MISTRAL5_IDS = ("mistral-5-nano", "mistral-5", "mistral5", "mistral", "nemochonk")   # (--model)
@@ -352,7 +356,7 @@ MISTRAL5_MMPROJ, MISTRAL5_MMPROJ_GB = "mmproj-F16.gguf", 3.34   # (its image enc
 MISTRAL5_VOCAB = "mistral5-nano-vocab.gguf"         # (tools/nemochonk_vision_vocab.py: the encoder's vocabulary file)
 MISTRAL5_MIN_CC = 75
 MISTRAL5_CONTEXTS = [8192, 16384, 32768, 65536]
-MISTRAL5_DEFAULT_CONTEXT = 32768                    # (at 64K it no longer finds a long text's first file again)
+MISTRAL5_DEFAULT_CONTEXT = 65536                    # (it finds a long text's facts again up to 256K, measured with Gyro-S)
 MISTRAL5_CONFIG = "mantissa-mistral-5-nano"
 MISTRAL5_ENV = {"NEMO_BATCH": "8192", "NEMO_DENSE_Q": "5"}   # (its CPU threads: the engine's own, from the CPU)
 MISTRAL5_OLD_ENV = {"NEMO_CPU_THREADS": ("8", "12"), "NEMO_BATCH": ("2048",)}   # (what the setup wrote before: ours, not the user's)
@@ -425,6 +429,20 @@ def prebuilt() -> dict:
     if not meta.get("prebuilt") or not EXE.exists():
         return {}
     return {**meta, "lib_dirs": [str(BUILD)], "nvcc": None, "host_compiler": None}
+
+
+def server_zip() -> bool:
+    """Mantissa for Windows without its window (Mantissa-Server-Windows.zip, packaging/windows/package_app.py): run from a
+    terminal or another program's launcher, so a start opens no browser unless MANTISSA_OPEN=1 asks for it."""
+    return read_json(STAMP).get("package") == "server"
+
+
+def setup_again(model: str = "") -> str:
+    """How to set up again, or set another model up, for the messages: from Mantissa for Windows' window, else the
+    command."""
+    if WIN and not server_zip():
+        return "Set up again in Mantissa's Settings > About"
+    return f"{ME} --setup" + (f" --model {model}" if model else "")
 
 
 def prebuilt_runs(cc: int, meta: dict) -> bool:
@@ -669,6 +687,9 @@ def oomd_active() -> bool:
     return S.out(["systemctl", "is-active", "systemd-oomd"]).strip() == "active"
 
 
+PAGE_FILE_WHERE = "System > About > Advanced system settings > Performance > Advanced > Virtual memory"
+
+
 def check_pc(a) -> dict:
     step(1, "checking this PC")
     if not (WIN or sys.platform.startswith("linux")):
@@ -682,9 +703,10 @@ def check_pc(a) -> dict:
              "engine's RAM tier pins tens of GB. Use a native Linux install.")
     found = S.gpus()
     if not found:
-        fail("no NVIDIA GPU found (nvidia-smi did not answer)",
-             ("install the NVIDIA driver (https://www.nvidia.com/drivers)" if WIN else
-              "install the NVIDIA driver (Ubuntu: sudo ubuntu-drivers install)") + f", restart, and run {ME} again")
+        fail("no NVIDIA GPU found" + ("" if in_window() else " (nvidia-smi did not answer)"),
+             "Mantissa needs an NVIDIA GPU. If this PC has one, install its driver " +
+             ("from https://www.nvidia.com/drivers" if WIN or in_window() else "(Ubuntu: sudo ubuntu-drivers install)") +
+             f", restart, and run {ME} again")
     say("  NVIDIA GPUs:")
     for g in found:
         say(f"    {gpu_label(g)} - " + ("can be used" if int(g["arch"]) >= min_cc else
@@ -730,8 +752,9 @@ def check_pc(a) -> dict:
     need_drv = int(pre.get("driver_min") or 580) if pre else 580 if nv and nv >= (13, 0) else 525
     if drv < need_drv:
         problems.append((f"the NVIDIA driver {chosen[0]['driver']} is too old: {need_drv} or newer is needed",
-                         ("" if WIN else "Ubuntu: sudo ubuntu-drivers install, then restart; or ") +
-                         "https://www.nvidia.com/drivers"))
+                         "install the newest driver from https://www.nvidia.com/drivers, restart, and run "
+                         f"{ME} again" if WIN or in_window() else
+                         "Ubuntu: sudo ubuntu-drivers install, then restart; or https://www.nvidia.com/drivers"))
     else:
         ok(f"NVIDIA driver {chosen[0]['driver']}")
 
@@ -775,8 +798,13 @@ def check_pc(a) -> dict:
        ("" if total >= 60 or MOE_SOURCE.get("family") == "llama" else " - more RAM keeps more experts close and is faster"))
     pf = S.page_file_gb()
     need_pf = int(vram + 8.999)   # the card's memory and the pinned RAM tier are both charged to RAM + page file
+    short = []                                         # (what the choices' card says of this PC, whatever the model)
     if pf is not None and pf < need_pf:
-        warn(f"Windows' page file is {pf:.0f} GB; set it to at least {need_pf} GB. Under Windows every allocation on "
+        short = [{"text": f"Answers may be slower: Windows' page file is {pf:.0f} GB. Set it to {need_pf} GB or more in "
+                          "Virtual memory, then restart.", "tip": PAGE_FILE_WHERE}]
+        warn(f"answers may be slower: Windows' page file is {pf:.0f} GB. Set it to {need_pf} GB or more in "
+             f"{PAGE_FILE_WHERE}, then restart" if in_window() else
+             f"Windows' page file is {pf:.0f} GB; set it to at least {need_pf} GB. Under Windows every allocation on "
              f"the graphics card ({vram:.0f} GB here) and the engine's pinned RAM tier are both charged to RAM + page "
              f"file, so with {pf:.0f} GB the RAM tier stays about {need_pf - pf:.0f} GB short of your free RAM and "
              "those experts are read from the SSD (issue #20: 2.4-4.1 -> 8.4-11 tokens/s on an RTX 5090). \"System "
@@ -794,6 +822,9 @@ def check_pc(a) -> dict:
     else:
         ok(f"CPU: {cpu} ({'AVX-512' if avx512 else 'AVX2'}, {cpu_limit.cpus()} threads)")
 
+    if problems and in_window():                       # (the page shows a failure alone: what is wrong, what to do)
+        fail("; ".join(what for what, _ in problems),
+             ". ".join(f"{how[:1].upper()}{how[1:]}" for _, how in problems))
     if problems:
         say()
         for what, how in problems:
@@ -802,13 +833,19 @@ def check_pc(a) -> dict:
         fail("something the engine needs is missing (above)",
              f"install it and run {ME} again - this script installs nothing system-wide")
     return {"backend": "cuda", "gpus": chosen, "archs": archs, "nvcc": nvcc,
-            "vcvars": str(vcvars) if WIN else None}
+            "vcvars": str(vcvars) if WIN else None, "short": short}
 
 
 # ------------------------------------------------------------------------------------------------ 2. choices
 def context_label(n: int) -> str:
     """A context size as the menus show it: 32768 -> "32K", 1048576 -> "1M"."""
     return f"{n // 1048576}M" if n % 1048576 == 0 else f"{n // 1024}K"
+
+
+def context_about(n: int) -> str | None:
+    """What to know of a small context before choosing it: the web chat's first message takes about 3,950 tokens, its
+    instructions and tools."""
+    return "about half goes to the chat's own instructions" if n <= 8192 else None
 
 
 def qwen4_tier(vram_gib: float) -> dict:
@@ -845,7 +882,7 @@ def check_small_gpu(a, vram_gib: float) -> None:
     not start there (measured on a 4 GB card: its fixed weights take all the VRAM, the head finds none)."""
     if not qwen4_tier(vram_gib)["small"]:
         return
-    later = "Set up again in Mantissa's Settings > About" if WIN else f"{ME} --setup --model inkling-2-mini"
+    later = setup_again("inkling-2-mini")
     fail(f"this GPU has {vram_gib:.0f} GB of VRAM, and Qwen4-35B-A3B needs at least "
          f"{QWEN4_MIN_VRAM_GIB + 0.5:.0f} GB",
          f"set up Inkling 2 Mini instead, which runs on this GPU: {later}" if IK2_EXE.exists() else
@@ -859,6 +896,9 @@ def choose_context(a, prev_ctx, contexts=QWEN4_CONTEXTS, recommended=QWEN4_DEFAU
     if a.context:
         return a.context
     default = prev_ctx if prev_ctx in contexts else recommended
+    most = getattr(a, "context_most", None)
+    if most:                                           # (another_model_route: answered already, for another model)
+        return min(default, max([c for c in contexts if c <= most] or [min(contexts)]))
     pick = choose("Context?", ["How much text the model sees at once: the chat, files, tool output.",
                                "A longer one takes more memory, and answers get a little slower."],
                   [(f"{context_label(c)} tokens", "recommended" if c == recommended else None,
@@ -1567,6 +1607,7 @@ def hf_token() -> str | None:
 CURL_RESUME = ["-C", "-", "--speed-limit", "1024", "--speed-time", "60", "--connect-timeout", "30"]
 DL_JOBS = 4         # files fetched at once (Hugging Face sends several streams faster than one)
 DL_STUCK = 30       # runs of curl in a row that add nothing to a file before the setup gives up on it
+DL_QUIET = 8        # seconds without a new byte before the page says so, when no curl has failed yet
 
 
 def curl_drops_auth(curl: str) -> bool:
@@ -1578,6 +1619,21 @@ def curl_drops_auth(curl: str) -> bool:
     except (OSError, subprocess.SubprocessError, AttributeError, ValueError):
         return False
     return v >= (7, 58)
+
+
+def download_trouble(errors: list, quiet: float) -> str:
+    """What stops a download that gets no bytes, as its line says it: errors, what its curls ended with since the last
+    byte ("curl: (6) Could not resolve host: ..."); quiet, the seconds since then.  "": nothing does."""
+    if not errors and quiet < DL_QUIET:
+        return ""
+    status = next((m.group(1) for m in (re.search(r"returned error: (\d+)", e) for e in reversed(errors)) if m), None)
+    if status == "429":
+        return "Hugging Face is busy, trying again"
+    if status:
+        return f"Hugging Face answers with error {status}, trying again"
+    if any("(23)" in e for e in errors):               # (curl's write error: the disk, not the network)
+        return "the file can't be written, check the disk"
+    return "Hugging Face doesn't answer, check the connection"
 
 
 def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
@@ -1600,6 +1656,7 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
         size = lambda s: s.stat().st_size if s.exists() else 0   # noqa: E731
         stuck, after, start_size = {s: 0 for s in missing}, {s: 0.0 for s in missing}, {}
         t0, base, last = time.time(), sum(size(s) for s in shards), 0.0
+        most, grew, errors = base, t0, []              # (the most bytes seen, when, what curl said since then)
         while queue or running:
             now = time.time()
             for s in [q for q in queue if after[q] <= now][:max(0, DL_JOBS - len(running))]:
@@ -1622,6 +1679,7 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
                     have = 0
                 if want[s] is None and rc == 0 or want[s] is not None and have == want[s]:
                     continue
+                errors.append(err[-1] if err else f"curl exit code {rc}")
                 stuck[s] = 0 if have > start_size[s] else stuck[s] + 1
                 if stuck[s] >= DL_STUCK:
                     S.progress()
@@ -1633,13 +1691,17 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
             if time.time() - last > 2 or not (queue or running):
                 last = time.time()
                 have = sum(size(s) for s in shards)
+                if have > most:
+                    most, grew, errors = have, last, []
+                trouble = download_trouble(errors, last - grew) if queue or running else ""
                 rate = (have - base) / max(1e-3, last - t0)
                 eta = (total - have) / rate if rate > 0 and total > have else 0
                 left = (f" · {int(eta // 3600)} h {int(eta % 3600 // 60):02d} min left" if eta >= 3600 else
                         f" · {max(1, int(eta // 60))} min left" if eta else "")
                 share = f" ({100 * have / total:.0f}%)" if total and not in_window() else ""   # (the window: its bar)
-                S.progress(f"{have / 1e9:.1f} / {total / 1e9:.1f} GB{share} · {rate / 1e6:.0f} MB/s{left}" +
-                           ("" if in_window() else f" · {len(running)} files at once"), have / total if total else None)
+                S.progress(f"{have / 1e9:.1f} / {total / 1e9:.1f} GB{share} · " + (
+                    trouble or f"{rate / 1e6:.0f} MB/s{left}" +
+                    ("" if in_window() else f" · {len(running)} files at once")), have / total if total else None)
     finally:
         for p in running.values():   # (stopped half way: no curl keeps writing behind the setup's back)
             p.terminate()
@@ -2091,8 +2153,9 @@ def server_command(cfg_path: Path, a) -> tuple:
     if a.gpus or a.gpu is not None:                    # this start only, on these cards
         cmd += ["--gpu", str(a.gpus or a.gpu)]
     if (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) \
-            and os.environ.get("MANTISSA_OPEN") != "0":  # (0: after the app's update - its page reloads by itself)
-        cmd.append("--open")                           # a desktop: the browser opens when the model is ready
+            and os.environ.get("MANTISSA_OPEN", "0" if server_zip() else "1") != "0":
+        cmd.append("--open")                           # a desktop: the browser opens when the model is ready (0: after
+        #                                                the app's update - its page reloads by itself)
     if os.environ.get("MANTISSA_START_UNLOADED") == "1":
         cmd.append("--start-unloaded")                 # (Mantissa for Windows: the page at once, the model when chosen)
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
@@ -2611,6 +2674,41 @@ def set_up(a, prev: dict) -> Path | None:
         step(2, "your choices")                        # 2
         family = window_choices(a, prev, pc, of) if in_window() and not a.context and not a.model_dir else None
         family, choosing = family or choose_family(a, prev, pc), True
+    while True:
+        try:
+            return set_up_family(a, prev, family, pc, choosing, of)
+        except AnotherModel as other:                  # (the window: one of the folder's own models, picked at step 5)
+            family, choosing = another_model_route(a, other.verdict, family), True
+
+
+class AnotherModel(Exception):
+    """(Mantissa's window, step 5) a GGUF in the folder the user showed, picked in place of the model being set up: its
+    verdict (tools/model_add.py).  set_up goes on with it."""
+
+    def __init__(self, verdict: dict):
+        super().__init__(verdict.get("source"))
+        self.verdict = verdict
+
+
+def another_model_route(a, v: dict, family: str) -> str:
+    """The model picked at step 5 (AnotherModel) in place of `family`'s, set up as --add-model would: the options of the
+    one before cleared.  The context chosen for that one is not asked again: another engine's model gets its own
+    recommended one, and never more than was chosen (choose_context).  Its family."""
+    for k in ("qwen_quant", "qwen_repo", "qwen_gguf", "gemma4_quant", "inkling_quant", "mistral5_quant", "mistral5_file",
+              "model_dir", "search_roots"):
+        setattr(a, k, None)
+    if v["family"] != family:
+        a.context, a.context_most = None, a.context or getattr(a, "context_most", None)
+        if v["family"] == "qwen":                      # (the others name their own steps)
+            S.UI.plan(QWEN_STEPS_NO_9 if getattr(a, "drafting", None) in ("on", "off") else
+                      {**QWEN_STEPS_NO_9, 9: "Speed test"})
+    add_model_said(v)
+    add_model_route(a, v)
+    return a.family
+
+
+def set_up_family(a, prev: dict, family: str, pc: dict | None, choosing: bool, of) -> Path | None:
+    """The steps of the model chosen, by its family.  of(family): that family's config before, {} without one."""
     if family == "ik2":
         return pc_tuning(a, set_up_inkling(a, of("ik2"), pc, prev))
     if family == "gemma4":
@@ -2692,7 +2790,7 @@ def choose_family(a, prev: dict, pc: dict) -> str:
                (f"Inkling 2 Mini  {INKLING_GB:.1f} GB", None,
                 "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits in VRAM and it "
                 "is very fast; on a smaller one its experts sit in RAM.")]
-    later = "Set up again in Mantissa's Settings > About" if WIN else f"{ME} --setup"
+    later = setup_again()
     pick = choose("Which model?", [f"Both run on this PC's GPU. You can set up the other one later with {later}."],
                   options, before, getattr(a, "yes", False))
     return ("qwen", "ik2")[pick]
@@ -2719,7 +2817,7 @@ def choose_family3(a, prev: dict, pc: dict) -> str:
         return "gemma4"
     ids = [f[0] for f in fams]
     before = ids.index(config_family(prev)) if prev and config_family(prev) in ids else 0
-    later = "Set up again in Mantissa's Settings > About" if WIN else f"{ME} --setup"
+    later = setup_again()
     pick = choose("Which model?", [f"They all run on this PC's GPU. You can set up another one later with {later}."],
                   [(label, "recommended" if i == 0 else None, about) for i, (_, label, about) in enumerate(fams)],
                   before, getattr(a, "yes", False))
@@ -2742,7 +2840,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         return None
     total, _ = mem_gb()
     short = lambda fam, gb, gpus, gib=None: [w for w in (PF.warning(fam, gb, total, sum(x["vram_gb"] for x in gpus), gib),) if w]   # noqa: E731
-    models = []
+    models, near = [], MI.handy()
     if not tier["small"]:
         p = of("qwen")
         inst, args = p.get("installer") or {}, p.get("args") or []
@@ -2760,16 +2858,21 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                 continue
             v = None if getattr(a, "no_vision", False) else qwen_vision_model(key)
             extra = sum(x["download_gb"] for x in (v, dm, mh) if x)
+            more = sum(gb_missing(x, folder, near) for x, folder in (
+                (v, where / QWEN_UNSLOTH[key][0] / "vision"), (dm, where / QWEN4_DFLASH2_DIR), (mh, where / QWEN4_MTP_DIR)) if x)
             gib = f"{m['experts_gib']:.1f} GiB of experts in RAM" if m.get("experts_gib") else ""
             about = str(read_json(QWEN_UNSLOTH[key][1]).get("about") or "")
-            here = qwen_on_pc(where, key)
+            got = qwen_gb_here(where, key, near)
+            here = got > 0 and qwen_on_pc(where, key, near)
+            warns = short("qwen", float(m["download_gb"]), pc["gpus"], m.get("experts_gib"))
             quants.append({"id": key, "label": Q.OTHERS[("qwen", key)].split()[-1], "on_pc": here,
                            "size_gb": round(float(m["download_gb"]) + extra, 1),
+                           "left_gb": round((0 if here else float(m["download_gb"]) - got) + more, 1),
                            "need_gb": round(float(m["download_gb"]) + float(m.get("also_gb") or 0) + extra + 3, 1),
                            "sub": QWEN_UNSLOTH[key][0],
-                           "warnings": short("qwen", float(m["download_gb"]), pc["gpus"], m.get("experts_gib")),
+                           "warnings": warns,
                            "note": " · ".join(x for x in ("on this PC" if here else "",
-                                                          "recommended for this PC" if key == rec else
+                                                          "recommended for this PC" if key == rec and not warns else
                                                           "set up now" if key == before else "") if x) or None,
                            "about": "; ".join(x for x in (gib, about) if x) + ".",
                            "memory": [qwen4_kv_text(c, card, key) for c in QWEN4_CONTEXTS]})
@@ -2806,13 +2909,14 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         prev_ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else None
         ctx = prev_ctx if prev_ctx in contexts else INKLING_DEFAULT_CONTEXT
         where = Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0])
-        here = inkling_on_pc(where)
+        here = inkling_on_pc(where, near=near)
         before_q = str((p.get("installer") or {}).get("quant") or "")
         rec_q = recommended_inkling_quant(total, g["vram_gb"])
-        iq = [{"id": k, "label": k, "size_gb": gb, "warnings": short("ik2", gb, [g]), "need_gb": round(gb + 1, 1), "sub": INKLING_DIR,
-               "note": " · ".join(x for x in ("on this PC" if inkling_on_pc(where, k) else "",
+        iq = [{"id": k, "label": k, "size_gb": gb, "warnings": short("ik2", gb, [g]),
+               "need_gb": round(gb + 1, 1), "sub": INKLING_DIR,
+               "note": " · ".join(x for x in ("on this PC" if inkling_on_pc(where, k, near) else "",
                                               "recommended" if k == rec_q else "") if x) or None,
-               "about": about[:1].upper() + about[1:] + ".", "memory": None, "on_pc": inkling_on_pc(where, k)}
+               "about": about[:1].upper() + about[1:] + ".", "memory": None, "on_pc": inkling_on_pc(where, k, near)}
               for k, (_, gb, about) in INKLING_QUANTS.items()] + window_other_quants(INKLING_REPO, INKLING_QUANTS,
                                                                                     INKLING_DIR) + \
             window_anyones(before_q, INKLING_DIR)
@@ -2836,12 +2940,13 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         ctx = prev_ctx if prev_ctx in GEMMA4_CONTEXTS else GEMMA4_DEFAULT_CONTEXT
         where = Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0])
         before_q = str((p.get("installer") or {}).get("quant") or "")
-        gq = [{"id": k, "label": k, "size_gb": gb, "warnings": short("gemma4", gb, [gem]), "need_gb": round(gb + 1, 1), "sub": GEMMA4_DIR,
-               "note": " · ".join(x for x in ("on this PC" if gemma4_on_pc(where, k) else "",
+        gq = [{"id": k, "label": k, "size_gb": gb, "warnings": short("gemma4", gb, [gem]),
+               "need_gb": round(gb + 1, 1), "sub": GEMMA4_DIR,
+               "note": " · ".join(x for x in ("on this PC" if gemma4_on_pc(where, k, near) else "",
                                               "recommended" if k == GEMMA4_QUANT else
                                               "set up now" if k == before_q else "") if x) or None,
                "about": about[:1].upper() + about[1:] + ".", "memory": [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS],
-               "on_pc": gemma4_on_pc(where, k)} for k, (_, gb, about) in GEMMA4_QUANTS.items()]
+               "on_pc": gemma4_on_pc(where, k, near)} for k, (_, gb, about) in GEMMA4_QUANTS.items()]
         gq += window_other_quants(GEMMA4_REPO, GEMMA4_QUANTS, GEMMA4_DIR,
                                   [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS])
         gq += window_anyones(before_q, GEMMA4_DIR, [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS])
@@ -2851,7 +2956,8 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                        "measure": False, "on_pc": here, "about": GEMMA4_ABOUT,
                        "quants": gq, "quant": [x["id"] for x in gq].index(before_q if before_q in [x["id"] for x in gq] else pick),
                        "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
-                                     if c == GEMMA4_DEFAULT_CONTEXT else None} for c in GEMMA4_CONTEXTS],
+                                     if c == GEMMA4_DEFAULT_CONTEXT else None, "about": context_about(c)}
+                                    for c in GEMMA4_CONTEXTS],
                        "context": GEMMA4_CONTEXTS.index(ctx)})
     first = next((i for i, m in enumerate(models) if m["id"] == config_family(prev)), 0) if prev else \
         next((i for i, m in enumerate(models) if m["on_pc"]), 0)    # (the setup's before, else one on this PC)
@@ -2862,21 +2968,29 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     # (the MTP drafter of Qwen's updated MTP layer drafts when the setup can download it: write_config_qwen)
     drafter = "the DFlash 2 drafter" if not tier["small"] and dm and (getattr(a, "mtp_from_model", False) or
                                                                        qwen_mtp_model() is None) else "the MTP drafter"
+    a.engines_here = (["qwen"] if not tier["small"] else []) + (["ik2"] if g is not None else []) + \
+        (["gemma4", "moe"] if gem is not None else []) + (["llama"] if llama_here(pc) else []) + \
+        (["mistral5"] if MISTRAL5_EXE.exists() and mistral5_gpu(pc) is not None else [])
     import setup_web                                   # (the card's texts)
     got = S.UI.choices({
         "question": "How should Mantissa be set up?",
         "intro": ["All set to what fits this PC best. Change what you like, then Install."],
-        "models": models, "model": first, "path": str(folder),
+        "models": models, "model": first, "path": str(folder), "warnings": pc.get("short") or [],
         "measure_label": "Measure the speed at the end",
         "measure_about": "1-2 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
                          f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}.",
         "tune_label": setup_web.TUNE_LABEL, "tune_about": setup_web.TUNE_ABOUT,
         # (another model, typed on the card: tools/model_add.py - the contexts of a MoE model, and the engines here)
-        "add_contexts": [{"value": c, "label": context_label(c), "note": None} for c in MOE_CONTEXTS],
+        "add_contexts": [{"value": c, "label": context_label(c), "note": None, "about": context_about(c)}
+                         for c in MOE_CONTEXTS],
         "pc": {"ram_gib": total, "vram_gb": max(x["vram_gb"] for x in pc["gpus"])},
         "add_context": MOE_DEFAULT_CONTEXT,
-        "add_families": (["qwen"] if not tier["small"] else []) + (["ik2"] if g is not None else []) +
-                        (["gemma4", "moe"] if gem is not None else []) + (["llama"] if llama_here(pc) else [])})
+        "add_own": {"mistral5": {                      # (a family with no button on the card: its own contexts, and
+            "contexts": [{"value": c, "label": context_label(c), "note": None, "about": context_about(c)}   # what a
+                         for c in MISTRAL5_CONTEXTS],  # file of it here still downloads)
+            "context": MISTRAL5_CONTEXTS.index(MISTRAL5_DEFAULT_CONTEXT),
+            "extra_gb": round(MISTRAL5_MTP_GB + (0 if getattr(a, "no_vision", False) else MISTRAL5_MMPROJ_GB), 1)}},
+        "add_families": a.engines_here})
     if not got:
         return None
     if got["model"] == "add":                          # (another model: as --add-model, its header read on the card)
@@ -3053,10 +3167,22 @@ def inkling_whole(p: Path) -> bool:
     return p.is_file() and MI.whole_gguf(p, "inkling2", 5 * 10**9) is None   # (unsloth's smallest: 7.8 GB)
 
 
-def inkling_in(folder: Path) -> Path | None:
-    """Inkling 2 Mini's GGUF in a folder the user showed (any name, a minute at most), or None."""
-    hits = MI.scan([folder], lambda name, size: name.lower().endswith(".gguf"), budget=60, away=())
-    return next((p for p, _ in sorted(hits, key=lambda x: -x[1]) if inkling_whole(p)), None)
+def inkling_in(folder: Path, name: str = "", gb: float = 0.0) -> Path | None:
+    """Inkling 2 Mini's GGUF in a folder the user showed (a minute at most), or None: any of them, or the file `name` of
+    `gb` GB alone (gguf_in)."""
+    return gguf_in(folder, inkling_whole, name, gb)
+
+
+def gguf_in(folder: Path, whole, name: str = "", gb: float = 0.0) -> Path | None:
+    """The largest GGUF in a folder that whole(path) takes, or None; with `name`: the one called so, else one of its
+    size to the 10 MB its list says (a copy renamed) - another quant or a fine-tune there is not taken for it.  A file
+    in place of the folder: that one alone."""
+    want = lambda n, size: n.lower().endswith(".gguf") and (   # noqa: E731
+        not name or n.lower() == name.lower() or abs(size / 1e9 - gb) < 0.0051)
+    if folder.is_file():
+        return folder if want(folder.name, folder.stat().st_size) and whole(folder) else None
+    hits = MI.scan([folder], want, budget=60, away=())
+    return next((p for p, _ in sorted(hits, key=lambda x: (x[0].name.lower() != name.lower(), -x[1])) if whole(p)), None)
 
 
 def inkling_place(a, src: Path | None, gguf: Path) -> bool:
@@ -3094,11 +3220,12 @@ def inkling_model_step(a, d: Path, quant: str = INKLING_QUANT) -> Path | None:
     gguf = d / name
     wanted = [{"key": name, "names": [name], "size": None}]
     verify = lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini"   # noqa: E731
+    cut = []                                           # (files of its name that are not it)
     if not inkling_whole(gguf) and not getattr(a, "no_search", False):
         src = next((p for p in MI.elsewhere(name, repo) if inkling_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
-            found, _other = look_on_pc(wanted, verify, exclude=[gguf], mine=[d])
+            found, cut = look_on_pc(wanted, verify, exclude=[gguf], mine=[d])
             src = found.get(name)
         if src is not None and Path(src) != gguf:
             inkling_place(a, Path(src), gguf)
@@ -3109,7 +3236,8 @@ def inkling_model_step(a, d: Path, quant: str = INKLING_QUANT) -> Path | None:
             src = look_on_pc(wanted, verify, whole=True, exclude=[gguf])[0].get(name)
             return {"ik2"} if src is not None and inkling_place(a, Path(src), gguf) else set()
         window_not_found(INKLING_SHOWN, gb,
-                         lambda root: {"ik2"} if inkling_place(a, inkling_in(root), gguf) else set(), whole_pc)
+                         lambda root: {"ik2"} if inkling_place(a, inkling_in(root, name, gb), gguf) else set(), whole_pc,
+                         engines_here(a), cut=cut_text(cut))
     if not inkling_whole(gguf):
         if not offer_download(a, f"{INKLING_SHOWN} {quant} ({gb:.0f} GB)", d, [gguf], inkling_form(quant)):
             return None
@@ -3394,7 +3522,7 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
     its tokenizer, the config."""
     S.model_named(GEMMA4_SHOWN)
     if in_window():
-        S.UI.plan(INKLING_STEPS if getattr(a, "no_vision", False) else {**INKLING_STEPS, 7: "Download"})
+        S.UI.plan(INKLING_STEPS if getattr(a, "no_vision", False) else INKLING_STEPS_IMAGES)
     chose = pc is not None
     pc = pc or check_pc(a)                             # 1
     g = gemma4_gpu(pc)
@@ -3468,10 +3596,9 @@ def gemma4_whole(p: Path) -> bool:
     return p.is_file() and MI.whole_gguf(p, "gemma4", 5 * 10**9) is None   # (anyone's IQ1: from ~7 GB)
 
 
-def gemma4_in(folder: Path) -> Path | None:
-    """Gemma 4's GGUF in a folder the user showed (any name, a minute at most), or None."""
-    hits = MI.scan([folder], lambda name, size: name.lower().endswith(".gguf"), budget=60, away=())
-    return next((p for p, _ in sorted(hits, key=lambda x: -x[1]) if gemma4_whole(p)), None)
+def gemma4_in(folder: Path, name: str, gb: float) -> Path | None:
+    """Gemma 4's file `name`, of `gb` GB, in a folder the user showed (a minute at most), or None (gguf_in)."""
+    return gguf_in(folder, gemma4_whole, name, gb)
 
 
 def gemma4_place(a, src: Path | None, gguf: Path) -> bool:
@@ -3523,11 +3650,12 @@ def gemma4_model_step(a, d: Path, quant: str = GEMMA4_QUANT) -> Path | None:
         return gguf
     wanted = [{"key": name, "names": [name], "size": None}]
     verify = lambda _, path: None if gemma4_whole(path) else f"not whole, or not {GEMMA4_SHOWN}"   # noqa: E731
+    cut = []                                           # (files of its name that are not it)
     if not gemma4_whole(gguf) and not getattr(a, "no_search", False):
         src = next((p for p in MI.elsewhere(name, repo) if gemma4_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
-            found, _other = look_on_pc(wanted, verify, exclude=[gguf], mine=[d])
+            found, cut = look_on_pc(wanted, verify, exclude=[gguf], mine=[d])
             src = found.get(name)
         if src is not None and Path(src) != gguf:
             gemma4_place(a, Path(src), gguf)
@@ -3538,7 +3666,8 @@ def gemma4_model_step(a, d: Path, quant: str = GEMMA4_QUANT) -> Path | None:
             src = look_on_pc(wanted, verify, whole=True, exclude=[gguf])[0].get(name)
             return {"gemma4"} if src is not None and gemma4_place(a, Path(src), gguf) else set()
         window_not_found(GEMMA4_SHOWN, gb,
-                         lambda root: {"gemma4"} if gemma4_place(a, gemma4_in(root), gguf) else set(), whole_pc)
+                         lambda root: {"gemma4"} if gemma4_place(a, gemma4_in(root, name, gb), gguf) else set(), whole_pc,
+                         engines_here(a), cut=cut_text(cut))
     if not gemma4_whole(gguf):
         if not offer_download(a, f"{GEMMA4_SHOWN} {quant} ({gb:.0f} GB)", d, [gguf], gemma4_form(quant)):
             return None
@@ -3693,13 +3822,22 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
 # ------------------------------------------------------------------------------------------- Mistral 5 Nano
 def mistral5_id(quant: str) -> str:
     """A quant's --model id (and the Models page's): mistral-5-nano for the default, mistral-5-nano-q2_k_xl ..."""
-    return MISTRAL5_IDS[0] if quant == MISTRAL5_QUANT else MISTRAL5_IDS[0] + "-" + quant.lower().removeprefix("ud-")
+    return MISTRAL5_IDS[0] if quant == MISTRAL5_QUANT else mistral5_named(MISTRAL5_IDS[0], quant)
+
+
+def mistral5_named(stem: str, quant: str) -> str:
+    return f"{stem}-{quant.lower().removeprefix('ud-')}"
 
 
 def mistral5_quant_of(name: str | None) -> str | None:
-    """The quant a --model id names (mistral5_id), or None."""
+    """The quant a --model id names (mistral5_id; the default by its own name too), or None."""
     n = str(name or "").strip().lower()
-    return next((q for q in MISTRAL5_QUANTS if q != MISTRAL5_QUANT and mistral5_id(q) == n), None)
+    return next((q for q in MISTRAL5_QUANTS if mistral5_named(MISTRAL5_IDS[0], q) == n), None)
+
+
+def mistral5_config(quant: str) -> Path:
+    """A quant's config: mantissa-mistral-5-nano.json for MISTRAL5_PLAIN_QUANT, else with its name after it."""
+    return ROOT / f"{MISTRAL5_CONFIG if quant == MISTRAL5_PLAIN_QUANT else mistral5_named(MISTRAL5_CONFIG, quant)}.json"
 
 
 def mistral5_gpu(pc: dict) -> dict | None:
@@ -3760,20 +3898,65 @@ def mistral5_whole(p: Path) -> bool:
     return p.is_file() and MI.whole_gguf(p, "nemochonk", 5 * 10**9) is None
 
 
+def mistral5_listed(p: Path) -> str | None:
+    """The quant of the Models page's list that a GGUF on this PC is - a split one by its first part -, or None: its
+    name ("... (1).gguf", a browser's second copy, too), and its bytes as the list says them."""
+    import gguf_inspect as GI
+    try:
+        size = sum(Path(x).stat().st_size for x in GI.shard_names(str(p)))
+    except OSError:                                    # (a part is not there)
+        return None
+    name = re.sub(r" \(\d+\)(?=\.gguf$)", "", p.name, flags=re.I).lower()
+    for quant, (first, gb, _) in MISTRAL5_QUANTS.items():
+        same = size == MISTRAL5_PINNED[quant][2] if quant in MISTRAL5_PINNED else abs(size / 1e9 - gb) < 0.0051
+        if name == first.lower() and same:
+            return quant
+    return None
+
+
+def mistral5_own_file(a, quant: str) -> Path | None:
+    """The quant's GGUF where the user keeps it, outside Mantissa's folders: the one they chose (add_model_route), or the
+    one the setup before took (its config's --model); None: neither, or not whole."""
+    args = [str(x) for x in read_json(mistral5_config(quant)).get("args") or []]
+    for p in (getattr(a, "mistral5_file", None), args[args.index("--model") + 1] if "--model" in args[:-1] else None):
+        if p and mistral5_whole(Path(p)) and mistral5_listed(Path(p)) == quant:
+            return Path(p)
+    return None
+
+
 def mistral5_model_step(a, d: Path, quant: str) -> Path | None:
-    """Step 5: the quant's file, or all its parts, in <d> - already there, found where Hugging Face or LM Studio keep
-    it (linked into place), else downloaded after a yes.  Returns the file, or the first part, the engine opens."""
+    """Step 5: the quant's file, or all its parts - where the user keeps it (mistral5_own_file: used there), in <d>,
+    found on this PC (Hugging Face's and LM Studio's folders, then as look_on_pc: linked into place), else downloaded
+    after a yes.  Returns the file, or the first part, the engine opens."""
     step(5, f"the model ({MISTRAL5_SHOWN})")
+    mine = mistral5_own_file(a, quant)
+    if mine is not None and mine.parent != d:
+        ok(f"{MISTRAL5_SHOWN}: used where it is: {mine}")
+        return mine
     gb = MISTRAL5_QUANTS[quant][1]
     parts = [d / n for n in mistral5_parts(quant)]
     repo = MISTRAL5_PINNED[quant][0] if quant in MISTRAL5_PINNED else MISTRAL5_REPO
     whole = lambda: mistral5_whole(parts[0]) and all(MI.whole_gguf(p) is None for p in parts[1:])   # noqa: E731
-    if len(parts) == 1 and not whole() and not getattr(a, "no_search", False):
-        src = next((p for p in MI.elsewhere(parts[0].name, repo) if mistral5_whole(p)), None)
-        if src is not None and Path(src) != parts[0]:
-            done = MI.link_or_copy(Path(src), parts[0], Path(src).stat().st_size, False)
+    if not whole() and not getattr(a, "no_search", False):
+        left = [p for p in parts if MI.whole_gguf(p) is not None]
+        size = MISTRAL5_PINNED[quant][2] if quant in MISTRAL5_PINNED else None   # (published twice under one name)
+
+        def verify(key: str, p: Path) -> str | None:
+            if size and p.stat().st_size != size:
+                return "another version of it"
+            return MI.whole_gguf(p) if key != parts[0].name else None if mistral5_whole(p) else \
+                f"not whole, or not {MISTRAL5_SHOWN}"
+        say("  Looking for the model on this PC ...")
+        found, _ = look_on_pc([{"key": p.name, "names": [p.name], "size": None, "repo": repo,
+                                "folder": quant if len(parts) > 1 else ""} for p in left], verify, exclude=left, mine=[d])
+        for p in left:
+            src = found.get(p.name)
+            done = MI.link_or_copy(src, p, src.stat().st_size, False) if src is not None else None
             if done is not None:
-                ok(f"{parts[0].name}: found in {Path(src).parent} - {done}, not downloaded")
+                ok(f"{p.name}: found in {src.parent} - {done}, not downloaded")
+            elif src is not None and len(parts) == 1:  # (on another drive, and no link to it can be made)
+                ok(f"{MISTRAL5_SHOWN}: used where it is: {src}")
+                return src
     if not whole():
         what = f"{MISTRAL5_SHOWN} {quant} ({gb:.0f} GB" + (f" in {len(parts)} files)" if len(parts) > 1 else ")")
         if not offer_download(a, what, d, parts, mistral5_form(quant)):
@@ -3850,11 +4033,11 @@ def mistral5_vision_step(a, d: Path, gguf: Path, pc: dict | None = None, llama: 
 
 def set_up_mistral5(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
     """Mistral 5 Nano's steps, as Gemma 4's: the PC (an NVIDIA GPU), the context and the folder, its engine
-    (build/mantissa-nemochonk), unsloth's GGUF (UD-IQ2_XXS unless --model names another), its MTP head, its tokenizer,
+    (build/mantissa-nemochonk), its GGUF (MISTRAL5_QUANT unless --model names another), its MTP head, its tokenizer,
     the image encoder, the config."""
     S.model_named(MISTRAL5_SHOWN)
     if in_window():
-        S.UI.plan(INKLING_STEPS if getattr(a, "no_vision", False) else {**INKLING_STEPS, 7: "Download"})
+        S.UI.plan(INKLING_STEPS if getattr(a, "no_vision", False) else INKLING_STEPS_IMAGES)
     chose = pc is not None
     pc = pc or check_pc(a)                             # 1
     g = mistral5_gpu(pc)
@@ -3891,13 +4074,12 @@ def set_up_mistral5(a, prev: dict, pc: dict | None, before: dict | None = None) 
 
 def write_config_mistral5(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path, quant: str,
                           vision: dict | None = None, mtp: Path | None = None) -> Path:
-    """mantissa-mistral-5-nano.json (and its start script), one for each quant (-<quant> after the default's): the
+    """mantissa-mistral-5-nano.json (and its start script), one for each quant (-<quant> but for MISTRAL5_PLAIN_QUANT's): the
     engine on the GGUF with the context; what the config before says that this setup does not ask (the server's address
     and key, engine settings set by hand) kept."""
     step(8, "the configuration" if in_window() else "the configuration and the start script")
     port = a.port or 8080
-    name = MISTRAL5_CONFIG if quant == MISTRAL5_QUANT else f"{MISTRAL5_CONFIG}-{quant.lower().removeprefix('ud-')}"
-    cfg_path = ROOT / f"{name}.json"
+    cfg_path = mistral5_config(quant)
     old = read_json(cfg_path)
     inst = {"family": "mistral5", "quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})
@@ -3934,10 +4116,12 @@ def write_config_mistral5(a, g: dict, gguf: Path, tok: Path, ctx: int, models: P
     return cfg_path
 
 
-def gemma4_on_pc(models: Path, quant: str = GEMMA4_QUANT) -> bool:
-    """A Gemma 4 GGUF is on this PC: in the models folder, or where Hugging Face or LM Studio keep it."""
+def gemma4_on_pc(models: Path, quant: str = GEMMA4_QUANT, near=()) -> bool:
+    """A Gemma 4 GGUF is on this PC: in the models folder, where Hugging Face or LM Studio keep it, or among `near`
+    (MI.handy)."""
     name = gemma4_files(quant)[0]
-    return any(gemma4_whole(p) for p in [models / GEMMA4_DIR / name] + MI.elsewhere(name, GEMMA4_REPO))
+    return any(gemma4_whole(p) for p in [models / GEMMA4_DIR / name] + MI.elsewhere(name, GEMMA4_REPO) +
+               [p for p, _ in near if p.name.lower() == name.lower()])
 
 
 # ------------------------------------------------------------------------- Gemma 4 and Inkling 2 Mini: anyone's files
@@ -4040,7 +4224,7 @@ def any_local(family: str, gguf: str) -> str:
     p = Path(gguf).expanduser()
     if not p.is_file():
         fail(f"{p}: no such file", "give the GGUF file itself (its first shard, when it is split)")
-    first = Path(GI.shard_names(str(p.resolve()))[0])
+    first = Path(GI.shard_names(str(GI.named_path(p)))[0])
     say(f"  Looking at {first.name} (its header only) ...")
     try:
         c = hf_quant.check_local(first)
@@ -4157,15 +4341,15 @@ GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p
 
 
 def add_model_look(source: str) -> dict:
-    """--add-model's model looked at (its header only): tools/model_add.py's verdict.  A repository without a quant: its
-    files listed and asked in a terminal, else the setup stops naming them.  What will not run stops the setup, saying
-    what is missing."""
+    """--add-model's model looked at (its header only): tools/model_add.py's verdict.  A repository without a quant, or a
+    folder: its files listed and asked in a terminal, else the setup stops naming them.  What will not run stops the
+    setup, saying what is missing."""
     import model_add as MA
     say(f"  Looking at {source} (its header only) ...")
     try:
         v = MA.look(source)
     except ValueError as e:
-        fail(str(e).rstrip("."), "check the name, or give ORG/NAME:QUANT or the path of a .gguf file")
+        fail(str(e).rstrip("."), "check the name, or give ORG/NAME:QUANT or the path of a .gguf file or a folder")
     except OSError as e:
         fail(f"Hugging Face could not be read ({e})", "check the connection, and try again")
     if v["kind"] == "repo":
@@ -4178,6 +4362,18 @@ def add_model_look(source: str) -> dict:
         pick = choose("Which file?", [f"{v['repo']}'s GGUF files: a smaller one leaves more VRAM for the experts."],
                       [(f"{q['quant']}  {q['size_gb']:.1f} GB", None, None) for q in v["quants"]], 0, False)
         return add_model_look(f"{v['repo']}:{names[pick]}")
+    if v["kind"] == "folder":
+        for r in v["files"]:
+            if r["ok"] is False:
+                say(f"  {r['name']}: {'; '.join(r['problems'])}")
+        runs = [r for r in v["files"] if r["ok"] is not False]
+        if not runs:
+            fail(f"nothing in {v['path']} would run here", "choose another folder")
+        if len(runs) > 1 and (in_window() or sys.stdin is None or not sys.stdin.isatty()):
+            fail(f"{v['path']}: which model? It has " + ", ".join(r["name"] for r in runs), "give the path of its .gguf file")
+        pick = 0 if len(runs) == 1 else choose("Which model?", [f"The models in {v['path']}."],
+                                               [(f"{r['name']}  {r['size_gb']:.1f} GB", None, None) for r in runs], 0, False)
+        return add_model_look(runs[pick]["path"])
     if not v["ok"]:
         fail(f"{v['file_name']} would not run here: " + "; ".join(v["problems"]), "choose another model or file")
     return add_model_said(v)
@@ -4199,7 +4395,13 @@ def add_model_route(a, v: dict) -> None:
     and Inkling quant keys (anyone's: ORG/NAME:QUANT or the path; unsloth's own: the quant), or the MoE setup."""
     fam = v["family"]
     a.setup = True
-    if fam == "qwen":
+    if fam == "mistral5":                              # (one of its listed files: downloaded, or on this PC)
+        a.mistral5_quant, a.mistral5_file = v["listed"], v.get("path")
+        a.family = fam
+    elif fam == "qwen" and v.get("listed"):            # (one of the setup's own list, by its repository's address)
+        a.qwen_quant = v["listed"]
+        a.family = "qwen"
+    elif fam == "qwen":
         a.qwen_shown = v["name"]                       # (Qwen4-35B-A3B, or another qwen4exp model by its own name)
         if v.get("path"):
             a.qwen_gguf = v["path"]
@@ -4290,8 +4492,7 @@ def llama_vision_step(a, v: dict, d: Path, gguf: Path) -> dict | None:
         return None
     import hf_quant
     if v.get("path"):
-        name = hf_quant.projector([x.name for x in gguf.parent.glob("*.gguf")])
-        f = gguf.parent / name if name else None
+        f = hf_quant.projector_beside(gguf)            # (another model's, in the same folder, is left alone)
         if f is None or MI.whole_gguf(f) is not None:
             return None
         step(7, "images (the vision encoder)")
@@ -4335,7 +4536,8 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
     name = v["file_name"]
     S.model_named(name)
     if in_window():
-        S.UI.plan({**INKLING_STEPS, 7: "Download"} if on_llama and not getattr(a, "no_vision", False) else INKLING_STEPS)
+        S.UI.plan(INKLING_STEPS if not on_llama else LLAMA_STEPS if getattr(a, "no_vision", False) else
+                  {**LLAMA_STEPS, 7: "Download"})
     chose = pc is not None
     pc = pc or check_pc(a)                             # 1
     g = gemma4_gpu(pc)
@@ -4458,14 +4660,14 @@ def qwen_entry(quant: str = QWEN4) -> dict:
     man = read_json(path)
     if not man.get("files") or not man.get("revision") or not man.get("ngram"):
         fail(f"{path} is missing or damaged", f"restore it (git checkout tools/qwen/{path.name})")
-    src = man.get("sources") or {}
+    src, again = man.get("sources") or {}, man.get("also_sha256") or {}   # (again: a file published twice, both taken)
     return {"about": f"{man.get('model', 'Qwen4-35B-A3B')} in {man.get('publisher', 'unsloth')}'s "
                      f"{man.get('quant', 'UD-Q4_K_S')} GGUF "
                      f"({man.get('about', '')}); {man.get('license', 'Apache License 2.0')}",
             "format": "qwen-gguf", "repo": man["repo"], "revision": man["revision"],
             "folder": man.get("folder", ""),
             "files": {k: v[0] for k, v in man["files"].items()},
-            "sha256": {k: v[1] for k, v in man["files"].items()},
+            "sha256": {k: [v[1], *again[k]] if again.get(k) else v[1] for k, v in man["files"].items()},
             "sources": {k: (v["repo"], v["revision"]) for k, v in src.items()},
             "source_folders": {k: v.get("folder", "") for k, v in src.items()},
             "hub_names": dict(man.get("hub_names") or {}),
@@ -4579,33 +4781,49 @@ def search_form(f: Path, m: dict) -> dict:
             "folder": folder, "sha": m["sha256"][f.name], "dest": f, "loud": QWEN_SHOWN.lower() in f.name.lower()}
 
 
-def qwen_on_pc(models: Path, key: str) -> bool:
-    """(The choices' card: a few seconds) whether this PC seems to have the quant's model files already - in the models
-    folder, another Qwen setup's, Hugging Face's or LM Studio's folders, by their published size (the setup checks
-    their sha256 before it uses them; the drives are searched only then)."""
-    m = qwen_entry(key)
-    d = models / QWEN_UNSLOTH[key][0]
+def qwen_gb_here(models: Path, key: str, near=()) -> float:
+    """(The choices' card: a few seconds) the GB of the quant's model files this PC seems to have already - in the
+    models folder, another Qwen setup's, Hugging Face's or LM Studio's folders, or among `near` (MI.handy) - by their
+    published size (the setup checks their sha256 before it uses them; the drives are searched only then)."""
+    m, have = qwen_entry(key), 0
+    d, sizes = models / QWEN_UNSLOTH[key][0], {size for _, size in near}
     for n in m["files"]:
         w = search_form(d / n, m)
         places = [d / n] + qwen_places(models, n) + [p for x in w["names"] if w["repo"]
                                                      for p in MI.elsewhere(x, w["repo"], w["folder"])]
-        if not any(p.is_file() and p.stat().st_size == w["size"] for p in places):
-            return False
-    return True
+        if w["size"] in sizes or any(p.is_file() and p.stat().st_size == w["size"] for p in places):
+            have += w["size"]
+    return have / 1e9
 
 
-def inkling_on_pc(models: Path, quant: str = INKLING_QUANT) -> bool:
-    """(The choices' card) whether Inkling 2 Mini's GGUF is in the models folder, Hugging Face's or LM Studio's."""
+def gb_missing(m: dict, folder: Path, near=()) -> float:
+    """(The choices' card) the GB of the download `m` (offer_download's form) that are neither in its folder nor among
+    `near` (MI.handy), by their published size."""
+    sizes = {size for _, size in near}
+    return sum(size for n, size in m["files"].items() if size not in sizes and not (
+        (folder / n).is_file() and (folder / n).stat().st_size == size)) / 1e9
+
+
+def qwen_on_pc(models: Path, key: str, near=()) -> bool:
+    """Whether this PC seems to have all of the quant's model files already (qwen_gb_here)."""
+    return qwen_gb_here(models, key, near) == sum(qwen_entry(key)["files"].values()) / 1e9
+
+
+def inkling_on_pc(models: Path, quant: str = INKLING_QUANT, near=()) -> bool:
+    """(The choices' card) whether Inkling 2 Mini's GGUF is in the models folder, Hugging Face's or LM Studio's, or
+    among `near` (MI.handy)."""
     name = INKLING_QUANTS[quant][0] if quant in INKLING_QUANTS else f"Inkling-2-Mini-{quant}.gguf"
-    return any(inkling_whole(p) for p in [models / INKLING_DIR / name] + MI.elsewhere(name, INKLING_REPO))
+    return any(inkling_whole(p) for p in [models / INKLING_DIR / name] + MI.elsewhere(name, INKLING_REPO) +
+               [p for p, _ in near if p.name.lower() == name.lower()])
 
 
-def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None = None, whole: bool = False) -> tuple:
+def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None = None, whole: bool = False,
+                 parts: dict | None = None) -> tuple:
     """(Mantissa's window, before the choices) which of Qwen's quants `keys` (and Inkling 2 Mini, when `inkling`) this
     PC has: the models folder and the other apps' first, then the usual places (look_on_pc: on the page, the user can
     stop it), every drive when `whole` (the user asked), or only `roots` (a folder the user showed); a file taken by
     its name and published size here, its sha256 checked once its quant is chosen.  Returns (the ids found - a quant's key, "ik2" -, the folders they are in: where
-    the model's step looks again)."""
+    the model's step looks again); parts gets {a quant's key: its files found} for one with only some of its files."""
     have, where = set(), []
     left = [k for k in keys if roots is not None or not qwen_on_pc(models, k)]
     have |= set(keys) - set(left)
@@ -4651,6 +4869,8 @@ def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None 
         if all(k in found for k in files):
             have.add(key)
             where += [found[k].parent for k in files]
+        elif parts is not None and any(k in found for k in files):
+            parts[key] = [found[k] for k in files if k in found]
     if "ik2|" in found:
         have.add("ik2")
         where.append(found["ik2|"].parent)
@@ -4725,16 +4945,61 @@ def find_on_pc(a, wanted: list) -> None:
         say("  Not found on this PC.")
 
 
-def window_not_found(what: str, gb: float, look, whole=None) -> set:
+def engines_here(a) -> list | None:
+    """The families whose engine runs on this PC (window_choices'), or None when the card was not shown."""
+    return getattr(a, "engines_here", None)
+
+
+def models_in(where: Path, engines: list | None = None) -> dict | None:
+    """(Mantissa's window) the models in a folder the user showed, or the GGUF they showed, as the "Not found" card lists
+    them: {"folder", "partial", "note", "models": tools/model_add.py's rows, one whose engine is not here (engines:
+    engines_here) saying so}; None without any."""
+    import model_add as MA
+    say(f"  Reading the models in {where} ...")
+    try:
+        got = MA.folder(where)
+    except (ValueError, OSError):
+        return None
+    for r in got["files"]:
+        if r["ok"] and engines is not None and r["family"] not in engines:
+            r.update(ok=False, problems=[f"the {r['engine']} doesn't run on this PC's GPU"])
+    got["files"].sort(key=lambda r: r["ok"] is False)
+    some = any(r["ok"] is not False for r in got["files"])
+    return {"folder": str(where), "partial": got["partial"], "note": MA.NOT_MEASURED if some else "",
+            "models": got["files"]}
+
+
+def cut_text(cut: list) -> str:
+    """What a file of the model's name that is not whole says ("" for none): a download that stopped halfway."""
+    for p, _, why in cut:
+        m = re.match(r"short: ([\d,]+) of ([\d,]+) bytes", str(MI.whole_gguf(Path(p)) or why))
+        if m:
+            have, need = (int(x.replace(",", "")) / 1e9 for x in m.groups())
+            return f"The file in {Path(p).parent} is incomplete, {have:.1f} GB of {need:.1f}."
+    return ""
+
+
+def window_not_found(what: str, gb: float, look, whole=None, engines: list | None = None, part=None, cut: str = "") -> set:
     """(Mantissa's window) the model was not found in the usual places: the user searches the whole PC - whole() ->
     what that found (empty: nothing, asked again, without it once every drive was searched) -, shows where it is - a
-    folder (or the file) looked at with look(folder) -> what it found there (empty: nothing, asked again) -, or
-    downloads it.  Returns what was found, or an empty set for the download."""
-    intro, searched = looked_in(), False
+    folder, or the file: that file alone, never another model beside it - looked at with look(folder or file) -> what it
+    found there (empty: nothing, asked again, with the other models of that folder to pick one: AnotherModel) -, or
+    downloads it.  part() -> its files this PC has when others are missing: said, and only the rest is downloaded.
+    cut: a file of it that is not whole (cut_text), said at first.
+    Returns what was found, or an empty set for the download."""
+    intro, searched, there = "", False, None
     while True:
         offer = {} if searched or whole is None else {"whole": "Search the whole PC"}
-        where = S.UI.locate(f"{what} is not {'on this PC' if searched else 'in the usual places'}", [intro],
-                            f"Download it ({max(1, round(gb))} GB)", **offer)
+        if there:
+            offer["there"] = there
+        here = part() if part else []
+        rest = max(1, round(gb - sum(f.stat().st_size for f in here) / 1e9))
+        where = S.UI.locate(f"{what} is {'only partly' if here else 'incomplete'} on this PC" if here or cut and not intro else
+                            f"{what} is not {'on this PC' if searched else 'in the usual places'}",
+                            [intro or (f"{here[0].name} is in {here[0].parent}. Download the rest, or choose the folder "
+                                       "it is in." if here else
+                                       f"{cut} Download it again, or choose another folder." if cut else looked_in())],
+                            f"Download {'the rest' if here else 'it'} ({rest} GB)", **offer)
         if where is True:                              # (Search the whole PC)
             got = whole()
             if got:
@@ -4745,12 +5010,29 @@ def window_not_found(what: str, gb: float, look, whole=None) -> set:
             continue
         if not where:
             return set()
+        if isinstance(where, dict):                    # (one of the folder's own models)
+            import model_add as MA
+            try:
+                v = MA.look_file(Path(where["model"]))
+            except (ValueError, OSError) as e:
+                v = {"ok": False, "file_name": Path(where["model"]).name, "problems": [str(e)]}
+            if v["ok"] and (engines is None or v["family"] in engines):
+                raise AnotherModel(v)
+            why = v["problems"] or [f"the {v['engine']} doesn't run on this PC's GPU"]
+            intro = f"{v['file_name']} won't run here: {'; '.join(why).rstrip('.')}."
+            continue
         p = Path(where)
-        root = p.parent if p.is_file() else p
-        got = look(root)
+        got = look(p)
         if got:
             return got
-        intro = f"It is not in {root}. Choose another folder, or download it."
+        there = models_in(p, engines)
+        some = there and any(r["ok"] is not False for r in there["models"])
+        if p.is_file():
+            intro = f"{p.name} is " + ("another model. Use it, choose another folder, or download the one you chose." if some
+                                       else "not the model you chose. Choose another folder, or download it.")
+        else:
+            intro = f"It is not in {p}. " + ("Use a model that is there, choose another folder, or download it." if some
+                                             else "Choose another folder, or download it.")
 
 
 def qwen_same_file(sha: str, name: str) -> list:
@@ -4766,22 +5048,48 @@ def qwen_same_file(sha: str, name: str) -> list:
     return names
 
 
+def quant_with(file: Path, quant: str) -> bool:
+    """Whether a file on this PC is one of a listed quant's, by its published size (its sha256 is checked later)."""
+    try:
+        return file.stat().st_size in qwen_entry(quant)["files"].values()
+    except OSError:
+        return False
+
+
 def window_find_quants(a, models: Path, quant: str, gb: float) -> str:
     """(Mantissa's window, step 5) every quant this PC has, looked for at once in the usual places (models_on_pc): the
     one chosen there - it; others there instead - use one of them, or download the one chosen; none - the user searches
-    the whole PC, shows where the model is, or it is downloaded.  The quant to set up; a.search_roots: the folders the model's files are in, where step 5 checks
-    them (their sha256) and links them."""
-    have, a.search_roots = models_on_pc(a, models, list(QWEN_QUANTS), False)
+    the whole PC, shows where the model is (a file: that file's quant and no other), or it is downloaded.  The quant to
+    set up; a.search_roots: the folders the model's files are in - all of them, or some: the rest is downloaded -, where
+    step 5 checks them (their sha256) and links them."""
+    parts: dict = {}
+    have, a.search_roots = models_on_pc(a, models, list(QWEN_QUANTS), False, parts=parts)
+
+    def add_roots(where: list) -> None:
+        a.search_roots = list(dict.fromkeys(a.search_roots + where))
+
     if quant in have:
         return quant
     if not have:
-        def look(root: Path, whole: bool = False) -> set:
-            got, where = models_on_pc(a, models, list(QWEN_QUANTS), False, roots=None if whole else [root], whole=whole)
-            a.search_roots = list(dict.fromkeys(a.search_roots + where))
+        shown = []                                     # (the file the user showed)
+
+        def look(where: Path | None) -> set:           # (None: the whole PC)
+            file = where if where is not None and where.is_file() else None
+            got, there = models_on_pc(a, models, list(QWEN_QUANTS), False, whole=where is None, parts=parts,
+                                      roots=None if where is None else [where.parent if file else where])
+            if file is not None:
+                got = {k for k in got if quant_with(file, k)}
+                shown[:] = [file]
+            if got or file is None:
+                add_roots(there)
             return got
-        have = window_not_found("The model", gb, look, lambda: look(models, whole=True))
+        have = window_not_found("The model", gb, look, lambda: look(None), engines_here(a), lambda: parts.get(quant, []))
         if quant in have or not have:
+            add_roots([f.parent for f in parts.get(quant, [])])
             return quant
+        if shown:
+            return next(k for k in QWEN_QUANTS if k in have)
+    add_roots([f.parent for f in parts.get(quant, [])])
     other = [k for k in QWEN_QUANTS if k in have]
     name = lambda k: Q.OTHERS[("qwen", k)].split()[-1]   # noqa: E731
     pick = choose(f"{name(quant)} is not on this PC", [f"{'This quant is' if len(other) == 1 else 'These quants are'}"
@@ -5899,8 +6207,7 @@ def qwen_local(gguf: str) -> str:
     p = Path(gguf).expanduser()
     if not p.is_file():
         fail(f"{p}: no such file", "give the GGUF file itself (its first shard, when it is split)")
-    p = p.resolve()
-    first = Path(GI.shard_names(str(p))[0])
+    first = Path(GI.shard_names(str(GI.named_path(p)))[0])
     say(f"  Looking at {first.name} (its header only) ...")
     try:
         c = hf_quant.check_local(first)
@@ -6190,7 +6497,7 @@ def main() -> int:
                          "by Mantissa")
     ap.add_argument("--add-model", metavar="SOURCE",
                     help="add a model by its address: a Hugging Face repository's file (ORG/NAME:QUANT, or ORG/NAME to "
-                         "list them) or a GGUF on this PC. Its header is checked first (tools/model_add.py): "
+                         "list them), a GGUF on this PC or a folder of them. Its header is checked first (tools/model_add.py): "
                          "Qwen4-35B-A3B, Gemma 4 and Inkling 2 Mini go through their own setup, another "
                          "mixture-of-experts model the MoE engine composes gets a config of its own (text only, not "
                          "measured by Mantissa), anything else is refused saying what is missing")

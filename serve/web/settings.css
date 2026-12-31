@@ -143,14 +143,14 @@
 .tprev__row { display: grid; grid-template-columns: 150px auto minmax(0, 1fr); align-items: center; gap: 12px; min-height: 46px; font-size: 12.5px; }
 .tprev__row + .tprev__row { border-top: 1px solid var(--st-line); }
 .tprev__when { font-size: 11.5px; font-weight: 600; color: var(--st-ink-muted); }
-.tprev__live, .tprev__fold { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--st-ink); white-space: nowrap; }
-.tprev__live > b, .tprev__fold > b { font-weight: 500; color: var(--st-ink-muted); }
-.tprev__live > i, .tprev__fold > i { width: 8px; height: 8px; border-radius: 50%; background: var(--st-accent);
-                                 box-shadow: 0 0 0 3px var(--st-accent-tint); }
-.tprev__fold { height: 28px; padding: 0 8px 0 12px; border-radius: var(--mt-r-chip, 7px); border: 1px solid var(--st-line-strong);
-               font-weight: 600; color: var(--st-ink-soft); }
-.tprev__fold .st-icon { color: var(--st-ink-muted); }
-.tprev__fold--cap { gap: 8px; padding: 0 8px 0 9px; border-color: var(--mt-edge, var(--st-line-strong)); border-radius: var(--mt-r-ctl, 8px); color: var(--st-ink-muted); font-weight: 500; }
+.tprev__live, .tprev__fold { display: inline-flex; align-items: center; gap: 10px; font-weight: 600; color: var(--st-ink); white-space: nowrap; }
+.tprev__live > b { font-weight: 500; color: var(--st-ink-muted); }
+.tprev__bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; }
+.tprev__bars i { width: 3px; border-radius: 1px; background: var(--st-ink-muted); }
+.tprev__bars i.is-on { background: var(--st-accent); }
+.tprev__fold { height: 32px; padding: 0 8px 0 12px; border-radius: var(--mt-r-ctl, 8px); border: 1px solid var(--mt-edge, var(--st-line-strong));
+               font-weight: 500; color: var(--st-ink-soft); }
+.tprev__fold .st-icon { margin-left: -2px; color: var(--st-ink-muted); }
 .tprev__text { min-width: 0; color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tprev__text--a { color: var(--st-ink-soft); }
 .tprev__text--off { font-style: italic; }
@@ -394,6 +394,7 @@
 .seg--fill button { flex: 1 1 0; }
 .phone-secret { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .phone-secret .input { flex: 0 1 280px; min-width: 0; height: 34px; }   /* (as tall as its button beside it) */
+.phone-secret--path .input { flex: 1 1 280px; }
 .phone-secret .callout { flex: 1 1 100%; }
 .input.input--pin { font-family: var(--st-font-mono); letter-spacing: .3em; }
 .input.input--pin::placeholder { font-family: var(--st-font); letter-spacing: normal; }

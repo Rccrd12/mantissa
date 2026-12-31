@@ -17,6 +17,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/platform/env_alias.hpp"
 #include "strata/platform/cpu_rest.hpp"
+#include "strata/platform/cpu_threads.hpp"
 #include "strata/platform/idle_gate.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/on_device.hpp"
@@ -4394,7 +4395,7 @@ int main(int argc, char** argv) {
             std::printf("INFO logit_bias=1\n");   // (v2.0.0: logit_bias= and bias_after= on GEN / GENI)
             if (kept_cap > 0) std::printf("INFO keep_prefix=1\n");   // (v2.1.0: keep= on GEN / GENI)
             std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
-                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pool_near=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[0].kv_mode == 1
@@ -4403,7 +4404,8 @@ int main(int argc, char** argv) {
                         o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
                         // (the RAM the experts take: with them read from the GGUF, the RAM tier's - sized to fit)
                         (long long) ((from_gguf ? gguf_src.resident_bytes() : strata::kernels::cpu::expert_layout().total)
-                                     >> 20), pool.workers(), o.pcie_frac,
+                                     >> 20), pool.workers(),
+                        strata::platform::near_workers(strata::platform::cpu_cores()), o.pcie_frac,
                         o.spec_min_p);
             // (v1.1.32) the expert tiers, as the server reads them from INFO: the Monitor's "where the experts live"
             const int64_t all_experts = (int64_t) g.n_layers * g.n_expert;

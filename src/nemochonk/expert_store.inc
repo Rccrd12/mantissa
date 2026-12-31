@@ -30,6 +30,7 @@
         bool on = false, adapt = false;
         std::vector<double> share[GRAPH_T + 1];      // by a step's rows and layer with experts: the GPU's part of its absent ones
         int rows = 1;                                // (the last step's)
+        long steps_of[GRAPH_T + 1] = {};             // (steps of as many rows)
         std::vector<char> waited;                    // the GPU waited for the lane in the last step
         unsigned* mixed = nullptr;                   // on the GPU: [moe * FLAG] the step whose mixer is done
         volatile unsigned *late = nullptr, *d_late = nullptr;   // [moe * FLAG] host memory: the step whose experts came after it
@@ -944,6 +945,7 @@
         if (!store.on) return;
         const int last = store.rows;
         store.rows = T;
+        ++store.steps_of[T];
         for (size_t m = 0; m < tok.moe.size(); ++m) {
             double& x = store.share[last][m];
             const bool late = store.late[m * FLAG] != 0 && store.late[m * FLAG] + 1 == tok.seq;
@@ -966,4 +968,12 @@
                      100.0 * *std::min_element(share.begin(), share.end()),
                      100.0 * *std::max_element(share.begin(), share.end()), 100.0 * store.idle_n / std::max(1l, store.asked_n),
                      100.0 * store.late_n / std::max(1l, store.asked_n));
+        std::string by;
+        for (int T = 1; T <= GRAPH_T; ++T) {
+            char b[64];
+            std::snprintf(b, sizeof b, "%s%.0f%% (%ld)", T > 1 ? ", " : "", 100.0 * std::accumulate(store.share[T].begin(), store.share[T].end(), 0.0) /
+                          store.share[T].size(), store.steps_of[T]);
+            by += b;
+        }
+        std::fprintf(stderr, "nemochonk: the GPU's part of a layer's absent experts by a step's tokens, 1 to %d (and the steps): %s\n", GRAPH_T, by.c_str());
     }

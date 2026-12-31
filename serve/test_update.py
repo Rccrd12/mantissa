@@ -237,6 +237,17 @@ class WindowsApp(unittest.TestCase):
         with mock.patch.object(U, "on_windows", return_value=False):
             self.assertIn("Windows", self.u.blocker())
 
+    def test_the_server_zip_is_updated_by_hand(self):
+        """Without the window (Mantissa-Server-Windows.zip) the installer would put the app in its place."""
+        (self.root / "build" / "MANTISSA-BUILD.json").write_text('{"prebuilt": "v1.0.0", "package": "server"}')
+        with mock.patch.object(U, "on_windows", return_value=True):
+            info = self.u.info()
+            self.assertEqual((info["newer"], info["can_update"], info["app"]), (True, False, False))
+            self.assertIn("Mantissa-Server-Windows.zip", info["by_hand"])
+            self.assertNotIn("Setup.exe", info["by_hand"])
+            with self.assertRaises(ValueError):
+                self.u.start(self.svc)
+
     def test_the_installer_is_downloaded_checked_and_left_for_the_app(self):
         import hashlib
         payload = b"MZ installer"

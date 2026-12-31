@@ -271,17 +271,17 @@ void expert_tiles(int type, const unsigned char* const* w, const int* rows, int 
 }
 
 bool dense_tiles_supported(int type, int n_in, int n_out) {
-    return (type == TileQ4::TYPE || type == TileQ5::TYPE || type == TileQ6::TYPE || type == TileQ8::TYPE) && n_in % 256 == 0 &&
-           n_out % TILE_OUT == 0 && tensor_cores();
+    return (type == TileQ4::TYPE || type == TileQ5::TYPE || type == TileQ6::TYPE || type == TileQ8::TYPE ||
+            (type == TileIq<29>::TYPE && trunk_iq_tables())) && n_in % 256 == 0 && n_out % TILE_OUT == 0 && tensor_cores();
 }
 
 template <class F>
 static void launch_dense(const DenseSet& set, int parts, const void* q, const float* s, int K, int T, cudaStream_t st) {
     constexpr auto kernel = k_dense_tiles<F>;
-    constexpr int shared = F::BYTES + tile_x_bytes(F::ROWS);
+    constexpr int shared = DENSE_TILE_BYTES<F>;
     static const bool asked = ask_shared(kernel, shared);
     (void) asked;
-    kernel<<<parts * ((T + F::ROWS - 1) / F::ROWS), TILE_WARPS * 32, shared, st>>>(set, (const int8_t*) q, s, K, T);
+    kernel<<<parts * ((T + F::ROWS - 1) / F::ROWS), TILE_WARPS * 32, shared, st>>>(set, (const int8_t*) q, s, trunk_iq_tables(), K, T);
     check(cudaGetLastError());
 }
 void dense_tiles(int type, const DenseProduct* m, int n, const void* q, const float* s, int n_in, int rows, cudaStream_t st) {
@@ -297,6 +297,7 @@ void dense_tiles(int type, const DenseProduct* m, int n, const void* q, const fl
         case TileQ4::TYPE: launch_dense<TileQ4>(set, parts, q, s, n_in, rows, st); break;
         case TileQ5::TYPE: launch_dense<TileQ5>(set, parts, q, s, n_in, rows, st); break;
         case TileQ6::TYPE: launch_dense<TileQ6>(set, parts, q, s, n_in, rows, st); break;
+        case TileIq<29>::TYPE: launch_dense<TileIq<29>>(set, parts, q, s, n_in, rows, st); break;
         default: launch_dense<TileQ8>(set, parts, q, s, n_in, rows, st);
     }
 }

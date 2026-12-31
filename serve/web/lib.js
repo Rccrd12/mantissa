@@ -217,6 +217,13 @@ export function modelName(id) {
   }).join(" ");
 }
 
+// the running model (GET /health) as every page names it - "Qwen4 35B A3B", as on Models - and with its files' quant,
+// "Qwen4 35B A3B · UD-Q4_K_S".  Its files: what the server's model_label says after the name ("unsloth UD-Q4_K_S")
+export const nameOf = (h) => h.model_shown || modelName(h.model);
+export const filesOf = (h) => String(h.model_label || "").split(" · ").slice(1).join(" · ");
+export const quantOf = (h) => { const f = filesOf(h); return f.startsWith("local ") ? f.slice(6) : f.split(" ").pop(); };
+export const fullNameOf = (h) => [nameOf(h), quantOf(h)].filter(Boolean).join(" · ");
+
 // the platform's modifier key, as the shortcuts are shown
 export const MOD = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘" : "Ctrl";
 // this page opened on another device (a phone at home or over Tailscale): the model runs on the PC that serves it, so the

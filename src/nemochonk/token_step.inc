@@ -248,13 +248,33 @@
         trunk = true;
     }
     bool trunk_has(const DW& w) const { return trunk && w.n_in <= TRUNK_K && nemo::trunk_supported(w.type, w.n_in, w.n_out); }
-    // the output head for T rows, its first n_out rows of logits
+    // the output head for T rows, its first n_out rows of logits (all of them: in the vocabulary's order)
     //   NEMO_HEAD2=0/1  a Q6_K or Q5_K one read in two passes: the best words of a row have the scores they had, the others -inf (on with
     //                   NEMO_TRUNK).  The sampler looks at 64, a guess' chance at those worth e^-30 of the best and more
     static constexpr int HEAD_WANT = 8192, GUESS_WANT = 2048;
     bool every_score = false;     // (a run that writes the scores out or compares them)
     uint32_t* head_counts = nullptr;
-    void head_lin(const float* xin, float* yout, int T, int n_out) {
+    //   NEMO_MTP_WORDS=FILE  token ids (32 bits each), the commonest first: the head's rows in that order, then the others in
+    //                   the vocabulary's.  An MTP guess reads the first NEMO_MTP_VOCAB rows alone, and they have more of a text
+    std::vector<int> head_words, head_row;   // the token of each row, and the row of each token; empty: the vocabulary's order
+    int* d_words = nullptr;
+    float* head_out = nullptr;               // [GRAPH_T][n_vocab] the scores in the rows' order
+    void words_load() {
+        const char* f = std::getenv("NEMO_MTP_WORDS");
+        if (f == nullptr || !*f || mtp_path.empty()) return;
+        std::ifstream in(f, std::ios::binary);
+        std::vector<int> row(n_vocab, -1), words;
+        for (uint32_t id; in.read((char*) &id, 4);)
+            if (id < (uint32_t) n_vocab && row[id] < 0) row[id] = (int) words.size(), words.push_back((int) id);
+        if (words.empty()) return (void) std::fprintf(stderr, "nemochonk: no token ids in %s, the vocabulary's own order\n", f);
+        for (int i = 0; i < n_vocab; ++i)
+            if (row[i] < 0) row[i] = (int) words.size(), words.push_back(i);
+        CK(cudaMalloc(&d_words, (size_t) n_vocab * 4));
+        CK(cudaMemcpy(d_words, words.data(), (size_t) n_vocab * 4, cudaMemcpyHostToDevice));
+        head_out = dalloc((size_t) GRAPH_T * n_vocab);
+        head_words = std::move(words), head_row = std::move(row);
+    }
+    void head_lin(const float* xin, float* yout, int T, int n_out, int want = HEAD_WANT) {
         const bool two = head_w.type == nemo::Q6_K_TILES || head_w.type == nemo::Q5_K_TILES;
         if (!two && !trunk_has(head_w)) {
             for (int c = 0; c < T; c += 8) {
@@ -267,10 +287,12 @@
         for (int c = 0; c < T; c += GRAPH_T) {
             const int nc = std::min(GRAPH_T, T - c);
             nemo::trunk_quant(xin + (size_t) c * head_w.n_in, false, trunk_q, trunk_s, head_w.n_in, nc, s);
-            float* y = yout + (size_t) c * n_out;
+            const bool turn = !head_words.empty() && n_out == n_vocab;
+            float* y = turn ? head_out : yout + (size_t) c * n_out;
             const nemo::TrunkMat w{head_w.p, head_w.type, head_w.n_in, n_out};
-            if (two) nemo::trunk_head(w, trunk_q, trunk_s, every_score ? n_out : n_out < n_vocab ? GUESS_WANT : HEAD_WANT, y, nc, head_counts, s);
+            if (two) nemo::trunk_head(w, trunk_q, trunk_s, every_score ? n_out : want, y, nc, head_counts, s);
             else nemo::trunk_lin(w, trunk_q, trunk_s, y, nc, s);
+            if (turn) nemo::trunk_head_words(y, d_words, yout + (size_t) c * n_out, n_out, nc, s);
         }
     }
     // w x for T rows, by the matrices that read the same ones (relu: k_relu2's activation on x first, in place or not)
@@ -575,7 +597,7 @@
     // experts that are in RAM, then those that aren't (last in jobs).  Of each kind every up product's rows, then the
     // down's, a down waiting for its own expert's ups alone
     void lane_step(const Layer& l, const LaneJob* jobs, int ne, int np) {
-        const int F = l.n_ff_exp, upc = lane_up_chunk, upn = F / upc, dnc = lane_dn_chunk, dnn = (latent + dnc - 1) / dnc;
+        const int F = l.n_ff_exp, upc = lane_up_chunk, upn = F / upc, dnc = step_dn_chunk, dnn = (latent + dnc - 1) / dnc;
         const size_t up_rb = l.up_bytes / F, dn_rb = l.dn_bytes / latent;
         if ((int) hid.size() < np) {
             hid.resize(np, std::vector<float>(F));
@@ -618,7 +640,7 @@
                 for (int k = 0; k < j.n; ++k) {
                     float* h = hid[j.out[k]].data();
                     g4cpu::relu2_tanh16(h + r0, upc);
-                    if (l.dn_signs_h) strata::hadamard128(h + r0, l.dn_signs_h + r0, upc);
+                    if (l.dn_signs_h) g4cpu::rotate(h + r0, l.dn_signs_h + r0, upc);
                     g4cpu::quantize_range(h, r0 / 256, r1 / 256, q_hid[j.out[k]]);
                 }
                 ups[m].fetch_add(1, std::memory_order_release);

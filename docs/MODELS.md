@@ -214,21 +214,26 @@ Any other file is added by its address, as below.
 Mantissa is not only Qwen4, Gemma 4 and Inkling: the MoE engine (`mantissa-gemma4`) composes a mixture-of-experts
 model's layers from its GGUF's header, and [llama.cpp](https://github.com/ggml-org/llama.cpp), the second engine, runs
 the models Mantissa's own do not, dense ones too. Either way a model is added by its Hugging Face repository or a file
-on this PC - on the Models page (Add a model › From Hugging Face or a file), on the setup window's card (Other model), or
+on this PC - on the Models page (Add a model › From Hugging Face or this PC), on the setup window's card (Other model), or
 in a terminal:
 
 ```
 ./mantissa.sh --setup --add-model unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q4_K_XL
 ./mantissa.sh --setup --add-model D:\models\my-model-Q4_K_M.gguf
+./mantissa.sh --setup --add-model D:\models
 ```
 
 The address may be `ORG/NAME:QUANT`, `ORG/NAME` (its GGUF files are listed to pick one), a huggingface.co or hf.co
-link, or a `.gguf` path. Before anything is downloaded `tools/model_add.py` reads the header alone (a few MB) and says
+link, a `.gguf` path, or a folder on this PC: its models are listed to pick one, a split model once, and each that can't
+run says why (a shard missing, a download cut short, an architecture nothing here runs). Image encoders, drafters and
+vocabularies are left out, and a folder is listed only for the PC Mantissa runs on, not for other devices. **Browse**, there too,
+picks the file or its folder. An image encoder beside a file on this PC is used only when it is that model's. Before anything is downloaded `tools/model_add.py` reads the header alone (a few MB) and says
 which engine runs it:
 
 | The file | What the setup does |
 | --- | --- |
 | Qwen4-35B-A3B, Gemma 4 26B-A4B, Inkling 2 Mini (anyone's) | their own setup, as `--qwen-repo`, `--gemma4-repo`, `--inkling-repo` would |
+| Mistral 5 Nano, a file the Models page lists (by its name and size) | its own setup; a file on this PC is used where it is. Its other files are refused |
 | `qwen3moe` (Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B...), `deepseek2` (DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes) | the MoE engine, with a config of its own (`mantissa-<model>-<quant>.json`) |
 | a dense model, another MoE architecture, a tokenizer Mantissa can't read | [llama.cpp](#models-on-llamacpp), when it has the architecture |
 | Flint 1.1, or another MoE architecture llama.cpp does not have, whose blocks the MoE engine has | the MoE engine with `--arch-untested`: checked at its first load, and the setup says so |
@@ -247,7 +252,7 @@ The first model that needs it downloads llama.cpp once, its official release for
 Windows), into `build-llama/`: the latest stable version, each file checked by sha256. When GitHub can't be asked which one
 that is, or it doesn't start on this PC, it is the version this Mantissa was tried with, v1.2.0. It needs an NVIDIA
 GPU from the RTX 20 series on; on Windows and on Linux, x64 and ARM. The Models page says which engine each model runs
-on, and **Settings › Engines** which version of llama.cpp is here: a newer stable one is looked for every six hours and
+on, and **Settings › About and updates** which version of llama.cpp is here: a newer stable one is looked for every six hours and
 installed with a click on **Update**; when the loaded model does not start with it, the version before comes back.
 
 The chats, the API, the tools, the Monitor and the model switch are the same. What is different:

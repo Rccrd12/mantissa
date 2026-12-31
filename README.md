@@ -13,6 +13,7 @@
 <a href="#speed-at-a-glance"><b>Speed</b></a> ·
 <a href="#models"><b>Models</b></a> ·
 <a href="docs/SETUP.md"><b>Setup</b></a> ·
+<a href="docs/SETTINGS.md"><b>Settings</b></a> ·
 <a href="docs/TROUBLESHOOTING.md"><b>Didn't work as expected?</b></a>
 </p>
 
@@ -136,6 +137,8 @@ Add a model by its Hugging Face address or from a file on your disk, fine-tunes 
 
 Updates happen in the app: **Update** downloads the new version while you chat and opens Mantissa again, with your models and settings.
 
+For Open WebUI, scripts or a launcher of your own, the releases after 2.2.1 also have `Mantissa-Server-Windows.zip`: the same compiled engines and server, [run from a terminal](docs/WINDOWS.md#from-a-terminal-without-the-window) without the app's window.
+
 ### Linux, or from the source
 
 ```bash
@@ -144,6 +147,13 @@ git clone https://github.com/Rccrd12/mantissa && cd mantissa
 ```
 
 The first run checks the PC, builds the engines, asks before every download and opens the page on http://127.0.0.1:8080. [SETUP.md](docs/SETUP.md) has every step and option.
+
+### With your own GGUFs or launcher
+
+* **Your GGUFs:** Models › **Add a model** takes a file or a whole folder and says why one can't run. In a terminal it is `START-MANTISSA.bat --setup --add-model D:\models`.
+* **Your launcher** starts `START-MANTISSA.bat --config mantissa-<model>.json --port 8080` in Mantissa's folder. `mantissa.exe` alone is only the engine, with no HTTP API.
+* **On Windows the model loads at the first request** and the browser opens by itself: `MANTISSA_START_UNLOADED=0` loads it at the start, `MANTISSA_OPEN=0` keeps the browser closed.
+* **Engine flags** go in the config's `"args"` and environment variables in its `"env"`: [SETTINGS.md](docs/SETTINGS.md) lists them, [SETUP.md](docs/SETUP.md) the command-line options.
 
 ## How it works
 

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -245,6 +248,57 @@ class ServerLoop(unittest.TestCase):
         self.assertIn("It wasn't done.", content)
         self.assertIn("(Mantissa: you said a file was changed", self.engine.prompt_text(2))
         self.assertIn('"name": "update_plan"', self.engine.prompt_text(0))
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
+    def test_the_next_question_reads_as_the_model_did(self):
+        """The real page's questions against this server, in Node.  The notes the model gets on the way - the plan's
+        reminder, the same call again, an answer sent back, the open plan under the question - go back with the chat
+        where it read them: the next prompt parts from the last one only at the plan's check, after the answer."""
+        from serve.test_dashboard import PAGE_STUBS
+        from serve.test_mcp import call_script
+        plan = json.dumps([{"step": "Read it", "status": "in_progress"}, {"step": "Tell", "status": "pending"}])
+
+        def ls(path):
+            return call_script(W.LIST, path=path)
+        self.start([call_script(A.PLAN, plan=plan), ls(""), ls(""), ls(""), "</think>\n\nLet me read the file.", ls("a"),
+                    "</think>\n\nHere it is.", "</think>\n\nOK",
+                    ls("b"), "</think>\n\nSecond.", "</think>\n\nOK", "</think>\n\nThird."])
+        self.engine.max_context = 65536
+        page = Path(self.tmp.name) / "page.mjs"
+        page.write_text(PAGE_STUBS + """
+document.getElementById = () => null;
+globalThis.requestAnimationFrame = (f) => setTimeout(f, 0);
+const get = globalThis.fetch;
+globalThis.fetch = (u, o) => get(new URL(u, process.argv[3] + "/"), o);
+const ch = await import(web + "/chats.js");
+st.S.health = await (await fetch("health")).json();
+const chat = {id: "chat-a", title: "t", named: true, system: "", messages: []};
+st.S.chats = [chat];
+st.S.current = chat;
+for (const text of ["look at my notes", "go on", "and now?"]) {
+  chat.messages.push({id: "q" + chat.messages.length, role: "user", text, images: [], files: [], time: Date.now()});
+  await ch.answer();
+}
+console.log(JSON.stringify(chat.messages.map((m) => m.error || m.text)));
+process.exit(0);
+""", encoding="utf-8")
+        web = Path(__file__).resolve().parent / "web"
+        r = subprocess.run(["node", str(page), web.as_uri(), self.base], capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        said = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertTrue(said[1].endswith("Here it is."), said)
+        self.assertEqual((said[3].split("\n\n")[-1], said[5]), ("Second.", "Third."))
+        prompts = [self.engine.prompt_text(i) for i in range(len(self.engine.prompts))]
+        self.assertEqual(len(prompts), 12)
+        for note in ("haven't updated it for 2 rounds", A.stuck_note(), "you said what you would do next"):
+            self.assertIn(note, prompts[6])
+            self.assertIn(note, prompts[8])
+        self.assertIn("(Mantissa's note, not shown to the user: your plan", prompts[8])
+        for last, following, answer in ((7, 8, "Here it is."), (10, 11, "Second.")):   # (`last`: the plan's check)
+            same = os.path.commonprefix([prompts[last], prompts[following]])
+            self.assertIn(answer, same)
+            self.assertTrue(prompts[last][len(same):].startswith("(Mantissa: you answered, but your plan"),
+                            prompts[last][len(same):][:300])
 
     def test_chat_offers_no_change(self):
         self.start(["</think>\n\nHere is what it does."])
