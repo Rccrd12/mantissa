@@ -7,6 +7,11 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**More GGUF files open.** A file that writes four dimensions for every tensor, as NVIDIA's do, was refused. A model with the
+`tekken` tokenizer now reads text as llama.cpp does, where its words were split as Qwen's.
+
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks
