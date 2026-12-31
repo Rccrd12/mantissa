@@ -4,7 +4,7 @@ switched to it on the Models page (tools/engine_choice.py).
 
 Mantissa's engines run the models they were written for, faster; every other GGUF - the dense ones above all - runs on
 llama.cpp's own llama-server, as its project (ggml-org/llama.cpp, MIT) publishes it.  This module says which release,
-downloads it into build-llama/ (checked against its sha256), and finds and installs newer ones (Settings > Engines).
+downloads it into build-llama/ (checked against its sha256), and finds and installs newer ones (Settings > About and updates).
 serve/llamacpp.py runs it.
 
     python tools/llamacpp.py               installs it (or says it is there)
@@ -422,7 +422,7 @@ def install(home: Path | None = None, progress=None) -> dict:
 
 # ------------------------------------------------------------------------------------------------ newer versions
 class Updates:
-    """Settings > Engines: is a newer stable llama.cpp out, and the update to it.  And the first install, from the Models
+    """Settings > About and updates: is a newer stable llama.cpp out, and the update to it.  And the first install, from the Models
     page's Engine."""
     CHECK_EVERY, RETRY_AFTER = 6 * 3600, 10 * 60
 

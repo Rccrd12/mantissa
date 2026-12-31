@@ -1,14 +1,14 @@
 // serve/web/sidebar.js - the sidebar (new chat, search, Models, Monitor, Settings; the chats: pinned, in folders, then by day;
 // the model's status), a chat's ⋯ menu, and the search dialog (Ctrl K).
-import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
-import {GIB, MOD, api, ctxfmt, dayGroup, fmt, gb, isPhone, modelName, relTime, store, tokfmt} from "./lib.js";
-import {S, confirmDialog, covering, emit, toast} from "./state.js";
+import {html, useEffect, useMemo, useRef, useState} from "./preact.js";
+import {GIB, MOD, coarse, ctxfmt, dayGroup, fmt, fullNameOf, gb, nameOf, quantOf, relTime, store, tokfmt} from "./lib.js";
+import {S, covering, emit} from "./state.js";
 import {newerLlama, tuneLeft} from "./server.js";
 import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder, canCompact, compactChat} from "./chats.js";
 import {findCommands, knowSettings} from "./commands.js";
 import {shownText} from "./choices-core.js";
-import {Icon, Kbd, MantissaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab, useDismiss} from "./ui.js";
+import {Icon, Kbd, MantissaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab} from "./ui.js";
 
 export const showView = (v) => { S.view = v; S.drawer = false; emit(); };
 export const openSettings = (section = "general") => { S.settings = section; S.drawer = false; emit(); };
@@ -79,7 +79,8 @@ function ChatRow({c, indent}) {
   const close = () => { setOpen(false); if (btn.current) btn.current.focus(); };   // (a dialog then returns here)
   const cur = c === S.current && S.view === "chat";
   const writing = S.busy && S.busy.chat === c;
-  return html`<div class=${`row${cur ? " is-current" : ""}${open ? " is-menu" : ""}`} data-chat=${c.id}>
+  return html`<div class=${`row${cur ? " is-current" : ""}${open ? " is-menu" : ""}`} data-chat=${c.id} data-in=${c.folder || ""}
+      draggable=${!coarse()} onDragStart=${(e) => pickUp(e, c)} onDragEnd=${letGo}>
     <button type="button" class=${`row__open${indent ? " row__open--in" : ""}`} title=${chatTitle(c)} aria-current=${cur ? "page" : undefined}
       onClick=${() => openChat(c)}>${chatTitle(c)}</button>
     ${writing ? html`<span class="row__end"><span class="row__live" title="An answer is being written" aria-label="Writing"></span></span>`
@@ -94,11 +95,28 @@ function ChatRow({c, indent}) {
   </div>`;
 }
 
-function FolderRow({f, n}) {
+// a chat dragged: onto a folder it goes in it, onto the chats by day it leaves the one it is in.  Its ⋯ menu does the same.
+const DRAG = {chat: null};
+function pickUp(e, c) {
+  DRAG.chat = c;
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("text/plain", chatTitle(c));
+  e.currentTarget.classList.add("is-dragged");
+}
+const letGo = (e) => { DRAG.chat = null; e.currentTarget.classList.remove("is-dragged"); };
+// the folder under the pointer: its row, a chat of its own, its "Empty" - "" for the chats by day, null where a chat can't go
+function dropAt(e) {
+  const el = e.target.closest("[data-folder], [data-in]"), c = DRAG.chat;
+  if (!c || !el) return null;
+  const id = el.dataset.folder || el.dataset.in;
+  return id === (c.folder || "") ? null : id;
+}
+
+function FolderRow({f, n, over}) {
   const [open, setOpen] = useState(false);
   const btn = useRef(null);
   const expanded = !!S.folderOpen[f.id];
-  return html`<div class=${`row row--folder${open ? " is-menu" : ""}`} data-folder=${f.id}>
+  return html`<div class=${`row row--folder${open ? " is-menu" : ""}${over ? " is-over" : ""}`} data-folder=${f.id}>
     <button type="button" class="row__open row__folder" aria-expanded=${String(expanded)} onClick=${() => toggleFolder(f.id)}>
       <${Icon} name="chevron" sm cls=${expanded ? "chev" : "chev is-closed"}/><${Icon} name="folder" sm/>
       <span class="row__name">${f.name}</span><span class="row__count">${n}</span></button>
@@ -125,7 +143,19 @@ function ChatList() {
     if (!groups.length || groups[groups.length - 1].label !== g) groups.push({label: g, chats: []});
     groups[groups.length - 1].chats.push(c);
   }
-  return html`<div class="side__list" aria-label="Chats">
+  const [over, setOver] = useState(null);
+  const drag = (e) => {
+    const at = dropAt(e);
+    if (at !== over) setOver(at);
+    if (at != null) { e.preventDefault(); e.dataTransfer.dropEffect = "move"; }
+  };
+  const drop = (e) => {
+    const at = dropAt(e);
+    setOver(null);
+    if (at != null) { e.preventDefault(); moveToFolder(DRAG.chat, at || null); }
+  };
+  return html`<div class="side__list" aria-label="Chats" onDragOver=${drag} onDrop=${drop}
+      onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setOver(null); }}>
     ${pinned.length ? html`<div class="side__label">Pinned</div>${pinned.map((c) => html`<${ChatRow} key=${c.id} c=${c}/>`)}` : null}
     <div class="side__label side__label--row"><span>Folders</span>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="New folder" title="New folder" onClick=${() => newFolder()}>
@@ -133,11 +163,11 @@ function ChatList() {
     ${S.folders.length ? null : html`<div class="side__note">Keep chats together: add a folder with +.</div>`}
     ${S.folders.map((f) => {
       const inIt = byFolder[f.id] || [];
-      return html`<${FolderRow} key=${f.id} f=${f} n=${inIt.length}/>
+      return html`<${FolderRow} key=${f.id} f=${f} n=${inIt.length} over=${over === f.id}/>
         ${S.folderOpen[f.id] ? (inIt.length ? inIt.map((c) => html`<${ChatRow} key=${c.id} c=${c} indent/>`)
-                                             : html`<div class="side__note side__note--in">Empty. Move a chat here from its ⋯ menu.</div>`) : null}`;
+                                             : html`<div class="side__note side__note--in" data-folder=${f.id}>Empty. ${coarse() ? "Move a chat here from its ⋯ menu." : "Drag a chat here."}</div>`) : null}`;
     })}
-    ${groups.map((g) => html`<div class="side__label">${g.label}</div>${g.chats.map((c) => html`<${ChatRow} key=${c.id} c=${c}/>`)}`)}
+    ${groups.map((g) => html`<div class="side__label" data-in="">${g.label}</div>${g.chats.map((c) => html`<${ChatRow} key=${c.id} c=${c}/>`)}`)}
     ${chats.length ? null : html`<div class="side__note">Your chats appear here. They stay in this browser.</div>`}
   </div>`;
 }
@@ -207,8 +237,7 @@ function MemBars() {
 
 function StatusCard() {
   const st = status(S.view === "monitor");
-  // the model with its files when the setup wrote the config ("Qwen4 35B-A3B · UD-Q4_K_S": the server's model_label)
-  const name = S.health.model_label || modelName(S.health.model);
+  const name = fullNameOf(S.health), quant = quantOf(S.health);
   const bar = S.view === "monitor" ? null : html`<${CtxBar}/>`;   // (the Monitor's Context card shows it)
   const mem = S.view === "monitor" ? null : html`<${MemBars}/>`;  // (and its hardware cards the memory)
   // (with the bar, the context's size is on it: the state line keeps the state and its figure)
@@ -216,7 +245,8 @@ function StatusCard() {
   return html`<div class="side__foot">
     <button type="button" class="status-card" onClick=${() => showView("monitor")} aria-label=${`${name}, ${st.text}. Open the Monitor`}>
       <span class="status-card__top"><${ModelLogo} model=${S.health.model} size=${34}/>
-        <span class="status-card__text"><b title=${S.health.model}>${name}</b>
+        <span class="status-card__text"><b title=${S.health.model_label || S.health.model}>${nameOf(S.health)}</b>
+          ${quant ? html`<span class="status-card__quant">${quant}</span>` : null}
           <span class=${`status status--${st.tone}`}><i class="status__dot"></i>${st.word
             ? html`<span class="status__word">${st.word}</span>${fig ? html`<span class="status__fig">${fig}</span>` : null}` : st.text}</span></span>
         <${Icon} name="chevron-right" sm/></span>
@@ -267,8 +297,8 @@ export function Sidebar({drawer, open}) {
 
 // the sidebar closed, on a wide screen: a narrow rail with its buttons and the model's logo, its state a dot
 export function Rail() {
-  const newer = S.update && S.update.newer && !S.updateWatch;
-  const st = status(S.view === "monitor"), name = S.health.model_label || modelName(S.health.model), state = `${name}, ${st.text}`;
+  const newer = (S.update && S.update.newer && !S.updateWatch) || !!newerLlama();
+  const st = status(S.view === "monitor"), name = fullNameOf(S.health), state = `${name}, ${st.text}`;
   const item = ({icon, label, view, cls = "", dot, onClick}) => {
     const cur = !!view && S.view === view;
     return html`<button type="button" class=${`nav-item ${cls}${cur ? " is-current" : ""}`} aria-current=${cur ? "page" : undefined} aria-label=${label}

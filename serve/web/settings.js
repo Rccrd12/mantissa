@@ -10,10 +10,10 @@
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {MOD, api, decimalText, fmt, gb, here, isPhone, modelName, remote, store} from "./lib.js";
+import {MOD, api, decimalText, fmt, gb, here, isPhone, modelName, nameOf, remote, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, covering, emit, presetOf, presetPatch,
         chatWidth, resetPrefs, savePrefs, setChatWidth, setTextSize, setTheme, textSize, themeChoice, thinkTitles, toast} from "./state.js";
-import {confirmPort, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
+import {confirmPort, loadAccess, loadApp, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
         reloadWhenBack, runSetup, speculationText,
         budgetError, loadEngines, loadThinkBudget, newerLlama, saveThinkBudget, loadTime, loadUpdate, updateLlama, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
 import {chatInstructions, clearBrowser, pasteAsFile, setPasteAsFile, updateCtxMeter} from "./chats.js";
@@ -102,7 +102,7 @@ function navState(id) {
 // a page's line under its title (fixed above the page, with its actions)
 const INTRO = {
   general: () => "How Mantissa looks on this computer.",
-  chat: () => `How ${modelName(S.health.model)} answers. Each model has its own.`,
+  chat: () => `How ${nameOf(S.health)} answers. Each model has its own.`,
   instr: () => "Every new chat starts with these. Change one chat's from its ⋯ menu.",
   connect: () => "Use Mantissa from any OpenAI- or Anthropic-compatible app.",
   phone: () => "Open Mantissa on your phone or another computer, at home or away. No cloud in between.",
@@ -210,7 +210,7 @@ function ModelCtx() {
   const engine = ENGINES[eng.engine_kind] || eng.engine_kind;
   return html`<${Group} cap="The running model">
     <div class="set-model"><${ModelLogo} model=${h.model} size=${44}/>
-      <span class="set-model__text"><b>${modelName(h.model)}</b>
+      <span class="set-model__text"><b>${nameOf(h)}</b>
         <span class="set-model__id">${[h.model, engine, h.version ? `Mantissa v${h.version}` : ""].filter(Boolean).join(" · ")}</span></span>
       ${S.ctxInfo ? html`<button type="button" class="btn btn--ghost btn--sm set-model__eng"
         title="More engine settings on the Models page."
@@ -641,9 +641,9 @@ function OfflineLibrary() {
         <button type="button" class="btn btn--secondary btn--sm" disabled=${busy} onClick=${() => add(p)}>Add</button><//>`)}
       <div class="set-block">
         <p class="set-row__sub">${files.length ? "Add another .zim file by its path." : "Paste the path of a .zim file from Kiwix to search it offline."}</p>
-        <div class="phone-secret">
+        <div class="phone-secret phone-secret--path">
           <input class="input" type="text" autocomplete="off" spellcheck="false" aria-label="Path of a .zim file"
-            placeholder="C:\\Users\\you\\Downloads\\wikipedia_en_all_nopic.zim" value=${path}
+            placeholder=${S.app && S.app.system === "windows" ? "C:\\Kiwix\\wikipedia.zim" : "/home/you/wikipedia.zim"} value=${path}
             onInput=${(e) => setPath(e.target.value)} onKeyDown=${(e) => { if (e.key === "Enter" && path.trim()) add(path.trim()); }}/>
           <button type="button" class="btn btn--primary btn--sm" disabled=${!path.trim() || busy} onClick=${() => add(path.trim())}>Add</button>
         </div>
@@ -1170,7 +1170,7 @@ export function SettingsDialog() {
   const [q, setQ] = useState("");
   const [saved, flashSaved] = useSaved();
   useEffect(() => {
-    loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate(); loadAccess(); loadWebSearch(); loadZim();
+    loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate(); loadAccess(); loadWebSearch(); loadZim(); loadApp();
     const ret = document.activeElement;
     // the keyboard starts on the dialog itself, not on the page picked: a ring there would only repeat its fill and
     // notch (Tab goes on to the search, then the pages)

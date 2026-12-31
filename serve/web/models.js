@@ -383,11 +383,9 @@ export const canTune = (m) => !!m && (onLlama(m) || ["qwen", "gemma4", "moe", "i
 async function tuneModel(m) {
   if (MS.restart || isTuning()) return;
   const ok = await confirmDialog(`Tune ${titleOf(m)} for this PC?`,
-    "<p>Mantissa unloads the model temporarily, measures each engine setting live right here (showing every step, estimated time remaining, and a Cancel button), then reloads the model with the fastest settings.</p>" +
-    `<ul><li>It takes ${m.family === "llama" ? "a few minutes" : MS.data.tune_s ? `about ${Math.max(2, Math.round(MS.data.tune_s / 60))} minutes on this PC` : "5 to 12 minutes"}.</li>` +
-    "<li>Your chats stay open. A question you send waits for the end.</li>" +
-    "<li>The PC is busy and apps get a “try again” until tuning finishes or is cancelled.</li>" +
-    (S.busy ? "<li>The current answer finishes first.</li>" : "") + "</ul>", "Start tuning");
+    `<p>It tries the engine's settings and keeps the fastest. It takes ${m.family === "llama" ? "a few minutes"
+      : MS.data.tune_s ? `about ${Math.max(2, Math.round(MS.data.tune_s / 60))} minutes` : "5 to 12 minutes"}.</p>` +
+    `<p>${S.busy ? "The current answer finishes first. " : ""}Until it ends, new questions wait and apps have to try again.</p>`, "Start tuning");
   if (!ok) return;
   try {
     const out = await api("api/models/tune", {method: "POST", body: {file: m.file}});

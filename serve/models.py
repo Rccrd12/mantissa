@@ -721,6 +721,11 @@ def missing(cfg: dict) -> str | None:
     return None
 
 
+def shown_name(cfg: dict) -> str | None:
+    """A model's own name, from the setup, where its API id does not say it all; None: the page writes it from the id."""
+    return (cfg.get("installer") or {}).get("shown") if family(cfg) in ("moe", "qwen", "llama") else None
+
+
 def describe(path: Path, running: str | None) -> dict:
     cfg = with_shared_parts(read(path), Path(path).parent)
     folder = model_folder(cfg)
@@ -739,7 +744,7 @@ def describe(path: Path, running: str | None) -> dict:
     setup["env"] = shown_env(setup.get("env"))
     return {"file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
             "engine": engine_choice.engine_of(cfg), "engines": engines(cfg),
-            "shown": inst.get("shown") if family(cfg) in ("moe", "qwen", "llama") else None,   # (another model: its own name)
+            "shown": shown_name(cfg),
             "quant": quant_label(cfg, path), "key": mantissa_quants.config_key(cfg),
             "source": src[1] if (src := mantissa_quants.source_of(mantissa_quants.config_key(cfg)))[0] == "local" else None,   # (its file, when added from this PC)
             "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),

@@ -2945,6 +2945,7 @@ class Service:
         self.usage = None                                # serve/usage.py's Ledger: the tokens served, per model and day
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
         self.model_label = None                          # what runs, as users see it: "Qwen4 35B-A3B"
+        self.model_shown = None                          # its own name, where the API's id does not say it (models.describe)
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.lookup = None                               # the prompt lookup, when the config says (else the engine's INFO)
         self.reload = None                               # a context change: {state, from, to, started, error}
@@ -9304,7 +9305,7 @@ def make_handler(svc: Service):
                                            "reloading" if svc.reloading() else "ok",
                                  "max_context": svc.engine.max_context, "model": svc.model,
                                  "max_text_file": text_file_limit(svc.engine.max_context),
-                                 "model_label": svc.model_label,
+                                 "model_label": svc.model_label, "model_shown": svc.model_shown,
                                  "images": svc.images_on(),
                                  "read_ahead": svc.read_ahead.on(),   # (the page says which pictures its box holds)
                                  "api_key": bool(svc.api_key), "defaults": rec,
@@ -11278,6 +11279,7 @@ def main() -> int:
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     svc.model_label = mantissa_quants.config_label(own_cfg)     # (configs of every release: by their installer record)
+    svc.model_shown = models.shown_name(own_cfg)
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves (Settings > Usage)

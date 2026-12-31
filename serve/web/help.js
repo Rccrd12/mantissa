@@ -5,7 +5,7 @@
 // models set up, the RAM), and how to tell us (the report, GitHub's forms).  The terminal's commands only where the app
 // has no button, and then in a tooltip.
 import {html, useEffect, useState} from "./preact.js";
-import {GIB, api, fmt, modelName} from "./lib.js";
+import {GIB, api, fmt, nameOf} from "./lib.js";
 import {P, S, confirmDialog, copyText, emit, savePrefs, toast} from "./state.js";
 import {fetchReport, speculationText} from "./server.js";
 import {MS, canTune, loadModels, openModelSheet, tuneRunning} from "./models.js";
@@ -235,7 +235,7 @@ export function Help() {
   return html`<section class="set-sec"><div class="set-cap-row"><span class="set-cap">On this PC now</span></div>
       <div class="set-group">
         ${checks.length ? checks.map((k) => html`<${CheckRow} key=${k.label} k=${k}/>`)
-          : html`<${CheckRow} k=${{tone: "ok", icon: "check", label: "Nothing looks wrong", sub: `${m ? modelName(S.health.model) : "Mantissa"} runs as expected right now.`}}/>`}
+          : html`<${CheckRow} k=${{tone: "ok", icon: "check", label: "Nothing looks wrong", sub: `${m ? nameOf(S.health) : "Mantissa"} runs as expected right now.`}}/>`}
         <${CheckRow} k=${{tone: "", icon: "activity", label: "Monitor", sub: "Each answer's speed, and how full the GPU and RAM are.", act: "monitor"}}/>
       </div></section>
     <section class="set-sec"><div class="set-cap-row"><span class="set-cap">The usual problems</span></div>

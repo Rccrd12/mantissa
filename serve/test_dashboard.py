@@ -1203,6 +1203,41 @@ console.log(JSON.stringify(out));""")
         for n in ("mistral", "gemma"):                                    # (each one there to be served)
             self.assertTrue((Path(__file__).parent / "web" / f"logo-{n}.svg").is_file())
 
+    def test_one_name_for_the_model_on_every_page(self):
+        # the model as Models writes it, and its files' quant; a file of this PC keeps its whole name
+        got = self.node("""
+const lib = await import(web + "/lib.js");
+const say = (h) => [lib.nameOf(h), lib.quantOf(h), lib.fullNameOf(h)];
+console.log(JSON.stringify([say({model: "qwen4-35b-a3b", model_label: "Qwen4-35B-A3B · unsloth UD-Q4_K_S"}),
+  say({model: "glm-4.7-flash", model_shown: "GLM-4.7-Flash", model_label: "GLM-4.7-Flash · someone Q4_K_M"}),
+  say({model: "qwen4-35b-a3b", model_label: "Qwen4-35B-A3B · local My Mix.gguf"}), say({model: "inkling-2", model_label: null})]));""")
+        self.assertEqual(got, [["Qwen4 35B A3B", "UD-Q4_K_S", "Qwen4 35B A3B · UD-Q4_K_S"],
+                               ["GLM-4.7-Flash", "Q4_K_M", "GLM-4.7-Flash · Q4_K_M"],
+                               ["Qwen4 35B A3B", "My Mix.gguf", "Qwen4 35B A3B · My Mix.gguf"], ["Inkling 2", "", "Inkling 2"]])
+
+    def test_the_search_offers_only_the_settings_there_are(self):
+        # the window's own settings in the window, the thinking budget with a model that has one; the moved ones where they are
+        got = self.node("""
+const cm = await import(web + "/commands.js"), S = st.S;
+S.current = {messages: []};
+const find = (q) => { const f = cm.findCommands(q); return [...f.named, ...f.others].map((x) => [x.label, x.sub]); };
+const out = {browser: [find("keep running"), find("thinking budget")]};
+S.app = {window: true}; S.thinkBudget = {supported: true, budget: 0};
+out.window = [find("keep running"), find("thinking budget")];
+out.moved = [find("open the preview"), find("long pasted"), find("llama")];
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["browser"], [[], []])
+        self.assertEqual([[x[0] for x in f] for f in got["window"]], [["Keep running in the background"], ["Thinking budget"]])
+        self.assertEqual(got["moved"], [[["Open the Preview by itself", "Chat defaults"]],
+                                        [["Turn long pasted text into a file", "Chat defaults"]], [["llama.cpp", "About and updates"]]])
+
+    def test_a_tuning_with_nothing_to_try_says_so(self):
+        got = self.node("""
+const m = await import(web + "/models.js");
+const t = {time: 1, tried: [], settings: {}, date: "Dec 31"};
+console.log(JSON.stringify([m.nothingToTune(t), m.nothingToTune({...t, tried: [{}]}), m.nothingToTune({...t, failed: true}), m.nothingToTune(null)]));""")
+        self.assertEqual(got, [True, False, False, False])
+
     def test_inkling_its_five_efforts(self):
         # Inkling 2 ("inkling-2"): Off and the efforts low / medium / high / xhigh, High its default; the fastest Turbo
         # level is Off; its name as people write it

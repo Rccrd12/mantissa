@@ -219,15 +219,13 @@ export async function deleteChat(c) {
 // disk (strata_private).  Leaving it deletes it: another chat, a new one, a reload.  Turned off, it is saved like any
 // other.  Only a new chat can become one: a chat already started stays saved.
 export async function setIncognito(c = S.current, on = !c.incognito) {
-  if (on) {
+  if (on) {                                       // (said over the box: chat-view.js)
     if (c.messages.length) return;
     dropDraft(c);                                 // (what is typed stays in the box, no longer on the disk)
     c.incognito = true;
-    toast("info", "Incognito chat", "It's deleted when you leave it.");
   } else {
     delete c.incognito;
     if (c.messages.length) { saveChat(c); store.set("current-chat", c.id); toast("success", "Chat saved"); }
-    else toast("info", "Incognito off");
   }
   emit();
 }
@@ -265,7 +263,7 @@ export function pinChat(c, on) {
 
 // ------------------------------------------------------------------ folders ({id, name}, in this browser)
 export async function newFolder(c = null) {
-  const name = await promptDialog({title: "New folder", label: "Name", placeholder: "e.g. Mantissa engine", okLabel: "Create"});
+  const name = await promptDialog({title: "New folder", label: "Name", placeholder: "Work", okLabel: "Create"});
   if (name == null || !name.trim()) return null;
   const f = {id: uid(), name: name.trim().slice(0, 60)};
   S.folders = [...S.folders, f];
