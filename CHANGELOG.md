@@ -114,6 +114,15 @@ slower, much slower from a hard disk or a SATA SSD, or that it may not start, wi
 On an RTX 20 or 40 both stay off until they are measured there: `NEMO_STEP=1` and `MANTISSA_LINK=1` try them, and
 `.github/gpu-older-cards.sh` measures them on a rented card.
 
+**GLM-4.7-Flash, DeepSeek V3 and other files with an MTP block of their own draft with it again.** GLM writes 13 to 20%
+faster with it on an RTX 5070 Laptop 8 GB: 2.2.0 turned it off for a loss that was an error of its attention, fixed
+since. The Models page has Drafting for them.
+
+**A work note for long jobs with files.** The model keeps the goal, what not to do, what is done, what was tried and didn't
+work, and the next step. When the chat is compacted the note goes under the summary, word for word. It opens beside the
+chat, where you can correct it, and a line counts as done only after a command that ended well. Settings › Global
+instructions › Work note turns it off.
+
 ## 2.2.1 (2026-12-29)
 
 **Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's
@@ -134,11 +143,6 @@ all, each with who made it and whether Mantissa has run it yet. The models to do
 **Mistral 5 Nano in ISTA-DASLab's GSQ-RCO IQ2_XXS is on the Models page**, 28.1 GB: the file that writes code at 83 tok/s
 on an RTX 5070 Laptop 8 GB, thinking included. It downloads with unsloth's MTP head and image encoder, as the other files
 do. The setup takes it with `--model mistral-5-nano-gsq-rco-iq2_xxs`.
-
-**A work note for long jobs with files.** The model keeps the goal, what not to do, what is done, what was tried and didn't
-work, and the next step. When the chat is compacted the note goes under the summary, word for word. It opens beside the
-chat, where you can correct it, and a line counts as done only after a command that ended well. Settings › Global
-instructions › Work note turns it off.
 
 **Tune for this PC is offered where it may help.** After a few answers of Gemma 4 or another mixture-of-experts model, a card
 in the corner offers the tuning and says about how long it takes on this PC. Tune now opens the Models page's tuning, and

@@ -735,8 +735,9 @@ function gemma4Fields(m, d, s, ch, gpus) {
                 d.gpus.length > 1 ? `${m.family === "moe" ? "This engine" : "Gemma 4's engine"} runs on one GPU: pick one.` : null].filter(Boolean).join(" ") || null}>
         <${Dec} label="Expert cache" value=${d.cache_gb} ph="auto" unit="GB" on=${(v) => setDraft({cache_gb: v})}/><//>`]},
     {label: "Speed", rows: [
-      ...(m.choices.draft.includes("mtp") ? [html`<${Row} label="Drafting" flag="--mtp" changed=${ch("draft")}
-        hint="Gemma 4's MTP drafter drafts a few tokens for the model to check: the same answer, about 10% faster. Its layers take a little of the expert cache.">
+      ...(m.choices.draft.includes("mtp") ? [html`<${Row} label="Drafting" flag=${m.family === "moe" ? "--mtp-nextn" : "--mtp"} changed=${ch("draft")}
+        hint=${m.family === "moe" ? "The model's own MTP layer drafts a few tokens for it to check: the same answer, faster."
+          : "Gemma 4's MTP drafter drafts a few tokens for the model to check: the same answer, about 10% faster. Its layers take a little of the expert cache."}>
         <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`] : []),
       html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}

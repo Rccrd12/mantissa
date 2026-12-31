@@ -468,6 +468,26 @@ class Defaults(unittest.TestCase):
         self.assertEqual((again["args"][-2:], "mtp_off" in again), (["--mtp", "/models/mtp.gguf"], False))
         self.assertEqual(models.apply(on, {"cache_gb": 6, "gpus": [0]})["args"][-4:-2], ["--mtp", "/models/mtp.gguf"])   # (kept)
 
+    def test_a_block_of_the_models_own_switched_off_and_on(self):
+        cfg = {"exe": self.CFG["exe"], "args": ["--model", "/models/GLM-4.7-Flash-Q4_K_M.gguf", "--max-context", "32768"],
+               "installer": {"family": "moe"}}
+        draft = lambda c: (models.settings_of(c)["draft"], models.choices(c)["draft"])   # noqa: E731
+        with patch.object(models.engine_choice, "header", return_value={"arch": "deepseek2", "experts": True, "mtp": True}):
+            self.assertEqual(draft(cfg), ("mtp", ["mtp", "none"]))                      # (the engine takes it by itself)
+            self.assertEqual(models.apply(cfg, {"draft": "mtp", "gpus": [0]})["args"], cfg["args"])
+            off = models.apply(cfg, {"draft": "none", "gpus": [0]})
+            self.assertEqual((off["args"][-2:], draft(off)), (["--mtp-nextn", "0"], ("none", ["mtp", "none"])))
+            self.assertEqual(models.apply(off, {"draft": "mtp", "gpus": [0]})["args"], cfg["args"])
+        with patch.object(models.engine_choice, "header", return_value={"arch": "deepseek2", "experts": True, "mtp": False}):
+            self.assertEqual(draft(cfg), ("none", []))
+            given = dict(cfg, args=cfg["args"] + ["--mtp-nextn", "/models/MTP.gguf"])   # (an MTP-only GGUF's)
+            self.assertEqual(draft(given), ("mtp", ["mtp", "none"]))
+            off = models.apply(given, {"draft": "none", "gpus": [0]})
+            self.assertEqual((off["mtp_nextn_off"], off["args"][-2:], draft(off)),
+                             ("/models/MTP.gguf", ["--mtp-nextn", "0"], ("none", ["mtp", "none"])))
+            again = models.apply(off, {"draft": "mtp", "gpus": [0]})
+            self.assertEqual((again["args"], "mtp_nextn_off" in again), (given["args"], False))
+
     def test_its_pictures_kept_on_a_save(self):
         cfg = dict(self.CFG, vision={"mmproj": "/models/vision/mmproj-F16.gguf"})
         self.assertTrue(models.settings_of(cfg)["images"])
