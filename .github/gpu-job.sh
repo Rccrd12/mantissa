@@ -40,6 +40,11 @@ if [ "$PARTS" = resume ]; then
   RESUME_REF=${TUNE_REF:-} bash .github/gpu-resume.sh "$OUT"
   exit $?
 fi
+# worknote alone: RESUME_REF's work note with the models already there (.github/gpu-worknote.sh)
+if [ "$PARTS" = worknote ]; then
+  RESUME_REF=${TUNE_REF:-} bash .github/gpu-worknote.sh "$OUT"
+  exit $?
+fi
 
 say "## Kernels"
 say ""
