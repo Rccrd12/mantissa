@@ -26,11 +26,12 @@ __device__ __forceinline__ uint32_t tile_ab(float s, float o, float inv) {
 }
 
 // A format's half of the tile: load(k) starts step k's reads of row tid (128 of its weights), put(k) has them in the shared
-// memory with the row's scale, get(k) gives the lane its 32 weights of four rows, 8 apart
+// memory with the row's scale, get(k) gives the lane its 32 weights of four rows, 8 apart.  TAB: the words of trunk_iq_tables
+// it wants before its own memory, from T0 on (iq_tiles.cuh)
 // Q4_K (144 bytes for 256 weights) and Q5_K (176, 32 of them the fifth bits)
 template <bool Q5>
 struct TileQ45 {
-    static constexpr int ROWS = TILE_ROWS, TYPE = Q5 ? 13 : 12, BLOCK = Q5 ? 176 : 144, TOP = Q5 ? 31 : 15, BYTES = 2 * TILE_OUT * (64 + 16 + 4 + (Q5 ? 32 : 0));
+    static constexpr int TAB = 0, T0 = 0, ROWS = TILE_ROWS, TYPE = Q5 ? 13 : 12, BLOCK = Q5 ? 176 : 144, TOP = Q5 ? 31 : 15, BYTES = 2 * TILE_OUT * (64 + 16 + 4 + (Q5 ? 32 : 0));
     static __host__ __device__ size_t row_bytes(int K) { return (size_t) (K >> 8) * BLOCK; }
     uint4 *q, *g;   // [2][4][TILE_OUT]: 32 weights' low or high halves; [2][TILE_OUT]: tile_ab of the four groups
     uint4* h;       // [2][2][TILE_OUT]: a block's fifth bits, for two steps
@@ -132,7 +133,7 @@ template <int N, int M> __device__ __forceinline__ void tile_words(const uint4 (
 // Q6_K (210 bytes for 256 weights: four bits each, two more, 16 scales, the half they share), at any even address: ten pieces
 // of 16 bytes a step where Q4_K has five, so half the rows of x
 struct TileQ6 {
-    static constexpr int ROWS = TILE_ROWS / 2, TYPE = 14, BYTES = 2 * TILE_OUT * (64 + 32 + 32 + 4);
+    static constexpr int TAB = 0, T0 = 0, ROWS = TILE_ROWS / 2, TYPE = 14, BYTES = 2 * TILE_OUT * (64 + 32 + 32 + 4);
     static __host__ __device__ size_t row_bytes(int K) { return (size_t) (K >> 8) * 210; }
     uint4 *q, *g;   // [2][6][TILE_OUT]: the low bits, then the high; [2][2][TILE_OUT]: tile_ab of the eight groups of 16
     float* d;       // [2][TILE_OUT]
@@ -202,7 +203,7 @@ struct TileQ6 {
 // Q8_0 (34 bytes for 32 weights: the scale they share, then a byte each): nine pieces or ten a step, so half the rows of x too.
 // The weights (-127 to 127) are at the row's scale already in the shared memory
 struct TileQ8 {
-    static constexpr int ROWS = TILE_ROWS / 2, TYPE = 8, BYTES = 2 * TILE_OUT * (128 + 4);
+    static constexpr int TAB = 0, T0 = 0, ROWS = TILE_ROWS / 2, TYPE = 8, BYTES = 2 * TILE_OUT * (128 + 4);
     static __host__ __device__ size_t row_bytes(int K) { return (size_t) (K >> 5) * 34; }
     uint4* q;   // [2][8][TILE_OUT]
     float* d;   // [2][TILE_OUT]
@@ -250,19 +251,24 @@ struct TileQ8 {
 // rows, the blocks of the same outputs next to each other (they read the same weights, at the same time)
 struct DenseMat { const unsigned char* w; float* y; int N, end; };   // (end: the parts of TILE_OUT outputs up to its last)
 struct DenseSet { DenseMat m[DENSE_TILES]; };
+template <class F> constexpr int DENSE_TILE_BYTES = F::TAB * 4 + F::BYTES + tile_x_bytes(F::ROWS);   // (the shared memory)
 template <class F>
 __global__ void __launch_bounds__(TILE_WARPS * 32, 1) k_dense_tiles(DenseSet set, const int8_t* __restrict__ q, const float* __restrict__ s,
-                                                                    int K, int T) {
+                                                                    const uint32_t* __restrict__ iq, int K, int T) {
     constexpr int ROWS = F::ROWS;
     TRUNK_SHARED(all);
     const int tid = threadIdx.x, tiles = (T + ROWS - 1) / ROWS, tile = blockIdx.x % tiles, unit = blockIdx.x / tiles;
+    if constexpr (F::TAB > 0) {
+#pragma unroll 1
+        for (int j = tid; j < F::TAB / 4; j += TILE_WARPS * 32) all[j] = reinterpret_cast<const uint4*>(iq + F::T0)[j];
+    }
     int i = 0;
     while (unit >= set.m[i].end) ++i;
     const DenseMat m = set.m[i];
     const int part = unit - (i > 0 ? set.m[i - 1].end : 0), r0 = tile * ROWS, n = min(ROWS, T - r0), KB = K >> 7;
     const uint8_t* row = m.w + (size_t) (part * TILE_OUT + tid) * F::row_bytes(K);
     F f(all, tid);
-    TileX<false, ROWS> x(all + F::BYTES / 16, tid, nullptr, r0, n);
+    TileX<false, ROWS> x(all + (F::TAB * 4 + F::BYTES) / 16, tid, nullptr, r0, n);
     f.load(row, 0);
     x.load(q, s, K, 0);
     TileSums<ROWS> acc;

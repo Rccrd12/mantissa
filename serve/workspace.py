@@ -28,6 +28,8 @@ import stat
 import time
 from pathlib import Path, PurePath, PureWindowsPath
 
+from serve import worknote
+
 COPY, LIST, READ, SEARCH, WRITE, EDIT, DELETE = (
     "workspace_copy", "workspace_list", "workspace_read", "workspace_search", "workspace_write", "workspace_edit",
     "workspace_delete")
@@ -1339,6 +1341,8 @@ class ChatTools:
             out[RUN] = (_Files, RUN)
         if self.agent is not None:
             out[A.PLAN] = (_Files, A.PLAN)
+            if self.agent.note is not None:
+                out[worknote.TOOL] = (_Files, worknote.TOOL)
         return out
 
     def _card(self, card: dict, cancel=None) -> str | None:
@@ -1443,7 +1447,12 @@ class ChatTools:
         """One tool call, its result looked at for orders to the model (the plan's and the changes' are Mantissa's words)."""
         from serve import agent as A
         r = self._call(name, arguments, cancel)
-        if self.watch is None or name == A.PLAN or name in CHANGES:
+        track = self.agent.note if self.agent is not None else None
+        if track is not None and name not in (A.PLAN, worknote.TOOL):
+            proved = track.ran(name, arguments, r, CHANGES, RUN)   # (a command that ended well: what it proves is done)
+            if proved:
+                r = {**r, "worknote": proved}
+        if self.watch is None or name in (A.PLAN, worknote.TOOL) or name in CHANGES:
             return r
         args = arguments if isinstance(arguments, dict) else {}
         s = self.hub.routes().get(name, (None, name))[0] if self.hub is not None and name not in NAMES else None
@@ -1477,6 +1486,9 @@ class ChatTools:
             if not steps:
                 return out(False, "error: give the plan as a list of {step, status}.")
             return out(True, "The plan is shown to the user.", plan=steps)
+        if name == worknote.TOOL and self.agent is not None and self.agent.note is not None:
+            ok, text, add = self.agent.note.write(arguments)
+            return out(ok, text, **({"worknote": add} if add else {}))
         if self.mode == "chat" and (name in CHANGES or name == RUN):
             return out(False, "error: the chat's permissions are Chat: you can't change files or run commands. Make "
                               "the plan with update_plan and tell the user they can start it.")

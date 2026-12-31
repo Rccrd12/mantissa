@@ -1,7 +1,7 @@
 // serve/web/tune-card.js - Tune for this PC, offered in the update card's corner after a model's first answers, where it may
 // help (the server decides: Service.offer_tuning, GET /metrics' "tune").  Tune now opens the Models page's own tuning.
 import {html} from "./preact.js";
-import {api, isPhone} from "./lib.js";
+import {api, isPhone, nameOf} from "./lib.js";
 import {S, covering, emit, toast} from "./state.js";
 import {isTuning, tuneRunning} from "./models.js";
 import {Icon} from "./ui.js";
@@ -23,7 +23,7 @@ async function later() {
 export function TuneCard() {
   const t = S.metrics && S.metrics.tune;
   if (!t || isTuning() || S.settings || S.search || S.dialog || S.updateShow === "card" || S.updateWatch) return null;
-  const engine = S.metrics.engine || {}, name = String(engine.model_label || engine.model || "The model").split(" · ")[0];
+  const name = nameOf(S.health) || "The model";
   const low = S.updateShow === "pill" && !isPhone() ? " upd-wrap--low" : "";
   return html`<div class=${`upd-wrap${S.view === "chat" ? " upd-wrap--chat" : ""}${low}`}>
     <section ref=${covering} class="upd" aria-label="Tune for this PC?">

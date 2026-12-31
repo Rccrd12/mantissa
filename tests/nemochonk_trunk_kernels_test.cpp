@@ -258,7 +258,9 @@ template <class F, int NC> static void test_head(int want) {
     const auto w = matrix(f, K, N);
     Vec<uint8_t> tiles(head_tile<F>(NSB) * 16 * (N / 32), 0xA5), laid;
     CHECK(tiles.size() == (Q6 ? TrunkQ6Laid::row_bytes(K) : row_bytes(f, K)) * N);
-    for (int t = 0; t < N / 32; ++t) lay_head_tile<F>(w.data(), NSB, t, tiles.data());
+    std::vector<int> words(N);   // (with more rows than one: the matrix's in another order)
+    for (int n = 0; n < N; ++n) words[n] = NC > 1 ? (n * 5 + 3) % N : n;
+    for (int t = 0; t < N / 32; ++t) lay_head_tile<F>(w.data(), NSB, t, tiles.data(), NC > 1 ? words.data() : nullptr);
     const auto r = rounded(rnd((size_t) NC * K));
     if (Q6) {
         laid.resize(TrunkQ6Laid::row_bytes(K) * N);
@@ -276,6 +278,11 @@ template <class F, int NC> static void test_head(int want) {
     Vec<float> y = rough;
     launch(2, 1, 256, [&] { k_head_exact<F, NC, NSB>(x, tiles.data(), N, want, y.data(), count.data()); });
     CHECK(std::all_of(count.begin(), count.end(), [](uint32_t c) { return c == 0; }));
+    for (Vec<float>* v : {&rough, &y}) {
+        Vec<float> back((size_t) NC * N, 1e30f);
+        launch(3, NC, 256, [&] { k_head_words(v->data(), words.data(), back.data(), N); });
+        *v = back;
+    }
     if (g_bad) { std::printf("FAIL the head: %d loads out of the matrix or not aligned\n", g_bad.exchange(0)); ++fails; }
     for (int c = 0; c < NC; ++c) {
         int kept = 0, off = 0, least = HEAD_BINS, most = -1;   // (the bins kept and those left out)
@@ -552,14 +559,15 @@ template <class F> static void test_dense(const Format& f, int K) {
     Vec<int8_t> q((size_t) T * K);
     Vec<float> s((size_t) T * (K / 128));
     launch((T * (K / 128) + 7) / 8, 1, 256, [&] { k_tile_quant<false>(x.data(), q.data(), s.data(), T * (K / 128)); });
-    CHECK((int) sizeof cpu_shared >= F::BYTES + tile_x_bytes(F::ROWS));
+    CHECK((int) sizeof cpu_shared >= DENSE_TILE_BYTES<F>);
     g_lo = all_w.data();
     g_hi = all_w.data() + all_w.size();
-    launch(parts * ((T + F::ROWS - 1) / F::ROWS), 1, TILE_WARPS * 32, [&] { k_dense_tiles<F>(set, q.data(), s.data(), K, T); });
+    launch(parts * ((T + F::ROWS - 1) / F::ROWS), 1, TILE_WARPS * 32, [&] { k_dense_tiles<F>(set, q.data(), s.data(), g_tables.data(), K, T); });
     double worst = 0, all = 0;
     for (int i = 0; i < 2; ++i) {
         std::vector<float> v((size_t) Ns[i] * K);
         CHECK(dequant(f, w[i], v.size(), v.data()));
+        if constexpr (IQ_TYPE<F> != 0) tile_weights<IQ_TYPE<F>>(w[i], v.size(), v.data());   // (what it reads, to the bit)
         for (int t = 0; t < T; ++t)
             for (int n = 0; n < Ns[i]; ++n) {
                 double sum = 0, off = 0;
@@ -704,6 +712,7 @@ int main(int argc, char** argv) {
         test_dense<TileQ5>(FORMATS[1], 512);
         test_dense<TileQ6>(FORMATS[2], 768);
         test_dense<TileQ8>(FORMATS[3], 768);
+        test_dense<TileIq<29>>(IQ_FORMATS[6], 768);
         test_head<HeadQ6, 1>(40);
         test_head<HeadQ6, 3>(40);
         test_head<HeadQ6, 2>(32 * 21);

@@ -844,6 +844,7 @@ struct Engine : RowBufs {
     const strata::TensorInfo* embd = nullptr;
     int max_ctx = 8192;
     size_t vram_weights = 0;
+    std::vector<void*>* weights_kept = nullptr;   // (set: where the weights uploaded meanwhile are, to free them later)
     // activations
     float *streams = nullptr, *x = nullptr, *y = nullptr, *sc_in = nullptr, *mix = nullptr, *f = nullptr;
     float *t1 = nullptr, *t2 = nullptr, *t3 = nullptr, *t4 = nullptr, *t5 = nullptr, *lat = nullptr, *acc = nullptr;
@@ -898,6 +899,7 @@ struct Engine : RowBufs {
     // is copied once a pass; the rest of the layer TMAX tokens at a time (rows_cfg, NEMO_ROWS), whose buffers take 3 times
     // the VRAM a token, and an expert's products on up to RMAX rows (group_rows_cfg)
     int PMAX = 16, rows_cfg = 16, group_rows_cfg = 16;
+    static constexpr int ROWS_LEAST = 128;   // (the fewest a prompt's buffers are cut to where the VRAM is short)
     float *h_router_b = nullptr, *h_lat_b = nullptr, *h_acc_b = nullptr;
     float *m_router_b = nullptr, *m_lat_b = nullptr, *m_acc_b = nullptr;   // (their device addresses)
     int *h_acc_tok = nullptr, *m_acc_tok = nullptr;   // the tokens of h_acc_b's rows, where lane_experts packs them,
@@ -1122,20 +1124,8 @@ struct Engine : RowBufs {
     // ring_ev[r]: the products that read ring slot r are done
     cudaStream_t s_in = nullptr;
     std::vector<cudaEvent_t> ring_ev, in_ev;   // (in_ev[r]: the copy into slot r is done)
-    // A pass of ahead_from tokens or more (NEMO_SEND_AHEAD, 0: none) picks nearly every expert, so a layer's in the pinned RAM set
-    // off for the ring as soon as the layer before has queued its own, not once its routers have said which: the link is busy
-    // while the GPU runs those and the mixers.  For the layers nemo::expert_tiles runs, as it takes experts from anywhere.
-    // What else the GPU needs of the host then, it reads by itself (k_words, k_add_rows): a copy would wait for them all, 22
-    // ms a layer (the CPU lane's sums, 27 December)
-    // Off by default: on the laptop 6,000 tokens took 3.20 s with it and 2.75 without (Gyro-S, 27 December)
-    int ahead_from = env_int("NEMO_SEND_AHEAD", 0, 0, 1 << 20);
-    struct Sent {
-        static constexpr int STEP = 16;
-        int li = -1;                   // the layer
-        std::vector<int> place, nth;   // by expert: where in the ring (-1: not sent), and its turn
-        std::vector<cudaEvent_t> ev;   // [turn / STEP] these have arrived
-    } sent;
-    int ring_next = 0;                 // the place after the last one a copy went to
+    // What the GPU needs of the host beside a layer's experts, it reads by itself (k_words, k_add_rows): a copy would wait for
+    // theirs, 22 ms a layer (the CPU lane's sums, 27 December)
     // a token's GPU experts (moe_batch): their hidden rows, codes and outputs side by side
     float *e_t3 = nullptr, *e_t4 = nullptr;
     uint8_t* e_q3 = nullptr;
@@ -1146,7 +1136,7 @@ struct Engine : RowBufs {
     bool prof = false;
     double t_wait = 0, t_lane = 0, t_copy = 0, t_route = 0;
     long prof_tokens = 0;
-    long mmq_experts = 0, few_experts = 0, tile_experts = 0;
+    long mmq_experts = 0, few_experts = 0, tile_experts = 0, alone_experts = 0;
     // (a prompt's long batches: the fill threads' copies out of the map and their waits for the GPU, summed over the
     // threads; the ring loop's waits for a fill; the GPU's time on the grouped experts, from events)
     std::atomic<long long> fill_ns{0}, fillwait_ns{0};
@@ -1187,11 +1177,13 @@ struct Engine : RowBufs {
         if (!t && required) die("missing tensor " + name);
         return t;
     }
-    // the CPU lane's threads: a hybrid CPU's P-cores only (on a Core Ultra 9 285H 6 threads made 11.5 tok/s, 8 made 10.7, 12
-    // made 9.6), else half the hardware threads
-    static int lane_threads() {
-        const int cores = g4cpu::perf_cores();
-        return env_int("NEMO_CPU_THREADS", cores > 0 ? cores : (int) std::thread::hardware_concurrency() / 2, 0, 256);
+    // the CPU lane's threads: --cpu-threads, else NEMO_CPU_THREADS, else one a core and on a hybrid CPU the fast ones and one
+    // in 4 of the others (Gyro-S on a Core Ultra 9 285H: 77.2 tok/s with 6, 81.6 with 8, 81.1 with 10), within the CPUs a
+    // container leaves the engine: a number given by hand is kept as it is
+    int cpu_threads = -1;
+    int lane_threads() const {
+        if (cpu_threads >= 0) return cpu_threads;
+        return env_int("NEMO_CPU_THREADS", strata::platform::within_cpu_limit(g4cpu::lane_threads(4)), 0, 256);
     }
     int meta_i(const std::string& key, long dflt = -1) {
         const strata::MetaValue* v = g->get("nemochonk." + key);
@@ -1274,6 +1266,7 @@ struct Engine : RowBufs {
         CK(cudaMalloc(&d, bytes));
         CK(cudaMemcpy(d, fits ? (const void*) b.data() : h.data(), bytes, cudaMemcpyHostToDevice));
         vram_weights += bytes;
+        if (weights_kept) weights_kept->push_back(d);
         Router r;
         (fits ? (const void*&) r.b : (const void*&) r.f) = d;
         return r;
@@ -1293,6 +1286,7 @@ struct Engine : RowBufs {
         float* d = dalloc(n);
         CK(cudaMemcpy(d, h.data(), n * 4, cudaMemcpyHostToDevice));
         vram_weights += n * 4;
+        if (weights_kept) weights_kept->push_back(d);
         return d;
     }
     std::vector<float> host_f32(const strata::TensorInfo& t) {
@@ -1345,7 +1339,8 @@ struct Engine : RowBufs {
             // in the file's order)
             const int two = env_on("NEMO_HEAD2", true) ? nemo::trunk_head_type(w.type, n_in, n_out) : -1;
             if (two >= 0 || w.type == 14) {
-                conv = two >= 0 ? nemo::trunk_lay_head(src, w.type, n_in, n_out, 8) : nemo::trunk_lay_q6(src, n_in, n_out, 8);
+                if (two >= 0) words_load();
+                conv = two >= 0 ? nemo::trunk_lay_head(src, w.type, n_in, n_out, 8, head_words.empty() ? nullptr : head_words.data()) : nemo::trunk_lay_q6(src, n_in, n_out, 8);
                 w.type = two >= 0 ? two : nemo::Q6_K_LAID;
                 src = conv.data();
                 bytes = conv.size();
@@ -1355,6 +1350,7 @@ struct Engine : RowBufs {
         CK(cudaMalloc(&d, bytes));
         CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
         vram_weights += bytes;
+        if (weights_kept) weights_kept->push_back(d);
         w.p = d;
         return w;
     }
@@ -1428,8 +1424,9 @@ struct Engine : RowBufs {
     // (NEMO_DENSE_TILES.  0, never, by default: with 17 Gyro-S reads 6,000 tokens in 2.65 s instead of 2.75 at a perplexity of
     // 4.860 against 4.879, 27 December; the other files weren't run with it)
     int dense_min = env_int("NEMO_DENSE_TILES", 0, 0, 1 << 20);
+    // (IQ1_M always: MMQ hasn't got it, and the rows went eight at a time)
     bool on_tiles(const DW& w, int T) const {
-        return dense_min > 0 && T >= dense_min && mmq_ctx && w.n_in <= mq_cols && nemo::dense_tiles_supported(w.type, w.n_in, w.n_out);
+        return ((dense_min > 0 && T >= dense_min) || (w.type == 29 && T > GROUP_FROM)) && mmq_ctx && w.n_in <= mq_cols && nemo::dense_tiles_supported(w.type, w.n_in, w.n_out);
     }
     void tiles_of(const Mv* m, int n, const float* xin, int T, bool relu2 = false) {
         nemo::DenseProduct p[nemo::DENSE_TILES];
@@ -1631,6 +1628,20 @@ struct Engine : RowBufs {
     std::unique_ptr<Gguf> mtp_g;
     bool mtp = false;
     int mtp_li = -1;
+    std::vector<void*> mtp_mem;   // its weights on the GPU
+    size_t mtp_bytes = 0;
+    // without it after all, while the model loads: its layer goes, and its GPU memory is free again
+    void drop_mtp() {
+        Layer& l = L[mtp_li];
+        for (void* p : {(void*) l.Kc, (void*) l.Vc, (void*) l.IKc}) CK(cudaFree(p));
+        for (void* p : mtp_mem) CK(cudaFree(p));
+        mtp_mem.clear();
+        vram_weights -= mtp_bytes;
+        L.pop_back();
+        mtp_li = -1;
+        mtp = false;
+        if (tok.on) tok.logits_g = dalloc((size_t) GRAPH_T * n_vocab);   // (tok_init's, without the head's)
+    }
     void load_mtp() {
         mtp_g = std::make_unique<Gguf>(mtp_path);
         if (mtp_g->get("prism.hadamard.version")) die(mtp_path + ": an MTP head with rotated weights has no kernel here");
@@ -1654,6 +1665,8 @@ struct Engine : RowBufs {
         l.mixer = Mixer::Mqa;
         l.ffn = Ffn::Moe;
         l.no_cache = true;
+        const size_t before = vram_weights;
+        weights_kept = &mtp_mem;
         l.eh_proj = upload_w(p + "nextn.eh_proj.weight", 2 * E, E);
         l.enorm = upload_f32(p + "nextn.enorm.weight", E);
         l.hnorm = upload_f32(p + "nextn.hnorm.weight", E);
@@ -1700,6 +1713,8 @@ struct Engine : RowBufs {
         l.dn_bytes = strata::ggml_row_bytes(dn->type, dn->shape[0]) * dn->shape[1];
         l.host_up = g->tensor_data(*up);
         l.host_dn = g->tensor_data(*dn);
+        weights_kept = nullptr;
+        mtp_bytes = vram_weights - before;
         std::swap(g, mtp_g);
         mtp = true;
     }
@@ -1972,7 +1987,7 @@ struct Engine : RowBufs {
                 CK(cudaMalloc(&mq_bnd, bnd.size() * 4));
                 CK(cudaMemcpy(mq_bnd, bnd.data(), bnd.size() * 4, cudaMemcpyHostToDevice));
                 int n_grp = 0;
-                for (const Layer& l : L) n_grp += can_group(l);
+                for (const Layer& l : L) n_grp += can_group(l) || (l.ffn == Ffn::Moe && l.up_type >= 0 && can_tile(l));
                 std::fprintf(stderr, "nemochonk: a prompt's passes of up to %d tokens, %d a dense product; on MMQ: experts "
                              "picked by %d tokens or more, %d a launch in %d layers, the dense products\n", PMAX, rows_cfg, mmq_min,
                              group_n, n_grp);
@@ -2004,48 +2019,96 @@ struct Engine : RowBufs {
         // the expert cache: what --cache-gb asks, else the free VRAM less a margin (NEMO_VRAM_MARGIN_GB, 0.75 GB by
         // default: the desktop and other apps' share of the card, which Windows would otherwise page out)
         size_t fr = 0, tot = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
-        size_t margin = 768ull << 20;
-        if (const char* v = std::getenv("NEMO_VRAM_MARGIN_GB")) margin = (size_t) (std::max(0.25, std::atof(v)) * 1073741824.0);
-        size_t want = cache_gb >= 0 ? (size_t) (cache_gb * 1073741824.0) : (fr > margin ? fr - margin : (size_t) 0);
-        want = std::min<size_t>(want, fr > (256ull << 20) ? fr - (256ull << 20) : (size_t) 0);
-        places = nemo::deal_places(sizes, want);
-        CK(cudaMalloc(&slots, std::max<size_t>(places.at.back(), 1)));
-        if (env_on("NEMO_KV_SLOTS", tok.on))
-            for (Layer& l : L) {
-                if (l.mixer != Mixer::Mqa) continue;
-                for (const auto& [to, w] : {std::pair(l.Kc, head), std::pair(l.Vc, head), std::pair(l.IKc, idx_dim)}) {
-                    if (max_ctx <= KV_FIRST) break;
-                    const size_t row = (size_t) w * 2, first = (KV_FIRST * row + 255) / 256 * 256;
-                    const nemo::Places in = nemo::deal_places(sizes, max_ctx * row - first);
-                    for (int i = 0; i < in.n(); ++i) {
-                        slot_at.push_back((uint8_t*) to + first + in.at[i]);
-                        slot_cls.push_back(in.cls[i]);
-                        slot_row.push_back((int) ((first + in.at[i]) / row));
+        const auto deal = [&] {
+            if (slots) CK(cudaFree(slots));   // (dealt again: see below)
+            slots = nullptr;
+            slot_at.clear(), slot_cls.clear(), slot_row.clear();
+            CK(cudaMemGetInfo(&fr, &tot));
+            size_t margin = 768ull << 20;
+            if (const char* v = std::getenv("NEMO_VRAM_MARGIN_GB")) margin = (size_t) (std::max(0.25, std::atof(v)) * 1073741824.0);
+            size_t want = cache_gb >= 0 ? (size_t) (cache_gb * 1073741824.0) : (fr > margin ? fr - margin : (size_t) 0);
+            want = std::min<size_t>(want, fr > (256ull << 20) ? fr - (256ull << 20) : (size_t) 0);
+            places = nemo::deal_places(sizes, want);
+            CK(cudaMalloc(&slots, std::max<size_t>(places.at.back(), 1)));
+            if (env_on("NEMO_KV_SLOTS", tok.on))
+                for (Layer& l : L) {
+                    if (l.mixer != Mixer::Mqa) continue;
+                    for (const auto& [to, w] : {std::pair(l.Kc, head), std::pair(l.Vc, head), std::pair(l.IKc, idx_dim)}) {
+                        if (max_ctx <= KV_FIRST) break;
+                        const size_t row = (size_t) w * 2, first = (KV_FIRST * row + 255) / 256 * 256;
+                        const nemo::Places in = nemo::deal_places(sizes, max_ctx * row - first);
+                        for (int i = 0; i < in.n(); ++i) {
+                            slot_at.push_back((uint8_t*) to + first + in.at[i]);
+                            slot_cls.push_back(in.cls[i]);
+                            slot_row.push_back((int) ((first + in.at[i]) / row));
+                        }
                     }
                 }
+            kv_slots = (int) slot_at.size();
+            slot_shut.assign(kv_slots, 0);
+            for (int i = 0; i < places.n(); ++i) {
+                slot_at.push_back(slots + places.at[i]);
+                slot_cls.push_back(places.cls[i]);
             }
-        kv_slots = (int) slot_at.size();
-        slot_shut.assign(kv_slots, 0);
-        for (int i = 0; i < places.n(); ++i) {
-            slot_at.push_back(slots + places.at[i]);
-            slot_cls.push_back(places.cls[i]);
+            n_slots = (int) slot_at.size();
+            slot_key.assign(n_slots, -1);
+            slot_used.assign(n_slots, 0);
+        };
+        deal();
+        const int longest = PMAX, most_rows = group_rows_cfg;
+        if (lending) {
+            const auto fit = [&] {
+                int most = std::max(1, places.n() * 3 / 4);   // (a pass keeps a quarter of the cache, a fifth before it is shorter)
+                const auto over = [&] { return slots_for(PMAX) > most; };
+                const auto fewer_rows = [&] {
+                    while (over() && group_rows_cfg > rows_cfg) group_rows_cfg = std::max(rows_cfg, group_rows_cfg / 2);
+                };
+                ring_most = std::max(n_expert, RING_FEW);
+                while (ring_most > RING_FEW && over()) ring_most = std::max(RING_FEW, ring_most - 32);
+                most = std::max(1, places.n() * 4 / 5);
+                while (over() && PMAX > 4096) PMAX /= 2;
+                // (4,096 tokens with an expert's products on fewer rows before 2,048 on all of them: at 256K on 8 GB a text of
+                // 258,564 tokens took 232 s with 4,096 and rows of 512, 296 s with 2,048 and rows of 2,048)
+                if (PMAX > 2048) {
+                    fewer_rows();
+                    if (over() && PMAX > rows_cfg) PMAX /= 2, group_rows_cfg = most_rows;
+                }
+                fewer_rows();
+                while (over() && PMAX > rows_cfg) PMAX /= 2;
+            };
+            fit();
+            // (a context whose attention caches leave less than that, 256K on 8 GB: the MTP head gives up its own. With it a
+            // text of 258,564 tokens was read in 378 s instead of 232, in passes of 1,024 instead of 4,096, and written no faster)
+            if (mtp && slots_for(PMAX) > places.n()) {
+                std::fprintf(stderr, "nemochonk: MTP off: with a context of %d its memory leaves too little VRAM to read a prompt\n",
+                             max_ctx);
+                drop_mtp();
+                PMAX = longest, group_rows_cfg = most_rows;
+                deal();
+                fit();
+            }
         }
-        n_slots = (int) slot_at.size();
         if (places.n() < n_used) die("VRAM for " + std::to_string(n_slots) + " experts, a token needs " + std::to_string(n_used) +
                                   " (free " + std::to_string(fr >> 20) + " MB)");
-        slot_key.assign(n_slots, -1);
-        slot_used.assign(n_slots, 0);
         if (lending) {
-            const int most = std::max(1, places.n() * 3 / 4);   // (a pass keeps a quarter of the cache at least)
-            ring_most = std::max(n_expert, RING_FEW);
-            while (ring_most > RING_FEW && slots_for(PMAX) > most) ring_most = std::max(RING_FEW, ring_most - 32);
-            while (PMAX > rows_cfg && slots_for(PMAX) > most) PMAX /= 2;
+            // (still less: the whole of it to a pass, and of the rows that fit those with the longest pass, as an expert is
+            // copied once a pass)
+            if (slots_for(PMAX) > places.n()) {
+                int pass = PMAX, rows = rows_cfg;
+                for (int r = rows_cfg, best = 0; r >= std::min(rows, ROWS_LEAST); r /= 2) {
+                    rows_cfg = group_rows_cfg = r;
+                    int p = slots_for(r) <= places.n() ? r : 0;
+                    while (p > 0 && 2 * p <= longest && slots_for(2 * p) <= places.n()) p *= 2;
+                    if (p > best) best = pass = p, rows = r;
+                }
+                PMAX = pass;
+                rows_cfg = group_rows_cfg = rows;
+            }
             if (slots_for(PMAX) > places.n()) die("VRAM for " + std::to_string(n_slots) + " experts, a prompt's buffers take " +
                                                std::to_string(slots_for(PMAX)) + " of them: set a smaller NEMO_ROWS");
             std::fprintf(stderr, "nemochonk: a prompt's buffers in the cache's slots while it is read: %d of %d for %d tokens "
-                         "(%d experts at a time), %d for 100\n", slots_for(PMAX), n_slots, PMAX, ring_for(PMAX),
-                         slots_for(std::min(PMAX, 100)));
+                         "(%d experts at a time, rows of %d and %d), %d for 100\n", slots_for(PMAX), n_slots, PMAX, ring_for(PMAX),
+                         rows_cfg, group_rows_cfg, slots_for(std::min(PMAX, 100)));
         }
         double cached_gb = 0;
         for (uint8_t c : slot_cls) cached_gb += sizes.bytes[c] / 1e9;
@@ -2083,7 +2146,7 @@ struct Engine : RowBufs {
             h_logits_all.resize((size_t) GRAPH_T * n_vocab);
             std::fprintf(stderr, "nemochonk: MTP on, %d guesses a step\n", mtp_draft);
         }
-        const int threads = std::getenv("NEMO_CPU_THREADS") ? lane_threads() : strata::platform::within_cpu_limit(lane_threads());
+        const int threads = lane_threads();
         if (threads > 0 && types_ok && g4cpu::available()) {
             // (the workers aren't tied to cores: on the 285H a pinned worker a DPC or another process took its core from
             // held the whole phase, and unpinned the lane ran 16.9 tok/s against 14.6)
@@ -2249,7 +2312,8 @@ struct Engine : RowBufs {
     // the counters, and with NEMO_PROFILE=1 where a token's time went
     void report() {
         std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU, %ld staged, %ld products on MMQ, %ld of "
-                     "few rows together, %ld as they are on the tensor cores\n", hits, misses, cpu_experts, staged_experts, mmq_experts, few_experts, tile_experts);
+                     "few rows together, %ld as they are on the tensor cores, %ld alone, eight rows at a time\n", hits, misses, cpu_experts,
+                     staged_experts, mmq_experts, few_experts, tile_experts, alone_experts);
         if (prof && prof_tokens > 0)
             std::fprintf(stderr, "nemochonk: per token: GPU waits %.1f ms, routing %.2f ms, CPU lane %.1f ms, copies %.1f ms\n",
                          1e3 * t_wait / prof_tokens, 1e3 * t_route / prof_tokens, 1e3 * t_lane / prof_tokens,
@@ -2886,7 +2950,7 @@ struct Engine : RowBufs {
                 g4cpu::rows(l.up_type, w, up_rb, 0, r1 - r0, q_lat_b[cpu[m].second[k - first[m]].first], hid[k].data() + r0);
                 if (fused) {
                     relu2(hid[k].data() + r0, r1 - r0);
-                    if (l.dn_signs_h) strata::hadamard128(hid[k].data() + r0, l.dn_signs_h + r0, r1 - r0);
+                    if (l.dn_signs_h) g4cpu::rotate(hid[k].data() + r0, l.dn_signs_h + r0, r1 - r0);
                     g4cpu::quantize_range(hid[k].data(), r0 / 256, r1 / 256, q_hid[k]);
                 }
             }
@@ -2895,7 +2959,7 @@ struct Engine : RowBufs {
         if (!fused)
             pool->run(np, [&](int k) {
                 relu2(hid[k].data(), F);
-                if (l.dn_signs_h) strata::hadamard128(hid[k].data(), l.dn_signs_h, F);
+                if (l.dn_signs_h) g4cpu::rotate(hid[k].data(), l.dn_signs_h, F);
                 g4cpu::quantize(hid[k].data(), F, q_hid[k]);
             });
         phase(2);
@@ -2968,8 +3032,9 @@ struct Engine : RowBufs {
                          (double) ne * (l.up_bytes + l.dn_bytes) / (tu + td) / 1e9, pool->size(), tp / ne * 1e3);
         }
     }
-    // the rows a lane task takes: an up's (of F) and a down's (of the latent)
-    static constexpr int lane_up_chunk = 256, lane_dn_chunk = 64;
+    // the rows a lane task takes: an up's (of F) and a down's (of the latent).  A step's layers often have one expert or two:
+    // in tasks of 64 rows eight threads would wait for the last four
+    static constexpr int lane_up_chunk = 256, lane_dn_chunk = 64, step_dn_chunk = 32;
     static int env_int(const char* name, int dflt, int lo, int hi) {
         const char* v = std::getenv(name);
         return v == nullptr ? dflt : std::max(lo, std::min(hi, std::atoi(v)));
@@ -3429,59 +3494,24 @@ struct Engine : RowBufs {
     }
 
     // whether a prompt runs layer l's experts group_n a launch
-    // Gyro's types: they have no MMQ kernels, so a group's matrices are written out as Q8_0, the same int8 weights
+    // Gyro's types: they have no MMQ kernels, so a group's matrices are written out as Q8_0, the same int8 weights.  IQ1_M has
+    // none either: on the tensor cores as the file has it, or else an expert at a time
     bool can_group(const Layer& l) const {
 #if defined(NEMO_MMQ)
         namespace mq = strata::prefill::mmq;
         return group_n > 1 && mmq_ctx && mmq_min > 0 && l.grp_bytes > 0 &&
-               (wide_experts(l) || (mq::supported(l.up_type) && mq::supported(l.dn_type)));
+               (wide_experts(l) || (mq::supported(l.up_type) && mq::supported(l.dn_type)) || (g_qt && can_tile(l)));
 #else
         (void) l;
         return false;
 #endif
     }
-    // the next layer's experts to the ring, after layer li's (-1: the first one's) in a pass of T tokens
-    void send_ahead(int li, int T) {
-        sent.li = -1;
-        if (ahead_from == 0 || T < ahead_from || !hold_cache() || !s_in) return;   // (hold_cache: they stay where they are read)
-        do ++li;
-        while (li < n_layer && L[li].ffn != Ffn::Moe);
-        if (li == n_layer || !g_qt || L[li].no_cache || !can_group(L[li]) || !can_tile(L[li])) return;
-        const Layer& l = L[li];
-        sent.place.assign(n_expert, -1);
-        sent.nth.assign(n_expert, 0);
-        while ((int) sent.ev.size() * Sent::STEP < n_expert) {
-            sent.ev.emplace_back();
-            CK(cudaEventCreateWithFlags(&sent.ev.back(), cudaEventDisableTiming));
-        }
-        int n = 0;
-        for (int e = 0; e < n_expert && n < n_ring; ++e) {
-            if (slot_of.find(li << 16 | e) != slot_of.end()) continue;
-            const uint8_t* at = store_has(l, e);
-            if (!at) continue;
-            if (ring_next >= n_ring) ring_next = 0;
-            CK(cudaStreamWaitEvent(s_in, ring_ev[ring_next], 0));   // (its last expert has run)
-            CK(cudaMemcpyAsync(ring + (size_t) ring_next * ring_slot, at, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s_in));
-            sent.place[e] = ring_next++;
-            sent.nth[e] = n++;
-            if (n % Sent::STEP == 0) {
-                CK(cudaEventRecord(sent.ev[n / Sent::STEP - 1], s_in));
-                send(s_in);
-            }
-        }
-        if (n % Sent::STEP != 0) CK(cudaEventRecord(sent.ev[n / Sent::STEP], s_in));
-        send(s_in);
-        sent.li = li;
-    }
-
     // (B) for a long batch: the picks grouped by expert; each expert the GPU runs (cached, or copied into a ring
     // slot) takes all its tokens in one pass over its weights, 8 columns at a time; the experts picked by fewer than
     // ring_min tokens and not cached go to the CPU lane, at the same time.  The sums' order is the experts', so the
     // logits differ from token at a time by roundings
     void moe_grouped(Layer& l, int li, int T) {
         const double tm = prof ? now_s() : 0;
-        const bool ahead = sent.li == li;
-        const auto was_sent = [&](int e) { return ahead && sent.place[e] >= 0; };
         lap_mark();
         std::vector<std::vector<std::pair<int, float>>> by(n_expert);
         // (each token's picks on the lane's threads, idle until its experts are known: on one thread the GPU waited 6 ms
@@ -3531,7 +3561,6 @@ struct Engine : RowBufs {
             const int sl = l.no_cache ? -1 : find_slot(li, e);
             if (sl >= 0) { cached.emplace_back(e, sl); hits += (long) by[e].size(); }
             else if (l.no_cache) cpu.push_back({e, by[e]});
-            else if (was_sent(e)) copied.emplace_back(e, -1);   // (its few tokens are the GPU's too)
             else missing.push_back({e, (int) by[e].size(), store_has(l, e) != nullptr});
         }
         if (balance) {   // (by what each side takes; the CPU's in the experts' order again)
@@ -3569,13 +3598,6 @@ struct Engine : RowBufs {
             std::stable_sort(cached.begin(), cached.end(), more);
             std::stable_sort(copied.begin(), copied.end(), more);
         }
-        // (those sent ahead first, as their places are the first the others then take)
-        const int n_sent = (int) (std::stable_partition(copied.begin(), copied.end(), [&](const auto& c) { return was_sent(c.first); }) - copied.begin());
-        // (and as they arrive, those of few rows after the others: nemo::expert_tiles takes them unlike in rows)
-        std::sort(copied.begin(), copied.begin() + n_sent, [&](const auto& a, const auto& b) {
-            const bool fa = (int) by[a.first].size() < tiles_min, fb = (int) by[b.first].size() < tiles_min;
-            return fa != fb ? fb : sent.nth[a.first] < sent.nth[b.first];
-        });
         // (those in the pinned RAM first: the file's are read meanwhile)
         const int n_pinned = (int) (std::stable_partition(copied.begin(), copied.end(), [&](const auto& c) { return store_has(l, c.first) != nullptr; }) - copied.begin());
         // the GPU's pairs, expert after expert: tokens and weights in one copy
@@ -3596,7 +3618,6 @@ struct Engine : RowBufs {
         const int few_most = tiles ? tiles_min : few_rows;
         const auto is_few = [&](const Group& g) { return few && g.most < few_most; };
         const auto in_slots = [&](const Group& g) { return (wide || few) && g.i0 < (int) cached.size(); };   // (read there)
-        const auto on_way = [&](const Group& g) { return g.i0 >= (int) cached.size() && g.i0 < (int) cached.size() + n_sent; };
         const int n_items = (int) (cached.size() + copied.size());
         const auto item = [&](int i) -> const std::pair<int, int>& {
             return i < (int) cached.size() ? cached[i] : copied[i - cached.size()];
@@ -3606,22 +3627,21 @@ struct Engine : RowBufs {
             std::vector<int> rows;
             for (int i = 0; i < n_items; ++i) rows.push_back((int) by[item(i).first].size());
             // (those of few rows after them, on the weights as they are: several a launch, or alone)
-            const int least = few ? few_most : wide ? mmq_min : 0, n_there = n_cached + n_sent, n_here = n_cached + n_pinned;
-            for (const auto& [i0, i1] : {std::pair(0, n_cached), std::pair(n_cached, n_there), std::pair(n_there, n_here), std::pair(n_here, n_items)}) {   // (each the most rows first)
+            const int least = few ? few_most : wide ? mmq_min : 0, n_here = n_cached + n_pinned;
+            for (const auto& [i0, i1] : {std::pair(0, n_cached), std::pair(n_cached, n_here), std::pair(n_here, n_items)}) {   // (each the most rows first)
                 const int big = (int) (std::partition_point(rows.begin() + i0, rows.begin() + i1, [&](int r) { return r >= least; }) - rows.begin());
-                if (tiles) strata::moe::add_few_groups(groups, rows, i0, big, i0 < n_there ? nemo::EXPERT_TILES : most, RMAX, nemo::EXPERT_TILE_UNITS, 128);
+                if (tiles) strata::moe::add_few_groups(groups, rows, i0, big, i0 < n_cached ? nemo::EXPERT_TILES : most, RMAX, nemo::EXPERT_TILE_UNITS, 128);
                 else strata::moe::add_groups(groups, rows, i0, big, wide ? std::min(most, tq_n) : most, RMAX);
-                if (few) strata::moe::add_few_groups(groups, rows, big, i1, i0 < n_there ? FEW_CACHED : most, RMAX, nemo::EXPERT_SET, nemo::EXPERT_COLS);
+                if (few) strata::moe::add_few_groups(groups, rows, big, i1, i0 < n_cached ? FEW_CACHED : most, RMAX, nemo::EXPERT_SET, nemo::EXPERT_COLS);
                 else strata::moe::add_groups(groups, rows, big, i1, 1, RMAX);
             }
-            int r = ahead ? ring_next : 0;
+            int r = 0;
             for (Group& g : groups) {
-                if (in_slots(g) || on_way(g)) continue;
+                if (in_slots(g)) continue;
                 if (r + g.n > n_ring) r = 0;
                 g.place = r;
                 r += g.n;
             }
-            ring_next = r;
             // each group's rows by token: h_gw reordered with them; h_grp: the rows, then group_tables' ints (none for an
             // expert alone: run's rows are its tokens)
             const std::vector<float> wt(h_gw, h_gw + np);
@@ -3692,6 +3712,7 @@ struct Engine : RowBufs {
                 continue;
             }
 #endif
+            alone_experts += q0 == 0;
             k_gather_cols<<<nblk((long) n * (cb / 4)), TB, 0, s>>>((const uint32_t*) g_qall, (uint32_t*) g_qg, tk, n, (int) (cb / 4));
             for (int c = 0; c < n; c += 8)
                 k::native_mmvq(l.up_type, d, g_qg + c * cb, g_t3 + (size_t) c * F, latent, F, std::min(8, n - c), s);
@@ -3705,9 +3726,7 @@ struct Engine : RowBufs {
           }
         };
         // a group, its experts in the ring from g.place on, grp_bytes apart
-        // (one sent ahead has a place of its own)
         const auto in_ring = [&](const Group& g, int k) {
-            if (on_way(g)) return ring + (size_t) sent.place[item(g.i0 + k).first] * ring_slot;
             return ring + (size_t) g.place * ring_slot + (size_t) k * l.grp_bytes;
         };
 #if defined(NEMO_MMQ)
@@ -3873,11 +3892,7 @@ struct Engine : RowBufs {
                 strata::moe::k_group_weights<<<dim3(nblk((long) used16) / 4 + 1, n), TB, 0, s>>>(
                     from, (uint4*) in_ring(g, 0), l.grp_bytes / 16, used16);
             }
-            if (on_way(g)) {
-                int last = 0;
-                for (int k = 0; k < g.n; ++k) last = std::max(last, sent.nth[item(g.i0 + k).first]);
-                CK(cudaStreamWaitEvent(s, sent.ev[last / Sent::STEP], 0));
-            } else if (c0 < g.n) {
+            if (c0 < g.n) {
                 for (int k = c0; k < g.n; ++k) ring_free(g.place + k);
                 const void* from[nemo::FETCH_SET];
                 void* to[nemo::FETCH_SET];
@@ -3905,10 +3920,9 @@ struct Engine : RowBufs {
             for (int k = c0; k < g.n; ++k)
                 admit_from(copied[g.i0 + k - (int) cached.size()].first, in_ring(g, k));
             for (int k = 0; k < g.n && !in_slots(g); ++k)
-                CK(cudaEventRecord(ring_ev[on_way(g) ? sent.place[item(g.i0 + k).first] : g.place + k], s));
+                CK(cudaEventRecord(ring_ev[g.place + k], s));
             send(s);
         }
-        send_ahead(li, T);
         for (int i = 0; i < nc && !grouped; ++i) {
             const int e = copied[i].first, r = i % n_ring;
             uint8_t* d = ring + (size_t) r * ring_slot;
@@ -4347,8 +4361,6 @@ struct Engine : RowBufs {
         }
         if (T >= 1024) prefetch_ahead(-1, n_expert);   // (so many tokens pick nearly every expert)
         held |= hold_cache();
-        ring_next = 0;
-        send_ahead(-1, T);
         for (const Part& a : parts) put_streams(toks + a.c, a.n, p + a.c, a.c);
         rows_ahead.end();
         size_t at = 0;   // (where a layer's states go in a checkpoint)
@@ -4636,7 +4648,7 @@ struct Engine : RowBufs {
         k_add<<<nblk((long) E), TB, 0, s>>>(m_h1, f_b, E);
         rms(m_h1, l.head_norm, m_out + last, E, 1);
         const int nv = std::min(mtp_vocab, n_vocab);
-        head_lin(m_out + last, logits, 1, nv);   // (the first nv rows, one after another)
+        head_lin(m_out + last, logits, 1, nv, GUESS_WANT);   // (the first nv rows, one after another)
         h_dlog.resize(nv);
         CK(cudaMemcpyAsync(h_dlog.data(), logits, (size_t) nv * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
@@ -4744,9 +4756,108 @@ struct Engine : RowBufs {
         return out;
     }
     // the head's guess, and its probability in p
-    int guess_of(float& p) const { return g4cpu::peak(dlog, std::min(mtp_vocab, n_vocab), &p); }
+    int guess_of(float& p) const {
+        const int row = g4cpu::peak(dlog, std::min(mtp_vocab, n_vocab), &p);
+        return row_is_word() ? row : head_words[row];
+    }
+    bool row_is_word() const { return head_words.empty() || mtp_vocab >= n_vocab; }   // (of dlog)
 
 #include "guess_round.inc"
+
+    // --check-guesses: the text's last n tokens a step at a time, and the three the head would guess before each.  How often
+    // they are the text's own (each where the ones before it were), whatever their confidence, and the trunk's own choice
+    void guess_check(const std::vector<int>& toks, int n) {
+        const int end = (int) toks.size(), from = std::max(1, end - 3 - n);
+        if (!mtp || end - 3 <= from || end > max_ctx) die("--check-guesses needs --mtp, a text of more tokens than it has, and room for it");
+        reset();
+        prefill(toks.data(), from, 0);
+        const int nv = std::min(mtp_vocab, n_vocab);
+        long tried[3] = {}, held[3] = {}, top = 0, reach = 0, bin_n[10] = {}, bin_ok[10] = {};
+        double chance = 0, ms = 0;
+        for (int q = from; q + 3 < end; ++q) {
+            int g[3];
+            float conf[3];
+            const double t0 = now_s();
+            pend_tok.push_back(toks[q]);
+            mtp_step(pend_tok.data(), m_hin, pend_n, pend_pos, true);
+            g[0] = guess_of(conf[0]);
+            ms += (now_s() - t0) * 1e3;
+            for (int j = 1; j < 3; ++j) {
+                CK(cudaMemcpyAsync(m_hin, m_out + (size_t) m_out_row * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+                mtp_step(g + j - 1, m_hin, 1, q - 1 + j, true);
+                g[j] = guess_of(conf[j]);
+            }
+            step_batch(&toks[q], 1, q, true);
+            CK(cudaMemcpyAsync(m_hin, hid_b, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+            pend_pos = q;
+            pend_n = 1;
+            pend_tok.clear();
+            pos = q + 1;
+            const float* lg = h_logits.data();
+            const int best = (int) (std::max_element(lg, lg + n_vocab) - lg), b = std::min(9, (int) (conf[0] * 10));
+            double all = 0;
+            for (int i = 0; i < n_vocab; ++i) all += std::exp((double) lg[i] - lg[best]);
+            chance += std::exp((double) lg[g[0]] - lg[best]) / all;
+            top += g[0] == best;
+            reach += (row_is_word() ? toks[q + 1] : head_row[toks[q + 1]]) < nv;
+            ++bin_n[b];
+            bin_ok[b] += g[0] == toks[q + 1];
+            for (int j = 0; j < 3; ++j) {
+                ++tried[j];
+                if (g[j] != toks[q + 1 + j]) break;
+                ++held[j];
+            }
+        }
+        const double all = (double) tried[0];
+        std::printf("guesses: %ld of %ld held (%.1f%%), the second %.1f%% of the times the first did, the third %.1f%%; the trunk's own choice "
+                    "%.1f%%, its chance there %.3f; %.1f%% of the text in the head's %d words; %d experts, %.2f ms a guess\n", held[0], tried[0],
+                    100 * held[0] / all, 100.0 * held[1] / std::max(1L, tried[1]), 100.0 * held[2] / std::max(1L, tried[2]), 100 * top / all,
+                    chance / all, 100 * reach / all, nv, mtp_used, ms / all);
+        std::printf("guesses by confidence, how many held (of):");
+        for (int b = 0; b < 10; ++b) std::printf(" %.1f %.0f%% (%ld)", b / 10.0, 100.0 * bin_ok[b] / std::max(1L, bin_n[b]), bin_n[b]);
+        std::printf("\n");
+    }
+
+    // --check-rows: the text's last n tokens in steps of 1 to 4 of them, as an answer whose guesses all hold is written: what a
+    // step takes, after others like it and once in a while, and with guesses that don't hold
+    void rows_check(const std::vector<int>& toks, int n) {
+        const int end = (int) toks.size();
+        int q = std::max(1, end - n);
+        if (end - q < 200 || end > max_ctx) die("--check-rows needs a text of 200 tokens or more to write, and room for it");
+        reset();
+        prefill(toks.data(), q, 0);
+        struct Kind { const char* name; int rows, wrong; std::vector<double> ms; long file = 0, cpu = 0; double lane = 0; };
+        std::vector<Kind> kinds = {{"1 token, alone", 1, 0, {}}, {"2 tokens", 2, 0, {}}, {"3 tokens", 3, 0, {}}, {"4 tokens", 4, 0, {}},
+                                   {"1 token", 1, 0, {}}, {"3 tokens, one step in 24", 3, 0, {}}, {"4 tokens, one step in 24", 4, 0, {}},
+                                   {"2 tokens, the second wrong", 2, 1, {}}, {"3 tokens, the last two wrong", 3, 2, {}}};
+        const auto step = [&](Kind& k) {
+            if (q + k.rows >= end) return false;
+            int d[GRAPH_T];
+            for (int t = 0; t < k.rows; ++t) d[t] = toks[t < k.rows - k.wrong ? q + t : (int) ((q * 31L + t * 17) % q)];
+            const long file = tok.from_file, cpu = cpu_experts;
+            const double lane = tok.lane[1].t, t0 = now_s();
+            step_batch(d, k.rows, q, true, true);
+            k.ms.push_back((now_s() - t0) * 1e3);
+            k.file += tok.from_file - file, k.cpu += cpu_experts - cpu, k.lane += tok.lane[1].t - lane;
+            if (k.wrong > 0) mtp_rewind(k.rows - 1 - k.wrong);
+            q += k.rows - k.wrong;
+            return true;
+        };
+        for (bool more = true; more;) {   // (a turn of each, 24 steps at a time)
+            for (int i : {0, 1, 2, 3, 7, 8})
+                for (int j = 0; j < 24 && more; ++j) more = step(kinds[i]);
+            for (int j = 0; j < 72 && more; ++j) more = step(kinds[j % 24 == 11 ? 5 : j % 24 == 23 ? 6 : 4]);
+        }
+        for (Kind& k : kinds) {
+            if (k.ms.empty()) continue;
+            const double sum = std::accumulate(k.ms.begin(), k.ms.end(), 0.0), c = (double) k.ms.size();
+            std::sort(k.ms.begin(), k.ms.end());
+            const auto at = [&](double f) { return k.ms[(size_t) (f * (c - 1))]; };
+            std::printf("rows: %-28s %4.0f steps, %.2f ms on average, half under %.2f, a tenth over %.2f, a hundredth over %.2f; %.1f experts by "
+                        "the CPU, %.2f from the file, %.2f ms in layers with those\n", k.name, c, sum / c, at(0.5), at(0.9), at(0.99),
+                        k.cpu / c, k.file / c, k.lane * 1e3 / c);
+        }
+    }
 
     // back to the recurrence after token k of the last check (k < its length - 1)
     void mtp_rewind(int k) {
@@ -4787,12 +4898,15 @@ struct Engine : RowBufs {
     // edited last message) starts from the nearest one at or before where they part instead of position 0.  The KV
     // caches need nothing: they are written over from there.  NEMO_CKPT of them (8; 0 turns off these and the prefix
     // ones): a prompt's as it is read and at its end, and an answer's every ckpt_every tokens, its last two
-    // (answer_slot.hpp: the one at the prompt's end stays, the next message goes back to it).
+    // (answer_slot.hpp: the one at the prompt's end stays, the next message goes back to it, and the last before it, for
+    // another question under the same text; the others thin out going back, so a prompt that parts far back still finds
+    // one).
     // Beside them, prefix checkpoints: the state where a request parted from the one before it after a long shared
     // start (a new chat after another: the same system prompt and tools, then another question), or where its last
     // user message starts.  They outlive reset() and keep their tokens: good for a request that starts with them
-    // while the conversation the caches hold has them too.  Also where the tools start: Mistral's prompt has them just
-    // before the last user message, so the next turn parts there.  kPrefixes of them.
+    // while the conversation the caches hold has them too.  Also where the tools start.  kPrefixes of them: one another
+    // conversation left goes first, and the last one before this one's first message (chat_start) stays, a new chat
+    // goes back to it.
     // With --mtp a checkpoint also keeps the head's pending rows (m_hin: the trunk's outputs it has not read yet, and
     // the tokens after them); the head's own KV cache before them is the conversation's, as the trunk's is
     struct Ckpt {
@@ -4803,6 +4917,8 @@ struct Engine : RowBufs {
     static constexpr int kPrefixLeast = 512;   // (a shared start this much past where the request starts: worth one)
     int user_token = -1;                       // (the role token of a user message: Mistral's [INST])
     int tools_token = -1;                      // ([AVAILABLE_TOOLS]: the tools go before the first user message)
+    int chat_start = 0;                        // (where the request's first user message starts, 0: it has none)
+    int turn_end = 0;                          // (answer_slot's turn: the prompt's end, not a "keep going"'s after it)
     // --vision: the request's picture rows, by position (nullptr: the token's own embedding).  A picture's [IMG]
     // positions read the rows mantissa-vision wrote in place of the token's row, in the trunk and the MTP head alike
     std::vector<const float*> pos_row;
@@ -4851,20 +4967,31 @@ struct Engine : RowBufs {
             c->pend_tok = pend_tok;
         }
     }
-    // the checkpoint the recurrence after p tokens goes into: the oldest of its kind that `taken` has no mark on, or
-    // nullptr where one has it already.  prefix: with the tokens, toks[0 .. p)
+    // the checkpoint the recurrence after p tokens goes into: one of its kind that `taken` has no mark on, the one whose
+    // loss costs least (answer_slot.hpp), or nullptr where one has it already.  prefix: with the tokens, toks[0 .. p)
     Ckpt* ckpt_pick(bool prefix, int p, const int* toks, const std::vector<Mark>& taken = {}) {
         if (p <= 0) return nullptr;
-        Ckpt* c = nullptr;
+        std::vector<int> at;
+        std::vector<char> keep;
+        std::vector<Ckpt*> of;
+        int first = 0;   // (the last prefix one before the chat's first message)
         for (Ckpt& k : ckpts) {
             if (k.prefix != prefix) continue;
-            if (std::any_of(taken.begin(), taken.end(), [&](const Mark& m) { return m.c == &k; })) continue;
-            if (k.pos == p && (!prefix || std::equal(k.toks.begin(), k.toks.end(), toks))) return nullptr;
-            if (c == nullptr || k.pos < c->pos) c = &k;
+            const auto m = std::find_if(taken.begin(), taken.end(), [&](const Mark& x) { return x.c == &k; });
+            // (another conversation's, or past where this one is written over: free)
+            const bool live = k.pos > 0 && (!prefix || (k.pos <= p && std::equal(k.toks.begin(), k.toks.end(), toks)));
+            if (m == taken.end() && live && k.pos == p) return nullptr;
+            of.push_back(&k);
+            at.push_back(m != taken.end() ? m->pos : live ? k.pos : 0);
+            keep.push_back(m != taken.end());
+            if (prefix && at.back() <= chat_start) first = std::max(first, at.back());
         }
-        return c;
+        const int stays = prefix ? first : turn_end, last = prefix ? 0 : strata::moe::before_end(at, turn_end);
+        for (size_t i = 0; i < at.size(); ++i) keep[i] = keep[i] || (at[i] > 0 && (at[i] == stays || at[i] == last));
+        const int i = strata::moe::spare_slot(at, keep, p, ckpt_every);
+        return i < 0 ? nullptr : of[(size_t) i];
     }
-    // the recurrence as it is now, after the p tokens toks[0 .. p), as a prefix checkpoint (replacing the oldest one)
+    // the recurrence as it is now, after the p tokens toks[0 .. p), as a prefix checkpoint
     void ckpt_save_prefix(const int* toks, int p) {
         if (Ckpt* c = ckpt_pick(true, p, toks)) {
             ckpt_write(c);
@@ -4872,7 +4999,7 @@ struct Engine : RowBufs {
             c->toks.assign(toks, toks + p);
         }
     }
-    // the recurrence as it is now, after pos tokens (replacing the oldest checkpoint)
+    // the recurrence as it is now, after pos tokens
     void ckpt_save(int p) {
         if (Ckpt* c = ckpt_pick(false, p, nullptr)) {
             ckpt_write(c);
@@ -4887,7 +5014,7 @@ struct Engine : RowBufs {
                 at.push_back(ckpts[i].pos);
                 of.push_back(i);
             }
-        const int k = strata::moe::answer_slot(at, start);
+        const int k = strata::moe::answer_slot(at, start, turn_end, p);
         if (k < 0) return;
         ckpt_write(&ckpts[of[k]]);
         ckpts[of[k]].pos = p;
@@ -4973,9 +5100,10 @@ int main(int argc, char** argv) {
     double cache_gb = -1;
     int max_ctx = 8192;
     bool serve = false, check_batch = false, check_attn = false, check_step = false, vision = false;
-    int score_from = -1, score_tail = 64, check_ckpt = 0;
+    int score_from = -1, score_tail = 64, check_ckpt = 0, check_guesses = 0, check_rows = 0;
     std::string mtp_file;
     std::vector<int> eos;
+    int cpu_threads = -1;   // (the engine's own)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -4990,6 +5118,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") max_ctx = std::atoi(next().c_str());
         else if (a == "--serve") serve = true;
         else if (a == "--eos") eos = parse_ids(next());
+        else if (a == "--cpu-threads") cpu_threads = std::max(0, std::min(256, std::atoi(next().c_str())));
         else if (a == "--no-cpu-lane")   // an option that is gone: a config that still gives it starts
             std::fprintf(stderr, "nemochonk: %s no longer exists, ignored (NEMO_CPU_THREADS=0 turns the CPU lane off)\n", a.c_str());
         else if (a == "--check-batch") check_batch = true;
@@ -4999,14 +5128,16 @@ int main(int argc, char** argv) {
         else if (a == "--tail") score_tail = std::max(0, std::atoi(next().c_str()));
         else if (a == "--check-attn") check_attn = true;
         else if (a == "--check-step") check_step = true;
+        else if (a == "--check-guesses") check_guesses = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--check-rows") check_rows = std::max(1, std::atoi(next().c_str()));
         else if (a == "--check-ckpt") check_ckpt = std::max(1, std::atoi(next().c_str()));
         else {
             std::fprintf(stderr,
                          "nemochonk: unknown argument %s\n"
                          "usage: mantissa-nemochonk --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
-                         "                          [--cache-gb G] [--max-context N] [--eos ID,..]\n"
+                         "                          [--cache-gb G] [--max-context N] [--cpu-threads N] [--eos ID,..]\n"
                          "                          [--score-from K [--tail N] [--check-attn | --check-step]]\n"
-                         "                          [--check-ckpt D]\n"
+                         "                          [--check-ckpt D] [--check-guesses N | --check-rows N, with --mtp]\n"
                          "                          [--mtp HEAD.gguf] [--vision (--serve takes pictures: GENI requests, "
                          "embeddings from mantissa-vision)]\n",
                          a.c_str());
@@ -5019,6 +5150,7 @@ int main(int argc, char** argv) {
     e.max_ctx = std::max(16, max_ctx);
     e.mtp_path = mtp_file;
     e.serving = serve;
+    e.cpu_threads = cpu_threads;
     e.load(model, cache_gb);
     if (const char* v = std::getenv("NEMO_DISK_BENCH"); v != nullptr && v[0] == '1') {
         e.disk_bench();
@@ -5044,6 +5176,15 @@ int main(int argc, char** argv) {
         std::vector<float> all;
         const bool keep_all = !dump.empty();
         const double t0 = now_s();
+        if (check_rows > 0) {
+            e.rows_check(toks, check_rows);
+            e.report();
+            return 0;
+        }
+        if (check_guesses > 0) {
+            e.guess_check(toks, check_guesses);
+            return 0;
+        }
         if (score_from >= 0 || check_ckpt > 0) {
             if (e.mtp && !check_step) die("--score-from and --check-ckpt without --mtp");
             const int n = (int) toks.size();
@@ -5334,8 +5475,9 @@ int main(int argc, char** argv) {
         if (img_pad < 0) die("--vision: the vocabulary has no [IMG] token");
     }
     std::printf("INFO engine=nemochonk engine_kind=nemochonk model=%s ctx=%d experts_cached=%d cpu_lane=0 mtp=%d "
-                "lookup=0 arch=nemochonk arch_checked=1%s\n",
-                mname.c_str(), e.max_ctx, e.n_slots, e.mtp ? 1 : 0, vision ? " vision=on vision_lend=0" : "");
+                "lookup=0 arch=nemochonk arch_checked=1 cpu_threads=%d%s\n",
+                mname.c_str(), e.max_ctx, e.n_slots, e.mtp ? 1 : 0, e.pool ? e.pool->size() : 0,
+                vision ? " vision=on vision_lend=0" : "");
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
     std::mutex qm;
@@ -5393,6 +5535,7 @@ int main(int argc, char** argv) {
             }
             e.reset();
             ctx_ids.clear();
+            const bool every = std::exchange(e.every_score, true);   // (an answer's scores leave most words at -inf: trunk_head)
             double nll = 0;
             long hits = 0, scored = 0;
             for (size_t p = 0; p + 1 < ids.size(); ++p) {
@@ -5407,6 +5550,7 @@ int main(int argc, char** argv) {
                 hits += argmax(lr) == ids[p + 1];
                 ++scored;
             }
+            e.every_score = every;
             e.reset();
             std::printf("PPL %.6f %ld %ld\n", nll / (double) std::max(1L, scored), hits, scored);
             std::fflush(stdout);
@@ -5513,14 +5657,21 @@ int main(int argc, char** argv) {
         if (from == 0 && !ctx_ids.empty()) {   // (it parts from the conversation: back to a checkpoint before that)
             from = (size_t) e.ckpt_restore((int) std::min(same, ids.size() - 1), keys.data(), keys.size());
             ctx_ids.resize(from);
+            e.turn_end = 0;
         }
+        // (a prompt that goes on from all the engine wrote, as after the loop guard's "keep going": the turn is the same)
+        if (from == 0 || e.turn_end == 0) e.turn_end = (int) ids.size();
+        e.chat_start = 0;
+        for (size_t q = 0; e.user_token >= 0 && q < ids.size(); ++q)
+            if (ids[q] == e.user_token) { e.chat_start = (int) q; break; }
         // where this request parts from the last one after a long shared start, or else where its last user message
         // starts: a prefix checkpoint there, so the next chat with the same system prompt and tools goes on from it
+        // (after an answer: before the answer's end mark, for a prompt that has more of the answer there)
         std::vector<size_t> splits;
         if (same >= from + (size_t) Engine::kPrefixLeast && same < ids.size()) splits.push_back(same);
         else if (e.user_token >= 0)
             for (size_t q = ids.size(); q-- > from + (size_t) Engine::kPrefixLeast;)
-                if (ids[q] == e.user_token) { splits.push_back(q); break; }
+                if (ids[q] == e.user_token) { splits.push_back(q > 0 && is_eos(ids[q - 1]) ? q - 1 : q); break; }
         if (e.tools_token >= 0)   // (the next turn's prompt parts where this one's tools start)
             for (size_t q = ids.size(); q-- > from + (size_t) Engine::kPrefixLeast;)
                 if (ids[q] == e.tools_token) { splits.push_back(q); break; }

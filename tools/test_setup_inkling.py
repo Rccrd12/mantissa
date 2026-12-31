@@ -127,8 +127,8 @@ class Choice(unittest.TestCase):
         self.assertEqual(card(GPU(75, 4.0), qwen)[0], None)
 
     def test_not_found_the_user_shows_where_it_is(self):
-        """Mantissa's window, the model not found: the user shows a folder - not there, asked again; there (Inkling's
-        GGUF under any name, folders deep), it is put in place and nothing is downloaded."""
+        """Mantissa's window, the model not found: the user shows a folder - not there, asked again; there (the file
+        under any name, known by its size, folders deep), it is put in place and nothing is downloaded."""
         with tempfile.TemporaryDirectory() as tmp:
             mine = Path(tmp) / "mine" / "deep"
             mine.mkdir(parents=True)
@@ -142,7 +142,10 @@ class Choice(unittest.TestCase):
             class UI:
                 in_window = True
 
-                def locate(self, question, intro, download, whole=""):
+                def say(self, msg):
+                    return True
+
+                def locate(self, question, intro, download, whole="", there=None):
                     asked.append(intro[0])
                     self.whole = whole                  # (the search of the whole PC offered)
                     return [str(Path(tmp) / "models"), str(Path(tmp) / "mine")][len(asked) - 1]
@@ -152,6 +155,7 @@ class Choice(unittest.TestCase):
                 return "linked"
             with patch.object(mantissa, "inkling_whole", whole), patch.object(mantissa.MI, "link_or_copy", link), \
                     patch.object(mantissa.S, "UI", UI()), patch.object(mantissa, "step"), \
+                    patch.object(mantissa, "inkling_files", return_value=(mantissa.INKLING_FILE, 1e-8, "")), \
                     patch.object(mantissa, "ok"), patch.object(mantissa, "offer_download") as offer:
                 self.assertEqual(mantissa.inkling_model_step(args(), d), gguf)
             offer.assert_not_called()

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import patch
@@ -95,7 +96,7 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout), [["Qwen4 35B A3B", "Qwen4 35B A3B"], ["Inkling 2", "Inkling 2"]])
         head = (ROOT / "serve/web/chat-view.js").read_text(encoding="utf-8")
-        self.assertIn("const name = modelName(S.health.model, true);", head)   # (the header's button: the short form)
+        self.assertIn("const name = nameOf(S.health);", head)   # (the header's button: the name alone, without the quant)
 
     def test_models_page(self):
         from serve import models as M
@@ -574,8 +575,9 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(mantissa.QWEN_UNSLOTH[GSQ][1].name, "download_qwen4_35b_gsq-iq3_xxs.json")
         m = mantissa.qwen_entry(GSQ)
         s1, s2 = m["files"]
-        self.assertEqual((m["files"][s1], m["sha256"][s1]),
-                         (15537914144, "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"))
+        self.assertEqual((m["files"][s1], m["sha256"][s1]),   # (and as published again, with the updated MTP layer)
+                         (15537914144, ["187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d",
+                                        "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"]))
         self.assertEqual((m["ngram"], m["sha256"][s2], m["experts_gib"]), (s2, NGRAM_SHA, 11.3))
         self.assertIn("/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/", mantissa.file_url(m, s1))
         self.assertTrue(mantissa.file_url(m, s2).endswith(
@@ -1194,7 +1196,7 @@ class OtherQuants(unittest.TestCase):
             return seen["pick"]
 
         def on_pc(found, shown=(), everywhere=()):
-            def f(a, models, keys, inkling, roots=None, whole=False):
+            def f(a, models, keys, inkling, roots=None, whole=False, parts=None):
                 return (set(everywhere), [Path("/d")]) if whole else (set(shown), [Path("/x")]) if roots else \
                     (set(found), [Path("/m")])
             return f
@@ -1220,6 +1222,88 @@ class OtherQuants(unittest.TestCase):
                     patch.object(mantissa.S, "UI", ui):                  # (Search the whole PC: found on a drive)
                 self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[0])
                 self.assertEqual(a.search_roots, [Path("/m"), Path("/d")])
+
+
+class SomeOfItHere(unittest.TestCase):
+    """Some of the chosen quant's files on this PC, or a file the user shows: files of the published size, empty."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name).resolve()
+        for target, name, value in ((mantissa.MI, "elsewhere", lambda *a, **k: []), (mantissa, "configs", lambda: []),
+                                    (mantissa.MI, "common_places", lambda *a, **k: [("Downloads", [self.d / "Downloads"])])):
+            p = patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, folder: str, key: str, n: int) -> Path:
+        name, size = list(mantissa.qwen_entry(key)["files"].items())[n]
+        p = self.d / folder / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "wb") as f:
+            f.truncate(size)
+        return p
+
+    def ask(self, quant: str, *answers) -> tuple:
+        asked = []
+
+        class UI:
+            in_window, search_stop = True, threading.Event()
+            say = ok = warn = searching = progress = lambda self, *a: True
+
+            def locate(self, question, intro, download, whole="", there=None):
+                asked.append((question, intro[0], download, there))
+                return answers[len(asked) - 1]
+        a = types.SimpleNamespace(yes=False, no_search=False)
+        with patch.object(mantissa.S, "UI", UI()):
+            got = mantissa.window_find_quants(a, self.d / "models", quant, 27.1)
+        return got, a.search_roots, asked
+
+    def test_only_the_missing_file_is_downloaded(self):
+        first = self.put("Downloads", GSQ, 0)
+        got, roots, asked = self.ask(GSQ, "")
+        self.assertEqual((got, roots), (GSQ, [first.parent]))              # (step 5 finds the first file there)
+        question, intro, download, _ = asked[0]
+        self.assertEqual((question, download), ("The model is only partly on this PC", "Download the rest (12 GB)"))
+        self.assertTrue(intro.startswith(f"{first.name} is in {first.parent}. Download the rest"), intro)
+
+    def test_the_file_shown_is_the_model_set_up_and_no_other(self):
+        """The folder has the chosen quant and other files: a file of another model is never taken for it."""
+        self.put("messy", GSQ, 0), self.put("messy", GSQ, 1)
+        other = self.d / "messy" / "someone-else.gguf"
+        other.write_bytes(b"GGUF")
+        got, roots, asked = self.ask(GSQ, str(other), "")
+        self.assertEqual((len(asked), roots), (2, []))
+        self.assertIn("someone-else.gguf is ", asked[1][1])
+        got, roots, asked = self.ask(GSQ, str(self.d / "messy" / list(mantissa.qwen_entry(GSQ)["files"])[0]))
+        self.assertEqual((got, roots), (GSQ, [self.d / "messy"]))
+
+    def test_the_card_knows_what_is_in_downloads(self):
+        near = lambda: mantissa.MI.handy(self.d)            # noqa: E731
+        with patch.object(mantissa.MI, "common_places", lambda *a, **k: [
+                ("Downloads", [self.d / "Downloads"]), ("Desktop", []), ("Documents", [])]):
+            self.put("Downloads/qwen", GSQ, 0)
+            self.assertAlmostEqual(mantissa.qwen_gb_here(self.d / "models", GSQ, near()), 15.54, 2)
+            self.assertFalse(mantissa.qwen_on_pc(self.d / "models", GSQ, near()))
+            self.put("Downloads", GSQ, 1)
+            self.assertTrue(mantissa.qwen_on_pc(self.d / "models", GSQ, near()))
+            self.assertFalse(mantissa.qwen_on_pc(self.d / "models", GSQ))    # (the step's own check, as before)
+
+
+class DownloadTrouble(unittest.TestCase):
+    """What a download that gets no bytes says on its line."""
+
+    def test_what_stops_it(self):
+        t = mantissa.download_trouble
+        self.assertEqual(t([], 2), "")
+        no = "Hugging Face doesn't answer, check the connection"
+        self.assertEqual(t(["curl: (6) Could not resolve host: huggingface.co"], 0), no)
+        self.assertEqual(t([], mantissa.DL_QUIET), no)
+        self.assertEqual(t(["curl: (22) The requested URL returned error: 429"], 0), "Hugging Face is busy, trying again")
+        self.assertEqual(t(["curl: (22) The requested URL returned error: 503"], 0),
+                         "Hugging Face answers with error 503, trying again")
+        self.assertEqual(t(["curl: (23) Failure writing output to destination"], 0), "the file can't be written, check the disk")
 
 
 class Contexts(unittest.TestCase):

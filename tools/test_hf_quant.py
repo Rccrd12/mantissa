@@ -129,7 +129,7 @@ class Hub(unittest.TestCase):
         m = H.manifest(REPO, "UD-Q6_K", opener=hub)
         self.assertFalse(m["check"]["ok"])
         self.assertEqual(m["check"]["types_without_gpu_kernel"], ["TQ2_0"])
-        self.assertIn("no GPU expert kernel for TQ2_0", m["check"]["problems"])
+        self.assertEqual(m["check"]["problems"], ["Mantissa can't read its TQ2_0 weights, so pick another quant"])
 
     def test_no_check_reads_no_header(self):
         hub = FakeHub({})

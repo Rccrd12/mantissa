@@ -4,7 +4,7 @@
 //
 // The activations are quantized to int8 in blocks of 32 (a float scale and the block's float sum each), the weights
 // read as the GGUF stores them: AVX2 integer dots for Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS
-// (Gemma 4's experts in unsloth's quants), and with G4_ROW4 the CPU expert lane's 4-row kernels for Q2_K, Q3_K, IQ1_S,
+// (Gemma 4's experts in unsloth's quants) and Gyro's trellis types, and with G4_ROW4 the CPU expert lane's 4-row kernels for Q2_K, Q3_K, IQ1_S,
 // IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS; any other type through its dequantizer (slower).
 #pragma once
 
@@ -22,13 +22,9 @@ namespace strata::moe::cpu {
 /// Whether this CPU runs the AVX2 kernels (AVX2, FMA, F16C); without them the lane is off.
 bool available();
 
-/// A hybrid CPU's fastest cores (Windows: those of the highest EfficiencyClass, a Core Ultra's P-cores); 0 where all
-/// cores are alike or it can't be told.
-int perf_cores();
-/// The lane's threads when none are asked for: half the processors.  On a hybrid CPU each fast core and half the others that
-/// share the L3 with it: the same half where a fast core counts as two processors, more where it is one (a Core Ultra 9
-/// 285H's 6 + 8 / 2 = 10 instead of 8).
-int lane_threads();
+/// The lane's threads when none are asked for: a thread a core; on a hybrid CPU the fast cores and one in `share` of the
+/// others that share the L3 with them (strata/platform/cpu_threads.hpp): on a Core Ultra 9 285H, 10 with one in two.
+int lane_threads(int share = 2);
 
 /// The PC's RAM in bytes, 0 when it can't be read.
 uint64_t ram_bytes();
@@ -66,6 +62,8 @@ void quantize_range(const float* x, int k0, int k1, Q8& out);
 /// quantize()'s 32-blocks b0 .. b1 - 1 of x into out, sized by the caller (its q, d and sum): the same bits
 void quantize_blocks(const float* x, int b0, int b1, Q8& out);
 
+/// strata::hadamard128, Gyro's rotation, the same bits: 4096 values in some 1.5 us instead of 13.
+void rotate(float* x, const float* signs, int n);
 /// x = relu(16 tanh(x / 16))^2, NemoChonk's activation, 8 values at a time (n a multiple of 8): within 3 ulp of the libm's.
 void relu2_tanh16(float* x, int n);
 /// out = act(gate) x up, an expert's hidden values: act SiLU or GELU (its tanh form), 8 values at a time.
@@ -96,13 +94,16 @@ bool supported(int type);
 /// False for a type with neither a kernel nor a dequantizer.
 bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
 /// rows() for nx activations against the same rows: outs[t][r - r0] = W[r] . *xs[t], each the bits rows() gives it;
-/// the codes and scales of a row unpacked once for all of them (Q4_0 to Q6_K, Q8_0, IQ4_NL, IQ4_XS and the i-quants; the
-/// other types one activation after another).
+/// the codes and scales of a row unpacked once for all of them (Q4_0 to Q6_K, Q8_0, IQ4_NL, IQ4_XS, the i-quants and Gyro's
+/// trellis types; the other types one activation after another).
 bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx,
                 float* const* outs);
 /// rows_multi's software prefetch: each row's bytes this far ahead asked for before the row is read (0: off)
 void set_prefetch(int bytes);
 int get_prefetch();
+/// How the rows of Gyro's types read their codebook: 0 as suits the core (a gather; plain loads on an Intel E-core, whose
+/// gathers are slow), 1 always by a gather, 2 always by loads.  The same bits, for the tests and the benches
+void set_book_reads(int how);
 /// A row as floats (the types rows() reads), for the test.
 bool dequant_row(int type, const uint8_t* row, int n, float* out);
 /// The scalar version, for the test.

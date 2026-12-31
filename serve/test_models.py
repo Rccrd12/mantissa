@@ -408,7 +408,7 @@ class Page(Served):
         self.assertEqual(s, 400)                                              # (already starting again)
 
     def test_tune_runs_live_in_process_and_cancels(self):
-        """Tune for this PC runs in-process over the Models page: only the running model, reports live status with
+        """Tune for this PC runs in-process, shown on the Models page: only the running model, reports live status with
         pre-populated steps from second 0, returns 503 on /v1/* while tuning, refuses a second tune, and cancels cleanly."""
         import threading
         import setup as SU
@@ -438,6 +438,14 @@ class Page(Served):
             s4, e4 = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
             self.assertEqual(s4, 503)
             self.assertIn("tuning", e4["error"]["message"].lower())
+            self.assertEqual(e4["error"]["code"], "tuning")                   # (the web app's question waits for its end)
+            now = self.req("GET", "/metrics")[1]["live"]["tuning"]            # (every page's status says it)
+            self.assertFalse(now["auto"])
+            self.assertTrue(110 <= now["left_s"] <= 120, now)
+            self.assertNotIn("_at", self.req("GET", "/api/models/tune/status")[1])
+            for change in (lambda: self.svc.set_context(65536), lambda: self.svc.set_port(9099)):   # (no restart in it)
+                with self.assertRaisesRegex(ValueError, "tuning"):
+                    change()
             s5, c5 = self.req("POST", "/api/models/tune/cancel", {})
             self.assertEqual((s5, c5["cancelling"]), (200, True))
             for _ in range(50):
@@ -457,6 +465,7 @@ class Page(Served):
                     break
                 time.sleep(0.05)
             self.assertEqual((st["phase"], st["frac"]), ("done", 1.0))
+            self.assertIsNone(self.req("GET", "/metrics")[1]["live"]["tuning"])
 
     def test_how_long_a_tuning_takes_here(self):
         self.assertIsNone(self.svc.tune_estimate())                           # (no answer yet)
@@ -486,6 +495,15 @@ class Page(Served):
         s, b = self.req("GET", "/api/models")
         self.assertEqual((s, b["tuned"]["tok_s"], b["tuned"]["at_defaults"]), (200, 82.1, False))
         self.assertIn({"flag": "--pcie-frac", "label": "PCIe share", "value": "0.35"}, b["tuned"]["current"])
+        # what it kept was measured on another version, or on one that did not say; not a tuning of this one, nor one whose
+        # values are gone, nor one that kept nothing (the value is one set by hand)
+        kept = cfg["installer"]["tuned"]
+        for version, args, more, want in (
+                (None, cfg["args"], {}, True), ("2.0.0", cfg["args"], {}, True), (SV.MANTISSA_VERSION, cfg["args"], {}, False),
+                ("2.0.0", cfg["args"][:-2], {}, False), ("2.0.0", cfg["args"], {"settings": {}}, False)):
+            cfg["args"], cfg["installer"]["tuned"] = args, {**kept, "version": version, **more}
+            self.cfg.write_text(json.dumps(cfg))
+            self.assertIs(self.req("GET", "/api/models")[1]["tuned"]["older"], want, (version, more))
 
     def test_reset_tuning(self):
         """Reset to defaults: what a tuning sets back to the product defaults, its record dropped and forgotten for this
@@ -1085,7 +1103,7 @@ class TuneOffer(Served):
         svc = self.svc
         for what, args, installer in (("tuned", (), {"tuned": {"time": 1, "settings": {}}}), ("failed", (), {"tuned": {"failed": "x"}}),
                                       ("cancelled", (), {"no_auto_tune": True}), ("by hand", ("--cpu-threads", "4"), {}),
-                                      ("Qwen4", (), {"family": "qwen"}), ("Inkling", (), {"family": "ik2"})):
+                                      ("Inkling", (), {"family": "ik2"}), ("Mistral", (), {"family": "mistral5"})):
             self.put(*args, **installer)
             self.assertFalse(self.offered(), what)
         self.put()
@@ -1100,6 +1118,23 @@ class TuneOffer(Served):
         self.assertFalse(self.offered())
         svc.last_request_at = None
         self.assertTrue(self.offered())
+
+    def test_qwen_is_offered_where_its_engine_leaves_the_link_alone(self):
+        """It shares the missing experts with the PCIe link by itself on an RTX 50, and with the MTP on an RTX 30: on the
+        others the tuning finds the share."""
+        self.put(family="qwen")
+        info = {"engine_kind": "qwen", "vram_slots": 900, "experts": 6144}
+        card = lambda arch: mock.patch.object(SV.model_pull, "_nvidia_gpus", return_value=[{"index": 0, "arch": arch, "vram_gb": 8.0}])   # noqa: E731
+        with mock.patch.dict(self.svc.engine.info, info, clear=True):
+            for arch, want in ((75, True), (86, False), (89, True), (120, False)):
+                with card(arch):
+                    self.assertEqual(self.offered(), want, arch)
+                self.svc.tune_offer = None
+            with card(89), mock.patch.dict(self.svc.engine.info, {"vram_slots": 6144}):      # (every expert in VRAM)
+                self.assertFalse(self.offered())
+            self.put("--dflash2", "d", family="qwen")
+            with card(86):
+                self.assertTrue(self.offered())
 
     def test_later_is_a_week_and_twice_is_never(self):
         self.assertTrue(self.offered())

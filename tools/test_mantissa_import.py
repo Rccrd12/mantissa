@@ -493,7 +493,7 @@ class WindowSearchTests(unittest.TestCase):
         class UI:
             in_window = True
 
-            def locate(self, question, intro, download, whole=""):
+            def locate(self, question, intro, download, whole="", there=None):
                 asked.append((question, whole))
                 return True if len(asked) == 1 else None             # (Search the whole PC, then the download)
         with patch.object(mantissa.S, "UI", UI()):

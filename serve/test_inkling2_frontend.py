@@ -103,6 +103,7 @@ class Template(unittest.TestCase):
         t = public()
         self.assertTrue(t.inkling)
         self.assertFalse(t.qwen or t.qwen4_effort or t.keeps_thinking)
+        self.assertEqual(t.thinking_levels, ("none", "minimal", "low", "medium", "high", "xhigh"))
 
     def test_other_templates_are_not(self):
         for path in ("serve/chat_template.jinja", "serve/fixtures/qwen4_35b/chat_template.jinja"):
@@ -111,7 +112,7 @@ class Template(unittest.TestCase):
     def test_levels(self):
         # its own names reach it as they are; thinking off is its "none" (0); none named: its default, 0.9
         t = public()
-        for word, num in (("none", "0"), (False, "0"), ("off", "0"), ("minimal", "0"), ("low", "0.2"),
+        for word, num in (("none", "0"), (False, "0"), ("off", "0"), ("minimal", "0.1"), ("low", "0.2"),
                           ("medium", "0.7"), ("high", "0.9"), ("xhigh", "0.99"), ("max", "0.99"), ("auto", "0.9"),
                           (None, "0.9")):
             with self.subTest(word=word):
@@ -286,12 +287,15 @@ class Serving(unittest.TestCase):
     def test_effort(self):
         svc, eng, tok = service(MODEL + TEXT + "Hello." + END)
         answer(svc, {"messages": ASK, "reasoning_effort": "none"})
+        answer(svc, {"messages": ASK, "reasoning_effort": "minimal"})
         answer(svc, {"messages": ASK, "reasoning_effort": "low"})
         svc.default_effort = "xhigh"
         answer(svc, {"messages": ASK})
         said = [tok.decode(p) for p in eng.prompts]
-        for text, num in zip(said, ("0", "0.2", "0.99")):
+        for text, num in zip(said, ("0", "0.1", "0.2", "0.99")):
             self.assertIn(EFFORT + num + END, text)
+        self.assertTrue(said[0].endswith(MODEL + TEXT))        # (none: text prefill opens the answer)
+        self.assertFalse(said[1].endswith(MODEL + TEXT))       # (minimal: 0.1 thinks, no text prefill)
 
     def test_tool_call(self):
         svc, _, _ = service(MODEL + THINK + "Look it up." + END + call("get_weather", {"city": "Paris", "days": 2}))

@@ -9,6 +9,7 @@
 #include "strata/platform/cpu_limit.hpp"
 #include "strata/platform/cpu_relax.hpp"
 #include "strata/platform/cpu_rest.hpp"
+#include "strata/platform/cpu_threads.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -26,9 +27,6 @@
 namespace strata::kernels::cpu {
 
 namespace {
-/// Hybrid CPUs whose OS reports some cores outside every L3 (a Core Ultra's low-power E-cores on the SoC tile): how
-/// many cores ARE in an L3 - physical_cores() puts them first - else -1.  The pool's default leaves the others out.
-std::atomic<int> g_l3_cores{-1};
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
@@ -87,8 +85,6 @@ std::vector<int> physical_cores(bool skip_first) {
                 }
             }
             if (!any_l3) for (C& c : found) c.l3 = true;   // (no L3 reported at all: do not demote every core)
-            const int in_l3 = (int) std::count_if(found.begin(), found.end(), [](const C& c) { return c.l3; });
-            g_l3_cores.store(in_l3 < (int) found.size() ? in_l3 : -1);
             std::stable_sort(found.begin(), found.end(), [](const C& a, const C& b) {
                 if (a.l3 != b.l3) return a.l3;
                 if (a.eff != b.eff) return a.eff > b.eff;
@@ -131,6 +127,10 @@ std::vector<int> physical_cores(bool skip_first) {
         }
         cores.push_back(cpu);
     }
+#if defined(__linux__)
+    if (const std::vector<bool> fast = strata::platform::fast_cpus(); !fast.empty())   // (P-cores first, as above)
+        std::stable_partition(cores.begin(), cores.end(), [&](int cpu) { return fast[(size_t) cpu]; });
+#endif
 #endif
     if (skip_first && !cores.empty()) cores.erase(cores.begin());
     return cores;
@@ -252,18 +252,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     if (const char* e = std::getenv("MANTISSA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     const std::vector<int> cores = physical_cores(true);
-    n_ = n_workers > 0 ? n_workers : (int) cores.size();
-    // The default on a hybrid CPU with cores outside the L3 (the 285H: 6 P + 8 E in it, 2 LP E-cores on the SoC
-    // tile): the L3's cores less the host's and five left to the OS and the GPU driver - a pool phase waits for its
-    // slowest worker, and 13 workers (every L3 core) decode slower.  It was "less two" (12 workers on the 285H) until
-    // the field test of the 8 GB laptop: with 12 workers the E-cores ran at 90% while decoding and an ordinary thread
-    // woke up to 18-22 ms late at p99 (40 ms at worst; typing lagged), with 8 at 1 ms (4 ms at worst, as idle), for
-    // 59 tok/s instead of 61 and the same prompt speed.  At least the L3's cores less one, up to 4, on a small CPU.
-    // --pool-workers keeps its own count.
-    if (n_workers <= 0 && g_l3_cores.load() > 0) {
-        const int l3 = g_l3_cores.load();
-        n_ = (std::min)(n_, (std::max)({1, (std::min)(4, l3 - 1), l3 - 6}));
-    }
+    n_ = n_workers > 0 ? n_workers : strata::platform::pool_workers(strata::platform::cpu_cores());
     if (n_ < 1) n_ = 1;
     if (n_workers <= 0) n_ = strata::platform::within_cpu_limit(n_);   // (a container's share of the CPU)
     scratch_.resize((size_t) n_);

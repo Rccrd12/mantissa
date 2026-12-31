@@ -5,6 +5,7 @@
 #include <chrono>
 
 #include "strata/artifact/dequant.hpp"
+#include "strata/artifact/hadamard.hpp"
 #include "../kernels/cpu/tq_rows.hpp"
 
 #include <algorithm>
@@ -15,6 +16,8 @@
 #include <string>
 #include <system_error>
 #include <vector>
+
+#include "strata/platform/cpu_threads.hpp"
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -50,6 +53,7 @@ namespace row4 = strata::kernels::cpu::row4x86;
 #endif
 #include <windows.h>
 #else
+#include <sched.h>
 #include <unistd.h>
 #endif
 
@@ -431,6 +435,14 @@ void quantize(const float* x, int n, Q8& o) {
     for (int b = 0; b < n / 256; ++b) quantize_k(x, b, o);
 }
 
+void rotate(float* x, const float* signs, int n) {
+#if defined(__AVX2__)
+    strata::kernels::cpu::tq::rotate(x, signs, n);
+#else
+    strata::hadamard128(x, signs, n);
+#endif
+}
+
 // a type the 4-row kernels take (nullptr: none, or not built in)
 #if defined(G4_HAVE_ROW4)
 static row4::Kernel row4_kernel(int type) {
@@ -755,6 +767,42 @@ static inline __m256 iq4xs_scales(const uint8_t* p) {
     const __m256i l = _mm256_or_si256(_mm256_cvtepu8_epi32(nib), _mm256_slli_epi32(_mm256_and_si256(hi, _mm256_set1_epi32(3)), 4));
     return _mm256_mul_ps(_mm256_set1_ps(h2f(p)), _mm256_cvtepi32_ps(_mm256_sub_epi32(l, _mm256_set1_epi32(32))));
 }
+// Whether the codebook of Gyro's types is read by plain loads: set_book_reads(), or the core this thread is on (an Intel
+// E-core's gathers are slow).  Each processor is asked once, as a virtual machine or Windows' own hypervisor makes CPUID slow
+static std::atomic<int> g_book_reads{0};
+static unsigned processor() {
+#if defined(_WIN32)
+    return GetCurrentProcessorNumber();   // (of its group: a hybrid CPU has one)
+#elif defined(__linux__)
+    const int p = sched_getcpu();
+    return p < 0 ? 0 : (unsigned) p;
+#else
+    return 0;
+#endif
+}
+static bool e_core_now() {
+    unsigned r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER)
+    __cpuid((int*) r, 0);
+    if (r[0] < 0x1A) return false;
+    __cpuidex((int*) r, 0x1A, 0);
+#else
+    if (__get_cpuid_count(0x1A, 0, &r[0], &r[1], &r[2], &r[3]) == 0) return false;
+#endif
+    return r[0] >> 24 == 0x20u;
+}
+static bool book_by_loads() {
+    const int how = g_book_reads.load(std::memory_order_relaxed);
+    if (how != 0) return how == 2;
+    static std::atomic<uint8_t> kind[256];   // (0: not asked yet; 1: an E-core; 2: another)
+    const unsigned p = processor() & 255;
+    int k = kind[p].load(std::memory_order_relaxed);
+    if (k == 0) {
+        k = e_core_now() ? 1 : 2;
+        if ((processor() & 255) == p) kind[p].store((uint8_t) k, std::memory_order_relaxed);   // (still the one asked)
+    }
+    return k == 1;
+}
 #define RK(name) name##_avx2
 #define RK_ATTR
 #define RK_WIDE 0
@@ -812,6 +860,13 @@ static bool rows_m(int type, const uint8_t* W, size_t row_bytes, int r0, int r1,
 std::atomic<int> g_prefetch{2048};
 void set_prefetch(int bytes) { g_prefetch.store(std::max(0, bytes)); }
 int get_prefetch() { return g_prefetch.load(); }
+void set_book_reads(int how) {
+#if defined(__AVX2__)
+    g_book_reads.store(how);
+#else
+    (void) how;
+#endif
+}
 bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx,
                 float* const* outs) {
 #if defined(G4_HAVE_IQ256)
@@ -847,7 +902,6 @@ bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8
     }
 #endif
 #if defined(__AVX2__)
-    if (strata::kernels::cpu::tq::rows(type, W, row_bytes, r0, r1, x.q.data(), x.d.data(), x.n, out)) return true;
     if (type == 39) { mxfp4_rows(W, row_bytes, r0, r1, x, out); return true; }
     {
         const Q8* xs[1] = {&x};   // (rows_multi's kernels: the same bits)
@@ -890,53 +944,9 @@ int Pool::take(unsigned g, int) {
         if (next_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) return i;
     }
 }
-int perf_cores() {
-#if defined(_WIN32)
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) return 0;
-    std::vector<char> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
-        return 0;
-    int top = -1, n = 0, all = 0;
-    for (const char* p = buf.data(); p < buf.data() + len;) {
-        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-        if (e->Relationship == RelationProcessorCore) {
-            const int eff = (int) e->Processor.EfficiencyClass;
-            ++all;
-            if (eff > top) { top = eff; n = 1; }
-            else if (eff == top) ++n;
-        }
-        p += e->Size;
-    }
-    return n < all ? n : 0;   // (one class of cores: not a hybrid CPU)
-#else
-    return 0;
-#endif
-}
-int lane_threads() {
-    const int half = std::max(1, (int) std::thread::hardware_concurrency() / 2);
-#if defined(_WIN32)
-    const int fast = perf_cores();
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
-    std::vector<char> buf(len);
-    if (fast == 0 || len == 0 ||
-        !GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
-        return half;
-    KAFFINITY l3 = 0;   // (group 0: a hybrid CPU has no more processors than one group holds)
-    int in_l3 = 0;
-    for (const int pass : {0, 1})
-        for (DWORD at = 0; at < len;) {
-            const auto* i = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) (buf.data() + at);
-            if (pass == 0 && i->Relationship == RelationCache && i->Cache.Level == 3) l3 |= i->Cache.GroupMask.Mask;
-            if (pass == 1 && i->Relationship == RelationProcessorCore) in_l3 += (i->Processor.GroupMask[0].Mask & l3) != 0;
-            at += i->Size;
-        }
-    return in_l3 > fast ? fast + (in_l3 - fast) / 2 : half;
-#else
-    return half;
-#endif
+int lane_threads(int share) {
+    static const strata::platform::CpuCores cores = strata::platform::cpu_cores();
+    return strata::platform::lane_threads(cores, share);
 }
 namespace {
 #if defined(_WIN32)

@@ -3,6 +3,7 @@ failure's Try again, a stop.  python -m unittest discover -s tools -p "test_*.py
 from __future__ import annotations
 
 import http.client
+import itertools
 import json
 import os
 import sys
@@ -144,6 +145,21 @@ class TestBoard(unittest.TestCase):
         self.assertEqual([(x["n"], x["short"]) for x in st],
                          [(1, "This PC"), (2, "Choices"), (4, "Engine"), (5, "Model"), (6, "Tokenizer"), (8, "Config")])
 
+    def test_another_model_at_step_5_keeps_the_names_of_the_steps_done(self):
+        """Qwen's steps to the model, then one of the folder's own on llama.cpp: no step under its long title, no name
+        listed twice."""
+        import mantissa
+        b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
+        for n, title in ((1, "checking this PC"), (2, "your choices"), (3, "Python packages and llama.cpp's source"),
+                         (4, "the engine"), (5, "the model")):
+            b.ev_step(n, title)
+        b.ev_plan({**mantissa.LLAMA_STEPS, 7: "Download"})
+        shown = lambda: [k for k, _ in itertools.groupby(x["short"] for x in b.state()["steps"])]   # noqa: E731
+        self.assertEqual(shown(), ["This PC", "Choices", "Download", "Preparing"])
+        for n, title in ((4, "llama.cpp"), (5, "the model"), (8, "the configuration")):
+            b.ev_step(n, title)
+            self.assertEqual(shown(), ["This PC", "Choices", "Download", "Preparing"], n)
+
     def test_what_runs_now_and_the_bar_say_it_once(self):
         b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
         b.ev_step(5, "the model (Qwen4-35B-A3B · ISTA-DASLab GSQ-RCO-IQ3_XXS)")
@@ -164,6 +180,14 @@ class TestBoard(unittest.TestCase):
         b.ev_say("  > curl -L -o a.gguf https://huggingface.co/x")
         b.ev_say("mkdir D:\\models")
         self.assertEqual(b.last, "The model is 27.1 GB in 2 files")
+
+    def test_a_failures_hint_keeps_what_to_do(self):
+        me = "START-MANTISSA.bat"
+        self.assertEqual(W.window_hint(f"install the newest driver from https://www.nvidia.com/drivers, restart, and run {me} again", me),
+                         "install the newest driver from https://www.nvidia.com/drivers, restart, and try again")
+        self.assertEqual(W.window_hint(f"run {me} again", me), "")
+        self.assertEqual(W.window_hint(f"let the download finish, or delete the file and run {me} --download-model", me),
+                         "let the download finish")
 
 
 class TestPage(unittest.TestCase):
@@ -313,7 +337,16 @@ class TestPage(unittest.TestCase):
                    "someone/Qwen3-30B-A3B-GGUF:Q4_K_M": moe,
                    "someone/Dense-GGUF:Q4_K_M": dict(moe, ok=False, family=None, problems=["it is a dense model"]),
                    "someone/Gemma-GGUF:Q4_K_M": dict(moe, family="gemma4", source="someone/Gemma-GGUF:Q4_K_M",
-                                                     context_trained=None)}
+                                                     context_trained=None),
+                   "ISTA/Qwen4-GGUF:Q3": dict(moe, family="qwen", listed="q3", source="ISTA/Qwen4-GGUF:Q3"),
+                   "/m/nano.gguf": dict(moe, family="mistral5", listed="UD", name="Mistral 5 Nano", repo=None, quant=None,
+                                        path="/m/nano.gguf", source="/m/nano.gguf", size_gb=26.8)}
+
+        row = {"where": "", "path": "/m/x.gguf", "size_gb": 1.0, "files": 1, "ok": True, "problems": []}
+        answers["/m"] = {"kind": "folder", "path": "/m", "partial": False, "files": [
+            dict(row, name="gemma", family="gemma4", engine="MoE engine"),
+            dict(row, name="qwen3", family="moe", engine="MoE engine"),
+            dict(row, name="later", ok=None, family=None, engine=None)]}
 
         def look(source, quant=None, opener=None):
             key = f"{source}:{quant}" if quant else source
@@ -325,7 +358,9 @@ class TestPage(unittest.TestCase):
             ctxs = [{"value": v, "label": f"{v // 1024}K", "note": None} for v in (8192, 32768, 131072)]
             spec = {"question": "How should Mantissa be set up?", "intro": [], "model": 0, "path": tmp,
                     "measure_label": "Measure", "measure_about": "",
-                    "add_contexts": ctxs, "add_context": 32768, "add_families": ["qwen", "moe"],
+                    "add_contexts": ctxs, "add_context": 32768, "add_families": ["qwen", "moe", "mistral5"],
+                    "add_own": {"mistral5": {"contexts": ctxs[:2], "context": 1, "extra_gb": 6.9}},
+                    "warnings": [{"text": "Answers may be slower.", "tip": "System"}],
                     "models": [{"id": "qwen", "label": "Qwen4", "note": None, "about": "", "measure": True,
                                 "quants": [{"id": "q3", "label": "Q3", "size_gb": 1, "need_gb": 1, "sub": "Q-3",
                                             "note": None, "about": "", "memory": None}],
@@ -344,6 +379,18 @@ class TestPage(unittest.TestCase):
             self.assertEqual((no["verdict"]["ok"], "models" in no), (False, False))
             no = get("/api/look?source=someone/Gemma-GGUF&quant=Q4_K_M")      # (no Gemma 4 engine on this PC)
             self.assertEqual(no["verdict"]["problems"], ["the MoE engine doesn't run on this PC's GPU"])
+            there = get("/api/look?source=/m")                                       # (a folder: its models to pick)
+            self.assertEqual(("models" in there, [(f["name"], f["ok"], f["problems"]) for f in there["verdict"]["files"]]),
+                             (False, [("qwen3", True, []), ("later", None, []),
+                                      ("gemma", False, ["the MoE engine doesn't run on this PC's GPU"])]))
+            self.assertEqual(q["warnings"], spec["warnings"])
+            got = get("/api/look?source=ISTA/Qwen4-GGUF&quant=Q3")                   # (on the card already: chosen there)
+            self.assertEqual((got["index"], got["quant"], [m["id"] for m in got["models"]]), (0, 0, ["qwen"]))
+            got = get("/api/look?source=/m/nano.gguf")                               # (here, its drafter and encoder not)
+            m = got["models"][got["index"]]
+            self.assertEqual((m["label"], len(m["contexts"]), m["context"]), ("Mistral 5 Nano", 2, 1))
+            self.assertEqual({k: m["quants"][0][k] for k in ("on_pc", "left_gb", "need_gb")},
+                             {"on_pc": True, "left_gb": 6.9, "need_gb": 7.9})
             got = get("/api/look?source=someone/Qwen3-30B-A3B-GGUF&quant=Q4_K_M")
             self.assertEqual((got["index"], [m["id"] for m in got["models"]]), (1, ["qwen", "add"]))
             m = got["models"][1]
@@ -363,6 +410,16 @@ class TestPage(unittest.TestCase):
             self.assertIsNone(r.error)
             self.assertEqual(r.result, {"model": "add", "quant": "someone/Qwen3-30B-A3B-GGUF:Q4_K_M", "context": 32768,
                                         "folder": tmp, "measure": False, "tune": False, "verdict": moe})
+
+    def test_browse_picks_a_file_or_its_folder(self):
+        from unittest.mock import patch
+        r = Run(lambda: S.ask("Go? (y/n)", ["y", "n"], "y", False))
+        r.state(lambda s: s["question"] is not None)
+        with patch.object(W.pick_path, "model", lambda start: f"{start}/m.gguf"):
+            self.assertEqual(call(r.url, "POST", "/api/pick-model", {"start": "/x"}, r.token)[1], {"path": "/x/m.gguf"})
+            self.assertEqual(call(r.url, "POST", "/api/pick-model", {"start": "/x"}, "wrong")[0], 403)
+        r.answer("y")
+        r.end()
 
     def test_not_found_the_user_shows_where_it_is(self):
         """The model not found: a place on this PC where the user has it (checked as it is typed), or "" for the
@@ -388,6 +445,28 @@ class TestPage(unittest.TestCase):
             r.end()
             self.assertIsNone(r.error)
             self.assertEqual(r.result, (tmp, None))
+
+    def test_a_model_of_the_folder_shown_is_picked(self):
+        """The models in the folder shown: only one of those listed, and that can run, is an answer."""
+        row = {"where": "", "size_gb": 1.0, "files": 1, "family": "moe", "engine": "MoE engine", "problems": []}
+        there = {"folder": "/m", "partial": False, "note": "", "models": [
+            dict(row, name="mine", path="/m/mine.gguf", ok=True), dict(row, name="later", path="/m/later.gguf", ok=None),
+            dict(row, name="half", path="/m/half.gguf", ok=False, problems=["it is incomplete"])]}
+
+        def body():
+            S.step(5, "the model")
+            return S.UI.locate("The model is not on this PC", ["It is not there."], "Download it (29 GB)", there=there)
+
+        r = Run(body)
+        q = r.state(lambda s: s["question"] is not None)["question"]
+        self.assertEqual(q["there"], there)
+        post = lambda v: call(r.url, "POST", "/api/answer", {"id": q["id"], "value": v}, r.token)[0]  # noqa: E731
+        for no in ({"model": "/m/half.gguf"}, {"model": "/etc/passwd"}, {"model": ["/m/mine.gguf"]}, {}, {"whole": True}):
+            self.assertEqual(post(no), 409, no)
+        self.assertEqual(post({"model": "/m/mine.gguf", "more": 1}), 200)
+        r.end()
+        self.assertIsNone(r.error)
+        self.assertEqual(r.result, {"model": "/m/mine.gguf"})
 
     def test_the_whole_pc_searched_when_offered_and_asked(self):
         def body():

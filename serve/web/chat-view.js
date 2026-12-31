@@ -2,26 +2,30 @@
 // (an answer is painted in place while it streams), the message box with its thinking speedometer, and a new chat's
 // greeting: the box with the model that answers it on top, and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {SPRITE, api, coarse, ctxfmt, dayLabel, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, openDialog, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
-import {loadCtxInfo, mcpOn, webOn, zimReady} from "./server.js";
-import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
+import {SPRITE, api, coarse, ctxfmt, dayLabel, esc, filesOf, fmt, fullNameOf, here, isPhone, nameOf, remote, timeStr, tokfmt} from "./lib.js";
+import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, isBinaryThinking, openDialog, presetOf,
+        savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
+import {loadCtxInfo, mcpOn, tuneLeft, tuningNow, webOn, zimReady} from "./server.js";
+import {addFiles, answerLast, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
         regenerate, regenerateAt, showVersion, versionsOf, chatTitle, renameChat, pasteLong, unpaste, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, markPlace, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter, readingHere, RATE_WINDOW_MS,
-        MODES, modeOf, openPlan, pickChoice, sendNow, setMode} from "./chats.js";
+        MODES, modeOf, openPlan, pickChoice, sendNow, setMode, takeBack, waiting} from "./chats.js";
 import {setIncognito} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, phasesOf, planHtml, secondsText, stuckHtml,
         toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, plainText, showView, status} from "./sidebar.js";
-import {autoPreview, openPreview, previewOpen, togglePreview} from "./preview.js";
+import {autoPreview, noteOpen, openPreview, previewOpen, togglePreview} from "./preview.js";
+import {hasNote, toggleNote} from "./worknote.js";
+import {noteText} from "./worknote-core.js";
 import {MS, RunningContext, loadCatalog, loadModels} from "./models.js";
 import {PickList} from "./picker.js";
 import {callSafe, guardOn, noteInput, suspectHtml, suspectSig} from "./guard.js";
 import {CODING_IDEAS} from "./turbo-core.js";
-import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
+import {Gauge, Icon, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, useDismiss} from "./ui.js";
 import {PictureGrid, Viewer, docOf, groups, openViewer} from "./attachments.js";
 import {choiceAt, choicesSig, paintChoices} from "./choices.js";
 import {isQuiet, shownText} from "./choices-core.js";
+import {ReplyHost, said} from "./reply.js";
 
 // ------------------------------------------------------------------ the header
 function MeterRing({c}) {
@@ -68,8 +72,8 @@ function ModelMenu({open, close, anchor}) {
     <${Icon} name="chevron-right" sm cls="model-menu__chev"/></button>`;
   return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Model" align="left" cls="model-menu" width=${400} role="dialog">
     <div class="model-menu__card"><${ModelLogo} model=${h.model} size=${44}/>
-      <span><span class="model-menu__name"><b>${modelName(h.model, !!h.model_label)}</b><${StateBadge} s=${modelState()}/></span>
-        <span class="model-menu__sub">${h.model_label || h.model} · ${here("on this machine", "on your PC")}${h.version ? ` · v${h.version}` : ""}</span></span></div>
+      <span><span class="model-menu__name"><b>${nameOf(h)}</b><${StateBadge} s=${modelState()}/></span>
+        <span class="model-menu__sub">${filesOf(h) || h.model} · ${here("on this machine", "on your PC")}${h.version ? ` · v${h.version}` : ""}</span></span></div>
     <div class="model-menu__stats num">
       <div class="stat-tile"><small>Context used</small>${c
         ? html`<b>${c.approx ? "≈" : ""}${tokfmt(c.tokens)}<span> of ${ctxfmt(c.max)}</span></b>
@@ -104,8 +108,9 @@ function IncognitoBtn({cls}) {
 function Header({empty}) {
   const [model, setModel] = useState(false), [opts, setOpts] = useState(false);
   const mBtn = useRef(null), oBtn = useRef(null);
-  const name = modelName(S.health.model, true);   // (the short form here: "Qwen-3.8-Flash-Next"; the menu's line below it has the full one)
+  const name = nameOf(S.health);
   const c = empty ? null : ctxMeter();
+  const shut = () => { setOpts(false); if (oBtn.current) oBtn.current.focus(); };
   if (isPhone()) {
     // (the same capsule as on a computer: the model's logo and name, then its context)
     return html`<header class="chat-head chat-head--float">
@@ -116,7 +121,14 @@ function Header({empty}) {
           <span class="head-cap__name">${name}</span><${Icon} name="chevron" sm/></button>
         ${c ? html`<span class="head-cap__rule" aria-hidden="true"></span><${Meter} c=${c}/>` : null}</span>`}
       <span class="chat-head__right"><${IncognitoBtn} cls="glass-btn"/>
-        <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></span>
+        <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button>
+        <button type="button" ref=${oBtn} class="glass-btn" aria-label="Chat options" aria-haspopup="menu" aria-expanded=${String(opts)}
+          onClick=${() => setOpts(!opts)}><${Icon} name="ellipsis"/></button></span>
+      <${Menu} open=${opts} onClose=${() => setOpts(false)} anchor=${oBtn} label="Chat options" width=${270} cls="menu--chat">
+        ${empty ? null : html`<${MenuLabel}>${chatTitle(S.current)}<//>
+          <${MenuItem} icon="panel-right" label="Preview" onClick=${() => { shut(); togglePreview(); }}/>`}
+        <${ChatMenuItems} c=${S.current} close=${shut}/>
+      <//>
       ${empty ? null : html`<${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>`}
     </header>`;
   }
@@ -132,6 +144,8 @@ function Header({empty}) {
       <span class="chat-head__name"><button type="button" class="chat-head__title" title="Rename this chat" onClick=${() => renameChat(S.current)}>${chatTitle(S.current)}</button></span>`}
     </div>
     <div class="chat-head__right">
+      ${!empty && (hasNote() || noteOpen()) ? html`<button type="button" class="icon-btn" aria-label="Work note" title="Work note" aria-pressed=${String(noteOpen())}
+        onClick=${toggleNote}><${Icon} name="clipboard-list"/></button>` : null}
       ${empty ? null : html`<button type="button" class="icon-btn" aria-label="Preview" title="Preview" aria-pressed=${String(previewOpen())}
         onClick=${togglePreview}><${Icon} name="panel-right"/></button>`}
       <${IncognitoBtn} cls="icon-btn"/>
@@ -139,7 +153,7 @@ function Header({empty}) {
         <button type="button" ref=${oBtn} class="icon-btn" aria-label="Chat options" title="Chat options" aria-haspopup="menu"
           aria-expanded=${String(opts)} onClick=${() => setOpts(!opts)}><${Icon} name="ellipsis"/></button>
         <${Menu} open=${opts} onClose=${() => setOpts(false)} anchor=${oBtn} label="Chat options" width=${250}>
-          <${ChatMenuItems} c=${S.current} close=${() => { setOpts(false); if (oBtn.current) oBtn.current.focus(); }}/>
+          <${ChatMenuItems} c=${S.current} close=${shut}/>
         <//>
       </span>
     </div>
@@ -343,15 +357,15 @@ class Answer extends Component {
     super();
     this.sig = "";
     this.paint = () => this.update(this.props, true);
-    // the reasoning's box: open it, close it, hide the live steps, open a folded run - and the keyboard follows
+    // the reasoning's box: open it, close it, hide the live text, follow it again - and the keyboard follows
     // (the first stretch's box above the text, a later one's in it)
     this.onThink = (e) => {
       const el = e.target.closest(".think");
       if (!el) return false;
       const to = traceClick(e, this.props.m, el);
-      if (to === null && !e.target.closest("[data-run]")) return true;
+      if (to === null) return true;
       this.paint();
-      const f = to && el.querySelector(to);
+      const f = el.querySelector(to);
       if (f) f.focus({preventScroll: true});
       return true;
     };
@@ -507,13 +521,17 @@ class Answer extends Component {
     const tok = streaming ? thinkTokens(m) : null, phases = phasesOf(m), now = phases[phases.length - 1];
     // (a later stretch's clock and tokens count from where it began)
     const o = (ph) => ({
-      streaming, show: P.show, level: lv && lv.id !== "none" ? lv : null,
+      streaming, show: P.show, level: lv && lv.id !== "none" && lv.id !== "on" ? lv : null,
       live: tok && {tokens: tok.n - (ph.p._n0 || 0), rate: tok.rate,
                     secs: (ph.p._t0 || m._th0) ? (performance.now() - (ph.p._t0 || m._th0)) / 1000 : null},
       reading: reading ? {tokens: live.prompt_total || live.prompt_tokens,
         pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null,
       // (a message sent with the model unloaded waits for its load: that, not the prompt, is what it waits for)
-      loading: streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null});
+      // (or, sent while Tune for this PC runs, for its end)
+      loading: streaming && tuningNow() ? {title: "Waiting for the tuning", nums: tuneLeft(tuningNow())}
+        : streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null,
+      // (its reader is back in the reasoning: the chat doesn't follow the answer down and take it away from them)
+      stay: () => { chatView.follow = false; }});
     const state = paintTrace(this.det, m, o(phases[0]), phases[0]);
     const body = this.body;
     const thinking = state === "live" || state === "wait";
@@ -538,7 +556,7 @@ class Answer extends Component {
     // (thinking again after it has written: its card is under the text, so no caret and no line under the answer)
     const late = streaming && now.k > 0 && !m.text.slice(now.at).trim();
     body.classList.toggle("is-streaming", streaming && !!m.text && !late);   // (no caret while it thinks)
-    // "Writing · 698 tokens · 44 tok/sec" under the answer being written (the speed right now; the mean once done)
+    // "Writing · 698 tokens · 44 tok/s" under the answer being written (the speed right now; the mean once done)
     // (and "Reading · 76%" while it reads the results of a tool it called in the text)
     const rd = !m.error && m.text && reading ? live : null;
     const ls = rd ? `${rd.prompt_total ? `${fmt(100 * (rd.prompt_read || 0) / rd.prompt_total)}%` : ""}`
@@ -559,7 +577,7 @@ class Answer extends Component {
     const key = sp ? JSON.stringify(sp) : "";
     if (sp && el.dataset.key !== key) {
       el.dataset.key = key;
-      // "2 min ago · 6,911 tokens · 56 tok/sec", plain text after the buttons (the age kept current by tickAges)
+      // "2 min ago · 6,911 tokens · 56 tok/s", plain text after the buttons (the age kept current by tickAges)
       el.firstChild.innerHTML = `${m.time ? `<span class="msg-speed-ago" data-t="${m.time}">${esc(agoText(m.time))}</span> · ` : ""}${esc(sp.text)}`;
       el.lastChild.replaceChildren(...sp.rows.map((r) => {
         if (!r) { const d = document.createElement("div"); d.className = "speed-rule"; return d; }
@@ -611,10 +629,10 @@ setInterval(() => {
     if (e.textContent !== t) e.textContent = t;
   }
 }, 20000);
-// "44 tok/sec" (a decimal under 10), or null while it would mean nothing (under half a second, a single token)
+// "44 tok/s" (a decimal under 10), or null while it would mean nothing (under half a second, a single token)
 function rateText(sp) {
   const r = sp.rate || (sp.secs >= 0.5 && sp.tokens >= 2 ? sp.tokens / sp.secs : null);
-  return r ? `${fmt(r, r < 10 ? 1 : 0)} tok/sec` : null;
+  return r ? `${fmt(r, r < 10 ? 1 : 0)} tok/s` : null;
 }
 // the answer being written: how fast right now, not its mean so far - the engine's live rate when it is the one answer
 // running, else the stream's tokens over its last few seconds (chats.js keeps them in m._w); null under half a second
@@ -637,7 +655,7 @@ function liveSpeed(m) {
   const n = one && live.generated ? Math.max(live.generated, m._n || 0) : m._n;
   if (!n) return null;
   const r = liveRate(m, one, live);
-  return r ? `${tokensText(n)} · ${fmt(r, r < 10 ? 1 : 0)} tok/sec` : tokensText(n);
+  return r ? `${tokensText(n)} · ${fmt(r, r < 10 ? 1 : 0)} tok/s` : tokensText(n);
 }
 // the reasoning being written: its tokens so far (the engine's count while it is the one answer running and nothing
 // else is written yet, else the stream's) and how fast right now - for the live card
@@ -647,7 +665,7 @@ function thinkTokens(m) {
   if (!n) return null;
   return {n, rate: liveRate(m, one, live)};
 }
-// what the bar shows ("698 tokens · 44 tok/sec") and the rows of its details: the reasoning and the answer, the speed;
+// what the bar shows ("698 tokens · 44 tok/s") and the rows of its details: the reasoning and the answer, the speed;
 // then the question read and the whole turn's time, under a rule. An answer saved before keeps its old line.
 export function speedView(m) {
   const sp = m.speed;
@@ -660,7 +678,7 @@ export function speedView(m) {
     const num = (t) => Number(t.replace(/[^\d]/g, ""));
     const r = parts[1] && /^([\d.,]+) tok\/s$/.exec(parts[1]);
     const rd = parts.map((t) => /^read ([\d.,\s]+) new prompt tokens in ([\d.,]+) s/i.exec(t)).find(Boolean);
-    const tokens = num(n[1]), rateT = r ? `${r[1]} tok/sec` : null;
+    const tokens = num(n[1]), rateT = r ? `${r[1]} tok/s` : null;
     const rows = [["Answer", tokensText(tokens)]];
     if (rateT) rows.push(["Average speed", rateT]);
     if (rd) rows.push(null, ["Reading the question", `${tokensText(num(rd[1]))} · ${rd[2]} s`]);    // (null: the rule)
@@ -714,7 +732,20 @@ function Thread() {
                         cp && cp.upto === i + 1 ? html`<${CompactMark} key=${`compact-${m.id}`} cp=${cp}/>` : null])}
     ${run ? html`<div class="compact-run" role="status"><span class="spin" aria-hidden="true"></span>${run.auto != null
       ? `Context at ${run.auto}%: compacting the chat${run.ended && !run.then ? "" : " before answering"}…` : "Compacting the chat…"}</div>` : null}
+    ${busy || run ? null : html`<${Unanswered}/>`}
   </div>`;
+}
+// under a last question with no answer: what it waits for (another chat's answer), or a button that answers it
+function Unanswered() {
+  const ms = S.current.messages, m = ms[ms.length - 1], other = S.busy || S.compacting;
+  if (!m || m.role !== "user" || S.editIndex != null || S.sending === S.current) return null;
+  if (!waiting()) {
+    return html`<button type="button" class="btn btn--secondary btn--sm unanswered" disabled=${!!S.reload} onClick=${() => answerLast()}>
+      <${Icon} name="refresh" sm/>Answer</button>`;
+  }
+  return html`<div class="unanswered unanswered--wait" role="status"><span class="spin" aria-hidden="true"></span>
+    <span>${other ? `Goes after the answer in “${chatTitle(other.chat)}”` : "Goes next"}</span>
+    <button type="button" class="btn btn--ghost btn--sm" title="Put it back in the box" onClick=${() => takeBack()}>Take back</button></div>`;
 }
 // the line after the messages a summary stands for: what was said stays on screen, the model goes
 // on from the summary, which opens under the line on a click
@@ -725,7 +756,7 @@ function CompactMark({cp}) {
       <button type="button" class="compact-mark__label" aria-expanded=${String(open)} title="Show the summary the model continues from"
         onClick=${() => setOpen(!open)}><${Icon} name="compact" sm/><span>Chat compacted</span><${Icon} name="chevron" sm cls=${open ? "is-open" : ""}/></button>
       <span class="compact-mark__rule"></span></div>
-    ${open ? html`<div class="compact-mark__summary">${cp.summary}</div>` : null}
+    ${open ? html`<div class="compact-mark__summary">${cp.summary}${cp.note ? `\n\nWork note\n${noteText(cp.note)}` : ""}</div>` : null}
   </div>`;
 }
 
@@ -743,9 +774,11 @@ function textWidth(t, el) {
 // does.  A tap, a click or a drag along the levels sets another (one slider: the arrow keys, Home and End too); Escape
 // or a click outside closes it.  It opens above the box, below it when the chat has no room above (a new chat's box, high on a short
 // screen); on a phone it spans the box.
-const LEVEL_LINE = {none: "No thinking first: the fastest.", low: "Enough for simple questions, and quick.",
-                    medium: "A balance between speed and care.", high: "Careful, at a fair speed.",
-                    xhigh: "The most thorough, and the slowest."};
+const LEVEL_LINE = {none: "No thinking first: the fastest.", on: "Slower, and more careful.",
+                    minimal: "A quick check, almost as fast as off.",
+                    low: "Enough for simple questions, and quick.", medium: "A balance between speed and care.",
+                    high: "Careful, at a fair speed.", xhigh: "The most thorough, and the slowest.",
+                    max: "The most thorough, and the slowest."};
 function ThinkPanel({open, close, anchor, box}) {
   const ref = useRef(null), track = useRef(null), dragging = useRef(false);
   const [place, setPlace] = useState(null);
@@ -758,7 +791,7 @@ function ThinkPanel({open, close, anchor, box}) {
     setPlace({below: above < h + 16 && below > above, right: Math.max(0, Math.round(b.right - a.right))});
   }, [open]);
   useEffect(() => { if (place && track.current) track.current.focus({preventScroll: true}); }, [!!place]);
-  if (!open) return null;
+  if (!open || LEVELS.length < 2) return null;
   const level = thinkingOf(), pill = thinkPill(level), n = pill.n, li = pill.i, lv = LEVELS[li];
   const titles = thinkTitles();
   const set = (i) => { const l = LEVELS[Math.min(n - 1, Math.max(0, i))]; if (l.id !== thinkingOf()) setThinking(l.id); };
@@ -926,11 +959,11 @@ function SentFiles({m}) {
 function ModelStrip() {
   const h = S.health || {}, s = modelState(), tok = lastSpeed();
   const [open, setOpen] = useState(false), btn = useRef(null);
-  const name = h.model_label || modelName(h.model) || "The model";
+  const name = fullNameOf(h) || "The model";
   return html`<div class="cstrip" role="group" aria-label="The model">
     <${ModelLogo} model=${h.model} size=${36} cls="cstrip__logo"/>
     <span class="cstrip__text">
-      <b class="cstrip__name" title=${h.model || ""}>${name}</b>
+      <b class="cstrip__name" title=${h.model_label || h.model || ""}>${name}</b>
       <span class="cstrip__line" role="status"><${StateBadge} s=${s}/>
         ${h.max_context || tok || h.model ? html`<span class="cstrip__facts num">
           ${h.max_context ? html`<span class="cstrip__fact"><b>${ctxfmt(h.max_context)}</b><span class="cstrip__wide"> context</span></span>` : null}
@@ -944,37 +977,49 @@ function ModelStrip() {
   </div>`;
 }
 
+const FIELD_MIN = 240;      // a narrower text field goes on a row of its own, over the buttons (a wide Preview beside the chat)
 // strip: a new chat's box (the model on top, the text over its buttons)
 function Composer({strip}) {
   const ta = useRef(null), box = useRef(null), file = useRef(null), plusBtn = useRef(null), thinkBtn = useRef(null), modeBtn = useRef(null);
   const [tall, setTall] = useState(false), [plus, setPlus] = useState(false), [think, setThink] = useState(false);
   const [modes, setModes] = useState(false), [hideWord, setHideWord] = useState(false);
-  const compactW = useRef(0), wordW = useRef(0);
+  // one: the text field's width on one row, measured there with the box's width then
+  const one = useRef({field: 0, box: 0}), wordW = useRef(0), [boxW, setBoxW] = useState(0);
   const text = S.draft;
   const mine = (S.busy && S.busy.chat === S.current) || (S.compacting && S.compacting.chat === S.current);
-  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload && !S.compacting && !readingHere().length;
+  // (another chat answers: a question sent here goes after it)
+  const canSend = (text.trim() || S.attachments.length) && !mine && !S.reload && !readingHere().length;
   // (while this chat answers, a text in the box waits for the answer's next step: Send queues it, Esc still stops)
   const canQueue = !!(S.busy && S.busy.chat === S.current && !S.busy.stopping && text.trim() && !S.attachments.length && S.editIndex == null);
   // (compacting this chat: a question typed meanwhile goes once it is done)
   const canAfter = !!(!S.busy && S.compacting && S.compacting.chat === S.current && !S.compacting.then
                       && (text.trim() || S.attachments.length) && S.editIndex == null);
   const queue = queueOf();
+  // (the box's width: the Preview's edge dragged, the sidebar closed, the window's size)
+  useLayoutEffect(() => {
+    const look = () => { if (box.current) setBoxW(box.current.clientWidth); };
+    const ro = new ResizeObserver(look);
+    look();
+    ro.observe(box.current);
+    return () => ro.disconnect();
+  }, []);
   useLayoutEffect(() => {
     const t = ta.current;
     if (!t) return;
-    // (the permissions' word, on one row: the text takes its place once it reaches it - compactW is the field beside it)
+    // (the permissions' word, on one row: the text takes its place once it reaches it)
     if (modeBtn.current && !hideWord) wordW.current = modeBtn.current.offsetWidth + 8;
-    if (!tall) compactW.current = t.clientWidth - 8 - (hideWord ? wordW.current : 0);
+    if (!tall) one.current = {field: t.clientWidth - 8 - (hideWord ? wordW.current : 0), box: boxW};
+    const field = one.current.field + boxW - one.current.box;   // (tall: the room it would have on one row, as the box is now)
     const w = text ? textWidth(text, t) : 0;
     // (tall: files, a second line, a text wider than the field - or a field too narrow for its placeholder)
     const need = !!strip || S.attachments.length > 0 || readingHere().length > 0 || text.includes("\n") ||
-      w > compactW.current + wordW.current || compactW.current < 120;
+      w > field + wordW.current || field < (isPhone() ? 120 : FIELD_MIN);
     if (need !== tall) { setTall(need); return; }
-    const hide = !tall && w > compactW.current;
+    const hide = !tall && w > field;
     if (hide !== hideWord) { setHideWord(hide); return; }
     t.style.height = "auto";
     t.style.height = `${Math.min(t.scrollHeight, Math.round(innerHeight * 0.4))}px`;
-  }, [text, S.attachments.length, readingHere().length, tall, strip, hideWord]);   // (not on every repaint: the chat below must not jump while it streams)
+  }, [text, S.attachments.length, readingHere().length, tall, strip, hideWord, boxW]);   // (not on every repaint: the chat below must not jump while it streams)
   const plain = useRef(false);                     // (Ctrl Shift V: a long text goes in the box as it is)
   const keydown = (e) => {
     plain.current = e.shiftKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v";
@@ -984,19 +1029,23 @@ function Composer({strip}) {
     const got = e.clipboardData, asText = plain.current;
     plain.current = false;
     if (!got) return;
-    const files = S.health.images ? [...(got.files || [])].filter((f) => f.type.startsWith("image/")) : [];
+    // (images off: said, unless the same copy has text too, as a spreadsheet's does)
+    const files = S.health.images || !got.getData("text/plain") ? [...(got.files || [])].filter((f) => f.type.startsWith("image/")) : [];
     if (files.length) { e.preventDefault(); addFiles(files); return; }
     if (!asText && pasteLong(got.getData("text/plain"))) e.preventDefault();
   };
-  const level = thinkingOf(), lv = LEVELS.find((l) => l.id === level) || LEVELS[0];
+  const hasThink = LEVELS.length >= 2, level = thinkingOf();
+  const lv = hasThink ? (LEVELS.find((l) => l.id === level) || LEVELS[0]) : null;
   return html`<div class="composer-wrap">
     ${queue.length ? html`<div class="queue" role="list" aria-label="Messages waiting">${queue.map((q) => html`<div key=${q.id} class="queue__row" role="listitem"
         title="Enters at the next step, or as soon as this answer ends">
         <span class="queue__label"><${Icon} name="clock" sm/>At the next step</span>
-        <span class="queue__text">${q.text}</span>
+        <span class="queue__text">${said(q.text)}</span>
         <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit" title="Edit" onClick=${() => unqueue(S.current, q, true)}><${Icon} name="edit" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" aria-label="Remove" title="Remove" onClick=${() => unqueue(S.current, q, false)}><${Icon} name="close" sm/></button>
       </div>`)}</div>` : null}
+    ${S.current.incognito ? html`<div class="private-bar" role="status"><${Icon} name="incognito" sm/>
+      <span><b>Incognito chat.</b> It's deleted when you leave it.</span></div>` : null}
     ${S.editIndex != null ? html`<div class="edit-bar"><${Icon} name="edit" sm/><span>Editing: sending replaces the answers after it.</span>
       <button type="button" class="btn btn--secondary btn--sm" onClick=${() => cancelEdit()}>Cancel</button></div>` : null}
     <form ref=${box} class=${`composer${tall ? " is-tall" : ""}${strip ? " has-strip" : ""}`} onSubmit=${(e) => { e.preventDefault(); send(); }}>
@@ -1017,24 +1066,23 @@ function Composer({strip}) {
             onClick=${() => setModes(!modes)}>${MODE_INFO[modeOf()].name}</button>
           <${ModeMenu} open=${modes} close=${() => setModes(false)} anchor=${modeBtn}/>
         </span>
-        <button type="button" ref=${thinkBtn} class=${`think-chip${think ? " is-open" : ""}`} aria-haspopup="dialog" aria-expanded=${String(think)}
-          aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
-          <${Gauge} level=${level}/><span class="think-chip__word">Thinking</span><b>${lv.name}</b></button>
+        ${hasThink ? html`<button type="button" ref=${thinkBtn} class=${`think-chip${think ? " is-open" : ""}`} aria-haspopup="dialog" aria-expanded=${String(think)}
+          aria-label=${`Thinking: ${lv.name}. Change it`} title=${isBinaryThinking() ? "Think before answering" : "How long the model thinks"} onClick=${() => setThink(!think)}>
+          <${Gauge} level=${level}/><span class="think-chip__word">Thinking</span><b>${lv.name}</b></button>` : null}
         ${canQueue ? html`<button key="queue" type="submit" class="send" aria-label="Send at the next step" title="Send at the next step (Enter)"><${Icon} name="arrow-up"/></button>`
           : canAfter ? html`<button key="after" type="submit" class="send" aria-label="Send once compacted" title="Send once compacted (Enter)"><${Icon} name="arrow-up"/></button>`
           : mine ? html`<button key="stop" type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>`
                : html`<button key="send" type="submit" class="send" aria-label="Send" title="Send (Enter)" disabled=${!canSend}><${Icon} name="arrow-up"/></button>`}
       </div>
-      <${ThinkPanel} open=${think} close=${() => setThink(false)} anchor=${thinkBtn} box=${box}/>
+      ${hasThink ? html`<${ThinkPanel} open=${think} close=${() => setThink(false)} anchor=${thinkBtn} box=${box}/>` : null}
     </form>
     ${strip && !isPhone() ? null : html`<p class="composer-note">${note()}</p>`}
   </div>`;
 }
 function note() {
   if (S.hint) return S.hint;
-  if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
-  if (S.current.incognito) return "Incognito chat. It's deleted when you leave it.";
+  if (S.busy && S.busy.chat !== S.current && !waiting()) return "Another chat is answering. Your question goes next.";
   const where = here("Runs on this machine.", "Runs on your PC."), mode = modeOf();
   if (webOn()) return `${where} The model can search the web.`;
   if (S.health.mcp_tools && mcpOn()) return `${where} MCP tools can reach the web.`;
@@ -1150,7 +1198,7 @@ function Turns({scroller}) {
       ${Array.from({length: n}, (_, j) => html`<i data-k=${Math.ceil((j * qs.length) / n)} class=${markOf(now) === j ? "is-now" : ""}></i>`)}</button>
     <div ref=${list} class="turns__list">
       ${qs.map((m, k) => html`<button type="button" key=${m.id} tabIndex=${open ? 0 : -1} class=${k === now ? "is-now" : ""} aria-current=${k === now ? "true" : undefined}
-        onClick=${() => go(k)}>${plainText(m.text).slice(0, 120) || (m.files || []).map((f) => f.name).join(", ") || "Picture"}</button>`)}</div>
+        onClick=${() => go(k)}>${plainText(said(m.text)).slice(0, 120) || (m.files || []).map((f) => f.name).join(", ") || "Picture"}</button>`)}</div>
   </nav>`;
 }
 
@@ -1235,6 +1283,7 @@ export function ChatPage() {
       ${jump && !empty ? html`<button type="button" class="jump" onClick=${() => scrollDown(true)} aria-label="Scroll to the latest">
         <${Icon} name="arrow-down" sm/></button>` : null}<${Composer} strip=${empty}/></div>`}
     <${Viewer}/>
+    ${empty ? null : html`<${ReplyHost}/>`}
     ${drop ? html`<div class="drop" aria-hidden="true"><${Icon} name="attach" lg/><span>Drop files${S.health.images ? " or images" : ""} to attach them</span></div>` : null}
   </main>`;
 }

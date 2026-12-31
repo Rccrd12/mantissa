@@ -1,10 +1,12 @@
 ## Highlights
 
-- Notifications for finished answers work again in the Windows app, even after a Block
-- A new Models page: 109 quants of five models, listed by level, with the Qwen4 35B A3B one recommended for your PC marked
-- Mistral 5 Nano in ISTA-DASLab's GSQ-RCO IQ2_XXS, the file for faster code
-- Tune for this PC is offered where it may help, now for GLM-4.7-Flash and the other mixture-of-experts models too
-- Fixes in the chat: answers no longer written twice after a pasted text, code blocks and cards drawn right
-- For coding apps, an option that recovers a Qwen4 tool call written after a .NET type name, by David030520, Mantissa's first outside contributor
+- Mistral 5 Nano goes on with a long chat instead of reading it again, starts at 256K on 8 GB, and is set up with a better file and a 64K context
+- Mistral 5 Nano writes about twice as fast on an RTX 30, and Gemma 4 and GLM-4.7-Flash read a prompt sooner
+- Point Mantissa at a folder of your own GGUFs: it lists every model, and says why one can't run
+- A benchmark in the app: the tokens your PC writes and reads in a second, saved as an image or as text
+- A clearer setup: what is missing, from the NVIDIA driver to half a download, and what to do
+- The reasoning as a trace you can scroll back while the model thinks, and the thinking levels each model really has
+- In the chat: reply to a part of an answer, send a question while another chat answers, drag chats into folders
+- `Mantissa-Server-Windows.zip`: the engines and the server without the app's window, for a terminal or Open WebUI
 
-New in 2.2.0: faster engines, llama.cpp as the second engine, Gemma 4 and GLM-4.7-Flash on Windows, and a new look.
+New in 2.2.1: a Models page with 109 quants by level, and Mistral 5 Nano in ISTA-DASLab's GSQ-RCO IQ2_XXS.

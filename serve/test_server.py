@@ -1941,7 +1941,7 @@ class WebApp(unittest.TestCase):
 
     def test_the_model_shown_model_first(self):
         """/health's model_label - "Qwen4-35B-A3B · unsloth UD-Q4_K_S", from the config's installer record
-        (mantissa_quants) - is what the sidebar shows; the API's model id stays as it was."""
+        (mantissa_quants) - names the files under the model in the sidebar; the API's model id stays as it was."""
         import mantissa_quants
         cfg = {"exe": "/m/build/mantissa", "args": ["--pack", "/m/X/pack"], "model_name": "qwen4-35b-a3b",
                "installer": {"family": "qwen", "quant": "unsloth UD-Q4_K_S", "qwen_quant": "qwen4-35b"}}
@@ -1953,7 +1953,8 @@ class WebApp(unittest.TestCase):
         self.assertEqual((health["model_label"], health["model"]), ("Qwen4-35B-A3B · unsloth UD-Q4_K_S", self.svc.model))
         self.assertIsNone(json.loads(self.get("/health")[2])["model_label"])   # (a hand-written config: the id)
         side = (ROOT / "serve/web/sidebar.js").read_text(encoding="utf-8")   # (the sidebar's model card)
-        self.assertIn("S.health.model_label || modelName(S.health.model)", side)
+        self.assertIn("${nameOf(S.health)}</b>", side)
+        self.assertIn("quant = quantOf(S.health)", side)
 
     def test_page_asks_for_math_in_latex(self):
         """The chat page asks the model for TeX, as Lumo does (its math_note), so text.js draws formulas instead of the

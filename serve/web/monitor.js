@@ -2,8 +2,8 @@
 // GPU, the hardware, and the recent requests - all from the server's /metrics (every second) and the engine's STAT lines.
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, here, isPhone, kfmt, rate, store} from "./lib.js";
-import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, gpuDrafter, reqAll, speculationView, tierShares} from "./server.js";
+import {S, emit} from "./state.js";
+import {gpuDrafter, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -711,10 +711,6 @@ function Requests({m}) {
 export function MonitorPage() {
   const m = S.metrics;
   const st = status(true), phone = isPhone(), live = (m && m.live) || {};
-  const copy = async () => {
-    try { await copyText(await fetchReport(), true); toast("success", "Report copied", "Paste it into a GitHub issue - read it first."); }
-    catch (e) { toast("error", "No report", e.message, 5000); }
-  };
   // the GPU card's rows carry each GPU's readings (several GPUs): the hardware rows then keep their totals
   const reads = (m && (m.hardware || {}).gpus) || [];
   const rowsN = (m && m.gpu_map && m.gpu_map.length) || (reads.length >= GPU_PLAIN_FROM ? reads.length : 0);
@@ -730,8 +726,7 @@ export function MonitorPage() {
     <div class="mon__scroll"><div class="mon__page">
       <div class="mon__head">
         <div><h1>Monitor</h1><p>The model, its experts and ${here("this machine", "your PC")}, live.</p></div>
-        <div class="mon__acts"><span class=${`pill pill--${st.tone}`} role="status"><i class="status__dot"></i>${st.text}${busy ? ` · ${took(live.elapsed_s)}` : ""}</span>
-          <button type="button" class="btn btn--secondary btn--sm" onClick=${copy}><${Icon} name="report" sm/>Copy report</button></div>
+        <div class="mon__acts"><span class=${`pill pill--${st.tone}`} role="status"><i class="status__dot"></i>${st.text}${busy ? ` · ${took(live.elapsed_s)}` : ""}</span></div>
       </div>
       ${m ? html`
         <${Banners} m=${m}/>

@@ -3,12 +3,12 @@
 // in chats.js.
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {inlineSprite, isPhone} from "./lib.js";
-import {S, applyScheme, applyTextSize, applyTheme, applyWidth, closeDialog, emit, toast, useStore} from "./state.js";
+import {S, applyScheme, applyTextSize, applyTheme, applyWidth, closeDialog, emit, takePlace, toast, useStore} from "./state.js";
 import {announceEngines, announceUpdate, loadEngines, loadHealth, loadMcp, loadUpdate, loadZim, poll, whenHealth} from "./server.js";
 import {startSync} from "./sync.js";
 import "./read-ahead.js";
-import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
-        updateCtxMeter} from "./chats.js";
+import {cancelEdit, chatById, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
+        takeBack, updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {UpdateCard} from "./update-card.js";
 import {TuneCard} from "./tune-card.js";
@@ -19,8 +19,10 @@ import {loadTurbo} from "./turbo.js";
 import {installTips} from "./tip.js";
 import {SettingsDialog} from "./settings.js";
 import {MonitorPage} from "./monitor.js";
-import {PreviewPane, previewOpen} from "./preview.js";
+import {PreviewPane, noteOpen, previewOpen} from "./preview.js";
+import {WorkNotePane} from "./worknote.js";
 import {ModelsPage} from "./models.js";
+import {BenchmarkPage} from "./benchmark.js";
 import {notifyClicked} from "./notify.js";
 
 applyTheme();
@@ -32,17 +34,18 @@ function App() {
   useStore();
   const phone = isPhone();
   useEffect(() => {
-    // the address follows the view: #monitor, #models, #help, #settings (an old #about opens Settings' About)
-    const want = S.view === "monitor" ? "#monitor" : S.view === "models" ? "#models" : S.settings === "help" ? "#help"
+    // the address follows the view: #monitor, #models, #benchmark, #help, #settings (an old #about opens Settings' About)
+    const want = S.view !== "chat" ? `#${S.view}` : S.settings === "help" ? "#help"
       : S.settings ? "#settings" : "";
     if (location.hash !== want) history.replaceState(null, "", want || location.pathname + location.search);
   });
-  const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>` : html`<${ChatPage}/>`;
-  const preview = S.view === "chat" && previewOpen();
-  return html`<div class=${`shell${preview ? " shell--pv" : ""}`}>
+  const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>`
+    : S.view === "benchmark" ? html`<${BenchmarkPage}/>` : html`<${ChatPage}/>`;
+  const preview = S.view === "chat" && previewOpen(), note = S.view === "chat" && noteOpen();
+  return html`<div class=${`shell${preview || note ? " shell--pv" : ""}`}>
     ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : html`<${Rail}/>`}
     ${phone ? null : page}
-    ${preview ? html`<${PreviewPane}/>` : null}
+    ${preview ? html`<${PreviewPane}/>` : note ? html`<${WorkNotePane}/>` : null}
     ${S.settings ? html`<${SettingsDialog}/>` : null}
     ${S.search ? html`<${SearchDialog}/>` : null}
     <${UpdateCard}/>
@@ -105,6 +108,7 @@ document.addEventListener("keydown", (e) => {
   if (S.drawer) { S.drawer = false; emit(); return; }
   if (S.editIndex != null) { cancelEdit(); return; }
   if (S.busy && S.busy.chat === S.current && S.view === "chat") stopAnswer();
+  else if (S.view === "chat") takeBack();          // (a question waiting for another chat's answer)
 });
 
 // a phone turned into a tablet (or a window resized past the breakpoint) gets the other layout
@@ -144,15 +148,16 @@ if (vv) {
   addEventListener("scroll", () => { if (root.classList.contains("kb-open")) ask(); }, {passive: true});
 }
 
-// the address: #monitor, #models, #settings, #help, #about
+// the address: #monitor, #models, #benchmark, #settings, #help, #about
+const PAGES = ["monitor", "models", "benchmark"];
 function route() {
   const h = location.hash.slice(1);
-  if (h === "monitor" || h === "models") showView(h);
+  if (PAGES.includes(h)) showView(h);
   else if (h === "settings" || h === "about" || h === "help") {
-    S.view = S.view === "monitor" || S.view === "models" ? S.view : "chat";
+    S.view = PAGES.includes(S.view) ? S.view : "chat";
     openSettings(h === "settings" ? "general" : h);
   }
-  else if (!h && (S.view === "monitor" || S.view === "models")) showView("chat");
+  else if (!h && PAGES.includes(S.view)) showView("chat");
 }
 addEventListener("hashchange", route);
 
@@ -163,14 +168,21 @@ const startQuestion = new URLSearchParams(location.search).get("q");
 if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
 // the app always opens on the home: a #models, #monitor or #settings the window kept from the last time (a model
 // switch restarts the server and the page with its address) is dropped, so a model not loaded yet no longer opens Models
+// (after a restart this page asked for it goes back where it was instead: state.js reloadHere)
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+const place = takePlace();
+if (place) S.view = place.view;
 S.current = newChatObj();
 await inlineSprite();
 render(html`<${App}/>`, document.getElementById("app"));
 installTips();
-route();
+if (!place) route();
 whenHealth(() => updateCtxMeter());
-loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); startSync(); return loadHealth(); }).then(loadMcp).then(() => {
+if (place && place.settings) openSettings(place.settings);
+loadChats().then(() => {
+  const c = place && place.chat && !S.current.messages.length ? chatById(place.chat) : null;
+  if (c) { openChat(c); S.view = place.view; emit(); }
+  if (S.view === "chat" && !S.settings) focusInput(); startSync(); return loadHealth(); }).then(loadMcp).then(() => {
   loadZim();                                       // (the offline library, when the server has one)
   loadTurbo();                                     // (the Turbo button: on or off)
   loadUpdate().then((u) => announceUpdate(u));      // (Settings' dot, and the update card in the corner, when a new version is out)

@@ -66,6 +66,7 @@ from serve import access, attach  # noqa: E402  (access: Settings > Use on other
 from serve import workspace  # noqa: E402  (the web app chats' folders of copies)
 from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
 agent_mod = agent       # (inside _tool_loop, `agent` is the turn's serve.agent.Agent)
+from serve import worknote  # noqa: E402  (the work note of a long job, whole again after a summary)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
 from serve.awake import Awake  # noqa: E402  (the PC doesn't sleep in the middle of an answer)
 from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
@@ -74,7 +75,7 @@ from serve import arch_check  # noqa: E402  (the first-load check of an architec
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
 from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputParser,  # noqa: E402
-                            EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages, config_effort,
+                            EFFORT_WORDS, QWEN_EFFORT, QWEN4_EFFORT, anthropic_to_messages, check_messages, config_effort,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
                             unmark_literals, LiteralMemo,
@@ -94,6 +95,7 @@ from serve import mcp_script  # noqa: E402  (a server picked as a file: how to s
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.read_ahead import ReadAhead  # noqa: E402
+from serve.benchmark import Benchmark  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
 import cpu_limit  # noqa: E402  (tools/) the CPUs a container leaves this process
 import engine_choice  # noqa: E402  (tools/) a model on its own engine, or on llama.cpp picked in its place
@@ -2455,6 +2457,12 @@ def engine_takes_vision(exe: str) -> bool:
     return "--vision" in engine_help(exe)
 
 
+def engine_takes_threads(cfg: dict) -> bool:
+    """Whether this mantissa-nemochonk picks its CPU threads from the CPU and takes --cpu-threads (its --help lists it): one
+    from before stops at the flag, and takes 6 threads on a Core Ultra 9 285H where 8 are the fastest."""
+    return "--cpu-threads" in engine_help(str(cfg.get("exe") or ""))
+
+
 def engine_checks_arch(exe: str) -> bool:
     """Whether this mantissa-gemma4 says when its architecture is not one it was checked on (INFO arch_checked=, its
     PPL command): then the server loads such a model with --arch-untested and checks it itself (serve/arch_check.py)."""
@@ -2485,6 +2493,8 @@ def engine_args(cfg: dict) -> list[str]:
     # (Service.check_arch; "arch_check": false in the config loads it unchecked)
     if is_gemma4_engine(cfg) and "--arch-untested" not in args and engine_checks_arch(str(cfg["exe"])):
         args.append("--arch-untested")
+    if is_nemochonk_engine(cfg) and "--cpu-threads" in args and not engine_takes_threads(cfg):
+        args = models.drop_flag(args, "--cpu-threads")
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
@@ -2507,6 +2517,10 @@ def engine_args(cfg: dict) -> list[str]:
     return args
 
 
+# the CPU threads an older setup wrote into every Mistral 5 Nano config, whatever the CPU: the engine now picks them
+MISTRAL5_OLD_THREADS = ("8", "12")
+
+
 def child_env(cfg: dict) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -2516,7 +2530,10 @@ def child_env(cfg: dict) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     # engine settings the config carries, under BOTH names: env_in left the config with the
     # older STRATA_ one, and some of the engines' settings are read by their MANTISSA_ name alone (issue #686)
-    mantissa_names.export_env(env, cfg.get("env"))
+    own = dict(cfg.get("env") or {})
+    if is_nemochonk_engine(cfg) and str(own.get("NEMO_CPU_THREADS")) in MISTRAL5_OLD_THREADS and engine_takes_threads(cfg):
+        del own["NEMO_CPU_THREADS"]
+    mantissa_names.export_env(env, own)
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -2905,6 +2922,7 @@ class Service:
         self.start_path = None                        # the app's chats' start, for the warm-up (remember_start)
         self.fifo = FairLock()
         self.read_ahead = ReadAhead(self)                 # (a picture in the chat's box, read before it is sent)
+        self.benchmark = Benchmark(self, sys.modules[__name__])   # (the app's Benchmark page)
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -2947,6 +2965,7 @@ class Service:
         self.usage = None                                # serve/usage.py's Ledger: the tokens served, per model and day
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
         self.model_label = None                          # what runs, as users see it: "Qwen4 35B-A3B"
+        self.model_shown = None                          # its own name, where the API's id does not say it (models.describe)
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.lookup = None                               # the prompt lookup, when the config says (else the engine's INFO)
         self.reload = None                               # a context change: {state, from, to, started, error}
@@ -2974,7 +2993,7 @@ class Service:
         self.app_quit = None                             # (main: the stop, for Mantissa.exe's POST /api/app/quit)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MANTISSA_VERSION)             # About > Updates: a newer release, and updating to it
-        self.llama_updates = llama_release.Updates()     # Settings > Engines: the same for llama.cpp
+        self.llama_updates = llama_release.Updates()     # Settings > About and updates: the same for llama.cpp
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
         # encodes to its TEXT pieces, whose ids occur inside ordinary answers -
         # stopping on them would cut generation at any '<'.  Only single-token (real special) encodings count.
@@ -3226,7 +3245,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults)
+        self.shared = clean_shared_defaults(defaults, self.thinking_levels() or ())
         if self.shared_path:
             try:
                 if self.shared:
@@ -3322,7 +3341,7 @@ class Service:
         if tc is not None:
             tc.set()
         app_note(state="restarting")                    # (Mantissa.exe's window keeps the page: it starts again)
-        for part in (self.response_jobs, self.read_ahead, self.engine, self.vision, self.mcp):
+        for part in (getattr(self, "benchmark", None), self.response_jobs, self.read_ahead, self.engine, self.vision, self.mcp):
             try:
                 if part is not None and hasattr(part, "close"):
                     part.close()
@@ -3612,6 +3631,8 @@ class Service:
         lim = self.context_limits()
         if not lim["min"] <= n <= lim["max"]:
             raise ValueError(f"the context must be between {lim['min']} and {lim['max']} tokens")
+        if self.tuning():
+            raise ValueError(TUNING_BUSY)
         with self.status_lock:
             if self.reload and self.reload.get("state") in ("waiting", "running"):
                 raise ValueError("the model is already reloading")
@@ -3718,9 +3739,17 @@ class Service:
         except (OSError, ValueError) as e:
             print(f"[mantissa] could not save the new context in {self.config_path}: {e}", flush=True)
 
+    def thinking_levels(self) -> list[str] | None:
+        """The thinking levels this model's template acts on, for /health (None when not known yet; empty when the
+        model does not think)."""
+        lv = getattr(getattr(self, "template", None), "thinking_levels", None)
+        return list(lv) if lv is not None else None
+
     def think_budget_info(self) -> dict:
         """The dashboard's Thinking budget: tokens (0 = no limit), whether this model has a think block at all."""
-        return {"budget": int(self.think_budget or 0), "supported": self.think_end_id is not None,
+        lv = self.thinking_levels()
+        supported = self.think_end_id is not None and (lv is None or len(lv) > 0)
+        return {"budget": int(self.think_budget or 0), "supported": supported,
                 "saved": bool(self.config_path)}
 
     def set_think_budget(self, value) -> dict:
@@ -3760,6 +3789,8 @@ class Service:
             raise ValueError("the port must be a number from 1024 to 65535")
         if n == port:
             raise ValueError(f"Mantissa listens on {n} already")
+        if self.tuning():
+            raise ValueError(TUNING_BUSY)
         if not self.config_path:
             raise ValueError("this server runs without a config, so a port cannot be saved: start it with --port")
         if getattr(self, "port_restart", None):
@@ -3935,7 +3966,8 @@ class Service:
         (setup.calibrate_config's installer.tuned: the speed before and after, what was tried and changed, or why it did
         not finish), else what an older one remembered for this PC (setup.saved_calibration: {settings, tok_s, date});
         with "at_defaults", whether the config runs the defaults for what a tuning sets (the page's Reset to
-        defaults)."""
+        defaults), and "older", whether what it kept was measured on another version of Mantissa: a value kept stays fixed
+        while the engine's own choices change (a PCIe share kept turns off the one the engine finds while it writes)."""
         if not self.config_path:
             return None
         p = Path(self.config_path)
@@ -3949,7 +3981,12 @@ class Service:
                     "current": [{"flag": f, "label": CAL.LABELS.get(f, f), "value": v}
                                 for f, v in CAL.tuning_of(cfg.get("args") or [], fam).items()]}
         except Exception:                                   # (never stops the page)
-            base = {"at_defaults": True, "current": []}
+            fam, base = None, {"at_defaults": True, "current": []}
+
+        def older(t: dict) -> bool:                         # (llama.cpp has a version of its own, and tunes by itself)
+            kept = t.get("settings") or any(isinstance(c, dict) and c.get("flag") == "drafting" for c in t.get("changed") or [])
+            return bool(kept and not base["at_defaults"] and fam not in (None, "llama")
+                        and MANTISSA_VERSION is not None and t.get("version") != MANTISSA_VERSION)
         own = (cfg.get("installer") or {}).get("tuned")
         if isinstance(own, dict):
             base["can_undo"] = can_undo_tuning(cfg)
@@ -3957,7 +3994,7 @@ class Service:
             sw = next((c for c in own.get("changed") or [] if isinstance(c, dict) and c.get("flag") == "drafting"), None)
             if sw and models.settings_of(cfg).get("draft") == sw.get("to"):
                 base["at_defaults"] = False
-            return {**own, **base}
+            return {**own, **base, "older": older(own)}
         try:
             stamp = p.stat().st_mtime
         except OSError:
@@ -3972,7 +4009,7 @@ class Service:
             except Exception:                               # (never stops the page)
                 found = None
             self._tuned_hit = ((str(p), stamp), found)
-        return {**found, **base} if found else None
+        return {**found, **base, "older": older(found)} if found else None
 
     def tune_estimate(self) -> int | None:
         """The seconds Tune for this PC takes with the running model, from how fast it wrote its last answers here and how
@@ -4076,7 +4113,7 @@ class Service:
 
     def _can_tune(self, idle_for: float) -> bool:
         """The model loaded, nothing running or waiting, idle for that long, and the PC free to be measured."""
-        if not self.engine.alive() or self.tuning() or self.stopping:
+        if not self.engine.alive() or self.tuning() or self.stopping or self.benchmark.running():
             return False
         now = time.time()
         if now - (self.last_request_at or self.started_at) < idle_for or now < self.tune_after:
@@ -4124,13 +4161,13 @@ class Service:
         cfg = models.read(p)
         if not offers_tuning(cfg) or (cfg.get("installer") or {}).get("no_auto_tune"):
             return False
-        if not int((getattr(self.engine, "info", None) or {}).get("cpu_lane") or 0):   # (every expert in VRAM)
+        if not misses_experts(getattr(self.engine, "info", None) or {}):
             return False
         said = self._offers_put_off().get(p.name) or {}
         if said.get("times", 0) >= TUNE_OFFERS or time.time() - said.get("at", 0) < TUNE_OFFER_AGAIN_S:
             return False
         import calibrate as CAL
-        return CAL.at_defaults([str(a) for a in cfg.get("args") or []], "gemma4") and self.tune_estimate() is not None \
+        return CAL.at_defaults([str(a) for a in cfg.get("args") or []], models.engine(cfg)) and self.tune_estimate() is not None \
             and self._tuned() is None
 
     def _offers_put_off(self) -> dict:
@@ -4167,13 +4204,32 @@ class Service:
         with self.tune_lock:
             return bool(self.tune_state and self.tune_state.get("phase") in ("running", "saving", "cancelling"))
 
+    def forget_chat(self, chat: str) -> None:
+        """A chat the page deleted: its folder of copies and the answers kept for it go too."""
+        jobs_forget_chat(chat)
+        if self.workspaces is not None:
+            self.workspaces.forget(chat)
+        self.previews.forget(chat)
+
+    def tuning_now(self) -> dict | None:
+        """The tuning running, for the status every page shows: {"left_s": the seconds it still takes (None until its first
+        measurements), "auto": whether it started by itself and stops for a question}.  None when none runs."""
+        with self.tune_lock:
+            s = self.tune_state or {}
+            if s.get("phase") not in ("running", "saving", "cancelling"):
+                return None
+            left = s.get("eta_s")
+            if left is not None:                       # (told at the last progress: a step can take minutes)
+                left = max(1, round(left - (time.monotonic() - s.get("_at", time.monotonic()))))
+            return {"left_s": left, "auto": bool(s.get("auto"))}
+
     def tune_snapshot(self) -> dict | None:
-        """Current live tuning snapshot for the Models page overlay, or None if tuning has not run in this session."""
+        """Current live tuning snapshot for the Models page's card, or None if tuning has not run in this session."""
         with self.tune_lock:
             if not self.tune_state:
                 return None
             s = json.loads(json.dumps(self.tune_state))
-        t0 = s.pop("_t0", None)
+        t0, _ = s.pop("_t0", None), s.pop("_at", None)
         if s.get("phase") in ("running", "saving", "cancelling") and isinstance(t0, (int, float)):
             s["elapsed_s"] = round(max(0.0, time.monotonic() - t0), 1)
         return s
@@ -4206,9 +4262,10 @@ class Service:
             raise ValueError(f"{p.name} is not the model running now: switch to it, then tune it")
         cfg = engine_choice.running(models.read(p))
         fam = models.engine(cfg) if cfg else ""
-        if not cfg or fam not in TUNED_FAMILIES:
+        if not cfg or fam not in TUNED_FAMILIES or (fam == "mistral5" and not engine_takes_threads(cfg)):
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         self._restart_busy()
+        self.benchmark.stop()
         import calibrate as CAL
         loaded_now = bool(hasattr(self.engine, "alive") and self.engine.alive())
         prep_msg = "Unloading current model to free GPU memory…" if loaded_now else "Loading the model…"
@@ -4253,7 +4310,7 @@ class Service:
                 merged = dict(snap)
                 if cancel_ev.is_set() or cur_phase == "cancelling":
                     merged["phase"] = "cancelling"
-                self.tune_state.update(merged)
+                self.tune_state.update(merged, _at=time.monotonic())
 
         err = None
         ok = False
@@ -4363,7 +4420,7 @@ class Service:
         if self.reloading() or self.updater.busy():
             raise ValueError("Mantissa is reloading or updating; try again when it is done")
         if self.tuning():
-            raise ValueError("Mantissa is tuning this model; wait for it to finish, or cancel it, then try again")
+            raise ValueError(TUNING_BUSY)
         if self.pull_slot().busy():                      # (a restart ends the setup that downloads: its output
             raise ValueError("a model is downloading: wait for it to finish, or cancel it, then try again")   # pipe)
 
@@ -4584,20 +4641,34 @@ class Service:
         cfg = models.read(Path(self.config_path)) if self.config_path else None
         return self.pull_slot().start(ident, cfg).snapshot()
 
-    def inspect_model(self, source, quant=None) -> dict:
+    def inspect_model(self, source, quant=None, near=False) -> dict:
         """The Models page's Add a model: what a Hugging Face repository or a GGUF on this PC is, and whether Mantissa
-        runs it (tools/model_add.py: its header only, nothing downloaded).  A file's verdict is kept for add_model."""
+        runs it (tools/model_add.py: its header only, nothing downloaded).  A file's verdict is kept for add_model.
+        near: asked from this PC, where a folder's models are listed too ("here": in the page's list already)."""
         import model_add
         if not isinstance(source, str) or not source.strip() or len(source) > 1000:
-            raise ValueError("type a Hugging Face repository or the path of a GGUF file")
+            raise ValueError("type a Hugging Face repository, or the path of a GGUF file or a folder")
         try:
-            out = model_add.look(source, quant if isinstance(quant, str) and quant.strip() else None)
-        except OSError as e:
-            raise ValueError(f"Hugging Face could not be read: {e}") from None
+            out = model_add.look(source, quant if isinstance(quant, str) and quant.strip() else None, folders=near)
+        except OSError:                                  # (what it answered is a ValueError: model_add.answered)
+            raise ValueError("Hugging Face doesn't answer. Check the connection.") from None
+        if out.get("kind") == "folder":
+            here = models.files_here(self.models_root())
+            stops = {fam: model_pull.engine_missing(fam) for fam in {f["family"] for f in out["files"] if f["ok"]}}
+            for f in out["files"]:
+                f["here"] = models.file_id(f["path"]) in here
+                if f["ok"] and stops[f["family"]]:
+                    f.update(ok=False, problems=[stops[f["family"]]])
+            out["files"].sort(key=lambda f: 1 if f["here"] else 2 if f["ok"] is False else 0)   # (to pick, here, no)
         if out.get("kind") == "file":
             why = model_pull.engine_missing(out.get("family")) if out.get("ok") else None
             if why:                                      # (a release without its engine, a GPU it doesn't run on)
                 out = dict(out, ok=False, problems=[why])
+            short = out.get("ok") and out.get("experts_gib") and model_pull.short_of(
+                out["family"], out.get("size_gb"), self.models_root(),
+                models.read(Path(self.config_path)) if self.config_path else None, out["experts_gib"])
+            if short:
+                out = dict(out, warnings=[*out["warnings"], short])
             self.looked[out["source"]] = out
             while len(self.looked) > 32:
                 self.looked.pop(next(iter(self.looked)))
@@ -5004,8 +5075,10 @@ class Service:
         else:
             state = "unloaded" if self.unloaded else "idle"
         live = {"state": state, "queued": s.get("queued", 0), "active": active,   # (answering at once: --parallel)
+                "measuring": self.benchmark.running(),   # (the Benchmark page's rounds: in no request's figures)
                 "loading": self.loading(),          # (the model being loaded now: the Models page's Load, or a request)
                 "load_pct": self.load_progress(),   # (that load's progress, estimated from the last one's time)
+                "tuning": self.tuning_now(),        # (Tune for this PC running: the model is not there meanwhile)
                 "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
                 "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
@@ -5209,7 +5282,7 @@ class Service:
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
-            kwargs = {**kwargs, **effort_kwargs(self.default_effort)}   # the run config's thinking level
+            kwargs = {**kwargs, **effort_kwargs(self.default_effort, self.thinking_levels() or ())}   # the run config's thinking level
         prefill = ""
         if force == "" and tools and len(tools) == 1 and getattr(self.template, "inkling", False):
             # "required" with one tool offered is that tool: Inkling's opening below names it, as for a named tool.
@@ -5229,6 +5302,7 @@ class Service:
             else:
                 prefill = CALL_START + "\n" + (f"<function={force}>\n" if force else "")
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
+                kwargs.get("effort_name") != "minimal" and \
                 (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
             # Inkling 2 has no switch for its thinking, only its effort level - and at the lowest ("none": 0.0) it
             # still thinks a little.  With thinking off the prompt opens the answer's text segment itself, as the
@@ -5443,13 +5517,13 @@ class Service:
         if zim_asked(req):
             tools = (tools or []) + zim_tools(req, exclude=own | {t.get("name") for t in tools or []}) or None
         if req.get("strata_chat") and tools and agent.PLAN not in {t.get("name") for t in tools}:
-            tools = tools + [agent.plan_tool()]
+            tools = tools + [agent.plan_tool()] + ([worknote.tool()] if req.get("strata_note") else [])
             if agent.MODE_NOTES.get(mode):
                 messages = workspace.with_note(messages, agent.MODE_NOTES[mode])
         if tools and injection.watch(req) is not None:
             messages = workspace.with_note(messages, injection.NOTE)
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
-            kw = {**kw, **effort_kwargs(self.default_effort)}
+            kw = {**kw, **effort_kwargs(self.default_effort, self.thinking_levels() or ())}
         return messages, tools, kw
 
     def tokenize(self, req: dict) -> dict:
@@ -6729,7 +6803,8 @@ llamacpp.LlamaEngine.open_log = staticmethod(lambda path: open_log(path, encodin
 llamacpp.LlamaEngine.gpu_release = staticmethod(wait_gpu_release)
 
 
-TUNED_FAMILIES = ("qwen", "gemma4", "ik2", "llama")
+TUNING_BUSY = "Mantissa is tuning this model; wait for it to finish, or cancel it, then try again"
+TUNED_FAMILIES = ("qwen", "gemma4", "ik2", "mistral5", "llama")
 AUTO_TUNE_S = 300                       # a tuning that starts by itself: past this the rest stays at its defaults
 AUTO_TUNE_IDLE_S = 120                  # ... and how long the model has been idle before it does
 AUTO_TUNE_GPU_BUSY = 25                 # ... and the GPU's load (%) that says another program is using it
@@ -6745,9 +6820,24 @@ def auto_tune_on() -> bool:
 
 
 def offers_tuning(cfg: dict | None) -> bool:
-    """Whether the card offers this model's tuning: where missing experts are computed (the CPU lane or the GPU) is much
-    faster or slower with the quant and the PC."""
-    return bool(cfg) and models.engine(cfg) == "gemma4"
+    """Whether the card offers this model's tuning: where missing experts are computed (the CPU or the GPU) is much faster
+    or slower with the quant and the PC.  Qwen4's engine settles it by itself on an RTX 50, and with the MTP on an RTX 30
+    (generate.cpp's link_default); on the CPU alone on others."""
+    if not cfg:
+        return False
+    if models.engine(cfg) == "qwen":
+        mine = models.gpus_of(cfg)                      # (none named: every GPU)
+        own = [g["arch"] for g in model_pull._nvidia_gpus() if not mine or g["index"] in mine]
+        shares = {86} if not models.flag(cfg.get("args") or [], "--dflash2") else set()
+        return bool(own) and max(own) < 120 and max(own) not in shares
+    return models.engine(cfg) == "gemma4"
+
+
+def misses_experts(info: dict) -> bool:
+    """Whether the running engine left experts out of the VRAM, by its INFO: with every one in it a tuning finds nothing."""
+    if info.get("engine_kind") == "qwen":
+        return models._int(info.get("vram_slots"), 0) < models._int(info.get("experts"), 0)
+    return bool(models._int(info.get("cpu_lane"), 0))
 
 
 class LlamaService(Service):
@@ -6865,7 +6955,7 @@ class LlamaService(Service):
             raise ValueError(f"{self.model} reads pictures, not videos")
         given = kwargs
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
-            kwargs = {**kwargs, **effort_kwargs(self.default_effort)}
+            kwargs = {**kwargs, **effort_kwargs(self.default_effort, self.thinking_levels() or ())}
         given["_prefill"], given["_blocked"], given["_start"] = "", None, None
         self.embeddings.path = None
         on, asked, force = self.loop_guard if guard is None else guard, messages, kwargs.get("_force_tool")
@@ -7402,6 +7492,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel, mcp_names, mail):
     max_rounds = int(hub.settings.get("max_rounds") or 0)   # 0: no limit (mcp.max_rounds in the config sets one)
     agent = getattr(hub, "agent", None)                  # the chat's plan and guards (serve/agent.py), web app only
+    asks_note = getattr(hub, "asks_note", False)         # only the work note is asked for (serve/worknote.py): one round
+    if asks_note:
+        agent = None
     watch = getattr(hub, "watch", None)                  # what looks for orders in outside text (serve/injection.py)
     total, rounds, done = 0, 0, None
     hush = False                                         # a round the user doesn't see (the plan put right after it)
@@ -7442,7 +7535,10 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
             fix = agent.after_answer("".join(text), cut=done["finish"] == "length")
             if fix is not None:
                 kind_, note, keep = fix
-                yield "mcp", {"event": "guard", "kind": kind_, "keep": keep}
+                # (`note`, `round` and an answer not shown, `said`: the page sends them back with the chat, so the next
+                # question's prompt begins as this one - the engine goes on from there instead of reading it all again)
+                yield "mcp", {"event": "guard", "kind": kind_, "keep": keep, "note": note, "round": rounds,
+                              **({} if keep else {"said": "".join(text).strip()})}
                 print(f"[mantissa] agent: {kind_} - the model is sent back once", flush=True)
                 messages.append({"role": "assistant", "content": "".join(text).strip(),
                                  **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {})})
@@ -7511,17 +7607,26 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                           **({"files": r["files"]} if r.get("files") else {}),   # the copies it touched (serve/workspace.py)
                           **({"suspect": r["suspect"]} if r.get("suspect") else {}),   # orders found in it (serve/injection.py)
                           **({"exit": r["exit"]} if r.get("exit") is not None else {}),   # a command's exit code
-                          **({"plan": r["plan"]} if r.get("plan") else {})}      # update_plan's steps (serve/agent.py)
+                          **({"plan": r["plan"]} if r.get("plan") else {}),      # update_plan's steps (serve/agent.py)
+                          **({"worknote": r["worknote"]} if r.get("worknote") else {})}   # what it adds to the work note
             if agent is not None and agent.repeat(c.name, c.arguments, r["text"]):
-                results[-1] = f"{results[-1]}\n\n{agent_mod.stuck_note()}"   # (the module's: `agent` is the turn's)
-                yield "mcp", {"event": "stuck", "id": c.id, "name": c.name}
+                stuck = agent_mod.stuck_note()           # (the module's: `agent` is the turn's)
+                results[-1] = f"{results[-1]}\n\n{stuck}"
+                yield "mcp", {"event": "stuck", "id": c.id, "name": c.name, "note": stuck}
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
+        if asks_note:
+            break
         if agent is not None:
             note = agent.after_round("".join(text), [(c.name, c.arguments) for c in calls], results)
+            if agent.note is not None:                   # (how full the context is: the results at 4 characters a token)
+                full = len(ids) + done["completion_tokens"] + sum(map(len, results)) // 4
+                more = agent.note.after_round([c.name for c in calls], full / max(1, svc.engine.max_context or 0))
+                note = "\n\n".join(x for x in (note, more) if x)
             if note:
                 results[-1] = f"{results[-1]}\n\n{note}"
+                yield "mcp", {"event": "note", "id": calls[-1].id, "note": note}   # (sent back with the chat, not shown)
                 if agent.plan and "list" in agent.fixed and not getattr(agent, "_list_shown", False):
                     agent._list_shown = True             # a list in the answer, shown as the plan
                     yield "mcp", {"event": "plan", "plan": agent.plan}
@@ -7743,24 +7848,34 @@ class StreamJob:
     cancels it - a dropped connection, or nobody reading it for hours, does not: it runs to its end, and the page
     takes the whole of it up whenever it comes back (JOBS keeps it for a day after it ends)."""
 
-    def __init__(self, jid: str, chunks, cancel: threading.Event, private: bool = False):
-        self.id, self.cancel, self.private = jid, cancel, private
+    def __init__(self, jid: str, chunks, cancel: threading.Event, private: bool = False, chat: str | None = None):
+        self.id, self.cancel, self.private, self.chat = jid, cancel, private, chat
         self.items: list = []
         self.done, self.ended = False, None
         self.readers = 0
         self.cv = threading.Condition()
         # its chunks on disk too: a restart keeps the answer (an incognito chat's: in RAM only, PRIVATE_KEEP_S)
         self.log, self.flushed = (None if private else job_file(jid)), time.time()
+        if chat:
+            self._log({"_chat": chat})
         threading.Thread(target=self._run, args=(chunks,), daemon=True, name="strata-job").start()
 
     @classmethod
-    def restored(cls, jid: str, items: list, ended: float) -> "StreamJob":
+    def restored(cls, jid: str, items: list, ended: float, chat: str | None = None) -> "StreamJob":
         """An answer read back from its file after a restart: complete, nothing runs."""
         job = cls.__new__(cls)
         job.id, job.cancel, job.items = jid, threading.Event(), items
         job.done, job.ended, job.readers, job.cv = True, ended, 0, threading.Condition()
-        job.log, job.private = None, False
+        job.log, job.private, job.chat = None, False, chat
         return job
+
+    def drop(self):
+        """Its chat is deleted: it stops if it still runs, and writes nothing more to its file."""
+        self.cancel.set()
+        log, self.log = self.log, None
+        if log is not None:
+            with contextlib.suppress(OSError, ValueError):
+                log.close()
 
     def reader(self, on: bool):
         with self.cv:
@@ -7789,19 +7904,20 @@ class StreamJob:
 
     def _log(self, c, close: bool = False):
         """One chunk to the answer's file (flushed every 2 s and at the end); a disk that fails only stops the file."""
-        if self.log is None:
+        log = self.log                                 # (drop() may take it away meanwhile)
+        if log is None:
             return
         try:
-            self.log.write(json.dumps(c, ensure_ascii=False) + "\n")
+            log.write(json.dumps(c, ensure_ascii=False) + "\n")
             if close or time.time() - self.flushed > 2:
-                self.log.flush()
+                log.flush()
                 self.flushed = time.time()
             if close:
-                self.log.close()
+                log.close()
                 self.log = None
         except (OSError, ValueError, TypeError):
             with contextlib.suppress(OSError, ValueError):
-                self.log.close()
+                log.close()
             self.log = None
 
     def wait(self, n: int, timeout: float):
@@ -7843,6 +7959,15 @@ def _jobs_forget(jid: str) -> None:
             (JOBS_DIR / f"{jid}.jsonl").unlink()
 
 
+def jobs_forget_chat(chat: str) -> None:
+    """The answers kept for a chat, deleted with it (the page's Delete and Clear).  One an older Mantissa kept doesn't say
+    its chat: it goes within the day."""
+    with JOBS_LOCK:
+        for job in [j for j in JOBS.values() if getattr(j, "chat", None) == chat]:
+            job.drop()
+            _jobs_forget(job.id)
+
+
 def jobs_load(folder: Path) -> int:
     """The answers of the last day back from their files after a (re)start, so a page that comes back to one still
     gets it; one that was running when the server stopped ends with a note saying so.  Older files are deleted."""
@@ -7858,7 +7983,7 @@ def jobs_load(folder: Path) -> int:
             if now - mtime > JOB_KEEP_S or not JOB_ID.fullmatch(f.stem):
                 f.unlink()
                 continue
-            items, ended = [], None
+            items, ended, chat = [], None, None
             for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
                 try:
                     c = json.loads(line)
@@ -7867,11 +7992,14 @@ def jobs_load(folder: Path) -> int:
                 if isinstance(c, dict) and "_done" in c:
                     ended = c["_done"]
                     break
+                if isinstance(c, dict) and "_chat" in c:
+                    chat = c["_chat"]
+                    continue
                 items.append(c)
             if ended is None:
                 items.append({"error": {"type": "server_error", "message": RESTARTED}})
                 ended = mtime
-            found.append(StreamJob.restored(f.stem, items, float(ended)))
+            found.append(StreamJob.restored(f.stem, items, float(ended), chat))
         except (OSError, ValueError, TypeError):
             continue
     with JOBS_LOCK:
@@ -8417,7 +8545,8 @@ def make_handler(svc: Service):
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq, inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(oreq, inkling=getattr(svc.template, "inkling", False),
+                                                     extra_efforts=svc.thinking_levels() or ())
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq),
                                                  cjk=svc._cjk_on(oreq))
@@ -8824,13 +8953,18 @@ def make_handler(svc: Service):
             try:
                 req = json.loads(body or b"{}")
                 chat = req.get("chat") if isinstance(req, dict) else None
+                many = req.get("chats") if isinstance(req, dict) else None
+                if path == "/api/files/forget":                  # one deleted, or every chat of a browser (Clear)
+                    gone = many if isinstance(many, list) else [chat]
+                    if not all(isinstance(c, str) and c for c in gone):
+                        raise ValueError('send {"chat": ..., "path": ...}, or {"chats": [...]} for many')
+                    for c in gone:
+                        svc.forget_chat(c)
+                    self._json(200, {"ok": True})
+                    return
                 if not isinstance(chat, str) or not chat or svc.workspaces is None:
                     raise ValueError('send {"chat": ..., "path": ...}')
-                if path == "/api/files/forget":
-                    svc.workspaces.forget(chat)
-                    svc.previews.forget(chat)
-                    out = {"ok": True}
-                elif path == "/api/files/rewind":                # answers removed: what they changed undone
+                if path == "/api/files/rewind":                # answers removed: what they changed undone
                     turns = req.get("turns")
                     if not isinstance(turns, list):
                         raise ValueError('send {"chat": ..., "turns": [the answers\' ids]}')
@@ -9245,20 +9379,31 @@ def make_handler(svc: Service):
             elif path == "/health":
                 # the run config's recommended settings: the web app's Chat defaults until its user picks their own
                 rec = {k: v for k, v in svc.sampling_defaults.items() if k in ("temperature", "top_p", "top_k", "min_p")}
-                if svc.default_effort:   # (Inkling's by their own names, a forced-thinking Qwen template's by Qwen's three)
-                    named = getattr(svc.template, "inkling", False)
-                    rec["reasoning_effort"] = (effort_name if named else effort_level)(
-                        svc.default_effort) or svc.default_effort
-                    if getattr(svc.template, "forced_thinking", False):
-                        rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
+                levels = svc.thinking_levels()
+                if svc.default_effort and levels != []:
+                    if levels == ["none", "on"]:
+                        rec["reasoning_effort"] = "none" if effort_level(svc.default_effort) == "none" else "on"
+                    elif getattr(svc.template, "qwen4_effort", False):
+                        eff = effort_level(svc.default_effort) or svc.default_effort
+                        rec["reasoning_effort"] = QWEN4_EFFORT.get(eff, eff)
+                    else:
+                        extra = levels or ()
+                        named = getattr(svc.template, "inkling", False) or (
+                            str(svc.default_effort).strip().lower() in extra)
+                        rec["reasoning_effort"] = (effort_name if named else effort_level)(
+                            svc.default_effort, extra) or svc.default_effort
+                        if getattr(svc.template, "forced_thinking", False) or (
+                                levels and "medium" in levels and "high" not in levels):
+                            rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                 self._json(200, {"status": "updating" if svc.updater.busy() else
                                            "reloading" if svc.reloading() else "ok",
                                  "max_context": svc.engine.max_context, "model": svc.model,
                                  "max_text_file": text_file_limit(svc.engine.max_context),
-                                 "model_label": svc.model_label,
+                                 "model_label": svc.model_label, "model_shown": svc.model_shown,
                                  "images": svc.images_on(),
                                  "read_ahead": svc.read_ahead.on(),   # (the page says which pictures its box holds)
                                  "api_key": bool(svc.api_key), "defaults": rec,
+                                 "thinking_levels": levels,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities)
                                  "videos": isinstance(svc.vision, Vision),
                                  "version": MANTISSA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
@@ -9324,6 +9469,10 @@ def make_handler(svc: Service):
             elif path == "/api/models/tune/status":
                 if self._authorized():
                     self._json(200, svc.tune_snapshot() or {"phase": "idle"})
+            elif path == "/api/benchmark":
+                # the Benchmark page: what it measures now, else the last result (serve/benchmark.py)
+                if self._authorized():
+                    self._json(200, svc.benchmark.snapshot())
             elif path == "/api/usage":
                 # Settings > Usage: the tokens served, each model's speeds, the last 30 days
                 if self._authorized():
@@ -9335,7 +9484,7 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, svc.updater.check(force="force=1" in self.path))
             elif path == "/api/engines":
-                # Settings > Engines: the engines here, and a newer llama.cpp (?force=1 asks GitHub now)
+                # Settings > About and updates: the engines here, and a newer llama.cpp (?force=1 asks GitHub now)
                 if self._authorized():
                     self._json(200, svc.engines_info(force="force=1" in self.path))
             elif path == "/api/report":
@@ -9564,8 +9713,11 @@ def make_handler(svc: Service):
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
                             "/api/models/tune", "/api/models/tune/cancel", "/api/models/tune-reset", "/api/models/tune-undo",
                             "/api/models/tune-later",
-                            "/api/models/inspect", "/api/models/add"):
+                            "/api/models/inspect", "/api/models/add", "/api/models/pick"):
                     self._models("tune-cancel" if path == "/api/models/tune/cancel" else path.rsplit("/", 1)[1])
+                    return
+                if path in ("/api/benchmark", "/api/benchmark/stop"):
+                    self._benchmark(path.endswith("/stop"))
                     return
                 if path == "/api/usage/reset":
                     # it clears every model's count: the app's own page only
@@ -9599,7 +9751,10 @@ def make_handler(svc: Service):
                     why = ("Mantissa is updating and starts again in a few minutes" if svc.updater.busy() else
                            "Mantissa is tuning this model for this PC; try again when it is done" if svc.tuning() else
                            "the model is reloading with a new context size; try again in a minute")
-                    body = json.dumps({"error": {"type": "overloaded_error", "message": why}}).encode()
+                    err = {"type": "overloaded_error", "message": why}
+                    if svc.tuning() and not svc.updater.busy():     # (the web app's question waits for its end)
+                        err["code"] = "tuning"
+                    body = json.dumps({"error": err}).encode()
                     self.send_response(503)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Retry-After", "30")
@@ -9763,6 +9918,22 @@ def make_handler(svc: Service):
                 return
             self._json(202, out)
 
+        def _benchmark(self, stop: bool):
+            """The Benchmark page's Start and Stop (serve/benchmark.py); "sampling": the page's Chat settings, as its
+            chats send them."""
+            body = self._body()
+            if not self._own_page("the benchmark can be run"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict) or not isinstance(req.get("sampling") or {}, dict):
+                    raise ValueError("the request body must be a JSON object")
+                out = svc.benchmark.stop() if stop else svc.benchmark.start(req.get("sampling"))
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200 if stop else 202, out)
+
         def _models(self, what: str):
             # They change which model runs, or how, for every client: only the app's own page
             body = self._body()
@@ -9789,7 +9960,15 @@ def make_handler(svc: Service):
                 elif what in ("tune-reset", "tune-undo"):
                     out = svc.reset_tuning(req.get("file"), undo=what == "tune-undo")
                 elif what == "inspect":
-                    out = svc.inspect_model(req.get("source"), req.get("quant"))
+                    out = svc.inspect_model(req.get("source"), req.get("quant"),
+                                            near=self.who is None or self.who.cls == "loopback")
+                elif what == "pick":                    # (Browse: this PC's Open dialog, for who is at this PC)
+                    if not (self.who is None or self.who.cls == "loopback"):
+                        raise ValueError("Browse works on the PC Mantissa runs on. Paste the path instead.")
+                    import pick_path
+                    if not pick_path.can_pick():
+                        raise ValueError("This system has no file picker. Paste the path instead.")
+                    out = {"path": pick_path.model(str(req.get("start") or ""))}
                 elif what == "add":
                     out = {"pull": svc.add_model(req.get("source"))}
                 else:
@@ -9797,7 +9976,7 @@ def make_handler(svc: Service):
             except (TypeError, ValueError, OSError) as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
-            self._json(200 if what in ("delete", "leftovers") and not out.get("deleting") or what in ("inspect", "tune-cancel", "tune-later")
+            self._json(200 if what in ("delete", "leftovers") and not out.get("deleting") or what in ("inspect", "pick", "tune-cancel", "tune-later")
                        or (what == "settings" and req.get("dry_run")) or (what in ("tune-reset", "tune-undo") and not out.get("restarts"))
                        else 202, out)
 
@@ -9822,6 +10001,8 @@ def make_handler(svc: Service):
             if not self._own_page("an update can be started"):
                 return
             try:
+                if svc.tuning():
+                    raise ValueError(TUNING_BUSY)
                 state = svc.updater.start(svc)
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
@@ -9949,7 +10130,8 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling, inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(sampling, inkling=getattr(svc.template, "inkling", False),
+                                                     extra_efforts=svc.thinking_levels() or ())
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -9983,10 +10165,12 @@ def make_handler(svc: Service):
             req["_private"] = req.get("strata_private") is True   # an incognito chat: no transcript, no answer file
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
-            messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False),
+                                                     extra_efforts=svc.thinking_levels() or ())
             # the web app's: orders to the model in what comes from outside, the message's pasted text first
             watch, suspect = injection.watch(req), None      # (serve/injection.py)
-            if watch is not None:
+            note_ask = req.get("strata_note_ask") is True      # before a summary: the work note brought up to date
+            if watch is not None and not note_ask:            # (then the last question is one already read)
                 messages, suspect = watch.request(messages)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
@@ -10029,9 +10213,10 @@ def make_handler(svc: Service):
                 if not self._own_page("the offline library can be used"):
                     return
                 extra += zim_tools(req, exclude=own | {t["name"] for t in extra})
-            helper = None
+            helper = asked = None
             if chat and extra and agent.PLAN not in own:          # the web app's chat: the plan and the guards
-                extra = extra + [agent.plan_tool()]
+                keeps_note = bool(req.get("strata_note"))        # a long job's work note (serve/worknote.py)
+                extra = extra + [agent.plan_tool()] + ([worknote.tool()] if keeps_note else [])
                 if agent.MODE_NOTES.get(mode):
                     messages = workspace.with_note(messages, agent.MODE_NOTES[mode])
                 plan = agent.plan_from_input({"plan": req.get("strata_plan")}) if req.get("strata_plan") else None
@@ -10040,10 +10225,16 @@ def make_handler(svc: Service):
                     p.get("text", "") for p in query if isinstance(p, dict)) if isinstance(query, list) else ""
                 if plan and any(st["status"] != "completed" for st in plan) and messages and messages[-1].get("role") == "user" \
                         and isinstance(messages[-1].get("content"), str):
-                    messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + agent.turn_note(plan)}]
-                helper = agent.Agent(mode, query, plan, [t["name"] for t in extra])
+                    asked = agent.turn_note(plan)
+                    messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + asked}]
+                helper = agent.Agent(mode, query, plan, [t["name"] for t in extra],
+                                     worknote.Track(commands, req["strata_note"]) if keeps_note else None)
             if watch is not None and extra:
                 messages = workspace.with_note(messages, injection.NOTE)
+            if note_ask:
+                if helper is None or helper.note is None:
+                    raise ValueError("strata_note_ask needs strata_note, and a chat with its tools on")
+                messages = worknote.ask_messages(messages)
             use_mcp = bool(extra)
             tools = (tools or []) + extra or None
             turn_mark("prepare_start")
@@ -10067,8 +10258,11 @@ def make_handler(svc: Service):
                                       asks_tools="strata_permissions" in req,
                                       turn=req.get("strata_turn") if isinstance(req.get("strata_turn"), str) else None,
                                       watch=watch)
+            box.asks_note = note_ask                       # (any other call is not run: it ends there)
             run = run_with_mcp(svc, box, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}, mailbox_for(req)) if use_mcp else None
+                               {worknote.TOOL} if note_ask else {t["name"] for t in extra}, mailbox_for(req)) if use_mcp else None
+            if asked and run is not None:                  # (what the model read under the question: the page sends it back)
+                run = with_first({"event": "asked", "note": asked}, run)
             if suspect:
                 run = with_first({"event": "suspect", **suspect},
                                  run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel))
@@ -10089,7 +10283,8 @@ def make_handler(svc: Service):
                 first = next(chunks)
                 job = StreamJob(first["id"], itertools.chain(
                     [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel,
-                    private=req["_private"])
+                    private=req["_private"],
+                    chat=req["strata_of_chat"] if isinstance(req.get("strata_of_chat"), str) else None)
                 jobs_put(job)
                 self._sse()
                 self._stream_job(job, 0)
@@ -10201,7 +10396,8 @@ def make_handler(svc: Service):
             req["_api"] = "anthropic"
             svc.check_request(req)                             # a bad sampling field: a 400, now
             check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
-            messages, tools, kw = anthropic_to_messages(req, inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = anthropic_to_messages(req, inkling=getattr(svc.template, "inkling", False),
+                                                        extra_efforts=svc.thinking_levels() or ())
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
                                                  cjk=svc._cjk_on(req))
@@ -10378,7 +10574,7 @@ SHARED_KEYS = ("reasoning_effort", "temperature", "top_p", "top_k", "seed", "max
                "repetition_penalty", "frequency_penalty", "presence_penalty", "block_cjk")
 
 
-def clean_shared_defaults(d) -> dict:
+def clean_shared_defaults(d, extra_efforts=()) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -10389,10 +10585,10 @@ def clean_shared_defaults(d) -> dict:
         if value is None or value == "":
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "reasoning_effort":   # (kept by its own name: medium / xhigh are a template's own words)
-            if effort_level(value) is None:
+        if key == "reasoning_effort":   # (kept by its own name: medium / xhigh / custom are a template's own words)
+            if effort_level(value, extra_efforts) is None:
                 raise ValueError(f"reasoning_effort: {EFFORT_WORDS}")
-            value = effort_name(value)
+            value = effort_name(value, extra_efforts)
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
@@ -10440,7 +10636,8 @@ def checked_config_effort(cfg: dict, template, mantissa: bool) -> dict:
         cfg = dict(cfg, reasoning_effort=mantissa_quants.model_defaults(cfg)[1])
     if cfg.get("reasoning_effort"):
         try:
-            cfg = dict(cfg, reasoning_effort=config_effort(cfg["reasoning_effort"]))
+            extra = getattr(template, "thinking_levels", None) or ()
+            cfg = dict(cfg, reasoning_effort=config_effort(cfg["reasoning_effort"], extra))
         except ValueError as e:
             raise SystemExit(f"[mantissa] config reasoning_effort: {e}")
     return cfg
@@ -10568,6 +10765,26 @@ def app_note(**note) -> None:
             os.remove(path)
     except OSError:
         pass
+
+
+def not_started(e: RuntimeError, log: str | None) -> int:
+    """The model didn't start: said in plain words with the engine's last line, here and in Mantissa for Windows' window
+    (its note: setup.tell_app_window's), which then shows them with Try again; the exit code."""
+    last = ""
+    try:
+        with open(log or "", "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            last = next((x.strip() for x in reversed(f.read().decode("utf-8", "replace").splitlines()) if x.strip()), "")
+    except OSError:
+        pass
+    why = "The model didn't start"
+    hint = "Close other programs and try again, or set Mantissa up again with a smaller model or context"
+    said = str(e) if "llama.cpp" in str(e) else last       # (llama.cpp's reason is picked from its log already)
+    print(f"\n[mantissa] {why}{': ' + said[:300] if said else ''}\n[mantissa] {hint}."
+          + (f"\n[mantissa] The engine's log: {log}" if log else ""), flush=True)
+    app_note(state="failed", why=why, hint=hint)
+    return 1
 
 
 def open_page(url: str) -> None:
@@ -11156,8 +11373,11 @@ def main() -> int:
             engine_env = vision_before()
             print("loading the model (the first start takes a minute or two) ...", flush=True)
             t0 = time.time()
-            engine = (llamacpp.LlamaEngine if on_llama else StrataEngine)(
-                cfg["exe"], llama_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+            try:
+                engine = (llamacpp.LlamaEngine if on_llama else StrataEngine)(
+                    cfg["exe"], llama_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+            except RuntimeError as e:
+                return not_started(e, cfg.get("log"))
             engine.t0 = t0
             vision_after(engine)
     else:
@@ -11223,6 +11443,7 @@ def main() -> int:
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     svc.model_label = mantissa_quants.config_label(own_cfg)     # (configs of every release: by their installer record)
+    svc.model_shown = models.shown_name(own_cfg)
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves (Settings > Usage)
@@ -11249,7 +11470,8 @@ def main() -> int:
         # (a dot first: the configs are mantissa-*.json, and a file of that name beside them was taken for one)
         svc.start_path = str(Path(a.config).with_name("." + Path(a.config).stem + ".chat-start.json"))
         try:
-            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
+            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")),
+                                               svc.thinking_levels() or ())
             if svc.shared:
                 print("[mantissa] other apps use the Chat settings: " +
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

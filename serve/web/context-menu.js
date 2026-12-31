@@ -15,6 +15,7 @@ import {chatById, deleteFolder, editMessage, focusInput, newChat, newFolder, reg
 import {ChatMenuItems, openSettings, setSide} from "./sidebar.js";
 import {MenuItem, MenuSep} from "./ui.js";
 import {shownText} from "./choices-core.js";
+import {quoted} from "./reply.js";
 
 const EDGE = 8;           // the room kept from the window's edges
 let showMenu = null;      // the host's setter (one host, in app.js)
@@ -140,9 +141,9 @@ function textBoxItems(f) {
 }
 
 function selectionItems(text) {
+  const at = getSelection().getRangeAt(0).commonAncestorContainer, inCode = !!(at.closest ? at : at.parentElement).closest("pre");
   const quote = () => {
-    const q = text.split("\n").map((l) => `> ${l}`).join("\n");
-    S.draft = `${S.draft ? `${S.draft.replace(/\s+$/, "")}\n\n` : ""}${q}\n\n`;
+    S.draft = `${S.draft ? `${S.draft.replace(/\s+$/, "")}\n\n` : ""}${quoted(text, inCode)}\n\n`;
     if (S.view !== "chat") S.view = "chat";
     emit();
     updateCtxMeter();
