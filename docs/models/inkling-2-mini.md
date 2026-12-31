@@ -162,6 +162,16 @@ The setup downloads the model's image encoder, unsloth's `mmproj-F16.gguf` (0.64
 
 `mantissa-vision` reads a picture on the GPU, in memory the expert cache lends it and takes back after. Where the card can't lend enough, it reads on the CPU, at up to 1,024 image tokens a picture. It starts when a picture arrives. To build it by hand, see the [guide](../INKLING2-MINI.md#2-build-the-image-encoder-optional).
 
+On the laptop, Gyro-S at a 32K context, thinking off, one run each (2026-12-31). The first word of the answer comes after:
+
+| Picture | Image encoder on the GPU | On the CPU |
+|---|---:|---:|
+| A drawing, 800 x 512 | 2.2 s | 2.0 s |
+| A receipt, 600 x 800 | 2.2 s | 2.5 s |
+| A screenshot, 1908 x 988 | 3.1 s | 9.1 s |
+
+All three were read correctly both ways. The encoder needs 2.17 GB of VRAM: the expert cache lent 1.44 GB of it and took it back after each picture. The same text question got the same answer before and after the pictures, at 46 to 47 tok/s with the encoder on the GPU and 47 to 48 without one.
+
 ## Limits
 
 * **One machine measured.** The 8 GB laptop. Other cards, from 4 to 24 GB, haven't been measured with the current engine ([On other card sizes](#on-other-card-sizes)).
