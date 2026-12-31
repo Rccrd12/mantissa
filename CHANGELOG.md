@@ -14,6 +14,9 @@ experts in VRAM already, 20% faster on an RTX 3070, and that decided the final c
 question is now asked in both orders and the two count as one. In a simulation of such a card, a PCIe share that is really
 10% faster is kept in 77 to 99% of the tunings, where it was in 1 to 5%. It takes about half a minute more.
 
+**More GGUF files open.** A file that writes four dimensions for every tensor, as NVIDIA's do, was refused. A model with the
+`tekken` tokenizer now reads text as llama.cpp does, where its words were split as Qwen's.
+
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks

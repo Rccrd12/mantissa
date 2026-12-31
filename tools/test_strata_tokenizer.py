@@ -56,5 +56,14 @@ class CorruptionNote(unittest.TestCase):
         self.assertIn("outside the vocabulary", str(cm.exception))
 
 
+class Tekken(unittest.TestCase):
+    def test_the_split_is_tekkens(self):
+        """llama.cpp's tekken: a word ends where a capital starts, and every digit is on its own."""
+        tokens, merges = ["a", "B", "aB", "1", "2", "12"], ["a B", "1 2"]
+        self.assertEqual(ST.Tokenizer(tokens, merges, pre="tekken").encode("aB12"), [0, 1, 3, 4])
+        self.assertEqual(ST.Tokenizer(tokens, merges, pre="tekken-num3").encode("aB12"), [0, 1, 5])
+        self.assertEqual(ST.Tokenizer(tokens, merges, pre="qwen35").encode("aB12"), [2, 3, 4])
+
+
 if __name__ == "__main__":
     unittest.main()
