@@ -675,7 +675,8 @@ function fieldsOf(m, d) {
 const LLAMA_KV = [{id: "fp16", label: "FP16", title: "Exact, the largest"}, {id: "q8_0", label: "Q8_0", title: "About half the size"},
                   {id: "q4_0", label: "Q4_0", title: "The smallest"}];
 function llamaFields(m, d, s, ch, gpus) {
-  const free = d.images ? "256" : "1024";              // (serve/llamacpp.py's FIT_TARGET_MIB beside an image encoder)
+  // (serve/llamacpp.py's FIT_TARGET_MIB beside an image encoder or a DFlash drafter)
+  const free = d.images || d.draft === "dflash" ? "256" : "1024";
   const num = ({label, k, flag, hint, ph, unit}) => html`<${Row} label=${label} flag=${flag} changed=${ch(k)} hint=${hint}
       warn=${whole(d[k]) ? null : "A whole number, or empty."}>
       <${Num} label=${label} value=${d[k]} ph=${ph} unit=${unit} on=${(v) => setDraft({[k]: v})}/><//>`;

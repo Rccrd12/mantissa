@@ -165,7 +165,7 @@ Its **Engine settings** on the Models page. An empty one is llama.cpp's own choi
 | **Images** | `--mmproj` | on, when the model has its image encoder |
 | **Drafting** | `--spec-type draft-mtp`, 2 tokens a round, or `draft-dflash`, 7 | On, for a model that has [a drafter](MODELS.md#the-drafter-of-a-model-on-llamacpp). Mantissa's tuning turns it off where the model writes faster without. On an 8 GB laptop Qwen4 GSQ-RCO IQ3_XXS gained at most 5% from it and lost up to 30% after a short prompt ([measured](models/qwen4-35b-a3b.md#llamacpp-with-qwen4s-mtp-drafter)); on a cloud GPU UD-IQ4_XS gained between 6% and about 30%, most with the whole model in VRAM ([measured](models/qwen4-35b-a3b.md#on-other-card-sizes)) |
 | **GPUs** | `CUDA_VISIBLE_DEVICES` | every GPU it can use |
-| **VRAM kept free** | `--fit-target` | 1024 MiB, or 256 with images on |
+| **VRAM kept free** | `--fit-target` | 1024 MiB, or 256 with images on or a DFlash drafter |
 | **KV cache** | `--cache-type-k` and `--cache-type-v` | FP16 |
 | **Expert cache** (mixture-of-experts models) | `--moe-cache-mib` | off |
 | **CPU threads** | `--threads` | chosen by llama.cpp |
@@ -189,7 +189,7 @@ It starts llama.cpp with each value and measures the same answers and prompts:
   VRAM is free at a later start and the model runs out of it, it starts again with llama.cpp's own choice;
 - `--fit-target`, the VRAM llama.cpp keeps free (1024 MiB by default): 512 and 256, when part of the model is on the CPU
   and `--cpu-weights` did not help.
-  With images on it is 256 from the start, beside the room the image encoder needs;
+  With images on, or a DFlash drafter, it is 256 from the start, beside the room they need;
 - `--threads`: two cores less than llama.cpp's own, two thirds and half of them, when part of the model is still on the CPU;
 - `--ubatch-size`, how many tokens of a prompt it reads at once (512 by default): 1024 and 2048, kept only when prompts are
   read at least 10% faster and answers are not slower. Not with `--cpu-weights`: the VRAM it takes is needed there.

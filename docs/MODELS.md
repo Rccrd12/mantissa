@@ -289,7 +289,7 @@ The setup looks for one in this order, and **Drafting** is then on:
 The file's header is read before the download, and one made for a model of another size, vocabulary or architecture is left
 out. It goes in the model's folder, under `drafter`, and in the config as `"drafter"`. `--drafting off` skips all of it.
 
-A drafter takes VRAM, 0.1 to 2 GB, and its guesses may not hold: where the model writes faster without, the
+A drafter takes VRAM, 0.1 to 2 GB, kept free for it when the model is loaded, and its guesses may not hold: where the model writes faster without, the
 [tuning for this PC](SETTINGS.md#a-model-on-llamacpp) turns Drafting off. If llama.cpp can't start with the drafter, the
 model starts without it. Another way to draft goes in **More llama.cpp options**: `--spec-draft-model FILE` for a drafter of
 yours, `--spec-draft-n-max N` for the tokens a round, or another `--spec-type`.

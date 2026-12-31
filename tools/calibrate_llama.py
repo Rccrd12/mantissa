@@ -245,14 +245,15 @@ def measure(args: list, start_engine, say=print, budget_s=CAL.MAX_SECONDS, on_pr
     else:
         end("drafting", "Its drafter does not run" if fixed else "No drafter for this model", state="skip")
 
-    # a dense model that does not fit: every layer on the GPU, and what is too much computed by the CPU.  (With images on
-    # the encoder's room is in what was too much already.)
-    images = "--mmproj" in args
-    place = best.over - (0 if images else OWN_FIT - PLACE_FREE)
+    # a dense model that does not fit: every layer on the GPU, and what is too much computed by the CPU.  (With images on,
+    # or a DFlash drafter, their room is in what was too much already, and the VRAM kept free as small as it can be:
+    # llamacpp.FIT_TARGET_MIB.)
+    from serve.llamacpp import drafter_mib
+    least = "--mmproj" in args or SPEC not in chosen and drafter_mib([*args, *drafting]) > 0
+    place = best.over - (0 if least else OWN_FIT - PLACE_FREE)
     if best.whole or best.over <= 0 or place <= 0 or not can_place(args, place):
         place = 0
-    # with an image encoder the VRAM kept free is as small as it can be (llamacpp.FIT_TARGET_MIB)
-    fits = () if best.whole or not best.gpu or images else FIT_TARGETS
+    fits = () if best.whole or not best.gpu or least else FIT_TARGETS
     todo[0] += bool(place) - (len(FIT_TARGETS) - len(fits))
     begin("fit")
     before["fit"] = best

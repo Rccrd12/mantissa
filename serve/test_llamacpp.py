@@ -580,6 +580,36 @@ class OnLlama(unittest.TestCase):
         self.assertEqual(target("--mmproj", "m", "--fit-target", "2048"), "2048")   # (the config's own)
         self.assertIsNone(target("--mmproj", "m", "--fit", "off"))
 
+    def test_a_dflash_drafter_has_its_own_vram(self):
+        """llama.cpp doesn't count it: 256 MiB free beside its weights, its cache and the layers it reads."""
+        from tools.test_llama_drafter import gguf
+        with tempfile.TemporaryDirectory() as d:
+            sizes = {"embedding_length": 2048, "block_count": 4, "context_length": 262144, "target_layers": [2, 6, 10, 14, 18, 22],
+                     "attention.head_count_kv": 4, "attention.key_length": 128, "attention.value_length": 128}
+            whole, near, other = Path(d) / "whole.gguf", Path(d) / "near.gguf", Path(d) / "other.gguf"
+            whole.write_bytes(gguf("dflash", **sizes))
+            near.write_bytes(gguf("dflash", **sizes, **{"attention.sliding_window": 2048,
+                                                        "attention.sliding_window_pattern": [1, 1, 1, 0]}))
+            other.write_bytes(gguf("gemma4-assistant", **sizes))
+
+            def command(*more):
+                return L.LlamaEngine("x", ["--model", "m", "--max-context", "16384", *map(str, more)], start=False).command()
+
+            def value(cmd, name):
+                return cmd[cmd.index(name) + 1] if name in cmd else None
+            # (Qwen3.5-2B's: 32 MiB for each layer that sees the whole context, 4.5 for one that sees 2048 tokens, 96 read)
+            for file, mib in ((whole, 4 * 32 + 96 + 1), (near, 32 + 3 * 4.6 + 96 + 1)):
+                self.assertAlmostEqual(L.drafter_mib(["--max-context", "16384", "--spec-draft-model", str(file)]), mib, delta=1)
+            took = L.drafter_mib(["--max-context", "16384", "--spec-draft-model", str(near)])
+            cmd = command("--spec-type", "draft-dflash", "--spec-draft-model", near)
+            self.assertEqual((value(cmd, "--fit-target"), value(cmd, "--spec-draft-n-ubatch")), (str(256 + took), "64"))
+            cmd = command("--fit-target", "1000", "--spec-draft-model", near, "--spec-draft-n-ubatch", "32")
+            self.assertEqual((value(cmd, "--fit-target"), cmd.count("--fit-target")), (str(1000 + took), 1))
+            self.assertEqual((value(cmd, "--spec-draft-n-ubatch"), cmd.count("--spec-draft-n-ubatch")), ("32", 1))
+            self.assertIsNone(value(command("--spec-draft-model", near, "--fit", "off"), "--fit-target"))
+            for file in (other, Path(d) / "gone.gguf"):
+                self.assertIsNone(value(command("--spec-draft-model", file), "--fit-target"))
+
     def test_its_threads_in_a_container(self):
         def threads(most, *more):
             exe, args, *rest = self.engine.spawn

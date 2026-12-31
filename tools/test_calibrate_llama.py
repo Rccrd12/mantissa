@@ -93,6 +93,13 @@ class Measure(unittest.TestCase):
         self.assertFalse([s for s in starts if "--fit-target" in s or "--ubatch-size" in s])
         self.assertEqual([s["--threads"] for s in starts if "--threads" in s], [10])   # (slower: fewer are not tried)
 
+    def test_a_dflash_drafter_leaves_no_vram_to_give_back(self):
+        """Its room is counted and 256 MiB kept free, as with images; turned off, the model's own margin is tried again."""
+        with mock.patch("serve.llamacpp.drafter_mib", lambda args: 1200 * ("draft-dflash" in args)):
+            for on, targets in ((40, set()), (20, {512, 256})):
+                _, starts = tune(lambda s: (on if s.get("drafts") else 30, 500, False), drafting=["--spec-type", "draft-dflash"])
+                self.assertEqual({s["--fit-target"] for s in starts if "--fit-target" in s}, targets)
+
     def test_threads_with_the_model_split(self):
         res, _ = tune(lambda s: (12 if s.get("--threads") == 8 else 10, 300, False), [*ARGS, "--mmproj", "p.gguf"])
         self.assertEqual(res["settings"], {"--threads": "8"})           # (with images the VRAM is already used up)

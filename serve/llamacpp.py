@@ -8,6 +8,7 @@ runs is tools/llamacpp.py's."""
 import base64
 import http.client
 import json
+import math
 import os
 import queue
 import re
@@ -23,11 +24,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import cpu_limit  # noqa: E402  (tools/) the CPUs a container leaves this process
 
-FIT_TARGET_MIB = 256      # the VRAM left free beside the image encoder's own (LlamaEngine.command)
+FIT_TARGET_MIB = 256      # the VRAM left free beside the image encoder's own, or a drafter's (LlamaEngine.command)
 CACHE_RAM_MIB = 2048                    # the RAM kept for earlier chats' prompts, so going back to one is not read again
 CPU_WEIGHTS = "--cpu-weights"           # Mantissa's own flag: every layer on the GPU but this many MiB of weights (on_cpu)
 TUNED = (CPU_WEIGHTS, "--fit-target", "--ubatch-size")   # what a tuning sets that takes VRAM (LlamaEngine.restart)
-DRAFTING = ("--spec-type", "--spec-draft-n-max", "--spec-draft-model")
+DRAFTER, DRAFT_UBATCH = "--spec-draft-model", "--spec-draft-n-ubatch"
+DRAFTING = ("--spec-type", "--spec-draft-n-max", DRAFTER)
+DRAFT_UBATCH_TOKENS = 64                # the prompt's tokens a DFlash drafter reads at once
 # the types a CPU computes at the most bytes a second: no codebook to look up
 QUICK_ON_CPU = {"Q2_0", "Q2_K", "Q3_K", "IQ4_XS", "Q4_K", "Q4_0", "Q5_K", "Q6_K", "Q8_0"}
 OVERFLOW = "exceed_context_size_error"
@@ -108,6 +111,27 @@ def on_cpu(model: str, mib: int) -> str | None:
     return ",".join(out + [rf"blk\.({'|'.join(map(str, sorted(v)))})\.{p}\.weight=CPU" for p, v in sorted(layers.items())])
 
 
+def drafter_mib(args: list) -> int:
+    """The MiB of VRAM a DFlash drafter takes: its weights, its cache and the model's layers it reads.  llama.cpp leaves it
+    out when it fits the model to the VRAM ("failed to measure the memory of the extra model, fitting without it").
+    0: no drafter, or one llama.cpp counts."""
+    from gguf_reader import GGUFFile
+    path = flag(args, DRAFTER)
+    try:
+        md, size = GGUFFile(Path(path)).metadata, os.path.getsize(path)
+        if md.get("general.architecture") != "dflash":
+            return 0
+        layers, width, heads = (md[f"dflash.{k}"] for k in ("block_count", "embedding_length", "attention.head_count_kv"))
+        cell = 2 * heads * (md["dflash.attention.key_length"] + md["dflash.attention.value_length"])
+        cells = int(flag(args, "--max-context") or 0) or md["dflash.context_length"]
+        near = min(cells, md.get("dflash.attention.sliding_window", 0) + int(flag(args, DRAFT_UBATCH) or DRAFT_UBATCH_TOKENS) + 255)
+        slides = md.get("dflash.attention.sliding_window_pattern") or [False] * layers
+        read = 4 * len(md["dflash.target_layers"]) * width * min(cells, int(flag(args, "--batch-size") or 2048))
+        return math.ceil((size + cell * sum(near if s else cells for s in slides) + read) / 2**20)
+    except (OSError, TypeError, ValueError, KeyError, struct.error):
+        return 0
+
+
 class LlamaEngine:
     """One llama-server process with the model loaded.  The config's arguments are Mantissa's (--model,
     --max-context); any other goes to llama-server as it is."""
@@ -166,8 +190,16 @@ class LlamaEngine:
         # llama.cpp keeps 1 GiB of the VRAM free, and with an image encoder its largest use on top: with both, 5 of
         # Qwen3.5-9B's 33 layers stayed on the CPU of an 8 GB card that holds them all (30 tok/s for 58), and the least
         # free at any moment was 968 MiB. The encoder's part is margin enough: 256 MiB beside it.
-        if "--mmproj" in rest and not {"--fit", "-fit", "--fit-target", "-fitt"} & set(rest):
-            rest += ["--fit-target", str(FIT_TARGET_MIB)]
+        # A DFlash drafter is kept room for too: without it Qwen3.5-9B and its drafter ran out of memory at the first answer
+        # on 8 GB. Its compute buffer has a row of the vocabulary for each token it reads at once, 500 MiB at llama.cpp's
+        # 512; with 64 it shares the model's.
+        extra = drafter_mib(args)
+        if extra and DRAFT_UBATCH not in rest:
+            rest += [DRAFT_UBATCH, str(DRAFT_UBATCH_TOKENS)]
+        if (extra or "--mmproj" in rest) and not {"--fit", "-fit", "-fitt"} & set(rest):
+            i = rest.index("--fit-target") if "--fit-target" in rest else len(rest)
+            keep = flag(rest, "--fit-target") or str(FIT_TARGET_MIB)
+            rest[i:i + 2] = ["--fit-target", str(int(keep) + extra) if keep.isdigit() else keep]
         # (llama.cpp's own count is the computer's cores, in a container with fewer CPUs too)
         most = cpu_limit.threads()
         if most and not {"--threads", "-t"} & set(rest):
