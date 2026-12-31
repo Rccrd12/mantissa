@@ -339,7 +339,7 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .compact-run { display: flex; align-items: center; gap: 8px; font-size: var(--st-fs-md); color: var(--st-ink-muted); }
 
 /* the reasoning (trace.js): a bar a step, as tall as the step is long, a hollow coral square at a tool call.  Closed, a
-   capsule with small bars; live or opened, a card: its head, its bars, a line on them, the text in a box of one height */
+   capsule with small bars; live or opened, a card: one row with its bars, and the text scrolling under it */
 .think { --bar: color-mix(in srgb, var(--st-ink-muted) 55%, var(--st-card)); align-self: stretch; min-width: 0; }
 .think[hidden] { display: none; }
 .think[data-state="wait"], .think[data-state="cap"] { display: flex; }
@@ -347,14 +347,13 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .think[data-state="wait"] > .think-card, .think[data-state="cap"] > .think-card { display: none; }
 /* thinking again after it has written: the same box as the first, under the text it wrote */
 .answer__body > .think { margin: 10px 0; }
-.think-cap { align-self: flex-start; display: inline-flex; align-items: center; gap: 12px; max-width: 100%; height: 44px; padding: 0 12px 0 14px;
-             border: 1px solid var(--mt-edge, var(--st-line-strong)); border-radius: 10px; background: transparent;
+.think-cap { align-self: flex-start; display: inline-flex; align-items: center; gap: 10px; max-width: 100%; height: 36px; padding: 0 10px 0 12px;
+             border: 1px solid var(--mt-edge, var(--st-line-strong)); border-radius: var(--mt-r-ctl, 8px); background: transparent;
              color: var(--st-ink-soft); font: inherit; font-size: var(--st-fs-md); font-weight: 500;
              white-space: nowrap; cursor: pointer; transition: background 120ms var(--st-ease), color 120ms var(--st-ease); }
 .think-cap:hover { background: var(--mt-quiet-hover, var(--st-fill)); color: var(--st-ink); }
-.think-cap:focus-visible, .think-head__btn:focus-visible, .think-head__act:focus-visible, .think-back:focus-visible {
-  outline: none; box-shadow: 0 0 0 2px var(--st-focus); }
-.think-cap .chev { flex: none; color: var(--st-ink-muted); transform: rotate(-90deg); margin-left: -4px; }
+.think-cap:focus-visible, .think-head__act:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--st-focus); }
+.think-cap .chev { flex: none; color: var(--st-ink-muted); transform: rotate(-90deg); margin-left: -3px; }
 .think-cap__title { overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .trace-mini { flex: none; display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; }
 .trace-mini i { width: 3px; border-radius: 1px; background: var(--bar, var(--st-ink-muted)); }
@@ -371,59 +370,49 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 @keyframes shade { from { transform: translateX(-100%); } to { transform: translateX(150%); } }
 
 .think-card { position: relative; border-radius: var(--mt-r-card, 12px); background: var(--st-card); box-shadow: inset 0 0 0 1px var(--st-line); }
-.think-head { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 6px 10px 0 18px; font-variant-numeric: tabular-nums; }
-.think-head__title { font-size: var(--st-fs-md); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.think-head__clock { padding-top: 2px; font-size: 13px; color: var(--st-ink-muted); white-space: nowrap; }
+.think-head { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 8px 0 18px; font-variant-numeric: tabular-nums; }
+.think-head__title { flex: none; font-size: var(--st-fs-md); font-weight: 600; white-space: nowrap; }
+.think-head__title[data-think] { cursor: pointer; }
+.think-head__clock { flex: none; min-width: 40px; padding-top: 2px; font-size: 13px; color: var(--st-ink-muted); white-space: nowrap; }
 .think-head__clock:empty { display: none; }
-.think-head__act { flex: none; margin-left: auto; height: 32px; padding: 0 10px; border: 0; border-radius: var(--mt-r-chip, 7px); background: none;
-                   color: var(--st-ink-muted); font: inherit; font-size: 13px; font-weight: 500; line-height: 32px; cursor: pointer; }
-.think-head__act:hover, .think-head__btn:hover .think-head__act { background: var(--st-fill); color: var(--st-ink); }
-/* (opened, the whole head closes it) */
-.think-head__btn { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 36px; margin-left: -8px; padding: 0 0 0 8px;
-                   border: 0; border-radius: var(--mt-r-chip, 7px); background: none; color: var(--st-ink); font: inherit; text-align: left; cursor: pointer; }
-.think-lv { display: inline-flex; align-items: center; gap: 5px; color: var(--st-ink-muted); white-space: nowrap; }
-.think-lv .gauge { width: 13px; height: 13px; stroke-width: 2.2; }
-
-/* the bars: 10px each in a button of the strip's whole height, which is what the pointer meets */
-.trace-bars { display: flex; align-items: flex-end; gap: 1px; height: 44px; padding: 0 15px; contain: layout; }
-.trace-bar { flex: none; display: flex; align-items: flex-end; width: 16px; height: 44px; padding: 0 3px; border: 0; border-radius: 4px; background: none; cursor: pointer; }
-.trace-bar > i { flex: 1; border-radius: 2px; background: var(--bar); }
+.think-head__act { flex: none; height: 30px; padding: 0 10px; border: 0; border-radius: var(--mt-r-chip, 7px); background: none;
+                   color: var(--st-ink-muted); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.think-head__act:hover, .think-head__title[data-think]:hover ~ .think-head__act { background: var(--st-fill); color: var(--st-ink); }
+.think-card.is-back .think-head__act { color: var(--st-ink); }
+/* the bars: 6px each in a button of the row's whole height, which is what the pointer meets */
+.trace-bars { flex: 0 1 auto; min-width: 0; display: flex; align-items: stretch; height: 44px; margin: 0 2px; }
+.trace-bar { flex: 0 1 auto; width: 10px; min-width: 5px; display: flex; align-items: flex-end; height: 44px; padding: 0 2px 15px; border: 0; border-radius: 4px; background: none; cursor: pointer; }
+.trace-bar > i { flex: 1; border-radius: 1.5px; background: var(--bar); }
 .trace-bar:hover > i, .trace-bar.is-at > i { background: var(--st-ink); }
-.trace-bar.has-tool > i { box-shadow: inset 0 -5px 0 0 var(--st-accent); }
-.trace-bar.is-tool > i { border-radius: 3px; background: none; box-shadow: inset 0 0 0 2px var(--st-accent); }
-.trace-bar.is-tool:hover > i, .trace-bar.is-tool.is-at > i { background: none; box-shadow: inset 0 0 0 2px var(--st-ink); }
+.trace-bar.has-tool > i { box-shadow: inset 0 -3px 0 0 var(--st-accent); }
+.trace-bar.is-tool > i { border-radius: 2px; background: none; box-shadow: inset 0 0 0 1.5px var(--st-accent); }
+.trace-bar.is-tool:hover > i, .trace-bar.is-tool.is-at > i { background: none; box-shadow: inset 0 0 0 1.5px var(--st-ink); }
 .trace-bar.is-now > i { animation: writing 1.6s ease-in-out infinite; }
 .trace-bar.is-now:not(.is-tool) > i { background: var(--st-accent); }
 @keyframes writing { 50% { opacity: .5; } }
-.trace-bar:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 1px; }
-.trace-line { display: flex; align-items: center; gap: 14px; padding: 8px 18px 12px; font-size: 12.5px; line-height: 18px; color: var(--st-ink-muted); }
-.trace-line__text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.trace-bar:focus-visible { outline: none; box-shadow: inset 0 0 0 1.5px var(--st-focus); }
+.trace-line { flex: 1; min-width: 0; padding-top: 1px; font-size: 12.5px; color: var(--st-ink-muted); text-align: right;
+              white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* the text: one height while it thinks, so the page never moves; opened, no taller.  Its edges fade where there is more */
-.trace { --top: 28px; --end: 28px; position: relative; box-sizing: border-box; max-height: 220px; padding: 14px 18px 18px; overflow-y: auto;
-         overscroll-behavior: contain; scrollbar-width: thin; border-radius: 0 0 var(--mt-r-card, 12px) var(--mt-r-card, 12px); font-size: 15px; line-height: 1.7;
+/* the text: four lines while it thinks, so the page never moves; opened, up to ten.  Its edges fade where there is more */
+.trace { --top: 24px; --end: 24px; position: relative; box-sizing: border-box; max-height: 258px; padding: 2px 18px 16px; overflow-y: auto;
+         overscroll-behavior: contain; scrollbar-width: thin; border-radius: 0 0 var(--mt-r-card, 12px) var(--mt-r-card, 12px); font-size: 14.5px; line-height: 24px;
          -webkit-mask-image: linear-gradient(transparent, #000 var(--top), #000 calc(100% - var(--end)), transparent);
          mask-image: linear-gradient(transparent, #000 var(--top), #000 calc(100% - var(--end)), transparent); }
 .trace.is-top { --top: 0px; }
-.think-card.is-back .trace { --end: 64px; }    /* (room for Back to live) */
 .trace.is-end { --end: 0px; }
-.think-card.is-live .trace { height: 220px; }
+.think-card.is-live .trace, .think-card.is-kept .trace { height: 114px; }
 .trace:not(:hover) { scrollbar-color: transparent transparent; }
 .trace:focus-visible { outline: 2px solid var(--st-focus); outline-offset: -2px; }
-.think-card:not(.is-hidden) .trace-line { border-bottom: 1px solid var(--st-line); }
 .think-card.is-hidden .trace { display: none; }
 .trace-step { color: var(--st-ink-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
 .trace-step > p { margin: 0; }
 .trace-step > p + p { margin-top: 6px; }
-.trace-step + *, .trace-tool + * { margin-top: 14px; }
+.trace-step + *, .trace-tool + * { margin-top: 12px; }
 .think-card.is-live:not(.is-back) .trace-step { color: var(--st-ink-muted); }
 .think-card .trace .trace-step.is-at { color: var(--st-ink); }
 .trace-step.is-now > p:last-child::after { content: ""; display: inline-block; width: 2px; height: 1.1em; margin-left: 2px; vertical-align: -.2em;
                                              border-radius: 1px; background: var(--st-accent); animation: caret 1.1s ease-in-out infinite; }
-.think-back { position: absolute; right: 14px; bottom: 14px; height: 36px; padding: 0 14px; border: 1px solid var(--mt-ctl-bd, var(--st-line-strong));
-              border-radius: var(--mt-r-ctl, 8px); background: var(--st-fill); color: var(--st-ink); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
-.think-back:hover { background: var(--st-fill-hover); }
-.think-card:not(.is-back) .think-back { display: none; }
 @media (prefers-reduced-motion: reduce) { .think-cap.is-wait::after, .trace-bar.is-now > i { animation: none; } .think-cap.is-wait::after { display: none; } }
 
 /* an MCP tool call: in the trace, or in the answer's text where the model called it while writing */
@@ -558,10 +547,12 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 @media (max-width: 640px) {
   .tool__server { display: none; }
   .tool__body { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
-  .think-head { min-height: 46px; }
-  .think-lv { display: none; }                   /* (the message box says it, and the line needs the room) */
-  .think-head__act { height: 40px; line-height: 40px; }
-  .think-head__btn { height: 40px; }
+  /* (the row keeps the title, the clock, the bars and the button) */
+  .trace-line { display: none; }
+  .think-head { padding-left: 14px; }
+  .think-head__act { height: 40px; margin-left: auto; }
+  .trace { padding-left: 14px; padding-right: 14px; }
+  .think-cap { height: 44px; }
   .msg-error__text, .msg-error__btns { margin-left: 0; }
 }
 

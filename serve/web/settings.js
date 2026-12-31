@@ -173,10 +173,10 @@ const Trace = ({now}) => html`<span class="trace-mini"><i style="height:7px"></i
   <i class=${now ? "is-now" : ""} style=${`height:${now ? 11 : 13}px`}></i></span>`;
 const ThinkPreview = ({on}) => html`<div class="tprev" aria-hidden="true">
   <div class="tprev__row"><span class="tprev__when">While it thinks</span>
-    ${on ? html`<span class="tprev__live"><${Trace} now/>Thinking<b class="num">2.1 s</b></span>
+    ${on ? html`<span class="tprev__live">Thinking<b class="num">2.1 s</b><${Trace} now/></span>
         <span class="tprev__text">The file has headers: use <code>DictReader</code> and skip the columns that aren't numbers<span class="tprev__caret"></span></span>`
-      : html`<span class="tprev__live"><${Trace} now/>Thinking<b class="num">2.1 s</b></span>
-        <span class="tprev__text tprev__text--off">Only its steps show, until you click one.</span>`}</div>
+      : html`<span class="tprev__live">Thinking<b class="num">2.1 s</b><${Trace} now/></span>
+        <span class="tprev__text tprev__text--off">Only its steps show until you click one.</span>`}</div>
   <div class="tprev__row"><span class="tprev__when">Once the answer starts</span>
     <span class="tprev__fold"><${Trace}/>Thought for 3.9 s<${Icon} name="chevron-right" sm/></span>
     <span class="tprev__text tprev__text--a">The standard library's <code>csv</code> module is enough.</span></div></div>`;

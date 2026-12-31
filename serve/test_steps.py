@@ -36,8 +36,7 @@ console.log(JSON.stringify({
   open: s.cutSteps(`${A}\\n\\n`).steps.length,
   grown: [grown(list), grown(code), grown(wall), grown(`${L} Wait, no. ${L}\\n\\n**B**\\n\\n${L}`)],
   titles: ["## The plan\\nmore", "**Plan the `parser`**", "- Sort them first. Then walk.", "Hmm. Is it sorted? No."].map(s.titleOf),
-  bars: [1, 40, 41, 80, 81, 400].map((n) => [s.barsOf(items(n), 40).length, s.barsOf(items(n), 40)[0].n]),
-  phone: s.barsOf(items(100), 18).length,
+  bars: [1, 16, 17, 32, 33, 60, 400].map((n) => [s.barsOf(items(n), 16).length, s.barsOf(items(n), 16)[0].n]),
   mean: s.barsOf([{len: 100}, {tool: true}, {len: 300}, {tool: true}], 2),
   alone: s.barsOf([{len: 100}, {tool: true}], 9)[1],
   rise: [0, 300, 1200, 9000].map(s.riseOf),
@@ -86,8 +85,7 @@ class Steps(unittest.TestCase):
         self.assertEqual(self.r["titles"], ["The plan", "Plan the parser", "Sort them first.", "Hmm. Is it sorted?"])
 
     def test_bars_double_what_they_stand_for(self):
-        self.assertEqual(self.r["bars"], [[1, 1], [40, 1], [21, 2], [40, 2], [21, 4], [25, 16]])
-        self.assertEqual(self.r["phone"], 13)
+        self.assertEqual(self.r["bars"], [[1, 1], [16, 1], [9, 2], [16, 2], [9, 4], [15, 4], [13, 32]])
         self.assertEqual(self.r["mean"], [{"at": 0, "n": 2, "len": 100, "tool": True}, {"at": 2, "n": 2, "len": 300, "tool": True}])
         self.assertEqual(self.r["alone"], {"at": 1, "n": 1, "len": None, "tool": True})
         self.assertEqual(self.r["rise"], [0, .5, 1, 1])
