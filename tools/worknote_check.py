@@ -190,6 +190,15 @@ def text_of(answer) -> str:
     return "\n".join(r["text"].strip() for r in answer["rounds"] if r["text"].strip())
 
 
+def brief(call) -> dict:
+    """A call as it is saved: enough to read again what the model did and what came of it."""
+    def cut(x):
+        x = x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)
+        return x if len(x) <= 1500 else x[:1500] + " [...]"
+    return {"name": call["name"], "arguments": {k: cut(v) for k, v in call["arguments"].items()} if isinstance(
+        call["arguments"], dict) else cut(call["arguments"]), "ok": call.get("ok"), "result": cut(call["result"])}
+
+
 def run_job(m: Mantissa, name: str, job: dict) -> dict:
     chat = f"worknote-check-{uuid.uuid4().hex[:12]}"
     chat_tools = {"strata_files": True, "strata_chat": chat, "strata_note": True, "strata_permissions": "ask"}
@@ -199,7 +208,7 @@ def run_job(m: Mantissa, name: str, job: dict) -> dict:
             messages.append({"role": "user", "content": q})
             a = m.ask(messages, **chat_tools)
             calls = [c for r in a["rounds"] for c in r["calls"]]
-            out["answers"].append({"seconds": a["seconds"], "calls": [c["name"] for c in calls], "reminders": a["reminders"],
+            out["answers"].append({"seconds": a["seconds"], "calls": [brief(c) for c in calls], "reminders": a["reminders"],
                                    "text": text_of(a), "usage": a["usage"], "error": a["error"]})
             if a["error"]:
                 out["error"] = a["error"]
@@ -242,7 +251,9 @@ def judge(results) -> list[str]:
         got = {"alone": in_note(facts, r["alone"]), "asked": in_note(facts, r["asked"]),
                "without": in_text(facts, r["without"]), "with": in_text(facts, r["with"])}
         calls = [c for a in r["answers"] for c in a["calls"]]
-        rows.append(f"{r['job']}: {len(calls)} calls, {calls.count(worknote.TOOL)} to the note, "
+        names, commands = [c["name"] for c in calls], [c for c in calls if c["name"] == "run_command"]
+        rows.append(f"{r['job']}: {len(calls)} calls, {names.count(worknote.TOOL)} to the note, {len(commands)} commands "
+                    f"({sum(not c['ok'] for c in commands)} failed), "
                     f"{sum(a['reminders'] for a in r['answers'])} reminders; the ask took {r['ask']['seconds']} s, "
                     f"{r['ask']['cached_tokens']} of its {r['ask']['prompt_tokens']} tokens already read")
         for key, title in (("alone", "note, by itself"), ("asked", "note, once asked"), ("without", "memory, summary alone"),

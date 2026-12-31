@@ -83,6 +83,10 @@ class Job(unittest.TestCase):
                      "memory, summary alone  2/6", "memory, with the note  6/6"):
             self.assertIn(line, said)
         self.assertTrue(saved["results"][0]["ask"]["called"])
+        calls = saved["results"][0]["answers"][0]["calls"]
+        self.assertEqual([(c["name"], c["ok"]) for c in calls], [("work_note", True), (W.WRITE, True)])
+        self.assertEqual(calls[1]["arguments"]["path"], "visits.log")
+        self.assertIn("visits: 2 calls, 1 to the note, 0 commands (0 failed), 0 reminders", said)
         prompts = [engine.prompt_text(i) for i in range(len(engine.prompts))]
         self.assertEqual(len(prompts), 9)
         for i in range(5):                               # each request goes on from the one before: nothing is read again
