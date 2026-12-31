@@ -7,12 +7,12 @@
 # CPU if there is a choice.  As root in a container it installs what is missing, CUDA's compiler included.
 #   LIST         the models, in this order: mistral qwen moe inkling (all by default; the most is decided by the first two)
 #   VRAM_CAP_GB  the card used as one of that much VRAM.  By default a card over 10 GB is measured whole, then as 8 GB
-#   ROUNDS       how many times the arms take turns (3)
+#   ROUNDS       how many times the arms take turns (3, Qwen4's 5)
 # About two hours, half of them downloads and builds; what is done is not done again when it is started a second time.
 # $1: the folder for the results (default ~/mantissa-older).  summary.md there is what to send back: each table ends in
 # what its row says.  What it decides:
-#   mistral: NEMO_STEP=1 (a token as one CUDA graph, twice as fast on an RTX 5070 Laptop) on by default before the RTX 50?
-#   qwen:    MANTISSA_LINK=1 (missed experts shared with the PCIe link) on by default there, with the MTP and DFlash 2?
+#   mistral: NEMO_STEP=1 (a token as one CUDA graph, twice as fast on an RTX 5070 Laptop and a 3070) on by default here too?
+#   qwen:    MANTISSA_LINK=1 (missed experts shared with the PCIe link) on by default there, whatever the CPU?
 #   all:     are the CPU threads the engines pick right for this CPU (Tune for this PC finds nothing better)?
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -76,14 +76,16 @@ trap '[ -z "$BPID" ] || kill "$BPID" 2> /dev/null; kill "$LPID" 2> /dev/null; ec
 GSQ=$(python3 -c 'import sys; sys.path.insert(0, "tools"); import mantissa_quants as Q; print(Q.QWEN4_GSQ)')
 
 one() {   # the model, the pass's name
-  local m=$1 pass=$2 flag arms cf t0 dir=$OUT/$2/$1
+  local m=$1 pass=$2 flag arms cf t0 dir=$OUT/$2/$1 rounds=${ROUNDS:-3}
   mkdir -p "$dir"
   case $m in
     mistral) flag=(--model mistral-5-nano)
-             arms=(--arm "today" --arm "graphs NEMO_STEP=1" --arm "graphs-no-link NEMO_STEP=1 NEMO_LINK=0") ;;
+             arms=(--arm "launches NEMO_STEP=0" --arm "graphs NEMO_STEP=1" --arm "default") ;;
     qwen)    flag=(--qwen-quant "$GSQ")
-             arms=(--arm "mtp draft=mtp" --arm "mtp-link draft=mtp MANTISSA_LINK=1"
-                   --arm "dflash2 draft=dflash2" --arm "dflash2-link draft=dflash2 MANTISSA_LINK=1") ;;
+             # (on a CPU with many cores, and as on one of six: a rented machine's is rarely a desktop's)
+             arms=(--arm "mtp draft=mtp" --arm "mtp-link draft=mtp MANTISSA_LINK=1" --arm "six-cores draft=mtp --pool-workers 5"
+                   --arm "six-cores-link draft=mtp MANTISSA_LINK=1 --pool-workers 5")
+             rounds=${ROUNDS:-5} ;;           # (the drafts make a round 10% faster or slower than the next)
     moe)     flag=(--gemma4-quant UD-Q4_K_XL)
              arms=(--arm "today" --arm "gpu-only --cpu-threads 0") ;;
     inkling) flag=(--inkling-quant UD-Q4_K_XL)
@@ -108,7 +110,7 @@ one() {   # the model, the pass's name
   if [ -n "$LPID" ]; then wait "$LPID"; LPID=; fi      # (never a build beside a measure)
   local ref=()
   [ -x "$LL/build/bin/llama-server" ] && ref=(--llama "$LL/build/bin/llama-server")
-  .venv/bin/python tools/card_arms.py "$cf" --out "$dir" --rounds "${ROUNDS:-3}" "${ref[@]}" "${arms[@]}" 2>&1 | tee "$dir/arms.log"
+  .venv/bin/python tools/card_arms.py "$cf" --out "$dir" --rounds "$rounds" "${ref[@]}" "${arms[@]}" 2>&1 | tee "$dir/arms.log"
   if [ -f "$dir/summary.md" ]; then cat "$dir/summary.md" >> "$S"; else say "The arms did not run:"; tail -5 "$dir/arms.log" >> "$S"; fi
   timeout 1500 .venv/bin/python tools/calibrate.py "$cf" > "$dir/tune.log" 2>&1
   say "Tune for this PC (exit $?):"

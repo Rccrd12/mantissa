@@ -15,7 +15,7 @@ import card_arms as CA  # noqa: E402
 FAKE = """
 import os, sys
 on = lambda k: os.environ.get(k) == "1"
-print("INFO engine_kind=mistral5 cpu_threads=8", flush=True)
+print("INFO engine_kind=nemochonk cpu_threads=8", flush=True)
 print("READY 1", flush=True)
 n = 0
 for line in sys.stdin:

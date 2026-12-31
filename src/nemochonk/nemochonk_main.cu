@@ -5399,6 +5399,7 @@ int main(int argc, char** argv) {
             }
             e.reset();
             ctx_ids.clear();
+            const bool every = std::exchange(e.every_score, true);   // (an answer's scores leave most words at -inf: trunk_head)
             double nll = 0;
             long hits = 0, scored = 0;
             for (size_t p = 0; p + 1 < ids.size(); ++p) {
@@ -5413,6 +5414,7 @@ int main(int argc, char** argv) {
                 hits += argmax(lr) == ids[p + 1];
                 ++scored;
             }
+            e.every_score = every;
             e.reset();
             std::printf("PPL %.6f %ld %ld\n", nll / (double) std::max(1L, scored), hits, scored);
             std::fflush(stdout);

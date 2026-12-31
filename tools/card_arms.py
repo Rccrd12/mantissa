@@ -10,10 +10,10 @@ Each round starts every arm's engine once, the order turned round every other ro
 four questions greedy, then reads a long prompt and goes on from it.  An arm whose engine stops is reported with its
 log's last lines, and the others go on.
 
-The answers: where the engine scores a text (its PPL command: mantissa-nemochonk, mantissa-gemma4) each arm scores the
-same one, and a perplexity more than 2% from the first arm's says the setting is broken on this card.  For every engine:
-how many tokens an arm writes before it leaves the first arm's answer, beside how far the first arm's own runs agree
-(with a drafter two runs of one engine can differ too).  The answers are kept in answers.md, to be read.
+The answers: where the engine scores a text (its PPL command: mantissa-nemochonk, mantissa-gemma4) each arm scores
+serve/arch_check.txt, and a perplexity more than 2% from the first arm's says the setting is broken on this card.  For
+every engine: how many tokens an arm writes before it leaves the first arm's answer, beside how far the first arm's own
+runs agree (with a drafter two runs of one engine can differ too).  The answers are kept in answers.md, to be read.
 
 --llama LLAMA_SERVER adds llama.cpp on the same file, with its own cache of experts in VRAM sized by itself: a
 reference, once, after the rounds.
@@ -42,7 +42,7 @@ QUESTIONS = [
 ]
 FASTER = 1.03                   # an arm is ahead, or behind, past this in every round
 PPL_OFF = 1.02                  # ... and its perplexity off past this
-PPL_SKIP, PPL_TOKENS = 64, 448
+PPL_ENGINES = ("nemochonk", "gemma4")   # (mantissa-ik2 leaves a command it doesn't know unanswered)
 LLAMA_FLAGS = ("-c", "32768", "-ngl", "99", "-cmoe", "--moe-cache-fit", "-fitt", "512", "-fa", "on", "-np", "1", "--jinja")
 LLAMA_PORT = 18291
 START_S, REPLY_S = 900, 600     # the longest a start and one answer may take
@@ -132,12 +132,16 @@ class Engine:
 
     def ppl(self, ids: list) -> float | None:
         """The perplexity of a text, None where the engine has no PPL command."""
-        self.p.stdin.write(f"PPL {PPL_SKIP} {','.join(map(str, ids))}\n")
+        import serve.arch_check as AC
+        if not any(f"engine_kind={k}" in self.info for k in PPL_ENGINES):
+            return None
+        self.p.stdin.write(f"PPL {AC.SKIP} {','.join(map(str, ids))}\n")
         self.p.stdin.flush()
         for line in self.lines(REPLY_S):
             f = line.split()
             if f[:1] == ["PPL"]:
-                return math.exp(min(50.0, float(f[1])))
+                nll = float(f[1])
+                return math.exp(min(50.0, nll)) if math.isfinite(nll) else math.inf
             if f[:1] == ["ERR"]:
                 return None
 
@@ -158,8 +162,8 @@ def tok_s(n: int, ms: str) -> float:
     return n / float(ms) * 1000.0 if float(ms) > 0 else 0.0
 
 
-def measure(cfg: dict, log: Path, tok, fmt, doc: list, max_new: int, long_n: int, turn: int, score: bool) -> dict:
-    """One start of one arm: its answers' tokens and speeds, the long prompt's, the perplexity when asked."""
+def measure(cfg: dict, log: Path, tok, fmt, doc: list, max_new: int, long_n: int, turn: int, text: list | None) -> dict:
+    """One start of one arm: its answers' tokens and speeds, the long prompt's, `text`'s perplexity when given."""
     e, out = None, {}
     try:
         e = Engine(cfg, log)
@@ -173,8 +177,8 @@ def measure(cfg: dict, log: Path, tok, fmt, doc: list, max_new: int, long_n: int
             ids = doc[turn * 97:turn * 97 + long_n]
             _, f = e.gen(ids, 64)
             out.update(read_tok_s=tok_s(len(ids), f[3]), after_tok_s=tok_s(int(f[1]), f[4]))
-        if score:
-            out["ppl"] = e.ppl(doc[-PPL_TOKENS:])
+        if text:
+            out["ppl"] = e.ppl(text)
     except (RuntimeError, OSError, ValueError, IndexError) as x:
         out["error"] = str(x)
     finally:
@@ -298,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         if str(p) not in sys.path:
             sys.path.insert(0, str(p))
     import mantissa
+    import serve.arch_check as AC
     import strata_tokenizer as ST
     try:
         arms = [parse_arm(x) for x in a.arm]
@@ -310,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     tdir = Path(cfg.get("tokenizer") or Path(args[args.index("--pack") + 1]) / "tokenizer")
     tok, fmt = ST.Tokenizer.from_dir(tdir), mantissa.bench_chat(mantissa.config_family(cfg), tdir)
     text = "\n\n".join(p.read_text(encoding="utf-8") for p in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))])
-    doc = tok.encode(text)
+    doc, scored = tok.encode(text), AC.encode(tok, AC.text())
     a.out.mkdir(parents=True, exist_ok=True)
     runs: dict = {x["name"]: [] for x in arms}
     for r in range(a.rounds):
@@ -321,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
                 runs[x["name"]].append({"error": str(why)})
                 continue
             done = sum(map(len, runs.values()))
-            got = measure(acfg, a.out / f"{x['name']}-{r + 1}.log", tok, fmt, doc, a.max_new, a.long, done, r == 0)
+            got = measure(acfg, a.out / f"{x['name']}-{r + 1}.log", tok, fmt, doc, a.max_new, a.long, done, scored if r == 0 else None)
             runs[x["name"]].append(got)
             print(f"  round {r + 1}  {x['name']}: " + (got["error"] if "error" in got else f"{write_speed(got):.1f} tok/s"), flush=True)
             (a.out / "runs.json").write_text(json.dumps({"config": a.config.name, "arms": arms, "runs": runs}, indent=1), encoding="utf-8")
