@@ -29,10 +29,9 @@ if [ "$PARTS" = older ]; then
   LIST=${LIST:-} bash .github/gpu-older-cards.sh "$OUT"
   exit $?
 fi
-# stop, stop-check: the rented machine stops itself (.github/gpu-stop.sh)
-if [ "$PARTS" = stop ] || [ "$PARTS" = stop-check ]; then
-  if [ "$PARTS" = stop ]; then how=stop; else how=check; fi
-  bash .github/gpu-stop.sh "$how" 2>&1 | tee -a "$S"
+# stop: the rented machine stops itself (.github/gpu-stop.sh)
+if [ "$PARTS" = stop ]; then
+  bash .github/gpu-stop.sh 2>&1 | tee -a "$S"
   exit "${PIPESTATUS[0]}"
 fi
 # resume alone: RESUME_REF's Mistral engine against this commit's on a long chat (.github/gpu-resume.sh)

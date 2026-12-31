@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       parts:
-        description: "the parts of .github/gpu-job.sh to run (comma-separated; all), or older for a rented RTX 30 or 40, resume, stop-check or stop"
+        description: "the parts of .github/gpu-job.sh to run (comma-separated; all), or older for a rented RTX 30 or 40, resume, worknote or stop"
         default: all
       files:
         description: "quants part: other GGUF files of the repository to try, space-separated"
