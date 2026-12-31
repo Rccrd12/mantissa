@@ -17,6 +17,12 @@ question is now asked in both orders and the two count as one. In a simulation o
 **More GGUF files open.** A file that writes four dimensions for every tensor, as NVIDIA's do, was refused. A model with the
 `tekken` tokenizer now reads text as llama.cpp does, where its words were split as Qwen's.
 
+**The setup in a terminal says what really happens.** After a no to a drafter or to the vision tower it goes on without it,
+and no longer asks you to run it again. It names who publishes the model's file, and that `--import-model` links files and
+moves none. The browser is mentioned only when this start opens it.
+- **`Mantissa-Server-Windows.zip` writes UTF-8** to a log file or to the program that started it, instead of Windows' old
+  code page.
+
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks
