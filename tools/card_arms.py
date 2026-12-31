@@ -192,7 +192,12 @@ def measure(cfg: dict, log: Path, tok, fmt, doc: list, max_new: int, long_n: int
 
 
 def llama_speed(exe: str, gguf: str, log: Path, max_new: int) -> str:
-    """llama.cpp's line under the table: the same questions, greedy, thinking off, after a warm-up."""
+    """llama.cpp's line under the table: the same questions, greedy, thinking off, after a warm-up.  Its threads are a core
+    each, less one under a limit, as the engines': by itself it counts the whole computer in a container."""
+    import cpu_limit
+    cores, cpus = cpu_limit.cores(cpu_limit.allowed()), cpu_limit.cpus()
+    flags = (*LLAMA_FLAGS, "-t", str(max(1, min(cores, cpus - 1) if cores else cpus)))
+
     def post(path: str, body: dict | None = None, timeout: float = REPLY_S):
         req = urllib.request.Request(f"http://127.0.0.1:{LLAMA_PORT}{path}", None if body is None else json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
@@ -200,7 +205,7 @@ def llama_speed(exe: str, gguf: str, log: Path, max_new: int) -> str:
             return json.load(r)
 
     with open(log, "w", encoding="utf-8") as err:
-        p = subprocess.Popen([exe, "-m", gguf, *LLAMA_FLAGS, "--port", str(LLAMA_PORT)], stdout=err, stderr=err)
+        p = subprocess.Popen([exe, "-m", gguf, *flags, "--port", str(LLAMA_PORT)], stdout=err, stderr=err)
         try:
             end = time.time() + START_S
             while True:
@@ -216,7 +221,7 @@ def llama_speed(exe: str, gguf: str, log: Path, max_new: int) -> str:
                 r = post("/v1/chat/completions", {"messages": [{"role": "user", "content": q}], "max_tokens": n, "temperature": 0,
                                                   "chat_template_kwargs": {"enable_thinking": False}})
                 got.append(r["timings"]["predicted_per_second"])
-            return f"llama.cpp on the same file, `{' '.join(LLAMA_FLAGS)}`: writes {statistics.mean(got[1:]):.1f} tok/s."
+            return f"llama.cpp on the same file, `{' '.join(flags)}`: writes {statistics.mean(got[1:]):.1f} tok/s."
         except (OSError, KeyError, ValueError) as x:
             return f"llama.cpp stopped or refused: {x} ({log.name})."
         finally:

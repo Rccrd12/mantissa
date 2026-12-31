@@ -15,6 +15,18 @@ on:
       list:
         description: "hflist part: Hugging Face repos (owner/repo or owner/repo/folder), space-separated; older part: mistral qwen moe inkling"
         default: ""
+      vram_gb:
+        description: "older part: the card used as one of this much VRAM"
+        default: ""
+      cores:
+        description: "older part: only this many of the CPU's cores"
+        default: ""
+      offline:
+        description: "older part: 1 for only the models already on the machine"
+        default: ""
+      tune_ref:
+        description: "older part: a branch whose Tune for this PC is run, twice, in place of the measures"
+        default: ""
       qwen_quant:
         description: "qwen part: the --qwen-quant key to set up and bench"
         default: ""
@@ -43,6 +55,10 @@ jobs:
           VARIANTS: ${{ github.event.inputs.variants }}
           FILES: ${{ github.event.inputs.files }}
           LIST: ${{ github.event.inputs.list }}
+          VRAM_CAP_GB: ${{ github.event.inputs.vram_gb }}
+          CORES: ${{ github.event.inputs.cores }}
+          OFFLINE: ${{ github.event.inputs.offline }}
+          TUNE_REF: ${{ github.event.inputs.tune_ref }}
           QWEN_QUANT: ${{ github.event.inputs.qwen_quant }}
         run: |
           OUT="$HOME/gpu-out/${{ github.run_id }}"
