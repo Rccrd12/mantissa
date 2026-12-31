@@ -82,7 +82,7 @@ def leggi_p(a):
         ids, ref, _ = text_of(m)
         words = [*ids, *ref]
         tokens, dump = OUT / f"errori-{q}.txt", OUT / "errori.bin"
-        tokens.write_text(",".join(map(str, words)), encoding="utf-8")
+        tokens.write_text(" ".join(map(str, words)), encoding="utf-8")   # (llama.cpp reads only spaces)
         runs = [(f"{q} mantissa", "decode")]
         if q in a.llama.split(","):
             runs += [(f"{q} mantissa, letto come prompt", "prefill"), (f"{q} mantissa, cache q4_0", "kv")]
