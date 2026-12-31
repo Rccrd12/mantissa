@@ -1,9 +1,12 @@
 // tests/moe/answer_slot_test.cpp - the checkpoints an answer leaves (include/strata/moe/answer_slot.hpp).  Host code only.
-#include "strata/moe/answer_slot.hpp"
-
 #include <algorithm>
 #include <cstdio>
 #include <vector>
+
+// (as windows.h leaves them, which the engine includes first on Windows: no name in the header may be one of these)
+#define near
+#define far
+#include "strata/moe/answer_slot.hpp"
 
 static int fails = 0;
 #define CHECK(x)                                                              \
