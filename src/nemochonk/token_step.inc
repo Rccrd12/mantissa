@@ -189,7 +189,7 @@
         tok.on = true;
         store_init();
         if (store.on && !std::getenv("NEMO_STEP_GUESS")) tok.guess = false;   // (few of them are only in the file then)
-        if (store.on && store.direct && !incoming.open(exp_files, INCOMING, slot_bytes, (size_t) env_int("NEMO_DIRECT_KB", 256, 4, 65536) << 10))
+        if (store.on && store.direct && !incoming.open(exp_files, INCOMING, slot_bytes, (size_t) env_int("NEMO_DIRECT_KB", 2048, 4, 65536) << 10))
             std::fprintf(stderr, "nemochonk: NEMO_DIRECT: no reads past the file cache\n");
     }
 
@@ -586,12 +586,12 @@
             if (const uint8_t* p = incoming.wait(j.slot, dn, at, n, g4cpu::rest_turn)) return p;
         thread_local strata::moe::FileReads rd;
         thread_local std::vector<uint8_t> room;
-        if (l.exp_file >= 0 && !rd.ready()) rd.open(exp_files, 1);
+        if (l.exp_file >= 0 && !rd.ready()) rd.open(exp_files, 1, unmapped);
         if (room.size() < n + 64) room.resize(n + 64);   // (the products' loads may end past the last row)
         const uint64_t from = dn ? l.dn_foff + (uint64_t) e * l.dn_bytes : l.up_foff + (uint64_t) e * l.up_bytes;
-        if (!rd.read(0, l.exp_file, from + at, room.data(), n))
-            return (dn ? l.host_dn + (size_t) e * l.dn_bytes : l.host_up + (size_t) e * l.up_bytes) + at;
-        return room.data();
+        if (rd.read(0, l.exp_file, from + at, room.data(), n)) return room.data();
+        if (unmapped) die("the model's file can't be read any more");
+        return (dn ? l.host_dn + (size_t) e * l.dn_bytes : l.host_up + (size_t) e * l.up_bytes) + at;
     }
     // jobs' experts of layer l, their outputs into tok.yh.  One batch for the pool: the pieces to ask of the disk, then the
     // experts that are in RAM, then those that aren't (last in jobs).  Of each kind every up product's rows, then the

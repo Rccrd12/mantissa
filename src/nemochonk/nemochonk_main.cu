@@ -722,9 +722,29 @@ public:
         return f.data_start() + t.offset;
     }
     const strata::MetaValue* get(const std::string& key) const { return parts_[0]->get(key); }
-    bool get_full(const std::string& key, strata::MetaValue& v) const { return parts_[0]->get_full(key, v); }
+    bool get_full(const std::string& key, strata::MetaValue& v) const {
+        if (!alone_) return parts_[0]->get_full(key, v);
+        const auto it = kept_.find(key);
+        if (it == kept_.end()) return false;
+        v = it->second;
+        return true;
+    }
+    // No part mapped nor open any more: tensor_data() is over, and of get_full()'s arrays the first items of the
+    // vocabulary's stay, where the tokens with a use of their own are
+    void unmap() {
+        const char* tokens = "tokenizer.ggml.tokens";
+        strata::MetaValue v;
+        if (get_full(tokens, v)) {
+            v.items.resize(std::min(v.items.size(), (size_t) 4096));
+            kept_[tokens] = std::move(v);
+        }
+        alone_ = true;
+        for (auto& p : parts_) p->unmap();
+    }
 
 private:
+    bool alone_ = false;
+    std::map<std::string, strata::MetaValue> kept_;
     std::vector<std::unique_ptr<strata::GgufFile>> parts_;
     std::deque<strata::TensorInfo> infos_;   // stable addresses
     std::unordered_map<std::string, const strata::TensorInfo*> by_name_;
@@ -946,6 +966,7 @@ struct Engine : RowBufs {
         if (l.exp_file >= 0 && rd.read(t, l.exp_file, l.up_foff + (uint64_t) e * l.up_bytes, h, l.up_bytes) &&
             rd.read(t, l.exp_file, l.dn_foff + (uint64_t) e * l.dn_bytes, h + l.up_bytes, l.dn_bytes))
             return;
+        if (!l.host_up) die("the model's file can't be read any more");
         std::memcpy(h, l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
         std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
     }
@@ -954,9 +975,9 @@ struct Engine : RowBufs {
         if (const uint8_t* p = in_ram(l, e)) std::memcpy(h, p, l.up_bytes + l.dn_bytes);
         else read_expert(fill_rd, t, l, e, h);
     }
-    // expert e's two ranges of the file, to be read ahead: none where expert_store.inc's RAM has it
+    // expert e's two ranges of the file, to be read ahead: none where expert_store.inc's RAM has it, or nothing maps the file
     void in_file(const Layer& l, int e, std::vector<std::pair<const void*, size_t>>& r) const {
-        if (in_ram(l, e)) return;
+        if (unmapped || in_ram(l, e)) return;
         r.emplace_back(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
         r.emplace_back(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
     }
@@ -1032,7 +1053,7 @@ struct Engine : RowBufs {
     }
     // (picked: how many of layer li's experts this batch picked)
     void prefetch_ahead(int li, int picked) {
-        if (!strata::moe::read_layers_whole(picked, n_expert, pf_min)) return;
+        if (unmapped || !strata::moe::read_layers_whole(picked, n_expert, pf_min)) return;
         if (!pf_thread) {
             pf_thread = true;
             pf_q.init((int) L.size());
@@ -1072,6 +1093,7 @@ struct Engine : RowBufs {
     // a batch's experts of its own layer, asked of the file by the generated token's threads (gen_prefetch) now that
     // the picks are known: where the layer was not read ahead whole
     void prefetch_picks(const Layer& l, int li, const std::vector<char>& want) {
+        if (unmapped) return;
         if (!pf_whole.empty() && pf_whole[li]) return;
         std::vector<strata::moe::ByteRange> r;
         strata::moe::expert_ranges(l.host_up, l.up_bytes, want, r);
@@ -2754,7 +2776,6 @@ struct Engine : RowBufs {
         adm_async = true;
         std::thread([this] {
             strata::moe::FileReads rd;
-            rd.open(exp_files, 1);
             cudaEvent_t read[SPARE];
             for (cudaEvent_t& ev : read) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             for (int turn = 0;;) {
@@ -2772,6 +2793,7 @@ struct Engine : RowBufs {
                     if (spare) CK(cudaEventSynchronize(read[turn = (turn + 1) % SPARE]));
                     uint8_t* b = adm_h + (size_t) (spare ? n_adm + turn : j->buf) * slot_bytes;
                     if (store.on) {
+                        if (!rd.ready()) rd.open(exp_files, 1, unmapped);
                         read_expert(rd, 0, l, j->e, b);
                     } else {
                         std::memcpy(b, l.host_up + (size_t) j->e * l.up_bytes, l.up_bytes);
@@ -3960,10 +3982,52 @@ struct Engine : RowBufs {
         if (prof) t_moe_wall += now_s() - tm;
     }
 
+    // The file is no longer mapped: while it is, Windows hands the disk the reads past its cache one at a time (on the laptop
+    // an expert in 256 KB pieces took 3.4 ms so, 1.2 without).  From here on every byte of it is read that way
+    bool unmapped = false;
+    std::vector<std::string> embd_file;
+    uint64_t embd_at = 0;
+    void file_unmap() {
+        if (!store.on || !store.direct || !incoming.on() || mtp || !env_on("NEMO_UNMAP", true)) return;
+        for (const Layer& l : L)
+            if (l.host_up && l.exp_file < 0) return;   // (an expert's two matrices in two files)
+        CK(cudaDeviceSynchronize());
+        embd_file.assign(1, "");
+        embd_at = g->file_pos(*embd, embd_file[0]);
+        g->unmap();
+        for (Layer& l : L) l.host_up = l.host_dn = nullptr;
+        unmapped = true;
+        if (!incoming.again(exp_files) || !fill_rd.open(exp_files, n_bounce, true) || !store.rd.open(exp_files, STORE_THREADS, true))
+            die("the model's file doesn't open any more");
+        std::fprintf(stderr, "nemochonk: the model's file is read past the system's cache, and not mapped\n");
+    }
+    // a token's row of the table, as the file has it
+    void embd_bytes(int tok, uint8_t* to) const {
+        const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
+        if (!unmapped) {
+            std::memcpy(to, g->tensor_data(*embd) + (size_t) tok * rb, rb);
+            return;
+        }
+        thread_local strata::moe::FileReads rd;
+        if ((!rd.ready() && !rd.open(embd_file, 1, true)) || !rd.read(0, 0, embd_at + (uint64_t) tok * rb, to, rb))
+            die("the model's file can't be read any more");
+    }
+    mutable std::unordered_map<int, std::vector<uint8_t>> embd_rows;   // those a text used, unmapped: a page of the disk each
+    const uint8_t* embd_row(int tok) const {
+        const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
+        if (!unmapped) return g->tensor_data(*embd) + (size_t) tok * rb;
+        if (embd_rows.size() >= 8192 && !embd_rows.count(tok)) embd_rows.clear();
+        auto& row = embd_rows[tok];
+        if (row.empty()) {
+            row.resize(rb);
+            embd_bytes(tok, row.data());
+        }
+        return row.data();
+    }
     // the token's embedding row, as floats
     void embed_row(int tok, float* row) const {
         const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
-        const uint8_t* src = g->tensor_data(*embd) + (size_t) tok * rb;
+        const uint8_t* src = embd_row(tok);
         // (with the graphs: here, where the GPU's dequantizer below is a trip there and back, twice as long as their launches)
         if (this->tok.on && g4cpu::dequant_row(embd->type, src, E, row)) return;
         if (embd->type == 8) {
@@ -4002,7 +4066,6 @@ struct Engine : RowBufs {
             return;
         }
         const size_t rb = strata::ggml_row_bytes(ty, embd->shape[0]);
-        const uint8_t* base = g->tensor_data(*embd);
         if (T > embs_cap) {
             if (embs_raw) CK(cudaFree(embs_raw));
             if (embs_f) CK(cudaFree(embs_f));
@@ -4011,7 +4074,7 @@ struct Engine : RowBufs {
             CK(cudaMalloc(&embs_f, (size_t) embs_cap * E * 4));
         }
         std::vector<uint8_t> raw((size_t) T * rb);
-        for (int t = 0; t < T; ++t) std::memcpy(raw.data() + (size_t) t * rb, base + (size_t) toks[t] * rb, rb);
+        for (int t = 0; t < T; ++t) embd_bytes(toks[t], raw.data() + (size_t) t * rb);
         std::vector<float> f((size_t) T * E);
         CK(cudaMemcpyAsync(embs_raw, raw.data(), raw.size(), cudaMemcpyHostToDevice, s));
         k::iq_dequant_f32(ty, embs_raw, (int64_t) T * E, embs_f, s);   // (rows of whole blocks, one after another)
@@ -4181,6 +4244,7 @@ struct Engine : RowBufs {
             lent = n_slots;
             take_back();
         }
+        file_unmap();
         const int n = store_fill();
         if (known || n > 0)
             std::fprintf(stderr, "nemochonk: started with %zu experts in the cache and %d in pinned RAM (%s), %.1f s\n", slot_of.size(), n,
@@ -4253,12 +4317,11 @@ struct Engine : RowBufs {
         a.toks = toks;
         a.n = T;
         a.next = 0;
-        const uint8_t* base = g->tensor_data(*embd);
         for (int k = 0; k < 8; ++k)
-            a.threads.emplace_back([&a, base, rb, chunks, to = h_embs] {
+            a.threads.emplace_back([this, &a, rb, chunks, to = h_embs] {
                 for (int i; (i = a.next.fetch_add(1)) < chunks;) {
                     for (int t = i * a.CHUNK; t < std::min(a.n, (i + 1) * a.CHUNK); ++t)
-                        std::memcpy(to + (size_t) t * rb, base + (size_t) a.toks[t] * rb, rb);
+                        embd_bytes(a.toks[t], to + (size_t) t * rb);
                     a.ready[i].store(1, std::memory_order_release);
                 }
             });
@@ -4276,8 +4339,7 @@ struct Engine : RowBufs {
         if (rows_ahead.toks && toks == rows_ahead.toks + c && c + T <= rows_ahead.n) {
             rows_ahead.wait(c, c + T);
         } else {
-            const uint8_t* base = g->tensor_data(*embd);
-            const auto row = [&](int t) { std::memcpy(raw + (size_t) t * rb, base + (size_t) toks[t] * rb, rb); };
+            const auto row = [&](int t) { embd_bytes(toks[t], raw + (size_t) t * rb); };
             if (lane && pool) pool->run((T + 3) / 4, [&](int i) { for (int t = i * 4; t < std::min(T, i * 4 + 4); ++t) row(t); });
             else for (int t = 0; t < T; ++t) row(t);
         }

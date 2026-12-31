@@ -58,17 +58,7 @@ public:
     // file didn't open or there is no RAM.  piece: the bytes of a read, whole pages
     bool open(const std::vector<std::string>& files, int n, size_t most, size_t piece = (size_t) 256 << 10) {
         piece_ = pages(piece);
-        for (const std::string& f : files) {
-#if defined(_WIN32)
-            const Handle h = CreateFileA(f.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
-            if (h == INVALID_HANDLE_VALUE) return false;
-#else
-            const Handle h = ::open(f.c_str(), O_RDONLY);
-            if (h < 0) return false;
-#endif
-            h_.push_back(h);
-        }
+        if (!open_files(files)) return false;
         bytes_ = pages(most) + 4 * PAGE;   // (each matrix from the page it starts in to the one it ends in)
         room_ = (uint8_t*) ::operator new(bytes_ * n, std::align_val_t(PAGE), std::nothrow);
         if (!room_) return false;
@@ -80,6 +70,12 @@ public:
         return true;
     }
     bool on() const { return !slots_.empty(); }
+    // the files opened again, with nothing on its way: false, a file didn't open
+    bool again(const std::vector<std::string>& files) {
+        for (const Handle h : h_) shut(h);
+        h_.clear();
+        return open_files(files);
+    }
 
     // ---- by one thread, the one that says what is needed
     // the slot expert x is in, or on its way to; -1
@@ -167,6 +163,20 @@ private:
         uint8_t* room = nullptr;
         std::unique_ptr<Piece[]> piece;
     };
+    bool open_files(const std::vector<std::string>& files) {
+        for (const std::string& f : files) {
+#if defined(_WIN32)
+            const Handle h = CreateFileA(f.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+#else
+            const Handle h = ::open(f.c_str(), O_RDONLY);
+            if (h < 0) return false;
+#endif
+            h_.push_back(h);
+        }
+        return true;
+    }
     static size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
 
     void ask(Piece& p) {

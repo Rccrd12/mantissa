@@ -630,7 +630,7 @@
         // the experts that are nowhere here, read once: the system keeps them in the RAM nobody uses, where the lane finds them
         // without the disk
         const auto warm = [this, rest = std::move(rest)] {
-            if (rest.empty()) return;
+            if (rest.empty() || unmapped) return;
             const double t0 = now_s();
             store_read(rest.size(), 4, false, [&](strata::moe::FileReads& rd, int t, size_t i, uint8_t* b) {
                 read_expert(rd, t, L[tok.moe[rest[i] / n_expert]], rest[i] % n_expert, b);
@@ -809,7 +809,7 @@
         }
     }
     // NEMO_LINK_CHECK=1: the entries agree with the experts, and 16 experts a step, in turn, have the file's bytes
-    struct { bool on = env_on("NEMO_LINK_CHECK", false); size_t next = 0; long looked = 0, wrong = 0; } probe;
+    struct { bool on = env_on("NEMO_LINK_CHECK", false); size_t next = 0; long looked = 0, wrong = 0; std::vector<uint8_t> want; } probe;
     void store_check() {
         const auto bad = [&](const char* what, int x) {
             if (++probe.wrong <= 20) std::fprintf(stderr, "nemochonk: NEMO_LINK_CHECK: step %u, expert %d: %s\n", tok.seq, x, what);
@@ -830,11 +830,10 @@
             const uint8_t* p = store.of[x] >= 0 ? store.at[store.of[x]] : store.still[x];
             if (!p) continue;
             ++probe.looked;
-            if (std::memcmp(p, l.host_up + (size_t) e * l.up_bytes, l.up_bytes) != 0 ||
-                std::memcmp(p + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes) != 0)
+            probe.want.resize(slot_bytes);
+            read_expert(fill_rd, n_bounce - 1, l, e, probe.want.data());
+            if (std::memcmp(p, probe.want.data(), l.up_bytes + l.dn_bytes) != 0)
                 bad(store.of[x] >= 0 ? "not the file's bytes" : "not the file's bytes on its way", x);
-            g4cpu::drop_mapped(l.host_up + (size_t) e * l.up_bytes, l.up_bytes);   // (or the check takes the RAM it checks)
-            g4cpu::drop_mapped(l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
         }
     }
     void store_flies(const ExpertStore::Job& j, int by) {

@@ -454,6 +454,8 @@ public:
         return false;
     }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    // The file no longer mapped nor open: what was read of its header stays, tensor_data() and get_full() are over
+    void unmap() { close(); }
 
 private:
     void open() {
@@ -495,10 +497,13 @@ private:
         if (base_) UnmapViewOfFile(base_);
         if (map_) CloseHandle((HANDLE)map_);
         if (file_) CloseHandle((HANDLE)file_);
+        map_ = file_ = nullptr;
 #else
         if (base_) munmap((void*)base_, size_);
         if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
 #endif
+        base_ = nullptr;
     }
 
     void parse() {
