@@ -336,6 +336,9 @@ html.kb-open .chat__dock { padding-bottom: 0; }   /* (the keyboard covers the ho
 .compact-mark__label .st-icon.is-open { transform: none; }
 .compact-mark__summary { padding: 10px 14px; border-radius: var(--mt-r-card, 12px); background: var(--st-inset); box-shadow: inset 0 0 0 1px var(--st-line);
                          color: var(--st-ink-soft); font-size: var(--st-fs-md); line-height: var(--st-lh-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+.unanswered { align-self: flex-start; }
+.unanswered--wait { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--st-fs-md); color: var(--st-ink-muted); }
+.unanswered--wait > span:not(.spin) { min-width: 0; overflow-wrap: anywhere; }
 .compact-run { display: flex; align-items: center; gap: 8px; font-size: var(--st-fs-md); color: var(--st-ink-muted); }
 
 /* the reasoning (trace.js): closed, a capsule - its title, a bar standing for the whole reasoning with a coral tick at

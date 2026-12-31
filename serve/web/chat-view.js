@@ -5,9 +5,9 @@ import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./p
 import {SPRITE, api, coarse, ctxfmt, dayLabel, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, openDialog, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {loadCtxInfo, mcpOn, tuneLeft, tuningNow, webOn, zimReady} from "./server.js";
-import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
+import {addFiles, answerLast, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
         regenerate, regenerateAt, showVersion, versionsOf, chatTitle, renameChat, pasteLong, unpaste, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, markPlace, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter, readingHere, RATE_WINDOW_MS,
-        MODES, modeOf, openPlan, pickChoice, sendNow, setMode} from "./chats.js";
+        MODES, modeOf, openPlan, pickChoice, sendNow, setMode, takeBack, waiting} from "./chats.js";
 import {setIncognito} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, phasesOf, planHtml, secondsText, stuckHtml,
@@ -716,7 +716,20 @@ function Thread() {
                         cp && cp.upto === i + 1 ? html`<${CompactMark} key=${`compact-${m.id}`} cp=${cp}/>` : null])}
     ${run ? html`<div class="compact-run" role="status"><span class="spin" aria-hidden="true"></span>${run.auto != null
       ? `Context at ${run.auto}%: compacting the chat${run.ended && !run.then ? "" : " before answering"}…` : "Compacting the chat…"}</div>` : null}
+    ${busy || run ? null : html`<${Unanswered}/>`}
   </div>`;
+}
+// under a last question with no answer: what it waits for (another chat's answer), or a button that answers it
+function Unanswered() {
+  const ms = S.current.messages, m = ms[ms.length - 1], other = S.busy || S.compacting;
+  if (!m || m.role !== "user" || S.editIndex != null || S.sending === S.current) return null;
+  if (!waiting()) {
+    return html`<button type="button" class="btn btn--secondary btn--sm unanswered" disabled=${!!S.reload} onClick=${() => answerLast()}>
+      <${Icon} name="refresh" sm/>Answer</button>`;
+  }
+  return html`<div class="unanswered unanswered--wait" role="status"><span class="spin" aria-hidden="true"></span>
+    <span>${other ? `Goes after the answer in “${chatTitle(other.chat)}”` : "Goes next"}</span>
+    <button type="button" class="btn btn--ghost btn--sm" title="Put it back in the box" onClick=${() => takeBack()}>Take back</button></div>`;
 }
 // the line after the messages a summary stands for: what was said stays on screen, the model goes
 // on from the summary, which opens under the line on a click
@@ -954,7 +967,8 @@ function Composer({strip}) {
   const compactW = useRef(0), wordW = useRef(0);
   const text = S.draft;
   const mine = (S.busy && S.busy.chat === S.current) || (S.compacting && S.compacting.chat === S.current);
-  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload && !S.compacting && !readingHere().length;
+  // (another chat answers: a question sent here goes after it)
+  const canSend = (text.trim() || S.attachments.length) && !mine && !S.reload && !readingHere().length;
   // (while this chat answers, a text in the box waits for the answer's next step: Send queues it, Esc still stops)
   const canQueue = !!(S.busy && S.busy.chat === S.current && !S.busy.stopping && text.trim() && !S.attachments.length && S.editIndex == null);
   // (compacting this chat: a question typed meanwhile goes once it is done)
@@ -986,7 +1000,8 @@ function Composer({strip}) {
     const got = e.clipboardData, asText = plain.current;
     plain.current = false;
     if (!got) return;
-    const files = S.health.images ? [...(got.files || [])].filter((f) => f.type.startsWith("image/")) : [];
+    // (images off: said, unless the same copy has text too, as a spreadsheet's does)
+    const files = S.health.images || !got.getData("text/plain") ? [...(got.files || [])].filter((f) => f.type.startsWith("image/")) : [];
     if (files.length) { e.preventDefault(); addFiles(files); return; }
     if (!asText && pasteLong(got.getData("text/plain"))) e.preventDefault();
   };
@@ -1035,7 +1050,7 @@ function Composer({strip}) {
 }
 function note() {
   if (S.hint) return S.hint;
-  if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
+  if (S.busy && S.busy.chat !== S.current && !waiting()) return "Another chat is answering. Your question goes next.";
   if (S.current.incognito) return "Incognito chat. It's deleted when you leave it.";
   const where = here("Runs on this machine.", "Runs on your PC."), mode = modeOf();
   if (webOn()) return `${where} The model can search the web.`;

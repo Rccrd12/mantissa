@@ -38,6 +38,8 @@ export const S = {
   pasted: [],               // the pieces of the draft that were pasted (guard.js)
   aside: null,              // {draft, attachments, pasted}: the box's own words while a message is edited in it
   queue: {},                // chat id -> messages typed while it answered, waiting over the box (chats.js enqueue)
+  waits: [],                // chats whose last question waits for the answer in another chat (chats.js nextWaiting)
+  sending: null,            // the chat whose question goes in a moment (its folder put back first: chats.js send)
   compacting: null,         // {chat, auto, controller}: a chat being summed up (chats.js compactChat)
   ctx: {tokens: null, approx: false, why: ""},
 };

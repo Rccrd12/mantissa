@@ -83,7 +83,9 @@ function ChatRow({c, indent}) {
     <button type="button" class=${`row__open${indent ? " row__open--in" : ""}`} title=${chatTitle(c)} aria-current=${cur ? "page" : undefined}
       onClick=${() => openChat(c)}>${chatTitle(c)}</button>
     ${writing ? html`<span class="row__end"><span class="row__live" title="An answer is being written" aria-label="Writing"></span></span>`
-      : c.pinned ? html`<span class="row__end row__pin" title="Pinned"><${Icon} name="pin" sm/></span>` : null}
+      : S.waits.includes(c) ? html`<span class="row__end row__pin" title="Waiting for its turn"><${Icon} name="clock" sm/></span>`
+      : c.pinned ? html`<span class="row__end row__pin" title="Pinned"><${Icon} name="pin" sm/></span>`
+      : c.named === "fork" ? html`<span class="row__end row__pin" title="Fork"><${Icon} name="fork" sm/></span>` : null}
     <button type="button" ref=${btn} class="row__more" aria-label=${`Options for ${chatTitle(c)}`} aria-haspopup="menu"
       aria-expanded=${String(open)} onClick=${() => setOpen(!open)}><${Icon} name="ellipsis" sm/></button>
     <${Menu} open=${open} onClose=${() => setOpen(false)} anchor=${btn} label="Chat options" width=${240}>

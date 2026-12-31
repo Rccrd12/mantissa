@@ -193,8 +193,10 @@ const forgetFiles = (c) => api("api/files/forget", {method: "POST", body: {chat:
 const leaving = new Set();           // deleted, their Undo still up: Clear takes them too
 export async function deleteChat(c) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  unwait(c);
   await unsave(c, false);
-  if (S.current === c) openChat(newChatObj());     // (the home, a new chat: not another chat)
+  const open = S.current === c;
+  if (open) openChat(newChatObj());                // (the home, a new chat: not another chat)
   // its folder of copies once Undo is gone: Undo brought the messages back, the folder was already deleted
   leaving.add(c.id);
   setTimeout(() => {
@@ -207,6 +209,7 @@ export async function deleteChat(c) {
     S.chats.push(c);
     S.chats.sort((a, b) => b.updated - a.updated);
     persist(c, true);                             // (force: the PC has it deleted, at an earlier time)
+    if (open && !S.current.messages.length) openChat(c);
     emit();
   }});
 }
@@ -230,6 +233,7 @@ export async function setIncognito(c = S.current, on = !c.incognito) {
 function leaveIncognito(c) {
   if (!c || !c.incognito) return;
   if (S.busy && S.busy.chat === c) stopAnswer();
+  unwait(c);
   c.messages = [];
 }
 export async function renameChat(c) {
@@ -475,9 +479,16 @@ function afterAnswer(c) {
 // the answer ended: what still waits is the next question (or, typed in the box meanwhile, goes back into it)
 function sendQueued(c) {
   const list = queueOf(c);
-  if (!list.length || c !== S.current) return;
+  if (!list.length) return;
   setQueue(c, []);
   const text = list.map((x) => x.text).join("\n\n");
+  if (c !== S.current) {                           // (another chat opened meanwhile: it goes there all the same)
+    const pasted = list.flatMap((x) => x.pasted || []);
+    c.messages.push({id: uid(), role: "user", text, images: [], files: [], time: Date.now(), ...(pasted.length ? {pasted} : {})});
+    saveChat(c);
+    S.waits = [c, ...S.waits];
+    return;
+  }
   S.pasted = [...(S.pasted || []), ...list.flatMap((x) => x.pasted || [])];
   if (S.draft.trim() || S.attachments.length || S.editIndex != null) { S.draft = `${text}\n${S.draft}`; emit(); return; }
   S.draft = text;
@@ -532,8 +543,8 @@ function transcript(c, upto) {
 }
 const historyChars = (c, compact = c.compact) => JSON.stringify(apiMessages({...c, compact}, c.messages, true)).length;
 // how full the context was after the chat's last answer (%), when that answer came after the last summary - else null
-function lastAnswerPct(c) {
-  const max = S.health.max_context, ms = c.messages, i = ms.length - 1, m = ms[i];
+function lastAnswerPct(c, n = c.messages.length) {
+  const max = S.health.max_context, ms = c.messages, i = n - 1, m = ms[i];
   if (!max || !m || m.role !== "assistant" || !m.usage || m.usage.prompt == null) return null;
   if (c.compact && c.compact.upto > i) return null;          // (its numbers are from before the summary)
   return Math.round((100 * (m.usage.prompt + (m.usage.completion || 0))) / max);
@@ -614,6 +625,7 @@ export async function compactChat(c = S.current, auto = null, ended = false) {
   if (c === S.current) updateCtxMeter();
   // (a question sent while it compacted after an answer: now it goes; after Stop it stays in the box)
   if (then && done && c === S.current && auto != null) setTimeout(send, 0);
+  setTimeout(nextWaiting, 0);
   return done;
 }
 export const canCompact = (c = S.current) => !!c && !S.busy && !S.compacting && compactUpto(c) > 0;
@@ -853,9 +865,9 @@ const ADOPT_MS = 8000;
 // One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob).
 // watch: the answer of another page or device, shown here as it is written (Same chats everywhere): this page reads
 // the same stream, Stop stops it, but its own page saves it, names the chat and goes on from it.
-// versions: the answers it takes the place of (again, below).
-export async function answer(resumeJob = null, watch = false, versions = null) {
-  const chat = S.current, messages = chat.messages;
+// versions: the answers it takes the place of (again, below).  chat: the open one, or one whose turn has come (nextWaiting).
+export async function answer(resumeJob = null, watch = false, versions = null, chat = S.current) {
+  const messages = chat.messages;
   let m;
   let blank = null;                                // (resumed: what was written so far, replaced once the server sends it)
   if (resumeJob) {
@@ -880,7 +892,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
   const controller = new AbortController();
   S.busy = {controller, msg: m, chat, job: resumeJob || undefined, watch};
   emit();
-  scrollDown(true);
+  if (chat === S.current) scrollDown(true);
   const save = watch ? () => {} : saveChat;        // (followed: the page that asked saves it)
 
   let body = null;
@@ -961,7 +973,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
     setQueue(chat, queueOf(chat).filter((q) => !ids.has(q.id)));
     save(chat);
     emit();
-    scrollDown();
+    if (chat === S.current) scrollDown();
   };
   const consume = async (r) => {
     const reader = r.body.getReader(), dec = new TextDecoder();
@@ -1146,6 +1158,41 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
   else if (!watch) afterAnswer(chat);
   resumePending();                                 // the open chat's answer cut off by a reload, now that none runs
   if (!m.error && !m.stopped && !keep && !watch) nameByModel(chat);
+  setTimeout(nextWaiting, 0);                      // (after its own queue: sendQueued)
+}
+
+// ------------------------------------------------------------------ a question sent while another chat answers
+// It is in its chat at once and waits there (S.waits); when the answer being written ends, the one that waited longest
+// goes, its chat open or not.  A reload drops the wait: the question stays, with Answer under it (chat-view.js).
+export const waiting = (c = S.current) => S.waits.includes(c);
+const elsewhere = (c) => !!((S.busy && S.busy.chat !== c) || (S.compacting && S.compacting.chat !== c));
+const unwait = (c) => { S.waits = S.waits.filter((x) => x !== c); };
+async function nextWaiting() {
+  if (S.busy || S.compacting || S.reload || S.restart || !S.waits.length) return;
+  const [c] = S.waits, last = c.messages[c.messages.length - 1];
+  unwait(c);
+  if (!last || last.role !== "user") { nextWaiting(); return; }
+  const pct = P.auto_compact !== false ? lastAnswerPct(c, c.messages.length - 1) : null;   // (nearly full: compacted first, as in send)
+  if (pct != null && pct >= AUTO_COMPACT_PCT) { await compactChat(c, pct); if (S.busy) { S.waits.unshift(c); emit(); return; } }
+  answer(null, false, null, c);
+}
+// the question that waits taken back into the box (Stop, Esc, its Edit)
+export function takeBack(c = S.current) {
+  if (!waiting(c)) return;
+  unwait(c);
+  const q = c.messages.pop();
+  if (c.messages.length) saveChat(c); else { c.title = ""; unsave(c, false); }   // (its only message: a new chat again)
+  S.draft = [q.text, S.draft.trim()].filter(Boolean).join("\n");
+  S.pasted = [...(q.pasted || []), ...(S.pasted || [])];
+  S.attachments = [...(q.images || []), ...(q.files || []).map((f) => ({...f, kind: "file"})), ...S.attachments];
+  emit();
+  updateCtxMeter();
+  focusInput();
+}
+// the last question has no answer (deleted, or its page reloaded while it waited): asked again
+export function answerLast(c = S.current) {
+  if (elsewhere(c)) { if (!waiting(c)) S.waits = [...S.waits, c]; emit(); return; }
+  regenerate();
 }
 
 // ------------------------------------------------------------------ the chat's name
@@ -1194,10 +1241,21 @@ export async function send(own = null) {
     return;
   }
   const blank = () => !own && !S.draft.trim() && !S.attachments.length;
-  if (blank() || S.busy || S.compacting) return;
-  const c = S.current;
+  const c = S.current, turn = elsewhere(c);        // (another chat answers: this question goes after it)
+  if (blank() || ((S.busy || S.compacting) && !turn)) return;
+  if (waiting(c) && !own && S.editIndex == null) {   // (more, while the first waits: one question)
+    const q = c.messages[c.messages.length - 1], pasted = pastedIn(S.draft, S.pasted), files = S.attachments;
+    q.text = [q.text, S.draft.trim()].filter(Boolean).join("\n\n");
+    q.images = [...(q.images || []), ...files.filter((a) => a.kind !== "file")];
+    q.files = [...(q.files || []), ...files.filter((a) => a.kind === "file")];
+    if (pasted.length) q.pasted = [...(q.pasted || []), ...pasted];
+    S.draft = ""; S.attachments = []; S.pasted = [];
+    saveChat(c);
+    updateCtxMeter();
+    return;
+  }
   // nearly full: the chat is compacted first, the question waiting in the box
-  const pct = P.auto_compact !== false && S.editIndex == null ? lastAnswerPct(c) : null;
+  const pct = P.auto_compact !== false && S.editIndex == null && !turn ? lastAnswerPct(c) : null;
   if (pct != null && pct >= AUTO_COMPACT_PCT) {
     await compactChat(c, pct);
     if (S.current !== c || S.busy || S.compacting || blank()) return;
@@ -1216,8 +1274,20 @@ export async function send(own = null) {
   saveChat(c);
   if (!c.incognito) store.set("current-chat", c.id);
   focusInput();
-  if (gone.length) await rewindFiles(c, gone);     // (the folder as it was before those answers)
-  await answer();
+  if (gone.length) {                               // (the folder as it was before those answers)
+    S.sending = c;
+    await rewindFiles(c, gone);
+    S.sending = null;
+  }
+  if (elsewhere(c)) {
+    unwait(c);
+    S.waits = [...S.waits, c];
+    emit();
+    scrollDown(true);
+    updateCtxMeter();
+    return;
+  }
+  await answer(null, false, null, c);
 }
 // a message of the app's own, sent as the user's (Start the plan, Continue): what they were typing stays in the box
 export function sendNow(text) {
@@ -1254,6 +1324,7 @@ export function deleteMessage(m) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
   // (the answer to an option clicked: the click goes with it, and its card can be answered again)
   const from = m.role === "assistant" && isQuiet(ms, i - 1) ? i - 1 : i, gone = ms.splice(from, i - from + 1);
+  if (i === from + gone.length - 1 && i === ms.length) unwait(c);   // (the question that waited)
   if (S.editIndex != null) cancelEdit();
   // its last message gone, the chat goes too: off the sidebar and out of the database (a save skips an empty chat,
   // so the copy there would bring it back at the next load), and a new chat takes its place
@@ -1383,6 +1454,7 @@ export async function forkChat(m) {
   toast("info", "Chat forked", chatTitle(f));
 }
 export function editMessage(i) {
+  if (waiting() && i === S.current.messages.length - 1) { takeBack(); return; }
   if (S.busy || S.compacting) { toast("warn", "Still writing", "Stop the answer first."); return; }
   const m = S.current.messages[i];
   if (S.editIndex == null) S.aside = {draft: S.draft, attachments: S.attachments, pasted: S.pasted};

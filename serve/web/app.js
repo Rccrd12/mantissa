@@ -8,7 +8,7 @@ import {announceEngines, announceUpdate, loadEngines, loadHealth, loadMcp, loadU
 import {startSync} from "./sync.js";
 import "./read-ahead.js";
 import {cancelEdit, chatById, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, stopAnswer,
-        updateCtxMeter} from "./chats.js";
+        takeBack, updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {UpdateCard} from "./update-card.js";
 import {TuneCard} from "./tune-card.js";
@@ -105,6 +105,7 @@ document.addEventListener("keydown", (e) => {
   if (S.drawer) { S.drawer = false; emit(); return; }
   if (S.editIndex != null) { cancelEdit(); return; }
   if (S.busy && S.busy.chat === S.current && S.view === "chat") stopAnswer();
+  else if (S.view === "chat") takeBack();          // (a question waiting for another chat's answer)
 });
 
 // a phone turned into a tablet (or a window resized past the breakpoint) gets the other layout
