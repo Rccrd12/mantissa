@@ -597,12 +597,18 @@ class OnLlama(unittest.TestCase):
 
             def value(cmd, name):
                 return cmd[cmd.index(name) + 1] if name in cmd else None
-            # (Qwen3.5-2B's: 32 MiB for each layer that sees the whole context, 4.5 for one that sees 2048 tokens, 96 read)
-            for file, mib in ((whole, 4 * 32 + 96 + 1), (near, 32 + 3 * 4.6 + 96 + 1)):
-                self.assertAlmostEqual(L.drafter_mib(["--max-context", "16384", "--spec-draft-model", str(file)]), mib, delta=1)
+            # (Qwen3.5-2B's: 32 MiB for each layer that sees the whole context, 4.5 for one that sees 2048 tokens, 24 read)
+            for file, more, mib in ((whole, [], 4 * 32 + 24 + 1), (near, [], 32 + 3 * 4.6 + 24 + 1),
+                                    (near, ["--ubatch-size", "1024"], 32 + 3 * 4.6 + 48 + 1),
+                                    (near, ["--batch-size", "2048"], 32 + 3 * 4.6 + 96 + 1)):
+                args = ["--max-context", "16384", "--spec-draft-model", str(file), *more]
+                self.assertAlmostEqual(L.drafter_mib(args), mib, delta=1)
             took = L.drafter_mib(["--max-context", "16384", "--spec-draft-model", str(near)])
             cmd = command("--spec-type", "draft-dflash", "--spec-draft-model", near)
             self.assertEqual((value(cmd, "--fit-target"), value(cmd, "--spec-draft-n-ubatch")), (str(256 + took), "64"))
+            self.assertEqual(value(cmd, "--batch-size"), "512")
+            self.assertEqual(value(command("--spec-draft-model", near, "--ubatch-size", "2048"), "--batch-size"), "2048")
+            self.assertNotIn("--batch-size", command())
             cmd = command("--fit-target", "1000", "--spec-draft-model", near, "--spec-draft-n-ubatch", "32")
             self.assertEqual((value(cmd, "--fit-target"), cmd.count("--fit-target")), (str(1000 + took), 1))
             self.assertEqual((value(cmd, "--spec-draft-n-ubatch"), cmd.count("--spec-draft-n-ubatch")), ("32", 1))

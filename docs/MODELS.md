@@ -289,7 +289,19 @@ The setup looks for one in this order, and **Drafting** is then on:
 The file's header is read before the download, and one made for a model of another size, vocabulary or architecture is left
 out. It goes in the model's folder, under `drafter`, and in the config as `"drafter"`. `--drafting off` skips all of it.
 
-A drafter takes VRAM, 0.1 to 2 GB, kept free for it when the model is loaded, and its guesses may not hold: where the model writes faster without, the
+Measured on an RTX 5070 Laptop (8 GB), Q4_K_M files whole on the GPU, 16K of context, images off, three answers of 200
+tokens at temperature 0.7, twice each:
+
+| Model | Drafting off | On | Drafter |
+| --- | --- | --- | --- |
+| Qwen3.5-9B | 57 tok/s | 105 tok/s | its MTP layers |
+| Qwen3.5-9B | 57 tok/s | 154 tok/s | DFlash 2, a file of 0.87 GB |
+| Qwen3.5-4B | 94 tok/s | 191 tok/s | DFlash 2, a file of 0.46 GB |
+
+A prompt of 4,096 tokens was read 5 to 13% slower with Drafting on.
+
+A drafter takes VRAM, 0.1 to 2 GB, kept free for it when the model is loaded: a larger context, images or a smaller card can
+move part of the model to the CPU. Where the model writes faster without, the
 [tuning for this PC](SETTINGS.md#a-model-on-llamacpp) turns Drafting off. If llama.cpp can't start with the drafter, the
 model starts without it. Another way to draft goes in **More llama.cpp options**: `--spec-draft-model FILE` for a drafter of
 yours, `--spec-draft-n-max N` for the tokens a round, or another `--spec-type`.

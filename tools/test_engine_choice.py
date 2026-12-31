@@ -184,7 +184,7 @@ class Runs(Folder):
 
 
 class Drafting(Folder):
-    MTP = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]
+    MTP = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
 
     def dense(self, arch="qwen35", **more):
         """A dense model on llama.cpp only, with its own MTP layers when `more` gives it nextn_predict_layers."""

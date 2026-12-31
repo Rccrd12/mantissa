@@ -163,7 +163,7 @@ Its **Engine settings** on the Models page. An empty one is llama.cpp's own choi
 | --- | --- | --- |
 | **Context size** | `--ctx-size` | what the setup chose; for a model switched to llama.cpp, the one it had, 64K at most |
 | **Images** | `--mmproj` | on, when the model has its image encoder |
-| **Drafting** | `--spec-type draft-mtp`, 2 tokens a round, or `draft-dflash`, 7 | On, for a model that has [a drafter](MODELS.md#the-drafter-of-a-model-on-llamacpp). Mantissa's tuning turns it off where the model writes faster without. On an 8 GB laptop Qwen4 GSQ-RCO IQ3_XXS gained at most 5% from it and lost up to 30% after a short prompt ([measured](models/qwen4-35b-a3b.md#llamacpp-with-qwen4s-mtp-drafter)); on a cloud GPU UD-IQ4_XS gained between 6% and about 30%, most with the whole model in VRAM ([measured](models/qwen4-35b-a3b.md#on-other-card-sizes)) |
+| **Drafting** | `--spec-type draft-mtp`, 3 tokens a round, or `draft-dflash`, 7 | On, for a model that has [a drafter](MODELS.md#the-drafter-of-a-model-on-llamacpp). Mantissa's tuning turns it off where the model writes faster without. On an 8 GB laptop Qwen4 GSQ-RCO IQ3_XXS gained at most 5% from it and lost up to 30% after a short prompt ([measured](models/qwen4-35b-a3b.md#llamacpp-with-qwen4s-mtp-drafter)); on a cloud GPU UD-IQ4_XS gained between 6% and about 30%, most with the whole model in VRAM ([measured](models/qwen4-35b-a3b.md#on-other-card-sizes)) |
 | **GPUs** | `CUDA_VISIBLE_DEVICES` | every GPU it can use |
 | **VRAM kept free** | `--fit-target` | 1024 MiB, or 256 with images on or a DFlash drafter |
 | **KV cache** | `--cache-type-k` and `--cache-type-v` | FP16 |

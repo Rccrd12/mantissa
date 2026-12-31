@@ -31,6 +31,7 @@ TUNED = (CPU_WEIGHTS, "--fit-target", "--ubatch-size")   # what a tuning sets th
 DRAFTER, DRAFT_UBATCH = "--spec-draft-model", "--spec-draft-n-ubatch"
 DRAFTING = ("--spec-type", "--spec-draft-n-max", DRAFTER)
 DRAFT_UBATCH_TOKENS = 64                # the prompt's tokens a DFlash drafter reads at once
+BATCH_TOKENS = 512                      # ... and the model's layers kept for it to read (llama.cpp's own: 2048)
 # the types a CPU computes at the most bytes a second: no codebook to look up
 QUICK_ON_CPU = {"Q2_0", "Q2_K", "Q3_K", "IQ4_XS", "Q4_K", "Q4_0", "Q5_K", "Q6_K", "Q8_0"}
 OVERFLOW = "exceed_context_size_error"
@@ -111,6 +112,11 @@ def on_cpu(model: str, mib: int) -> str | None:
     return ",".join(out + [rf"blk\.({'|'.join(map(str, sorted(v)))})\.{p}\.weight=CPU" for p, v in sorted(layers.items())])
 
 
+def draft_batch(args: list) -> int:
+    """The tokens of a prompt handed to the model at once beside a DFlash drafter: what it reads at once, at least."""
+    return max(BATCH_TOKENS, int(flag(args, "--ubatch-size") or 0))
+
+
 def drafter_mib(args: list) -> int:
     """The MiB of VRAM a DFlash drafter takes: its weights, its cache and the model's layers it reads.  llama.cpp leaves it
     out when it fits the model to the VRAM ("failed to measure the memory of the extra model, fitting without it").
@@ -126,7 +132,7 @@ def drafter_mib(args: list) -> int:
         cells = int(flag(args, "--max-context") or 0) or md["dflash.context_length"]
         near = min(cells, md.get("dflash.attention.sliding_window", 0) + int(flag(args, DRAFT_UBATCH) or DRAFT_UBATCH_TOKENS) + 255)
         slides = md.get("dflash.attention.sliding_window_pattern") or [False] * layers
-        read = 4 * len(md["dflash.target_layers"]) * width * min(cells, int(flag(args, "--batch-size") or 2048))
+        read = 4 * len(md["dflash.target_layers"]) * width * min(cells, int(flag(args, "--batch-size") or draft_batch(args)))
         return math.ceil((size + cell * sum(near if s else cells for s in slides) + read) / 2**20)
     except (OSError, TypeError, ValueError, KeyError, struct.error):
         return 0
@@ -192,10 +198,13 @@ class LlamaEngine:
         # free at any moment was 968 MiB. The encoder's part is margin enough: 256 MiB beside it.
         # A DFlash drafter is kept room for too: without it Qwen3.5-9B and its drafter ran out of memory at the first answer
         # on 8 GB. Its compute buffer has a row of the vocabulary for each token it reads at once, 500 MiB at llama.cpp's
-        # 512; with 64 it shares the model's.
+        # 512; with 64 it shares the model's. The layers it reads are kept for a whole batch, 256 MiB at llama.cpp's 2048:
+        # with 512 that model is whole on the GPU (154 tok/s for 100), and reads a prompt as fast.
         extra = drafter_mib(args)
         if extra and DRAFT_UBATCH not in rest:
             rest += [DRAFT_UBATCH, str(DRAFT_UBATCH_TOKENS)]
+        if extra and "--batch-size" not in rest:
+            rest += ["--batch-size", str(draft_batch(args))]
         if (extra or "--mmproj" in rest) and not {"--fit", "-fit", "-fitt"} & set(rest):
             i = rest.index("--fit-target") if "--fit-target" in rest else len(rest)
             keep = flag(rest, "--fit-target") or str(FIT_TARGET_MIB)

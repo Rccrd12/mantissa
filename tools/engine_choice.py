@@ -34,7 +34,8 @@ SPEC_OFF = "none"
 MTP, DFLASH = "mtp", "dflash"
 # their --spec-type (draft-dflash runs DFlash 2 and DSpark too: it reads which one from the file), and the tokens a round
 SPEC_TYPES = {MTP: "draft-mtp", DFLASH: "draft-dflash"}
-DRAFT_TOKENS = {MTP: 2, DFLASH: 7}
+# (Qwen3.5-9B on an RTX 5070 Laptop: 57 tok/s without, MTP 71, 89, 105, 103 and 101 with 1 to 5, DFlash 2 131 with 4, 154 with 7)
+DRAFT_TOKENS = {MTP: 3, DFLASH: 7}
 # the architectures whose own MTP layers llama.cpp v1.2.0 drafts with (the graph_mtp of its src/models)
 MTP_ARCHS = frozenset("""
 bailingmoe3 cohere2moe deepseek2 deepseek32 deepseek4 glm-dsa glm4moe glm5-next hy_v3 mellum mimo2 nemotron_h_moe

@@ -7,6 +7,14 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Drafting on llama.cpp, for every model that has a drafter, dense ones too, and on by default.** The setup finds the
+drafter by itself: in the model's own file, beside it, in its repository, or in a list of 19 models. On an RTX 5070 Laptop
+8 GB, Qwen3.5-9B writes at 105 tok/s with its own MTP layers and at 154 with a DFlash 2 drafter, instead of 57;
+Qwen3.5-4B at 191 instead of 94. The tuning for your PC turns it off where the model is faster without, and the Models page
+has the switch.
+
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks
