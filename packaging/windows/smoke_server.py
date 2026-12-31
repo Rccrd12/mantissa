@@ -169,6 +169,7 @@ def main() -> int:
     out = run([bat, "--check", "--plain"], code=1, has=("no NVIDIA GPU found", "START-MANTISSA.bat"),
               hasnt=("toolkit", "compiler"))
     say(out)
+    run([str(python), str(d / "mantissa.py"), "--config", "\u0142.json"], code=1, has=("\u0142.json",), env=bare)   # (UTF-8)
     say("the engine, --help and --check: ok, with nothing but the folder and no key waited for")
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:

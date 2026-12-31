@@ -95,7 +95,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.read_ahead import ReadAhead  # noqa: E402
 from serve.benchmark import Benchmark  # noqa: E402
-from serve.update import RESTART_EXIT, Updater  # noqa: E402
+from serve.update import RESTART_EXIT, Updater, utf8_output  # noqa: E402
 import cpu_limit  # noqa: E402  (tools/) the CPUs a container leaves this process
 import engine_choice  # noqa: E402  (tools/) a model on its own engine, or on llama.cpp picked in its place
 import llamacpp as llama_release  # noqa: E402  (tools/) llama.cpp's release: what is installed, newer ones
@@ -974,6 +974,9 @@ def engine_frozen(base: tuple[float, int], now: tuple[float, int], window_s: flo
     return (now[0] - base[0]) <= max(0.5, STALL_CPU_SHARE * window_s) and (now[1] - base[1]) <= STALL_IO_EPS_B
 
 
+OPENING_PAGE = False   # this start opens the page in the browser once the model is ready (--open), and has not yet
+
+
 def narrate_start(log_path: str, offset: int, args: list, done: threading.Event, heartbeat=20.0) -> None:
     """While the engine starts, say in the server window what it is doing, from its log: the start reads tens of GB
     into RAM and locks part of it for the GPU, and on many PCs everything is slow or frozen for a minute or more -
@@ -1011,7 +1014,8 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
                 if "PLE on" in line or "expert arena:" in line:
                     say("arena", f"[mantissa] loading the experts into RAM ({size}) and locking part of them for the GPU.\n"
                                  "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
-                                 "         Please wait and don't close this window; the browser opens when it is ready.")
+                                 "         Please wait and don't close this window"
+                                 + ("; the browser opens when it is ready." if OPENING_PAGE else "."))
                 elif " loaded " in line and "GiB at" in line:
                     say("loaded", "[mantissa] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
                         f" ({time.time() - t0:.0f} s so far)")
@@ -11136,6 +11140,8 @@ def open_transcript(cfg: dict) -> None:
 
 
 def main() -> int:
+    global OPENING_PAGE
+    utf8_output()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "mantissa", "maya", "strata"], default="mock")   # (maya, strata: the old names, for older scripts)
     ap.add_argument("--config", help="mantissa engine config (JSON: exe, args, cwd, tokenizer, model_name), "
@@ -11174,6 +11180,7 @@ def main() -> int:
                          "when it closes - that program ended, however it ended - the server stops as on Ctrl+C "
                          "(on Linux also when its parent process ends)")
     a = ap.parse_args()
+    OPENING_PAGE = a.open
     stop = threading.Event()
     stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then
     if a.engine in ("maya", "strata"):
@@ -11519,6 +11526,7 @@ def main() -> int:
                   "       (and set this network to Private in Windows' network settings)", flush=True)
     if a.open:
         open_page(page)
+        OPENING_PAGE = False                            # (a model loaded later: the page is open already)
     # SIGTERM (llama-swap's cmdStop, systemd), SIGHUP (the terminal closed), Ctrl+C, Windows' Ctrl+Break and - with
     # --parent-pipe - the end of mantissa.py (watch_parent) end the server alike: the engine gets QUIT and time to keep its
     # conversation.  A second signal while that runs (systemd signals the whole group, then the supervisor again) is

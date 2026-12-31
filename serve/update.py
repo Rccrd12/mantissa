@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -153,6 +154,16 @@ def is_server_zip(root=ROOT) -> bool:
 
 def on_windows() -> bool:
     return os.name == "nt"
+
+
+def utf8_output(root=ROOT) -> None:
+    """In SERVER_ZIP, what goes to a file or to the program that started it is UTF-8: Windows gives it the PC's old code
+    page otherwise, which other programs read wrong and which has no character for some paths and names (an error, there).
+    A terminal shows every character already."""
+    if on_windows() and is_server_zip(root):
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure") and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def archive_steps(root=ROOT) -> str:

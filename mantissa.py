@@ -1749,10 +1749,11 @@ def linked_downloads(m: dict, d: Path, missing: list) -> dict:
 
 
 def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, extra_gb: float = 0,
-                   addon: bool = False) -> bool:
+                   addon: bool = False, optional: bool = False) -> bool:
     """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
     (or --download-model; or --yes for an addon: a few GB the model already here drafts with, its yes the recommended
-    answer).  False: nothing was downloaded.  In Mantissa's window the question says only what, how
+    answer).  False: nothing was downloaded; after an addon or an optional file the setup goes on without it, and its
+    step says what that means.  In Mantissa's window the question says only what, how
     much (extra_gb: what the setup downloads after it, counted in) and where - the rest goes to the log - and its yes
     is the yes of the setup's downloads after it too."""
     missing = [s for s in shards if file_incomplete(m, s)]
@@ -1811,7 +1812,7 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, 
         say("  You can also run them yourself (or download the files any other way into that folder, or pass")
         say(f"  --gguf-dir <folder with the files>), then run {ME} again.")
     say(f"  Files you downloaded with another program, under any names: {ME} --import-model <their folder> finds them")
-    say("  by size and sha256 and moves them into place.")
+    say("  by size and sha256 and links them into place; nothing is moved.")
     if not curl:
         warn("curl is not installed" + ("" if WIN else " (sudo apt-get install -y curl)") + ": if you say yes, the "
              "same URLs are downloaded with Python instead (also resumable)")
@@ -1822,9 +1823,10 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, 
     if not a.download_model and not (addon and getattr(a, "yes", False)) and not (
             window_download(a, quant, remaining + extra_gb, d, free) if in_window() else
             ask(f"  Download about {remaining:.0f} GB now with these commands? (y/n)", ["y", "n"], "n", False) == "y"):
-        say()
-        say(f"Nothing was downloaded. When the files are in place, run {ME} again "
-            f"({ME} --download-model downloads them without asking).")
+        if not (addon or optional):
+            say()
+            say(f"Nothing was downloaded. When the files are in place, run {ME} again "
+                f"({ME} --download-model downloads them without asking).")
         return False
     d.mkdir(parents=True, exist_ok=True)
     say(f"  Downloading {quant if quant.startswith('the ') else 'the model'} ...")
@@ -3714,7 +3716,7 @@ def gemma4_mtp_step(a, d: Path) -> Path | None:
     f = d / GEMMA4_MTP
     if MI.whole_gguf(f) is not None:
         m = gemma4_root_form(GEMMA4_MTP, f"{GEMMA4_SHOWN}'s MTP drafter (unsloth's Q8_0)", GEMMA4_MTP_GB)
-        if not offer_download(a, f"its MTP drafter ({GEMMA4_MTP_GB:.1f} GB)", d, [f], m):
+        if not offer_download(a, f"its MTP drafter ({GEMMA4_MTP_GB:.1f} GB)", d, [f], m, optional=True):
             warn("the MTP drafter was not downloaded: the model answers without it (the setup asks again)")
             return None
         if MI.whole_gguf(f) is not None:
@@ -3760,7 +3762,7 @@ def gemma4_vision_step(a, d: Path, gguf: Path, pc: dict | None = None, llama: Pa
     f = vd / GEMMA4_MMPROJ
     if MI.whole_gguf(f) is not None:
         m = gemma4_vision_form()
-        if not offer_download(a, f"the vision tower ({GEMMA4_MMPROJ_GB:.1f} GB)", vd, [f], m):
+        if not offer_download(a, f"the vision tower ({GEMMA4_MMPROJ_GB:.1f} GB)", vd, [f], m, optional=True):
             warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup asks again)")
             return None
         if MI.whole_gguf(f) is not None:
@@ -5710,7 +5712,8 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
     for f in files:
         if models is not None and file_incomplete(m, f):
             link_published(f, m["files"][f.name], m["sha256"][f.name], qwen_places(models, f"vision/{f.name}"))
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the vision tower", vd, files, m):
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the vision tower", vd, files, m,
+                                                                      optional=True):
         warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup asks again)")
         return None
     for f in files:                                    # (offer_download checked the ones it fetched; these too)
@@ -5913,7 +5916,8 @@ def qwen_ngram_step(a, models: Path, shard2: Path, old: dict) -> Path:
     dd = models / "ngram"
     files = [dd / n for n in m["files"]]
     find_on_pc(a, [(f, m) for f in files])
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the Q8_0 n-gram table", dd, files, m):
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the Q8_0 n-gram table", dd, files, m,
+                                                                      optional=True):
         warn(f"the Q8_0 n-gram table was not downloaded: it stays IQ4_NL ({ME} --setup --ngram-table q8_0 asks again)")
         return shard2
     for f in files:
@@ -6299,8 +6303,8 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
            + (f" ({m['license']})" if m.get("license") else ""))
         warn(EXTERNAL_NOTE)
     else:
-        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
-           "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
+        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - {m['publisher']}'s GGUF of {m['model']}"
+           + (f", {m['license']}" if m.get("license") else ""))
     rec = tier["context"]
     card = min(g["vram_gb"] for g in pc["gpus"])
     contexts = [c for c in QWEN4_CONTEXTS if qwen4 or not m.get("context_trained") or c <= m["context_trained"]]
@@ -6449,6 +6453,8 @@ def model_option(a) -> str | None:
 def main() -> int:
     N.alias_env(os.environ)   # (MANTISSA_* settings under the names the code and the engines read, for all it starts)
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
+    from serve.update import utf8_output
+    utf8_output()             # (the server zip's, read by another program or from a file)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
