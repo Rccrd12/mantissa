@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       parts:
-        description: "the parts of .github/gpu-job.sh to run (comma-separated; all), or older for a rented RTX 30 or 40"
+        description: "the parts of .github/gpu-job.sh to run (comma-separated; all), or older for a rented RTX 30 or 40, resume, stop-check or stop"
         default: all
       files:
         description: "quants part: other GGUF files of the repository to try, space-separated"
@@ -25,7 +25,7 @@ on:
         description: "older part: 1 for only the models already on the machine"
         default: ""
       tune_ref:
-        description: "older part: a branch whose Tune for this PC is run, twice, in place of the measures"
+        description: "older part: a branch whose Tune for this PC is run, twice, in place of the measures; resume part: a branch whose Mistral engine is compared"
         default: ""
       qwen_quant:
         description: "qwen part: the --qwen-quant key to set up and bench"
