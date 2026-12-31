@@ -692,6 +692,8 @@ class OtherQuantsTest(unittest.TestCase):
             v = {k: getattr(mantissa, f"{name}_{k}") for k in ("DIR", "MTP", "MTP_GB", "MMPROJ", "MMPROJ_GB")}
             self.assertEqual(model_pull.EXTRAS[fam], {"mtp": (v["MTP_GB"], f"{v['DIR']}/{v['MTP']}"),
                                                       "images": (v["MMPROJ_GB"], f"{v['DIR']}/vision/{v['MMPROJ']}")})
+        self.assertEqual(model_pull.EXTRAS["ik2"], {"images": (mantissa.INKLING_MMPROJ_GB,
+                                                               f"{mantissa.INKLING_DIR}/vision/{mantissa.INKLING_MMPROJ}")})
         self.assertEqual(model_pull.MODEL_GB[model_pull.MISTRAL5[0]], mantissa.MISTRAL5_QUANTS[mantissa.MISTRAL5_QUANT][1])
 
     def test_a_download_is_weighed_by_its_parts(self):

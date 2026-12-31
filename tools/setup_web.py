@@ -1038,7 +1038,7 @@ def demo_body(fast: float = 1.0):
                                 "memory": [f"{v} for its memory" for _, v in sizes]} for q, gb, note, about in rows],
                     "quant": 0, "contexts": ctx([k for k, _ in sizes], "64K"), "context": 2},
                    {"id": "ik2", "label": "Inkling 2 Mini", "note": None, "measure": False,
-                    "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits in "
+                    "about": "The smaller one: a smaller download, reads pictures. On a 24 GB card all of it fits in "
                              "VRAM and it is very fast; on a smaller one its experts sit in RAM.",
                     "quants": [{"id": "", "label": "UD-Q4_K_XL", "size_gb": 17.6, "need_gb": 18.6,
                                 "sub": "Inkling-2-Mini", "note": None, "about": "", "memory": None}],

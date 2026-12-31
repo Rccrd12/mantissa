@@ -84,7 +84,8 @@ MISTRAL5_EXE = ROOT / "build" / ("mantissa-nemochonk.exe" if os.name == "nt" els
 EXTRAS = {"gemma4": {"mtp": (0.46, "gemma-4-26B-A4B-it/mtp-gemma-4-26B-A4B-it.gguf"),
                      "images": (1.19, "gemma-4-26B-A4B-it/vision/mmproj-F16.gguf")},
           "mistral5": {"mtp": (3.53, "NemoChonk-Nano-95B-A7B-Preview/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"),
-                       "images": (3.34, "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj-F16.gguf")}}
+                       "images": (3.34, "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj-F16.gguf")},
+          "ik2": {"images": (0.64, "Inkling-2-Mini/vision/mmproj-F16.gguf")}}
 MODEL_GB = {INKLING[0]: INKLING_GB, GEMMA4[0]: GEMMA4_GB, MISTRAL5[0]: 23.21,    # {catalog id: GB of the quant alone}
             **{i: gb for d in (INKLING_OTHER, GEMMA4_OTHER, MISTRAL5_OTHER) for i, (_, gb) in d.items()}}
 

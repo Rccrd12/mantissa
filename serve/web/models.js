@@ -763,7 +763,7 @@ function ik2Fields(m, d, s, ch, gpus) {
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
       html`<${Row} label="Images" flag="vision" changed=${ch("images")}
         hint=${m.choices.images ? "Lets the model read images."
-          : "This model was set up without its image encoder (a \"vision\" entry in its config)."}>
+          : "Set up without images. Run the setup again to add them."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="Expert cache" flag="--cache-gb" changed=${ch("cache_gb")}
@@ -1506,7 +1506,7 @@ function ModelGroup({g, open}) {
   // (its line says how it is set, not what is being picked in its body)
   const it = pickOf(g).base, own = {...it, draft: m.choices.draft, parts: m.parts}, gpu = gpuCell(s);
   const cells = {Quant: [it.name, it.by ? `by ${it.by}` : m.source || undefined], Draft: [m.choices.draft.length ? draftName(s.draft) : "–", m.choices.draft.length ? undefined : noDraft(m.family, m.model)],
-                 Images: [m.choices.images ? (s.images ? "On" : "Off") : "–", m.choices.images ? undefined : noImages(m.family, m.model)], Context: [ctxfmt(s.context)],
+                 Images: [m.choices.images ? (s.images ? "On" : "Off") : "–", m.choices.images ? undefined : noImages(m.family, m.model, m.choices.text_only)], Context: [ctxfmt(s.context)],
                  Size: [html`<${Mn} v=${weigh(own, s.draft, s.images).total || null} d=${1} unit="GB"/>`, "The model with its drafter and images as set"], GPU: [gpu.shown, gpu.title]};
   const pill = (tone, word, pulse) => html`<span class=${`pill pill--${tone}`} role="status"><i class=${`status__dot${pulse ? " is-pulse" : ""}`}></i>${word}</span>`;
   const state = stopping ? pill("warn", "Stopping…", true) : loading ? pill("info", "Loading…", true)

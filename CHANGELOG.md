@@ -7,6 +7,12 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Inkling 2 Mini reads pictures.** The setup downloads its image encoder, 0.64 GB, with the model, and the Models page has
+its Images switch. The encoder uses the GPU only while it reads a picture. A model already set up gets it from the Models
+page or by running the setup again.
+
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks
