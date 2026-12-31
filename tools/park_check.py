@@ -14,6 +14,9 @@ time, then `compare`: A2's answer must be the same token for token (the verdict 
     python tools/park_check.py run --url http://127.0.0.1:8080 --out runs/park-on.json
     python tools/park_check.py compare runs/park-off.json runs/park-on.json
 
+`run --unload` is the same question about the SSD (serve/chat_files.py; the Mistral engine too): the model is unloaded
+after A1 instead of asking B1, so A2 brings the conversation back from its file.  Compare it with a run without it.
+
 Standard library only.
 """
 from __future__ import annotations
@@ -31,11 +34,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_bench as ab  # noqa: E402  (its corpus, model lookup and end-token ban)
 
 
-def chat(base: str, model: str, msgs: list, max_tokens: int, ban: dict | None, key: str | None) -> dict:
+def unload(base: str, key: str | None) -> None:
+    """The Models page's Unload: the engine saves the chat, then ends; the next request loads it again."""
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
+    req = urllib.request.Request(base + "/models/unload", data=b"{}", headers=headers)
+    with urllib.request.urlopen(req, timeout=300) as r:
+        r.read()
+
+
+def chat(base: str, model: str, msgs: list, max_tokens: int, ban: dict | None, key: str | None,
+         keep: str | None = None) -> dict:
     body = {"model": model or "default", "messages": msgs, "max_tokens": max_tokens, "temperature": 0,
             "chat_template_kwargs": {"enable_thinking": False}}
     if ban:
         body["logit_bias"] = ban
+    if keep:                                             # (the web app's saved chats: a file on the SSD)
+        body["strata_keep"] = keep
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -61,11 +75,15 @@ def run(a) -> int:
     sys_a, sys_b = corpus.take(rnd, a.sys_tokens), corpus.take(rnd, a.sys_tokens)
     q_a1, q_b1, q_a2 = (corpus.take(rnd, a.turn_tokens) + "\n\nSummarize the text above in a few lines." for _ in range(3))
     a1_msgs = [{"role": "system", "content": "(A)\n" + sys_a}, {"role": "user", "content": q_a1}]
-    out = {"A1": chat(base, model, a1_msgs, a.max_tokens, ban, a.api_key)}
-    out["B1"] = chat(base, model, [{"role": "system", "content": "(B)\n" + sys_b}, {"role": "user", "content": q_b1}],
-                     a.max_tokens, ban, a.api_key)
+    keep = f"park-check-{a.seed}-{a.sys_tokens}" if a.unload else None
+    out = {"A1": chat(base, model, a1_msgs, a.max_tokens, ban, a.api_key, keep)}
+    if a.unload:
+        unload(base, a.api_key)
+    else:
+        out["B1"] = chat(base, model, [{"role": "system", "content": "(B)\n" + sys_b}, {"role": "user", "content": q_b1}],
+                         a.max_tokens, ban, a.api_key)
     a2_msgs = a1_msgs + [{"role": "assistant", "content": out["A1"]["text"]}, {"role": "user", "content": q_a2}]
-    out["A2"] = chat(base, model, a2_msgs, a.max_tokens, ban, a.api_key)
+    out["A2"] = chat(base, model, a2_msgs, a.max_tokens, ban, a.api_key, keep)
     for k, r in out.items():
         print(f"{k}: {r['prompt_tokens']} prompt tokens, {r['cached']} reused, read {r['read_ms']} ms, "
               f"{r['seconds']} s, answer {r['sha']}")
@@ -79,6 +97,8 @@ def compare(paths: list) -> int:
     runs = [json.loads(Path(p).read_text(encoding="utf-8"))["requests"] for p in paths]
     same = True
     for k in ("A1", "B1", "A2"):
+        if not all(k in r for r in runs):       # (--unload asks no B1)
+            continue
         shas = [r[k]["sha"] for r in runs]
         ok = len(set(shas)) == 1
         if k == "A2":       # the verdict: A1 and B1 are read from token 0 either way, and B1 can differ run to run
@@ -101,6 +121,7 @@ def main(argv=None) -> int:
     r.add_argument("--max-tokens", type=int, default=128)
     r.add_argument("--ban", default="auto")
     r.add_argument("--corpus")
+    r.add_argument("--unload", action="store_true")
     c = sub.add_parser("compare")
     c.add_argument("runs", nargs="+")
     a = ap.parse_args(argv)

@@ -13,7 +13,7 @@ Most settings are a click away, and each one says what it does on screen:
 | **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded; a model on llama.cpp has [its own](#a-model-on-llamacpp) |
 | **Models** page, **Tune for this PC** | 5 to 12 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
 | **Models** page, **Benchmark** on the running model | nothing to change: about two minutes that measure the tokens written and read in a second, with the settings and the sampling you use. Four kinds of text and a long document, three rounds each after a warm-up, the median of each. A question in a chat goes first, and that round runs again. The last result stays in `<config>.benchmark` beside the run config; **Save image** and **Copy as text** make a copy of it on this PC, without names or paths |
-| **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question), and **Free the memory when idle** (Never): the model unloads after 5 minutes to an hour without a request, and the next message loads it again; **Keep the PC awake while it answers** (on, Windows): the PC doesn't go to sleep during an answer or in the two minutes after it, and the screen still turns off |
+| **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question), **Disk space for chats** (8 GB, 0 is off): long chats of Qwen4 and Mistral 5 Nano go on without being read again after a restart ([more](#long-chats-on-the-ssd)), and **Free the memory when idle** (Never): the model unloads after 5 minutes to an hour without a request, and the next message loads it again; **Keep the PC awake while it answers** (on, Windows): the PC doesn't go to sleep during an answer or in the two minutes after it, and the screen still turns off |
 | **Settings** › Chat defaults › **While you chat** | **Open the Preview by itself** (on), **Turn long pasted text into a file** (on: from 4,000 characters; Ctrl Shift V pastes it as text), and **Tell me when an answer is ready** (off): a notification while you are in another window |
 | **Settings** › About and updates | Mantissa's version and its update, and **Engines**: Mantissa Engine's and llama.cpp's versions, and its update when a newer stable one is out ([more](MODELS.md#models-on-llamacpp)) |
 | **Settings** › Appearance | the theme, the chats' **Text size** and **Chat width** (Normal), and **Show thinking as it's written** (on) |
@@ -213,6 +213,26 @@ copy took.
 
 Not with a layer split across two GPUs. `tools/park_check.py` checks that a conversation comes back as it left: the same
 answer with it on and off, and only the new text read.
+
+### Long chats on the SSD
+
+What the model has read of a long chat is also saved on the disk, so the chat goes on after a restart, an unload or
+another model with only its new message to read. Qwen4's and Mistral 5 Nano's engines do it, for the web app's chats of
+4,096 tokens or more: a shorter one is read again in a few seconds. An incognito chat, a layer split across two GPUs and
+other apps' requests have none.
+
+A chat is saved when nothing has run for 30 seconds, before another request takes the engine from it, and before the model
+unloads. Only the part that changed is written. A request that arrives in the middle stops the save and goes first.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **Settings** › Chat defaults › **Disk space for chats** | 8 GB | the most all the files may take, for every model together, from 0 to 64 GB. Full, the chat unused for longest loses its file: the chat stays and is only read again. A lower limit applies at once, `0` removes them all |
+| `MANTISSA_CHAT_DIR` (environment) | `chat-memory` beside the config | where the files go, to keep them on another disk |
+
+The disk always keeps 5 GB free. A chat of 44,000 tokens takes 480 MB with Qwen4 and its NVFP4 KV cache, one of 42,000
+takes 550 MB with Mistral 5 Nano. Deleting a chat deletes its file, and so does an update of the engine or of the model's
+file, which could not read it. The files hold the chat's tokens unencrypted, as the rest of Mantissa's folder.
+`tools/chat_file_check.py` checks on your PC that a chat comes back as it left, and times it.
 
 ### The system prompt of new chats
 

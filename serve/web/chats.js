@@ -1018,6 +1018,7 @@ export async function answer(resumeJob = null, watch = false, versions = null, c
     body.strata_resume = true;
     body.strata_of_chat = chat.id;                 // (what it keeps goes when the chat is deleted)
     if (chat.incognito) body.strata_private = true;   // nothing of it on the server's disk: no answer file, no transcript
+    else body.strata_keep = chat.id;               // (a long one may keep what the model read of it there: serve/chat_files.py)
   }
   let firstAt = null, thinkStart = null, usage = null, pending = false, lastPaint = 0, jobId = resumeJob, nRecv = 0, finished = false;
   let ended = false;                               // a repaint queued while streaming must not land after the end

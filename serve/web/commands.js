@@ -35,6 +35,7 @@ const SETTINGS = [
   ["Repetition", "chat", "gauge", "penalty repeat frequency presence"],
   ["Block Chinese, Japanese and Korean characters", "chat", "chat", "language cjk", () => S.health.block_cjk],
   ["Compact by itself when the context is full", "chat", "compact", "summary long chats"],
+  ["Disk space for chats", "chat", "memory", "ssd save long faster gb"],
   ["Open the Preview by itself", "chat", "panel-right", "page html"],
   ["Turn long pasted text into a file", "chat", "attach", "paste clipboard attachment"],
   ["Tell me when an answer is ready", "chat", "bell", "notifications notify alert", () => canNotify()],

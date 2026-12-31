@@ -30,6 +30,15 @@ page or by running the setup again.
 **Qwen3.8-Flash-Next reads pictures too**, with its own image encoder, 0.9 GB. Run its setup again to add it to a model
 already set up. Its answers about a picture haven't been tried on a GPU yet.
 
+**Long chats go on after a restart without being read again**, with Qwen4 35B A3B and Mistral 5 Nano. What the model has read
+of a chat of 4,096 tokens or more is saved on the SSD, and comes back when you open it again after a restart, an unload or
+another model.
+- **Disk space for chats, in Settings › Chat defaults, sets how much they may take:** 8 GB, up to 64, 0 for none. When it is
+  full, the chat unused for longest makes room, and is only read again.
+- **Incognito chats are never saved**, and deleting a chat deletes its file.
+
+The idea is from [nimblechonk](https://github.com/hamb1y/nimblechonk), which keeps Mistral 5 Nano's conversations on the SSD.
+
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks

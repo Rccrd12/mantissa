@@ -68,6 +68,7 @@ agent_mod = agent       # (inside _tool_loop, `agent` is the turn's serve.agent.
 from serve import worknote  # noqa: E402  (the work note of a long job, whole again after a summary)
 from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
 from serve.awake import Awake  # noqa: E402  (the PC doesn't sleep in the middle of an answer)
+from serve import chat_files  # noqa: E402  (long chats kept on the SSD: Settings > Chat defaults > Disk space for chats)
 from serve import chat_sync  # noqa: E402  (Settings > Use on other devices's Same chats everywhere)
 from serve import llamacpp  # noqa: E402  (the second engine, llama.cpp: LlamaService)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
@@ -480,6 +481,7 @@ ENGINE_ERROR_STATUS = 422
 # an engine's END line (ahead of the request's DONE) carries the decode's own reason (#827) - the failed call, the
 # position: "END a GPU's state is unknown after this request (<reason>) - the engine ends (exit 3); ..."
 END_REASON = re.compile(r"after this request \((.*)\) - the engine ends")
+CHAT_NAME = re.compile(r"[0-9a-f]{32}")          # (chat_files.name_of's: what a chat is called to the engine)
 
 
 def with_partial(items, text_of):
@@ -1062,6 +1064,7 @@ class StrataEngine:
 
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
+    chat_files = None  # serve/chat_files.py's ChatFiles: which chats the engine may keep on the SSD; kept across restarts
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
@@ -1571,6 +1574,53 @@ class StrataEngine:
                 best = k
         return f" keep={best}" if best else ""
 
+    def chat_name(self, sampling) -> str | None:
+        """The chat this request is of, when the engine may keep it on the SSD (chat_files.py): its `chat=` key."""
+        name = (sampling or {}).get("_chat")
+        if self.chat_files is None or self.multi or not isinstance(name, str) or not CHAT_NAME.fullmatch(name):
+            return None
+        return name if self.chat_files.ready(getattr(self, "info", None)) else None
+
+    def save_chats(self, names, waiting=None, timeout: float = 60.0) -> None:
+        """Those chats into their files, between requests (the caller holds the FIFO, so no request is reading the
+        lines).  waiting (Fifo.waiting): a request that comes meanwhile stops the save, which stays to do."""
+        for name in names:
+            if waiting is not None and waiting():
+                return
+            why = self.chat_files.save(name, functools.partial(self._save_chat, waiting=waiting, timeout=timeout))
+            if why == "stopped" or not self.alive():
+                return
+
+    def _save_chat(self, name: str, most: int, waiting=None, timeout: float = 60.0) -> tuple[int, int, str]:
+        """SAVE <name> <max bytes> -> the engine's SAVED line: the tokens saved (0: not), the file's bytes, why not."""
+        try:
+            self._send(f"SAVE {name} {most}\n")
+            end, stopped = time.monotonic() + timeout, False
+            while time.monotonic() < end:
+                if not stopped and waiting is not None and waiting():
+                    stopped = True
+                    self._send("STOP\n")
+                try:
+                    line = self.lines.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    self.lines.put(None)                  # (the engine is gone: the next reader hears it too)
+                    return 0, 0, "the engine ended"
+                if line.startswith("STAT "):
+                    self._parse_stat(line)
+                elif line.startswith("NOTE "):
+                    print("[mantissa] " + line[5:].strip(), flush=True)
+                elif line.startswith("SAVED "):
+                    f = line.split(None, 6)
+                    if len(f) >= 6 and f[1] == name:
+                        return int(f[2]), int(f[3]), f[6].strip() if len(f) > 6 else ""
+                elif line.startswith("ERR"):
+                    return 0, 0, line[4:].strip()
+            return 0, 0, "the engine did not answer"
+        except (OSError, ValueError) as e:
+            return 0, 0, str(e)
+
     @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
@@ -1585,12 +1635,18 @@ class StrataEngine:
         if self.multi:
             yield from self._generate_multi(ids, max_new, sampling, cancel, embeddings)
             return
+        chat = self.chat_name(sampling)
+        if self.chat_files is not None:                   # the chat this request takes the engine from is saved first
+            self.save_chats([n for n in self.chat_files.due(0) if n != chat])
+        if chat:
+            self.chat_files.asked(chat)
+        self.__dict__["_running"] = True
         ends0 = self._asked_end()                         # (_ended_itself: what the server asked of the engine)
         self.__dict__.setdefault("_paused", set()).discard(None)
         self.progress = None
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        keys = self.sampling_keys(sampling or {}) + self.keep_key(ids)
+        keys = self.sampling_keys(sampling or {}) + self.keep_key(ids) + (f" chat={chat}" if chat else "")
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
@@ -1603,6 +1659,7 @@ class StrataEngine:
                 self.proc.stdin.flush()
             turn_mark("gen_flushed")
         except OSError:                                  # the pipe is gone: the engine died (not the client)
+            self.__dict__["_running"] = False
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
         heard, stall = time.monotonic(), {}               # the last line's time; the stall watchdog's samples
@@ -1724,6 +1781,10 @@ class StrataEngine:
                         if said:
                             print(f"[mantissa] the stopped request ended after {heard - t0:.0f} s", flush=True)
                         break
+            self.__dict__["_running"] = False
+            if chat:                                      # (what the engine holds of it now: saved once it is quiet)
+                last = self.last or {}
+                self.chat_files.answered(chat, int(last.get("prompt_tokens") or 0) + int(last.get("generated") or 0))
 
     # How long, after an ERR, the reader waits for the DONE that may follow it: an engine that prints one does so right
     # after (in the same flush), others print none for most errors - so a short wait, not DRAIN_S.
@@ -1938,6 +1999,14 @@ class StrataEngine:
         wait = float(os.environ.get("MANTISSA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
         try:
+            if self.chat_files is not None:                # the chats not saved yet, before what it holds goes
+                end = time.monotonic() + 3.0
+                if self.__dict__.get("_running") and self.can_stop:
+                    self._send("STOP\n")
+                    while self.__dict__.get("_running") and time.monotonic() < end:
+                        time.sleep(0.02)
+                if not self.__dict__.get("_running") and self.alive():
+                    self.save_chats(self.chat_files.due(0), timeout=10.0)
             # a request in flight ends at its next step first: QUIT alone lets it run to max_tokens before the engine ends
             self._send(*(["STOP\n"] if self.can_stop else []), "QUIT\n")
             end = time.monotonic() + wait
@@ -2984,6 +3053,7 @@ class Service:
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.looked: dict = {}                           # Add a model: the files looked at, by their source (inspect_model)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
+        self.chat_files = None                           # serve/chat_files.py: long chats kept on the SSD (set by main)
         # a MoE of an architecture the engine was not checked on: checked at its first load (serve/arch_check.py's Check,
         # set by main for mantissa-gemma4); arch_refused, the message every request gets once it failed
         self.arch_check = None
@@ -3533,6 +3603,46 @@ class Service:
     def awake_info(self) -> dict:
         """Settings > Chat defaults > Keep the PC awake while it answers: null where the system has no such thing."""
         return {"on": self.awake.on if self.awake.supported else None}
+
+    def set_chat_files(self, value) -> dict:
+        """Settings > Chat defaults > Disk space for chats: whole GB for the long chats kept on the SSD, 0 for none, at
+        once and for every model (serve/chat_files.py)."""
+        if self.chat_files is None:
+            raise ValueError("this server keeps no chats on the disk")
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= chat_files.MAX_GB:
+            raise ValueError(f"send whole GB: 0 for none, up to {chat_files.MAX_GB}")
+        self._save_app_options({**self.app_options(), "chat_disk_gb": value})
+        self.chat_files.set_gb(value)
+        print(f"[mantissa] long chats on the disk: {f'up to {value} GB' if value else 'none'}", flush=True)
+        return self.chat_files_info()
+
+    def chat_files_info(self) -> dict:
+        """The same, as the page reads it: the limit and what the files take now; null where the server keeps none."""
+        return self.chat_files.about() if self.chat_files is not None else {"gb": None}
+
+    def start_chat_saver(self) -> None:
+        """The chats that ended an answer a while ago, saved while nothing runs (StrataEngine.save_chats); a request that
+        comes meanwhile goes first."""
+        if self.chat_files is None or not isinstance(self.engine, StrataEngine):
+            return
+
+        def loop():
+            while True:
+                time.sleep(2.0)
+                try:
+                    self.save_quiet_chats()
+                except Exception as e:  # noqa: BLE001 - tried again later; the thread keeps running
+                    print(f"[mantissa] saving a chat on the disk: {e}", flush=True)
+        threading.Thread(target=loop, daemon=True).start()
+
+    def save_quiet_chats(self) -> None:
+        due = self.chat_files.due()
+        if not due or not self.engine.alive() or not self.fifo.acquire(blocking=False):
+            return
+        try:
+            self.engine.save_chats(due, waiting=self.fifo.waiting)
+        finally:
+            self.fifo.release()
 
     def set_awake(self, on) -> dict:
         if not isinstance(on, bool) or not self.awake.supported:
@@ -4207,11 +4317,13 @@ class Service:
             return bool(self.tune_state and self.tune_state.get("phase") in ("running", "saving", "cancelling"))
 
     def forget_chat(self, chat: str) -> None:
-        """A chat the page deleted: its folder of copies and the answers kept for it go too."""
+        """A chat the page deleted: its folder of copies, the answers kept for it and its file on the SSD go too."""
         jobs_forget_chat(chat)
         if self.workspaces is not None:
             self.workspaces.forget(chat)
         self.previews.forget(chat)
+        if self.chat_files is not None:
+            self.chat_files.forget(chat)
 
     def tuning_now(self) -> dict | None:
         """The tuning running, for the status every page shows: {"left_s": the seconds it still takes (None until its first
@@ -9434,6 +9546,10 @@ def make_handler(svc: Service):
             elif path == "/api/keep-awake":
                 if self._authorized():
                     self._json(200, svc.awake_info())
+            elif path == "/api/chat-files":
+                # Settings > Chat defaults > Disk space for chats: the limit, and what the files take
+                if self._authorized():
+                    self._json(200, svc.chat_files_info())
             elif path == "/api/port":
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
@@ -9663,7 +9779,7 @@ def make_handler(svc: Service):
                         return
                     self._json(200, out)
                     return
-                if path in ("/api/idle-unload", "/api/keep-awake"):
+                if path in ("/api/idle-unload", "/api/keep-awake", "/api/chat-files"):
                     body = self._body()
                     if not self._own_page("this can be changed"):
                         return
@@ -9671,6 +9787,7 @@ def make_handler(svc: Service):
                         req = json.loads(body or b"{}")
                         req = req if isinstance(req, dict) else {}
                         out = (svc.set_idle_unload(req.get("seconds")) if path == "/api/idle-unload" else
+                               svc.set_chat_files(req.get("gb")) if path == "/api/chat-files" else
                                svc.set_awake(req.get("on")))
                     except (TypeError, ValueError, OSError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
@@ -10167,6 +10284,8 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             req["_private"] = req.get("strata_private") is True   # an incognito chat: no transcript, no answer file
+            # (the web app's saved chats: the engine may keep a long one on the SSD, serve/chat_files.py)
+            req["_chat"] = None if req["_private"] else chat_files.name_of(req.get("strata_keep"))
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
             messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False),
@@ -11258,11 +11377,16 @@ def main() -> int:
     if "reasoning_effort" not in cfg and cfg is not own_cfg:   # (the model's own level, whichever engine runs it)
         cfg = dict(cfg, reasoning_effort=mantissa_quants.model_defaults(own_cfg)[1])
     cfg = checked_config_effort(cfg, template, a.engine == "mantissa")
+    kept_chats = None
     if a.engine == "mantissa":
         if not cfg:
             ap.error("--engine mantissa needs --config")
         vision = None
         env = child_env(cfg)
+        # the long chats' files, for the engines that keep them (serve/chat_files.py): a folder for each run config
+        kept_chats = chat_files.ChatFiles(
+            Path(env.get("MANTISSA_CHAT_DIR") or Path(a.config).resolve().with_name("chat-memory")), Path(a.config).stem)
+        env["MANTISSA_CHAT_DIR"] = str(kept_chats.folder)
         learned = learned_experts_env(cfg, a.config, env)   # (the cache starts where the last run's ended)
         if learned:
             env.update(learned)
@@ -11459,6 +11583,12 @@ def main() -> int:
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
             print(f"[mantissa] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
+    if kept_chats is not None:
+        kept_chats.set_gb(chat_files.limit_of(svc.app_options().get("chat_disk_gb")))
+        svc.chat_files = kept_chats
+        if isinstance(engine, StrataEngine):
+            engine.chat_files = kept_chats
+            svc.start_chat_saver()
     svc.awake = Awake.for_this_pc(svc.app_options().get("keep_awake") is not False)
     svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg, chosen=svc.app_options().get("idle_unload_s"))   # (the app's own, beside the config)
     args = [str(x) for x in cfg.get("args") or []]
