@@ -1,0 +1,21 @@
+{
+ "Qwen3.5-2B": ["oneiron-dev/Qwen3.5-2B-DFlash2-GGUF", "dc39f498d096339d82611e52f66f5773bcd85abf", "qwen3.5-2b-dflash2-Q4_K_M.gguf", 217536448, "bd6182a556339c5a60cf61dc4b4d9c75a0a5e4220d4a18e95a5cc04c43ae6a23"],
+ "Qwen3.5-4B": ["oneiron-dev/Qwen3.5-4B-DFlash2-GGUF", "5253639948c42e6aeae90ed58914635125b26ff4", "qwen3.5-4b-dflash2-Q4_K_M.gguf", 464893600, "1f9d639423cf61dc38ced018e6ba37c9549859ef4832240304c506e2a4653636"],
+ "Qwen3.5-9B": ["oneiron-dev/Qwen3.5-9B-DFlash2-GGUF", "74ed82b9dfd41f71328353c169383682bc12c3ed", "qwen3.5-9b-dflash2-Q4_K_M.gguf", 867165920, "8d03710900f76d6d65cd571236931be9e67239cdf32ad5204ba57ee4dfc4ee92"],
+ "Qwen3.8-27B": ["z-lab/Qwen3.8-27B-DFlash2-GGUF", "2d9571f8ce46e151f61c6499c99dee6079e1d610", "Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 1143006816, "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd"],
+ "DeepSeek-R1-0528-Qwen3-8B": ["oneiron-dev/DeepSeek-R1-0528-Qwen3-8B-DFlash2-GGUF", "aff879a34c0bfc8a3299696ad879cacb1aa7e6ab", "deepseek-r1-0528-qwen3-8b-dflash2-5l-Q4_K_M.gguf", 692675648, "2d6cf84bd9ffb002a3d9d86afc0c59e1e66a101345b301d46a5a3750cba3d366"],
+ "Qwen3-4B": ["oneiron-dev/Qwen3-4B-DFlash2-GGUF", "2456dc42ba0eebf327add4caf392bad49d40e860", "qwen3-4b-dflash2-v2-swa-Q4_K_M.gguf", 376295584, "76f01014b876ba451a81c5eadcc45e357ddfad64308e549d26bb5f0383b57928"],
+ "Qwen3-8B": ["Anbeeld/Qwen3-8B-DSpark-GGUF", "8586e87d8ca791bf92ce6397a56187a6caba6111", "Qwen3-8B-DSpark-Q4_K_M.gguf", 1178348640, "f97913c4ae03cabefc13a6a81191f4349bd86fe8ffbc584f3c24b8ceb5ccb4f3"],
+ "Muse-Glimmer-30B": ["z-lab/Muse-Glimmer-30B-DFlash2-GGUF", "880882627431093d99d3b2368efb4a6fcf12d4cb", "Muse-Glimmer-30B-DFlash2-Q4_K_M.gguf", 1645657280, "93dbfb6f88e4645dec1347cf93f9d6fc80b90d413038722385b2a8e53565c949"],
+ "Muse-Glimmer-1.5-30B": ["unsloth/Muse-Glimmer-1.5-30B-GGUF", "3fd47b689ebdc2e160b537717cae869a85e1811a", "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 1883987232, "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9"],
+ "gemma-4-E2B-it": ["unsloth/gemma-4-E2B-it-GGUF", "0314792d7f1f7e229411f620751375812bb9faf2", "MTP/mtp-gemma-4-E2B-it-Q8_0.gguf", 97817664, "9eba819938efccfd6044f8af84e3bbfddc639a2bcf32ebc36420e6a649191919"],
+ "gemma-4-E4B-it": ["unsloth/gemma-4-E4B-it-GGUF", "bfc15c382204943c3a8fff0c750b94ae2364d7a3", "MTP/mtp-gemma-4-E4B-it-Q8_0.gguf", 98653248, "b6a723115efa510d3b3215db1e26790dae84cd08c2134a764f3d194f1f0c3376"],
+ "gemma-4-12b-it": ["unsloth/gemma-4-12b-it-GGUF", "fc034cfff751157913579611efad8462ac1be606", "MTP/mtp-gemma-4-12b-it-Q8_0.gguf", 465109248, "145db9094bc0f85f1701e255a2ed216dcc9800fc8bc8631ad00905b456bd451b"],
+ "gemma-4-31B-it": ["unsloth/gemma-4-31B-it-GGUF", "c1ac76e99d5513b141e8adde7288b85c3f9c32ec", "MTP/mtp-gemma-4-31B-it-Q8_0.gguf", 514687104, "5ae8b0117bed601e8924c6305bd5b0585de361d51f0e77091bcb4252cf1f27de"],
+ "Nanbeige4.3-3B": ["Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF", "45d094369a6b9a069431a3b2dd83dcb8bd4d32fc", "Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf", 513918176, "f6973fb3f00262bf5af11c53a8883038ceecdef25dcd275970edb272fdd00b85"],
+ "MiniCPM5-2B": ["openbmb/MiniCPM5-2B-DSpark-GGUF", "df2740df74af9b3fea2022f8908b6d73e6f0989b", "MiniCPM5-2.6B-DSpark.gguf", 652730240, "57df08640f0534a1aac075d1c8bdacdb2b7e5815da6f4e5cfd39ecac3a3f0c26"],
+ "MiniCPM5-15B-A2.5B": ["openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF", "fbb7871fae0a29ca526185497e6aafe15e024e99", "MiniCPM5-15B-A2.5B-DSpark.gguf", 862445472, "13841d58795d722acfe260b30f8ef2bcd7dfa83709309287d399bb7ecd46df9e"],
+ "LFM3-1.7B": ["LiquidAI/LFM3-1.7B-DFlash2-GGUF", "d061c25fbbc1c516a1e0ff077e0195bf860d2277", "LFM3-1.7B-DFlash2-Q4_K_M.gguf", 206208736, "1cc8d1243dbf03d7c3e11e29293f809db664dc3f54724a3561e2c30373569204"],
+ "LFM2.5-8B-A1B": ["LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF", "7ba04ee5ff05a4baf2681fe5ddda6d736581ccdf", "LFM2.5-8B-A1B-DSpark-Q4_K_M.gguf", 199679840, "017278ec4409671890f2722a690a52dba59f5f02eff604f0c1e79cf52f7c4ae8"],
+ "Llama-3.1-8B-Instruct": ["nerun/Llama-3.1-8B-Instruct-DFlash-GGUF", "daafc73e9a043885c35ef7974c90b818f7fbe35d", "Llama-3.1-8B-Instruct-DFlash-Q4_K_M.gguf", 625968608, "9cd2fbde5c64651d9a506c892e3a6f1f13c66e4a734e140589327915d8e013e4"]
+}

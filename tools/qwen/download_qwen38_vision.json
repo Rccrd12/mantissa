@@ -1,0 +1,15 @@
+{
+ "_": "Qwen3.8-Flash-Next's vision tower (27 blocks, 1152 wide, Qwen3-VL's merger into 2560) as llama.cpp's mmproj, at the root of unsloth's repo, the revision its MTP layer is pinned at (download_qwen38_mtp.json). Every quant of the model reads pictures with it: Qwen4-35B-A3B's gives rows 2048 wide, which this model can't take. \"sha256\" is the Hugging Face API's LFS oid; the file downloaded on 2026-12-31 has it.",
+ "model": "Qwen3.8-Flash-Next",
+ "vision": {
+  "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+  "revision": "d96201194f103c906994f283f504209dc8d2a10c",
+  "folder": "",
+  "files": {
+   "mmproj-F16.gguf": [
+    904004000,
+    "1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980"
+   ]
+  }
+ }
+}

@@ -7,6 +7,7 @@ no network.
 from pathlib import Path
 import json
 import shutil
+import struct
 import sys
 import tempfile
 import types
@@ -33,7 +34,8 @@ GPU = lambda arch, gb, i=0: {"index": i, "name": f"RTX {arch}", "vram_gb": gb, "
 
 def args(**kw):
     base = dict(model=None, qwen_quant=None, family=None, yes=False, context=None, models_dir=None, model_dir=None,
-                no_search=True, download_model=False, port=None, host=None, api_key=None, env=[], inkling_quant=None)
+                no_search=True, download_model=False, port=None, host=None, api_key=None, env=[], inkling_quant=None,
+                no_vision=True)
     return types.SimpleNamespace(**{**base, **kw})
 
 
@@ -181,6 +183,81 @@ class SmallRam(unittest.TestCase):
         with patch.object(mantissa, "mem_gb", return_value=(15.3, 9.0)):
             self.assertEqual(mantissa.inkling_quant(args(yes=True), {}, 4.0), "Gyro-S")
             self.assertEqual(mantissa.inkling_quant(args(yes=True), {"installer": {"quant": "UD-IQ1_S"}}, 4.0), "UD-IQ1_S")
+
+
+class Vision(unittest.TestCase):
+    """By default: the image encoder (unsloth's mmproj-F16.gguf) in <model folder>/vision, the vocabulary file it opens
+    and the config's "vision" entry; without it, text only."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        s = lambda t: struct.pack("<Q", len(t)) + t.encode()   # noqa: E731
+        self.gguf = self.d / "g.gguf"
+        self.gguf.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 1, 5) +
+                              s("general.architecture") + struct.pack("<I", 8) + s("inkling2_loop") +
+                              s("inkling2_loop.block_count") + struct.pack("<II", 4, 24) +
+                              s("tokenizer.ggml.model") + struct.pack("<I", 8) + s("gpt2") +
+                              s("tokenizer.ggml.pre") + struct.pack("<I", 8) + s("inkling2") +
+                              s("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, 2) + s("a") + s("b") +
+                              s("blk.0.ffn_up_exps.weight") + struct.pack("<IQQIQ", 2, 128, 1, 144, 0) + bytes(256))
+
+    def step(self, ready=True, down=True, **kw):
+        got = []
+
+        def offer(a, what, folder, files, m, addon=False):
+            got.append((files, m, addon))
+            if down:
+                files[0].parent.mkdir(parents=True, exist_ok=True)
+                files[0].write_bytes(b"g")
+            return down
+        hf = types.ModuleType("hf_quant")
+        hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
+        hf.tree = lambda repo, sha, opener=None: [{"path": "mmproj-F16.gguf", "size": 639348160, "sha256": "ee" * 32}]
+        with patch.object(mantissa, "vision_encoder_ready", lambda *a: ready), \
+                patch.object(mantissa, "offer_download", offer), patch.object(mantissa, "warn"), \
+                patch.object(mantissa.MI, "whole_gguf", lambda p, *x: None if p.is_file() else "missing"), \
+                patch.dict(sys.modules, {"hf_quant": hf}), patch.object(mantissa, "step"), patch.object(mantissa, "ok"):
+            v = mantissa.inkling_vision_step(args(**{"no_vision": False, **kw}), self.d / "m", self.gguf, {}, self.d)
+        return v, got
+
+    def test_downloaded_with_its_vocabulary(self):
+        from gguf_reader import GGUFFile
+        v, got = self.step()
+        mm, voc = (self.d / "m" / "vision" / n for n in ("mmproj-F16.gguf", "inkling2-vocab.gguf"))
+        self.assertEqual(v, {"exe": str(mantissa.VEXE), "mmproj": str(mm), "model": str(voc), "gpu": True})
+        (files, m, addon), = got
+        self.assertEqual((files, m["repo"], m["revision"], m["files"], addon),
+                         ([mm], "unsloth/Inkling-2-Mini-GGUF", "c0ffee", {"mmproj-F16.gguf": 639348160}, True))
+        # (an architecture and a pre-tokenizer the encoder's llama.cpp knows, the vocabulary as it is, no tensors)
+        g = GGUFFile(voc)
+        self.assertEqual({k: x for k, x in g.metadata.items() if k != "general.name"},
+                         {"general.architecture": "llama", "llama.vocab_size": 2, "tokenizer.ggml.pre": "gpt-4o",
+                          "tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": ["a", "b"]})
+        self.assertEqual((g.tensors, voc.stat().st_size % 32), ([], 0))
+        self.assertEqual(self.step(), (v, []))                                 # (there already: not again)
+
+    def test_text_only(self):
+        self.assertEqual(self.step(no_vision=True), (None, []))
+        self.assertEqual(self.step(ready=False), (None, []))                   # (no encoder: nothing downloaded)
+        self.assertIsNone(self.step(down=False)[0])
+        self.gguf.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))          # (no vocabulary in it)
+        self.assertIsNone(self.step()[0])
+
+    def test_in_the_config(self):
+        """Images switched off on the Models page stay off after a setup again."""
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "ok"), patch.object(mantissa, "step"), \
+                patch.object(mantissa, "write_run_script", lambda p, port: p):
+            write = lambda v: mantissa.write_config_inkling(   # noqa: E731
+                args(), {"index": 0}, Path("g.gguf"), Path("tok"), 65536, Path("models"), Path("models/x"), "UD-Q4_K_XL", v)
+            self.assertNotIn("vision", json.loads(write(None).read_text()))
+            p = write({"mmproj": "p.gguf"})
+            cfg = json.loads(p.read_text())
+            self.assertEqual(cfg["vision"], {"mmproj": "p.gguf"})
+            cfg["vision_off"] = cfg.pop("vision")
+            p.write_text(json.dumps(cfg))
+            cfg = json.loads(write({"mmproj": "p.gguf"}).read_text())
+            self.assertEqual((cfg.get("vision"), cfg["vision_off"]), (None, {"mmproj": "p.gguf"}))
 
 
 class SetUp(unittest.TestCase):

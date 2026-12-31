@@ -182,17 +182,21 @@ QWEN_UNSLOTH = {key: (Q.QWEN4_FOLDERS.get(key, f"Qwen4-35B-A3B-{quant}"), ROOT /
 QWEN_QUANTS = tuple(QWEN_UNSLOTH)      # (the setup's menu, smallest first, and what --qwen-quant takes)
 QWEN_KEYS = QWEN_QUANTS
 # Inkling 2 Mini as unsloth publishes it (the Windows release downloads it; Lumo starts it): where --import-model puts it
-INKLING_DIR, INKLING_FILE, INKLING_MMPROJ = "Inkling-2-Mini", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf"
+INKLING_DIR, INKLING_FILE, INKLING_LUMO_MMPROJ = "Inkling-2-Mini", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf"
 # ... and set up here when its engine is there (Mantissa for Windows: build/mantissa-ik2.exe, compiled for sm_80 on):
 # the GGUF used in place (no pack), its tokenizer written from it, the engine's own settings for the card (its "auto"
-# start, docs/inkling2-mini/ik2-mini-auto.json).  Text only.  The context lives in VRAM: up to 128K under a 24 GB card
-# (mantissa_start.py's limits: 131,072 on 8 GB, 344,064 on 24 GB).
+# start, docs/inkling2-mini/ik2-mini-auto.json), and its image encoder (inkling_vision_step).  The context lives in VRAM:
+# up to 128K under a 24 GB card (mantissa_start.py's limits: 131,072 on 8 GB, 344,064 on 24 GB).
 IK2_EXE = BUILD / ("mantissa-ik2.exe" if WIN else "mantissa-ik2")
 INKLING_REPO = "unsloth/Inkling-2-Mini-GGUF"
 INKLING_SHOWN = "Inkling 2 Mini"
 INKLING_MODEL_NAME = "inkling-2-mini"
 INKLING_IDS = ("inkling-2-mini", "inkling-2", "inkling", "ik2")      # (--model)
 INKLING_GB = 17.6
+# its image encoder (unsloth's at the repo's root) and the vocabulary file it opens (tools/vision_vocab.py).  F16: on the
+# CPU its rows were within 0.15% of the F32 file's, the BF16 one's 0.95%, for the same size and time
+INKLING_MMPROJ, INKLING_MMPROJ_GB = "mmproj-F16.gguf", 0.64
+INKLING_VOCAB = "inkling2-vocab.gguf"
 INKLING_MIN_CC = 80
 INKLING_CONTEXTS = [16384, 32768, 65536, 131072, 262144, 524288, 1048576]   # (every card: the KV rows grow with the chat)
 INKLING_DEFAULT_CONTEXT = 65536
@@ -295,7 +299,7 @@ GEMMA4_KEPT_FLAGS = ("--cache-gb", "--chunk", "--cpu-threads")   # (set on the M
 INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Download", 5: "Download", 6: "Preparing", 8: "Preparing"}
 INKLING_STEPS_IMAGES = {**INKLING_STEPS, 6: "Download", 7: "Download"}   # (7: the image encoder; 6, seconds, not a line
 # of its own between two downloads)
-LLAMA_STEPS = {n: s for n, s in INKLING_STEPS.items() if n != 6}   # (a model on llama.cpp: no tokenizer to write)
+LLAMA_STEPS = {**INKLING_STEPS, 6: "Download"}     # (a model on llama.cpp: no tokenizer to write, 6 is its drafter)
 # Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview: 95B parameters, 7B at work for each token) on its own
 # engine (build/mantissa-nemochonk: src/nemochonk/nemochonk_main.cu): the GGUFs used in place, the tokenizer
 # written from the file, unsloth's MTP head (--mtp) and image encoder beside it (docs/models/mistral-5-nano.md).  Its
@@ -1497,8 +1501,8 @@ def import_catalog(models: Path) -> list:
     # <models>/Inkling-2-Mini where Lumo and the release look; its vision tower only beside it
     cat.append({"label": INKLING_DIR, "rel": f"{INKLING_DIR}/{INKLING_FILE}", "size": None, "sha": [],
                 "names": [INKLING_FILE], "check": "inkling2", "least": 10 * 10**9})
-    cat.append({"label": INKLING_DIR, "rel": f"{INKLING_DIR}/{INKLING_MMPROJ}", "size": None, "sha": [],
-                "names": [INKLING_MMPROJ], "check": "", "least": 10**8, "beside": f"{INKLING_DIR}/{INKLING_FILE}"})
+    cat.append({"label": INKLING_DIR, "rel": f"{INKLING_DIR}/{INKLING_LUMO_MMPROJ}", "size": None, "sha": [],
+                "names": [INKLING_LUMO_MMPROJ], "check": "", "least": 10**8, "beside": f"{INKLING_DIR}/{INKLING_FILE}"})
     return cat
 
 
@@ -1749,10 +1753,11 @@ def linked_downloads(m: dict, d: Path, missing: list) -> dict:
 
 
 def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, extra_gb: float = 0,
-                   addon: bool = False) -> bool:
+                   addon: bool = False, optional: bool = False) -> bool:
     """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
     (or --download-model; or --yes for an addon: a few GB the model already here drafts with, its yes the recommended
-    answer).  False: nothing was downloaded.  In Mantissa's window the question says only what, how
+    answer).  False: nothing was downloaded; after an addon or an optional file the setup goes on without it, and its
+    step says what that means.  In Mantissa's window the question says only what, how
     much (extra_gb: what the setup downloads after it, counted in) and where - the rest goes to the log - and its yes
     is the yes of the setup's downloads after it too."""
     missing = [s for s in shards if file_incomplete(m, s)]
@@ -1811,7 +1816,7 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, 
         say("  You can also run them yourself (or download the files any other way into that folder, or pass")
         say(f"  --gguf-dir <folder with the files>), then run {ME} again.")
     say(f"  Files you downloaded with another program, under any names: {ME} --import-model <their folder> finds them")
-    say("  by size and sha256 and moves them into place.")
+    say("  by size and sha256 and links them into place; nothing is moved.")
     if not curl:
         warn("curl is not installed" + ("" if WIN else " (sudo apt-get install -y curl)") + ": if you say yes, the "
              "same URLs are downloaded with Python instead (also resumable)")
@@ -1822,9 +1827,10 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, 
     if not a.download_model and not (addon and getattr(a, "yes", False)) and not (
             window_download(a, quant, remaining + extra_gb, d, free) if in_window() else
             ask(f"  Download about {remaining:.0f} GB now with these commands? (y/n)", ["y", "n"], "n", False) == "y"):
-        say()
-        say(f"Nothing was downloaded. When the files are in place, run {ME} again "
-            f"({ME} --download-model downloads them without asking).")
+        if not (addon or optional):
+            say()
+            say(f"Nothing was downloaded. When the files are in place, run {ME} again "
+                f"({ME} --download-model downloads them without asking).")
         return False
     d.mkdir(parents=True, exist_ok=True)
     say(f"  Downloading {quant if quant.startswith('the ') else 'the model'} ...")
@@ -2788,7 +2794,7 @@ def choose_family(a, prev: dict, pc: dict) -> str:
                 "The larger model: 35B parameters, reads pictures, contexts up to 1M. Its experts sit in RAM and the "
                 "most used in VRAM."),
                (f"Inkling 2 Mini  {INKLING_GB:.1f} GB", None,
-                "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits in VRAM and it "
+                "The smaller one: a smaller download, reads pictures. On a 24 GB card all of it fits in VRAM and it "
                 "is very fast; on a smaller one its experts sit in RAM.")]
     later = setup_again()
     pick = choose("Which model?", [f"Both run on this PC's GPU. You can set up the other one later with {later}."],
@@ -2809,7 +2815,7 @@ def choose_family3(a, prev: dict, pc: dict) -> str:
         fams.append(("qwen", f"Qwen4-35B-A3B  27-36 GB", "The larger model: 35B parameters, reads pictures, contexts up "
                      "to 1M. Its experts sit in RAM and the most used in VRAM."))
     if IK2_EXE.exists() and inkling_gpu(pc) is not None:
-        fams.append(("ik2", f"Inkling 2 Mini  {INKLING_GB:.1f} GB", "A smaller download, text only here. On a 24 GB "
+        fams.append(("ik2", f"Inkling 2 Mini  {INKLING_GB:.1f} GB", "A smaller download, reads pictures. On a 24 GB "
                      "card all of it fits in VRAM and it is very fast; on a smaller one its experts sit in RAM."))
     fams.append(("gemma4", f"{GEMMA4_SHOWN}  {GEMMA4_GB:.0f} GB", GEMMA4_ABOUT))
     if len(fams) == 1:
@@ -2922,7 +2928,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
             window_anyones(before_q, INKLING_DIR)
         models.append({"id": "ik2", "label": INKLING_SHOWN, "note": None if models else "recommended",
                        "measure": False, "on_pc": here,
-                       "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits "
+                       "about": "The smaller one: a smaller download, reads pictures. On a 24 GB card all of it fits "
                                 "in VRAM and it is very fast; on a smaller one its experts sit in RAM.",
                        "quants": iq, "quant": next((i for i, x in enumerate(iq) if x["id"] == before_q),
                                                    list(INKLING_QUANTS).index(rec_q)),
@@ -3019,10 +3025,10 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
 def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
     """Inkling 2 Mini's steps: the PC (an NVIDIA GPU from sm_80), the context and the folder, its engine
     (build/mantissa-ik2), the GGUF (found on the PC or downloaded after asking: unsloth's UD-Q4_K_XL, used in place),
-    its tokenizer, the config."""
+    its tokenizer, its image encoder, the config."""
     S.model_named(INKLING_SHOWN)
     if in_window():
-        S.UI.plan(INKLING_STEPS)
+        S.UI.plan(INKLING_STEPS if getattr(a, "no_vision", False) else INKLING_STEPS_IMAGES)
     chose = pc is not None
     pc = pc or check_pc(a)                             # 1
     g = inkling_gpu(pc)
@@ -3045,16 +3051,17 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst.get("models_dir") or other.get("models_dir") or N.own_models_dirs(ROOT)[0]))
     if in_window() and not a.models_dir:
-        models = ask_models_dir(models, gb + 1, INKLING_DIR)
+        models = ask_models_dir(models, gb + INKLING_MMPROJ_GB + 1, INKLING_DIR)
     d = models / INKLING_DIR
     ok(f"model folder: {d}")
     short_of("ik2", gb, [g], d)
-    engine_step(a, pc, "mantissa-ik2", g)              # (3), 4
+    llama = engine_step(a, pc, "mantissa-ik2", g)      # (3), 4
     gguf = inkling_model_step(a, d, quant)             # 5
     if gguf is None:
         return None
     tok = inkling_tokenizer_step(any_dir(d, quant), gguf)   # 6
-    return write_config_inkling(a, g, gguf, tok, ctx, models, d, quant)   # 8
+    vision = inkling_vision_step(a, d, gguf, pc, llama)   # 7
+    return write_config_inkling(a, g, gguf, tok, ctx, models, d, quant, vision)   # 8
 
 
 def inkling_id(quant: str) -> str:
@@ -3260,6 +3267,42 @@ def inkling_tokenizer_step(d: Path, gguf: Path) -> Path:
     return tok / "tokenizer"
 
 
+def inkling_vision_form() -> dict:
+    """Inkling 2 Mini's image encoder (unsloth's mmproj-F16.gguf at the repo's root) as offer_download's form."""
+    return dict(root_form(INKLING_REPO, INKLING_MMPROJ, f"{INKLING_SHOWN}'s image encoder (it lets the model read "
+                                                        "pictures)", INKLING_MMPROJ_GB), format="mmproj")
+
+
+def inkling_vision_step(a, d: Path, gguf: Path, pc: dict, llama: Path) -> dict | None:
+    """Step 7 (--no-vision: text only): the config's "vision" entry - mantissa-vision with unsloth's mmproj-F16.gguf and
+    the vocabulary file tools/vision_vocab.py writes from the GGUF (the encoder's llama.cpp doesn't know the
+    architecture) - or None (text only, said why).  On the GPU while a picture is read, in memory the expert cache lends
+    it, else on the CPU: the server sees which (serve/server.py's vision_before and vision_after)."""
+    if getattr(a, "no_vision", False):
+        return None
+    step(7, "images (the vision encoder)")
+    if not vision_encoder_ready(a, pc, read_json(STAMP), llama):
+        return None
+    vd = d / "vision"
+    f, voc = vd / INKLING_MMPROJ, vd / INKLING_VOCAB
+    if MI.whole_gguf(f) is not None:
+        if not offer_download(a, f"the image encoder ({INKLING_MMPROJ_GB:.1f} GB)", vd, [f], inkling_vision_form(),
+                              addon=True):
+            warn(f"the image encoder was not downloaded: the model reads text only ({ME} --setup asks again)")
+            return None
+        if MI.whole_gguf(f) is not None:
+            fail(f"{f} is not whole after the download", "run the setup again: it continues")
+    if MI.whole_gguf(voc) is not None:
+        try:
+            import vision_vocab
+            vision_vocab.write_as_llama(gguf, voc, "gpt-4o")   # (Inkling 2's own pre-tokenizer splits as gpt-4o's)
+        except (OSError, ValueError) as e:
+            warn(f"the image encoder's vocabulary file could not be written ({e}): the model reads text only")
+            return None
+    ok(f"pictures: ON - the vision encoder {VEXE.name} with {f.name}; it starts only when a picture arrives")
+    return {"exe": str(VEXE), "mmproj": str(f), "model": str(voc), "gpu": True}
+
+
 def quant_config(stem: str, quant: str) -> tuple:
     """(the config a setup of `quant` writes, what the config before says): one config a quant, so a second quant of a
     model doesn't take the first one's place - `stem`.json for the first set up and while it runs that quant,
@@ -3281,7 +3324,7 @@ def quant_config(stem: str, quant: str) -> tuple:
 
 
 def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
-                         quant: str = INKLING_QUANT) -> Path:
+                         quant: str = INKLING_QUANT, vision: dict | None = None) -> Path:
     """mantissa-inkling-2-mini.json (and its start script), one for each quant (quant_config): the engine with its own
     settings for the card, the context, the GPU; what the config before says that this setup does not ask (the server's
     address and key, engine settings set by hand) kept."""
@@ -3293,6 +3336,8 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     cfg = {"exe": str(IK2_EXE), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": INKLING_MODEL_NAME, "gpu": [g["index"]],
            "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
+    if vision:                                         # (Images switched off on the Models page stays off)
+        cfg["vision_off" if old.get("vision_off") and not old.get("vision") else "vision"] = vision
     keep_args(list(old.get("args") or []), cfg["args"], ("--parallel",))   # (the Models page's Answers at once)
     keep_server_settings(cfg, old, a)
     port = cfg["port"]
@@ -3690,18 +3735,22 @@ def gemma4_tokenizer_step(d: Path, gguf: Path) -> Path:
     return tok / "tokenizer"
 
 
-def gemma4_root_form(name: str, about: str, gb: float) -> dict:
-    """A file at the root of Gemma 4's repo (its MTP drafter, its vision tower) as offer_download's form: its bytes and
+def root_form(repo: str, name: str, about: str, gb: float) -> dict:
+    """A file at the root of a model's repo (a drafter, an image encoder) as offer_download's form: its bytes and
     sha256 from Hugging Face's API at the repo's commit, else the file at the repo's head, checked by its own header."""
     try:
         import hf_quant
-        sha = hf_quant.commit(GEMMA4_REPO)
-        f = next(x for x in hf_quant.tree(GEMMA4_REPO, sha) if x["path"] == name and x.get("sha256"))
-        return {"about": about, "repo": GEMMA4_REPO, "revision": sha, "folder": "", "files": {name: f["size"]},
+        sha = hf_quant.commit(repo)
+        f = next(x for x in hf_quant.tree(repo, sha) if x["path"] == name and x.get("sha256"))
+        return {"about": about, "repo": repo, "revision": sha, "folder": "", "files": {name: f["size"]},
                 "sha256": {name: f["sha256"]}, "download_gb": f["size"] / 1e9}
     except Exception:  # noqa: BLE001 - (no network, an API change: the file by its own header)
-        return {"about": about, "repo": GEMMA4_REPO, "revision": "main", "folder": "", "file": name, "shards": 1,
+        return {"about": about, "repo": repo, "revision": "main", "folder": "", "file": name, "shards": 1,
                 "sha256": {}, "download_gb": gb}
+
+
+def gemma4_root_form(name: str, about: str, gb: float) -> dict:
+    return root_form(GEMMA4_REPO, name, about, gb)
 
 
 def gemma4_mtp_step(a, d: Path) -> Path | None:
@@ -3714,7 +3763,7 @@ def gemma4_mtp_step(a, d: Path) -> Path | None:
     f = d / GEMMA4_MTP
     if MI.whole_gguf(f) is not None:
         m = gemma4_root_form(GEMMA4_MTP, f"{GEMMA4_SHOWN}'s MTP drafter (unsloth's Q8_0)", GEMMA4_MTP_GB)
-        if not offer_download(a, f"its MTP drafter ({GEMMA4_MTP_GB:.1f} GB)", d, [f], m):
+        if not offer_download(a, f"its MTP drafter ({GEMMA4_MTP_GB:.1f} GB)", d, [f], m, optional=True):
             warn("the MTP drafter was not downloaded: the model answers without it (the setup asks again)")
             return None
         if MI.whole_gguf(f) is not None:
@@ -3760,7 +3809,7 @@ def gemma4_vision_step(a, d: Path, gguf: Path, pc: dict | None = None, llama: Pa
     f = vd / GEMMA4_MMPROJ
     if MI.whole_gguf(f) is not None:
         m = gemma4_vision_form()
-        if not offer_download(a, f"the vision tower ({GEMMA4_MMPROJ_GB:.1f} GB)", vd, [f], m):
+        if not offer_download(a, f"the vision tower ({GEMMA4_MMPROJ_GB:.1f} GB)", vd, [f], m, optional=True):
             warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup asks again)")
             return None
         if MI.whole_gguf(f) is not None:
@@ -3882,16 +3931,7 @@ def mistral5_form(quant: str) -> dict:
 
 
 def mistral5_root_form(name: str, about: str, gb: float) -> dict:
-    """A file at the root of the repo (the MTP head, the image encoder) as offer_download's form (gemma4_root_form's)."""
-    try:
-        import hf_quant
-        sha = hf_quant.commit(MISTRAL5_REPO)
-        f = next(x for x in hf_quant.tree(MISTRAL5_REPO, sha) if x["path"] == name and x.get("sha256"))
-        return {"about": about, "repo": MISTRAL5_REPO, "revision": sha, "folder": "", "files": {name: f["size"]},
-                "sha256": {name: f["sha256"]}, "download_gb": f["size"] / 1e9}
-    except Exception:  # noqa: BLE001 - (no network, an API change: the file by its own header)
-        return {"about": about, "repo": MISTRAL5_REPO, "revision": "main", "folder": "", "file": name, "shards": 1,
-                "sha256": {}, "download_gb": gb}
+    return root_form(MISTRAL5_REPO, name, about, gb)
 
 
 def mistral5_whole(p: Path) -> bool:
@@ -4327,7 +4367,7 @@ def any_option_args(a, ap) -> None:
 #   * another mixture-of-experts model the MoE engine composes (mantissa-gemma4: qwen3moe and deepseek2 checked against
 #     llama.cpp, any other of its blocks with --arch-untested): set_up_moe below - downloaded pinned to the repository's
 #     commit and checked by sha256 (or used where it is), its tokenizer and chat template written from it, a config of its
-#     own, mantissa-<model>-<quant>.json; text only and without a drafter, not measured by Mantissa;
+#     own, mantissa-<model>-<quant>.json; text only, with the model's own MTP drafter where there is one (moe_mtp_step), not measured by Mantissa;
 #   * every other model llama.cpp runs (dense ones among them): the same set_up_moe, on llama.cpp's own release
 #     (tools/llamacpp.py: downloaded once into build-llama/), which reads the tokenizer and the template itself;
 #   * anything else: the setup stops, saying what is missing.
@@ -4523,6 +4563,81 @@ def llama_vision_step(a, v: dict, d: Path, gguf: Path) -> dict | None:
     return {"mmproj": str(f)}
 
 
+def moe_mtp_step(a, d: Path, gguf: Path, old: dict) -> list:
+    """(Step 5, after the model) The drafter of a model the MoE engine runs, as its --mtp-nextn arguments: its GGUF's own MTP
+    layer (none: the engine takes it), or the GGUF of the layer alone that the config has, or that is beside the model, or
+    the checked download (tools/moe_mtp.py): with a model added now, or after a --drafting on - one set up without it finds
+    it on the Models page.  Switched off there: kept off."""
+    import moe_mtp
+    old_args = [str(x) for x in old.get("args") or []]
+    had = old_args[old_args.index("--mtp-nextn") + 1] if "--mtp-nextn" in old_args[:-1] else None
+    want = getattr(a, "drafting", None)
+    off = want == "off" or (want != "on" and had == "0")
+    m = moe_mtp.look(gguf)
+    if m is None or m["mtp"] is not None:
+        return ["--mtp-nextn", "0"] if off else []
+    f = next((Path(x) for x in (had, old.get("mtp_nextn_off")) if x not in (None, "0", "1") and Path(x).is_file()), None)
+    f = f or moe_mtp.beside(m, gguf.parent, d)
+    if f is None and not off and (want == "on" or not old) and (form := moe_mtp.published(m)):
+        f = d / next(iter(form["files"]))
+        if file_incomplete(form, f):
+            if moe_mtp.gone(form):
+                warn(f"{form['repo']} is not on Hugging Face any more: the model answers without its MTP drafter")
+                return []
+            if not offer_download(a, f"the MTP drafter ({form['download_gb']:.0f} GB)", d, [f], form, addon=True):
+                warn("the MTP drafter was not downloaded: the model answers without it (the Models page downloads it)")
+                return []
+    if f is None:
+        return []
+    if off:
+        old["mtp_nextn_off"] = str(f)                  # (kept, so Drafting can be switched on again)
+        return ["--mtp-nextn", "0"]
+    ok(f"drafter: {f.name}, on (the Models page turns it off)")
+    return ["--mtp-nextn", str(f)]
+
+
+def llama_drafter_step(a, v: dict, d: Path, gguf: Path) -> str | None:
+    """Step 6 for a model on llama.cpp (--drafting off: none): the drafter that makes its answers faster
+    (tools/llama_drafter.py) - beside the GGUF on this PC, else downloaded into <model folder>/drafter - as the config's
+    "drafter"; None: it has none, or its own file drafts."""
+    if getattr(a, "drafting", None) == "off" or EC.drafts_with({"args": ["--model", str(gguf)]}):
+        return None
+    import llama_drafter as LD
+    from gguf_reader import GGUFFile
+    try:
+        md = GGUFFile(gguf).metadata
+    except Exception:  # noqa: BLE001 - a header it can't read
+        return None
+    f = LD.in_folder(gguf.parent, md, LD.whole(gguf)) if v.get("path") else None
+    f = f or LD.in_folder(d / "drafter", md, LD.whole(gguf))   # (one downloaded before)
+    if f is not None and MI.whole_gguf(f) is None:
+        step(6, "the drafter")
+        ok(f"drafting: ON - {f.name}, used where it is")
+        return str(f)
+    try:
+        at = None
+        if v.get("repo"):
+            sha = LD.hf_quant.commit(v["repo"])
+            at = LD.in_repo(v["repo"], sha, LD.hf_quant.tree(v["repo"], sha), md, LD.whole(gguf))
+        at = at or LD.known(md, gguf.name)
+    except (OSError, ValueError, SystemExit) as e:
+        warn(f"a drafter could not be looked for ({e}): the model answers without one ({ME} --setup asks again)")
+        return None
+    if at is None:
+        return None
+    step(6, "the drafter")
+    folder, _, name = at["path"].rpartition("/")
+    f = d / "drafter" / name
+    form = {"about": f"{v['file_name']}'s drafter (it makes its answers faster)", "repo": at["repo"], "revision": at["revision"],
+            "folder": folder, "files": {name: at["size"]}, "sha256": {name: at["sha256"]}, "download_gb": at["size"] / 1e9,
+            "format": "drafter", **({"gated": True} if v.get("gated") and at["repo"] == v["repo"] else {})}
+    if file_incomplete(form, f) and not offer_download(a, f"the drafter ({at['size'] / 1e9:.1f} GB)", d / "drafter", [f], form, addon=True):
+        warn(f"the drafter was not downloaded: the model answers without one ({ME} --setup asks again)")
+        return None
+    ok(f"drafting: ON - {name}")
+    return str(f)
+
+
 def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
     """Another mixture-of-experts model (--add-model, MOE_SOURCE): the PC (an NVIDIA GPU from the RTX 20 series, as Gemma
     4's engine), the context (up to what it was trained for) and the folder, the engine (build/mantissa-gemma4), the
@@ -4589,10 +4704,12 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
         files = sorted(form["files"])
         shards = [d / n for n in files]
         if any(file_incomplete(form, s) for s in shards):
-            if not offer_download(a, f"{name} {v['quant']} ({form['download_gb']:.0f} GB)", d, shards, form):
+            more = 0 if old or getattr(a, "drafting", None) == "off" else float(v.get("drafter_gb") or 0)
+            if not offer_download(a, f"{name} {v['quant']} ({form['download_gb']:.0f} GB)", d, shards, form, extra_gb=more):
                 return None
         gguf = shards[0]
         ok(f"{name}: {sum(s.stat().st_size for s in shards) / 1e9:.1f} GB" + ("" if in_window() else f" in {d}"))
+    draft = [] if on_llama else moe_mtp_step(a, d, gguf, old)
     tok = d / "tokenizer"
     if not on_llama:
         step(6, "the tokenizer")                       # 6
@@ -4607,15 +4724,19 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
             stamp_pack(d, shards)
     if not on_llama:
         ok("tokenizer: written from the model file")
+    drafter = llama_drafter_step(a, v, d, gguf) if on_llama else None   # 6
     vision = llama_vision_step(a, v, d, gguf) if on_llama else None   # 7
     step(8, "the configuration" if in_window() else "the configuration and the start script")   # 8
     port = a.port or old.get("port") or 8080
     args = ["--model", str(gguf), "--max-context", str(ctx)] + (["--arch-untested"] if v.get("untested") else [])
     if on_llama:                                       # (the Models page's engine settings, and those written by hand, kept)
         args += EC.without(old_args, "--model", "--max-context") if Q.family_of(old) == "llama" else []
+        if getattr(a, "drafting", None) in ("on", "off"):
+            args = EC.without(args, EC.SPEC) + ([EC.SPEC, EC.SPEC_OFF] if a.drafting == "off" else [])
     for f in () if on_llama else GEMMA4_KEPT_FLAGS:
         if f in old_args[:-1]:
             args += [f, old_args[old_args.index(f) + 1]]
+    args += draft
     sampling = moe_sampling(gguf, v["family"])
     notes = {k: inst[k] for k in ("tuned", "no_auto_tune")                       # (what its tuning found)
              if k in inst and inst.get("family") == v["family"]}
@@ -4632,6 +4753,10 @@ def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Pa
                "sampling": sampling, "port": port}
         if vision:                                      # (Images switched off on the Models page stays off)
             cfg["vision_off" if old.get("vision_off") and not old.get("vision") else "vision"] = vision
+        if drafter or old.get("drafter"):               # (Drafting switched off keeps it for when it's on again)
+            cfg["drafter"] = drafter or old["drafter"]
+    if draft == ["--mtp-nextn", "0"] and old.get("mtp_nextn_off"):
+        cfg["mtp_nextn_off"] = old["mtp_nextn_off"]
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if (old.get(k) if old.get(k) is not None else (before or {}).get(k)) is not None:
             cfg[k] = old.get(k) if old.get(k) is not None else before[k]
@@ -5660,12 +5785,16 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
 
 
 def qwen_vision_model(quant: str = QWEN4) -> dict | None:
-    """The model's vision tower as offer_download's form (its manifest's "vision": llama.cpp's mmproj of it), or None
-    when the manifest names none."""
-    man = read_json(QWEN_UNSLOTH[quant][1]).get("vision") or {}
+    """The model's vision tower as offer_download's form (its manifest's "vision": llama.cpp's mmproj of it; another model
+    of the engine: Q.QWEN_VISION_MANIFESTS's), or None when there is none for it."""
+    of = read_json(QWEN_UNSLOTH[quant][1])
+    model = of.get("model") or Q.QWEN4_NAME
+    if model in Q.QWEN_VISION_MANIFESTS:               # (a manifest written before it had one says none)
+        of = read_json(ROOT / "tools" / "qwen" / Q.QWEN_VISION_MANIFESTS[model])
+    man = of.get("vision") or {}
     if not man.get("files") or not man.get("repo") or not man.get("revision"):
         return None
-    return {"about": "Qwen4-35B-A3B's vision tower (it lets the model read pictures): llama.cpp's mmproj of it",
+    return {"about": f"{model}'s vision tower (it lets the model read pictures): llama.cpp's mmproj of it",
             "format": "mmproj",
             "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
             "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
@@ -5710,7 +5839,8 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
     for f in files:
         if models is not None and file_incomplete(m, f):
             link_published(f, m["files"][f.name], m["sha256"][f.name], qwen_places(models, f"vision/{f.name}"))
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the vision tower", vd, files, m):
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the vision tower", vd, files, m,
+                                                                      optional=True):
         warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup asks again)")
         return None
     for f in files:                                    # (offer_download checked the ones it fetched; these too)
@@ -5913,7 +6043,8 @@ def qwen_ngram_step(a, models: Path, shard2: Path, old: dict) -> Path:
     dd = models / "ngram"
     files = [dd / n for n in m["files"]]
     find_on_pc(a, [(f, m) for f in files])
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the Q8_0 n-gram table", dd, files, m):
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the Q8_0 n-gram table", dd, files, m,
+                                                                      optional=True):
         warn(f"the Q8_0 n-gram table was not downloaded: it stays IQ4_NL ({ME} --setup --ngram-table q8_0 asks again)")
         return shard2
     for f in files:
@@ -6164,7 +6295,8 @@ def qwen_external(repo: str, quant: str) -> str:
         "_": f"{model} as {org} publishes it ({repo}, {hit}), read by the setup from the Hugging Face API (at "
              f"{m['revision']}; each sha256 the file's LFS oid) and its header checked by tools/hf_quant.py: not made by "
              "unsloth, not tried by Mantissa.  The n-gram table: the file that holds it.  " +
-             ("The vision tower: unsloth's." if qwen4 else "Its own model on the Qwen4 engine: no image encoder."),
+             ("The vision tower: unsloth's." if qwen4 or model in Q.QWEN_VISION_MANIFESTS else
+              "Its own model on the Qwen4 engine: no image encoder."),
         "key": key, "external": True, "publisher": org, "variant": variant,
         "name": folder, "model": model, "quant": hit, "repo": repo,
         "revision": m["revision"], "folder": m.get("folder", ""), **({"gated": True} if gated else {}),
@@ -6232,7 +6364,8 @@ def qwen_local(gguf: str) -> str:
     return write_external(key, {
         "_": f"{model} in a GGUF on this PC ({first}), its header checked by tools/hf_quant.py and its sha256 read "
              "by the setup: not made by unsloth, not tried by Mantissa.  " +
-             ("The vision tower: unsloth's." if qwen4 else "Its own model on the Qwen4 engine: no image encoder."),
+             ("The vision tower: unsloth's." if qwen4 or model in Q.QWEN_VISION_MANIFESTS else
+              "Its own model on the Qwen4 engine: no image encoder."),
         "key": key, "external": True, "publisher": "local", "variant": "", "local": str(first.parent),
         **({} if qwen4 else {"shape": {"layers": c.get("layers"), "experts": c.get("experts")},
                              "context_trained": c.get("context_trained")}),
@@ -6288,7 +6421,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     quant = choose_qwen_quant(a, prev, total, card_gib if card_gib > 0 else vram)
     m = qwen_entry(quant)
     # (another model of the Qwen4 engine, Qwen3.8-Flash-Next: its own config, drafter and contexts; Qwen4's DFlash 2
-    #  drafter, image encoder, language correction and Q8_0 n-gram table are Qwen4's alone)
+    #  drafter, language correction and Q8_0 n-gram table are Qwen4's alone)
     qwen4 = m["model"] == Q.QWEN4_NAME
     if vram + total < m["memory_gb"]:
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{m['memory_gb']:.0f} GB that hold all of its "
@@ -6299,8 +6432,8 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
            + (f" ({m['license']})" if m.get("license") else ""))
         warn(EXTERNAL_NOTE)
     else:
-        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
-           "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
+        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - {m['publisher']}'s GGUF of {m['model']}"
+           + (f", {m['license']}" if m.get("license") else ""))
     rec = tier["context"]
     card = min(g["vram_gb"] for g in pc["gpus"])
     contexts = [c for c in QWEN4_CONTEXTS if qwen4 or not m.get("context_trained") or c <= m["context_trained"]]
@@ -6341,7 +6474,8 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     old = read_json(ROOT / f"{Q.config_stem('qwen', quant)}.json")
     langfix = qwen_langfix_step(a, models, old) if qwen4 else None
     ngram = qwen_ngram_step(a, models, d / m["ngram"], old) if qwen4 else d / m["ngram"]
-    vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant) if qwen4 else None   # 7
+    vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant) \
+        if qwen4 or qwen_vision_model(quant) else None   # 7
     # (the Models page's download: the config of the same model kept - Qwen4's, maybe the one running now)
     keep = next((c for c in configs() if config_family(read_json(c)) == "qwen" and
                  (read_json(c).get("model_name") or QWEN4_MODEL_NAME) == QWEN_UNSLOTH[quant][2]), None) \
@@ -6449,6 +6583,8 @@ def model_option(a) -> str | None:
 def main() -> int:
     N.alias_env(os.environ)   # (MANTISSA_* settings under the names the code and the engines read, for all it starts)
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
+    from serve.update import utf8_output
+    utf8_output()             # (the server zip's, read by another program or from a file)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
@@ -6581,7 +6717,8 @@ def main() -> int:
     ap.add_argument("--drafting", choices=("measure", "on", "off"),
                     help="the MTP drafter: measure = the speed calibration keeps it only if it is faster on this PC "
                          "(the default with --yes; asked otherwise), on = draft with it, off = without it - both skip "
-                         "the measuring.  Gemma 4: its MTP drafter is downloaded and on unless off")
+                         "the measuring.  Gemma 4, and the models on llama.cpp: their drafter is downloaded and on "
+                         "unless off")
     ap.add_argument("--no-speed-calibration", action="store_true",
                     help="the same as --drafting on: draft with the drafter without measuring it")
     ap.add_argument("--config", type=Path, help="the installed JSON config to start (its run-mantissa-<model>.sh does), or "

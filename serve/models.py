@@ -63,10 +63,11 @@ MISTRAL5_KEYS = ("context", "images", "gpus", "env", "draft", "cpu_threads")   #
 
 # ------------------------------------------------------------------ the engine's arguments
 def llama_args(cfg: dict) -> list:
-    """What llama.cpp starts with: the config's arguments, its drafter and the model's image encoder, when it is here."""
+    """What llama.cpp starts with: the config's arguments, its drafting and the model's image encoder, when it is here."""
     cfg = engine_choice.running(cfg)
     mm = str((cfg.get("vision") or {}).get("mmproj") or "")
-    return [str(a) for a in cfg.get("args") or []] + engine_choice.drafter_args(cfg) + (["--mmproj", mm] if mm and Path(mm).is_file() else [])
+    args, drafting = engine_choice.split_drafting(cfg)
+    return args + drafting + (["--mmproj", mm] if mm and Path(mm).is_file() else [])
 
 
 def flag(args: list, name: str, default=None):
@@ -281,11 +282,12 @@ def engines(cfg: dict) -> dict | None:
     mine = cfg.get(engine_choice.KEY)
     own = {k: v for k, v in cfg.items() if k != engine_choice.KEY}
     s, why = settings_of(own), engine_choice.why_not(cfg)
-    there = {"draft": "none", "images": s["images"]}
+    drafts = None if why else engine_choice.drafts_with(engine_choice.running(cfg))
+    there = {"draft": drafts or "none", "images": s["images"]}
     if isinstance(mine, dict):
-        there = {"draft": llama_settings.read(mine.get("args"))["draft"], "images": bool(mine.get("images"))}
+        there = {"draft": llama_settings.read(mine.get("args"), drafts)["draft"], "images": bool(mine.get("images"))}
     return {"mantissa": {"why": None, "draft": _choices(own)["draft"], "now": {"draft": s.get("draft"), "images": s["images"]}},
-            "llama": {"why": why, "draft": ["mtp", "none"] if not why and engine_choice.can_draft(cfg) else [], "now": there}}
+            "llama": {"why": why, "draft": [drafts, "none"] if drafts else [], "now": there}}
 
 
 def own_mtp(cfg: dict) -> bool | None:
@@ -302,10 +304,37 @@ def own_mtp(cfg: dict) -> bool | None:
     return v != "0"
 
 
+_layers: dict = {}
+
+
+def mtp_to_get(cfg: dict) -> dict | None:
+    """The MTP layer a model on the MoE engine can still be given, where its GGUF has none (tools/moe_mtp.py): {"gb",
+    "here" (its file is beside the model: nothing to download)}, or None."""
+    gguf = flag(cfg.get("args") or [], "--model")
+    if family(cfg) != "moe" or not gguf or own_mtp(cfg) is not None:
+        return None
+    try:
+        st = Path(gguf).stat()
+        key = (gguf, st.st_size, st.st_mtime_ns)
+        if key not in _layers:
+            import moe_mtp
+            _layers[key] = moe_mtp.look(Path(gguf))
+        m = _layers[key]
+        if m is None:
+            return None
+        import moe_mtp
+        f, there = moe_mtp.beside(m, Path(gguf).parent, model_folder(cfg) or Path(gguf).parent), moe_mtp.published(m)
+        gb = f.stat().st_size / 1e9 if f else there["download_gb"] if there else None
+        return None if gb is None else {"gb": gb, "here": f is not None}
+    except Exception:  # noqa: BLE001 - a nicety: the model is shown without a drafter
+        return None
+
+
 def _choices(cfg: dict) -> dict:
     if family(cfg) == "llama":
         images = bool(cfg.get("vision") or cfg.get("vision_off"))
-        return {"draft": ["mtp", "none"] if engine_choice.can_draft(cfg) else [], "images": images, "text_only": not images,
+        drafts = engine_choice.drafts_with(cfg)
+        return {"draft": [drafts, "none"] if drafts else [], "images": images, "text_only": not images,
                 "experts": bool((engine_choice.header(cfg) or {}).get("experts"))}
     if family(cfg) == "qwen":                          # (images: the setup's mantissa-vision entry, on or kept off)
         df, mtp = qwen_dflash2(cfg) is not None, qwen_mtp(cfg) is not None
@@ -337,7 +366,7 @@ def settings_of(cfg: dict) -> dict:
                    low_memory=str(mantissa_names.lookup(env, "MANTISSA_SPILL") or "0").strip() not in ("", "0"))
         return out
     if engine(cfg) == "llama":
-        out.update(images=bool(cfg.get("vision")), **llama_settings.read(args))
+        out.update(images=bool(cfg.get("vision")), **llama_settings.read(args, engine_choice.drafts_with(cfg)))
         return out
     if engine(cfg) == "mistral5":                       # (mantissa-nemochonk: its other settings are its env's)
         out.update(images=bool(cfg.get("vision")), draft="mtp" if flag(args, "--mtp") else "none",
@@ -445,7 +474,8 @@ def apply(cfg: dict, settings: dict) -> dict:
     elif not s.get("images") and out.get("vision"):
         out["vision_off"] = out.pop("vision")           # (kept, so Images can be switched on again)
     if fam == "llama":
-        out["args"] = llama_settings.write(args, s, llama_settings.read(args), "mtp" in can["draft"], _num)
+        drafts = engine_choice.drafts_with(cfg)
+        out["args"] = llama_settings.write(args, s, llama_settings.read(args, drafts), drafts, _num)
         return out
     if fam == "qwen":
         if s.get("draft") not in can["draft"]:
@@ -660,6 +690,8 @@ def parts(cfg: dict) -> dict:
     else:
         model = sum(_size(p) for p in own)
     block = next((v for v in (flag(a, "--dflash2") for a in (args, cfg.get("dflash2_off") or [])) if v), None)
+    if cfg.get("drafter") and engine_choice.drafter_kind(mtp) == engine_choice.DFLASH:
+        block, mtp = mtp, None
     return {"model": model or None, "mtp": _size(mtp) or None if mtp is not None else None,
             "dflash2": _size(Path(block)) or None if block else None,
             "images": _size(images) or None if images is not None else None}
@@ -676,8 +708,9 @@ def weights_id(cfg: dict) -> str | None:
     return f"{Path(gguf).name}:{sum(_size(p) for p in gguf_parts(Path(gguf)))}" if gguf else None
 
 
-# the engines whose MTP drafter and image encoder are files beside the model, the same ones for every quant of it
-SHARED_PARTS = ("gemma4", "mistral5")
+# the engines whose MTP drafter and image encoder are files beside the model, the same ones for every quant of it (Inkling:
+# the encoder alone, its drafter is given by hand)
+SHARED_PARTS = ("gemma4", "mistral5", "ik2")
 
 
 def with_shared_parts(cfg: dict, root: Path) -> dict:
@@ -692,7 +725,8 @@ def with_shared_parts(cfg: dict, root: Path) -> dict:
         if family(c) != family(cfg) or c.get("model_name") != cfg.get("model_name"):
             continue
         mtp, v = drafter_of(c), c.get("vision") or c.get("vision_off")
-        if not (flag(out.get("args") or [], "--mtp") or out.get("mtp_off")) and mtp is not None and mtp.is_file():
+        if family(cfg) != "ik2" and not (flag(out.get("args") or [], "--mtp") or out.get("mtp_off")) \
+                and mtp is not None and mtp.is_file():
             out = {**out, "mtp_off": str(mtp)}
         if not (out.get("vision") or out.get("vision_off")) and isinstance(v, dict) and Path(str(v.get("mmproj"))).is_file():
             v, gguf = dict(v), flag(out.get("args") or [], "--model")
@@ -780,6 +814,7 @@ def describe(path: Path, running: str | None) -> dict:
             "port": cfg.get("port"), "script": script, "folder": str(folder) if folder else None,
             "size": folder_size(cfg), "parts": parts(cfg), "weights": weights_id(cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
+            "mtp": mtp_to_get(cfg) if why is None and inst.get("written") else None,
             "contexts": [c for c in QWEN_CONTEXTS if c <= (rng["trained"] or c)] if engine(cfg) == "qwen" else CONTEXTS,
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
@@ -984,12 +1019,16 @@ def _within(p: Path, d: Path) -> bool:
 
 
 def drafter_of(cfg: dict) -> Path | None:
-    """The drafter file a config drafts with outside a pack: Inkling's --draft, Gemma 4's and Mistral 5 Nano's --mtp
-    (or their "mtp_off", while Drafting is off).  Qwen's --mtp is a folder of its pack: not this."""
+    """The drafter file a config drafts with outside a pack: Inkling's --draft, Gemma 4's and Mistral 5 Nano's --mtp,
+    another model's --mtp-nextn (or their "mtp_off" and "mtp_nextn_off", while Drafting is off), llama.cpp's "drafter".  Qwen's
+    --mtp is a folder of its pack: not this."""
     args = cfg.get("args") or []
-    p = flag(args, "--draft")
+    p = flag(args, "--draft") or cfg.get("drafter")
     if not p and not flag(args, "--pack"):
         p = flag(args, "--mtp") or cfg.get("mtp_off")
+        if not p:
+            own = flag(args, "--mtp-nextn")
+            p = own if own not in (None, "0", "1") else cfg.get("mtp_nextn_off")
     return Path(p) if isinstance(p, str) and p else None
 
 

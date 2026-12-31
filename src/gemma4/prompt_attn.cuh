@@ -160,29 +160,49 @@ __global__ void __launch_bounds__(D / 2, D == 256 ? 3 : 1)
     }
     const int steps = hi >= lo ? (hi - lo) / CH + 1 : 0, slot0 = lo % ring;
 
-    // this warp's dims of the queries: rows 16 m + gid and + 8, as the products' A
-    auto frag = [&](const RowsIn& from, int m, int d0, uint32_t* fh, uint32_t* fl) {
+    // this warp's dims of the queries: rows 16 m + gid and + 8, as the products' A.  All of them asked of the memory before
+    // the first is waited for: one at a time they took a decode pass longer than its keys
+    const bool rope_warp = DR > 0 && warp < DR / 16;
+    float2 qx[2][4][4], rx[2][4];
+    auto fetch = [&](const RowsIn& from, int m, int d0, auto&& each) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int r = 16 * m + gid + 8 * j, t = min(r / hb, nt - 1);   // (past the last token: zeros, below)
+            const float* x = from.p + (size_t) (t0 + t) * from.tok + (size_t) (h0 + r % hb) * from.head + d0 + 2 * tig;
+            each(x, j);
+        }
+    };
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        fetch(q, m, dim0, [&](const float* x, int j) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) qx[m][k >> 1][j + 2 * (k & 1)] = *reinterpret_cast<const float2*>(x + 8 * k);
+        });
+        if constexpr (DR > 0)
+            if (rope_warp)
+                fetch(q2, m, 16 * warp, [&](const float* x, int j) {
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) rx[m][j + 2 * k] = *reinterpret_cast<const float2*>(x + 8 * k);
+                });
+    }
+    auto halves = [&](const float2* x, int m, uint32_t* fh, uint32_t* fl) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int r = 16 * m + gid + (i & 1) * 8, d = d0 + 2 * tig + (i >> 1) * 8, t = r / hb;
-            float2 x = make_float2(0.0f, 0.0f);
-            if (t < nt)
-                x = *reinterpret_cast<const float2*>(from.p + (size_t) (t0 + t) * from.tok + (size_t) (h0 + r % hb) * from.head + d);
-            if constexpr (DEC) x = make_float2(x.x * dec.scale, x.y * dec.scale);
-            const uint32_t h = h2_bits(x.x, x.y);
+            const bool ok = (16 * m + gid + 8 * (i & 1)) / hb < nt;
+            const float sc = DEC ? dec.scale : 1.0f, a = ok ? x[i].x * sc : 0.0f, b = ok ? x[i].y * sc : 0.0f;
+            const uint32_t h = h2_bits(a, b);
             const float2 f = h2_floats(h);
             fh[i] = h;
-            fl[i] = h2_bits(x.x - f.x, x.y - f.y);
+            fl[i] = h2_bits(a - f.x, b - f.y);
         }
     };
     uint32_t qh[2][4][4], ql[2][4][4], rh[2][4], rl[2][4];
-    const bool rope_warp = DR > 0 && warp < DR / 16;
 #pragma unroll
     for (int m = 0; m < 2; ++m) {
 #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) frag(q, m, dim0 + 16 * kk, qh[m][kk], ql[m][kk]);
+        for (int kk = 0; kk < 4; ++kk) halves(qx[m][kk], m, qh[m][kk], ql[m][kk]);
         if constexpr (DR > 0)
-            if (rope_warp) frag(q2, m, 16 * warp, rh[m], rl[m]);
+            if (rope_warp) halves(rx[m], m, rh[m], rl[m]);
     }
     float acc[2][8][4];
 #pragma unroll

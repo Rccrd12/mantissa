@@ -29,8 +29,11 @@ text, so the drafts accepted change), and a code prompt decodes much faster than
 by up to 10% too, so the best thread count is started and measured again, with the default beside it, before it is kept.
 So every value is measured
 right beside the default, prompt by prompt (the two alternate which goes first from one prompt to the next, so a
-GPU clock that drifts or an expert cache that warms up favours neither), and the best one is kept only when it beats
-the default in each of CONFIRM_ROUNDS more pairs and by more than MIN_GAIN overall, for sure.
+GPU clock that drifts favours neither), and the best one is kept only when it beats the default in each of
+CONFIRM_ROUNDS more rounds and by more than MIN_GAIN overall, for sure.  Each prompt is asked in both orders and the two
+count as one: the second to answer finds the prompt's experts already in VRAM and can be 20% faster (an RTX 3070).
+With each order judged by itself, three prompts gave two of the three to one side, the next round to the other, and
+almost nothing won every round.
 
 The defaults' side of a pair names no setting, so the engine runs it as it runs for the user: with DFlash 2 on an RTX 50
 it sets its own PCIe share while it writes (generate.cpp's PcieAuto), and naming the share it started from held it there.
@@ -62,7 +65,9 @@ DRAFT_KEY = "drafting"             # a tuning's change of drafter, in installer.
 PCIE_FRACS = (0.0, 0.35, 0.55, 0.75)             # Qwen4
 GEMMA_MTP_MIN_PS = (0.4, 0.6, 0.8)                # Gemma 4's MTP drafter
 SWEEP_PAIRS = 2                    # each value against the default, twice (once each going first)
-CONFIRM_ROUNDS = 3                 # the best value against the default again: it must win every round
+CONFIRM_ROUNDS = 2                 # the best value against the default again, twice a round (once each going first): it
+#                                    must win every round
+CONFIRM_UNITS = CONFIRM_ROUNDS * 2 * 2             # ... in rates() runs
 MAX_SECONDS = 480                  # the setup's budget: what does not fit in it is not tried (4-5 minutes on a laptop)
 ANSWER_S = 4.0                     # what one answer may take, within MIN_NEW and MAX_NEW tokens (32 tok/s: MAX_NEW)
 MIN_NEW, MAX_NEW = 32, 128
@@ -143,8 +148,8 @@ class Session:
 
     def rates_pair(self, a: dict | None, b: dict | None, flip: bool = False) -> tuple[list[float], list[float]]:
         """`a` and `b` prompt by prompt, back to back, alternating which goes first (a first on the first prompt, or b
-        with flip): a clock that drifts, or an expert cache that learns the prompt the first one read, favours each
-        side as often.  Before, all of a's prompts ran, then all of b's: the second always found the cache warmer."""
+        with flip), so a clock that drifts favours neither.  The second to answer a prompt finds its experts in the
+        cache: only this run and its flip, counted as one (as_one), are fair to both."""
         ra, rb = [], []
         for i, ids in enumerate(self.ids_list):
             if (i + int(flip)) % 2 == 0:
@@ -181,7 +186,7 @@ def estimate_s(family: str, tok_s: float | None, load_s: float | None, drafter: 
     rounds = threads
     if family not in ("ik2", "mistral5"):
         values = len(PCIE_FRACS) - 1 if family == "qwen" else 1 + len(GEMMA_MTP_MIN_PS) - 1
-        rounds += 2 + values * SWEEP_PAIRS * 2 + CONFIRM_ROUNDS * 2
+        rounds += 2 + values * SWEEP_PAIRS * 2 + CONFIRM_UNITS
     if drafter:
         rounds, starts = rounds + 5, starts + 2
     tokens = len(PROMPTS) * (MAX_NEW + (rounds - 1) * answer_tokens(tok_s))
@@ -191,6 +196,11 @@ def estimate_s(family: str, tok_s: float | None, load_s: float | None, drafter: 
 def ratios(a: list[float], b: list[float]) -> list[float]:
     """b over a, prompt by prompt (a prompt that failed on either side is left out)."""
     return [y / x for x, y in zip(a, b) if x > 0 and y > 0]
+
+
+def as_one(*runs: list[float]) -> list[float]:
+    """Several runs of the same prompts as one: each prompt's geometric mean (0.0 where one of its runs failed)."""
+    return [math.prod(x) ** (1 / len(x)) if min(x) > 0 else 0.0 for x in zip(*runs)]
 
 
 def gain(r: list[float]) -> float:
@@ -337,7 +347,12 @@ def run(cfg: dict, say=print, start_engine=None, on_progress=None, cancel: threa
     family = models.engine(cfg)
     if family == "llama":
         import calibrate_llama
-        return calibrate_llama.measure(models.llama_args(cfg), start_engine, say, budget_s, on_progress, cancel)
+        import engine_choice
+        # (from the defaults: Drafting on, where an earlier tuning turned it off too)
+        plain, drafting = engine_choice.split_drafting({**cfg, "args": apply([str(a) for a in cfg["args"]], {}, "llama")})
+        plain = models.llama_args({**cfg, "args": [*plain, "--spec-type", "none"]}) if drafting else models.llama_args(cfg)
+        return calibrate_llama.measure(plain, start_engine, say, budget_s, on_progress, cancel, drafting=drafting,
+                                       sampling=cfg.get("sampling"))
     ids_list = prompt_ids(Path(cfg["tokenizer"]))
     args = list(cfg["args"])
     if family == "qwen" and isinstance(cfg.get("gpu"), list) and "--layer-split" not in args:
@@ -375,6 +390,7 @@ def initial_steps(family: str = "qwen", prep_detail: str = "Loading the model…
     elif family == "llama":
         steps += [
             row("baseline", "Measure baseline (defaults)"),
+            row("drafting", "Test without drafting"),
             row("fit", "Test what goes on the GPU"),
             row("threads", "Test CPU threads"),
             row("ubatch", "Test the prompt batch"),
@@ -393,8 +409,8 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
             clock=time.monotonic, family: str = "qwen", on_progress=None,
             cancel: threading.Event | None = None, drafter: dict | None = None) -> dict:
     """Every value is measured against the default right beside it, prompt by prompt; the best is confirmed in
-    CONFIRM_ROUNDS more pairs (alternating which goes first) and kept only when it wins every one of them and its
-    gain is sure (sure_gain).  A thread count needs a start of its own: the best is started once more, the default after
+    CONFIRM_ROUNDS more rounds (each prompt in both orders, counted as one) and kept only when it wins every one of them
+    and its gain is sure (sure_gain).  A thread count needs a start of its own: the best is started once more, the default after
     it, and kept only when it wins again by more than MIN_GAIN; one that does not run is left out.  With a `budget_s`, values that would not leave the time to confirm are not tried, and what
     was not confirmed stays default.  When `cancel` is set, stops cleanly and raises Cancelled.  `drafter`
     (drafter_alternative's): the other drafter measured first, by restart, between two runs of the current one; the
@@ -521,7 +537,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
         m = _med(c)
         if m:
             work["current_tok_s"] = m
-        return d, c, ratios(d, c)
+        return d, c
 
     emit("running")
     say("  Loading the model for the measurements ...")
@@ -567,8 +583,8 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
         if pl.knobs:
             out.append({"id": "confirm", "label": f"Confirm winner vs defaults ({CONFIRM_ROUNDS} rounds)",
                         "state": "wait", "detail": None, "sub_frac": None, "result": None, "elapsed_s": None,
-                        "est_s": None, "positive": False, "_units": CONFIRM_ROUNDS * 2, "_restarts": 0})
-            units += CONFIRM_ROUNDS * 2
+                        "est_s": None, "positive": False, "_units": CONFIRM_UNITS, "_restarts": 0})
+            units += CONFIRM_UNITS
         return out, units
 
     if plan.knobs or drafter:
@@ -669,7 +685,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                     a2 = timed_rates(s)
                     a1 = warm
                     g_d = min(gain(ratios(a, b1) + ratios(a, b2)) for a in (a1, a2)) if b1 and b2 else 0.0
-                    both = [math.sqrt(x * y) if x > 0 and y > 0 else 0.0 for x, y in zip(a1, a2)]
+                    both = as_one(a1, a2)
                     kept_d = g_d > 1.0 + DRAFT_MARGIN and sure_gain(ratios(both, b1) + ratios(both, b2), DRAFT_MARGIN)
                     report["drafter"] = {"current": drafter["current"], "other": drafter["other"],
                                          "gain": round(g_d, 3), "kept": kept_d, "error": d_err,
@@ -722,19 +738,19 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                     mine = []
                     for i_v, v in enumerate(knob.values):
                         check(budget=False)
-                        if not room(SWEEP_PAIRS * 2 + CONFIRM_ROUNDS * 2):   # (the time to confirm the best so far stays)
+                        if not room(SWEEP_PAIRS * 2 + CONFIRM_UNITS):   # (the time to confirm the best so far stays)
                             report["out_of_time"] = "sweep"
                             work["done_units"] += (len(knob.values) - i_v) * SWEEP_PAIRS * 2
                             break
                         cand = dict(best, **{knob.key: v})
                         v_txt = "off" if knob.key == "cpu_lane" and not v else f"{v:g}"
-                        r = []
+                        runs = []
                         for i in range(SWEEP_PAIRS):
                             st_k.update(detail=f"Testing {v_txt} — pass {i + 1} of {SWEEP_PAIRS}…",
                                         sub_frac=done_p / total_p)
                             emit("running")
-                            d, c_r, ri = timed_paired(s, dflt, cand, flip=bool(i % 2))
-                            r += ri
+                            d, c_r = timed_paired(s, dflt, cand, flip=bool(i % 2))
+                            runs.append((d, c_r))
                             dflt_rates += d
                             done_p += 1
                             st_k.update(sub_frac=done_p / total_p)
@@ -742,7 +758,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                                 work["baseline_tok_s"] = _med(dflt_rates) / gain_all
                                 work["best_tok_s"] = work["baseline_tok_s"] * work["best_gain"]
                             emit("running")
-                        cand_g = gain(r)
+                        cand_g = gain(ratios(*(as_one(*x) for x in zip(*runs))))
                         mine.append((cand, cand_g))
                         tried.append({"what": said(cand), "gain": round(cand_g, 3)})
                         if gain_all * cand_g > work["best_gain"] and work["baseline_tok_s"]:
@@ -770,7 +786,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                 report["sweep"] = {name(t): round(g, 3) for t, g in sweep}
                 cand, g = max(sweep, key=lambda x: x[1]) if sweep else (dflt, 1.0)
                 st_c = _step("confirm") or {}
-                # 2. the best against the default again, CONFIRM_ROUNDS pairs: it must win each one
+                # 2. the best against the default again, CONFIRM_ROUNDS rounds: it must win each one
                 if cand != dflt and g > 1.0 + MIN_GAIN:
                     t_c0 = clock() if on_progress is not None else 0.0
                     rounds, all_r, rate_d, rate_c = [], [], [], []
@@ -779,12 +795,13 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                         st_c.update(state="run", detail=f"Round {i + 1} of {CONFIRM_ROUNDS} ({said(cand)})…",
                                     sub_frac=i / CONFIRM_ROUNDS)
                         emit("running")
-                        d, c, r = timed_paired(s, dflt, cand, flip=bool(i % 2))
+                        (d, c), (d2, c2) = (timed_paired(s, dflt, cand, flip=f) for f in (False, True))
+                        r = ratios(as_one(d, d2), as_one(c, c2))
                         rounds.append(round(gain(r), 3))
                         all_r += r
-                        rate_d += d
-                        rate_c += c
-                        dflt_rates += d
+                        rate_d += d + d2
+                        rate_c += c + c2
+                        dflt_rates += d + d2
                         st_c.update(sub_frac=(i + 1) / CONFIRM_ROUNDS)
                         emit("running")
                     won = all(x > 1.0 for x in rounds) and sure_gain(all_r)
@@ -809,7 +826,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                                 positive=won)
                     emit("running")
                 else:
-                    work["done_units"] += CONFIRM_ROUNDS * 2
+                    work["done_units"] += CONFIRM_UNITS
                     st_c.update(state="skip", detail=None, sub_frac=None, result="Skipped (defaults ahead)")
                     emit("running")
             except OutOfTime:
@@ -898,7 +915,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
             if w == d_w or len(dw) < 2:
                 continue
             g = min(gain(ratios(d, runs[0])) for d in dw)
-            both = [math.sqrt(a * b) if a > 0 and b > 0 else 0.0 for a, b in zip(dw[0], dw[1])]  # the default's two
+            both = as_one(dw[0], dw[1])            # the default's two
             if g > best_g and sure_gain(ratios(both, runs[0])):
                 best_w, best_g = w, g
             tried.append({"what": f"{plan.restart_label} {w}", "gain": round(g, 3)})
@@ -986,7 +1003,7 @@ DEFAULTS = {
     "gemma4": {"--cpu-threads": None, "--mtp-min-p": None},
     "ik2": {"--threads": None},
     "mistral5": {"--cpu-threads": None},
-    "llama": {"--cpu-weights": None, "--fit-target": None, "--threads": None, "--ubatch-size": None},
+    "llama": {"--spec-type": None, "--cpu-weights": None, "--fit-target": None, "--threads": None, "--ubatch-size": None},
 }
 DEFAULTS["moe"] = DEFAULTS["gemma4"]            # (another mixture-of-experts model: the same engine)
 
@@ -994,12 +1011,18 @@ DEFAULTS["moe"] = DEFAULTS["gemma4"]            # (another mixture-of-experts mo
 # what the Models page calls them
 LABELS = {"--pcie-frac": "PCIe share", "--spec-min-p": "Draft floor", "--pool-workers": "CPU workers",
           "--cpu-threads": "CPU lane threads", "--mtp-min-p": "MTP floor", "--threads": "CPU threads",
-          "--fit-target": "VRAM kept free", "--cpu-weights": "MiB on the CPU", "--ubatch-size": "Prompt batch"}
+          "--fit-target": "VRAM kept free", "--cpu-weights": "MiB on the CPU", "--ubatch-size": "Prompt batch",
+          "--spec-type": "Drafting"}
+# llama.cpp drafts unless its --spec-type is "none": a tuning sets that or nothing; one not here was written by hand and stays
+SPEC_OURS = (None, "none", "draft-mtp", "draft-dflash")
 
 
 def tuning_of(args: list[str], family: str = "qwen") -> dict:
     """The settings a calibration may set, as `args` has them ({flag: value}, None: the engine's own choice)."""
-    return {flag: arg_value(args, flag) for flag in DEFAULTS.get(family, DEFAULTS["qwen"])}
+    out = {flag: arg_value(args, flag) for flag in DEFAULTS.get(family, DEFAULTS["qwen"])}
+    if out.get("--spec-type") not in (None, "none"):
+        out["--spec-type"] = None
+    return out
 
 
 def at_defaults(args: list[str], family: str = "qwen") -> bool:
@@ -1012,7 +1035,8 @@ def apply(args: list[str], settings: dict, family: str = "qwen") -> list[str]:
     default (the engine's own choice), so an older calibration's values never linger."""
     out = list(args)
     for flag, default in DEFAULTS.get(family, DEFAULTS["qwen"]).items():
-        out = with_arg(out, flag, settings.get(flag, default))
+        if flag != "--spec-type" or arg_value(out, flag) in SPEC_OURS:
+            out = with_arg(out, flag, settings.get(flag, default))
     return out
 
 

@@ -10,7 +10,7 @@ import {llamaState, updateLlama} from "./server.js";
 import {Icon, ModelLogo, Seg, Switch} from "./ui.js";
 import {Mn} from "./monitor.js";
 import {MS, RowMenu, answering, busyWord, cancelPull, isTuning, loadModels, loadOrUnload, pullPct, pullText, pulling, shownOf,
-        startPull, watchRestart} from "./models.js";
+        addDrafter, startPull, watchRestart} from "./models.js";
 
 // ------------------------------------------------------------------ the models and their quants
 // The models set up here, one group a model: its configs (each a quant set up), Qwen4's quants downloaded here (loaded by
@@ -81,6 +81,11 @@ function itemsOf(g, C) {
     const m = it.m, clash = out.some((x) => x !== it && (x.m.key || x.m.quant) === (m.key || m.quant));
     Object.assign(it, madeBy(m.quant), {id: clash ? m.file : m.key || m.quant, ok: m.ok, why: m.missing, ...ownOf(m),
       engine: m.engine, llama: (m.engines || {}).llama || null, images: m.choices.images, parts: {...m.parts}, get: {}});
+    if (m.mtp && !it.draft.length) {                   // (its MTP layer is a file of its own: added to it)
+      Object.assign(it, {draft: ["mtp", "none"], now: {...it.now, draft: "none"}, add: m.key});
+      it.parts.mtp = m.mtp.gb * 1e9;
+      it.get.mtp = m.mtp.here ? 0 : it.parts.mtp;
+    }
     // (set up without its drafter or its image encoder: the setup can still download them)
     const c = m.written && m.ok && m.family !== "qwen" ? C.find((x) => x.family === m.family && x.key === m.key) : null;
     if (!c) continue;
@@ -153,16 +158,16 @@ const dropPick = (g) => { delete PICKS[g.key]; emit(); };
 
 // each part as it is shown, in GB with one decimal, and their sum: what is added up is what is read (23.2 + 3.5 + 3.3)
 const gb = (b) => Math.round((b || 0) / 1e8) / 10;
-const DRAFT_PART = {mtp: "mtp", dflash2: "dflash2", auto: "dflash2"};   // (Auto takes both; Qwen's MTP is in the model's files)
+const DRAFT_PART = {mtp: "mtp", dflash2: "dflash2", dflash: "dflash2", auto: "dflash2"};   // (Auto takes both; Qwen's MTP is in the model's files)
 export function weigh(it, draft, images) {
   const d = gb(it.parts[DRAFT_PART[draft]]), i = images ? gb(it.parts.images) : 0;
-  const parts = [{id: "model", label: "Model", gb: gb(it.parts.model)}, {id: "draft", label: DRAFT_PART[draft] === "dflash2" ? "DFlash 2" : "MTP", gb: d},
+  const parts = [{id: "model", label: "Model", gb: gb(it.parts.model)}, {id: "draft", label: draft === "auto" ? "DFlash 2" : draftName(draft), gb: d},
                  {id: "images", label: "Images", gb: i}].filter((p) => p.gb > 0);
   return {parts, total: Math.round(parts.reduce((a, p) => a + p.gb, 0) * 10) / 10};
 }
 export const gbText = (n) => `${fmt(n, 1)} GB`;
 
-const DRAFTS = {auto: "Auto", dflash2: "DFlash 2", mtp: "MTP", none: "Off"};
+const DRAFTS = {auto: "Auto", dflash2: "DFlash 2", dflash: "DFlash", mtp: "MTP", none: "Off"};
 export const draftName = (d) => DRAFTS[d] || "None";
 // "Gyro-S · MTP · Images on": a model's setup in a line
 const setupLine = (p) => [p.it.name, p.onLlama && p.it.llama ? "llama.cpp" : null,
@@ -190,12 +195,12 @@ async function loadPick(g, p) {
   toast("success", "Saved as the next model", `${name} starts the next time Mantissa starts.`, 8000);
   loadModels();
 }
-const getPick = (p) => startPull(p.it.c, {...(p.it.draft.length ? {draft: p.own === "none" ? "none" : "mtp"} : {}), ...(p.it.images ? {images: p.images} : {})});
+const getPick = (p) => (p.it.add ? addDrafter(p.it.add) : startPull(p.it.c, {...(p.it.draft.length ? {draft: p.own === "none" ? "none" : "mtp"} : {}), ...(p.it.images ? {images: p.images} : {})}));
 
 // the button's word, the line beside it (`said`: the Models page says it above its list), and what stops it now
 function actionOf(g, p) {
   const {it, need} = p, r = MS.restart, P = MS.cat && MS.cat.pull, run = !!(it.m && it.m.running), same = !Object.keys(p.set).length;
-  const mine = P && it.c && P.model === it.c.id && (pulling(P) || P.state === "error") ? P : null;
+  const mine = P && P.model === (it.c ? it.c.id : it.add) && (pulling(P) || P.state === "error") ? P : null;
   if (r) return {word: r.why === "switch" ? "Loading…" : "Load", off: true, said: true,
                  note: r.why === "switch" ? `${r.name}, a few minutes.` : "Mantissa is restarting."};
   if (!it.ok) return {word: "Load", off: true, warn: true, note: it.m ? `It can't start: ${it.why}.` : `${it.why[0].toUpperCase()}${it.why.slice(1)}.`};
@@ -313,11 +318,13 @@ const ENGINES = [{id: "mantissa", icon: "mantissa", name: "Mantissa Engine", lin
                  {id: "llama", icon: "box", name: "llama.cpp", line: "Usually slower unless the whole model fits in VRAM."}];
 const DRAFT_LINES = {auto: "Uses whichever is faster as it writes.", dflash2: "Guesses whole blocks. Best on JSON and tables.",
   mtp: "Guesses the next words, so answers come faster.", none: "The model writes on its own."};
-// what the app doesn't offer yet for a model that has it: Inkling's drafter and its images, Qwen3.8's images
-export const notYet = (family, model) => ({draft: family === "ik2", images: family === "ik2" || (family === "qwen" && !/^qwen4-/.test(model))});
-export const noDraft = (family, model) => (notYet(family, model).draft ? "Mantissa can't draft with this model yet." : "This model has no drafter.");
-export const noImages = (family, model) => (notYet(family, model).images ? "Mantissa can't read images with this model yet." : "This model reads text only.");
-const draftLine = (p, d) => (p.onLlama && d === "mtp" ? "Helps most when the whole model fits in VRAM." : DRAFT_LINES[d]);
+// what the app doesn't offer yet for a model that has it: Inkling's drafter
+export const notYet = (family) => ({draft: family === "ik2"});
+export const noDraft = (family, model) => (notYet(family).draft ? "Mantissa can't draft with this model yet." : "This model has no drafter.");
+// (a model whose images the setup can add, set up without them: Qwen4, Qwen3.8, Inkling)
+const withImages = (family, model) => family === "ik2" || /^qwen(4|3\.8)-/.test(model);
+export const noImages = (family, model, textOnly) => (withImages(family, model) && !textOnly ? "Set up without images." : "This model reads text only.");
+const draftLine = (p, d) => (p.onLlama && d !== "none" ? "Helps most when the whole model fits in VRAM." : DRAFT_LINES[d]);
 const Default = () => html`<span class="pick-tag">Default</span>`;
 const draftGb = (it, d) => gb(it.parts[DRAFT_PART[d]]);
 
@@ -361,13 +368,13 @@ export function Picker({g}) {
         <section class="pick-sec"><h3 id=${id("d")}>Drafting</h3>
           ${p.drafts.length > 1 ? html`<${Radios} by=${id("d")} value=${p.draft} options=${p.drafts.map((d) => ({id: d}))} onChange=${(d) => setDraft(g, p, d)}
               row=${({id: d}) => html`<span class="pick-row__text"><b>${draftName(d)}</b><small>${draftLine(p, d)}</small></span>
-                ${p.onLlama && d === "none" ? html`<${Default}/>` : null}<${Weight} n=${draftGb(it, d)} plus/>`}/>`
+                ${p.onLlama && d === p.drafts[0] ? html`<${Default}/>` : null}<${Weight} n=${draftGb(it, d)} plus/>`}/>`
             : html`<p class="pick-none">${p.onLlama && it.llama && it.draft.length > 1 ? "No drafting for this model on llama.cpp." : noDraft(g.family, g.model)}</p>`}</section>
         <section class="pick-sec"><h3 id=${id("i")}>Images</h3>
           ${it.images ? html`<${Radios} by=${id("i")} value=${p.images ? "on" : "off"} options=${[{id: "on"}, {id: "off"}]} onChange=${(v) => setPick(g, {images: v === "on"})}
               row=${({id: v}) => html`<span class="pick-row__text"><b>${v === "on" ? "On" : "Off"}</b><small>${v === "on" ? "Reads the pictures you attach." : "Reads text only."}</small></span>
                 ${v === "on" ? html`<${Weight} n=${gb(it.parts.images)} plus/>` : null}`}/>`
-            : html`<p class="pick-none">${it.m && /^qwen4-/.test(it.m.model) && !it.m.choices.text_only ? "Set up without images." : noImages(g.family, g.model)}</p>`}</section>
+            : html`<p class="pick-none">${noImages(g.family, g.model, !it.m || it.m.choices.text_only)}</p>`}</section>
       </div>
     </div>
     <${PickBar} g=${g} p=${p}/>

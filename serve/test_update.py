@@ -248,6 +248,27 @@ class WindowsApp(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.u.start(self.svc)
 
+    def test_the_server_zips_output_is_utf8_in_a_file(self):
+        """Read by another program or from a log; not where it goes to a terminal, nor in the app or a checkout."""
+        import io
+
+        def written(package, windows=True, tty=False):
+            (self.root / "build" / "MANTISSA-BUILD.json").write_text('{"prebuilt": "v1.0.0", "package": "%s"}' % package)
+            raw = io.BytesIO()
+            out = io.TextIOWrapper(raw, encoding="cp1252", errors="replace")
+            out.isatty = lambda: tty
+            with mock.patch.object(U, "on_windows", return_value=windows), mock.patch.object(sys, "stdout", out), \
+                    mock.patch.object(sys, "stderr", io.StringIO()):       # (a stream that can't change: left alone)
+                U.utf8_output(self.root)
+                out.write("Qwen \u2014 \u0142")
+                out.flush()
+            return raw.getvalue()
+        old = "Qwen \u2014 ?".encode("cp1252")
+        self.assertEqual(written("server"), "Qwen \u2014 \u0142".encode("utf-8"))
+        self.assertEqual(written("server", tty=True), old)
+        self.assertEqual(written("server", windows=False), old)
+        self.assertEqual(written("app"), old)
+
     def test_the_installer_is_downloaded_checked_and_left_for_the_app(self):
         import hashlib
         payload = b"MZ installer"

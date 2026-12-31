@@ -83,6 +83,9 @@ struct NativeExpertLayout {
     int u_type = -1;                    // the up rows' type: gu_type except on a mixed layer (gate:up in the pack)
     size_t u_row = 0;
     const float* h_signs = nullptr;     // (device) the down rows are stored rotated (Gyro): the signs of their n_ff inputs
+    // (native_expert_grouped) the experts are in VRAM, and the kernel that wrote grp_ptr is not the one just before: 1 the down
+    // rows', 2 the gate's and up's too start loading while the kernel before them ends (pdl.hpp; the same bits)
+    int early = 0;
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// The same for a layer whose up rows have their own type (up_type == gu_type: exactly the call above).

@@ -219,6 +219,12 @@ class Vision(unittest.TestCase):
         got = GGUFFile(voc)
         self.assertEqual((got.metadata, got.tensors), (GGUFFile(gyro).metadata, []))
         self.assertEqual(voc.stat().st_size % 32, 0)
+        # (the first part of a split file: the copy says it is whole, else llama.cpp looks for the others)
+        parts = self.d / "parts.gguf"
+        b = plain.read_bytes()
+        parts.write_bytes(b[:16] + struct.pack("<Q", 3) + s("split.count") + struct.pack("<IH", 2, 3) + b[24:])
+        vision_vocab.write(parts, voc)
+        self.assertEqual(GGUFFile(voc).metadata, {**GGUFFile(plain).metadata, "split.count": 1})
 
     def test_config(self):
         """The config: "vision" and the engine's --vision with the encoder, neither without; a setup again writes them
@@ -377,7 +383,7 @@ class AddonDownloads(unittest.TestCase):
             p.stop()
         shutil.rmtree(self.d, ignore_errors=True)
 
-    def offer(self, yes: bool, addon: bool):
+    def offer(self, yes: bool, addon: bool, optional: bool = False):
         import hashlib
         body = b"MTP" * 1000
         m = {"about": "the MTP layer", "repo": "unsloth/x", "revision": "0" * 40, "folder": "MTP",
@@ -390,11 +396,12 @@ class AddonDownloads(unittest.TestCase):
             for s in missing:
                 s.write_bytes(body)
 
-        a = types.SimpleNamespace(yes=yes, download_model=False)
+        a, self.said = types.SimpleNamespace(yes=yes, download_model=False), []
         with patch.object(mantissa, "in_window", lambda: False), patch.object(mantissa, "rotational", lambda d: False), \
+                patch.object(mantissa, "say", lambda msg="": self.said.append(msg)), \
                 patch.object(mantissa, "fetch_files", fetch), patch.object(mantissa.shutil, "which", lambda n: "curl"), \
                 patch.object(mantissa, "ask", lambda q, c, default, yes: asked.append(q) or (default if yes else "n")):
-            got = mantissa.offer_download(a, "Qwen's updated MTP layer", f.parent, [f], m, addon=addon)
+            got = mantissa.offer_download(a, "Qwen's updated MTP layer", f.parent, [f], m, addon=addon, optional=optional)
         return got, f.exists(), asked
 
     def test_yes_downloads_an_addon(self):
@@ -407,6 +414,22 @@ class AddonDownloads(unittest.TestCase):
     def test_no_yes_asks_for_an_addon(self):
         got, there, asked = self.offer(yes=False, addon=True)
         self.assertEqual((got, there, len(asked)), (False, False, 1))
+
+    def test_a_no_stops_the_setup_only_for_the_model(self):
+        """After a no to the model the setup ends and says how to go on; after a no to the rest it goes on without it."""
+        for kw, stops in (({"addon": False}, True), ({"addon": True}, False), ({"addon": False, "optional": True}, False)):
+            self.assertFalse(self.offer(yes=False, **kw)[0])
+            self.assertEqual(any("Nothing was downloaded" in x for x in self.said), stops, kw)
+
+    def test_what_the_setup_goes_on_without_is_optional(self):
+        """Every offer whose no ends in a warning, not in the setup's end."""
+        src = (ROOT / "mantissa.py").read_text(encoding="utf-8")
+        calls = [m.start() for m in re.finditer(r"not offer_download\(a, ", src)]
+        after = [src[i:i + 400].split(":\n", 1) for i in calls]
+        goes_on = [head for head, body in after if body.lstrip().startswith("warn(")]
+        self.assertGreaterEqual(len(goes_on), 9)
+        for head in goes_on:
+            self.assertRegex(head, r"(addon|optional)=True\)$")
 
     def test_drafters_are_addons(self):
         src = (ROOT / "mantissa.py").read_text(encoding="utf-8")
@@ -687,6 +710,20 @@ class Qwen4Quants(unittest.TestCase):
         self.assertTrue(os.path.samefile(q4 / Q4_SHARDS[1], iq3 / s2))
         self.assertEqual(asked, [[s1]])
 
+    def test_the_setup_names_who_publishes_the_file(self):
+        class Enough(Exception):
+            pass
+        pc = {"gpus": [{"index": 0, "vram_gb": 8.0}]}
+        for key, who in ((GSQ, "ISTA-DASLab"), (Q4, "unsloth")):
+            said = []
+            with patch.object(mantissa, "mem_gb", lambda: (31.6, 20.0)), patch.object(mantissa, "ok", said.append), \
+                    patch.object(mantissa, "warn"), patch.object(mantissa, "check_small_gpu"), \
+                    patch.object(mantissa, "qwen4_vram_gib", lambda gpus: 8.0), \
+                    patch.object(mantissa, "choose_qwen_quant", lambda *a: key), \
+                    patch.object(mantissa, "choose_context", side_effect=Enough), self.assertRaises(Enough):
+                mantissa.set_up_qwen(types.SimpleNamespace(), {}, pc, choosing=True)
+            self.assertIn(f" - {who}'s GGUF of Qwen4-35B-A3B, Apache License 2.0 (", said[-1])
+
     def test_recommended(self):
         """On a card under 10 GiB ISTA-DASLab's GSQ-RCO IQ3_XXS, whatever the RAM; on a
         larger one the largest quant whose experts, less the VRAM cache beyond an 8 GB GPU's, leave
@@ -834,6 +871,12 @@ class Qwen4(unittest.TestCase):
         with patch.object(mantissa, "ROOT", self.d):
             mantissa.qwen_sync()
             self.assertEqual(mantissa.profile_dims(key), (48, 512))
+        # (its own image encoder, also where the manifest was written before it had one: Qwen4's is 2048 wide, not 2560)
+        v = mantissa.qwen_vision_model(key)
+        self.assertEqual((v["repo"], v["revision"], v["files"]), ("unsloth/Qwen3.8-Flash-Next-GGUF", m["revision"],
+                                                                  {"mmproj-F16.gguf": 904004000}))
+        self.assertEqual(v["sha256"], {"mmproj-F16.gguf": "1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980"})
+        self.assertTrue(v["about"].startswith("Qwen3.8-Flash-Next's vision tower"))
         d = self.d / "ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS"
         pack = d / "pack"
         (pack / "tokenizer").mkdir(parents=True)

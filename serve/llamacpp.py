@@ -8,6 +8,7 @@ runs is tools/llamacpp.py's."""
 import base64
 import http.client
 import json
+import math
 import os
 import queue
 import re
@@ -23,10 +24,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import cpu_limit  # noqa: E402  (tools/) the CPUs a container leaves this process
 
-FIT_TARGET_MIB = 256      # the VRAM left free beside the image encoder's own (LlamaEngine.command)
+FIT_TARGET_MIB = 256      # the VRAM left free beside the image encoder's own, or a drafter's (LlamaEngine.command)
 CACHE_RAM_MIB = 2048                    # the RAM kept for earlier chats' prompts, so going back to one is not read again
 CPU_WEIGHTS = "--cpu-weights"           # Mantissa's own flag: every layer on the GPU but this many MiB of weights (on_cpu)
 TUNED = (CPU_WEIGHTS, "--fit-target", "--ubatch-size")   # what a tuning sets that takes VRAM (LlamaEngine.restart)
+DRAFTER, DRAFT_UBATCH = "--spec-draft-model", "--spec-draft-n-ubatch"
+DRAFTING = ("--spec-type", "--spec-draft-n-max", DRAFTER)
+DRAFT_UBATCH_TOKENS = 64                # the prompt's tokens a DFlash drafter reads at once
+BATCH_TOKENS = 512                      # ... and the model's layers kept for it to read (llama.cpp's own: 2048)
 # the types a CPU computes at the most bytes a second: no codebook to look up
 QUICK_ON_CPU = {"Q2_0", "Q2_K", "Q3_K", "IQ4_XS", "Q4_K", "Q4_0", "Q5_K", "Q6_K", "Q8_0"}
 OVERFLOW = "exceed_context_size_error"
@@ -107,6 +112,32 @@ def on_cpu(model: str, mib: int) -> str | None:
     return ",".join(out + [rf"blk\.({'|'.join(map(str, sorted(v)))})\.{p}\.weight=CPU" for p, v in sorted(layers.items())])
 
 
+def draft_batch(args: list) -> int:
+    """The tokens of a prompt handed to the model at once beside a DFlash drafter: what it reads at once, at least."""
+    return max(BATCH_TOKENS, int(flag(args, "--ubatch-size") or 0))
+
+
+def drafter_mib(args: list) -> int:
+    """The MiB of VRAM a DFlash drafter takes: its weights, its cache and the model's layers it reads.  llama.cpp leaves it
+    out when it fits the model to the VRAM ("failed to measure the memory of the extra model, fitting without it").
+    0: no drafter, or one llama.cpp counts."""
+    from gguf_reader import GGUFFile
+    path = flag(args, DRAFTER)
+    try:
+        md, size = GGUFFile(Path(path)).metadata, os.path.getsize(path)
+        if md.get("general.architecture") != "dflash":
+            return 0
+        layers, width, heads = (md[f"dflash.{k}"] for k in ("block_count", "embedding_length", "attention.head_count_kv"))
+        cell = 2 * heads * (md["dflash.attention.key_length"] + md["dflash.attention.value_length"])
+        cells = int(flag(args, "--max-context") or 0) or md["dflash.context_length"]
+        near = min(cells, md.get("dflash.attention.sliding_window", 0) + int(flag(args, DRAFT_UBATCH) or DRAFT_UBATCH_TOKENS) + 255)
+        slides = md.get("dflash.attention.sliding_window_pattern") or [False] * layers
+        read = 4 * len(md["dflash.target_layers"]) * width * min(cells, int(flag(args, "--batch-size") or draft_batch(args)))
+        return math.ceil((size + cell * sum(near if s else cells for s in slides) + read) / 2**20)
+    except (OSError, TypeError, ValueError, KeyError, struct.error):
+        return 0
+
+
 class LlamaEngine:
     """One llama-server process with the model loaded.  The config's arguments are Mantissa's (--model,
     --max-context); any other goes to llama-server as it is."""
@@ -165,8 +196,19 @@ class LlamaEngine:
         # llama.cpp keeps 1 GiB of the VRAM free, and with an image encoder its largest use on top: with both, 5 of
         # Qwen3.5-9B's 33 layers stayed on the CPU of an 8 GB card that holds them all (30 tok/s for 58), and the least
         # free at any moment was 968 MiB. The encoder's part is margin enough: 256 MiB beside it.
-        if "--mmproj" in rest and not {"--fit", "-fit", "--fit-target", "-fitt"} & set(rest):
-            rest += ["--fit-target", str(FIT_TARGET_MIB)]
+        # A DFlash drafter is kept room for too: without it Qwen3.5-9B and its drafter ran out of memory at the first answer
+        # on 8 GB. Its compute buffer has a row of the vocabulary for each token it reads at once, 500 MiB at llama.cpp's
+        # 512; with 64 it shares the model's. The layers it reads are kept for a whole batch, 256 MiB at llama.cpp's 2048:
+        # with 512 that model is whole on the GPU (154 tok/s for 100), and reads a prompt as fast.
+        extra = drafter_mib(args)
+        if extra and DRAFT_UBATCH not in rest:
+            rest += [DRAFT_UBATCH, str(DRAFT_UBATCH_TOKENS)]
+        if extra and "--batch-size" not in rest:
+            rest += ["--batch-size", str(draft_batch(args))]
+        if (extra or "--mmproj" in rest) and not {"--fit", "-fit", "-fitt"} & set(rest):
+            i = rest.index("--fit-target") if "--fit-target" in rest else len(rest)
+            keep = flag(rest, "--fit-target") or str(FIT_TARGET_MIB)
+            rest[i:i + 2] = ["--fit-target", str(int(keep) + extra) if keep.isdigit() else keep]
         # (llama.cpp's own count is the computer's cores, in a container with fewer CPUs too)
         most = cpu_limit.threads()
         if most and not {"--threads", "-t"} & set(rest):
@@ -178,13 +220,14 @@ class LlamaEngine:
     def restart(self):
         """Start llama-server and wait until the model is loaded; RuntimeError, with its last words, when it ends first.
         An image encoder it cannot load does not keep the model from running: it starts without, text only.  Nor do the
-        settings of a tuning (TUNED), measured with more VRAM free than now: out of memory, it starts without them."""
+        settings of a tuning (TUNED), measured with more VRAM free than now: out of memory, it starts without them.  Nor
+        does a drafter that does not go with the model, or with this llama.cpp: it starts without drafting."""
         if self.proc is not None and self.proc.poll() not in (None, 0) and self._out_of_memory():
-            self._untuned()
+            self._untuned() or self._undrafted()
         try:
             self._start()
         except RuntimeError:
-            if self._out_of_memory() and self._untuned():
+            if self._out_of_memory() and self._untuned() or self._undrafted():
                 return self.restart()
             if not self.pictures or not re.search(r"mmproj|mtmd|clip|projector", self._log_tail(), re.I):
                 raise
@@ -197,20 +240,26 @@ class LlamaEngine:
     def _out_of_memory(self) -> bool:
         return bool(re.search(r"out of memory|unable to allocate|failed to allocate", self._log_tail(), re.I))
 
-    def _untuned(self) -> bool:
-        """The tuning's settings that take VRAM left out until Mantissa starts again; False: there were none."""
+    def _without(self, options: tuple, why: str) -> bool:
+        """These options left out until Mantissa starts again; False: there were none."""
         exe, args, *more = self.spawn
         kept, i = list(args), 0
         while i < len(kept):
-            if kept[i] in TUNED:
+            if kept[i] in options:
                 del kept[i:i + 2]
             else:
                 i += 1
         if not self.lenient or kept == list(args):
             return False
-        print("[mantissa] less GPU memory is free than when this model was tuned: llama.cpp chooses for itself now", flush=True)
+        print(f"[mantissa] {why}", flush=True)
         self.spawn = (exe, kept, *more)
         return True
+
+    def _untuned(self) -> bool:
+        return self._without(TUNED, "less GPU memory is free than when this model was tuned: llama.cpp chooses for itself now")
+
+    def _undrafted(self) -> bool:
+        return self._without(DRAFTING, f"llama.cpp did not run with drafting ({self.last_error()}): it starts without")
 
     def _start(self):
         if self.proc is not None:
@@ -307,7 +356,7 @@ class LlamaEngine:
 
     def last_error(self) -> str:
         """Why it ended, in its log's own words: out of memory first, else the first error line of the last lines."""
-        lines = [ln.strip() for ln in self._log_tail().splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in self._log_tail().splitlines() if ln.strip() and "this warning is normal" not in ln]
         for want in (r"out of memory|unable to allocate|failed to allocate|failed to fit", r"unknown model architecture",
                      r"\berror\b|failed|GGML_ASSERT|exception"):
             hit = next((ln for ln in lines if re.search(want, ln, re.I)), None)

@@ -172,6 +172,9 @@ class Dashboard(unittest.TestCase):
             ({"mtp": 1, "lookup": 3}, {"args": ["--mtp", "m", "--mtp-max-t", "1"]}, ["Lookup"]),
             ({"mtp": 1}, {"args": ["--mtp", "m", "--mtp-max-t", "3"]}, ["MTP"]),
             ({"mtp": 1}, {"args": ["--mtp", "m", "--dflash2", "d", "--draft-switch"]}, ["MTP", "DFlash 2"]),
+            ({}, {"args": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]}, ["MTP"]),            # (llama.cpp's)
+            ({}, {"args": ["--spec-type", "draft-dflash,ngram-mod"]}, ["DFlash", "ngram-mod"]),
+            ({}, {"args": ["--spec-type", "none"]}, []),
         ]
         for info, kw, want in cases:
             with self.subTest(info=info, kw=kw):
@@ -1037,7 +1040,7 @@ st.savePrefs({block_cjk: false}); out.push(st.loadPrefs().block_cjk);
 st.savePrefs({temperature: 0.6}); out.push(st.loadPrefs().block_cjk);
 st.savePrefs({block_cjk: true}); out.push(st.loadPrefs().block_cjk);
 console.log(JSON.stringify(out));""")
-        # (an "off" stored up to 2.2.2 was the default then, saved with the rest: not a choice)
+        # (an "off" stored up to 2.2.1 was the default then, saved with the rest: not a choice)
         self.assertEqual(got, [True, True, True, True, False, False, True])
 
     def test_thinking_pill_covers_the_chosen_level_only(self):

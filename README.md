@@ -125,6 +125,8 @@ The three files of Mistral 5 Nano ran on the same evening with the same engine a
 
 2026-12-29, an engine between 2.2.1 and 2.2.2, a 64K context, temperature 0.7, one run. The short questions are 84, with answers of about 210 tokens, thinking included. The long text is a novel in Italian, with seven questions on it. The table at the top has GSQ-RCO IQ2_XXS at 83: there the prompt has the app's instructions and tools, and the answers are longer.
 
+GSQ-RCO IQ3_XXS, 37.0 GB, is more precise and doesn't fit in the RAM, so part of it is read from the SSD at every token. On 2026-12-31, with 2.2.2's engine and Drafting off, it wrote at **57 tok/s** over 12 questions. Over 6, Gyro-S wrote at 80 and GSQ-RCO IQ2_XXS at 85.
+
 Only this laptop is measured with the current engines. Speeds from other cards and earlier engines are in the [archive](bench/archive/README.md).
 
 ## Quality
@@ -211,6 +213,8 @@ The Inkling engine is based on [alesha-pro/maya-inkling-mini](https://github.com
 The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/`, and its GDN recurrence and fused hyper-connection read are ported from Strata's kernels in `src/prefill/kernels.cu` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT). Giving the CPU part of a short prompt's experts is Strata's idea too, written anew here.
 
 Mistral 5 Nano's written token as a fixed list of CUDA graphs, where the GPU picks its own experts, and its wide-load products with the matrices that stay on the GPU come from the C2-Lite fork of Strata ([Makdok/strata-c2-lite](https://github.com/Makdok/strata-c2-lite), MIT).
+
+Keeping what a long chat has read on the SSD is an idea of [nimblechonk](https://github.com/hamb1y/nimblechonk) by hamb1y (MIT); no code of it is used.
 
 Models without an engine of Mantissa's run on [llama.cpp](https://github.com/ggml-org/llama.cpp) by the ggml authors (MIT), its official release unchanged.
 

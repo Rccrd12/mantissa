@@ -38,6 +38,29 @@ class RecordingEngine(MockEngine):
         yield from super().generate(ids, max_new, sampling, cancel, embeddings)
 
 
+class StartNarration(unittest.TestCase):
+    """What the terminal says while the engine reads the model."""
+
+    def said(self, opening: bool) -> str:
+        import contextlib
+        import io
+        from serve import server
+        with tempfile.TemporaryDirectory() as t:
+            log = Path(t) / "engine.log"
+            log.write_text("expert arena: 1 GiB\n", encoding="utf-8")
+            done, buf = threading.Event(), io.StringIO()
+            with unittest.mock.patch.object(server, "OPENING_PAGE", opening), contextlib.redirect_stdout(buf):
+                threading.Timer(0.8, done.set).start()
+                server.narrate_start(str(log), 0, [], done)
+        return buf.getvalue()
+
+    def test_the_browser_is_named_only_when_this_start_opens_it(self):
+        self.assertIn("don't close this window; the browser opens when it is ready.", self.said(True))
+        out = self.said(False)
+        self.assertIn("don't close this window.", out)
+        self.assertNotIn("browser", out)
+
+
 class StampedLog(unittest.TestCase):
     """#783: a time before each of the server's own `[mantissa]` lines; the engine's lines and other text are untouched."""
 

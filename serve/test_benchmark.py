@@ -138,6 +138,8 @@ class Rounds(Base):
             self.b.start({"temperature": "warm"})
 
     def test_the_document_is_as_long_as_it_says_and_never_the_same(self):
+        with mock.patch("serve.benchmark.random.randrange", side_effect=[90000, 90000, 5]):   # (the same place drawn again)
+            self.assertNotEqual(self.b._document(3000), self.b._document(3000))
         docs = [self.b._document(3000) for _ in range(4)]
         self.assertEqual(len({d[:200] for d in docs}), 4)
         for d in docs:

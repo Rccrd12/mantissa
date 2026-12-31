@@ -244,8 +244,8 @@ from the FP16 logits whichever kernels read it (KL 1.9e-3 on the tensor cores, 2
 tokens; FP16 on the tensor cores 2.2e-5) - but any two FP8 runs part within a few tokens: a difference of 1e-5
 flips codes of a 3-bit mantissa.
 
-**Pictures** go through `tools/vision`'s `mantissa-vision` built against a llama.cpp that has the Inkling 2 tower
-(`PROJECTOR_TYPE_INKLING2V`) and unsloth's `mmproj-BF16.gguf`: the server sends the encoder's rows with the request
+**Pictures** go through `tools/vision`'s `mantissa-vision`, whose llama.cpp `tools/vision/mtmd_patch.py` gives the Inkling 2
+tower (`PROJECTOR_TYPE_INKLING2V`), and unsloth's `mmproj-F16.gguf`: the server sends the encoder's rows with the request
 (`GENI`), the engine puts them in place of the image tokens (`--image-token`, 200054) without the embedding's norm.
 640 x 448 is 192 tokens.
 

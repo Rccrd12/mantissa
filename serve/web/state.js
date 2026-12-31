@@ -43,6 +43,7 @@ export const S = {
   sending: null,            // the chat whose question goes in a moment (its folder put back first: chats.js send)
   compacting: null,         // {chat, auto, controller}: a chat being summed up (chats.js compactChat)
   worknote: null,           // {chat, at}: the work note open beside its chat (worknote.js)
+  noting: null,             // {chat, controller}: a chat whose note is brought up to date after an answer (chats.js noteAfter)
   ctx: {tokens: null, approx: false, why: ""},
 };
 
@@ -365,7 +366,7 @@ export function loadPrefs(key = prefsKey()) {
     store.set(key, own);
   }
   const p = {...DEFAULTS, ...own};
-  if (!own.cjk_chosen) p.block_cjk = DEFAULTS.block_cjk;   // (off was the default up to 2.2.2, and stored: no choice)
+  if (!own.cjk_chosen) p.block_cjk = DEFAULTS.block_cjk;   // (off was the default up to 2.2.1, and stored: no choice)
   if (!THINKING.length) p.thinking = "none";
   else if (!THINKING.includes(p.thinking)) p.thinking = levelFor(p.thinking) || DEFAULTS.thinking;
   P = p;
