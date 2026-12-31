@@ -51,7 +51,10 @@ void trunk_head(const TrunkMat& w, const void* q, const float* s, int want, floa
 size_t trunk_head_counts();
 /// The type a matrix of `type` has once trunk_lay_head has laid it out, as many bytes; -1: it doesn't.
 int trunk_head_type(int type, int n_in, int n_out);
-std::vector<uint8_t> trunk_lay_head(const uint8_t* src, int type, int n_in, int n_out, int threads);
+/// (words, if any: the row of src each of its rows is.)
+std::vector<uint8_t> trunk_lay_head(const uint8_t* src, int type, int n_in, int n_out, int threads, const int* words = nullptr);
+/// rows x n scores in that order to the vocabulary's: to[words[i]] = from[i], words on the GPU.
+void trunk_head_words(const float* from, const int* words, float* to, int n, int rows, CUstream_st* stream);
 
 /// The tables trunk_iq.cuh decodes IQ1_S to IQ3_S with (iq_tables.cpp).
 std::vector<uint32_t> iq_tables();

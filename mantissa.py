@@ -296,23 +296,23 @@ INKLING_STEPS_IMAGES = {**INKLING_STEPS, 6: "Download", 7: "Download"}   # (7: t
 # of its own between two downloads)
 LLAMA_STEPS = {n: s for n, s in INKLING_STEPS.items() if n != 6}   # (a model on llama.cpp: no tokenizer to write)
 # Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview: 95B parameters, 7B at work for each token) on its own
-# engine (build/mantissa-nemochonk: src/nemochonk/nemochonk_main.cu): unsloth's GGUFs used in place, the tokenizer
+# engine (build/mantissa-nemochonk: src/nemochonk/nemochonk_main.cu): the GGUFs used in place, the tokenizer
 # written from the file, unsloth's MTP head (--mtp) and image encoder beside it (docs/models/mistral-5-nano.md).  Its
-# experts the VRAM does not hold are read from RAM, or from the SSD where the file is larger than the RAM: on a PC with
-# 32 GB only UD-IQ2_XXS fits, perplexity 9.35 on wikitext and 20-22 tok/s on an RTX 5070 Laptop 8 GB; the others were
-# not measured by Mantissa.  {quant: (file, or its first part, GB, about)}
+# experts the VRAM does not hold are read from RAM, or from the SSD where the file is larger than the RAM.  Of the files
+# that fit 32 GB, three were measured side by side (the doc's "Which file with 32 GB of RAM"): Gyro-S has the lowest
+# perplexity on all 12 texts, at the same speed.  {quant: (file, or its first part, GB, about)}
 MISTRAL5_EXE = BUILD / ("mantissa-nemochonk.exe" if WIN else "mantissa-nemochonk")
 MISTRAL5_REPO = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 MISTRAL5_DIR = "NemoChonk-Nano-95B-A7B-Preview"
 MISTRAL5_STEM = "NemoChonk-Nano-95B-A7B-Preview"
 MISTRAL5_QUANTS = {
-    "UD-IQ2_XXS": (f"{MISTRAL5_STEM}-UD-IQ2_XXS.gguf", 26.76, "the one that fits 32 GB of RAM"),
+    "UD-IQ2_XXS": (f"{MISTRAL5_STEM}-UD-IQ2_XXS.gguf", 26.76, "fits 32 GB of RAM"),
     "UD-Q2_K_XL": (f"{MISTRAL5_STEM}-UD-Q2_K_XL.gguf", 38.33, "for 48 GB of RAM or more"),
     "UD-IQ3_XXS": (f"{MISTRAL5_STEM}-UD-IQ3_XXS.gguf", 41.40, "for 48 GB of RAM or more"),
     "UD-Q3_K_XL": (f"{MISTRAL5_STEM}-UD-Q3_K_XL.gguf", 49.91, "for 64 GB of RAM or more"),
     "UD-Q4_K_XL": (f"{MISTRAL5_STEM}-UD-Q4_K_XL-00001-of-00002.gguf", 53.38, "for 64 GB of RAM or more"),
     "UD-Q8_K_XL": (f"{MISTRAL5_STEM}-UD-Q8_K_XL-00001-of-00002.gguf", 58.02, "for 64 GB of RAM or more"),
-    "Gyro-S": ("NemoChonk-Nano-95B-A7B-Gyro-S.gguf", 23.21, "the smallest, fits 32 GB of RAM; perplexity 8.05 on wikitext"),
+    "Gyro-S": ("NemoChonk-Nano-95B-A7B-Gyro-S.gguf", 23.21, "the smallest and, of those that fit 32 GB of RAM, the best measured"),
     "Gyro-M": ("NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf", 27.43, "fits 32 GB of RAM"),
     "GSQ-RCO-IQ2_XXS": (f"{MISTRAL5_STEM}-GSQ-RCO-IQ2_XXS.gguf", 28.14, "for 32 GB of RAM"),
     "GSQ-RCO-IQ2_XS": (f"{MISTRAL5_STEM}-GSQ-RCO-IQ2_XS.gguf", 31.09, "for 48 GB of RAM or more"),
@@ -344,7 +344,8 @@ MISTRAL5_PINNED = {
     **{q: (MISTRAL5_GYRO_REPO, MISTRAL5_GYRO_REVISION, *f) for q, f in MISTRAL5_GYRO.items()},
     **{q: (MISTRAL5_GSQ_REPO, MISTRAL5_GSQ_REVISION, *f) for q, f in MISTRAL5_GSQ.items()},
 }
-MISTRAL5_QUANT = "UD-IQ2_XXS"                       # (the default: the installer record's quant)
+MISTRAL5_QUANT = "Gyro-S"                           # (the default: the installer record's quant)
+MISTRAL5_PLAIN_QUANT = "UD-IQ2_XXS"                 # (the default up to 2.2.1: its config keeps the name without a quant)
 MISTRAL5_SHOWN = "Mistral 5 Nano"
 MISTRAL5_MODEL_NAME = "mistral-5-nano"
 MISTRAL5_IDS = ("mistral-5-nano", "mistral-5", "mistral5", "mistral", "nemochonk")   # (--model)
@@ -354,7 +355,7 @@ MISTRAL5_MMPROJ, MISTRAL5_MMPROJ_GB = "mmproj-F16.gguf", 3.34   # (its image enc
 MISTRAL5_VOCAB = "mistral5-nano-vocab.gguf"         # (tools/nemochonk_vision_vocab.py: the encoder's vocabulary file)
 MISTRAL5_MIN_CC = 75
 MISTRAL5_CONTEXTS = [8192, 16384, 32768, 65536]
-MISTRAL5_DEFAULT_CONTEXT = 32768                    # (at 64K it no longer finds a long text's first file again)
+MISTRAL5_DEFAULT_CONTEXT = 65536                    # (it finds a long text's facts again up to 256K, measured with Gyro-S)
 MISTRAL5_CONFIG = "mantissa-mistral-5-nano"
 MISTRAL5_ENV = {"NEMO_CPU_THREADS": "8", "NEMO_BATCH": "8192", "NEMO_DENSE_Q": "5"}
 MISTRAL5_OLD_ENV = {"NEMO_CPU_THREADS": "12", "NEMO_BATCH": "2048"}   # (what the setup wrote before: ours, not the user's)
@@ -3812,18 +3813,22 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
 # ------------------------------------------------------------------------------------------- Mistral 5 Nano
 def mistral5_id(quant: str) -> str:
     """A quant's --model id (and the Models page's): mistral-5-nano for the default, mistral-5-nano-q2_k_xl ..."""
-    return MISTRAL5_IDS[0] if quant == MISTRAL5_QUANT else MISTRAL5_IDS[0] + "-" + quant.lower().removeprefix("ud-")
+    return MISTRAL5_IDS[0] if quant == MISTRAL5_QUANT else mistral5_named(MISTRAL5_IDS[0], quant)
+
+
+def mistral5_named(stem: str, quant: str) -> str:
+    return f"{stem}-{quant.lower().removeprefix('ud-')}"
 
 
 def mistral5_quant_of(name: str | None) -> str | None:
-    """The quant a --model id names (mistral5_id), or None."""
+    """The quant a --model id names (mistral5_id; the default by its own name too), or None."""
     n = str(name or "").strip().lower()
-    return next((q for q in MISTRAL5_QUANTS if q != MISTRAL5_QUANT and mistral5_id(q) == n), None)
+    return next((q for q in MISTRAL5_QUANTS if mistral5_named(MISTRAL5_IDS[0], q) == n), None)
 
 
 def mistral5_config(quant: str) -> Path:
-    """A quant's config: mantissa-mistral-5-nano.json for the default, else with its name after it."""
-    return ROOT / (MISTRAL5_CONFIG + ("" if quant == MISTRAL5_QUANT else "-" + quant.lower().removeprefix("ud-")) + ".json")
+    """A quant's config: mantissa-mistral-5-nano.json for MISTRAL5_PLAIN_QUANT, else with its name after it."""
+    return ROOT / f"{MISTRAL5_CONFIG if quant == MISTRAL5_PLAIN_QUANT else mistral5_named(MISTRAL5_CONFIG, quant)}.json"
 
 
 def mistral5_gpu(pc: dict) -> dict | None:
@@ -4019,7 +4024,7 @@ def mistral5_vision_step(a, d: Path, gguf: Path, pc: dict | None = None, llama: 
 
 def set_up_mistral5(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
     """Mistral 5 Nano's steps, as Gemma 4's: the PC (an NVIDIA GPU), the context and the folder, its engine
-    (build/mantissa-nemochonk), unsloth's GGUF (UD-IQ2_XXS unless --model names another), its MTP head, its tokenizer,
+    (build/mantissa-nemochonk), its GGUF (MISTRAL5_QUANT unless --model names another), its MTP head, its tokenizer,
     the image encoder, the config."""
     S.model_named(MISTRAL5_SHOWN)
     if in_window():
@@ -4059,7 +4064,7 @@ def set_up_mistral5(a, prev: dict, pc: dict | None, before: dict | None = None) 
 
 def write_config_mistral5(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path, quant: str,
                           vision: dict | None = None, mtp: Path | None = None) -> Path:
-    """mantissa-mistral-5-nano.json (and its start script), one for each quant (-<quant> after the default's): the
+    """mantissa-mistral-5-nano.json (and its start script), one for each quant (-<quant> but for MISTRAL5_PLAIN_QUANT's): the
     engine on the GGUF with the context; what the config before says that this setup does not ask (the server's address
     and key, engine settings set by hand) kept."""
     step(8, "the configuration" if in_window() else "the configuration and the start script")

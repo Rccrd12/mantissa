@@ -175,40 +175,7 @@ void tq_quant_avx2(const float* x, void* dst, int n) {
     }
 }
 
-namespace {
-// two butterflies (h, then 2 h) over four registers
-inline void fly4(__m256& a, __m256& b, __m256& c, __m256& d) {
-    const __m256 ab = _mm256_add_ps(a, b), ba = _mm256_sub_ps(a, b), cd = _mm256_add_ps(c, d), dc = _mm256_sub_ps(c, d);
-    a = _mm256_add_ps(ab, cd);
-    b = _mm256_add_ps(ba, dc);
-    c = _mm256_sub_ps(ab, cd);
-    d = _mm256_sub_ps(ba, dc);
-}
-}  // namespace
-
-// hadamard128's additions and subtractions, each on the same two values
-void tq_rotate_avx2(float* x, const float* s, int n) {
-    const __m256 scale = _mm256_set1_ps(0.08838834764831845f);   // 1 / sqrt(128)
-    for (int b = 0; b < n; b += 128) {
-        float* p = x + b;
-        __m256 v[16];
-        for (int i = 0; i < 16; ++i) {   // within a register: h = 1, 2, 4
-            __m256 a = _mm256_loadu_ps(p + 8 * i);
-            if (s != nullptr) a = _mm256_mul_ps(a, _mm256_loadu_ps(s + b + 8 * i));
-            __m256 t = _mm256_permute_ps(a, 0xB1);
-            a = _mm256_blend_ps(_mm256_add_ps(a, t), _mm256_sub_ps(t, a), 0xAA);
-            t = _mm256_permute_ps(a, 0x4E);
-            a = _mm256_blend_ps(_mm256_add_ps(a, t), _mm256_sub_ps(t, a), 0xCC);
-            t = _mm256_permute2f128_ps(a, a, 1);
-            v[i] = _mm256_blend_ps(_mm256_add_ps(a, t), _mm256_sub_ps(t, a), 0xF0);
-        }
-        for (int i = 0; i < 16; i += 4) fly4(v[i], v[i + 1], v[i + 2], v[i + 3]);   // h = 8, 16
-        for (int i = 0; i < 4; ++i) {                                                 // h = 32, 64
-            fly4(v[i], v[i + 4], v[i + 8], v[i + 12]);
-            for (int j = i; j < 16; j += 4) _mm256_storeu_ps(p + 8 * j, _mm256_mul_ps(v[j], scale));
-        }
-    }
-}
+void tq_rotate_avx2(float* x, const float* s, int n) { tq::rotate(x, s, n); }
 
 void tq_rows_e_core_avx2(int type, const uint8_t* W, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1) {

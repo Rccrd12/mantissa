@@ -107,21 +107,23 @@ inline __m128i window(const uint8_t* qs) {
 template <int TY>
 struct Shuffle {
     static constexpr int K = tq_bits(TY);
-    __m256i shuf, shift;
-    Shuffle() {
+    struct Table {
         alignas(32) int8_t b[32];
         alignas(32) int32_t v[8];
+    };
+    static constexpr Table table = [] {   // (made by the compiler: a lane's rows are short, and each has its Shuffle)
+        Table t{};
         for (int j = 0; j < 8; ++j) {
             const int o = K == 8 ? 0 : (7 - j) * K;
-            b[4 * j] = (int8_t) (K == 8 ? j + 1 : o >> 3);
-            b[4 * j + 1] = (int8_t) (K == 8 ? j : (o >> 3) + 1);
-            b[4 * j + 2] = (int8_t) (K == 8 ? -1 : (o >> 3) + 2);
-            b[4 * j + 3] = -1;
-            v[j] = o & 7;
+            t.b[4 * j] = (int8_t) (K == 8 ? j + 1 : o >> 3);
+            t.b[4 * j + 1] = (int8_t) (K == 8 ? j : (o >> 3) + 1);
+            t.b[4 * j + 2] = (int8_t) (K == 8 ? -1 : (o >> 3) + 2);
+            t.b[4 * j + 3] = -1;
+            t.v[j] = o & 7;
         }
-        shuf = _mm256_load_si256((const __m256i*) b);
-        shift = _mm256_load_si256((const __m256i*) v);
-    }
+        return t;
+    }();
+    const __m256i shuf = _mm256_load_si256((const __m256i*) table.b), shift = _mm256_load_si256((const __m256i*) table.v);
     __m256i states(__m128i w) const {
         const __m256i v = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(w), shuf);
         return _mm256_and_si256(_mm256_srlv_epi32(v, shift), _mm256_set1_epi32(0x7FFF));
@@ -140,51 +142,85 @@ struct Shuffle {
     }
 };
 
-/// row . x for one row of n weights (n a multiple of 128): x quantized to int8 in blocks of 32, d8 their scales.
+/// Blocks b0 .. b0 + nb - 1 of a row to w, 32 words of four weights each, by plain loads: on an Intel E-core a gather takes
+/// far longer than its eight loads.  Read them back some blocks later, or the wide loads wait for the small stores.
 template <int TY>
-inline float row_dot(const uint8_t* row, const int8_t* q8, const float* d8, int n) {
-    const int* tab = (const int*) state_table();
-    const Shuffle<TY> sh;
-    const __m256i one = _mm256_set1_epi16(1);
-    __m256 acc = _mm256_setzero_ps();
-    for (int b = 0; b < n / kBlock; ++b) {
-        const uint8_t* p = row + (size_t) b * tq_block_bytes(TY);
-        uint16_t h;
-        std::memcpy(&h, p, 2);
-        const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
-        const __m256i weights[4] = {sh.template weights<0>(tab, p + 2), sh.template weights<1>(tab, p + 2),
-                                    sh.template weights<2>(tab, p + 2), sh.template weights<3>(tab, p + 2)};
-        for (int g = 0; g < 4; ++g) {
-            const __m256i w = weights[g];
-            const __m256i x = _mm256_loadu_si256((const __m256i*) (q8 + (size_t) b * kBlock + 32 * g));
-            const __m256i dot = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(x, w)), one);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * d8[4 * b + g]), _mm256_cvtepi32_ps(dot), acc);
+inline void blocks_by_loads(const uint8_t* row, int b0, int nb, uint32_t* w) {
+    constexpr int K = tq_bits(TY), S = tq_steps(TY), NB = S * K / 8;
+    const uint32_t* tab = K == 8 ? bytes_table() : state_table();
+    for (int b = 0; b < nb; ++b, w += 32) {
+        const uint8_t* qs = row + (size_t) (b0 + b) * tq_block_bytes(TY) + 2;
+        if constexpr (K == 8) {
+            w[0] = tab[(uint32_t) qs[31] | (uint32_t) qs[0] << 8];   // (the stream wraps around)
+            for (int t = 1; t < 32; ++t) {
+                uint16_t v;
+                std::memcpy(&v, qs + t - 1, 2);
+                w[t] = tab[v];
+            }
+        } else {
+            for (int g = 0; g < S / 8; ++g) {   // eight steps: 7 K + 15 bits, at most 64
+                uint64_t u;
+                if (g == 0) {
+                    uint16_t first;
+                    std::memcpy(&u, qs + NB - 8, 8);
+                    std::memcpy(&first, qs, 2);
+                    u = u >> (64 - 8 * K) | (uint64_t) first << (8 * K);
+                } else {
+                    std::memcpy(&u, qs + NB - (g + 1) * K, 8);
+                }
+                if constexpr (S == 32) {
+                    uint32_t* o = w + 8 * g;
+                    o[0] = tab[u >> 7 * K & 0x7FFF];
+                    o[1] = tab[u >> 6 * K & 0x7FFF];
+                    o[2] = tab[u >> 5 * K & 0x7FFF];
+                    o[3] = tab[u >> 4 * K & 0x7FFF];
+                    o[4] = tab[u >> 3 * K & 0x7FFF];
+                    o[5] = tab[u >> 2 * K & 0x7FFF];
+                    o[6] = tab[u >> K & 0x7FFF];
+                    o[7] = tab[u & 0x7FFF];
+                } else {   // (two weights a step)
+                    uint32_t* o = w + 4 * g;
+                    o[0] = (tab[u >> 7 * K & 0x7FFF] & 0xFFFF) | tab[u >> 6 * K & 0x7FFF] << 16;
+                    o[1] = (tab[u >> 5 * K & 0x7FFF] & 0xFFFF) | tab[u >> 4 * K & 0x7FFF] << 16;
+                    o[2] = (tab[u >> 3 * K & 0x7FFF] & 0xFFFF) | tab[u >> 2 * K & 0x7FFF] << 16;
+                    o[3] = (tab[u >> K & 0x7FFF] & 0xFFFF) | tab[u & 0x7FFF] << 16;
+                }
+            }
         }
     }
-    __m128 a = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
-    a = _mm_add_ps(a, _mm_movehl_ps(a, a));
-    a = _mm_add_ss(a, _mm_movehdup_ps(a));
-    return _mm_cvtss_f32(a) * kScale;
 }
 
-/// out[r - r0] = W[r] . x for the rows r0 .. r1 - 1; false for another type or a width of no whole blocks
-inline bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const int8_t* q8, const float* d8, int n,
-                 float* out) {
-    float (*f)(const uint8_t*, const int8_t*, const float*, int) = nullptr;
-    switch (type) {
-    case 144: f = row_dot<144>; break;
-    case 145: f = row_dot<145>; break;
-    case 146: f = row_dot<146>; break;
-    case 147: f = row_dot<147>; break;
-    case 148: f = row_dot<148>; break;
-    case 149: f = row_dot<149>; break;
-    case 150: f = row_dot<150>; break;
-    case 151: f = row_dot<151>; break;
-    default: return false;
+// two butterflies (h, then 2 h) over four registers
+inline void fly4(__m256& a, __m256& b, __m256& c, __m256& d) {
+    const __m256 ab = _mm256_add_ps(a, b), ba = _mm256_sub_ps(a, b), cd = _mm256_add_ps(c, d), dc = _mm256_sub_ps(c, d);
+    a = _mm256_add_ps(ab, cd);
+    b = _mm256_add_ps(ba, dc);
+    c = _mm256_sub_ps(ab, cd);
+    d = _mm256_sub_ps(ba, dc);
+}
+
+/// hadamard128 (strata/artifact/hadamard.hpp), the same bits: its additions and subtractions, each on the same two values
+inline void rotate(float* x, const float* s, int n) {
+    const __m256 scale = _mm256_set1_ps(0.08838834764831845f);   // 1 / sqrt(128)
+    for (int b = 0; b < n; b += 128) {
+        float* p = x + b;
+        __m256 v[16];
+        for (int i = 0; i < 16; ++i) {   // within a register: h = 1, 2, 4
+            __m256 a = _mm256_loadu_ps(p + 8 * i);
+            if (s != nullptr) a = _mm256_mul_ps(a, _mm256_loadu_ps(s + b + 8 * i));
+            __m256 t = _mm256_permute_ps(a, 0xB1);
+            a = _mm256_blend_ps(_mm256_add_ps(a, t), _mm256_sub_ps(t, a), 0xAA);
+            t = _mm256_permute_ps(a, 0x4E);
+            a = _mm256_blend_ps(_mm256_add_ps(a, t), _mm256_sub_ps(t, a), 0xCC);
+            t = _mm256_permute2f128_ps(a, a, 1);
+            v[i] = _mm256_blend_ps(_mm256_add_ps(a, t), _mm256_sub_ps(t, a), 0xF0);
+        }
+        for (int i = 0; i < 16; i += 4) fly4(v[i], v[i + 1], v[i + 2], v[i + 3]);   // h = 8, 16
+        for (int i = 0; i < 4; ++i) {                                                 // h = 32, 64
+            fly4(v[i], v[i + 4], v[i + 8], v[i + 12]);
+            for (int j = i; j < 16; j += 4) _mm256_storeu_ps(p + 8 * j, _mm256_mul_ps(v[j], scale));
+        }
     }
-    if (n % kBlock != 0) return false;
-    for (int r = r0; r < r1; ++r) out[r - r0] = f(W + (size_t) r * row_bytes, q8, d8, n);
-    return true;
 }
 #endif
 

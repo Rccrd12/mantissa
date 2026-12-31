@@ -684,17 +684,17 @@ class OtherQuantsTest(unittest.TestCase):
             (self.root / "nemo").write_bytes(b"x")
             cfg = {"installer": {"models_dir": str(self.root / "m")}}
             cat = lambda: {c["id"]: c for c in model_pull.catalog(self.root, cfg, [120], other_sizes={"qwen4-35b": 35.1})}  # noqa: E731
-            gyro = cat()["mistral-5-nano-gyro-s"]
+            gyro = cat()["mistral-5-nano"]
             self.assertEqual((gyro["key"], gyro["parts"], gyro["have"]), ("Gyro-S", {"model": 23.21, "mtp": 3.53, "images": 3.34}, []))
             self.assertEqual(gyro["choices"], {"draft": ["mtp", "none"], "images": True})
             mtp = self.root / "m" / model_pull.EXTRAS["mistral5"]["mtp"][1]
             mtp.parent.mkdir(parents=True)
             with open(mtp, "wb") as f:
                 f.truncate(1_000_000_000)                  # (a download stopped halfway)
-            self.assertEqual(cat()["mistral-5-nano-gyro-s"]["have"], [])
+            self.assertEqual(cat()["mistral-5-nano"]["have"], [])
             with open(mtp, "wb") as f:
                 f.truncate(3_530_000_000)
-            self.assertEqual(cat()["mistral-5-nano-gyro-s"]["have"], ["mtp"])
+            self.assertEqual(cat()["mistral-5-nano"]["have"], ["mtp"])
             self.assertEqual((cat()["qwen4-35b"]["key"], cat()["qwen4-35b"]["choices"]["draft"]), ("qwen4-35b", ["mtp", "none"]))
 
     def test_a_download_with_what_was_picked(self):
@@ -787,7 +787,7 @@ class OtherQuantsTest(unittest.TestCase):
                 mock.patch.object(model_pull, "_nvidia_gpus", return_value=gpus), \
                 mock.patch.object(model_pull.pc_fit, "drive_kind", return_value="nvme"):
             warn = {c["id"]: c["warn"] for c in self.cat(ccs=(120,))}
-        self.assertIsNone(warn["mistral-5-nano-gyro-s"])
+        self.assertIsNone(warn["mistral-5-nano"])
         self.assertEqual(warn["mistral-5-nano-q8_k_xl"], "Slower on this PC: it needs 64 GB of RAM.")
         self.assertIsNone(warn["qwen4-35b-gsq-iq3_xxs"])
 
