@@ -373,7 +373,7 @@ template <class F, int K, int R, int P, bool OWN> static void test_experts(const
     Vec<float> y((size_t) T * used * N, 1e30f);
     g_lo = all.data();
     g_hi = all.data() + all.size();
-    launch(2, T, W * 32, [&] { k_expert_rows<F, K, R, P, W, OWN>(at.data(), off, used, x.q.data(), x.s.data(), g_tables.data(), N, y.data()); });
+    launch(2, T, W * 32, [&] { k_expert_rows<F, K, R, P, W, OWN>(at.data(), off, used, x.q.data(), x.s.data(), g_tables.data(), N, y.data(), 1); });
     for (int i = 0; i < T * used; ++i) {
         const Vec<float> got(y.begin() + (long) i * N, y.begin() + (long) (i + 1) * N);
         if (pick[i] < 0) {
@@ -406,7 +406,7 @@ template <class F, int K, int R, int P, bool OWN> static void test_union(const F
         for (int p : pick) at.push_back(p < 0 ? nullptr : all.data() + p * slot);
         Vec<float> y((size_t) T * used * N, 1e30f), one(y);
         launch(2, 1, W * 32, [&] { k_expert_union<F, K, R, P, W, OWN>(at.data(), off, used, T, x.q.data(), x.s.data(), g_tables.data(), N, y.data()); });
-        launch(2, T, W * 32, [&] { k_expert_rows<F, K, R, P, W, OWN>(at.data(), off, used, x.q.data(), x.s.data(), g_tables.data(), N, one.data()); });
+        launch(2, T, W * 32, [&] { k_expert_rows<F, K, R, P, W, OWN>(at.data(), off, used, x.q.data(), x.s.data(), g_tables.data(), N, one.data(), 1); });
         CHECK(same(y, one, y.size()));
     }
     if (g_bad) { std::printf("FAIL %s, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
@@ -440,7 +440,7 @@ template <class F, int K, int R, int P> static void test_cols(const Format& f) {
             for (int r = set.first[i]; r < set.first[i + 1]; ++r) {
                 const unsigned char* at = set.w[i];
                 const int xr = picked ? pick[r] : r;
-                launch(1, 1, W * 32, [&] { k_expert_rows<F, K, R, P, W, true>(&at, 0, 1, x.q.data() + (size_t) xr * K, x.s.data() + (size_t) xr * (K / 32), g_tables.data(), N, one.data() + (size_t) r * N); });
+                launch(1, 1, W * 32, [&] { k_expert_rows<F, K, R, P, W, true>(&at, 0, 1, x.q.data() + (size_t) xr * K, x.s.data() + (size_t) xr * (K / 32), g_tables.data(), N, one.data() + (size_t) r * N, 1); });
             }
         CHECK(same(y, one, (size_t) M * N));
     }

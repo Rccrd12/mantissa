@@ -18,7 +18,7 @@ namespace nemo {
 namespace {
 
 bool g_pdl = false;
-int g_early = 0;            // TrunkX::early
+int g_early = 0;            // trunk_early()
 uint32_t* g_iq = nullptr;   // trunk_iq.cuh's tables
 int g_sms = 1;              // the card's multiprocessors
 int g_spare = 0;            // and those left to others: a block of an IQ product fills one, and would wait for them
@@ -151,9 +151,10 @@ std::vector<uint8_t> lay_head(const uint8_t* src, int nsb, size_t tiles, int thr
 const uint32_t* trunk_iq_tables() { return g_iq; }
 void trunk_spare(int n) { g_spare = std::min(n, g_sms / 2); }
 int trunk_spared() { return g_spare; }
-void trunk_init(bool pdl, bool early) {
+int trunk_early() { return g_early; }
+void trunk_init(bool pdl, int early) {
     g_pdl = pdl;
-    g_early = pdl && early;
+    g_early = pdl ? early : 0;
     if (g_iq) return;
     const std::vector<uint32_t> t = iq_tables();
     if (t.size() != IQ_WORDS) throw std::logic_error("trunk products: the tables' size");
@@ -180,7 +181,7 @@ void trunk_quant(const float* x, bool relu2, void* q, float* s, int n_in, int ro
 }
 
 void trunk_lin(const TrunkMat& w, const void* q, const float* s, float* y, int rows, cudaStream_t st) {
-    const TrunkX x{(const int8_t*) q, (const float2*) s, w.n_in, g_early};
+    const TrunkX x{(const int8_t*) q, (const float2*) s, w.n_in, g_early & 1};
     if (is_iq(w.type)) {
         TrunkParts g = {};
         g.n = 1;
@@ -202,7 +203,7 @@ void trunk_lin(const TrunkMat& w, const void* q, const float* s, float* y, int r
 
 void trunk_lin_many(const TrunkMat* w, float* const* y, int n, const void* q, const float* s, int rows, cudaStream_t st) {
     if (n < 1 || n > TRUNK_MANY) throw std::invalid_argument("trunk products: up to 6 matrices");
-    const TrunkX x{(const int8_t*) q, (const float2*) s, w[0].n_in, g_early};
+    const TrunkX x{(const int8_t*) q, (const float2*) s, w[0].n_in, g_early & 1};
     TrunkParts g = {};
     int end = 0;
     for (int i = 0; i < n; ++i) {
@@ -247,7 +248,7 @@ int trunk_head_type(int type, int n_in, int n_out) {
 }
 size_t trunk_head_counts() { return HEAD_COUNTS * 4; }
 void trunk_head(const TrunkMat& w, const void* q, const float* s, int want, float* y, int rows, void* counts, cudaStream_t st) {
-    const TrunkX x{(const int8_t*) q, (const float2*) s, w.n_in, g_early};
+    const TrunkX x{(const int8_t*) q, (const float2*) s, w.n_in, g_early & 1};
     const auto run = w.type == Q6_K_TILES ? head_rows<HeadQ6> : head_rows<HeadQ5>;
     run(x, (const uint8_t*) w.p, w.n_out, want, y, rows, (uint32_t*) counts, st);
 }

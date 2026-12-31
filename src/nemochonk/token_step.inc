@@ -190,7 +190,7 @@
         tok.pm = dalloc(T * 16 * nemo::TOK_SPLITS * 2);
         tok.where.assign(nm * n_expert, -1);
         tok.asked.assign(nm * n_expert, 0);
-        tok.together = env_int("NEMO_TOGETHER", 7, 0, 15);
+        tok.together = env_int("NEMO_TOGETHER", 7, 0, 31);
         CK(cudaEventCreateWithFlags(&tok.half, cudaEventDisableTiming));
         tok.guess = env_on("NEMO_STEP_GUESS", experts > g4cpu::ram_bytes() / 10 * 6);
         tok.on = true;
@@ -249,7 +249,7 @@
         static_assert(GRAPH_T <= nemo::TRUNK_ROWS);
         CK(cudaMalloc(&trunk_q, (size_t) GRAPH_T * TRUNK_K));
         trunk_s = dalloc((size_t) GRAPH_T * TRUNK_K / 32 * 2);
-        nemo::trunk_init(cuda_cc() >= 90 && env_on("NEMO_PDL", true), env_int("NEMO_TOGETHER", 7, 0, 15) & 8);
+        nemo::trunk_init(cuda_cc() >= 90 && env_on("NEMO_PDL", true), env_int("NEMO_TOGETHER", 7, 0, 31) >> 3);
         CK(cudaMalloc(&head_counts, nemo::trunk_head_counts()));
         CK(cudaMemset(head_counts, 0, nemo::trunk_head_counts()));
         trunk = true;
@@ -371,9 +371,10 @@
         if (tok.own_experts) {
             const bool once = tok.together & 2;
             if (!again) nemo::trunk_quant(lat_b, false, tok.lat_q, tok.lat_s, latent, T, s);
-            nemo::expert_rows(l.up_type, which, 0, n_used, T, false, tok.lat_q, tok.lat_s, latent, F, tok.e_up, s, once);
+            nemo::expert_rows(l.up_type, which, 0, n_used, T, false, tok.lat_q, tok.lat_s, latent, F, tok.e_up, s, once,
+                              !again);   // (again: the kernel before it may be the one that brings them)
             nemo::expert_hidden(which, tok.e_up, l.dn_signs, tok.hid_q, tok.hid_s, F, np, s);
-            nemo::expert_rows(l.dn_type, which, l.up_bytes, n_used, T, true, tok.hid_q, tok.hid_s, F, latent, tok.e_dn, s, once);
+            nemo::expert_rows(l.dn_type, which, l.up_bytes, n_used, T, true, tok.hid_q, tok.hid_s, F, latent, tok.e_dn, s, once, true);
             return;
         }
         const void* const* at = (const void* const*) which;

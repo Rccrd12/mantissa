@@ -39,7 +39,23 @@ struct Args {
     float* y;
     cudaStream_t st;
     bool once;
+    int early;
 };
+// pdl: it may be placed on the GPU while the kernel before it in the stream ends (trunk_kernels.cuh)
+template <class... P, class... A>
+void go(bool pdl, void (*kernel)(P...), dim3 blocks, int threads, size_t shared, cudaStream_t s, A... a) {
+    cudaLaunchConfig_t c = {};
+    c.gridDim = blocks;
+    c.blockDim = dim3((unsigned) threads);
+    c.dynamicSmemBytes = shared;
+    c.stream = s;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    c.attrs = at;
+    c.numAttrs = pdl;
+    check(cudaLaunchKernelEx(&c, kernel, static_cast<P>(a)...));
+}
 template <class F, int K, int R, int P, bool OWN>
 void launch(const Args& a) {
     // (blocks a multiprocessor, as many as have their registers there, or 99 KB of tables: up to 80 a thread the first
@@ -51,9 +67,8 @@ void launch(const Args& a) {
             a.at, a.off, a.used, a.rows, a.q, a.s, trunk_iq_tables(), a.N, a.y);
         return check(cudaGetLastError());
     }
-    k_expert_rows<F, K, R, P, W, OWN><<<dim3(PER * (multiprocessors() - trunk_spared()), a.rows), W * 32, F::TAB * 4, a.st>>>(
-        a.at, a.off, a.used, a.q, a.s, trunk_iq_tables(), a.N, a.y);
-    check(cudaGetLastError());
+    go(a.early, k_expert_rows<F, K, R, P, W, OWN>, dim3(PER * (multiprocessors() - trunk_spared()), a.rows), W * 32, F::TAB * 4, a.st,
+       a.at, a.off, a.used, a.q, a.s, trunk_iq_tables(), a.N, a.y, a.early);
 }
 template <class F>
 void launch(const Args& a, int K, bool own) {
@@ -180,8 +195,8 @@ bool expert_supported(int type, int n_in, int n_out) {
 }
 
 void expert_rows(int type, const unsigned char* const* at, size_t off, int used, int rows, bool own, const void* q, const float* s,
-                 int n_in, int n_out, float* y, cudaStream_t st, bool once) {
-    const Args a{at, off, used, rows, (const int8_t*) q, (const float2*) s, n_out, y, st, once && rows > 1 && rows <= EXPERT_ROWS};
+                 int n_in, int n_out, float* y, cudaStream_t st, bool once, bool early) {
+    const Args a{at, off, used, rows, (const int8_t*) q, (const float2*) s, n_out, y, st, once && rows > 1 && rows <= EXPERT_ROWS, early && (trunk_early() & 2)};
     if (used < 1 || used > EXPERT_PICKS) throw std::invalid_argument("experts: 1 to 16 a row");
     launch_type(type, a, n_in, own);
 }
@@ -324,8 +339,7 @@ void fetch(const void* const* from, void* const* to, int n, std::size_t bytes, i
 void expert_hidden(const unsigned char* const* at, const float* x, const float* signs, void* q, float* s, int F, int n,
                    cudaStream_t st) {
     if (F % 128 != 0) throw std::invalid_argument("experts: the width");
-    k_expert_hidden<<<(n * (F / 128) + 7) / 8, 256, 0, st>>>(at, x, signs, (int8_t*) q, (float2*) s, F, n);
-    check(cudaGetLastError());
+    go(trunk_early() & 2, k_expert_hidden, dim3((n * (F / 128) + 7) / 8), 256, 0, st, at, x, signs, (int8_t*) q, (float2*) s, F, n);
 }
 
 void hidden_mmq(const float* x, const float* signs, void* y, bool sums, int F, int n, cudaStream_t st) {
