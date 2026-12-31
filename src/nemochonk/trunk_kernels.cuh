@@ -41,19 +41,6 @@ __device__ __forceinline__ void pdl_enter() {
     pdl_trigger();
 }
 
-// `bytes` of weights from p on, on their way to the L2 while the kernel before this one ends: a 32-byte sector a turn of
-// `threads` threads.  A prefetch: nothing waits for it, and it takes no register
-__device__ __forceinline__ void ahead(const uint8_t* p, size_t bytes, int thread, int threads) {
-#pragma unroll 1
-    for (size_t a = (size_t) thread * 32; a < bytes; a += (size_t) threads * 32) {
-#if defined(NEMO_ON_CPU)
-        CPU_LOAD_CHECK(p + a, 1);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + a));
-#endif
-    }
-}
-
 // ---- loads of weights (volatile: the compiler must not move one above the test that says whether the row exists)
 #if defined(NEMO_ON_CPU)
 template <class T> static T cpu_load(const uint8_t* p) {
@@ -125,7 +112,6 @@ struct TrunkX {
     const int8_t* q;
     const float2* s;
     int K;
-    int early = 0;   // the weights a block is about to read go to the L2 while it waits for x (ahead)
     __device__ __forceinline__ int4 q16(int m, int i) const { return *reinterpret_cast<const int4*>(q + (size_t) m * K + i); }
     __device__ __forceinline__ int2 q8(int m, int i) const { return *reinterpret_cast<const int2*>(q + (size_t) m * K + i); }
     __device__ __forceinline__ float4 s2(int m, int blk) const { return *reinterpret_cast<const float4*>(s + (size_t) m * (K >> 5) + blk); }
@@ -497,7 +483,6 @@ __device__ __forceinline__ void trunk_rows(const TrunkX& x, const uint8_t* raw, 
             }
     };
     const bool some = row < N;   // (N is a multiple of R)
-    if (x.early && blk * W * R < N) ahead(raw + (size_t) (blk * W * R) * rb, (size_t) min(W * R, N - blk * W * R) * rb, threadIdx.x, W * 32);
     if (some) weights(0);
     pdl_enter();   // (the activations come from an earlier kernel, the weights don't)
     if (!some) return;

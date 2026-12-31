@@ -22,16 +22,12 @@
 //   NEMO_STEP=0/1        this path off or on (on with an RTX 30 or 50, the cards it was run on, where the file and the CPU can:
 //                        step_start)
 //   NEMO_SPLIT=0/1       with NEMO_LINK, the cached experts before the mixer and those it brings in after it (on), or all after
-//   NEMO_TOGETHER=0-7    a step of several tokens, the sum of: 1 its rows pick together, an absent expert several of them picked
-//                        brought in once and first (k_tok_pick_rows); 2 the GPU's experts of several rows read once for them;
-//                        4 (with 1 and NEMO_SPLIT) the first half of those brought in used while the others come.  7: on
 //   NEMO_AHEAD=0/1       a graph launched before the host's part of the layer is done (on)
 //   NEMO_STEP_GUESS=0/1  the next layer's experts guessed and read ahead from the file (on where the RAM can't hold them,
 //                        unless NEMO_LINK has most of them there)
 
     struct TokStep {
         bool on = false, guess = false;
-        int together = 7;            // NEMO_TOGETHER
         std::vector<int> moe, nth;   // the layers with experts in order, and each layer's place among them (-1)
         // host memory the GPU reads and writes, and the same as the GPU addresses it (d_)
         nemo::TokIn *in = nullptr, *d_in = nullptr;
@@ -54,8 +50,7 @@
         const unsigned char** slot_at = nullptr;                   // [n_slots] where they start
         float* bias = nullptr;                                     // [moe][n_expert]
         const unsigned char** at = nullptr;                        // [GRAPH_T * n_used] the picks' matrices, nullptr: absent
-        const unsigned char** later = nullptr;                     // [2] the same for those on their way in, nullptr: in `at` too
-        cudaEvent_t half = nullptr;                                // the first of the two is there (as the graphs are captured)
+        const unsigned char** later = nullptr;                     // the same for those on their way in, nullptr: in `at` too
         float *wts = nullptr, *conv = nullptr, *hid = nullptr, *logits_g = nullptr;
         float *e_up = nullptr, *e_dn = nullptr;                    // the picks' hidden rows and outputs
         uint8_t* e_q = nullptr;
@@ -166,7 +161,7 @@
         for (size_t m = 0; m < nm; ++m)
             CK(cudaMemcpy(tok.bias + m * n_expert, L[tok.moe[m]].bias.data(), (size_t) n_expert * 4, cudaMemcpyHostToDevice));
         CK(cudaMalloc(&tok.at, np * sizeof(void*)));
-        if (env_on("NEMO_SPLIT", true)) CK(cudaMalloc(&tok.later, 2 * np * sizeof(void*)));
+        if (env_on("NEMO_SPLIT", true)) CK(cudaMalloc(&tok.later, np * sizeof(void*)));
         tok.wts = dalloc(np);
         tok.conv = dalloc(T * C);
         tok.hid = dalloc(T * E);
@@ -190,8 +185,6 @@
         tok.pm = dalloc(T * 16 * nemo::TOK_SPLITS * 2);
         tok.where.assign(nm * n_expert, -1);
         tok.asked.assign(nm * n_expert, 0);
-        tok.together = env_int("NEMO_TOGETHER", 7, 0, 31);
-        CK(cudaEventCreateWithFlags(&tok.half, cudaEventDisableTiming));
         tok.guess = env_on("NEMO_STEP_GUESS", experts > g4cpu::ram_bytes() / 10 * 6);
         tok.on = true;
         store_init();
@@ -249,7 +242,7 @@
         static_assert(GRAPH_T <= nemo::TRUNK_ROWS);
         CK(cudaMalloc(&trunk_q, (size_t) GRAPH_T * TRUNK_K));
         trunk_s = dalloc((size_t) GRAPH_T * TRUNK_K / 32 * 2);
-        nemo::trunk_init(cuda_cc() >= 90 && env_on("NEMO_PDL", true), env_int("NEMO_TOGETHER", 7, 0, 31) >> 3);
+        nemo::trunk_init(cuda_cc() >= 90 && env_on("NEMO_PDL", true));
         CK(cudaMalloc(&head_counts, nemo::trunk_head_counts()));
         CK(cudaMemset(head_counts, 0, nemo::trunk_head_counts()));
         trunk = true;
@@ -369,12 +362,10 @@
     void tok_experts(const Layer& l, int T, const unsigned char* const* which, bool again = false) {
         const int F = l.n_ff_exp, np = T * n_used;
         if (tok.own_experts) {
-            const bool once = tok.together & 2;
             if (!again) nemo::trunk_quant(lat_b, false, tok.lat_q, tok.lat_s, latent, T, s);
-            nemo::expert_rows(l.up_type, which, 0, n_used, T, false, tok.lat_q, tok.lat_s, latent, F, tok.e_up, s, once,
-                              !again);   // (again: the kernel before it may be the one that brings them)
+            nemo::expert_rows(l.up_type, which, 0, n_used, T, false, tok.lat_q, tok.lat_s, latent, F, tok.e_up, s);
             nemo::expert_hidden(which, tok.e_up, l.dn_signs, tok.hid_q, tok.hid_s, F, np, s);
-            nemo::expert_rows(l.dn_type, which, l.up_bytes, n_used, T, true, tok.hid_q, tok.hid_s, F, latent, tok.e_dn, s, once, true);
+            nemo::expert_rows(l.dn_type, which, l.up_bytes, n_used, T, true, tok.hid_q, tok.hid_s, F, latent, tok.e_dn, s);
             return;
         }
         const void* const* at = (const void* const*) which;
@@ -421,22 +412,9 @@
         tok_route(l.router, T);
         lin({{&l.lat_down, lat_b}}, sc_b, T);
         if (l.up_signs) k::rotate128(lat_b, l.up_signs, latent, T, s);
-        static_assert(GRAPH_T <= nemo::TOK_ROWS);
-        const float* bias = tok.bias + (size_t) m * n_expert;
-        const int* tab = tok.tab + (size_t) m * n_expert;
-        nemo::TokPub* pub = tok.d_pub + (size_t) m * GRAPH_T;
-        const unsigned char** later = store.on ? tok.later : nullptr;
-        const bool together = store.on && T > 1 && (tok.together & 1), halves = together && later && (tok.together & 4);
-        const unsigned char** last = halves ? later + (size_t) GRAPH_T * n_used : nullptr;
-        const int first = halves ? (T + 1) / 2 : T;   // (the rows whose rooms the first launch fills)
-        if (together)
-            nemo::k_tok_pick_rows<<<1, T * 256, 0, s>>>(bq, bias, tab, tok.slot_at, store.d_at, tok.share + m, store.room, slot_bytes,
-                                                        store.from, tok.at, later, last, first, tok.wts, n_expert, n_used, w_scale,
-                                                        (int) w_norm, (int) bias_on_logits, tok.row, lat_b, latent, tok.d_lat, pub);
-        else
-            nemo::k_tok_pick<<<T, 256, 0, s>>>(bq, bias, tab, tok.slot_at, store.d_at, tok.share + m, store.room, slot_bytes,
-                                               store.from, tok.at, later, tok.wts, n_expert, n_used, w_scale, (int) w_norm,
-                                               (int) bias_on_logits, tok.row, lat_b, latent, tok.d_lat, pub);
+        nemo::k_tok_pick<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) m * n_expert, tok.tab + (size_t) m * n_expert, tok.slot_at,
+                                           store.d_at, tok.share + m, store.room, slot_bytes, store.from, tok.at, store.on ? tok.later : nullptr, tok.wts, n_expert, n_used, w_scale, (int) w_norm, (int) bias_on_logits, tok.row,
+                                           lat_b, latent, tok.d_lat, tok.d_pub + (size_t) m * GRAPH_T);
         if (tok.guess && m + 1 < nm) {
             tok_route(L[tok.moe[m + 1]].router, T);
             nemo::k_tok_guess<<<T, 256, 0, s>>>(bq, tok.bias + (size_t) (m + 1) * n_expert, n_expert, n_used, (int) bias_on_logits,
@@ -446,12 +424,9 @@
         if (store.on) {
             CK(cudaEventRecord(store.picked, s));
             CK(cudaStreamWaitEvent(store.s, store.picked, 0));
-            for (int r = 0; r < T; r += first) {
-                store_fetch(store.blocks, store.deep, std::min(first, T - r), l.up_bytes + l.dn_bytes, store.mixed + m * FLAG,
-                            store.d_late + m * FLAG, store.s, r);
-                CK(cudaEventRecord(r + first < T ? tok.half : store.brought, store.s));
-            }
-            nemo::trunk_spare(store.blocks * first);
+            store_fetch(store.blocks, store.deep, T, l.up_bytes + l.dn_bytes, store.mixed + m * FLAG, store.d_late + m * FLAG, store.s);
+            CK(cudaEventRecord(store.brought, store.s));
+            nemo::trunk_spare(store.blocks * T);
         }
         // (those the cache holds: before the mixer, which leaves the ones on their way more time)
         if (!store.on || tok.later) tok_experts(l, T, tok.at);
@@ -462,14 +437,10 @@
         lin({{&l.sh_down, f_b}}, bup, T, true);
         if (store.on) {
             nemo::k_tok_done<<<1, 1, 0, s>>>(tok.row, store.mixed + m * FLAG);
-            if (halves) {
-                nemo::trunk_spare(store.blocks * (T - first));
-                CK(cudaStreamWaitEvent(s, tok.half, 0));
-                tok_experts(l, T, later, true);
-            }
             nemo::trunk_spare(0);
             CK(cudaStreamWaitEvent(s, store.brought, 0));
-            tok_experts(l, T, halves ? last : later ? later : tok.at, later != nullptr);
+            if (tok.later) tok_experts(l, T, tok.later, true);
+            else tok_experts(l, T, tok.at);
         }
     }
     void tok_capture(int T, bool sel) {

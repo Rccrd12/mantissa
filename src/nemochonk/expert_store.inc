@@ -495,11 +495,9 @@
         }
         store.more = (int) store.at.size() - store.cap;
     }
-    // (T rows' experts, from row `first` on)
-    void store_fetch(int blocks, int deep, int T, size_t bytes, const unsigned* done, volatile unsigned* late, cudaStream_t on, int first = 0) {
-        const size_t at = (size_t) first * nemo::TOK_OWN;
+    void store_fetch(int blocks, int deep, int T, size_t bytes, const unsigned* done, volatile unsigned* late, cudaStream_t on) {
         const auto kernel = deep == 2 ? nemo::k_tok_fetch<2> : deep == 4 ? nemo::k_tok_fetch<4> : nemo::k_tok_fetch<8>;
-        kernel<<<dim3(blocks, T), 1024, 0, on>>>(store.from + at, store.room + at * slot_bytes, slot_bytes, bytes, tok.row, done, late);
+        kernel<<<dim3(blocks, T), 1024, 0, on>>>(store.from, store.room, slot_bytes, bytes, tok.row, done, late);
     }
     // the fewest blocks k_tok_fetch reads the pinned RAM with as fast as with more; how fast, in GB/s
     double store_blocks(const uint8_t* ram, size_t n) {

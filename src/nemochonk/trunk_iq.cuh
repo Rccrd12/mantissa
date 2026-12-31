@@ -229,7 +229,7 @@ template <int TYPE> struct TrunkIq {
 // takes are `step` apart.  KC: K where the compiler may know it, else 0.  NC: the most rows of activations, M of them
 template <class F, int KC, int NC, int R, int P, class Ready>
 __device__ __forceinline__ void iq_rows(const TrunkParts& g, int at, int step, const SharedX& x, int K, int M, const uint32_t* tb,
-                                        bool early, Ready&& ready) {
+                                        Ready&& ready) {
     constexpr bool WHOLE = KC && KC % (F::CH * P) == 0, SAME_SKEW = KC && KC % 512 == 0;
     if (KC) K = KC;
     const int lane = threadIdx.x & 31, steps = (K + F::CH * P - 1) / (F::CH * P) * P;
@@ -268,12 +268,6 @@ __device__ __forceinline__ void iq_rows(const TrunkParts& g, int at, int step, c
         skews(p, sk);
 #pragma unroll
         for (int u = 0; u < P; ++u) request(p, sk, 0, u);
-        if (early) {   // (all the groups of this warp: three or four for the widest matrices)
-            int k = i, n = at;
-#pragma unroll 1
-            do ahead(g.p[k].raw + (size_t) (n * R) * rb, (size_t) R * rb, lane, 32);
-            while (n += step, find(k, n));
-        }
     }
     ready();
 #pragma unroll 1
@@ -346,7 +340,7 @@ __global__ void __launch_bounds__(W * 32, PER) k_trunk_iq(const TrunkX a, const 
     uint32_t* tb = reinterpret_cast<uint32_t*>(all);
     int4* q = reinterpret_cast<int4*>(tb + F::TAB);
     float* d = reinterpret_cast<float*>(q + M * st * 64);
-    iq_rows<F, KC, NC, R, STEPS>(g, blockIdx.x * W + (tid >> 5), gridDim.x * W, SharedX{q, d, st}, K, M, tb, a.early != 0, [&] {
+    iq_rows<F, KC, NC, R, STEPS>(g, blockIdx.x * W + (tid >> 5), gridDim.x * W, SharedX{q, d, st}, K, M, tb, [&] {
 #pragma unroll 1
         for (int i = tid; i < F::TAB / 4; i += nt) reinterpret_cast<uint4*>(tb)[i] = reinterpret_cast<const uint4*>(tab)[i];
         pdl_enter();   // (the activations come from an earlier kernel; the weights and the tables don't)

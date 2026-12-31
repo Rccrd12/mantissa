@@ -91,7 +91,7 @@ static Vec<float> product(const Rounded& x, const Vec<uint8_t>& w, int K, int N)
     Vec<float> y((size_t) NC * N, 1e30f);
     g_lo = w.data();
     g_hi = w.data() + w.size();
-    launch((N + R * W - 1) / (R * W), 1, W * 32, [&] { k_trunk<F, NC, R, W, U>(TrunkX{x.q.data(), x.s.data(), K, 1}, w.data(), N, y.data()); });
+    launch((N + R * W - 1) / (R * W), 1, W * 32, [&] { k_trunk<F, NC, R, W, U>(TrunkX{x.q.data(), x.s.data(), K}, w.data(), N, y.data()); });
     return y;
 }
 template <class F, int NC> static Vec<float> product(const Rounded& x, const Vec<uint8_t>& w, int K, int N) {
@@ -240,7 +240,7 @@ template <int NC> static void test_many() {
     const auto r = rounded(rnd((size_t) NC * K));
     g_lo = all.data();
     g_hi = all.data() + all.size();
-    launch(end, 1, MANY_W * 32, [&] { k_trunk_many<NC>(TrunkX{r.q.data(), r.s.data(), K, 1}, g); });
+    launch(end, 1, MANY_W * 32, [&] { k_trunk_many<NC>(TrunkX{r.q.data(), r.s.data(), K}, g); });
     CHECK(same(y[0], product<TrunkQ45<false>, NC>(r, w[0], K, N[0]), y[0].size()));
     CHECK(same(y[1], product<TrunkQ45<true>, NC>(r, w[1], K, N[1]), y[1].size()));
     CHECK(same(y[2], product<TrunkQ6, NC>(r, w[2], K, N[2]), y[2].size()));
@@ -269,7 +269,7 @@ template <class F, int NC> static void test_head(int want) {
     const Vec<float> all = product<typename F::T, NC>(r, Q6 ? laid : w, K, N);
     Vec<float> rough((size_t) NC * N, 1e30f);
     Vec<uint32_t> count(HEAD_COUNTS);
-    const TrunkX x{r.q.data(), r.s.data(), K, 1};
+    const TrunkX x{r.q.data(), r.s.data(), K};
     CHECK(sizeof cpu_shared >= head_shared(NC, K));
     g_lo = tiles.data();
     g_hi = tiles.data() + tiles.size();
@@ -320,7 +320,7 @@ static std::vector<Vec<float>> iq_products(const Rounded& x, const Vec<uint8_t>&
     g_lo = w.data();
     g_hi = w.data() + w.size();
     CHECK(sizeof cpu_shared >= F::TAB * 4 + shared_x_bytes(M, K));
-    launch(blocks, 1, W * 32, [&] { k_trunk_iq<F, KC, NC, R, W, P, 1>(TrunkX{x.q.data(), x.s.data(), K, 1}, g_tables.data() + F::T0, M, g); });
+    launch(blocks, 1, W * 32, [&] { k_trunk_iq<F, KC, NC, R, W, P, 1>(TrunkX{x.q.data(), x.s.data(), K}, g_tables.data() + F::T0, M, g); });
     return y;
 }
 template <int TYPE, int KC> static void test_iq(const Format& f, int K) {
@@ -373,7 +373,7 @@ template <class F, int K, int R, int P, bool OWN> static void test_experts(const
     Vec<float> y((size_t) T * used * N, 1e30f);
     g_lo = all.data();
     g_hi = all.data() + all.size();
-    launch(2, T, W * 32, [&] { k_expert_rows<F, K, R, P, W, OWN>(at.data(), off, used, x.q.data(), x.s.data(), g_tables.data(), N, y.data(), 1); });
+    launch(2, T, W * 32, [&] { k_expert_rows<F, K, R, P, W, OWN>(at.data(), off, used, x.q.data(), x.s.data(), g_tables.data(), N, y.data()); });
     for (int i = 0; i < T * used; ++i) {
         const Vec<float> got(y.begin() + (long) i * N, y.begin() + (long) (i + 1) * N);
         if (pick[i] < 0) {
@@ -385,29 +385,6 @@ template <class F, int K, int R, int P, bool OWN> static void test_experts(const
                            Vec<float2>(x.s.begin() + (long) r * (K / 32), x.s.begin() + (long) (r + 1) * (K / 32))};
         const double e = worst(f, w[pick[i]], mine, got, K, N, 1);
         if (!(e < 1e-6)) { std::printf("FAIL %s, %d in, pick %d: %.2g off\n", f.name, K, i, e); ++fails; }
-    }
-    if (g_bad) { std::printf("FAIL %s, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
-}
-// k_expert_union against k_expert_rows: the same bits, some experts picked by several rows, nothing written for those not there
-template <class F, int K, int R, int P, bool OWN> static void test_union(const Format& f) {
-    constexpr int T = 3, used = 5, W = 3, N = 12, HOLD = 5;
-    const size_t off = 2 * F::BYTES, slot = off + row_bytes(f, K) * N;
-    Vec<uint8_t> all(slot * HOLD);
-    for (int i = 0; i < HOLD; ++i) {
-        const auto w = matrix(f, K, N);
-        std::copy(w.begin(), w.end(), all.begin() + (long) (i * slot + off));
-    }
-    const int picks[][T * used] = {{2, -1, 0, 3, -1, -1, 0, 1, 2, -1, 4, 0, -1, -1, 1}, {-1, -1, -1, -1, -1, 3, -1, -1, 1, -1, 1, -1, -1, -1, 3}};
-    const auto x = rounded(rnd((size_t) T * used * K));
-    g_lo = all.data();
-    g_hi = all.data() + all.size();
-    for (const auto& pick : picks) {
-        std::vector<const unsigned char*> at;
-        for (int p : pick) at.push_back(p < 0 ? nullptr : all.data() + p * slot);
-        Vec<float> y((size_t) T * used * N, 1e30f), one(y);
-        launch(2, 1, W * 32, [&] { k_expert_union<F, K, R, P, W, OWN>(at.data(), off, used, T, x.q.data(), x.s.data(), g_tables.data(), N, y.data()); });
-        launch(2, T, W * 32, [&] { k_expert_rows<F, K, R, P, W, OWN>(at.data(), off, used, x.q.data(), x.s.data(), g_tables.data(), N, one.data(), 1); });
-        CHECK(same(y, one, y.size()));
     }
     if (g_bad) { std::printf("FAIL %s, %d in: %d loads out of the experts or not aligned\n", f.name, K, g_bad.exchange(0)); ++fails; }
 }
@@ -440,7 +417,7 @@ template <class F, int K, int R, int P> static void test_cols(const Format& f) {
             for (int r = set.first[i]; r < set.first[i + 1]; ++r) {
                 const unsigned char* at = set.w[i];
                 const int xr = picked ? pick[r] : r;
-                launch(1, 1, W * 32, [&] { k_expert_rows<F, K, R, P, W, true>(&at, 0, 1, x.q.data() + (size_t) xr * K, x.s.data() + (size_t) xr * (K / 32), g_tables.data(), N, one.data() + (size_t) r * N, 1); });
+                launch(1, 1, W * 32, [&] { k_expert_rows<F, K, R, P, W, true>(&at, 0, 1, x.q.data() + (size_t) xr * K, x.s.data() + (size_t) xr * (K / 32), g_tables.data(), N, one.data() + (size_t) r * N); });
             }
         CHECK(same(y, one, (size_t) M * N));
     }
@@ -618,10 +595,6 @@ template <class F> static void test_expert_format(const Format& f) {
     CHECK(F::BYTES == f.bytes && F::BLOCK == f.per);
     test_experts<F, 768, 4, 3, false>(f);
     test_experts<F, 4096, 1, F::TRELLIS ? 4 : 2, true>(f);
-    if (f.type == 19 || f.type == 39 || f.type == 144) {   // (a format of each kind: the walk is the same)
-        test_union<F, 768, 4, 3, false>(f);
-        test_union<F, 4096, 1, F::TRELLIS ? 4 : 2, true>(f);
-    }
     test_cols<F, 768, 4, 3>(f);
     test_cols<F, 4096, 1, F::TRELLIS ? 4 : 2>(f);
     if constexpr (F::BLOCK == 128) test_q8<F>(f);

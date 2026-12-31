@@ -20,7 +20,6 @@
 namespace nemo {
 
 constexpr int EXPERT_PICKS = 16;   // (the most experts a row has)
-constexpr int EXPERT_ROWS = 4;     // (the most rows k_expert_union takes)
 
 // ---- the formats.  A lane has a group of a block: 32 weights of 256 (IQ), 16 of 128 (the trellis), eight lanes a block
 
@@ -177,18 +176,15 @@ struct ExpertList { const uint8_t* w[EXPERT_PICKS]; int e[EXPERT_PICKS]; };
 // y[t][e] = x w^T for the experts e of each row t (blocks (b, t)): w at at[t * used + e] + off, nothing done for nullptr.  x:
 // row t's codes and scales, or with OWN the row t * used + e.  K: the columns, KEEP: few enough for a lane to keep its
 // activations in registers.  R: the rows a warp takes at a time, 4 (eight lanes each) or 1.  P: the steps on their way.
-// early: `at` and the experts were written before the kernel just before this one, which may still be running: the weights
-// set out for the L2 meanwhile
 template <class F, int K, int R, int P, int W, bool OWN>
 __global__ void __launch_bounds__(W * 32) k_expert_rows(const unsigned char* const* __restrict__ at, size_t off, int used,
                                                         const int8_t* __restrict__ q, const float2* __restrict__ s,
-                                                        const uint32_t* __restrict__ iq, int N, float* __restrict__ y, int early) {
+                                                        const uint32_t* __restrict__ iq, int N, float* __restrict__ y) {
     static_assert(R == 4 || R == 1);
     constexpr int PER = R == 4 ? 1 : 4, STEPS = K / (F::BLOCK * PER);   // (a step: a block a row, or four of the one row)
     static_assert(STEPS % P == 0);
     constexpr bool KEEP = !OWN && STEPS <= 6;
     constexpr size_t RB = (size_t) (K / F::BLOCK) * F::BYTES;
-    if (!early) pdl_enter();
     TRUNK_SHARED(all);
     __shared__ ExpertList l;
     __shared__ int n;
@@ -212,22 +208,17 @@ __global__ void __launch_bounds__(W * 32) k_expert_rows(const unsigned char* con
     int v = blockIdx.x * W + (tid >> 5);
     const typename F::Place pl = F::place(ib);
     const auto row = [&](int u) { return l.w[u / per] + (size_t) (uint32_t) (u % per * R + r) * RB + b0 * F::BYTES; };
+    typename F::Xv kept[KEEP ? STEPS : 1];
+    if constexpr (KEEP) {
+#pragma unroll
+        for (int c = 0; c < STEPS; ++c) F::loadx(q + (size_t) t * K, s + (size_t) t * (K / 32), c * PER + b0, ib, kept[c]);
+    }
     typename F::Raw raw[P];
     const uint8_t* p = nullptr;
     if (v < units) {
         p = row(v);
 #pragma unroll
         for (int u = 0; u < P; ++u) F::load(p + u * PER * F::BYTES, ib, pl, raw[u]);
-    }
-    if (early) {
-#pragma unroll 1
-        for (int u = v; u < units; u += hop) ahead(l.w[u / per] + (size_t) (uint32_t) (u % per * R) * RB, R * RB, lane, 32);
-        pdl_enter();
-    }
-    typename F::Xv kept[KEEP ? STEPS : 1];
-    if constexpr (KEEP) {
-#pragma unroll
-        for (int c = 0; c < STEPS; ++c) F::loadx(q + (size_t) t * K, s + (size_t) t * (K / 32), c * PER + b0, ib, kept[c]);
     }
 #pragma unroll 1
     while (v < units) {
@@ -256,109 +247,6 @@ __global__ void __launch_bounds__(W * 32) k_expert_rows(const unsigned char* con
 #pragma unroll
         for (int o = R == 4 ? 4 : 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
         if ((R == 4 ? ib : lane) == 0) y[(size_t) xr * N + first + r] = acc;
-        v += hop;
-        p = np;
-    }
-}
-
-// k_expert_rows' products with the experts of all the rows in one walk (blocks b alone, rows at most EXPERT_ROWS): the same
-// bits, the weights of an expert that several rows picked (the same pointer) read and decoded once for them
-struct ExpertUnion {
-    const uint8_t* w[EXPERT_ROWS * EXPERT_PICKS];
-    short to[EXPERT_ROWS * EXPERT_PICKS][EXPERT_ROWS];   // an expert's picks, t * used + e, its rows[] first ones
-    short rows[EXPERT_ROWS * EXPERT_PICKS], lead[EXPERT_ROWS * EXPERT_PICKS];
-};
-template <class F, int K, int R, int P, int W, bool OWN>
-__global__ void __launch_bounds__(W * 32) k_expert_union(const unsigned char* const* __restrict__ at, size_t off, int used, int rows,
-                                                         const int8_t* __restrict__ q, const float2* __restrict__ s,
-                                                         const uint32_t* __restrict__ iq, int N, float* __restrict__ y) {
-    static_assert(R == 4 || R == 1);
-    static_assert(W * 32 >= EXPERT_ROWS * EXPERT_PICKS);
-    constexpr int PER = R == 4 ? 1 : 4, STEPS = K / (F::BLOCK * PER);
-    static_assert(STEPS % P == 0);
-    constexpr size_t RB = (size_t) (K / F::BLOCK) * F::BYTES;
-    TRUNK_SHARED(all);
-    __shared__ const unsigned char* here[EXPERT_ROWS * EXPERT_PICKS];
-    __shared__ ExpertUnion l;
-    __shared__ int n;
-    const int tid = threadIdx.x, lane = tid & 31, ib = lane & 7, r = R == 4 ? lane >> 3 : 0, b0 = R == 4 ? 0 : lane >> 3, np = rows * used;
-    if (tid < np) here[tid] = at[tid];
-#pragma unroll 1
-    for (int i = tid; i < F::TAB / 4; i += W * 32) all[i] = expert_table<F>(iq, i);
-    __syncthreads();
-    if (tid < np) {   // (whether this pick is its expert's first)
-        const unsigned char* w = here[tid];
-        int lead = w != nullptr;
-#pragma unroll 1
-        for (int p = 0; p < tid; ++p) lead &= here[p] != w;
-        l.lead[tid] = (short) lead;
-    }
-    __syncthreads();
-    if (tid < np && (l.lead[tid] || tid == 0)) {
-        int i = 0, all_n = 0, k = 0;
-#pragma unroll 1
-        for (int p = 0; p < np; ++p) {
-            i += p < tid && l.lead[p];
-            all_n += l.lead[p];
-        }
-        if (l.lead[tid]) {
-#pragma unroll 1
-            for (int p = tid; p < np; ++p)
-                if (here[p] == here[tid] && k < EXPERT_ROWS) l.to[i][k++] = (short) p;
-            l.w[i] = here[tid] + off;
-            l.rows[i] = (short) k;
-        }
-        if (tid == 0) n = all_n;
-    }
-    __syncthreads();
-    const uint32_t* tb = reinterpret_cast<const uint32_t*>(all);
-    const int per = N / R, units = n * per, hop = gridDim.x * W;
-    int v = blockIdx.x * W + (tid >> 5);
-    const typename F::Place pl = F::place(ib);
-    const auto row = [&](int u) { return l.w[u / per] + (size_t) (uint32_t) (u % per * R + r) * RB + b0 * F::BYTES; };
-    typename F::Raw raw[P];
-    const uint8_t* p = nullptr;
-    if (v < units) {
-        p = row(v);
-#pragma unroll
-        for (int u = 0; u < P; ++u) F::load(p + u * PER * F::BYTES, ib, pl, raw[u]);
-    }
-#pragma unroll 1
-    while (v < units) {
-        const int e = v / per, nr = l.rows[e];
-        const uint8_t* np = v + hop < units ? row(v + hop) : nullptr;
-        int x32[EXPERT_ROWS];   // (each row's place in s: 32 of them are its place in q)
-        float acc[EXPERT_ROWS];
-#pragma unroll
-        for (int j = 0; j < EXPERT_ROWS; ++j) {
-            x32[j] = j < nr ? (OWN ? l.to[e][j] : l.to[e][j] / used) * (K / 32) : 0;
-            acc[j] = 0.0f;
-        }
-#pragma unroll 1
-        for (int c0 = 0; c0 < STEPS; c0 += P) {
-            const uint8_t* more = c0 + P < STEPS ? p + (size_t) ((c0 + P) * PER * F::BYTES) : np;
-#pragma unroll
-            for (int u = 0; u < P; ++u) {
-                typename F::Dec d;
-                F::decode(raw[u], ib, pl, tb, d);
-                if (more) F::load(more + u * PER * F::BYTES, ib, pl, raw[u]);
-#pragma unroll
-                for (int j = 0; j < EXPERT_ROWS; ++j) {
-                    if (j >= nr) break;
-                    typename F::Xv x;
-                    F::loadx(q + (size_t) x32[j] * 32, s + x32[j], (c0 + u) * PER + b0, ib, x);
-                    acc[j] = F::dot(d, x, acc[j]);
-                }
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < EXPERT_ROWS; ++j) {
-            if (j >= nr) break;
-            float a = acc[j];
-#pragma unroll
-            for (int o = R == 4 ? 4 : 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-            if ((R == 4 ? ib : lane) == 0) y[(size_t) l.to[e][j] * N + v % per * R + r] = a;
-        }
         v += hop;
         p = np;
     }
@@ -520,7 +408,6 @@ __global__ void __launch_bounds__(1024) k_fetch(FetchSet set, int words) {
 __global__ void __launch_bounds__(256) k_expert_hidden(const unsigned char* const* __restrict__ at, const float* __restrict__ x,
                                                        const float* __restrict__ signs, int8_t* __restrict__ q,
                                                        float2* __restrict__ s, int F, int rows) {
-    pdl_enter();
     const int lane = threadIdx.x & 31, i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), per = F >> 7, r = i / per;
     if (r >= rows || (at && at[r] == nullptr)) return;
     const int c = i % per * 128;

@@ -144,8 +144,6 @@ __global__ void __launch_bounds__(256) k_head_rough(const TrunkX x, const uint8_
     const int tid = threadIdx.x, lane = tid & 31;
 #pragma unroll 1
     for (int i = tid; i < NC * HEAD_BINS / 2; i += 256) bins[i] = 0;
-    if (const int t = blockIdx.x * 8 + (tid >> 5); x.early && t < N / HEAD_ROWS)   // (three of a tile's twelve blocks)
-        ahead(raw + (size_t) t * head_tile<F>(NSB) * 16, 3 * HEAD_BLOCK * HEAD_ROWS * 16, lane, 32);
     pdl_enter();
 #pragma unroll 1
     for (int i = tid; i < NC * G; i += 256) {

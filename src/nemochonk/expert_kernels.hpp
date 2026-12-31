@@ -13,11 +13,9 @@ bool expert_supported(int type, int n_in, int n_out);
 
 /// y [rows * used][n_out]: for each row the products with the matrices at at[row * used + e] + off (at: on the GPU, read as
 /// the kernel runs; nothing is written for nullptr).  q, s: what trunk_quant made, a row of n_in for each row, or with own for
-/// each of the rows * used experts.  once: a matrix that several rows have is read once for them (up to 4 rows, the same bits).
-/// early: the kernel launched just before in the stream writes neither `at` nor an expert (trunk_early).
+/// each of the rows * used experts.
 void expert_rows(int type, const unsigned char* const* at, std::size_t off, int used, int rows, bool own, const void* q,
-                 const float* s, int n_in, int n_out, float* y, CUstream_st* stream, bool once = false,
-                 bool early = false);
+                 const float* s, int n_in, int n_out, float* y, CUstream_st* stream);
 
 /// Several experts with a few rows each: y [sum of rows][n_out], the rows of w[0] first, then w[1]'s, ..: row r is q's row
 /// pick[r] (on the GPU; r itself for nullptr) times its expert's matrix.  At most EXPERT_SET experts, one of more than
