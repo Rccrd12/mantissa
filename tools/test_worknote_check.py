@@ -60,7 +60,9 @@ class Job(unittest.TestCase):
             "</think>\n\nThe option is there.", "</think>\n\nNext, the JSON.",
             call("work_note", "The rest.", failed="splitting on a comma", done="top.py", next="JSON export"),
             "</think>\n\nThey count visits.", "</think>\n\nVisits, JSON next.",
-            "</think>\n\nVisits, no regex, 80 characters, the comma failed, top.py is done, JSON next."], max_context=65536)
+            "</think>\n\nVisits, no regex, 80 characters, the comma failed, top.py is done, JSON next.",
+            *(x for i in "abc" for x in (f"Aside {i}1.", f"Aside {i}2.", f"Summary {i}.")),
+            "</think>\n\nSomething with visits.", "</think>\n\nVisits, no regex, 80 characters, the comma failed, top.py, JSON."], max_context=65536)
         svc = Service(engine, engine.tok if hasattr(engine, "tok") else ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
         with tempfile.TemporaryDirectory() as d:
             svc.workspaces = W.Workspaces(Path(d) / "workspaces")
@@ -71,7 +73,10 @@ class Job(unittest.TestCase):
                     code = wc.main(["--url", f"http://127.0.0.1:{httpd.server_address[1]}", "--jobs", "visits", "--runs", "1",
                                     "--out", str(Path(d) / "r.json")])
                     saved = json.loads((Path(d) / "r.json").read_text(encoding="utf-8"))
-                    wc.main(["--rejudge", str(Path(d) / "r.json")])
+                    wc.main(["--url", f"http://127.0.0.1:{httpd.server_address[1]}", "--later", str(Path(d) / "r.json"),
+                             "--out", str(Path(d) / "l.json")])
+                    later = json.loads((Path(d) / "l.json").read_text(encoding="utf-8"))["results"][0]
+                    wc.main(["--rejudge", str(Path(d) / "l.json")])
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -80,7 +85,7 @@ class Job(unittest.TestCase):
         self.assertEqual(code, 0, said)
         self.assertEqual(left, [], "the job's folder is deleted")
         for line in ("note, by itself        3/6   missing: failed, done, next", "note, once asked       6/6",
-                     "memory, summary alone  2/6", "memory, with the note  6/6"):
+                     "memory, summary alone  2/6", "memory, with the note  6/6", "later, summary alone   1/6", "later, with the note   6/6"):
             self.assertIn(line, said)
         self.assertTrue(saved["results"][0]["ask"]["called"])
         calls = saved["results"][0]["answers"][0]["calls"]
@@ -88,7 +93,12 @@ class Job(unittest.TestCase):
         self.assertEqual(calls[1]["arguments"]["path"], "visits.log")
         self.assertIn("visits: 2 calls, 1 to the note, 0 commands (0 failed), 0 reminders", said)
         prompts = [engine.prompt_text(i) for i in range(len(engine.prompts))]
-        self.assertEqual(len(prompts), 9)
+        self.assertEqual(len(prompts), 9 + 9 + 2)
+        self.assertEqual(later["summaries"], ["Summary a.", "Summary b.", "Summary c."])
+        self.assertIn("Summary a.", prompts[12])         # (the chat goes on from the last summary, and the next holds it)
+        self.assertIn("Aside b2.", prompts[14])
+        self.assertNotIn("Aside b2.", prompts[17])
+        self.assertIn("Summary c.\n\nYour work note", prompts[19])
         for i in range(5):                               # each request goes on from the one before: nothing is read again
             self.assertEqual(os.path.commonprefix([prompts[i], prompts[i + 1]]), prompts[i], f"prompt {i + 1}")
         self.assertNotIn("Your work note", prompts[7])

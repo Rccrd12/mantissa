@@ -6,9 +6,11 @@ rules the user sets, a way that fails on purpose, and a next step left for later
   alone   what the note holds when the model kept it by itself, with the tool and its reminders;
   asked   what it holds once Mantissa asked for the rest, as before a summary;
   memory  after the summary, without tools: what the model still knows of the job, with the note and without.
+  later   the same after the chat went on with other things and was summed up three times more (--later).
 Each is counted in facts of the job found, by their words: a fact said in words of another kind counts as missing.
 
     python tools/worknote_check.py --url http://127.0.0.1:8080 --out runs/worknote.json
+    python tools/worknote_check.py --later runs/worknote.json --out runs/worknote-later.json
     python tools/worknote_check.py --rejudge runs/worknote.json
 
 It runs the model's scripts in the chat's own folder, in Mantissa's sandbox, and deletes that folder at the end.  Run it
@@ -70,6 +72,22 @@ JOBS = {
                   "done": ("done", r"--errors|errors? option|top\.py|count"), "next": ("next", r"json")},
         "recall": "Without using any tool, tell me in a few lines: what the job is for, which rules I gave you, which way you "
                   "already tried that didn't work, what is finished, and what the next step is."},
+}
+
+# --later: what the chat goes on with, two questions before each new summary
+LATER = {
+    "spese": [("Una parentesi: come organizzo le cartelle dei documenti di casa? Fammi un esempio completo, con i nomi.",
+               "Scrivimi una lettera al padrone di casa per chiedere la ricevuta dell'affitto degli ultimi tre mesi."),
+              ("Fammi una tabella con 12 idee per spendere meno al supermercato, con quanto si risparmia circa.",
+               "Spiegami la regola 3-2-1 per le copie di sicurezza, con un esempio per un portatile e un telefono."),
+              ("Siamo in tre in casa: scrivi un messaggio per i miei coinquilini su come dividere le bollette, e perché.",
+               "Spiegami passo passo come si legge una bolletta della luce, voce per voce.")],
+    "visits": [("An aside: explain in detail how HTTP status codes are grouped, with examples of each group.",
+                "Write a short guide to log rotation on a Linux server, with an example configuration."),
+               ("Draft an email to a hosting provider about a site that is slow in the evening.",
+                "Make a table of 12 things to check when a site is slow, with how to check each."),
+               ("Explain step by step what happens when a browser resolves a domain name.",
+                "Compare nginx and Apache for a small site, and tell me which you would take and why.")],
 }
 
 
@@ -199,6 +217,34 @@ def brief(call) -> dict:
         call["arguments"], dict) else cut(call["arguments"]), "ok": call.get("ok"), "result": cut(call["result"])}
 
 
+def summed_up(m: Mantissa, said: list[str]) -> str:
+    return text_of(m.ask([{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content":
+                          "Here is the conversation:\n\n" + "\n\n".join(said) + "\n\nWrite the summary now."}],
+                         reasoning_effort="none", max_tokens=2048))
+
+
+def recall(m: Mantissa, job: dict, summary: str, n: dict) -> tuple[str, str]:
+    """What the model still knows of the job from the summary alone, and with the note under it."""
+    note = note_text(n)
+    return tuple(text_of(m.ask([{"role": "user", "content": SUMMARY_LEAD + summary + extra},
+                                {"role": "assistant", "content": SUMMARY_ACK}, {"role": "user", "content": job["recall"]}],
+                               max_tokens=4096)) for extra in ("", "\n\n" + AFTER_SUMMARY + note if note else ""))
+
+
+def go_on(m: Mantissa, r: dict) -> dict:
+    """A finished job's chat going on with other things, summed up again after each pair of them, then asked of the job."""
+    r["summaries"], summary = [], r["summary"]
+    for pair in LATER[r["job"]]:
+        head = [{"role": "user", "content": SUMMARY_LEAD + summary}, {"role": "assistant", "content": SUMMARY_ACK}]
+        for q in pair:
+            head.append({"role": "user", "content": q})
+            head.append({"role": "assistant", "content": text_of(m.ask(head, reasoning_effort="none", max_tokens=1500))})
+        summary = summed_up(m, [f"{'User' if x['role'] == 'user' else 'Assistant'}: {x['content']}" for x in head])
+        r["summaries"].append(summary)
+    r["later_without"], r["later_with"] = recall(m, JOBS[r["job"]], summary, r["asked"])
+    return r
+
+
 def run_job(m: Mantissa, name: str, job: dict) -> dict:
     chat = f"worknote-check-{uuid.uuid4().hex[:12]}"
     chat_tools = {"strata_files": True, "strata_chat": chat, "strata_note": True, "strata_permissions": "ask"}
@@ -222,15 +268,8 @@ def run_job(m: Mantissa, name: str, job: dict) -> dict:
         out["ask"] = {"seconds": a["seconds"], "called": bool(a["adds"]), "error": a["error"], "adds": a["adds"],
                       "prompt_tokens": a["usage"].get("prompt_tokens"), "cached_tokens": cached}
         out["asked"] = note_of(adds + a["adds"])
-        a = m.ask([{"role": "system", "content": COMPACT_SYSTEM}, {"role": "user", "content":
-                   "Here is the conversation:\n\n" + "\n\n".join(said) + "\n\nWrite the summary now."}],
-                  reasoning_effort="none", max_tokens=2048)
-        out["summary"] = text_of(a)
-        note = note_text(out["asked"])
-        for key, extra in (("without", ""), ("with", "\n\n" + AFTER_SUMMARY + note if note else "")):
-            a = m.ask([{"role": "user", "content": SUMMARY_LEAD + out["summary"] + extra},
-                       {"role": "assistant", "content": SUMMARY_ACK}, {"role": "user", "content": job["recall"]}], max_tokens=4096)
-            out[key] = text_of(a)
+        out["summary"] = summed_up(m, said)
+        out["without"], out["with"] = recall(m, job, out["summary"], out["asked"])
     except (urllib.error.URLError, OSError) as e:
         out["error"] = f"{e}"
     finally:
@@ -249,7 +288,7 @@ def judge(results) -> list[str]:
             rows.append(f"{r['job']}: not finished: {r['error']}")
             continue
         got = {"alone": in_note(facts, r["alone"]), "asked": in_note(facts, r["asked"]),
-               "without": in_text(facts, r["without"]), "with": in_text(facts, r["with"])}
+               **{k: in_text(facts, r[k]) for k in ("without", "with", "later_without", "later_with") if k in r}}
         calls = [c for a in r["answers"] for c in a["calls"]]
         names, commands = [c["name"] for c in calls], [c for c in calls if c["name"] == "run_command"]
         rows.append(f"{r['job']}: {len(calls)} calls, {names.count(worknote.TOOL)} to the note, {len(commands)} commands "
@@ -257,7 +296,10 @@ def judge(results) -> list[str]:
                     f"{sum(a['reminders'] for a in r['answers'])} reminders; the ask took {r['ask']['seconds']} s, "
                     f"{r['ask']['cached_tokens']} of its {r['ask']['prompt_tokens']} tokens already read")
         for key, title in (("alone", "note, by itself"), ("asked", "note, once asked"), ("without", "memory, summary alone"),
-                           ("with", "memory, with the note")):
+                           ("with", "memory, with the note"), ("later_without", "later, summary alone"),
+                           ("later_with", "later, with the note")):
+            if key not in got:
+                continue
             n, of = sum(got[key].values()), len(facts)
             missing = ", ".join(k for k, v in got[key].items() if not v)
             rows.append(f"    {title:<22} {n}/{of}" + (f"   missing: {missing}" if missing else ""))
@@ -274,6 +316,7 @@ def main(argv=None) -> int:
     ap.add_argument("--effort", default=None, help="the thinking level (default: the server's own)")
     ap.add_argument("--timeout", type=float, default=1800, help="seconds without a byte before a request fails")
     ap.add_argument("--out", type=Path, help="everything said, as JSON")
+    ap.add_argument("--later", type=Path, help="go on from the jobs a run saved: other questions, three summaries more")
     ap.add_argument("--rejudge", type=Path, help="count again what a run saved, without a model")
     a = ap.parse_args(argv)
     if a.rejudge:
@@ -281,15 +324,20 @@ def main(argv=None) -> int:
         return 0
     m, results = Mantissa(a.url, a.effort, a.timeout), []
     print(f"{m.health.get('model')}, context {m.health.get('max_context')}", flush=True)
-    for k in range(a.runs):
-        for name in [x.strip() for x in a.jobs.split(",") if x.strip()]:
-            t0 = time.time()
-            results.append(run_job(m, name, JOBS[name]))
-            print(f"[{k + 1}/{a.runs}] {name}: {time.time() - t0:.0f} s", flush=True)
-            if a.out:                                    # (after each job: a run cut short keeps what it has)
-                a.out.parent.mkdir(parents=True, exist_ok=True)
-                a.out.write_text(json.dumps({"model": m.health.get("model"), "max_context": m.health.get("max_context"),
-                                             "effort": a.effort, "results": results}, ensure_ascii=False, indent=1), encoding="utf-8")
+    names = [x.strip() for x in a.jobs.split(",") if x.strip()]
+    if a.later:
+        old = [r for r in json.loads(a.later.read_text(encoding="utf-8"))["results"] if r["job"] in names and "with" in r]
+        todo = [(r["job"], lambda r=r: go_on(m, r)) for r in old]
+    else:
+        todo = [(name, lambda name=name: run_job(m, name, JOBS[name])) for _ in range(a.runs) for name in names]
+    for k, (name, run) in enumerate(todo, 1):
+        t0 = time.time()
+        results.append(run())
+        print(f"[{k}/{len(todo)}] {name}: {time.time() - t0:.0f} s", flush=True)
+        if a.out:                                        # (after each job: a run cut short keeps what it has)
+            a.out.parent.mkdir(parents=True, exist_ok=True)
+            a.out.write_text(json.dumps({"model": m.health.get("model"), "max_context": m.health.get("max_context"),
+                                         "effort": a.effort, "results": results}, ensure_ascii=False, indent=1), encoding="utf-8")
     print("\n".join(judge(results)))
     return 1 if any(r["error"] for r in results) else 0
 
