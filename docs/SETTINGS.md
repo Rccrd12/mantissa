@@ -582,6 +582,8 @@ Its flags and switches for reading a prompt:
 | `MANTISSA_G4_GROUP_DIRECT`, `MANTISSA_G4_GROUP_GLU` | on | a launch multiplies 16 experts where they are in the cache, and applies the gate's activation in the same launch. `0`: gathered side by side first, and the activation in a kernel of its own |
 | `MANTISSA_G4_SWEEP` | on | while a prompt is read, an expert copied to the card takes the place of one of a layer already passed, not of one of the layers to come. `0`: of the least used of all |
 | `MANTISSA_G4_LANE_ROWS` | 2048 | the longest pass, in tokens, whose least used experts the CPU computes instead of copying them: those that few tokens picked, as many as end each layer soonest by the times measured on this PC |
+| `MANTISSA_G4_LINK_LEARN` | on | the link's speed from RAM to card, measured at load, is corrected with the times of a prompt's own copies: it decides how many experts the CPU computes. `0`: load's for good; `2`: what each prompt measured in the log |
+| `MANTISSA_G4_LINK_GBS` | measured | that speed, in GB/s, instead of the one measured at load; a debugging aid |
 | `MANTISSA_G4_COPY_BATCH` | 8 | the experts copied to the GPU with one call to the driver in a prompt, half as many while writing. `1`: one at a time |
 | `MANTISSA_G4_CHECK` | off | a debugging aid, slow: every product and attention of a pass of 16 tokens or more is done again the old way and compared; the ones that differ by more than `MANTISSA_G4_CHECK_TOL` (0.02) of their largest value, or hold a NaN, are printed |
 
