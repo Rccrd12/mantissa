@@ -8,7 +8,8 @@
 //   4. `attention.recurrent_layers` that disagrees with the tensors is refused, naming the layer;
 //   5. a layer with both attn_q and attn_qkv is refused;
 //   6. a file with no full-attention layer is refused (the session lays out one of each kind);
-//   7. a default geometry, read from no file, is Qwen3.8's interval: 12 / 36.
+//   7. a default geometry, read from no file, is Qwen3.8's interval: 12 / 36;
+//   8. Agnes 3.1 Flash, Qwen4's sizes with 48 layers, is read: 12 / 36; the same sizes with 44 layers are refused.
 //
 // layout.cpp's per-layer shape checks read a `WeightTable`, which lives in the CUDA runtime: this test does not
 // touch them, and the stub below keeps the link to host code.
@@ -194,6 +195,19 @@ int main() {
         bool same = g.full_attention.empty();
         for (int64_t l = 0; l < 48; ++l) same = same && is_qsa_layer(g, l) == old_rule(l);
         check(same && g.n_qsa_layers() == 12 && g.n_gdn_layers() == 36, "a geometry from no file: Qwen3.8's interval, 12 / 36");
+    }
+    {  // 8. Agnes 3.1 Flash: Qwen4 35B-A3B's sizes, 48 layers
+        Fixture fx;
+        fx.layers = 48;
+        for (int64_t l = 0; l < 48; ++l) if (old_rule(l)) fx.full.insert(l);
+        strata::core::ModelGeometry g;
+        std::string err;
+        const bool ok = read(fx, "strata_layer_kinds_agnes.gguf", g, err);
+        check(ok && g.n_layers == 48 && g.n_embd == 2048 && g.n_qsa_layers() == 12 && g.n_gdn_layers() == 36,
+              "Agnes 3.1 Flash, 48 layers 2048 wide, is read: 12 / 36" + (ok ? std::string() : ": " + err));
+        fx.layers = 44;
+        const bool other = read(fx, "strata_layer_kinds_44.gguf", g, err);
+        check(!other && err.find("44 layers") != std::string::npos, "44 layers of the same sizes: refused, naming them");
     }
 
     std::printf(g_fail ? "FAILED (%d)\n" : "all passed\n", g_fail);

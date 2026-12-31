@@ -622,7 +622,8 @@ struct Qwen4ExpGuard {
              head_count_kv = 2;   // 0 = presence-only: pruned variants (the Qwen Coder) legitimately ship
                                   // fewer experts than the canonical 512; the graph reads the true value
     // With the three above left at 0, the (layers, width, heads) triple must be one the kernels are built for:
-    // Qwen3.8-Flash-Next (48, 2560, 24) or Qwen4 35B-A3B (40, 2048, 16).  qwen4exp_known_sizes() is the list.
+    // Qwen3.8-Flash-Next (48, 2560, 24), Qwen4 35B-A3B (40, 2048, 16) or Agnes 3.1 Flash (48, 2048, 16).
+    // qwen4exp_known_sizes() is the list.
     bool known_sizes = true;
 };
 
@@ -632,7 +633,9 @@ struct Qwen4ExpSizes { uint32_t layers, embd, heads; const char* name; };
 inline const Qwen4ExpSizes* qwen4exp_known_sizes(size_t& n) {
     // (Qwen3.8-Flash-Next: its kernels' instances stayed when its setup left on 4 Dec - the drafter's 2560 x 640
     // moe_grouped_s2 aside, so it runs without --mtp)
-    static const Qwen4ExpSizes k[] = {{48, 2560, 24, "Qwen3.8-Flash-Next"}, {40, 2048, 16, "Qwen4 35B-A3B"}};
+    // (Agnes 3.1 Flash: a fine-tune of Qwen4 35B-A3B with its layers 16-19 run three times, the same sizes a layer)
+    static const Qwen4ExpSizes k[] = {
+        {48, 2560, 24, "Qwen3.8-Flash-Next"}, {40, 2048, 16, "Qwen4 35B-A3B"}, {48, 2048, 16, "Agnes 3.1 Flash"}};
     n = sizeof k / sizeof k[0];
     return k;
 }
