@@ -1099,7 +1099,7 @@ struct Cfg {
 struct DW {
     const void* p = nullptr;
     int type = -1, n_in = 0, n_out = 0;
-    bool tiles = false;   // (head_passes.cuh's layout, not the file's)
+    g4hd::Mat tiles;      // head_passes.cuh's layout, where it has it and not the file's
 };
 
 struct Layer {
@@ -2521,40 +2521,75 @@ struct Engine {
 
     // The vocabulary's matrix in two passes (head_passes.cuh): the best kHeadWant words of a row get their exact score, the
     // bits native_mmvq would give them; a sampler looks at 64.  MANTISSA_G4_HEAD2=0: read whole.
-    static constexpr int kHeadWant = 8192;
+    static constexpr int kHeadWant = 512;
     uint32_t* d_head_count = nullptr;
-    // w's bytes laid out for it, where it has a type and a size the passes take
-    void head_lay(DW& w) {
-        const int nsb = w.n_in / 256, tiles = w.n_out / g4hd::ROWS;
-        if (w.tiles || w.n_in % 256 || w.n_out % g4hd::ROWS || w.n_out < 4 * kHeadWant || ((uintptr_t) w.p & 15)) return;
-        if (w.type == 8) w.tiles = g4hd::lay<g4hd::Q8>(w.p, nsb, tiles, s);
-        else if (w.type == 13) w.tiles = g4hd::lay<g4hd::Q5>(w.p, nsb, tiles, s);
-        else if (w.type == 14) w.tiles = g4hd::lay<g4hd::Q6>(w.p, nsb, tiles, s);
-        if (!w.tiles || d_head_count) return;
-        CK(cudaMalloc(&d_head_count, g4hd::COUNTS * 4));
-        CK(cudaMemsetAsync(d_head_count, 0, g4hd::COUNTS * 4, s));
+    // The low bits that only the second pass reads stay in the PC's memory where the experts do not all fit in the VRAM,
+    // which then holds more of them (Gemma 4 26B: 369 MB, 98 experts) - unless the pinned memory they take would leave an
+    // expert without.  MANTISSA_G4_HEAD_RAM=0: in the VRAM.
+    bool head_apart = false;
+    void head_where(size_t vram_free, size_t pin_cap) {
+        const char* v = std::getenv("MANTISSA_G4_HEAD_RAM");
+        size_t experts = 0;
+        for (int i = 0; i < c.n_layers; ++i)
+            for (const char* part : {"gate_up", "gate", "up", "down"})
+                if (const strata::TensorInfo* t = T("blk." + std::to_string(i) + ".ffn_" + part + "_exps.weight", false))
+                    experts += strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1] * t->shape[2];
+        const size_t low = strata::ggml_row_bytes((uint32_t) head.type, (uint64_t) head.n_in) * head.n_out / 2;   // (at most)
+        head_apart = !(v && std::atoi(v) == 0) && experts > vram_free && experts + low <= pin_cap &&
+                     experts + low + (4ull << 30) <= g4cpu::ram_bytes();
     }
-    // the model's own and its MTP block's, at the end of the load
-    void head_start() {
+    // w laid out for it, where it has a type and a size the passes take; its bytes of pinned memory
+    size_t head_lay(DW& w) {
         const char* v = std::getenv("MANTISSA_G4_HEAD2");
-        if (v && std::atoi(v) == 0) return;
-        const bool one = nx_head.p == head.p;
-        head_lay(head);
-        if (one) nx_head = head;
-        else if (nx_head.p) head_lay(nx_head);
-        if (head.tiles) std::fprintf(stderr, "gemma4: the vocabulary's matrix (%s) read in two passes\n", strata::ggml_type_name(head.type));
+        if ((v && std::atoi(v) == 0) || w.n_in % 256 || w.n_out % g4hd::ROWS || w.n_out < 4 * kHeadWant || ((uintptr_t) w.p & 15)) return 0;
+        if (w.type == 8) return head_lay<g4hd::Q8>(w);
+        if (w.type == 13) return head_lay<g4hd::Q5>(w);
+        if (w.type == 14) return head_lay<g4hd::Q6>(w);
+        return 0;
+    }
+    template <class F> size_t head_lay(DW& w) {
+        const int nsb = w.n_in / 256, tiles = w.n_out / g4hd::ROWS, hw = g4hd::high_words<F>(nsb), lw = g4hd::low_words<F>(nsb);
+        const size_t hb = (size_t) hw * 16 * tiles, lb = (size_t) lw * 16 * tiles;
+        void *hi = nullptr, *lo = nullptr, *lo_d = nullptr;
+        g4hd::Mat to = g4hd::whole<F>(w.p, nsb);
+        if (head_apart) {
+            if (cudaMalloc(&hi, hb) == cudaSuccess && cudaHostAlloc(&lo, lb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostGetDevicePointer(&lo_d, lo, 0) == cudaSuccess)
+                to = {(const uint4*) hi, (const uint4*) lo_d, hw, lw};
+            else cudaGetLastError();
+        }
+        const bool apart = to.high == hi, ok = g4hd::lay<F>(w.p, to, nsb, tiles, s);
+        CK(cudaStreamSynchronize(s));
+        if (!(apart && ok)) {
+            if (hi) CK(cudaFree(hi));
+            if (lo) CK(cudaFreeHost(lo));
+        }
+        if (!ok) return 0;
+        if (apart) {
+            CK(cudaFree(const_cast<void*>(w.p)));
+            w.p = hi;
+            vram_weights -= lb;
+        }
+        w.tiles = to;
+        if (!d_head_count) {
+            CK(cudaMalloc(&d_head_count, g4hd::COUNTS * 4));
+            CK(cudaMemsetAsync(d_head_count, 0, g4hd::COUNTS * 4, s));
+        }
+        std::fprintf(stderr, "gemma4: the vocabulary's matrix (%s) read in two passes%s\n", strata::ggml_type_name(w.type),
+                     apart ? (", " + std::to_string(lb >> 20) + " MiB of it in the PC's memory").c_str() : "");
+        return apart ? lb : 0;
     }
     // logits = head x, for rows rows: all of them exact, or the kHeadWant best and -inf (`keep`: their rough score) for the others
     void head_mv(const DW& w, const float* xin, float* y, int rows, bool all, bool keep) {
-        if (!w.tiles) return mv(w, xin, y, rows);
+        if (!w.tiles.high) return mv(w, xin, y, rows);
         q8_from = nullptr;
         for (int c = 0; c < rows; c += g4hd::COLS) {
             const int nc = std::min(g4hd::COLS, rows - c), want = all ? w.n_out : kHeadWant;
             float* yc = y + (size_t) c * w.n_out;
             k::native_quantize_q8_1(xin + (size_t) c * w.n_in, q8, w.n_in, nc, s);
-            if (w.type == 8) g4hd::logits<g4hd::Q8>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
-            else if (w.type == 13) g4hd::logits<g4hd::Q5>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
-            else g4hd::logits<g4hd::Q6>(w.p, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
+            if (w.type == 8) g4hd::logits<g4hd::Q8>(w.tiles, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
+            else if (w.type == 13) g4hd::logits<g4hd::Q5>(w.tiles, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
+            else g4hd::logits<g4hd::Q6>(w.tiles, q8, w.n_in / 256, w.n_out, nc, want, keep, yc, d_head_count, s);
         }
     }
 
@@ -2723,6 +2758,10 @@ struct Engine {
 #endif
         if (const char* v = std::getenv("MANTISSA_PIN_LIMIT_GB"); v && *v && std::atof(v) >= 0)
             pin_cap = (size_t) (std::atof(v) * 1073741824.0);
+        size_t vram_free = 0, vram_all = 0;
+        CK(cudaMemGetInfo(&vram_free, &vram_all));
+        head_where(vram_free, pin_cap);
+        pinned_bytes += head_lay(head);
         for (int i = 0; i < c.n_layers; ++i) {
             Layer& l = L[i];
             const std::string p = "blk." + std::to_string(i) + ".";
@@ -5352,7 +5391,7 @@ struct Engine {
         if (want_logits) {
             const float* hin = h + (size_t) (T - rows) * E;
             rms(hin, nx_mode == 1 ? nx_onorm : out_norm, x, E, rows);
-            head_mv(nx_mode == 1 ? nx_head : head, x, logits, rows, !lite_now, nx_mode == 1);
+            head_mv(nx_mode == 1 ? nx_head : head, x, logits, rows, !lite_now && all_exact, nx_mode == 1 || !lite_now);
             if (nx_mode == 1)   // (the next guess starts from this one's state: after the head's norm, as llama.cpp)
                 CK(cudaMemcpyAsync(bb, x, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
@@ -5377,7 +5416,7 @@ struct Engine {
         };
         if (graph) {
             *h_pos = pos0;
-            const int gkey = (T * 16 + (lite_now ? 4 * lite : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0)) * 2 + nx_mode;
+            const int gkey = (T * 16 + (lite_now ? 4 * lite : all_exact ? 0 : 12) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0)) * 2 + nx_mode;
             auto it = gexec.find(gkey);
             if (it == gexec.end()) {
                 cudaGraph_t gr = nullptr;
@@ -5613,6 +5652,7 @@ struct Engine {
         const strata::TensorInfo* own = T(head_tied ? "token_embd.weight" : "output.weight");
         const bool same = sh && same_matrix(*sh, *own);   // (the block was trained on the model's: one of the two in VRAM)
         nx_head = sh && !same ? upload_w(p + "shared_head_head.weight") : head;
+        if (nx_head.p != head.p) head_lay(nx_head);
         if (nx_head.n_in != E || nx_head.n_out != c.n_vocab) die(p + "shared_head_head: not [n_embd, n_vocab]");
         nx_keep_cap = std::max(logit_rows, 1);
         CK(cudaMalloc(&nx_keep, (size_t) nx_keep_cap * E * 4));
@@ -5762,8 +5802,8 @@ struct Engine {
             bool split = true;
             for (int i = 0; i < n; ++i) {
                 if (prof) CK(cudaEventRecord(m_pev[3 * i], s));
-                if (on_dev && head.tiles)
-                    g4hd::k_embed<<<(E + 255) / 256, 256, 0, s>>>((const uint4*) head.p, E / 256, chain + i, E, std::sqrt((float) E), m_in);
+                if (on_dev && head.tiles.high)
+                    g4hd::k_embed<<<(E + 255) / 256, 256, 0, s>>>(head.tiles, E / 256, chain + i, E, std::sqrt((float) E), m_in);
                 else if (on_dev)
                     k_embed_q8_0<<<(E + 255) / 256, 256, 0, s>>>((const uint8_t*) head.p, (size_t) E / 32 * 34, chain + i, E,
                                                               std::sqrt((float) E), m_in);
@@ -5904,6 +5944,8 @@ struct Engine {
     bool topk_check = false;
     long topk_n = 0, topk_bad = 0;
     int lite = 0, last_lite = 0;
+    // where all of a row's scores go to the host: each of them exact, or only the best kHeadWant (a request with penalties)
+    bool all_exact = true;
     float4* d_best = nullptr;           // best_tokens' parts, [logit_rows][kBestParts]
     // each row's best token into tok, its chance into prob when not null (k_best_part)
     void best_tokens(const float* lg, int rows, int* tok, float* prob, float cap) {
@@ -6090,7 +6132,6 @@ int main(int argc, char** argv) {
     e.any_arch = any_arch;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
-    e.head_start();
     if (cache_gb < 0) e.cache_rest();
     if (eos.empty()) {
         const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id");
@@ -6366,6 +6407,7 @@ int main(int argc, char** argv) {
             ctx_img.clear();
             e.lane_on = true;
             e.lite = 0;   // (every row's logits back to the host)
+            e.all_exact = true;
             const size_t N = ids.size(), pass = (size_t) e.pass_tokens(false), R = (size_t) std::max(1, e.logit_rows);
             size_t p = 0;
             for (size_t n = 0; p < (size_t) skip; p += n) {
@@ -6441,6 +6483,7 @@ int main(int argc, char** argv) {
         // (greedy with no penalties: only each row's best token comes back from the GPU)
         // (no penalties: greedy needs only each row's best token from the GPU, sampling its best 64)
         e.lite = pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f) ? 0 : temp <= 0.0f ? 1 : 2;
+        e.all_exact = false;
         e.m_min_p = req_min_p >= 0.0f && req_min_p <= 1.0f ? req_min_p : mtp_min_p;
         long think_left = think_budget > 0 && think_end >= 0 ? think_budget : 0;
         bool force_end = false;
