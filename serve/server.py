@@ -7438,7 +7438,10 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
             fix = agent.after_answer("".join(text), cut=done["finish"] == "length")
             if fix is not None:
                 kind_, note, keep = fix
-                yield "mcp", {"event": "guard", "kind": kind_, "keep": keep}
+                # (`note`, `round` and an answer not shown, `said`: the page sends them back with the chat, so the next
+                # question's prompt begins as this one - the engine goes on from there instead of reading it all again)
+                yield "mcp", {"event": "guard", "kind": kind_, "keep": keep, "note": note, "round": rounds,
+                              **({} if keep else {"said": "".join(text).strip()})}
                 print(f"[mantissa] agent: {kind_} - the model is sent back once", flush=True)
                 messages.append({"role": "assistant", "content": "".join(text).strip(),
                                  **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {})})
@@ -7509,8 +7512,9 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
                           **({"exit": r["exit"]} if r.get("exit") is not None else {}),   # a command's exit code
                           **({"plan": r["plan"]} if r.get("plan") else {})}      # update_plan's steps (serve/agent.py)
             if agent is not None and agent.repeat(c.name, c.arguments, r["text"]):
-                results[-1] = f"{results[-1]}\n\n{agent_mod.stuck_note()}"   # (the module's: `agent` is the turn's)
-                yield "mcp", {"event": "stuck", "id": c.id, "name": c.name}
+                stuck = agent_mod.stuck_note()           # (the module's: `agent` is the turn's)
+                results[-1] = f"{results[-1]}\n\n{stuck}"
+                yield "mcp", {"event": "stuck", "id": c.id, "name": c.name, "note": stuck}
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
@@ -7518,6 +7522,7 @@ def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, s
             note = agent.after_round("".join(text), [(c.name, c.arguments) for c in calls], results)
             if note:
                 results[-1] = f"{results[-1]}\n\n{note}"
+                yield "mcp", {"event": "note", "id": calls[-1].id, "note": note}   # (sent back with the chat, not shown)
                 if agent.plan and "list" in agent.fixed and not getattr(agent, "_list_shown", False):
                     agent._list_shown = True             # a list in the answer, shown as the plan
                     yield "mcp", {"event": "plan", "plan": agent.plan}
@@ -10025,7 +10030,7 @@ def make_handler(svc: Service):
                 if not self._own_page("the offline library can be used"):
                     return
                 extra += zim_tools(req, exclude=own | {t["name"] for t in extra})
-            helper = None
+            helper = asked = None
             if chat and extra and agent.PLAN not in own:          # the web app's chat: the plan and the guards
                 extra = extra + [agent.plan_tool()]
                 if agent.MODE_NOTES.get(mode):
@@ -10036,7 +10041,8 @@ def make_handler(svc: Service):
                     p.get("text", "") for p in query if isinstance(p, dict)) if isinstance(query, list) else ""
                 if plan and any(st["status"] != "completed" for st in plan) and messages and messages[-1].get("role") == "user" \
                         and isinstance(messages[-1].get("content"), str):
-                    messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + agent.turn_note(plan)}]
+                    asked = agent.turn_note(plan)
+                    messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + asked}]
                 helper = agent.Agent(mode, query, plan, [t["name"] for t in extra])
             if watch is not None and extra:
                 messages = workspace.with_note(messages, injection.NOTE)
@@ -10065,6 +10071,8 @@ def make_handler(svc: Service):
                                       watch=watch)
             run = run_with_mcp(svc, box, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}, mailbox_for(req)) if use_mcp else None
+            if asked and run is not None:                  # (what the model read under the question: the page sends it back)
+                run = with_first({"event": "asked", "note": asked}, run)
             if suspect:
                 run = with_first({"event": "suspect", **suspect},
                                  run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel))

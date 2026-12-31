@@ -355,7 +355,8 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
       // typed while the answer ran, read by the model after a tool's result (server.py run_with_mcp): as it read them
       const texts = [m.text];
       while (k + 1 < rest.length && rest[k + 1].role === "user" && rest[k + 1].mail === m.mail) texts.push(rest[++k].text);
-      prev.content = [prev.content, mailBlock(texts), noteFor(chat, rest[k].suspect)].filter(Boolean).join("\n\n");
+      const read = prev.content.endsWith(LANGUAGE_AGAIN) ? prev.content.slice(0, -LANGUAGE_AGAIN.length) : prev.content;
+      prev.content = [read, mailBlock(texts), noteFor(chat, rest[k].suspect)].filter(Boolean).join("\n\n") + LANGUAGE_AGAIN;
       continue;
     }
     if (m.role === "user") {
@@ -364,7 +365,8 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
       // light (POST /api/tokens): send the 32-char sha256 key instead of megabytes of base64 so Vision's cache returns
       // the exact image/video token count without re-uploading or re-encoding
       const urlOf = (i) => (light ? (i.hash ? `data:mantissa-sha256,${i.hash}` : "data:,") : i.url);
-      const text = [userText(m), m.about, noteFor(chat, m.suspect)].filter(Boolean).join("\n\n");
+      // (asked: what the server added under a question already answered; it adds the last one's itself)
+      const text = [userText(m), m.about, noteFor(chat, m.suspect), k < rest.length - 1 && m.asked].filter(Boolean).join("\n\n");
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: urlOf(i)}}
                                               : {type: "image_url", image_url: {url: urlOf(i)}})] : text});
@@ -376,6 +378,9 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
 }
 // An answer that used MCP tools goes back as the model wrote it: per round the text before the calls, the calls and their
 // results (as the model read them), then the rest - so the next question can build on what the tools found.
+// The notes the server gave the model on the way (serve/agent.py) go back where it read them: without one the prompt
+// parts from the conversation the engine holds, and everything after it is read again.  Only the plan's last check is
+// left out: it comes at the answer's end, where next to nothing is read again.
 // A model whose template keeps past thinking (the server's `history_thinking`: Qwen3.x) gets each answer's reasoning back
 // too, as `reasoning_content` - the conversation then reads exactly as the model wrote it, so the next message goes on
 // from where the engine is instead of reading the whole answer again (and it is the template's own default rendering).
@@ -384,22 +389,37 @@ function assistantMessages(chat, m) {
   const reasoning = S.health && S.health.history_thinking && m.reasoning ? m.reasoning : "";
   const think = (s) => s.trim() ? {reasoning_content: s} : {};
   const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
+  const sentBack = (m.notes || []).filter((n) => n.note);   // (an answer put right: what it said, then the note)
   // (an answer stopped before its text - while the model thought - goes back empty: without it the model reads two
   //  questions in a row and answers the one that was stopped)
-  if (!ran.length) return m.text ? [{role: "assistant", content: m.text, ...think(reasoning)}] : m.stopped ? [{role: "assistant", content: ""}] : [];
+  if (!ran.length && !sentBack.length) return m.text ? [{role: "assistant", content: m.text, ...think(reasoning)}] : m.stopped ? [{role: "assistant", content: ""}] : [];
   const out = [];
   let pos = 0, rpos = 0;
+  const upTo = (at, r) => {                        // the text and the reasoning from the last place to this one
+    const to = Math.min(Math.max(pos, at || 0), m.text.length), rto = Math.min(Math.max(rpos, r || 0), reasoning.length);
+    const part = {role: "assistant", content: m.text.slice(pos, to).trim(), ...think(reasoning.slice(rpos, rto))};
+    pos = to;
+    rpos = rto;
+    return part;
+  };
+  const putRight = (before) => {                   // the notes given before this round's calls
+    while (sentBack.length && sentBack[0].round < before) {
+      const n = sentBack.shift(), part = upTo(n.at, n.r);
+      out.push(n.said != null ? {...part, content: n.said} : part, {role: "user", content: n.note});
+    }
+  };
   for (const r of [...new Set(ran.map((t) => t.round))]) {
+    putRight(r);
     const calls = ran.filter((t) => t.round === r);
-    const at = Math.min(Math.max(pos, calls[0].at || 0), m.text.length);
-    const rat = Math.min(Math.max(rpos, calls[0].rat || 0), reasoning.length);
-    out.push({role: "assistant", content: m.text.slice(pos, at).trim(), ...think(reasoning.slice(rpos, rat)),
+    out.push({...upTo(calls[0].at, calls[0].rat),
               tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))});
     // (the round's last result ends with the reminder the server gave the model there: the prompt stays as it was read)
-    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: resultText(chat, t) + (t === calls[calls.length - 1] ? LANGUAGE_AGAIN : "")});
-    pos = at;
-    rpos = rat;
+    for (const t of calls) {
+      const read = [resultText(chat, t), ...(t.notes || [])].join("\n\n");
+      out.push({role: "tool", tool_call_id: t.id, content: read + (t === calls[calls.length - 1] ? LANGUAGE_AGAIN : "")});
+    }
   }
+  putRight(Infinity);
   const rest = m.text.slice(pos).trim();
   if (rest) out.push({role: "assistant", content: rest, ...think(reasoning.slice(rpos))});
   return out;
@@ -744,14 +764,15 @@ function phaseWrites(m) {        // (its text begins: the stretch's clock stops)
 }
 // a tool event from the stream (the `strata_mcp` field of a chunk); chat: the one to tell of a question, none for
 // another device's answer followed here
-function onTool(m, x, chat) {
+export function onTool(m, x, chat) {
   if (x.event === "limit") { m.limit = x.max_rounds; if (x.why) m.limitWhy = x.why; return; }   // (why: "repeat", the same call again and again)
   if (x.event === "plan") { m.plan = x.plan; return; }    // a list in the answer, taken as its plan
   if (x.event === "guard") {                     // a turn put right by the server: a line where it happened
     if (x.kind === "plan") return;               // (its check of the plan: unseen)
     if (!x.keep) m.text = m.text.slice(0, m._afterTools || 0);   // (a call written as text: not shown)
     if (m.text.trim()) m.text = m.text.trimEnd() + TOOL_ROUND_SEP;   // (what it writes next: a paragraph of its own)
-    m.notes = [...(m.notes || []), {kind: x.kind, at: m.text.length}];
+    // (note, round, said: what goes back to the model with the chat, assistantMessages)
+    m.notes = [...(m.notes || []), {kind: x.kind, at: m.text.length, r: m.reasoning.length, round: x.round, note: x.note, said: x.said}];
     return;
   }
   m.tools = m.tools || [];
@@ -762,6 +783,9 @@ function onTool(m, x, chat) {
     t._s = performance.now();                      // (the tool's time is not the model's: liveSecs leaves it out)
   } else if (x.event === "stuck") {              // the same call, the same result, three times
     t.stuck = true;
+    if (x.note) t.notes = [...(t.notes || []), x.note];
+  } else if (x.event === "note") {               // what the model reads under this result, for it alone
+    t.notes = [...(t.notes || []), x.note];
   } else if (x.event === "ask") {                // a command or an MCP tool waiting for the user's click (serve/workspace.py)
     t.ask = x.tool ? {tool: x.tool, server: x.server, arguments: x.arguments || {}, alert: !!x.alert}
       : {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running, alert: !!x.alert};
@@ -855,7 +879,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
       if (at >= 0 && at < messages.length - 1) messages.splice(at + 1);
       m = head;
       if (S.busy) S.busy.msg = head;
-      Object.assign(head, {text: "", reasoning: "", tools: [], phases: undefined, pending: true});
+      Object.assign(head, {text: "", reasoning: "", tools: [], notes: undefined, phases: undefined, pending: true});
     };
     Object.assign(m, {error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _w: undefined, _th0: undefined});
@@ -899,6 +923,8 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
     if (guardOn()) body.strata_guard = guardField(chat, messages.slice(0, -1));   // orders to the model, looked for (guard.js)
     const plan = openPlan({messages: messages.slice(0, -1)});
     if (plan) body.strata_plan = plan;             // the plan it is working through, carried to this turn
+    const question = messages[messages.length - 2];
+    if (question) delete question.asked;           // (what the server adds under it for that plan: it says so again)
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
@@ -985,6 +1011,11 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
         if (j.strata_mcp && j.strata_mcp.event === "suspect") {   // orders found in the question's own pasted text
           const q = messages[messages.indexOf(m) - 1];
           if (q && q.role === "user") { q.suspect = {items: j.strata_mcp.items, note: j.strata_mcp.note}; emit(); }
+          continue;
+        }
+        if (j.strata_mcp && j.strata_mcp.event === "asked") {     // what the model read under the question (assistantMessages)
+          const q = messages[messages.indexOf(m) - 1];
+          if (q && q.role === "user") q.asked = j.strata_mcp.note;
           continue;
         }
         if (j.strata_mcp) { onTool(m, j.strata_mcp, watch ? null : chat); emit(); }

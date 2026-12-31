@@ -1340,6 +1340,21 @@ console.log(JSON.stringify({light: light[light.length - 1].content, full: full[f
         self.assertEqual(got["light"][2], {"type": "image_url", "image_url": {"url": "data:,"}})
         self.assertEqual(got["full"][1]["video_url"]["url"], "data:video/mp4;base64,AAAA")
 
+    def test_a_message_read_at_a_step_goes_back_where_the_model_read_it(self):
+        # after the result and its note, before the reminder of the language: test_mail.py has the server's own order
+        got = self.node("""
+const ch = await import(web + "/chats.js");
+const tool = {id: "t1", name: "web_search", arguments: {query: "x"}, round: 1, at: 0, rat: 0, state: "done", result: "results"};
+const m = {role: "assistant", text: "", reasoning: "", tools: [tool]};
+ch.onTool(m, {event: "note", id: "t1", note: "(a note)"});
+const out = ch.apiMessages({system: "", messages: []}, [{role: "user", text: "q"}, m,
+  {role: "user", text: "in euro", mail: "b1"}, {role: "assistant", text: "Done.", reasoning: ""}]);
+console.log(JSON.stringify({roles: out.map((x) => x.role), read: out[3].content, block: ch.mailBlock(["in euro"])}));""")
+        from serve.server import LANGUAGE_AGAIN, mail_block
+        self.assertEqual(got["roles"], ["system", "user", "assistant", "tool", "assistant"])
+        self.assertEqual(got["block"], mail_block(["in euro"]))
+        self.assertEqual(got["read"], f"results\n\n(a note)\n\n{got['block']}{LANGUAGE_AGAIN}")
+
 
 if __name__ == "__main__":
     unittest.main()
