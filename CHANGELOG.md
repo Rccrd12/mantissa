@@ -7,18 +7,6 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
-
-**The work note is written while the model works, not only before a summary.** In a long job the model adds a line when a
-part works and when what it tries has failed twice, then goes on. After each answer of a job the note is brought up to date
-while you read, also with the rules and the next step you gave in your message, and a new message stops that at once. In 6
-small jobs with Qwen4 and Mistral 5 Nano the note held 35 of the 36 facts looked for before any summary; a line took 0.8 to
-3.0 s, once 10.8, on an RTX 5070 Laptop 8 GB.
-- The last question no longer takes the place of the job's goal, and a line is said twice in
-  other words less often.
-- `tool_choice` with a named tool opens the call in Mistral 5 Nano's own form; it was opened in Qwen's.
-- An incognito chat's summary, and what the model is asked for its note, stay out of the transcripts, like the chat.
-
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano writes faster where its experts don't all fit in the GPU and the RAM.** On an RTX 5070 Laptop with 8 GB and
@@ -191,6 +179,13 @@ since. The Models page has Drafting for them.
 work, and the next step. When the chat is compacted the note goes under the summary, word for word. It opens beside the
 chat, where you can correct it, and a line counts as done only after a command that ended well. Settings › Global
 instructions › Work note turns it off.
+- **It is written while the model works**: the model adds a line when a part works and when what it tries has failed twice.
+  After each answer of a job the note is brought up to date, also with the rules you gave in your message, and a new message
+  stops that at once. In 6 small jobs with Qwen4 and Mistral 5 Nano it held 35 of the 36 facts looked for before any summary;
+  a line took 0.8 to 3.0 s, once 10.8, on an RTX 5070 Laptop 8 GB.
+
+**`tool_choice` with a named tool opens the call in Mistral 5 Nano's own form**, where it was opened in Qwen's. An incognito
+chat's summary stays out of the transcripts, like the chat.
 
 ## 2.2.1 (2026-12-29)
 
