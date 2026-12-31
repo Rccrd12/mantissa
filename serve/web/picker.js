@@ -69,7 +69,7 @@ const before = (a, b) => { const x = rank(a), y = rank(b), i = x.findIndex((v, j
 // on llama.cpp in place of its own engine: {why, draft, now}; null: no choice), draft (the drafters it can run with on its
 // own engine), images (whether it can read them), now (how it is set there, or would be), parts (bytes of each part), get
 // (bytes of the parts not on this PC), ok, why, best (the one
-// recommended for this PC)}
+// recommended for this PC), note (a line on it, or "")}
 function itemsOf(g, C) {
   const out = [];
   for (const m of g.cfgs) {
@@ -112,8 +112,12 @@ function itemsOf(g, C) {
                     images: c.choices.images && (!like || !g.head.choices.images || like.images)}});
   }
   // (the one the setup recommends for this PC, here or to download)
-  const best = C.find((c) => c.recommended && c.family === g.family && (g.family !== "qwen" || g.model === c.model));
-  for (const it of out) it.best = !!best && best.key === (it.m ? it.m.key : it.id);
+  const own = C.filter((c) => c.family === g.family && (g.family !== "qwen" || g.model === c.model)), best = own.find((c) => c.recommended);
+  for (const it of out) {
+    const key = it.m ? it.m.key : it.id;
+    it.best = !!best && best.key === key;
+    it.note = (own.find((c) => c.key === key) || {}).note || "";
+  }
   return out;
 }
 
@@ -276,7 +280,8 @@ function QuantList({g, p, small}) {
     return x.m && x.m.used && !small ? html`<span class="pick-tag">used ${relTime(x.m.used * 1000).replace("Yesterday", "yesterday")}</span>` : null;
   };
   const best = () => html`<span class="pick-tag is-best" title="The setup's pick for this PC">Recommended</span>`;
-  const tested = (x) => (x.c && !x.m && !x.q ? html`<span title=${x.c.tested ? "Run with Mantissa on a real PC" : "Mantissa reads its format, nobody ran it here yet"}>${x.c.tested ? "tested" : "not tested"}</span>` : null);
+  const ran = (x) => (x.c && !x.m && !x.q ? html`<span title=${x.c.tested ? "Run with Mantissa on a real PC" : "Mantissa reads its format, nobody ran it here yet"}>${x.c.tested ? "tested" : "not tested"}</span>` : null);
+  const tested = (x) => (ran(x) && x.note ? html`${ran(x)} · ${x.note}` : ran(x) || x.note || null);
   const row = ({x}) => html`<span class="pick-row__text"><code title=${(x.m && x.m.source) || undefined}>${x.name}</code>${small ? null
       : html`<small>${x.by ? `by ${x.by}` : null}${x.by && tested(x) ? " · " : null}${tested(x)}</small>`}</span>
     ${x.best && !small ? best() : null}${state(x)}<${Weight} n=${gb(x.parts.model)}/>`;

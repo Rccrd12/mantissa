@@ -152,6 +152,9 @@ QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
 # Gyro-M-fast / Gyro-L-fast, 2026-12-27: M writes faster than GSQ-RCO IQ3_XXS on the 8 GB laptop but is further from
 # UD-Q4_K_XL on prose (bench/kld.md: 0.223 against 0.120 nats in English, 0.407 against 0.239 in Italian), Riccardo's
 # choice: GSQ-RCO stays the recommended one; L's speed and distance not measured
+# UD-Q2_K_XL in Dynamic v3.5, 2026-12-29 and 31, on the 8 GB laptop with 32 GB of RAM: closer to UD-Q4_K_XL than GSQ-RCO
+# IQ3_XXS (docs/MODELS.md), as fast on Italian questions and about 8% slower on code.  Riccardo's choice: GSQ-RCO stays the
+# recommended one, this one is listed with a line on its bits (QWEN4_NOTES)
 # the other seven GSQ-RCO files and Gyro-M / Gyro-L, 2026-12-28: every type in their headers has a kernel here; none run
 QWEN4_NOT_RUN = frozenset({"qwen4-35b-gyro-m", "qwen4-35b-gyro-l", "qwen4-35b-gsq-iq2_s", "qwen4-35b-gsq-q2_k_xl",
                            "qwen4-35b-gsq-q3_k_xxs", "qwen4-35b-gsq-iq3_s", "qwen4-35b-gsq-q3_k", "qwen4-35b-gsq-q3_k_xl",
@@ -159,6 +162,8 @@ QWEN4_NOT_RUN = frozenset({"qwen4-35b-gyro-m", "qwen4-35b-gyro-l", "qwen4-35b-gs
 QWEN4_NOT_RECOMMENDED = QWEN4_NOT_RUN | {
     "qwen4-35b-q5_k_m", "qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs", "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s",
     "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl", "qwen4-35b-gyro-m-fast", "qwen4-35b-gyro-l-fast"}
+# what the Models page says beside a quant whose name misleads: {key: a short fragment}
+QWEN4_NOTES = {"qwen4-35b-q2_k_xl": "3-4 bit experts, more precise"}
 # who made each quant's files (unsloth unless named here)
 QWEN4_MAKERS = {key: "ISTA-DASLab" if quant.startswith("GSQ") else "AgentionAI" for key, quant in QWEN4_QUANTS.items()
                 if quant.startswith(("GSQ", "Gyro"))}

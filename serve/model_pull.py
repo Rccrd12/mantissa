@@ -167,7 +167,7 @@ def _qwen_experts(ident: str) -> float | None:
 def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_sizes: dict | None = None,
             setting_up: str | None = None) -> list:
     """The models the setup can download: [{"id" (the setup's --model id), "family", "name" (as users see it), "group"
-    ("other": the files the setup offers, by their makers), "by", "note", "installed" (a config here runs it),
+    ("other": the files the setup offers, by their makers), "by", "note" (a line beside it, or ""), "installed" (a config here runs it),
     "size_gb" (None when the setup tells it at its start), "key" (the setup's own), "choices" (the drafters and images it
     can be set up with, as models.choices says them), "parts" (GB of each: "model", "mtp", "images"), "have" (the parts
     already on this PC), "recommended" (the quant of Qwen4 the setup recommends for this PC)}].  cfg: the running model's config; ccs: the NVIDIA GPUs' compute capabilities (None: read);
@@ -182,8 +182,8 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
     ccs = _nvidia_ccs() if ccs is None else ccs
     extra = other_sizes if other_sizes is not None else _other_sizes()
     out = [{"id": ident, "family": fam, "name": Q.shown(fam, key),
-            "quant": Q.tier(fam, key) or Q.OTHERS.get((fam, key)) or key, "group": "other", "by": by, "note": "",
-            "installed": (fam, key) in have, "size_gb": extra.get(ident)}
+            "quant": Q.tier(fam, key) or Q.OTHERS.get((fam, key)) or key, "group": "other", "by": by,
+            "note": Q.QWEN4_NOTES.get(key, ""), "installed": (fam, key) in have, "size_gb": extra.get(ident)}
            for ident, fam, key, by in OTHER if _offered(fam, key, ccs)]
     if inkling_offered(ccs):
         ident, fam, key, by = INKLING
