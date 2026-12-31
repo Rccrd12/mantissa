@@ -212,9 +212,9 @@ unloads. Only the part that changed is written. A request that arrives in the mi
 | **Settings** › Chat defaults › **Disk space for chats** | 8 GB | the most all the files may take, for every model together, from 0 to 64 GB. Full, the chat unused for longest loses its file: the chat stays and is only read again. A lower limit applies at once, `0` removes them all |
 | `MANTISSA_CHAT_DIR` (environment) | `chat-memory` beside the config | where the files go, to keep them on another disk |
 
-The disk always keeps 5 GB free. A chat takes about 13 to 15 KB a token, plus 95 MB with Mistral 5 Nano and 240 MB with
-Qwen4 whatever its length. Deleting a chat deletes its file, and so does an update of the engine or of the model's file,
-which could not read it. The files hold the chat's tokens unencrypted, as the rest of Mantissa's folder.
+The disk always keeps 5 GB free. A chat of 44,000 tokens takes 480 MB with Qwen4 and its NVFP4 KV cache, one of 42,000
+takes 550 MB with Mistral 5 Nano. Deleting a chat deletes its file, and so does an update of the engine or of the model's
+file, which could not read it. The files hold the chat's tokens unencrypted, as the rest of Mantissa's folder.
 `tools/park_check.py run --unload` checks that a chat comes back as it left.
 
 ### The system prompt of new chats
