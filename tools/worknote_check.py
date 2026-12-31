@@ -3,11 +3,14 @@
 
 Small jobs with the chat's own tools against a running Mantissa, as the web app asks them: three questions each, with
 rules the user sets, a way that fails on purpose, and a next step left for later.  For each job:
-  alone   what the note holds when the model kept it by itself, with the tool and its reminders;
+  alone   what the note holds after the job, written while it worked (by itself, or asked under a tool's result) and
+          after each answer, as the page asks for it (--no-after: not after the answers);
   asked   what it holds once Mantissa asked for the rest, as before a summary;
   memory  after the summary, without tools: what the model still knows of the job, with the note and without.
   later   the same after the chat went on with other things and was summed up three times more (--later).
-Each is counted in facts of the job found, by their words: a fact said in words of another kind counts as missing.
+Each is counted in facts of the job found, by their words: a fact said in words of another kind counts as missing.  It
+says too how often a line was asked for while the model worked, how often it wrote one, and the seconds each took; and how
+long the next question waited for its first word (against --no-after: what asking after an answer costs it).
 
     python tools/worknote_check.py --url http://127.0.0.1:8080 --out runs/worknote.json
     python tools/worknote_check.py --later runs/worknote.json --out runs/worknote-later.json
@@ -114,7 +117,8 @@ class Mantissa:
         if self.effort and "reasoning_effort" not in more:
             body["reasoning_effort"] = self.effort
         t0, rounds, adds, by_id = time.time(), [{"text": "", "reasoning": "", "calls": []}], [], {}
-        out = {"rounds": rounds, "adds": adds, "usage": {}, "error": None, "reminders": 0}
+        out = {"rounds": rounds, "adds": adds, "usage": {}, "error": None, "asked": [], "first": None}
+        waits = None                                     # the line asked for under the last result, not written yet
         with self.post("/v1/chat/completions", body) as r:
             for raw in r:
                 line = raw.decode("utf-8").strip()
@@ -127,6 +131,8 @@ class Mantissa:
                 out["usage"] = j.get("usage") or out["usage"]
                 x = j.get("strata_mcp") or {}
                 d = ((j.get("choices") or [{}])[0]).get("delta") or {}
+                if out["first"] is None and (x.get("event") in ("start", "call") or d.get("content") or d.get("reasoning_content")):
+                    out["first"] = round(time.time() - t0, 2)
                 if (d.get("content") or d.get("reasoning_content")) and rounds[-1]["calls"]:
                     rounds.append({"text": "", "reasoning": "", "calls": []})
                 rounds[-1]["text"] += d.get("content") or ""
@@ -137,13 +143,20 @@ class Mantissa:
                     c = {"id": x["id"], "name": x["name"], "arguments": x.get("arguments") or {}, "round": x["round"], "result": ""}
                     by_id[x["id"]] = c
                     rounds[-1]["calls"].append(c)
+                    if c["name"] != worknote.TOOL:
+                        waits = None
                 elif x.get("event") == "result" and x.get("id") in by_id:
                     by_id[x["id"]].update(result=x["text"], ok=x["ok"], worknote=x.get("worknote"), skipped=x.get("skipped"))
                     if x.get("worknote"):
                         adds.append(x["worknote"])
+                    if waits and by_id[x["id"]]["name"] == worknote.TOOL and not x.get("skipped"):
+                        waits.update(seconds=round(time.time() - t0 - waits["at"], 1), adds=x.get("worknote"))
+                        waits = None
                 elif x.get("event") in ("note", "stuck") and x.get("id") in by_id and x.get("note"):
                     by_id[x["id"]]["result"] += "\n\n" + x["note"]
-                    out["reminders"] += worknote.TOOL in x["note"]
+                    if worknote.TOOL in x["note"]:
+                        waits = {"why": x["note"], "at": round(time.time() - t0, 1), "seconds": None}
+                        out["asked"].append(waits)
                 elif x.get("event") == "guard" and x.get("note") and x.get("kind") != "plan":
                     rounds[-1]["put_right"] = x["note"]
                     rounds.append({"text": "", "reasoning": "", "calls": []})
@@ -208,18 +221,31 @@ def in_text(facts, text) -> dict:
             for name, (_, words) in facts.items()}
 
 
-def so_far(calls) -> dict:
+def did(call) -> bool:
+    """A call that ran, the note's and the plan's aside."""
+    return call.get("ok") is not None and not call.get("skipped") and call["name"] not in (worknote.TOOL, "update_plan")
+
+
+def so_far(calls, note=None) -> dict:
     """Where the work stands after `calls`, as the page tells the server (worknote-core.js soFar)."""
-    out = {"worked": False, "changed": False, "by": None}
+    out = {"worked": False, "changed": False, "by": None, "calls": 0, "noted": bool(note and note_text(note)),
+           "goal": bool(note and note["goal"])}
     for c in calls:
-        if c.get("ok") is None or c.get("skipped") or c["name"] in (worknote.TOOL, "update_plan"):
+        if not did(c):
             continue
+        out["calls"] += 1
         out["worked"] = out["worked"] or c["ok"]
         if c["ok"] and (c.get("worknote") or {}).get("proved"):
             out.update(by=c["worknote"]["proved"], changed=False)
         elif c["name"] in ("workspace_write", "workspace_edit", "workspace_delete") if c["ok"] else c["name"] == "run_command":
             out.update(by=None, changed=True)
     return out
+
+
+def behind(calls) -> bool:
+    """Whether tools ran after the last word in the note (worknote-core.js behind)."""
+    last = max((k for k, c in enumerate(calls) if c["name"] == worknote.TOOL and c.get("worknote")), default=-1)
+    return any(did(c) for c in calls[last + 1:])
 
 
 def text_of(answer) -> str:
@@ -263,17 +289,25 @@ def go_on(m: Mantissa, r: dict) -> dict:
     return r
 
 
-def run_job(m: Mantissa, name: str, job: dict) -> dict:
+def run_job(m: Mantissa, name: str, job: dict, after: bool = True) -> dict:
     chat = f"worknote-check-{uuid.uuid4().hex[:12]}"
     chat_tools = {"strata_files": True, "strata_chat": chat, "strata_permissions": "ask"}
-    messages, adds, said, ran, out = [], [], [], [], {"job": name, "answers": [], "error": None}
+    messages, adds, said, ran, out = [], [], [], [], {"job": name, "answers": [], "after": after, "error": None}
+
+    def ask_note():
+        """What the note doesn't have yet, asked out of the conversation (chats.js askNote)."""
+        a = m.ask(messages, **chat_tools, strata_note=so_far(ran, note_of(adds)), strata_note_ask=True, max_tokens=1024)
+        cached = (a["usage"].get("prompt_tokens_details") or {}).get("cached_tokens")
+        return {"seconds": a["seconds"], "called": bool(a["adds"]), "error": a["error"], "adds": a["adds"], "text": text_of(a),
+                "prompt_tokens": a["usage"].get("prompt_tokens"), "cached_tokens": cached}
+    unread = False                                       # tools ran since the last word in the note
     try:
         for q in job["ask"]:
             messages.append({"role": "user", "content": q})
-            a = m.ask(messages, **chat_tools, strata_note=so_far(ran))
+            a = m.ask(messages, **chat_tools, strata_note=so_far(ran, note_of(adds)))
             calls = [c for r in a["rounds"] for c in r["calls"]]
-            out["answers"].append({"seconds": a["seconds"], "calls": [brief(c) for c in calls], "reminders": a["reminders"],
-                                   "text": text_of(a), "usage": a["usage"], "error": a["error"]})
+            out["answers"].append({"seconds": a["seconds"], "first": a["first"], "calls": [brief(c) for c in calls],
+                                   "asked": a["asked"], "text": text_of(a), "usage": a["usage"], "error": a["error"]})
             if a["error"]:
                 out["error"] = a["error"]
                 return out
@@ -281,12 +315,14 @@ def run_job(m: Mantissa, name: str, job: dict) -> dict:
             ran += calls
             said += [f"User: {q}", f"Assistant: {text_of(a)}"]
             messages += m.history(a)
+            unread = behind(calls) or unread and not any(c.get("worknote") for c in calls if c["name"] == worknote.TOOL)
+            if after and unread and (note_text(note_of(adds)) or so_far(ran)["calls"] >= worknote.JOB_CALLS):
+                out["answers"][-1]["after"] = ask_note()
+                adds += out["answers"][-1]["after"]["adds"]
+                unread = False
         out["alone"] = note_of(adds)
-        a = m.ask(messages, **chat_tools, strata_note=so_far(ran), strata_note_ask=True, max_tokens=1024)
-        cached = (a["usage"].get("prompt_tokens_details") or {}).get("cached_tokens")
-        out["ask"] = {"seconds": a["seconds"], "called": bool(a["adds"]), "error": a["error"], "adds": a["adds"],
-                      "prompt_tokens": a["usage"].get("prompt_tokens"), "cached_tokens": cached}
-        out["asked"] = note_of(adds + a["adds"])
+        out["ask"] = ask_note()
+        out["asked"] = note_of(adds + out["ask"]["adds"])
         out["summary"] = summed_up(m, said)
         out["without"], out["with"] = recall(m, job, out["summary"], out["asked"])
     except (urllib.error.URLError, OSError) as e:
@@ -311,10 +347,16 @@ def judge(results) -> list[str]:
         calls = [c for a in r["answers"] for c in a["calls"]]
         names, commands = [c["name"] for c in calls], [c for c in calls if c["name"] == "run_command"]
         rows.append(f"{r['job']}: {len(calls)} calls, {names.count(worknote.TOOL)} to the note, {len(commands)} commands "
-                    f"({sum(not c['ok'] for c in commands)} failed), "
-                    f"{sum(a['reminders'] for a in r['answers'])} reminders; the ask took {r['ask']['seconds']} s, "
-                    f"{r['ask']['cached_tokens']} of its {r['ask']['prompt_tokens']} tokens already read")
-        for key, title in (("alone", "note, by itself"), ("asked", "note, once asked"), ("without", "memory, summary alone"),
+                    f"({sum(not c['ok'] for c in commands)} failed) in {sum(a['seconds'] for a in r['answers']):.0f} s; the last "
+                    f"ask took {r['ask']['seconds']} s, {r['ask']['cached_tokens']} of its {r['ask']['prompt_tokens']} tokens "
+                    "already read")
+        asked = [x for a in r["answers"] for x in a.get("asked") or []]     # (none in a run saved before 2.2.3)
+        took, after = [x["seconds"] for x in asked if x["seconds"] is not None], [a["after"] for a in r["answers"] if a.get("after")]
+        rows.append(f"    asked while it worked  {len(asked)}, written {len(took)}: {', '.join(map(str, took)) or '-'} s; after an "
+                    f"answer {len(after)}, written {sum(x['called'] for x in after)}: "
+                    f"{', '.join(str(x['seconds']) for x in after) or '-'} s; the first word after "
+                    f"{', '.join(str(a.get('first')) for a in r['answers'])} s")
+        for key, title in (("alone", "note, as it worked"), ("asked", "note, once asked"), ("without", "memory, summary alone"),
                            ("with", "memory, with the note"), ("later_without", "later, summary alone"),
                            ("later_with", "later, with the note")):
             if key not in got:
@@ -333,6 +375,7 @@ def main(argv=None) -> int:
     ap.add_argument("--jobs", default=",".join(JOBS), help="which jobs, by name (default: all)")
     ap.add_argument("--runs", type=int, default=2, help="times each job runs (default 2)")
     ap.add_argument("--effort", default=None, help="the thinking level (default: the server's own)")
+    ap.add_argument("--no-after", action="store_true", help="don't ask for the note after each answer, as the page does")
     ap.add_argument("--timeout", type=float, default=1800, help="seconds without a byte before a request fails")
     ap.add_argument("--out", type=Path, help="everything said, as JSON")
     ap.add_argument("--later", type=Path, help="go on from the jobs a run saved: other questions, three summaries more")
@@ -348,7 +391,7 @@ def main(argv=None) -> int:
         old = [r for r in json.loads(a.later.read_text(encoding="utf-8"))["results"] if r["job"] in names and "with" in r]
         todo = [(r["job"], lambda r=r: go_on(m, r)) for r in old]
     else:
-        todo = [(name, lambda name=name: run_job(m, name, JOBS[name])) for _ in range(a.runs) for name in names]
+        todo = [(name, lambda name=name: run_job(m, name, JOBS[name], not a.no_after)) for _ in range(a.runs) for name in names]
     for k, (name, run) in enumerate(todo, 1):
         t0 = time.time()
         results.append(run())

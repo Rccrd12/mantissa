@@ -11,7 +11,7 @@ import {attachTo, dropDraft, keepDraft, pruneDrafts, takeDraft} from "./drafts.j
 import {guardField, guardOn, noteFor, pastedIn, resultText, typedOf} from "./guard.js";
 import {notify} from "./notify.js";
 import {onPulled, pull, syncChat, syncDelete, syncFolders, syncOn} from "./sync.js";
-import {applyNote, copyOf, isJob, noteOf, questionNote, soFar, summaryNote, unseen} from "./worknote-core.js";
+import {applyNote, behind, copyOf, isJob, noteOf, questionNote, soFar, summaryNote, unseen} from "./worknote-core.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -197,6 +197,7 @@ export async function deleteChat(c) {
   if (!await confirmDialog("Delete this chat?", `<p>“${esc(chatTitle(c))}” and its files on ${here("this machine", "your PC")} are deleted.</p>`, "Delete", true)) return;
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }   // (its turn came meanwhile)
   unwait(c);
+  stopNoting(c);
   await unsave(c, false);
   const open = S.current === c;
   if (open) openChat(newChatObj());                // (the home, a new chat: not another chat)
@@ -235,6 +236,7 @@ function leaveIncognito(c) {
   if (!c || !c.incognito) return;
   if (S.busy && S.busy.chat === c) stopAnswer();
   unwait(c);
+  stopNoting(c);
   c.messages = [];
 }
 export async function renameChat(c) {
@@ -615,28 +617,54 @@ function noteAdd(c, m, add) {
   if (add.proved && !(now && now.check.length)) return;
   m.note = {...applyNote(now, add), time: Date.now()};
 }
-// Before a long job is summed up: what the note doesn't have yet, asked of the model while it still has the whole
-// conversation.  The request is the chat's own with one message more, so the engine goes on from what it has read.
-// A short answer (ASK_MAX: the server keeps half of it for the call); without one the note stays as it is.
+// What the note of a long job doesn't have yet, asked of the model while it still has the whole conversation: before a
+// summary, and after an answer (noteAfter).  The request is the chat's own with one message more, so the engine goes on
+// from what it has read.  A short answer (ASK_MAX: the server keeps half of it for the call); without one the note stays
+// as it is.  The chat never sends it again: what it adds is kept with the answer (noteAdds), for noteRead.
 const ASK_MAX = 1024;
 async function askNote(c, upto, signal) {
   const last = c.messages[upto - 1], used = last.usage && !last.error ? last.usage.prompt + (last.usage.completion || 0) : 0;
   if (S.health.max_context && used + ASK_MAX + 400 > S.health.max_context) return;
-  const body = {...requestOf(c, c.messages.slice(0, upto)), max_tokens: ASK_MAX, strata_note_ask: true};
+  const body = {...requestOf(c, c.messages.slice(0, upto)), max_tokens: ASK_MAX, strata_note_ask: true,
+                ...(c.incognito ? {strata_private: true} : {})};
   try {
     const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body), signal});
-    await eachChunk(r, (j) => { const x = j.strata_mcp; if (x && x.event === "result" && x.worknote) noteAdd(c, last, x.worknote); });
+    const adds = [];
+    await eachChunk(r, (j) => { const x = j.strata_mcp; if (x && x.event === "result" && x.worknote) adds.push(x.worknote); });
+    if (signal.aborted) return;
+    for (const add of adds) noteAdd(c, last, add);
+    last.noteAdds = [...(last.noteAdds || []), ...adds];
   } catch (e) {
     if (e.name === "AbortError") throw e;          // (Stop; anything else: summed up all the same)
   }
 }
+// After an answer that worked with tools in a long job, the note is brought up to date while the user reads.  It never
+// makes anyone wait: a question, a summary or another chat's turn ends it (stopNoting), and the next answer asks again.
+// c: only that chat's.
+function stopNoting(c = null) {
+  if (!S.noting || (c && S.noting.chat !== c)) return;
+  S.noting.controller.abort();
+  S.noting = null;
+}
+async function noteAfter(c) {
+  if (!noteOn() || S.busy || S.compacting || S.noting || S.reload || S.restart || S.waits.length) return;
+  const since = c.messages.slice(summedUp(c, c.messages));
+  if (!behind(since) || !isJob(c, since)) return;
+  const now = S.noting = {chat: c, controller: new AbortController()};
+  emit();
+  try { await askNote(c, c.messages.length, now.controller.signal); } catch (e) { /* ended before it was done */ }
+  if (S.noting !== now) return;
+  S.noting = null;
+  if (chatById(c.id) === c) persist(c);
+  emit();
+}
 // the summary, streamed (thinking off: a summary needs none, and a small context has no room for it)
-async function summarize(text, signal) {
+async function summarize(text, signal, hidden) {
   const max = S.health.max_context || 32768;
   const room = Math.max(512, Math.min(4096, Math.floor(max / 4)));
   const fit = Math.max(4000, Math.min(COMPACT_MAX, Math.floor((max - room - 600) * 2.5)));   // (about 2.5 characters a token)
   if (text.length > fit) text = text.slice(text.length - fit);
-  const body = {model: S.health.model, stream: true, reasoning_effort: "none", max_tokens: room,
+  const body = {model: S.health.model, stream: true, reasoning_effort: "none", max_tokens: room, ...(hidden ? {strata_private: true} : {}),
                 messages: [{role: "system", content: COMPACT_SYSTEM},
                            {role: "user", content: `Here is the conversation:\n\n${text}\n\nWrite the summary now.`}]};
   const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body), signal});
@@ -656,14 +684,16 @@ export async function compactChat(c = S.current, auto = null, ended = false) {
     return false;
   }
   const controller = new AbortController(), last = c.messages[upto - 1];
+  stopNoting();                                    // (it asks for the note itself)
   S.compacting = {chat: c, auto, ended, controller};
   emit();
   // (after the repaint that adds the row, or it stays under the box)
   if (c === S.current) requestAnimationFrame(() => scrollDown(true));
   let done = false;
   try {
-    if (noteOn() && isJob(c, c.messages.slice(summedUp(c, c.messages), upto))) await askNote(c, upto, controller.signal);
-    const summary = await summarize(transcript(c, upto), controller.signal);
+    // (not when it was asked after that last answer: nothing happened since)
+    if (noteOn() && !last.noteAdds && isJob(c, c.messages.slice(summedUp(c, c.messages), upto))) await askNote(c, upto, controller.signal);
+    const summary = await summarize(transcript(c, upto), controller.signal, c.incognito);
     if (!summary) throw new Error("The model gave no summary. Try again.");
     if (c.messages[upto - 1] !== last) throw new Error("The chat changed while it was being summed up. Compact it again.");
     const note = noteOn() ? noteOf(c) : null;
@@ -953,7 +983,7 @@ function requestOf(chat, msgs) {
   // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
   // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
   if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id});
-  if (noteOn()) body.strata_note = soFar(msgs);  // and the note of a long job, with what ran so far (serve/worknote.py)
+  if (noteOn()) body.strata_note = soFar(msgs, noteOf(chat, msgs));   // and the note of a long job, with what ran so far (serve/worknote.py)
   body.strata_permissions = modeOf(chat);        // what its tools may do without asking (serve/agent.py)
   if (guardOn()) {                               // orders to the model, looked for (guard.js)
     body.strata_guard = guardField(chat, msgs);
@@ -981,7 +1011,7 @@ export async function answer(resumeJob = null, watch = false, versions = null, c
       if (at >= 0 && at < messages.length - 1) messages.splice(at + 1);
       m = head;
       if (S.busy) S.busy.msg = head;
-      Object.assign(head, {text: "", reasoning: "", tools: [], notes: undefined, note: undefined, phases: undefined, pending: true});
+      Object.assign(head, {text: "", reasoning: "", tools: [], notes: undefined, note: undefined, noteAdds: undefined, phases: undefined, pending: true});
     };
     Object.assign(m, {error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _w: undefined, _th0: undefined});
@@ -991,6 +1021,7 @@ export async function answer(resumeJob = null, watch = false, versions = null, c
     messages.push(m);
   }
   const controller = new AbortController();
+  stopNoting();
   S.busy = {controller, msg: m, chat, job: resumeJob || undefined, watch};
   emit();
   if (chat === S.current) scrollDown(true);
@@ -1255,7 +1286,8 @@ export async function answer(resumeJob = null, watch = false, versions = null, c
   else if (queueOf(chat).length) sendQueued(chat);
   else if (!watch) afterAnswer(chat);
   resumePending();                                 // the open chat's answer cut off by a reload, now that none runs
-  if (!m.error && !m.stopped && !keep && !watch) nameByModel(chat);
+  // (the note first: it goes on from what the engine has just read)
+  if (!m.error && !m.stopped && !keep && !watch) noteAfter(chat).then(() => { if (!S.busy) nameByModel(chat); });
   setTimeout(nextWaiting, 0);                      // (after its own queue: sendQueued)
 }
 
@@ -1791,6 +1823,7 @@ export async function clearBrowser() {
     "Clear everything", true);
   if (!ok) return;
   if (S.busy) stopAnswer();
+  stopNoting();
   if (!shared) {
     try { await api("api/files/forget", {method: "POST", body: {chats: [...S.chats.map((c) => c.id), ...leaving]}}); }
     catch (e) { toast("error", "Nothing was cleared", e.message, 8000); return; }

@@ -43,6 +43,7 @@ export const S = {
   sending: null,            // the chat whose question goes in a moment (its folder put back first: chats.js send)
   compacting: null,         // {chat, auto, controller}: a chat being summed up (chats.js compactChat)
   worknote: null,           // {chat, at}: the work note open beside its chat (worknote.js)
+  noting: null,             // {chat, controller}: a chat whose note is brought up to date after an answer (chats.js noteAfter)
   ctx: {tokens: null, approx: false, why: ""},
 };
 

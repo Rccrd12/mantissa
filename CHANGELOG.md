@@ -7,6 +7,14 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**The work note is written while the model works, not only before a summary.** In a long job the model adds a line when a
+part works and when what it tries has failed twice, then goes on. After an answer that used tools the note is brought up to
+date while you read, and a new message stops that at once.
+- `tool_choice` with a named tool opens the call in Mistral 5 Nano's own form; it was opened in Qwen's.
+- An incognito chat's summary, and what the model is asked for its note, stay out of the transcripts, like the chat.
+
 ## 2.2.2 (2026-12-31)
 
 **Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks

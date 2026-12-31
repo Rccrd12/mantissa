@@ -4,6 +4,7 @@
 // A note: {goal, avoid: [text], done: [{text, by}], check: [text], failed: [text], next, time}.  `by`: the command that
 // ended well before the model said it was done (serve/worknote.py); `check`: said done, nothing ran to prove it.
 // An answer keeps the note as it left it (m.note); the chat keeps the one the user saved (c.note): the newest is the note.
+// What was asked of the model after an answer ended (chats.js askNote) is the answer's too (m.noteAdds), outside its text.
 export const LINES = ["avoid", "done", "check", "failed"];
 const MOST = {avoid: 12, done: 24, check: 12, failed: 16};     // lines a part keeps: past them the oldest goes (avoid: the newest)
 export const TITLES = {goal: "Goal", avoid: "Don't", done: "Done", check: "Not checked yet", failed: "Tried, didn't work", next: "Next step"};
@@ -71,12 +72,16 @@ export function noteOf(chat, msgs = chat.messages) {
 }
 
 // the note as the model knows it from what it is sent, `msgs` being the messages after the summary: the note under the
-// summary (`start`) or under a question, then what its own calls added.  An answer that ended in an error isn't sent.
+// summary (`start`) or under a question, then what its own calls added.  What it added after an answer comes from that
+// same conversation, so it knows it too.  An answer that ended in an error isn't sent.
 export function noteRead(start, msgs) {
   let n = copyOf(start);
   for (const m of msgs) {
     if (m.role === "user") { if (m.noted) n = copyOf(m.noted); }
-    else if (!m.error) for (const t of m.tools || []) if (t.worknote && t.result != null) n = applyNote(n, t.worknote);
+    else if (!m.error) {
+      for (const t of m.tools || []) if (t.worknote && t.result != null) n = applyNote(n, t.worknote);
+      for (const add of m.noteAdds || []) n = applyNote(n, add);
+    }
   }
   return n;
 }
@@ -87,13 +92,16 @@ export function unseen(chat, msgs, start) {
   return noteText(now) !== noteText(noteRead(start, msgs)) ? copyOf(now) : null;
 }
 
-// Where the work of `msgs` stands, for the server to say what is done (serve/worknote.py Track): whether a tool did
-// something, the last command that proved something (`by`), and whether anything changed after it.
+// Where the work of `msgs` stands, for the server to say what is done and when to ask for the note (serve/worknote.py
+// Track): whether a tool did something, the last command that proved something (`by`), whether anything changed after it,
+// how many calls there were, and what the note has.
 const CHANGES = ["workspace_write", "workspace_edit", "workspace_delete"];
-export function soFar(msgs) {
-  const out = {worked: false, changed: false, by: null};
+const ran = (t) => t.result != null && t.state !== "skipped" && !t.plan && t.name !== "work_note";
+export function soFar(msgs, note = null) {
+  const out = {worked: false, changed: false, by: null, calls: 0, noted: !isEmpty(note), goal: !!(note && note.goal)};
   for (const m of msgs) for (const t of m.tools || []) {
-    if (t.result == null || t.state === "skipped" || t.plan || t.name === "work_note") continue;
+    if (!ran(t)) continue;
+    out.calls++;
     if (t.ok) out.worked = true;
     if (t.ok && t.worknote && t.worknote.proved) Object.assign(out, {by: t.worknote.proved, changed: false});
     else if (t.ok ? CHANGES.includes(t.name) : t.name === "run_command") Object.assign(out, {by: null, changed: true});
@@ -101,11 +109,15 @@ export function soFar(msgs) {
   return out;
 }
 
-// a long job: its note begun, or as many calls of its tools as this since the last summary
+// a long job: its note begun, or as many calls of its tools as this since the last summary (serve/worknote.py JOB_CALLS)
 export const JOB_CALLS = 6;
-export function isJob(chat, msgs) {
-  if (noteOf(chat)) return true;
-  let n = 0;
-  for (const m of msgs) for (const t of m.tools || []) if (t.result != null && !t.plan && t.state !== "skipped") n++;
-  return n >= JOB_CALLS;
+export const isJob = (chat, msgs) => !!noteOf(chat) || soFar(msgs).calls >= JOB_CALLS;
+// whether tools ran after the last word in the note: the model's own, or what it was asked for after an answer
+export function behind(msgs) {
+  let on = false;
+  for (const m of msgs) {
+    for (const t of m.tools || []) if (t.worknote && t.name === "work_note") on = false; else if (ran(t)) on = true;
+    if (m.noteAdds) on = false;
+  }
+  return on;
 }

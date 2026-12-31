@@ -72,8 +72,59 @@ class Proof(unittest.TestCase):
         for other in (True, {}, {"by": 3, "worked": "yes"}, {"by": "python test.py", "changed": True}, None):
             self.assertIn("check", N.Track(True, other).write({"done": "the parser"})[2], other)
 
+    def test_asked_at_a_turning_point(self):
+        """A part that works, a way that failed again: asked at once, in a long job, and not again right after."""
+        t = N.Track(commands=True, so_far={"calls": N.JOB_CALLS - 2})
+        self.ran(t, W.WRITE, path="a.py")
+        self.assertIsNone(t.after_round([W.WRITE]))
+        self.ran(t, W.RUN, command="python test.py")
+        note = t.after_round([W.RUN])
+        self.assertTrue(t.asked)
+        for words in ("that works", "goal, what the user wants", "every rule the user gave", "done, the part that works now", "call work_note"):
+            self.assertIn(words, note)
+        self.assertEqual(t.write({"goal": "The parser", "done": "a.py reads the file"})[2]["by"], "python test.py")
+        self.assertIsNone(t.after_round([N.TOOL]))
+        self.assertFalse(t.asked)
+        self.ran(t, W.RUN, command="python test.py")
+        self.assertIsNone(t.after_round([W.RUN]), "nothing changed since the note")
+        self.ran(t, W.EDIT, path="a.py")
+        self.ran(t, W.RUN, ok=False, command="python test.py")
+        self.assertIsNone(t.after_round([W.EDIT, W.RUN]), "a first failure")
+        self.ran(t, W.EDIT, path="a.py")
+        self.ran(t, W.RUN, ok=False, command="python test.py")
+        note = t.after_round([W.EDIT, W.RUN])
+        self.assertIn("didn't work again", note)
+        self.assertIn("failed, each way you tried", note)
+        self.assertIn("any new rule the user gave", note)
+        self.assertNotIn("goal,", note, "the note has it")
+        self.assertEqual(t.write({}), (True, "Nothing added.", None))
+        self.assertFalse(N.Track().write({})[0], "not asked")
+
+    def test_not_asked_too_early_or_too_often(self):
+        def works(t):
+            self.ran(t, W.EDIT, path="a.py")
+            self.ran(t, W.RUN, command="python test.py")
+            return t.after_round([W.EDIT, W.RUN])
+        self.assertIsNone(works(N.Track(commands=True)), "a short job")
+        self.assertIsNotNone(works(N.Track(commands=True, so_far={"noted": True})), "a note begun is a job")
+        t = N.Track(commands=True, so_far={"calls": 20})
+        self.assertIsNotNone(works(t))
+        self.assertEqual([works(t) is not None for _ in range(12)], [False] * (N.GAP - 1) + [True] + [False] * (12 - N.GAP),
+                         "left unanswered twice: no more")
+        t.write({"next": "go on"})
+        t.after_round([N.TOOL])
+        self.assertEqual([works(t) is not None for _ in range(N.GAP)], [False] * (N.GAP - 1) + [True])
+        t = N.Track(commands=True, so_far={"calls": 20})
+        self.ran(t, W.RUN, command="python test.py")
+        self.assertIsNone(t.after_round([W.RUN]), "nothing changed")
+        self.ran(t, W.EDIT, path="a.py")
+        self.ran(t, W.RUN, command="python test.py")
+        self.ran(t, W.EDIT, path="a.py")
+        self.assertIsNone(t.after_round([W.EDIT, W.RUN, W.EDIT]), "changed again since the command")
+
     def test_reminders(self):
-        t = N.Track()
+        self.assertFalse(any(N.Track().after_round([W.READ]) for _ in range(20)), "not a job")
+        t = N.Track(so_far={"calls": N.JOB_CALLS})
         notes = [t.after_round([W.READ]) for _ in range(N.QUIET_ROUNDS * 4)]
         self.assertEqual(sum(1 for n in notes if n), N.MAX_REMINDERS, "a model that doesn't answer is left alone")
         self.assertIsNotNone(notes[N.QUIET_ROUNDS - 1])
@@ -121,11 +172,22 @@ console.log(JSON.stringify({none: of([]), wrote: of([w]), proved: of([w, run(tru
         proved = {"worked": True, "changed": False, "by": "python test.py"}
         changed = {"worked": True, "changed": True, "by": None}
         nothing = {"worked": False, "changed": False, "by": None}
+        self.assertEqual({k: v.pop("calls") for k, v in got.items()}, {"none": 0, "wrote": 1, "proved": 2, "looked": 3, "after": 3,
+                                                                       "failed": 3, "skipped": 2, "read": 1, "error": 1})
+        self.assertEqual({k for v in got.values() for k in (v.pop("noted"), v.pop("goal"))}, {False})
         self.assertEqual(got, {"none": nothing, "wrote": changed, "proved": proved, "looked": proved, "after": changed, "failed": changed,
                                "skipped": proved, "read": {**nothing, "worked": True}, "error": nothing})
         # the names the page tells a change by are the server's
         core = (WEB / "worknote-core.js").read_text(encoding="utf-8")
         self.assertIn(f"const CHANGES = {json.dumps(list(W.CHANGES))};", core)
+        self.assertIn(f"export const JOB_CALLS = {N.JOB_CALLS};", core)
+        got = self.node("""
+const t = (name, more = {}) => ({name, ok: true, result: "x", state: "done", ...more}), w = t("workspace_write"), note = t("work_note", {worknote: {goal: "x"}});
+const of = (...answers) => n.behind(answers.map(([tools, more]) => ({role: "assistant", tools, ...more})));
+console.log(JSON.stringify({told: n.soFar([], {goal: "x"}), begun: n.soFar([], {next: "x"}),
+  behind: [of(), of([[]]), of([[w]]), of([[w, note]]), of([[w, note, w]]), of([[w], {noteAdds: []}]), of([[w], {noteAdds: []}], [[w]]), of([[w]], [[]])]}));""")
+        self.assertEqual((got["told"]["noted"], got["told"]["goal"], got["begun"]["noted"], got["begun"]["goal"]), (True, True, True, False))
+        self.assertEqual(got["behind"], [False, False, True, False, True, False, True, True])
 
     def test_what_the_model_has_not_read(self):
         got = self.node("""
@@ -141,18 +203,80 @@ out.told = n.unseen({messages: [q, own, {...q, noted: fixed}, q], note: fixed}, 
 out.summed = n.unseen({messages: [q, own, q], note: fixed}, [], fixed);
 out.cleared = n.questionNote(n.unseen({messages: [q, own, q], note: {time: 30}}, [q, own], null));
 out.none = n.unseen({messages: [q]}, [], null);
+const asked = {role: "assistant", tools: [], noteAdds: [{failed: ["b"]}], note: {...n.applyNote(own.note, {failed: ["b"]}), time: 20}};   // after its end
+out.asked = n.unseen({messages: [q, own, q, asked, q]}, [q, own, q, asked], null);
 console.log(JSON.stringify(out));""")
         self.assertIsNone(got["own"])
+        self.assertIsNone(got["asked"], "what it was asked for comes from what it has read")
         self.assertEqual(got["failed"]["goal"], "Port it")
         self.assertEqual(got["edited"]["goal"], "Port all of it")
         self.assertEqual((got["told"], got["summed"], got["none"]), (None, None, None))
         self.assertIn("emptied", got["cleared"])
 
 
+def words(n):
+    """A long text that never repeats: the loop guard cuts one that does."""
+    return " ".join(f"{i * 7919 % 10007:x}" for i in range(n))
+
+
+def rest(**params):
+    """A call to work_note as the model goes on with it, once the prompt has opened it."""
+    return "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in params.items()) + "</function>\n</tool_call>"
+
+
 def call(name, says, **params):
     """A tool call after a few words, never the same twice: the loop guard leaves out of the prompt what repeats."""
     from serve.test_mcp import call_script
     return call_script(name, **params).replace("Let me check.", says)
+
+
+class InTheMiddle(unittest.TestCase):
+    """The call the model is made to write after a tool's result (Service.prepare's "_call_now"), in each model's form."""
+
+    def services(self):
+        from serve.frontend import ChatTemplate
+        from serve.server import ByteTokenizer, Service
+        from serve.test_gemma4_frontend import G4Tok
+        from serve.test_inkling2_frontend import InkTok
+        from serve.test_mcp import ScriptedEngine
+        from serve.test_mistral_frontend import TEMPLATE, MsTok
+        root = WEB.parents[1]
+        with tempfile.TemporaryDirectory() as d:
+            mistral = Path(d) / "chat_template.jinja"
+            mistral.write_text(TEMPLATE, encoding="utf-8")
+            for name, path, tok, says in (
+                    ("qwen", root / "serve/chat_template.jinja", ByteTokenizer(), rest(done="a part")),
+                    ("qwen4", root / "serve/fixtures/qwen4_35b/chat_template.jinja", ByteTokenizer(), rest(done="a part")),
+                    ("gemma4", root / "tools/gemma4/chat_template.jinja", G4Tok(), 'done:<|"|>a part<|"|>}<tool_call|>'),
+                    ("inkling", root / "tools/ik2/chat_template.jinja", InkTok(), '{"name":"work_note","args":{"done":"a part"}}<|end_message|>'),
+                    ("mistral", mistral, MsTok(), '{"done": "a part"}')):
+                yield name, Service(ScriptedEngine(tok, [says]), tok, ChatTemplate(path)), tok
+
+    def test_what_came_before_stays_as_it_was_read(self):
+        import threading
+        from serve.frontend import openai_to_messages
+        call = lambda k, name, args: [{"role": "assistant", "content": "", "tool_calls": [{"id": k, "type": "function", "function": {
+            "name": name, "arguments": json.dumps(args)}}]}, {"role": "tool", "tool_call_id": k, "content": "ok"}]   # noqa: E731
+        ran = [{"role": "user", "content": "write it"}] + call("a", W.RUN, {"command": "python a.py"})
+        then = ran + call("b", N.TOOL, {"done": "a part"})
+        for name, svc, tok in self.services():
+            for effort in (None, "none", "high"):
+                def prepare(messages, now=None):
+                    msgs, tools, kw = openai_to_messages({"messages": messages, "tools": [{"type": "function", "function": N.tool()}],
+                                                          **({"reasoning_effort": effort} if effort else {})}, inkling=name == "inkling")
+                    kw.update({"_call_now": now} if now else {})
+                    return (*svc.prepare(msgs, tools, kw, 500), tools, kw)
+                with self.subTest(model=name, effort=effort):
+                    before, asked, after = (tok.decode(prepare(*x)[0]) for x in ((ran,), (ran, N.TOOL), (then,)))
+                    if (name, effort) == ("mistral", "none"):   # (its thinking, opened and closed by the prompt, is never sent back)
+                        before = before.removesuffix("[THINK][/THINK]")
+                    self.assertTrue(asked.startswith(before), asked[-200:])
+                    self.assertTrue(after.startswith(asked), after[-200:])
+                    ids, thinking, max_new, tools, kw = prepare(ran, N.TOOL)
+                    self.assertFalse(thinking)
+                    calls = [x.call for kind, x in svc.run(ids, thinking, tools, max_new, {"_prefill": kw["_prefill"]}, threading.Event())
+                             if kind == "event" and x.kind == "tool_call"]
+                    self.assertEqual([(c.name, c.arguments) for c in calls], [(N.TOOL, {"done": "a part"})])
 
 
 PAGE = """
@@ -242,8 +366,8 @@ console.log(JSON.stringify(out));""")
         # within the answer, the next question, and the note asked for before the summary: always on from what was read
         for i, j in ((0, 1), (1, 2), (2, 3), (3, 4), (4, 5)):
             self.reads_on(i, j)
-        self.assertIn("is about to be replaced by a summary", self.prompts[5])
-        self.assertNotIn("about to be replaced", self.prompts[7])
+        self.assertIn("will be replaced by a summary", self.prompts[5])
+        self.assertNotIn("will be replaced by a summary", self.prompts[7])
         # after the summary: the whole note, word for word, and the chat goes on from there
         whole = ("Goal: Port the parser\nDon't:\n- no new packages\nDone:\n- a.md written\nTried and didn't work, don't try again:\n"
                  "- c.md: the path was refused\nNext step: write b.md")
@@ -253,6 +377,122 @@ console.log(JSON.stringify(out));""")
         # corrected by the user: the new one under the next question, what came before as it was read
         self.reads_on(8, 9)
         self.assertEqual(self.prompts[9].count("leave c.md alone"), 1)
+
+    # six calls that end in a script that works: a job, and a turning point
+    JOB = [call(W.WRITE, "The script.", path="a.py", content="print(1)"), call(W.LIST, "Is it there?"), call(W.READ, "I read it.", path="a.py"),
+           call(W.WRITE, "Notes.", path="n.md", content="x"), call(W.READ, "And those.", path="n.md"), call(W.RUN, "I try it.", command="python a.py")]
+
+    def commands(self):
+        from unittest import mock
+        from serve import sandbox
+        for name, what in (("run", lambda *a, **k: sandbox.Ran(code=0, output="1")), ("available", lambda: True)):
+            patch = mock.patch.object(sandbox, name, what)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_line_when_a_part_works(self):
+        """The model is asked under the result and its next words are the call: what it had read stays read, in the answer
+        and with the next question."""
+        self.commands()
+        self.start(self.JOB + [rest(goal="A script", avoid="no packages", done="a.py prints 1", next="tell the user"),
+                               "I think.</think>\n\nIt works.", "</think>\n\nYou are welcome."])
+        got = self.page("""
+const first = await ask("write a.py");
+const second = await ask("thanks");
+console.log(JSON.stringify({note: core.noteOf(chat), text: first.text, thought: first.reasoning, noting: !!st.S.noting,
+  tools: first.tools.map((t) => t.name), noted: chat.messages[2].noted || null, errors: chat.messages.map((m) => m.error).filter(Boolean)}));""")
+        self.assertEqual(got["errors"], [])
+        self.assertEqual({k: got["note"][k] for k in ("goal", "avoid", "done", "next")},
+                         {"goal": "A script", "avoid": ["no packages"], "done": [{"text": "a.py prints 1", "by": "python a.py"}], "next": "tell the user"})
+        self.assertEqual(got["tools"][-2:], [W.RUN, N.TOOL])
+        self.assertTrue(got["text"].endswith("I try it.\n\nIt works."), got["text"])
+        self.assertEqual(len(self.prompts), 9, "the note is up to date: nothing asked after the answer")
+        self.assertIn("(Mantissa: that works.", self.prompts[6])
+        self.assertTrue(self.prompts[6].endswith("<think>\n\n</think>\n\n<tool_call>\n<function=work_note>\n"))
+        self.assertIsNone(got["noted"])
+        for i in range(8):
+            self.reads_on(i, i + 1)
+
+    def test_asked_with_nothing_to_add(self):
+        """An empty call, or words without an end: the job goes on, and nothing of it shows."""
+        self.commands()
+        self.start(self.JOB + ["I have nothing to write.", "</think>\n\nIt works.", "</think>\n\nNothing."])
+        got = self.page("""
+const first = await ask("write a.py");
+while (st.S.noting) await new Promise((r) => setTimeout(r, 10));
+console.log(JSON.stringify({text: first.text, error: first.error || null, asked: first.noteAdds}));""")
+        self.assertIsNone(got["error"])
+        self.assertTrue(got["text"].endswith("I try it.\n\nIt works."), got["text"])
+        self.assertEqual(got["asked"], [], "asked after the answer too, and nothing to add")
+        self.assertIn("Nothing added.", self.prompts[7])
+        self.reads_on(6, 7)
+
+    def test_asked_and_no_call_comes(self):
+        self.commands()
+        self.start(self.JOB + ["<parameter=done>\n" + words(400), "</think>\n\nIt works.", "</think>\n\nNothing."])
+        got = self.page("""
+const first = await ask("write a.py");
+console.log(JSON.stringify({text: first.text, error: first.error || null, tools: first.tools.map((t) => [t.name, t.state])}));""")
+        self.assertIsNone(got["error"])
+        self.assertTrue(got["text"].endswith("I try it.\n\nIt works."), got["text"])
+        self.assertEqual(self.prompts[7], self.prompts[6][:-len("\n</think>\n\n<tool_call>\n<function=work_note>\n")])
+        self.assertEqual(got["tools"][-1], [N.TOOL, "skipped"])
+
+    def test_asked_after_an_answer(self):
+        """While the user reads: out of the conversation, so the next question is read as if nothing had been asked."""
+        self.start([call(W.WRITE, f"File {i}.", path=f"{i}.md", content="x") for i in range(6)] +
+                   ["</think>\n\nSix files.", call(N.TOOL, "The note.", goal="Six files", next="a seventh"), "</think>\n\nReady.",
+                    "</think>\n\nSix files were written.", "</think>\n\nA seventh."])
+        got = self.page("""
+const waited = async () => { while (st.S.noting) await new Promise((r) => setTimeout(r, 10)); };
+const first = await ask("six files");
+const during = !!st.S.noting && !st.S.busy;
+await waited();
+const adds = first.noteAdds;
+await ask("fine");                                       // no tools in this answer: nothing to ask about
+const again = !!st.S.noting;
+await ch.compactChat(chat);
+await ask("what next?");
+console.log(JSON.stringify({during, adds, again, noted: chat.messages.map((m) => m.noted).filter(Boolean), compact: chat.compact.note,
+  errors: chat.messages.map((m) => m.error).filter(Boolean)}));""")
+        self.assertEqual(got["errors"], [])
+        self.assertEqual((got["during"], got["again"], got["noted"]), (True, False, []))
+        self.assertEqual(got["adds"], [{"goal": "Six files", "next": "a seventh"}])
+        self.assertEqual((got["compact"]["goal"], got["compact"]["next"]), ("Six files", "a seventh"))
+        self.assertIn("will be replaced by a summary", self.prompts[7])
+        self.reads_on(6, 7)
+        self.reads_on(6, 8)
+        self.assertNotIn("will be replaced by a summary", self.prompts[8])
+        self.assertIn("Goal: Six files", self.prompts[-1])
+
+    def test_an_incognito_chat_stays_out_of_the_transcripts(self):
+        self.start([call(W.WRITE, f"File {i}.", path=f"{i}.md", content="x") for i in range(6)] +
+                   ["</think>\n\nSix files.", call(N.TOOL, "The note.", goal="Six files"), "</think>\n\nReady.", "</think>\n\nSix files were written."])
+        got = self.page("""
+chat.incognito = true;
+const sent = [], real = globalThis.fetch;
+globalThis.fetch = (u, o) => { if (String(u).includes("chat/completions")) sent.push(JSON.parse(o.body).strata_private || false); return real(u, o); };
+await ask("six files");
+while (st.S.noting) await new Promise((r) => setTimeout(r, 10));
+chat.messages[1].noteAdds = undefined;                   // (asked again, before the summary)
+await ch.compactChat(chat);
+console.log(JSON.stringify(sent));""")
+        self.assertEqual(got, [True] * 4)
+
+    def test_a_question_ends_it(self):
+        self.start([call(W.WRITE, f"File {i}.", path=f"{i}.md", content="x") for i in range(6)] +
+                   ["</think>\n\nSix files.", "</think>\n\n" + words(2000), "</think>\n\nHere."])
+        self.engine.delay = 0.002
+        got = self.page("""
+await ask("six files");
+const during = !!st.S.noting;
+await new Promise((r) => setTimeout(r, 300));            // (it is being written)
+const from = Date.now();
+const second = await ask("and now?");
+console.log(JSON.stringify({during, after: !!st.S.noting, text: second.text, ms: Date.now() - from, adds: chat.messages[1].noteAdds || null}));""")
+        self.assertEqual((got["during"], got["text"], got["adds"]), (True, "Here.", None))
+        self.assertTrue(got["after"], "asked again after the next answer")
+        self.assertLess(got["ms"], 5000, "it waited for the note")
 
     def test_asked_before_a_summary_what_ran_before_is_done(self):
         """Seen on 2026-12-31 with Qwen4 and Mistral: a part checked in an earlier answer was noted as not checked yet."""
