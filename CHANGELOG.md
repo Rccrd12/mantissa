@@ -9,6 +9,18 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.2.2 (2026-12-31)
 
+**Mistral 5 Nano goes on with a long chat instead of reading it again.** After a web search or a long answer the engine picks
+up from a point close to the end. On an RTX 5070 Laptop 8 GB, a chat stopped by the loop guard goes on after 0.9 s where it
+took 11.0, reading 815 tokens again instead of 23,038.
+
+**Mistral 5 Nano is set up with AgentionAI's `Gyro-S` and a 64K context**, instead of `UD-IQ2_XXS` and 32K. On 12 texts its
+perplexity is the lowest of the three files that fit 32 GB of RAM, 8.43 against 9.07 and 9.25, at the same speed, and it is
+23.2 GB instead of 26.8. A model already set up keeps its file and its context.
+- **A 256K context starts on 8 GB with Drafting on**: the drafter is left out there by itself, where the engine closed with
+  an error. A 258,564-token text is read in 237 s and answered at 47.5 tok/s, 7 questions right out of 7, in one run.
+- **ISTA-DASLab's `GSQ-RCO-IQ2_XXS` reads a long prompt almost twice as fast**: the first word after 6,000 tokens comes in
+  3.1 s instead of 5.8.
+
 **A folder of GGUFs can be added as it is.** Models › Add a model, the setup and `--add-model` take a folder, list every
 model in it, and say why one can't run.
 
