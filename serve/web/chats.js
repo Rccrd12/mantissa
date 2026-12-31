@@ -4,13 +4,13 @@
 import {CARDS_NOTE} from "./cards-note.js";
 import {ASK_NOTE, choiceState, isQuiet, marksOf, picksText, questionsOf, shownText, typedAnswer} from "./choices-core.js";
 import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
-import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
+import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, here, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
-import {cjkCounts, mcpOn, webOn, zimOn} from "./server.js";
+import {cjkCounts, mcpOn, tuningNow, webOn, zimOn} from "./server.js";
 import {attachTo, dropDraft, keepDraft, pruneDrafts, takeDraft} from "./drafts.js";
 import {guardField, guardOn, noteFor, pastedIn, resultText, typedOf} from "./guard.js";
 import {notify} from "./notify.js";
-import {onPulled, pull, syncChat, syncDelete, syncFolders} from "./sync.js";
+import {onPulled, pull, syncChat, syncDelete, syncFolders, syncOn} from "./sync.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -190,12 +190,17 @@ async function unsave(c, files = true) {
   if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
 }
 const forgetFiles = (c) => api("api/files/forget", {method: "POST", body: {chat: c.id}}).catch(() => {});
+const leaving = new Set();           // deleted, their Undo still up: Clear takes them too
 export async function deleteChat(c) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
   await unsave(c, false);
   if (S.current === c) openChat(newChatObj());     // (the home, a new chat: not another chat)
   // its folder of copies once Undo is gone: Undo brought the messages back, the folder was already deleted
-  setTimeout(() => { if (!S.chats.some((x) => x.id === c.id)) { forgetFiles(c); dropDraft(c); } }, 6100);   // (back by Undo, or by a sync)
+  leaving.add(c.id);
+  setTimeout(() => {
+    leaving.delete(c.id);
+    if (!S.chats.some((x) => x.id === c.id)) { forgetFiles(c); dropDraft(c); }   // (back by Undo, or by a sync)
+  }, 6100);
   focusInput();
   emit();
   toast("info", "Chat deleted", chatTitle(c), 6000, {label: "Undo", run: () => {
@@ -823,6 +828,14 @@ const sleepOrVisible = (ms) => new Promise((ok) => {
   document.addEventListener("visibilitychange", go);
 });
 const setHint = (t) => { S.hint = t || ""; emit(); };
+// a wait Stop ends
+const pause = (ms, signal) => new Promise((ok, no) => {
+  const stop = () => { clearTimeout(tm); no(new DOMException("stopped", "AbortError")); };
+  const tm = setTimeout(() => { signal.removeEventListener("abort", stop); ok(); }, ms);
+  if (signal.aborted) stop(); else signal.addEventListener("abort", stop, {once: true});
+});
+// whether a 503 is Tune for this PC's (serve/server.py)
+const tuningSaid = async (r) => { try { return (await r.clone().json()).error.code === "tuning"; } catch (e) { return false; } };
 
 const STALL_MS = 45000;
 // This page's own id (kept through a reload of this tab, not shared with another tab or device): an answer remembers
@@ -902,6 +915,7 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
+    body.strata_of_chat = chat.id;                 // (what it keeps goes when the chat is deleted)
     if (chat.incognito) body.strata_private = true;   // nothing of it on the server's disk: no answer file, no transcript
   }
   let firstAt = null, thinkStart = null, usage = null, pending = false, lastPaint = 0, jobId = resumeJob, nRecv = 0, finished = false;
@@ -1060,8 +1074,14 @@ export async function answer(resumeJob = null, watch = false, versions = null) {
     if (resumeJob) {
       await follow(new Error("The rest of this answer is gone."));
     } else {
-      const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
-                                                     signal: controller.signal});
+      let r;
+      for (;;) {                                   // (Tune for this PC has the model: the question waits for its end)
+        while (tuningNow()) await pause(500, controller.signal);
+        r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
+                                                signal: controller.signal});
+        if (r.status !== 503 || !(await tuningSaid(r))) break;
+        await pause(1500, controller.signal);      // (it began, or was still on, since the last metrics)
+      }
       if (!r.ok) throw await failed(r);
       try {
         await consume(r);
@@ -1574,10 +1594,20 @@ export function exportChat(c = S.current) {
 }
 
 // ------------------------------------------------------------------ clear this browser
+// its chats and settings, and what the server keeps for those chats: the copies of their files, the last day's answers
+// (with Same chats everywhere the server keeps the chats too, for every device: those stay, and the page says so)
 export async function clearBrowser() {
+  const shared = syncOn(), pc = here("this machine", "your PC");
   const ok = await confirmDialog("Clear this browser's chats and settings?",
-    "<p>Deletes every chat, folder, setting and the API key in this browser. Models stay.</p>", "Clear everything", true);
+    (shared ? `<p>Same chats everywhere is on, so your chats come back from ${pc}. Turn it off first to delete them.</p>` : "") +
+    `<p>Deletes every chat, folder, setting and the API key in this browser${shared ? "" : `, and the files and answers ${pc} keeps for them`}. Models stay.</p>`,
+    "Clear everything", true);
   if (!ok) return;
+  if (S.busy) stopAnswer();
+  if (!shared) {
+    try { await api("api/files/forget", {method: "POST", body: {chats: [...S.chats.map((c) => c.id), ...leaving]}}); }
+    catch (e) { toast("error", "Nothing was cleared", e.message, 8000); return; }
+  }
   try { await db.clear(); } catch (e) { /* nothing stored there */ }
   try {
     for (const k of Object.keys(localStorage)) if (["mantissa.", ...OLD_PREFIXES].some((p) => k.startsWith(p)) && !/\.(theme|scheme)$/.test(k)) localStorage.removeItem(k);

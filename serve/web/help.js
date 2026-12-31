@@ -54,7 +54,9 @@ export function helpChecks(m, x = {}) {
   }
   if (!m) return out;
   const eng = m.engine || {}, hw = m.hardware || {}, live = m.live || {};
-  if (live.state === "unloaded") {
+  if (live.tuning) {
+    out.push({tone: "info", icon: "gauge", label: "Mantissa is tuning the model", sub: "A question you send waits for the end.", act: "models"});
+  } else if (live.state === "unloaded") {
     out.push({tone: "info", icon: "info", label: "The model isn't loaded", sub: "It loads with your first message, or from Models.", act: "models"});
   }
   if (eng.gpu_commit_capped_gb > 0) {

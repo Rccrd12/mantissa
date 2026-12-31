@@ -122,7 +122,12 @@ The setup's stops at about 8: it leaves values out, but still confirms the best 
 keeps into the config, and applies it again when the setup runs again on the same PC, model and quant. Switching to another
 quant takes out what was measured on the one before and brings back that quant's own tuning, if it had one.
 
-When a tuning from the Models page ends, the page shows its result once: the speed with what was kept against the
+While a tuning from the Models page runs, a card at the top of that page shows each step, the time left and **Cancel
+tuning**. The rest of the app stays usable: the status under the model's name says Tuning with the time left on every page,
+and a question sent meanwhile waits and is answered when the tuning ends. Other apps get a 503 with `"code": "tuning"`.
+Engine settings, the context, the port and an update wait for its end too.
+
+When a tuning from the Models page ends, the page shows its result once (from another page, a note leads to it): the speed with what was kept against the
 defaults' (both measured side by side in the same engine, since two starts of the engine can differ by 10% on a laptop),
 what changed in the config (a value an earlier tuning kept and this one did not confirm goes back to the default), each
 value tried and the final check. **See result** in the Engine settings' Tune for this PC row, or the row's Tune for this

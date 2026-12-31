@@ -7,6 +7,22 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Tune for this PC no longer covers the app.** It runs in a card on the Models page, in the app's own colors. The status
+says Tuning with the time left on every page, and a question sent meanwhile waits and is answered when it ends. It ended in
+"The answer failed" before.
+
+**After a restart you asked for, the page goes back where it was.** Saving engine settings, a model switch or Undo this
+tuning left you on the empty home, with "Server not reachable" in red meanwhile; now it says Restarting. Opening the app
+and F5 still start on the home.
+
+**Clear chats and settings deletes what the PC kept for those chats too:** the copies of their files and the last day's
+answers. Deleting one chat takes its answers as well. Data and privacy says what stays on the PC and for how long; it said
+"The server keeps none".
+
+**Engine settings asks before it drops changes** when Esc, × or a click outside closes it.
+
 ## 2.2.1 (2026-12-29)
 
 **Tell me when an answer is ready works in Mantissa for Windows again after a Block.** The window allows its own page's

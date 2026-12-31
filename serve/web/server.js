@@ -1,7 +1,8 @@
 // serve/web/server.js - what the page asks the server: its health (the model, its defaults), the live metrics every
 // second, the MCP servers, the context size and port (each a restart), the update, the shared settings and the report.
 import {api, ctxfmt, esc, fmt, headers, signInAgain} from "./lib.js";
-import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, loadPrefs, modelId, newModelCheck, setFamily, toast} from "./state.js";
+import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, loadPrefs, modelId, newModelCheck, reloadHere, setFamily,
+        toast} from "./state.js";
 
 // ------------------------------------------------------------------ health: the model and its recommended settings
 let onHealth = () => {};
@@ -91,6 +92,15 @@ export async function poll() {
   setTimeout(poll, document.hidden ? 5000 : 1000);               // a hidden tab looks five times less often
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) emit(); });
+
+// ------------------------------------------------------------------ Tune for this PC, while it runs (metrics' live.tuning)
+// {left_s: the seconds it still takes, null until it knows; auto: started by itself, so a question stops it}
+export const tuneLeft = (t) => (!t || t.left_s == null ? "" : t.left_s < 60 ? "under 1 min left" : `${Math.round(t.left_s / 60)} min left`);
+// the one a question waits for (the user started it): chats.js answer
+export const tuningNow = () => {
+  const t = S.conn === "ok" && S.metrics && S.metrics.live && S.metrics.live.tuning;
+  return t && !t.auto ? t : null;
+};
 
 // ------------------------------------------------------------------ Monitor figures that are computed (unit-tested)
 // The Speculation card: which drafters the engine runs with (the server's engine.speculation, empty: none) and how many of
@@ -341,7 +351,7 @@ export async function reloadWhenBack() {
     await new Promise((res) => setTimeout(res, 2000));
     try {
       const r = await fetch("health", {cache: "no-store"});
-      if (r.ok && (down || i > 10)) { location.reload(); return; }
+      if (r.ok && (down || i > 10)) { reloadHere(); return; }
     } catch (e) { down = true; }
   }
 }
@@ -532,7 +542,7 @@ export async function watchUpdate(to) {
     }
     if (h.version === to) {
       toast("success", `Updated to v${to}`, "Reloading the page…", 4000);
-      setTimeout(() => location.reload(), 1200);
+      setTimeout(reloadHere, 1200);
       return;
     }
     if (h.status === "updating") continue;

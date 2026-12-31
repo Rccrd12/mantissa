@@ -7,7 +7,7 @@
 // after a switch to another); and the files in the models folders no model uses (POST /api/models/leftovers deletes one).
 import {html, useEffect, useRef, useState} from "./preact.js";
 import {api, ctxfmt, esc, fmt, here, isPhone, modelName, relTime} from "./lib.js";
-import {S, confirmDialog, copyText, covering, emit, openDialog, toast} from "./state.js";
+import {S, confirmDialog, copyText, covering, emit, openDialog, reloadHere, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {showView} from "./sidebar.js";
 import {confirmContext, ctxEstimate, ctxHint, ctxStops, ctxStopsIn, loadCtxInfo} from "./server.js";
@@ -34,7 +34,7 @@ export async function loadModels() {
       const m = MS.data.models.find((x) => x.file === r.to);
       watchRestart({why: r.why, file: r.to, name: m ? titleOf(m) : r.to});
     }
-    // a live in-process tuning already under way (the page was reloaded or reopened meanwhile): resume its overlay
+    // a live in-process tuning already under way (the page was reloaded or reopened meanwhile): its card again
     const tn = MS.data.tuning;
     if (tn && ["running", "saving", "cancelling"].includes(tn.phase)) {
       MS.tune = tn;
@@ -104,7 +104,7 @@ export async function answering() {
 }
 
 export async function watchRestart(r) {
-  MS.restart = r;
+  MS.restart = S.restart = r;
   emit();
   let down = false;
   for (let i = 0; i < 450; i++) {                      // (15 minutes: a big model's first load can take a while)
@@ -118,11 +118,11 @@ export async function watchRestart(r) {
     if (down && h.status === "ok") {                   // back: the page starts over with the model that runs now
       toast("success", r.why === "switch" ? `${r.name} is running` : r.why === "tune" ? `${r.name} is tuned for this PC`
         : r.why === "reset" ? `${r.name} is back on the defaults` : r.why === "undo" ? "The last tuning is undone" : "Mantissa is back", "Reloading the page…", 3000);
-      setTimeout(() => location.reload(), 900);
+      setTimeout(reloadHere, 900);
       return;
     }
   }
-  MS.restart = null;
+  MS.restart = S.restart = null;
   emit();
   toast("error", "Mantissa is not back yet", "It may still be loading. This page reconnects when it's back.", 30000);
 }
@@ -195,6 +195,13 @@ function closeSheet() {
   closeEditor();
   if (s.from && s.from.focus && document.contains(s.from)) s.from.focus();
 }
+// closed by Esc, × or a click outside it: engine settings changed and not saved are asked about first (Cancel drops them)
+async function leaveSheet() {
+  const m = MS.sheet && MS.data && MS.data.models.find((x) => x.file === MS.sheet.file);
+  const n = m && MS.draft && MS.edit === m.file ? changedKeys(m).length : 0;
+  if (!n || await confirmDialog("Discard your changes?",
+    `<p>${n === 1 ? "One engine setting is" : `${n} engine settings are`} not saved.</p>`, "Discard", true)) closeSheet();
+}
 function sheetTab(m, tab) {
   MS.sheet.tab = tab;
   if (tab === "storage") loadPlan(m);
@@ -247,6 +254,9 @@ function toSend(d) {
   return out;
 }
 
+// the settings the draft changes in m's config
+const changedKeys = (m, sent = toSend(MS.draft)) => Object.keys(m.settings).filter((k) => !same(sent[k], m.settings[k]));
+
 let checkTimer = null;
 function setDraft(patch) {
   Object.assign(MS.draft, patch);
@@ -268,8 +278,9 @@ function setDraft(patch) {
 }
 
 // Live in-process tuning (POST /api/models/tune, GET /api/models/tune/status, POST /api/models/tune/cancel):
-// unloads the model temporarily, measures every setting cleanly without a timeout cutoff, and shows progress right
-// over the Models page so the sidebar and chats stay visible behind it.
+// unloads the model temporarily, measures every setting cleanly without a timeout cutoff, and shows progress in a card
+// at the top of the Models page.  The rest of the app stays usable: every page's status says Tuning (metrics' live.tuning)
+// and a question sent meanwhile waits for its end (chats.js answer).
 export const isTuning = () => !!(MS.tune && ["running", "saving", "cancelling"].includes(MS.tune.phase));
 let tunePollTimer = null;
 
@@ -313,6 +324,7 @@ function startTunePoll() {
       if (st.phase === "failed") {
         MS.tuneCancelling = false;
         emit();
+        if (S.view !== "models") toast("error", "The tuning did not finish", "", 10000, {label: "See why", run: () => showView("models")});
         return;
       }
     } catch (e) { /* transient network hiccup: retry on next tick */ }
@@ -369,7 +381,7 @@ async function tuneModel(m) {
   const ok = await confirmDialog(`Tune ${titleOf(m)} for this PC?`,
     "<p>Mantissa unloads the model temporarily, measures each engine setting live right here (showing every step, estimated time remaining, and a Cancel button), then reloads the model with the fastest settings.</p>" +
     `<ul><li>It takes ${m.family === "llama" ? "a few minutes" : MS.data.tune_s ? `about ${Math.max(2, Math.round(MS.data.tune_s / 60))} minutes on this PC` : "5 to 12 minutes"}.</li>` +
-    "<li>Your chats stay visible and untouched.</li>" +
+    "<li>Your chats stay open. A question you send waits for the end.</li>" +
     "<li>The PC is busy and apps get a “try again” until tuning finishes or is cancelled.</li>" +
     (S.busy ? "<li>The current answer finishes first.</li>" : "") + "</ul>", "Start tuning");
   if (!ok) return;
@@ -382,6 +394,7 @@ async function tuneModel(m) {
       MS.tuneCancelling = false;
       emit();
       startTunePoll();
+      requestAnimationFrame(() => { const el = document.getElementById("mdl-tune"); if (el) el.scrollIntoView({block: "nearest"}); });
       return;
     }
     watchRestart({why: "tune", file: m.file, name: titleOf(m)});
@@ -468,13 +481,20 @@ function showTuneResult(m, again = false) {
   actions.push({label: "Done", primary: true});
   openDialog({title, body, wide: true, actions});
 }
-// once by itself, the first time the page sees a tuning it has not shown (this browser remembers the last one shown)
+// once by itself, the first time the page sees a tuning it has not shown (this browser remembers the last one shown): on
+// the Models page the result, elsewhere a toast that leads to it
+let tuneTold = 0;
 function newTuneResult() {
   const t = MS.data && MS.data.tuned, m = MS.data && MS.data.models.find((x) => x.running);
   if (!t || !t.time || !m || S.dialog) return;
   let seen = 0;
   try { seen = Number(localStorage.getItem("mantissa.tuneSeen") || 0); } catch (e) { /* ignore */ }
   if (t.time <= seen) return;
+  if (S.view !== "models") {
+    if (t.time > tuneTold) toast("success", "The tuning is done", "", 10000, {label: "See result", run: () => showView("models")});
+    tuneTold = t.time;
+    return;
+  }
   try { localStorage.setItem("mantissa.tuneSeen", String(t.time)); } catch (e) { /* ignore */ }
   showTuneResult(m);
 }
@@ -826,11 +846,10 @@ function Editor({m}) {
   const tabs = [...fieldsOf(m, d), {label: "Advanced", adv: true}];
   const tab = Math.min(MS.tab, tabs.length - 1);
   const sent = toSend(d);
-  const keys = Object.keys(s);
-  const changed = keys.filter((k) => !same(sent[k], s[k]));
+  const changed = changedKeys(m, sent);
   const envChanged = !same(sent.env, s.env);
   const bad = Object.entries(d).some(([k, v]) => (NUMS.includes(k) && !whole(v)) || (DECS.includes(k) && !decimal(v)));
-  const canSave = changed.length > 0 && !bad && !MS.check && !MS.saving && !MS.restart;
+  const canSave = changed.length > 0 && !bad && !MS.check && !MS.saving && !MS.restart && !isTuning();
   const restarts = m.running && MS.data.restarts;
   // (the running model's context size alone, on a server that reloads it in place: Settings' reload, not a restart)
   const ctxOnly = m.running && changed.length === 1 && changed[0] === "context" && !envChanged && !!S.ctxInfo && !S.reload;
@@ -879,9 +898,9 @@ function Editor({m}) {
         ${MS.data.tuned ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
           onClick=${() => showTuneResult(m)}>See result</button>` : null}
         ${MS.data.tuned && !MS.data.tuned.at_defaults ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
-          disabled=${!!MS.restart || MS.saving || changed.length > 0} title=${changed.length ? "Save or cancel the changes first" : ""}
+          disabled=${!!MS.restart || MS.saving || isTuning() || changed.length > 0} title=${changed.length ? "Save or cancel the changes first" : ""}
           onClick=${() => resetTuning(m)}>Reset to defaults</button>` : null}
-        <button type="button" class="btn btn--secondary btn--sm" disabled=${!!MS.restart || MS.saving || changed.length > 0}
+        <button type="button" class="btn btn--secondary btn--sm" disabled=${!!MS.restart || MS.saving || isTuning() || changed.length > 0}
           title=${changed.length ? "Save or cancel the changes first" : ""} onClick=${() => tuneModel(m)}>Tune now</button><//>` : null}
     ${MS.check && !moreBad ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.check}</div>` : null}
     ${changed.length ? html`<p class="mdl-note">${ctxOnly
@@ -898,7 +917,7 @@ function Editor({m}) {
       <button type="button" class="btn btn--secondary" onClick=${closeSheet}>Cancel</button>
       ${ctxOnly ? html`<button type="button" class="btn btn--primary" disabled=${!canSave} onClick=${() => reloadContext(sent.context)}>
           Reload with ${ctxfmt(sent.context)}</button>`
-        : html`<button type="button" class="btn btn--primary" disabled=${!canSave} onClick=${() => saveSettings(m)}>
+        : html`<button type="button" class="btn btn--primary" disabled=${!canSave} title=${isTuning() ? "Wait for the tuning to end" : ""} onClick=${() => saveSettings(m)}>
         ${MS.saving ? "Saving…" : restarts ? "Save and restart" : "Save"}</button>`}
     </div>
   </div>`;
@@ -1106,7 +1125,7 @@ function Sheet() {
   const keys = (e) => {
     if (MS.del) return;                              // (the delete dialog over it has the keyboard)
     if (e.key === "Tab") trapTab(e, box.current);
-    else if (e.key === "Escape" && !e.defaultPrevented) { e.stopPropagation(); closeSheet(); }
+    else if (e.key === "Escape" && !e.defaultPrevented) { e.stopPropagation(); leaveSheet(); }
   };
   const tabKeys = (e) => {
     if (!["ArrowRight", "ArrowLeft"].includes(e.key)) return;
@@ -1119,11 +1138,11 @@ function Sheet() {
   const pill = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`}>
       <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? (r.why === "tune" ? "Tuning…" : "Restarting…") : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
     : !m.ok ? html`<span class="pill pill--warn">${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>` : null;
-  return html`<div ref=${covering} class="dialog-scrim mdl-sheet-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeSheet(); }}>
+  return html`<div ref=${covering} class="dialog-scrim mdl-sheet-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) leaveSheet(); }}>
     <div ref=${box} class="dialog mdl-sheet" role="dialog" aria-modal="true" aria-labelledby="mdl-sheet-title" onKeyDown=${keys}>
       <div class="dialog__head mdl-sheet__head"><${ModelLogo} model=${m.model} size=${40}/>
         <span class="mdl-sheet__name"><h2 id="mdl-sheet-title">${shownOf(m)}</h2><span class="mdl-badge">${m.quant}</span></span>
-        ${pill}<button type="button" class="icon-btn dialog__close" aria-label="Close" onClick=${closeSheet}><${Icon} name="close"/></button></div>
+        ${pill}<button type="button" class="icon-btn dialog__close" aria-label="Close" onClick=${leaveSheet}><${Icon} name="close"/></button></div>
       <div class="mdl-tabs mdl-sheet__tabs" role="tablist" aria-label=${`${titleOf(m)}`} onKeyDown=${tabKeys}>
         ${tabs.map((t) => html`<button type="button" role="tab" id=${`mdl-sheet-t-${t.id}`} aria-controls="mdl-sheet-p" aria-selected=${String(t.id === s.tab)}
           tabIndex=${t.id === s.tab ? 0 : -1} disabled=${t.off} title=${t.off ? "It can't start: its files are missing" : undefined}
@@ -1467,9 +1486,8 @@ function Acts({m}) {
       </div></div>`;
 }
 
-// ------------------------------------------------------------------ live in-process tuning overlay
-function TuneDialog() {
-  const box = useRef(null);
+// ------------------------------------------------------------------ live in-process tuning, in the page
+function TuneCard() {
   const [, setTick] = useState(0);
   useEffect(() => {
     const id = setInterval(() => setTick((n) => n + 1), 1000);
@@ -1483,47 +1501,42 @@ function TuneDialog() {
   const liveEta = t.eta_s != null ? Math.max(1, t.eta_s - dt) : null;
   const shortModel = String(t.model || "model").split(" · ")[0];
   const stepTotal = t.step_count || (t.steps || []).length || 1;
-  const pillCls = t.phase === "cancelling" ? " is-cancel" : t.phase === "saving" ? " is-done" : t.phase === "failed" ? " is-err" : "";
-  const pillTxt = t.phase === "cancelling" ? "Stopping safely…"
+  const nowCls = t.phase === "saving" ? " is-done" : t.phase === "failed" ? " is-err" : "";
+  const nowTxt = t.phase === "cancelling" ? "Stopping safely…"
     : t.phase === "saving" ? "Done · Reloading model…"
     : t.phase === "failed" ? "Did not finish"
     : `Step ${t.step_index || 1} of ${stepTotal} · ${liveEta != null ? `${fmtEst(liveEta)} left` : "estimating…"}`;
   const hasPct = (t.frac || 0) > 0.01 || t.phase === "saving";
   const pctNum = t.phase === "saving" ? 100 : Math.max(2, Math.min(100, Math.round((t.frac || 0) * 100)));
   const gainPct = t.best_gain > 1.001 ? `+${fmt((t.best_gain - 1) * 100, 1)}%` : null;
-  const keys = (e) => {
-    if (e.key === "Tab") trapTab(e, box.current);
-    else if (e.key === "Escape" && t.phase === "failed") { e.stopPropagation(); closeFailedTune(); }
-  };
-  return html`<div ref=${covering} class="dialog-scrim mdl-tune-scrim">
-    <div ref=${box} class="dialog mdl-tune" role="dialog" aria-modal="true" aria-labelledby="mdl-tune-title" onKeyDown=${keys}>
+  return html`<section class="card mdl-tune" id="mdl-tune" aria-labelledby="mdl-tune-title">
       <div class="mdl-tune__head">
         <div class="mdl-tune__top">
           <div class="mdl-tune__titles">
             <h2 id="mdl-tune-title">Tuning ${shortModel} for this PC</h2>
-            <p>${t.auto ? "This happens once per model. A new question stops it and gets its answer." : "Testing each option cleanly with no time cutoff. Your chats stay safe."}</p>
+            <p>${t.auto ? "This happens once per model. A new question stops it and gets its answer." : "Your chats stay open. A question you send waits for the end."}</p>
           </div>
           <div class="mdl-tune__topacts">
-            <span class=${`mdl-tune__pill${pillCls}`} role="status">${pillTxt}</span>
-            ${active ? html`<button type="button" class="mdl-tune__cancel" disabled=${MS.tuneCancelling || t.phase === "cancelling" || t.phase === "saving"}
+            <span class=${`mdl-tune__now${nowCls}`}>${nowTxt}</span>
+            ${active ? html`<button type="button" class="btn btn--secondary btn--sm" title="Your settings stay as they were" disabled=${MS.tuneCancelling || t.phase === "cancelling" || t.phase === "saving"}
               onClick=${cancelLiveTune}>${MS.tuneCancelling || t.phase === "cancelling" ? "Cancelling…" : "Cancel tuning"}</button>` : null}
           </div>
         </div>
 
-        <div class=${`mdl-tune__bar${active && !hasPct ? " is-indet" : ""}`} role="progressbar" aria-valuemin="0" aria-valuemax="100"
+        <div class="mdl-tune__bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
           aria-valuenow=${hasPct ? pctNum : undefined} aria-label="Tuning progress">
-          <i style=${hasPct ? `width:${pctNum}%` : ""}></i>
+          <i style=${`width:${hasPct ? pctNum : 0}%`}></i>
         </div>
 
         <div class="mdl-tune__metrics">
-          <span class="mdl-tune__m">Baseline: <b>${t.baseline_tok_s != null ? `${fmt(t.baseline_tok_s, 1)} tok/s` : "—"}</b></span>
-          <span class="mdl-tune__m">Best so far: <b>${t.best_tok_s != null ? `${fmt(t.best_tok_s, 1)} tok/s` : "—"}</b>
+          <span>Baseline: <b>${t.baseline_tok_s != null ? `${fmt(t.baseline_tok_s, 1)} tok/s` : "—"}</b></span>
+          <span>Best so far: <b>${t.best_tok_s != null ? `${fmt(t.best_tok_s, 1)} tok/s` : "—"}</b>
             ${gainPct ? html`<em class="mdl-tune__gain">${gainPct}</em>` : null}</span>
-          <span class="mdl-tune__m">Elapsed: <b>${fmtDur(elapsed)}</b></span>
+          <span>Elapsed: <b>${fmtDur(elapsed)}</b></span>
         </div>
       </div>
 
-      ${t.error ? html`<div class="mdl-tune__err" role="alert">${t.error}</div>` : null}
+      ${t.error ? html`<div class="callout callout--danger mdl-tune__err" role="alert">${t.error}</div>` : null}
 
       <ul class="mdl-tune__steps" aria-label="Tuning steps">
         ${(t.steps || []).map((st) => {
@@ -1538,16 +1551,13 @@ function TuneDialog() {
             : !isRun && !isDone && !isSkip && endsLive != null ? `ends in ${fmtEst(endsLive)}` : null;
           return html`<li key=${st.id} class=${`mdl-tstep is-${st.state || "wait"}`}>
             <span class="mdl-tstep__ico" aria-hidden="true">
-              ${isDone ? html`<span class="mdl-tstep__done"><${Icon} name="check" sm/></span>`
-                : isRun ? html`<span class="mdl-tstep__run"></span>`
-                : isSkip ? html`<span class="mdl-tstep__skip">–</span>`
-                : html`<span class="mdl-tstep__wait"></span>`}
+              ${isDone ? html`<${Icon} name="check" sm/>` : html`<span class="mdl-tstep__dot"></span>`}
             </span>
             <span class="mdl-tstep__body">
               <span class="mdl-tstep__lbl">${st.label}</span>
               ${isRun && st.detail ? html`<span class="mdl-tstep__det">${st.detail}</span>` : null}
-              ${isRun ? html`<span class=${`mdl-tstep__sub${st.sub_frac == null ? " is-indet" : ""}`}>
-                <i style=${st.sub_frac != null ? `width:${Math.max(4, Math.min(100, Math.round(st.sub_frac * 100)))}%` : ""}></i></span>` : null}
+              ${isRun && st.sub_frac != null ? html`<span class="mdl-tstep__sub">
+                <i style=${`width:${Math.max(4, Math.min(100, Math.round(st.sub_frac * 100)))}%`}></i></span>` : null}
             </span>
             <span class=${`mdl-tstep__r${st.positive ? " is-pos" : ""}`}>
               <span class=${isRun ? "is-live" : ""}>${rightTop}</span>
@@ -1557,17 +1567,9 @@ function TuneDialog() {
         })}
       </ul>
 
-      <div class="mdl-tune__foot">
-        <${Icon} name="info" sm/>
-        <span class="mdl-tune__note">${t.phase === "cancelling"
-          ? "Stopping the benchmark cleanly. Your previous settings remain untouched."
-          : t.phase === "saving" ? "Settings saved. Reloading the model with your fastest settings…"
-          : t.phase === "failed" ? "Your previous engine settings were left untouched."
-          : "Cancelling stops safely and keeps your previous settings untouched."}</span>
-        ${t.phase === "failed" ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${closeFailedTune}>Close</button>` : null}
-      </div>
-    </div>
-  </div>`;
+      ${t.phase === "failed" ? html`<div class="mdl-tune__foot"><span>Your engine settings stay as they were.</span>
+        <button type="button" class="btn btn--primary btn--sm" onClick=${closeFailedTune}>Close</button></div>` : null}
+    </section>`;
 }
 
 // ------------------------------------------------------------------ the page
@@ -1601,6 +1603,7 @@ export function ModelsPage() {
           <b>${r.why === "switch" ? `Switching to ${r.name}.` : r.why === "reset" ? `Restarting ${r.name} with the default engine settings.` : r.why === "undo" ? `Restarting ${r.name} with the settings from before the tuning.` : `Restarting ${r.name} with the new engine settings.`}</b>
           ${" "}${r.why === "switch" ? "A few minutes." : "After the current answer, a few minutes."}
           ${" "}This page reloads when it is back.</span></div>` : null}
+      ${MS.tune ? html`<${TuneCard}/>` : null}
       ${MS.gone ? html`<div class="callout callout--ok" role="status"><${Icon} name="check" sm/><span>
           <b>${MS.gone.name} is deleted.</b>${" "}${MS.gone.files ? `${bytes(MS.gone.freed)} freed on the disk.`
             : MS.gone.folder ? `Its files stay in ${MS.gone.folder}.` : ""}${MS.gone.users.length
@@ -1627,6 +1630,5 @@ export function ModelsPage() {
     </div></div>
     ${MS.sheet ? html`<${Sheet} key=${MS.sheet.file}/>` : null}
     ${MS.del ? html`<${DeleteDialog} key=${MS.del.m.file}/>` : null}
-    ${MS.tune ? html`<${TuneDialog}/>` : null}
   </main>`;
 }

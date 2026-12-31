@@ -20,7 +20,7 @@ import {chatInstructions, clearBrowser, pasteAsFile, setPasteAsFile, updateCtxMe
 import {guardOn} from "./guard.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {RunningContext, openModelSheet} from "./models.js";
-import {pull as pullChats} from "./sync.js";
+import {pull as pullChats, syncOn} from "./sync.js";
 import {TurboButton} from "./turbo.js";
 import {canNotify, notifyOn, setNotify} from "./notify.js";
 import {previewAuto, setPreviewAuto} from "./preview.js";
@@ -111,7 +111,8 @@ const INTRO = {
   phone: () => "Open Mantissa on your phone or another computer, at home or away. No cloud in between.",
   tools: () => "Tools the model can use in this page's chat.",
   usage: () => "What your models read and wrote, and how fast.",
-  data: () => "Your chats and files stay in this browser. The server keeps none.",
+  data: () => syncOn() ? `Your chats are in this browser and on ${here("this machine", "your PC")}, for your other devices.`
+    : `Your chats stay in this browser. ${here("This machine", "Your PC")} keeps copies of their files, and each answer for a day.`,
   help: () => "Fixes for the usual problems, and how to tell us when none works.",
   about: () => "Version, hardware and a report for when something breaks.",
 };
@@ -907,7 +908,7 @@ function Phone() {
 // ------------------------------------------------------------------ Data
 function Data() {
   return html`<${Group}>
-    <${Row} icon="trash" label="Clear chats and settings" sub="Deletes everything saved in this browser. Models stay.">
+    <${Row} icon="trash" label="Clear chats and settings" sub="Deletes this browser's chats and settings, and their files. Models stay.">
       <button type="button" class="btn btn--danger btn--sm" onClick=${clearBrowser}>Clear</button><//><//>`;
 }
 

@@ -4,7 +4,7 @@
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, api, coarse, ctxfmt, dayLabel, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, openDialog, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
-import {loadCtxInfo, mcpOn, webOn, zimReady} from "./server.js";
+import {loadCtxInfo, mcpOn, tuneLeft, tuningNow, webOn, zimReady} from "./server.js";
 import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
         regenerate, regenerateAt, showVersion, versionsOf, chatTitle, renameChat, pasteLong, unpaste, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, markPlace, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter, readingHere, RATE_WINDOW_MS,
         MODES, modeOf, openPlan, pickChoice, sendNow, setMode} from "./chats.js";
@@ -513,7 +513,9 @@ class Answer extends Component {
       reading: reading ? {tokens: live.prompt_total || live.prompt_tokens,
         pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null,
       // (a message sent with the model unloaded waits for its load: that, not the prompt, is what it waits for)
-      loading: streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null});
+      // (or, sent while Tune for this PC runs, for its end)
+      loading: streaming && tuningNow() ? {title: "Waiting for the tuning", nums: tuneLeft(tuningNow())}
+        : streaming && live.loading && live.state !== "reading" && live.state !== "generating" ? {pct: live.load_pct} : null});
     const state = paintTrace(this.det, m, o(phases[0]), phases[0]);
     const body = this.body;
     const thinking = state === "live" || state === "wait";

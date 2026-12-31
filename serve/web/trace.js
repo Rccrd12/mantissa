@@ -407,8 +407,8 @@ export function paintTrace(el, m, o, ph) {
     let h, title, nums;
     if (state === "wait") {
       const r = o.reading, l = o.loading;
-      title = l ? "Loading the model" : "Reading the prompt";
-      nums = l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
+      title = l ? l.title || "Loading the model" : "Reading the prompt";
+      nums = l && l.nums != null ? l.nums : l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
         : r && r.tokens ? `${fmt(r.tokens)} tok${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
       // (one shell while it waits, its words and numbers patched in place: drawn again at every percent, the spinner
       //  started its turn over each time)
@@ -429,7 +429,7 @@ export function paintTrace(el, m, o, ph) {
     cap.classList.toggle("is-stopped", state === "cap" && stopped);
     cap.disabled = state === "wait";
     cap.setAttribute("aria-expanded", "false");
-    cap.setAttribute("aria-label", state === "wait" ? (o.loading ? "Loading the model" : "Reading the prompt")
+    cap.setAttribute("aria-label", state === "wait" ? (o.loading ? o.loading.title || "Loading the model" : "Reading the prompt")
       : `${cap.textContent.trim()}. Show the reasoning`);
     return state;
   }

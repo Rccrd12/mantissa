@@ -3,7 +3,7 @@
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
 import {GIB, MOD, api, ctxfmt, dayGroup, fmt, gb, isPhone, modelName, relTime, store, tokfmt} from "./lib.js";
 import {S, confirmDialog, covering, emit, toast} from "./state.js";
-import {newerLlama} from "./server.js";
+import {newerLlama, tuneLeft} from "./server.js";
 import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder, canCompact, compactChat} from "./chats.js";
 import {findCommands} from "./commands.js";
@@ -19,11 +19,18 @@ export const setSide = (open) => { S.sideOpen = open; store.set("side-open", ope
 export function status(plain = false) {
   const m = S.metrics, live = (m && m.live) || {};
   const ctx = S.health.max_context ? `${ctxfmt(S.health.max_context)} context` : "";
-  if (S.conn === "down") return {tone: "danger", text: "Server not reachable"};
+  const answering = live.state === "reading" || live.state === "generating";
+  // (gone because the user asked for it: a switch, new engine settings, Turbo; the answer being written finishes first)
+  if ((S.restart || (S.turbo && S.turbo.restarting)) && (S.conn === "down" || !answering)) return {tone: "info", text: "Restarting"};
+  if (S.conn === "down" && !S.updateWatch) return {tone: "danger", text: "Server not reachable"};
   if (S.conn === "key") return {tone: "warn", text: "API key needed"};
   if (S.updateWatch) return {tone: "info", text: "Updating"};
   if (S.reload) return {tone: "info", text: "Reloading"};
   if (!m) return {tone: "muted", text: "Connecting…"};
+  if (live.tuning && !answering) {                 // (the answer before it finishes first)
+    const left = tuneLeft(live.tuning);
+    return {tone: "info", text: left ? `Tuning · ${left}` : "Tuning", word: "Tuning", fig: left};
+  }
   if (live.queued > 0) return {tone: "warn", text: `${live.queued} queued`};
   if (live.state === "reading") {
     const pct = live.prompt_total && !plain ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;

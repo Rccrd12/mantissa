@@ -1236,6 +1236,52 @@ console.log(JSON.stringify(out));""")
         self.assertTrue((ROOT / "serve" / "web" / "fonts" / "manrope-latin-wght.woff2").is_file())
         self.assertTrue((ROOT / "serve" / "web" / "fonts" / "OFL-manrope.txt").is_file())
 
+    def test_a_tuning_or_a_restart_is_said_as_such_everywhere(self):
+        # (2026-12-31) the sidebar's status: a restart the user asked for is not a server that is gone, and Tune for this
+        # PC says its time left instead of Not loaded; the answer being written before either comes first
+        got = self.node("""
+const {status} = await import(web + "/sidebar.js"), S = st.S;
+const say = (live, more = {}) => { Object.assign(S, {conn: "ok", restart: null, turbo: null, metrics: {live}}, more); const s = status(); return [s.tone, s.text]; };
+const out = {
+  gone: say({state: "idle"}, {conn: "down"}),
+  restart: say({state: "idle"}, {conn: "down", restart: {why: "settings"}}),
+  turbo: say({state: "idle"}, {conn: "down", turbo: {restarting: true}}),
+  finishing: say({state: "reading"}, {restart: {why: "settings"}}),
+  tuning: say({state: "unloaded", tuning: {left_s: 250, auto: false}}),
+  almost: say({state: "unloaded", tuning: {left_s: 20, auto: false}}),
+  start: say({state: "unloaded", tuning: {left_s: null, auto: true}}),
+  before: say({state: "reading", tuning: {left_s: null, auto: false}}),
+};
+// a question waits for the one the user started, not for one a question stops
+S.metrics = {live: {tuning: {left_s: 9, auto: false}}}; out.waits = !!sv.tuningNow();
+S.metrics = {live: {tuning: {left_s: 9, auto: true}}}; out.auto = !!sv.tuningNow();
+S.metrics = {live: {tuning: {left_s: 9, auto: false}}}; S.conn = "down"; out.lost = !!sv.tuningNow();
+console.log(JSON.stringify(out));
+""")
+        self.assertEqual(got, {"gone": ["danger", "Server not reachable"], "restart": ["info", "Restarting"],
+                               "turbo": ["info", "Restarting"], "finishing": ["info", "Reading"],
+                               "tuning": ["info", "Tuning · 4 min left"], "almost": ["info", "Tuning · under 1 min left"],
+                               "start": ["info", "Tuning"], "before": ["info", "Reading"],
+                               "waits": True, "auto": False, "lost": False})
+
+    def test_only_a_reload_the_page_asked_for_goes_back_where_it_was(self):
+        # (2026-12-31) after Save and restart or a model switch the page reopens where it was; F5 and a new start stay on
+        # the home (one use, a minute at most)
+        got = self.node("""
+const kept = {}, S = st.S; let loads = 0;
+globalThis.sessionStorage = {getItem: (k) => kept[k] ?? null, setItem: (k, v) => { kept[k] = v; }, removeItem: (k) => { delete kept[k]; }};
+globalThis.location.reload = () => { loads++; };
+const out = {none: st.takePlace()};
+Object.assign(S, {view: "models", settings: null, current: {id: "c1", messages: [{}]}});
+st.reloadHere(); const p = st.takePlace(); out.back = [p.view, p.chat, p.settings]; out.again = st.takePlace();
+S.current = {id: "c2", messages: [{}], incognito: true}; st.reloadHere(); out.incognito = st.takePlace().chat;
+st.reloadHere(); const k = Object.keys(kept)[0]; kept[k] = JSON.stringify({...JSON.parse(kept[k]), at: Date.now() - 61000});
+out.late = st.takePlace(); out.loads = loads;
+console.log(JSON.stringify(out));
+""")
+        self.assertEqual(got, {"none": None, "back": ["models", "c1", None], "again": None, "incognito": None, "late": None,
+                               "loads": 3})
+
     def test_help_says_what_looks_wrong_and_only_the_fixes_that_apply(self):
         # Settings' Help (2026-12-11): the checks say only what the numbers show - a full RAM, the page file, a hot GPU,
         # drafting off, the model unloaded, never tuned; nothing for a server that says nothing - and a problem's fixes
