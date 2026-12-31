@@ -843,6 +843,7 @@ struct Engine : RowBufs {
     const strata::TensorInfo* embd = nullptr;
     int max_ctx = 8192;
     size_t vram_weights = 0;
+    std::vector<void*>* weights_kept = nullptr;   // (set: where the weights uploaded meanwhile are, to free them later)
     // activations
     float *streams = nullptr, *x = nullptr, *y = nullptr, *sc_in = nullptr, *mix = nullptr, *f = nullptr;
     float *t1 = nullptr, *t2 = nullptr, *t3 = nullptr, *t4 = nullptr, *t5 = nullptr, *lat = nullptr, *acc = nullptr;
@@ -1262,6 +1263,7 @@ struct Engine : RowBufs {
         CK(cudaMalloc(&d, bytes));
         CK(cudaMemcpy(d, fits ? (const void*) b.data() : h.data(), bytes, cudaMemcpyHostToDevice));
         vram_weights += bytes;
+        if (weights_kept) weights_kept->push_back(d);
         Router r;
         (fits ? (const void*&) r.b : (const void*&) r.f) = d;
         return r;
@@ -1281,6 +1283,7 @@ struct Engine : RowBufs {
         float* d = dalloc(n);
         CK(cudaMemcpy(d, h.data(), n * 4, cudaMemcpyHostToDevice));
         vram_weights += n * 4;
+        if (weights_kept) weights_kept->push_back(d);
         return d;
     }
     std::vector<float> host_f32(const strata::TensorInfo& t) {
@@ -1344,6 +1347,7 @@ struct Engine : RowBufs {
         CK(cudaMalloc(&d, bytes));
         CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
         vram_weights += bytes;
+        if (weights_kept) weights_kept->push_back(d);
         w.p = d;
         return w;
     }
@@ -1621,6 +1625,20 @@ struct Engine : RowBufs {
     std::unique_ptr<Gguf> mtp_g;
     bool mtp = false;
     int mtp_li = -1;
+    std::vector<void*> mtp_mem;   // its weights on the GPU
+    size_t mtp_bytes = 0;
+    // without it after all, while the model loads: its layer goes, and its GPU memory is free again
+    void drop_mtp() {
+        Layer& l = L[mtp_li];
+        for (void* p : {(void*) l.Kc, (void*) l.Vc, (void*) l.IKc}) CK(cudaFree(p));
+        for (void* p : mtp_mem) CK(cudaFree(p));
+        mtp_mem.clear();
+        vram_weights -= mtp_bytes;
+        L.pop_back();
+        mtp_li = -1;
+        mtp = false;
+        if (tok.on) tok.logits_g = dalloc((size_t) GRAPH_T * n_vocab);   // (tok_init's, without the head's)
+    }
     void load_mtp() {
         mtp_g = std::make_unique<Gguf>(mtp_path);
         if (mtp_g->get("prism.hadamard.version")) die(mtp_path + ": an MTP head with rotated weights has no kernel here");
@@ -1644,6 +1662,8 @@ struct Engine : RowBufs {
         l.mixer = Mixer::Mqa;
         l.ffn = Ffn::Moe;
         l.no_cache = true;
+        const size_t before = vram_weights;
+        weights_kept = &mtp_mem;
         l.eh_proj = upload_w(p + "nextn.eh_proj.weight", 2 * E, E);
         l.enorm = upload_f32(p + "nextn.enorm.weight", E);
         l.hnorm = upload_f32(p + "nextn.hnorm.weight", E);
@@ -1690,6 +1710,8 @@ struct Engine : RowBufs {
         l.dn_bytes = strata::ggml_row_bytes(dn->type, dn->shape[0]) * dn->shape[1];
         l.host_up = g->tensor_data(*up);
         l.host_dn = g->tensor_data(*dn);
+        weights_kept = nullptr;
+        mtp_bytes = vram_weights - before;
         std::swap(g, mtp_g);
         mtp = true;
     }
@@ -2007,7 +2029,7 @@ struct Engine : RowBufs {
             CK(cudaMalloc(&slots, std::max<size_t>(places.at.back(), 1)));
             if (env_on("NEMO_KV_SLOTS", tok.on))
                 for (Layer& l : L) {
-                    if (l.mixer != Mixer::Mqa || !l.Kc) continue;
+                    if (l.mixer != Mixer::Mqa) continue;
                     for (const auto& [to, w] : {std::pair(l.Kc, head), std::pair(l.Vc, head), std::pair(l.IKc, idx_dim)}) {
                         if (max_ctx <= KV_FIRST) break;
                         const size_t row = (size_t) w * 2, first = (KV_FIRST * row + 255) / 256 * 256;
@@ -2048,12 +2070,7 @@ struct Engine : RowBufs {
             if (mtp && slots_for(PMAX) > places.n()) {
                 std::fprintf(stderr, "nemochonk: MTP off: with a context of %d its memory leaves too little VRAM to read a prompt\n",
                              max_ctx);
-                mtp = false;
-                for (__half** c : {&L[mtp_li].Kc, &L[mtp_li].Vc, &L[mtp_li].IKc}) {
-                    CK(cudaFree(*c));
-                    *c = nullptr;
-                }
-                if (tok.on) tok.logits_g = dalloc((size_t) GRAPH_T * n_vocab);   // (tok_init's, without the head's)
+                drop_mtp();
                 PMAX = longest, group_rows_cfg = most_rows;
                 deal();
                 fit();
