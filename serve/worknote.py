@@ -8,7 +8,8 @@ the model never reads again.  The note comes back whole, word for word, after ev
   forgets something loses nothing.  Before a summary Mantissa asks for what is missing (`ask`, the page's
   `strata_note_ask`), and in a long job left without it a line under a tool's result reminds of it (`Track.after_round`).
 - **Done is proved.**  `done` counts once a command ended well after the last change, and keeps which one; before that
-  the line is kept as not checked yet, and moves by itself when a command ends well.
+  the line is kept as not checked yet, and moves by itself when a command ends well.  What ran in the answers before
+  comes with the request (`strata_note`: worknote-core.js `soFar`), so a part noted later, or when asked, is done too.
 - **Who keeps it.**  The page (serve/web/worknote-core.js), which shows it beside the chat, where the user corrects it.
   The server only reads what a call adds: a correction made while the model works is never written over.
 - **Nothing is read again.**  The note enters the conversation where the prompt changes anyway, after a summary, or at
@@ -22,7 +23,7 @@ import re
 TOOL = "work_note"
 LINES = ("avoid", "done", "failed")          # parts that grow by a line; goal and next are replaced
 PARTS = ("goal", "avoid", "done", "failed", "next")
-MAX_LINE = 240                               # the longest line kept
+MAX_LINE = 400                               # the longest line kept
 MAX_ADD = 8                                  # lines one call adds to a part
 QUIET_ROUNDS = 8                             # rounds of other tools without a word in the note before a reminder
 MAX_REMINDERS = 2                            # reminders in a row the model leaves unanswered
@@ -78,7 +79,7 @@ def _lines(value) -> list[str]:
             ln = re.sub(r"^\s*(?:[-*•]\s+(?:\[[ xX]\]\s+)?|\d{1,2}[.)]\s+)", "", ln)
             ln = re.sub(r"\s+", " ", ln).strip()
             if ln and ln.lower() not in ("none", "null", "n/a", "-", "nessuno", "nessuna", "niente"):
-                out.append(ln if len(ln) <= MAX_LINE else ln[:MAX_LINE - 1].rstrip() + "…")
+                out.append(ln if len(ln) <= MAX_LINE else ln[:MAX_LINE - 1].rsplit(" ", 1)[0].rstrip(" ,;:") + "…")
     return out
 
 
@@ -116,13 +117,17 @@ def proves(command: str) -> bool:
 
 
 class Track:
-    """One answer's side of the note: what proves a part done, and when to remind the model of it."""
+    """One answer's side of the note: what proves a part done, and when to remind the model of it.  `so_far`: where the
+    answers before left it, {worked, changed, by}, from the page."""
 
-    def __init__(self, commands: bool = False):
+    def __init__(self, commands: bool = False, so_far=None):
+        so_far = so_far if isinstance(so_far, dict) else {}
+        by = so_far.get("by")
         self.commands = commands             # run_command is offered: a change can be checked
-        self.by = None                       # the last command that ended well, nothing changed since
-        self.worked = False                  # a tool did something in this answer
-        self.changed = False                 # something changed since `by`
+        self.changed = so_far.get("changed") is True   # something changed since `by`
+        # the last command that ended well, nothing changed since
+        self.by = by[:MAX_LINE] if isinstance(by, str) and by and not self.changed else None
+        self.worked = so_far.get("worked") is True or self.by is not None   # a tool did something in this chat
         self.quiet = self.reminders = 0
         self.full_told = False
 
@@ -153,7 +158,7 @@ class Track:
             if not self.worked or (self.changed and self.commands):
                 add["check"] = add.pop("done")
                 return True, ("Noted, but \"done\" is kept as not checked yet: " +
-                              ("nothing ran well after your last change. " if self.changed else "no tool ran in this answer. ") +
+                              ("nothing ran well after your last change. " if self.changed else "no tool ran yet. ") +
                               "Run something that shows it works."), add
             if self.by:
                 add["by"] = self.by
@@ -183,9 +188,10 @@ def ask() -> str:
     """What Mantissa asks before the chat is summed up."""
     return ("(Mantissa: this conversation is about to be replaced by a summary, so you will no longer read it. Call "
             "work_note once, now, with what the job needs and the note doesn't have yet: goal, what the user wants in the "
-            "end; avoid, what the user said not to do; done, what is finished and checked; failed, what you tried that "
-            "didn't work and why; next, the next step. Several lines in a part are fine, one for each thing, with the "
-            "exact names of files and commands. Call only work_note, and don't write an answer.)")
+            "end; avoid, every rule the user gave, what to use only and what never to do; done, what is finished and "
+            "checked; failed, what you tried that didn't work and why; next, the next step. Several lines in a part are "
+            "fine, one for each thing and each under 200 characters, with the exact names of files and commands. Call only "
+            "work_note, and don't write an answer.)")
 
 
 def ask_messages(messages: list) -> list:

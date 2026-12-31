@@ -341,6 +341,10 @@ what not to do, what is done, what was tried and didn't work, and the next step.
 - **Under a summary it goes back whole**, word for word. Before compacting a job, Mantissa asks the model to bring the note
   up to date. In an answer with many steps it reminds the model every 8 rounds without a line, and once when the context
   is 70% full.
+- **Most of it is written when Mantissa asks.** In 8 small jobs on 31 December 2026, half with Qwen4 35B A3B in IQ3_XXS and
+  half with Mistral 5 Nano in Gyro-S, the models wrote in it by themselves once. Asked, they filled it in 4 to 6 seconds
+  with Qwen4. After three summaries more, the way that had failed was still known in 8 jobs of 8 with the note, and in 1
+  of 8 without.
 - **It doesn't make the chat be read again.** The note goes to the model only under a summary, or under your next message
   when it changed in a way the model hasn't seen.
 

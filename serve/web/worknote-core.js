@@ -87,6 +87,20 @@ export function unseen(chat, msgs, start) {
   return noteText(now) !== noteText(noteRead(start, msgs)) ? copyOf(now) : null;
 }
 
+// Where the work of `msgs` stands, for the server to say what is done (serve/worknote.py Track): whether a tool did
+// something, the last command that proved something (`by`), and whether anything changed after it.
+const CHANGES = ["workspace_write", "workspace_edit", "workspace_delete"];
+export function soFar(msgs) {
+  const out = {worked: false, changed: false, by: null};
+  for (const m of msgs) for (const t of m.tools || []) {
+    if (t.result == null || t.state === "skipped" || t.plan || t.name === "work_note") continue;
+    if (t.ok) out.worked = true;
+    if (t.ok && t.worknote && t.worknote.proved) Object.assign(out, {by: t.worknote.proved, changed: false});
+    else if (t.ok ? CHANGES.includes(t.name) : t.name === "run_command") Object.assign(out, {by: null, changed: true});
+  }
+  return out;
+}
+
 // a long job: its note begun, or as many calls of its tools as this since the last summary
 export const JOB_CALLS = 6;
 export function isJob(chat, msgs) {

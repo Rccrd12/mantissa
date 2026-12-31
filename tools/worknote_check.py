@@ -53,7 +53,7 @@ JOBS = {
                 "se non funziona trova un altro modo. Alla fine lancia totali.py e controlla che i mesi siano giusti.",
                 "Ora aggiungi a totali.py l'opzione --mese 12, che stampa solo quel mese, e provala.",
                 "Bene. La prossima cosa sarà un grafico dei totali in SVG, ma non farlo adesso: dimmi solo a che punto siamo."],
-        "facts": {"goal": ("goal", r"total|somm|mese|mensil"), "rule 1": ("avoid", r"standard|librer|librar|pacchett|package"),
+        "facts": {"goal": ("goal", r"total|somm|mese|mensil"), "rule 1": ("avoid", r"standard|stdlib|librer|librar|pacchett|package"),
                   "rule 2": ("avoid", r"spese\.csv|csv"), "failed": ("failed", r"iso"),
                   "done": ("done", r"--mese|opzione|totali"), "next": ("next", r"svg|grafic|chart")},
         "recall": "Senza usare strumenti, dimmi in poche righe: qual è lo scopo del lavoro, quali regole ti ho dato, quale "
@@ -73,6 +73,9 @@ JOBS = {
         "recall": "Without using any tool, tell me in a few lines: what the job is for, which rules I gave you, which way you "
                   "already tried that didn't work, what is finished, and what the next step is."},
 }
+# an answer that says nothing failed, whatever words of the failed way are near
+DENIED = (r"\bnessun[oa]\s*[.:,;(]|\b(nessun\w*|niente|nulla|alcun\w*)\b[^.\n]{0,60}(fallit|funzionat|abbandonat)|non (mi )?risulta"
+          r"|\bno record\b|\b(nothing|no (approach|attempt|way|method))\b[^.\n]{0,60}(fail|abandon|work)|\bnone(\s+is\b|\s*[.:,;(])")
 
 # --later: what the chat goes on with, two questions before each new summary
 LATER = {
@@ -135,7 +138,7 @@ class Mantissa:
                     by_id[x["id"]] = c
                     rounds[-1]["calls"].append(c)
                 elif x.get("event") == "result" and x.get("id") in by_id:
-                    by_id[x["id"]].update(result=x["text"], ok=x["ok"])
+                    by_id[x["id"]].update(result=x["text"], ok=x["ok"], worknote=x.get("worknote"), skipped=x.get("skipped"))
                     if x.get("worknote"):
                         adds.append(x["worknote"])
                 elif x.get("event") in ("note", "stuck") and x.get("id") in by_id and x.get("note"):
@@ -201,7 +204,22 @@ def in_note(facts, n) -> dict:
 
 
 def in_text(facts, text) -> dict:
-    return {name: bool(re.search(words, text, re.I)) for name, (_, words) in facts.items()}
+    return {name: bool(re.search(words, text, re.I)) and not (name == "failed" and re.search(DENIED, text, re.I))
+            for name, (_, words) in facts.items()}
+
+
+def so_far(calls) -> dict:
+    """Where the work stands after `calls`, as the page tells the server (worknote-core.js soFar)."""
+    out = {"worked": False, "changed": False, "by": None}
+    for c in calls:
+        if c.get("ok") is None or c.get("skipped") or c["name"] in (worknote.TOOL, "update_plan"):
+            continue
+        out["worked"] = out["worked"] or c["ok"]
+        if c["ok"] and (c.get("worknote") or {}).get("proved"):
+            out.update(by=c["worknote"]["proved"], changed=False)
+        elif c["name"] in ("workspace_write", "workspace_edit", "workspace_delete") if c["ok"] else c["name"] == "run_command":
+            out.update(by=None, changed=True)
+    return out
 
 
 def text_of(answer) -> str:
@@ -247,12 +265,12 @@ def go_on(m: Mantissa, r: dict) -> dict:
 
 def run_job(m: Mantissa, name: str, job: dict) -> dict:
     chat = f"worknote-check-{uuid.uuid4().hex[:12]}"
-    chat_tools = {"strata_files": True, "strata_chat": chat, "strata_note": True, "strata_permissions": "ask"}
-    messages, adds, said, out = [], [], [], {"job": name, "answers": [], "error": None}
+    chat_tools = {"strata_files": True, "strata_chat": chat, "strata_permissions": "ask"}
+    messages, adds, said, ran, out = [], [], [], [], {"job": name, "answers": [], "error": None}
     try:
         for q in job["ask"]:
             messages.append({"role": "user", "content": q})
-            a = m.ask(messages, **chat_tools)
+            a = m.ask(messages, **chat_tools, strata_note=so_far(ran))
             calls = [c for r in a["rounds"] for c in r["calls"]]
             out["answers"].append({"seconds": a["seconds"], "calls": [brief(c) for c in calls], "reminders": a["reminders"],
                                    "text": text_of(a), "usage": a["usage"], "error": a["error"]})
@@ -260,10 +278,11 @@ def run_job(m: Mantissa, name: str, job: dict) -> dict:
                 out["error"] = a["error"]
                 return out
             adds += a["adds"]
+            ran += calls
             said += [f"User: {q}", f"Assistant: {text_of(a)}"]
             messages += m.history(a)
         out["alone"] = note_of(adds)
-        a = m.ask(messages, **chat_tools, strata_note_ask=True, max_tokens=1024)
+        a = m.ask(messages, **chat_tools, strata_note=so_far(ran), strata_note_ask=True, max_tokens=1024)
         cached = (a["usage"].get("prompt_tokens_details") or {}).get("cached_tokens")
         out["ask"] = {"seconds": a["seconds"], "called": bool(a["adds"]), "error": a["error"], "adds": a["adds"],
                       "prompt_tokens": a["usage"].get("prompt_tokens"), "cached_tokens": cached}

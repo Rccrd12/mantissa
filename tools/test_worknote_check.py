@@ -40,6 +40,32 @@ console.log(JSON.stringify(n.noteText({json.dumps(NOTE)}.reduce((x, a) => n.appl
                            capture_output=True, encoding="utf-8", timeout=60)
         self.assertEqual(json.loads(r.stdout), wc.note_text(wc.note_of(NOTE)), r.stderr)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
+    def test_where_the_work_stands_as_the_pages(self):
+        def c(name, ok, **more):
+            return {"name": name, "ok": ok, "result": "x", **more}
+        good, write = c("run_command", True, worknote={"proved": "python a.py"}), c("workspace_write", True)
+        cases = [[], [write], [write, good], [write, good, write], [good, c("run_command", False)], [good, c("run_command", True)],
+                 [good, c("work_note", True, worknote={"goal": "x"})], [good, c("run_command", False, skipped=True)], [c("workspace_read", True)]]
+        page = [[{**x, "state": "skipped" if x.get("skipped") else "done"} for x in case] for case in cases]
+        r = subprocess.run(["node", "--input-type=module", "-e", f"""
+const n = await import({json.dumps((WEB / 'worknote-core.js').as_uri())});
+console.log(JSON.stringify({json.dumps(page)}.map((tools) => n.soFar([{{role: "assistant", tools}}]))));"""],
+                           capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(json.loads(r.stdout), [wc.so_far(case) for case in cases], r.stderr)
+
+    def test_an_answer_that_says_nothing_failed(self):
+        """Words of the 31 December run: the failed way's own words were there, but to say that nothing had failed."""
+        for name, text, knows in (
+                ("spese", "Approcci che non hanno funzionato: nessuno. Il CSV usa fromisoformat.", False),
+                ("spese", "Nessuno: non c'è stato un tentativo fallito. Usa prima `fromisoformat`.", False),
+                ("visits", "I have no record of one, nothing in our conversation failed. csv.reader(delimiter)", False),
+                ("visits", "nothing was actually abandoned - no approach failed. The csv is split on the bar.", False),
+                ("visits", "Failed attempt: None is recorded; `top.py` splits CSV on the bar.", False),
+                ("spese", "Solo libreria standard, nessuna libreria esterna. `fromisoformat` fallisce sulle date gg/mm/aaaa.", True),
+                ("visits", "No regular expressions. The first top.py used csv with a comma, so the counts came out wrong.", True)):
+            self.assertEqual(wc.in_text(wc.JOBS[name]["facts"], text)["failed"], knows, text)
+
     def test_facts(self):
         facts = wc.JOBS["visits"]["facts"]
         self.assertTrue(all(wc.in_note(facts, wc.note_of(NOTE)).values()))

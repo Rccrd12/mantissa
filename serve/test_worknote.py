@@ -27,6 +27,7 @@ class Input(unittest.TestCase):
         self.assertEqual(N.from_input('{"done": ["a", "b"]}'), {"done": ["a", "b"]})
         self.assertEqual(N.from_input({"failed": "3.5 GB of RAM was not enough"})["failed"], ["3.5 GB of RAM was not enough"])
         self.assertLessEqual(len(N.from_input({"done": "x" * 999})["done"][0]), N.MAX_LINE)
+        self.assertRegex(N.from_input({"done": "totali.py prints 650,00 " * 40})["done"][0], r"(prints|totali\.py|650,00)…$")
         for nothing in ({}, {"text": "x"}, "words", None, {"done": [None, True]}):
             self.assertIsNone(N.from_input(nothing))
 
@@ -61,6 +62,15 @@ class Proof(unittest.TestCase):
         self.assertIn("check", t.write({"done": "all of it"})[2], "nothing ran")
         self.ran(t, W.WRITE, path="a.md")
         self.assertEqual(t.write({"done": "the summary"})[2], {"done": ["the summary"]})
+
+    def test_the_answers_before_count(self):
+        """A part noted in a later answer, or when Mantissa asks before a summary: what ran before proves it."""
+        self.assertEqual(N.Track(True, {"worked": True, "changed": False, "by": "python test.py"}).write({"done": "the parser"})[2],
+                         {"done": ["the parser"], "by": "python test.py"})
+        self.assertIn("check", N.Track(True, {"worked": True, "changed": True, "by": None}).write({"done": "the parser"})[2])
+        self.assertEqual(N.Track(True, {"worked": True, "changed": False, "by": None}).write({"done": "read it"})[2], {"done": ["read it"]})
+        for other in (True, {}, {"by": 3, "worked": "yes"}, {"by": "python test.py", "changed": True}, None):
+            self.assertIn("check", N.Track(True, other).write({"done": "the parser"})[2], other)
 
     def test_reminders(self):
         t = N.Track()
@@ -99,6 +109,23 @@ console.log(JSON.stringify({x, text, done: many.done.length, last: many.done[man
         self.assertEqual(got["text"], "Goal: Port it\nDon't:\n- no new packages\nDone:\n- the parser (checked by running: python test.py)\n"
                                       "- Read a.py\nTried and didn't work, don't try again:\n- regex: too slow")
         self.assertEqual((got["done"], got["last"], got["first"], got["empty"]), (24, "part 59", "rule 0", ""))
+
+    def test_where_the_work_stands(self):
+        got = self.node("""
+const t = (name, ok, more = {}) => ({name, ok, result: "x", state: ok ? "done" : "exited", ...more});
+const run = (ok) => t("run_command", ok, ok ? {worknote: {proved: "python test.py"}} : {}), w = t("workspace_write", true), look = t("run_command", true);
+const of = (...answers) => n.soFar([{role: "user", text: "q"}, ...answers.map((tools) => ({role: "assistant", tools}))]);
+console.log(JSON.stringify({none: of([]), wrote: of([w]), proved: of([w, run(true)], []), looked: of([w, run(true)], [look, t("work_note", true, {worknote: {goal: "x"}})]),
+  after: of([w, run(true)], [w]), failed: of([w, run(true)], [run(false)]), skipped: of([w, run(true)], [t("run_command", false, {state: "skipped"})]),
+  read: of([t("workspace_read", true)]), error: of([t("workspace_write", false)])}));""")
+        proved = {"worked": True, "changed": False, "by": "python test.py"}
+        changed = {"worked": True, "changed": True, "by": None}
+        nothing = {"worked": False, "changed": False, "by": None}
+        self.assertEqual(got, {"none": nothing, "wrote": changed, "proved": proved, "looked": proved, "after": changed, "failed": changed,
+                               "skipped": proved, "read": {**nothing, "worked": True}, "error": nothing})
+        # the names the page tells a change by are the server's
+        core = (WEB / "worknote-core.js").read_text(encoding="utf-8")
+        self.assertIn(f"const CHANGES = {json.dumps(list(W.CHANGES))};", core)
 
     def test_what_the_model_has_not_read(self):
         got = self.node("""
@@ -226,6 +253,23 @@ console.log(JSON.stringify(out));""")
         # corrected by the user: the new one under the next question, what came before as it was read
         self.reads_on(8, 9)
         self.assertEqual(self.prompts[9].count("leave c.md alone"), 1)
+
+    def test_asked_before_a_summary_what_ran_before_is_done(self):
+        """Seen on 2026-12-31 with Qwen4 and Mistral: a part checked in an earlier answer was noted as not checked yet."""
+        from unittest import mock
+        from serve import sandbox
+        self.start([call(W.WRITE, "The script.", path="a.py", content="print(1)"), call(W.RUN, "I try it.", command="python a.py"),
+                    "</think>\n\nIt works.", call(N.TOOL, "The note.", goal="A script", done="a.py prints 1"),
+                    "</think>\n\nA script.", "</think>\n\nDone."])
+        ran = lambda *a, **k: sandbox.Ran(code=0, output="1")
+        with mock.patch.object(sandbox, "run", ran), mock.patch.object(sandbox, "available", lambda: True):
+            got = self.page("""
+await ask("write a.py " + "and take care ".repeat(20));
+chat.note = {...core.copyOf(null), next: "try a.py", time: 1};                                 // a note begun: a job
+await ch.compactChat(chat);
+console.log(JSON.stringify(chat.compact.note));""")
+        self.assertEqual(got["done"], [{"text": "a.py prints 1", "by": "python a.py"}])
+        self.assertEqual(got["check"], [])
 
     def test_a_chat_without_a_job_is_summed_up_as_before(self):
         self.start(["</think>\n\nHello. " + " ".join(f"Word {i} of mine." for i in range(40)), "</think>\n\nThey greeted each other."])
