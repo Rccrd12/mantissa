@@ -31,7 +31,7 @@ on:
         description: "qwen part: the --qwen-quant key to set up and bench"
         default: ""
       variants:
-        description: "speed part: the engine flag sets to compare, |-separated (--flag=value)"
+        description: "speed part: the engine flag sets to compare, |-separated (--flag=value); older part: the arms, |-separated"
         default: ""
   push:
     branches: ["claude/**"]

@@ -10,6 +10,7 @@
 #                then as 8 GB
 #   CORES        only that many of the CPU's cores, both threads of each: a rented server as a desktop
 #   OFFLINE=1    only the models already here, nothing downloaded
+#   VARIANTS     other arms for LIST's one model, |-separated (tools/card_arms.py): "today|eight --cpu-threads 8"
 #   TUNE_REF     a branch to merge first, here only: what its Tune for this PC finds, twice, in place of the arms
 #   ROUNDS       how many times the arms take turns (3, Qwen4's and Gemma 4's 5)
 # About two hours, half of them downloads and builds; what is done is not done again when it is started a second time.
@@ -130,6 +131,9 @@ one() {   # the model, the pass's name, its long prompt's tokens
              arms=(--arm "today") ;;
     *) say "$m: not one of mistral qwen moe inkling"; return ;;
   esac
+  if [ -n "${VARIANTS:-}" ]; then
+    local v; arms=(); while read -r v; do arms+=(--arm "$v"); done < <(tr '|' '\n' <<< "$VARIANTS")
+  fi
   say ""
   say "## $m, $pass"
   say ""

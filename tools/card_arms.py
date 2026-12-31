@@ -166,15 +166,18 @@ def tok_s(n: int, ms: str) -> float:
 
 def measure(cfg: dict, log: Path, tok, fmt, doc: list, max_new: int, long_n: int, turn: int, text: str) -> dict:
     """One start of one arm: its answers' tokens and speeds, the long prompt's, `text`'s perplexity."""
+    import cpu_limit
     e, out = None, {}
     try:
         e = Engine(cfg, log)
+        t0 = cpu_limit.stopped_s()
         out.update(load_s=round(e.load_s, 1), info=e.info, answers=[])
         ask = lambda q: tok.encode(fmt(q), parse_special=True)   # noqa: E731
         e.gen(ask("Say hello in five languages."), 64)           # (the first answer after a start is slower)
         for q in QUESTIONS:
             toks, f = e.gen(ask(q), max_new)
             out["answers"].append({"tokens": toks, "tok_s": tok_s(int(f[1]), f[4])})
+        out["stopped_s"] = round(cpu_limit.stopped_s() - t0, 2)
         if long_n:                                               # (each run its own opening: nothing read from a cache)
             ids = doc[turn * 97:turn * 97 + long_n]
             _, f = e.gen(ids, 64)
@@ -291,6 +294,10 @@ def table(title: str, rows: list[dict], runs: dict) -> str:
         same = num(r.get("same"), 0) if "same" in r else f"{num(r['own'], 0)} (its own runs)" if r["own"] is not None else ""
         out.append(f"| {r['name']} | {num(r.get('write'))} | {against} | {num(r.get('after'))} | {num(r.get('read'), 0)} | "
                    f"{num(r.get('ppl'), 3)}{span([x['ppl'] for x in runs[r['name']] if x.get('ppl')])} | {same} | {r['says']} |")
+    held = {n: [r["stopped_s"] for r in rs if r.get("stopped_s", 0) > 0.5] for n, rs in runs.items()}
+    if any(held.values()):                                       # (seconds of thread time, over an arm's answers)
+        out += ["", "Threads stopped by the container's CPU limit, a run each: " +
+                "; ".join(f"{n} {', '.join(f'{x:.0f} s' for x in xs)}" for n, xs in held.items() if xs) + "."]
     for name, rs in runs.items():
         bad = next((r for r in rs if "error" in r), None)
         if bad:
