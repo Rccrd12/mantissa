@@ -40,6 +40,32 @@ console.log(JSON.stringify(n.noteText({json.dumps(NOTE)}.reduce((x, a) => n.appl
                            capture_output=True, encoding="utf-8", timeout=60)
         self.assertEqual(json.loads(r.stdout), wc.note_text(wc.note_of(NOTE)), r.stderr)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
+    def test_where_the_work_stands_as_the_pages(self):
+        def c(name, ok, **more):
+            return {"name": name, "ok": ok, "result": "x", **more}
+        good, write = c("run_command", True, worknote={"proved": "python a.py"}), c("workspace_write", True)
+        cases = [[], [write], [write, good], [write, good, write], [good, c("run_command", False)], [good, c("run_command", True)],
+                 [good, c("work_note", True, worknote={"goal": "x"})], [good, c("run_command", False, skipped=True)], [c("workspace_read", True)]]
+        page = [[{**x, "state": "skipped" if x.get("skipped") else "done"} for x in case] for case in cases]
+        r = subprocess.run(["node", "--input-type=module", "-e", f"""
+const n = await import({json.dumps((WEB / 'worknote-core.js').as_uri())});
+console.log(JSON.stringify({json.dumps(page)}.map((tools) => n.soFar([{{role: "assistant", tools}}]))));"""],
+                           capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(json.loads(r.stdout), [wc.so_far(case) for case in cases], r.stderr)
+
+    def test_an_answer_that_says_nothing_failed(self):
+        """Words of the 31 December run: the failed way's own words were there, but to say that nothing had failed."""
+        for name, text, knows in (
+                ("spese", "Approcci che non hanno funzionato: nessuno. Il CSV usa fromisoformat.", False),
+                ("spese", "Nessuno: non c'è stato un tentativo fallito. Usa prima `fromisoformat`.", False),
+                ("visits", "I have no record of one, nothing in our conversation failed. csv.reader(delimiter)", False),
+                ("visits", "nothing was actually abandoned - no approach failed. The csv is split on the bar.", False),
+                ("visits", "Failed attempt: None is recorded; `top.py` splits CSV on the bar.", False),
+                ("spese", "Solo libreria standard, nessuna libreria esterna. `fromisoformat` fallisce sulle date gg/mm/aaaa.", True),
+                ("visits", "No regular expressions. The first top.py used csv with a comma, so the counts came out wrong.", True)):
+            self.assertEqual(wc.in_text(wc.JOBS[name]["facts"], text)["failed"], knows, text)
+
     def test_facts(self):
         facts = wc.JOBS["visits"]["facts"]
         self.assertTrue(all(wc.in_note(facts, wc.note_of(NOTE)).values()))
@@ -60,7 +86,9 @@ class Job(unittest.TestCase):
             "</think>\n\nThe option is there.", "</think>\n\nNext, the JSON.",
             call("work_note", "The rest.", failed="splitting on a comma", done="top.py", next="JSON export"),
             "</think>\n\nThey count visits.", "</think>\n\nVisits, JSON next.",
-            "</think>\n\nVisits, no regex, 80 characters, the comma failed, top.py is done, JSON next."], max_context=65536)
+            "</think>\n\nVisits, no regex, 80 characters, the comma failed, top.py is done, JSON next.",
+            *(x for i in "abc" for x in (f"Aside {i}1.", f"Aside {i}2.", f"Summary {i}.")),
+            "</think>\n\nSomething with visits.", "</think>\n\nVisits, no regex, 80 characters, the comma failed, top.py, JSON."], max_context=65536)
         svc = Service(engine, engine.tok if hasattr(engine, "tok") else ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
         with tempfile.TemporaryDirectory() as d:
             svc.workspaces = W.Workspaces(Path(d) / "workspaces")
@@ -71,7 +99,10 @@ class Job(unittest.TestCase):
                     code = wc.main(["--url", f"http://127.0.0.1:{httpd.server_address[1]}", "--jobs", "visits", "--runs", "1",
                                     "--out", str(Path(d) / "r.json")])
                     saved = json.loads((Path(d) / "r.json").read_text(encoding="utf-8"))
-                    wc.main(["--rejudge", str(Path(d) / "r.json")])
+                    wc.main(["--url", f"http://127.0.0.1:{httpd.server_address[1]}", "--later", str(Path(d) / "r.json"),
+                             "--out", str(Path(d) / "l.json")])
+                    later = json.loads((Path(d) / "l.json").read_text(encoding="utf-8"))["results"][0]
+                    wc.main(["--rejudge", str(Path(d) / "l.json")])
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -80,7 +111,7 @@ class Job(unittest.TestCase):
         self.assertEqual(code, 0, said)
         self.assertEqual(left, [], "the job's folder is deleted")
         for line in ("note, by itself        3/6   missing: failed, done, next", "note, once asked       6/6",
-                     "memory, summary alone  2/6", "memory, with the note  6/6"):
+                     "memory, summary alone  2/6", "memory, with the note  6/6", "later, summary alone   1/6", "later, with the note   6/6"):
             self.assertIn(line, said)
         self.assertTrue(saved["results"][0]["ask"]["called"])
         calls = saved["results"][0]["answers"][0]["calls"]
@@ -88,7 +119,12 @@ class Job(unittest.TestCase):
         self.assertEqual(calls[1]["arguments"]["path"], "visits.log")
         self.assertIn("visits: 2 calls, 1 to the note, 0 commands (0 failed), 0 reminders", said)
         prompts = [engine.prompt_text(i) for i in range(len(engine.prompts))]
-        self.assertEqual(len(prompts), 9)
+        self.assertEqual(len(prompts), 9 + 9 + 2)
+        self.assertEqual(later["summaries"], ["Summary a.", "Summary b.", "Summary c."])
+        self.assertIn("Summary a.", prompts[12])         # (the chat goes on from the last summary, and the next holds it)
+        self.assertIn("Aside b2.", prompts[14])
+        self.assertNotIn("Aside b2.", prompts[17])
+        self.assertIn("Summary c.\n\nYour work note", prompts[19])
         for i in range(5):                               # each request goes on from the one before: nothing is read again
             self.assertEqual(os.path.commonprefix([prompts[i], prompts[i + 1]]), prompts[i], f"prompt {i + 1}")
         self.assertNotIn("Your work note", prompts[7])

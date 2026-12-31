@@ -11,7 +11,7 @@ import {attachTo, dropDraft, keepDraft, pruneDrafts, takeDraft} from "./drafts.j
 import {guardField, guardOn, noteFor, pastedIn, resultText, typedOf} from "./guard.js";
 import {notify} from "./notify.js";
 import {onPulled, pull, syncChat, syncDelete, syncFolders, syncOn} from "./sync.js";
-import {applyNote, copyOf, isJob, noteOf, questionNote, summaryNote, unseen} from "./worknote-core.js";
+import {applyNote, copyOf, isJob, noteOf, questionNote, soFar, summaryNote, unseen} from "./worknote-core.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -953,7 +953,7 @@ function requestOf(chat, msgs) {
   // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
   // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
   if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id});
-  if (noteOn()) body.strata_note = true;         // and the note of a long job (serve/worknote.py)
+  if (noteOn()) body.strata_note = soFar(msgs);  // and the note of a long job, with what ran so far (serve/worknote.py)
   body.strata_permissions = modeOf(chat);        // what its tools may do without asking (serve/agent.py)
   if (guardOn()) {                               // orders to the model, looked for (guard.js)
     body.strata_guard = guardField(chat, msgs);

@@ -10224,7 +10224,7 @@ def make_handler(svc: Service):
                     asked = agent.turn_note(plan)
                     messages = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + "\n\n" + asked}]
                 helper = agent.Agent(mode, query, plan, [t["name"] for t in extra],
-                                     worknote.Track(commands) if keeps_note else None)
+                                     worknote.Track(commands, req["strata_note"]) if keeps_note else None)
             if watch is not None and extra:
                 messages = workspace.with_note(messages, injection.NOTE)
             if note_ask:
