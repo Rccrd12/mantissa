@@ -125,7 +125,7 @@ The three files of Mistral 5 Nano ran on the same evening with the same engine a
 
 2026-12-29, an engine between 2.2.1 and 2.2.2, a 64K context, temperature 0.7, one run. The short questions are 84, with answers of about 210 tokens, thinking included. The long text is a novel in Italian, with seven questions on it. The table at the top has GSQ-RCO IQ2_XXS at 83: there the prompt has the app's instructions and tools, and the answers are longer.
 
-GSQ-RCO IQ3_XXS, 37.0 GB, is more precise and doesn't fit in the RAM, so part of it is read from the SSD at every token. On 2026-12-31, with 2.2.2's engine and Drafting off, it wrote at **57 tok/s** over 12 questions. Over 6, Gyro-S wrote at 80 and GSQ-RCO IQ2_XXS at 85.
+GSQ-RCO IQ3_XXS, 37.0 GB, is more precise and doesn't fit in the RAM, so part of it is read from the SSD at every token. On 2026-12-31, with 2.2.2's engine, it wrote at **56 tok/s** over 12 questions with Drafting off, and at 50 with it on. With Drafting off too, over 6 questions, Gyro-S wrote at 80 and GSQ-RCO IQ2_XXS at 85.
 
 Only this laptop is measured with the current engines. Speeds from other cards and earlier engines are in the [archive](bench/archive/README.md).
 

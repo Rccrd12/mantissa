@@ -136,7 +136,7 @@ Its speeds are [above](#what-to-expect). `Gyro-M` was not measured.
 
 The repository's larger files, `IQ2_XS` (31.1 GB), `IQ2_S` (34.1 GB), `IQ3_XXS` (37.0 GB) and `IQ3_S` (40.0 GB), are in the list too. They hold the same types.
 
-`IQ3_XXS` doesn't fit in the laptop's card and 32 GB of RAM, so part of its experts come from the SSD at every token. It writes at 57 tok/s there, over 12 questions in Italian, English and code with Drafting off, against 40 before (2026-12-31, two and three runs). With Drafting on it is slower, 50 tok/s: the MTP head takes RAM the experts need, and a guess asks the SSD for more of them. The larger `IQ3_S`, and the two between, were not run.
+`IQ3_XXS` doesn't fit in the laptop's card and 32 GB of RAM, so part of its experts come from the SSD at every token. It writes at 56 tok/s there, over 12 questions in Italian, English and code with Drafting off, against 40 before (2026-12-31, two and three runs). With Drafting on it is slower, 50 tok/s: the MTP head takes RAM the experts need, and a guess asks the SSD for more of them. The larger `IQ3_S`, and the two between, were not run.
 
 On 8,196 positions of English, Italian, code and a 32K text its perplexity is 6.72 in Mantissa and in llama.cpp. From llama.cpp with its experts on the CPU, Mantissa is at a KL divergence of 0.0092 and llama.cpp's own expert cache at 0.0022 (2026-12-28, [the measurement](../../bench/kld.md#measured-2026-12-28)).
 
